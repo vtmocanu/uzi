@@ -1,10 +1,12 @@
 {{- /*
-  database.mode: simple — a single plain postgres:17 StatefulSet + headless Service +
+  database.mode: simple — a single plain postgres:18.7 StatefulSet + headless Service +
   password Secret, in-namespace, no operator. The public/self-host default. NOT HA.
   The api reads its DSN from this Secret's `uri` key (see uzi.database.secretName).
   Gotchas handled (per the Harbor internal-DB pattern): PGDATA is a SUBDIR of the mount
   with a chmod-700 initContainer (fsGroup footgun), /dev/shm is a memory emptyDir, and
-  the pod runs as the restricted uid/gid 999.
+  the pod runs as the restricted uid/gid 999. Keep the explicit PGDATA and mount
+  so an existing PVC opens the original cluster directory. PostgreSQL refuses
+  incompatible data until the operator migrates it.
 */ -}}
 {{- if eq .Values.database.mode "simple" }}
 {{- $name := include "uzi.database.simple.name" . }}
@@ -58,6 +60,12 @@ metadata:
   labels:
     {{- include "uzi.labels" . | nindent 4 }}
     app.kubernetes.io/component: postgres
+    {{- with include "uzi.workloadLabels" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+  {{- with include "uzi.workloadAnnotations" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
 spec:
   serviceName: {{ $name }}
   replicas: 1

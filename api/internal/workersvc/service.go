@@ -41,6 +41,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/issueinput"
+	"github.com/vtmocanu/uzi/api/internal/issuesource"
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/planpolicy"
@@ -95,7 +96,11 @@ var (
 	// ErrRunWallExpired refuses an ordinary pause or guarded question at the run deadline.
 	ErrRunWallExpired = errors.New("run wall deadline expired")
 	ErrRepoNotFound   = errors.New("repo not found")
-	ErrIssueNotFound  = errors.New("issue not found")
+	// ErrRepoNeverEnabled refuses a run, issue filing or sync on a repo that has never been
+	// enabled (PRD 4173 D13). It is store.ErrRepoNeverEnabled, so the store guard's UZ413
+	// (store.MapNeverEnabled) and the service gates answer with one error.
+	ErrRepoNeverEnabled = store.ErrRepoNeverEnabled
+	ErrIssueNotFound    = errors.New("issue not found")
 	// ErrNotPRDIssue rejects a run on an issue that does not carry the configured
 	// run-eligibility label (PRD #764 M1: the uzi_label) → 422. This is now the SINGLE
 	// eligibility gate — an issue without the uzi_label is not uzi's to run, PRD link
@@ -582,6 +587,9 @@ type Store interface {
 	GetActiveCIFixTargetForRef(ctx context.Context, arg store.GetActiveCIFixTargetForRefParams) (pgtype.Int8, error)
 	// ListCIFixBindingCandidates: the recorded PRs a ci_fix on a ref may bind to (issue #4079).
 	ListCIFixBindingCandidates(ctx context.Context, arg store.ListCIFixBindingCandidatesParams) ([]int64, error)
+	// GetCIAutofixSelectedRun: the run the ci-autofix candidate listing selects for one
+	// branch (issue #4617); ErrNoRows means no selected run. Read in the ci_fix create tx.
+	GetCIAutofixSelectedRun(ctx context.Context, arg store.GetCIAutofixSelectedRunParams) (store.GetCIAutofixSelectedRunRow, error)
 	// LockRunBranch takes the per-(repo, branch) advisory lock that serializes issue /
 	// mr_rework / ci_fix creation on one agent branch (issue #1626, store.RunBranchLockClass).
 	LockRunBranch(ctx context.Context, repoID uuid.UUID, branch string) error
@@ -596,6 +604,7 @@ type Store interface {
 	// view once per run row.
 	ListRunUsageTotalsForRuns(ctx context.Context, runIds []uuid.UUID) ([]store.RunUsageTotal, error)
 	ListActiveRunsAll(ctx context.Context, backgroundGraceCutoff pgtype.Timestamptz) ([]store.ListActiveRunsAllRow, error)
+	ListRunsAdminDebug(ctx context.Context, arg store.ListRunsAdminDebugParams) ([]store.ListRunsAdminDebugRow, error)
 	ListAllWorkers(ctx context.Context) ([]store.ListAllWorkersRow, error)
 	GetRunOwnedByWorker(ctx context.Context, arg store.GetRunOwnedByWorkerParams) (store.Run, error)
 	// GetRunOwnershipByWorker is RunOwnership's read: GetRunOwnedByWorker's row plus the
@@ -615,6 +624,13 @@ type Store interface {
 	GetRunForgeConnForWorker(ctx context.Context, arg store.GetRunForgeConnForWorkerParams) (store.GetRunForgeConnForWorkerRow, error)
 	ClaimRun(ctx context.Context, arg store.ClaimRunParams) (store.Run, error)
 	GetRunClaimContext(ctx context.Context, runID uuid.UUID) (store.GetRunClaimContextRow, error)
+	// Run environment variables (PRD #4416 M2): the claim-time reads assembleClaim opens.
+	ListRunEnvEffectiveForRun(ctx context.Context, runID uuid.UUID) ([]store.ListRunEnvEffectiveForRunRow, error)
+	ListRunEnvRedactForRun(ctx context.Context, runID uuid.UUID) ([]store.ListRunEnvRedactForRunRow, error)
+	// The redact maintenance route and a cross-check child's claim (PRD #4416 M2).
+	ListRunEnvSecretReceiptVersionsForRun(ctx context.Context, runID uuid.UUID) ([]store.ListRunEnvSecretReceiptVersionsForRunRow, error)
+	WorkerHoldsOpenCustodyForRun(ctx context.Context, arg store.WorkerHoldsOpenCustodyForRunParams) (bool, error)
+	RunEnvRedactOpen(ctx context.Context, runID uuid.UUID) (bool, error)
 
 	// Durable run recovery (PRD #1296 M1): the custody/archive store contract M2
 	// (upload/owner API), M3 (worker capture/retry) and M5 (owner UX) consume. Frozen
@@ -984,6 +1000,7 @@ type Store interface {
 	// carries no attestation: running -> paused with hold_reason='base_attestation_missing',
 	// fenced to this worker's live claim generation. An owner-only exit; nothing automatic leaves it.
 	SetRunBaseAttestationHold(ctx context.Context, arg store.SetRunBaseAttestationHoldParams) (store.Run, error)
+	SetRunPhaseSwitchHold(ctx context.Context, arg store.SetRunPhaseSwitchHoldParams) (store.Run, error)
 	SetRunRepoAgentSourceHold(ctx context.Context, arg store.SetRunRepoAgentSourceHoldParams) (store.Run, error)
 	ResumePausedRun(ctx context.Context, arg store.ResumePausedRunParams) (store.ResumePausedRunRow, error)
 	// PRD #1732 D14: the credential_disabled park writer (exact undelivered claim), and the
@@ -1030,6 +1047,9 @@ type Store interface {
 	// credential_switch_unsettled behind the incarnation fence; CredentialSwitchHoldSettling is
 	// the fence ResumePausedRun refuses on, as a read.
 	HoldCredentialSwitchUnsettled(ctx context.Context, arg store.HoldCredentialSwitchUnsettledParams) (int64, error)
+	// StampWorkerCredentialSwitchApplyNonce records, at registration, that the registration with
+	// this nonce negotiated in-place credential apply (issue #4201 m3a); see applyNegotiated.
+	StampWorkerCredentialSwitchApplyNonce(ctx context.Context, arg store.StampWorkerCredentialSwitchApplyNonceParams) error
 	SettleCredentialSwitchHold(ctx context.Context, arg store.SettleCredentialSwitchHoldParams) (int64, error)
 	CredentialSwitchHoldSettling(ctx context.Context, arg store.CredentialSwitchHoldSettlingParams) (bool, error)
 	// SettleRunClarificationToGate / GetClarificationGateSettlementReplay are the issue #3985
@@ -1037,6 +1057,11 @@ type Store interface {
 	// awaiting_approval move and its read-only lost-ACK replay (clarification_settlement.go).
 	SettleRunClarificationToGate(ctx context.Context, arg store.SettleRunClarificationToGateParams) (int64, error)
 	GetClarificationGateSettlementReplay(ctx context.Context, arg store.GetClarificationGateSettlementReplayParams) (bool, error)
+	// AdmitRunFollowupFinalize / GetFollowupFinalizeReplay / GetFollowupFinalizeBlockers are the issue
+	// #4479 followup_finalize admission, its lost-ACK replay and its refusal classification.
+	AdmitRunFollowupFinalize(ctx context.Context, arg store.AdmitRunFollowupFinalizeParams) (int64, error)
+	GetFollowupFinalizeReplay(ctx context.Context, arg store.GetFollowupFinalizeReplayParams) (bool, error)
+	GetFollowupFinalizeBlockers(ctx context.Context, id uuid.UUID) (store.GetFollowupFinalizeBlockersRow, error)
 	// ClearCompletionBudgetExhausted clears the served budget_exhausted steer
 	// (completion_budget_exhausted_at) on the owner's CONTINUE decision (PRD #1226 M5, D3): a
 	// new owner decision is the third of D3's clears (alongside the worker acting on it /
@@ -1090,6 +1115,9 @@ type Store interface {
 	// its two neighbours it takes no user_id: it is driven by the sweeper, not by a
 	// request from a user whose ownership must be proven.
 	FailRunAutoStop(ctx context.Context, arg store.FailRunAutoStopParams) (int64, error)
+	// SetFreshResumeTerminal sets the transaction-local allowance for failing one run with a pending or
+	// claimed fresh resume transfer; it must run on the same querier (transaction) as FailRunAutoStop.
+	SetFreshResumeTerminal(ctx context.Context, runID string) error
 	UpdateRunLastSeq(ctx context.Context, arg store.UpdateRunLastSeqParams) (int64, error)
 
 	// Sweeper + register-time orphan recovery.
@@ -1100,6 +1128,10 @@ type Store interface {
 	// RecordRunRegistrationEvidence (issue #3859) stores the worker's registration witness from
 	// its first running report. It runs BEFORE SetRunRunning and does not depend on that write.
 	RecordRunRegistrationEvidence(ctx context.Context, arg store.RecordRunRegistrationEvidenceParams) (int64, error)
+	// RecordRunCheckpointWithheld and ClearRunCheckpointWithheld (issue #4257) write the fenced,
+	// report_seq-ordered checkpoint-publication-withheld fact and return its ACK outcome.
+	RecordRunCheckpointWithheld(ctx context.Context, arg store.RecordRunCheckpointWithheldParams) (string, error)
+	ClearRunCheckpointWithheld(ctx context.Context, arg store.ClearRunCheckpointWithheldParams) (string, error)
 	// SweepTaskNeverDispatched terminalizes a kind='task' (handoff) run left queued with
 	// dispatched_at NULL past the dispatch grace window (issue #1367): the CLI never landed
 	// its push/dispatch, so ClaimRun never offers it and no other sweep touches it. Server-
@@ -1168,6 +1200,9 @@ type Store interface {
 	ListRunToolWindow(ctx context.Context, arg store.ListRunToolWindowParams) ([]store.ListRunToolWindowRow, error)
 	ListRunLeadToolWindow(ctx context.Context, arg store.ListRunLeadToolWindowParams) ([]store.ListRunLeadToolWindowRow, error)
 	SetRunHealth(ctx context.Context, arg store.SetRunHealthParams) (int64, error)
+	// MarkRunHealthOwnerHold stamps the issue #4507 owner-hold marker on an existing health episode
+	// (guarded by the episode the detector read); it writes no other health column.
+	MarkRunHealthOwnerHold(ctx context.Context, arg store.MarkRunHealthOwnerHoldParams) (int64, error)
 	CountOnlineWorkersForUser(ctx context.Context, userID uuid.UUID) (int64, error)
 	CountOnlineWorkersWithFreeSlotForUser(ctx context.Context, userID uuid.UUID) (int64, error)
 	// CountOnlineWorkersSatisfyingCaps backs PRD #84 M3: a queued run whose
@@ -1194,6 +1229,9 @@ type Store interface {
 	// above, and off the hot path for the same reason — it runs only for a Codex-indicating queued
 	// run already past its health threshold.
 	CountOnlineWorkersSatisfyingCodexHarness(ctx context.Context, userID uuid.UUID) (int64, error)
+	// CountOnlineWorkersSatisfyingProvider checks the frozen engine's provider protocol
+	// intersection for the queued reason, using one qualifying worker.
+	CountOnlineWorkersSatisfyingProvider(ctx context.Context, arg store.CountOnlineWorkersSatisfyingProviderParams) (int64, error)
 	CountOnlineWorkersSatisfyingCodexRuntime(ctx context.Context, userID uuid.UUID) (int64, error)
 	// CountOnlineWorkersSatisfyingCodexCompletion checks the protocol intersection
 	// required by an interlocked Codex run, including a custom root when requested.
@@ -1203,7 +1241,11 @@ type Store interface {
 	// 'codex_harness_v1' AND 'codex_custom_model_v1' gets reasonNoCustomCodexCapableWorker — the
 	// run's non-bypassable custom-model claim clause can never be satisfied. A per-run lookup like
 	// CountOnlineWorkersSatisfyingCodexHarness above, and off the hot path for the same reason.
-	CountOnlineWorkersSatisfyingCustomCodex(ctx context.Context, userID uuid.UUID) (int64, error)
+	CountOnlineWorkersSatisfyingCustomCodex(ctx context.Context, arg store.CountOnlineWorkersSatisfyingCustomCodexParams) (int64, error)
+	// CountOnlineWorkersSatisfyingPhaseModels backs the queued-reason rung: a lead-lane run
+	// whose owner has planning settings needs its harness-specific phase capability
+	// (reasonNoPhaseModelsCapableWorker when none is online).
+	CountOnlineWorkersSatisfyingPhaseModels(ctx context.Context, arg store.CountOnlineWorkersSatisfyingPhaseModelsParams) (int64, error)
 	// CountOnlineWorkersSatisfyingJobRunner backs PRD #1908's (D-A) queued-reason rung: a queued
 	// kind='job' run whose owner has NO online non-docker worker advertising 'job_runner_v1' gets
 	// reasonNoJobCapableWorker — the run's non-bypassable job-runner claim clause can never be
@@ -1407,6 +1449,15 @@ type Store interface {
 	// RunCredentialEpochs service method.
 	RecordRunCredentialEpoch(ctx context.Context, arg store.RecordRunCredentialEpochParams) error
 	ListRunCredentialEpochs(ctx context.Context, arg store.ListRunCredentialEpochsParams) ([]store.RunCredentialEpoch, error)
+	// Issue #4201 (in-place credential switch): the child-epoch journal, the per-frame epoch
+	// ordinal ceiling the append path clamps against, the Codex claim's epoch row, the
+	// credential_switch_uncertain park and the per-epoch usage legs the run view telescopes.
+	GetRunCredentialSwitchEpochByOp(ctx context.Context, arg store.GetRunCredentialSwitchEpochByOpParams) (store.RunCredentialSwitchEpoch, error)
+	ListRunCredentialSwitchEpochs(ctx context.Context, arg store.ListRunCredentialSwitchEpochsParams) ([]store.RunCredentialSwitchEpoch, error)
+	ListRunUsageByCredentialEpoch(ctx context.Context, runID uuid.UUID) ([]store.ListRunUsageByCredentialEpochRow, error)
+	MaxCommittedCredentialEpochOrdinal(ctx context.Context, arg store.MaxCommittedCredentialEpochOrdinalParams) (int32, error)
+	RecordCodexCredentialEpoch(ctx context.Context, arg store.RecordCodexCredentialEpochParams) error
+	SetRunCredentialSwitchUncertainHold(ctx context.Context, arg store.SetRunCredentialSwitchUncertainHoldParams) (int64, error)
 	// SetRunCredentialOverride writes the per-run override columns for `uzi run set-token`
 	// (PRD #1247 M4, D4): the FIRST write in every writable-state branch of the verb,
 	// before the state-specific transition. Both params are nullable (inherit clears
@@ -1444,6 +1495,10 @@ type Store interface {
 	// claim assembly, keyed on the run owner. The lane matching the already-frozen run
 	// harness replaces the legacy shared default_model; each lane NULL ⇒ inherit.
 	GetUserHarnessModelDefaults(ctx context.Context, id uuid.UUID) (store.GetUserHarnessModelDefaultsRow, error)
+	// The owner's Claude planning model and effort (PRD #3252): read strictly at lead-lane Claude
+	// claim assembly, beside the lane read; blank = "Same as the run".
+	GetUserPlanningClaude(ctx context.Context, id uuid.UUID) (store.GetUserPlanningClaudeRow, error)
+	GetUserPlanningCodex(ctx context.Context, id uuid.UUID) (store.GetUserPlanningCodexRow, error)
 	// Per-user default reasoning effort (PRD #617): read at issue- and chat-run
 	// claim assembly, keyed on the run owner. NULL ⇒ inherit, resolved to the uzi
 	// default `medium` at claim assembly (issue #1157).
@@ -1461,6 +1516,9 @@ type Store interface {
 	// (PRD #3248): read at ISSUE-run claim assembly, keyed on the run owner. NULL ⇒
 	// inherit the instance value for that harness.
 	GetUserSummaryModels(ctx context.Context, id uuid.UUID) (store.GetUserSummaryModelsRow, error)
+	// The owner's task-review model per harness (PRD #1570): read at REVIEW-run claim assembly and
+	// by the effective-settings prediction, keyed on the run owner. NULL = the built-in.
+	GetUserTaskReviewSettings(ctx context.Context, id uuid.UUID) (store.GetUserTaskReviewSettingsRow, error)
 	// ListClaimAgentTemplates resolves template allocations for the run owner
 	// (PRD #18 M7): only the builtin/global defaults ± the owner's overlay + the
 	// owner's own allocated user templates ride the claim, not every template.
@@ -1491,6 +1549,12 @@ type Store interface {
 
 // Params are the runtime knobs the service needs, mirrored from config.
 type Params struct {
+	// ProviderAllowedBaseURLs and ProviderAllowLoopback (PRD #4320) mirror config's operator
+	// allowlist of model-provider base URLs. The api is the destination authority: run creation
+	// re-checks a provider source (and an inherited binding) against them. Empty = feature off,
+	// so every set source is unusable (base_url_not_allowed).
+	ProviderAllowedBaseURLs []string
+	ProviderAllowLoopback   bool
 	// CustodyHoldLimit supplies the per-owner custody admission limit (the custody_hold_limit
 	// admin setting; see CustodyHoldLimitReader). Nil means no usable value: claims refuse
 	// and the health pill reports the setting unreadable, never a fallback number.
@@ -1753,6 +1817,10 @@ type Params struct {
 	// PublicationResume (issue #1324, RUN_PUBLICATION_RESUME_ENABLED) carries
 	// config.Config.PublicationResume. It gates NEW enrollment only; the zero value refuses it.
 	PublicationResume bool
+
+	// FreshResume (issue #4628, UZI_FRESH_RESUME) carries config.Config.FreshResume. It gates the
+	// owner preview and start and the sweep's gate_off drain; the zero value is off.
+	FreshResume bool
 }
 
 // Broadcaster receives run events after they are persisted, for live fan-out to
@@ -1887,6 +1955,9 @@ type CapabilityScheduleReader interface {
 // satisfies it. Optional (nil-safe): a nil reader reports the generic lane wait.
 type EphemeralSettingsReader interface {
 	EphemeralWorkersEnabled(ctx context.Context) (bool, error)
+	// EphemeralLease is the current ephemeral worker lease (PRD #2006, #4212); zero disables it.
+	// Read per decision through Service.currentEphemeralLease, never cached.
+	EphemeralLease(ctx context.Context) (time.Duration, error)
 }
 
 // CompletionInterlockReader is the narrow settings view createRun reads for the
@@ -2004,14 +2075,39 @@ type Service struct {
 	// ephemeralSettings reads the instance ephemeral-worker kill-switch for the queued reason
 	// of a profile-bound run (PRD #1906 M5). Optional (nil-safe); set via SetEphemeralSettings.
 	ephemeralSettings EphemeralSettingsReader
+	// hibernationSettings reads the worker-hibernation kill-switch (PRD #4205). Optional;
+	// set via SetHibernationSettings. Nil is "off".
+	hibernationSettings HibernationSettings
+	// hibernationAuto reads the automatic hibernation settings (issue #4207). Optional; nil
+	// disables HibernationAutoPass. autoPassMu guards lastAutoPass, the start of the last
+	// pass that ran, which paces the pass to HibernationAutoPassEvery. autoPassAfterList is a
+	// TEST-ONLY hook called after the candidate list is read and before any lock is taken.
+	hibernationAuto   HibernationAutoSettings
+	autoPassMu        sync.Mutex
+	lastAutoPass      time.Time
+	autoPassAfterList func()
+	// ownerLockTimeout overrides HibernationOwnerLockTimeout, the lock_timeout of one surplus
+	// decision's owner and candidate locks (issue #4395). TEST-ONLY: zero in production.
+	ownerLockTimeout time.Duration
+	// poolPassBeforeOwnerLock runs inside a surplus decision's transaction right before the owner
+	// advisory lock is requested, with the transaction's backend pid. TEST-ONLY: nil in production
+	// (the pid is then not even queried).
+	poolPassBeforeOwnerLock func(backendPID int32)
+	// poolPassAfterDecide runs after a surplus decision was made and before it is written, with
+	// the owner lock and the candidate row lock held. TEST-ONLY: nil in production.
+	poolPassAfterDecide func()
+	// hibernationAfterCommit runs after a hibernation transaction committed, with the worker id
+	// (the candidate for hibernationOwnerTx); a non-nil result is returned as an uncertain commit.
+	// TEST-ONLY: nil in production.
+	hibernationAfterCommit func(workerID uuid.UUID) error
+	// memoryAuthorityUnpersisted is true when the api runs with the active-snapshot kill switch,
+	// so workers.memory_authority_lost_at is never written and memory authority is unknown to the
+	// pool policy; set via SetActiveSnapshotDisabled.
+	memoryAuthorityUnpersisted bool
 	// isolatedLaneDisabled is true when the deployment did not enable the isolated research
 	// lane (issue #1965); set via SetIsolatedLaneEnabled. Stored negated so a Service that never
 	// calls the setter (tests, other wiring) keeps the pre-#1965 queued reasons.
 	isolatedLaneDisabled bool
-	// ephemeralLease is the bounded interval a finished ephemeral worker keeps its row for a
-	// same-owner, same-repository, same-branch follow-up (PRD #2006). Zero (the default) turns the
-	// feature off: every path below is exactly the pre-lease one. Set via SetEphemeralLease.
-	ephemeralLease time.Duration
 	// leaseAtOverride pins Claim's @lease_at admission instant. TEST-ONLY: unexported, zero in
 	// production (Valid false), so Claim always reads LeaseClockNow. See claimLeaseAt.
 	leaseAtOverride pgtype.Timestamptz
@@ -2019,6 +2115,14 @@ type Service struct {
 	// read and before its transaction begins. TEST-ONLY: unexported and nil in production; a test
 	// uses it to move the run in that window and prove the switch is refused.
 	beforeCredentialSwitchTx func()
+	// afterApplySecretLock runs in ApplyCredentialSwitch right after the chosen token row is
+	// share-locked, before the transaction continues. TEST-ONLY: unexported and nil in production; the
+	// rotation-race test parks the apply here while a concurrent rotation tries to take the row.
+	afterApplySecretLock func()
+	// beforeApplySecretLock runs in ApplyCredentialSwitch right before the chosen token row is
+	// share-locked (NOWAIT), once per attempt. TEST-ONLY: unexported and nil in production; the
+	// busy-row tests hold or release a competing lock here.
+	beforeApplySecretLock func()
 	// leaseClaimProbe, when set by a test, is told the outcome of every claim that ran through a
 	// lease: whether ClaimRun admitted a run through it and whether the rebind applied. TEST-ONLY:
 	// nil in production.
@@ -2092,20 +2196,28 @@ type Service struct {
 	// heldPrepareFn / heldSendFn / heldListFn are step A's broker seams (issue #2545): the
 	// read-only pack pre-verify, the single create-only push and the reconcile listing. They
 	// default to pushbroker.PrepareHeldPack, SendHeldCreate and ListRefTips (set in New); tests
-	// stub them with a fake forge. heldSlots is the process-wide step-A semaphore.
+	// stub them with a fake forge. heldSlots is the shared publication semaphore;
+	// heldSlotsMu protects each worker reservation together with its global slot.
 	// heldOutcomeHook, when set, runs inside tx2 before its commit (fault injection).
 	heldPrepareFn      func(ctx context.Context, o pushbroker.HeldPackOptions) (*pushbroker.PreparedHeldPack, error)
 	heldSendFn         func(ctx context.Context, p *pushbroker.PreparedHeldPack) (pushbroker.HeldCreateOutcome, error)
 	heldListFn         func(ctx context.Context, o pushbroker.ListRefsOptions, refs ...string) (map[string]string, error)
 	prerequisite       *prerequisiteRuntime
 	heldSlots          chan struct{}
+	heldSlotsMu        sync.Mutex
+	heldSlotWorkers    map[uuid.UUID]struct{}
 	heldBeforeSendHook func()
 	heldOutcomeHook    func() error
 	// heldDeleteFn is the held cleanup's CAS delete (default pushbroker.Delete); heldCleanupHook,
 	// when set, runs inside the cleanup transaction after the run lock and before any forge call
 	// (test fault injection). Both belong to SweepHeldPublications (held_cleanup.go).
-	heldDeleteFn       func(ctx context.Context, o pushbroker.DeleteOptions) error
-	heldCleanupHook    func(stage string)
+	heldDeleteFn    func(ctx context.Context, o pushbroker.DeleteOptions) error
+	heldCleanupHook func(stage string)
+	// terminal holds the terminal-preservation route's broker seams and fault-injection points
+	// (terminal_preservation.go); its zero value uses the pushbroker functions.
+	terminal terminalHooks
+	// runEnvSweep is the retired-version sweeper's owner cursor (run_env_sweep.go).
+	runEnvSweep        runEnvSweepState
 	salvageLeadPending bool
 	// createRefFn is the go-git recovery-ref CREATOR (PRD #1810 M3, D2): supersession preserves
 	// a retained checkpoint tip under refs/uzi-recovery/<run id> before freeing the branch ref.
@@ -2129,6 +2241,10 @@ type Service struct {
 	// composite ops return ErrForgesUnavailable rather than panic (the pre-#191
 	// deployments and every test that never wires it are unaffected).
 	forges ForgeBuilder
+	// issueSources resolves the issue side of a repo linked to an external issue
+	// tracker (PRD #4173 DL-5); set via SetIssueSources. Nil ⇒ a linked repo fails
+	// closed (issuesource.ErrNotWired) and an unlinked repo keeps using forges.
+	issueSources issuesource.Sources
 	// guard is the #66 default-branch guardrail (D1 layer 2), a narrow RepoGuard
 	// interface *privcheck.Service satisfies; set via SetRepoGuard. Nil ⇒ the
 	// service-layer gate is skipped (guardDefaultBranch is a no-op) and layer 3 (the
@@ -2140,11 +2256,21 @@ type Service struct {
 	// Nil is FAIL-CLOSED — an interlocked completion errors rather than completing
 	// non-atomically, so a deployment that never wired it can never complete an interlocked
 	// run without the permit transaction. A LEGACY completion never touches it.
-	txBeginner TxBeginner
+	txBeginner      TxBeginner
+	settleEvalTrial EvalTrialSettler
+	maintainEvals   func(context.Context) error
+	// terminalStopFault is a test seam (nil in production): the publication-context terminal stop
+	// (issue #4616) calls it at the named phase of each attempt, and a non-nil error is treated
+	// exactly like the corresponding store failure. See terminalStopFaultPhase.
+	terminalStopFault func(phase string, attempt int) error
 	// registerAfterBegin is a test seam (nil in production): Register calls it right after its
 	// transaction BEGINs and before it locks the worker row, so a test can pause a registration whose
 	// now() is already fixed while a credential-switch hold is stamped behind it.
 	registerAfterBegin func()
+	// registerAfterRegisterWorker is a test seam (nil in production): Register calls it inside its
+	// transaction right after RegisterWorker's UPDATE and before anything commits, so a test can
+	// read the worker row from another connection while the registration is uncommitted.
+	registerAfterRegisterWorker func()
 	// ciRepairAfterInsert is a test seam (nil in production): CreateCIRepairRun calls it inside
 	// the create transaction after the run INSERT and before the episode write, so a test can
 	// inject a failure and prove the run and the episode roll back together.
@@ -2164,12 +2290,44 @@ type Service struct {
 	codexSelectHook            func(ctx context.Context)
 	codexSelectLockedHook      func(ctx context.Context)
 	codexSelectBeforeFenceHook func(ctx context.Context, picked uuid.UUID)
+	// createBeforeCommitHook is a test-only seam in createRunAtomic: it runs with the created run
+	// inserted in the open transaction, right before that transaction's COMMIT, on every
+	// transactional create path. Nil in production.
+	createBeforeCommitHook func(run store.Run)
+	// createBeforeCommitErrHook is the error-returning sibling of createBeforeCommitHook, called
+	// right after it on the same transactional create paths: a non-nil error aborts the create
+	// before COMMIT, so the run and everything written with it roll back. Nil in production.
+	createBeforeCommitErrHook func(run store.Run) error
+	// onceFireSummaryAfterReadHook is a test-only seam in WriteOnceFireSummary: it runs with the
+	// schedule row lock held, after the ledger read and before the write. Nil in production.
+	onceFireSummaryAfterReadHook func()
+	// planCrossCheckAfterPreflightHook is a test-only seam in SubmitPlanCrossCheck: it runs right
+	// after the preflight transaction commits, before the checker child is created. Nil in production.
+	planCrossCheckAfterPreflightHook func()
+	// reconcileBeforeCommitHook is a test seam in reconcileRunMRGated (issue #4488): it runs after
+	// the gated ReconcileRunMR UPDATE, before that transaction's COMMIT. Nil in production.
+	reconcileBeforeCommitHook func(runID uuid.UUID)
+	// consumerGateWait is a test-only override of terminalConsumerGateWait for the shared
+	// consumer gate an admission takes (consumerGateWaitFor). Zero in production.
+	consumerGateWait time.Duration
 	// judgeBeforeLockHook / judgeAfterInsertHook are test seams in the judge insert closures
 	// (issue #3257): the first runs in the creating transaction after the isolation check and
 	// before the target lock, the second after the judge INSERT and before the commit. Nil in
 	// production.
 	judgeBeforeLockHook  func(ctx context.Context)
 	judgeAfterInsertHook func(ctx context.Context)
+	// judgeDecidedHook is the test seam of the judge lane decision (PRD #4322 M1a): it runs in the
+	// create transaction right after the lane decision, holding the shared secret-mutation lock,
+	// before the provider branch freezes its source. Nil in production.
+	judgeDecidedHook func(ctx context.Context)
+	// jobDecidedHook is the same seam for the job lane (PRD #4322 M1b): it runs in the create
+	// transaction right after the job lane read, holding the shared secret-mutation lock, before the
+	// provider branch freezes its source. Nil in production.
+	jobDecidedHook func(ctx context.Context)
+	// checkerDecidedHook is the same seam for the cross-check checker lane (PRD #4574 M2): it runs in
+	// the create transaction right after the lane decision, holding the shared secret-mutation lock
+	// and before the creation closure takes the lead row lock. Nil in production.
+	checkerDecidedHook func(ctx context.Context)
 	// claimHooks are the run-lane claim race seams (PRD #1590 M1): a LiveDB test injects a
 	// concurrent account or claim mutation between ClaimRun and assembly, after the Codex mint,
 	// or between assembly and the final exact-claim transaction. Nil in production, so every
@@ -2242,6 +2400,10 @@ func (s *Service) SetSettings(sr SettingsReader) { s.settings = sr }
 // builder leaves the composite ops returning ErrForgesUnavailable.
 func (s *Service) SetForges(fb ForgeBuilder) { s.forges = fb }
 
+// SetIssueSources wires the resolver of a linked repo's issue side (PRD #4173 DL-5).
+// Call once at startup with the same *forgesvc.Service SetForges gets.
+func (s *Service) SetIssueSources(is issuesource.Sources) { s.issueSources = is }
+
 // SetRepoGuard wires the #66 default-branch guardrail (D1 layer 2). Late-injected
 // in main.go because the privcheck.Service is built after this Service. A nil guard
 // leaves guardDefaultBranch a no-op — the claim backstop (M6, layer 3) is the net.
@@ -2302,15 +2464,24 @@ func (s *Service) SetEphemeralSettings(r EphemeralSettingsReader) { s.ephemeralS
 // (issue #1965), so a queued profile-bound run reports reasonIsolatedLaneNotEnabled when it did not.
 func (s *Service) SetIsolatedLaneEnabled(on bool) { s.isolatedLaneDisabled = !on }
 
-// SetEphemeralLease wires the ephemeral worker lease interval (PRD #2006). Call once at startup,
-// before serving. Zero (the default) disables the lease: no terminal report enters one and no claim
-// rebinds through one, so every path is exactly the pre-lease one. A negative value is treated as
-// zero.
-func (s *Service) SetEphemeralLease(d time.Duration) {
+// currentEphemeralLease is the ephemeral worker lease in force right now (PRD #2006, #4212): the
+// ephemeral_lease admin setting read through the EphemeralSettingsReader, never a boot snapshot.
+// Zero disables the lease: no terminal report enters one and no claim rebinds through one, so every
+// path is exactly the pre-lease one. A nil reader (tests, other wiring) is zero, and a negative
+// value is treated as zero. A read error is returned with a zero duration; each caller decides
+// whether to fail or to proceed leaseless.
+func (s *Service) currentEphemeralLease(ctx context.Context) (time.Duration, error) {
+	if s.ephemeralSettings == nil {
+		return 0, nil
+	}
+	d, err := s.ephemeralSettings.EphemeralLease(ctx)
+	if err != nil {
+		return 0, err
+	}
 	if d < 0 {
 		d = 0
 	}
-	s.ephemeralLease = d
+	return d, nil
 }
 
 // SetCompletionInterlockSettings wires the completion-interlock rollout-switch reader
@@ -2460,6 +2631,7 @@ func New(q Store, box *secretbox.Box, p Params) *Service {
 		heldListFn:           pushbroker.ListRefTips,
 		heldDeleteFn:         pushbroker.Delete,
 		heldSlots:            make(chan struct{}, heldPublishMaxConcurrent),
+		heldSlotWorkers:      make(map[uuid.UUID]struct{}, heldPublishMaxConcurrent),
 		prerequisite:         newPrerequisiteRuntime(),
 		createRefFn:          pushbroker.CreateRef,
 		listRefTipsFn:        pushbroker.ListRefTips,
@@ -2654,6 +2826,9 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		if err != nil {
 			return store.Worker{}, "", err
 		}
+		if row.CredentialSwitchApplyNonce, err = s.stampApplyNonce(ctx, s.q, wkr.ID, protocolCaps, nonce); err != nil {
+			return store.Worker{}, "", err
+		}
 		// The snapshot is never persisted here, but a valid finalize list still applies via s.q.
 		if err := runAttested(s.q); err != nil {
 			return store.Worker{}, "", err
@@ -2701,10 +2876,35 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		return store.Worker{}, "", err
 	}
 	failParams.ReleasedWorkerNonceOverride = &prior.SnapshotRegisterNonce
+	lostEvalTrials, err := s.settleEvalTrialsOnRegister(ctx, tx, prior)
+	if err != nil {
+		return store.Worker{}, "", err
+	}
 	// (b) Rotate the nonce + reset the epoch (folded into RegisterWorker's update).
 	row, err := qtx.RegisterWorker(ctx, regParams)
 	if err != nil {
 		return store.Worker{}, "", err
+	}
+	if s.registerAfterRegisterWorker != nil {
+		s.registerAfterRegisterWorker()
+	}
+	if row.CredentialSwitchApplyNonce, err = s.stampApplyNonce(ctx, qtx, wkr.ID, protocolCaps, nonce); err != nil {
+		return store.Worker{}, "", err
+	}
+	// PRD #4205: a Register against a waking worker is settlement evidence; against a
+	// preparing worker it retargets the admission pod. Both are recorded in this same
+	// transaction under the row lock taken above.
+	if prior.HibernationState == "waking" || prior.HibernationState == "preparing" {
+		if err := s.settleRegisteredWaking(ctx, qtx, store.Worker(row), registeredPodUID); err != nil {
+			return store.Worker{}, "", err
+		}
+	}
+	// PRD #4208 M1: a Register is also evidence against a bound volume inventory (another pod, or
+	// the same pod's process restarting), under the same row lock.
+	if prior.HibernationState == "preparing" || prior.HibernationState == "hibernated" {
+		if err := s.inventoryOnRegister(ctx, qtx, store.Worker(row), registeredPodUID); err != nil {
+			return store.Worker{}, "", err
+		}
 	}
 	// Validate before any snapshot/FK write and capture the conservative union,
 	// including orphan phases even when there is no valid active snapshot.
@@ -2730,7 +2930,7 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 	}
 	snapshotApplied := false
 	if snapshotValid {
-		snapshotApplied, err = s.applyWorkerActiveSnapshot(ctx, qtx, store.Worker(row), snapshot, snapshotModeRegister, entries, locks, pending)
+		snapshotApplied, err = s.applyWorkerActiveSnapshot(ctx, qtx, store.Worker(row), snapshot, snapshotModeRegister, entries, locks, pending, pgtype.Timestamptz{})
 		if err != nil {
 			return store.Worker{}, "", err
 		}
@@ -2783,6 +2983,9 @@ func (s *Service) RegisterWithCrossCheckSlots(ctx context.Context, wkr store.Wor
 		slog.Info("worker register orphan recovery committed",
 			"worker_id", wkr.ID.String(), "snapshot_offered", false,
 			"orphan_failed", recoveryDispositionCount(orphanFailed, "failed"), "orphan_parked", recoveryDispositionCount(orphanFailed, "recovery_wait"), "orphan_requeued", len(requeued))
+	}
+	for _, run := range lostEvalTrials {
+		s.publishRunState(run)
 	}
 	s.publishRegisterOutcome(ctx, finalizeFailed, orphanFailed, finalizeRequeued, requeued)
 	return store.Worker(row), nonce, nil
@@ -3008,7 +3211,7 @@ func (s *Service) Heartbeat(ctx context.Context, wkr store.Worker, stats *Worker
 		if err != nil {
 			return store.Worker{}, err
 		}
-		applied, err = s.applyWorkerActiveSnapshot(ctx, qtx, updated, snapshot, snapshotModeHeartbeat, entries, locks, pending)
+		applied, err = s.applyWorkerActiveSnapshot(ctx, qtx, updated, snapshot, snapshotModeHeartbeat, entries, locks, pending, pgtype.Timestamptz{})
 		if err != nil {
 			return store.Worker{}, err
 		}
@@ -3421,7 +3624,14 @@ func (s *Service) claimLane(ctx context.Context, wkr store.Worker, snapshot *Act
 	// protection off needs no cached DEK. ClaimRun is scoped to wkr.UserID. A queued run
 	// sits indefinitely by design (no sweep touches status='queued'); the next
 	// unlock lets it claim within one poll cycle.
+	//
+	// Issue #4492: the gate returns before the claim transaction, where the memory-authority
+	// report is normally persisted, so a locked owner's workers would never earn a held receipt
+	// (and the warm-reserve policy would never count them ready). persistMemoryAuthorityVaultLocked
+	// records just that report (best effort, worker row only; no claim, snapshot apply or secrets)
+	// before the poll reports idle.
 	if s.vlt != nil && s.vlt.RequiresUnlock(ctx, wkr.UserID) {
+		s.persistMemoryAuthorityVaultLocked(ctx, wkr, snapshot, lane, report)
 		return nil, nil // idle: owner locked
 	}
 
@@ -3548,6 +3758,20 @@ func (s *Service) claimLane(ctx context.Context, wkr store.Worker, snapshot *Act
 			s.memAuthority.evictIfSet(wkr.ID)
 		}
 	}
+	// PRD #4212: the ephemeral lease is the live admin setting, read ONCE per claim and threaded
+	// through params.EphemeralLease to every consumer (the spread-peer mirror below and claimRunInTx's
+	// lease arm), so one claim never sees two values. An ephemeral claimant that cannot read it fails
+	// the claim (it retries; guessing could bind its run through a lease the admin since turned off,
+	// or refuse a legitimate rebind). A persistent claimant only needs it for the spread-peer mirror,
+	// where proceeding leaseless is the safe, pre-lease behaviour.
+	claimLease, lerr := s.currentEphemeralLease(ctx)
+	if lerr != nil {
+		if wkr.Ephemeral {
+			return nil, fmt.Errorf("workersvc: read ephemeral lease for claim: %w", lerr)
+		}
+		slog.Warn("workersvc: read ephemeral lease for claim; proceeding without a lease", "worker_id", wkr.ID, "error", lerr)
+		claimLease = 0
+	}
 	params := store.ClaimRunParams{
 		MemoryAuthorityLost:      memLost,
 		Lane:                     lane,
@@ -3580,7 +3804,7 @@ func (s *Service) claimLane(ctx context.Context, wkr store.Worker, snapshot *Act
 		// PRD #2006: the configured lease for EVERY claimant, read by ClaimRun's spread-peer mirror so a
 		// leased ephemeral peer is a deferral target. A claimant's own lease identity (LeaseSince,
 		// LeaseRepoID, LeaseBranch, LeaseAt) stays confined to claimRunInTx. Lease 0 yields a NULL interval.
-		EphemeralLease:        LeaseInterval(s.ephemeralLease),
+		EphemeralLease:        LeaseInterval(claimLease),
 		BackgroundGraceCutoff: pgconv.Time(claimNow.Add(-s.p.WorkerBackgroundGrace)),
 		HeartbeatCutoff:       pgconv.Time(claimNow.Add(-s.p.WorkerHeartbeatStale)),
 		// PRD #1030 M2: a draining claimant is scoped to its own promoted run (see the
@@ -3677,13 +3901,21 @@ func (s *Service) claimLane(ctx context.Context, wkr store.Worker, snapshot *Act
 	if !valid {
 		return nil, ErrActiveSnapshotInvalid
 	}
+	// Issue #4395: persist the memory-authority report on the locked worker row, fenced by the
+	// register nonce the snapshot was just validated against. It precedes the overflow refusal
+	// and the claim, so an idle or refused poll still persists it, and it only touches the
+	// worker row this transaction already holds.
+	heldAt, err := s.persistMemoryAuthority(ctx, qtx, locked, snapshot, lane, report)
+	if err != nil {
+		return nil, err
+	}
 	pending := s.validatePendingAll(locked, snapshot)
 	pending.scoped = &scopedPendingClaim{}
 	locks, err := captureWorkerRecoveryLocks(ctx, qtx, locked.ID, entries, pending.ids)
 	if err != nil {
 		return nil, err
 	}
-	applied, err := s.applyWorkerActiveSnapshot(ctx, qtx, locked, snapshot, snapshotModeClaim, entries, locks, pending)
+	applied, err := s.applyWorkerActiveSnapshot(ctx, qtx, locked, snapshot, snapshotModeClaim, entries, locks, pending, heldAt)
 	if err != nil {
 		return nil, err
 	}
@@ -3714,7 +3946,7 @@ func (s *Service) claimLane(ctx context.Context, wkr store.Worker, snapshot *Act
 	// claimRunInTx). Not claimed: COMMIT (the snapshot replace must persist) and report idle. On
 	// success, COMMIT and then assemble OUTSIDE the tx (assembly opens credentials + builds
 	// snapshots and must not hold the DB tx), exactly as the no-snapshot path does.
-	run, memRef, claimed, err := s.claimRunInTx(ctx, tx, qtx, wkr.ID, reread, params, report)
+	run, memRef, fresh, claimed, err := s.claimRunInTx(ctx, tx, qtx, wkr.ID, reread, params, report)
 	if err != nil {
 		return nil, err
 	}
@@ -3729,7 +3961,7 @@ func (s *Service) claimLane(ctx context.Context, wkr store.Worker, snapshot *Act
 		return nil, err
 	}
 	committed = true
-	return s.assembleAndFinishRunClaimRef(ctx, reread, run, params.RecoveryCapable, memRef)
+	return s.assembleAndFinishRunClaimRef(ctx, reread, run, params.RecoveryCapable, memRef, fresh)
 }
 
 // requestActivePairs extracts the index-aligned (run_id, claim_generation) pairs a claim's request
@@ -3769,7 +4001,7 @@ func requestActivePairs(snap *ActiveSnapshot) ([]uuid.UUID, []int64) {
 //   - a vanished run (its forge connection cascade-deleted the repo → run) is dropped.
 //
 // A chat spends the owner's default token and has no custom Codex root, so it produces
-// neither errAutoPoolEmpty nor errCustomModelCapabilityMissing and has no arm for them:
+// neither errAutoPoolEmpty, errCustomModelCapabilityMissing nor errPhaseModelsCapabilityMissing and has no arm for them:
 // either would fall through to the default and propagate.
 //
 // The returned error is nil for every handled case (report idle) and non-nil only
@@ -3844,6 +4076,31 @@ var errRunRepoOwnerMismatch = errors.New("the run's repository is not owned by t
 // queued for a capable worker rather than failing or silently running Astra. Its message carries
 // no secret bytes.
 var errCustomModelCapabilityMissing = errors.New("worker lacks codex_custom_model_v1 for a custom Codex root model")
+
+// errPhaseModelsCapabilityMissing marks a lead-lane claim that carries a plan_phase (PRD
+// #3253) on a worker that does not advertise its harness phase capability: the owner set a planning
+// value between ClaimRun's SQL gate and assembly. Transient like errCustomModelCapabilityMissing:
+// the run returns to queued, and the next ClaimRun pass excludes the worker. Its message carries no
+// secret bytes.
+var errPhaseModelsCapabilityMissing = errors.New("worker lacks the harness phase-models capability for a planning phase")
+
+// errRunEnvCapabilityMissing marks a claim that would deliver run environment variables
+// (PRD #4416 M2/M4) to a worker that does not advertise run_env_v1, or a user-scope variable to one
+// that does not advertise run_env_v2. Like
+// errCustomModelCapabilityMissing it is transient: the run returns to queued for a capable
+// worker and nothing is delivered. Its message carries no secret bytes.
+var errRunEnvCapabilityMissing = errors.New("worker lacks the run_env capability for a run with environment variables")
+
+// errRunEnvStale marks a claim whose run environment lists changed between assembly and the
+// finish transaction (a create, rotation, delete, disable or enable). Transient: the run
+// returns to queued and nothing is delivered.
+var errRunEnvStale = errors.New("run environment variables changed during the claim")
+
+// errRunEnvHistoryUnavailable marks a claim whose receipted secret history cannot be masked
+// completely (a receipted version is missing, was swapped, or cannot be opened). The run is
+// parked with hold reason run_env_history_unavailable and neither resumes nor publishes until
+// the owner acts. Its message carries no secret bytes.
+var errRunEnvHistoryUnavailable = errors.New("run environment history is unavailable")
 
 // errGuardrailBlockedClaim marks a claim refused AT CLAIM for a terminal, run-level reason:
 // the #66 default-branch guardrail (D1 layer 3, the security net) found the bot can reach the
@@ -4039,6 +4296,13 @@ type IncomingMessage struct {
 	// folds; the refold reads each frame's PERSISTED run_messages.claim_generation. nil = legacy /
 	// unknown (a pre-feature frame, or a legacy worker's unfenced batch), folded as NULL provenance.
 	ClaimGeneration *int64 `json:"-"`
+	// CredentialEpochOrdinal is the in-generation credential switch epoch the frame was produced
+	// under (issue #4201, feature credential_switch_apply_v1): 0 or absent is the claim's base
+	// epoch, n>=1 the nth applied in-place switch. The append path stores it as sent unless it
+	// names an epoch the server has not committed for the claim, in which case the frame is
+	// permanently unattributed (-1). The fold copies it onto run_usage and the refold reads the
+	// persisted run_messages value back, so the two never disagree.
+	CredentialEpochOrdinal *int32 `json:"credential_epoch_ordinal,omitempty"`
 }
 
 // resultUsagePayload is the subset of a terminal result frame's payload the fold
@@ -4139,13 +4403,19 @@ func branchMovedStopReason(reason *string) string {
 // column and the M2 worker client); the Go field stays
 // `State` to avoid churn in the switch below.
 type StateRequest struct {
+	ExpectedEpoch *int64 `json:"expected_epoch,omitempty"`
 	// RegistrationEvidence (issue #3859, feature run_registration_evidence_v1) is the worker's own
 	// (claim_generation, register_nonce, registration epoch) on a `running` report. It is recorded
 	// BEFORE the status write and independently of whether that write applies, so a report a
 	// SetRunRunning guard refuses still leaves the witness that lets the sweep tell a departed
 	// flight from a slow one. Valid only on `running`; httpx.DecodeJSON rejects unknown fields, so
 	// the field MUST exist here or a new worker's report 400s.
-	RegistrationEvidence       *RegistrationEvidence           `json:"registration_evidence,omitempty"`
+	RegistrationEvidence *RegistrationEvidence `json:"registration_evidence,omitempty"`
+	// CheckpointPublication (issue #4257, feature checkpoint_publication_withheld_v1) is the
+	// worker's content-free report that checkpoint publication is withheld by a secret-scan
+	// restriction, or that it cleared. Valid only on `running`; recorded AFTER the status write as a
+	// fenced, server-ordered fact and never able to fail it.
+	CheckpointPublication      *CheckpointPublicationReport    `json:"checkpoint_publication,omitempty"`
 	SourcePublication          *SourcePublicationReport        `json:"source_publication,omitempty"`
 	RegisterNonce              string                          `json:"register_nonce,omitempty"`
 	MemoryEpisode              *int64                          `json:"memory_episode,omitempty"`
@@ -4157,7 +4427,12 @@ type StateRequest struct {
 	RequireRunning bool `json:"require_running,omitempty"`
 	// CompletionFinalHead is the durably delivered final SHA, negotiated separately from permits.
 	CompletionFinalHead *string `json:"completion_final_head,omitempty"`
-	State               string  `json:"status"` // running|awaiting_approval|awaiting_input|awaiting_followup|limit_wait|recovery_wait|paused|pause_failed|credential_switch|credential_switch_failed|credential_switch_held|credential_switch_hold_settled|clarification_settled|completed|failed
+	State               string  `json:"status"` // running|awaiting_approval|awaiting_input|awaiting_followup|limit_wait|recovery_wait|paused|pause_failed|credential_switch|credential_switch_failed|credential_switch_held|credential_switch_hold_settled|credential_switch_uncertain|codex_switch_stopped|clarification_settled|completed|failed
+	// OpID is the credential-switch operation id (issue #4201, feature credential_switch_apply_v1)
+	// the credential_switch_failed, credential_switch_held and credential_switch_uncertain reports
+	// are fenced to. Optional on the first two (absent keeps the pre-#4201 unfenced behaviour),
+	// required on the third. httpx.DecodeJSON rejects unknown fields, so it MUST exist here.
+	OpID *string `json:"op_id,omitempty"`
 	// ClarificationSettlement (issue #3985, feature clarification_revision_settlement_v1) names the
 	// answered question, the pending human revise and the gate revision a clarification_settled
 	// report settles back to awaiting_approval. It is valid only on, and required by,
@@ -4363,6 +4638,10 @@ type StateRequest struct {
 	// exist because httpx.DecodeJSON sets DisallowUnknownFields — a new worker that sends
 	// it would 400 otherwise. Ignored on every state other than awaiting_followup.
 	OpenFollowupID *int64 `json:"open_followup_id"`
+	// FollowupParkSeq (issue #4479, feature followup_finalize_admission_v1) is the park sequence
+	// the worker read from the awaiting_followup ACK, echoed ONLY on a followup_finalize report so
+	// the admission applies to the park the worker actually observed. Valid on no other status.
+	FollowupParkSeq *int64 `json:"followup_park_seq"`
 	// LimitResetsAt is the epoch at which the exhausted Anthropic usage window
 	// reopens, as the worker read it off the SDK frame (PRD #35). The worker
 	// normalizes the SDK's unit-less number to MILLISECONDS before sending; the
@@ -4472,13 +4751,13 @@ type StateRequest struct {
 	// httpx.DecodeJSON rejects unknown fields, so a worker sends it only once the api advertises
 	// the retained_recovery_capacity_hold_v1 feature.
 	RetainedCapacityOnly *bool `json:"retained_capacity_only,omitempty"`
-	// RecoveryDetail qualifies a recovery_cause "retained_recovery_adoption_failed" park (issue
-	// #4177) with a closed-set sub-cause: "secret_remediation_active" (retrying unchanged cannot
-	// help; Resume is refused) or "remediation_proof_unknown" (a retry may help). Absent means
-	// unclassified and never permits anything new. SetState rejects any other value, state or
-	// cause, or a missing or non-positive claim_generation, as ErrInvalidState (400) before any
-	// SQL (validateRecoveryDetail). httpx.DecodeJSON rejects unknown fields, so a worker sends it
-	// only once the api advertises the recovery_detail_adoption_refusal_v1 feature.
+	// RecoveryDetail qualifies a recovery_cause "retained_recovery_adoption_failed" park with
+	// "secret_remediation_active" (Resume refused), "remediation_proof_unknown" (retry may help),
+	// or "source_end_declined" (requires register_nonce). Absent means unclassified. SetState
+	// rejects other values, states, causes or non-positive/missing claim_generation before SQL
+	// as ErrInvalidState (validateRecoveryDetail). The first two require the advertised feature
+	// recovery_detail_adoption_refusal_v1; source_end_declined requires retained_source_end_hold_v1
+	// paired with run_registration_evidence_v1. httpx.DecodeJSON rejects unknown fields.
 	RecoveryDetail *string `json:"recovery_detail,omitempty"`
 	// ProductiveTurns qualifies a recovery_cause "provider_outage" park (PRD #1733): the number
 	// of model turns the PARKING FLIGHT completed without error since its claim. A positive value
@@ -4591,10 +4870,19 @@ func (s *Service) setState(ctx context.Context, wkr store.Worker, runID uuid.UUI
 
 // setStateWithTx receives the actual parent transaction only from the claim-locked facade.
 func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest, gateRevisionOut *int64, reconciliationOut **LeadReconciliation, parentTx pgx.Tx) (run store.Run, applied bool, err error) {
+	if req.State == stateCodexSwitchStopped {
+		return s.stopCodexSwitch(ctx, wkr, runID, req)
+	}
+	if req.ExpectedEpoch != nil {
+		return store.Run{}, false, fmt.Errorf("%w: expected_epoch requires codex_switch_stopped", ErrInvalidState)
+	}
 	if err := validateRevisionRetry(req); err != nil {
 		return store.Run{}, false, err
 	}
 	if err := validateClarificationSettlementShape(req); err != nil {
+		return store.Run{}, false, err
+	}
+	if err := validateFollowupFinalizeShape(req); err != nil {
 		return store.Run{}, false, err
 	}
 	if req.RequireRunning && (req.State != "awaiting_input" || req.ClaimGeneration == nil || *req.ClaimGeneration <= 0) {
@@ -4663,11 +4951,21 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if err != nil {
 		return store.Run{}, false, err
 	}
-	if ownerHoldRefusesReport(owned, req) {
+
+	if owned.Kind == runkind.EvalTrial {
+		return s.setEvalTrialState(ctx, wkr, owned, req)
+	}
+
+	if (req.RecoveryDetail == nil || *req.RecoveryDetail != RecoveryDetailSourceEndDeclined) && ownerHoldRefusesReport(owned, req) {
 		if req.ClaimGeneration != nil && (owned.ClaimGeneration != *req.ClaimGeneration || owned.ClaimReleasedAt.Valid) {
 			return owned, false, ErrStaleClaim
 		}
 		return owned, false, nil
+	}
+	// Issue #4479: a superseded or released followup_finalize flight is told stale_claim, never a
+	// refusal, even onto a policy episode or an iteration-budget pause (the no-op exits below).
+	if req.State == stateFollowupFinalize && (owned.ClaimGeneration != *req.ClaimGeneration || owned.ClaimReleasedAt.Valid) {
+		return owned, false, ErrStaleClaim
 	}
 	// Compact policy episodes have no generic continuation authority. Cancel remains
 	// the ordinary terminal action; the dedicated report reconciles its own replay.
@@ -4680,9 +4978,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if err := validateCappedReportOnly(owned, req); err != nil {
 		return owned, false, err
 	}
+	if req.RecoveryDetail != nil && *req.RecoveryDetail == RecoveryDetailSourceEndDeclined {
+		return s.parkSourceEndDeclined(ctx, wkr, runID, req)
+	}
+
 	if s.txBeginner == nil && parentTx == nil && semanticCompletionRequiresLock(owned) &&
 		(stateUsesGenerationFence(req.State, owned) || req.State == "pause_failed" ||
-			req.State == stateClarificationSettled ||
+			req.State == stateClarificationSettled || req.State == stateFollowupFinalize ||
 			((req.State == "credential_switch" || req.State == "credential_switch_failed") && req.ClaimGeneration != nil)) {
 		return owned, false, ErrSemanticCompletionAuthority
 	}
@@ -4690,13 +4992,14 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// not nest beneath the generic state fence on another connection.
 	if s.txBeginner != nil && (req.State == "pause_failed" || req.State == "credential_switch" || req.State == "credential_switch_failed" ||
 		req.State == stateCredentialSwitchHeld || req.State == stateCredentialSwitchHoldSettled ||
-		req.State == stateClarificationSettled) {
+		req.State == stateCredentialSwitchUncertain || req.State == stateClarificationSettled ||
+		req.State == stateFollowupFinalize) {
 		locked, _, tx, err := s.beginClaimMutation(ctx, wkr, runID, req.ClaimGeneration)
 		if err != nil {
 			return owned, false, err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if req.State == stateClarificationSettled {
+		if req.State == stateClarificationSettled || req.State == stateFollowupFinalize {
 			// beginClaimMutation holds the worker and run locks; set the publication-resume and
 			// checkpoint opt-ins now, as the generic fenced path does, so the run write is admitted
 			// identically for an enrolled run.
@@ -4725,7 +5028,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// statuses, so it is a no-op for awaiting_approval anyway. The web and Slack learn of the
 		// settlement through PublishState above; Slack dedups on the preserved gate generation
 		// (issue #3985, ADR-2149 D16: no new presentation).
-		if applied && current.Status != owned.Status && req.State != stateClarificationSettled {
+		// followup_finalize skips s.notify as well: the run only re-enters running for the worker's
+		// own finalize, which reports its terminal state itself (issue #4479).
+		if applied && current.Status != owned.Status && req.State != stateClarificationSettled && req.State != stateFollowupFinalize {
 			s.notify(runID, current.Status)
 		}
 		return current, applied, nil
@@ -4795,15 +5100,21 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if req.State == stateCredentialSwitchHoldSettled {
 		return s.settleCredentialSwitchHold(ctx, owned, wkr, req)
 	}
+	if req.State == stateCredentialSwitchUncertain {
+		return s.uncertainCredentialSwitch(ctx, owned, wkr, req)
+	}
 	if req.State == stateClarificationSettled {
 		return s.settleClarificationToGate(ctx, owned, wkr, req)
+	}
+	if req.State == stateFollowupFinalize {
+		return s.admitFollowupFinalize(ctx, owned, wkr, req)
 	}
 	// PRD #1908 D-E: a job never parks. The job runner reports only running/completed/failed, and
 	// pauseRefusalReason already refuses an owner pause, so a park report for a job is a protocol
 	// error: refuse it rather than stall a run whose cancel nothing would consume.
 	if owned.Kind == runkind.Job {
 		switch req.State {
-		case "awaiting_input", "awaiting_approval", "awaiting_followup", "paused":
+		case "awaiting_input", "awaiting_approval", "awaiting_followup", "paused", "limit_wait":
 			return owned, false, fmt.Errorf("%w: %w (%s)", ErrInvalidState, ErrJobNeverParks, req.State)
 		}
 	}
@@ -4875,6 +5186,21 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if reconciliationOut != nil && (owned.PlanCrossCheckRequired || owned.PlanCrossCheckGated) && (req.State == "running" || req.State == "awaiting_approval") && req.ClaimGeneration == nil && !legacyGatedReport {
 		return owned, false, ErrClaimGenerationRequired
 	}
+	// PRD #4212: the ephemeral lease is the live admin setting. It is read ONCE per report, here,
+	// before any transaction opens and before any state changes, and only when a lease decision can
+	// exist: an ephemeral worker's terminal report (the lease fence, the interlocked-completion
+	// lease tx and the teardown below all key on it). A routine running/awaiting report never calls
+	// the reader. A failed read refuses the report before it changes anything: the worker retries,
+	// instead of this report entering or skipping a lease on a guess.
+	var lease time.Duration
+	leaseRead := false
+	if wkr.Ephemeral && terminalStatuses[req.State] {
+		l, lerr := s.currentEphemeralLease(ctx)
+		if lerr != nil {
+			return owned, false, fmt.Errorf("workersvc: read ephemeral lease for terminal report: %w", lerr)
+		}
+		lease, leaseRead = l, true
+	}
 	q := Store(s.q)
 	var fenceTx pgx.Tx
 	defer func() {
@@ -4910,7 +5236,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		qtx := store.New(tx)
 		// Completed publication and ephemeral leasing serialize on the worker before the run.
 		// Keep leasing conditional on an ephemeral terminal report with the lease enabled.
-		leaseFence = req.ClaimGeneration != nil && s.ephemeralLease > 0 && wkr.Ephemeral && (req.State == "completed" || req.State == "failed")
+		leaseFence = req.ClaimGeneration != nil && lease > 0 && wkr.Ephemeral && (req.State == "completed" || req.State == "failed")
 		// A publication-enrolled run's authority writes (owner, generation, claim) need the
 		// worker locked before the run row; the enrollment is read before the run lock.
 		pubEnrolled, perr := publicationEnrolled(ctx, qtx, runID)
@@ -5598,7 +5924,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// byte-for-byte.
 		if owned.CompletionContractVersion.Valid {
 			var idempotent bool
-			rows, idempotent, leaseOut, err = s.completeRunWithPermitLease(ctx, wkr, owned, req, completedParams)
+			rows, idempotent, leaseOut, err = s.completeRunWithPermitLease(ctx, wkr, owned, req, completedParams, lease)
 			// PRD #1247 M5 (D3): the interlocked completion runs its OWN permit transaction, so
 			// it cannot nest under an outer FOR UPDATE fence (self-deadlock) — it is
 			// generation-fenced INSIDE that lock instead and returns ErrStaleClaim when a
@@ -5836,7 +6162,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				// compromised worker cannot smuggle a non-enum rate_limit_type past the
 				// server" would then be false on exactly the path a human reads. When the
 				// fields are absent this is nil and every other failure path is untouched.
-				FailureReason:  limitAwareFailureReason(owned.Harness, req),
+				FailureReason:  failedReportReason(owned, req),
 				FailOrigin:     pgconv.TextOrNull(failOrigin),
 				PreservedPatch: clampWirePreservedPatch(req.PreservedPatch),
 				SessionID:      sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
@@ -5899,8 +6225,17 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// no-op; if the status transition no-oped (e.g. the run was cancelled or already
 	// terminal), this still captures the MR so the run never reports "MR: none".
 	// Best-effort: a failure here must not fail the worker's terminal report.
+	// Issue #4488 (ADR-4007 T3): the state transaction has committed, so everything below that
+	// must not be lost to a dropped request runs detached from its cancellation: the gated MR
+	// reconcile, the authoritative re-read (an error there skips every hook) and the three gated
+	// fire-once hooks (judge, task review, then-fix), whose only new wait is the bounded consumer
+	// gate. Deliberately NO deadline is added: the hooks warn-and-swallow and never retry, and their
+	// downstream waits (judge target lock, run-branch lock, row locks) have no timeout of their own,
+	// so any deadline could drop an otherwise-successful admission. Detached, those waits are no
+	// longer cut short by the request ending (ADR-4007 T3 residual limits). Other steps keep ctx.
+	postCtx := context.WithoutCancel(ctx)
 	if req.MrIID != nil {
-		if _, mrErr := s.q.ReconcileRunMR(ctx, store.ReconcileRunMRParams{
+		if mrErr := s.reconcileRunMRGated(postCtx, owned.RepoID, store.ReconcileRunMRParams{
 			MrIid: pgconv.Int8Ptr(req.MrIID), MrWebUrl: stripNULParam(req.MrWebURL), Branch: stripNULParam(req.Branch),
 			ID: runID, WorkerID: pgconv.UUID(wkr.ID),
 		}); mrErr != nil {
@@ -5924,7 +6259,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// held above, so 0 rows means the transition was not applied under either branch
 	// of SetRunCompleted's now-two-branch guard (terminal, unless a superseded
 	// run_timeout) → not applied.
-	run, err = s.runOwnedByWorker(ctx, runID, wkr)
+	run, err = s.runOwnedByWorker(postCtx, runID, wkr)
 	if err == nil && rows > 0 {
 		if s.bcast != nil {
 			s.bcast.PublishState(runID, run.Status)
@@ -5967,7 +6302,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		}
 		// PRD #46 Decision 2: enqueue a judge on the COMMITTED terminal transition
 		// (rows>0), not the lossy notify seam. Best-effort — never fails the report.
-		s.maybeEnqueueJudge(ctx, run)
+		s.maybeEnqueueJudge(postCtx, run)
 		// PRD #929 M2: file a scheduled issues-mode prompt run's proposal as a forge
 		// issue on this same committed completion. The worker's proposal is untrusted, so
 		// it is clamped (kind-gated + control-char-stripped + secret-scrubbed + bounded)
@@ -5977,12 +6312,12 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		s.maybeFileProposal(ctx, run, clampWireProposal(run, req.Proposal))
 		// PRD #400 M4a: auto-create a diff-review run for a just-completed --review task,
 		// on the SAME committed transition. Best-effort — never fails the report.
-		s.maybeEnqueueTaskReview(ctx, run)
+		s.maybeEnqueueTaskReview(postCtx, run)
 		// PRD #400 M5: auto-create a chained fix run when a --then-fix handoff's review
 		// completes with findings. Its gates fire ONLY for a completed review run, and
 		// maybeEnqueueTaskReview's review_target_run_id-null gate makes the two mutually
 		// exclusive. Best-effort — never fails the report.
-		s.maybeEnqueueThenFix(ctx, run)
+		s.maybeEnqueueThenFix(postCtx, run)
 		// PRD #1349 M4 (D1/D2/D3): on a terminal SUCCESS (status='completed'), release the
 		// COMPLETING GENERATION'S custody hold idempotently — a completed code-publishing run
 		// published its head, so its unpublished-work custody is moot. GENERATION-EXACT via
@@ -6026,7 +6361,23 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// committed transition; guarded on wkr.Ephemeral and busy-checked in-query so a
 		// normal run's completion is a no-op. Best-effort — never fails the report.
 		// PRD #2006: skipped when the terminal transaction entered the worker's lease.
-		s.maybeTeardownEphemeral(ctx, wkr, run, leaseOut.leased)
+		//
+		// PRD #4212: the lease is the one read above. A non-terminal report can still re-read a run a
+		// concurrent report just made terminal (the settle-scope comment above); then no lease was read
+		// and this is the one lazy read. A failed lazy read skips the delete (the reaper is the backstop)
+		// rather than delete against a guessed lease.
+		if wkr.Ephemeral && terminalStatuses[run.Status] && !leaseOut.leased {
+			if !leaseRead {
+				l, lerr := s.currentEphemeralLease(ctx)
+				if lerr != nil {
+					slog.Warn("ephemeral teardown on run completion: read ephemeral lease; leaving the worker to the reaper", "run", run.ID, "worker", wkr.ID, "error", lerr)
+				} else {
+					s.maybeTeardownEphemeral(ctx, wkr, run, leaseOut.leased, l)
+				}
+			} else {
+				s.maybeTeardownEphemeral(ctx, wkr, run, leaseOut.leased, lease)
+			}
+		}
 		// PRD #1030 M4 / PRD #1810 M1: on a COMMITTED terminal transition (completed, or a
 		// failed→cancelled/stopped/plan-reject/agent-failure route through the switch
 		// above), settle the run's checkpoint ref. While any custody hold of the run is open
@@ -6058,11 +6409,11 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 // PRD #2006: leased reports that the terminal transaction entered the worker's lease, so the worker
 // stays for a follow-up and no delete is issued. Otherwise the delete carries the real lease so its
 // own live-lease skip applies.
-func (s *Service) maybeTeardownEphemeral(ctx context.Context, wkr store.Worker, run store.Run, leased bool) {
+func (s *Service) maybeTeardownEphemeral(ctx context.Context, wkr store.Worker, run store.Run, leased bool, lease time.Duration) {
 	if !wkr.Ephemeral || !terminalStatuses[run.Status] || leased {
 		return
 	}
-	if _, err := s.q.DeleteEphemeralWorkerForRun(ctx, store.DeleteEphemeralWorkerForRunParams{RunID: run.ID, EphemeralLease: LeaseInterval(s.ephemeralLease)}); err != nil {
+	if _, err := s.q.DeleteEphemeralWorkerForRun(ctx, store.DeleteEphemeralWorkerForRunParams{RunID: run.ID, EphemeralLease: LeaseInterval(lease)}); err != nil {
 		slog.Warn("ephemeral teardown on run completion", "run", run.ID, "worker", wkr.ID, "error", err)
 	}
 }
@@ -6438,6 +6789,17 @@ func (s *Service) ConsumeInputs(ctx context.Context, wkr store.Worker, runID uui
 	return result, nil
 }
 
+// inPlaceSwitchDrains reports whether a pending credential switch leaves the worker's /inputs
+// draining normally: the worker registered the in-place capability AND uses the receipts path
+// (the only drain that is a read-only replay, so a drain the worker never applies loses nothing).
+func inPlaceSwitchDrains(wkr store.Worker, harness string) bool {
+	if harness == harnessCodex {
+		return codexSwitchNegotiated(wkr) && slices.Contains(wkr.ProtocolCapabilities, capability.InputReceiptsV1)
+	}
+	return slices.Contains(wkr.ProtocolCapabilities, capability.CredentialSwitchInPlaceV1) &&
+		slices.Contains(wkr.ProtocolCapabilities, capability.InputReceiptsV1)
+}
+
 func (s *Service) consumeInputsLocked(ctx context.Context, wkr store.Worker, runID uuid.UUID) (ConsumeInputsResult, error) {
 	run, err := s.runOwnedByWorker(ctx, runID, wkr)
 	if err != nil {
@@ -6448,10 +6810,14 @@ func (s *Service) consumeInputsLocked(ctx context.Context, wkr store.Worker, run
 			RunID: run.ID, Generation: run.ClaimGeneration,
 		}}, nil
 	}
-	if sig := PendingCredentialSwitchSignal(run); sig != nil {
+	sig := PendingCredentialSwitchSignal(run)
+	if sig != nil && !inPlaceSwitchDrains(wkr, run.Harness) {
 		// Pending switch: signal + no drain, so a racing answer/follow-up survives for the reclaim.
 		return ConsumeInputsResult{CredentialSwitch: sig}, nil
 	}
+	// Issue #4201: an in-place worker (inPlaceSwitchDrains) keeps its claim through the switch, so
+	// there is no reclaim for the inputs to wait for. It falls through to the read-only receipts
+	// replay below and the signal rides alongside the inputs.
 	if run.ClaimReleasedAt.Valid {
 		// Released-but-not-reclaimed: claim_released_at is set by ReleaseCredentialSwitch (a credential
 		// switch released this claim) OR by ParkRunsAtWall (PRD #1497: the server parked the run at its
@@ -6470,7 +6836,7 @@ func (s *Service) consumeInputsLocked(ctx context.Context, wkr store.Worker, run
 		for _, row := range rows {
 			out = append(out, inputDTO(row.ID, row.Kind, row.Body, row.CreatedAt, row.GateBinding, row.GateRevision))
 		}
-		return ConsumeInputsResult{Inputs: out, Receipts: true, OwnerID: run.UserID}, nil
+		return ConsumeInputsResult{Inputs: out, Receipts: true, OwnerID: run.UserID, CredentialSwitch: sig}, nil
 	}
 	rows, err := s.q.ConsumeRunInputs(ctx, runID)
 	if err != nil {
@@ -6936,9 +7302,16 @@ type ForgeConn struct {
 	// unmarshal it into a ReviewCommentsSnapshot and reject any reply/resolve id not
 	// present in it (the Decision-11 server-side scope check).
 	ReviewComments []byte
-	IssueIID       *int64
-	SavedTitle     string
-	SavedBody      string
+	// RepoID, UserID and IssueTrackerConnectionID bind the run's issue side (PRD
+	// #4173 DL-5): the issue routes resolve a linked repo's issue tracker by repo row
+	// and owner, never by the forge project id. IssueTrackerConnectionID.Valid is the
+	// repo's link.
+	RepoID                   uuid.UUID
+	UserID                   uuid.UUID
+	IssueTrackerConnectionID pgtype.UUID
+	IssueIID                 *int64
+	SavedTitle               string
+	SavedBody                string
 	// SavedBodyValid is true when the run captured a raw body (issue_saved_body not NULL); SavedBody
 	// otherwise falls back to the run's issue description.
 	SavedBodyValid bool
@@ -6994,14 +7367,17 @@ func (s *Service) ForgeConnForRun(ctx context.Context, wkr store.Worker, runID u
 		mrIID = &v
 	}
 	return ForgeConn{
-		ForgeType:       row.ForgeType,
-		BaseUrl:         row.BaseUrl,
-		TokenCiphertext: row.TokenCiphertext,
-		ForgeProjectID:  row.ForgeProjectID,
-		BotForgeUserID:  row.BotForgeUserID,
-		MRIID:           mrIID,
-		ReviewComments:  run.ReviewComments,
-		IssueIID:        issueIID, SavedTitle: run.IssueTitle, SavedBody: body, SavedBodyValid: run.IssueSavedBody.Valid, RawDigest: digest, InputReason: run.IssueInputReason.String,
+		ForgeType:                row.ForgeType,
+		BaseUrl:                  row.BaseUrl,
+		TokenCiphertext:          row.TokenCiphertext,
+		ForgeProjectID:           row.ForgeProjectID,
+		BotForgeUserID:           row.BotForgeUserID,
+		RepoID:                   row.RepoID,
+		UserID:                   row.UserID,
+		IssueTrackerConnectionID: row.IssueTrackerConnectionID,
+		MRIID:                    mrIID,
+		ReviewComments:           run.ReviewComments,
+		IssueIID:                 issueIID, SavedTitle: run.IssueTitle, SavedBody: body, SavedBodyValid: run.IssueSavedBody.Valid, RawDigest: digest, InputReason: run.IssueInputReason.String,
 	}, nil
 }
 
@@ -7201,6 +7577,9 @@ func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID u
 	// that lands late anyway is reconciled by the sweeper (reconcilePublishAttempts).
 	push := &checkpointPush{s: s, runID: runID, run: owned, checkpointKey: branch, ref: ref, opts: opts, routedAt: routedAt,
 		attestedSource: pgconv.TextPtr(attestedSource)}
+	if generation != nil {
+		push.tipGeneration = pgtype.Int8{Int64: *generation, Valid: true}
+	}
 	if terminalStatuses[owned.Status] && s.retentionWired() {
 		return s.publishTerminalLocked(ctx, push, tipOid)
 	}
@@ -7420,6 +7799,7 @@ func (s *Service) persistPublishedTip(ctx context.Context, push *checkpointPush,
 			CheckpointTip:  pgtype.Text{String: tipOid, Valid: true},
 			ID:             runID,
 			AttestedSource: push.attestedSource,
+			TipGeneration:  push.tipGeneration,
 		}); err != nil {
 			slog.Warn("checkpoint: persist tip", "run", runID, "tip", tipOid, "error", err)
 			return false
@@ -7428,6 +7808,7 @@ func (s *Service) persistPublishedTip(ctx context.Context, push *checkpointPush,
 	}
 	n, err := s.q.SetRunCheckpointTipIf(ctx, store.SetRunCheckpointTipIfParams{
 		CheckpointTip: tipOid, ID: runID, ExpectedTip: push.base.runTip, AttestedSource: push.attestedSource,
+		TipGeneration: push.tipGeneration,
 	})
 	if err != nil {
 		slog.Warn("checkpoint: persist tip", "run", runID, "tip", tipOid, "error", err)
@@ -7588,6 +7969,11 @@ func (s *Service) SetWorkerAnthropicToken(ctx context.Context, userID, workerID 
 				}
 				return err
 			}
+			// PRD #4320 D2: only an Anthropic token is bindable here; a provider key (or any other
+			// kind) answers like a foreign id, so it can never be pinned and later opened as one.
+			if row.Kind != store.KindAnthropicToken {
+				return ErrSecretNotOwned
+			}
 			// PRD #1732 D5: a new binding onto a disabled credential is refused, not stored.
 			// Read under the secret mutation lock, so a concurrent disable is serialized.
 			if row.Disabled {
@@ -7655,6 +8041,11 @@ func (s *Service) SetUserJudgeBinding(ctx context.Context, userID uuid.UUID, mod
 					return ErrSecretNotOwned
 				}
 				return err
+			}
+			// PRD #4320 D2: only an Anthropic token is bindable here; a provider key (or any other
+			// kind) answers like a foreign id, so it can never be pinned and later opened as one.
+			if row.Kind != store.KindAnthropicToken {
+				return ErrSecretNotOwned
 			}
 			// PRD #1732 D5: a new binding onto a disabled credential is refused, not stored.
 			// Read under the secret mutation lock, so a concurrent disable is serialized.
@@ -7726,51 +8117,37 @@ func (s *Service) WorkerProjectionForOwner(ctx context.Context, userID, workerID
 // could still need it. (The M1 live_worker_id ON DELETE RESTRICT FK is the fail-closed
 // backstop; this guard turns it into a clean, enumerated 409 instead of a raw
 // constraint 500.)
+//
+// #4389: a hibernation cache prune attempt can settle between a DELETE that matched no row and
+// the re-read. A present worker whose attempt is no longer unsettled is therefore retried once
+// through the WHOLE guarded delete (active runs, custody, then the DELETE), so a run or hold
+// that appeared meanwhile is refused exactly as on a first attempt. If the retry also matches
+// no row, the second re-read decides with no further retry: absent → ErrWorkerNotFound, a new
+// unsettled attempt → *WorkerHibernationCleanupUnsettledError, still present and settled (both
+// attempts lost a cleanup start/settle race) → ErrWorkerDeleteRaced (a retryable 409). A
+// lookup error other than not-found is returned unchanged.
 func (s *Service) DeleteWorker(ctx context.Context, userID, workerID uuid.UUID) error {
-	active, err := s.q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
-		WorkerID: pgconv.UUID(workerID), UserID: userID,
-	})
-	if err != nil {
-		return err
-	}
-	if active > 0 {
-		rows, err := s.q.ListWorkerNonTerminalRuns(ctx, store.ListWorkerNonTerminalRunsParams{
-			WorkerID: pgconv.UUID(workerID), UserID: userID,
-		})
+	for attempt := 1; ; attempt++ {
+		n, err := s.deleteWorkerGuarded(ctx, userID, workerID)
 		if err != nil {
 			return err
 		}
-		return &WorkerHasActiveRunsError{Runs: rows, Total: active}
-	}
-	// OWNER-SCOPED (userID): the count filters on user_id so a FOREIGN owner's held worker
-	// returns 0 here and falls through to the owner-scoped DeleteWorkerForUser → 404, instead
-	// of leaking the worker's existence + hold count as a 409. Every other sibling check in
-	// this method is owner-scoped for the same reason.
-	holds, err := s.q.CountOpenCustodyHoldsForWorker(ctx, store.CountOpenCustodyHoldsForWorkerParams{
-		WorkerID: workerID,
-		UserID:   userID,
-	})
-	if err != nil {
-		return err
-	}
-	if holds > 0 {
-		// #3921: name the blocking holds (same predicate as the count, capped). A listing
-		// failure is returned as-is (500), mirroring the active-runs listing above.
-		list, err := s.q.ListOpenCustodyHoldsForWorker(ctx, store.ListOpenCustodyHoldsForWorkerParams{
-			WorkerID: workerID,
-			UserID:   userID,
-		})
-		if err != nil {
-			return err
+		if n > 0 {
+			break
 		}
-		return &WorkerHasCustodyError{Holds: holds, List: list}
-	}
-	n, err := s.q.DeleteWorkerForUser(ctx, store.DeleteWorkerForUserParams{ID: workerID, UserID: userID})
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrWorkerNotFound
+		cur, gerr := s.q.GetWorkerByIDForUser(ctx, store.GetWorkerByIDForUserParams{ID: workerID, UserID: userID})
+		if errors.Is(gerr, pgx.ErrNoRows) {
+			return ErrWorkerNotFound
+		}
+		if gerr != nil {
+			return gerr
+		}
+		if cleanupUnsettled(cur.CleanupPhase) {
+			return &WorkerHibernationCleanupUnsettledError{Phase: cur.CleanupPhase}
+		}
+		if attempt >= 2 {
+			return ErrWorkerDeleteRaced
+		}
 	}
 	// The worker is gone; drop its last-known outbox depth (PRD #1391 M5) so a
 	// removed worker's stale depth does not linger on the fleet view. In-memory and
@@ -7779,6 +8156,80 @@ func (s *Service) DeleteWorker(ctx context.Context, userID, workerID uuid.UUID) 
 	s.quarantine.evictIfSet(workerID)
 	s.memAuthority.evictIfSet(workerID)
 	return nil
+}
+
+// deleteWorkerGuarded is one guarded delete attempt for DeleteWorker: the active-runs and
+// custody refusals, then the owner-scoped DELETE. It returns the deleted row count.
+func (s *Service) deleteWorkerGuarded(ctx context.Context, userID, workerID uuid.UUID) (int64, error) {
+	q := s.q
+	var tx pgx.Tx
+	if s.txBeginner != nil {
+		var err error
+		tx, err = s.beginReadCommitted(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		// Claim locks the worker before assigning a run. Check for active runs
+		// in a separate statement after acquiring that same lock.
+		queries := store.New(tx)
+		q = queries
+		_, err = queries.GetWorkerForOwnerForUpdate(ctx, store.GetWorkerForOwnerForUpdateParams{
+			WorkerID: workerID,
+			OwnerID:  userID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrWorkerNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	active, err := q.CountWorkerNonTerminalRuns(ctx, store.CountWorkerNonTerminalRunsParams{
+		WorkerID: pgconv.UUID(workerID), UserID: userID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if active > 0 {
+		rows, err := q.ListWorkerNonTerminalRuns(ctx, store.ListWorkerNonTerminalRunsParams{
+			WorkerID: pgconv.UUID(workerID), UserID: userID,
+		})
+		if err != nil {
+			return 0, err
+		}
+		return 0, &WorkerHasActiveRunsError{Runs: rows, Total: active}
+	}
+	// OWNER-SCOPED (userID): the count filters on user_id so a FOREIGN owner's held worker
+	// returns 0 here and falls through to the owner-scoped DeleteWorkerForUser → 404, instead
+	// of leaking the worker's existence + hold count as a 409. Every other sibling check in
+	// this method is owner-scoped for the same reason.
+	holds, err := q.CountOpenCustodyHoldsForWorker(ctx, store.CountOpenCustodyHoldsForWorkerParams{
+		WorkerID: workerID,
+		UserID:   userID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if holds > 0 {
+		// #3921: name the blocking holds (same predicate as the count, capped). A listing
+		// failure is returned as-is (500), mirroring the active-runs listing above.
+		list, err := q.ListOpenCustodyHoldsForWorker(ctx, store.ListOpenCustodyHoldsForWorkerParams{
+			WorkerID: workerID,
+			UserID:   userID,
+		})
+		if err != nil {
+			return 0, err
+		}
+		return 0, &WorkerHasCustodyError{Holds: holds, List: list}
+	}
+	// PRD #4206: an unsettled hibernation cache prune keeps its claim fence until settled, and the
+	// delete query repeats the predicate so a concurrent attempt cannot slip past this read.
+	n, err := q.DeleteWorkerForUser(ctx, store.DeleteWorkerForUserParams{ID: workerID, UserID: userID})
+	if err == nil && n > 0 && tx != nil {
+		err = tx.Commit(ctx)
+	}
+	return n, err
 }
 
 // CreateRun queues a manually-started run from a board card. The issue must be a
@@ -7791,7 +8242,7 @@ func (s *Service) DeleteWorker(ctx context.Context, userID, workerID uuid.UUID) 
 // PRD #1429 M2: explicit is the manual request's optional harness (D2), nil ⇒ implicit D11;
 // rawOverride is the raw #1247 credential override validated against the resolved harness inside
 // the create transaction (D5). The old pre-transaction createRunEffectiveHarness guesser is gone.
-func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride) (store.Run, error) {
+func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride, model, effort *string) (store.Run, error) {
 	// waitOnLimit nil ⇒ inherit the owner's default. It is a *bool rather than a bool
 	// because "the caller said false" and "the caller said nothing" are different
 	// requests, and collapsing them would make every API client that omits the field
@@ -7803,8 +8254,10 @@ func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issue
 	//
 	// This is THE interactive, human-initiated path (the board / issue-view Start
 	// button, and `uzi run start` through the same HTTP endpoint).
-	// nil model: a non-scheduled human run inherits the owner's per-user Worker default
-	// (PRD #300) — the per-schedule override applies only to runs a schedule fires.
+	// model / effort (PRD #3250): the manual request's optional start-time choice. nil model
+	// inherits the owner's per-user Worker default (PRD #300); a present one is a run_override,
+	// stamped with its source and checked against the resolved harness inside the create
+	// transaction. nil effort leaves the effort pair NULL.
 	// false overrideSubagentModel (PRD #305): an interactive run is not a schedule fire,
 	// so it stays in the default lane where subagent pins win.
 	// force (issue #856): threaded straight through so the interactive/CLI caller can
@@ -7812,18 +8265,18 @@ func (s *Service) CreateRun(ctx context.Context, userID, repoID uuid.UUID, issue
 	// credOverride nil ⇒ inherit the worker binding (PRD #1247 M1); the create-time
 	// user choice is wired in M2. Threaded through the signature now so M2 does not
 	// reopen this seam (the freeze).
-	return s.createRun(ctx, userID, repoID, issueIID, "manual", description, false, waitOnLimit, mrReworkEnabled, nil, false, force, seed, requested, nil /*credOverride: manual uses rawOverride*/, explicit, rawOverride)
+	return s.createRun(ctx, userID, repoID, issueIID, "manual", description, false, waitOnLimit, mrReworkEnabled, model, runOverrideSource(model), effort, false, force, seed, requested, nil /*credOverride: manual uses rawOverride*/, explicit, rawOverride, nil /*progress*/)
 }
 
 // CreateScheduledRun queues a NON-auto-approve scheduled issue run (PRD #241: a timer
 // or label-sweep schedule firing an issue with the plan gate still requiring a human).
 // It is IDENTICAL to CreateRun — same single uzi_label eligibility gate (PRD #764 M1) —
 // and, like every create path, no longer requires a PRD link.
-func (s *Service) CreateScheduledRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, seed *SeededPlan, credOverride *CredentialOverride, explicit *Harness) (store.Run, error) {
+func (s *Service) CreateScheduledRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, seed *SeededPlan, credOverride *CredentialOverride, explicit *Harness, progress *OnceFireProgress) (store.Run, error) {
 	// false force (issue #856): a scheduled run never bypasses the open-MR dedup.
 	// credOverride: the schedule's stored (pre-validated) override, written as-is. explicit: the
 	// schedule's pin or fresh issue-label selection (nil ⇒ implicit D11 at fire time).
-	return s.createRun(ctx, userID, repoID, issueIID, "schedule", description, false, waitOnLimit, mrReworkEnabled, model, overrideSubagentModel, false, seed, nil, credOverride, explicit, nil /*rawOverride*/)
+	return s.createRun(ctx, userID, repoID, issueIID, "schedule", description, false, waitOnLimit, mrReworkEnabled, model, scheduleModelSource(model), nil /*effort*/, overrideSubagentModel, false, seed, nil, credOverride, explicit, nil /*rawOverride*/, progress)
 }
 
 // CreateAutopilotRun queues a run the poller's autopilot detection started on a
@@ -7852,17 +8305,17 @@ func (s *Service) CreateAutopilotRun(ctx context.Context, userID, repoID uuid.UU
 	// choice, so it inherits the worker binding exactly as before.
 	// explicit is the fresh issue-label selection; nil keeps implicit D11 resolution.
 	// No raw credential override is supplied by the poller.
-	return s.createRun(ctx, userID, repoID, issueIID, "autopilot", description, true, nil, nil, nil, false, false, nil, nil, nil /*credOverride*/, explicit, nil /*rawOverride*/)
+	return s.createRun(ctx, userID, repoID, issueIID, "autopilot", description, true, nil, nil, nil, modelSourceNone, nil /*effort*/, false, false, nil, nil, nil /*credOverride*/, explicit, nil /*rawOverride*/, nil /*progress*/)
 }
 
 // CreateScheduledAutopilotRun queues an auto-approve scheduled issue run. It carries
 // the schedule's wait/model/override choices and effective pin or issue-label harness.
 // The poller supplies only its issue-label harness and inherits the owner defaults.
-func (s *Service) CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *CredentialOverride, explicit *Harness) (store.Run, error) {
+func (s *Service) CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *CredentialOverride, explicit *Harness, progress *OnceFireProgress) (store.Run, error) {
 	// false force (issue #856): a scheduled autopilot run never bypasses the open-MR dedup.
 	// credOverride: the schedule's stored override; explicit: the schedule's pinned harness
 	// or fresh issue-label selection (nil ⇒ implicit D11 at fire time).
-	return s.createRun(context.WithValue(ctx, scheduleApprovalKey{}, true), userID, repoID, issueIID, "autopilot", description, true /*autoApprove*/, waitOnLimit, mrReworkEnabled, model, overrideSubagentModel, false /*force*/, nil /*seed*/, nil, credOverride, explicit, nil /*rawOverride*/)
+	return s.createRun(context.WithValue(ctx, scheduleApprovalKey{}, true), userID, repoID, issueIID, "autopilot", description, true /*autoApprove*/, waitOnLimit, mrReworkEnabled, model, scheduleModelSource(model), nil /*effort*/, overrideSubagentModel, false /*force*/, nil /*seed*/, nil, credOverride, explicit, nil /*rawOverride*/, progress)
 }
 
 // SeededPlan carries a create-time externally-authored plan and its optional agent
@@ -7899,10 +8352,30 @@ type SeededPlan struct {
 // stored choice), written to the columns as-is; rawOverride is an UNVALIDATED request override
 // (manual/chat-start) validated against the D11-resolved harness INSIDE the create transaction
 // (D5). At most one of credOverride/rawOverride is non-nil.
-func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, triggerSource string, description string, autoApprove bool, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, force bool, seed *SeededPlan, requested *AgentSelection, credOverride *CredentialOverride, explicit *Harness, rawOverride *RawCredentialOverride) (store.Run, error) {
+//
+// modelSrc (PRD #3250) is the explicit provenance of model, set by each public entrypoint and never
+// inferred from triggerSource: run_override from a manual request's model, schedule_pin from a
+// schedule's, none otherwise. A run_override model is checked against the resolved harness inside
+// the create transaction; effort, when present, is stamped with effort_source run_override.
+func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, triggerSource string, description string, autoApprove bool, waitOnLimit *bool, mrReworkEnabled *bool, model *string, modelSrc modelSource, effort *string, overrideSubagentModel bool, force bool, seed *SeededPlan, requested *AgentSelection, credOverride *CredentialOverride, explicit *Harness, rawOverride *RawCredentialOverride, progress *OnceFireProgress) (store.Run, error) {
+	// Issue #4512: a non-nil progress is a scheduled once-sweep admission. It fails closed (nothing
+	// read, locked or written) without a transaction, or when its context disagrees with the create
+	// arguments; nil is today's behaviour exactly.
+	if progress != nil {
+		if !s.onceFireTxReady() {
+			return store.Run{}, errOnceFireRequiresTx
+		}
+		if err := checkOnceFireArgs(progress, userID, repoID, issueIID); err != nil {
+			return store.Run{}, err
+		}
+	}
+	// PRD #3250: an effort is stored only as an exact canonical level, whichever caller supplied it.
+	if effort != nil && !validRunEffort(*effort) {
+		return store.Run{}, ErrInvalidRunEffort
+	}
 	// The description cap is enforced HERE, once, so the manual (handler → 422) and
 	// autopilot (poller → too-large comment) paths cannot drift (PRD #19 M5). Checked
-	// first: it is pure input validation, independent of the repo/issue gates below.
+	// with the other pure input validation, before the repo/issue gates below.
 	if len(description) > MaxIssueDescriptionBytes {
 		return store.Run{}, ErrDescriptionTooLarge
 	}
@@ -7998,6 +8471,11 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		}
 		return store.Run{}, err
 	}
+	// PRD 4173 D13: a never-enabled repo starts no run, whoever asks (manual, schedule,
+	// autopilot, composite). Before guardDefaultBranch, which may call the forge.
+	if err := store.RefuseNeverEnabled(row.AwaitingFirstEnable, row.IssueSourceLocked); err != nil {
+		return store.Run{}, err
+	}
 	// #66 D1 layer 2: the service-layer guardrail, shared across the PAT-bearing
 	// inserts (issue lane, CI-fix, self-improve, scheduled prompt). Reached by the UI
 	// AND autopilot, so gating here (not the handler) is what covers the unattended path.
@@ -8024,7 +8502,23 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 	// server applies cannot disagree. Promote writes the label forge-first AND updates
 	// this cache row in the same request, so the promote-then-run sequence is not racing
 	// the poller.
-	if !isEligibleIssue(issue.Labels, []string{s.uziLabel(ctx)}) &&
+	//
+	// On a repo linked to an issue tracker (PRD #4173 D14) the eligibility label is the
+	// link's stored eligibility tag name, not the configured uzi label, and bot
+	// assignment never counts (the issue tracker reports no assignees). The cache can
+	// hold an issue that was untagged since the last full sync, so the fresh read at
+	// capture below must carry the tag as well.
+	linkedEligibility := ""
+	if row.IssueTrackerConnectionID.Valid {
+		// Trimmed like schedsvc's eligibilityLabel: a blank stored name is no name.
+		if strings.TrimSpace(row.EligibilityTagName.String) == "" {
+			return store.Run{}, ErrNotPRDIssue
+		}
+		linkedEligibility = row.EligibilityTagName.String
+		if !isEligibleIssue(issue.Labels, []string{linkedEligibility}) {
+			return store.Run{}, ErrNotPRDIssue
+		}
+	} else if !isEligibleIssue(issue.Labels, []string{s.uziLabel(ctx)}) &&
 		!isAssignedToBot(issue.AssigneeIds, row.BotForgeUserID) {
 		return store.Run{}, ErrNotPRDIssue
 	}
@@ -8103,12 +8597,31 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		if ferr != nil {
 			return store.Run{}, ErrForgeBuild
 		}
-		capture, err = issueinput.Fetch(ctx, f, f, row.ForgeProjectID, issueIID, row.BotForgeUserID)
+		// PRD #4173 DL-5: a linked repo's issue is read through the resolver, never the
+		// forge. The code-host half of the fetch stays on the forge, but author eligibility
+		// does only for an unlinked repo: a linked repo's authors are decided by D11 mapping
+		// on the issue side (issueinput.WithIssueSide, applied by Fetch from tr).
+		tr, terr := issuesource.For(ctx, s.issueSources, row.IssueTrackerConnectionID.Valid, userID, repoID, f)
+		if terr != nil {
+			return store.Run{}, fmt.Errorf("%w: %v", ErrForgeBuild, terr)
+		}
+		capture, err = issueinput.Fetch(ctx, f, tr, row.ForgeProjectID, issueIID, row.BotForgeUserID)
 		if err != nil {
 			if forge.IsIssueResponseTooLarge(err) {
 				return store.Run{}, fmt.Errorf("%w: %w", ErrDescriptionTooLarge, err)
 			}
 			return store.Run{}, ErrForgeIssueRead
+		}
+	}
+	if linkedEligibility != "" {
+		// The cached labels may be stale, so a linked run needs the fresh read; with no
+		// capture (no forge builder wired) there is nothing to check it against and the
+		// run is refused rather than started on the cache alone.
+		if capture == nil {
+			return store.Run{}, ErrForgeBuild
+		}
+		if !slices.Contains(capture.Issue.Labels, linkedEligibility) {
+			return store.Run{}, ErrNotPRDIssue
 		}
 	}
 	savedBody, rawDigest, inputReason := pgtype.Text{}, pgtype.Text{}, pgtype.Text{}
@@ -8127,7 +8640,11 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		if err != nil {
 			return store.Run{}, err
 		}
-		if requested, _ := ctx.Value(scheduleApprovalKey{}).(bool); requested && autoApprove {
+		// PRD #4173 D11: a schedule fire asks for the check; a linked repo always gets it, so
+		// the label poller's CreateAutopilotRun (no schedule marker) cannot auto-approve an
+		// unmapped issue tracker author either.
+		requested, _ := ctx.Value(scheduleApprovalKey{}).(bool)
+		if linked := row.IssueTrackerConnectionID.Valid; (requested || linked) && autoApprove {
 			blockedReasons = capture.Reasons()
 			if len(blockedReasons) != 0 {
 				autoApprove = false
@@ -8166,7 +8683,7 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 	// two plain reads are kept out of the lock-holding window rather than acquiring a second
 	// connection inside it. (An explicit credential override is still validated in-closure, on the
 	// tx-bound q, so it takes no second connection either.)
-	originColumn := s.originColumn(ctx, repoID, issue)
+	originColumn := s.originColumn(ctx, repoID, issue, row.IssueTrackerConnectionID.Valid)
 	resolvedWaitOnLimit := s.resolveWaitOnLimit(ctx, userID, waitOnLimit)
 	run, err := s.createRunResolved(ctx, userID, explicit, func(q Store, resolved resolvedHarness) (store.Run, error) {
 		// Issue #1626: the authoritative cross-kind branch check, FIRST in the closure. The
@@ -8232,12 +8749,38 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 		if credOverride != nil && resolved.Harness == HarnessCodex {
 			return store.Run{}, ErrCredentialOverrideHarnessUnsupported
 		}
+		// PRD #3250: a run_override model must be servable by the RESOLVED harness. After the
+		// credential-override validation and the pin lock above so every credential refusal keeps
+		// its precedence; a refusal rolls back the whole create (no run row, no Codex binding
+		// freeze, no queued notify). Schedule pins keep the soft harnessModelCompatible fallback.
+		if modelSrc == modelSourceRunOverride && (model == nil || !runOverrideModelHonorable(resolved.Harness, *model)) {
+			refused := ""
+			if model != nil {
+				refused = *model
+			}
+			return store.Run{}, &ModelIncompatibleError{Model: refused, Harness: resolved.Harness}
+		}
 		// Stamp unseeded issue runs for either resolved harness when the switch is on.
 		var completionContractVersion pgtype.Int4
 		if interlockOn {
 			completionContractVersion = pgtype.Int4{Int32: 1, Valid: true}
 		}
-		return q.CreateRun(ctx, store.CreateRunParams{
+		// Issue #4512 steps 6-9 (the identity compare against the create arguments already ran
+		// before any lock, at the top of createRun): repo share lock, schedule row lock, recheck,
+		// header, stored cap and spent-slot checks. After the pinned-secret share lock above and
+		// before CreateRun, so a refusal creates nothing and the whole transaction rolls back.
+		var onceQ *store.Queries
+		if progress != nil {
+			tq, ok := q.(*store.Queries)
+			if !ok {
+				return store.Run{}, errOnceFireRequiresTx
+			}
+			onceQ = tq
+			if err := admitOnceFire(ctx, onceQ, progress, userID, repoID); err != nil {
+				return store.Run{}, err
+			}
+		}
+		created, err := q.CreateRun(ctx, store.CreateRunParams{
 			UserID:                    userID,
 			RepoID:                    repoID,
 			IssueIid:                  pgtype.Int8{Int64: issueIID, Valid: true},
@@ -8277,6 +8820,11 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 			// nil for every non-scheduled caller (interactive, label-poller autopilot) →
 			// NULL → the run inherits the owner's per-user Worker default at claim assembly.
 			Model: pgconv.TextPtr(model),
+			// PRD #3250: where the model came from (NULL with no model) and the start-time effort
+			// pair. Listed explicitly per runtime.sql's silently-omittable-narg warning.
+			ModelSource:  pgconv.TextOrNull(string(modelSrc)),
+			Effort:       pgconv.TextPtr(effort),
+			EffortSource: effortSourceFor(effort),
 			// PRD #305: the schedule's "apply model also to agents" opt-in, frozen onto the
 			// run at fire time. false for every non-scheduled caller (interactive,
 			// label-poller autopilot) → the default lane where subagent pins win. M1 stores
@@ -8301,20 +8849,44 @@ func (s *Service) createRun(ctx context.Context, userID, repoID uuid.UUID, issue
 			// PRD #1429 M2 (D1): the AUDITOR INVARIANT — runs.harness is stamped from the D11 result
 			// createRunAtomic resolved and froze inside THIS transaction, never a hardcoded literal, so
 			// the frozen row's harness equals the harness the freeze decision used.
-			Harness:                string(resolved.Harness),
-			CapturedPlanCrossCheck: capturedCreationFlag(resolved.CreationPolicy, true),
-			CapturedCodeCrossCheck: capturedCreationFlag(resolved.CreationPolicy, false),
+			Harness: string(resolved.Harness),
+			// PRD #4320 M4: the five provider binding columns (all NULL for a vendor run). Unstamped
+			// would be a silent vendor run; createRunAtomic asserts the inserted row against the resolution.
+			ModelProviderID:          bindingOf(resolved).ProviderID,
+			ModelProviderRevision:    bindingOf(resolved).Revision,
+			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
+			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
+			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+			CapturedPlanCrossCheck:   capturedCreationFlag(resolved.CreationPolicy, true),
+			CapturedCodeCrossCheck:   capturedCreationFlag(resolved.CreationPolicy, false),
 			// PRD #1247 / #1429 M2: the per-run credential override columns, from the effective override
 			// resolved above (rawOverride validated against resolved.Harness, or a schedule's stored
 			// credOverride written as-is). nil ⇒ NULL/NULL ⇒ inherit the worker binding.
 			CredentialOverrideMode:     pgOverrideMode(effOverride),
 			CredentialOverrideSecretID: pgOverrideSecretID(effOverride),
 		})
+		if err != nil {
+			return store.Run{}, err
+		}
+		// Issue #4512 step 11: the ledger row, with run_uuid the id CreateRun just returned, in
+		// the same transaction.
+		if progress != nil {
+			if err := recordOnceFire(ctx, onceQ, progress, created); err != nil {
+				return store.Run{}, err
+			}
+		}
+		return created, nil
 	}, harnessCreationOrigin{
 		Kind: "issue", TriggerSource: triggerSource, Explicit: explicit, Model: model,
 		AnthropicOverride: credOverride != nil || (rawOverride != nil && rawOverride.Mode != CredentialOverrideModeInherit),
+		ConsumerGateRepo:  gateRepoOf(repoID),
 	})
 	if err != nil {
+		// Issue #4512: a 23505 on the ledger's primary key is a lost race for the same issue,
+		// not an active-run conflict; it must be matched before the generic arm below.
+		if isOnceFireLedgerConflict(err) {
+			return store.Run{}, ErrOnceFireCandidateRecorded
+		}
 		if isUniqueViolation(err) {
 			return store.Run{}, ErrActiveRunExists
 		}
@@ -8340,6 +8912,20 @@ func (s *Service) uziLabel(ctx context.Context) string {
 		}
 	}
 	return settings.DefaultUziLabel
+}
+
+// autopilotLabel is the configured autopilot label, falling back to the compiled-in
+// default when the settings reader is unwired, cannot say, or has it blank. It reads the
+// label through an optional interface so a SettingsReader implementation need not carry it.
+func (s *Service) autopilotLabel(ctx context.Context) string {
+	if r, ok := s.settings.(interface {
+		AutopilotLabel(ctx context.Context) (string, error)
+	}); ok {
+		if l, _ := r.AutopilotLabel(ctx); l != "" {
+			return l
+		}
+	}
+	return settings.DefaultAutopilotLabel
 }
 
 // isEligibleIssue reports whether a cached issue's labels jsonb carries ANY of the
@@ -8383,7 +8969,11 @@ func isAssignedToBot(assigneeIDsJSON []byte, botID int64) bool {
 // cannot be listed the origin is left NULL (unknown), NOT "" — the run is not
 // blocked, but a later restore must skip rather than confidently strip the card
 // to Open on a guess (spec invariant: NULL = unknown = never restore).
-func (s *Service) originColumn(ctx context.Context, repoID uuid.UUID, issue store.Issue) pgtype.Text {
+//
+// linked is the repo's linkage (PRD #4173 M5): a linked card's column is its cached
+// issue_tracker_column, never a label, so the origin is the card's real column and the
+// lifecycle's manual-drag guard compares like with like.
+func (s *Service) originColumn(ctx context.Context, repoID uuid.UUID, issue store.Issue, linked bool) pgtype.Text {
 	cols, err := s.q.ListBoardColumns(ctx, repoID)
 	if err != nil {
 		return pgtype.Text{} // NULL = unknown, never guess Open
@@ -8396,7 +8986,7 @@ func (s *Service) originColumn(ctx context.Context, repoID uuid.UUID, issue stor
 	if err := json.Unmarshal(issue.Labels, &labels); err != nil {
 		labels = []string{}
 	}
-	col, _, _ := board.ResolveColumn(labels, issue.State, position)
+	col, _, _ := board.ResolveColumn(board.CardColumnLabels(linked, labels, issue.IssueTrackerColumn.String), issue.State, position)
 	return pgconv.Text(col) // always valid: "" = the implicit Open column, never NULL
 }
 
@@ -8422,10 +9012,11 @@ func (s *Service) ListRunMessages(ctx context.Context, userID, runID uuid.UUID, 
 
 // ListFollowUpInputs returns a run's follow_up steer queue (newest-first, uncapped)
 // for the web/CLI queue (PRD #95). GetRun resolves owner-or-404 FIRST, so a non-owner
-// — including an admin_ro token on another user's run — gets ErrRunNotFound and the
-// handler 404s. This is strict owner-only (matching the follow-up WRITE), NOT the
-// owner-or-admin view: follow-ups are never in run_messages, so an owner-or-admin read
-// here would leak another user's steer text.
+// gets ErrRunNotFound for a run it does not own. This is strict owner-only (matching the
+// follow-up WRITE), NOT the owner-or-admin view: follow-ups are never in run_messages, so
+// an owner-or-admin read here would leak another user's steer text. The only cross-user
+// read is the handler's admin run debug path, which passes the run's owner as userID
+// after its own predicate and audit.
 func (s *Service) ListFollowUpInputs(ctx context.Context, userID, runID uuid.UUID) ([]store.RunUserInput, error) {
 	if _, err := s.GetRun(ctx, userID, runID); err != nil {
 		return nil, err
@@ -8540,6 +9131,22 @@ func (s *Service) ListActiveRunsAll(ctx context.Context) ([]store.ListActiveRuns
 	return s.q.ListActiveRunsAll(ctx, s.activeRunsPriorityCutoff())
 }
 
+// ListRunsAdminDebug returns up to maxRows runs of every status across all users (or
+// one user when userID is non-nil), newest first, optionally created at or after since,
+// excluding chat, judge, and cross-check runs (issue #4198 admin run debug listing).
+// statuses narrows to those run statuses: nil means unfiltered (pgx encodes a nil slice
+// as NULL), while an empty non-nil slice matches nothing, so callers pass nil when the
+// filter is absent.
+func (s *Service) ListRunsAdminDebug(ctx context.Context, userID *uuid.UUID, since *time.Time, statuses []string, maxRows int32) ([]store.ListRunsAdminDebugRow, error) {
+	return s.q.ListRunsAdminDebug(ctx, store.ListRunsAdminDebugParams{
+		BackgroundGraceCutoff: s.activeRunsPriorityCutoff(),
+		UserID:                pgconv.UUIDPtr(userID),
+		Since:                 pgconv.TimePtr(since),
+		Statuses:              statuses,
+		MaxRows:               maxRows,
+	})
+}
+
 // activeRunsPriorityCutoff builds the ListActiveRunsAll @background_grace_cutoff param
 // (PRD #320 D8 fail-open flag for the row's priority_class), shared by both callers of
 // the query (the admin DTO path and the self_improve in-flight avoid-set).
@@ -8553,6 +9160,18 @@ func (s *Service) RunUsageTotal(ctx context.Context, runID uuid.UUID) (store.Get
 	return s.q.GetRunUsageTotal(ctx, runID)
 }
 
+// RunCredentialSwitchEpochs returns the in-generation epochs in-place switches opened in one run
+// (issue #4201), owner-scoped, oldest first.
+func (s *Service) RunCredentialSwitchEpochs(ctx context.Context, runID, userID uuid.UUID) ([]store.RunCredentialSwitchEpoch, error) {
+	return s.q.ListRunCredentialSwitchEpochs(ctx, store.ListRunCredentialSwitchEpochsParams{RunID: runID, UserID: userID})
+}
+
+// RunUsageByCredentialEpoch returns a run's raw usage legs with their epoch attribution, for the
+// run view's per-epoch telescoping (issue #4201). The caller has already established ownership.
+func (s *Service) RunUsageByCredentialEpoch(ctx context.Context, runID uuid.UUID) ([]store.ListRunUsageByCredentialEpochRow, error) {
+	return s.q.ListRunUsageByCredentialEpoch(ctx, runID)
+}
+
 // RunCredentialEpochs returns one run's applied-switch attribution journal, oldest
 // generation first (PRD #1247 M1, D7), owner-scoped through the query's run join. Empty
 // for a run that has never been claimed. Consumed by the handler's GetRun for the
@@ -8562,7 +9181,7 @@ func (s *Service) RunCredentialEpochs(ctx context.Context, runID, userID uuid.UU
 }
 
 // SelfUsage returns the user's own lifetime + last-7-days usage totals and their
-// usage-bearing run count (PRD #40 M3, GET /api/usage).
+// primary work run count with usage (PRD #40 M3, GET /api/usage).
 func (s *Service) SelfUsage(ctx context.Context, userID uuid.UUID) (store.SelfUsageRow, error) {
 	return s.q.SelfUsage(ctx, userID)
 }
@@ -8620,6 +9239,10 @@ func (s *Service) AdminRunOutcomesPerUser(ctx context.Context) ([]store.AdminRun
 
 // SubmitInputResult reports how a steering input was handled.
 type SubmitInputResult struct {
+	// AlreadyLanded is true when a Slack gate claim's verdict (SubmitInputOptions.ClientRef) had
+	// already been committed by an earlier attempt: the write hit the client_ref unique index and
+	// ID/CreatedAt name the existing input. It is a success; nothing new was written.
+	AlreadyLanded bool
 	// ServerSide is true when a cancel/reject was applied directly because no
 	// live poller would ever consume it.
 	ServerSide bool
@@ -8656,6 +9279,19 @@ type SubmitInputResult struct {
 // the run must be assigned to a worker whose heartbeat is fresh. A queued run
 // (no worker) or a stale/absent worker means no live poller.
 func (s *Service) hasLivePoller(ctx context.Context, run store.Run) (bool, error) {
+	return s.hasLivePollerWith(ctx, s.q, run)
+}
+
+// livePollerReader is the read surface hasLivePollerWith needs; both the Service's Store and a
+// transaction-bound *store.Queries satisfy it, so the terminal-target cancel (issue #4616) can
+// decide liveness inside its own locked transaction with the identical rule.
+type livePollerReader interface {
+	GetWorkerByID(ctx context.Context, id uuid.UUID) (store.Worker, error)
+	RunHasPendingOutcomeLease(ctx context.Context, id uuid.UUID) (bool, error)
+}
+
+// hasLivePollerWith is hasLivePoller over an explicit reader.
+func (s *Service) hasLivePollerWith(ctx context.Context, q livePollerReader, run store.Run) (bool, error) {
 	// PRD #35: a PARKED run has no poller either, and this check is POSITIVE — which
 	// is why it is one of the two sites in the whole PRD that genuinely needed
 	// editing, while every negative guard elsewhere covered limit_wait for free.
@@ -8685,7 +9321,7 @@ func (s *Service) hasLivePoller(ctx context.Context, run store.Run) (bool, error
 	if run.Status == "queued" || run.Status == "limit_wait" || run.Status == "pool_wait" || run.Status == "recovery_wait" || run.Status == "paused" || !run.WorkerID.Valid {
 		return false, nil
 	}
-	wkr, err := s.q.GetWorkerByID(ctx, uuid.UUID(run.WorkerID.Bytes))
+	wkr, err := q.GetWorkerByID(ctx, uuid.UUID(run.WorkerID.Bytes))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
@@ -8708,7 +9344,7 @@ func (s *Service) hasLivePoller(ctx context.Context, run store.Run) (bool, error
 	// claim-exclusion join; chat is exempt (D6/D10: it never journals a terminal), so it is skipped
 	// here rather than round-tripped for a query that always answers false.
 	if run.Kind != runkind.Chat {
-		pending, perr := s.q.RunHasPendingOutcomeLease(ctx, run.ID)
+		pending, perr := q.RunHasPendingOutcomeLease(ctx, run.ID)
 		if perr != nil {
 			return false, perr
 		}
@@ -8753,6 +9389,9 @@ type SweepResult struct {
 	WallParked    int64
 	StaleFailed   int64
 	StaleRequeued int64
+	// FreshResumeRefused is the number of fresh resume transfers (issue #4628) this pass refused: an
+	// expired or gate-off pending row, or a claimed one with positive loss evidence.
+	FreshResumeRefused int64
 	// PublicationHeld is the number of queued runs moved to an owner hold because their
 	// publication custodian worker cannot serve them (issue #1324 D5).
 	PublicationHeld    int64

@@ -9,7 +9,7 @@
 
 services:
   db:
-    image: postgres:17@sha256:846a7ddaa67a4b354ae1d21087b683901aa6113a4ed626d3787cfbf6c85e3e07
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-uzi}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -17,7 +17,7 @@ services:
     # Not published to the host: the DB is reachable only over the compose
     # network (by the api service). Nothing on the laptop can reach it.
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-uzi} -d ${POSTGRES_DB:-uzi}"]
       interval: 5s
@@ -71,6 +71,9 @@ services:
       # Issue tracker SSRF allowlist (PRD #4173 S3): separate from the forge one, https
       # only, empty by default (no issue tracker connection can be created). Not worker egress.
       ISSUE_TRACKER_ALLOWED_BASE_URLS: ${ISSUE_TRACKER_ALLOWED_BASE_URLS:-}
+      # PRD #4320: exact model-provider base URLs with path; empty = feature off. Loopback (dev only) needs the flag.
+      UZI_PROVIDER_ALLOWED_BASE_URLS: ${UZI_PROVIDER_ALLOWED_BASE_URLS:-}
+      UZI_PROVIDER_ALLOW_LOOPBACK: ${UZI_PROVIDER_ALLOW_LOOPBACK:-false}
       FORGE_POLL_INTERVAL: ${FORGE_POLL_INTERVAL:-60s}
       FORGE_RECONCILE_EVERY: ${FORGE_RECONCILE_EVERY:-10}
       FORGE_HTTP_TIMEOUT: ${FORGE_HTTP_TIMEOUT:-15s}
@@ -95,6 +98,7 @@ services:
       UZI_JOB_FILES_INSTANCE_BYTES: ${UZI_JOB_FILES_INSTANCE_BYTES:-}
       UZI_STORED_FILES_BUDGET_BYTES: ${UZI_STORED_FILES_BUDGET_BYTES:-}
       UZI_JOB_FILES_RETENTION: ${UZI_JOB_FILES_RETENTION:-}
+      UZI_HISTORY_RETENTION: ${UZI_HISTORY_RETENTION:-}
       UZI_JOB_UPLOAD_TTL: ${UZI_JOB_UPLOAD_TTL:-}
       UZI_PRODUCT_SKILLS_ALLOWED_BASE_URLS: ${UZI_PRODUCT_SKILLS_ALLOWED_BASE_URLS:-}
       # Optional startup admin seed. Unset => no seeding. If set, the API creates
@@ -196,6 +200,8 @@ services:
       UZI_PREREQUISITE_CLOSURE_FORGES: ${UZI_PREREQUISITE_CLOSURE_FORGES:-}
       RUN_TIMEOUT: ${RUN_TIMEOUT:-6h}
       RUN_WALL_CEILING: ${RUN_WALL_CEILING:-}
+      # Stored admin all-time analytics cadence (#4771, #4837): 0 turns it off, otherwise at least 1h; unset means 4h.
+      UZI_ANALYTICS_SNAPSHOT_INTERVAL: ${UZI_ANALYTICS_SNAPSHOT_INTERVAL-4h}
       RUN_IDLE_TIMEOUT: ${RUN_IDLE_TIMEOUT:-10m}
       RUN_CODEX_IDLE_STALL_MAX_PARKS: ${RUN_CODEX_IDLE_STALL_MAX_PARKS:-3}
       RUN_MAX_ITERATIONS: ${RUN_MAX_ITERATIONS:-5}
@@ -390,10 +396,16 @@ services:
       WORKER_MEMORY_GUARD_MAX_INTERVENTIONS: ${WORKER_MEMORY_GUARD_MAX_INTERVENTIONS:-}
       # Per-worker cross-check slots (0 disables cross-checks); accepted range 0..16.
       WORKER_CROSS_CHECK_SLOTS: ${WORKER_CROSS_CHECK_SLOTS:-1}
-      # Optional Go concurrency defaults for worker commands (GOFLAGS=-p=N, GOMAXPROCS=N).
-      # Empty = no override; otherwise a positive integer <= 2147483647.
+      # Optional Go defaults for worker commands (GOFLAGS=-p=N, GOMAXPROCS=N, GOMEMLIMIT).
+      # Empty = no override; otherwise a positive integer <= 2147483647. WORKER_GO_MEMLIMIT
+      # needs a unit: <n>MiB or <n>GiB.
       WORKER_GO_BUILD_PARALLELISM: ${WORKER_GO_BUILD_PARALLELISM:-}
       WORKER_GO_MAXPROCS: ${WORKER_GO_MAXPROCS:-}
+      WORKER_GO_MEMLIMIT: ${WORKER_GO_MEMLIMIT:-}
+      # Optional per-run cache cap (issue #4576). Empty = the worker default (15 GiB
+      # ceiling, 0.5 fraction); the worker parses both leniently.
+      UZI_RUN_CACHE_CAP_MAX_BYTES: ${UZI_RUN_CACHE_CAP_MAX_BYTES:-}
+      UZI_RUN_CACHE_CAP_FRACTION: ${UZI_RUN_CACHE_CAP_FRACTION:-}
       # PRD #83 M2: the DinD sidecar socket the worker probes. Unset by DEFAULT (empty):
       # a plain `--profile agent` worker then does ONE fast probe of the default path and
       # NEVER blocks. When you run `--profile agent-docker`, SET this (to
@@ -475,7 +487,7 @@ services:
   #      (Decision 3) — not the socket mode — is the containment, so 0666 is acceptable.
   #   The loop re-applies 0666 so a `dind` restart (new socket inode) stays reachable.
   dind-init:
-    image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     profiles: ["agent-docker"]
     # Runs as root (default) — the chown/chmod of a root-owned volume needs it.
     # SECURITY (auditor LOW): `0711` on /run/dind is deliberate, not lax — others get
@@ -567,7 +579,7 @@ services:
       # worker-adjacent state it holds, in its own mount namespace. Decision 3: `dind` mounts
       # NONE of agentdata/`/data`, agentnix/`/nix`, or the worker_token secret, so a
       # container it launches can bind-mount nothing of the worker's. Sizing (PRD #42, → M4
-      # docs): ~5-20 GiB for uzi-e2e-in-dind (pulls postgres:17, builds api/web/agent);
+      # docs): ~5-20 GiB for uzi-e2e-in-dind (pulls postgres:18.7, builds api/web/agent);
       # budget the sidecar ~1-2 GiB / ~1 CPU on top of the agent. Needs a GC/retention story.
       - dinddata:/home/rootless/.local/share/docker
     # Daemon-readiness healthcheck (M2 follow-up): the daemon answers `docker info` over its

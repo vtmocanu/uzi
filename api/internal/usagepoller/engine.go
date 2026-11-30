@@ -60,8 +60,11 @@ const pokeBuffer = 64
 // pass; only an exact stale crypto epoch permits one same-ID refetch.
 // GetAnthropicTokenToPoll is its single-token sibling
 // for the poke path, which polls the token a save or re-enable just touched.
+// ListAnthropicTokensToPollForUser is the owner-scoped listing for the vault-ready
+// poke (#4406), which refreshes every enabled token of one user.
 type Store interface {
 	ListAnthropicTokensToPoll(ctx context.Context) ([]store.ListAnthropicTokensToPollRow, error)
+	ListAnthropicTokensToPollForUser(ctx context.Context, userID uuid.UUID) ([]store.ListAnthropicTokensToPollForUserRow, error)
 	GetAnthropicTokenToPoll(ctx context.Context, arg store.GetAnthropicTokenToPollParams) (store.GetAnthropicTokenToPollRow, error)
 	// UpsertRateLimits is the revision-fenced write (PRD #1732 D13): it returns the
 	// rows written, 0 when the token was disabled or its enablement revision moved
@@ -84,6 +87,15 @@ type Store interface {
 // owner's, still enabled and still at that revision before it delivers anything.
 type EarlyResetNotifier interface {
 	NotifyEarlyReset(ctx context.Context, userID, secretID uuid.UUID, enablementRev int64, expected, observed time.Time) (store.Notification, error)
+}
+
+// WeeklyWarner receives every accepted (fenced-written) Anthropic reading for the weekly-limit
+// warning (PRD #4123 M3). *weeklywarn.Warner satisfies it. pct and resetsAt are the reading's
+// 7-day window, syncedAt the exact instant the write persisted (microsecond precision), rev the
+// enablement revision it landed at. Optional and nil-safe; the call is best effort and never fails
+// the poll.
+type WeeklyWarner interface {
+	ObserveAnthropicWeekly(ctx context.Context, userID, secretID uuid.UUID, rev int64, pct *int16, resetsAt *time.Time, syncedAt time.Time)
 }
 
 // TokenOpener opens a user's Anthropic token via the vault path (PRD #53 D1/D3).
@@ -125,7 +137,22 @@ type Engine struct {
 	// notifier delivers the early-reset alert (PRD #1020 M3). Optional and nil-safe:
 	// nil (the default) means detection runs and logs but does not deliver.
 	notifier EarlyResetNotifier
+
+	// warner receives each written reading for the weekly-limit warning (PRD #4123 M3); nil by default.
+	warner WeeklyWarner
+
+	// history receives each accepted reading for the raw usage-limit history (issue #4692);
+	// nil by default.
+	history HistoryRecorder
 }
+
+// SetHistory wires the usage-history recorder (issue #4692). Call once at startup, before
+// the engine runs. A nil recorder (the default) records nothing.
+func (e *Engine) SetHistory(h HistoryRecorder) { e.history = h }
+
+// SetWeeklyWarner wires the weekly-limit warning collaborator. Call once at startup, before the
+// engine runs.
+func (e *Engine) SetWeeklyWarner(w WeeklyWarner) { e.warner = w }
 
 // SetNotifier wires the early-reset alert collaborator (PRD #1020 M3). Call once at
 // startup, before the engine runs. A nil notifier
@@ -165,10 +192,16 @@ func (e *Engine) PokeSecret(userID, secretID uuid.UUID) {
 	e.send(pokeRequest{userID: userID, secretID: secretID})
 }
 
-// pokeRequest names the token a poke polls: secretID when set, else the owner's
-// default.
+// PokeUserAll requests an out-of-band poll of EVERY enabled token of one user (the
+// vault-ready poke, #4406). Unlike Poke and PokeSecret it honours backoff: unlocking
+// changes decryptability, not the credential. Non-blocking like Poke.
+func (e *Engine) PokeUserAll(userID uuid.UUID) { e.send(pokeRequest{userID: userID, all: true}) }
+
+// pokeRequest names what a poke polls: every enabled token of userID when all is
+// set, else secretID when set, else the owner's default.
 type pokeRequest struct {
 	userID, secretID uuid.UUID
+	all              bool
 }
 
 func (e *Engine) send(p pokeRequest) {
@@ -193,19 +226,29 @@ func (e *Engine) Run(ctx context.Context) {
 			e.logger.Info("usage poller stopped")
 			return
 		case p := <-e.poke:
-			// An out-of-band poll of ONE token, ignoring any prior backoff (the new or
-			// re-enabled credential may work where the old one refused). Poke (a token
-			// save or default change, handler/secrets.go) names only the user and polls
-			// their enabled DEFAULT token; PokeSecret (a re-enable, PRD #1732 M3a) names
-			// its token, because a re-enabled token is usually not the default. Either
-			// way pokeUser resolves the row first and opens exactly that row. A poke
-			// refreshes one meter, not all of the user's; the rest are covered by the
-			// next tick.
-			e.pokeUser(ctx, p.userID, p.secretID)
+			// Pokes run inline like a tick; handlePoke documents the single-token
+			// (Poke, PokeSecret) versus user-wide (PokeUserAll, #4406) semantics.
+			e.handlePoke(ctx, p)
 		case <-ticker.C:
 			e.tickAll(ctx)
 		}
 	}
+}
+
+// handlePoke services one poke inline, like a tick. Poke (a token save or default
+// change, handler/secrets.go) and PokeSecret (a re-enable, PRD #1732 M3a) refresh ONE
+// token and ignore any prior backoff, because the new or re-enabled credential may
+// work where the old one refused; Poke names only the user and polls their enabled
+// default, PokeSecret names its token. PokeUserAll (vault ready, #4406) refreshes
+// EVERY enabled token of the user and honours backoff: unlock changes decryptability,
+// not the credential, and a locked-vault skip arms no backoff. It runs under an
+// interval-scoped deadline.
+func (e *Engine) handlePoke(ctx context.Context, p pokeRequest) {
+	if p.all {
+		e.pokeUserAll(ctx, p.userID)
+		return
+	}
+	e.pokeUser(ctx, p.userID, p.secretID)
 }
 
 // tickAll polls every anthropic_token in the factory once, with bounded concurrency
@@ -225,6 +268,30 @@ func (e *Engine) tickAll(ctx context.Context) {
 		return
 	}
 
+	e.pollRows(tickCtx, rows)
+}
+
+// pokeUserAll polls every enabled token of one user, honouring backoff, under an
+// interval-scoped context deadline (#4406). The deadline bounds this batch only; it can
+// still overlap the next scheduled tick.
+func (e *Engine) pokeUserAll(ctx context.Context, userID uuid.UUID) {
+	pokeCtx, cancel := context.WithTimeout(ctx, e.interval)
+	defer cancel()
+
+	userRows, err := e.store.ListAnthropicTokensToPollForUser(pokeCtx, userID)
+	if err != nil {
+		e.logger.Error("usage poller: list tokens for user poke", "user", userID.String(), "error", err)
+		return
+	}
+	rows := make([]store.ListAnthropicTokensToPollRow, 0, len(userRows))
+	for _, r := range userRows {
+		rows = append(rows, store.ListAnthropicTokensToPollRow(r))
+	}
+	e.pollRows(pokeCtx, rows)
+}
+
+// pollRows polls the listed tokens with bounded concurrency, honouring backoff.
+func (e *Engine) pollRows(ctx context.Context, rows []store.ListAnthropicTokensToPollRow) {
 	sem := make(chan struct{}, e.maxConc)
 	var wg sync.WaitGroup
 	for _, row := range rows {
@@ -239,8 +306,8 @@ func (e *Engine) tickAll(ctx context.Context) {
 			// ListAnthropicTokensToPoll), so detection needs no second lookup here.
 			// The listing holds enabled tokens only (PRD #1732 D1) and carries the
 			// enablement revision this poll is fenced on (D13).
-			e.pollToken(tickCtx, row.UserID, row.ID, row.EnablementRev, row.AnthropicSuccessGeneration, false, row.NotifyEarlyLimitReset, func() ([]byte, error) {
-				return e.openToken(tickCtx, store.GetAnthropicTokenToPollRow(row))
+			e.pollToken(ctx, row.UserID, row.ID, row.EnablementRev, row.AnthropicSuccessGeneration, false, row.NotifyEarlyLimitReset, func() ([]byte, error) {
+				return e.openToken(ctx, store.GetAnthropicTokenToPollRow(row))
 			})
 		}(row)
 	}
@@ -308,7 +375,8 @@ func (e *Engine) openToken(ctx context.Context, row store.GetAnthropicTokenToPol
 // pollToken polls ONE token, applying the D2 (usage-first, probe fallback) and D5
 // (fail-closed / backoff) rules. open decrypts that token's already-fetched row via
 // the vault path (OpenSealedAtEpoch on both the tick's listing row and the poke's resolved
-// row); ignoreBackoff is set on the poke path so a just-saved credential is polled even if the one it replaced was
+// row); ignoreBackoff is set on the single-token Poke/PokeSecret path (not the tick, nor the user-wide
+// vault-ready PokeUserAll) so a just-saved credential is polled even if the one it replaced was
 // backed off. rev is the token's enablement revision captured when the poll
 // started; the write is fenced on it (PRD #1732 D13). successGeneration is
 // captured before the provider call and fences a later rejection write.
@@ -343,8 +411,11 @@ func (e *Engine) pollToken(ctx context.Context, userID, secretID uuid.UUID, rev,
 
 	reading, err := e.client.Usage(ctx, token)
 	if err == nil {
-		e.observe(ctx, userID, secretID, rev, notifyEarly, reading)
+		written, params := e.observe(ctx, userID, secretID, rev, notifyEarly, reading)
 		e.clearBackoff(secretID)
+		if written {
+			e.copyHistory(ctx, params)
+		}
 		return
 	}
 
@@ -369,8 +440,11 @@ func (e *Engine) pollToken(ctx context.Context, userID, secretID uuid.UUID, rev,
 	}
 	preading, perr := e.client.ProbeHeaders(ctx, token)
 	if perr == nil {
-		e.observe(ctx, userID, secretID, rev, notifyEarly, preading)
+		written, params := e.observe(ctx, userID, secretID, rev, notifyEarly, preading)
 		e.clearBackoff(secretID)
+		if written {
+			e.copyHistory(ctx, params)
+		}
 		return
 	}
 	var probeErr *anthropic.Error
@@ -416,39 +490,43 @@ const earlyResetThreshold = 8 * time.Hour
 // (PctResetFloor 5 / PctResetCeil 1, PRD #1114 D5/D8) are single-sourced in usagereserve,
 // next to the arm predicate the weekly usage reserve shares.
 
-// observe writes the fresh reading and, when the owner opted in, fires the early
-// 7-day reset alert (PRD #1020 M2). It wraps EVERY upsert path — tick and poke —
-// on purpose: the upsert advances the stored prev to the new reset boundary, so an
-// upsert that skipped detection would silently consume the moved-epoch edge and
-// lose the alert forever.
+// observe writes the fresh reading with ONE fenced upsert and, when the owner opted in, fires
+// the early 7-day reset alert (PRD #1020 M2). It wraps EVERY upsert path (tick, poke and the
+// probe fallback) on purpose: the upsert advances the stored prev to the new reset boundary,
+// so an upsert that skipped detection would silently consume the moved-epoch edge and lose the
+// alert forever.
 //
-// Ordering is at-most-once (D7): read prev, decide, upsert next FIRST, then notify.
-// A notify error is logged, not fatal, and never before the write.
+// Ordering is at-most-once (D7): read prev (opt-in only), decide, upsert next FIRST, then
+// notify. A notify error is logged, not fatal, and never before the write.
 //
-// Both the prev read and the write are pinned to rev, the enablement revision the
-// poll started at (PRD #1732 D13): a prev from an earlier revision is no basis, and
-// a write the fence refused (the token was disabled, or disabled and re-enabled,
-// while the poll was in flight) notifies nothing.
-func (e *Engine) observe(ctx context.Context, userID, secretID uuid.UUID, rev int64, notifyEarly bool, next anthropic.Reading) {
-	if !notifyEarly {
-		// Opt-out (or the default): upsert as today, no read, no fire. The write
-		// result is irrelevant here (nothing downstream depends on it), so ignore it.
-		_, _ = e.upsert(ctx, userID, secretID, rev, next)
-		return
-	}
+// Both the prev read and the write are pinned to rev, the enablement revision the poll
+// started at (PRD #1732 D13): a prev from an earlier revision is no basis. The returned
+// written is true only when the fenced upsert accepted the reading; a failed write or one the
+// fence refused (the token was disabled, or disabled and re-enabled, while the poll was in
+// flight) returns false. written gates the weekly warning, the early-reset notification and the
+// caller's usage-history copy (issue #4692), so an unwritten reading triggers none of them.
+func (e *Engine) observe(ctx context.Context, userID, secretID uuid.UUID, rev int64, notifyEarly bool, next anthropic.Reading) (bool, store.UpsertRateLimitsParams) {
+	// Opt-out (or the default): upsert as today, no read, no early-reset fire. Only the
+	// weekly-limit warning depends on the write result.
+	var (
+		fire     bool
+		expected time.Time
+		now      time.Time
+	)
+	if notifyEarly {
+		// Read prev BEFORE the upsert overwrites it. A missing row (ErrNoRows) or a read
+		// failure means no comparison basis → no fire, but the write still proceeds.
+		prev, err := e.store.GetRateLimitsForToken(ctx, store.GetRateLimitsForTokenParams{
+			UserSecretID: secretID, EnablementRev: rev,
+		})
+		hasPrev := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			e.logger.Error("usage poller: read prior gauge for early-reset", "secret", secretID.String(), "error", err)
+		}
 
-	// Read prev BEFORE the upsert overwrites it. A missing row (ErrNoRows) or a read
-	// failure means no comparison basis → no fire, but the write still proceeds.
-	prev, err := e.store.GetRateLimitsForToken(ctx, store.GetRateLimitsForTokenParams{
-		UserSecretID: secretID, EnablementRev: rev,
-	})
-	hasPrev := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		e.logger.Error("usage poller: read prior gauge for early-reset", "secret", secretID.String(), "error", err)
+		now = e.now().UTC()
+		fire, expected = earlyResetFires(prev, hasPrev, next, now)
 	}
-
-	now := e.now().UTC()
-	fire, expected := earlyResetFires(prev, hasPrev, next, now)
 
 	// Upsert FIRST, always, then notify (D7: never notify before the write lands).
 	// SC5: a failed write leaves prev at the OLD epoch, so the moved-epoch edge is not
@@ -458,13 +536,21 @@ func (e *Engine) observe(ctx context.Context, userID, secretID uuid.UUID, rev in
 	// (0 rows) is silent for the stronger reason: the credential was disabled, or
 	// moved to a new revision, after this poll started, so the reading is not its
 	// owner's current state and must alert nothing.
-	if written, err := e.upsert(ctx, userID, secretID, rev, next); err != nil || !written {
-		return
+	written, params, err := e.upsertParams(ctx, userID, secretID, rev, next)
+	if err != nil || !written {
+		return false, params
 	}
+	e.observeWeekly(ctx, userID, secretID, rev, next, params.SyncedAt.Time)
 
-	if !fire {
-		return
+	if notifyEarly && fire {
+		e.fireEarlyReset(ctx, userID, secretID, rev, expected, now)
 	}
+	return true, params
+}
+
+// fireEarlyReset delivers the early-reset alert for a written reading. Failure is logged,
+// never fatal.
+func (e *Engine) fireEarlyReset(ctx context.Context, userID, secretID uuid.UUID, rev int64, expected, now time.Time) {
 	if e.notifier == nil {
 		// Detection ran but delivery is disabled (the default; unit tests without a
 		// notifier). Log so the edge is not entirely invisible.
@@ -483,6 +569,16 @@ func (e *Engine) observe(ctx context.Context, userID, secretID uuid.UUID, rev in
 		}
 		e.logger.Error("usage poller: notify early reset", "user", userID.String(), "error", nerr)
 	}
+}
+
+// observeWeekly hands a written reading to the weekly-limit warning, after the fenced write and only
+// then (PRD #4123 M3). It is independent of the early-reset opt-in.
+func (e *Engine) observeWeekly(ctx context.Context, userID, secretID uuid.UUID, rev int64, r anthropic.Reading, syncedAt time.Time) {
+	if e.warner == nil {
+		return
+	}
+	pct := int16(r.SevenDay.Pct) //nolint:gosec // G115: a rate-limit percentage (0-100), the same conversion as pgInt2
+	e.warner.ObserveAnthropicWeekly(ctx, userID, secretID, rev, &pct, r.SevenDay.ResetsAt, syncedAt)
 }
 
 // earlyResetFires is the D8 predicate. With T = prev.SevenDayResetsAt, it fires iff
@@ -526,8 +622,21 @@ func earlyResetFires(prev store.AnthropicRateLimit, hasPrev bool, next anthropic
 // upsert overwrites ONE TOKEN's gauge row (PRD #53 D4, repointed by #104 M5).
 // synced_at is stamped now. It reports whether the row was written: false with a
 // nil error means the D13 fence refused it (PRD #1732), because the token is
-// disabled or its enablement revision is no longer rev.
-func (e *Engine) upsert(ctx context.Context, userID, secretID uuid.UUID, rev int64, r anthropic.Reading) (bool, error) {
+// disabled or its enablement revision is no longer rev. It also returns the exact instant it
+// wrote as synced_at, truncated to microseconds (the column's precision), so a downstream
+// consumer (PRD #4123 M3) compares against the persisted value; zero when not written.
+func (e *Engine) upsert(ctx context.Context, userID, secretID uuid.UUID, rev int64, r anthropic.Reading) (bool, time.Time, error) {
+	written, params, err := e.upsertParams(ctx, userID, secretID, rev, r)
+	if err != nil || !written {
+		return false, time.Time{}, err
+	}
+	return true, params.SyncedAt.Time, nil
+}
+
+// upsertParams is upsert's body: it also returns the exact parameters it passed to
+// UpsertRateLimits, so the caller can copy the accepted reading into the usage history
+// (issue #4692) fenced against precisely what was written.
+func (e *Engine) upsertParams(ctx context.Context, userID, secretID uuid.UUID, rev int64, r anthropic.Reading) (bool, store.UpsertRateLimitsParams, error) {
 	// An account without a 5-hour window (r.FiveHour nil) stores NULL pct + reset,
 	// never a fabricated 0%.
 	var fhPct pgtype.Int2
@@ -536,7 +645,8 @@ func (e *Engine) upsert(ctx context.Context, userID, secretID uuid.UUID, rev int
 		fhPct = pgInt2(r.FiveHour.Pct)
 		fhReset = r.FiveHour.ResetsAt
 	}
-	n, err := e.store.UpsertRateLimits(ctx, store.UpsertRateLimitsParams{
+	syncedAt := e.now().UTC().Truncate(time.Microsecond)
+	params := store.UpsertRateLimitsParams{
 		UserSecretID:     secretID,
 		UserID:           userID,
 		FiveHourPct:      fhPct,
@@ -544,15 +654,19 @@ func (e *Engine) upsert(ctx context.Context, userID, secretID uuid.UUID, rev int
 		SevenDayPct:      pgInt2(r.SevenDay.Pct),
 		SevenDayResetsAt: pgconv.TimePtr(r.SevenDay.ResetsAt),
 		Source:           pgconv.Text(r.Source),
-		SyncedAt:         pgconv.Time(e.now().UTC()),
+		SyncedAt:         pgconv.Time(syncedAt),
 		EnablementRev:    rev,
-	})
+	}
+	n, err := e.store.UpsertRateLimits(ctx, params)
 	if err != nil {
 		// The token id is safe to log — it is a row identifier, never the credential.
 		e.logger.Error("usage poller: upsert", "user", userID.String(), "secret", secretID.String(), "error", err)
-		return false, err
+		return false, params, err
 	}
-	return n > 0, nil
+	if n == 0 {
+		return false, params, nil
+	}
+	return true, params, nil
 }
 
 // The backoff map is keyed by SECRET id since M5 (it was user id under PRD #53's

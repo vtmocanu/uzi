@@ -24,7 +24,7 @@ names them, then asks the harder question: is the cheaper run as good?
 
 ## How a run's cost is counted
 
-A run's lead makes one SDK `query()` call per turn — the planning turn, then
+A Claude run's lead makes one SDK `query()` call per turn — the planning turn, then
 each implement/review iteration, each resumed on the previous turn's session
 id. Before Claude Agent SDK 0.3.277, the SDK reported cost **per `query()`
 call, not cumulatively over the resumed session**, so every one of those
@@ -47,9 +47,39 @@ and the measured under-count it replaced, and
 [ADR-1562](../adr/1562-run-usage-session-cumulative-basis.md) for the
 session-cumulative fold and what it does not backfill.
 
+### Codex planning and implementation costs
+
+With [separate planning settings](./worker-model.md#planning-model-and-effort),
+Codex attributes root usage to the planning model until implementation starts,
+then to the implementation model. Historical usage replayed at the switch
+stays with planning; child agents retain their own model attribution. Cost
+is priced per response on that response's model. A custom model without a
+price, or incomplete usage evidence, leaves the affected cost `unreported`
+while retaining proven tokens.
+
+The switch does not promise crash recovery of spend. A process crash loses
+in-memory accounting and unflushed frames. The next claim starts accounting
+for its current phase and treats proved history as a baseline; it does not
+reconstruct the missing spend. Delivered frames retain the existing
+idempotent, additive per-leg fold. This is not an fsync or storage-crash
+recovery guarantee. See [ADR-2555](../adr/2555-run-usage-attribution.md).
+
+A Codex cross-check checker that is expired, superseded or cancelled keeps the
+usage its `codex_usage_checkpoint` events recorded (a lower bound). That usage
+counts in Spend and analytics, but the checker's own run page does not fold
+checkpoint events, so it can show no usage panel. See
+[Cross-check](./cross-check.md#rolling-out-activity).
+
 ## Rejected runs and failure accounting
 
-Usage outcomes count finished run rows, including runs with no usage. A failed
+Usage outcomes count finished run rows, including runs with no usage. They
+cover every terminal run kind except chat: issue, task, prompt, job,
+self_improve, mr_rework, ci_fix, cross_check and judge. Chat runs are
+conversation sessions and are excluded. The `Runs` count stays primary work
+only. Membership is by run status alone: each run is one row, with no
+deduplication against its parent run, and cross-check metadata (supersession,
+`approved_not_stored`, a negative verdict) never moves a run between buckets.
+The numerator and denominator are the same population. A failed
 run with `fail_origin = base_diverged` has its own count, as does
 `plan_rejected`; neither contributes to the `failed` count, `fail_origins`
 map or lifetime failure recency. These definitions apply to personal, factory
@@ -91,6 +121,18 @@ the service tier. These figures compare work across harnesses, **not a
 bill**; subscription users may also consume purchased credits beyond
 included usage.
 
+For old and new Codex price rows, `cache_write` selects the **30-minute
+Standard estimate**, not measured cache duration or billed money. Missing TTL
+alone never makes a complete positive-write breakdown unpriced; the independent
+refusals above still apply. The inspected worker constructions leave TTL unset.
+The provider's documented 30-minute default requires both request TTL and
+breakpoint overrides to be absent; upstream compaction, child, review, recovery,
+inheritance and mixed-breakpoint paths remain unverified. Pricing an actual
+12-hour write at the selected 30-minute rate underestimates it, an owner-accepted
+residual. There is no duration parameter, 12-hour schema selector or runtime TTL
+input. See [ADR-1106's M4 evidence](../adr/1106-codex-harness.md#bounded-worker-construction-and-observed-request-regression)
+for verified rates, source quotes and the bounded observation.
+
 Claude summary and Now entries without a provider cost are priced from uzi's
 standard Anthropic table. For Haiku 4.5's dated and undated model IDs,
 `inference_geo: "not_available"` uses standard pricing: these table rows predate
@@ -127,6 +169,42 @@ refold or a replayed legacy frame can revert a backfilled row. This was a
 one-off exception: uzi does not backfill automatically, and the policy above
 still holds.
 
+**One-time maintainer backfill of runs with no usage (2026-11-29).** On the
+same deployment, the maintainer backfilled the 689 finished runs that had no
+usage rows at all, so Spend showed them as `missing`. Each run got one
+`run_usage` row with `cost_status` `metered`, so every one of these runs now
+counts toward metered coverage, including the ones below whose cost is an
+estimate or an imputed zero:
+
+- **Observed responses (6 runs).** Cancelled Codex CI-fix runs that had stored
+  per-response usage events but no usage rows. Their tokens are the recorded
+  responses, priced with the Codex Standard table. The cost is an observed
+  subtotal: these runs never reached a terminal result, so whole-run coverage
+  is not proven.
+- **Estimates (522 runs).** No tokens were recorded, so each run got an
+  estimated cost with model `unknown` and zero tokens:
+  - judge runs: the median cost of metered judge runs on the same harness
+    within 30 days;
+  - interrupted runs with tool calls: the median cost per tool call of similar
+    metered runs times the run's tool-call count, or the plain median where a
+    leave-one-out test favoured it;
+  - runs where model work may have begun without a tool call: a one-step or
+    similar-run median;
+  - 5 cancelled runs whose records do not show where they stopped: an
+    imputed zero.
+- **Supported zero (161 runs).** Runs that never started, or that stopped with
+  a recorded pre-model failure before the SDK agent started, at zero cost.
+
+The rows carry the session ids `backfill-events-2026-11-29` and
+`backfill-estimate-2026-11-29`, so they can be found and removed. Estimated
+dollars are not measured spend: about $173.29 of the $175.75 added is
+estimated. As with the earlier backfill, a later usage refold can revert a
+row, and uzi still does not backfill automatically. Because the Codex
+estimates use the model `unknown`, the admin health check for Codex price
+coverage reported them as recent usage on an unpriced model for seven days
+after they were written; that warning came from the synthetic rows, not from
+a missing price.
+
 The UI shows metered zero as **$0.00**. A metered sub-label is
 "API-equivalent · Claude SDK", "API-equivalent · uzi price table" for Codex,
 or "API-equivalent" when the harness is unspecified. Legacy rows show
@@ -139,7 +217,7 @@ Self and Admin usage retain recorded partial dollars from incomplete runs,
 and disclose incompleteness, e.g. "+ 2 runs without a cost estimate and
 1 unreported run". The tooltip says "Runs without a cost estimate: tokens
 only" and "Unreported runs: cost incomplete; recorded partial costs
-included". The dashboard heading is "Cost (API-equivalent)"; the per-user
+included". The Overview Usage card labels this figure "Cost (API-equivalent)"; the per-user
 table ranks by recorded API-equivalent cost. Cost share is each user's share
 of recorded factory cost in the selected period, unavailable when that cost
 is zero. Incomplete-cost disclosures also apply to these shares.
@@ -174,8 +252,8 @@ carries it as `usage_estimated_tail`). The design is in
 `adr/2014-run-usage-estimated-tail.md`.
 
 - **It is an estimate, with provenance.** The dollar figure is priced from
-  Anthropic's official standard pricing page as fetched on 2026-11-04 and
-  recorded as a version id (`anthropic-standard-2026-11-04`), shown beside the
+  Anthropic's official standard pricing page as fetched on 2026-11-23 and
+  recorded as a version id (`anthropic-standard-2026-11-23`), shown beside the
   figure and rendered as "~$X.XX estimated" ("<$0.01 estimated" under half a
   cent).
 - **Unpriced means unknown, never $0.** A model the table does not know, a

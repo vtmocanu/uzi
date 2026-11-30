@@ -4,7 +4,7 @@
 // (gated by AdminRoute + the admin-only API). Validation mirrors the server
 // (Decision 8) for immediate feedback, but the server stays the source of truth.
 
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   api,
@@ -29,6 +29,8 @@ import {
   Skeleton,
 } from "../components/ui";
 import { AdminShell } from "../components/AdminShell";
+import { SectionPills } from "../components/SectionPills";
+import { ADMIN_SETTINGS_ANCHOR_IDS, ADMIN_WORKERS_ANCHOR_IDS } from "../components/navSections";
 import { DocLink } from "../components/DocLink";
 import { DOC_ADMIN_SETTINGS } from "../lib/doclinks";
 import {
@@ -39,17 +41,13 @@ import {
   DEFAULT_DARK_THEME,
 } from "../lib/theme";
 import { JudgeSettingsCard } from "./adminSettings/JudgeSettingsCard";
-import { CustodyHoldLimitCard } from "./adminSettings/CustodyHoldLimitCard";
-import { HostedWorkerQuotaCard } from "./adminSettings/HostedWorkerQuotaCard";
-import { EphemeralWorkersCard } from "./adminSettings/EphemeralWorkersCard";
 import { UpdatesSettingsCard } from "./adminSettings/UpdatesSettingsCard";
 import { MaintenanceCard } from "./adminSettings/MaintenanceCard";
-import { SummarySettingsCard } from "./adminSettings/SummarySettingsCard";
+import { SummaryControlsCard } from "./adminSettings/SummaryControlsCard";
+import { InstanceModelDefaultsCard } from "./adminSettings/InstanceModelDefaultsCard";
 import { AgentSourceSettingsCard } from "./adminSettings/AgentSourceSettingsCard";
 import { HealthSettingsCard } from "./adminSettings/HealthSettingsCard";
-import { DockerAllowlistCard } from "./adminSettings/DockerAllowlistCard";
 import { TrustedReviewBotsCard } from "./adminSettings/TrustedReviewBotsCard";
-import { CapabilitySchedulingCard } from "./adminSettings/CapabilitySchedulingCard";
 import { CompletionInterlockCard } from "./adminSettings/CompletionInterlockCard";
 import { GithubProjectSyncCard } from "./adminSettings/GithubProjectSyncCard";
 import { FetchCapsCard } from "./adminSettings/FetchCapsCard";
@@ -118,7 +116,8 @@ function resolveDarkDisplay(s: AppSettings): string {
 
 export function AdminSettings() {
   const { refresh } = useAuth();
-  const { hash } = useLocation();
+  const { hash, key } = useLocation();
+  const navigate = useNavigate();
   const [saved, setSaved] = useState<AppSettings | null>(null);
   // Per-key secret-configured flags and sources (PRD #25), consumed by the Slack
   // card for its "configured ✓" and env-greying behavior.
@@ -149,25 +148,17 @@ export function AdminSettings() {
   // (master-key) encryption. Fetched separately so a failure never blocks the
   // settings form; null = unknown/not-yet-loaded, rendered only when > 0.
   const [reunlockDays, setReunlockDays] = useState("7");
-  const confirmedReunlockDays = useRef<string | null>(null);
   const [reunlockError, setReunlockError] = useState("");
   const [vaultPolicy, setVaultPolicy] = useState("required");
   const [unprotectedUsers, setUnprotectedUsers] = useState<number | null>(null);
   const [masterSealed, setMasterSealed] = useState<number | null>(null);
 
-  // applyResponse fans a GET/PUT response out to the label-form fields and the
-  // shared secret/source state, so both the label form and the Slack card read a
-  // consistent snapshot.
-  const applyResponse = useCallback((resp: SettingsResponse) => {
+  // seedAll fans the initial GET out to every piece of page state. It is the only
+  // path that replaces state wholesale; card saves go through applySaved.
+  const seedAll = useCallback((resp: SettingsResponse) => {
     const { settings, secrets: sec, sources: src } = resp;
-    // Sibling cards save independently and may return an older full map.
-    // Only the initial load and this field's own save confirm its lifetime.
-    const lifetime = confirmedReunlockDays.current ?? settings.vault_reunlock_days ?? "7";
-    if (confirmedReunlockDays.current === null) {
-      confirmedReunlockDays.current = lifetime;
-      setReunlockDays(lifetime);
-    }
-    setSaved({ ...settings, vault_reunlock_days: lifetime });
+    setSaved(settings);
+    setReunlockDays(settings.vault_reunlock_days ?? "7");
     setVaultPolicy(settings.vault_policy ?? "required");
     setUnprotectedUsers(resp.unprotected_users ?? null);
     setSecrets(sec ?? {});
@@ -184,7 +175,41 @@ export function AdminSettings() {
     setDefaultTypeface(settings.default_typeface);
   }, []);
 
-  // The settings form fields are seeded by applyResponse as a fetcher side effect
+  // applySaved merges a card's PUT response, but only for the keys that request sent
+  // (`sent`): a save response confirms exactly those keys. Cards save independently, so
+  // a slower, older response must not revert keys another card has since confirmed, nor
+  // reset the label form, the GET-only oidc_* fields (which PUT responses leave empty),
+  // or the defaults and vault policy (owned by the initial load and their own controls). Ownership by key was chosen over a save sequence number
+  // because an older response is still the authority for its own keys. Values always
+  // come from the response, never from `sent`.
+  const applySaved = useCallback((resp: SettingsResponse, sent: UpdateSettingsPayload) => {
+    const keys = Object.keys(sent);
+    const respSettings = resp.settings as unknown as Record<string, string>;
+    setSaved(cur => {
+      if (cur === null) return cur;
+      const next = { ...cur } as unknown as Record<string, string>;
+      for (const k of keys) if (k in respSettings) next[k] = respSettings[k];
+      return next as unknown as AppSettings;
+    });
+    const mergeKeys = <T,>(prev: Record<string, T>, from: Record<string, T> | undefined) => {
+      if (!from) return prev;
+      const next = { ...prev };
+      for (const k of keys) if (k in from) next[k] = from[k];
+      return next;
+    };
+    setSecrets(prev => mergeKeys(prev, resp.secrets));
+    setSources(prev => mergeKeys(prev, resp.sources));
+    setSlackStatus(resp.slack_status ?? "disabled");
+    const s = resp.settings;
+    if ("uzi_label" in sent) setUziLabel(s.uzi_label);
+    if ("autopilot_label" in sent) setAutopilotLabel(s.autopilot_label);
+    if ("default_appearance_mode" in sent) setDefaultAppearanceMode(s.default_appearance_mode);
+    if ("default_light_theme" in sent) setDefaultLightTheme(s.default_light_theme);
+    if ("default_dark_theme" in sent) setDefaultDarkTheme(resolveDarkDisplay(s));
+    if ("default_typeface" in sent) setDefaultTypeface(s.default_typeface);
+  }, []);
+
+  // The settings form fields are seeded by seedAll as a fetcher side effect
   // (they are editable and also written by the save handler). The vaultMigration probe
   // runs in a `finally` so it fires regardless of the settings-load outcome, exactly as
   // the old load ran it after its own try/catch/finally (PRD #32). The hook owns
@@ -194,7 +219,7 @@ export function AdminSettings() {
     async ({ isCurrent }) => {
       try {
         const resp = await api.getSettings();
-        if (isCurrent()) applyResponse(resp);
+        if (isCurrent()) seedAll(resp);
       } finally {
         api
           .vaultMigration()
@@ -206,22 +231,61 @@ export function AdminSettings() {
           });
       }
     },
-    [applyResponse],
+    [seedAll],
     { fallback: "Failed to load settings" },
   );
 
+  // The worker-fleet cards moved to Admin → Workers: old bookmarks and links to
+  // /admin/settings#<moved id> are forwarded, on mount and on later hash changes.
+  useEffect(() => {
+    const id = hash.slice(1);
+    if (ADMIN_WORKERS_ANCHOR_IDS.has(id)) navigate(`/admin/workers#${id}`, { replace: true });
+  }, [hash, navigate]);
+
+  // Keyed on "loaded", not the `saved` object: every card save replaces `saved`, and a
+  // save must not yank the page back to the URL's anchor.
+  const loaded = !loading && saved !== null;
+  const failed = !loading && saved === null;
+  // `key` changes on every navigation, so choosing the same section again re-scrolls.
+  useEffect(() => {
+    // SPA navigation keeps the previous page's scroll position, so a failed load that
+    // arrived via an advertised anchor resets to the top itself.
+    if (failed && ADMIN_SETTINGS_ANCHOR_IDS.has(hash.slice(1))) window.scrollTo?.(0, 0);
+  }, [failed, hash, key]);
   useEffect(() => {
     // Deep links that arrive before the cards render: the browser's own hash jump has
     // nothing to land on yet, so scroll once loading settles (the maintenance banner's
-    // "Manage maintenance" link is one).
-    if (!loading && (hash === "#agent-source" || hash === "#maintenance")) {
-      document.getElementById(hash.slice(1))?.scrollIntoView?.({ block: "start" });
+    // "Manage maintenance" link and the command menu's section entries are examples).
+    // Most cards render only after a successful load (`saved`), so a FAILED load leaves
+    // the page at the top for every anchor, agent-source and maintenance included.
+    if (loaded && ADMIN_SETTINGS_ANCHOR_IDS.has(hash.slice(1))) {
+      // Near the page end the scroll cannot bring the target to the line: remember it so
+      // evaluate() lights its own pill.
+      const id = hash.slice(1);
+      // The section pills mount with this load, so the pinned block grows in the same
+      // commit and its ResizeObserver rewrites --pinned-h (the root scroll-padding) only
+      // after the next layout. Scroll two frames later, once that offset is current, so
+      // the card is not left under the pill row; then evaluate once (a page already at
+      // its end does not move, so no observer fires).
+      let raf2 = 0;
+      const raf = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          // Set right before the jump: an observer evaluation during the delay clears it.
+          pendingRef.current = id;
+          document.getElementById(id)?.scrollIntoView?.({ block: "start" });
+          evaluateRef.current?.();
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf);
+        cancelAnimationFrame(raf2);
+      };
     }
-  }, [loading, hash]);
+  }, [loaded, hash, key]);
 
   // Poll only the live Slack connection state so the chip reflects connecting →
   // connected without a manual reload. Uses the dedicated status endpoint (not the
-  // whole settings blob) and deliberately does NOT call applyResponse (which would
+  // whole settings blob) and deliberately does NOT call seedAll (which would
   // reset the form fields and clobber an in-progress edit).
   useEffect(() => {
     const id = setInterval(async () => {
@@ -269,7 +333,7 @@ export function AdminSettings() {
         default_dark_theme: defaultDarkTheme,
         default_typeface: defaultTypeface,
       };
-      applyResponse(await api.updateSettings(payload));
+      applySaved(await api.updateSettings(payload), payload);
       setNotice(
         labelChanged
           ? "Settings saved. Boards reflect the label change after the next sync."
@@ -294,6 +358,7 @@ export function AdminSettings() {
       ? [{ id: "vault-migration", label: "Vault migration" }]
       : []),
     { id: "vault-policy", label: "Credential protection" },
+    ...(!loading && saved ? [{ id: "model-defaults", label: "Model defaults" }] : []),
     { id: "forge-labels", label: "Forge labels" },
     ...(!loading && saved ? [{ id: "run-judge", label: "Run judge" }] : []),
     ...(!loading ? [{ id: "maintenance", label: "Maintenance mode" }] : []),
@@ -304,16 +369,19 @@ export function AdminSettings() {
       ? [
           { id: "slack", label: "Slack" },
           { id: "run-health", label: "Run health" },
-          { id: "docker-allowlist", label: "Docker workers" },
           { id: "review-bots", label: "Review bots" },
-          { id: "hosted-worker-quota", label: "Hosted worker quota" },
-          { id: "ephemeral-workers", label: "Ephemeral workers" },
-          { id: "capability-scheduling", label: "Capability scheduling" },
           { id: "completion-interlock", label: "Completion check" },
           { id: "fetch-caps", label: "Research fetch caps" },
         ]
       : []),
   ];
+
+  const showPills = !loading && sections.length > 1;
+  const endRef = useRef<HTMLDivElement>(null);
+  // Page-owned: the deep-link effect above sets pendingRef before its scroll and calls
+  // evaluateRef after it; SectionPills reads and fills them.
+  const pendingRef = useRef<string | null>(null);
+  const evaluateRef = useRef<(() => void) | null>(null);
 
   return (
     <AdminShell
@@ -323,23 +391,22 @@ export function AdminSettings() {
           <DocLink slug={DOC_ADMIN_SETTINGS}>admin settings</DocLink> guide.
         </>
       }
-    >
-      {/* The section index: this tab is eight cards deep, and without an index the
+      pinned={
+        /* The section index: this tab is eight cards deep, and without an index the
           only way to learn what it holds is to scroll all of it. Quiet pill links,
-          not a second tab row — tabs switch content, these just scroll it. */}
-      {!loading && sections.length > 1 && (
-        <nav aria-label="Sections on this page" className="flex flex-wrap gap-1.5">
-          {sections.map((s) => (
-            <a
-              key={s.id}
-              href={`#${s.id}`}
-              className="rounded-full border border-edge px-2.5 py-1 text-xs font-medium text-muted transition-colors hover:border-edge-strong hover:text-fg"
-            >
-              {s.label}
-            </a>
-          ))}
-        </nav>
-      )}
+          not a second tab row — tabs switch content, these just scroll it. One
+          non-wrapping row, pinned under the tabs, so it never grows the block. */
+        showPills ? (
+          <SectionPills
+            sections={sections}
+            anchorIds={ADMIN_SETTINGS_ANCHOR_IDS}
+            endRef={endRef}
+            pendingRef={pendingRef}
+            evaluateRef={evaluateRef}
+          />
+        ) : undefined
+      }
+    >
 
       {(error || loadError) && <Alert message={error || loadError} />}
       {notice && <Alert tone="success" message={notice} />}
@@ -359,7 +426,7 @@ export function AdminSettings() {
         </Card>
       )}
 
-      <Card id="vault-policy" className="space-y-4">
+      <Card id="vault-policy" className="scroll-mt-6 space-y-4">
         <SectionTitle>Credential protection</SectionTitle>
         <p className="text-sm text-muted">TL;DR: Password encryption protects personal credentials against theft of the database together with the server key. A compromised running server can still read credentials while unlocked. After a release or server restart, an eligible foreground request can re-unlock with a live browser grant. New runs still wait until the user opens or focuses uzi; expired grants require a password unlock. Off uses server-key encryption, like forge bot tokens. <a href="/docs/vault-threat-model">Learn more</a>.</p>
         <form className="space-y-2" onSubmit={async e => {
@@ -369,7 +436,6 @@ export function AdminSettings() {
           try {
             const resp = await api.updateSettings({ vault_reunlock_days: reunlockDays });
             const days = resp.settings.vault_reunlock_days ?? "7";
-            confirmedReunlockDays.current = days;
             setSaved(current => current ? { ...current, vault_reunlock_days: days } : current);
             setReunlockDays(days);
           } catch (err) { setReunlockError(errorMessage(err, "Failed to save browser grant lifetime")); }
@@ -405,6 +471,12 @@ export function AdminSettings() {
           }}>Save vault policy</Button>
         </div>
       </Card>
+
+      {!loading && saved && (
+        <section id="model-defaults" className="scroll-mt-6">
+          <InstanceModelDefaultsCard settings={saved} sources={sources} defaults={defaults} onSaved={applySaved} />
+        </section>
+      )}
 
       <Card id="forge-labels" className="scroll-mt-6 space-y-5">
         <div>
@@ -521,13 +593,13 @@ export function AdminSettings() {
 
       {!loading && saved && (
         <section id="run-judge" className="scroll-mt-6">
-          <JudgeSettingsCard settings={saved} sources={sources} defaults={defaults} onSaved={applyResponse} />
+          <JudgeSettingsCard settings={saved} sources={sources} defaults={defaults} onSaved={applySaved} />
         </section>
       )}
 
       {!loading && saved && (
         <section id="run-summaries" className="scroll-mt-6">
-          <SummarySettingsCard settings={saved} sources={sources} defaults={defaults} onSaved={applyResponse} />
+          <SummaryControlsCard settings={saved} sources={sources} onSaved={applySaved} />
         </section>
       )}
 
@@ -573,70 +645,43 @@ export function AdminSettings() {
             secrets={secrets}
             sources={sources}
             status={slackStatus}
-            onSaved={applyResponse}
+            onSaved={applySaved}
           />
         </section>
       )}
 
       {!loading && saved && (
         <section id="run-health" className="scroll-mt-6">
-          <HealthSettingsCard settings={saved} sources={sources} onSaved={applyResponse} />
-        </section>
-      )}
-
-      {!loading && saved && (
-        <section id="docker-allowlist" className="scroll-mt-6">
-          <DockerAllowlistCard settings={saved} sources={sources} onSaved={applyResponse} />
+          <HealthSettingsCard settings={saved} sources={sources} onSaved={applySaved} />
         </section>
       )}
 
       {!loading && saved && (
         <section id="review-bots" className="scroll-mt-6">
-          <TrustedReviewBotsCard settings={saved} sources={sources} onSaved={applyResponse} />
-        </section>
-      )}
-
-      {!loading && saved && (
-        <section id="hosted-worker-quota" className="scroll-mt-6">
-          <HostedWorkerQuotaCard settings={saved} onSaved={applyResponse} />
-        </section>
-      )}
-
-      {!loading && saved && (
-        <section id="custody-hold-limit" className="scroll-mt-6">
-          <CustodyHoldLimitCard settings={saved} onSaved={applyResponse} />
-        </section>
-      )}
-
-      {!loading && saved && (
-        <section id="ephemeral-workers" className="scroll-mt-6">
-          <EphemeralWorkersCard settings={saved} onSaved={applyResponse} />
-        </section>
-      )}
-
-      {!loading && saved && (
-        <section id="capability-scheduling" className="scroll-mt-6">
-          <CapabilitySchedulingCard settings={saved} sources={sources} onSaved={applyResponse} />
+          <TrustedReviewBotsCard settings={saved} sources={sources} onSaved={applySaved} />
         </section>
       )}
 
       {!loading && saved && (
         <section id="completion-interlock" className="scroll-mt-6">
-          <CompletionInterlockCard settings={saved} sources={sources} onSaved={applyResponse} />
+          <CompletionInterlockCard settings={saved} sources={sources} onSaved={applySaved} />
         </section>
       )}
 
       {!loading && saved && (
         <section id="github-project-sync" className="scroll-mt-6">
-          <GithubProjectSyncCard settings={saved} sources={sources} onSaved={applyResponse} />
+          <GithubProjectSyncCard settings={saved} sources={sources} onSaved={applySaved} />
         </section>
       )}
 
       {!loading && saved && (
         <section id="fetch-caps" className="scroll-mt-6">
-          <FetchCapsCard settings={saved} onSaved={applyResponse} />
+          <FetchCapsCard settings={saved} onSaved={applySaved} />
         </section>
       )}
+
+      {/* End sentinel for the section highlight: zero height, observed while the page end is in view. */}
+      <div ref={endRef} aria-hidden="true" className="h-0" />
     </AdminShell>
   );
 }

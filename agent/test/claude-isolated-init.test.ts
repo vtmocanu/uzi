@@ -14,7 +14,7 @@ const common = { cwd: "/checkout", log: nullLogger(), secretPaths: ["/worker-sec
 it("every isolated lane disables the SDK builtin plugin-authoring plugin", () => {
   const options: SdkOptions[] = [
     ...["plan", "code"].map(stage => buildClaudeCrossCheckOptions({ ...common, homeDir: "/home", oauthToken: "fixture-token", brief: stage })),
-    buildIsolatedSdkOptions({ ...common, env: buildSdkEnv("fixture-token", "/home"), fetchServer: {} as never, maxTurns: 1 }),
+    buildIsolatedSdkOptions({ ...common, env: buildSdkEnv({ kind: "oauth", token: "fixture-token" }, "/home"), fetchServer: {} as never, maxTurns: 1 }),
     ...[[], ["product:approved"]].map(names => buildJobSdkOptions({ env: {}, systemPrompt: "job", workDir: "/checkout",
       log: common.log, secretPaths: common.secretPaths, resultServer: {} as never, toolNames: [],
       ...(names.length ? { productSkills: { pluginPath: "/approved-plugin", names } } : {}),
@@ -28,7 +28,7 @@ it("every isolated lane disables the SDK builtin plugin-authoring plugin", () =>
 
 // Real offline captures with the production checker options and dummy auth, aborted at init.
 // These captures predate the structured-output request (built without outputSchema); the
-// carrier-bearing init is covered by test/fixtures/claude-structured-output-0.3.316.json.
+// carrier-bearing init is covered by test/fixtures/claude-structured-output-0.3.319.json.
 // Native CLI 2.1.287 (deployed SDK 0.3.287) and 2.1.290 (SDK 0.3.290), 2026-10-13.
 // Only surface/version fields are retained. Each version was captured before and after disabling
 // cc-plugin-plugin-authoring@builtin. The separate .probe.ts repeats the real CLI experiment.

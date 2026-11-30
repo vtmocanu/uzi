@@ -298,7 +298,7 @@ func (s *Service) appendMessages(ctx context.Context, wkr store.Worker, runID uu
 	if s.txBeginner == nil {
 		return s.appendMessagesLocked(ctx, wkr, runID, msgs, claimGen, nil)
 	}
-	child, run, tx, err := s.beginClaimMutation(ctx, wkr, runID, claimGen)
+	child, run, tx, err := s.beginClaimMutationWithUsage(ctx, wkr, runID, claimGen, true)
 	if err != nil {
 		return appendObservation{}, err
 	}
@@ -310,13 +310,22 @@ func (s *Service) appendMessages(ctx context.Context, wkr store.Worker, runID uu
 	if err != nil {
 		return obs, err
 	}
+	if (run.Kind == runkind.EvalTrial || run.Kind == runkind.EvalGrade) && run.Harness != harnessCodex {
+		if stamps := collectUsageStamps(inserted); len(stamps) > 0 {
+			if err := applyUsageStampsLocked(ctx, store.New(tx), runID, stamps); err != nil {
+				return obs, err
+			}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return obs, err
 	}
 	// Usage-tail stamps derive from the committed frames and own their transaction.
 	// The child has no transaction beginner, so they cannot nest under the run lock.
-	if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
-		return obs, err
+	if run.Kind != runkind.EvalTrial && run.Kind != runkind.EvalGrade {
+		if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
+			return obs, err
+		}
 	}
 	if s.bcast != nil {
 		now := s.now()
@@ -333,6 +342,17 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		return appendObservation{}, err
 	}
 	obs := appendObservation{resolved: true, status: run.Status, lastSeq: run.LastSeq, generation: run.ClaimGeneration}
+	if run.Kind == runkind.EvalTrial {
+		if claimGen == nil {
+			return obs, ErrMissingClaimGeneration
+		}
+		if committedMessages == nil || *claimGen != run.ClaimGeneration || run.ClaimGeneration != 1 ||
+			run.ClaimReleasedAt.Valid || run.StopKind.Valid ||
+			(run.Status != "claimed" && run.Status != "running" && run.Status != "limit_wait") {
+			return obs, ErrStaleClaim
+		}
+	}
+
 	// Generation-zero chats retain legacy supplied-mismatch compatibility. Fresh chat claims
 	// advance the generation, so honor any supplied generation throughout insertion, stale
 	// detection, high-water updates and usage attribution. Omitted chat generations remain
@@ -420,12 +440,12 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		// the usage fold all see the same normalised note, whose usage entries carry the cost
 		// resolved for this run's harness.
 		if m.Kind == KindProgressNote {
-			m.Payload = normalizeProgressNotePayload(m.Payload, run.Harness)
+			m.Payload = normalizeProgressNotePayload(m.Payload, usageCostLane(run))
 		}
 		// Issue #2686: a summary_usage payload is rebuilt the same way, from only {pass,
 		// model_usage}, so `event` and `usage` can never reach the usage tail or the web fold.
 		if m.Kind == KindSummaryUsage {
-			m.Payload = normalizeSummaryUsagePayload(m.Payload, run.Harness)
+			m.Payload = normalizeSummaryUsagePayload(m.Payload, usageCostLane(run))
 		}
 		if c.any() {
 			slog.Warn("workersvc: sanitized unstorable bytes out of a worker message",
@@ -444,6 +464,9 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 	// maxStored is the high-water mark of what ACTUALLY reached the table,
 	// including rows the insert deduplicated (rows == 0 means this (run_id, seq)
 	// was already persisted by an earlier delivery — stored is stored).
+	if err := s.clampCredentialEpochOrdinals(ctx, run, msgs); err != nil {
+		return obs, err
+	}
 	var maxStored int32
 	var insertErr error
 	inserted := make([]IncomingMessage, 0, len(msgs))
@@ -460,6 +483,8 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 			// unconditionally; a present generation gates the insert on the run still being at
 			// that generation with an unreleased claim.
 			ClaimGeneration: pgconv.Int8Ptr(effectiveClaimGen),
+			// Issue #4201: the clamped in-generation switch epoch (clampCredentialEpochOrdinals).
+			CredentialEpochOrdinal: pgconv.Int4Ptr32(m.CredentialEpochOrdinal),
 		})
 		if err != nil {
 			// The ONLY classified error on this path. See the tripwire on
@@ -545,7 +570,7 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 		// last_activity_at. A Now-summary is the worker talking about the run, not the run
 		// working, so it must not turn a stalled run healthy, show a Now line on it, or make the
 		// stall nudge flap. Any other message in the batch restores the normal bump.
-		if _, err := s.q.UpdateRunLastSeq(ctx, store.UpdateRunLastSeqParams{ID: runID, Seq: maxStored, ClaimGeneration: pgconv.Int8Ptr(effectiveClaimGen), QuietActivity: onlyUsageSideChannel(msgs)}); err != nil {
+		if _, err := s.q.UpdateRunLastSeq(ctx, store.UpdateRunLastSeqParams{ID: runID, Seq: maxStored, ClaimGeneration: pgconv.Int8Ptr(effectiveClaimGen), QuietActivity: onlyUsageSideChannel(run, msgs)}); err != nil {
 			if insertErr != nil {
 				return obs, insertErr // the insert failure is the more informative of the two
 			}
@@ -574,7 +599,39 @@ func (s *Service) appendMessagesLocked(ctx context.Context, wkr store.Worker, ru
 	// re-delivers and the fold retries. No terminal-status guard — a result frame
 	// that lands after a mid-flight cancel still folds (pre-cancel spend is real
 	// spend, Decision 4).
-	if err := s.foldRunUsage(ctx, run, msgs); err != nil {
+	//
+	// Exception, issue #4842: a cross-check Codex run also meters codex_usage_checkpoint
+	// status frames, and for it the fold input is the exact `inserted` slice (the frames
+	// this call actually persisted, re-stamped with the fenced generation because they were
+	// copied before the stamp above). A resend of an already-stored seq carries different
+	// content than the row that won ON CONFLICT DO NOTHING, so folding the resend would
+	// meter usage that no persisted frame holds and that RefoldRunUsage could never
+	// reproduce. Persisted-only input keeps the incremental fold and the refold equal.
+	// On the legacy non-transactional path, a crash between the insert and this fold now
+	// leaves that frame (including a cross-check final result) unfolded: a redelivery
+	// inserts nothing, so it folds nothing.
+	if checkpointEligible(run) {
+		for i := range inserted {
+			inserted[i].ClaimGeneration = effectiveClaimGen
+		}
+		if err := foldUsageFrames(ctx, s.q, run, inserted); err != nil {
+			return obs, err
+		}
+		// Kept for parity with foldRunUsage; a no-op for eligible (Codex) runs because
+		// foldUsageTailStamps returns early on harness codex.
+		if err := s.foldUsageTailStamps(ctx, run, msgs); err != nil {
+			return obs, err
+		}
+	} else if run.Kind == runkind.EvalTrial {
+		// A successful insert and its usage fold commit together for evals.
+		// A duplicate sequence can never replace the original frame's usage.
+		for i := range inserted {
+			inserted[i].ClaimGeneration = effectiveClaimGen
+		}
+		if err := s.foldRunUsage(ctx, run, inserted); err != nil {
+			return obs, err
+		}
+	} else if err := s.foldRunUsage(ctx, run, msgs); err != nil {
 		return obs, err
 	}
 	if committedMessages != nil {
@@ -695,8 +752,10 @@ func foldUsageFrames(ctx context.Context, q usageFoldQuerier, run store.Run, fra
 		if err := json.Unmarshal(m.Payload, &p); err != nil {
 			continue // malformed payload → skip, never fail the append
 		}
-		if p.Event != "result" || len(p.ModelUsage) == 0 {
-			continue // not a result frame, or no per-model usage to fold
+		// A result frame, or (issue #4842) a checkpoint status frame of an eligible run.
+		metered := p.Event == "result" || (m.Kind == "status" && p.Event == codexUsageCheckpointEvent && checkpointEligible(run))
+		if !metered || len(p.ModelUsage) == 0 {
+			continue // not a metered frame, or no per-model usage to fold
 		}
 		// The frame's leg index: the count of persisted `init` frames of this run
 		// before it in seq order. One indexed read per result frame — result frames
@@ -763,7 +822,7 @@ func foldUsageFrames(ctx context.Context, q usageFoldQuerier, run store.Run, fra
 			// to 'unreported' with cost 0 rather than a clamped, bogus metered dollar figure.
 			marker := resolveCostStatusMarker(mu.CostStatus)
 			emittedCostUSD, costPresent := resolveCostUSD(mu.CostUSD)
-			costStatus, costUSD := deriveUsageCost(run.Harness, marker, emittedCostUSD, costPresent)
+			costStatus, costUSD := deriveUsageCost(usageCostLane(run), marker, emittedCostUSD, costPresent)
 			if err := q.UpsertRunUsage(ctx, store.UpsertRunUsageParams{
 				RunID:               run.ID,
 				SessionID:           sessionID,
@@ -789,6 +848,9 @@ func foldUsageFrames(ctx context.Context, q usageFoldQuerier, run store.Run, fra
 				// keeps an established non-null provenance, so a straggler re-delivery never
 				// re-attributes an already-attributed leg. nil ⇒ NULL provenance (legacy frame).
 				ClaimGeneration: pgconv.Int8Ptr(m.ClaimGeneration),
+				// Issue #4201: the in-generation switch epoch of the frame. Set-once provenance
+				// in UpsertRunUsage, like claim_generation.
+				CredentialEpochOrdinal: pgconv.Int4Ptr32(m.CredentialEpochOrdinal),
 			}); err != nil {
 				return fmt.Errorf("fold run usage (run %s, model %s): %w", run.ID, model, err)
 			}
@@ -846,7 +908,24 @@ const (
 	// only for a Claude frame whose worker marker is exactly that string.
 	usageBasisPerLeg            = "per_leg"
 	usageBasisSessionCumulative = "session_cumulative"
+
+	// costLaneProviderUnpriced is the cost-derivation "harness" of a provider-bound run (PRD #4320
+	// P7). It is never stored: run_usage.harness keeps the run's real harness. deriveUsageCost and
+	// resolveProgressNoteCost resolve it to cost_status 'unreported', cost 0 whatever the worker
+	// reported, because a custom gateway's price is not Anthropic's and an SDK-computed dollar figure
+	// or a standard-table price would read as a real metered total. Tokens are kept.
+	costLaneProviderUnpriced = "claude_provider_unpriced"
 )
+
+// usageCostLane is the harness argument deriveUsageCost, resolveProgressNoteCost and the progress
+// note normalizers take for run: costLaneProviderUnpriced for a provider-bound run (keyed on
+// model_provider_key_mode, set once at create), else the run's harness unchanged.
+func usageCostLane(run store.Run) string {
+	if run.ModelProviderKeyMode.Valid {
+		return costLaneProviderUnpriced
+	}
+	return run.Harness
+}
 
 // costMarkerInvalid is the sentinel resolveCostStatusMarker returns for a costStatus that is
 // PRESENT but not a JSON string (e.g. `false`, `{}`, an array, a number). A JSON `null` is NOT
@@ -938,6 +1017,9 @@ func resolveCostUSD(raw json.RawMessage) (value float64, present bool) {
 // keeps the insert within 00226's run_usage_nonmetered_zero_check (cost_status='metered' OR
 // cost_usd=0) — only 'metered' ever carries a non-zero cost, whatever the harness.
 func deriveUsageCost(harness, marker string, emittedCostUSD float64, costPresent bool) (costStatus string, costUSD pgtype.Numeric) {
+	if harness == costLaneProviderUnpriced {
+		return costStatusUnreported, numericUSD(0)
+	}
 	if harness != harnessCodex {
 		return costStatusMetered, numericUSD(emittedCostUSD)
 	}
@@ -969,15 +1051,93 @@ func nonNegTokens(n int64) int64 {
 
 // onlyUsageSideChannel reports whether a non-empty batch holds nothing but progress_note
 // (PRD #2603) or summary_usage (issue #2686) messages: such a batch is accounting written by
-// a side-channel model call and must not count as run activity.
-func onlyUsageSideChannel(msgs []IncomingMessage) bool {
+// a side-channel model call and must not count as run activity. For a checkpoint-eligible run
+// (issue #4842) a status frame whose event is codex_usage_checkpoint is accounting too; a mixed
+// batch, or any other run, is unchanged.
+func onlyUsageSideChannel(run store.Run, msgs []IncomingMessage) bool {
 	if len(msgs) == 0 {
 		return false
 	}
+	eligible := checkpointEligible(run)
 	for _, m := range msgs {
-		if m.Kind != KindProgressNote && m.Kind != KindSummaryUsage {
-			return false
+		if m.Kind == KindProgressNote || m.Kind == KindSummaryUsage {
+			continue
 		}
+		if eligible && isUsageCheckpointFrame(m) {
+			continue
+		}
+		return false
 	}
 	return true
+}
+
+// codexUsageCheckpointEvent is the payload event of a cross-check checker's cumulative usage
+// checkpoint (issue #4842): a status frame, never a result, so the leg-boundary readers that key
+// on event "result" ignore it.
+const codexUsageCheckpointEvent = "codex_usage_checkpoint"
+
+// checkpointEligible reports whether run is one whose usage checkpoints are metered: a Codex
+// cross-check checker. Every other run keeps result-only metering.
+func checkpointEligible(run store.Run) bool {
+	return (run.Kind == runkind.CrossCheck || run.Kind == runkind.EvalGrade) && run.Harness == harnessCodex
+}
+
+// isUsageCheckpointFrame reports whether m is a status frame carrying the checkpoint event.
+func isUsageCheckpointFrame(m IncomingMessage) bool {
+	if m.Kind != "status" {
+		return false
+	}
+	var p struct {
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(m.Payload, &p); err != nil {
+		return false
+	}
+	return p.Event == codexUsageCheckpointEvent
+}
+
+// unattributedCredentialEpoch is the credential_epoch_ordinal stored for a frame whose claimed
+// epoch the server cannot vouch for (issue #4201): its usage belongs to no committed switch epoch
+// and the run view reports it in the unattributed bucket instead of guessing.
+const unattributedCredentialEpoch int32 = -1
+
+// clampCredentialEpochOrdinals rewrites each message's CredentialEpochOrdinal to what the append
+// path may store. It runs under the claim mutation's run lock, the same lock the apply holds while
+// it commits an epoch, so the ceiling it reads cannot move underneath the batch: a frame is stored
+// at its sent ordinal only when that epoch is already committed for the run's current generation,
+// otherwise -1 (permanently unattributed, with a warning). An absent ordinal stays absent, and a
+// chat run (which never switches in place) never attributes.
+func (s *Service) clampCredentialEpochOrdinals(ctx context.Context, run store.Run, msgs []IncomingMessage) error {
+	var ceiling *int32
+	for i := range msgs {
+		m := &msgs[i]
+		if m.CredentialEpochOrdinal == nil {
+			continue
+		}
+		if run.Kind == runkind.Chat {
+			m.CredentialEpochOrdinal = nil
+			continue
+		}
+		sent := *m.CredentialEpochOrdinal
+		if sent == 0 {
+			continue
+		}
+		if sent > 0 {
+			if ceiling == nil {
+				n, err := s.q.MaxCommittedCredentialEpochOrdinal(ctx, store.MaxCommittedCredentialEpochOrdinalParams{RunID: run.ID, ClaimGeneration: run.ClaimGeneration})
+				if err != nil {
+					return fmt.Errorf("max committed credential epoch ordinal: %w", err)
+				}
+				ceiling = &n
+			}
+			if sent <= *ceiling {
+				continue
+			}
+		}
+		slog.Warn("workersvc: worker message names an uncommitted credential epoch; storing it unattributed",
+			"run_id", run.ID.String(), "seq", m.Seq, "generation", run.ClaimGeneration, "sent_ordinal", sent)
+		un := unattributedCredentialEpoch
+		m.CredentialEpochOrdinal = &un
+	}
+	return nil
 }

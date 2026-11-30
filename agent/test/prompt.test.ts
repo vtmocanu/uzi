@@ -41,6 +41,7 @@ import {
   SECRET_FIXTURE_HYGIENE_APPEND,
   LEAD_GATE_SEQUENCING_APPEND,
   LEAD_FAST_CHECK_APPEND,
+  WORKER_RUNTIME_APPEND,
 } from "../src/prompt.js";
 import { isSeededOwnerPlan, SEEDED_PLAN_RULES } from "../src/seeded-plan.js";
 import { reportIncidentalIssueToolName } from "../src/findings-tools.js";
@@ -55,7 +56,7 @@ import type {
 } from "../src/protocol.js";
 
 describe("Docker scratch resume prompts", () => {
-  const note = "Docker containers and volumes from before the pause may be gone. Recreate your Docker fixtures before relying on them.";
+  const note = "Docker containers and volumes from before the pause may be gone. Recreate your Docker fixtures before relying on them. A registry login (`docker login`) made before the pause may also be gone: if a pull or build is refused for authentication, log in again.";
   const base = { branch: "b", subagentNames: ["coder"], first: true, iteration: 1 };
 
   it("omits the note for absent and false flags", () => {
@@ -1275,6 +1276,19 @@ describe("buildRevisePlanPrompt (PRD #41)", () => {
     assert.match(p, /Do NOT implement anything yet/i);
   });
 
+  it("requires a scoped validator pass on a substantive revision, final revision included", () => {
+    for (const q of [p, buildRevisePlanPrompt(feedback, "# Submitted plan\n- step one")]) {
+      assert.match(q, /map each instruction above to the plan mechanism it changes/);
+      assert.match(q, /removals and scope cuts count/);
+      assert.match(q, /allocated read-only validators in this\nturn/);
+      assert.match(q, /every caller of each function those\nmechanisms depend on/);
+      assert.match(q, /a final revision does not waive\nthis review/);
+      assert.match(q, /Only a purely editorial revision/);
+      assert.ok(q.indexOf(feedback) < q.indexOf("map each instruction"), "the rule follows the feedback");
+      assert.ok(q.indexOf("map each instruction") < q.indexOf("COMPLETE revised"), "and precedes the submit instruction");
+    }
+  });
+
   it("issue #1604 (D4): with no session, carries the submitted plan ahead of the unchanged instruction", () => {
     const prior = "# Submitted plan\n- step one";
     const q = buildRevisePlanPrompt(feedback, prior);
@@ -1320,6 +1334,127 @@ describe("lead export-slot assignment (issue #2013)", () => {
       for (const phrase of SLOT_PHRASES) assert.ok(sp.append.includes(phrase), `missing ${JSON.stringify(phrase)}`);
     });
   }
+});
+
+// Issue #4346: a run's Go build cache can grow by tens of GiB inside one long implement
+// turn, so the lead may clear its OWN cache at a settled validation-wave boundary. The
+// rule rides the runtime append (LEAD_GUARDRAIL_PREFIX), so builtin and customized leads
+// on both harnesses carry it. Phrases are asserted on whitespace-normalized text, not
+// byte-exact prose.
+describe("lead Go build-cache cleanup rule (issue #4346)", () => {
+  const flat = (s: string): string => s.replace(/\s+/g, " ");
+  const SUBAGENT_GO_CLEAN_RULE = "Never run `go clean` in any form; report Go build cache or disk pressure to the lead, who decides on cleanup.";
+  const CACHE_RULE_PHRASES = [
+    // When: settled boundary, including earlier-wave survivors, no new consumer until settled.
+    "completed validation-wave boundary",
+    "anywhere in this run",
+    "including survivors from earlier waves",
+    "A returned dispatch is not proof that its build children settled",
+    "skip and report",
+    "do not inspect other processes to manufacture proof",
+    "Launch no new cache consumer until the cleanup command settles",
+    // Condition: thresholds, unknown readings, hysteresis.
+    "at least 12 GiB",
+    "at least 75% used",
+    "unknown, not zero and not a trigger",
+    "keep the warm cache",
+    "re-arm that trigger only after a fresh reading below 70%",
+    "not an enforced cap",
+    "use successful fresh readings",
+    "a shared or independent consumer is known or suspected, skip and report",
+    "do not repeat solely because the same filesystem-pressure episode stays at or above 75%",
+    "then a later reading at or above 75%",
+    "in the run's progress notes (your status messages to the run)",
+    "Fresh cache growth to at least 12 GiB may independently trigger another attempt",
+    // Ownership.
+    "`go env GOCACHE` in the same tool environment that built the code",
+    "confirm by its canonical path that it is this run's own cache",
+    "no `GOCACHEPROG` backend",
+    "If ownership is unknown, keep the cache and say so",
+    "do not require it to sit inside HOME",
+    // Action.
+    "Run `go clean -cache` only",
+    "never `-modcache`",
+    "never a manual `rm`",
+    "never another run's paths",
+    "never reset `HOME` or `GOCACHE`",
+    "the before/after size",
+    "report a failed cleanup as failed",
+    // Validation unchanged.
+    "Never narrow a required check, drop `-race`, or waive a frozen acceptance criterion",
+    "Subagents never run `go clean`",
+  ];
+  // Issue #4741: a fresh reading and exactly one recorded disposition at every settled
+  // handoff. Each disposition is pinned together with its condition, so a token moved onto
+  // the wrong condition fails.
+  const HANDOFF_PHRASES = [
+    "at every completed validation-wave handoff that ran or will run Go builds or tests",
+    "(a milestone close, a review or rework dispatch, the step before the next wave)",
+    "when settlement, ownership (verified as under Ownership below) and a safe measurement of the resolved, verified run-owned `GOCACHE` are all established and no independent consumer is known or suspected",
+    "take a fresh reading of that cache's size and its filesystem use",
+    "a reading from an earlier handoff is never reused",
+    "Record exactly one disposition in the run's progress notes",
+    "`skipped: <reason>` when settlement or ownership is unknown, safe measurement is not possible, or an independent consumer is known or suspected",
+    "No reading is forced, and the guard above holds",
+    "`skipped: reading failed` for a failed or partial reading",
+    "`kept (below threshold)` when the cache is below 12 GiB and the filesystem below 75%",
+    "`kept (filesystem episode not re-armed)` when the filesystem is still at or above 75% in an episode with a previous cleanup attempt (successful or failed) and not re-armed (no reading below 70% since), with the cache below 12 GiB",
+    "`cleared (before → after)` or `cleanup failed` when a trigger fires",
+  ];
+  const cases = [
+    ["builtin lead, claude", undefined, { harness: "claude" }],
+    ["customized lead, claude", "custom lead prompt", { harness: "claude" }],
+    ["builtin lead, codex", undefined, { harness: "codex" }],
+    ["customized lead, codex", "custom lead prompt", { harness: "codex" }],
+    ["builtin lead, seeded", undefined, { harness: "claude", seeded: true }],
+  ] as const;
+  for (const [label, body, opts] of cases) {
+    it(`${label}: the composed system prompt carries the cache rule`, () => {
+      const append = flat(buildLeadSystemPrompt(body, opts).append);
+      for (const phrase of CACHE_RULE_PHRASES) assert.ok(append.includes(phrase), `missing ${JSON.stringify(phrase)}`);
+      for (const phrase of HANDOFF_PHRASES) assert.ok(append.includes(phrase), `missing handoff ${JSON.stringify(phrase)}`);
+      // The subagent-only prohibition is not part of the lead's composition.
+      assert.ok(!append.includes(SUBAGENT_GO_CLEAN_RULE), "lead append must not carry the subagent prohibition");
+    });
+  }
+  it("the subagent prohibition is total and rides the subagent runtime append", () => {
+    assert.ok(flat(WORKER_RUNTIME_APPEND).includes(SUBAGENT_GO_CLEAN_RULE));
+  });
+});
+
+// Self-improve: cold Go module cache. Advisory guidance carried by the lead guardrail prefix
+// and WORKER_RUNTIME_APPEND; it must never teach a prefetch step.
+describe("Go module fetch rule (cold module cache)", () => {
+  const flat = (s: string): string => s.replace(/\s+/g, " ");
+  const RULE =
+    "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+  const PHRASES = [
+    "Run no Go command just to warm the cache",
+    "report a fetch failure or timeout without skipping, weakening or claiming success for a required check",
+    "`go list -m -f '{{.Dir}}' <module>`",
+  ];
+  const check = (text: string): void => {
+    const t = flat(text);
+    assert.ok(t.includes(RULE), "carries the full rule");
+    for (const phrase of PHRASES) assert.ok(t.includes(phrase), `missing ${JSON.stringify(phrase)}`);
+    assert.ok(!t.includes("go mod download"), "must not teach a prefetch step");
+  };
+  const cases = [
+    ["builtin lead, claude", undefined, { harness: "claude" }],
+    ["customized lead, claude", "custom lead prompt", { harness: "claude" }],
+    ["builtin lead, claude guarded", undefined, { harness: "claude", guardedCommand: { unavailable: [] } }],
+    ["builtin lead, codex", undefined, { harness: "codex" }],
+    ["customized lead, codex", "custom lead prompt", { harness: "codex" }],
+    ["builtin lead, seeded", undefined, { harness: "claude", seeded: true }],
+  ] as const;
+  for (const [label, body, opts] of cases) {
+    it(`${label}: the composed system prompt carries the module fetch rule`, () => {
+      check(buildLeadSystemPrompt(body, opts).append);
+    });
+  }
+  it("WORKER_RUNTIME_APPEND carries the module fetch rule", () => {
+    check(WORKER_RUNTIME_APPEND);
+  });
 });
 
 describe("buildLeadSystemPrompt", () => {

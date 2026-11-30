@@ -16,6 +16,9 @@ carry their latest agent run, so the board doubles as a run tracker: it
 moves issues automatically as a run progresses and refreshes itself, without
 a manual reload.
 
+On a repo linked to an issue tracker, columns map to issue tracker States, not
+labels, and search matches the issue key: see [Issue trackers](./issue-trackers.md).
+
 ## Columns
 
 - **Backlog** (implicit): issues carrying none of the configured column
@@ -188,8 +191,10 @@ issue onto the board first if you need it to be findable.
 A column with more cards than its cap renders only the cap; the rest sit
 behind a **`Show N more · N left`** button at the bottom of the column.
 Each click reveals one more page (up to 50) of cards; the column grows to
-fit and the whole page scrolls, rather than the column scrolling inside a
-fixed box. **Collapse** puts it back to the cap. The cap applies to every column, including **Closed**.
+fit rather than scrolling inside a fixed box of its own. On a wide screen
+the board fills the window below the toolbar and scrolls in its own area,
+with every column's header pinned at the top; on a narrow screen the whole page
+scrolls. **Collapse** puts it back to the cap. The cap applies to every column, including **Closed**.
 Past a couple of pages of hidden remainder, a nudge suggests searching
 instead of paging through everything (the **Show more** button stays, so
 you can still page if you prefer).
@@ -213,7 +218,15 @@ Planned, Later) rather than a hardcoded column, so a backlog placement is
 never lost. A manual drag always wins — move a card by hand after a run has
 started and automation leaves it alone from then on. Moves are best-effort
 against the forge: one that fails (e.g. GitLab briefly unreachable) is
-retried in the background for up to 30 minutes, without blocking the run.
+retried in the background, without blocking the run, every 30 seconds for the
+first 30 minutes and then every 10 minutes (batch-limited, oldest first).
+Retries stop once the move has been pending for 24 hours, so a forge that
+recovers late in that window may not be reached before the give-up; move the
+card by hand then (admin health's `board.drift` counts such moves until
+48 hours after the move first failed). Whenever an older run's move is
+attempted (immediately or on a retry) and a newer run for the same issue
+already exists, the move is skipped and its marker cleared, so it does not
+move the newer run's card; a newer run created during that attempt is not seen.
 
 Closing a completed run's merge request without merging it is treated as
 "rework needed": on the next poll its card moves from **Human Review** back
@@ -306,8 +319,58 @@ than merging into one, so the banner always names the actual action owed.
 
 Click a card's title to open it in-app: full description, its column and
 labels, and its complete run history (start time, duration, worker, MR
-link). **Start run** is available there too. GitLab stays one click away via
-the small icon next to the card's issue number.
+link). **Start run** and **Options** are available there too. GitLab stays
+one click away via the small icon next to the card's issue number.
+
+## Starting a run with options
+
+**Start run** is one click: the run uses your Settings for everything. Next
+to it, on a card and on the issue page, **Options** opens the Run options
+dialog for that one run:
+
+- **Harness**, shown only when both Claude and Codex are usable for you.
+  Changing it puts **Model** back on Default, since the two harnesses have
+  different models.
+- **Anthropic token**, hidden when the run will start on Codex.
+- **Model**: the harness's curated models, plus a custom model ID on Claude.
+  A custom ID must be a single word; a Codex model is refused on Claude.
+- **Reasoning effort**: `low` to `max`.
+
+The **Default** options name their source, for example
+**Default · opus (lead template)**. A model, effort or Anthropic token left on
+Default is resolved when a worker picks the run up. The harness, a Codex
+credential and a pinned token are not: they are fixed when the run is created.
+A model or effort you choose is frozen on the run:
+requeues and resumes keep it (see [Worker model](./worker-model.md#a-model-chosen-when-starting-a-run)
+and [Reasoning effort](./worker-effort.md#a-run-level-effort)). If uzi refuses
+the choice, for example a model the resolved harness cannot run, the reason
+shows in the dialog and your choices stay so you can change one and start
+again. Wait-on-limit and MR rework are not in the dialog; set them on the run
+page after it starts.
+
+### The "If started now" preview
+
+Before you start, uzi shows what a start would use. It is read-only: the
+server predicts the harness, model, effort and token, with their sources where
+known, and the preview never disables **Start run**.
+
+- **Board card.** Under **Start run**, a quiet line reads **If started now:
+  harness · model · effort**. It is closed by default; open it to see each
+  value with its source, the token, and a **Models** link to
+  **Settings → Models**, where the model and effort are set (see
+  [Worker model](./worker-model.md)).
+- **Issue page.** The same list under **If it started now**, open by default.
+- **Run options dialog.** The same list, following the harness, token, model
+  and effort you pick as you pick them.
+- **Chat.** The start card shows a static line; see [Chat](./chat.md).
+
+When the harness is chosen by the server at create (the automatic default),
+the preview shows **Chosen when started** with the server's reason, and one
+line per harness it might pick. When any value is resolved at claim, the open
+list on the board card and the issue page notes that it is a prediction:
+claim-time settings are resolved when a worker picks the run up. While loading
+it shows **Resolving…**; if it cannot be fetched it shows **Preview
+unavailable; Start will validate your choices.** and Start still works.
 
 ## Staying in sync
 
@@ -318,6 +381,33 @@ seconds while the tab is visible), so run-driven moves and badges show up
 without a manual **Refresh** — a brief toast ("#42 → Human Review")
 announces each one. **Refresh** still triggers an immediate full sync if you
 don't want to wait.
+
+### First import after enabling a repo
+
+Turning a repo on (the web **Enable** button, `PUT /api/repos/<id>`, or
+`uzi server setup`) returns as soon as the enable is saved. The guardrail
+checks and the creation of the column labels still run before it returns, and
+a failure there refuses the enable. The first import of the repo's issues does
+not: uzi's background poller runs it right after a web or API enable (after
+`uzi server setup`, on the poller's next pass), so a large repo no longer
+holds the request open. Until it finishes, the board shows a banner and keeps
+showing any cards it already has:
+
+- **Waiting to import issues**: the import is queued.
+- **Importing issues…**: the poller is fetching the issues now.
+- **Issue import failed; retrying on the next poll**: the fetch failed (for
+  example a timeout or a forge error). The poller retries on its next pass, so
+  there is nothing to click.
+
+The banner goes away once the import succeeds, including for a repo with no
+issues. A repo turned on by an older release shows no banner until it is
+enabled again. If the server
+restarts mid-import, the poller picks it up again on its first pass. One pass
+is bounded by the poller's time budget, so a repo too large to import within
+it keeps showing the failed banner and retrying. The board's **Refresh**
+button and the first read of a board with no columns still sync inside their
+own request, and neither changes the banner: it updates on the poller's next
+pass.
 
 One exception, and it looks like a bug if you do not know about it. Issues
 without the `uzi` label are synced **open-only**, so closing one on the forge
@@ -338,7 +428,8 @@ set is always included and can't be unticked, since a runnable card should
 never be one toggle away from disappearing.
 
 A runnable card — `uzi`-labeled or bot-assigned — offers **Start run**
-directly. A card shown only because **Show all other issues** is on — one
+directly. When a runnable card cannot start, its reason shows as visible text
+on the card, not only in a tooltip. A card shown only because **Show all other issues** is on — one
 that's neither labeled `uzi` nor assigned to the bot — is drawn with a
 **dashed border** and offers **Promote to `uzi`** instead: one click adds
 the configured label on the forge, and the card becomes an ordinary, runnable

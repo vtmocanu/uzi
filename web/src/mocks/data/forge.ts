@@ -1,6 +1,7 @@
 import type {
   ForgeConnection,
   GuardrailOverrideMeta,
+  PrivilegeReport,
   Repo,
 } from "../../lib/api";
 import { daysAgo, minsAgo } from "./time";
@@ -30,6 +31,52 @@ export const mockConnection: ForgeConnection = {
     ],
   },
 };
+
+// #4817: privilege-report overrides for the forge token banner scenarios. Returns null
+// for an unknown scenario (including the default, ""), so the demo is unchanged.
+export function forgeTokenScenario(scenario: string, nowMs: number): PrivilegeReport | null {
+  const day = 24 * 3600 * 1000;
+  const checked_at = new Date(nowMs).toISOString();
+  switch (scenario) {
+    case "forge-token-expired":
+      return {
+        checked_at,
+        status: "violations",
+        token: {
+          scopes: ["repo"],
+          active: false,
+          expires_at: new Date(nowMs - day).toISOString(),
+          violations: ["token is not active", "token has expired"],
+          warnings: [],
+        },
+        repos: [],
+      };
+    case "forge-token-expiring": {
+      const expires = new Date(nowMs + 3 * day).toISOString();
+      return {
+        checked_at,
+        status: "warnings",
+        token: {
+          scopes: ["repo"],
+          active: true,
+          expires_at: expires,
+          violations: [],
+          warnings: [`token expires within 14 days (on ${expires.slice(0, 10)})`],
+        },
+        repos: [],
+      };
+    }
+    case "forge-token-unverified":
+      return {
+        checked_at,
+        status: "error",
+        token: { scopes: [], active: false, violations: [], warnings: [] },
+        repos: [],
+      };
+    default:
+      return null;
+  }
+}
 
 export const mockForgeConfig = {
   allowed_base_urls: ["https://gitlab.example.com"],
@@ -84,6 +131,7 @@ export const mockRepos: Repo[] = [
     repo_devbox_opt_in: true,
     // The uzi repo dogfoods self-improve (PRD #686), so the fold capability is on.
     repo_fold_improve_uzi_backlog: true,
+    env_var_count: 0,
     // PRD #2170 M3: owner guidance for the code cross-checker, so the Code
     // cross-check panel opens with text and a byte count under VITE_UZI_MOCK=1.
     // The checker's CLAUDE.md consent stays off: it is separate from the lead's.
@@ -119,6 +167,7 @@ export const mockRepos: Repo[] = [
     repo_claudemd_enabled: false,
     repo_devbox_opt_in: false,
     repo_fold_improve_uzi_backlog: false,
+    env_var_count: 0,
     pipeline: {
       status: "success",
       web_url: "https://gitlab.example.com/myorg/atlas-api/-/pipelines/3311",
@@ -153,6 +202,7 @@ export const mockRepos: Repo[] = [
     repo_claudemd_enabled: false,
     repo_devbox_opt_in: false,
     repo_fold_improve_uzi_backlog: false,
+    env_var_count: 0,
     pipeline: null,
     guardrail_override: null,
     guardrail_blocked: true,
@@ -173,6 +223,7 @@ export const mockRepos: Repo[] = [
     repo_claudemd_enabled: false,
     repo_devbox_opt_in: false,
     repo_fold_improve_uzi_backlog: false,
+    env_var_count: 0,
     pipeline: null,
     guardrail_override: null,
     guardrail_blocked: false,
@@ -206,6 +257,7 @@ export const mockRepos: Repo[] = [
     repo_claudemd_enabled: false,
     repo_devbox_opt_in: false,
     repo_fold_improve_uzi_backlog: false,
+    env_var_count: 0,
     pipeline: null,
     guardrail_override: null,
     guardrail_blocked: true,
@@ -232,6 +284,7 @@ export const mockRepos: Repo[] = [
     repo_claudemd_enabled: false,
     repo_devbox_opt_in: false,
     repo_fold_improve_uzi_backlog: false,
+    env_var_count: 0,
     pipeline: null,
     guardrail_override: null,
     guardrail_blocked: true,

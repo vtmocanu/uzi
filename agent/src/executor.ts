@@ -1,10 +1,13 @@
+import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js";
 import { execFile } from "node:child_process";
 import type { InterruptedCalls, InterruptedSnapshot } from "./interrupted-calls.js";
+import type { PhaseSettings, PhaseSwitchCause } from "./phase-switch-unverified.js";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import { watch } from "node:fs";
 import path from "node:path";
 import type { Logger } from "./log.js";
+import type { SecretSet } from "./redact.js";
 import type { CapturedMemoryContext } from "./codex/broker.js";
 import type { ExecutorSealResult, ExecutorTerminalSeal } from "./codex/executor-lifetime.js";
 import type { UsageSink } from "./usage-recorder.js";
@@ -30,6 +33,8 @@ import type {
   Proposal,
   ReviewCommentsSnapshot,
   RunKind,
+  ClaimProviderBinding,
+  ClaimRunEnvVar,
 } from "./protocol.js";
 import type { AnswerVerdict, PauseMode, PlanVerdict } from "./steering.js";
 import { normalizeVerifiedSha, type PrSummaryClaim } from "./signals.js";
@@ -134,7 +139,21 @@ export interface EmittedMessage {
   agentInstance?: string;
   agentLabel?: string;
   payload: Record<string, unknown>;
+  /** Issue #4201: the credential epoch this frame belongs to. Copied to the wire only when > 0
+   *  (the base epoch is the absent field), so an older api never receives it. */
+  credentialEpochOrdinal?: number;
+  /** Issue #4842: worker-internal, never on the wire and never journaled to the outbox. Marks a frame
+   *  whose delivery failure must not trip the MessageBatcher's breaker or change a run's verdict.
+   *  Worker-internal; intended to be set only by the cross-check runner for usage checkpoints; absent
+   *  for every other frame. */
+  optional?: true;
 }
+
+/** Issue #4201: where an executor reached the in-place credential switch hook from. */
+export type InPlaceSwitchSite =
+  | "gate_resumed" | "plan_turn" | "plan_gate" | "plan_gate_exhausted" | "plan_source"
+  | "plan_gate_revision" | "implement_ready" | "question_reentry" | "ask_user"
+  | "follow_up" | "implement_turn" | "retained" | "escaped";
 
 /**
  * PRD #1497 M2: the outcome of a capture-first wall park ({@link RunContext.parkForWall}). See that
@@ -164,6 +183,21 @@ export type SecretRemediationDecision =
   | { action: "remediate"; followUp: string }
   | { action: "fail" };
 
+/**
+ * Issue #4313: thrown by `RunContext.secretRemediationGate` when a cancel, claim fence, terminal
+ * lifecycle fence, graceful worker shutdown or disk stop stopped the gate before it reached a decision.
+ * It is not a decision: none is returned, no attempt is spent and nothing is emitted. State the gate already
+ * wrote before the stop (restriction and scan records, in-memory known/everKnown/withholdPaths) and any
+ * negative knowledge it records on stopping (a latched trusted finding set) remain. The executor
+ * routes the control that caused it (terminal, cancel, disk park, or a cancel when none is visible).
+ */
+export class SecretRemediationStoppedError extends Error {
+  constructor() {
+    super("secret remediation gate stopped before a decision");
+    this.name = "SecretRemediationStoppedError";
+  }
+}
+
 /** Marks only the exhausted revision's owner-event wait, excluding recovery work. */
 export type PlanRevisionOwnerWaitObserver = (waiting: boolean) => void;
 
@@ -178,6 +212,8 @@ export type PlanRevisionRetryOutcome = "wall" | void;
  * compatible. The runner populates them from the claim.
  */
 export interface RunContext {
+  /** Eval only. Wait within the current claim, then retry the same provider turn. */
+  waitForEvalLimit?: (error: LimitReachedError) => Promise<void>;
   semanticPlanning?: import("./semantic-plan.js").SemanticPlanning;
   /** Called after harness-specific home preparation, before any model invocation. */
   prepareCIEvidence?: () => Promise<import("./ci-evidence.js").PreparedCIEvidence>;
@@ -193,6 +229,11 @@ export interface RunContext {
    *  pre-plan JS-deps install, and is inherited by Bash, subagents and the guarded command lane.
    *  Absent when the runner could not prepare one (launch proceeds without GOTMPDIR). */
   managedGoWorkDir?: string;
+  /** Issue #4420, Claude run flight only (the runner sets it; Codex never does): the run-owned
+   *  scratch leaf `<scratch root>/run-<runId>`. It becomes TMPDIR for the lead CLI, the provisioning
+   *  subprocess and the pre-plan JS-deps install, and is inherited by Bash and subagents. Absent when
+   *  the runner could not prepare one (launch proceeds with the shared runner TMPDIR). */
+  runTmpdir?: string;
   /** PRD #3244: the claim's single lead-config reporter, constructed by the runner only. Executors
    *  call `enterPhase` before a lead turn; absent for stub/test executors and non-lead lanes. */
   leadConfig?: import("./lead-config-report.js").LeadConfigReporter;
@@ -228,6 +269,8 @@ export interface RunContext {
   kind?: RunKind;
   /** The worked issue for an issue run; null for a ci_fix run (no issue). */
   issueIid: number | null;
+  /** PRD 4173: the linked issue's key (ClaimResponse.issue_key); absent on an unlinked run. */
+  issueKey?: string;
   issueTitle: string;
   issueDescription: string;
   /** PRD #381: the bounded, bot/system-filtered snapshot of the issue's human
@@ -289,8 +332,24 @@ export interface RunContext {
    *  redactor is built from. The Codex executor applies it to projected tool text BEFORE bounding,
    *  so a claim secret straddling the cut cannot leave an unredacted prefix. Absent ⇒ identity. */
   redactText?: (s: string) => string;
-  /** Anthropic subscription OAuth token (CLAUDE_CODE_OAUTH_TOKEN) for the SDK. */
+  /** Anthropic subscription OAuth token (CLAUDE_CODE_OAUTH_TOKEN) for the SDK. Empty on a provider run. */
   oauthToken?: string;
+  /** PRD #4320 module 5/6: the decoded provider binding of a provider-bound run (exclusive with
+   *  `oauthToken`). Every Claude spawn of the run builds its env from it, never from an OAuth token. */
+  provider?: ClaimProviderBinding;
+  /** PRD #4416 M2: the run's user environment variables (decoded claim `run_env`). The runner sets it
+   *  only for a lead-lane run (run-env-lane.ts, the mirror of the api's LeadLane: kinds issue, ci_fix,
+   *  prompt, self_improve, mr_rework, task, no review target, not egress-bound) and only the lead
+   *  lane's env builders read it. */
+  runEnv?: ClaimRunEnvVar[];
+  /** The variables of `runEnv` the executor's env builder injects: a variable dropped for its name, a
+   *  protected key or a tool-profile collision is absent. The executor sets it once per executor run, after tool
+   *  provisioning and before any prompt or env build, from the same pre-fold keys and predicate the builder
+   *  folds with (runEnvInjectedSet), and hands the same set to the builder, which folds exactly it. Every prompt that lists the run's variables reads this list, never `runEnv`. */
+  injectedRunEnv?: ClaimRunEnvVar[];
+  /** Issue #4201: the run's current Anthropic credential, an immutable `{token, ordinal}` snapshot
+   *  that an in-place switch advances. Absent on stubs, which keep reading `oauthToken`. */
+  credential?: () => Readonly<{ token: string; ordinal: number }>;
   /** PRD #362 M3c: the model the inline run-summary generator runs on, resolved
    *  user-value-wins from users.summary_model over the instance summary_model at
    *  issue-run claim assembly. Absent ⇒ the generator uses the SDK/account default
@@ -333,7 +392,7 @@ export interface RunContext {
   capturedMemory?(): CapturedMemoryContext | undefined;
   /** Issue #2471: the run's redaction secrets, present with `capturedMemory`; the guarded Claude
    *  command lane redacts its inline output windows against them. Never sent to the model. */
-  guardedCommandSecrets?: readonly string[];
+  guardedCommandSecrets?: readonly string[] | SecretSet;
   /** Issue #2471: register a listener told, with the runner's own stop, when the worker memory
    *  runtime invalidates this flight's memory authority mid-run. Present with `capturedMemory`.
    *  Returns the unsubscribe. Not fired by epoch renewal, non-running reports or preservation. */
@@ -513,6 +572,14 @@ export interface RunContext {
     onPlanPersisted?: (planMd: string) => Promise<void>,
     settles?: number,
     semanticSubmission?: import("./semantic-plan.js").SemanticSubmission,
+    /**
+     * Issue #4806: release of the credential-switch defer window the executor opened for a human revision
+     * (openCredentialSwitchDefer). The runner calls it on each presentation, as soon as the revised gate is
+     * confirmed published and its revise settled, before the verdict wait. It is idempotent and releases the
+     * window only once; the executor also releases it
+     * in a finally, so a gate exit that never reaches the wait cannot leak the window.
+     */
+    releaseSwitchDefer?: () => void,
   ): Promise<PlanVerdict>;
   /**
    * Issue #1604 (D3): a resumed, unapproved claim with a persisted plan calls this before it
@@ -650,6 +717,17 @@ export interface RunContext {
    * or the authority of the done/checkpoint/finalize guards.
    */
   secretRemediationGate?(options?: { unpublishedOnly: true }): Promise<SecretRemediationDecision>;
+  /**
+   * Issue #4258: the advisory, NON-TERMINAL mid-run secret remediation consumer. The executor calls it
+   * at an admitted work-turn boundary (never at the done point, never on an interactive run, and
+   * only when no interruption and no system text such as a clarification answer, completion rework,
+   * code repair or resume-preflight remediation owns the turn; otherwise the trigger stays pending). The runner re-validates everything
+   * from scratch (a pending content-free trigger recorded by the mid-turn checkpoint scan is only a
+   * hint) and returns ONLY `proceed` or `remediate` (with a mid-run rewrite follow-up); it never
+   * returns `fail`. It never changes the authority of the done, checkpoint or finalize guards, which
+   * keep holding publication while a flagged commit is reachable. Absent is treated as `proceed`.
+   */
+  midRunSecretRemediation?(): Promise<SecretRemediationDecision>;
   /** Advisory code gate at a finalizing done exit; permits one repair pass. `repairAvailable: false` means no
    *  implementation iteration remains: the gate must not start a repair (findings stay unreported) and never
    *  extends the iteration budget. Absent is treated as available. */
@@ -785,10 +863,18 @@ export interface RunContext {
    *     a later NORMAL completion cleans up as usual. This is the fall-through the PRD requires
    *     (D3/D14), exactly like a declined `now` pause continues rather than parks.
    *
+   * A third outcome exists only when the api serves the in-place apply route (issue #4201):
+   *   - `"applied"` — the new token was applied server-side and published to `credential()`; the
+   *     caller continues in place exactly as for `"gave_up"` (same worker, generation, cwd and session
+   *     id) but must rebind its token copies first and read `ctx.signal` afresh. `opts` carries the
+   *     site and whether the executor's guarded lane is settled (the proof's executor-side half).
+   *
    * Absent on the stub/test executors ⇒ the loop/waiters re-throw the CredentialSwitchSignal to the
    * runner's outer catch, byte-identical to the pre-fix behaviour.
    */
-  attemptCredentialSwitch?(): Promise<"released" | "gave_up">;
+  attemptCredentialSwitch?(opts?: { site: InPlaceSwitchSite; laneSettled: boolean; signal?: unknown }): Promise<"released" | "gave_up" | "applied">;
+  /** Codex-only settled-boundary coordinator; only confirmed continuations return. */
+  attemptCodexCredentialSwitch?(opts: { site: InPlaceSwitchSite; laneSettled: boolean }): Promise<"continued_A" | "resumed_B" | "fresh_B">;
   /**
    * PRD #1247 M5b (MAJOR-6): run `fn` with credential-switch trips DEFERRED — a matching switch
    * signal is held (not tripped, the turn not aborted) for the duration, then honored at the next
@@ -801,6 +887,12 @@ export interface RunContext {
    * the stub/test executors ⇒ `fn` runs undeferred.
    */
   deferCredentialSwitch?<T>(fn: () => Promise<T>): Promise<T>;
+  /**
+   * Issue #4806: open a credential-switch defer window that outlives one call, for a human revision that
+   * spans its planning turn AND the revised gate's publication. Returns an idempotent `release` that closes
+   * the window exactly once. deferCredentialSwitch is this handle scoped to one function.
+   */
+  openCredentialSwitchDefer?(): { release: () => void };
   /**
    * PRD #517 M3: park an INTERACTIVE task run after a clean `signal_done`, waiting for the
    * next follow-up. The runner's implementation (a) reports `awaiting_followup` and verifies
@@ -1003,6 +1095,11 @@ export interface ExecutorResult {
    *  the trip used (REASON_WALL). NOT gated on run kind (all six timed kinds park at the wall) or on
    *  harness (both Claude and Codex). Absent on every normal completion. StubExecutor never sets it. */
   walled?: { reason: string };
+  /** PRD #3252 D8 (m4): phase verification failed before prompt release or a later init contradicted
+   *  the admitted pair (a request may already have been admitted). The runner reads it in phasePublish to SKIP
+   *  finalization and enter the phase-switch worker hold (no push, no PR, no terminal report).
+   *  Codex also returns this for an unverified cold same-thread implementation handoff. */
+  phaseSwitchHeld?: { cause: PhaseSwitchCause; requested: PhaseSettings; observed: PhaseSettings; phase: "plan" | "implement" };
   /** Disposition for every iteration sink outcome. The runner must skip finalization for either. */
   iterationParked?: { outcome: IterationParkOutcome };
   /** PRD #1247 M5b (data-integrity fix): set when a held-state credential switch RELEASED the claim
@@ -1038,12 +1135,39 @@ export class PlanRevisionReplacedError extends Error {
   }
 }
 
+/** A proven exact-thread rollout in the credential-free local session store. */
+export type UsableSavedRollout = { kind: "usable"; sessionId: string } | { kind: "failed"; reason?: string };
+
+/**
+ * Executor-owned A half of a credential switch. Runner must already hold model
+ * execution at a settled boundary and confirm the operation before reopenA.
+ * Runner owns external drains, server fences and atomic batcher/claim publication.
+ */
+export interface CodexSuspendedEpoch {
+  /** Complete captured A's installer/credential boundary before read-only preflight.
+   * remainingMs is computed by the caller using its SwitchBounds monotonic clock.
+   */
+  reconcileA(bounds: import("./codex-switch-coordinator.js").SwitchBounds, remainingMs: number): Promise<import("./codex/safety.js").ReconcileOutcome>;
+  persistRollout(bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<UsableSavedRollout>;
+  reopenA(bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<void>;
+  teardown(bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<boolean>;
+  publishB(bundle: Readonly<import("./codex-switch-coordinator.js").CodexSwitchBundle>, bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<void>;
+  restartAndResume(sessionId: string, bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<import("./codex-switch-coordinator.js").CodexRestartResult>;
+  startFreshLineage(bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<void>;
+  finishB(bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<void>;
+}
+
 /**
  * The unit M3 replaces with the Claude Agent SDK. Keeping it behind this
  * interface is what lets M2 exercise the full state machine (claim → worktree →
  * work → report) with no AI in the loop.
  */
 export interface Executor {
+  /** Compose external Codex summaries with this executor's authority and cleanup owner. */
+  bindCodexSummaryFactory?(build: CodexAdviceHarnessFactory): CodexAdviceHarnessFactory;
+  /** Strict credential-free save of the current live leg; does not stop or switch it. */
+  saveUsableRollout?(): Promise<UsableSavedRollout>;
+  suspendCodexEpoch?(bounds: import("./codex-switch-coordinator.js").SwitchBounds): Promise<CodexSuspendedEpoch>;
   run(ctx: RunContext): Promise<ExecutorResult>;
   /** Close summary admission synchronously, then abort/join within the remaining sink deadline. */
   closeAndSettlePlanSummary?(deadlineMs?: number): Promise<void>;
@@ -1107,6 +1231,12 @@ export interface Executor {
    */
   joinOwnedOperations?(): Promise<void>;
   /**
+   * Issue #4201: the executor's half of the in-place switch's quiescence proof for an executor that
+   * has already unwound (the runner's escaped-signal arm cannot ask a live executor). False when a
+   * guarded-lane quiesce failed or the lane is poisoned; absent means proven. Reads only.
+   */
+  laneSettlementProven?(): boolean;
+  /**
    * issue #1830: drop the run's rebuildable HOME caches IN PLACE (run-caches.ts dropRunCaches), for
    * a run the hard disk layer cannot park (it waits at a gate, or is finalizing). Kills no process
    * and aborts nothing: the executor leaves out any subtree a still-running step needs (the
@@ -1129,7 +1259,7 @@ export interface Executor {
   /** Issue #1604: true when run() awaits a resumed claim's pending gate inputs
    * (ctx.takeResumedGateEvent) and may RE-PRESENT its persisted unapproved plan at the gate
    * (resume_phase "awaiting_approval"). The runner then lets the re-presented gate keep epoch 0.
-   * Absent (Codex, stub) ⇒ the executor always gates a plan no human has seen on a resumed claim,
+   * Absent (stub) ⇒ the executor always gates a plan no human has seen on a resumed claim,
    * so the runner bumps the epoch at its first gate. Either way the runner's gatePlan reads the
    * replayed backlog before it reports awaiting_approval. */
   readonly resumesAtGate?: boolean;

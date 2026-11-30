@@ -17,6 +17,7 @@
 // model must never take instructions from (Decision 10).
 
 import os from "node:os";
+import { decodeProviderBinding, PROVIDER_LANE_UNSUPPORTED, ProviderLaneUnsupportedError } from "./provider-binding.js";
 import { diagramEvent, type DiagramParserReason, type DiagramReason } from "./diagram-diagnostic.js";
 
 import { fenceNonce } from "./prompt.js";
@@ -24,13 +25,13 @@ import { defaultQueryFn } from "./sdk-messages.js";
 import { ModelPassCredentialError, runReadOnlyModelPass, type ModelPassCredentialReason, type ReadOnlyModelPassOpts } from "./model-pass.js";
 import { extractJsonObject } from "./judge-runner.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
-import { selectCodexBinding } from "./codex/select.js"; // the pure, fail-closed claim-shape discriminator, NOT a Codex class construction
+import { selectCodexExecutionAuthority } from "./codex/select.js"; // the pure, fail-closed claim-shape discriminator, NOT a Codex class construction
 import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js"; // type-only: the injected seam, never constructed here
 import { CODEX_PR_DESCRIPTION_MODEL } from "./codex/pr-description-model.js"; // leaf value import (no runtime dep on codex-executor)
 import { CODEX_SUMMARY_EFFORT, DEFAULT_CODEX_SUMMARY_MODEL } from "./codex/summary-model.js"; // leaf value import
 import { isCodexRoleModel } from "./codex/render.js";
 import type { DeliveryContext } from "./pr-description-context.js";
-import type { PrDescriptionDiagram } from "./protocol.js";
+import type { ClaimProviderBinding, PrDescriptionDiagram } from "./protocol.js";
 import type { AdviceUsageSnapshot } from "./harness.js";
 
 /** Why a Codex intent or plan summary was skipped because the run's Codex credential could not be
@@ -41,6 +42,7 @@ export type SummarySkipReason = ModelPassCredentialReason;
 export type SummaryPassName = "intent" | "plan" | "pr_description";
 import { isValidModel } from "./models.js";
 import { errMessage } from "./util.js";
+import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import { summaryModelTimeoutMs } from "./config.js";
 import type { Logger } from "./log.js";
 
@@ -92,13 +94,22 @@ export interface PlanSummaryResult {
   deltas: Delta[];
 }
 
+/** The plan summary with every free-text field passed through the run's redactor (absent means identity). */
+export function redactPlanSummary(result: PlanSummaryResult, redactText: ((s: string) => string) | undefined): PlanSummaryResult {
+  if (!redactText) return result;
+  return { summary: redactText(result.summary), deltas: result.deltas.map((d) => ({ kind: d.kind, text: redactText(d.text) })) };
+}
+
 /** Common inputs to a summary turn. `prdText` is the resolved PRD body (M3b) or null
  *  when the run has no linked PRD — the summary then works from title + body alone. */
 export interface IntentSummaryInput {
   /** Claim shape selects Codex when present and valid; malformed Codex fails closed.
    *  With no Codex block, the legacy token/model inputs below are used unchanged. */
-  claim?: { readonly run_id: string; readonly claim_generation?: number; readonly secrets: { readonly codex?: unknown } };
+  claim?: { readonly run_id: string; readonly claim_generation?: number; readonly secrets: { readonly codex?: unknown; readonly provider?: ClaimProviderBinding; readonly anthropic_oauth_token?: string } };
   token: string;
+  /** PRD #4320: the provider binding of a provider-bound run; the pass then runs under it (not `token`) and
+   *  its model resolves through the bound map, so an unmapped summary model skips the pass. */
+  provider?: ClaimProviderBinding;
   /** The resolved summary model. Claude lane: used as is. Codex lane (#3248): used when it is a
    *  Codex role model, else the built-in fallback (an older server sends the Claude value). */
   model: string;
@@ -145,7 +156,7 @@ export interface DeliverySummaryClaimView {
   readonly claim_generation?: number;
   /** The resolved Claude summary model (PRD #362); unused on a Codex claim. */
   readonly summary_model?: string | null;
-  readonly secrets: { readonly anthropic_oauth_token?: string; readonly codex?: unknown };
+  readonly secrets: { readonly anthropic_oauth_token?: string; readonly codex?: unknown; readonly provider?: ClaimProviderBinding };
 }
 
 export interface DeliverySummaryInput {
@@ -286,6 +297,7 @@ export class SummaryRunner {
       "Codex claim but no Codex advice-harness factory is wired": "missing_factory",
       "the claim carries no Anthropic token": "missing_credential",
       "the model pass failed": "pass_failed",
+      [PROVIDER_LANE_UNSUPPORTED]: "pass_failed",
       "unparseable output": "unparseable",
       "the output had no usable summary": "missing_summary",
     } as const satisfies Record<string, DiagramReason>;
@@ -300,10 +312,11 @@ export class SummaryRunner {
     };
     const timeoutMs = Math.min(this.modelTimeoutMs, input.deadlineMs - this.now());
     if (!(timeoutMs > 0)) return fail("the publication's summary deadline is spent");
-    let harness: Pick<ReadOnlyModelPassOpts, "token" | "model" | "codex"> | null;
+    let harness: Pick<ReadOnlyModelPassOpts, "token" | "provider" | "model" | "codex"> | null;
     try {
       harness = this.deliveryHarness(input.claim, fail, input.claimGeneration);
     } catch (err) {
+      if (err instanceof ProviderLaneUnsupportedError) return fail(PROVIDER_LANE_UNSUPPORTED);
       return fail("the claim's codex block is invalid", err);
     }
     if (harness === null) return null;
@@ -350,8 +363,8 @@ export class SummaryRunner {
     claim: DeliverySummaryClaimView,
     fail: (reason: "Codex claim but no Codex advice-harness factory is wired" | "the claim carries no Anthropic token") => null,
     claimGeneration?: number,
-  ): Pick<ReadOnlyModelPassOpts, "token" | "model" | "codex"> | null {
-    const selection = selectCodexBinding({ codex: claim.secrets.codex });
+  ): Pick<ReadOnlyModelPassOpts, "token" | "provider" | "model" | "codex"> | null {
+    const selection = selectCodexExecutionAuthority(claim.secrets);
     if (selection.kind === "codex") {
       if (!this.codexAdviceHarnessFactory) return fail("Codex claim but no Codex advice-harness factory is wired");
       return {
@@ -360,8 +373,11 @@ export class SummaryRunner {
       };
     }
     const token = claim.secrets.anthropic_oauth_token?.trim();
-    if (!token) return fail("the claim carries no Anthropic token");
     const model = claim.summary_model?.trim() ?? "";
+    // PRD #4320: a provider-bound claim runs the pass under its binding; the fixed "haiku" default (or the
+    // claim's summary model) resolves through the bound map in the pass, and an unmapped one skips the pass.
+    if (claim.secrets.provider) return { provider: claim.secrets.provider, model: isValidModel(model) ? model : DEFAULT_DELIVERY_SUMMARY_MODEL };
+    if (!token) return fail("the claim carries no Anthropic token");
     return { token, model: isValidModel(model) ? model : DEFAULT_DELIVERY_SUMMARY_MODEL };
   }
 
@@ -398,16 +414,19 @@ export class SummaryRunner {
       this.log.warn("plan summary generation failed", { error: errMessage(err) });
       return null;
     }
-    return this.parsePlanSummary(text);
+    const provider = input.claim ? input.claim.secrets.provider : input.provider;
+    return this.parsePlanSummary(text, provider?.credential);
   }
 
   /** Parse + defensively coerce the plan turn's JSON. Never throws: a parse failure or a
    *  missing/blank `summary` returns null (the summary is the load-bearing field); a
    *  non-array `deltas` degrades to []; malformed delta elements are dropped. */
-  private parsePlanSummary(text: string): PlanSummaryResult | null {
+  private parsePlanSummary(text: string, providerCredential?: string): PlanSummaryResult | null {
     let obj: unknown;
     try {
       obj = extractJsonObject(text);
+      // JSON decoding can reveal encoded key forms; scrub names and values before clipping.
+      if (providerCredential) obj = redactStrings(obj, makeTextRedactor(providerKeyForms(providerCredential)));
     } catch (err) {
       this.log.warn("plan summary JSON parse failed", { error: errMessage(err) });
       return null;
@@ -434,11 +453,24 @@ export class SummaryRunner {
    *  throws into the caller. Returns the accumulated text; THROWS on timeout or an error
    *  result so the public methods can catch → null. */
   private async runModel(pass: "intent" | "plan", input: IntentSummaryInput, prompt: string): Promise<string> {
+
     const reportUsage = this.usageReporter(pass, input.onUsage);
     let onCodex = false;
     try {
-      const selection = selectCodexBinding({ codex: input.claim?.secrets.codex });
-      let harness: Pick<ReadOnlyModelPassOpts, "token" | "model" | "effort" | "codex">;
+      // A claim owns execution authority; a separate binding may only repeat it.
+      const secrets = input.claim ? input.claim.secrets : (input.provider ? { provider: input.provider } : {});
+      const selection = selectCodexExecutionAuthority(secrets);
+      if (input.claim && input.provider !== undefined) {
+        try {
+          const claimed = decodeProviderBinding(input.claim.secrets);
+          const supplied = decodeProviderBinding({ provider: input.provider });
+          if (!claimed || JSON.stringify(claimed) !== JSON.stringify(supplied)) throw new ProviderLaneUnsupportedError();
+        } catch {
+          throw new ProviderLaneUnsupportedError();
+        }
+      }
+      const provider = secrets.provider;
+      let harness: Pick<ReadOnlyModelPassOpts, "token" | "provider" | "model" | "effort" | "codex">;
       if (selection.kind === "codex") {
         onCodex = true;
         if (!this.codexAdviceHarnessFactory) throw new Error("Codex claim but no Codex advice-harness factory is wired");
@@ -458,7 +490,7 @@ export class SummaryRunner {
           },
         };
       } else {
-        harness = { token: input.token, model: input.model };
+        harness = { token: input.token, ...(provider ? { provider } : {}), model: input.model };
       }
       return await runReadOnlyModelPass({
         ...harness,

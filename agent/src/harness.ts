@@ -230,6 +230,15 @@ export interface HarnessTerminal {
   usage?: HarnessUsage;
   metrics: HarnessMetrics;
   limitEvidence?: HarnessLimitEvidence;
+  // Issue #4574: the CLOSED Codex error classification the selected terminal carried (the same
+  // value the failure message suffix is built from; never raw provider text). Set ONLY by the
+  // Codex advice decoder (codex-advice-harness.ts decodeTerminal); the provider judge reads it
+  // through its pass-owned settlement record.
+  readonly codexClassification?: {
+    readonly classification: string;
+    readonly category: HarnessErrorCategory;
+    readonly httpStatus?: number;
+  };
 }
 
 export interface HarnessTerminalFailure {
@@ -355,6 +364,8 @@ export interface HarnessAgent {
   description: string;
   prompt: string;
   model?: string;
+  /** The template's per-agent effort pin; absent = follow the run's effort. */
+  effort?: HarnessEffort;
   tools: HarnessToolSet;
   deniedTools: readonly string[];
   toolServers: readonly string[];
@@ -385,6 +396,8 @@ export interface RunTurnRequest {
   ciEvidencePrepared?: boolean;
   /** Worker-derived eligibility for owner-decision requests, never a model declaration. */
   ownerDecisionRequested?: boolean;
+  /** The run's text redactor, applied to agent-authored signal text before the parse-time clamps. */
+  redactText?: (text: string) => string;
   /** Worker-derived park admission; never supplied by the model. */
   parkRunSupported?: boolean;
   /** Worker-derived, phase-independent run eligibility (issue kind, non-interactive); phase authority stays with the broker. */
@@ -396,6 +409,9 @@ export interface RunTurnRequest {
   /** Codex-only: the effective per-child turn budget (ms), rendered into each subagent's
    *  developer instructions. The Claude harness ignores it. */
   childTurnBudgetMs?: number;
+  /** PRD #4416 M2: the run-variables prompt block, appended to every subagent's prompt on both phases
+   *  (the lead's own prompt carries it separately). Absent or empty leaves every prompt unchanged. */
+  runEnvAppend?: string;
   resumeSessionId?: string;
   /** Policy-held (preserve-only) conversation: this root lead turn may continue `resumeSessionId` but must
    *  never start a fresh provider thread. Set by the executor on every root lead request of such a claim. */
@@ -414,6 +430,13 @@ export interface RunTurnRequest {
   modelSource?: "worker_default";
   effort?: HarnessEffort;
   phase: "plan" | "implement";
+  /** PRD #3252 D8 (Claude only): withhold the prompt until the runtime's applied settings match this
+   *  requested pair; a pre-release failure throws PhaseSwitchUnverifiedError without sending a prompt.
+   *  A later contradictory init also stops the turn, but a request may already have been admitted.
+   *  Absent = today's behaviour. */
+  verifyApplied?: { model?: string; effort?: string };
+  /** Called once when the barrier's verdict admitted the turn (the owner latches "verified" on it). */
+  onPhaseVerified?: () => void;
   agents: Readonly<Record<string, HarnessAgent>>;
   leadSkills: readonly string[];
   // false suppresses attribution; true/absent preserve today's SDK default.
@@ -759,7 +782,7 @@ export interface AdviceModelUsage {
 export type AdviceUsageSnapshot = Readonly<Record<string, AdviceModelUsage>>;
 
 export interface AdviceRequest {
-  label: "judge" | "review" | "summary" | "now" | "coverage";
+  label: "judge" | "review" | "summary" | "now" | "coverage" | "eval_grade";
   systemPrompt: string;
   prompt: string;
   model?: string;

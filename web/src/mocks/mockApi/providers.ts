@@ -1,0 +1,508 @@
+// Demo-mode custom providers for Claude and Codex. Feature is OFF unless ?mock=providers,
+// matching a real instance whose operator has not set UZI_PROVIDER_ALLOWED_BASE_URLS.
+//
+// Admin-shared definitions (PRD #4324) live in the same array with credential_mode
+// "per_user_key"; their has_key/key_enabled/probe are the demo user's own key. As on the
+// server, the owner routes (PATCH, /endpoint, /retire, DELETE) answer 404 for them, and the
+// admin routes below see only them, with counts that add the demo user's own selection and
+// key to the seeded other users.
+//
+// Organization-funded definitions (PRD #4540, credential_mode "operator_key") live in a SEPARATE
+// store, never in `providers`: the user routes (list, owner routes, source selection) therefore
+// cannot see them, which is the server's rule (they are not the caller's providers, and the
+// owner routes answer 404). Only the admin routes below read it. The key is never kept, only
+// whether one is set, enabled, and its last Test result.
+
+import type {
+  AdminSharedProvider,
+  AdminSharedProviderCreateInput,
+  CreateProviderInput,
+  ProviderDTO,
+  ProviderProbe,
+} from "../../lib/api";
+import { ApiError } from "../../lib/apiError";
+import {
+  mockOperatorProviders,
+  mockProviderAllowedBaseUrls,
+  mockProviders,
+  mockSharedProviderOtherUsers,
+  type MockOperatorProvider,
+} from "../data";
+import { delay, mockScenario, requireAdmin, requireSession } from "./shared";
+
+const SHARED_CAP = 50;
+const isShared = (p: ProviderDTO) => p.credential_mode === "per_user_key";
+const otherUsers: Record<string, { selected: number; keys: number }> = Object.fromEntries(
+  Object.entries(mockSharedProviderOtherUsers).map(([id, c]) => [id, { ...c }]),
+);
+
+const featureOn = mockScenario() === "providers";
+let providers: ProviderDTO[] = featureOn ? mockProviders.map((p) => ({ ...p })) : [];
+let operators: MockOperatorProvider[] = featureOn
+  ? mockOperatorProviders.map((o) => ({ ...o, def: { ...o.def }, key: { ...o.key } }))
+  : [];
+let nextId = 1;
+// The user's selected Claude source (UserSettings.claude_provider_id); null = Anthropic.
+let claudeProviderId: string | null = null;
+let codexProviderId: string | null = null;
+export function mockCodexProviderId(): string | null { return codexProviderId; }
+
+/** Read by the mock GET /me/settings so the settings projection and this module agree. */
+export function mockClaudeProviderId(): string | null {
+  return claudeProviderId;
+}
+
+/**
+ * The lane state of one engine's selected provider source, for the cross-check consent
+ * toggles: "none" (no selection), "usable" (live, key present and enabled) or "unusable"
+ * (selected but retired, keyless or key-disabled; a selection survives these changes).
+ * The server's allowlist and invalid-provider refusal reasons are unreachable here: the mock
+ * enforces them at write time, so a stored selection never carries them.
+ */
+export function mockSelectedSourceState(engine: "claude" | "codex"): "none" | "usable" | "unusable" {
+  const id = engine === "codex" ? codexProviderId : claudeProviderId;
+  if (id === null) return "none";
+  const p = providers.find((x) => x.id === id);
+  return p && !p.retired && p.has_key && p.key_enabled ? "usable" : "unusable";
+}
+
+function fail(status: number, reason: string, message: string): never {
+  throw new ApiError(status, message, { error: message, reason });
+}
+
+// failPlain answers like a server error that carries no reason code.
+function failPlain(status: number, message: string): never {
+  throw new ApiError(status, message, { error: message });
+}
+
+function find(id: string): ProviderDTO {
+  const p = providers.find((x) => x.id === id);
+  if (!p) throw new ApiError(404, "provider not found", { error: "provider not found" });
+  return p;
+}
+
+function notFound(): never {
+  throw new ApiError(404, "provider not found", { error: "provider not found" });
+}
+
+// owned is find() for the owner routes: a shared definition is a 404 there, like the server.
+function owned(id: string): ProviderDTO {
+  const p = find(id);
+  if (isShared(p)) notFound();
+  return p;
+}
+
+function shared(id: string): ProviderDTO {
+  const p = providers.find((x) => x.id === id);
+  if (!p || !isShared(p)) notFound();
+  return p;
+}
+
+function adminView(p: ProviderDTO): AdminSharedProvider {
+  const others = otherUsers[p.id] ?? { selected: 0, keys: 0 };
+  return {
+    id: p.id,
+    name: p.name,
+    engine: p.engine,
+    retired: p.retired,
+    current_revision: p.current_revision,
+    protocol: p.protocol,
+    base_url: p.base_url,
+    auth_style: p.auth_style,
+    model_map: p.model_map,
+    credential_mode: "per_user_key",
+    // The demo user counts once whichever engine slot holds it (a definition has one engine).
+    selected_user_count: others.selected + (claudeProviderId === p.id || codexProviderId === p.id ? 1 : 0),
+    attached_key_count: others.keys + (p.has_key ? 1 : 0),
+  };
+}
+
+function sharedNameTaken(name: string, exceptId?: string): boolean {
+  const n = name.trim().toLowerCase();
+  return (
+    providers.some((p) => isShared(p) && p.id !== exceptId && p.name.toLowerCase() === n) ||
+    operators.some((o) => o.def.id !== exceptId && o.def.name.toLowerCase() === n)
+  );
+}
+
+function findOperator(id: string): MockOperatorProvider | undefined {
+  return operators.find((o) => o.def.id === id);
+}
+
+// operatorFor is the organization-key routes' lookup: an unknown id is a 404, and a per-user
+// definition is a 409 provider_not_operator_key, like the server.
+function operatorFor(id: string): MockOperatorProvider {
+  const o = findOperator(id);
+  if (o) return o;
+  shared(id);
+  return fail(409, "provider_not_operator_key", "the definition is not organization-funded: recipients attach their own key to it");
+}
+
+function operatorView(o: MockOperatorProvider): AdminSharedProvider {
+  const { key, def } = o;
+  return {
+    ...def,
+    credential_mode: "operator_key",
+    selected_user_count: o.selectedUsers,
+    attached_key_count: 0,
+    operator_key: {
+      present: key.present,
+      enabled: key.present && key.enabled,
+      ...(key.set_at ? { set_at: key.set_at } : {}),
+      // The server's admin read hides the stored Test result of a retired definition.
+      ...(key.probe && !def.retired ? { probe: key.probe } : {}),
+    },
+  };
+}
+
+function updateOperator(id: string, fn: (o: MockOperatorProvider) => MockOperatorProvider): MockOperatorProvider {
+  const next = fn(operatorFor(id));
+  operators = operators.map((o) => (o.def.id === id ? next : o));
+  return next;
+}
+
+function live(id: string): ProviderDTO {
+  const p = find(id);
+  if (p.retired) fail(409, "provider_retired", "provider is retired");
+  return p;
+}
+
+function checkUrl(url: string): void {
+  if (!mockProviderAllowedBaseUrls.includes(url)) {
+    fail(400, "provider_base_url_not_allowed", "base URL is not in the operator allowlist");
+  }
+}
+
+function noKey(): never {
+  throw new ApiError(404, "the provider has no key", { error: "the provider has no key" });
+}
+
+// Personal names are unique among the caller's own providers only; shared ones have their own namespace.
+function nameTaken(name: string, exceptId?: string): boolean {
+  const n = name.trim().toLowerCase();
+  return providers.some((p) => !isShared(p) && p.id !== exceptId && p.name.toLowerCase() === n);
+}
+
+// bump mirrors a new revision: the stored Test result belongs to the old one.
+function bump(id: string, patch: Partial<ProviderDTO>): ProviderDTO {
+  return update(id, { ...patch, current_revision: find(id).current_revision + 1, probe: null });
+}
+
+function update(id: string, patch: Partial<ProviderDTO>): ProviderDTO {
+  const next = { ...find(id), ...patch };
+  providers = providers.map((p) => (p.id === id ? next : p));
+  return { ...next };
+}
+
+function validate(engine: ProviderDTO["engine"], auth: ProviderDTO["auth_style"], map: ProviderDTO["model_map"]) {
+  const roles = engine === "codex" ? ["default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"] : ["haiku", "sonnet", "opus", "fable"];
+  if (engine === "codex" && auth !== "bearer") fail(400, "invalid_provider", "Codex requires Bearer auth");
+  if (!map[engine === "codex" ? "default" : "haiku"]) fail(400, "invalid_provider", "required model missing");
+  for (const [role, entry] of Object.entries(map)) {
+    if (!roles.includes(role) || !/^[A-Za-z0-9._:/@-]{1,256}$/.test(entry.model) || (entry.context_window !== undefined && (!Number.isInteger(entry.context_window) || entry.context_window < 8192 || entry.context_window > 10000000))) fail(400, "invalid_provider", "invalid model map");
+  }
+}
+
+export const providersApi = {
+  listProviders: async () => {
+    requireSession();
+    return delay({
+      enabled: featureOn,
+      allowed_base_urls: featureOn ? [...mockProviderAllowedBaseUrls] : [],
+      providers: providers.map((p) => ({ ...p })),
+    });
+  },
+  createProvider: async (input: CreateProviderInput) => {
+    requireSession();
+    checkUrl(input.base_url);
+    const engine = input.engine ?? "claude";
+    if (input.protocol !== undefined && input.protocol !== (engine === "codex" ? "openai_responses" : "anthropic_messages")) fail(400, "invalid_provider", "protocol does not match engine");
+    validate(engine, input.auth_style, input.model_map);
+    if (nameTaken(input.name)) {
+      fail(409, "provider_name_taken", "a provider with that name already exists");
+    }
+    const created: ProviderDTO = {
+      id: `prov-mock-${nextId++}`,
+      name: input.name,
+      engine: input.engine ?? "claude",
+      retired: false,
+      current_revision: 1,
+      protocol: input.protocol ?? (input.engine === "codex" ? "openai_responses" : "anthropic_messages"),
+      base_url: input.base_url,
+      auth_style: input.auth_style,
+      model_map: input.model_map,
+      credential_mode: null,
+      has_key: false,
+      key_enabled: false,
+      probe: null,
+    };
+    providers = [...providers, created];
+    return delay({ provider: { ...created } });
+  },
+  patchProvider: async (id: string, body: { name?: string; model_map?: ProviderDTO["model_map"] }) => {
+    requireSession();
+    owned(id);
+    const p = live(id);
+    if (body.model_map) validate(p.engine, p.auth_style, body.model_map);
+    if (body.name !== undefined && nameTaken(body.name, id)) {
+      fail(409, "provider_name_taken", "a provider with that name already exists");
+    }
+    const { model_map, ...rename } = body;
+    if (rename.name !== undefined) update(id, { name: rename.name.trim() });
+    return delay({ provider: model_map ? bump(id, { model_map }) : find(id) });
+  },
+  patchProviderEndpoint: async (
+    id: string,
+    body: { base_url?: string; auth_style?: ProviderDTO["auth_style"] },
+  ) => {
+    requireSession();
+    owned(id);
+    const p = live(id);
+    validate(p.engine, body.auth_style ?? p.auth_style, p.model_map);
+    if (body.base_url !== undefined) checkUrl(body.base_url);
+    return delay({ provider: bump(id, body) });
+  },
+  putProviderKey: async (id: string, _key: string) => {
+    requireSession();
+    find(id);
+    // Test evidence belongs to the exact key: a new key makes the last result unknown.
+    return delay({ provider: update(id, { has_key: true, key_enabled: true, probe: null }) });
+  },
+  deleteProviderKey: async (id: string) => {
+    requireSession();
+    if (!find(id).has_key) noKey();
+    update(id, { has_key: false, key_enabled: false, probe: null });
+    return delay(null);
+  },
+  setProviderKeyEnabled: async (id: string, enabled: boolean) => {
+    requireSession();
+    if (!find(id).has_key) noKey();
+    return delay({ provider: update(id, { key_enabled: enabled }) });
+  },
+  retireProvider: async (id: string) => {
+    requireSession();
+    owned(id);
+    return delay({ provider: update(id, { retired: true }) });
+  },
+  deleteProvider: async (id: string) => {
+    requireSession();
+    owned(id);
+    // Mirrors the server: either engine selection protects its provider from deletion.
+    if (claudeProviderId === id || codexProviderId === id) {
+      fail(409, "provider_in_use_as_source", "the provider is in use as a model source");
+    }
+    providers = providers.filter((p) => p.id !== id);
+    return delay(null);
+  },
+  // Mirrors handler.SetMyClaudeProviderSource: null clears; an unknown id is a 404; a retired,
+  // keyless or key-disabled provider is a 409 provider_source_unusable.
+  setClaudeProviderSource: async (providerId: string | null) => {
+    requireSession();
+    if (providerId === null) {
+      claudeProviderId = null;
+      return delay({ claude_provider_id: null });
+    }
+    const p = find(providerId);
+    if (p.engine !== "claude") fail(404, "provider_not_found", "provider not found");
+    const why = p.retired
+      ? "the provider is retired"
+      : !p.has_key
+        ? "it has no key"
+        : !p.key_enabled
+          ? "its key is disabled"
+          : null;
+    if (why) fail(409, "provider_source_unusable", `the provider cannot be the Claude source: ${why}`);
+    claudeProviderId = providerId;
+    return delay({ claude_provider_id: providerId });
+  },
+  setCodexProviderSource: async (providerId: string | null) => {
+    requireSession();
+    if (providerId === null) {
+      codexProviderId = null;
+      return delay({ codex_provider_id: null });
+    }
+    const p = find(providerId);
+    if (p.engine !== "codex") fail(404, "provider_not_found", "provider not found");
+    const why = p.retired
+      ? "the provider is retired"
+      : !p.has_key
+        ? "it has no key"
+        : !p.key_enabled
+          ? "its key is disabled"
+          : null;
+    if (why) fail(409, "provider_source_unusable", `the provider cannot be the Codex source: ${why}`);
+    codexProviderId = providerId;
+    return delay({ codex_provider_id: providerId });
+  },
+  testProvider: async (id: string) => {
+    requireSession();
+    const p = live(id);
+    if (!p.has_key || !p.key_enabled) noKey();
+    const probe: ProviderProbe = {
+      auth_result: "ok",
+      tool_result: "passed",
+      probed_at: new Date().toISOString(),
+    };
+    update(id, { probe });
+    return delay({ probe });
+  },
+
+  // ── Admin-shared definitions (PRD #4324) ───────────────────────────────────
+  adminListSharedProviders: async () => {
+    requireAdmin();
+    return delay({ providers: [...providers.filter(isShared).map(adminView), ...operators.map(operatorView)] });
+  },
+  adminCreateSharedProvider: async (input: AdminSharedProviderCreateInput) => {
+    requireAdmin();
+    checkUrl(input.base_url);
+    const engine = input.engine ?? "claude";
+    validate(engine, input.auth_style, input.model_map);
+    if (sharedNameTaken(input.name)) fail(409, "provider_name_taken", "a shared provider with that name already exists");
+    if (providers.filter(isShared).length + operators.length >= SHARED_CAP) {
+      fail(409, "provider_limit_reached", "shared provider limit reached (50 definitions, retired ones included)");
+    }
+    if (input.credential_mode === "operator_key") {
+      if (engine !== "claude") fail(400, "invalid_provider", "an organization key is available for Claude only");
+      if (input.acknowledge_recipient_trust !== true) {
+        fail(400, "invalid_provider", "acknowledge_recipient_trust must be true for an organization-key definition");
+      }
+      const op: MockOperatorProvider = {
+        def: {
+          id: `prov-operator-mock-${nextId++}`,
+          name: input.name.trim(),
+          engine,
+          retired: false,
+          current_revision: 1,
+          protocol: "anthropic_messages",
+          base_url: input.base_url,
+          auth_style: input.auth_style,
+          model_map: input.model_map,
+        },
+        key: { present: false, enabled: false },
+        selectedUsers: 0,
+      };
+      operators = [...operators, op];
+      return delay({ provider: operatorView(op) });
+    }
+    const created: ProviderDTO = {
+      id: `prov-shared-mock-${nextId++}`,
+      name: input.name.trim(),
+      engine,
+      retired: false,
+      current_revision: 1,
+      protocol: engine === "codex" ? "openai_responses" : "anthropic_messages",
+      base_url: input.base_url,
+      auth_style: input.auth_style,
+      model_map: input.model_map,
+      credential_mode: "per_user_key",
+      has_key: false,
+      key_enabled: false,
+      probe: null,
+    };
+    providers = [...providers, created];
+    return delay({ provider: adminView(created) });
+  },
+  adminPatchSharedProvider: async (id: string, body: { name?: string; model_map?: ProviderDTO["model_map"] }) => {
+    requireAdmin();
+    const op = findOperator(id);
+    if (op) {
+      if (op.def.retired) fail(409, "provider_retired", "provider is retired");
+      if (body.model_map) validate(op.def.engine, op.def.auth_style, body.model_map);
+      if (body.name !== undefined && sharedNameTaken(body.name, id)) {
+        fail(409, "provider_name_taken", "a shared provider with that name already exists");
+      }
+      return delay({
+        provider: operatorView(updateOperator(id, (o) => ({
+          ...o,
+          def: {
+            ...o.def,
+            ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+            ...(body.model_map ? { model_map: body.model_map, current_revision: o.def.current_revision + 1 } : {}),
+          },
+          // A new revision makes the stored Test evidence unknown.
+          key: body.model_map ? { ...o.key, probe: undefined } : o.key,
+        }))),
+      });
+    }
+    const p = shared(id);
+    if (p.retired) fail(409, "provider_retired", "provider is retired");
+    if (body.model_map) validate(p.engine, p.auth_style, body.model_map);
+    if (body.name !== undefined && sharedNameTaken(body.name, id)) {
+      fail(409, "provider_name_taken", "a shared provider with that name already exists");
+    }
+    if (body.name !== undefined) update(id, { name: body.name.trim() });
+    // A model-map edit is a new revision: every user's Test evidence for the old one goes unknown.
+    if (body.model_map) bump(id, { model_map: body.model_map });
+    return delay({ provider: adminView(find(id)) });
+  },
+  adminRetireSharedProvider: async (id: string) => {
+    requireAdmin();
+    if (findOperator(id)) {
+      return delay({ provider: operatorView(updateOperator(id, (o) => ({ ...o, def: { ...o.def, retired: true } }))) });
+    }
+    shared(id);
+    return delay({ provider: adminView(update(id, { retired: true })) });
+  },
+  adminDeleteSharedProvider: async (id: string) => {
+    requireAdmin();
+    const op = findOperator(id);
+    if (op) {
+      if (op.selectedUsers > 0) {
+        fail(409, "provider_in_use_as_source",
+          "the provider is selected as a source by at least one user; they must choose another source before it can be deleted");
+      }
+      operators = operators.filter((o) => o.def.id !== id);
+      return delay({ deleted: true, deleted_key_count: 0 });
+    }
+    const view = adminView(shared(id));
+    if (view.selected_user_count > 0) {
+      fail(409, "provider_in_use_as_source",
+        "the provider is selected as a source by at least one user; they must choose another source before it can be deleted");
+    }
+    providers = providers.filter((p) => p.id !== id);
+    delete otherUsers[id];
+    return delay({ deleted: true, deleted_key_count: view.attached_key_count });
+  },
+
+  // ── Organization key (PRD #4540) ────────────────────────────────────────────
+  // A new key makes the last Test result unknown (the key itself is dropped, never stored) and keeps
+  // the enablement; a retired definition still takes a key, like the server.
+  adminPutOperatorKey: async (id: string, key: string) => {
+    requireAdmin();
+    operatorFor(id);
+    if (key.trim() === "") fail(400, "invalid_provider", "key is required");
+    const next = updateOperator(id, (cur) => ({
+      ...cur,
+      key: { present: true, enabled: cur.key.present ? cur.key.enabled : true, set_at: new Date().toISOString() },
+    }));
+    return delay({ provider: operatorView(next) });
+  },
+  // A keyless enable/disable/delete is a bare 404; repeating the current state changes nothing, so it
+  // keeps the Test result.
+  adminSetOperatorKeyEnabled: async (id: string, enabled: boolean) => {
+    requireAdmin();
+    const o = operatorFor(id);
+    if (!o.key.present) failPlain(404, "the provider has no key");
+    if (o.key.enabled === enabled) return delay({ provider: operatorView(o) });
+    const next = updateOperator(id, (cur) => ({ ...cur, key: { ...cur.key, enabled, probe: undefined } }));
+    return delay({ provider: operatorView(next) });
+  },
+  adminDeleteOperatorKey: async (id: string) => {
+    requireAdmin();
+    if (!operatorFor(id).key.present) failPlain(404, "the provider has no key");
+    const next = updateOperator(id, (cur) => ({ ...cur, key: { present: false, enabled: false } }));
+    return delay({ provider: operatorView(next) });
+  },
+  // Test only looks at operator-mode definitions: a per-user one is a plain 404, as on the server.
+  adminTestOperatorKey: async (id: string) => {
+    requireAdmin();
+    const o = findOperator(id);
+    if (!o) return failPlain(404, "provider not found");
+    if (o.def.retired) fail(409, "provider_retired", "the provider is retired");
+    if (!o.key.present) failPlain(409, "the provider has no organization key; set one before testing");
+    if (!o.key.enabled) failPlain(409, "the organization key is disabled; enable it before testing");
+    const probe: ProviderProbe = { auth_result: "ok", tool_result: "passed", probed_at: new Date().toISOString() };
+    updateOperator(id, (cur) => ({ ...cur, key: { ...cur.key, probe } }));
+    return delay({ probe });
+  },
+};

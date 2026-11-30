@@ -8,6 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/shellquote"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
 
@@ -85,8 +87,92 @@ func newRepoCmd(env Env, gf *globalFlags) *cobra.Command {
 	}
 	remove.Flags().BoolP("force", "f", false, "skip the confirmation prompt")
 
-	cmd.AddCommand(list, remove)
+	cmd.AddCommand(list, remove, newRepoEnvCmd(env, gf), newRepoIssueTrackerStatesCmd(env, gf))
 	return cmd
+}
+
+// newRepoEnvCmd — `uzi repo env`. Read-only by design (PRD #4416): variables are
+// written in the web UI, where a secret's value is typed once and never shown again.
+func newRepoEnvCmd(env Env, gf *globalFlags) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "env",
+		Short: "Inspect a repository's run variables",
+	}
+	list := &cobra.Command{
+		Use:   "list <id>",
+		Short: "List a repository's run variables (secret values are never shown)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := env.client(gf)
+			if err != nil {
+				return err
+			}
+			out, err := c.ListRepoEnv(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			return printRunEnvList(env, gf, out)
+		},
+	}
+	cmd.AddCommand(list)
+	return cmd
+}
+
+// printRunEnvList renders a run variable list (repo or user level) as JSON or the table, with the
+// vault-locked note on stderr. Shared by `uzi repo env list` and `uzi env list`.
+func printRunEnvList(env Env, gf *globalFlags, out apitypes.RunEnvListDTO) error {
+	p := env.printer(gf)
+	if p.Format == uzicli.FormatJSON {
+		return p.JSON(out)
+	}
+	rows := make([][]string, 0, len(out.Variables))
+	for _, v := range out.Variables {
+		kind := "plain"
+		if v.Secret {
+			kind = "secret"
+		}
+		rows = append(rows, []string{
+			uzicli.CellText(v.Name), kind, uzicli.CellText(v.State), runEnvValueCell(v),
+			uzicli.CellText(v.Description), v.UpdatedAt.UTC().Format("2006-01-02 15:04:05Z"),
+		})
+	}
+	if out.VaultLocked {
+		_, _ = fmt.Fprintln(env.Stderr, vaultLockedNote(gf))
+	}
+	return p.Table([]string{"NAME", "KIND", "STATE", "VALUE", "DESCRIPTION", "UPDATED"}, rows)
+}
+
+// vaultLockedNote is the stderr hint printed when the list reports vault_locked (the
+// vault is locked or its state could not be checked). The suggested unlock command
+// carries the caller's --context/--url so it targets the same server.
+func vaultLockedNote(gf *globalFlags) string {
+	cmd := "uzi vault unlock"
+	if gf.context != "" {
+		cmd += " --context " + shellquote.Quote(gf.context)
+	}
+	if gf.url != "" {
+		cmd += " --url " + shellquote.Quote(gf.url)
+	}
+	// The command sits alone on its own line with no trailing punctuation, so a copied
+	// final argument (a --url or a quoted --context) stays exactly what was passed.
+	return uzicli.CellText("Your vault is locked or its state could not be checked: plain values are withheld. If it is locked, run:") +
+		"\n  " + uzicli.CellText(cmd)
+}
+
+// runEnvValueCell is the VALUE column: a secret never shows a value, a plain value
+// the server withheld says so without guessing why (the vault may be locked, absent,
+// or unable to open the value; the list's vault_locked is only a fail-closed hint,
+// true when the vault is locked or its state could not be checked), otherwise the
+// user-authored value, terminal-sanitized.
+func runEnvValueCell(v apitypes.RunEnvVarDTO) string {
+	switch {
+	case v.Secret:
+		return "(secret)"
+	case v.ValueWithheld || v.Value == nil:
+		return "(withheld)"
+	default:
+		return uzicli.CellText(*v.Value)
+	}
 }
 
 // confirmRemoveRepo prompts on stderr and reads a single line from stdin, returning

@@ -23,6 +23,7 @@ All **deployment** configuration is via environment variables, set in `.env` (co
 | `OAUTH_RATE_LIMIT_MAX` / `OAUTH_RATE_LIMIT_WINDOW` | `60` / `1m` | Budget of the OAuth token endpoint (`/api/oauth/token`, and `/api/oauth/revoke` when it ships). Applied per client IP on every request, so failed client authentication spends it, and again per client (the product's id) once the client has authenticated, so one product's retry storm cannot starve another's. The per-client budget is one bucket per product shared by all of that product's users, so raise it for a busy multi-user product. Over it, a 429 `temporarily_unavailable` with `Retry-After`. See [Registering an OAuth client](./oauth-clients.md). |
 | `TRUSTED_PROXIES` | *(empty)* | CIDRs whose direct connections are trusted to speak for a real client via `X-Forwarded-For`. Only requests whose `RemoteAddr` falls in one of these ranges get their `X-Forwarded-For` honored; everyone else's is ignored. **Empty (the default) never trusts `X-Forwarded-For`, and that is correct for compose** — see [auth-design.md](auth-design.md). Set it **only** if you front uzi with your own reverse proxy, and set it to *that proxy's address*, narrowly: a hand-typed CIDR also covers the `agent` container, which shares the network and runs untrusted code by design. |
 | `DATABASE_URL` | set by compose | pgx connection string, built from `POSTGRES_*` and the `db` service name. Not meant to be set directly when using compose. |
+| `DB_MAX_CONNS` | `20` | Maximum pgx pool connections per api replica. Precedence: a valid `DB_MAX_CONNS`; else a `pool_max_conns` in `DATABASE_URL` (URL query or keyword/value form, or a pg service file it references); else `20`. Independent of CPU count: it replaces pgx's `max(4, NumCPU)` default. Budget api replicas × `DB_MAX_CONNS` against Postgres `max_connections` (100 by default, for example under the cnpg mode). See [Database connection memory and sizing](#database-connection-memory-and-sizing-issue-4591) for the per-connection memory side. A few background jobs hold a dedicated PostgreSQL session that is detached from the pool, so it is not counted against this limit; see [Sessions outside the pool](#sessions-outside-the-pool-db_max_conns) before sizing `max_connections`. Must be a positive 32-bit integer; zero, a negative number, trailing junk or overflow logs one boot warning naming the key and falls through to the `DATABASE_URL` value, then `20`. An invalid `pool_max_conns` inside `DATABASE_URL` still fails boot. The effective size and its source (`env`, `dsn` or `default`) are logged once at boot (`db pool sized`). |
 | `JWT_SECRET_FILE` | — (optional) | Path to a file that holds `JWT_SECRET`, for a mounted Docker or Kubernetes secret. Set this or `JWT_SECRET`, never both: the API refuses to start when both are set. The API removes one trailing newline from the file and applies the same checks as to `JWT_SECRET`. A missing or unreadable file stops the start. |
 | `UZI_SECRET_KEY_FILE` | — (optional) | Path to a file that holds `UZI_SECRET_KEY` (the base64 key). Same rules as `JWT_SECRET_FILE`: one of the two forms only, one trailing newline removed, the same boot checks as `UZI_SECRET_KEY`. |
 | `DATABASE_URL_FILE` | — (optional) | Path to a file that holds the complete `DATABASE_URL` connection string, not the password alone. Same rules as `JWT_SECRET_FILE`: one of the two forms only, one trailing newline removed. |
@@ -31,7 +32,7 @@ All **deployment** configuration is via environment variables, set in `.env` (co
 | `API_TLS_KEY` | unset (no TLS listener) | Path to the matching PEM private key. Setting exactly one of the pair refuses to boot: a cert without a key cannot serve TLS, and treating that as "TLS off" would silently hand you a plaintext hop you believed was encrypted. |
 | `API_TLS_ADDR` | `:8443` | Address of the TLS listener. Ignored unless the cert/key pair is set. Must differ from `API_ADDR`. |
 
-Invalid values for `AUTH_TOKEN_TTL`, `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW`, `V1_RATE_LIMIT_MAX`, `V1_RATE_LIMIT_WINDOW`, `OAUTH_RATE_LIMIT_MAX`, `OAUTH_RATE_LIMIT_WINDOW` or an unparseable `TRUSTED_PROXIES` entry fall back to their defaults rather than failing boot (the last one is logged as a warning); only a bad `JWT_SECRET`, a bad `UZI_SECRET_KEY`, a missing `DATABASE_URL`, or a broken `API_TLS_CERT`/`API_TLS_KEY` pair refuses to start.
+Invalid values for `AUTH_TOKEN_TTL`, `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW`, `V1_RATE_LIMIT_MAX`, `V1_RATE_LIMIT_WINDOW`, `OAUTH_RATE_LIMIT_MAX`, `OAUTH_RATE_LIMIT_WINDOW`, `DB_MAX_CONNS` or an unparseable `TRUSTED_PROXIES` entry fall back to their defaults rather than failing boot (the last two are logged as warnings; `DB_MAX_CONNS` falls back to the `DATABASE_URL` `pool_max_conns`, then `20`); only a bad `JWT_SECRET`, a bad `UZI_SECRET_KEY`, a missing `DATABASE_URL`, an invalid `pool_max_conns` inside `DATABASE_URL`, or a broken `API_TLS_CERT`/`API_TLS_KEY` pair refuses to start.
 
 ### The optional TLS listener
 
@@ -62,7 +63,14 @@ k8s-only: nothing here applies to compose. Configure these variables through the
 | `WORKER_HOSTING_ENABLED` | `false` | The feature gate. `true` requires `WORKER_HOSTING_CONTROLLER_TOKEN_SHA256` to also be set, or the api refuses to boot — enabling hosting with no way to authenticate a controller would be a silent no-op, and this is a security control rather than a tuning knob, so a malformed value also refuses to start. |
 | `WORKER_HOSTING_CONTROLLER_TOKEN_SHA256` | — | The sha256 (hex) of the controller's bearer credential, generated once with `openssl rand -base64 32` and hashed. Setting this while `WORKER_HOSTING_ENABLED` is `false` also refuses to boot — a hash with nothing to gate it is a stray credential the api would silently ignore. |
 | `WORKER_HOSTING_PENDING_TOKEN_TTL` | `1h` | How long a hosted worker's join token may sit sealed in Postgres, undelivered, before the expiry sweep destroys it. Read regardless of `WORKER_HOSTING_ENABLED`, so a stack that provisioned workers and then turned hosting off doesn't strand ciphertext. `0` disables the sweep — an undelivered token then stays sealed under `UZI_SECRET_KEY` indefinitely; see [vault-threat-model.md](vault-threat-model.md#hosted-worker-join-tokens-prd-58). |
-| `UZI_EPHEMERAL_DEFAULT_SIZE` | `m` | Size preset for new ephemeral hosted workers (`s`, `m`, `l`, or `l-highmem`). Invalid values fall back to `m` with a boot warning outside the chart. Set `workers.ephemeralDefaultSize` in the chart: invalid values fail rendering, and setting this key in `api.config` or `api.secretEnv` also fails rendering (move it to `workers.ephemeralDefaultSize`). Existing workers keep their stored size. The persistent provision form still preselects `l`, while its API requires an explicit size. |
+| `UZI_EPHEMERAL_DEFAULT_SIZE` | unset (admin setting `ephemeral_default_size`, default `m`) | Size preset for new ephemeral hosted workers (`s`, `m`, `l`, or `l-highmem`). This is an [admin setting](admin-settings.md#ephemeral-workers) on Admin → Workers; when this variable is set to a non-blank value it wins and locks the field ("Set by environment"). Invalid values fall back to `m` with a boot warning outside the chart. To pin it from the chart, set `workers.ephemeralDefaultSize` (unset by default; invalid values fail rendering), and setting this key in `api.config` or `api.secretEnv` also fails rendering (move it to `workers.ephemeralDefaultSize`). Existing workers keep their stored size. The persistent provision form preselects the admin setting `hosted_default_size` (default `l`), while its API requires an explicit size. The admin settings may name any existing size, shipped or admin-added, but this variable (and the chart value) accepts shipped names only, as it is validated at boot before the size table exists; admins can [edit, add and remove sizes](hosted-workers.md#editing-sizes-admins). |
+| `UZI_EPHEMERAL_MAX_PER_USER` | unset (admin setting `ephemeral_max_per_user`, default `2`) | Per-user cap on concurrent ephemeral workers. An admin setting on Admin → Workers; a non-blank value here wins and locks the field. Read leniently: a non-numeric value or `0` becomes `2` (a leading number is kept, so `3abc` reads as `3`), and a value above `20` is honoured. To stop ephemeral provisioning use the admin setting `0` (with this variable unset) or the ephemeral workers switch. See [Ephemeral workers](admin-settings.md#ephemeral-workers). |
+| `UZI_EPHEMERAL_LEASE` | unset (admin setting `ephemeral_lease`, default `2h`) | How long an idle ephemeral worker lingers after its run completes. An admin setting on Admin → Workers; a non-blank value here wins and locks the field. A Go duration from `0` to `2h` (`0` = no lease); anything else refuses to boot the api. On the chart set `workers.ephemeralLease` (unset by default; an explicit `0` renders), and setting this key in `api.config` or `api.secretEnv` fails rendering. See [Ephemeral workers](admin-settings.md#ephemeral-workers). |
+| `UZI_WORKER_SIZE_TIERS` | unset | Comma list of the enabled worker tiers (`restricted`, `docker`, `isolated`), chart-rendered. The admin worker-size editor validates against the ceilings and quota of these tiers only; an unknown tier name refuses to boot. Unset, every tier's ceilings count and the quota advisory reads "unavailable". Operators normally do not set this and the variables below by hand: the chart renders them from the same values that feed the worker namespace LimitRanges and ResourceQuotas. |
+| `UZI_WORKER_SIZE_CEILING_{RESTRICTED,DOCKER,ISOLATED}_{CPU_MILLICORES,MEMORY_MIB}` | unset | Per-tier CPU (millicores) and memory (MiB) ceilings for the [size editor](hosted-workers.md#editing-sizes-admins), from the LimitRange `max` values (`workers.limitRange.max.*`, `workers.docker.limitRange.max.*`, `workers.isolatedLane.limitRange.max.*`). A size's limit above the smallest enabled-tier ceiling is refused. Strict: a set value that is not a positive base-10 integer refuses to boot. |
+| `UZI_WORKER_SIZE_CEILING_{RESTRICTED,DOCKER}_PVC_GIB` | unset | Per-tier disk ceiling in GiB (`workers.limitRange.maxPVCStorage`, `workers.docker.limitRange.maxPVCStorage`); the isolated tier has none. Data disk is checked against the smaller of the two, DinD disk against the docker tier. Same strict parsing as above. |
+| `UZI_WORKER_DIND_DATA_SIZE_OVERRIDDEN` | `false` | Any on-value the api accepts (`1`, `true`, ...); the chart renders `"1"`, and only when `workers.docker.enabled` and `workers.docker.dindDataSize` is set. The editor then does not check the DinD disk against the docker tier's `maxPVCStorage`. |
+| `UZI_WORKER_SIZE_QUOTA_{RESTRICTED,DOCKER,ISOLATED}_{REQUESTS_CPU_MILLICORES,REQUESTS_MEMORY_MIB,DEPLOYMENTS}` | unset | Per-tier ResourceQuota values, used only for an advisory warning in the size editor; they never refuse a save. `0` is accepted and reported as "no worker can be admitted". A malformed or negative value logs a warning and the advisory reads "unavailable" for that tier (never unlimited, never fits). The docker tier compares only the worker container's requests, not its DinD sidecars', so it always also reads "unavailable" (incomplete) there. |
 
 ### `controller`
 
@@ -73,20 +81,29 @@ A new component, one per deployment, the only thing in uzi holding a kube-API cr
 | `UZI_API_URL` | — (required) | The api's base URL, as the controller itself dials it (the release namespace's short Service name is fine here). |
 | `UZI_CONTROLLER_TOKEN_FILE` | — (required) | Path to the controller's own bearer credential, file-mounted like the worker's join token and for the same reason: an env-borne secret is readable via `/proc/<pid>/environ`. |
 | `UZI_API_CA_FILE` | — (optional) | PEM bundle to verify the api's TLS certificate against, pinned exclusively (not additive to the system roots). Required in practice whenever `UZI_API_URL` is `https://`. |
+| `UZI_WORKER_EXTRA_CA_FILE` | — (optional) | PEM bundle hosted workers trust on top of the api's CA, for private-CA hosts the worker and the Claude Code CLI call over HTTPS (an Anthropic-compatible LLM gateway, a self-hosted forge's API). Appended after the api CA in each worker's Secret. Requires `UZI_API_CA_FILE`; at most 512 KiB; a file holding no certificate refuses to boot. Workers verify the api with the same bundle, so it is also trusted for the worker-to-api connection, not only outbound hosts. It does not change git's or the toolchain's OpenSSL trust. Under the uid split the CLI cannot read it; without it, setting this adds `UZI_CLI_CA_FILE` to the worker pod template, which can roll workers (a roll does not rewrite an existing worker's Secret). Read at boot and written when a worker is created, so a change needs a controller restart and reaches new workers only; existing Secrets keep their original bundle until the worker is reprovisioned, and a bundle change (A to B) leaves existing workers on A. `UZI_CODEX_CA_FILE` is rendered only for a non-isolated worker whose own Secret the controller has confirmed holds the `codex-extra-ca.crt` key (recorded as a `uzi.dev/codex-extra-ca: "written"` annotation on the worker's /data PVC), so enabling this never rolls a uid-split worker whose Secret lacks the key; a Codex provider behind a private CA on such a worker fails TLS rather than crashing it. Removing it withdraws `UZI_CODEX_CA_FILE` (and, without the uid split, `UZI_CLI_CA_FILE`); existing Secrets and `NODE_EXTRA_CA_CERTS` keep the original bundle. A new worker's first Deployment is created one reconcile tick after its Secret when the Codex key is written. A worker whose /data claim already exists when its Secret is first written (for example its join token arrived late) gets a live claim stamped by a confirmed patch right after the confirmed Secret write; a claim already being deleted instead passes the evidence to its replacement, which is created stamped; an existing Deployment gains `UZI_CODEX_CA_FILE` only through the ordinary roll. A rejected stamp patch, or a controller restart between the Secret write and the stamp, leaves that worker without the Codex CA. A patch the apiserver committed but whose response was lost or malformed is picked up from the next observation, and the env then follows. Disk-pressure recycling and its cooldown consider only the worker's own-namespace /data claim. Upgrade: no worker has recorded evidence yet, so a worker whose deployed template already carries `UZI_CODEX_CA_FILE` (earlier controllers added it whenever this was set) now drifts and, once the ordinary roll admits it, rolls without it; those created with the extra CA lose the Codex CA until reprovisioned. A worker still on its pre-CA template does not drift on this account. A controller restart between a new worker's Secret create and its /data claim create also leaves it without the Codex CA. A controller restart during a /data recycle that keeps the Deployment at zero replicas does not lose it: the controller records the evidence on the Deployment (`uzi.dev/codex-extra-ca: written`) before deleting the /data claim (and clears it if the claim being deleted is unstamped), and the stamped replacement claim lets the worker resume. A recycle that deletes the Deployment keeps only in-process evidence: a restart mid-recycle recreates the worker (when its recreation is admitted) without `UZI_CODEX_CA_FILE`, so a private-CA Codex provider fails TLS rather than crashing it. A Secret recreated by hand is not tracked. Chart: `workers.extraCA`. |
 | `UZI_WORKER_NAMESPACE` | — (required) | The dedicated namespace hosted workers render into — empty of everything else by design (see [ARCHITECTURE.md](../ARCHITECTURE.md#worker-controller-k8s-only)). |
+| `UZI_WORKER_DEPLOYMENT_LABELS` / `UZI_WORKER_DEPLOYMENT_ANNOTATIONS` | — (optional) | JSON objects of extra labels / annotations on every worker Deployment's own metadata (not the pod template, so no roll). For admission policies that key on workload metadata. A label the controller stamps (`app.kubernetes.io/name`, `component`, `managed-by`) and any `uzi.dev/` key are refused at boot. Every update the controller sends to a worker Deployment carries them, so an existing worker picks them up at its next update. Chart: `workloadLabels` / `workloadAnnotations`. |
 | `UZI_WORKER_SERVICE_ACCOUNT` | — (required) | The workers' own zero-permission ServiceAccount (no token automount). |
 | `UZI_WORKER_IMAGE_REPO` | — (required) | Registry prefix the per-template agent images live under; the controller appends `/agent-<template>:<tag>`. |
 | `UZI_WORKER_IMAGE_TAG` | — (required) | The release tag to run. The chart renders the same `workers.image.tag` value into the api as `HOSTED_WORKER_VERSION` (when `workers.enabled`), which the upgrade badge compares hosted workers' reported version against; the tag is pinned independently of `appVersion` (see [ADR-422](../adr/0422-decouple-worker-version.md)). Changing it rolls every hosted worker onto the new release once each holds no non-terminal run. |
 | `UZI_WORKER_API_URL` | — (required) | The FQDN a **worker** dials — necessarily the full cluster-DNS name, since a short Service name doesn't resolve cross-namespace. Deliberately separate from `UZI_API_URL` above. |
 | `UZI_WORKER_STORAGE_CLASS` | *(cluster default)* | StorageClass for a hosted worker's PVCs. |
+| `UZI_WORKER_MAX_CPU` / `UZI_WORKER_MAX_MEMORY` | chart: LimitRange `max` (default `4` / `32Gi`) | The controller's own copy of the restricted tier's ceilings. It refuses to render a worker whose size exceeds them (the worker shows provisioning or upgrade failed and [Admin health](admin-health.md) reports it) instead of letting admission reject it. `UZI_WORKER_DOCKER_MAX_CPU` / `_MEMORY` and `UZI_WORKER_ISOLATED_MAX_CPU` / `_MEMORY` do the same for the Docker and isolated tiers; the chart omits a tier's pair when that tier's LimitRange is off. Values are Kubernetes quantities. See [Editing sizes](hosted-workers.md#editing-sizes-admins). |
 | `UZI_WORKER_CROSS_CHECK_SLOTS` | `1` | Hosted cross-check capacity, relayed through `RenderConfig` as pod `WORKER_CROSS_CHECK_SLOTS`. Chart: `workers.crossCheckSlots` (default 1). Strict integer range 0–16; invalid values refuse controller startup. Zero disables the lane and is preserved as a quoted env value. Changes roll workers through the spec hash without increasing preset memory. See [worker setup](./worker-setup.md#cross-check-slots). |
+| `UZI_WORKER_RUN_CACHE_CAP_MAX_BYTES` | unset | Per-deployment value of the worker's absolute per-run cache ceiling. Relayed verbatim (no trim, parse or boot error) as pod `UZI_RUN_CACHE_CAP_MAX_BYTES`, and only when nonempty. Chart: `workers.runCacheCapMaxBytes` (a string; empty by default). The worker's lenient parser handles the value (`off` disables the ceiling; an invalid value gives its 15 GiB default). See [Worker disk safety](#worker-disk-safety-prd-1809) and [Per-run cache cap](../deploy/README.md#per-run-cache-cap). |
+| `UZI_WORKER_RUN_CACHE_CAP_FRACTION` | unset | Per-deployment value of the worker's per-run cache cap fraction. Relayed verbatim (no parse) as pod `UZI_RUN_CACHE_CAP_FRACTION`, and only when nonempty. Chart: `workers.runCacheCapFraction` (a string; empty by default). An invalid value reaches the worker, which falls back to its default (0.5). Setting or changing either key rolls the hosted fleet once through the spec hash; empty values leave the pod spec unchanged. |
 | `UZI_WORKER_UID_SPLIT` | `false` | Opt in to the worker/runner/runner-cmd uid-split profile Codex needs ([PRD #1493](../prds/done/1493-codex-k8s-uid-split-profile.md)). On, the `worker` and `seed-nix` containers start as root with a fixed capability set so the image's existing entrypoint establishes the three-identity split and then drops to `worker`; off, the pod renders byte-identical to today's single-uid start. Trades a bounded root startup window (the same posture compose has shipped since PRD #51) for OS-level containment of the Codex credential, the forge PAT and the join token from model-authorized commands — and it moves the kube-native worker namespace's PodSecurity `enforce` tier from `restricted` to `baseline` while it is on (`audit`/`warn` stay `restricted`). See [ARCHITECTURE.md](../ARCHITECTURE.md#worker-controller-k8s-only). |
 | `UZI_CODEX_COMMAND_SANDBOX` | `off` | Whether a Codex command runs under Landlock filesystem confinement. `off` (the default) never applies Landlock: commands run unconfined, relying on the uid split alone for containment. `required` makes Landlock mandatory and fails a Codex command closed on a kernel without it; `best-effort` applies Landlock wherever the kernel has it and runs the command unconfined on a kernel without it. No mode relaxes the uid split. Has no effect unless `UZI_WORKER_UID_SPLIT` is also on. Chart value: `workers.codex.commandSandbox` (quote `"off"`: a bare `off` is YAML `false` and the chart rejects it). A worker image older than the `off` mode keeps its own `required` default until the fleet rolls onto a newer image. |
 | `UZI_CODEX_COMMAND_CACHE_RUN_BYTES` | `4294967296` (4 GiB) | Per-run byte budget for a running Codex run's command cache (issue #3675). After a cached command finishes, the worker measures the run's current cache generation in the background (at most one measurement per generation every 30 s, one helper at a time worker-wide); a measurement at or above this budget, or one that cannot complete, rotates the run to a fresh cache generation, and the old one is removed once it is proven drained. A command is never refused for cache size. Plain decimal bytes; unset or empty uses the default, `0` disables live measurement and rotation, and anything else (a sign, a unit suffix, hex, a leading zero, or a value above 9007199254740991) refuses worker start and is a controller boot error. Best-effort with no hard size bound: measurement lags several admissions, overlapping commands keep writing the old generation until they finish, and a measurement can undercount because entries that vanish mid-walk are skipped. The default is a candidate, not a validated fleet default. Chart value: `workers.codex.commandCacheRunBytes` (default empty, forwarded only when non-empty; an unquoted integer including `0` works, a bool, negative or fractional value fails the render). Setting or changing it changes the worker pod spec and rolls the hosted fleet once; a default install's pod is unchanged. On compose, the agent service has no `env_file` and does not pass this variable through: add it to the agent service's `environment` with a compose override. A worker image older than this change ignores it. The per-run cache, and so rotation, exists only on uid-split workers (on k8s `UZI_WORKER_UID_SPLIT` on; compose workers are uid-split by default); an invalid value still refuses worker start regardless. |
 | `UZI_WORKER_EPOCH_SCRATCH_DELETION` | unset (off); chart `"true"` | Controller startup knob: unset, empty or exact `false` is off; only exact `true` is on; other values refuse boot. Chart `workers.epochReclaim.scratchDeletion` defaults to boolean `true`, rejects non-booleans and quotes the controller env as `"true"` or `"false"`, preserving explicit false. Enabled renders worker literal `UZI_EPOCH_SCRATCH_DELETION=1` only when `withDinD(w)` and not ephemeral; otherwise the env is omitted. This supplies no attestation: `workers.docker.podEpochReclaim.runtime` stays empty by default and undeclared/unattested passes keep scratch. Attempt deletion remains independently selector-gated, default off. |
-| `UZI_WORKER_RETIRE_SCRATCH_OUTCOMES` | unset (on); chart `true` | Controller knob for the `.retire-*` retirement scratch outcome records (issue #4143): empty or exact `true` is on; exact `false` is off; other values are a boot error. Chart `workers.epochReclaim.retireScratchOutcomes` is a strict boolean (default `true`); `false` makes the controller render worker `UZI_RETIRE_SCRATCH_OUTCOMES=0` on every worker (Docker or not). Default renders are unchanged, so upgrading does not roll workers; disabling rolls the worker template and takes effect at the next worker startup. Observation only; nothing is reclaimed. See [Disk-full residual](./worker-docker.md#disk-full-residual-on-the-data-volume). |
+| `UZI_WORKER_RETIRE_SCRATCH_OUTCOMES` | unset (on); chart `true` | Controller knob for the `.retire-*` retirement scratch outcome records (issue #4143): empty or exact `true` is on; exact `false` is off; other values are a boot error. Chart `workers.epochReclaim.retireScratchOutcomes` is a strict boolean (default `true`); `false` makes the controller render worker `UZI_RETIRE_SCRATCH_OUTCOMES=0` on every worker (Docker or not). Default renders are unchanged, so upgrading does not roll workers; disabling rolls the worker template and takes effect at the next worker startup. The records report what the reclaim switch below did and kept; they delete nothing themselves. See [Disk-full residual](./worker-docker.md#disk-full-residual-on-the-data-volume). |
+| `UZI_WORKER_RETIRE_SCRATCH_RECLAIM` | unset (on); chart `true` | Controller knob for the verified-epoch retire-scratch phase for bound `.retire-*` parents (issue #4263; it deletes no bound parent on a uid-split pod, because a split retire never writes `settled`): empty or exact `true` is on; exact `false` is off; other values are a boot error. Chart `workers.epochReclaim.retireScratchReclaim` is a strict boolean (default `true`); `false` makes the controller render worker `UZI_RETIRE_SCRATCH_RECLAIM=0` on every worker (Docker or not). Default renders are unchanged, so upgrading does not roll workers; disabling rolls the worker template and takes effect at the next worker startup. A rendered `0` is a no-op on worker images that predate the feature. Off stops the pass from reading or unsetting bindings; binding writes continue. See [Disk-full residual](./worker-docker.md#disk-full-residual-on-the-data-volume). |
 | `UZI_EPOCH_SCRATCH_DELETION` | unset (off) | Worker startup knob, read once before `createPodEpoch`: unset, empty or `0` is off; only `1` is on, requiring `UZI_EPOCH_LOCK=1` and `dockerSidecarExpected` (`DOCKER_HOST` or `UZI_DIND_SOCKET`). Invalid values or missing prerequisites refuse boot. Epoch startup logs boolean `scratch_requested` alongside `deletion_requested` in `pod_epoch_reclaim_activation`; requested is not deleted. Older workers ignore this env. Disabling needs safe replacement and readback, not just a values render; see [startup disable and observation](./run-recovery.md#runner-tmpdir-scratch-reclaim-startup-disable-and-observation). |
 | `UZI_RETIRE_SCRATCH_OUTCOMES` | unset (on) | Worker startup knob for the `.retire-*` retirement scratch outcome records (issue #4143): unset, empty or `1` is on; `0` is off and restores the count-only inspector exactly; any other value refuses startup. Normally set by the controller from `UZI_WORKER_RETIRE_SCRATCH_OUTCOMES`. |
+| `UZI_RETIRE_SCRATCH_RECLAIM` | unset (on) | Worker startup knob for the verified-epoch retire-scratch phase for bound `.retire-*` parents (issue #4263; it deletes no bound parent on a uid-split pod): unset, empty or `1` is on; `0` is off; any other value refuses startup. It permits the pass's retire-scratch phase and proves nothing; every per-parent check still applies. Normally set by the controller from `UZI_WORKER_RETIRE_SCRATCH_RECLAIM`. |
+| `UZI_WORKER_DIND_BUILDER_PRUNE_ENABLED` | unset (on); chart `true` | Controller knob for the pressure-only builder-cache prune leg (issue #4291): unset or blank is on; the value is trimmed and parsed as a Go boolean (`true`/`false`, `1`/`0`, `t`/`f`, `TRUE`/`FALSE` and the like), and anything else is a boot error. Chart `workers.dindBuilderPruneEnabled` is a strict boolean (default `true`; a non-boolean fails the render). The controller renders worker `UZI_DIND_BUILDER_PRUNE_ENABLED` on Docker workers only, always explicit, as `"true"` iff enabled and the worker is not ephemeral. The leg also needs the master `UZI_DIND_PRUNE_ENABLED` (rendered from `workers.diskRecycleEnabled`); `diskRecycleEnabled: false` disables it too. Adding the env changes every Docker worker's pod spec, so a controller upgrade rolls Docker workers once through the normal drift roll, which waits for idle unless the global `workers.forceRoll` is set. See [Pressure-only builder-cache prune](./worker-docker.md#pressure-only-builder-cache-prune). |
+| `UZI_DIND_BUILDER_PRUNE_ENABLED` | unset (on) | Worker switch for the builder-cache prune leg (issue #4291): unset is on, exact `true` is on, and any other value is off. It is ANDed with `UZI_DIND_PRUNE_ENABLED` and the Docker wiring. Normally set by the controller from `UZI_WORKER_DIND_BUILDER_PRUNE_ENABLED`. Under two consecutive fresh samples at or above 85% of bytes or inodes it runs `docker builder prune -f --filter type=regular --filter until=24h --max-used-space 4GiB` on busy or custody-held workers without touching the claim gate; below 4 GiB of total cache it frees nothing. |
 | `UZI_WORKER_EPOCH_RECLAIM_DELETION_CANARY_ID` | `""` (off) | The one-worker pod-epoch deletion canary ([PRD #3431](../prds/3431-pod-epoch-reclaim.md)). Chart: `workers.epochReclaim.deletionCanaryWorkerId` (default `""`, off everywhere). Empty or exactly one canonical lowercase UUID; a list, wildcard, uppercase or padded value refuses controller startup and chart rendering; a non-string value is refused only by chart rendering, since the controller always reads a string. The controller renders `UZI_EPOCH_RECLAIM_DELETION=1` into the pod template only when the ID equals the worker's ID and that worker is a Docker, non-isolated, non-ephemeral worker; every other template and spec hash is unchanged, so only the selected worker rolls. The selector itself forces no roll and tears down no PVC: normally the roll goes through the existing pacing, idle and custody guards, and a busy worker can defer it indefinitely. The global `workers.forceRoll` override bypasses pacing and busy deferral and can interrupt a run; the layout-migration custody guard still applies. An ID absent from the fleet logs `epoch-reclaim-deletion-canary-absent worker=<id>`, an ineligible one `epoch-reclaim-deletion-canary-ineligible worker=<id>`; no substitute is picked. Clearing it takes effect only at that worker's next replacement/startup: it does not stop a pass already running and cannot restore deleted bytes. Never move it to another UUID until the prior enabled incarnation is proven gone or off. The worker image pin is independent and unchanged by this value. See the [one-worker deletion canary checklist](./run-recovery.md#one-worker-deletion-canary-checklist). |
 | `CONTROLLER_POLL_INTERVAL` | `10s` | How often the controller fetches desired state and reconciles the fleet. The controller is stateless, so a restart loses nothing between polls. |
 | `CONTROLLER_HTTP_TIMEOUT` | `15s` | Per-call timeout on every request to the api. |
@@ -158,7 +175,7 @@ These extend the core table above; `UZI_SECRET_KEY` (which also encrypts forge b
 
 | Var | Default | Notes |
 |---|---|---|
-| `FORGE_ALLOWED_BASE_URLS` | `https://github.com` | Comma-separated SSRF allowlist: the only forge base URLs a connection may target. Every entry must be a bare `https://host[:port]` (an optional trailing `/` is fine); boot fails if the list is empty or any entry is malformed, non-`https`, or carries userinfo, a path, a query or a fragment (these were previously reduced silently to the host). `ISSUE_TRACKER_ALLOWED_BASE_URLS` applies the same entry rule, but an empty list is allowed (no issue tracker connection can be created). The Helm values `forge.allowedBaseURLs` and `issueTracker.allowedBaseURLs` fail the render for entries with userinfo, a path, a query or a fragment, and for other shapes the chart does not accept (the chart is stricter: ASCII host only, IDNs in `xn--` form; forge entries used with FQDN worker egress must be DNS hostnames, not IP literals). A bracketed IPv6 literal such as `https://[2001:db8::1]` is only shape-checked by the chart, so an invalid one (for example `https://[:::]`) renders and is refused by the api at boot instead; values set via `api.config.*` also fail at api boot. The Forge tab (under Settings) offers exactly this set in its base-URL dropdown. |
+| `FORGE_ALLOWED_BASE_URLS` | `https://github.com` | Comma-separated SSRF allowlist: the only forge base URLs a connection may target. Every entry must be a bare `https://host[:port]` (an optional trailing `/` is fine); boot fails if the list is empty or any entry is malformed, non-`https`, or carries userinfo, a path, a query or a fragment (these were previously reduced silently to the host). `ISSUE_TRACKER_ALLOWED_BASE_URLS` (Helm `issueTracker.allowedBaseURLs`) applies the same entry rule, but an empty list is allowed, and is the default: no issue tracker connection can be created. It is https host only, so a YouTrack under a context path is not supported, and it is not fed to the worker egress list because the worker never calls an issue tracker. See [Issue trackers](./issue-trackers.md). The Helm values `forge.allowedBaseURLs` and `issueTracker.allowedBaseURLs` fail the render for entries with userinfo, a path, a query or a fragment, and for other shapes the chart does not accept (the chart is stricter: ASCII host only, IDNs in `xn--` form; forge entries used with FQDN worker egress must be DNS hostnames, not IP literals). A bracketed IPv6 literal such as `https://[2001:db8::1]` is only shape-checked by the chart, so an invalid one (for example `https://[:::]`) renders and is refused by the api at boot instead; values set via `api.config.*` also fail at api boot. The Forge tab (under Settings) offers exactly this set in its base-URL dropdown. |
 | `FORGE_POLL_INTERVAL` | `60s` (`1m`) | Per-enabled-repo incremental sync cadence (Go duration). An invalid or non-positive value falls back to the default. See "Freshness contract" below. |
 | `FORGE_RECONCILE_EVERY` | `10` | Every Nth incremental poll is a full reconcile instead (fetches the complete `uzi`-labeled issue set with no `updated_after` bound, diffs, and evicts cache rows the forge no longer returns). A non-positive or unparseable value falls back to the default, same as the other numeric/duration vars here (the poller itself additionally clamps any value `< 1` to `1` — every poll becomes a full reconcile — as defense in depth, but that path isn't reachable through this env var). The very first poll after a repo is enabled is always a full reconcile regardless of this setting, since it has to seed the cache. |
 | `FORGE_HTTP_TIMEOUT` | `15s` | Hard per-call timeout on every outbound HTTP request to the forge (connect, projects, labels, issues, label updates). Closes the untimeouted-`http.DefaultClient` wart entirely. |
@@ -222,6 +239,145 @@ one operator-only piece is the SSRF allowlist for the clone target, a
 |---|---|---|
 | `AGENT_SOURCE_ALLOWED_BASE_URLS` | *(empty)* | Comma-separated SSRF allowlist for the agent-source clone URL; every entry must be a bare `https://host[:port]` (optional trailing `/`); an entry with userinfo, a path, a query or a fragment fails boot (previously reduced silently to the host). Unlike `FORGE_ALLOWED_BASE_URLS`, an **empty** list is not a boot error — the feature is off by default, so an unconfigured instance still boots — but it does mean nothing is allowed until you set at least one entry here, no matter what an admin saves in the URL field. |
 
+## Custom model providers (PRD #4320)
+
+A user can define their own Anthropic-compatible endpoint (a gateway, proxy or cloud-hosted
+Messages API) as a **provider** under their account. The operator decides which destinations are
+possible with an allowlist that is **separate** from every other allowlist on this page:
+
+| Var | Default | Notes |
+|---|---|---|
+| `UZI_PROVIDER_ALLOWED_BASE_URLS` | *(empty)* | Comma-separated list of exact provider base URLs, **path included** (for example `https://gw.example.com/anthropic`). A provider's base URL must equal one entry after normalization; there is no host, prefix or path-segment matching, so one tenant's path on a shared gateway cannot be repointed to another's. Entries are normalized (lowercase scheme and host, default port elided, one trailing `/` removed). An entry with a query, fragment, userinfo, a `.` or `..` path segment, any `%` encoding (`%2e`, `%2f`, ...), `;`, `\`, non-ASCII characters, more than 2048 bytes, a host with a trailing dot (`gw.example.com.`), a numeric-shorthand IPv4 host (`127.1`, `2130706433`, `0x7f.1`) or an unspecified or link-local IP literal (`0.0.0.0`, `::`, `169.254.169.254`, `fe80::1`) fails boot, naming the variable and the entry's position. **Empty or unset turns the feature off:** no provider can be created and the API reports `enabled: false`. |
+| `UZI_PROVIDER_ALLOW_LOOPBACK` | `false` | Dev flag. Only when `true` may the list hold a loopback host (`localhost`, any `*.localhost` name, `127.0.0.0/8`, `::1`) and plain `http` for it, and only then may the Test probe connect to a loopback address, so a local fake gateway works under compose. Never set it in production: the probe would be able to reach the api's own local ports. |
+| `UZI_PROVIDER_EXTRA_CA_FILE` | *(empty)* | Path to a PEM bundle the provider **Test** probe trusts **in addition to** the system roots, for a gateway behind a private CA. Unset means system roots only. The file is read once at boot; an unreadable file, or one with no certificate, refuses boot (the message names the variable, never the content). Only the probe's HTTP client uses it: the api's other outbound calls (forge, Anthropic, OIDC, ...) keep the system roots. Compose has no equivalent mount, so there set the variable to a file you bind-mount into the api container. Helm sets it for you, see below. |
+
+The api is the destination authority: it checks the list when a provider is saved or its endpoint
+edited, and a saved URL is stored as the matching list entry. Removing an entry stops later saves and
+tests of providers that used it (every save re-checks the URL it carries, a key save included, and
+so does every Test, right before it connects) and the claims of runs already bound to them: such a
+run is paused as `provider_destination_not_allowed` and never starts on an Anthropic token. A
+run's frozen URL is not re-read from the list while its claim is held; cancel is the immediate stop.
+
+That pause applies to bound runs only. A provider-bound **job** or **judge** never pauses: if the key,
+its revision or the allowlist entry is gone when it is claimed, it fails terminally with
+`fail_origin` `credential_unavailable` and a fixed reason, and never falls back to a vendor credential.
+
+**Rolling out provider jobs.** A provider-bound job is claimed only by a non-Docker worker advertising
+both `claude_provider_job_v1` and `claude_provider_v1`, which means a worker image from a release that
+includes provider jobs. Upgrade worker images before owners rely on provider jobs. Until a capable
+worker is online the job stays `queued` and its health reads "no worker that supports provider jobs
+(claude_provider_job_v1) is online"; this covers a fleet of only older workers and a fleet of only
+isolated (Docker) ephemeral workers. A job already bound to an ephemeral worker that registered
+without the capabilities is failed by the sweeper as `no_job_capable_worker` with the reason "the
+worker provisioned for this job lacks the job_runner_v1 capability (or, for a job created with files
+support, job_files_v1, for a site-list job, isolated_job_v1, or for a provider job, claude_provider_v1
+and claude_provider_job_v1); update the worker image". Persistent older workers never claim a provider
+job and are not swept, so update them yourself.
+
+**Activated, with an accepted redirect risk.** Workers advertise the capability `claude_provider_v1`
+by default (no switch), so a run bound to a provider starts on a current worker. The pinned Claude
+CLI follows gateway redirects, so the allowlist is the only control on where provider traffic
+starts: allowlist only gateways you trust not to redirect (see
+[ADR-4320](../adr/4320-custom-model-providers.md#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay) and
+[Model providers](./providers.md)). Workers on an image that predates the capability never claim a
+provider run, which queues ("no worker that supports model providers is online"); update operator
+image overrides and Compose or separately run workers yourself, since only the chart's worker image
+pin is bumped by the release helper.
+
+**Provider judges (PRD #4322 M1a).** A Claude judge for an owner whose Claude source is a provider
+runs on that provider and needs a second worker capability, `claude_provider_judge_v1`, on top of
+`claude_provider_v1`. Roll the api first: until a worker advertising both is online, a provider
+judge stays queued and its health reads "no worker that supports provider judges
+(claude_provider_judge_v1) is online". The capability gates the judge's claim, placement, hibernation
+wake and the old-image reap of an ephemeral worker. Consequences to plan for:
+
+- **Bounded reprovision churn.** An ephemeral worker without the capability can be reaped and
+  replaced while its bound provider judge is queued, which repeats until the worker image pin
+  advertises it. Busy workers are never force-rolled.
+- **Queued without expiry.** Old persistent workers (and Compose or separately managed workers on an
+  old image) never claim a provider judge. It can wait indefinitely, still counting against the owner's
+  judge cooldown and daily budget. Update those workers yourself.
+- **Held locks after a lost connection.** The judge is created in a database transaction that holds the
+  owner's secret-mutation lock. If the api loses its connection mid-create, PostgreSQL keeps that
+  transaction's locks until it notices the dead client; no server-side `idle_in_transaction_session_timeout` or
+  PostgreSQL keepalive is configured for this transaction, so the owner's credential writes (token, provider and key changes) can stall in
+  the meantime. Codex pool credential creates already have the same exposure.
+- **Codex provider judges (#4574).** A Codex judge for an owner whose Codex source is a provider needs the
+  worker capability `codex_provider_judge_v1` on top of the Codex provider capabilities, advertised by
+  workers that run the Codex harness. Without one the judge stays queued and health reads "no worker that
+  supports Codex provider judges (codex_provider_judge_v1) is online"; the same gates (claim, placement, wake, reap) and rollout notes apply, and
+  [A Codex judge on a model provider](./judge.md#a-codex-judge-on-a-model-provider) covers the rolling-deploy caveat.
+- **Codex provider cross-check checkers (#4574).** A plan or code cross-check whose Codex checker runs on the
+  owner's Codex source needs the worker capability `codex_provider_checker_v1` on top of the Codex provider
+  capabilities, advertised by workers that run the Codex harness with cross-check slots. It gates claim and
+  placement (migration 00554 replaces `fn_placement_admitting_workers`).
+  Roll the api first: an older worker lacks the capability, so at the code stage (where the checker runs on
+  the lead's worker) the check fails fast as `checker_unavailable`, and at the plan stage the checker waits up
+  to its deadline for a capable worker, then the plan takes the human gate. Workers rolled first leave the
+  capability unused. See [Cross-check on a Codex provider](./providers.md#cross-check-on-a-codex-provider).
+- **Weekly reserve exempt.** Provider-bound runs, provider judges included, are exempt from the vendor
+  [weekly usage reserve](./rate-limits.md#weekly-usage-reserve): it protects vendor allowances only, and
+  these runs spend their own gateway key. A run explicitly bound to a vendor credential stays subject to it.
+  The provider gateway's own limits, budgets and capability checks are unchanged.
+
+A provider judge sends the judged trace to the gateway, including the trace of a vendor-run; see
+[A judge on a model provider](./judge.md#a-judge-on-a-model-provider).
+
+**Codex providers (PRD #4323).** The same allowlist also admits Responses-compatible gateways for
+the Codex engine (engine `codex`, Bearer auth only); put the exact base URL in the list like any
+other. Workers advertise `codex_provider_v1` together with the Codex harness capabilities, and the
+api admits a Codex provider claim only to a worker advertising `codex_provider_v1`,
+`codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3` on the same worker, so
+**deploy the api before the workers**; until a
+capable worker is online such a run queues with the same "no worker that supports model providers
+is online" reason. Update worker image overrides and separately managed workers too. A registered
+ephemeral worker missing v3 may be reaped and replaced only while its bound Codex provider run is
+queued and never claimed; missing v3 alone does not authorize reaping a previously claimed run's
+worker, and busy/custody guards remain in force. Replacement cycles can continue until the image
+is updated (see [Operator rollout and keys](./providers.md#operators-rollout-and-keys)).
+The pinned Codex runtime follows redirects and can forward request bodies and the
+Bearer header beyond the approved URL, and it does not limit model-response size, so the allowlist
+is admission control, not confinement (see [Model providers](./providers.md) and
+[ADR-4320](../adr/4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23)). The worker's
+`workers.extraCA` bundle is also delivered to the Codex runtime with TLS verification on, but only to workers the controller recorded as created with it (see `UZI_WORKER_EXTRA_CA_FILE`).
+
+**Helm.** Set the allowlist with the first-class value `providers.allowedBaseURLs` (a list of exact
+URLs, rendered into `UZI_PROVIDER_ALLOWED_BASE_URLS`; setting the variable in `api.config` as well
+fails the render). The chart checks every entry's shape (https only; no userinfo, query, fragment,
+`%`, `;`, `\`, dot or empty path segments, comma or whitespace) and the api re-validates at boot.
+`UZI_PROVIDER_ALLOW_LOOPBACK` is a compose development flag and has no chart value; setting it in
+`api.config` fails the render. For a gateway
+behind a private CA, set `workers.extraCA` (it needs `api.tls.enabled`): the chart mounts the same
+bundle read-only into the api pod, sets `UZI_PROVIDER_EXTRA_CA_FILE` to it and rolls the pod when the
+inline `pem` changes (an in-place edit of an existing ConfigMap needs an api restart). Without it, a
+private-CA gateway always tests as inconclusive while runs may still reach it.
+
+### The Test probe
+
+**Test** on a provider sends two small requests from the **api** to `<base_url>/v1/messages` (a Codex
+provider: `<base_url>/responses`) with the provider's key: a one-token request (does the key authenticate and the endpoint speak the Messages
+protocol) and, only if that succeeds, a forced single-tool request (does the gateway return a
+`tool_use` block). Neither certifies full compatibility. The api must therefore be able to reach the
+gateway on the network, which is separate from any worker egress rule.
+
+- **Direct connections.** The probe ignores `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`: it resolves the
+  host itself, checks every answer, and connects only to the checked addresses.
+- **Addresses.** Private gateway addresses are admitted: RFC 1918 (`10/8`, `172.16/12`, `192.168/16`),
+  IPv6 unique-local (`fc00::/7`) and carrier-grade NAT (`100.64/10`). Always refused: unspecified
+  (`0.0.0.0/8`, `::`), link-local (`169.254/16`, `fe80::/10`, which includes cloud metadata
+  `169.254.169.254`), `fd00:ec2::254`, multicast and broadcast. Loopback is refused unless
+  `UZI_PROVIDER_ALLOW_LOOPBACK=true`. If any answer for a host is refused, the whole host is refused.
+- **Bounds.** No redirects are followed (a redirect is "inconclusive"); 20 s per request; request body at
+  most 4 KiB; at most 64 KiB of the response is read; nothing from a response body is logged or
+  returned. Per user: one probe in flight and 30 per hour (create and retire do not reset it); four in
+  flight instance-wide. Over a limit the route answers 429 `provider_probe_rate_limited` with
+  `Retry-After`. The counters are in memory per api process.
+
+Network reach is a separate control. `workers.fqdnEgress.allowFQDNs` is **namespace-wide** (see
+ADR-0285): once an operator admits a gateway host there, every restricted-tier run in the worker
+namespace can reach it. It is network reach, not per-run authorization; the allowlist above is
+what decides which gateway a user's provider may name.
+
 ## CI status integration (PRD #6)
 
 uzi caches the latest pipeline per **watched ref** (a repo's default branch, plus the branches of that repo's recent agent runs) on the same poll tick as the issue sync — no second loop or interval — and renders it as a status badge on the repos list, the board header, and each card. A failed pipeline offers a **Fix CI** button that queues a plan-gated `ci_fix` agent run; when that run's fix branch pipeline concludes, the sync stamps the run `verified` or `fix_failed` ("uzi verifies its work"). See [ARCHITECTURE.md](../ARCHITECTURE.md) for the full pipeline-sync + verification design.
@@ -259,6 +415,25 @@ Registration controls and PAT least-privilege verification. See [auth-design.md]
 | `UZI_ALLOWED_EMAIL_DOMAINS` | — (empty = all) | Comma-separated registration email-domain allowlist, matched case-insensitively, **exact match only** (no subdomain wildcards: `a.example.com` does not match `example.com`). Empty/unset allows every domain (today's open behavior; the compose demo stays zero-config). A rejected domain returns `403` with the allowed list named. The domain is taken from the parsed address, so display-name forms (`Alice <alice@example.com>`) are handled correctly. The seed admin is **exempt** — an allowlist that excludes your own seed email never causes a bootstrap lockout. |
 | `UZI_PRIVILEGE_CHECK_INTERVAL` | `24h` | Cadence of the background PAT least-privilege re-check sweep (Go duration). When enabled (`> 0`), the sweep runs a boot pass shortly after start — back-filling never-checked (grandfathered) connections so an over-privileged token surfaces without waiting a full interval — then re-checks on the interval. `0` **disables the sweep entirely, including that boot pass**: it is the one duration knob where `0` is honored, not treated as "unset". With `0`, a never-checked connection therefore stays `unchecked` until its owner runs the on-demand "Check privileges" button — only the save-time check (which blocks an over-privileged token at connect) still runs regardless. A negative or otherwise malformed value falls back to the default. |
 
+### Admin run debug (issue #4198)
+
+The steer queue is otherwise owner-only ([PRD #95](../prds/done/95-activity-pane-v2.md) Decision 8). This is the deployment's opt-in exception for debugging other users' runs from the CLI. It is read-only.
+
+| Var | Default | Notes |
+|---|---|---|
+| `UZI_ADMIN_RUN_DEBUG` | `false` | Chart: `api.adminRunDebug.enabled`. **Off by default.** When on, a request authenticated by a Bearer CLI token whose stored scope is `admin_ro` (a `uza_` token) and that belongs to a live admin may read another user's run **inputs** (steer queue; a foreign chat run still 404s), **archive metadata**, **fetches**, **held publications** (`GET /api/runs/{id}/held-publications`), **recovery holds** (`GET /api/recovery/holds?user=<uuid>` or `?run=<run-id>`, exactly one) and an all-states run listing (`GET /api/admin/runs?state=all`, optionally `user`, `since` and `status=a,b`; every status, or only the listed run statuses, newest first, at most 500 rows with a `truncated` flag, chat, judge and cross-check runs excluded; an unknown status is a `400 invalid status`, the filter is applied before the cap and echoed as `status_filter`). The active ci_fix/mr_rework writer lookup (`GET /api/admin/run-writers?repo=<uuid>&branch=<ref>[&mr_iid=<n>]`) reads across owners with a `complete` flag. A request carrying `state`, `user`, `since` or `status` from a cookie-session admin, or from a `uza_` admin while the flag is off, gets `403` naming the prerequisites; a `uzc_` token or a non-admin gets `403 admin access required`. Cookies and `uzc_` tokens never qualify, and admin-ness is read live, so demotion applies on the next request. On the chart, set it only through `api.adminRunDebug.enabled` (a real boolean); setting `UZI_ADMIN_RUN_DEBUG` in `api.config` or `api.secretEnv` fails the render. |
+
+What stays denied on a foreign run, flag or not: every write, archive download, `uzi run export` and held-publication expiry (`uzi run held expire`). Inputs, archive-metadata and held-publications responses served this way carry `admin_debug_read: true`; fetches responses carry no marker. See [cli.md](./cli.md#admin-run-debug-reading-other-users-runs) for the commands.
+
+Each newly authorized cross-user read writes one Info log line, `admin run debug read`, before the response is sent. Owner reads log nothing new. Fields:
+
+- every line: `actor_user_id`, `token_id`, `route`;
+- per-run reads (`route` is `runs.inputs`, `runs.archives`, `runs.fetches` or `runs.held_publications`): `run_id`, `owner_id`;
+- holds by user (`route` `recovery.holds`): `target_owner_id`; holds by run: `target_owner_id` and `run_id`;
+- the listing (`route` `admin.runs`): `owner_filter` (a user UUID or `all`), `since` and `status_filter` (comma-joined, each only when given), `returned`.
+
+The line never carries credentials, input bodies, fetch URLs or archive bytes.
+
 ## OIDC single sign-on (PRD #45)
 
 See [oidc.md](oidc.md) for the operator setup guide (Keycloak and Pocket ID walkthroughs, break-glass, troubleshooting) and [auth-design.md](auth-design.md#oidc-single-sign-on) for the design.
@@ -289,7 +464,7 @@ Matching is exact and case-sensitive after trimming whitespace from the config v
 
 ## Cross-check settings
 
-**Plan cross-check** is a per-user opt-in under **Settings → Run defaults → Cross-check**, not a deployment environment variable. Enabling it requires usable credentials for both Claude and Codex. The requirement is copied onto each new eligible auto-approved run (a run that is not auto-approved snapshots the check-before-review mode instead, below), so toggling the setting does not change a run already created. A Claude lead's plan is checked on Codex and a Codex lead's on Claude, never the same family; round-capable workers automatically revise eligible REVISE outcomes within the server-counted budget. Exhaustion, BLOCK, timeout and other check failures retain the human fallback, with terminal exceptions for irrecoverable delivery losses. A Codex lead needs a worker advertising `cross_check_codex_lead_v1`, and a Claude checker child requires it too; without it the lead parks for a human. A Claude checker whose credential is unavailable or disabled, or whose automatic pool is empty, at claim time fails `checker_unavailable` and the lead parks for a human. See [Cross-check](./cross-check.md) for coverage and evidence display.
+**Plan cross-check** is a per-user opt-in under **Settings → Run defaults → Cross-check**, not a deployment environment variable. Enabling it requires a usable credential for each of Claude and Codex; a selected, usable [model provider](./providers.md#cross-check-on-a-codex-provider) source counts for its engine, and a selected but unusable one refuses it even with that engine's vendor credential. The requirement is copied onto each new eligible auto-approved run (a run that is not auto-approved snapshots the check-before-review mode instead, below), so toggling the setting does not change a run already created. A Claude lead's plan is checked on Codex and a Codex lead's on Claude, never the same family; round-capable workers automatically revise eligible REVISE outcomes within the server-counted budget. Exhaustion, BLOCK, timeout and other check failures retain the human fallback, with terminal exceptions for irrecoverable delivery losses. A Codex lead needs a worker advertising `cross_check_codex_lead_v1`, and a Claude checker child requires it too; without it the lead parks for a human. A Claude checker whose credential is unavailable or disabled, or whose automatic pool is empty, at claim time fails `checker_unavailable` and the lead parks for a human. A Codex checker on a Codex model provider requires a worker advertising `codex_provider_checker_v1` (with the Codex provider capabilities), and a check where either side is provider-bound also goes through the same-model guard, which can end it `checker_unavailable`; see [Cross-check on a Codex model provider](./cross-check.md#checks-on-a-codex-model-provider). See [Cross-check](./cross-check.md) for coverage and evidence display.
 
 | Var | Default | Notes |
 |---|---|---|
@@ -308,11 +483,11 @@ Checker model and effort follow the child's resolved claim and are recorded as d
 
 ### Plan cross-check model and effort pins
 
-The Plan cross-check row in Run defaults stores independent model and effort pins for each family. The model's **Default · value (worker default)** follows that family's worker model; the effort's **Default · high (cross-check default)** is `high` for every checker, whatever your worker effort is. Choosing a model leaves effort independent, and choosing effort leaves model independent. Reset either field to Default to remove its pin. Curated and custom model IDs are accepted after local syntax/family validation. Both cells are active: the Claude cell configures the Claude checker that checks a Codex lead, and at Default it follows the user's Claude worker default.
+The Plan cross-check rows in **Settings → Models → Cross-check** store independent model and effort pins for each family. The model's **Default · value (worker default)** follows that family's worker model; the effort's **Default · high (cross-check default)** is `high` for every checker, whatever your worker effort is. Choosing a model leaves effort independent, and choosing effort leaves model independent. Reset either field to Default to remove its pin. Curated and custom model IDs are accepted after local syntax/family validation. Both cells are active: the Claude cell configures the Claude checker that checks a Codex lead, and at Default it follows the user's Claude worker default.
 
-`GET /api/me/settings` (also readable with a CLI token) returns `cross_check_pins`, keyed by `stage: "plan" | "code"` and `harness: "claude" | "codex"`. Each cell separates nullable stored `model` and `effort` from `resolved_model`, `resolved_effort`, independent `model_source` (`pin` or `worker default`) and `effort_source` (`pin` or `cross-check default`; records made before this default show `worker default`), and `active`. Read-only nullable `worker_default_model` describes what Default would resolve to even while a model is pinned. When the Claude worker model is unset, it uses the existing allocated lead/orchestrator selection in native SQL name order, including a null model on the first delivered template. A null Claude result means SDK/account default; Codex without a saved worker model resolves to the product fallback `gpt-6.1-sol`. Effort Default is `high` for both families and both stages; it does not follow the worker effort, which still defaults to `medium` for ordinary runs. Pin a lower effort per cell to trade review depth for latency and cost.
+`GET /api/me/settings` (also readable with a CLI token) returns `cross_check_pins`, keyed by `stage: "plan" | "code"` and `harness: "claude" | "codex"`. Each cell separates nullable stored `model` and `effort` from `resolved_model`, `resolved_effort`, independent `model_source` (`pin` or `worker default`) and `effort_source` (`pin` or `cross-check default`; records made before this default show `worker default`), and `active`. Read-only nullable `worker_default_model` describes what Default would resolve to even while a model is pinned. When the Claude worker model is unset, it uses the existing allocated lead/orchestrator selection in native SQL name order, including a null model on the first delivered template. A null Claude result means SDK/account default; Codex without a saved worker model resolves to the product fallback `gpt-6.2-sol`. Effort Default is `high` for both families and both stages; it does not follow the worker effort, which still defaults to `medium` for ordinary runs. Pin a lower effort per cell to trade review depth for latency and cost.
 
-The cookie-only `PUT /api/me/settings` accepts at most four keyed cells. Omitted cells or fields remain unchanged; explicit `null` resets a field to Default. Duplicate cells, unknown stages/families or fields, malformed model IDs, family mismatch and invalid effort are rejected. Submitted pin cells are validated before their transaction, so a bad cell writes no pin cells. GET metadata fields are not writable. CLI set/reset, admin defaults and per-run overrides remain outside this release.
+The cookie-only `PUT /api/me/settings` accepts at most four keyed cells. Omitted cells or fields remain unchanged; explicit `null` resets a field to Default. Duplicate cells, unknown stages/families or fields, malformed model IDs, family mismatch and invalid effort are rejected. Submitted pin cells are validated before their transaction, so a bad cell writes no pin cells. GET metadata fields are not writable. `uzi settings set|reset cross-check` writes the same cells through `PUT /api/me/model-settings` ([CLI](./cli.md#changing-model-and-effort-settings)). Admin defaults and per-run overrides remain outside this release.
 
 A Claude checker (the Claude cell) always requires `cross_check_codex_lead_v1` on its worker, pinned or not. A pinned Claude model that the account cannot use (SDK `model_not_found`) fails the child as `checker_unavailable`. For a checker of either family with either pin non-null, placement requires `cross_check_pins_v1`. A custom resolved Codex model independently requires `codex_custom_model_v1`; a curated pin does not require that custom capability even when the worker default is custom. Default resolving to a non-curated Codex worker model or lead-template pin also requires it. Routing, health and hosted placement apply the same precedence: checker model pin, worker default, then the first delivered lead/orchestrator template's valid Codex pin. Unpinned round-1 checks can still use older `cross_check_v1` workers when the resolved model does not require the custom capability; later rounds additionally require `cross_check_rounds_v1` on the same worker. Claim preflight repeats both capability checks before credentials; a post-placement mismatch requeues, with the verdict deadline still including queue time.
 
@@ -334,8 +509,8 @@ The body holds, for a manual start of an issue run with no model and no Anthropi
 |---|---|
 | `harnesses` | Claude then Codex, each taken as an explicit choice: `usable`, a `refusal` (and optional `refusal_detail`) when not, and the `credential` it would use. |
 | `start` | The three start choices (`default`, `claude`, `codex`): the predicted `harness` (`value`, `source`, `fixed_at`, `notes`) or a refusal, plus `anthropic_override_allowed`. |
-| `models` | Eight cells: worker model, judge model, run-summary model and task-review model, each for Claude then Codex. |
-| `efforts` | Four cells: worker effort and task-review effort, each for Claude then Codex. |
+| `models` | Up to nine cells: the two worker model cells (Claude then Codex), then the Claude-only `planning_model`, then the judge, run-summary and task-review cells (each Claude then Codex). The judge and summary cells are present only when instance settings are wired, hence "up to". |
+| `efforts` | Five cells: worker effort and task-review effort, each for Claude then Codex, then the Claude-only `planning_effort` appended last. |
 | `cross_check` | Eight cells: plan then code, Claude then Codex, as `models` and `efforts`. |
 | `judge_harness` | One cell, always present: the harness a [judge](./judge.md#judge-runs-on) run would use (`value`, `source`, `fixed_at`, `notes`). An explicit **Judge runs on** choice is `value` `claude` or `codex` with `source` `user_default`; unset is `value` null with `source` `same_as_run`, because the judge follows the harness of the run it reviews, known only once that run exists. `fixed_at` is `create` in both cases. |
 
@@ -346,13 +521,17 @@ Each model and effort cell carries the stored choice, what **Default** would mea
 | Value | Resolution (first match wins) | `source` tokens |
 |---|---|---|
 | Harness | The harness you pick for this start; else your default harness (skipped, with note `user_default_harness_unusable`, when it has no usable credential); else automatic. | `run_override`, `user_default`, `automatic`, `chosen_at_create` |
-| Worker model | Your model lane for the harness; else the `lead` template's pin; else the built-in (Codex `gpt-6.1-sol`; Claude has none, so the SDK or account decides). | `user_default`, `template`, `builtin` |
+| Worker model | Your model lane for the harness; else the `lead` template's pin; else the built-in (Codex `gpt-6.2-sol`; Claude has none, so the SDK or account decides). | `user_default`, `template`, `builtin` |
 | Judge and run-summary model | Your lane; else the instance default; else the built-in. If the instance settings cannot be read, the built-in applies and the cell carries note `instance_settings_unavailable`. The `judge_model` cell of the lane the judge will not run on (your explicit **Judge runs on** choice names the other harness) also carries note `not_used`. | `user_default`, `instance_default`, `builtin` |
 | Judge harness | Your **Judge runs on** choice (`claude` or `codex`); else the harness of the run being reviewed. | `user_default`, `same_as_run` |
-| Task-review model | A built-in you cannot configure. Codex carries note `not_configurable`; the Claude review sends no model, so the SDK decides. | `builtin` |
+| Task-review model | Your lane for the harness (a stored value that is no longer valid is ignored); else the built-in (Codex `gpt-6-sol`; the Claude review sends no model, so the SDK decides). See [Task review model](./worker-model.md#task-review-model). | `user_default`, `builtin` |
 | Worker effort | Your effort preference for the harness, then the product default. | see [Reasoning effort](./worker-effort.md) |
-| Task-review effort | Neither review pass sends an effort (note `not_sent`). | `builtin` |
+| Task-review effort | Your task-review effort for the harness (`runtime` sends no level, note `not_sent`); else your worker effort for that harness; else the built-in `medium`. A corrupt stored value gives the built-in `medium`. See [Task review effort](./worker-model.md#task-review-effort). | see [Reasoning effort](./worker-effort.md), `builtin` |
 | Cross-check model and effort | Your pin, else the worker default (model) or the cross-check default (effort). | `cross_check_pin`, `cross_check_worker_default`, `cross_check_default` |
+
+For a Claude lead-lane run, a preview may show the planning-phase and implementation-phase model and effort as a pair, because the lead plans on your [planning settings](./worker-model.md#planning-model-and-effort) and implements on its own. A model or effort chosen for the run or pinned by a schedule applies to both.
+
+On the start preview and the schedule preview (and on each of their `alternatives`), that pair is the optional `plan_phase` key: `model`, `effort`, `model_source` and `effort_source`, each omitted when absent. A `model` or `effort` is omitted when the plan phase ships none on that side, which then follows the implement side (the preview's own `worker_model` and `worker_effort`). A source is `user_planning_default` for a planning value, else the implement value's source. The whole key is omitted unless the harness is Claude and your planning model or effort applies, so every other preview body is unchanged. A start-time model or effort in the request, or a schedule's model pin, is frozen into both phases and stays out of the planning lane.
 
 Subagent pins and repository-defined agents are not part of the account view or the start-preview; the [schedule preview](./scheduling.md#settings-preview) predicts your own subagents' pins, and not repository-defined agents.
 
@@ -360,7 +539,7 @@ Subagent pins and repository-defined agents are not part of the account view or 
 
 `fixed_at` says when the answer stops changing:
 
-- `create`: frozen when the run is created. The harness, and a Codex credential, are fixed here.
+- `create`: frozen when the run is created. The harness and initial Codex credential are selected here; the credential can later change through an explicit [live owner switch](codex-credentials.md#switching-a-live-run).
 - `claim`: read again each time a worker claims the run, including a queued, scheduled or resumed run. Models, efforts and an Anthropic token (`claim_selection`) are fixed here, so a settings change made before the claim still applies.
 - An honoured schedule model pin is also fixed at `create`: the schedule freezes it into the run when it fires, so the schedule-preview `worker_model` cell for that pin reads `fixed_at: create`.
 
@@ -370,7 +549,7 @@ Two creation-time policies can choose the harness only when the run is created, 
 
 The view is a prediction made now. Between the read and the claim, these can still move:
 
-- **Settings, credentials and templates, until the claim.** Anything fixed at `claim` (models, efforts, the Anthropic token) reads your stored choices, the credentials and the `lead` template again when a worker claims the run, so an edit made after the read applies. Only the `create`-fixed values (the harness and a Codex credential) are frozen at creation.
+- **Settings, credentials and templates, until the claim.** Anything fixed at `claim` (models, efforts, the Anthropic token) reads your stored choices, the credentials and the `lead` template again when a worker claims the run, so an edit made after the read applies. The harness and initial Codex credential are frozen at creation; settings edits do not change them. An explicit [live owner switch](codex-credentials.md#switching-a-live-run) is the narrow exception for the Codex credential.
 - **The Anthropic token.** A Claude run's token is `claim_selection`: it is selected when a worker claims the run, so the view names no token, only that the claim chooses it.
 - **The worker image during a roll.** The view is computed by the API; the claim is served by whichever worker takes the run. While a new worker image rolls out the fleet can mix versions, so a claim can be handled by a worker that behaves differently from what the API predicted.
 - **The SDK default.** A cell noted `sdk_default` sends no model, so the Claude SDK or your account decides at run time; the view cannot name that model.
@@ -394,7 +573,7 @@ Predicts a manual issue start with a given harness and token choice, validated b
 
 `harness` is `claude` or `codex`; omit it (or send null) for the default. `credential_override.mode` is `inherit`, `auto`, `default` or `pinned`; `secret_id` names the pinned token. A bad enum or uuid is a 400. Any override other than `inherit` makes the creation-time policies ineligible, as at creation.
 
-The response has `harness`, `credential`, `refusal` and `refusal_detail`. A refusal is a closed token: `no_credential_for_harness` (detail `credential_disabled` or `codex_pool_unavailable`), `no_usable_credential`, `credential_disabled`, `credential_not_found`, `credential_override_harness_unsupported` or `credential_override_invalid`.
+The response has `harness`, `credential`, `refusal` and `refusal_detail`. A refusal is a closed token: `no_credential_for_harness` (detail `credential_disabled` or `codex_pool_unavailable`), `no_usable_credential`, `credential_disabled`, `credential_not_found`, `credential_override_harness_unsupported`, `credential_override_invalid`, `credential_override_provider_source` (a credential override while your Claude source is a model provider), or `provider_source_unusable` (your Claude or Codex source is a model provider that is retired, off the operator allowlist, or has no enabled key). The schedule preview additionally reports `provider_lane_unsupported`, `provider_model_unmapped`, `provider_binding_stale` and `provider_destination_not_allowed`, the schedule skip reasons of the same names.
 
 When the harness is chosen at creation, `harness.value` and `credential` are null and `alternatives` lists Claude then Codex, neither marked as the likely choice. Each alternative is computed as if that harness were chosen and carries its own `credential`, or its own `refusal` and `refusal_detail`. The top-level `refusal` is set only when the request fails before a harness is decided, or when **every** alternative is refused for the **same** reason. When the reasons differ, the top-level `refusal` and `refusal_detail` stay null and each alternative keeps its own reason; one branch's reason is never promoted to stand for both. If one alternative is valid, nothing is promoted either.
 
@@ -441,6 +620,7 @@ See the [#3509 decision](../adr/1197-transient-recovery-park.md#amendment-2026-1
 |---|---|---|
 | `RUN_TIMEOUT` | `6h` | Base wall-clock budget on a `running` run; the sweeper parks it as `paused` / `budget_exhausted` when exhausted, awaiting an owner decision. Also sent to the worker in the claim payload (`RunTimeoutSeconds`) for its own reference; the server's own sweeper is the actual enforcement. The admin-tunable [Run health](admin-settings.md#run-health) "near timeout" flag fires once a run's active running time (gate waits excluded) reaches a configurable share (default 85%) of this value — or of the run's persisted `budget_wall_seconds` instead, when one is set (a milestone-scaled run's frozen budget, or a non-interactive `uzi handoff` run's `HANDOFF_RUN_TIMEOUT`) — so it always warns proportionally before this parks the run, whatever you set it to. On an `issue` run with an approved (frozen) milestone list, this value is the base the effective wall clock scales from — see [Milestone-scaled budgets](#milestone-scaled-budgets-prd-122-m2) below. A run's owner can also grant that one run more time from the web or CLI ([`uzi run extend`](cli.md#commands)), up to an admin-set maximum per extension (repeatable, within a technical total limit), without changing `RUN_TIMEOUT` itself — see [Giving a run more time](run-health.md#giving-a-run-more-time). |
 | `RUN_WALL_CEILING` | `min(max(24h, RUN_TIMEOUT), 72h)` | Server-enforced ceiling on milestone-scaled, non-interactive handoff, and caller-requested job wall budgets. Unset, empty, or whitespace derives this default; an existing base timeout above 72h still boots, while newly capped timers stay at most 72h. An explicit non-empty value must be at least `1s`, at least `RUN_TIMEOUT`, and at most `72h`; malformed or out-of-range explicit values refuse boot. Applied when the budget freezes; existing frozen budgets and a run's owner extensions stay unchanged. |
+| `UZI_ANALYTICS_SNAPSHOT_INTERVAL` | `4h` | How often the API rebuilds the stored all-time view for the admin all-users scope (`window=all`, UTC, no filter) of Spend (25 `split` x `breakdown` variants), Reliability (5), Capacity, Quality and Flow (one each), which is too slow to compute inside the 8 second request budget. A Go duration of at least `1h`; `0` turns the feature off (Options stops listing `all` and all five sections answer 400 `window all not available for all users`). A set-but-empty, whitespace-only, malformed or negative value, or a nonzero value below `1h`, refuses boot with `UZI_ANALYTICS_SNAPSHOT_INTERVAL must be 0 (off) or a Go duration of at least 1h`. No upper bound; `24h` builds about once a day (not anchored to a time of day). A section builds only when a variant is missing or its oldest stored variant is at least one interval old; failure backoff is per section. Each response carries `snapshot.stale`, true when the snapshot's age is more than twice the interval. Bundled Compose forwards it with unset-only expansion: unset gives `4h`, set-but-empty reaches the API and fails boot. See [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot). |
 | `HANDOFF_RUN_TIMEOUT` | `4h` | Wall-clock cap for a **non-interactive** `uzi handoff` task run, decoupled from `RUN_TIMEOUT`. Persisted onto the run at create and enforced by the sweeper exactly as `RUN_TIMEOUT` is; clamped to `RUN_WALL_CEILING` (24h by default). A non-positive value persists as NULL, so the sweeper's `COALESCE` falls back to the global `RUN_TIMEOUT`. `--interactive` handoffs persist NULL **and** are excluded from the wall-clock sweep entirely (`SweepRunningTimeout` skips `interactive` runs), so no `RUN_TIMEOUT` deadline applies to them at all — an interactive task's backstop is instead `WORKER_TASK_IDLE_TIMEOUT`, which finalizes it only once it has sat *parked without a follow-up* for that long (continued follow-ups keep the session alive), not a fixed task-wide ceiling. |
 | `RUN_IDLE_TIMEOUT` | `10m` | No-SDK-message idle cap, enforced **worker-side**; read here and shipped in the claim payload (`IdleTimeoutSeconds`). Unaffected by milestone-scaled budgets (below) — it stays the real stall detector regardless of how large the iteration or wall-clock budget grows. |
 | `RUN_MAX_ITERATIONS` | `5` | Cap on completed implement ⇄ review iterations per invocation, enforced worker-side; read here and shipped in the claim payload. Eligible zero-attempt runs with negotiated support park at exhaustion; explicit owner Resume grants a fresh finite iteration allowance without adding wall time. See [Paused at the iteration limit](./run-pause.md#paused-at-the-iteration-limit) for eligibility, compatibility and resume rules. On an `issue` run with an approved (frozen) milestone list, this value is the base the effective iteration ceiling scales from — see [Milestone-scaled budgets](#milestone-scaled-budgets-prd-122-m2) below. |
@@ -456,7 +636,7 @@ See the [#3509 decision](../adr/1197-transient-recovery-park.md#amendment-2026-1
 | `RUN_CODEX_IDLE_STALL_MAX_PARKS` | `3` | Integer `0..2147483646` bounding automatic `codex_idle_stall` parks for both zero-evidence and productive stalls. Qualifying zero-output silence after a current-turn provider retry uses `RUN_PROVIDER_PARK_MAX_DURATION` instead; see the [provider-retry exception](run-recovery-wait.md#codex-idle-stalls). Parks 1–3 are timed by default; the fourth is held for owner Resume/Cancel with a NULL retry. `0` holds on the first park. Malformed, negative or above-bound values fall back to `3`. Positive completed `provider_progress_turns` on an idle park restarts the count at 1; otherwise it increments with saturation. Owner Resume resets it to 0 and grants a fresh wall window; automatic promotion also grants a fresh wall window but preserves the count. The counter is internal storage, not a public DTO field. Wired into the Compose API environment and `.env.example`; Helm accepts `api.config.RUN_CODEX_IDLE_STALL_MAX_PARKS` through its existing ConfigMap and API `envFrom`, with no new chart machinery. See [Codex idle stalls](run-recovery-wait.md#codex-idle-stalls) and [deployment and schema rollback](#codex-idle-stall-deployment-and-schema-rollback). |
 | `RUN_RETAINED_RECOVERY_MAX_PARKS` | `3` | Nonnegative cap on automatic `retained_recovery_exhausted` parks; `0` holds immediately. Below the cap, increment the cause-specific count and schedule a timed retry, except a capacity-only window (every reservation refused for data volume capacity, reported with `retained_capacity_only` to an API advertising `retained_recovery_capacity_hold_v1`), which is held for owner Resume/Cancel without consuming the cap, incrementing the count or setting a retry time. At the cap, hold for owner Resume/Cancel without incrementing that count or setting a retry time; lifetime recovery-wait count still increments. The fourth exhaustion is held by default. Resume preserves the count and cap. Timer promotion grants a fresh run wall window; manual Resume preserves remaining wall and may require extension. Both forms retain source custody and can block image rolls. See [Retained recovery exhausted](run-recovery-wait.md#retained-recovery-exhausted). |
 | `RUN_RECOVERY_MAX_PARK` | `30m` | Ceiling on a single timed `recovery_wait` park's backoff wait — the same role `RUN_LIMIT_MAX_PARK` plays for `limit_wait`, just clamped far shorter by default (30m vs. 8 days), because a transient interruption is expected to be short-lived rather than a multi-day usage-limit window. |
-| `RUN_FORGE_UNREACHABLE_MAX_PARKS` | `6` | Lifetime allowance of timed `forge_unreachable` parks after transient DNS/connect/5xx clone or fetch failures. After up to this many timed parks, the next exhausted retry group holds the run in `recovery_wait` with cause `forge_unreachable` and a NULL retry time, without terminal failure or a judge run. The hold leaves `forge_park_count` at the consumed allowance; `recovery_wait_count` still increments. Explicit owner Resume queues one ordinary bounded attempt without resetting counts, custody, cooldown or unrelated grants, preserves remaining wall and banks hold time after execution starts; an exhausted wall may need extension. Another exhausted group reholds. Resume does not guarantee admission past cooldown, cordon, a custody limit of one, already-saturated custody or worker capacity. `0` deliberately means unlimited timed parks. Compatible serving APIs are required to keep timer/token/`set-token`/generic promotion from releasing NULL holds; an older API's `set-token` promoter can queue one extra attempt with the legacy cap-failure outcome. No new worker ACK protocol is required. Permanent auth refusals and local protected-source admission are unchanged; no new checkpoint/archive is promised for a clone/fetch park. Run backoff is separate from the owner/worker/canonical actual Git-origin cooldown: claims are excluded before due, then one ordinary claim reserves a half-open attempt. Expiry is not success; human/model waits preserve the reservation and stopped flights release it unverified. Direct clone/fetch success telemetry or exact admitted guarded worker-finalize completion for issue/mr_rework/self_improve can clear it. Legacy workers without direct proof serialize for the active flight, without perpetual stopped-flight holds. Heartbeat liveness is not forge reachability; immediate affinity escape requires complete guarded immutable positive FINAL/source history 1..G with no open hold in any generation. See [Forge unreachable at clone](run-recovery-wait.md#forge-unreachable-at-clone) for protected local-only cases, the original incident (#3585), partial non-closing first delivery and older-worker wording. Publication-phase parks (#1324) are separate: they never count against this allowance; see [Forge unreachable while publishing](run-recovery-wait.md#forge-unreachable-while-publishing). |
+| `RUN_FORGE_UNREACHABLE_MAX_PARKS` | `6` | Lifetime allowance of timed `forge_unreachable` parks after transient DNS/connect/5xx clone or fetch failures, and after claim-time guardrail refusals of started runs caused only by a transient api-side forge read failure (see [Refused by the guardrail at claim](run-recovery-wait.md#refused-by-the-guardrail-at-claim)). After up to this many timed parks, the next exhausted retry group holds the run in `recovery_wait` with cause `forge_unreachable` and a NULL retry time, without terminal failure or a judge run. The hold leaves `forge_park_count` at the consumed allowance; `recovery_wait_count` still increments. Explicit owner Resume queues one ordinary bounded attempt without resetting counts, custody, cooldown or unrelated grants, preserves remaining wall and banks hold time after execution starts; an exhausted wall may need extension. Another exhausted group reholds. Resume does not guarantee admission past cooldown, cordon, a custody limit of one, already-saturated custody or worker capacity. `0` deliberately means unlimited timed parks. Compatible serving APIs are required to keep timer/token/`set-token`/generic promotion from releasing NULL holds; an older API's `set-token` promoter can queue one extra attempt with the legacy cap-failure outcome. No new worker ACK protocol is required. Permanent auth refusals and local protected-source admission are unchanged; no new checkpoint/archive is promised for a clone/fetch park. Run backoff is separate from the owner/worker/canonical actual Git-origin cooldown: claims are excluded before due, then one ordinary claim reserves a half-open attempt. Expiry is not success; human/model waits preserve the reservation and stopped flights release it unverified. Direct clone/fetch success telemetry or exact admitted guarded worker-finalize completion for issue/mr_rework/self_improve can clear it. Legacy workers without direct proof serialize for the active flight, without perpetual stopped-flight holds. Heartbeat liveness is not forge reachability; immediate affinity escape requires complete guarded immutable positive FINAL/source history 1..G with no open hold in any generation. See [Forge unreachable at clone](run-recovery-wait.md#forge-unreachable-at-clone) for protected local-only cases, the original incident (#3585), partial non-closing first delivery and older-worker wording. Publication-phase parks (#1324) are separate: they never count against this allowance; see [Forge unreachable while publishing](run-recovery-wait.md#forge-unreachable-while-publishing). |
 | `RUN_GATE_REFUSAL_MAX` | `3` | Cap on how many times one run may have a plan-gate re-presentation refused (issue #1795: a worker retrying, or reclaiming, a gate it cannot present exactly as it was last shown) before the next refusal fails the run instead, with `fail_origin=gate_presentation_refused`, rather than parking it at `recovery_wait` again. Counted once per claim generation, so a single claim's own retries never exhaust the budget on their own. `0` means unlimited, the same "off switch" convention as `RUN_LIMIT_MAX_WAITS=0`. |
 | `UZI_DISK_PRESSURE_THRESHOLD` | `0.90` | Used/total fraction in `(0,1]` at or above which a worker's self-reported `/nix` or `/data` byte usage counts as under legacy disk pressure (PRD #837 M4), or DinD byte/inode usage qualifies for its separate terminal-only maintenance arm (#1760; at least two distinct fresh samples from the current registration) — the signal `fleet.disk` and hosted [disk self-heal](hosted-workers.md#disk-self-heal) use. After the fixed #3852 controller deploys, Docker data pressure is reported for supported manual recovery while explicit nix pressure permits nix-only recycle; plain workers retain nix/data recycling. The signal is display/lifecycle-only otherwise. As of PRD #1809 D5 the api also hands this same value to every worker on its heartbeat response (`disk_pressure_threshold`, only when it parses in range), so a worker derives its own [reclaim, admission and hard-stop thresholds](worker-setup.md#worker-disk-safety-prd-1809) as margins below it instead of carrying an independent number; an older worker, or a response with no value, falls back to the worker's own 0.90 default. A malformed or out-of-range override keeps the 0.90 default and only warns — this is a display/lifecycle tuning knob, not a security lever. Wired into the Helm chart (`api.diskPressureThreshold`); **not** wired into `docker-compose.yml`/`.env.example`. |
 | `UZI_RUN_DISK_PARK_MAX` | `3` | Lifetime allowance of timed **counted** `data_volume_full` recovery parks (#3969; see [Worker data volume full](run-recovery-wait.md#worker-data-volume-full)). After three at the default, the next counted park holds in `recovery_wait` with a NULL `recovery_retry_not_before` for owner Resume/Cancel, preserving `disk_park_count`, custody, worker/session affinity and unrelated budgets. Resume queues one ordinary attempt without resetting the allowance; admission may refuse it, and a subsequent counted park reholds. Timer, credential and generic promotion cannot release the hold on compatible serving APIs; finish the serving-API rollout before relying on this application policy. `disk_park_count` is this run's counted-only lifetime counter — a preventive park (the soft, per-run cache-cap park) never increments it and is never capped. Counted parks include the separate full-volume executor-failure deferral (#1829), which does not attribute the failed write; this allowance bounds automatic counted retries, not misclassification. `0` means unlimited timed counted parks; an invalid or negative value falls back to the default of `3` rather than being honored, unlike `0`. **Not yet wired into `docker-compose.yml`/`.env.example`** or the Helm chart. |
@@ -468,16 +648,32 @@ See the [#3509 decision](../adr/1197-transient-recovery-park.md#amendment-2026-1
 | `ACTIVE_SNAPSHOT_MAX_ENTRIES` | `256` | Server-side ceiling on how many entries a single worker's active-run snapshot (the list of run-lane attempts it reports executing on every heartbeat and claim, issue #1390) may hold; an oversized snapshot is rejected rather than truncated. |
 | `WORKER_OUTBOX_MAX_PENDING` | `32` | Cap on how many terminal-pending (journaled-but-unaccepted) entries a worker may list in its active-run snapshot at once; past this the worker instead reports a pending-outcome overflow, which the api treats as a lease on the whole worker rather than per-run (issue #1390). |
 | `WORKER_GAP_FILL_MAX` | `10000` | Ceiling on how many seqs may be missing from a run's stored message trace before the terminal fence gives up recovering them: once a `completed`/`failed` report's `messages_through_seq` leaves more than this many seqs missing, the api refuses the transition outright with a typed 409 (`gap_unrecoverable`) instead of the recoverable `messages_pending`, so one absurd fence value can never imply an unbounded gap-fill (PRD #1391 Run B M3). The `agent` binary reads a same-named var with the same default as its own local bound on one gap-fill pass through the message-gaps read; the two are independent knobs that happen to share a name and a default. |
-| `UZI_ACTIVE_SNAPSHOT_DISABLED` | unset (off) | Rollback switch for the active-run snapshot feature (issue #1390): set it to start the api with the feature omitted from the negotiated `protocol_features`, so every connecting worker decodes and sends heartbeats exactly as it did before #1390, with no snapshot, no re-adoption, and no claim dedupe against it. A live-fleet lever to fall back to the pre-#1390 sweeper behaviour without a worker-side change. |
+| `UZI_ACTIVE_SNAPSHOT_DISABLED` | unset (off) | Rollback switch for the active-run snapshot feature (issue #1390): set it to start the api with the feature omitted from the negotiated `protocol_features`, so every connecting worker decodes and sends heartbeats exactly as it did before #1390, with no snapshot, no re-adoption, and no claim dedupe against it. A live-fleet lever to fall back to the pre-#1390 sweeper behaviour without a worker-side change. While it is set, a Codex retained stop whose row stays `running` after its attempt (post-attempt, interactive or untimed) is not supervised, and an owner cancel on it is not consumed; only timed pre-attempt rows still get the wall park (#3630). |
 | `RUN_PUBLICATION_RESUME_ENABLED` | `true` (on) | Switch for the write-ahead publication intent (#1324). Unset or empty means on; accepted values, case-insensitive and trimmed, are `true`, `on`, `1`, `yes`, `t`, `y` (on) and `false`, `off`, `0`, `no`, `f`, `n` (off); any other value fails startup. Off stops advertising the `publication_resume_v1` feature and refuses new enrollment only; existing intents keep their meaning and stay guarded, so it is not a rollback of the schema or of already enrolled runs. Before rolling the API back, convert enrolled queued runs and timed publication waits to NULL holds. See [Forge unreachable while publishing](run-recovery-wait.md#forge-unreachable-while-publishing). |
 | `UZI_PREREQUISITE_CLOSURE_FORGES` | empty (off) | Prerequisite pin admission (#3591) and thin-archive custody release (#3727). Comma-separated `github`, `gitlab`, `forgejo`; trims whitespace, lowercases, deduplicates and ignores empty entries. Unknown kinds abort boot. Syntax acceptance does not enable a strategy: actual S0 currently requires `github` at `https://github.com` (trailing slashes normalized), an open guarded hold, 1–64 bound prerequisites and the original authenticated uploading worker's registered `recovery_prerequisite_closure_v1`. The API feature list advertises `recovery_prerequisite_closure_v1` only while this knob contains `github` and the closure FINAL port and admission limiter are wired; the same predicate gates releasing a thin archive FINAL against its pin (only GitHub.com is authorized, other forges are unprobed; refusals `prerequisite_pin_missing`, `prerequisite_pin_foreign` and `prerequisite_pin_unavailable`; an admitted request is charged one unit on the proposal limiter, never refunded, and costs at most two `GetProject` calls and one `ls-remote`; replays and precheck refusals are not charged). Turning it off stops new releases and admissions; a FINAL that was already committed still replays. Other hosts/forges/policies require a reviewed probe. Off contains incoming S0 only; in-flight uploads are not instantly cancelled, existing rows continue, and receipts/retries/sweeps never backfill. See [prerequisite pins](run-recovery.md#prerequisite-pins-lifecycle-and-custody-release). O10 accepts unbounded unresolved/leaked pins and tombstones; the active-capture cap (default 256) does not bound them. Preserve diagnostics/bytes and repair connectivity under the frozen binding; no rebind, resend or ceiling reset. S7 requires expired/discarded capture, expected-tip CAS and confirmed absence. After eight cleanup attempts keep the live blocker and list only, with backoff capped at one hour; no manual delete, DB override or owner shortcut is authorized. |
 | `UZI_HELD_PUBLICATION` | `true` (on) | Switch for new held-work publications (#2545/#3030). V1 remains failed-current-generation only. Both the server feature and worker capability `recovery_held_publication_v2` are required to widen to eligible failed/cancelled terminal runs and completed runs without an applicable receipt, including exact ended earlier generations on the original live custodian. Excluded origins `push_secret_blocked` and `worker_residue_blocked` remain excluded. Failed/cancelled runs try held publication first; completed runs stay archive-first, with a held alternative only for a prerequisite-bearing thin archive or structured typed oversize/quota refusal on the same frozen record. The API publishes freshly scanned work create-only to `refs/uzi-held/<run-id>/<generation>` using the stored forge connection. Off, the API stops advertising **both** `recovery_held_publication_v1` and `recovery_held_publication_v2` and refuses new uploads/publications; existing immutable FINAL replay, exact-hold read/reconciliation, owner list/expire and cleanup remain available. Retention is the existing `UZI_RECOVERY_READY_RETENTION`, default 168 hours (7 days), from acknowledgement; persisted `expires_at` is not renewed by reuse/replay, and the owner can expire earlier with `uzi run held expire`. Retention below 1 second refuses new held FINAL; without a qualifying archive fallback, custody/source stay protected. See [terminal held publication](run-recovery.md#publishing-terminal-held-work). Accepts `true`/`on`/`1`/`yes`/`t`/`y` and `false`/`off`/`0`/`no`/`f`/`n` (case-insensitive); any other value **aborts boot**. |
-| `WORKER_AFFINITY_GRACE` | `2m` | Own-worker grace for re-queued chats and plan cross-check children. A plan checker is pinned to its lead's worker at creation; another eligible worker of the same user may claim it after this grace. Ordinary run-lane affinity uses `WORKER_AFFINITY_CEILING` below instead. |
-| `WORKER_AFFINITY_CEILING` | `2h` | Run lane analog of the grace above: a promoted or re-queued run stays pinned to the worker that already had it for as long as that worker is a live, non-draining claim target — no fixed window — and this ceiling only bounds the residual live-but-can't-serve edge case (a worker that stays alive but never picks the run back up). PRD #759 M3 raised it 30m→2h so a run parked on a provider usage limit (see [Paused on a usage limit](run-limit-wait.md)) stays pinned to its original worker for the length of a typical park, with session resume conditional on a resolvable retained session and work recovery conditional on successful capture (Docker attempt paths start a fresh session/thread); it bounds post-promotion **queue-dwell**, not the park duration itself, and stays flat rather than park-duration-aware — see [ADR-628](../adr/0628-cross-worker-resume-durability.md) D3a for why. PRD #1030 additionally holds affinity **through a worker image roll**: a cordoned/draining owner whose worker row and PVC survive keeps the pin on its parked run and resumes it on that same worker once its current work clears, instead of falling open the moment it starts draining; only a genuine **teardown** (the worker row deleted) still falls open immediately — see ADR-628's PRD #1030 amendment for the roll-vs-teardown discriminator. **Not yet wired into `docker-compose.yml`/`.env.example`** (unlike every other row in this table): setting it in `.env` on the bundled stack has no effect today, and the Go default is what actually applies. |
-| `WORKER_STALE_REQUEUE_GRACE` | `10m` | How long a run that the stale-worker sweeper requeued stays pinned to its previous worker, measured from when it went back to `queued` (issue #2705). The pin holds only while that worker's row still exists, so a worker that restarts with the same identity can reclaim its own run at once and resume from its local recovery source instead of a peer starting cold; a deleted worker row falls open immediately. While it holds, the run normally shows `waiting_worker` with a reason naming the time the pin ends and the previous worker, and no nudge is sent for it (handoff setup, vault, custody, Codex account and isolated egress lane blockers are reported instead once the run is past the queued-health threshold). The `WORKER_AFFINITY_CEILING` arm above still releases the run, and ephemeral provisioning does not count a run held by the pin as demand. `0` disables the pin (immediate takeover, the pre-#2705 behaviour); an invalid or negative value falls back to `10m`. Chat runs keep their own `WORKER_AFFINITY_GRACE`, and plan cross-check children are unaffected. Cost: a genuinely dead owner whose worker row remains delays takeover by up to this grace. Limitation: the grace and the ceiling are per queued episode, and a Codex account park followed by a promotion starts a new episode, so repeated cycles renew both and there is no global bound across them (see [ADR-628](../adr/0628-cross-worker-resume-durability.md) D3a, issue #2705 amendment). |
+| `UZI_FRESH_RESUME` | `false` (off) | Activation gate for **fresh resume** (#4628): an owner may Resume a held worker-exhaustion run on a separate persistent hosted worker from durable evidence (see [Fresh resume](run-recovery.md#fresh-resume-on-a-separate-hosted-worker)). Accepts `true`/`on`/`1`/`yes`/`t`/`y` and `false`/`off`/`0`/`no`/`f`/`n` (case-insensitive); any other value **aborts boot**. While off, the preview reports `disabled` and a start is refused; the destination worker's routes for a transfer already in flight ignore the gate, so a live claimant still finishes. **Set it to the same value on every API replica**: deploy the release with it off everywhere, then turn it on everywhere. Turning it off drains pending transfers (refused `gate_off`) on the next sweep tick; a claimed transfer still finishes or is refused on loss evidence. See [Fresh resume rollback](#fresh-resume-rollback) before rolling the binary back. |
+| `WORKER_AFFINITY_GRACE` | `2m` | Own-worker grace for re-queued chats and plan cross-check children. A plan checker is pinned to its lead's worker at creation; another eligible worker of the same user may claim it after this grace (a Codex checker already claimed once stays held for its last worker, [ADR-4476](../adr/4476-codex-claim-provenance.md)). Ordinary run-lane affinity uses `WORKER_AFFINITY_CEILING` below instead. |
+| `WORKER_AFFINITY_CEILING` | `2h` | Run lane analog of the grace above: a promoted or re-queued run stays pinned to the worker that already had it for as long as that worker is a live, non-draining claim target — no fixed window — and this ceiling only bounds the residual live-but-can't-serve edge case (a worker that stays alive but never picks the run back up). PRD #759 M3 raised it 30m→2h so a run parked on a provider usage limit (see [Paused on a usage limit](run-limit-wait.md)) stays pinned to its original worker for the length of a typical park, with session resume conditional on a resolvable retained session and work recovery conditional on successful capture (Docker attempt paths start a fresh session/thread); it bounds post-promotion **queue-dwell**, not the park duration itself, and stays flat rather than park-duration-aware — see [ADR-628](../adr/0628-cross-worker-resume-durability.md) D3a for why. PRD #1030 additionally holds affinity **through a worker image roll**: a cordoned/draining owner whose worker row and PVC survive keeps the pin on its parked run and resumes it on that same worker once its current work clears, instead of falling open the moment it starts draining; only a genuine **teardown** (the worker row deleted) still falls open immediately — see ADR-628's PRD #1030 amendment for the roll-vs-teardown discriminator. **Not yet wired into `docker-compose.yml`/`.env.example`** (unlike every other row in this table): setting it in `.env` on the bundled stack has no effect today, and the Go default is what actually applies. **Codex exception (issue #4476):** a Codex run that has been claimed at least once is never released to another worker by this ceiling; it stays held for the worker that last ran it (see [Codex credentials](codex-credentials.md#a-codex-run-held-for-its-last-worker) and [ADR-4476](../adr/4476-codex-claim-provenance.md)). |
+| `WORKER_STALE_REQUEUE_GRACE` | `10m` | How long a run that the stale-worker sweeper requeued stays pinned to its previous worker, measured from when it went back to `queued` (issue #2705). The pin holds only while that worker's row still exists, so a worker that restarts with the same identity can reclaim its own run at once and resume from its local recovery source instead of a peer starting cold; a deleted worker row falls open immediately. While it holds, the run normally shows `waiting_worker` with a reason naming the time the pin ends and the previous worker, and no nudge is sent for it (handoff setup, vault, custody, Codex account and isolated egress lane blockers are reported instead once the run is past the queued-health threshold). The `WORKER_AFFINITY_CEILING` arm above still releases the run, and ephemeral provisioning does not count a run held by the pin as demand. `0` disables the pin (immediate takeover, the pre-#2705 behaviour); an invalid or negative value falls back to `10m`. Chat runs keep their own `WORKER_AFFINITY_GRACE`, and plan cross-check children are unaffected. Cost: a genuinely dead owner whose worker row remains delays takeover by up to this grace. Limitation: the grace and the ceiling are per queued episode, and a Codex account park followed by a promotion starts a new episode, so repeated cycles renew both and there is no global bound across them (see [ADR-628](../adr/0628-cross-worker-resume-durability.md) D3a, issue #2705 amendment). **Codex exception (issue #4476):** the lapse of this grace does not release a Codex run that has been claimed at least once to another worker; it stays held for the worker that last ran it, and the health reason for such a run is a provenance-hold reason ("held for worker NAME..." or, with no usable provenance, "held: predecessor provenance unavailable...") rather than the "waiting until" reason above, so it is not excluded from `queue.waiting` or `fleet.capacity` ([ADR-4476](../adr/4476-codex-claim-provenance.md)). |
 | `WORKER_SPREAD_GRACE` | `3× WORKER_POLL_INTERVAL` (9s) | How old a queued run must be before the fleet-aware claim spread (PRD #216) stops applying to it. Below this age, a worker already holding an active run defers a fresh queued run to a live, eligible peer that is strictly less loaded and has a free slot, rather than taking a second run while that peer sits idle; the run's own affinity leg (`WORKER_AFFINITY_CEILING` above) is checked first and always wins. Past this age the run is exempt from the spread and claimable by any eligible worker — fail-open, so a run can never be stranded waiting for a peer that isn't there. |
 
 Defaults and invalid-value handling are documented per row. Settings documented as lenient still fall back to their defaults; unknown kinds in `UZI_PREREQUISITE_CLOSURE_FORGES`, malformed `UZI_HELD_PUBLICATION`, and set-but-unparseable `UZI_AUTOSTOP_ENABLED` abort API startup (see their own rows).
+
+### Fresh resume rollback
+
+Fresh resume adds the `run_fresh_resumes` table and a trigger on `runs` (migration 00535; the number may be renumbered at merge). Turning `UZI_FRESH_RESUME` off is not a rollback of either.
+
+**Binary rollback precondition.** Before starting an API binary that predates fresh resume, this query must return no rows:
+
+```sql
+SELECT 1 FROM run_fresh_resumes t JOIN runs r ON r.id = t.run_id
+WHERE t.state IN ('pending','claimed') AND r.status NOT IN ('completed','failed','cancelled');
+```
+
+A row means a transfer is in flight that an older binary does not know about. Turn the gate off, wait for the sweep to drain pending transfers, and let claimed ones finish or be refused (or cancel the run), then re-run the query.
+
+**Schema Down.** The migration's Down refuses while the same query with `t.state IN ('pending','claimed','seeded','superseded')` returns a row, because a seeded run's original worker is still excluded from taking it. Seeded rows end when the run ends. After a binary rollback with seeded rows left, the original worker's lane for that run stays stalled until the run ends. The Down also restores the earlier custody admission functions.
 
 On the bundled stack, setting a variable in `.env` takes effect when it is wired into the `api` service's `environment:` block in `docker-compose.yml`; `WORKER_SPREAD_GRACE` is wired there. The existing exposure exceptions `WORKER_AFFINITY_CEILING`, `UZI_DISK_PRESSURE_THRESHOLD`, and `UZI_RUN_DISK_PARK_MAX` remain documented in their own rows. `UZI_PREREQUISITE_CLOSURE_FORGES` is passed through to the API with an empty default and documented in `.env.example`, so setting it in `.env` takes effect on the bundled stack.
 
@@ -538,6 +734,19 @@ also retains its source clone until capture succeeds or a terminal outcome is
 acknowledged. One SDK home was measured holding 167.3 MB of Go module cache
 (see `UZI_HOME_RECLAIM` below); this is an example, not an upper bound.
 
+Each Claude CLI start also prepares `<HOME>/.uzi-claude-config` (the CLI's config
+directory, see [Run variables](run-env-vars.md)). Anything unexpected found at that
+path, or a broken `.claude`, is renamed aside as `.uzi-claude-config.stale-*` or
+`.claude.stale-*` and rebuilt, so a planted entry needs no operator action. When
+space matters, remove those aside copies under `agent-home/`; a reclaimed HOME takes
+its own with it. Some cases refuse the start instead: the run or chat then fails with
+"Claude CLI config directory could not be prepared by the worker" or "Claude CLI
+config directory refused: <reason>". Check, by class: the data volume is writable
+(the rename aside failed); the home directory is worker-owned and its parent's modes
+match the layout `agent/templates/entrypoint.sh` creates (a boundary refusal); for a
+transient failure under load, start again. A directory that keeps changing, or a
+second failure preparing the transcript directories, also refuses the start.
+
 Size storage for shared repositories plus active clones, all retained
 plugin/HOME directories, pending-capture clones and operating headroom. A
 Codex run's clone is a full object copy, not a `--shared` borrow: it is
@@ -588,7 +797,7 @@ for publication evidence.
 
 ### Checkpoints: two tiers (PRD #122 M8, PRD #267)
 
-A run's committed work is published to origin (`refs/uzi-checkpoints/<checkpoint-key>`, credential-free — the worker never `git push`es; a pack is brokered through the api) on two independent triggers, so a different worker that later re-claims the run can recover it (`seededFrom: "checkpoint"`) instead of redoing it:
+A run's committed work is published to origin (`refs/uzi-checkpoints/<checkpoint-key>`, credential-free — the worker never `git push`es; a pack is brokered through the api) on two independent triggers, so a different worker that later re-claims the run can recover it (`seededFrom: "checkpoint"`) instead of redoing it (a Codex run that has been claimed at least once is re-claimed only by the worker that last ran it, [ADR-4476](../adr/4476-codex-claim-provenance.md)):
 
 1. **Milestone-cooperative.** When the lead signals a completed milestone, the worker reaps the agent tree, fetches the committed work back, and publishes it to origin. This is the original mechanism (PRD #122 M6/M8) and applies to the existing issue-only milestone policy; task checkpoint enrollment does not make task runs milestone-eligible.
 2. **Time-gated iteration boundary** (PRD #267). Every iteration boundary the lead does *not* cooperatively checkpoint already fetches committed work back locally without reaping (so a backgrounded process the lead is using, e.g. a dev server, survives). That fallback now *also* publishes to origin — without reaping — once `CHECKPOINT_INTERVAL` has elapsed since the last logical origin publish attempt, provided the branch tip has moved. This bounds worst-case data loss from a worker-disk loss to roughly one `CHECKPOINT_INTERVAL` of committed work, instead of a whole milestone's worth on a long first milestone where nothing has reached origin yet.
@@ -661,17 +870,20 @@ Duration values accept the same Go-style strings used server-side (`15s`, `3s`, 
 
 ### Worker Go concurrency defaults
 
-Two optional settings (issue #3382) cap the Go build and runtime parallelism of
-commands the worker launches. Both are **unset by default**: nothing is rendered
-and no `GOFLAGS` or `GOMAXPROCS` is injected.
+Three optional settings (issue #3382) cap the Go build and runtime parallelism, and
+set a soft memory target, for commands the worker launches. All are **unset by
+default**: nothing is rendered and no `GOFLAGS`, `GOMAXPROCS` or `GOMEMLIMIT` is
+injected.
 
 | Worker environment variable | Helm `workers` key | Default | Meaning |
 |---|---|---|---|
 | `WORKER_GO_BUILD_PARALLELISM` | `goBuildParallelism` | empty | Sets `GOFLAGS=-p=N`: how many packages `go build` and `go test` build or run in parallel. |
 | `WORKER_GO_MAXPROCS` | `goMaxProcs` | empty | Sets `GOMAXPROCS=N`: the Go runtime's CPU parallelism. The `go` command's `-p` defaults to `GOMAXPROCS`, so this also bounds package parallelism when no `-p` is set. |
+| `WORKER_GO_MEMLIMIT` | `goMemLimit` | empty | Sets `GOMEMLIMIT`: a per-process soft memory target for the Go runtime's garbage collector. |
 
-String values (quoted YAML, `--set-string`, and the controller and worker
-environment) must be positive decimal digits up to `2147483647`; surrounding
+For `goBuildParallelism` and `goMaxProcs`, string values (quoted YAML,
+`--set-string`, and the controller and worker environment) must be positive
+decimal digits up to `2147483647`; surrounding
 whitespace is trimmed, empty means unset, and leading zeros are accepted
 (`007` is `7`). Zero, signs, fractions, non-digits and larger values are
 rejected: the chart render fails, the controller refuses to start, or the worker
@@ -682,12 +894,31 @@ canonical decimal (`+1` arrives as `1`; in a values file `0x10` and `1e3` also
 arrive as `16` and `1000`, while `--set` decodes only decimal integers). Quote the
 value in YAML or use `--set-string` to have the spelling checked. There is no general `GOFLAGS` passthrough.
 
+`WORKER_GO_MEMLIMIT` / `goMemLimit` has its own rule: a positive integer from `1`
+to `2147483647` followed by a required unit, `MiB` or `GiB` (for example `6GiB`).
+Only ASCII space, tab, CR and LF are trimmed from both ends; empty means unset;
+leading zeros are stripped (`007GiB` is `7GiB`). Lowercase or other units, signs,
+fractions and a missing unit are rejected. In Helm the value must be a string:
+a typed number has no unit and fails the render. An invalid value makes the chart
+render, the controller or the worker refuse to start.
+
+Precedence: `GOFLAGS` and `GOMAXPROCS` set here always win. `GOMEMLIMIT` instead
+yields to a run variable named `GOMEMLIMIT`, which reaches only lead-lane agent
+Bash (Claude) and Codex commands, including Codex delegated (subagent) commands
+and the worker's Codex Go helpers. Worker checks, JavaScript installs, the
+PR-description helper and non-lead lanes always get the operator value. A
+`GOMEMLIMIT` from a provisioned tool profile does not win: the operator value
+replaces it. The
+validation guarantee is only that a malformed operator value never reaches Go; a
+malformed run variable named `GOMEMLIMIT` still makes Go programs fail to start
+(existing behaviour).
+
 The values apply to the scrubbed environment of Claude commands (native and
 guarded), Codex commands, worker-run checks and JavaScript dependency installs.
-Compose relays both variables from `.env`; hosted workers use the chart keys,
-and the controller receives them as `UZI_WORKER_GO_BUILD_PARALLELISM` and
-`UZI_WORKER_GO_MAXPROCS` and relays them into worker pods. Setting or changing
-either hosted value rolls every hosted worker pod once it holds no non-terminal
+Compose relays all three variables from `.env`; hosted workers use the chart keys,
+and the controller receives them as `UZI_WORKER_GO_BUILD_PARALLELISM`,
+`UZI_WORKER_GO_MAXPROCS` and `UZI_WORKER_GO_MEMLIMIT` and relays them into worker pods. Setting or changing
+any hosted value rolls every hosted worker pod once it holds no non-terminal
 run; compose and self-run workers
 pick it up on restart. Both the controller and the worker image must come from a
 release containing this change; older ones ignore the settings.
@@ -699,11 +930,17 @@ Limits:
 - An explicit `-p` flag, or a command or Taskfile that sets its own `GOFLAGS`,
   replaces `-p=N`. `GOMAXPROCS` still applies, so `goMaxProcs` is the more
   robust knob.
-- It does not cap per-test internal concurrency, child processes or memory, and
-  command code can replace its own environment.
+- It does not cap per-test internal concurrency or child processes, and command
+  code can replace its own environment.
+- `GOMEMLIMIT` is per process, not a total, and covers only Go processes (not
+  Postgres or other non-Go programs). It is a soft GC target, not enforcement: set
+  below a command's live heap it makes the GC thrash, so size it for the heaviest
+  command. Inline overrides such as a Taskfile recipe's own `GOMEMLIMIT=12GiB`
+  (`deadcode:api`) win. Enforcement is the worker memory guard (opt-in
+  `WORKER_MEMORY_GUARD_ENABLED`) or the container limit.
 - On Codex, the worker's own Go helper processes (supervisor, sandbox and
   file-operation helper) launched with the command environment also inherit
-  `GOMAXPROCS`.
+  `GOMAXPROCS` and `GOMEMLIMIT`.
 
 See [Worker setup](./worker-setup.md#3-run-the-worker) for supplying the values
 to a self-run worker.
@@ -930,12 +1167,13 @@ See [worker-setup.md](worker-setup.md#worker-disk-safety-prd-1809) for how these
 | `UZI_DISK_ADMISSION` | `true` | Whether the admission stop is armed (PRD #1809 D5): while on, the run lane claims no new run while the data volume is at or over the soft threshold, for at most `UZI_DISK_ADMISSION_MAX_WAIT` after a reclaim pass has run. `0`/`false`/`no`/`off` disables it, so a full-ish volume never blocks a new claim on this worker. |
 | `UZI_DISK_ADMISSION_MAX_WAIT` | `15m` | How long the admission stop above may keep holding once a reclaim pass has run since the volume crossed the soft threshold. Past it, claims reopen (with a warning) until the next fresh crossing — the run lane cannot restrict a claim to this worker's own parked runs, so an unbounded stop could idle a worker that has nothing left to reclaim. |
 | `UZI_RUN_CACHE_CAP_ENABLED` | `true` | Whether the **soft layer** of the per-run cache cap is armed (PRD #1809 D4): a Claude run whose caches exceed its cap is trimmed (least-recently-used entries first) at a proven quiet point between turns, with no process of the run alive, and parked preventively (`disk_park_preventive: true`, uncounted) if it stays over the cap. `0`/`false`/`no`/`off` disables it. |
-| `UZI_RUN_CACHE_CAP_FRACTION` | `0.5` | The share of the data volume all currently-running runs' caches may use together. One run's cap is this fraction of the volume's total size, divided by `WORKER_MAX_CONCURRENT_RUNS`. A fraction in `(0, 1]`; anything else falls back to the default. |
+| `UZI_RUN_CACHE_CAP_FRACTION` | `0.5` | The share of the data volume all currently-running runs' caches may use together. One run's cap is this fraction of the volume's total size, divided by `WORKER_MAX_CONCURRENT_RUNS`, and also limited by `UZI_RUN_CACHE_CAP_MAX_BYTES` below. A fraction in `(0, 1]`; anything else falls back to the default. Hosted chart key: `workers.runCacheCapFraction` (see the [controller table](#controller)). Bundled `docker-compose.yml` passes it through, empty by default. |
+| `UZI_RUN_CACHE_CAP_MAX_BYTES` | `16106127360` (15 GiB) | An absolute per-run ceiling on the soft cap: one run's cap is `min(UZI_RUN_CACHE_CAP_FRACTION × volume ÷ WORKER_MAX_CONCURRENT_RUNS, this ceiling)`. A positive decimal byte count (leading zeros allowed) is taken as given; `off` (trimmed, case-insensitive) disables only the ceiling; unset, blank, zero, negative, fractional, non-finite, unsafe-integer or malformed values fall back to the default, and it never fails boot. A very small value is honoured, so a run whose caches exceed it is trimmed and, if it stays over, parked preventively (soft layer only). An unknown or zero volume size still means no cap. With two slots a 25 GiB volume caps at 6.25 GiB (trim target 3.75 GiB) and a 50 GiB volume at 12.5 GiB (7.5 GiB), both unchanged; a 100 GiB volume now caps at 15 GiB (9 GiB), not 25 GiB (15 GiB). On large volumes this trades more Go cache rebuilds, possible whole-module-cache drops on a trim and more uncounted preventive parks for long `-race` runs for a lower ceiling; it is a mitigation, not a within-turn bound (#4203). Hosted chart key: `workers.runCacheCapMaxBytes` (see the [controller table](#controller)). Bundled `docker-compose.yml` passes it through, empty by default. |
 | `UZI_RUN_CACHE_LOW_WATER` | `0.6` | Where a soft-layer trim stops, as a fraction of the run's cap: a trim evicts cache entries until the run's caches are at or under this share of its cap, rather than trimming to zero every time. A fraction strictly in `(0, 1)`; anything else falls back to the default. |
 | `UZI_DISK_HARD_STOP_ENABLED` | `true` | Whether the **hard layer** of the per-run cache cap is armed (PRD #1809 D4): a data volume at or over `UZI_DISK_PRESSURE_THRESHOLD` minus `UZI_DISK_HARD_MARGIN` selects a registered Claude run by measured cache bytes and parks it only with a server-confirmed running executor (a **counted** `data_volume_full` park), independent of turn boundaries; any other Claude run has its rebuildable caches dropped in place and keeps its gate. `0`/`false`/`no`/`off` disables it. |
 | `UZI_RUN_DISK_SAMPLE_INTERVAL` | `10m` | How often the worker's background per-run HOME measurement runs, feeding the heartbeat's `run_disk` report (PRD #1809 D8) that powers the `HOME` row on `uzi run get`, the `LARGEST RUN` column on `uzi worker list`/`uzi admin workers`, and the `fleet.rundisk` [admin health](admin-health.md#the-checks) check. The heartbeat only ever reads the latest finished sample, so a slow measurement never delays a heartbeat. `0` turns the sampler off (no `run_disk` reported). Matches the reclaim cadence by default because one sample may walk a large HOME tree. |
 
-Invalid values for the fraction knobs (`UZI_DISK_SOFT_MARGIN`, `UZI_DISK_HARD_MARGIN`, `UZI_RUN_CACHE_CAP_FRACTION`, `UZI_RUN_CACHE_LOW_WATER`) and the boolean toggles fall back to their defaults, the same lenient-parse behavior as the core table; none of those is a boot guard. The three duration knobs, `UZI_DISK_RECLAIM_INTERVAL`, `UZI_DISK_ADMISSION_MAX_WAIT`, and `UZI_RUN_DISK_SAMPLE_INTERVAL`, are stricter: each is parsed by the shared duration parser (a bare integer, or an integer followed (optionally after spaces) by `ms`/`s`/`m`/`h`/`d`, e.g. `10m` or `15000` — no fractions, no other unit), and a malformed value (e.g. `1.5m`) throws at startup and the worker **fails to boot** rather than falling back to its default. None of these eleven vars is wired into the `agent` service's `environment:` block in `docker-compose.yml`, matching `UZI_HOME_RECLAIM` above — they're documented in `.env.example` for a standalone `docker run` or a compose override, but setting one in `.env` on the bundled compose stack has no effect on its own.
+Invalid values for the fraction knobs (`UZI_DISK_SOFT_MARGIN`, `UZI_DISK_HARD_MARGIN`, `UZI_RUN_CACHE_CAP_FRACTION`, `UZI_RUN_CACHE_LOW_WATER`) and the boolean toggles fall back to their defaults, the same lenient-parse behavior as the core table; none of those is a boot guard. `UZI_RUN_CACHE_CAP_MAX_BYTES` is equally lenient: an invalid value falls back to its 15 GiB default, and `off` disables it. The three duration knobs, `UZI_DISK_RECLAIM_INTERVAL`, `UZI_DISK_ADMISSION_MAX_WAIT`, and `UZI_RUN_DISK_SAMPLE_INTERVAL`, are stricter: each is parsed by the shared duration parser (a bare integer, or an integer followed (optionally after spaces) by `ms`/`s`/`m`/`h`/`d`, e.g. `10m` or `15000` — no fractions, no other unit), and a malformed value (e.g. `1.5m`) throws at startup and the worker **fails to boot** rather than falling back to its default. `UZI_RUN_CACHE_CAP_MAX_BYTES` and `UZI_RUN_CACHE_CAP_FRACTION` are passed through by the bundled `docker-compose.yml` (`${X:-}`, empty by default, which means the worker default). The other ten vars in the table are not wired into the `agent` service's `environment:` block, matching `UZI_HOME_RECLAIM` above; they're documented in `.env.example` for a standalone `docker run` or a compose override, but setting one in `.env` on the bundled compose stack has no effect on its own. The VPS stack `deploy/compose/compose.yaml` forwards these same two variables; the other ten are not forwarded by that stack.
 
 **Proxied deployments and worker egress.** The worker's git operations (`gitEnv`) and the self-improvement check runner (`buildCheckEnv`, PRD #46 M9/M10) run under a scrubbed *replacement* environment — a deliberate security measure that keeps the join token and API URL out of worker-spawned git/test subprocesses. That replacement env does **not** carry `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. On the default internal-forge / direct-egress deployment this is fine (the e2e is green), but a deployment that reaches the forge (git push over HTTPS) or the npm registry (`npm ci` for the self-improvement job's test evidence) **through a proxy** must allowlist those vars in the two env builders, or the push / `npm ci` will fail (the checks then degrade to an honest "skipped", never a false failure).
 
@@ -969,7 +1207,7 @@ The in-app chat agent ([chat.md](chat.md)) rides the run machinery as a `chat` r
 ## Run judge (PRD #46)
 
 See [judge.md](judge.md) for what the feature does; it's also gated by
-settings in **Admin → Instance** (global on/off, judge model), not
+settings in **Admin → Instance** (global on/off on the Run judge card, judge model on Instance model defaults), not
 env vars. Self-improvement is no longer an admin instance setting or an env
 var — it's the `self-improve` [default job](scheduling.md#default-jobs),
 enabled per repo from the Schedules page; see [judge.md](judge.md) for how
@@ -1072,6 +1310,70 @@ CI-watch artifact inputs reuse sealed job-file storage, the per-owner and instan
 
 **Helm.** The chart renders `DB_STORAGE_CAPACITY_BYTES` itself from `database.simple.storage.size` (simple mode) or `postgres.cluster.storage.size` (`database.mode: cnpg`), converting the Kubernetes quantity (`8Gi`, `500M`, `8e9`, a plain byte count) to bytes, rounded up. The render fails for an invalid quantity, a nonpositive one, one above 1 EiB, or when `api.config` also sets the key (a duplicate ConfigMap key). With `database.mode: external` the chart cannot know the size: set `api.config.DB_STORAGE_CAPACITY_BYTES` as a quoted string (`DB_STORAGE_CAPACITY_BYTES: "107374182400"`); an unquoted number is parsed by Helm as a float and renders as `1.073741824e+11`, which the api rejects (`db.size` reads `na`, with only a boot warning). In simple mode the PVC comes from a StatefulSet volume claim template, so the rendered capacity is the size at creation; after expanding the PVC by hand follow the steps in the comment above `database.simple.storage.size` in `deploy/chart/values.yaml`. `task render:db-capacity-check` asserts the rendering offline (needs `helm` and `yq`; CI runs it through `task render:openshift-check`). Docker Compose: `docker-compose.yml` does not pass the variable through, so `db.size` reads `na` until you add `DB_STORAGE_CAPACITY_BYTES` to the api service's `environment`, set to the size you want to budget for the `pgdata` volume.
 
+## History retention (issue #4695)
+
+uzi records three kinds of analytics history that nothing deletes by age by default: [PR merge and close history](pr-history.md), [provider usage history](provider-usage-history.md) (Anthropic and Codex) and [worker capacity samples](worker-capacity-samples.md). Age-based expiry is opt-in.
+
+| Var | Default | Notes |
+|---|---|---|
+| `UZI_HISTORY_RETENTION` | *(unset, off)* | A Go duration (`720h`; there is no `d` unit, so 30 days is `720h`). Unset, empty, `0` and `0s` all mean off: nothing is deleted and the pass does no database work. The minimum is `24h`; there is no maximum. A negative, shorter-than-`24h` or malformed value **aborts boot** with an error naming the setting (`parseHistoryRetention` in `api/internal/config/config.go`). uzi suggests no age: choose one that matches how long you need the history. |
+
+**Helm.** There is no first-class chart value. Set it in the freeform `api.config` map, as for the other settings in this file, for example `api.config.UZI_HISTORY_RETENTION: "720h"`.
+
+### What is deleted
+
+The `history_retention` sweeper pass (`api/internal/historyretention/retention.go`) deletes ordinary history older than `statement_timestamp() - UZI_HISTORY_RETENTION`, a cutoff read from the database clock:
+
+| Table | Expiry column | Rows never deleted |
+|---|---|---|
+| `pr_history_events` | `observed_at` | `first_merge` events |
+| `anthropic_usage_samples` | `bucket_start` | none |
+| `codex_usage_samples` | `bucket_start` | none |
+| `worker_capacity_samples` | `bucket_start` | none |
+
+`pr_history_heads` is never touched. The protected records (`pr_history_heads` and `first_merge` events) keep the existing repository cascade, and the owner and repository cascades are unchanged by this setting.
+
+**Deletes are irreversible.** A database backup taken before you enable it is the only recovery.
+
+### Growth, to size an age
+
+Measured on PostgreSQL 17 with synthetic data; they are figures to size from, not predictions for your workload.
+
+- PR history: about 223 B per `pr_history_events` row and about 206 B per `pr_history_heads` row (10,000 PRs, 3 events each). Heads grow by one per PR uzi records (any state); kept `first_merge` events grow by one per merged PR.
+- Anthropic usage: about 22.9 MB per identity-year.
+- Codex usage: about 70 MB per typical identity-year and 224 MB for the largest measured; a less compressible admissible sample takes more still.
+- Worker capacity: about 22 MiB per worker-year (218 B per row).
+
+The per-profile tables are in [provider usage history](provider-usage-history.md#growth) and [worker capacity samples](worker-capacity-samples.md#growth).
+
+### Cost per tick and how a backlog drains
+
+- Each sweeper tick spends at most a 2 s client budget. A cross-replica session advisory try-lock lets a second replica skip the tick.
+- Each tick deletes at most 1000 rows per table, oldest first, and the starting table rotates between ticks.
+- Each batch runs with a 300 ms statement timeout and a 200 ms lock timeout. On a statement timeout the table's batch halves (floor 50 rows) and the size that timed out is remembered: the batch then grows back below that size for 20 successful ticks before it probes upward again. A warning names the table after 5 consecutive timeouts, and also when it keeps deleting full batches below the maximum (every 20th), which means a backlog may be growing.
+- A table whose 50-row batch still exceeds 300 ms makes no progress, and the warning names it.
+- The first enable drains at most 1000 rows per table per tick. With full batches, that outpaces the stated sample workload of about 1000 rows per minute per table only while `SWEEP_INTERVAL` (default `15s`) is under 60 s. That is a theoretical ceiling: actual drain depends on the cadence, the committed batch sizes and failed ticks.
+
+Measured (PostgreSQL 17, 1M-row synthetic fixtures, compressed time; one workload, so indications only): with the shipped indexes there were no statement timeouts in a backlog drain or a churn run on any of the four tables. In a 5-minute real-engine smoke (about 30,000 to 35,000 expired rows per table on the 1M-row fixtures, no writer) the slowest tick took 35 ms and 20,000 rows were deleted per table in 20 ticks. A cold first batch on one table took under 16 ms including open and close (the delete statement under 14 ms); "cold" there means emptied PostgreSQL buffers, not an emptied host cache. PostgreSQL 16 was not measured.
+
+### Indexes and the boot-time build
+
+Migrations 00555 to 00558 add four btree indexes: `pr_history_events (observed_at) WHERE NOT first_merge`, and one on `bucket_start` for each of the three sample tables. They are built with `CREATE INDEX CONCURRENTLY` at boot, one non-transactional migration each, and they are built and maintained **even while retention is off**. The migration comments carry the measurements behind the choice of btree over BRIN. Migration 00567 adds one more build of the same kind, a partial unique index on `run_user_inputs (client_ref) WHERE client_ref IS NOT NULL` (PRD #4847); it is not a retention index and is built regardless of the retention setting.
+
+- **Do not drop them.** Without a valid index each batch sorts every expired row and will likely hit the statement timeout.
+- **The build can be slow.** `CREATE INDEX CONCURRENTLY` waits for transactions that modified the table before each of its two scans, then for every transaction holding an older snapshot, and the four builds run back to back. While one runs it blocks VACUUM and autovacuum on that table, and the index's write-ahead log is shipped to replicas.
+- **The API is down during the build anyway** (the chart's api Deployment uses `Recreate`), so the upgrade is not zero-downtime.
+- **A slow or blocked build can crash-loop the API.** The chart's `startupProbe` allows 300 s (`periodSeconds: 5` times `failureThreshold: 60` in `deploy/chart/values.yaml`); the kubelet kills a pod that is still migrating after that. On large tables, or with long-running database clients, raise `api.startupProbe.failureThreshold` for the upgrade.
+- **Building the index by hand first does not help.** The migration drops and rebuilds a same-named index that no migration recorded.
+- **Recovery** from an interrupted build is to restart the API: the migration is re-run from its `DROP INDEX`.
+- **Exactly one migrating API process per database**, on every deployment path. The migration relies on a single migrator, and two at once can drop each other's build. For the chart that means `api.replicaCount: 1` during the upgrade, which the chart does not enforce; for Docker Compose, one stack per database.
+- **Decision (#4788): the existing concurrent builds stay on the boot path.** This covers only the 24 migrations, from 00208 to 00567, that run `CREATE INDEX CONCURRENTLY` (or `CREATE UNIQUE INDEX CONCURRENTLY`) in SQL. It is not a rule for future migrations. Goose runs at boot before the API serves, and moving builds off that path would need a new background-migration mechanism with its own ordering, recovery and readiness semantics. The limits above still apply: one migrating API per database stays an operator prerequisite the chart does not enforce, and raising `api.startupProbe.failureThreshold` only lengthens the startup window. A build waiting on a long-running transaction continues once that transaction ends (find it in `pg_stat_activity`); if the startup probe killed the pod or the build failed meanwhile, restart the API, which re-runs the migration from its `DROP INDEX`. A unique build that fails on duplicate keys fails again on every retry until the duplicates are resolved.
+- **Direct database connection.** The retention pass holds one pinned connection for its session advisory lock, so a direct connection to PostgreSQL is assumed, with no transaction-mode pooler between the API and the database.
+
+### Long-held snapshots slow retention
+
+Long-running or idle-in-transaction sessions, `pg_dump`, and lagging replicas with `hot_standby_feedback` on hold back vacuum and slow every batch, and can make it time out until they end. Retention then resumes by itself.
+
 ## Run-usage history refold (PRD #1079)
 
 Each Claude Agent SDK `query()` call reports only its own leg's cost, not a session
@@ -1127,14 +1429,161 @@ in `DATABASE_URL` is kept by pgx as an unrecognized DSN parameter and passed to
 PostgreSQL as a connection runtime parameter, so it applies only to connections made
 with that DSN.
 
+## Database connection memory and sizing (issue #4591)
+
+Each api pool connection is one PostgreSQL backend process. pgx caches every parameterised
+statement it sends as a server-side prepared statement, and the backend keeps each one's plan
+in memory until the connection closes. The api uses pgx's default per-connection cache of
+**512** statements, unchanged. [ADR-4591](../adr/4591-api-pool-backend-memory.md) measured
+lower caps and shorter connection lifetimes on a synthetic fixture; that measurement was
+inconclusive and changed no default.
+
+**Release notes for operators.** No default changed. The synthetic measurement in ADR-4591
+was inconclusive for a global default change, so the api keeps pgx's defaults. The overrides
+below remain available if you want to trade backend memory against re-prepares for your own
+workload.
+
+**Overrides**, as keys in the `DATABASE_URL` query (or the keyword/value or service-file
+form). pgx reads them and does not forward them to PostgreSQL:
+
+```text
+postgres://app:<password>@example.com:5432/uzi?statement_cache_capacity=256
+```
+
+| Key | Default | Notes |
+|---|---|---|
+| `statement_cache_capacity` | `512` (pgx's default, unchanged) | Per-connection prepared-statement cache. **Never set `0`**: with pgx's default exec mode it makes every query fail except an argument-less `Exec` ("cannot use QueryExecModeCacheStatement with disabled statement cache"); `0` is only valid together with a different `default_query_exec_mode`. |
+| `description_cache_capacity` | pgx's `512` | No effect under the default cached-statement exec mode (`default_query_exec_mode` unset): pgx uses it only under `cache_describe`. |
+| `pool_max_conn_lifetime` | `1h` | Unchanged pgx default. |
+| `pool_max_conn_lifetime_jitter` | `0` | Unchanged pgx default. In the synthetic harness, `ClaimRun` spent about 69-75 ms planning on the first execution on a fresh connection (after a reconnect), and about 348-358 ms summed over its six prepared executions (further custom and generic planning on later executions). A re-prepare on a warm connection restarts the same custom-then-generic planning sequence, but its planning time was not measured separately. Harness observations, not production figures. |
+| `pool_max_conn_idle_time` | `30m` | Unchanged pgx default. |
+
+**Lowering the statement cache.** Lowering `statement_cache_capacity` in `DATABASE_URL`
+trades backend memory for re-prepares once a connection runs more distinct statements than the
+cap between two uses of a hot statement (worker claim, message append). In the synthetic
+harness that showed as the `ClaimRun` per-execution mean rising from about 7 ms to about
+68 ms at a cap of 32 under stress. To check after a change, compare `ClaimRun` latency, or, with the database
+owner's agreement, compare `pg_stat_statements` plans to calls with `track_planning` on.
+
+**JIT may add memory.** In the synthetic measurement with PostgreSQL's default `jit = on`,
+the candidates that evict statements or recycle connections showed LLVM mapped and about 8.5-14 MiB more heap
+than in the `jit = off` runs, plus about 51 MiB of shared library text (counted once per
+instance). Whether statements whose plans cross `jit_above_cost` cause this is a hypothesis;
+it was not established, and a library mapping alone is not proof of a JIT compilation. If you
+want JIT off:
+
+- `ALTER ROLE <app-role> SET jit = off;` affects **new sessions only**, so existing pool
+  connections keep JIT until they are replaced. The change takes effect as sessions are
+  replaced, or after an API restart. pgxpool's background health check closes idle connections
+  that are past their lifetime, but a checked-out connection is not interrupted and is
+  destroyed only when it is released, so there is no fixed deadline.
+- Or add `jit=off` to the `DATABASE_URL` query: pgx passes unknown keys through as startup
+  parameters. The chart ships no PgBouncer; a transaction-mode PgBouncer rejects a startup
+  parameter it does not track, failing the connection, unless it is listed in
+  `ignore_startup_parameters`, which drops it silently (see
+  [ADR-1620](../adr/1620-custom-plan-cache-mode.md)).
+- Or `ALTER DATABASE ... SET jit = off`, or a server-wide setting; that is the database
+  owner's call.
+
+Identify which statements JIT first (`pg_stat_statements` `jit_functions > 0`, or `EXPLAIN`)
+before tuning any cost threshold; no `jit_above_cost` value is recommended here.
+
+**Sizing estimate.** Peak backend memory across the pools is roughly
+**api replicas × per-api DB_MAX_CONNS × per-backend memory**, where api replicas is the
+number of api pools connected to the same primary (CNPG standby instances are not part of the
+multiplier). This is an estimate, not a hard bound.
+
+Choose per-backend input from representative measurements of your own workload, including connection age, cold/reprepare and concurrent query peaks. The synthetic fixture below illustrates the arithmetic only; its 60/75 MiB values are not production sizing recommendations and do not supersede the reported incident measurements.
+
+Synthetic illustration (arithmetic only): the harness measured about 60 MiB per backend with
+JIT off and about 75 MiB with JIT on, at a 128-statement cache candidate (not the api's 512
+default). One replica × 20
+connections would then be about 1.2 GiB (JIT off) or 1.5 GiB (JIT on). Add:
+
+- what is counted once: `shared_buffers`, the shared LLVM library page cache, and the
+  PostgreSQL background processes;
+- headroom for non-api connections (one-off `/server setup` runs, admin `psql` sessions, migrations, CNPG's own connections);
+- concurrent query memory: up to `work_mem` per sort node and `work_mem × hash_mem_multiplier`
+  per hash node (`hash_mem_multiplier` defaults to 2.0 since PostgreSQL 15; see the
+  [PostgreSQL 17 resource settings](https://www.postgresql.org/docs/17/runtime-config-resource.html)).
+  These multiply by the number of such nodes in a plan and by the number of concurrent
+  queries, so leave headroom. Each parallel worker of a parallel query gets its own
+  allowance;
+- other PostgreSQL and container overhead.
+
+The estimate assumes every pool connection has been opened and used; pgxpool opens connections
+lazily and closes idle ones after 30 minutes. The chart's api Deployment uses `Recreate`, so
+a rollout adds no overlapping pool. Figures come from PostgreSQL 17.12 with a small synthetic
+fixture and 100 ms sampling; CNPG may run a different major version.
+
+### Sessions outside the pool (`DB_MAX_CONNS`)
+
+`DB_MAX_CONNS` caps the connections the pgx pool counts. A few jobs need a session of their
+own, because they hold session-level settings or a session advisory lock for their whole run.
+They take a connection from the pool and then *hijack* it (`pgxpool` `Hijack()`). A hijacked
+connection leaves the pool's accounting at the moment of the hijack, not when PostgreSQL
+retires the backend, so the pool slot is free again while the backend still exists. Each
+backend detached at the same time is therefore one PostgreSQL connection **beyond**
+`DB_MAX_CONNS`, per api replica.
+
+The detached-session holders (the non-test `Hijack()` call sites):
+
+- **Analytics snapshot build** (`api/internal/store/analytics_precomputed.go`, started by the
+  scheduler in `api/internal/analyticsprecompute`). Only runs when
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` (see [All-time view for all users](usage-analytics.md#all-time-view-for-all-users-snapshot)) is not `0`. At most one per api
+  process (a pass is single-flight and works its sections one after another), held for one
+  section's build, all sections bounded by one shared 10 minute pass budget; its cleanup runs under its own close timeout. A section that loses the try-lock closes
+  its session immediately.
+- **History retention pass** (`api/internal/store/history_retention.go`).
+- **Worker capacity sample pass** (`api/internal/store/worker_capacity_sample_lock.go`).
+  These two run as sweeper passes (`api/cmd/server/main.go`), and the sweeper runs its passes
+  one after another, so at most one of them is open per process. Either can overlap a
+  snapshot build.
+- **Checkpoint retention** (`api/internal/workersvc/checkpoint_retention.go`) is the odd one
+  out. It holds a normal, counted pool lease for its locked section and returns it to the
+  pool after a false try-lock or a proven unlock. It hijacks and closes the connection only
+  when the lock state is uncertain (a failed try-lock, or an unlock that errors or reports the
+  lock was not held), so its backend leaves the accounting only during that teardown. Concurrent retention operations are bounded in the
+  application by a per-service semaphore of 2 (`retentionSem` in
+  `api/internal/workersvc/service.go`), held through cleanup.
+
+Three limits are different things and should not be read as one:
+
+- *Application-side concurrency*: how many of the sessions above can be open at once (the
+  bounds listed per holder).
+- *Cleanup deadlines*: how long the api waits when it closes a session (the close timeouts).
+- *Server-side backend lifetime*: a `Close` that returns does not prove PostgreSQL has retired
+  the backend. It ends when the server observes the disconnect, so a backend can briefly
+  outlive the api's own bookkeeping.
+
+Budget against PostgreSQL `max_connections` starting from api replicas × `DB_MAX_CONNS`, then
+add, per api replica, headroom for each backend that can be detached at the same time, using
+the per-holder bounds above: at most one snapshot build (only while
+`UZI_ANALYTICS_SNAPSHOT_INTERVAL` is not 0), at most one of the two sweeper passes, and up to
+two checkpoint-retention teardowns. Also leave a margin for backends PostgreSQL has not yet
+retired after the api closed them (see server-side backend lifetime above).
+
+Isolation: session settings and session advisory locks never return to the pool. The three
+detach-first holders (snapshot build, history retention, worker capacity sample) close their
+connection on every close and failed-open path, and checkpoint retention returns a lease to
+the pool only after a false try-lock or a proven unlock.
+
 ## Current Codex worker baseline
 
-The current Codex worker uses runtime 0.166.0 and defaults to `gpt-6.1-sol`
+The current Codex worker uses runtime 0.171.0 and defaults to `gpt-6.2-sol`
 when no worker-model override is set. Explicit model preferences remain
 unchanged. Both harnesses inherit medium reasoning effort; Claude and Codex
 keep separate overrides, and each can instead be set to **Runtime default**,
 which sends no effort level. See [Reasoning effort](worker-effort.md).
 
-Every Codex claim requires `codex_runtime_v2`, so an older worker cannot
-silently use the old model/catalog or ignore the requested effort. Codex runs
-queue until the worker image rolls, on hosted workers and compose alike.
+Every Codex-indicating claim (harness `codex`, a material revision, or a secret
+binding) requires `codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3`.
+This gate is independent of `required_capabilities`, the capability-aware
+switch and `fn_worker_can_claim`; clearing optional requirements cannot bypass it.
+Codex runs wait for a compatible worker on hosted workers and compose alike.
+
+With an API-first rollout, old workers leave Codex runs waiting until the worker
+roll. Worker-first retains v1/v2 compatibility with the older API. Rolling back
+the v3 migration with Down reopens the weaker baseline; operators must account
+for that admission change. This is not a zero-downtime guarantee.
+See [ADR-1106](../adr/1106-codex-harness.md) for the runtime audit.

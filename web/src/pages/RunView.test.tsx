@@ -28,6 +28,7 @@ import {
   LimitWaitPanel,
   RecoveryWaitPanel,
   MrReworkPanel,
+  CiAutofixPanel,
   PausedPanel,
   ReserveExemptLine,
   pauseRequestedLabel,
@@ -90,6 +91,8 @@ vi.mock("../lib/api", async (importOriginal) => {
       // PRD #1202: the on-demand "Rework now" action. Defaulted to resolve with a new
       // mr_rework run so a click settles; the cases that assert its args/link override it.
       startRunRework: vi.fn().mockResolvedValue({ run: null }),
+      // Issue #4617: the per-run CI-autofix toggle; the panel tests set the response.
+      setRunCiAutofix: vi.fn().mockResolvedValue({ run: null, ci_autofix_governing_run_id: null, ci_autofix_inflight_fix_run_ids: [] }),
 
       // PRD #1190: pause/resume mutations. Defaulted to resolve so a click + refreshRun
       // settles; the paused cases assert the call args.
@@ -1473,6 +1476,29 @@ it("HealthFlag renders manual attribution as escaped single-cell text", () => {
   expect(container.textContent).not.toContain("[object Object]");
 });
 
+describe("HealthFlag — publication withheld (issue #4257)", () => {
+  const reason = "checkpoint publication is withheld by a secret-scan restriction; new work stays on the worker until it is resolved";
+  const hint = "an eligible finding reaches the lead at its next work-turn boundary, subject to the existing safety checks and the shared attempt cap; the done-point fallback remains subject to its safety checks and the same cap; `uzi run follow-up` can give the agent owner guidance";
+  const withheld = { status: "running" as const, health: "publication_withheld" as const, health_reason: reason, health_since: "2026-11-14T09:10:00Z" };
+
+  it("shows the label, reason and fixed hint, and nothing else", () => {
+    const { container } = render(<HealthFlag run={run(withheld)} />);
+    const pill = container.querySelector(".text-warn")!;
+    expect(pill.textContent).toContain("⚠ publication withheld");
+    expect(pill.textContent).toContain(` — ${reason}`);
+    expect(container.querySelector("[data-health-hint]")!.textContent).toBe(hint);
+    // Only the fixed strings render: no path, rule or SHA can arrive through this flag.
+    const rest = (container.textContent ?? "").replace(reason, "").replace(hint, "")
+      .replace(/stuck for (\d+h )?\d+[smh]/, "").replace(/publication withheld/g, "").replace(/[\s—·⚠]/g, "");
+    expect(rest).toBe("");
+  });
+  it.each(["ok", "stalled", "looping", "slow", "approval_idle"] as const)("renders no hint for %s", (health) => {
+    const { container } = render(<HealthFlag run={run({ status: "running", health, health_reason: null })} />);
+    expect(container.querySelector("[data-health-hint]")).toBeNull();
+    expect(container.textContent).not.toContain("follow-up");
+  });
+});
+
 describe("HealthFlag — maintenance queue reason (PRD #3454)", () => {
   const held = { status: "queued" as const, queue_reason: "maintenance" as const, health: "waiting_worker" as const,
     health_since: "2026-10-25T12:00:00Z", health_reason: "waiting for a worker to pick up this run" };
@@ -2120,6 +2146,135 @@ describe("RunView — paused header: Resume + pending-pause chip (PRD #1190)", (
     expect(screen.queryByRole("button", { name: /resume/i })).toBeNull();
     expect(screen.queryByText(/the last checkpoint is pushed/i)).toBeNull();
     expect(screen.queryByRole("heading", { name: "Completion state" })).toBeNull();
+  });
+
+  // Issue #3250: the run's chosen model or effort cannot run on its harness. A non-completion
+  // owner hold: its own pill text and announcement, no Completion state panel, and the generic
+  // owner Resume (the retry) is offered.
+  it("a run-override hold renders its own hold text, not a completion panel, and offers owner Resume", async () => {
+    const { refreshRun } = renderPage({ ...PAUSED, hold_reason: "run_override_unavailable" }, true);
+    await screen.findByText("Add rate limiting");
+    expect(screen.getAllByText("model choice unavailable: owner hold").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("heading", { name: "Completion state" })).toBeNull();
+    expect(screen.queryByText("Completion blocked")).toBeNull();
+    expect(screen.getAllByText(/cannot run on its harness/i).length).toBeGreaterThan(0);
+    const resume = screen.getAllByRole("button", { name: /resume/i });
+    expect(resume.length).toBeGreaterThan(0);
+    await act(async () => { fireEvent.click(resume[0]); });
+    await waitFor(() => expect(mockApi.resumeRun).toHaveBeenCalledWith("r1"));
+    await waitFor(() => expect(refreshRun).toHaveBeenCalled());
+  });
+
+  // Issue #3250 review: the hold has its own VISIBLE panel; the sr-only announcement is not the text.
+  it("a run-override hold shows a visible panel with Resume and Cancel, and no Stop or 'session continues' text", async () => {
+    const { refreshRun, submit, container } = renderPage({ ...PAUSED, hold_reason: "run_override_unavailable" }, true);
+    const heading = await screen.findByRole("heading", { name: "Model choice unavailable: waiting for owner" });
+    const panel = within(heading.parentElement!);
+    expect(panel.getByText(/cannot run on this harness/i)).toBeTruthy();
+    expect(panel.getByText(/Resume retries only if the choice has become available on that harness/i)).toBeTruthy();
+    expect(panel.getByText(/start a new run with a different choice/i)).toBeTruthy();
+    expect(panel.getByRole("button", { name: "Resume" })).toBeTruthy();
+    expect(panel.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /resume/i })).toHaveLength(1);
+    // The page-wide steer card keeps its own Stop run; the hold panel itself offers none.
+    expect(panel.queryByRole("button", { name: /stop/i })).toBeNull();
+    // Visible text only: the sr-only announcement region is excluded.
+    const visible = Array.from(container.querySelectorAll("*"))
+      .filter((el) => !el.closest(".sr-only") && el.children.length === 0)
+      .map((el) => el.textContent ?? "").join(" ");
+    expect(visible).not.toMatch(/session continues/i);
+    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "Resume" })); });
+    await waitFor(() => expect(mockApi.resumeRun).toHaveBeenCalledWith("r1"));
+    await waitFor(() => expect(refreshRun).toHaveBeenCalled());
+    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "Cancel" })); });
+    await waitFor(() => expect(submit).toHaveBeenCalledWith("cancel", "", undefined, undefined, false));
+  });
+
+  // PRD #4416 M2: a receipted secret variable version is unreadable; the owner can Resume or Cancel.
+  it("a run-env-history hold shows its panel with Resume and Cancel for the owner only", async () => {
+    const { refreshRun } = renderPage({ ...PAUSED, hold_reason: "run_env_history_unavailable" }, true);
+    const heading = await screen.findByRole("heading", { name: "Variable history unavailable: waiting for owner" });
+    const panel = within(heading.parentElement!);
+    expect(panel.getByText(/secret variable version it was given can no longer be read, so its output cannot be masked/i)).toBeTruthy();
+    expect(panel.getByText(/Resume retries once the variable history is restored/i)).toBeTruthy();
+    expect(panel.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /resume/i })).toHaveLength(1);
+    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "Resume" })); });
+    await waitFor(() => expect(mockApi.resumeRun).toHaveBeenCalledWith("r1"));
+    await waitFor(() => expect(refreshRun).toHaveBeenCalled());
+  });
+
+  it("lists injected variables by name, scope and secret badge, only when present", async () => {
+    renderPage({ ...PAUSED, injected_env: [{ name: "DB_URL", scope: "repo", secret: true }, { name: "LOG_LEVEL", scope: "user", secret: false }] }, true);
+    const section = await screen.findByRole("region", { name: "Variables injected" });
+    expect(within(section).getByText("DB_URL")).toBeTruthy();
+    expect(within(section).getByText("LOG_LEVEL")).toBeTruthy();
+    expect(within(section).getAllByText("secret")).toHaveLength(1);
+    expect(within(section).getByText("user")).toBeTruthy();
+    expect(within(section).getByText(/Set for this run.s current attempt/)).toBeTruthy();
+  });
+
+  it("renders a hostile injected variable name and scope with control and bidi characters stripped", async () => {
+    renderPage({ ...PAUSED, injected_env: [{ name: "EVIL\u001b[31mNAME‮", scope: "us‮er\u001b[0m", secret: false }] }, true);
+    const section = await screen.findByRole("region", { name: "Variables injected" });
+    expect(section.textContent).not.toContain("\u001b");
+    expect(section.textContent).not.toContain("‮");
+    expect(within(section).getByText("EVIL[31mNAME")).toBeTruthy();
+    expect(within(section).getByText("user[0m")).toBeTruthy();
+  });
+
+  it.each([[undefined], [[]]] as const)("renders no injected variables section when injected_env is %j", async (injected) => {
+    renderPage({ ...PAUSED, injected_env: injected as never }, true);
+    await screen.findByText("Add rate limiting");
+    expect(screen.queryByRole("region", { name: "Variables injected" })).toBeNull();
+  });
+
+  it("a run-env-history hold gives non-owners no Resume or Cancel controls", async () => {
+    renderPage({ ...PAUSED, hold_reason: "run_env_history_unavailable" }, false);
+    const heading = await screen.findByRole("heading", { name: "Variable history unavailable: waiting for owner" });
+    expect(within(heading.parentElement!).queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /resume/i })).toBeNull();
+  });
+
+  it("a run-override hold gives non-owners no Resume or Cancel controls", async () => {
+    renderPage({ ...PAUSED, hold_reason: "run_override_unavailable" }, false);
+    const heading = await screen.findByRole("heading", { name: "Model choice unavailable: waiting for owner" });
+    expect(within(heading.parentElement!).queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /resume/i })).toBeNull();
+  });
+
+  // Issue #3252: the runtime did not switch between the planning and implementation model or
+  // effort. PhaseSwitchHoldPanel is the only Resume/Cancel control for this hold.
+  it("a phase-switch hold renders its own hold text, not a completion panel", async () => {
+    renderPage({ ...PAUSED, hold_reason: "phase_switch_unavailable" }, true);
+    await screen.findByText("Add rate limiting");
+    expect(screen.getAllByText("planning switch unavailable: owner hold").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("heading", { name: "Completion state" })).toBeNull();
+    expect(screen.queryByText("Completion blocked")).toBeNull();
+  });
+
+  it("a phase-switch hold shows a visible panel with Resume and Cancel", async () => {
+    const { refreshRun, submit } = renderPage({ ...PAUSED, hold_reason: "phase_switch_unavailable" }, true);
+    const heading = await screen.findByRole("heading", { name: "Planning switch unavailable: waiting for owner" });
+    const panel = within(heading.parentElement!);
+    expect(panel.getByText(/did not switch between the planning and implementation model or effort/i)).toBeTruthy();
+    expect(panel.getByText(/does not resume automatically/i)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /resume/i })).toHaveLength(1);
+    expect(panel.queryByRole("button", { name: /stop/i })).toBeNull();
+    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "Resume" })); });
+    await waitFor(() => expect(mockApi.resumeRun).toHaveBeenCalledWith("r1"));
+    await waitFor(() => expect(refreshRun).toHaveBeenCalled());
+    await act(async () => { fireEvent.click(panel.getByRole("button", { name: "Cancel" })); });
+    await waitFor(() => expect(submit).toHaveBeenCalledWith("cancel", "", undefined, undefined, false));
+  });
+
+  it("a phase-switch hold gives non-owners no Resume or Cancel controls", async () => {
+    renderPage({ ...PAUSED, hold_reason: "phase_switch_unavailable" }, false);
+    const heading = await screen.findByRole("heading", { name: "Planning switch unavailable: waiting for owner" });
+    const panel = within(heading.parentElement!);
+    expect(panel.getByText("Only the run owner can Resume or Cancel this hold.")).toBeTruthy();
+    expect(panel.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /resume/i })).toBeNull();
   });
 
   it("clicking Resume calls api.resumeRun(id) then refreshRun", async () => {
@@ -4239,6 +4394,7 @@ describe("JudgePanel (PRD #46 M4)", () => {
       repo_claudemd_enabled: false,
       repo_devbox_opt_in: false,
       repo_fold_improve_uzi_backlog: false,
+      env_var_count: 0,
       pipeline: null,
       guardrail_blocked: false,
       docker_allowlisted: false,
@@ -5213,6 +5369,15 @@ describe("RunView ↔ RunCredential wiring (PRD #111 M1)", () => {
   it("imports the component it renders", () => {
     expect(live).toContain('from "../components/RunCredential"');
   });
+
+  // PRD #4123: the weekly-limit banner sits in the same header, under the credential chip.
+  // Same source-presence ceiling as above; WeeklyLimitBanner.test.tsx proves what it renders.
+  it("renders the weekly-limit banner from run.weekly_limit, after the credential chip", () => {
+    const banner = live.indexOf("<WeeklyLimitBanner block={run.weekly_limit} parked={weeklyLimitParked(run)} />");
+    expect(banner).toBeGreaterThan(-1);
+    expect(banner).toBeGreaterThan(live.indexOf("<RunCredential run={run} />"));
+    expect(live).toContain('from "../components/WeeklyLimitBanner"');
+  });
 });
 
 // PRD #35: the usage-limit strip on the run view.
@@ -5243,6 +5408,50 @@ describe("LimitWaitPanel (PRD #35)", () => {
       limit_wait_count: 2,
       ...over,
     });
+
+  // PRD #4320 module 5: a provider-bound gateway-limit park names the gateway, not a subscription
+  // window, and is the one limit_wait the owner can Resume.
+  const gateway = (over: Partial<Run> = {}) =>
+    run({
+      status: "limit_wait",
+      wait_on_limit: true,
+      rate_limit_type: "provider_gateway_limit",
+      limit_resets_at: null,
+      retry_not_before: ahead(5 * 60_000),
+      limit_wait_count: 2,
+      ...over,
+    });
+
+  it("renders a provider gateway-limit park with the retry time and a Resume button, never a usage limit", () => {
+    const onResume = vi.fn();
+    const { container } = render(
+      <LimitWaitPanel run={gateway()} busy={false} onToggle={() => {}} onStop={() => {}} onResume={onResume} />,
+    );
+    expect(container.textContent).toContain("Waiting: your provider's gateway rate limit");
+    expect(container.textContent).toContain("Retrying at");
+    expect(container.textContent).toContain("5m 00s");
+    expect(container.textContent).not.toContain("Anthropic usage limit");
+    expect(container.textContent).not.toContain("Paused on");
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(onResume).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the owner-wait row (no retry time) as waiting for the owner to resume", () => {
+    const { container } = render(
+      <LimitWaitPanel run={gateway({ retry_not_before: null })} busy={false} onToggle={() => {}} onStop={() => {}} onResume={() => {}} />,
+    );
+    expect(container.textContent).toContain("Waiting for you to resume.");
+    expect(container.textContent).not.toContain("Retrying at");
+    expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+  });
+
+  it("offers no Resume for a vendor limit_wait or to a non-owner", () => {
+    render(<LimitWaitPanel run={parked()} busy={false} onToggle={() => {}} onStop={() => {}} onResume={() => {}} />);
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    cleanup();
+    render(<LimitWaitPanel run={gateway()} busy={false} canSteer={false} onToggle={() => {}} onStop={() => {}} onResume={() => {}} />);
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+  });
 
   it("renders NOTHING for a terminal run — there is no future limit to opt into", () => {
     for (const status of ["completed", "failed", "cancelled"] as const) {
@@ -6513,6 +6722,45 @@ describe("ProgressCountCard (done / in-progress / left, PRD #122)", () => {
 });
 
 describe("CompletionStatePanel — honest completion-interlock detail (PRD #1226 M5, D8)", () => {
+  // Issue #3250: the non-completion hold set must not change what the panel did for each
+  // pre-existing reason. The old sites disagreed on membership (an early return for two reasons,
+  // a "held" deny-list for five plus the paused-only token-switch holds), so pin each outcome.
+  it.each([
+    ["provider_unavailable", false],
+    ["iteration_budget_exhausted", false],
+    ["codex_policy_hold", false],
+    ["credential_disabled", true],
+    ["credentials_reset", true],
+    ["base_attestation_missing", true],
+    ["repo_agent_source_unavailable", true],
+    ["credential_switch_settling", true],
+    ["credential_switch_unsettled", true],
+    ["run_override_unavailable", false],
+    ["run_env_history_unavailable", false],
+    ["phase_switch_unavailable", false],
+  ] as const)("a paused run held on %s with a live completion phase shows the panel: %s", (hold, shown) => {
+    const { container } = render(<CompletionStatePanel run={run({ status: "paused", completion_phase: "checking", hold_reason: hold })} />);
+    expect(container.textContent?.includes("Completion state") ?? false).toBe(shown);
+  });
+
+  it.each([
+    ["provider_unavailable", false],
+    ["iteration_budget_exhausted", true],
+    ["codex_policy_hold", true],
+    ["credential_disabled", false],
+    ["credentials_reset", false],
+    ["base_attestation_missing", false],
+    ["repo_agent_source_unavailable", false],
+    ["credential_switch_settling", true],
+    ["credential_switch_unsettled", true],
+    ["run_override_unavailable", false],
+    ["run_env_history_unavailable", false],
+    ["phase_switch_unavailable", false],
+  ] as const)("a retained %s marker on a non-paused run with no phase shows the panel: %s", (hold, shown) => {
+    const { container } = render(<CompletionStatePanel run={run({ status: "queued", completion_phase: "", hold_reason: hold })} />);
+    expect(container.textContent?.includes("Completion state") ?? false).toBe(shown);
+  });
+
   it("renders unmet ids, the attempt count, and the same-worker-only hold context when blocked", () => {
     const { container } = render(
       <CompletionStatePanel
@@ -8033,6 +8281,8 @@ it.each([
   "handoff setup has not finished",
   "your vault is locked, so this run can't start",
   "recovery custody capacity is full; retained holds still protect your work; resolve or discard a retained hold to free capacity",
+  "new runs are paused: the custody hold limit setting could not be read; an admin should check Admin → Workers settings",
+  // Issue #4423: legacy wording from an older API during a rolling upgrade.
   "new runs are paused: the custody hold limit setting could not be read; an admin should check Admin → Instance settings",
   "this run has reached its own custody hold limit; retained holds still protect its work; resolve or discard this run's own retained holds to let it start",
   "your Codex account is unavailable (quarantined or being re-linked), so this run can't start",
@@ -8061,5 +8311,134 @@ describe("RunView stored harness decision placement", () => {
     mockApi.getRunReview.mockResolvedValue({ review: null, pending_judge: null });
     render(<MemoryRouter initialEntries={["/runs/r1"]}><RunView /></MemoryRouter>);
     expect(screen.getByRole("region", { name: "Harness decision at creation time" }).textContent).toContain("preferred claude, chosen codex. Reason: overflow");
+  });
+});
+
+describe("CiAutofixPanel — per-run CI-autofix checkbox (issue #4617)", () => {
+  const LABEL = /automatically fix ci failures/i;
+  const okResponse = {
+    run: null as unknown as Run,
+    ci_autofix_governing_run_id: null,
+    ci_autofix_inflight_fix_run_ids: [] as string[],
+  };
+  const renderPanel = (over: Partial<Run>, extra: { canSteer?: boolean; userDefault?: boolean | null; busy?: boolean; onChanged?: () => void } = {}) =>
+    render(
+      <MemoryRouter>
+        <CiAutofixPanel
+          run={run(over)}
+          busy={extra.busy ?? false}
+          canSteer={extra.canSteer ?? true}
+          userDefault={extra.userDefault ?? null}
+          onChanged={extra.onChanged}
+        />
+      </MemoryRouter>,
+    );
+
+  beforeEach(() => {
+    mockApi.setRunCiAutofix.mockReset();
+    mockApi.setRunCiAutofix.mockResolvedValue(okResponse);
+  });
+  afterEach(cleanup);
+
+  it("renders for an owner's issue run, checked by default", () => {
+    renderPanel({ kind: "issue" });
+    expect((screen.getByLabelText(LABEL) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("is hidden for a chat run and for a non-owner", () => {
+    renderPanel({ kind: "chat" });
+    expect(screen.queryByLabelText(LABEL)).toBeNull();
+    cleanup();
+    renderPanel({ kind: "issue" }, { canSteer: false });
+    expect(screen.queryByLabelText(LABEL)).toBeNull();
+  });
+
+  it("reflects an explicit override over the user default, and inherits otherwise", () => {
+    renderPanel({ ci_autofix_enabled: false }, { userDefault: true });
+    expect((screen.getByLabelText(LABEL) as HTMLInputElement).checked).toBe(false);
+    cleanup();
+    renderPanel({ ci_autofix_enabled: null }, { userDefault: false });
+    expect((screen.getByLabelText(LABEL) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("unchecking sends an explicit false", async () => {
+    renderPanel({ id: "r9" });
+    fireEvent.click(screen.getByLabelText(LABEL));
+    await waitFor(() => expect(mockApi.setRunCiAutofix).toHaveBeenCalledWith("r9", false));
+  });
+
+  it("shows Reset to default only when overridden, and it sends null", async () => {
+    renderPanel({ ci_autofix_enabled: null });
+    expect(screen.queryByRole("button", { name: /reset to default/i })).toBeNull();
+    cleanup();
+    renderPanel({ id: "r9", ci_autofix_enabled: false });
+    fireEvent.click(screen.getByRole("button", { name: /reset to default/i }));
+    await waitFor(() => expect(mockApi.setRunCiAutofix).toHaveBeenCalledWith("r9", null));
+  });
+
+  it("disables the controls while the page is busy", () => {
+    renderPanel({ ci_autofix_enabled: true }, { busy: true });
+    expect((screen.getByLabelText(LABEL) as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /reset to default/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("names the governing run and in-flight fixes with links", async () => {
+    mockApi.setRunCiAutofix.mockResolvedValue({
+      ...okResponse,
+      ci_autofix_governing_run_id: "gov12345-aaaa",
+      ci_autofix_inflight_fix_run_ids: ["fix11111-bbbb", "fix22222-cccc"],
+    });
+    renderPanel({});
+    fireEvent.click(screen.getByLabelText(LABEL));
+    expect(await screen.findByText(/governs automatic CI fixes on this branch/i)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "gov12345" }).getAttribute("href")).toBe("/runs/gov12345-aaaa");
+    expect(screen.getByText(/keep their own setting/i)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "fix11111" }).getAttribute("href")).toBe("/runs/fix11111-bbbb");
+    expect(screen.getByRole("link", { name: "fix22222" }).getAttribute("href")).toBe("/runs/fix22222-cccc");
+  });
+
+  it("renders an API error inline", async () => {
+    mockApi.setRunCiAutofix.mockRejectedValue(new ApiError(403, "boom: forbidden"));
+    renderPanel({});
+    fireEvent.click(screen.getByLabelText(LABEL));
+    expect(await screen.findByText(/boom: forbidden/)).toBeTruthy();
+  });
+
+  it("calls onChanged after a successful toggle", async () => {
+    const onChanged = vi.fn();
+    renderPanel({}, { onChanged });
+    fireEvent.click(screen.getByLabelText(LABEL));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it("removes earlier notes after a later successful toggle with empty hints", async () => {
+    mockApi.setRunCiAutofix.mockResolvedValueOnce({
+      ...okResponse,
+      ci_autofix_governing_run_id: "gov12345-aaaa",
+      ci_autofix_inflight_fix_run_ids: ["fix11111-bbbb"],
+    });
+    renderPanel({});
+    fireEvent.click(screen.getByLabelText(LABEL));
+    expect(await screen.findByText(/governs automatic CI fixes on this branch/i)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(LABEL));
+    await waitFor(() => expect(mockApi.setRunCiAutofix).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText(/governs automatic CI fixes on this branch/i)).toBeNull());
+    expect(screen.queryByText(/keep their own setting/i)).toBeNull();
+  });
+
+  it("shows the error and no stale notes after a failed toggle following one with notes", async () => {
+    mockApi.setRunCiAutofix.mockResolvedValueOnce({
+      ...okResponse,
+      ci_autofix_governing_run_id: "gov12345-aaaa",
+      ci_autofix_inflight_fix_run_ids: ["fix11111-bbbb"],
+    });
+    mockApi.setRunCiAutofix.mockRejectedValueOnce(new ApiError(403, "boom: forbidden"));
+    renderPanel({});
+    fireEvent.click(screen.getByLabelText(LABEL));
+    expect(await screen.findByText(/governs automatic CI fixes on this branch/i)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(LABEL));
+    expect(await screen.findByText(/boom: forbidden/)).toBeTruthy();
+    expect(screen.queryByText(/governs automatic CI fixes on this branch/i)).toBeNull();
+    expect(screen.queryByText(/keep their own setting/i)).toBeNull();
   });
 });

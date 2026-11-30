@@ -24,6 +24,7 @@
   "created_issues": [
     {
       "iid": 1,
+      "issue_key": "x",
       "title": "x",
       "web_url": "x"
     }
@@ -308,12 +309,50 @@
     "max": 1,
     "remaining": 1
   },
+  "injected_env": [
+    {
+      "name": "x",
+      "scope": "x",
+      "secret": true
+    }
+  ],
+  "weekly_limit": {
+    "credential_label": "x",
+    "credential_key": "x",
+    "harness": "x",
+    "pct": 1.5,
+    "effective_limit": 1.5,
+    "resets_at": "2020-01-02T03:04:05Z",
+    "tier": "x",
+    "reason": "x",
+    "alternative_label": "x",
+    "future_runs": [
+      {
+        "kind": "x",
+        "target_id": "x",
+        "target_label": "x",
+        "command": "x",
+        "command_unavailable": "x"
+      }
+    ],
+    "fix": [
+      {
+        "kind": "x",
+        "target_id": "x",
+        "target_label": "x",
+        "command": "x",
+        "command_unavailable": "x"
+      }
+    ],
+    "wait": "x"
+  },
   "id": "x",
   "repo_id": "x",
   "repo_path": "x",
   "forge_type": "x",
   "kind": "x",
   "issue_iid": 1,
+  "issue_key": "x",
   "continued_issue_iid": 1,
   "issue_title": "x",
   "issue_description": "x",
@@ -361,6 +400,7 @@
   "plan_cross_check_required": true,
   "plan_cross_check_gated": true,
   "plan_cross_check_gate_reason": "x",
+  "cross_check_active": "x",
   "plan_cross_check_diff_refusal": "x",
   "plan_cross_check_summary": {
     "checker_model_source": "x",
@@ -719,6 +759,8 @@
   ],
   "anthropic_secret_id": "x",
   "anthropic_secret_label": "x",
+  "provider_id": "x",
+  "provider_name": "x",
   "anthropic_select_reason": "x",
   "anthropic_headroom_pct": 1,
   "usage": {
@@ -755,6 +797,7 @@
   },
   "wait_on_limit": true,
   "mr_rework_enabled": true,
+  "ci_autofix_enabled": true,
   "mr_rework_auto_cycles": 1,
   "mr_rework_auto_cap": 1,
   "limit_resets_at": "2020-01-02T03:04:05Z",
@@ -819,6 +862,9 @@
     ]
   },
   "model": "x",
+  "effort": "x",
+  "model_source": "x",
+  "effort_source": "x",
   "override_subagent_model": true,
   "priority": "x",
   "required_capabilities": [
@@ -850,11 +896,25 @@
   "credential_switch": "x",
   "credential_epochs": [
     {
+      "codex_auth_mode": "x",
+      "codex_material_revision": 1,
+      "codex_account_key": "x",
+      "codex_account_id": "x",
+      "codex_claim_epoch": 1,
       "claim_generation": 1,
+      "ordinal": 1,
       "secret_id": "x",
       "label": "x",
       "select_reason": "x",
-      "applied_at": "2020-01-02T03:04:05Z"
+      "applied_at": "2020-01-02T03:04:05Z",
+      "message_seq": 1,
+      "usage": {
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "cache_read_tokens": 1,
+        "cache_creation_tokens": 1,
+        "cost_usd": 1.5
+      }
     }
   ],
   "outcome_pending": {

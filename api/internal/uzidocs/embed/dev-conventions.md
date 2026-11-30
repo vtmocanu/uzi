@@ -372,6 +372,15 @@ point at, so clearing them meant a React Router 6 → 7 major. `web/package.json
 since moved to `react-router-dom` `^7.0.0`, which removed that reason. The threshold
 itself is unchanged and is still `--audit-level=high`.
 
+Temporary npm exceptions live in `scripts/npm-audit-exceptions.tsv`, under
+[ADR-4435](../adr/4435-npm-audit-exceptions.md). Each row pins the component,
+advisory, package, range, severity ceiling, UTC recheck date and tracking issue.
+All affected lock nodes, including aliases, must remain dev-only. Expired or
+unused rows fail even on clean audits; missing evidence remains an instrument
+failure. Adding or extending a row changes security-gate policy: agents may
+prepare exact proposed rows, but only explicit maintainer approval before merge
+makes them policy. Never add or extend a row merely to clear CI.
+
 #### Temporary Mermaid KaTeX override (#2456)
 
 [Issue #2456](https://github.com/vtmocanu/uzi/issues/2456) pins Mermaid's KaTeX
@@ -645,6 +654,9 @@ scenarios are mutually exclusive by construction. Known values:
   otherwise collapse after approval. Now fixtures illustrate intended work
   from titles and role labels. Prompt tests check instructions and fences;
   live model wording remains a maintainer spot-check.
+- `providers` — `/settings?mock=providers` turns the model-providers feature on with one
+  seeded provider (PRD #4320), so the Settings Custom providers card shows its list, the allowed
+  URLs and the Test result lines. Without it the demo shows the feature off.
 - `oidc`, `oidc-degraded`, `sso-only` — the PRD #45 OIDC UX, otherwise
   unreachable in the demo (OIDC off, password on, by default).
 - `truncated-backlog` — `/judge?mock=truncated-backlog` puts the
@@ -689,6 +701,12 @@ scenarios are mutually exclusive by construction. Known values:
   tag pin clears the warning without an apply; with a branch ref, applying a
   snapshot matching the recorded tip clears it. Requires a signed-in admin.
   (#2902.)
+- `forge-token-expired`, `forge-token-expiring`, `forge-token-unverified` —
+  the #4817 owner token banner. Each replaces the GitHub demo connection's
+  (`conn-gh`) privilege report: a token past its expiry, one expiring in
+  three days, or a failed check (`status: "error"`). Any page then shows
+  the matching expired, expiring or unverified banner; without a scenario
+  the demo connections stay healthy and no banner shows.
 - `maintenance` — instance maintenance mode is on with a reason, so every
   page shows the maintenance banner. `/admin/settings?mock=maintenance#maintenance`
   shows the admin card with a not-yet-clear readout: running, held
@@ -706,8 +724,8 @@ scenarios are mutually exclusive by construction. Known values:
   (`hold_reason: "weekly_reserve"`). Resuming one asks for the override
   confirmation and records `reserve_exempt_until`; cancelling a reserve pause
   request is refused with a 409. Board cards are not touched. (PRD #3522.)
-- `overview-next` — `/overview/next?mock=overview-next`, signed in as the
-  admin, seeds the Overview preview: the maintenance banner is on, the health
+- `overview-next` — `/dashboard?mock=overview-next`, signed in as the
+  admin, seeds the default Overview: the maintenance banner is on, the health
   document carries one owner warning that raises the admin attention banner (and
   a non-passing health chip, which opens the per-check System health
   popover), and six other users' runs join the admin
@@ -731,10 +749,53 @@ scenarios are mutually exclusive by construction. Known values:
   one never signed in, one last seen nine days ago), so the admin People chip's
   popover shows names, a signed-in-within-24-hours row and an Idle line.
   (PRD #3878, PRD #3880, #4052, #4042, #4166.)
-- `overview-calm` — `/overview/next?mock=overview-calm`: you have active runs
+- `overview-calm` — `/dashboard?mock=overview-calm`: you have active runs
   but nothing waiting on a decision (no plan review, question, owner-action
   park, open pull request or custody hold), so the decision card stays hidden.
   (PRD #3878, PRD #3880.)
+- `overview-agents-synced`, `overview-agents-review`, `overview-agents-off` —
+  `/dashboard?mock=<name>` exercises the Agents chip's applied-and-synced,
+  staged-review (four changes), and sync-disabled states. The configured count
+  comes from the same mock template list in all three. Turn on the separate
+  `uzi_demo_mode` toggle to mask the source URL and ref in screenshots (#4367).
+- `sizes-readonly` — `/admin/workers?mock=sizes-readonly#worker-sizes`: the
+  Worker sizes editor is read-only (`controller_unsupported`, with the api's
+  reason), and every size save or reset is refused with the api's 409 body
+  (#4213).
+- `issue-tracker-none`, `issue-tracker-unlinked`, `issue-tracker-linked`,
+  `issue-tracker-unmapped`, `issue-tracker-link-refused`,
+  `issue-tracker-state-machine`, `issue-tracker-allowlist-empty` — the issue tracker screens (PRD #4173 M6)
+  without a YouTrack. The fixtures hold no token; the connection is
+  `https://youtrack.example.com` acting as `uzi-bot`.
+  `issue-tracker-unlinked` (also the default) has that connection and the
+  never-enabled repo `vtmocanu/atlas-web`, whose row on `/repos` offers
+  Link to an issue tracker. Its board is refused until the first enable, as
+  the server refuses it. After a link, the first enable opens a board with
+  three columns; without a link it opens a plain forge board.
+  `issue-tracker-none` has no connection: `/settings/issue-trackers` shows an
+  empty list and the link dialog on `/repos` says to connect one first. Its
+  allowlist is set, so `vtmocanu/atlas-web` still offers the link control.
+  `issue-tracker-linked` adds the enabled repo `vtmocanu/atlas-mobile`, linked
+  to project ATL with the tag `uzi` and fully mapped (Map States on its
+  `/repos` row). Its board, `/repos/repo-atlas-mobile/board`, shows keyed
+  cards (`ATL-21`…), one of them not tagged `uzi`. The issue page
+  `/repos/repo-atlas-mobile/issues/23` shows the key `ATL-23`, and
+  `/runs/history` and the `ATL-23` card show a finished run on it.
+  `issue-tracker-unmapped` is the same repo with the Human Review column
+  unmapped. `issue-tracker-link-refused` refuses every
+  valid link with the server's "already stores issue numbers" text, so the
+  dialog's refusal shows. `issue-tracker-state-machine` has the linked repo
+  of `issue-tracker-linked`, but project ATL's State field is run by a state
+  machine: a link to ATL is refused with 409 and the server's "uses a
+  state-machine workflow on its State field" text (another project links as
+  usual), and the linked repo's Map States panel shows the same text as its
+  load error. Card moves and a States save are not refused in this scenario,
+  though the server refuses them too. `issue-tracker-allowlist-empty` has no
+  allowed base URL and no connection, so `/settings/issue-trackers` shows the operator
+  message and no `/repos` row offers the link control. The mock derives that
+  control from the server's rule (never enabled, not linked, and a non-empty
+  allowlist or at least one issue tracker connection). The connections half of
+  the rule mirrors the server and is not observable in mock mode. (PRD #4173 M8.)
 
 ### What keeps the mock build current
 

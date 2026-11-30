@@ -14,7 +14,7 @@ import (
 
 const claimChatRun = `-- name: ClaimChatRun :one
 WITH claimant AS MATERIALIZED (
- SELECT id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason FROM workers WHERE workers.id = $1 FOR UPDATE
+ SELECT id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason, hibernation_state, hibernation_op_id, hibernation_requested_at, hibernated_at, wake_requested_at, wake_error, hibernation_reason, hibernation_admission_pod_uid, hibernation_scaling_down_at, wake_ready_op_id, wake_ready_pod_uid, wake_ready_resource_version, wake_register_op_id, wake_register_pod_uid, credential_switch_apply_nonce, hibernation_cleanup, hibernation_cleanup_reason, cleanup_op_id, cleanup_phase, cleanup_register_nonce, cleanup_pod_uid, cleanup_requested_at, cleanup_started_at, cleanup_unknown_at, cleanup_settled_at, cleanup_cancel_requested, cleanup_reconcile_seq, cleanup_reconciled_at, last_wake_settled_at, hibernation_blocked_reason, hibernation_blocked_at, hibernation_blocked_since, memory_authority_lost_at, hibernation_origin_op_id, hibernation_admit_origin, hibernation_wake_origin, last_manual_wake_settled_at, memory_authority_held_at FROM workers WHERE workers.id = $1 FOR UPDATE
 )
 UPDATE runs SET
     status     = 'claimed',
@@ -31,10 +31,14 @@ UPDATE runs SET
     worker_recovery_evidence = NULL,
     checkpoint_contains_latest = NULL,
     health = 'ok', health_reason = NULL, health_since = NULL
-WHERE id = (
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND id = (
     SELECT r.id FROM runs r
-    WHERE r.user_id = $2
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+      AND r.user_id = $2
       AND EXISTS (SELECT 1 FROM claimant c WHERE NOT c.maintenance_fenced
+        -- Hibernation (PRD #4205) fences every claim, resume-pinned runs included.
+        AND c.hibernation_state = 'none'
         AND (fn_worker_accepts_new_intake(c)
              OR r.worker_id = c.id))
       AND r.kind = 'chat'
@@ -55,27 +59,34 @@ WHERE id = (
       -- Codex-indicating chat run must NEVER be claimed by ANY worker, however capable. Checks
       -- all THREE binding facts (harness='codex' OR codex_material_revision IS NOT NULL OR
       -- codex_secret_id IS NOT NULL) so it stays closed on inconsistent/legacy data, exactly as
-      -- the run lane does. No new bind param, so ClaimChatRunParams is unchanged.
+      -- the run lane does.
       AND NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
+      -- PRD #4320 module 5: the NON-BYPASSABLE provider claim clause, the chat twin of ClaimRun's. A
+      -- provider-bound chat (model_provider_key_mode set) is claimable only by a worker reporting
+      -- 'claude_provider_v1' (@worker_protocol_caps is the claimant's stored workers.protocol_capabilities,
+      -- read under the claimant row lock by claimChatRun): an older worker would ignore the unknown
+      -- ` + "`" + `provider` + "`" + ` claim key and start the chat with an empty Anthropic token.
+      AND (r.model_provider_key_mode IS NULL OR 'claude_provider_v1' = ANY($4::text[]))
       -- PRD #1906 M5: the chat lane never claims a profile-bound run. The schema already forbids a
       -- profile-bound chat (runs_egress_profile_not_chat, 00270); this is the claim-side backstop,
       -- so dropping that CHECK could never hand one to the chat executor's full tool set.
       AND r.egress_profile_id IS NULL
       AND (r.worker_id IS NULL
            OR r.worker_id = $1
-           OR r.updated_at < $4)
+           OR r.updated_at < $5)
     ORDER BY COALESCE(r.worker_id = $1, false) DESC, r.created_at ASC
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-RETURNING id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail
+RETURNING id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail, credential_switch_op_id, credential_switch_hold_op_id, credential_switch_hold_generation, credential_switch_hold_worker_id, credential_switch_hold_register_nonce, effort, model_source, effort_source, checkpoint_withheld_since, checkpoint_withheld_status_since, checkpoint_withheld_worker_id, checkpoint_withheld_generation, checkpoint_withheld_nonce, checkpoint_withheld_report_seq, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, model_provider_limit_streak, claim_provenance_worker_id, claim_provenance_generation, health_owner_hold_since, followup_park_seq, followup_finalize_generation, codex_switch_target_secret_id, codex_switch_target_generation, codex_switch_target_op_id, codex_switch_target_auth_mode, codex_switch_target_material_revision, codex_switch_target_account_key, codex_switch_target_account_revision, ci_autofix_enabled, fresh_hold_version, checkpoint_tip_generation, checkpoint_tip_generation_tip
 `
 
 type ClaimChatRunParams struct {
-	WorkerID       pgtype.UUID        `json:"worker_id"`
-	UserID         uuid.UUID          `json:"user_id"`
-	IsEphemeral    bool               `json:"is_ephemeral"`
-	AffinityCutoff pgtype.Timestamptz `json:"affinity_cutoff"`
+	WorkerID           pgtype.UUID        `json:"worker_id"`
+	UserID             uuid.UUID          `json:"user_id"`
+	IsEphemeral        bool               `json:"is_ephemeral"`
+	WorkerProtocolCaps []string           `json:"worker_protocol_caps"`
+	AffinityCutoff     pgtype.Timestamptz `json:"affinity_cutoff"`
 }
 
 // The chat claim lane (Decision 4): atomically claim the oldest claimable queued
@@ -87,6 +98,7 @@ func (q *Queries) ClaimChatRun(ctx context.Context, arg ClaimChatRunParams) (Run
 		arg.WorkerID,
 		arg.UserID,
 		arg.IsEphemeral,
+		arg.WorkerProtocolCaps,
 		arg.AffinityCutoff,
 	)
 	var i Run
@@ -329,6 +341,42 @@ func (q *Queries) ClaimChatRun(ctx context.Context, arg ClaimChatRunParams) (Run
 		&i.PolicyFreshConsumedGeneration,
 		&i.PolicyFreshConfirmedGeneration,
 		&i.RecoveryWaitDetail,
+		&i.CredentialSwitchOpID,
+		&i.CredentialSwitchHoldOpID,
+		&i.CredentialSwitchHoldGeneration,
+		&i.CredentialSwitchHoldWorkerID,
+		&i.CredentialSwitchHoldRegisterNonce,
+		&i.Effort,
+		&i.ModelSource,
+		&i.EffortSource,
+		&i.CheckpointWithheldSince,
+		&i.CheckpointWithheldStatusSince,
+		&i.CheckpointWithheldWorkerID,
+		&i.CheckpointWithheldGeneration,
+		&i.CheckpointWithheldNonce,
+		&i.CheckpointWithheldReportSeq,
+		&i.ModelProviderID,
+		&i.ModelProviderRevision,
+		&i.ModelProviderKeyMode,
+		&i.ModelProviderKeySecretID,
+		&i.ModelProviderKeyRev,
+		&i.ModelProviderLimitStreak,
+		&i.ClaimProvenanceWorkerID,
+		&i.ClaimProvenanceGeneration,
+		&i.HealthOwnerHoldSince,
+		&i.FollowupParkSeq,
+		&i.FollowupFinalizeGeneration,
+		&i.CodexSwitchTargetSecretID,
+		&i.CodexSwitchTargetGeneration,
+		&i.CodexSwitchTargetOpID,
+		&i.CodexSwitchTargetAuthMode,
+		&i.CodexSwitchTargetMaterialRevision,
+		&i.CodexSwitchTargetAccountKey,
+		&i.CodexSwitchTargetAccountRevision,
+		&i.CiAutofixEnabled,
+		&i.FreshHoldVersion,
+		&i.CheckpointTipGeneration,
+		&i.CheckpointTipGenerationTip,
 	)
 	return i, err
 }
@@ -408,19 +456,24 @@ func (q *Queries) CountPendingProposalsForRun(ctx context.Context, runID uuid.UU
 
 const createChatContinueRun = `-- name: CreateChatContinueRun :one
 WITH affinity AS MATERIALIZED (
- SELECT id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason FROM workers WHERE workers.id = $5::uuid FOR UPDATE
+ SELECT id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason, hibernation_state, hibernation_op_id, hibernation_requested_at, hibernated_at, wake_requested_at, wake_error, hibernation_reason, hibernation_admission_pod_uid, hibernation_scaling_down_at, wake_ready_op_id, wake_ready_pod_uid, wake_ready_resource_version, wake_register_op_id, wake_register_pod_uid, credential_switch_apply_nonce, hibernation_cleanup, hibernation_cleanup_reason, cleanup_op_id, cleanup_phase, cleanup_register_nonce, cleanup_pod_uid, cleanup_requested_at, cleanup_started_at, cleanup_unknown_at, cleanup_settled_at, cleanup_cancel_requested, cleanup_reconcile_seq, cleanup_reconciled_at, last_wake_settled_at, hibernation_blocked_reason, hibernation_blocked_at, hibernation_blocked_since, memory_authority_lost_at, hibernation_origin_op_id, hibernation_admit_origin, hibernation_wake_origin, last_manual_wake_settled_at, memory_authority_held_at FROM workers WHERE workers.id = $10::uuid FOR UPDATE
 )
-INSERT INTO runs (user_id, kind, issue_title, issue_description, title, resume_of_run_id, worker_id, trigger_source, harness)
-VALUES ($1, 'chat', $2, '', $3, $4, (SELECT affinity.id FROM affinity WHERE fn_worker_accepts_new_intake(affinity)), 'resume', 'claude')
-RETURNING id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail
+INSERT INTO runs (user_id, kind, issue_title, issue_description, title, resume_of_run_id, worker_id, trigger_source, harness, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+VALUES ($1, 'chat', $2, '', $3, $4, (SELECT affinity.id FROM affinity WHERE fn_worker_accepts_new_intake(affinity)), 'resume', 'claude', $5::uuid, $6::int, $7::text, $8::uuid, $9::bigint)
+RETURNING id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail, credential_switch_op_id, credential_switch_hold_op_id, credential_switch_hold_generation, credential_switch_hold_worker_id, credential_switch_hold_register_nonce, effort, model_source, effort_source, checkpoint_withheld_since, checkpoint_withheld_status_since, checkpoint_withheld_worker_id, checkpoint_withheld_generation, checkpoint_withheld_nonce, checkpoint_withheld_report_seq, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, model_provider_limit_streak, claim_provenance_worker_id, claim_provenance_generation, health_owner_hold_since, followup_park_seq, followup_finalize_generation, codex_switch_target_secret_id, codex_switch_target_generation, codex_switch_target_op_id, codex_switch_target_auth_mode, codex_switch_target_material_revision, codex_switch_target_account_key, codex_switch_target_account_revision, ci_autofix_enabled, fresh_hold_version, checkpoint_tip_generation, checkpoint_tip_generation_tip
 `
 
 type CreateChatContinueRunParams struct {
-	UserID        uuid.UUID   `json:"user_id"`
-	IssueTitle    string      `json:"issue_title"`
-	Title         pgtype.Text `json:"title"`
-	ResumeOfRunID pgtype.UUID `json:"resume_of_run_id"`
-	WorkerID      pgtype.UUID `json:"worker_id"`
+	UserID                   uuid.UUID   `json:"user_id"`
+	IssueTitle               string      `json:"issue_title"`
+	Title                    pgtype.Text `json:"title"`
+	ResumeOfRunID            pgtype.UUID `json:"resume_of_run_id"`
+	ModelProviderID          pgtype.UUID `json:"model_provider_id"`
+	ModelProviderRevision    pgtype.Int4 `json:"model_provider_revision"`
+	ModelProviderKeyMode     pgtype.Text `json:"model_provider_key_mode"`
+	ModelProviderKeySecretID pgtype.UUID `json:"model_provider_key_secret_id"`
+	ModelProviderKeyRev      pgtype.Int8 `json:"model_provider_key_rev"`
+	WorkerID                 pgtype.UUID `json:"worker_id"`
 }
 
 // Continue an ended conversation (Decision 11): a NEW queued chat run carrying
@@ -429,12 +482,18 @@ type CreateChatContinueRunParams struct {
 // still holds the SDK session). issue_description is empty — a Continue seeds no new
 // prompt; the worker resumes the prior session and parks awaiting the next message.
 // harness (PRD #1332 M5A / D2): SQL literal 'claude', not a param — a Claude production origin.
+// model_provider_* (PRD #4320 M4), class INHERITED: copied verbatim from the ended chat run (workersvc.ContinueChat), never the owner's current source.
 func (q *Queries) CreateChatContinueRun(ctx context.Context, arg CreateChatContinueRunParams) (Run, error) {
 	row := q.db.QueryRow(ctx, createChatContinueRun,
 		arg.UserID,
 		arg.IssueTitle,
 		arg.Title,
 		arg.ResumeOfRunID,
+		arg.ModelProviderID,
+		arg.ModelProviderRevision,
+		arg.ModelProviderKeyMode,
+		arg.ModelProviderKeySecretID,
+		arg.ModelProviderKeyRev,
 		arg.WorkerID,
 	)
 	var i Run
@@ -677,6 +736,42 @@ func (q *Queries) CreateChatContinueRun(ctx context.Context, arg CreateChatConti
 		&i.PolicyFreshConsumedGeneration,
 		&i.PolicyFreshConfirmedGeneration,
 		&i.RecoveryWaitDetail,
+		&i.CredentialSwitchOpID,
+		&i.CredentialSwitchHoldOpID,
+		&i.CredentialSwitchHoldGeneration,
+		&i.CredentialSwitchHoldWorkerID,
+		&i.CredentialSwitchHoldRegisterNonce,
+		&i.Effort,
+		&i.ModelSource,
+		&i.EffortSource,
+		&i.CheckpointWithheldSince,
+		&i.CheckpointWithheldStatusSince,
+		&i.CheckpointWithheldWorkerID,
+		&i.CheckpointWithheldGeneration,
+		&i.CheckpointWithheldNonce,
+		&i.CheckpointWithheldReportSeq,
+		&i.ModelProviderID,
+		&i.ModelProviderRevision,
+		&i.ModelProviderKeyMode,
+		&i.ModelProviderKeySecretID,
+		&i.ModelProviderKeyRev,
+		&i.ModelProviderLimitStreak,
+		&i.ClaimProvenanceWorkerID,
+		&i.ClaimProvenanceGeneration,
+		&i.HealthOwnerHoldSince,
+		&i.FollowupParkSeq,
+		&i.FollowupFinalizeGeneration,
+		&i.CodexSwitchTargetSecretID,
+		&i.CodexSwitchTargetGeneration,
+		&i.CodexSwitchTargetOpID,
+		&i.CodexSwitchTargetAuthMode,
+		&i.CodexSwitchTargetMaterialRevision,
+		&i.CodexSwitchTargetAccountKey,
+		&i.CodexSwitchTargetAccountRevision,
+		&i.CiAutofixEnabled,
+		&i.FreshHoldVersion,
+		&i.CheckpointTipGeneration,
+		&i.CheckpointTipGenerationTip,
 	)
 	return i, err
 }
@@ -687,17 +782,22 @@ WITH seed AS (
     INSERT INTO run_user_inputs (run_id, kind, body)
     VALUES ($1, 'follow_up', $4)
 )
-INSERT INTO runs (id, user_id, kind, issue_title, issue_description, title, trigger_source, harness)
-VALUES ($1, $2, 'chat', $3, $4, $5, 'chat', 'claude')
-RETURNING id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail
+INSERT INTO runs (id, user_id, kind, issue_title, issue_description, title, trigger_source, harness, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+VALUES ($1, $2, 'chat', $3, $4, $5, 'chat', 'claude', $6::uuid, $7::int, $8::text, $9::uuid, $10::bigint)
+RETURNING id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail, credential_switch_op_id, credential_switch_hold_op_id, credential_switch_hold_generation, credential_switch_hold_worker_id, credential_switch_hold_register_nonce, effort, model_source, effort_source, checkpoint_withheld_since, checkpoint_withheld_status_since, checkpoint_withheld_worker_id, checkpoint_withheld_generation, checkpoint_withheld_nonce, checkpoint_withheld_report_seq, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, model_provider_limit_streak, claim_provenance_worker_id, claim_provenance_generation, health_owner_hold_since, followup_park_seq, followup_finalize_generation, codex_switch_target_secret_id, codex_switch_target_generation, codex_switch_target_op_id, codex_switch_target_auth_mode, codex_switch_target_material_revision, codex_switch_target_account_key, codex_switch_target_account_revision, ci_autofix_enabled, fresh_hold_version, checkpoint_tip_generation, checkpoint_tip_generation_tip
 `
 
 type CreateChatRunParams struct {
-	RunID            uuid.UUID   `json:"run_id"`
-	UserID           uuid.UUID   `json:"user_id"`
-	IssueTitle       string      `json:"issue_title"`
-	IssueDescription string      `json:"issue_description"`
-	Title            pgtype.Text `json:"title"`
+	RunID                    uuid.UUID   `json:"run_id"`
+	UserID                   uuid.UUID   `json:"user_id"`
+	IssueTitle               string      `json:"issue_title"`
+	IssueDescription         string      `json:"issue_description"`
+	Title                    pgtype.Text `json:"title"`
+	ModelProviderID          pgtype.UUID `json:"model_provider_id"`
+	ModelProviderRevision    pgtype.Int4 `json:"model_provider_revision"`
+	ModelProviderKeyMode     pgtype.Text `json:"model_provider_key_mode"`
+	ModelProviderKeySecretID pgtype.UUID `json:"model_provider_key_secret_id"`
+	ModelProviderKeyRev      pgtype.Int8 `json:"model_provider_key_rev"`
 }
 
 // Chat runs (PRD #39) --------------------------------------------------------
@@ -718,6 +818,7 @@ type CreateChatRunParams struct {
 // harness (PRD #1332 M5A / D2): SQL literal 'claude', not a param. A chat run never folds
 // run_usage (the fold skips kind='chat'), but every production INSERT INTO runs writes the
 // harness explicitly anyway, so the DEFAULT can never mask an omitted origin.
+// model_provider_* (PRD #4320 M4), class FRESH-RESOLVE: the owner's Claude source frozen by the chat create transaction (workersvc.CreateChatRun).
 func (q *Queries) CreateChatRun(ctx context.Context, arg CreateChatRunParams) (Run, error) {
 	row := q.db.QueryRow(ctx, createChatRun,
 		arg.RunID,
@@ -725,6 +826,11 @@ func (q *Queries) CreateChatRun(ctx context.Context, arg CreateChatRunParams) (R
 		arg.IssueTitle,
 		arg.IssueDescription,
 		arg.Title,
+		arg.ModelProviderID,
+		arg.ModelProviderRevision,
+		arg.ModelProviderKeyMode,
+		arg.ModelProviderKeySecretID,
+		arg.ModelProviderKeyRev,
 	)
 	var i Run
 	err := row.Scan(
@@ -966,6 +1072,42 @@ func (q *Queries) CreateChatRun(ctx context.Context, arg CreateChatRunParams) (R
 		&i.PolicyFreshConsumedGeneration,
 		&i.PolicyFreshConfirmedGeneration,
 		&i.RecoveryWaitDetail,
+		&i.CredentialSwitchOpID,
+		&i.CredentialSwitchHoldOpID,
+		&i.CredentialSwitchHoldGeneration,
+		&i.CredentialSwitchHoldWorkerID,
+		&i.CredentialSwitchHoldRegisterNonce,
+		&i.Effort,
+		&i.ModelSource,
+		&i.EffortSource,
+		&i.CheckpointWithheldSince,
+		&i.CheckpointWithheldStatusSince,
+		&i.CheckpointWithheldWorkerID,
+		&i.CheckpointWithheldGeneration,
+		&i.CheckpointWithheldNonce,
+		&i.CheckpointWithheldReportSeq,
+		&i.ModelProviderID,
+		&i.ModelProviderRevision,
+		&i.ModelProviderKeyMode,
+		&i.ModelProviderKeySecretID,
+		&i.ModelProviderKeyRev,
+		&i.ModelProviderLimitStreak,
+		&i.ClaimProvenanceWorkerID,
+		&i.ClaimProvenanceGeneration,
+		&i.HealthOwnerHoldSince,
+		&i.FollowupParkSeq,
+		&i.FollowupFinalizeGeneration,
+		&i.CodexSwitchTargetSecretID,
+		&i.CodexSwitchTargetGeneration,
+		&i.CodexSwitchTargetOpID,
+		&i.CodexSwitchTargetAuthMode,
+		&i.CodexSwitchTargetMaterialRevision,
+		&i.CodexSwitchTargetAccountKey,
+		&i.CodexSwitchTargetAccountRevision,
+		&i.CiAutofixEnabled,
+		&i.FreshHoldVersion,
+		&i.CheckpointTipGeneration,
+		&i.CheckpointTipGenerationTip,
 	)
 	return i, err
 }
@@ -1077,7 +1219,7 @@ func (q *Queries) GetChatRunClaimContext(ctx context.Context, runID uuid.UUID) (
 }
 
 const getLiveChatForUser = `-- name: GetLiveChatForUser :one
-SELECT id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail FROM runs
+SELECT id, user_id, repo_id, issue_iid, issue_title, issue_description, status, requeue_count, worker_id, session_id, last_seq, branch, mr_iid, failure_reason, plan_md, iteration_count, claimed_at, started_at, finished_at, created_at, updated_at, origin_column, board_column, move_pending_since, mr_state, auto_approve, autopilot_commented_at, kind, pipeline_id, pipeline_ref, failure_snapshot, fix_verdict, stop_kind, agent_source, agent_exclusions, repo_agents, title, resume_of_run_id, last_activity_at, health, health_reason, health_since, health_notified_at, target_run_id, mr_web_url, prd_done_path, prd_patch_settled_at, anthropic_secret_id, anthropic_secret_label, anthropic_select_reason, anthropic_headroom_pct, wait_on_limit, limit_resets_at, retry_not_before, limit_wait_count, rate_limit_type, open_question_id, revise_count, plan_source, planned_base_commit, require_base_match, milestones_candidate, milestones_frozen, milestones_completed, milestones_in_progress, budget_max_iterations, budget_wall_seconds, schedule_id, limit_dead_secret_id, report_only, report_md, ci_config_paths, model, override_subagent_model, fail_origin, priority, summary_intent, summary_plan, summary_deltas, issue_comments, base_branch, open_mr, dispatched_at, review_target_run_id, review_requested, then_fix_requested, then_fix_of_run_id, preserved_patch, required_capabilities, stop_reason, required_tools, size_class, interactive, open_followup_id, plan_changed_files, scope_ceiling, status_since, review_comments, budget_paused_seconds, mr_rework_enabled, trigger_source, checkpoint_tip, usage_refolded, codex_secret_id, codex_auth_mode, codex_secret_label, codex_account_key, codex_material_revision, codex_account_revision, codex_claim_epoch, codex_cap_hash, pause_requested_at, pause_mode, pause_after_count, checkpoint_tip_at, recovery_wait_count, recovery_retry_not_before, completion_contract_version, contract_revision, completion_contract, completion_attempts, latest_completion_attempt, milestones_agents, hold_reason, hold_captured_head, completion_budget_exhausted_at, completion_question_at, budget_extension_seconds, claim_generation, harness, recovery_wait_cause, forge_park_count, credential_override_mode, credential_override_secret_id, claim_released_at, credential_switch_requested_at, credential_switch_generation, stale_requeue_generation, budget_finalize_seconds, released_worker_id, released_worker_nonce, gate_revision, gate_presentation_id, gate_presented_payload, gate_payload_digest, gate_refusal_count, gate_refusal_generation, disk_park_count, checkpoint_contains_latest, egress_profile_id, egress_snapshot, job_type, finalize_resume_generation, job_protocol, first_started_at, plan_cross_check_required, plan_cross_check_gate_reason, issue_raw_digest, issue_saved_body, issue_input_reason, auto_approve_blocked_reasons, plan_cross_check_diff_refusal, worker_recovery_episode, requeue_episode_baseline, worker_recovery_evidence, cross_check_lane, cross_check_lane_generation, completion_final_head, code_cross_check_required, provider_park_count, provider_park_streak_started_at, ci_config_guard, memory_episode, memory_intervention_count, memory_policy, completion_non_closing_reason, ci_artifact_manifest, checkpoint_attested_source, source_publication_intent, continued_issue_iid, checkpoint_coordinates, retained_park_count, ignored_inferred_capabilities, reserve_hold_reason, reserve_exempt_until, reserve_exempt_granted_at, reserve_exempt_credential_id, reserve_exempt_window_reset, reserve_exempt_prior_pct, hinted_capabilities, capability_inference_evidence, idle_stall_park_count, forge_admission, codex_select_reason, recovery_wait_phase, plan_cross_check_gated, policy_preserve_required, policy_pending_fresh, policy_outcome_id, policy_continuation_mode, policy_resolved_at, policy_applying_worker_id, policy_applying_generation, policy_source_generation, policy_refusal_count, policy_refusal_tag, policy_refusal_phase, policy_refusal_correlation_id, policy_hold_published, harness_preferred, harness_decision_reason, harness_preferred_score, harness_other_score, harness_preferred_measured, harness_other_measured, harness_preferred_held, harness_other_held, harness_preferred_weekly_reset_at, harness_other_weekly_reset_at, registration_evidence_generation, registration_evidence_nonce, registration_evidence_epoch, snapshot_departed_generation, snapshot_departed_nonce, snapshot_departed_epoch, repo_agent_source_commit, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, plan_agent_source, ci_fix_mr_iid, policy_required_head, policy_recovery_verified_generation, policy_recovery_verified_head, policy_hold_cause, policy_fresh_consumed_generation, policy_fresh_confirmed_generation, recovery_wait_detail, credential_switch_op_id, credential_switch_hold_op_id, credential_switch_hold_generation, credential_switch_hold_worker_id, credential_switch_hold_register_nonce, effort, model_source, effort_source, checkpoint_withheld_since, checkpoint_withheld_status_since, checkpoint_withheld_worker_id, checkpoint_withheld_generation, checkpoint_withheld_nonce, checkpoint_withheld_report_seq, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev, model_provider_limit_streak, claim_provenance_worker_id, claim_provenance_generation, health_owner_hold_since, followup_park_seq, followup_finalize_generation, codex_switch_target_secret_id, codex_switch_target_generation, codex_switch_target_op_id, codex_switch_target_auth_mode, codex_switch_target_material_revision, codex_switch_target_account_key, codex_switch_target_account_revision, ci_autofix_enabled, fresh_hold_version, checkpoint_tip_generation, checkpoint_tip_generation_tip FROM runs
 WHERE user_id = $1 AND kind = 'chat'
   AND status NOT IN ('completed', 'failed', 'cancelled')
 ORDER BY created_at DESC
@@ -1331,6 +1473,42 @@ func (q *Queries) GetLiveChatForUser(ctx context.Context, userID uuid.UUID) (Run
 		&i.PolicyFreshConsumedGeneration,
 		&i.PolicyFreshConfirmedGeneration,
 		&i.RecoveryWaitDetail,
+		&i.CredentialSwitchOpID,
+		&i.CredentialSwitchHoldOpID,
+		&i.CredentialSwitchHoldGeneration,
+		&i.CredentialSwitchHoldWorkerID,
+		&i.CredentialSwitchHoldRegisterNonce,
+		&i.Effort,
+		&i.ModelSource,
+		&i.EffortSource,
+		&i.CheckpointWithheldSince,
+		&i.CheckpointWithheldStatusSince,
+		&i.CheckpointWithheldWorkerID,
+		&i.CheckpointWithheldGeneration,
+		&i.CheckpointWithheldNonce,
+		&i.CheckpointWithheldReportSeq,
+		&i.ModelProviderID,
+		&i.ModelProviderRevision,
+		&i.ModelProviderKeyMode,
+		&i.ModelProviderKeySecretID,
+		&i.ModelProviderKeyRev,
+		&i.ModelProviderLimitStreak,
+		&i.ClaimProvenanceWorkerID,
+		&i.ClaimProvenanceGeneration,
+		&i.HealthOwnerHoldSince,
+		&i.FollowupParkSeq,
+		&i.FollowupFinalizeGeneration,
+		&i.CodexSwitchTargetSecretID,
+		&i.CodexSwitchTargetGeneration,
+		&i.CodexSwitchTargetOpID,
+		&i.CodexSwitchTargetAuthMode,
+		&i.CodexSwitchTargetMaterialRevision,
+		&i.CodexSwitchTargetAccountKey,
+		&i.CodexSwitchTargetAccountRevision,
+		&i.CiAutofixEnabled,
+		&i.FreshHoldVersion,
+		&i.CheckpointTipGeneration,
+		&i.CheckpointTipGenerationTip,
 	)
 	return i, err
 }
@@ -1420,7 +1598,10 @@ func (q *Queries) ListChatRunsForUser(ctx context.Context, userID uuid.UUID) ([]
 }
 
 const listCreatedIssuesForRun = `-- name: ListCreatedIssuesForRun :many
-SELECT p.repo_id, p.created_issue_iid::bigint AS iid, p.title, repo.web_url, c.forge_type
+SELECT p.repo_id, p.created_issue_iid::bigint AS iid, p.title,
+       (CASE WHEN repo.issue_tracker_connection_id IS NULL THEN repo.web_url ELSE '' END)::text AS web_url, c.forge_type,
+       -- PRD #4173 M6: the linked repo's project short name (empty when unlinked), for the created issue's key.
+       COALESCE(CASE WHEN repo.issue_tracker_connection_id IS NOT NULL AND repo.issue_tracker_project_short <> '' THEN repo.issue_tracker_project_short END, '')::text AS issue_tracker_project_short
 FROM runs r
 JOIN issue_proposals p ON p.run_id = r.id AND p.repo_id = r.repo_id
 JOIN repos repo ON repo.id = p.repo_id
@@ -1438,15 +1619,18 @@ type ListCreatedIssuesForRunParams struct {
 }
 
 type ListCreatedIssuesForRunRow struct {
-	RepoID    uuid.UUID `json:"repo_id"`
-	Iid       int64     `json:"iid"`
-	Title     string    `json:"title"`
-	WebUrl    string    `json:"web_url"`
-	ForgeType string    `json:"forge_type"`
+	RepoID                   uuid.UUID `json:"repo_id"`
+	Iid                      int64     `json:"iid"`
+	Title                    string    `json:"title"`
+	WebUrl                   string    `json:"web_url"`
+	ForgeType                string    `json:"forge_type"`
+	IssueTrackerProjectShort string    `json:"issue_tracker_project_short"`
 }
 
 // Detail-only metadata for confirmed issues from an owned scheduled prompt run.
 // Bind both ownership boundaries and the proposal's exact run/repo; no credentials.
+// PRD #4173 M6: a linked repo's issue lives in the issue tracker, not on the code forge, so its
+// forge web_url is blanked: forge URL + tracker number would open an unrelated forge issue.
 func (q *Queries) ListCreatedIssuesForRun(ctx context.Context, arg ListCreatedIssuesForRunParams) ([]ListCreatedIssuesForRunRow, error) {
 	rows, err := q.db.Query(ctx, listCreatedIssuesForRun, arg.RunID, arg.RepoID, arg.UserID)
 	if err != nil {
@@ -1462,6 +1646,7 @@ func (q *Queries) ListCreatedIssuesForRun(ctx context.Context, arg ListCreatedIs
 			&i.Title,
 			&i.WebUrl,
 			&i.ForgeType,
+			&i.IssueTrackerProjectShort,
 		); err != nil {
 			return nil, err
 		}
@@ -1578,12 +1763,14 @@ func (q *Queries) StampFiledProposal(ctx context.Context, arg StampFiledProposal
 const sweepIdleChatRuns = `-- name: SweepIdleChatRuns :many
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'completed', status_since = now(), finished_at = now(), updated_at = now()
-WHERE kind = 'chat'
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND kind = 'chat'
   AND status IN ('claimed', 'running')
   AND id IN (
       SELECT r.id FROM runs r
       JOIN run_messages m ON m.run_id = r.id
-      WHERE r.kind = 'chat' AND r.status IN ('claimed', 'running')
+      WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+        AND r.kind = 'chat' AND r.status IN ('claimed', 'running')
       GROUP BY r.id
       HAVING max(m.created_at) < $1
   )

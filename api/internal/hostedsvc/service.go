@@ -239,8 +239,11 @@ func (s *Service) Poll(ctx context.Context) (PollResponse, error) {
 		}
 		dw := DesiredWorker{
 			RollEvidence: evidence, ID: row.ID.String(),
-			Template:   row.TemplateDeclared.String,
-			Size:       row.HostedSize.String,
+			Template: row.TemplateDeclared.String,
+			Size:     row.HostedSize.String,
+			// The size's resolved integers (PRD #4213), keyed on the LEFT JOIN's name column so
+			// a size with no row (deleted out from under a worker) sends nil, never zeroes.
+			Resources:  sizeResources(row),
 			Generation: row.HostedGeneration,
 			// pgtype.Bool zero-value is {Bool:false, Valid:false}, so a NULL column
 			// reads as false here — exactly the "no sidecar" the controller wants. No
@@ -277,6 +280,25 @@ func (s *Service) Poll(ctx context.Context) (PollResponse, error) {
 			dw.DrainingReason = &v
 		}
 		dw.EffectiveCordoned = row.EffectiveCordoned
+		// Only a worker that is not awake carries the field, so an awake worker's wire
+		// shape is unchanged for a controller that predates hibernation (PRD #4205).
+		// A zero or inconsistent row (empty state, or no op id) carries no object.
+		if row.HibernationOpID.Valid && (row.HibernationState == "preparing" || row.HibernationState == "hibernated" || row.HibernationState == "waking") {
+			dw.Hibernation = &Hibernation{State: row.HibernationState, OpID: uuid.UUID(row.HibernationOpID.Bytes).String()}
+			// PRD #4206: an unsettled cache prune attempt hides preparing and waking behind
+			// "cleaning". The stop-proof pod uid is sent only when the settlement is unknown.
+			if (row.HibernationState == "preparing" || row.HibernationState == "waking") && row.CleanupOpID.Valid &&
+				(row.CleanupPhase == workersvc.CleanupPhaseRequested || row.CleanupPhase == workersvc.CleanupPhaseStarted ||
+					row.CleanupPhase == workersvc.CleanupPhaseUnknown) {
+				c := &HibernationCleanup{OpID: uuid.UUID(row.CleanupOpID.Bytes).String(), ReconcileSeq: row.CleanupReconcileSeq}
+				if row.CleanupPhase == workersvc.CleanupPhaseUnknown && row.CleanupPodUid.Valid {
+					c.StopProofPodUID = uuid.UUID(row.CleanupPodUid.Bytes).String()
+				}
+				dw.Hibernation.State = HibernationCleaning
+				dw.Hibernation.Cleanup = c
+			}
+			dw.Hibernation.InventoryGate = inventoryGate(row.HibernationState, row.InventoryStatus, row.HibernationScalingDownAt)
+		}
 		if row.ManualCordonedAt.Valid {
 			t := row.ManualCordonedAt.Time
 			dw.ManualCordonedAt = &t
@@ -388,4 +410,44 @@ func (s *Service) Uncordon(ctx context.Context, workerID uuid.UUID, reason ...st
 		return false, fmt.Errorf("hostedsvc: uncordon hosted worker: %w", err)
 	}
 	return rows > 0, nil
+}
+
+// inventoryGate maps the inventory row's status for the worker's current op to the controller's
+// instruction (PRD #4208 M1). Only a preparing worker carries one: no row yet means observe, an
+// inventory still being taken means await, and every other status (accepted, or a recorded reason
+// the inventory will not come: timed out, no capability, closed by scale-down, identity changed,
+// unsupported, exclusion failed, busy) permits the scale-down. It reads the recorded status only,
+// never the clock: the settle pass is what moves a stale awaiting row to timed_out. A worker whose
+// scale-down is already recorded always permits, whatever the row says (or lacks): the gate only
+// holds a scale-down back, never undoes one in flight, so an inventory can never wedge hibernation.
+func inventoryGate(state string, status pgtype.Text, scalingDownAt pgtype.Timestamptz) string {
+	if state != "preparing" {
+		return ""
+	}
+	switch {
+	case scalingDownAt.Valid:
+		return InventoryGatePermit
+	case !status.Valid:
+		return InventoryGateObserve
+	case status.String == "awaiting":
+		return InventoryGateAwait
+	}
+	return InventoryGatePermit
+}
+
+// sizeResources maps the poll row's joined worker_sizes columns to the wire shape. The
+// presence marker is the nullable name, not any one integer: every integer column is NOT
+// NULL on a real row, so a missing row is the only way they are all absent.
+func sizeResources(row store.ListHostedWorkersForControllerRow) *SizeResources {
+	if !row.SizeRowName.Valid {
+		return nil
+	}
+	return &SizeResources{
+		CPURequestMillicores: row.SizeCpuRequestMillicores.Int64,
+		CPULimitMillicores:   row.SizeCpuLimitMillicores.Int64,
+		MemoryRequestMiB:     row.SizeMemoryRequestMib.Int64,
+		MemoryLimitMiB:       row.SizeMemoryLimitMib.Int64,
+		DataGiB:              row.SizeDataGib.Int64,
+		DinDDataGiB:          row.SizeDindDataGib.Int64,
+	}
 }

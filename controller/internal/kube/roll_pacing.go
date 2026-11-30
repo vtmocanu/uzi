@@ -3,6 +3,8 @@ package kube
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -60,6 +62,58 @@ type rollEntry struct {
 	claim              *corev1.PersistentVolumeClaim
 	rawReservation     bool
 	migrationHeldDrift bool
+	// mutated is set immediately before this tick's own API request that can change
+	// this worker's roll evidence (reservation or mirror patch, drain release). The
+	// orphan-canary adoption reads it to refuse acting on evidence this tick rewrote.
+	mutated bool
+	// identityAmbiguous and strayReservation are namespace-wide facts rollSnapshot
+	// records on every entry of the namespace it listed: two Deployments of ours carry
+	// one worker id, or a Deployment of ours outside the desired entries carries roll
+	// metadata. Either makes the per-id Deployment view untrustworthy for adoption.
+	identityAmbiguous bool
+	strayReservation  bool
+	// snapshotIncomplete is set when the roll snapshot could not read this worker's
+	// deployment/pod/claim evidence; display-only (RollMarkerReports), never read by planning.
+	snapshotIncomplete bool
+	// markerReport is the snapshot-time display summary, captured before planning
+	// rewrites e.marker in memory. Display-only.
+	markerReport *protocol.RollMarker
+	// hibernation marks a worker owned exclusively by the hibernation lane (PRD #4205).
+	// It stays in rollTick.entries so its snapshot evidence (marker, reservation,
+	// blocked) is readable through rollFrom, but it takes no part in pool grouping,
+	// admission, canary, slots or coverage: a parked worker is neither a roll
+	// participant nor a coverage provider. A waking worker with open roll evidence
+	// instead rejoins ordinary admission after the snapshot below.
+	hibernation bool
+	// historyDependents marks a hibernation candidate whose completed-canary marker
+	// could not be retired because an in-scope peer still carries roll evidence.
+	historyDependents bool
+	// historyAnchor marks such a candidate (or one whose retirement is unconfirmed) as
+	// a read-only completed-canary closure for its own coverage pool.
+	historyAnchor bool
+	// historyRetireUnknown marks a candidate whose marker retirement write is unconfirmed;
+	// reconcileHibernation writes nothing for it this tick.
+	historyRetireUnknown bool
+	// storageObserved, podsObserved, replicaSetsPending and absenceOwners are absence facts read
+	// only by roll_duplicate_canary.go (see physicallyAbsent). They are deliberately
+	// broader than e.pods, e.claim and e.sets, which keep their narrower meaning.
+	storageObserved    int
+	podsObserved       int
+	replicaSetsPending int
+	absenceOwners      replicaSetOwners
+	// independentBlock is e.blocked as it stood before the unresolved-duplicate hold
+	// overwrote it; empty when the entry had no block of its own. Set only by planPool's
+	// duplicate branch, together with duplicateHeld.
+	independentBlock string
+	// duplicateHeld marks an entry whose pool was held with "duplicate canary
+	// reservations unresolved; explicit recovery required". Production does not read it:
+	// it records the hold for tests and diagnostics.
+	duplicateHeld bool
+	// duplicateWakeSettle marks each waking current canary of such a held pool whose
+	// unadmitted wake may bind its op annotation and settle (wakeAnnotationPermitted, the
+	// pass-2 hibernateWake call) although e.blocked is set. It never authorizes a replica
+	// or template write: hibernateWake still requires wakeRollAdmitted for those.
+	duplicateWakeSettle bool
 }
 type rollTick struct {
 	entries   map[string]*rollEntry
@@ -68,8 +122,11 @@ type rollTick struct {
 	uncertain map[string]bool
 	// layoutUncertain names, per coverage key, the held worker whose own reservation
 	// could not be shown withdrawn (see holdForLayoutMigration).
-	layoutUncertain   map[string]string
-	errors            []error
+	layoutUncertain map[string]string
+	errors          []error
+	// unplanned lists the non-ephemeral desired workers planRoll could not render
+	// (placement or template/size resolution failed). They never reach the roll snapshot.
+	unplanned         []unplannedWorker
 	unavailable       map[string]bool
 	migrationFences   map[string]bool
 	migrationMultiple bool
@@ -77,8 +134,76 @@ type rollTick struct {
 	// storageClasses memoises this tick's StorageClass expandability lookups
 	// (issue #3890), reset with every Reconcile because the tick is rebuilt.
 	storageClasses map[string]string
+	// reclaimPolicies memoises this tick's StorageClass reclaim-policy reads for the
+	// hibernation volume inventory (classReclaimPolicy).
+	reclaimPolicies map[string]string
+}
+
+// unplannedWorker is a desired worker outside the roll snapshot. nsKnown is false when
+// its placement failed, so the namespace it keeps its objects in is unknown.
+type unplannedWorker struct {
+	id      string
+	ns      string
+	nsKnown bool
 }
 type rollTickKey struct{}
+
+// RollMarkerReports returns a copy of the per-worker display-only roll marker
+// summaries from the last reconcile (issue #4385). It is replaced on every
+// synchronous reconcile and never used to admit or hibernate. Unlike PacingOutcomes it
+// includes completed markers.
+func (m *Materializer) RollMarkerReports() map[string]*protocol.RollMarker {
+	out := make(map[string]*protocol.RollMarker, len(m.rollMarkers))
+	for id, r := range m.rollMarkers {
+		c := *r
+		if r.Blocked != nil {
+			b := *r.Blocked
+			c.Blocked = &b
+		}
+		out[id] = &c
+	}
+	return out
+}
+
+// captureRollMarkerReport summarises the retained cluster evidence as the snapshot
+// read it, before any planning mutation rewrites e.marker.
+func captureRollMarkerReport(e *rollEntry) *protocol.RollMarker {
+	r := &protocol.RollMarker{
+		State:       protocol.RollMarkerAbsent,
+		Reservation: e.marker != nil || e.rawReservation || hasOpenReservation(e),
+	}
+	switch {
+	case e.snapshotIncomplete:
+		r.State = protocol.RollMarkerUnavailable
+	case e.marker != nil:
+		sum := sha256.Sum256([]byte(coverageKey(e.marker.Coverage)))
+		r.State = protocol.RollMarkerPresent
+		r.Canary = e.marker.Canary
+		r.Completed = e.marker.Completed
+		r.TargetVersion = boundedText(e.marker.TargetVersion, 128)
+		r.CoverageGroup = hex.EncodeToString(sum[:])[:16]
+	case e.rawReservation || (e.dep != nil && e.dep.Annotations[annotationRoll] != "") || (e.claim != nil && e.claim.Annotations[annotationRoll] != ""):
+		r.State = protocol.RollMarkerUnreadable
+	}
+	return r
+}
+
+// boundedText replaces control bytes and truncates to n bytes on a rune boundary.
+func boundedText(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, s)
+	if len(s) > n {
+		s = s[:n]
+		for !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
+}
 
 // PacingOutcomes is replaced on every synchronous reconcile, never used to admit.
 func (m *Materializer) PacingOutcomes() map[string]*protocol.Pacing {
@@ -101,29 +226,53 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 		if w.Ephemeral {
 			// Ephemeral workers are outside the roll pools and slots; only the layout
 			// migration hold is surfaced for them (pacing entry, no roll entry).
-			m.surfaceEphemeralLayoutHold(t, w, observed[w.ID])
+			m.surfaceEphemeralLayoutHold(ctx, t, w, observed[w.ID])
 			continue
 		}
 		ns, err := m.cfg.Placement(w)
 		if err != nil {
+			t.unplanned = append(t.unplanned, unplannedWorker{id: w.ID})
 			continue
 		}
-		spec, err := m.resolver.Resolve(w.Template, w.Size)
+		spec, err := m.resolveWorker(w)
 		if err != nil {
+			t.unplanned = append(t.unplanned, unplannedWorker{id: w.ID, ns: ns, nsKnown: true})
 			continue
 		}
-		target := RenderDeployment(m.cfg, w, spec)
+		target := RenderDeployment(m.renderCfgFor(ctx, w, observed[w.ID]), w, spec)
 		e := &rollEntry{w: w, o: observed[w.ID], target: target, ns: ns}
 		t.entries[w.ID] = e
 		namespaces[ns] = append(namespaces[ns], e)
 		t.outcomes[w.ID] = &protocol.Pacing{State: "waiting_evidence", TargetImage: workerImage(target), TargetVersion: targetVersion(m.cfg, workerImage(target))}
+		if w.Hibernation != nil {
+			// Lifecycle-owned unless an open wake reservation rejoins roll planning
+			// after the snapshot below. The placeholder outcome is "completed",
+			// which PacingOutcomes never exports, so
+			// a parked worker carries no pacing signal.
+			e.hibernation = true
+			t.outcomes[w.ID].State = "completed"
+		}
 	}
 	for ns, entries := range namespaces {
 		if err := m.rollSnapshot(ctx, ns, entries); err != nil {
 			for _, e := range entries {
 				e.blocked = "incomplete deployment/pod/ancestry snapshot"
+				e.snapshotIncomplete = true
 			}
 		}
+	}
+	// Capture the retained evidence before prepareMigrationDrains or any planning
+	// mutation rewrites e.marker (display-only; hibernation entries included).
+	for _, e := range t.entries {
+		if e.hibernation && e.w.Hibernation.State == protocol.HibernationWaking &&
+			(hibernationRollReservation(e) || e.snapshotIncomplete) {
+			// Waking cannot undo an orphan participant's Deployment fence. Its
+			// existing reservation rejoins the pacer before replicas/template may
+			// change; other hibernation states keep their exclusive lane.
+			e.hibernation = false
+			t.outcomes[e.w.ID].State = "waiting_evidence"
+		}
+		e.markerReport = captureRollMarkerReport(e)
 	}
 	// Account for drained held workers using the newer pod snapshot before any
 	// ordinary admission can count them as serving coverage.
@@ -136,12 +285,16 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 				e.dep.Spec.Template.Annotations[AnnotationGeneration] != e.target.Spec.Template.Annotations[AnnotationGeneration]
 		}
 	}
+	m.retireHibernationHistory(ctx, t)
 	for _, e := range t.entries {
-		if e.blocked != "" || e.marker == nil || !e.marker.Completed || e.dep == nil {
+		if e.hibernation || e.blocked != "" || e.marker == nil || !e.marker.Completed || e.dep == nil {
 			continue
 		}
 		pending, drift := false, e.drift
 		for _, peer := range t.entries {
+			if peer.hibernation {
+				continue
+			}
 			c, ok := coverageOf(peer.w, peer.ns)
 			drift = drift || (ok && c.Owner == e.marker.Coverage.Owner && c.Lane == e.marker.Coverage.Lane && peer.drift)
 			if peer.marker != nil && !peer.marker.Completed && coverageKey(peer.marker.Coverage) == coverageKey(e.marker.Coverage) {
@@ -162,7 +315,15 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 		}
 	}
 	pools := map[string][]*rollEntry{}
+	anchors := map[string][]*rollEntry{}
 	for _, e := range t.entries {
+		if e.hibernation {
+			if e.historyAnchor && e.marker != nil {
+				key := coverageKey(e.marker.Coverage)
+				anchors[key] = append(anchors[key], e)
+			}
+			continue
+		}
 		m.releasePressureHold(ctx, t, e)
 		if firstProvision(e) {
 			e.admitted = true
@@ -244,7 +405,7 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		m.planPool(ctx, t, pools[key])
+		m.planPool(ctx, t, append(append([]*rollEntry{}, pools[key]...), anchors[key]...))
 	}
 	order := append([]protocol.DesiredWorker{}, desired...)
 	sort.SliceStable(order, func(i, j int) bool {
@@ -254,7 +415,7 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 		return order[i].ID < order[j].ID
 	})
 	for _, e := range t.entries {
-		if strings.Contains(e.blocked, "unconfirmed") {
+		if !e.hibernation && strings.Contains(e.blocked, "unconfirmed") {
 			t.uncertain[coverageKey(e.coverage)] = true
 			t.errors = append(t.errors, fmt.Errorf("worker %s: %s; re-observe and re-poll required", e.w.ID, e.blocked))
 		}
@@ -277,11 +438,21 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 	}
 	m.selectMigrationDrains(ctx, t, desired, observed, pools)
 	m.pacing = t.outcomes
+	markers := make(map[string]*protocol.RollMarker, len(t.entries))
+	for id, e := range t.entries {
+		if e.markerReport == nil {
+			continue
+		}
+		e.markerReport.Blocked = pacingText(e.blocked)
+		markers[id] = e.markerReport
+	}
+	m.rollMarkers = markers
 	return t, order
 }
 
 // holdForLayoutMigration reports the worker held and withdraws its own incomplete
-// roll reservation. After ordinary pool planning, selectMigrationDrains separately
+// roll reservation (except a canary with possible incomplete cohort participants; see
+// below). After ordinary pool planning, selectMigrationDrains separately
 // considers an image_roll cordon using frozen poll coverage, refreshed layout
 // evidence, and the owner/lane budget for observed, selected or possibly drained
 // held workers. This hold never admits replacement. The reservation must go because
@@ -297,13 +468,15 @@ func (m *Materializer) planRoll(ctx context.Context, desired []protocol.DesiredW
 // the snapshot already left the worker blocked with one still present), the pool is
 // marked uncertain and planPool skips completing its cohort this tick.
 //
-// Invariant relied on: a held canary never has in-flight participants. Participants
-// get roll budget only after the canary is promoted, and a promoted canary is on the
-// target template, so it is not drifted and cannot be held. This holds while the
-// pool's roll target is unchanged. A mid-cohort target change can re-drift a
-// promoted canary, which is then held only if it is custody-held and its observed
-// layout is old or unknown (a leftover old-layout pod, or a failed pod list); that
-// case is not specially guarded. With no decodable marker the fence keys on the
+// A held canary normally has no in-flight participants: participants get roll budget
+// only after the canary is promoted, and a promoted canary is on the target template,
+// so it is not drifted and cannot be held. A mid-cohort change (for example a
+// generation rotation) can re-drift a promoted canary, which is then held if it is
+// custody-held and its observed layout is old or unknown. In that case, while any
+// incomplete same-cohort participant remains (or an unplanned worker could be one),
+// the canary's reservation is kept and the pool is fenced instead of cancelled
+// (issue #4466): withdrawing it would leave
+// those participants with no canary. With no decodable marker the fence keys on the
 // worker's current coverage, which can differ from a cohort reserved under older
 // capabilities.
 func (m *Materializer) holdForLayoutMigration(ctx context.Context, t *rollTick, e *rollEntry) {
@@ -322,6 +495,26 @@ func (m *Materializer) holdForLayoutMigration(ctx context.Context, t *rollTick, 
 	}
 	if e.dep == nil || e.marker == nil || e.marker.Completed {
 		return
+	}
+	// A promoted canary is the pool's only proof that its cohort was admitted: while
+	// an incomplete participant of the same cohort remains, withdrawing it would leave
+	// that participant without a canary. Keep the reservation and fence the pool.
+	if e.marker.Canary {
+		// An unrenderable desired worker is absent from entries; its retained
+		// reservation may still need this canary's history.
+		for _, u := range t.unplanned {
+			if !u.nsKnown || u.ns == e.ns {
+				fence()
+				return
+			}
+		}
+		for _, p := range t.entries {
+			if p != e && p.marker != nil && !p.marker.Completed && !p.marker.Canary &&
+				coverageKey(p.marker.Coverage) == coverageKey(e.marker.Coverage) {
+				fence()
+				return
+			}
+		}
 	}
 	if e.claim != nil && e.claim.Annotations[annotationRoll] != "" {
 		if err := m.mirrorRoll(ctx, e, nil); err != nil {
@@ -346,6 +539,167 @@ func hasOpenReservation(e *rollEntry) bool {
 	return (e.dep != nil && e.dep.Annotations[annotationRoll] != "") || (e.claim != nil && e.claim.Annotations[annotationRoll] != "")
 }
 
+// orphanHoldReason is reported when an earlier participant might still carry a
+// delayed adoption request, so no later participant is adopted as canary.
+const orphanHoldReason = "earlier participant may hold an unresolved adoption request"
+
+// rollPeerOutOfScope reports whether p is positively validated as another owner's
+// worker: its own coverage evidence decodes to a different owner and it carries no
+// unresolved, malformed or foreign roll metadata. Such a peer shares the namespace
+// but takes no part in this owner's cohorts.
+func rollPeerOutOfScope(p *rollEntry, owner string) bool {
+	c, ok := coverageOf(p.w, p.ns)
+	return ok && c.Owner != owner && p.blocked == "" && !p.rawReservation &&
+		(p.claim == nil || p.claim.Annotations[annotationRoll] == "") &&
+		(p.marker == nil || p.marker.Coverage.Owner == c.Owner)
+}
+
+// adoptOrphanCanary recovers a cohort whose canary evidence was lost (annotation
+// reset, or a canary Deployment recreated without its marker) while participants
+// remain. It promotes exactly one incomplete participant that is already proven
+// on its current incarnation into the canary by a single metadata-only
+// reservation patch. It never touches the template,
+// replicas or claims, and adopts nothing unless the whole pool observation is clean.
+//
+// It returns adopted=true when it wrote (or tried to write) and fully settled the
+// tick's outcomes for the pool; the caller then returns. Otherwise the caller keeps
+// the existing hold, and holdID names an earlier participant that may still carry a
+// delayed adoption request (the caller reports it as the blocking worker).
+func (m *Materializer) adoptOrphanCanary(ctx context.Context, t *rollTick, pool []*rollEntry, blocker string, changed bool) (adopted bool, holdID string) {
+	if blocker != "" || changed || len(pool) == 0 {
+		return false, ""
+	}
+	inPool := map[*rollEntry]bool{}
+	for _, e := range pool {
+		if e.hibernation || e.mutated || t.unavailable[e.w.ID] {
+			return false, ""
+		}
+		inPool[e] = true
+	}
+	ns, key := pool[0].ns, coverageKey(pool[0].coverage)
+	owner, lane := pool[0].coverage.Owner, pool[0].coverage.Lane
+	if t.uncertain[key] || migrationLaneFenced(t, pool[0].coverage) || t.layoutUncertain[key] != "" {
+		return false, ""
+	}
+	for _, u := range t.unplanned {
+		if !u.nsKnown || u.ns == ns {
+			return false, ""
+		}
+	}
+	for _, p := range t.entries {
+		if p.ns != ns {
+			continue
+		}
+		if p.identityAmbiguous || p.strayReservation {
+			return false, ""
+		}
+		if inPool[p] {
+			continue
+		}
+		if p.marker != nil && p.marker.Canary && p.marker.Coverage.Owner == owner && p.marker.Coverage.Lane == lane {
+			return false, ""
+		}
+		if (p.marker != nil || p.rawReservation || (p.claim != nil && p.claim.Annotations[annotationRoll] != "") || hasOpenReservation(p)) &&
+			!rollPeerOutOfScope(p, owner) {
+			return false, ""
+		}
+	}
+	for _, e := range pool {
+		if e.rawReservation && e.marker == nil {
+			return false, ""
+		}
+		if e.claim != nil && e.claim.Annotations[annotationRoll] != "" && (e.dep == nil || e.dep.Annotations[annotationRoll] == "") {
+			return false, ""
+		}
+		if e.marker != nil && coverageKey(e.marker.Coverage) != key {
+			return false, ""
+		}
+	}
+
+	sorted := append([]*rollEntry{}, pool...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].w.ID < sorted[j].w.ID })
+	var chosen *rollEntry
+	for _, e := range sorted {
+		if m.orphanCanaryCandidate(t, e) {
+			chosen = e
+			break
+		}
+	}
+	if chosen == nil {
+		return false, ""
+	}
+	// An earlier participant that is neither adoptable now nor provably unable to
+	// accept a delayed patch may still land an adoption request issued by an earlier
+	// controller incarnation; adopting a later participant could then yield two canaries.
+	for _, z := range sorted {
+		if z.w.ID >= chosen.w.ID {
+			break
+		}
+		if z.marker != nil && !z.marker.Completed && !m.orphanCanaryCandidate(t, z) && !orphanPatchFenced(z) {
+			return false, z.w.ID
+		}
+	}
+
+	r := *chosen.marker
+	r.Canary = true
+	err := m.reserveRoll(ctx, chosen, &r)
+	t.uncertain[key] = true
+	for _, e := range pool {
+		p := t.outcomes[e.w.ID]
+		e.admitted = false
+		p.State = "held"
+		p.BlockingWorkerID = pacingText(chosen.w.ID)
+		switch {
+		case err == nil:
+			id := chosen.w.ID
+			p.CanaryID = &id
+			e.blocked = "canary adopted from proven participant; re-observation required"
+		case e == chosen:
+			e.blocked = "canary adoption unconfirmed"
+		default:
+			e.blocked = "canary adoption pending re-observation"
+		}
+		p.BlockingReason = pacingText(e.blocked)
+	}
+	return true, ""
+}
+
+// orphanCanaryCandidate reports whether e is an incomplete participant whose current
+// incarnation is proven against its own reservation, on an unmodified one-replica
+// Deployment, with no competing claim mirror.
+func (m *Materializer) orphanCanaryCandidate(t *rollTick, e *rollEntry) bool {
+	r := e.marker
+	if r == nil || r.Canary || r.Completed || e.w.Hibernation != nil || e.dep == nil || e.dep.UID == "" || e.dep.DeletionTimestamp != nil ||
+		e.dep.Spec.Replicas == nil || *e.dep.Spec.Replicas != 1 || e.drift || e.recovery || e.blocked != "" ||
+		(e.claim != nil && e.claim.Annotations[annotationRoll] != "") {
+		return false
+	}
+	version := t.outcomes[e.w.ID].TargetVersion
+	if version == "" || r.TargetVersion != version || r.Hash != e.target.Spec.Template.Annotations[AnnotationSpecHash] ||
+		r.Image != workerImage(e.target) || e.dep.Spec.Template.Annotations[AnnotationSpecHash] != r.Hash || workerImage(e.dep) != r.Image {
+		return false
+	}
+	c, ok := coverageOf(e.w, e.ns)
+	if !ok || r.Coverage.Owner != c.Owner || r.Coverage.Lane != e.ns {
+		return false
+	}
+	return m.promoted(t, e)
+}
+
+// orphanPatchFenced reports, from the current observation alone, that a delayed
+// metadata patch built from an earlier observation of z can no longer commit usefully:
+// the Deployment is gone or terminating, scaled away from one replica, retargeted, or
+// its reservation is absent or completed.
+func orphanPatchFenced(z *rollEntry) bool {
+	if z.marker == nil || z.marker.Completed || z.dep == nil || z.dep.DeletionTimestamp != nil {
+		return true
+	}
+	if z.dep.Spec.Replicas != nil && *z.dep.Spec.Replicas != 1 {
+		return true
+	}
+	return z.dep.Spec.Template.Annotations[AnnotationSpecHash] != z.marker.Hash || workerImage(z.dep) != z.marker.Image
+}
+
 func pacingText(s string) *string {
 	if s == "" {
 		return nil
@@ -366,7 +720,7 @@ func pacingText(s string) *string {
 }
 func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEntry) {
 	for _, e := range pool {
-		if e.blocked == "" && m.incarnationComplete(t, e) {
+		if !e.hibernation && e.blocked == "" && m.incarnationComplete(t, e) {
 			m.releaseRollHold(ctx, t, e)
 		}
 	}
@@ -384,6 +738,9 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 			continue
 		}
 		for _, peer := range pool {
+			if peer.hibernation {
+				continue // a read-only anchor: no cleanup, outcome or admission
+			}
 			// Current-incarnation proof retires completed pacing metadata only;
 			// this does not release source custody or mutate protected storage.
 			if peer.blocked == "" && peer.marker != nil && !peer.marker.Canary && m.incarnationComplete(t, peer) {
@@ -435,6 +792,13 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 			}
 		}
 		if !safe {
+			if m.cancelAbsentDuplicateCanary(ctx, t, pool, canaries) {
+				return
+			}
+			for _, e := range pool {
+				e.independentBlock, e.duplicateHeld = e.blocked, true
+			}
+			duplicateWakeSettleCandidates(t, pool)
 			for _, e := range pool {
 				e.blocked = "duplicate canary reservations unresolved; explicit recovery required"
 				t.outcomes[e.w.ID].BlockingReason = pacingText(e.blocked)
@@ -508,7 +872,10 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 	canary := ""
 	inFlight := 0
 	active := false
-	blocker := ""
+	// blocker holds only a real worker ID. Pool-level holds carry their text in
+	// poolReason and no worker identity, because the API requires UUID identities
+	// and drops the whole worker status row otherwise (#4467).
+	blocker, poolReason := "", ""
 	for _, e := range pool {
 		if e.blocked != "" {
 			blocker = e.w.ID
@@ -532,14 +899,33 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 		active = active || e.drift
 	}
 	if changed {
-		blocker = "pin-change"
+		blocker, poolReason = "", "roll target pin changed; pool held until reservations settle"
 	}
-	if inFlight > 0 && canary == "" {
-		blocker = "missing-canary"
+	holdID := ""
+	// An incomplete non-canary reservation that is already proven (so not counted in
+	// inFlight) can still be the target of a delayed adoption patch; ordinary new-canary
+	// admission must not run while one exists without a canary. A canary in a sibling
+	// coverage pool does not lift this: it touches no Deployment in this pool, so it
+	// fences no outstanding request here (adoption refuses beside it, so the pool holds).
+	orphanReservation := false
+	for _, e := range pool {
+		if e.blocked == "" && e.marker != nil && !e.marker.Completed && !e.marker.Canary {
+			orphanReservation = true
+		}
+	}
+	if (inFlight > 0 || orphanReservation) && canary == "" {
+		var adopted bool
+		if adopted, holdID = m.adoptOrphanCanary(ctx, t, pool, blocker, changed); adopted {
+			return
+		}
+		blocker, poolReason = "", "participant reservation without canary; explicit recovery required"
 		for _, e := range pool {
 			if e.marker != nil {
 				e.blocked = "participant reservation without canary; explicit recovery required"
 			}
+		}
+		if holdID != "" {
+			blocker = holdID
 		}
 	}
 	allPromoted := canary != ""
@@ -548,7 +934,7 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 			allPromoted = false
 		}
 	}
-	if allPromoted && blocker == "" {
+	if allPromoted && blocker == "" && poolReason == "" {
 		// A held worker whose own reservation could not be withdrawn marked this pool
 		// uncertain earlier in the tick: completing the canary now would pair a
 		// Completed cohort with that worker's still-incomplete marker.
@@ -611,7 +997,7 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 	}
 	// Releases are attempted before sibling admission; uncertainty lasts this tick.
 	for _, e := range pool {
-		if blocker != "" || e.blocked != "" || (e.marker == nil && budget <= 0) {
+		if blocker != "" || poolReason != "" || e.blocked != "" || (e.marker == nil && budget <= 0) {
 			m.releaseRollHold(ctx, t, e)
 		}
 	}
@@ -624,10 +1010,16 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 		}
 	}
 	reason := "pool participant unresolved"
+	if poolReason != "" {
+		reason = poolReason
+	}
 	for _, e := range pool {
 		if e.w.ID == blocker && e.blocked != "" {
 			reason = e.blocked
 		}
+	}
+	if holdID != "" {
+		reason = orphanHoldReason
 	}
 	for _, e := range pool {
 		p := t.outcomes[e.w.ID]
@@ -642,7 +1034,7 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 				break
 			}
 		}
-		if blocker != "" {
+		if blocker != "" || poolReason != "" {
 			p.BlockingWorkerID = pacingText(blocker)
 			p.BlockingReason = pacingText(reason)
 		}
@@ -652,6 +1044,9 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 				p.State = "held"
 			}
 			p.BlockingReason = pacingText(e.blocked)
+			if holdID != "" {
+				p.BlockingReason = pacingText(orphanHoldReason)
+			}
 			continue
 		}
 		if !active {
@@ -669,7 +1064,7 @@ func (m *Materializer) planPool(ctx context.Context, t *rollTick, pool []*rollEn
 		if e.blocked != "" {
 			p.BlockingReason = pacingText(e.blocked)
 		}
-		if blocker != "" {
+		if blocker != "" || poolReason != "" {
 			if e.recovery && e.blocked == "" {
 				e.admitted = true
 			}
@@ -763,7 +1158,7 @@ func (m *Materializer) remainingCoverage(t *rollTick, pool []*rollEntry, candida
 	// can supply it; an admitted old pod or unresolved replacement cannot.
 	population, usable := 0, false
 	for _, e := range t.entries {
-		if e.coverage.Owner != candidate.coverage.Owner || e.ns != candidate.ns {
+		if e.hibernation || e.coverage.Owner != candidate.coverage.Owner || e.ns != candidate.ns {
 			continue
 		}
 		population++
@@ -785,7 +1180,7 @@ func (m *Materializer) remainingCoverage(t *rollTick, pool []*rollEntry, candida
 		return true
 	}
 	for _, e := range t.entries {
-		if e.ns != candidate.ns || !covers(e.w, candidate.coverage) || e.blocked != "" || t.unavailable[e.w.ID] {
+		if e.hibernation || e.ns != candidate.ns || !covers(e.w, candidate.coverage) || e.blocked != "" || t.unavailable[e.w.ID] {
 			continue
 		}
 		if e == candidate || (e.admitted && (e.drift || (!m.currentUsable(t, e) && !m.promoted(t, e)))) {
@@ -809,7 +1204,7 @@ func (m *Materializer) remainingCoverage(t *rollTick, pool []*rollEntry, candida
 func (m *Materializer) coverageBlocker(t *rollTick, candidate *rollEntry) (string, string) {
 	peers := []*rollEntry{}
 	for _, peer := range t.entries {
-		if peer != candidate && peer.ns == candidate.ns && peer.coverage.Owner == candidate.coverage.Owner {
+		if peer != candidate && !peer.hibernation && peer.ns == candidate.ns && peer.coverage.Owner == candidate.coverage.Owner {
 			peers = append(peers, peer)
 		}
 	}
@@ -862,6 +1257,7 @@ func (m *Materializer) releaseRollHold(ctx context.Context, t *rollTick, e *roll
 		return
 	}
 	if c, ok := m.cordoner.(rollCordoner); ok {
+		e.mutated = true
 		if err := c.ClearDrainWithReason(ctx, e.w.ID, "image_roll"); err != nil {
 			e.blocked = "roll-owned release unconfirmed; re-poll required"
 			t.uncertain[coverageKey(e.coverage)] = true
@@ -918,7 +1314,7 @@ func (m *Materializer) releasePressureHold(ctx context.Context, t *rollTick, e *
 		e.dep.Spec.Replicas == nil || *e.dep.Spec.Replicas != 1 {
 		return
 	}
-	spec, err := m.resolver.Resolve(w.Template, w.Size)
+	spec, err := m.resolveWorker(w)
 	if err != nil || !e.o.HasNixPVC || e.o.NixPVCSize == nil || e.o.NixPVCSize.Cmp(spec.NixSize) < 0 ||
 		!e.o.HasDataPVC || !e.o.DataPVCLive || (w.Docker && (!e.o.HasDinDDataPVC || !e.o.DinDPVCLive)) {
 		return
@@ -927,6 +1323,7 @@ func (m *Materializer) releasePressureHold(ctx context.Context, t *rollTick, e *
 	if !ok {
 		return
 	}
+	e.mutated = true
 	if err := c.ClearDrainWithReason(ctx, w.ID, "pressure_recycle"); err != nil {
 		t.errors = append(t.errors, fmt.Errorf("pressure release unconfirmed for %s: %w", w.ID, err))
 	}
@@ -1002,11 +1399,11 @@ func (m *Materializer) maintenanceDespiteBusy(ctx context.Context, w protocol.De
 	if e := rollFrom(ctx, w.ID); e != nil && (e.drift || (e.marker != nil && !e.marker.Completed) || (e.rawReservation && e.marker == nil)) {
 		return false
 	}
-	spec, err := m.resolver.Resolve(w.Template, w.Size)
+	spec, err := m.resolveWorker(w)
 	if err != nil {
 		return false
 	}
-	dep := RenderDeployment(m.cfg, w, spec)
+	dep := RenderDeployment(m.renderCfgFor(ctx, w, obs), w, spec)
 	if obs.Generation != w.Generation || obs.SpecHash != dep.Spec.Template.Annotations[AnnotationSpecHash] {
 		return false
 	}
@@ -1044,6 +1441,7 @@ func (m *Materializer) mirrorRoll(ctx context.Context, e *rollEntry, marker *rol
 	if err != nil {
 		return err
 	}
+	e.mutated = true
 	got, err := m.client.CoreV1().PersistentVolumeClaims(e.ns).Patch(ctx, p.Name, types.MergePatchType, body, metav1.PatchOptions{})
 	if err != nil || got == nil || got.UID != p.UID || got.ResourceVersion == "" || got.ResourceVersion == p.ResourceVersion ||
 		(marker == nil && got.Annotations[annotationRoll] != "") || (marker != nil && got.Annotations[annotationRoll] != value) {
@@ -1100,8 +1498,13 @@ func covers(w protocol.DesiredWorker, c rollCoverage) bool {
 	return contains(got.Scheduling, c.Scheduling) && contains(got.Protocol, c.Protocol)
 }
 func validRollOwner(r *rollMarker, e *rollEntry) bool {
-	coverage, ok := coverageOf(e.w, e.ns)
-	return r != nil && ok && r.Coverage.Owner == coverage.Owner && r.Coverage.Lane == e.ns
+	return rollOwnerMatches(r, e.w, e.ns)
+}
+
+// rollOwnerMatches reports whether marker r names w's coverage owner in lane ns.
+func rollOwnerMatches(r *rollMarker, w protocol.DesiredWorker, ns string) bool {
+	coverage, ok := coverageOf(w, ns)
+	return r != nil && ok && r.Coverage.Owner == coverage.Owner && r.Coverage.Lane == ns
 }
 func decodeRoll(raw string) (*rollMarker, error) {
 	if raw == "" {
@@ -1270,7 +1673,7 @@ func maintenanceActive(w protocol.DesiredWorker) bool {
 // servingEligible requires confirmed automatic release before counting coverage.
 // An omitted effective field preserves the older API's drain-only behavior.
 func servingEligible(w protocol.DesiredWorker) bool {
-	return w.ManualCordonedAt == nil && (w.EffectiveCordoned == nil || !*w.EffectiveCordoned) &&
+	return w.Hibernation == nil && w.ManualCordonedAt == nil && (w.EffectiveCordoned == nil || !*w.EffectiveCordoned) &&
 		w.DrainingSince == nil && !w.DiskPressure && !maintenanceActive(w)
 }
 
@@ -1326,6 +1729,8 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 	ctx, cancel := context.WithTimeout(markMaintenanceRead(ctx), 30*time.Second)
 	defer cancel()
 	deps := map[string]*appsv1.Deployment{}
+	depCount := map[string]int{}
+	annotatedIDs := map[string]bool{}
 	pods := []corev1.Pod{}
 	sets := map[types.UID]map[string]appsv1.ReplicaSet{}
 	err := maintenancePages(ctx, "roll deployments", func(opt metav1.ListOptions) (int, string, error) {
@@ -1337,12 +1742,28 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 			d := &page.Items[i]
 			if id, ours := IsOurs(d.Labels); ours {
 				deps[id] = d.DeepCopy()
+				depCount[id]++
+				if d.Annotations[annotationRoll] != "" {
+					annotatedIDs[id] = true
+				}
 			}
 		}
 		return len(page.Items), page.Continue, nil
 	})
 	if err != nil {
 		return err
+	}
+	ambiguous, stray := false, false
+	known := map[string]bool{}
+	for _, e := range entries {
+		known[e.w.ID] = true
+	}
+	for id, n := range depCount {
+		ambiguous = ambiguous || n > 1
+		stray = stray || (annotatedIDs[id] && !known[id])
+	}
+	for _, e := range entries {
+		e.identityAmbiguous, e.strayReservation = ambiguous, stray
 	}
 
 	err = maintenancePages(ctx, "roll pods", func(opt metav1.ListOptions) (int, string, error) {
@@ -1356,6 +1777,7 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 	if err != nil {
 		return err
 	}
+	absence := replicaSetOwners{}
 	owners := map[string]types.UID{}
 	for _, dep := range deps {
 		if dep.UID != "" && dep.DeletionTimestamp == nil {
@@ -1369,6 +1791,7 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 		}
 		for i := range page.Items {
 			rs := &page.Items[i]
+			absence.record(rs)
 			owner := metav1.GetControllerOf(rs)
 			if rs.UID == "" || rs.DeletionTimestamp != nil || owner == nil || owner.APIVersion != "apps/v1" || owner.Kind != "Deployment" ||
 				owner.UID == "" || owners[owner.Name] != owner.UID {
@@ -1390,12 +1813,14 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 	// during a Deployment recycle. No separate journal or new kube object is used.
 	claims := map[string]*corev1.PersistentVolumeClaim{}
 	rawReservations := map[string]bool{}
+	var storage []storageFact
 	err = maintenancePages(ctx, "roll retained claims", func(opt metav1.ListOptions) (int, string, error) {
 		page, err := m.client.CoreV1().PersistentVolumeClaims(ns).List(ctx, opt)
 		if err != nil {
 			return 0, "", err
 		}
 		for _, p := range page.Items {
+			storage = append(storage, storageFact{name: p.Name, workerID: p.Labels[LabelWorkerID]})
 			if id, ours := IsOurs(p.Labels); ours {
 				if _, present := p.Annotations[annotationRoll]; present {
 					rawReservations[id] = true
@@ -1410,6 +1835,7 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 	if err != nil {
 		return err
 	}
+	claimUsers := claimUsersOf(pods)
 	for _, e := range entries {
 		e.rawReservation = rawReservations[e.w.ID]
 		e.dep = deps[e.w.ID]
@@ -1430,6 +1856,7 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 			e.o.DeploymentResourceVersion = e.dep.ResourceVersion
 			e.o.SpecHash = e.dep.Spec.Template.Annotations[AnnotationSpecHash]
 			e.o.DeploymentNodeSelector = e.dep.Spec.Template.Spec.NodeSelector
+			applyDeploymentHibernationEvidence(&e.o, e.dep)
 			e.marker, err = decodeRoll(e.dep.Annotations[annotationRoll])
 			if err != nil {
 				e.blocked = err.Error()
@@ -1455,6 +1882,7 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 			}
 		} else if e.o.HasDeployment {
 			e.blocked = "deployment missing from snapshot"
+			e.snapshotIncomplete = true
 		}
 		if e.dep != nil && e.marker != nil && e.dep.Spec.Replicas != nil && *e.dep.Spec.Replicas == 0 {
 			e.recovery = true
@@ -1467,7 +1895,13 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 			e.sets = sets[e.dep.UID]
 		}
 		e.volumeRefs = map[string]bool{}
+		e.absenceOwners = absence
+		e.replicaSetsPending = absence.pendingForWorker(e)
+		e.storageObserved = countStorageObserved(e.w.ID, storage)
 		for _, pod := range pods {
+			if podObservedForWorker(e, pod) {
+				e.podsObserved++
+			}
 			for _, volume := range pod.Spec.Volumes {
 				if volume.PersistentVolumeClaim != nil {
 					e.volumeRefs[volume.PersistentVolumeClaim.ClaimName] = true
@@ -1488,6 +1922,12 @@ func (m *Materializer) rollSnapshot(ctx context.Context, ns string, entries []*r
 			failure = replicaFailureReason(e.dep)
 		}
 		e.o.RunnerLayout = observeRunnerLayout(e.w.ID, e.pods)
+		// The snapshot is newer than Observe's lists; the hibernation arm reads pod
+		// absence and readiness from this refreshed view.
+		applyPodEvidence(&e.o, e.pods)
+		// PodsKnown was just set from this list, so the PVC-user set comes from it too
+		// (Observe's own pod list may have failed and left it unset).
+		e.o.PVCUserPodUIDs = pvcUserPodUIDs(claimUsers, e.w.ID)
 		health := deriveRollHealth(current, e.target.Spec.Template.Annotations[AnnotationSpecHash], failure, m.now())
 		if e.o.Roll.Phase != protocol.PhaseStuck || e.o.Roll.PodPhase != string(corev1.ClaimPending) {
 			e.o.Roll = health
@@ -1511,10 +1951,11 @@ func (m *Materializer) reserveRoll(ctx context.Context, e *rollEntry, r *rollMar
 		}
 		value = string(raw)
 	}
-	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": e.dep.UID, "resourceVersion": e.dep.ResourceVersion, "annotations": map[string]any{annotationRoll: value}}})
+	body, err := json.Marshal(map[string]any{"metadata": m.withOperatorMetadata(map[string]any{"uid": e.dep.UID, "resourceVersion": e.dep.ResourceVersion, "annotations": map[string]any{annotationRoll: value}})})
 	if err != nil {
 		return err
 	}
+	e.mutated = true
 	d, err := m.client.AppsV1().Deployments(e.ns).Patch(ctx, e.dep.Name, types.MergePatchType, body, metav1.PatchOptions{})
 	if err != nil {
 		return fmt.Errorf("reservation mutation unconfirmed: %w", err)

@@ -4,7 +4,11 @@
 //
 // The resolver is pure and is what the executors send AND what the reporter reports, so the record
 // is by construction the request. The reporter is best-effort and never throws into a turn: a
-// failed, slow or refused report must not change what the run does.
+// failed, slow or refused report must not change what the lead's own run does.
+// PRD #4574 M2: the record now also gates provider-involved cross-checks. The server's same-model
+// guard reads it (the highest-seq row for the lead's claim generation and phase). A missing record
+// never changes the lead's run; it fails such a check closed, reported as checker_unavailable
+// (internal reason model_unresolved), so a dropped report costs a check, not safety.
 
 import type { LeadConfigPostOutcome } from "./client.js";
 import { isCodexRoleModel } from "./codex/render.js";
@@ -16,11 +20,17 @@ export type { LeadEffortSource, LeadModelSource } from "./protocol.js";
 
 export type LeadPhase = "plan" | "implement";
 
+/** PRD #3252: advertised by every worker that resolves a claim's `plan_phase` for the Claude lead. */
+export const CLAUDE_PHASE_MODELS_CAPABILITY = "claude_phase_models_v1";
+/** Codex cold approval epochs verify the implementation model and cut usage at replay completion. */
+export const CODEX_PHASE_MODELS_CAPABILITY = "codex_phase_models_v1";
+
 // ── Resolver ─────────────────────────────────────────────────────────────────
 
 export interface LeadRequestInput {
   harness: "claude" | "codex";
-  /** Ignored in H; a later planning-phase child selects planning values by it. */
+  /** Phase "plan" takes claim `plan_phase` model/effort key by key; an omitted key
+   *  keeps the implement result, including its template/provider fallback. */
   phase: LeadPhase;
   config: ClaimConfig | null | undefined;
   /** The selected owner lead template's delivered model (assembleAgents' leadModel for Claude). */
@@ -54,13 +64,27 @@ export function resolveLeadRequest(input: LeadRequestInput): LeadRequest {
     model = config?.default_model ?? templateModel ?? input.providerDefaultModel;
     modelSource = config?.default_model != null ? claimSource : templateModel !== undefined ? "template" : "builtin";
   }
-  const effort = config?.default_effort as HarnessEffort | undefined;
+  let effort = config?.default_effort as HarnessEffort | undefined;
+  let effortSource: LeadEffortSource = config?.default_effort_source ?? "builtin";
+  // Planning phase: each key is replaced by the claim's `plan_phase` value only when
+  // that key is present; an absent key keeps exactly the implement result above.
+  const planPhase = input.phase === "plan" ? config?.plan_phase : undefined;
+  if (planPhase?.model) {
+    model = planPhase.model;
+    // A claim that omits the source falls back to the implement source (what the claim declared
+    // for its default model), never a silent "builtin" that would misattribute a user choice.
+    modelSource = planPhase.model_source ?? claimSource;
+  }
+  if (planPhase?.effort) {
+    effort = planPhase.effort as HarnessEffort;
+    effortSource = planPhase.effort_source ?? "builtin";
+  }
   return {
     ...(model !== undefined ? { model } : {}),
     modelSource,
     ...(effort ? { effort } : {}),
     effortMode: effort ? "explicit" : "runtime_default",
-    effortSource: config?.default_effort_source ?? "builtin",
+    effortSource,
   };
 }
 
@@ -163,6 +187,7 @@ export class LeadConfigReporter {
   };
   private queue: QueuedRow[] = [];
   private inFlight = false;
+  private lastQueued?: Promise<void>;
 
   constructor(opts: LeadConfigReporterOptions) {
     this.client = opts.client;
@@ -304,10 +329,22 @@ export class LeadConfigReporter {
 
   // ── delivery ───────────────────────────────────────────────────────────────
 
+  /** Give a finishing eval trial a bounded chance to deliver its final observation. */
+  async awaitPending(signal: AbortSignal): Promise<void> {
+    const pending = this.lastQueued;
+    if (!pending || signal.aborted) return;
+    let stopped!: () => void;
+    const abort = new Promise<void>((resolve) => { stopped = resolve; });
+    signal.addEventListener("abort", stopped, { once: true });
+    try { await Promise.race([pending, abort]); }
+    finally { signal.removeEventListener("abort", stopped); }
+  }
+
   private enqueue(body: LeadConfigReportBody): Promise<void> | undefined {
     if (this.disabled) return undefined;
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
+    this.lastQueued = settled;
     this.queue.push({ body, settled, settle });
     while (this.queue.length > LEAD_CONFIG_QUEUE_MAX) {
       const dropped = this.queue.shift()!;

@@ -239,6 +239,44 @@ describe("mockApi appearance settings (PRD #1167 Lights on m2)", () => {
     expect(restored.typeface).toBe("plex");
   });
 
+  it("sidebar_motion: defaults on, round-trips true/false, clears with null, rejects non-booleans", async () => {
+    installStorage();
+    let api = await reload();
+
+    const initial = (await api.getMySettings()).settings;
+    expect(initial.sidebar_motion).toBeNull();
+    expect(initial.effective_sidebar_motion).toBe(true);
+
+    await api.putMySettings({ sidebar_motion: true });
+    let s = (await api.getMySettings()).settings;
+    expect(s.sidebar_motion).toBe(true);
+    expect(s.effective_sidebar_motion).toBe(true);
+
+    // Survives a hard reload.
+    api = await reload();
+    s = (await api.getMySettings()).settings;
+    expect(s.sidebar_motion).toBe(true);
+
+    // An explicit false is stored as false (not collapsed to null).
+    await api.putMySettings({ sidebar_motion: false });
+    s = (await api.getMySettings()).settings;
+    expect(s.sidebar_motion).toBe(false);
+    expect(s.effective_sidebar_motion).toBe(false);
+
+    await api.putMySettings({ sidebar_motion: true });
+    await api.putMySettings({ typeface: "plex" }); // absent keeps
+    expect((await api.getMySettings()).settings.sidebar_motion).toBe(true);
+
+    await api.putMySettings({ sidebar_motion: null });
+    s = (await api.getMySettings()).settings;
+    expect(s.sidebar_motion).toBeNull();
+    expect(s.effective_sidebar_motion).toBe(true);
+
+    await expect(
+      api.putMySettings({ sidebar_motion: "yes" as unknown as boolean }),
+    ).rejects.toMatchObject({ status: 400, message: expect.stringContaining("sidebar_motion") });
+  });
+
   it("clears a single appearance field back to inherit with present-null, leaving the rest", async () => {
     installStorage();
     const api = await reload();
@@ -341,8 +379,15 @@ describe("mockApi appearance settings (PRD #1167 Lights on m2)", () => {
       light_theme: "hall",
       dark_theme: "ember",
       typeface: "system",
-      overrides: { mode: null, light_theme: null, dark_theme: null, typeface: null },
-      defaults: { mode: "dark", light_theme: "hall", dark_theme: "ember", typeface: "system" },
+      sidebar_motion: true,
+      overrides: { mode: null, light_theme: null, dark_theme: null, typeface: null, sidebar_motion: null },
+      defaults: {
+        mode: "dark",
+        light_theme: "hall",
+        dark_theme: "ember",
+        typeface: "system",
+        sidebar_motion: true,
+      },
     });
 
     // Set some overrides; the resolved values AND the raw overrides both move, while an
@@ -355,6 +400,13 @@ describe("mockApi appearance settings (PRD #1167 Lights on m2)", () => {
     expect(session.appearance.dark_theme).toBe("ember");
     expect(session.appearance.overrides.light_theme).toBe("dawn");
     expect(session.appearance.overrides.dark_theme).toBeNull();
+
+    // Sidebar motion resolves against the compiled on default and tracks the override.
+    await api.putMySettings({ sidebar_motion: true });
+    session = await api.me();
+    expect(session.appearance.sidebar_motion).toBe(true);
+    expect(session.appearance.overrides.sidebar_motion).toBe(true);
+    expect(session.appearance.defaults.sidebar_motion).toBe(true);
     // The deprecated trio stays coherent: resolved mode light → the resolved light slot.
     expect(session.theme).toBe("dawn");
   });
@@ -453,7 +505,7 @@ describe("mockApi setRunCredential harness gate (PRD #1429 M4a review Fix 3)", (
 
     // repo-uzi issue #31 is seeded with no active run and no open MR (data/boards.ts),
     // so an explicit harness:"codex" create lands a fresh codex-harness run.
-    const { run } = await api.createRun("repo-uzi", 31, undefined, undefined, "codex");
+    const { run } = await api.createRun("repo-uzi", 31, { harness: "codex" });
     expect(run.harness).toBe("codex");
 
     await expect(api.setRunCredential(run.id, { mode: "inherit" })).rejects.toMatchObject({
@@ -467,7 +519,7 @@ describe("mockApi setRunCredential harness gate (PRD #1429 M4a review Fix 3)", (
     installStorage();
     const api = await reload();
 
-    const { run } = await api.createRun("repo-uzi", 31, undefined, undefined, "claude");
+    const { run } = await api.createRun("repo-uzi", 31, { harness: "claude" });
     expect(run.harness).toBe("claude");
 
     const { run: updated } = await api.setRunCredential(run.id, { mode: "inherit" });
@@ -552,7 +604,7 @@ describe("mockApi run judge review (PRD #46 M4)", () => {
     });
     // The never-judged control fixture stays skip-free.
     expect((await api.getRunReview("run-unjudged")).skip).toBeNull();
-    for (const r of mockRuns.filter((x) => x.id !== "run-judge-skipped")) {
+    for (const r of mockRuns.filter((x) => !x.id.startsWith("run-judge-skipped"))) {
       if (r.kind !== "issue" && r.kind !== "ci_fix") continue;
       expect((await api.getRunReview(r.id)).skip, r.id).toBeNull();
     }
@@ -564,6 +616,34 @@ describe("mockApi run judge review (PRD #46 M4)", () => {
     });
     // No judge was created on the other harness: still skipped, nothing pending.
     expect((await api.getRunReview("run-judge-skipped")).pending_judge).toBeNull();
+  });
+
+  it("provider_* judge skips are seeded and Run judge refuses them with a reason-aware 409 (#4322)", async () => {
+    installStorage();
+    const api = await reload();
+    const cases = [
+      ["unusable", "claude", "provider_source_unusable", "your source is a model provider that cannot serve a run"],
+      ["unmapped", "claude", "provider_model_unmapped", "the provider's model map does not map a model this run uses"],
+    ] as const;
+    for (const [suffix, harness, reason, message] of cases) {
+      const id = `run-judge-skipped-provider-${suffix}`;
+      expect(await api.getRunReview(id)).toEqual({
+        review: null,
+        pending_judge: null,
+        skip: { harness, reason, at: expect.any(String) },
+      });
+      await expect(api.rerunJudge(id)).rejects.toMatchObject({ status: 409, message, body: { reason } });
+      expect((await api.getRunReview(id)).pending_judge).toBeNull();
+    }
+    // Historical lane rows no longer refuse: Claude (#4322) and Codex (#4574) judges run on the
+    // provider source.
+    for (const harness of ["claude", "codex"] as const) {
+      const id = `run-judge-skipped-provider-${harness}`;
+      expect((await api.getRunReview(id)).skip).toMatchObject({ harness, reason: "provider_lane_unsupported" });
+      const { run } = await api.rerunJudge(id);
+      expect(run.kind).toBe("judge");
+      expect((await api.getRunReview(id)).pending_judge).not.toBeNull();
+    }
   });
 
   it("rerunJudge enqueues a judge run for a terminal issue run and rejects a non-terminal one", async () => {
@@ -1155,16 +1235,16 @@ describe("mockApi codex_judge_model (PRD #3245)", () => {
     const api = await reload();
 
     const initial = await api.getSettings();
-    expect(initial.settings.codex_judge_model).toBe("gpt-6.1-sol");
+    expect(initial.settings.codex_judge_model).toBe("gpt-6.2-sol");
     expect(initial.sources.codex_judge_model).toBe("default");
-    expect(initial.defaults?.codex_judge_model).toBe("gpt-6.1-sol");
+    expect(initial.defaults?.codex_judge_model).toBe("gpt-6.2-sol");
 
     const pinned = await api.updateSettings({ codex_judge_model: " gpt-6-sol " });
     expect(pinned.settings.codex_judge_model).toBe("gpt-6-sol");
     expect(pinned.sources.codex_judge_model).toBe("db");
 
     const reset = await api.updateSettings({ codex_judge_model: "   " });
-    expect(reset.settings.codex_judge_model).toBe("gpt-6.1-sol");
+    expect(reset.settings.codex_judge_model).toBe("gpt-6.2-sol");
     expect(reset.sources.codex_judge_model).toBe("default");
   });
 
@@ -1194,5 +1274,68 @@ describe("mock harness overflow persistence", () => {
     const settings = (await api.getMySettings()).settings;
     expect(settings.harness_overflow_enabled).toBe(false);
     expect(settings.default_harness).toBe("codex");
+  });
+});
+
+describe("mockApi instance model defaults grid (#3259)", () => {
+  it("refuses a mixed two-key save with a field-prefixed 400 and leaves the valid key unchanged", async () => {
+    installStorage();
+    const api = await reload();
+    const before = await api.getSettings();
+    expect(before.settings.summary_model).toBe("haiku");
+    expect(before.sources.summary_model).toBe("default");
+
+    await expect(
+      api.updateSettings({ summary_model: "sonnet", codex_judge_model: "not-a-model" }),
+    ).rejects.toMatchObject({ status: 400, message: "codex_judge_model: is not a Codex judge model" });
+
+    const after = await api.getSettings();
+    expect(after.settings.summary_model).toBe("haiku");
+    expect(after.sources.summary_model).toBe("default");
+    expect(after.sources.codex_judge_model).toBe("default");
+  });
+
+  it("keeps a user's own summary choice over the instance value on both lanes, then follows the instance once cleared", async () => {
+    installStorage();
+    const api = await reload();
+    const cells = async () => {
+      const list = (await api.getMySettings()).settings.summary_models ?? [];
+      return {
+        claude: list.find((c) => c.harness === "claude"),
+        codex: list.find((c) => c.harness === "codex"),
+      };
+    };
+
+    await api.putMySettings({ summary_model: "opus", codex_summary_model: "gpt-6-sol" });
+
+    // Admin pins, then resets, both lanes: the user's value wins after each step.
+    for (const instance of [
+      { summary_model: "sonnet", codex_summary_model: "gpt-6-astra" },
+      { summary_model: "", codex_summary_model: "" },
+    ]) {
+      await api.updateSettings(instance);
+      const c = await cells();
+      expect(c.claude?.resolved_model).toBe("opus");
+      expect(c.claude?.source).toBe("user_default");
+      expect(c.codex?.resolved_model).toBe("gpt-6-sol");
+      expect(c.codex?.source).toBe("user_default");
+    }
+
+    // Clear the user's overrides while the instance is pinned: cells follow the instance.
+    await api.updateSettings({ summary_model: "sonnet", codex_summary_model: "gpt-6-astra" });
+    await api.putMySettings({ summary_model: null, codex_summary_model: null });
+    let c = await cells();
+    expect(c.claude?.resolved_model).toBe("sonnet");
+    expect(c.claude?.source).toBe("instance_default");
+    expect(c.codex?.resolved_model).toBe("gpt-6-astra");
+    expect(c.codex?.source).toBe("instance_default");
+
+    // Reset the instance: cells fall back to the built-ins.
+    await api.updateSettings({ summary_model: "", codex_summary_model: "" });
+    c = await cells();
+    expect(c.claude?.resolved_model).toBe("haiku");
+    expect(c.claude?.source).toBe("builtin");
+    expect(c.codex?.resolved_model).toBe("gpt-6-luna");
+    expect(c.codex?.source).toBe("builtin");
   });
 });

@@ -19,10 +19,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/config"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 var ErrCrossCheckRefused = errors.New("plan cross-check refused")
+var ErrCrossCheckCandidateInvalid = fmt.Errorf("%w: invalid candidate", ErrCrossCheckRefused)
 var ErrCrossCheckInterrupted = fmt.Errorf("%w: interrupted", ErrCrossCheckRefused)
 var ErrCrossCheckNoRow = fmt.Errorf("%w: no candidate", ErrCrossCheckRefused)
 var ErrCrossCheckRevisionsExhausted = fmt.Errorf("%w: revisions exhausted", ErrCrossCheckRefused)
@@ -64,10 +66,10 @@ func (c PlanCrossCheckCandidate) Digest() ([]byte, error) {
 	return sum[:], nil
 }
 
-// oppositeHarness is the family a lead's plan checker must run on: claude for a codex
+// OppositeHarness is the family a lead's plan checker must run on: claude for a codex
 // lead, codex for a claude lead (PRD #2460). The second result is false for any other
 // harness, so an unknown lead can never be cross-checked.
-func oppositeHarness(lead string) (Harness, bool) {
+func OppositeHarness(lead string) (Harness, bool) {
 	switch lead {
 	case string(HarnessClaude):
 		return HarnessCodex, true
@@ -96,8 +98,76 @@ func planCrossCheckLoopEnrolled(lead store.Run) bool {
 }
 
 func isCrossCheckLeadHarness(lead string) bool {
-	_, ok := oppositeHarness(lead)
+	_, ok := OppositeHarness(lead)
 	return ok
+}
+
+// legacyCheckedPlanMilestones returns the canonical milestone JSON a received candidate would
+// have been keyed on before non-issue leads dropped milestones, and false when the received
+// milestones do not normalize (blank, null, non-array, over 64, inadmissible). It works on slice
+// copies because NormalizePlanCrossCheckCandidate rewrites the capability and tool slices in place.
+func legacyCheckedPlanMilestones(c PlanCrossCheckCandidate) (json.RawMessage, bool) {
+	c.RequiredCapabilities = append([]string(nil), c.RequiredCapabilities...)
+	c.RequiredTools = append([]string(nil), c.RequiredTools...)
+	n, err := NormalizePlanCrossCheckCandidate(c)
+	if err != nil {
+		return nil, false
+	}
+	var entries []json.RawMessage
+	if json.Unmarshal(n.Milestones, &entries) != nil || len(entries) > 64 {
+		return nil, false
+	}
+	canonical, err := canonicalRawJSON(n.Milestones)
+	if err != nil {
+		return nil, false
+	}
+	return canonical, true
+}
+
+// legacyCrossCheckDigest is the digest of candidate under the legacy milestones, or nil when
+// there is no legacy identity or a semantic identity was bound. semantic_planning has no
+// production writer; a semantic row on a non-issue lead fails closed as before.
+func legacyCrossCheckDigest(candidate PlanCrossCheckCandidate, legacyMs json.RawMessage, legacyOK bool) []byte {
+	if !legacyOK || candidate.CandidateIdentityVersion != "" || candidate.SemanticCandidate != nil {
+		return nil
+	}
+	legacy := candidate
+	legacy.Milestones = legacyMs
+	d, err := legacy.Digest()
+	if err != nil {
+		return nil
+	}
+	return d
+}
+
+func priorMatches(prior store.CrossCheck, generation int64, digest, legacyDigest []byte) bool {
+	return prior.LeadClaimGeneration == generation &&
+		(bytes.Equal(prior.CandidateDigest, digest) || (legacyDigest != nil && bytes.Equal(prior.CandidateDigest, legacyDigest)))
+}
+
+// priorMismatchError: a non-issue lead whose received milestones did not normalize was refused
+// before any lookup at base, so a non-matching prior keeps its candidate-invalid disposition.
+func priorMismatchError(nonIssue, legacyOK bool) error {
+	if nonIssue && !legacyOK {
+		return ErrCrossCheckCandidateInvalid
+	}
+	return ErrCrossCheckInterrupted
+}
+
+// PlanCrossCheckLeadKind returns the run kind of a lead the worker owns, so the HTTP boundary can
+// decide whether milestones are checked. Not owned or foreign user is ErrCrossCheckRefused.
+func (s *Service) PlanCrossCheckLeadKind(ctx context.Context, worker store.Worker, leadID uuid.UUID) (string, error) {
+	run, err := s.runOwnedByWorker(ctx, leadID, worker)
+	if err != nil {
+		if errors.Is(err, ErrRunNotOwned) || errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrCrossCheckRefused
+		}
+		return "", fmt.Errorf("plan cross-check lead kind: %w", err)
+	}
+	if run.UserID != worker.UserID {
+		return "", ErrCrossCheckRefused
+	}
+	return run.Kind, nil
 }
 
 func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker, leadID uuid.UUID, generation int64, candidate PlanCrossCheckCandidate, requestedRounds ...int32) (store.CrossCheck, error) {
@@ -118,13 +188,23 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 	if lead.UserID != worker.UserID || lead.ClaimGeneration != generation || lead.ClaimReleasedAt.Valid {
 		return store.CrossCheck{}, ErrCrossCheckRefused
 	}
-	childHarness, leadKnown := oppositeHarness(lead.Harness)
+	childHarness, leadKnown := OppositeHarness(lead.Harness)
 	if !leadKnown || !planCrossCheckLoopEnrolled(lead) ||
 		(lead.Status != "claimed" && lead.Status != "running") {
 		return store.CrossCheck{}, ErrCrossCheckRefused
 	}
 	if err := validateCrossCheckContext(lead.IssueTitle, lead.IssueDescription); err != nil {
 		return store.CrossCheck{}, err
+	}
+	// A non-issue lead has no milestones to check: the candidate carries canonical [] before
+	// validation, digest and review. A prior row written before this rule keyed its digest on the
+	// received milestones, so keep that identity (legacyMs) for the retry lookups only.
+	nonIssue := lead.Kind != runkind.Issue
+	var legacyMs json.RawMessage
+	legacyOK := false
+	if nonIssue {
+		legacyMs, legacyOK = legacyCheckedPlanMilestones(candidate)
+		candidate.Milestones = json.RawMessage(`[]`)
 	}
 	var normalizeErr error
 	candidate, normalizeErr = NormalizePlanCrossCheckCandidate(candidate)
@@ -172,10 +252,11 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 	if err != nil {
 		return store.CrossCheck{}, err
 	}
+	legacyDigest := legacyCrossCheckDigest(candidate, legacyMs, legacyOK)
 	prior, err := retryQ.GetExactPlanCrossCheck(ctx, store.GetExactPlanCrossCheckParams{LeadRunID: leadID, Round: round})
 	if err == nil {
-		if prior.LeadClaimGeneration != generation || !bytes.Equal(prior.CandidateDigest, digest) {
-			return store.CrossCheck{}, ErrCrossCheckInterrupted
+		if !priorMatches(prior, generation, digest, legacyDigest) {
+			return store.CrossCheck{}, priorMismatchError(nonIssue, legacyOK)
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return store.CrossCheck{}, err
@@ -186,12 +267,20 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return store.CrossCheck{}, err
 	}
+	// Only the immutable retry/recover handling above and the lead's frozen binding are read before
+	// the create transaction. Whether a provider-bound lead (or a selected source) has a checker lane
+	// is decided once, in the create transaction under the shared secret-mutation lock
+	// (checkerLaneDecision); the closure re-asserts this binding against the locked lead.
+	leadProviderBound := providerBoundRun(locked)
 	_, _, err = s.preparePlanCrossCheckRound(ctx, retryQ, locked, worker, round)
 	if err != nil {
 		return store.CrossCheck{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.CrossCheck{}, err
+	}
+	if s.planCrossCheckAfterPreflightHook != nil {
+		s.planCrossCheckAfterPreflightHook()
 	}
 
 	timeout := s.p.PlanCrossCheckTimeout
@@ -229,16 +318,21 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 			validateCrossCheckContext(locked.IssueTitle, locked.IssueDescription) != nil {
 			return store.Run{}, ErrCrossCheckRefused
 		}
+		if providerBoundRun(locked) != leadProviderBound {
+			// The lane decision was taken over a different lead binding: Refused.
+			return store.Run{}, ErrProviderLaneUnsupported
+		}
 		candidate.RequiredCapabilities = applyInferredCapabilityPolicy(locked, candidate.RequiredCapabilities)
 		rebound, reboundDigest, e := bindSemanticCheckerCandidate(ctx, txq, leadID, candidate)
 		if e != nil || !bytes.Equal(reboundDigest, digest) {
 			return store.Run{}, ErrCrossCheckInterrupted
 		}
 		candidate = rebound
+		legacyDigest := legacyCrossCheckDigest(candidate, legacyMs, legacyOK)
 		prior, e := txq.GetExactPlanCrossCheck(ctx, store.GetExactPlanCrossCheckParams{LeadRunID: leadID, Round: round})
 		if e == nil {
-			if prior.LeadClaimGeneration != generation || !bytes.Equal(prior.CandidateDigest, digest) {
-				return store.Run{}, ErrCrossCheckInterrupted
+			if !priorMatches(prior, generation, digest, legacyDigest) {
+				return store.Run{}, priorMismatchError(nonIssue, legacyOK)
 			}
 			existing = prior
 			return store.Run{}, errRetry
@@ -256,6 +350,11 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 		childID := uuid.New()
 		child, e := txq.CreatePlanCrossCheckChild(ctx, store.CreatePlanCrossCheckChildParams{
 			ChildID: childID, ChildHarness: string(childHarness), LeadRunID: leadID, UserID: lead.UserID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: generation, BudgetWallSeconds: budgetWallSeconds,
+			ModelProviderID:          bindingOf(resolved).ProviderID,
+			ModelProviderRevision:    bindingOf(resolved).Revision,
+			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
+			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
+			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
 		})
 		if errors.Is(e, pgx.ErrNoRows) {
 			// The guarded write found no lead of the opposite family in this state.
@@ -287,11 +386,14 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, fmt.Errorf("freeze owner steering: %w", e)
 		}
 		return child, nil
-	})
+	}, harnessCreationOrigin{CheckerLane: true, LeadProviderBound: leadProviderBound}) // checkerLaneDecision, under the shared secret lock.
 	if errors.Is(err, errRetry) {
 		return existing, nil
 	}
-	if errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) {
+	if errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) ||
+		errors.Is(err, ErrProviderLaneUnsupported) || errors.Is(err, errProviderCreateRequiresTx) || errors.Is(err, ErrProviderSourceUnusable) {
+		// A refused provider selection or frozen provider lead has the same non-pass as a missing
+		// checker credential gives, so the plan fails closed to the human gate, never auto-approves.
 		return store.CrossCheck{}, ErrCrossCheckUnavailable
 	}
 	if err != nil {

@@ -518,7 +518,7 @@ line as a `NOW` row — see [the CLI docs](./cli.md#commands).
 
 ## Progress estimate
 
-Live issue runs show a progress percent on the web dashboard and runs list,
+Live issue runs show a progress percent on the web Overview and runs list,
 on the TUI board and in `uzi run get`, so you can tell at a glance how far
 along a run is without opening it. The server derives it from the run's
 frozen milestone list: `11% + 89% × completed / total`, capped at 99% until
@@ -550,10 +550,10 @@ the estimates fell within 2x of the actual time remaining.
 
 Where it appears:
 
-- **Web** (dashboard and runs list rows): running and live completion status pills show
+- **Web** (Overview and runs list rows): running and live completion status pills show
   their label with a percentage, for example `running · 70%`, and a static fill
   at every width beside the milestone badge.
-  Waiting and stalled flags remain separate. On the Dashboard those flags are
+  Waiting and stalled flags remain separate. On Overview run rows those flags are
   hidden at phone widths; the health badge remains visible and the runs list
   keeps the flags.
 - **TUI board**: one progress cell combines the milestone micro-bar with the
@@ -653,7 +653,7 @@ inert plain text: control and format characters are stripped when the API
 ingests it, and it is capped at 120 characters.
 
 **When it shows.** Only on the single-run read (the run page, `uzi run get`,
-the TUI detail), never on the dashboard, runs list or TUI board. It needs the
+the TUI detail), never on the Overview, runs list or TUI board. It needs the
 progress state to be a percent (currently an executing, healthy issue run
 with a frozen milestone list), an active milestone, and the Now summary
 enabled both by the admin switch and in the run owner's settings.
@@ -855,9 +855,10 @@ most of the places that check are not the end of the run:
   finalize does (see below), with the clone kept. Codex ordinary recovery can
   first use the credential-free fallback described below; refused or exhausted
   proof retains a nonterminal stop without claiming a verified capture.
-- Codex direct and retained credential switches retain/refuse before capture or
-  credential work. Codex per-run overrides remain unsupported (D9); only Claude
-  invokes the switch callback, including its existing retained-switch hold flow
+- Legacy direct and retained Codex capture-switch entries retain/refuse before
+  capture or credential work. The separate [live owner switch](codex-credentials.md#switching-a-live-run)
+  changes the committed credential within the same claim, without a release/reclaim
+  fallback. Claude keeps its existing retained-switch hold flow
   ([credential-switch holds](run-recovery.md#credential-switch-holds)).
 - On graceful shutdown, an unproven clone means nothing is published to the
   run's checkpoint; the pending requeue stands, and a later resume recovers
@@ -1012,6 +1013,42 @@ During version skew, the web client accepts an omitted `base_diverged` usage
 count as zero. Run and board payloads may omit `fail_origin` or carry null;
 without the typed origin, the client cannot infer a base-change rejection
 from the failure reason and retains the ordinary presentation.
+
+## When the planning to implementation switch cannot be verified
+
+A Claude run with a [planning model or effort](./worker-model.md#planning-model-and-effort)
+checks the runtime's applied model and effort before its first implementation
+turn after approval. When it cannot confirm the switch, the feed gets a
+status line from the worker, then the run parks (see [the hold](./run-pause.md#held-when-the-planning-to-implementation-switch-cannot-be-verified)):
+
+- `Paused: the runtime kept the planning model <m> instead of switching to
+  <m'>. Resume retries on a new claim; Cancel ends the run.` The same shape
+  names an effort mismatch. After a re-plan the line says it kept the
+  implementation setting instead of switching back to the planning one.
+- `Paused: the runtime's settings could not be verified before switching
+  models. Resume retries on a new claim; Cancel ends the run.` The runtime did
+  not answer in time or answered in an unreadable form.
+- `Paused: this worker cannot verify a switch to <target>. Choose a supported
+  model (opus, sonnet, haiku, fable) or a full model id, or clear the Claude
+  planning setting, then Resume; Cancel ends the run.` The target is not in the
+  characterized set the worker can check. The same line also covers an omitted
+  effort on an uncharacterized reported model. The runtime not offering a
+  `getSettings` method gives this same line, since the worker cannot verify a
+  switch without it.
+
+Model and effort values in these lines are the value uzi requested and the value
+the runtime reported, reduced to printable ASCII and clipped to 80 characters. If the worker then cannot get the park
+confirmed, it adds a follow-up line instead of leaving the first one standing:
+either `This worker no longer holds the run and has stopped working on it. This
+worker keeps its copy of the work.` (the server definitively no longer lists the
+worker as owner), `The server paused the run first (<reason>); this worker
+keeps the work.` (the run is already `paused` at this claim for another reason
+with the claim kept, so the worker ends without recording its own hold; the
+wall-clock limit's park releases the claim and gives the first line instead), or `The pause could not be confirmed; the run may not be paused. This
+worker keeps the work.` (undetermined, because the worker shut down while
+still retrying; check `uzi run get`). The worker keeps retrying until it gets
+one of these answers, a confirmed hold or owner Cancel, or shuts down; it has no
+time limit of its own.
 
 ## When Codex reports a provider safety-policy refusal
 

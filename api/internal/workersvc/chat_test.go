@@ -221,7 +221,7 @@ func TestAssembleChatClaimRefusesCodexIndicatingRun(t *testing.T) {
 			fs := &fakeStore{anthropic: sealedTok}
 			svc := New(fs, box, testParams())
 
-			payload, err := svc.assembleChatClaim(context.Background(), c.run)
+			payload, err := svc.assembleChatClaim(context.Background(), store.Worker{}, c.run)
 			if !errors.Is(err, errCredentialUnavailable) {
 				t.Fatalf("err = %v, want errCredentialUnavailable (the Codex refusal)", err)
 			}
@@ -254,7 +254,7 @@ func TestAssembleChatClaimAllowsClaudeRun(t *testing.T) {
 	svc := newOffModeService(fs, box, testParams())
 
 	run := store.Run{ID: uuid.New(), UserID: uuid.New(), Kind: runkind.Chat, Harness: harnessClaude, Status: "claimed", Title: pgtype.Text{String: "hi", Valid: true}}
-	payload, err := svc.assembleChatClaim(context.Background(), run)
+	payload, err := svc.assembleChatClaim(context.Background(), store.Worker{}, run)
 	if err != nil {
 		t.Fatalf("assembleChatClaim(claude): %v", err)
 	}
@@ -517,5 +517,32 @@ func TestSweepCompletesIdleChats(t *testing.T) {
 	}
 	if res.ChatIdleCompleted != 1 {
 		t.Fatalf("ChatIdleCompleted = %d, want 1", res.ChatIdleCompleted)
+	}
+}
+
+// chatNoSourceReaderStore is a Store that cannot read the engine provider source (it does not
+// implement GetUserProviderSource) and counts CreateChatRun inserts.
+type chatNoSourceReaderStore struct {
+	Store
+	creates int
+}
+
+func (s *chatNoSourceReaderStore) CreateChatRun(context.Context, store.CreateChatRunParams) (store.Run, error) {
+	s.creates++
+	return store.Run{ID: uuid.New()}, nil
+}
+
+// TestCreateChatRunFailsClosedWithoutProviderSourceReader: a store that cannot read the owner's
+// provider source must error and insert no chat run, never fall through to an unchecked vendor chat.
+func TestCreateChatRunFailsClosedWithoutProviderSourceReader(t *testing.T) {
+	st := &chatNoSourceReaderStore{}
+	svc := New(st, newBox(t), testParams())
+
+	_, err := svc.CreateChatRun(context.Background(), uuid.New(), "hello")
+	if err == nil {
+		t.Fatal("CreateChatRun with a store lacking GetUserProviderSource succeeded, want an error")
+	}
+	if st.creates != 0 {
+		t.Fatalf("CreateChatRun store calls = %d, want 0 (no chat run inserted)", st.creates)
 	}
 }

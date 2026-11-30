@@ -195,6 +195,291 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **A Claude run parks on a transient Cloudflare block page instead of failing ([#4271](https://github.com/vtmocanu/uzi/pull/4271), [#4272](https://github.com/vtmocanu/uzi/pull/4272)).**
   A 403 carrying the `Attention Required! | Cloudflare` page title is retried and parked as a provider outage, like a 529; every other 403 still fails fast.
 
+- **Database upgrades work on patched PostgreSQL minors ([#4273](https://github.com/vtmocanu/uzi/pull/4273), [#4274](https://github.com/vtmocanu/uzi/pull/4274)).**
+  Preserve intake-pause admission semantics while allowing run-table migrations on PostgreSQL 17.12, 16.16 and 18.7; repair fresh and pending schema upgrades without replacing function identity or grants.
+
+- **A closing-commit completion hold no longer offers a reword that cannot clear it ([#4268](https://github.com/vtmocanu/uzi/pull/4268), [#4284](https://github.com/vtmocanu/uzi/pull/4284)).**
+  The hold status, docs and CLI help say continue works only while no offending commit is reachable from published history; otherwise cancel and hand-deliver.
+
+- **Disable the vendor privacy builtin in Claude SDK 0.3.319 ([#4330](https://github.com/vtmocanu/uzi/pull/4330)).**
+  Update to SDK 0.3.319 and explicitly disable its privacy builtin in every query builder while preserving the isolated session checks and approved product skills.
+
+- **A secret-scan finding first seen mid-run reaches the lead at the next turn, not only at the done point ([#4258](https://github.com/vtmocanu/uzi/pull/4258), [#4278](https://github.com/vtmocanu/uzi/pull/4278)).**
+  When a mid-run checkpoint scan flags a trusted finding in unpublished commits above every published floor, the lead gets the existing rewrite guidance at its next admitted non-interactive work turn on both the Claude and Codex harnesses; uncertain evidence defers, the attempt cap is shared with the done gate, and publication stays withheld until no flagged commit is reachable. A cancel or worker shutdown during the mid-run revalidation stops its git and gitleaks work and defers it.
+
+- **The TUI offers Homebrew "Update now" only once the owning tap formula carries the release ([#4314](https://github.com/vtmocanu/uzi/pull/4314), [#4333](https://github.com/vtmocanu/uzi/pull/4333)).**
+  The server release check now reads the uzi-cli and uzi-cli-rc formula tags (four GitHub calls per check instead of two, exposed as optional `homebrew_formulas` on `/api/version`); until the owning formula catches up, or when it is unknown, the prompt shows release notes only.
+
+- **Pod-epoch startup inspection reads a repository cache's metadata once for all of its retained groups ([#4265](https://github.com/vtmocanu/uzi/pull/4265), [#4344](https://github.com/vtmocanu/uzi/pull/4344)).**
+  The worker's startup reclaim pass now inspects every retained group that shares a bare from one locked metadata read instead of re-reading the whole bare per group, keeps every fail-closed refusal, and logs per-phase gather and tree-measurement work as `inspection_work`.
+
+- **Chart and packaged-proof PostgreSQL images use the tested digest ([#4275](https://github.com/vtmocanu/uzi/pull/4275), [#4285](https://github.com/vtmocanu/uzi/pull/4285)).**
+  Keep the simple chart, both compose stacks, LiveDB CI and packaged-proof defaults in one Renovate group, with parity checks rejecting partial updates; explicit image overrides remain available.
+
+- **A worker shutdown or cancel no longer waits on a pre-exit secret scan ([#4313](https://github.com/vtmocanu/uzi/pull/4313), [#4358](https://github.com/vtmocanu/uzi/pull/4358)).**
+  The done-point gate and resume preflight now stop their fetch-back, gitleaks and git children on cancel, claim fence, terminal fence, worker shutdown or (Claude) disk stop, so the shutdown checkpoint is no longer held behind a full scan.
+
+- **Definitively declined retained source ends hold for their owner ([#4365](https://github.com/vtmocanu/uzi/pull/4365), [#4378](https://github.com/vtmocanu/uzi/pull/4378)).**
+  Exact process-local source evidence stops futile retries; Resume requires a changed current worker registration on upgraded APIs and still grants no source reuse or custody release proof.
+
+- **A lead's report_progress call may name a single milestone id ([#4361](https://github.com/vtmocanu/uzi/pull/4361)).**
+  The Claude harness accepts a bare string for `completed` or `in_progress` and records it as one id instead of rejecting the call.
+
+- **Docker worker hibernation inventories no longer count the DinD cache prune as covered ([#4369](https://github.com/vtmocanu/uzi/pull/4369), [#4391](https://github.com/vtmocanu/uzi/pull/4391)).**
+  A cache prune's client can exit before the daemon finishes, so every Docker worker's inventory now names `dind_prune` as an uncovered writer and stays incomplete.
+
+- **Board column headers stay visible while you scroll ([#4315](https://github.com/vtmocanu/uzi/pull/4315), [#4390](https://github.com/vtmocanu/uzi/pull/4390)).**
+  On wide screens the board scrolls in its own area below the toolbar, so every column header stays pinned while horizontal column scroll still works.
+
+- **A hosted worker that was the canary of a finished image roll can be hibernated again (Refs #4384) ([#4393](https://github.com/vtmocanu/uzi/pull/4393)).**
+  The controller retires the worker's completed roll history before sleep when no other worker in the namespace that is not positively attributed to a different owner carries roll metadata; otherwise it refuses with `roll_cohort_cleanup_pending` and can be retried.
+
+- **The chart rejects a non-map `web.httpRoute.timeouts` or `rootTimeouts` ([#4404](https://github.com/vtmocanu/uzi/pull/4404), [#4410](https://github.com/vtmocanu/uzi/pull/4410)).**
+  A falsy value such as `false`, `[]`, `""` or `0` now fails the render with its value path instead of silently rendering no timeouts; `{}` stays the off default.
+
+- **Auto credential selection prefers a pooled token over one whose last reading was exhausted ([#4405](https://github.com/vtmocanu/uzi/pull/4405), [#4407](https://github.com/vtmocanu/uzi/pull/4407)).**
+  When no pooled token has a fresh reading, the last-resort pick passes over a token whose last reading showed a usage window at 100% with its reset still ahead, unless every pooled token looks like that; the same order applies when a pick fails to open.
+
+- **Removing a worker no longer answers 404 when its hibernation cache cleanup settles mid-delete ([#4389](https://github.com/vtmocanu/uzi/pull/4389), [#4398](https://github.com/vtmocanu/uzi/pull/4398)).**
+  The delete retries once through the same guards; an absent worker is still not found, and a present worker that loses both attempts to a cleanup race gets a retryable 409.
+
+- **A Claude run whose Anthropic API key runs out of prepaid credit is held for the owner instead of failing ([#4426](https://github.com/vtmocanu/uzi/pull/4426), [#4427](https://github.com/vtmocanu/uzi/pull/4427)).**
+  The run parks in `recovery_wait` with cause `anthropic_spend_limit`, exactly like an Anthropic spend limit: work and custody are kept, nothing resumes it on a timer, and the owner tops up credit and Resumes, switches token, or cancels; the feed's detail line carries the provider sentence `Credit balance is too low`, and a worker or api that cannot park still fails with the unchanged `provider error: 400 …` message. This supersedes the earlier #3767 note that credit depletion is not covered by the hold.
+
+- **Long runs that keep rewriting large files no longer resend already-published history at every checkpoint ([#4439](https://github.com/vtmocanu/uzi/pull/4439), [#4446](https://github.com/vtmocanu/uzi/pull/4446)).**
+  When the server names the default branch, a checkpoint pack now omits blobs reachable from the run's confirmed checkpoint, so a growing branch stops piling up toward the `pack_too_large` limit. A single checkpoint whose own new blobs exceed the limit is still refused. If the checkpoint ref is deleted and origin garbage-collects those blobs, the push is rejected and the existing publish-failure path applies until the ref is restored.
+
+- **Enabling a repo returns once it is saved, and its first issue import shows progress on the board ([#4399](https://github.com/vtmocanu/uzi/pull/4399), [#4409](https://github.com/vtmocanu/uzi/pull/4409)).**
+  The first import now runs on the background poller instead of inside the request, and the board shows waiting, importing, or failed-and-retrying while cached cards stay visible; an import too large for one poll still times out and retries, and Refresh still syncs inside its own request.
+
+- **Tab rows no longer show a stray vertical scrollbar, and tabs and section pills stay pinned while you scroll ([#4419](https://github.com/vtmocanu/uzi/pull/4419), [#4425](https://github.com/vtmocanu/uzi/pull/4425)).**
+  Settings, Admin, Runs, Schedules, Workers, Judge and Findings share one tab row whose underline sits on its line, the row stays at the top of the window (under the app bar on narrow screens), Admin → Instance keeps its section pills pinned with the current section highlighted, and Judge keeps its filter visible.
+
+- **A resumed run no longer re-announces milestones already reported complete ([#4412](https://github.com/vtmocanu/uzi/pull/4412)).**
+  The run feed's milestone frames now also skip completions the server already holds, so a resume or re-claim does not repeat "milestone mN reported complete" lines; a cross-worker reseed that clears the list still re-announces them.
+
+- **A finalize push GitHub refuses with only `(missing necessary objects)` is retried ([#4438](https://github.com/vtmocanu/uzi/pull/4438), [#4440](https://github.com/vtmocanu/uzi/pull/4440)).**
+  The bare `! [remote rejected] ... (missing necessary objects)` line is now retried like the bare `(failed)` line from #3929, with the same non-forced push and per-attempt publication proofs; any extra diagnostic line, a different reason or a lookalike stays permanent, and a persistent refusal still ends as `publication_forge_unreachable`.
+
+- **Unlocking your vault refreshes every Anthropic token's meter ([#4408](https://github.com/vtmocanu/uzi/pull/4408)).**
+  Previously only the default token was re-polled on unlock, so other pooled tokens stayed stale until their next successful scheduled poll.
+
+- **A DinD maintenance replacement now converges to the desired worker template while recycling ([#4455](https://github.com/vtmocanu/uzi/pull/4455), [#4458](https://github.com/vtmocanu/uzi/pull/4458)).**
+  When the replacement Deployment and its bound DinD claim already existed but the image pin or generation changed, the controller stopped patching the template and the operation could not complete.
+
+- **Connecting a forge no longer overwrites an existing connection's credential ([#4296](https://github.com/vtmocanu/uzi/pull/4296)).**
+  A create that targets an already-connected user, forge type and base URL is refused with `409` and `code: forge_connection_exists` instead of silently rotating the stored token and bot identity; the refusal is an atomic create-only insert, so two concurrent creates cannot both pass a check and have the second overwrite the first; resend with `replace: true` to rotate the credential deliberately.
+
+- **A deep link to an Admin → Instance or Admin → Workers section no longer lands the card under the pinned pill row ([#4461](https://github.com/vtmocanu/uzi/pull/4461)).**
+  The scroll now waits until the pinned block has measured its new height.
+
+- **`uzi handoff` resolves an origin remote ending in `.git/` ([#4447](https://github.com/vtmocanu/uzi/pull/4447)).**
+  A trailing slash after `.git` no longer leaves `.git` in the parsed repo path, which had blocked handoff with or without `--repo`.
+
+- **Admin → Workers section pills stay pinned under the tabs ([#4454](https://github.com/vtmocanu/uzi/pull/4454), [#4456](https://github.com/vtmocanu/uzi/pull/4456)).**
+  They now match Admin → Instance: one sideways-scrolling row that no longer scrolls away or wraps, with the pill for the section being read highlighted.
+
+- **Repo variables: safer vault conversion, value entry and CLI labels ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4460](https://github.com/vtmocanu/uzi/pull/4460)).**
+  Deleting a repo or forge connection while the vault is being enabled or disabled no longer fails the conversion; secret values use a masked single-line field with an explicit multiline mode, a secret switched to an empty plain value saves, unpaired surrogate escapes are refused, and `uzi repo env list` labels hidden plain values `(withheld)`.
+
+- **Waking a hibernated hosted worker no longer scales it up while one of its volumes is still being deleted ([#4457](https://github.com/vtmocanu/uzi/pull/4457), [#4462](https://github.com/vtmocanu/uzi/pull/4462)).**
+  The controller now keeps the worker at zero replicas while its `/data`, `/nix` or Docker data claim in the worker's namespace is Terminating, and wakes it once the claim has been recreated, instead of leaving the new pod Pending on a volume that is going away.
+
+- **uzi handoff checks the origin host, not just the path ([#4449](https://github.com/vtmocanu/uzi/pull/4449), [#4459](https://github.com/vtmocanu/uzi/pull/4459)).**
+  An origin on another host no longer resolves to a same-path connected repo; SSH origins are checked through `ssh -G`.
+
+- **The warm reserve can hibernate surplus memory-capable workers of a vault-locked owner ([#4492](https://github.com/vtmocanu/uzi/pull/4492), [#4499](https://github.com/vtmocanu/uzi/pull/4499)).**
+  A locked owner's idle polls now record the worker's memory-authority report without claiming anything, and a recorded loss stays until the worker re-registers.
+
+- **The Docker worker repo allowlist no longer widens the page on narrow screens ([#4428](https://github.com/vtmocanu/uzi/pull/4428), [#4433](https://github.com/vtmocanu/uzi/pull/4433)).**
+  At 400px the Trusted repositories list now shrinks to the card, and long repository paths, owner emails and hosts are cut off with an ellipsis instead of making the admin page scroll sideways.
+
+- **Pod-epoch reclaim and the hibernation census prove clones on group-writable managed bares ([#4486](https://github.com/vtmocanu/uzi/pull/4486), [#4498](https://github.com/vtmocanu/uzi/pull/4498)).**
+  Admitted only under a startup runner-group trust probe and per-store ownership, ancestor, filesystem and ACL checks; worker images now ship acl (getfacl), which changes the runtime image key and rolls the fleet, and older images keep refusing as before.
+
+- **Run health reasons for the Docker worker repo allowlist and an unreadable custody hold limit now point to Admin → Workers ([#4423](https://github.com/vtmocanu/uzi/pull/4423), [#4434](https://github.com/vtmocanu/uzi/pull/4434)).**
+  Both controls moved off Admin → Instance; the web and API still recognize the previous wording from an older server during a rolling upgrade.
+
+- **`uzi handoff` validates the push destination ([#4470](https://github.com/vtmocanu/uzi/pull/4470), [#4471](https://github.com/vtmocanu/uzi/pull/4471)).**
+  Handoff now checks `git remote get-url --push --all origin` instead of the fetch URL, so a `pushurl` or `pushInsteadOf` rewrite to another host is refused, more than one push destination is refused, and SSH origins with `remote.origin.receivepack` set are refused.
+
+- **A malformed optional pacing diagnostic no longer drops a worker's roll health ([#4467](https://github.com/vtmocanu/uzi/pull/4467), [#4482](https://github.com/vtmocanu/uzi/pull/4482)).**
+  The controller no longer reports synthetic worker identifiers for pool-level roll holds, and the API keeps a row's phase, blocking detail and roll marker when its pacing diagnostic is malformed, discarding only the bad pacing or identifier.
+
+- **Hosted roll pools recover a lost canary from a proven participant ([#4466](https://github.com/vtmocanu/uzi/pull/4466), [#4485](https://github.com/vtmocanu/uzi/pull/4485)).**
+  When participants hold incomplete reservations but no canary, the controller marks the smallest-ID participant with full current-incarnation proof as canary in one metadata-only patch, then resumes normal admission; it holds while an earlier participant may still carry an unresolved adoption request.
+
+- **A paused paced restore's WaitForFirstConsumer claims are no longer reported stranded ([#4468](https://github.com/vtmocanu/uzi/pull/4468), [#4480](https://github.com/vtmocanu/uzi/pull/4480)).**
+  The bind timeout is skipped only for a worker held at zero replicas under its open roll reservation with no consumer pod and a confirmed WaitForFirstConsumer class (needs workers.storageClassRead.create); ages are not reset, so a brief stuck status until the volume binds after replicas return is expected.
+
+- **Docker-tier worker-size quota advisories say they are incomplete ([#4517](https://github.com/vtmocanu/uzi/pull/4517), [#4531](https://github.com/vtmocanu/uzi/pull/4531)).**
+  The size editor now notes that the docker tier's quota check excludes DinD sidecar requests, so a missing warning no longer reads as a fit.
+
+- **A refused worker-size removal no longer lingers after the admin moves on ([#4516](https://github.com/vtmocanu/uzi/pull/4516), [#4529](https://github.com/vtmocanu/uzi/pull/4529)).**
+  Admin → Workers clears the "still in use" explanation when another Add, Edit, Remove or Reset starts, or when the size list is re-read, so it never sits beside a later success or outlives the data it described.
+
+- **Admin Workers keeps each card's saved values when two cards save at once ([#4544](https://github.com/vtmocanu/uzi/pull/4544), [#4545](https://github.com/vtmocanu/uzi/pull/4545)).**
+  A slower response from one settings card no longer reverts the values another card has just confirmed.
+
+- **Plan cross-check refuses milestone lists the approved plan could not store ([#4554](https://github.com/vtmocanu/uzi/pull/4554), [#4558](https://github.com/vtmocanu/uzi/pull/4558)).**
+  A checked plan whose milestones are not valid {id,title} entries now goes to the human plan gate at submission instead of failing the run after the checker approves.
+
+- **The worker upgrade attention badge no longer counts hibernating workers the list shows as unknown ([#4514](https://github.com/vtmocanu/uzi/pull/4514), [#4527](https://github.com/vtmocanu/uzi/pull/4527)).**
+  The badge summary now classifies with each worker's hibernation state, so it matches the worker list while fresh size and PVC refusals still count.
+
+- **Admin Instance: a slower sibling-card save no longer reverts another card's just-saved settings ([#4530](https://github.com/vtmocanu/uzi/pull/4530), [#4535](https://github.com/vtmocanu/uzi/pull/4535)).**
+  A late save response used to replace the whole page state, which could undo a setting another card had just confirmed, reset the label form and hide the single sign-on status line. Each save now confirms only the keys it sent.
+
+- **A hosted-worker roll pool no longer stays held on a stale duplicate canary reservation for a provably absent worker ([#4475](https://github.com/vtmocanu/uzi/pull/4475), [#4504](https://github.com/vtmocanu/uzi/pull/4504)).**
+  When exactly two canary reservations exist, one belongs to a scaled-to-zero worker with no pod, PVC, claim or pending ReplicaSet producer and a drifted template, and the other is a current, non-custody-held canary with no malformed reservation or claim mirror, the controller can cancel the stale reservation with one conditioned metadata write and resume normal planning next tick. Other shapes keep the existing duplicate hold unless they satisfy the existing old-incarnation duplicate proof; the cause of the second canary is not established.
+
+- **A failed run stopped at the 64-head owed cap can release its custody hold ([#4481](https://github.com/vtmocanu/uzi/pull/4481), [#4508](https://github.com/vtmocanu/uzi/pull/4508)).**
+  The refused head is kept and recorded in a durable ledger under `info/uzi-refusals/`, and the existing held publication releases the hold only when a gate proves every refused head covered; runs that crossed a worker-process restart, an old worker or a legacy context keep the hold for the owner, and a run that filled the owed cap keeps it after a restart even if every refusal write failed (a write-once owed-path marker makes the gate require current-process admissions). A below-cap leftover import stage is cleaned up when its own finished import's head is independently anchored, a stage whose producer is unproven keeps the hold, a duplicate's stage is kept unless its refused ref is verified, and a retain no longer pins into a sealed generation. Known residual: a worker killed mid refusal cleanup leaves a running bare record that blocks later writes to that bare until operator intervention.
+
+- **An interactive run that times out or is stopped while waiting for a follow-up now finishes and publishes its work ([#4479](https://github.com/vtmocanu/uzi/pull/4479), [#4495](https://github.com/vtmocanu/uzi/pull/4495)).**
+  The worker moves the parked run back to running before it finalizes, so the branch and merge request are published instead of the run waiting forever; a follow-up sent while the run is finishing is refused with a clear message instead of being silently lost.
+
+- **A Codex run held for its recorded worker is nudged once at the affinity ceiling when a drain overlapped its stale-requeue grace ([#4507](https://github.com/vtmocanu/uzi/pull/4507), [#4534](https://github.com/vtmocanu/uzi/pull/4534)).**
+  The health detector now records an observed draining or maintenance owner hold per episode (runs.health_owner_hold_since); holds that start and clear between ticks, or whose marker write fails, keep the earlier stale-grace timing. Notification timing only.
+
+- **Every refused size in the table stays visible on the Worker sizes card ([#4518](https://github.com/vtmocanu/uzi/pull/4518), [#4588](https://github.com/vtmocanu/uzi/pull/4588)).**
+  Each refused size lists up to three affected workers and the true count of the rest, however many workers the fleet has refused.
+
+- **One-time sweeps resume an interrupted fire without re-running or exceeding its cap ([#4512](https://github.com/vtmocanu/uzi/pull/4512), [#4592](https://github.com/vtmocanu/uzi/pull/4592)).**
+  A scheduled one-time sweep records each started run in a durable per-fire ledger, so a busy repository gate, crash or failed advance leaves it due and the next tick fills only the remaining slots; on rollback an older scheduler binary ignores the ledger and can exceed the cap when resuming a partial one-time fire.
+
+- **A Codex plan summary started under the old credential can no longer run on the new one after an in-place credential switch ([#4573](https://github.com/vtmocanu/uzi/pull/4573), [#4583](https://github.com/vtmocanu/uzi/pull/4583)).**
+  A plan-summary callback created before a switch now belongs to the credential that was current when it was created. If the switch replaces that credential, the stale callback does nothing instead of building and posting a summary with the new credential. Plan gates that run after the switch get a fresh callback and summarise normally.
+
+- **Malformed Codex reasoning and total-token regressions are refused conservatively ([#4580](https://github.com/vtmocanu/uzi/pull/4580), [#4586](https://github.com/vtmocanu/uzi/pull/4586)).**
+  A cumulative usage note that advances the cumulative magnitude while its reasoning or total tokens fall now leaves that model's cost unreported and keeps the proven tokens; the accountant can also attribute usage to model segments, but no production caller cuts a segment yet.
+
+- **Checked plans on non-issue runs no longer carry milestones ([#4555](https://github.com/vtmocanu/uzi/pull/4555), [#4564](https://github.com/vtmocanu/uzi/pull/4564)).**
+  When a plan cross-check runs on a run that is not an issue run (for example an MR rework, CI fix or prompt run), the server drops the milestone list the lead submits instead of refusing the plan. The checked plan is reviewed and stored with no milestones, so a stray or malformed list no longer sends an auto-approved run to the human gate. Issue runs keep their milestone validation. Malformed retries that conflict with a stored attempt retain the `400 candidate_invalid` response.
+
+- **Adding a worker size no longer overwrites a size another admin just added ([#4515](https://github.com/vtmocanu/uzi/pull/4515), [#4589](https://github.com/vtmocanu/uzi/pull/4589)).**
+  The add is refused as a name conflict, the form keeps your values and the list refreshes; editing a size is unchanged.
+
+- **CI repair guidance coordinates one fixer before branch work or merge ([#4615](https://github.com/vtmocanu/uzi/pull/4615)).**
+  The bundled CLI skill checks CI-fix and rework ownership and scheduled default-branch repairs, preserving held work during local takeover.
+
+- **A run whose data volume was remounted with a new device or inode now holds for its owner instead of failing ([#4627](https://github.com/vtmocanu/uzi/pull/4627), [#4637](https://github.com/vtmocanu/uzi/pull/4637)).**
+  Only the first claim attempt on a journal that is not blocked is held; execution stays refused and nothing is rebound, so export or recover the work (`uzi run recovery <run>`) rather than Resume. Owed and refusal retention refs found at a wrong target are no longer silently moved: the worker logs `retention ref target mismatch; ref left untouched`, keeps custody and leaves the run's owed inventory fail-closed until you export, recover or settle its holds.
+
+- **Models settings keep warning that a lost save may still finish ([#4639](https://github.com/vtmocanu/uzi/pull/4639), [#4642](https://github.com/vtmocanu/uzi/pull/4642)).**
+  After a save whose response was lost, a successful retry or Reload no longer hides the warning that the earlier request may still commit and replace the shown values.
+
+- **Claude Fable 5.2 estimated tails and side passes are priced ([#4625](https://github.com/vtmocanu/uzi/pull/4625), [#4640](https://github.com/vtmocanu/uzi/pull/4640)).**
+  The standard Anthropic price table gains a claude-fable-5-2 row, so interrupted Fable 5.2 sessions and API-equivalent summary and Now usage record an estimate instead of staying unpriced.
+
+- **`POST /api/v1/jobs` answers a provider-sourced owner with the typed refusal instead of a 500 ([#4541](https://github.com/vtmocanu/uzi/pull/4541), [#4543](https://github.com/vtmocanu/uzi/pull/4543)).**
+  When the account's Claude source is a model provider, which jobs do not support yet, the create now returns 409 `provider_lane_unsupported`, the same refusal other run-creation surfaces give, rather than a logged internal error; no job is created either way.
+
+- **Worker images ship native git-http-backend ([#4624](https://github.com/vtmocanu/uzi/pull/4624)).**
+  Both worker templates install Alpine's git-daemon subpackage, so smart-HTTP recovery-restore and forge-fake tests run on workers instead of failing for a missing backend.
+
+- **CI fixes and MR rework still stop when their target merges during an issue sync failure ([#4631](https://github.com/vtmocanu/uzi/pull/4631)).**
+  The poller checks the target directly even if the issue list could not be refreshed.
+
+- **A restored run no longer fails when the api permanently refuses its messages before the restore finishes ([#4644](https://github.com/vtmocanu/uzi/pull/4644), [#4648](https://github.com/vtmocanu/uzi/pull/4648)).**
+  During the independent restore of a retained run, including its owner hold for an unsupported predecessor, the worker now holds the run or stops it without failing it, keeps the predecessor's work and reaps nothing.
+
+- **A held or time-parked run no longer turns into a failed run when the api permanently refuses its last messages ([#4645](https://github.com/vtmocanu/uzi/pull/4645), [#4655](https://github.com/vtmocanu/uzi/pull/4655)).**
+  Once the server has confirmed a preflight, completion or phase-switch hold or a wall-clock park, a permanent message refusal during the flight's last drain keeps that hold or park: the worker reports no `failed` and starts no extra abort or reap.
+
+- **A hosted worker that is an in-flight roll's canary now finishes waking ([#4659](https://github.com/vtmocanu/uzi/pull/4659), [#4668](https://github.com/vtmocanu/uzi/pull/4668)).**
+  The controller writes the wake's op annotation without roll admission when nothing else about the Deployment changes, so the wake settles instead of timing out.
+
+- **A retained clone's inventory proof no longer fails a same-key successor ([#4632](https://github.com/vtmocanu/uzi/pull/4632), [#4643](https://github.com/vtmocanu/uzi/pull/4643)).**
+  The proof runs under the repository's bare lock with an in-memory same-key exclusion, and same-key seeds wait once, retry once, then stop for retry with custody kept. An unreadable process the worker can tie to another live attempt (such as the Codex supervisor) no longer blocks the proof.
+
+- **Custom Codex providers support current model slots and runtime admission ([#4626](https://github.com/vtmocanu/uzi/pull/4626)).**
+  GPT-6.2 Sol and Astra mappings round-trip through Settings and the CLI; provider health and wake admission require a single v3-capable worker, while reaping retains previously claimed workers and custody.
+
+- **Worker toolchain refreshes preserve their package resolution model ([#3311](https://github.com/vtmocanu/uzi/pull/3311), [#4653](https://github.com/vtmocanu/uzi/pull/4653)).**
+  Refresh in an isolated Devbox project, preserving explicit pins and rejecting manifest migrations or partial locks before publication.
+
+- **uzi-lander's merge guard retries a torn run-listing read instead of refusing, and the post-merge `--sha` watch reports scheduled and dispatched runs as advisory ([#4670](https://github.com/vtmocanu/uzi/pull/4670)).**
+  `merge.sh` re-reads a release-guard `total_count` mismatch up to 3 times before refusing; `watch-run-ci.sh --sha` reports schedule/workflow_dispatch runs in an ADVISORY block and gates on every other run, and gives no verdict on a listing that reaches its 51-row limit.
+
+- **A Claude credential switch after a permanent message failure in the restore window now holds the run on the switch fence ([#4652](https://github.com/vtmocanu/uzi/pull/4652), [#4666](https://github.com/vtmocanu/uzi/pull/4666)).**
+  On a worker that supports in-place credential switches, a Claude run whose restore predecessor is still guarded now holds on the switch fence, instead of a plain retained stop, when an op-fenced credential switch is pending after a permanent message failure. Codex runs are unchanged.
+
+- **Runs on a custom model provider are exempt from the vendor weekly usage reserve ([#4658](https://github.com/vtmocanu/uzi/pull/4658), [#4694](https://github.com/vtmocanu/uzi/pull/4694)).**
+  Provider-bound runs, judges and self-improve runs included, spend their own gateway key, so the vendor reserve does not hold or mark them and requests no new pause for them (a pending request is withdrawn, and a pause from one becomes eligible for release); runs explicitly bound to a vendor credential stay subject to it.
+
+- **The CLI run stream keeps reconnecting after a long api outage ([#4680](https://github.com/vtmocanu/uzi/pull/4680)).**
+  A reconcile tick no longer restarts the reconnect backoff, so a TUI run view redials and resumes live messages once the api is back.
+
+- **Codex cross-check Search now covers source files over 1 MiB ([#4683](https://github.com/vtmocanu/uzi/pull/4683), [#4687](https://github.com/vtmocanu/uzi/pull/4687)).**
+  Regular files are read in bounded 1 MiB chunks counted against the existing 16 MiB search byte total, stopping with a partial result at the budget; a file seen to change mid-scan is skipped.
+
+- **Overlapping secret occurrences are fully redacted ([#4688](https://github.com/vtmocanu/uzi/pull/4688), [#4690](https://github.com/vtmocanu/uzi/pull/4690)).**
+  The worker's text redactor now finds every eligible occurrence of a run-owned secret in the original text, overlapping and invisible-separated ones included, and replaces the union of those matches in one pass.
+
+- **The hosted-worker controller no longer stops reconciling the whole fleet when a worker advertises more than 64 protocol capabilities ([#4714](https://github.com/vtmocanu/uzi/pull/4714)).**
+  Each capability set in the controller poll now allows up to 256 names, and a shared limit plus a vocabulary test keep the api and controller from drifting apart again.
+
+- **A started run no longer fails when the api cannot read the forge during the claim-time guardrail check ([#4689](https://github.com/vtmocanu/uzi/pull/4689), [#4709](https://github.com/vtmocanu/uzi/pull/4709)).**
+  A transient forge read failure that is the only blocking finding now parks the run in `recovery_wait` as `forge_unreachable` instead of `guardrail_blocked`; never-started runs, auth failures and other findings still fail, and the claim still delivers no payload or credential.
+
+- **Enabling the extra CA no longer rolls a uid-split worker whose Secret lacks the Codex CA key ([#4702](https://github.com/vtmocanu/uzi/pull/4702), [#4707](https://github.com/vtmocanu/uzi/pull/4707)).**
+  The controller renders `UZI_CODEX_CA_FILE` only after confirming the worker's Secret holds the key; on upgrade a worker whose template already carries it drifts and, once its roll is admitted, drops it, and workers created with the extra CA before this release have no recorded evidence and lose the Codex CA until reprovisioned. The evidence survives a controller restart during a /data recycle that keeps the Deployment. A worker whose join token arrives after its /data claim exists now has that claim stamped by a confirmed patch right after its Secret is written, so it still gets the Codex CA on its next roll; a same-ID /data claim in another worker namespace no longer stalls or steers this worker's recycle, provisioning or placement.
+
+- **The scope-index migration guard names a recovery that works with shared providers in use ([#4710](https://github.com/vtmocanu/uzi/pull/4710), [#4727](https://github.com/vtmocanu/uzi/pull/4727)).**
+  The new message appears only while 00527, 00528 or users_codex_provider_scope is still pending, including a retry after a refusal; goose skips applied versions, so installs past them never see it, and an operator who saw the old message on an older image follows Scope-index recovery in ADR 4324.
+
+- **A finalize push that GitHub refuses with its `Internal Server Error` banner is retried on the publication schedule before the run fails or parks ([#4716](https://github.com/vtmocanu/uzi/pull/4716), [#4721](https://github.com/vtmocanu/uzi/pull/4721)).**
+  The exact observed shape, one `(Internal Server Error)` ref line plus the complete `remote:` banner, now takes the existing publication retry schedule; any other format keeps its previous classification.
+
+- **Board column moves keep retrying for up to 24 hours after a forge outage ([#4704](https://github.com/vtmocanu/uzi/pull/4704), [#4708](https://github.com/vtmocanu/uzi/pull/4708)).**
+  A failed board column move is now retried every 30 seconds for 30 minutes and then every 10 minutes (batch-limited, oldest first) until it has been pending for 24 hours, instead of giving up after 30 minutes; an older run's move is skipped when a newer run on the same issue already exists, and admin health's board.drift now separates moves still retrying from moves given up.
+
+- **Hosted worker wake no longer deadlocks with a duplicate-canary roll hold ([#4723](https://github.com/vtmocanu/uzi/pull/4723), [#4726](https://github.com/vtmocanu/uzi/pull/4726)).**
+  A waking current canary now settles its own wake through the metadata-only op write while the pool stays held; a claim mirror on its data claim still holds the wake, and a roll write in the pool refuses it for that tick.
+
+- **uzi refuses a YouTrack State field it cannot read instead of writing to it ([#4173](https://github.com/vtmocanu/uzi/pull/4173)).**
+  A State field missing from an issue, or not a plain State field, now answers 409 at link, on Map States and on a board move, and nothing is written.
+
+- **The issue tracker link control appears only where a link can succeed, and a project whose State field is run by a state machine is refused ([#4173](https://github.com/vtmocanu/uzi/pull/4173)).**
+  "Link to an issue tracker" shows for a never-enabled, unlinked repo only when the allowed base URLs are set or you have an issue tracker connection, so with nothing configured the Repos page looks as before. Linking checks the first page of the project's issues and refuses a State field run by a state-machine workflow; an existing link writes nothing and shows the reason on the States panel and on a card move (409), and a project with no issues yet is checked on its first State write.
+
+- **Flow analytics reports duplicate older-revision approvals as ambiguous ([#4751](https://github.com/vtmocanu/uzi/pull/4751), [#4754](https://github.com/vtmocanu/uzi/pull/4754)).**
+  A run whose only eligible approve_plan receipts are two or more on one older revision is now classified `ambiguous` (unless auto-approve is configured) instead of `historical_approval_only`, and is no longer counted in `disclosure.historical_approval_only`.
+
+- **Usage history copy timeouts are logged as outcome unknown ([#4755](https://github.com/vtmocanu/uzi/pull/4755), [#4756](https://github.com/vtmocanu/uzi/pull/4756)).**
+  A timed-out copy may still have been committed, so its warning no longer claims the sample was not recorded.
+
+- **Module data write checks read only the revision ([#4800](https://github.com/vtmocanu/uzi/pull/4800), [#4820](https://github.com/vtmocanu/uzi/pull/4820)).**
+  PUT/DELETE conflict and create-existence checks no longer fetch the stored JSON document; the module-data live-DB test teardown is bounded so a leaked lock or connection fails the test instead of stalling it; the API doc notes a 409 revision may differ from the one checked.
+
+- **A human revise after an in-place credential switch at a plan gate no longer stops a memory-guarded Claude run ([#4806](https://github.com/vtmocanu/uzi/pull/4806), [#4821](https://github.com/vtmocanu/uzi/pull/4821)).**
+  The parked worker-memory context is renewed when the switch applies at the gate, and a receipt refusal inside the revision's switch window now fails closed with the work kept instead of attempting a release; a clarification answered during a deferred switch is still refused under the switch stamp and stays open.
+
+- **Report the same process proof deadline detail throughout a scan ([#4828](https://github.com/vtmocanu/uzi/pull/4828), [#4832](https://github.com/vtmocanu/uzi/pull/4832)).**
+  The worker reports a consistent reason when a process scan reaches its deadline.
+
+- **Preserve conflict responses on PostgreSQL 18 ([#4824](https://github.com/vtmocanu/uzi/pull/4824)).**
+  Deleting a referenced run, egress profile, or model provider keeps returning the existing conflict response on both old and new PostgreSQL versions.
+
+- **The history retention pass now keeps a recoverable backlog draining after statement timeouts instead of oscillating ([#4788](https://github.com/vtmocanu/uzi/pull/4788), [#4818](https://github.com/vtmocanu/uzi/pull/4818)).**
+  After a timeout a table remembers the batch size that timed out and keeps deleting just below it, so a table that times out at a larger batch but succeeds at a smaller one keeps draining. It logs a warning when it can only delete full batches below the maximum, which can mean the table is falling behind. A backlog the database cannot delete at any batch size is not drained by this change.
+
+- **A stale analytics build failure no longer delays rebuilds or keeps admin all-time reads pending ([#4865](https://github.com/vtmocanu/uzi/pull/4865), [#4873](https://github.com/vtmocanu/uzi/pull/4873)).**
+  Failure writes are now fenced by a per-section publish revision, so a failure from an older attempt is skipped once another replica has published; during a rolling upgrade an old replica's publish does not advance (or may reset) the revision, so a stale failure can still slip through until the roll finishes, bounded by the 1 hour backoff cap.
+
+- **Admin Health no longer asks for prices on custom-provider Codex models ([#4856](https://github.com/vtmocanu/uzi/pull/4856), [#4859](https://github.com/vtmocanu/uzi/pull/4859)).**
+  The `pricing.codex` check now skips runs bound to a custom model provider, whose cost is never priced from the built-in table.
+
+- **A Codex cross-check records usage it observed before its claim expires or is cancelled ([#4842](https://github.com/vtmocanu/uzi/pull/4842), [#4857](https://github.com/vtmocanu/uzi/pull/4857)).**
+  The checker posts bounded cumulative usage checkpoints, so recorded usage is a lower bound; checkpoint delivery never changes the verdict, and the checker's own run page usage panel does not fold them.
+
+- **Analytics snapshot scheduler waits and retries correctly; pooled-session budget documented ([#4805](https://github.com/vtmocanu/uzi/pull/4805), [#4834](https://github.com/vtmocanu/uzi/pull/4834)).**
+  Waiting on a snapshot build no longer risks a panic when the next build starts, retries honour the latest delay any section asked for, and the configuration docs name every session held outside `DB_MAX_CONNS`.
+
+- **Usage folds retry a run cut short by a busy materializer, and keep selecting new runs meanwhile ([#4778](https://github.com/vtmocanu/uzi/pull/4778), [#4826](https://github.com/vtmocanu/uzi/pull/4826)).**
+  A single run whose fold never got the materializer (it was still waiting behind a kick when its lane ended), or got it with less than half its lane budget left and then ran out of time, is retried on subsequent ticks (subject to the per-tick retry allowance) instead of being dropped or skipped for ten minutes. A run that had at least half its budget and still timed out is skipped as before. Each lane now runs its query for new runs first, then its pending retries, so a retry that keeps being cut short no longer stops the lane from selecting new runs; when both are due the query gets a quarter of the lane and the retries keep the rest. Runs a lane had no time left to attempt come back as single-run retries on subsequent ticks, subject to the per-tick retry allowance (when the retry queue is already full they are dropped and found again once the lane's cursor wraps). When a capped query times out, that lane's next query turn runs uncapped and fresh-only (the retries keep their queue) and the turn after is capped again, so a query that needs more than that quarter but fits in the whole lane budget still gets to select new runs (a query slower than the whole lane, or than what the pass has left, still returns none); the cost is that if the stale lane's query is always slower than a whole lane, those uncapped turns are wasted and retry slots are planned on about half the ticks. A missing lane's uncapped full-budget failure still backs off, and the backoff suppresses only its query.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -284,7 +569,247 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **An issue tracker allowlist in the Helm chart and compose ([#4173](https://github.com/vtmocanu/uzi/pull/4173)).**
   The Helm value `issueTracker.allowedBaseURLs`, with the compose `ISSUE_TRACKER_ALLOWED_BASE_URLS` pass-through, is empty by default, https-only and never used for worker egress; behaviour is unchanged for forges.
 
+- **Workload labels and annotations for clusters with strict admission policies ([#4237](https://github.com/vtmocanu/uzi/pull/4237)).**
+  `workloadLabels` / `workloadAnnotations` add metadata to every uzi Deployment and StatefulSet, hosted worker Deployments included, on the object's own metadata, without changing worker pod templates or their spec hashes; the controller restarts to load the configuration.
+
+- **Worker startup records the outcome of every `.retire-*` retirement scratch parent its bounded root listing reaches ([#4143](https://github.com/vtmocanu/uzi/pull/4143), [#4267](https://github.com/vtmocanu/uzi/pull/4267)).**
+  Observation only: one total line per startup whenever the runner root is a directory that was listed (none when it is missing, a symlink, not a directory or unlistable); each parent is kept and nothing is deleted, chowned or moved; bytes are measured read-only within one 30 s startup budget. Disable with chart `workers.epochReclaim.retireScratchOutcomes: false`; reclaim stays open pending a durable parent binding.
+
+- **Admin health shows a dry run of hibernated-worker volume retirement ([#4208](https://github.com/vtmocanu/uzi/pull/4208), [#4351](https://github.com/vtmocanu/uzi/pull/4351)).**
+  A new instance-scoped `fleet.hibernation_retirement` check lists which long-hibernated hosted workers a later release could retire and which are blocked and why, from an inventory the worker reports before it hibernates on the Docker lane; nothing is deleted and no setting enables deletion, and a worker with nothing blocking it is only ever "would retire only after M2 verifies" the actual PV reclaim policy and pod exclusion. Workers with the pressure-only builder prune enabled report an incomplete inventory because daemon-side settlement is unproven; pressure cleanup keeps its existing behavior. Transient heartbeat errors preserve writer exclusion, and reports of lost exclusion retry until acknowledged.
+
+- **The Agents page and the new Overview show how many agents ride your runs ([#4335](https://github.com/vtmocanu/uzi/pull/4335), [#4340](https://github.com/vtmocanu/uzi/pull/4340)).**
+  The Agents page gains a summary line (total, in your runs, per scope, and global defaults for admins), and the Overview preview header gains an Agents chip with a per-scope popover for every user.
+
+- **TUI run states show completion and cross-check progress ([#4345](https://github.com/vtmocanu/uzi/pull/4345), [#4353](https://github.com/vtmocanu/uzi/pull/4353)).**
+  The floor and run detail now distinguish checking, reworking, blocked completion, and live or gated cross-checks.
+
+- **Choose a run's model and reasoning effort when you start it ([#3250](https://github.com/vtmocanu/uzi/pull/3250), [#4347](https://github.com/vtmocanu/uzi/pull/4347)).**
+  `uzi run create --model <id> --effort <level>` (or `model` / `effort` on the create-run API) freezes the choice on the run, beating your Settings defaults; a model the run's harness cannot serve is refused with 422 `model_incompatible_with_harness`, a later unhonorable choice holds the run as `run_override_unavailable` instead of substituting another model, and choosing a model opts that run out of the automatic harness choice (effort alone does not). On the web, **Options** beside one-click **Start run** (board card and issue page) opens a Run options dialog for the harness, Anthropic token, model and effort of that one run; Start run itself still sends today's request.
+
+- **Admins can read other users' run debug data from the CLI behind an opt-in flag ([#4198](https://github.com/vtmocanu/uzi/pull/4198), [#4280](https://github.com/vtmocanu/uzi/pull/4280)).**
+  With `UZI_ADMIN_RUN_DEBUG` (chart `api.adminRunDebug.enabled`, off by default) a live admin's `admin_ro` `uza_` token reads a foreign run's inputs, archive metadata and fetches, `run recovery --user` and `<run-id>` holds, and `admin runs --all` (max 500, `truncated` flag); every such read is audited, writes, downloads and `run export` stay owner-only, and `run recovery <run-id> --json` on another user's run (an admin debug read) may end with an `unattached` captures element; owner output is unchanged.
+
+- **API groundwork for terminal-ref preservation, inactive ([#4007](https://github.com/vtmocanu/uzi/pull/4007), [#4277](https://github.com/vtmocanu/uzi/pull/4277)).**
+  Adds the tables, push-broker entry points, worker route, sweep and completed-release gate for `refs/uzi-terminal/<run-id>`, but no shipped worker advertises the capability, so no ref is created and retirement is disabled until later slices.
+
+- **`uzi run set-token` now switches a live Claude run's token without restarting its claim ([#4201](https://github.com/vtmocanu/uzi/pull/4201), [#4298](https://github.com/vtmocanu/uzi/pull/4298)).**
+  On a worker and api that both support in-place switching, the run keeps its worker, claim and working directory and the agent restarts on the new token, resuming the same session where the provider allows and otherwise starting a fresh session in the same directory with a notice; if the switch cannot be confirmed the run pauses for you and Resume re-reads the token from the run's current choice, and older workers keep the release-and-reclaim path.
+
+- **The new Overview shows admins a Repos chip after the People chip ([#4334](https://github.com/vtmocanu/uzi/pull/4334), [#4339](https://github.com/vtmocanu/uzi/pull/4339)).**
+  It reads "N repos active of M" and opens a popover listing active repos, repos run within 7 days and an idle summary, backed by a new admin read of every enabled or active repo.
+
+- **Admins can hibernate and wake idle hosted workers ([#4205](https://github.com/vtmocanu/uzi/pull/4205), [#4260](https://github.com/vtmocanu/uzi/pull/4260)).**
+  Hibernating scales the worker's Deployment to 0 and keeps its row, join-token Secret and volumes; it is off by default behind `worker_hibernation_enabled`, an admin can wake a worker, disabling the setting wakes all, and a queued run no awake worker can claim wakes one capable hibernated worker of its owner (one wake per run, no ephemeral worker for it meanwhile, up to 15 minutes); downgrading needs the setting off, all workers awake, then the api stopped and migrations 00441, 00440, 00439 and 00438 rolled back before an older api starts (the rollback of 00438 refuses while any worker is not awake; 00439 drops its transient wake records). A worker that a queued run just woke cannot be hibernated again until that run leaves the queue. A run waiting for a waking worker shows its owner "your worker is waking from hibernation", and a new instance-scoped `fleet.hibernation_wake` Admin health check warns when a wake failed or is unconfirmed after 15 minutes.
+
+- **Hibernating a Docker worker prunes its rebuildable DinD cache first ([#4206](https://github.com/vtmocanu/uzi/pull/4206), [#4336](https://github.com/vtmocanu/uzi/pull/4336)).**
+  Only dangling images and build cache are removed after an api-confirmed start; an unknown settlement keeps claims fenced until the same attempt reports or its pod is seen stopped.
+
+- **Hosted workers can trust an extra CA bundle ([#4236](https://github.com/vtmocanu/uzi/pull/4236)).**
+  The chart's `workers.extraCA` (inline PEM or an existing ConfigMap) is appended after the api's CA in each worker's Secret, so the worker and, without `workers.uidSplit`, the Claude Code CLI can reach a private-CA LLM gateway or self-hosted forge API over HTTPS. Workers also trust it for their own connection to the api. Under `workers.uidSplit` the CLI does not get it (isolated-lane workers excepted: they never take the split), and it does not change git's or the toolchain's trust, so `git clone` from a private-CA forge still fails.
+
+- **The command menu finds tabs, sections, named things and doc headings ([#4373](https://github.com/vtmocanu/uzi/pull/4373), [#4375](https://github.com/vtmocanu/uzi/pull/4375)).**
+  Typing now also finds Settings and Admin tabs and Admin Settings sections, agents, schedules, workers, skills, recent runs by number or title, and docs by title or heading; schedule, worker and skill links reveal the item on its page.
+
+- **Run health shows when a secret-scan finding withholds checkpoint publication ([#4257](https://github.com/vtmocanu/uzi/pull/4257), [#4364](https://github.com/vtmocanu/uzi/pull/4364)).**
+  The CLI, TUI and web flag the run with a fixed owner hint until a later admitted and accepted checkpoint publication clears it (a trusted finding that arrives after that publication's admission keeps it up).
+
+- **Worker-side groundwork for preserving a finished run's terminal work is in place but switched off ([#4007](https://github.com/vtmocanu/uzi/pull/4007), [#4354](https://github.com/vtmocanu/uzi/pull/4354)).**
+  The worker code sits behind a compile-time-off gate and advertises no capability, so there is no behaviour change for users yet.
+
+- **Admins can turn on automatic hibernation of idle hosted workers ([#4207](https://github.com/vtmocanu/uzi/pull/4207), [#4363](https://github.com/vtmocanu/uzi/pull/4363)).**
+  Off by default behind `worker_hibernation_auto` (effective only with `worker_hibernation_enabled`); a persistent hosted worker with no run activity of any kind for `worker_hibernation_idle_after` (default 14 days) is hibernated, at most 10 per minute, and every completed wake restarts the idle clock; refusals are recorded and a controller refusal pauses retries for 1 hour; enable it only after the #4206 cache cleanup and its worker support are deployed; a new instance-scoped `fleet.hibernation` Admin health check names blocked idle workers and long-parked runs; downgrading needs `worker_hibernation_auto` off, then the three #4207 migrations rolled back before an older api starts; they add worker columns, two CHECK constraints (validated in the next migration), a backfill of the wake anchor and two runs indexes, and rolling them back drops the recorded refusal markers and wake anchors. Automatic mode is rechecked for each locked candidate; an off or unreadable result prevents admission.
+
+- **Admins can see why an idle hosted worker is not hibernating and what the controller holds for a roll ([#4385](https://github.com/vtmocanu/uzi/pull/4385), [#4394](https://github.com/vtmocanu/uzi/pull/4394)).**
+  `fleet.hibernation` names the controller's refusal, worker JSON carries `hibernation_blocked_reason`, `hibernation_blocked_since` and `hibernation_blocked_at` (the last recorded blocker, not cleared when the worker returns to work) and a display-only `roll_marker` for hosted workers, and the CLI and admin health card print them; the controller stays the authority.
+
+- **The chart's Gateway API HTTPRoute can give input-file uploads a longer gateway timeout ([#4401](https://github.com/vtmocanu/uzi/pull/4401), [#4403](https://github.com/vtmocanu/uzi/pull/4403)).**
+  Set `web.httpRoute.timeouts` (recommended `request` and `backendRequest` of 300s) on a gateway that supports HTTPRoute timeouts to add an `/api/v1/files` rule carrying them; empty, the route renders as before.
+
+- **Admin → Workers page with editable ephemeral worker cap, default size and lease ([#4212](https://github.com/vtmocanu/uzi/pull/4212), [#4421](https://github.com/vtmocanu/uzi/pull/4421)).**
+  The worker controls moved from Admin → Instance to Admin → Workers, and the ephemeral per-user cap, ephemeral default size, ephemeral lease and the persistent provision form's default size are now admin settings that apply without a restart; a non-empty `UZI_EPHEMERAL_MAX_PER_USER`, `UZI_EPHEMERAL_DEFAULT_SIZE` or `UZI_EPHEMERAL_LEASE` still wins and locks the field (a cap of `0` in the environment still means `2`), lowering the cap evicts no worker, and on upgrade the chart values `workers.ephemeralLease` and `workers.ephemeralDefaultSize` are unset by default so installs that set them keep them locked while others get editable fields with the same `2h` and `m`; setting `UZI_EPHEMERAL_LEASE` in `api.config` or `api.secretEnv` now fails the chart render, so set it through `workers.ephemeralLease`.
+
+- **Admins can keep one idle worker warm and sleep the rest of an owner's interchangeable workers sooner ([#4395](https://github.com/vtmocanu/uzi/pull/4395), [#4430](https://github.com/vtmocanu/uzi/pull/4430)).**
+  The new `worker_hibernation_surplus` setting is off by default and only applies while automatic hibernation is on; surplus workers sleep after `worker_hibernation_surplus_idle_after` (default 2h); a surplus sleep runs the same cache cleanup as any hibernation. When a pool has no warm worker and its owner is active, the api wakes one automatically hibernated member (reason "automatic: warm reserve"), and a pooled worker's long idle clock runs from the owner's latest run activity rather than its own; warm and system wakes do not extend it.
+
+- **Per-repo secrets and variables for runs ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4441](https://github.com/vtmocanu/uzi/pull/4441)).**
+  Define named secret or plain variables on a repo in the web UI and list them with `uzi repo env list`.
+
+- **Hosted workers can move to a new node pool one at a time with `workers.newPlacement` ([#4451](https://github.com/vtmocanu/uzi/pull/4451), [#4452](https://github.com/vtmocanu/uzi/pull/4452)).**
+  An opt-in second placement applies only to workers whose volumes all carry the controller's create-time `uzi.dev/placement: new` annotation, and its fields replace the global placement; the move itself is a manual per-worker procedure that deletes the worker's volumes (see Hosted workers).
+
+- **A repo created after this release can be linked to a YouTrack project and eligibility tag, and tagged issues start runs ([#4173](https://github.com/vtmocanu/uzi/pull/4173), [#4431](https://github.com/vtmocanu/uzi/pull/4431)).**
+  The link is made through the API before the repo's first enable, once the operator allows the YouTrack base URL (web and CLI screens come later); tagged issues sync onto the board with their YouTrack key (`ABC-12`), and comments and issue text by accounts other than the connection's own are withheld or need approval; issue writes on a linked repo come in a later release. Roll out the API before the workers: a worker needs `issue_key_v1` to claim a linked run. Forge health on a linked repo follows the code host, and issue tracker sync has its own `issue_tracker.sync` admin health check; enabling a repo does not race a link into forge label writes; a removed and re-listed repo keeps its issue source: it cannot be linked or flipped, and a re-listed repo that was linked reads no issues and starts no runs (issue detail, labels and board order are refused for a never-enabled repo too); autopilot runs on a linked repo are not auto-approved for an unmapped issue tracker author; over-long issue tracker ids are a 400; unusable tag names are not listed.
+
+- **Starting a run now shows what it would use ([#3261](https://github.com/vtmocanu/uzi/pull/3261), [#4513](https://github.com/vtmocanu/uzi/pull/4513)).**
+  A read-only "If started now" preview on board cards, the issue page, the Run options dialog and chat start cards shows the predicted harness, model, effort and token with sources; it is a prediction, since model and effort left on Default are resolved when a worker picks the run up, and it never disables Start.
+
+- **`uzi settings set` and `uzi settings reset` change your model and effort defaults, and `uzi agent-template` edits your template model pins, from the CLI ([#3264](https://github.com/vtmocanu/uzi/pull/3264), [#4533](https://github.com/vtmocanu/uzi/pull/4533)).**
+  Covers worker model, effort, judge model, summary model (each with `--harness claude|codex`), judge-runs-on and the Plan and Code cross-check model and effort pins (`set|reset cross-check --stage plan|code --harness ...`) over `PUT /api/me/model-settings`, which accepts a CLI token; `reset` follows the upstream default, `effort runtime` is the distinct Runtime default, and the generic settings write and consent switches stay cookie-only. `uzi agent-template list|show|set|reset` reads and edits the Claude and Codex pins of your own templates only; builtin and global templates stay admin edits in the web UI.
+
+- **Opt-in animated sidebar icons in Settings > Appearance ([#4510](https://github.com/vtmocanu/uzi/pull/4510), [#4532](https://github.com/vtmocanu/uzi/pull/4532)).**
+  A new Sidebar icon animations toggle, off by default, plays a small one-shot animation on sidebar icons on hover, focus and click, and respects reduced motion.
+
+- **Custom Anthropic-compatible model providers can be defined, tested and selected, but runs through them are blocked for now ([#4320](https://github.com/vtmocanu/uzi/pull/4320), [#4464](https://github.com/vtmocanu/uzi/pull/4464)).**
+  Users define a provider (a named endpoint with its own key and model map) at a base URL the operator allowed with `UZI_PROVIDER_ALLOWED_BASE_URLS`, manage it from a Custom providers card in Settings and `uzi provider list|create|edit|test|retire`, check it with a Test probe, and can select it as the Claude source from Settings (Use as Claude source), `uzi provider use <name|id>|--none` or `PUT /api/me/providers/claude-source`; a run bound to a provider keeps the destination frozen at creation and, once activation lands, parks rather than falling back to an Anthropic token when it is revoked, waits out a gateway rate limit on a 1, 5, 15 minute schedule, and reports usage and cost as unknown. Activation is blocked because the pinned Claude CLI follows a gateway 307 redirect (characterized offline), so workers do not advertise `claude_provider_v1` and a provider run stays queued as "no worker that supports model providers is online" until a loopback relay lands in a separate change; Settings notes that provider runs wait in the queue until workers support providers. A gateway behind a private CA is trusted by the Test probe through `workers.extraCA`, which the chart now also mounts into the api pod (an inline `workers.extraCA.pem` change rolls the pod, and the api refuses to boot on an unparseable bundle); roll back an api image only after pausing or cancelling queued provider runs. Provider Test probes refuse concurrent destination or key changes before sending credentials.
+
+- **Custom Codex provider compatibility can be characterized offline ([#4321](https://github.com/vtmocanu/uzi/pull/4321)).**
+  A standalone pinned-runtime fixture records authentication, transport, callback authority, cancellation and resume behavior to guide provider support.
+
+- **Admins define hosted worker sizes on Admin → Workers ([#4213](https://github.com/vtmocanu/uzi/pull/4213), [#4501](https://github.com/vtmocanu/uzi/pull/4501)).**
+  Admins can edit and reset the shipped sizes and add or remove their own (the table holds at most 16 sizes in total, the four shipped ones included); chart limit-range ceilings refuse oversize values, refusals show in Admin health, and `uzi worker list` and `uzi worker get` gain a SIZE column.
+
+- **The schedule modal previews what a fired schedule would use ([#3260](https://github.com/vtmocanu/uzi/pull/3260), [#4537](https://github.com/vtmocanu/uzi/pull/4537)).**
+  A live "If fired and claimed now" block shows the harness, model, effort and credential kind with the server's source and timing, plus subagent behavior, and own-schedule chips with no model pin append the predicted model; the preview never blocks Save, and a draft carries no timing so a new one-time schedule previews without the pre-fire hold.
+
+- **Owners can explicitly switch an eligible live Codex run's credential in place ([#4202](https://github.com/vtmocanu/uzi/pull/4202), [#4474](https://github.com/vtmocanu/uzi/pull/4474)).**
+  Choose a Codex subscription or OpenAI API-key label while keeping the worker and worktree; uncertain switches pause safely, and real cross-account conversation resume remains unproven pending owner acceptance with two accounts.
+
+- **Custom provider runs are activated for every install, with the Claude CLI redirect risk accepted ([#4505](https://github.com/vtmocanu/uzi/pull/4505), [#4551](https://github.com/vtmocanu/uzi/pull/4551)).**
+  Workers now advertise `claude_provider_v1` by default (no switch), so a run bound to a custom provider starts instead of queueing; the loopback relay that would stop redirects ([#4496](https://github.com/vtmocanu/uzi/pull/4496)) is parked. The pinned Claude CLI follows gateway redirects, so a gateway that answers with one can make the CLI re-send the key to another path on the same host under both auth styles and the request body (prompts, plus code and tool output the agent read) to any Location host, and with `x_api_key` auth the key goes cross-host too, while Bearer drops Authorization cross-origin. The operator allowlist (`UZI_PROVIDER_ALLOWED_BASE_URLS`) is the only control on where provider traffic starts, so allowlist only gateways you trust not to redirect and prefer Bearer auth. The worker redacts the provider key and its encoded forms from model, review and summary output, run and chat text, PR descriptions and other forge text, and blocks any forge upload (branch push, checkpoints, held publication) whose objects carry it, keeping the work local (`push_secret_blocked`); recovery-bundle uploads to the uzi API custody archive are not scanned, and a provider run whose new objects exceed the scan caps has checkpoints withheld and its final push refused. Rollout: the release helper bumps the chart's worker image pin, but operator image overrides and Compose or separately run workers must be updated by their operator; an old worker never claims a provider run, which stays queued with "no worker that supports model providers is online", and an old ephemeral worker bound to one is reaped and re-provisioned, with churn that is not bounded while an old image override remains. See ADR-4320 and docs/providers.md.
+
+- **Agent templates can pin a reasoning effort per harness ([#3258](https://github.com/vtmocanu/uzi/pull/3258), [#4595](https://github.com/vtmocanu/uzi/pull/4595)).**
+  Each template now has an optional Claude effort and Codex effort (low, medium, high, xhigh or max), set in the template editor or with `uzi agent-template set --effort`; an agent source can set the Claude effort. A pinned subagent runs at its own effort and an unpinned one follows the run; the lead template's effort applies when you have no default effort for that harness. Repo agents can declare `effort:` in `.claude/agents` Markdown or `model_reasoning_effort` in `.codex/agents` TOML, and an invalid value is ignored with a run-feed note. Older workers run subagents at the run's effort, and the run feed says so when a pin was withheld.
+
+- **Claude runs can plan on a separate model and effort, then implement on the run's own ([#3252](https://github.com/vtmocanu/uzi/pull/3252)).**
+  Lead turns before plan approval use an optional planning pair (set with `PUT /api/me/settings`; no CLI setter yet), and the run switches in the same session after approval, held as `phase_switch_unavailable` if the worker cannot verify the switch, with only `claude_phase_models_v1` workers claiming such runs and Codex unchanged.
+
+- **Run defaults has a Planning card for the Claude planning model and effort ([#3252](https://github.com/vtmocanu/uzi/pull/3252)).**
+  The card sets the optional planning pair that applies until a plan is approved, saves only the fields you changed, and shows the run page Resume and Cancel panel for a held planning switch.
+
+- **Operator docs on database connection memory and an opt-in pool memory measurement harness ([#4591](https://github.com/vtmocanu/uzi/pull/4591), [#4593](https://github.com/vtmocanu/uzi/pull/4593)).**
+  No runtime default changed (the api keeps pgx's 512-statement cache); the synthetic measurement in ADR-4591 was inconclusive, and the docs describe the `DATABASE_URL` overrides and a sizing estimate.
+
+- **Codex runs can plan with a separate model and effort ([#3253](https://github.com/vtmocanu/uzi/pull/3253), [#4599](https://github.com/vtmocanu/uzi/pull/4599)).**
+  Save per-harness planning defaults together; implementation resumes the same conversation, verifies its model before starting, and attributes usage to each phase's model.
+
+- **Admins can read another user's held publications and filter the debug run listing by status ([#4614](https://github.com/vtmocanu/uzi/pull/4614), [#4620](https://github.com/vtmocanu/uzi/pull/4620)).**
+  `uzi run held <id>` joins the flag-gated, audited admin run debug reads (`UZI_ADMIN_RUN_DEBUG`, `uza_` token), and `uzi admin runs --all` gains `--status s[,s]` and `--user <email>`; held expiry stays owner-only.
+
+- **A repo linked to YouTrack now moves cards, creates issues and writes comments in YouTrack ([#4173](https://github.com/vtmocanu/uzi/pull/4173), [#4477](https://github.com/vtmocanu/uzi/pull/4477)).**
+  Board moves write the issue's State through a per-repo column-to-State mapping set at `GET`/`PUT /api/repos/{id}/issue-tracker-link/states` (no UI yet); close never lands on a won't-fix State, a column move refuses an issue YouTrack already shows as resolved (only an explicit reopen from the Closed lane moves it; a drag to Closed still closes it), issues uzi creates carry the eligibility tag where a forge issue would carry the uzi label, and removing that tag is still refused, and a finding, self-improve or proposal label that has the same name as the eligibility tag, or a finding label that is also the autopilot label, is refused instead of filing an eligible or unmarked issue. There is no close-on-merge, and the web and CLI settings, docs and the live YouTrack pass are still pending.
+
+- **Early weekly-limit warning with a per-user margin ([#4123](https://github.com/vtmocanu/uzi/pull/4123)).**
+  Runs on an Anthropic token or Codex account that is near or at its effective weekly limit now show a warning with the reason and fix on the run page, the Overview decision card, `uzi run get` and the TUI; the margin (default 15 points, 0 turns it off) is set in Run defaults or with `uzi settings warning-margin`.
+
+- **User-owned Responses-compatible providers run on the Codex engine ([#4323](https://github.com/vtmocanu/uzi/pull/4323), [#4638](https://github.com/vtmocanu/uzi/pull/4638)).**
+  Create, test and select a `codex`/`openai_responses` provider (Bearer key, operator-allowlisted exact base URL) with `uzi provider use`; Codex runs then use only that frozen gateway and key with no vendor fallback. Codex judge and plan/code cross-check refuse for such owners until #4574, the pinned runtime follows redirects and does not bound response size, and deploy the API before workers (`codex_provider_v1`).
+
+- **Automatic CI fixes can be turned off for one run's branch ([#4617](https://github.com/vtmocanu/uzi/pull/4617), [#4647](https://github.com/vtmocanu/uzi/pull/4647)).**
+  `uzi run ci-autofix <run-id> --enabled=false`, the run page checkbox or `PUT /api/runs/{id}/ci-autofix` sets a per-run override (or `--clear` to follow your account default); the branch's newest run with an MR decides and every new CI fix copies its value, the automatic path re-checks it before starting a fix, and the admin switch still wins.
+
+- **`uzi admin run-writers` finds active ci_fix and mr_rework writers across owners ([#4618](https://github.com/vtmocanu/uzi/pull/4618), [#4621](https://github.com/vtmocanu/uzi/pull/4621)).**
+  The read-only admin lookup needs the admin run debug flag and an `admin_ro` token, and exits non-zero when the answer is incomplete.
+
+- **Choose the task-review model and effort per harness ([#1570](https://github.com/vtmocanu/uzi/pull/1570)).**
+  Set them under Settings, Run defaults, Task review, or with `uzi settings set task-review-model|task-review-effort --harness claude|codex <value>`; effort takes low, medium, high, xhigh, max or runtime (Runtime default), reset follows your worker effort, and a worker older than this release runs the built-in review and notes `task_review_settings_omitted` in the run feed.
+
+- **Slack warning before the weekly limit ([#4123](https://github.com/vtmocanu/uzi/pull/4123)).**
+  Owners with a linked Slack account get one best-effort DM per credential per observed weekly period when a token or Codex account with active runs nears its effective weekly limit, listing the affected runs with the reason and fix.
+
+- **Weekly-limit park explanations ([#4123](https://github.com/vtmocanu/uzi/pull/4123)).**
+  A run parked on its 7-day usage limit or paused by the weekly reserve now says why uzi did not move it to another credential, what will happen next, and the copyable command to change it, on the run page, `uzi run get`, the TUI and the Slack park message.
+
+- **Admins can share a Claude provider definition that every user uses with their own key ([#4324](https://github.com/vtmocanu/uzi/pull/4324), [#4656](https://github.com/vtmocanu/uzi/pull/4656)).**
+  Each user attaches, tests and selects their own key, so the admin never holds it; the URL and auth style are fixed at creation, the Claude engine only, and the redirect risk accepted for custom providers applies.
+
+- **Runtime web modules ([#4686](https://github.com/vtmocanu/uzi/pull/4686), [#4697](https://github.com/vtmocanu/uzi/pull/4697)).**
+  The web app can load operator-configured pages at runtime from /modules.json, with their own nav entries and a per-page error card, without rebuilding the web image. Operators enable modules with the Helm chart's `web.modules[]` (needs `web.nginx.resolver`) or the compose generator and override; see docs/web-modules.md.
+
+- **Owners can resume a held run on a separate hosted worker from saved evidence ([#4628](https://github.com/vtmocanu/uzi/pull/4628), [#4679](https://github.com/vtmocanu/uzi/pull/4679)).**
+  `uzi run fresh-resume` (and the web run page) seeds a different persistent hosted worker from a recovery capture or the checkpoint ref after showing the cutoff; the original worker's source and custody are kept and a healthy seeded run counts one extra custody admission unit. Off unless `UZI_FRESH_RESUME` is set on every replica; roll the binary back only with no pending or claimed transfer. If the destination clone key still has a retained inventory exclusion, the seed refuses before writing anything, waits once, retries once, and otherwise gives the transfer back and stops without failing the run.
+
+- **A Claude judge runs on the owner's model provider ([#4322](https://github.com/vtmocanu/uzi/pull/4322), [#4678](https://github.com/vtmocanu/uzi/pull/4678)).**
+  The provider is frozen when the judge is created, with no vendor fallback (an owner who pinned an Anthropic token gets a vendor judge instead); it needs workers advertising claude_provider_judge_v1, fails instead of parking on revocation or a gateway limit, and sends judged traces to the gateway.
+
+- **Admins can share Codex provider definitions, not only Claude ones ([#4633](https://github.com/vtmocanu/uzi/pull/4633), [#4705](https://github.com/vtmocanu/uzi/pull/4705)).**
+  Each recipient attaches their own key and selects it as their Codex source; the base URL receives every recipient's key, and an older API image on the new schema can no longer clear a Codex source back to the vendor credential.
+
+- **Capacity analytics API reports average concurrent runs, usage-wait share and current provider gauges ([#4731](https://github.com/vtmocanu/uzi/pull/4731), [#4736](https://github.com/vtmocanu/uzi/pull/4736)).**
+  `GET /api/analytics/capacity` and `GET /api/admin/analytics/capacity` (API only, see `docs/usage-analytics.md`) estimate occupancy from retained run intervals as an elapsed envelope that includes waits, with no slot denominator, and refuse admin all-users `window=all` like Spend; a gauge timeout fails the request with 503 and the admin vault observation never waits, reporting `vault_status_unavailable` instead.
+
+- **Reliability analytics API for run outcomes and failure causes ([#4685](https://github.com/vtmocanu/uzi/pull/4685), [#4734](https://github.com/vtmocanu/uzi/pull/4734)).**
+  `GET /api/analytics/reliability` (and the admin variant) returns outcome counts, failure causes, a rolling failure rate and a ranked breakdown for delivery runs by creation time; it is API only, and a supporting-only `kind` filter answers `applicable: false`, while admin all-users `window=all` is a 400 as for Spend. See docs/usage-analytics.md.
+
+- **Runs receive their repo's variables as environment variables ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4594](https://github.com/vtmocanu/uzi/pull/4594)).**
+  Lead-agent runs on both harnesses get the enabled variables in every command at the lowest precedence, with secret values redacted from output (raw, JSON, HTML-safe, percent and base64 forms, and every line of a multi-line value of 8 or more characters except exact standard PEM BEGIN/END markers and lines of only ASCII spaces and tabs, so structural lines of a secret file are masked too, and the plan-turn changed-file list, capability evidence paths and proposal repo fields); redaction is bounded by a step-counted work budget, and a string or log record that passes it is withheld whole as a fixed marker, the preserved-patch check reports every form present so the patch is withheld; every publish is searched for the values (a run holding a multi-line secret gets no preserved patch, `multi_line_secret`, and its work stays recoverable through `uzi run held` or `uzi run export`), file paths of outgoing commits included, failing closed (a path scan that cannot finish is `path_scan_incomplete`, and the publish is withheld or the push blocked); saving a secret that would push the repo's secret value bytes past 116,959 (the bound counts the logger's JSON-escaped copies) is refused with 409 `env_forms_budget` (a repo already above it can shrink but not grow), a claim whose secret forms still pass the form cap fails before any work as `run_env_forms_over_budget`, `AWS_ENDPOINT_URL` and every `AWS_ENDPOINT_URL_` per-service name (such as `AWS_ENDPOINT_URL_S3`) are refused, and the feature needs a worker that reports `run_env_v1`, which a worker does only when it runs as two users (the protected uid split), so a lead-agent run whose repo has an enabled variable is not claimed by an older worker or a single-user worker and waits for a two-user worker.
+
+- **Scoped usage analytics API with filter options and Spend ([#4684](https://github.com/vtmocanu/uzi/pull/4684), [#4698](https://github.com/vtmocanu/uzi/pull/4698)).**
+  Owner routes `/api/analytics/{options,spend}` and admin routes `/api/admin/analytics/{options,spend}` return calendar-bucketed spend, ranked splits, cost per completed run and per merged PR, and per-run cost disclosure; API only, and an admin all-users Spend `window=all` request answers 400 (all-time remains for owner and single-user admin scopes).
+
+- **Codex judges run on the owner's Codex model provider ([#4574](https://github.com/vtmocanu/uzi/pull/4574), [#4711](https://github.com/vtmocanu/uzi/pull/4711)).**
+  A Codex judge for an owner whose Codex source is a provider now runs on it with no vendor fallback, needs the new worker capability `codex_provider_judge_v1` (finish the API and worker rollout first), and fails with no review on a gateway 429/529; cross-check on Codex providers stays refused.
+
+- **uzi now records pull request merge and close history ([#4691](https://github.com/vtmocanu/uzi/pull/4691), [#4699](https://github.com/vtmocanu/uzi/pull/4699)).**
+  The MR-state watcher writes a per-PR head and append-only events with the forge's merge/close time kept apart from observation time, in the same statement as `runs.mr_state`; nothing reads it yet, there is no expiry, and coverage limits are in `docs/pr-history.md`.
+
+- **Accepted Anthropic token and Codex account rate-limit readings are now kept as a five-minute history ([#4692](https://github.com/vtmocanu/uzi/pull/4692), [#4703](https://github.com/vtmocanu/uzi/pull/4703)).**
+  Each accepted poll, and each successful Anthropic token test, copies its reading into two new tables, best effort and under a 250 ms deadline; a missing bucket means no accepted copy, never zero use, and nothing deletes rows unless the owner's user row is deleted. Nothing reads the history yet, and rolling the migration back drops it.
+
+- **Owners and admins can read scoped run Flow diagnostics over the API ([#4729](https://github.com/vtmocanu/uzi/pull/4729), [#4745](https://github.com/vtmocanu/uzi/pull/4745)).**
+  `GET /api/analytics/flow` and `GET /api/admin/analytics/flow` return live waits, activity, approximate first-start and plan-response timing, the delivery funnel, approval classification and issue elapsed time, each with its own time basis; approval is proven only by a unique applied current-revision receipt, and admin all-users `window=all` is refused as for Spend.
+
+- **Owner and admin Quality analytics API ([#4730](https://github.com/vtmocanu/uzi/pull/4730), [#4743](https://github.com/vtmocanu/uzi/pull/4743)).**
+  Read-only `GET /api/analytics/quality` and `/api/admin/analytics/quality` report retained rework per merged PR, CI-fix outcomes, plan and code cross-check results and judge review coverage from one snapshot; judge coverage is the retained latest review with non-historical eligibility, and admin all-users `window=all` is refused like Spend.
+
+- **Spend top runs identify the work ([#4776](https://github.com/vtmocanu/uzi/pull/4776), [#4781](https://github.com/vtmocanu/uzi/pull/4781)).**
+  Each `top_runs` entry now carries `issue_iid`, the stored run title `issue_title` and `mr_iid`, masked like the repo path: all null for an inaccessible repo, the title only for a repo-less run.
+
+- **Worker capacity samples are recorded, at most one per worker per five-minute bucket ([#4693](https://github.com/vtmocanu/uzi/pull/4693), [#4706](https://github.com/vtmocanu/uzi/pull/4706)).**
+  Each worker gets at most one sample per five-minute bucket (caps, freshness and, when attributable to the owner, active-run counts), kept until its owner is deleted; nothing reads them yet.
+
+- **Admins can stage and verify an organization-funded Claude provider key ([#4540](https://github.com/vtmocanu/uzi/pull/4540), [#4783](https://github.com/vtmocanu/uzi/pull/4783)).**
+  A new `operator_key` shared definition holds one key sealed with `UZI_SECRET_KEY`, set and tested from Admin, Shared providers; no user or run can reach it yet, so recipient grants are not yet available, and rotating `UZI_SECRET_KEY` requires setting the key again.
+
+- **Runtime module nav icons animate, and modules can pick a line-chart icon ([#4777](https://github.com/vtmocanu/uzi/pull/4777), [#4782](https://github.com/vtmocanu/uzi/pull/4782)).**
+  With sidebar motion on, a module nav entry plays a motion for its icon on click or Enter like the built-in entries, and the module icon vocabulary gains `chart-line`.
+
+- **Optional Go memory target for worker commands ([#3382](https://github.com/vtmocanu/uzi/pull/3382), [#4764](https://github.com/vtmocanu/uzi/pull/4764)).**
+  The new `workers.goMemLimit` chart key and `WORKER_GO_MEMLIMIT` worker setting (for example `6GiB`) set `GOMEMLIMIT` for the Go programs a worker runs.
+
+- **A Codex `docker login` now lasts for the rest of the run ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4768](https://github.com/vtmocanu/uzi/pull/4768)).**
+  On Claude a login already did. The worker now sets `DOCKER_CONFIG` to the run home's `.docker` directory (on Claude only when Docker is wired on the worker); a login is only useful where Docker is wired. A resumed run may need to log in again, and other runs of the same user on the worker can read the directory except where Landlock is applied (always in the Codex `required` sandbox mode, and in `best-effort` on a kernel with Landlock). See docs/run-env-vars.md.
+
+- **Runtime web modules can name their sidebar section with navSection ([#4767](https://github.com/vtmocanu/uzi/pull/4767), [#4773](https://github.com/vtmocanu/uzi/pull/4773)).**
+  An optional navSection on a navGroup modules entry sets its sidebar heading (1 to 24 characters after trimming); entries sharing a heading share a section, and lists without it are unchanged.
+
+- **A Codex plan or code cross-check checker runs on your Codex model provider ([#4574](https://github.com/vtmocanu/uzi/pull/4574), [#4785](https://github.com/vtmocanu/uzi/pull/4785)).**
+  The checker uses only your selected, usable Codex source with no vendor fallback, and an unusable source makes the check unavailable; a same-model guard also makes a check unavailable when the lead and checker resolve to the same model (aliases, case and differing gateway hosts are accepted limits), the consent toggle now counts a selected usable source, and Claude checkers under a provider and Codex-lead checks for owners with both sources stay refused ([#4322](https://github.com/vtmocanu/uzi/pull/4322) M2). A Codex checker with no Codex source is also still refused for an owner with a Claude source or a provider-bound lead (CV/XV, CP/XV, #4762). It needs the `codex_provider_checker_v1` worker capability, so roll the api first: the plan stage waits for a capable worker and the code stage fails fast, and hosted acceptance is pending ([#4761](https://github.com/vtmocanu/uzi/pull/4761)).
+
+- **Settings → Issue trackers, linking a repo to a YouTrack project and mapping its board to States now work in the web, with issue keys in the CLI and TUI ([#4173](https://github.com/vtmocanu/uzi/pull/4173), [#4757](https://github.com/vtmocanu/uzi/pull/4757)).**
+  Two read-only CLI verbs, `uzi issue-tracker list` and `uzi repo issue-tracker-states`, show connections and State mapping; connecting and linking stay web-only because they take a token or change the repo's issue source, and docs/issue-trackers.md covers setup.
+
+- **Admin all-users all-time Spend is served from a scheduled snapshot ([#4771](https://github.com/vtmocanu/uzi/pull/4771), [#4799](https://github.com/vtmocanu/uzi/pull/4799)).**
+  `UZI_ANALYTICS_SNAPSHOT_INTERVAL` (default `4h`, `0` off, at least `1h` otherwise) sets how often the API rebuilds the stored 25 `split` x `breakdown` variants; requests read the stored document with a `snapshot` block and answer 503 until the first build, while filtered or non-UTC requests and the other sections keep a 400.
+
+- **Operators can opt in to age-based expiry of recorded history with `UZI_HISTORY_RETENTION` ([#4695](https://github.com/vtmocanu/uzi/pull/4695), [#4787](https://github.com/vtmocanu/uzi/pull/4787)).**
+  Off by default; a sweeper pass deletes ordinary PR history events and usage and capacity samples older than the set age (at least `24h`), never the PR heads or first-merge events, with the new btree indexes built at boot and the upgrade needing one migrating API process and possibly a longer startup probe.
+
+- **Runtime web modules can store per-user JSON documents ([#4784](https://github.com/vtmocanu/uzi/pull/4784), [#4790](https://github.com/vtmocanu/uzi/pull/4790)).**
+  Signed-in users get one small JSON document per module id, readable from any browser, with revision-checked writes.
+
+- **Owners see a banner when their forge token has expired, expires soon or could not be verified ([#4817](https://github.com/vtmocanu/uzi/pull/4817), [#4819](https://github.com/vtmocanu/uzi/pull/4819)).**
+  Built from your own connections' latest least-privilege check, it shows the most urgent state across connections; the expiring and unverified states can be dismissed for the browser session, the expired one cannot.
+
+- **Slack answers and plan feedback use buttons and forms ([#4847](https://github.com/vtmocanu/uzi/pull/4847), [#4866](https://github.com/vtmocanu/uzi/pull/4866)).**
+  A single-choice question with up to five suggestions gets one button per suggestion plus an Answer form, Request changes and Reject open forms instead of waiting for a threaded reply, and each plan revision accepts one decision; cards from before the upgrade still take their threaded reply, and live Slack rendering is accepted separately in #4844.
+
+- **Compare run configurations on a pinned issue ([#4809](https://github.com/vtmocanu/uzi/pull/4809), [#4858](https://github.com/vtmocanu/uzi/pull/4858)).**
+  Repository owners can compare two configurations through sequential, forge-silent trials. The CLI and API expose frozen patches, spend controls, and reports with cost provenance.
+
+- **Environment variables for all your repos ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4853](https://github.com/vtmocanu/uzi/pull/4853)).**
+  Set user-level variables in Settings and list them with `uzi env list`; every repo you own inherits them, a repo variable of the same name wins, and runs that use one need a current worker image (`run_env_v2`) and wait for it otherwise.
+
 ### Changed
+
+- **Routine dependency updates ([#4650](https://github.com/vtmocanu/uzi/pull/4650)).**
+  Dependency manifest and image bumps that carry no entry of their own.
+
+- **Routine dependency updates ([#4402](https://github.com/vtmocanu/uzi/pull/4402)).**
+  Dependency manifest and image bumps that carry no entry of their own.
+
+- **Routine dependency updates ([#4326](https://github.com/vtmocanu/uzi/pull/4326)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#4188](https://github.com/vtmocanu/uzi/pull/4188)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -385,6 +910,153 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **A retained-adoption hold on an active secret remediation no longer offers Resume ([#4177](https://github.com/vtmocanu/uzi/pull/4177), [#4254](https://github.com/vtmocanu/uzi/pull/4254)).**
   A closed-set `recovery_wait_detail` (`secret_remediation_active` or `remediation_proof_unknown`) now qualifies the adoption-failed park; Resume is refused with a 409 before any write on the active value, and the CLI, TUI and web show an available archive (which may omit later work) or operator recovery, then Cancel.
 
+- **Overview usage counts primary work runs ([#4209](https://github.com/vtmocanu/uzi/pull/4209), [#4269](https://github.com/vtmocanu/uzi/pull/4269)).**
+  Runs and failure rates exclude helper runs while their token and cost spend remains included and disclosed.
+
+- **Publication uploads have a per-worker concurrency limit ([#4331](https://github.com/vtmocanu/uzi/pull/4331)).**
+  Held-work and terminal-preservation uploads share a one-upload-per-worker limit while retaining four concurrent uploads per API process and the existing busy response.
+
+- **The Overview health chip opens its detail panel even when checks pass ([#4281](https://github.com/vtmocanu/uzi/pull/4281)).**
+  The panel lists passing checks by area, shows when health was checked, and keeps the Health tab link in its footer.
+
+- **Update the Codex worker runtime to 0.167.0 ([#4327](https://github.com/vtmocanu/uzi/pull/4327)).**
+  Refresh coordinated package hashes, launcher pins and runtime adoption evidence.
+
+- **A bare-repo lock wait that aborts now says why in the worker log ([#4255](https://github.com/vtmocanu/uzi/pull/4255)).**
+  The worker logs the lock path, how long the waiter waited, how long the holder had held the lock (or that nothing held it) and which signal ended the wait. The run's failure message is unchanged.
+
+- **The redesigned Overview opens by default ([#3877](https://github.com/vtmocanu/uzi/pull/3877), [#4338](https://github.com/vtmocanu/uzi/pull/4338)).**
+  The previous Overview remains one click away until it is retired before the next stable release.
+
+- **Busy and custody-held persistent Docker workers now prune unused regular build cache under sustained pressure ([#4291](https://github.com/vtmocanu/uzi/pull/4291), [#4301](https://github.com/vtmocanu/uzi/pull/4301)).**
+  A separate leg runs `docker builder prune -f --filter type=regular --filter until=24h --max-used-space 4GiB` after two fresh samples at or above 85% of bytes or inodes, without closing claims or waiting for idle, terminal runs or custody; it is on by default and every Docker worker pod rolls once after the controller upgrade through the normal idle-waiting drift roll. Set `workers.dindBuilderPruneEnabled: false` to opt out of this leg only, or `workers.diskRecycleEnabled: false` (which also disables PVC recycle and the other prunes); below 4 GiB of total cache it frees nothing, and records shared with a local image are never pruned.
+
+- **Leads may clear their own Go build cache at settled validation-wave boundaries under disk pressure ([#4346](https://github.com/vtmocanu/uzi/pull/4346), [#4349](https://github.com/vtmocanu/uzi/pull/4349)).**
+  An advisory lead rule cleans the run-owned cache with `go clean -cache` only once everything it started in the run has settled, and only when the cache reaches 12 GiB or its filesystem reaches 75% use; subagents never run `go clean`.
+
+- **Overview Issue work shows completion checks on Building chips ([#4283](https://github.com/vtmocanu/uzi/pull/4283)).**
+  Building chips and the station caption distinguish runs checking completion or reworking unmet milestones, including when a code cross-check runs alongside them.
+
+- **Overview status chips stay visible on wide screens ([#4370](https://github.com/vtmocanu/uzi/pull/4370)).**
+  The chip row pins to the content column during a scroll and keeps its popovers and keyboard focus usable.
+
+- **The Overview Agents chip shows configured definitions ([#4367](https://github.com/vtmocanu/uzi/pull/4367)).**
+  Its popover groups agent origins and shows admin-only source sync attention without depending on allocation reads.
+
+- **The new Overview header is compact ([#4366](https://github.com/vtmocanu/uzi/pull/4366)).**
+  Run totals now appear in the Runs card, and an empty decision area shows a calm notice after its data loads.
+
+- **A publication-context snapshot deadline error is now logged ([#4302](https://github.com/vtmocanu/uzi/pull/4302), [#4371](https://github.com/vtmocanu/uzi/pull/4371)).**
+  When either snapshot read in a refresh publication check encounters a deadline error (its context is capped at five seconds), the api logs `publication_context_snapshot_deadline` with the phase, elapsed time and starting budget; the unknown reason returned to the worker is unchanged.
+
+- **npm audit supports maintainer-approved, expiring exceptions for exact development-only advisories ([#4435](https://github.com/vtmocanu/uzi/pull/4435), [#4436](https://github.com/vtmocanu/uzi/pull/4436)).**
+  The full dependency audit stays at high severity. Exceptions fail closed on missing evidence, production occurrences, range or severity changes, and expired or unused rows. Direct dependency maps must agree between the manifest and lockfile root before development classifications can authorize an exception. The initial picomatch rows (web, agent) were maintainer-approved on 2026-11-17 and expire after December 1, 2026 UTC.
+
+- **API database pool size is now explicit and admin health `db` warns on measured connection waits ([#4418](https://github.com/vtmocanu/uzi/pull/4418), [#4422](https://github.com/vtmocanu/uzi/pull/4422)).**
+  `DB_MAX_CONNS` defaults to 20 per replica instead of pgx's max(4, NumCPU), so hosts with more than 20 CPUs get a smaller pool and upload write slots on small nodes rise to their default of 4 (for example 2 to 4 on 4 CPUs); the `db` check now warns when requests waited 250ms or more in total per 60s for a pooled connection, not on a 7-of-8 occupancy snapshot.
+
+- **Claude run flights in the main run lane (issue, task, prompt, CI-fix, self-improve and MR-rework runs) keep their scratch in one per-run TMPDIR leaf that startup reclaim can remove once the run has ended ([#4420](https://github.com/vtmocanu/uzi/pull/4420), [#4432](https://github.com/vtmocanu/uzi/pull/4432)).**
+  The leaf `run-<runId>` is deleted only for a terminal run with zero open holds whose local retention has ended; run-end deletion is deferred, and the hibernation dry-run reports such leaves as protected until a later pod start's scratch phase reclaims them, if it does.
+
+- **Retirements on uid-split Docker workers now record a durable `.retire-*` binding and keep the parent in place ([#4263](https://github.com/vtmocanu/uzi/pull/4263), [#4429](https://github.com/vtmocanu/uzi/pull/4429)).**
+  Retirements record a durable `uzi-retire-scratch.<uuid>.binding` in the bare config; on a uid-split pod no binding is ever written as `settled`, so every bound non-completion parent stays at `intent` (`bound_intent`) and the verified pod epoch deletes none of them (more retention, never less; reclaim needs operator action or the existing discard paths). Past 64 bindings per bare a retire is unbound and takes the in-process removal path, and single-uid and completion disposal are unchanged. Disable the epoch phase with `workers.epochReclaim.retireScratchReclaim: false` (worker `UZI_RETIRE_SCRATCH_RECLAIM=0`; applies at the next worker startup); hosted rollout observation stays on #4143. Kept split parents no longer take the epoch's per-pass work slots, so they cannot starve recovery of bindings whose parents are already gone.
+
+- **Terminal-ref retirement coordinates with run starts in the same repo ([#4488](https://github.com/vtmocanu/uzi/pull/4488), [#4506](https://github.com/vtmocanu/uzi/pull/4506)).**
+  Run admissions take a per-repo gate that a (still switched-off) retirement must win first; contention answers 503 with Retry-After and leaves poller and issue-schedule triggers for a retry. A sweep retries when nothing started; a partial fire instead records a visible repository-busy skip and finishes, with durable progress deferred to #4512.
+
+- **PRD and mockup pull requests skip component CI ([#4521](https://github.com/vtmocanu/uzi/pull/4521)).**
+  Added or modified files under prds/ can use the existing safe-path skip while repository checks, documentation links and Helm validation still run; PRDs read by component tests, deletions, renames and main pushes keep full component CI.
+
+- **Code cross-check: no repair turn for caveat-only findings ([#4472](https://github.com/vtmocanu/uzi/pull/4472)).**
+  When every code cross-check finding is a minor `Coverage uncertainty:` verification caveat, the lead no longer gets a repair turn it could not use; the check is finalized at once and the caveats show as "not reported" in the merge request's verification caveats.
+
+- **Human plan revision prompts now require scoped review of substantive changes ([#4483](https://github.com/vtmocanu/uzi/pull/4483), [#4484](https://github.com/vtmocanu/uzi/pull/4484)).**
+  The revise prompt and lead template tell the lead to map each owner instruction to the mechanism it changes and send substantive revisions, final ones included, back to its read-only validators.
+
+- **Admin judge and summary model defaults now live in one Instance model defaults grid ([#3259](https://github.com/vtmocanu/uzi/pull/3259), [#4524](https://github.com/vtmocanu/uzi/pull/4524)).**
+  The Run judge and Run summaries cards keep only their kill switches, judge policy and per-card saves, and the grid saves the changed model keys in one request.
+
+- **A Codex run that has been claimed is held for the worker that last ran it ([#4476](https://github.com/vtmocanu/uzi/pull/4476), [#4500](https://github.com/vtmocanu/uzi/pull/4500)).**
+  No fall-open path (stale-requeue grace, affinity ceiling, deleted worker, cross-check) offers it to another worker, and runs already at generation 1 or later at upgrade have no record, so they are held at their next fresh claim: cancel them with `uzi run cancel`. Run health shows "held for worker NAME" or "predecessor provenance unavailable", which now count as genuine waits for `queue.waiting` and `fleet.capacity`; a released worker still fenced by its registration nonce gets restart advice. Hibernation wakes recheck provenance before recording demand and release obsolete wake rows. Rolling the api back leaves claims ungated until re-upgrade.
+
+- **Sidebar icon animations play only when you click an icon ([#4556](https://github.com/vtmocanu/uzi/pull/4556), [#4557](https://github.com/vtmocanu/uzi/pull/4557)).**
+  Hovering or focusing a sidebar row no longer sets off animations; clicking it, or pressing Enter on it, still plays the one-shot animation.
+
+- **Overview outcomes count every run kind except chat ([#4577](https://github.com/vtmocanu/uzi/pull/4577), [#4581](https://github.com/vtmocanu/uzi/pull/4581)).**
+  Failed reworks, CI fixes, cross-checks and judge runs now show in the failed count, failure rate, latest failure and By-user columns; Runs stays primary work only.
+
+- **Per-run cache caps stop at 15 GiB on large worker volumes ([#4576](https://github.com/vtmocanu/uzi/pull/4576), [#4579](https://github.com/vtmocanu/uzi/pull/4579)).**
+  `UZI_RUN_CACHE_CAP_MAX_BYTES` (default 15 GiB, `off` disables it) now bounds the soft cache cap, so a 100 GiB volume with two run slots caps at 15 GiB instead of 25 GiB, at the cost of more Go cache rebuilds, possible whole-module-cache drops on a trim and more uncounted preventive parks; it is a mitigation, not a within-turn bound. Hosted deployments can set it and the cap fraction through the chart values `workers.runCacheCapMaxBytes` / `workers.runCacheCapFraction` (strings only, empty by default, relayed verbatim by the controller only when nonempty, so a change rolls the fleet once); both `docker-compose.yml` and the VPS stack `deploy/compose/compose.yaml` now pass them through, so an existing `.env` `UZI_RUN_CACHE_CAP_FRACTION` line now takes effect.
+
+- **Animated sidebar icons default on for users who have not chosen ([#4510](https://github.com/vtmocanu/uzi/pull/4510) follow-up) ([#4590](https://github.com/vtmocanu/uzi/pull/4590)).**
+  New and unchosen accounts get animated icons; saved on/off choices and reduced-motion preferences remain respected.
+
+- **Overview Usage card explanations move into info tips ([#4601](https://github.com/vtmocanu/uzi/pull/4601)).**
+  The scope notes open from an (i) beside the Usage title and the outcome line, and each fail rate shows its finished-run count on hover or focus, keeping By user rows to one line.
+
+- **Idle workers no longer run the full claim query when their owner has nothing queued ([#4602](https://github.com/vtmocanu/uzi/pull/4602), [#4607](https://github.com/vtmocanu/uzi/pull/4607)).**
+  A cheap per-owner queued-run check now precedes `ClaimRun` on each poll; a queued run the worker cannot claim still runs it, and `plan_cache_mode` stays `auto`.
+
+- **Agents list shows per-harness model and effort with honest Default labels ([#3262](https://github.com/vtmocanu/uzi/pull/3262), [#4604](https://github.com/vtmocanu/uzi/pull/4604)).**
+  Empty subagent pins read Default · follows lead (model) and Default · follows the run's effort (effort), empty lead pins name the built-in defaults, the list adds a personalized lead line from your effective settings, and the Run defaults and Planning effort Defaults name the lead-template tier.
+
+- **The worker's Codex runtime moves to rust-v0.169.0 ([#4605](https://github.com/vtmocanu/uzi/pull/4605)).**
+  Every registered Codex version and digest pin follows the new package lock.
+
+- **Active CI-fix and MR-rework runs are cancelled when their pull request merges or closes ([#4616](https://github.com/vtmocanu/uzi/pull/4616), [#4622](https://github.com/vtmocanu/uzi/pull/4622)).**
+  The forge poller checks at most 32 runs per repo per pass and a publication backstop refuses with `target_terminal`; a paused or recovery_wait ci_fix is not cancelled while parked (the MR watcher still cancels a parked mr_rework), and persistent storage failure can still end a run failed.
+
+- **Claude SDK 0.3.325, a 200k default for provider models, and more protected repo-variable names ([#4611](https://github.com/vtmocanu/uzi/pull/4611), [#4619](https://github.com/vtmocanu/uzi/pull/4619)).**
+  Provider runs assume a 200k context window unless a `context_window` is configured (the CLI's own default is now 1M), and the provider warnings now say the CLI may ignore a window for names it recognizes as Anthropic models. Repo variables may no longer use names starting with `BUN_`, nor `NODE_INSPECTOR_IPC`, `VSCODE_INSPECTOR_OPTIONS`, `API_FORCE_IDLE_TIMEOUT`, `ENABLE_TOOL_SEARCH`, `SLASH_COMMAND_TOOL_CHAR_BUDGET`, `AUTOMODE_DECISION_LOG`, `NODE_USE_SYSTEM_CA`, `ENABLE_BETA_TRACING_DETAILED`, `ENABLE_ENHANCED_TELEMETRY_BETA`, `BETA_TRACING_ENDPOINT`, `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL`, `TEMP`, `TMP` or `SYSTEMDRIVE`; an existing variable under such a name can still be disabled or deleted, but not enabled or edited.
+
+- **Settings has a Models tab with one save for every model choice ([#3263](https://github.com/vtmocanu/uzi/pull/3263), [#4636](https://github.com/vtmocanu/uzi/pull/4636)).**
+  The default harness, the worker, planning, task-review and cross-check models and efforts, and the judge routing and judge and summary models moved from Run defaults to one Settings → Models grid that saves in one transaction; `PUT /api/me/model-settings` now accepts 19 fields (with `uza_`/`uzc_` tokens too), returns per-field `errors` on a 400 and `{settings, effective}` on success, and the writes are atomic while the response reads are separate queries, not a snapshot.
+
+- **Task reviews now send your worker effort when you set no review effort ([#1570](https://github.com/vtmocanu/uzi/pull/1570)).**
+  Before, a review sent no effort; now an unset review effort follows your worker effort for that harness (Runtime default sends none), and the built-in medium is sent when that is unset too, so unconfigured owners see reviews run at medium; set the review effort to runtime to keep the old behaviour.
+
+- **Codex defaults use GPT-6.2 Sol on the current runtime ([#4626](https://github.com/vtmocanu/uzi/pull/4626), [#4649](https://github.com/vtmocanu/uzi/pull/4649)).**
+  Root/planning and the independent judge default advance with runtime 0.171.0 and v3 admission; explicit choices remain, and cache writes use the owner-selected 30-minute Standard estimate with accepted 12-hour underestimation risk.
+
+- **Existing CLAUDE.md opt-ins now also reach plan cross-checks ([#4519](https://github.com/vtmocanu/uzi/pull/4519), [#4675](https://github.com/vtmocanu/uzi/pull/4675)).**
+  When both the Repo instructions and cross-checker CLAUDE.md settings are on, the plan checker gets the root CLAUDE.md from the plan's frozen base commit, with symlinks resolved only within the commit; otherwise it sees an explicit status.
+
+- **Settings Models reads in sections and sits next to Account & tokens ([#4665](https://github.com/vtmocanu/uzi/pull/4665), [#4667](https://github.com/vtmocanu/uzi/pull/4667)).**
+  Each model group is its own card, the saved effective value shows as a compact tag, and Appearance moves to the last Settings tab.
+
+- **Settings Models shows a saved value only where the control does not, and offers Reset to default ([#4671](https://github.com/vtmocanu/uzi/pull/4671), [#4672](https://github.com/vtmocanu/uzi/pull/4672)).**
+  The saved-value tag under every Models cell is gone: a muted line appears only for an unsaved change, an unavailable value or a value the select hides, and screen readers still hear every saved value. A value you changed from its default has a Reset to default button.
+
+- **A non-zero guarded command result explains its exit code ([#4681](https://github.com/vtmocanu/uzi/pull/4681)).**
+  Claude runs under the memory guard now note that the code is the supervised shell's final status, so passing output from earlier commands can sit above it, and that a code above 128 does not by itself establish a signal kill.
+
+- **The lead takes a fresh Go cache reading and records a disposition at every settled validation handoff ([#4741](https://github.com/vtmocanu/uzi/pull/4741), [#4744](https://github.com/vtmocanu/uzi/pull/4744)).**
+  At each completed validation-wave handoff that ran or will run Go builds or tests, the lead's advisory cache rule now asks for a fresh cache and filesystem reading (never one reused from an earlier handoff) and exactly one progress-note disposition: skipped with a reason, skipped because the reading failed, kept below threshold, kept because the filesystem episode is not re-armed, cleared with before and after sizes, or cleanup failed; the 12 GiB / 75% triggers, 70% re-arm, settlement, ownership and subagent rules are unchanged.
+
+- **Jobs run on your custom model provider ([#4322](https://github.com/vtmocanu/uzi/pull/4322), [#4742](https://github.com/vtmocanu/uzi/pull/4742)).**
+  A job created through /api/v1/jobs for an owner whose Claude source is a provider is frozen onto that provider at creation, never parks (revocation or a gateway limit fails it) and needs a worker advertising `claude_provider_job_v1`; a site-list job is still refused, and the bound key is scrubbed from result text, while an output file whose name or contents carry it is withheld, not uploaded sanitised; both by byte-exact matching only, which protects against accidental publication and not against the job's own agent.
+
+- **Run scratch guidance says worker-managed tool caches are not run artifacts ([#4758](https://github.com/vtmocanu/uzi/pull/4758), [#4760](https://github.com/vtmocanu/uzi/pull/4760)).**
+  Lead, subagent, plan-revision and plan cross-check prompts now state that `GOCACHE`, `GOMODCACHE` and `UZI_SQLC_DIR` stay where the worker points them, that a tool's cache-local `.stage` population is part of that cache, and that private per-invocation temp work still goes in scratch via `TMPDIR`.
+
+- **Admin all-users Spend reads stored per-run usage totals ([#4700](https://github.com/vtmocanu/uzi/pull/4700), [#4763](https://github.com/vtmocanu/uzi/pull/4763)).**
+  Admin all-users `7d`, `30d` and `90d` are about 36 to 43% faster on the evidence seed once the stored totals are backfilled; all-time (`window=all`) stays unavailable because the steady state still misses the 8 s budget.
+
+- **Analytics repo options list only repos with runs in the scope ([#4780](https://github.com/vtmocanu/uzi/pull/4780), [#4803](https://github.com/vtmocanu/uzi/pull/4803)).**
+  `/api/analytics/options` and `/api/admin/analytics/options` now list the repos that have at least one run in the scope (any time, any kind) instead of every repo on the connections, so an admin all-users list is no longer filled with repos nobody ran on. The `repo` filter of every analytics section still accepts any repo the scope can see.
+
+- **A Codex cross-check checker with no Codex source now runs on your vendor Codex credential, for a Claude-provider lead and for an owner with a Claude source ([#4762](https://github.com/vtmocanu/uzi/pull/4762), [#4822](https://github.com/vtmocanu/uzi/pull/4822)).**
+  Previously these two cases (a vendor Claude lead under a selected Claude source, and a lead bound to a Claude provider) were refused, sending the plan to the human gate or leaving the code check unavailable; a selected but unusable Codex source still refuses with no vendor fallback, and Claude checkers under a Claude source or provider-bound lead stay refused. This sends the lead's plan and diff to vendor OpenAI even when you selected a Claude provider source. An owner with a usable Claude source, no Codex source and a usable vendor Codex credential can now enable cross-check, and a lead reporting `checker_unavailable` for these rows is rejected while the vendor credential is usable, including a lead refused by the older API that reports it after the upgrade.
+
+- **Breaking change for existing Compose, simple Helm and CloudNativePG installs ([#4827](https://github.com/vtmocanu/uzi/pull/4827)).**
+  Bundled PostgreSQL moves to version 18. Existing PostgreSQL 17 data needs a backup and migration before switching images. CloudNativePG mode now fails to render without an explicit `postgres.cluster.imageName` and rejects image catalogs; pin the existing image for a chart-only upgrade. See [Upgrade an existing database to a new PostgreSQL major](https://github.com/vtmocanu/uzi/blob/main/docs/vps-deployment.md#upgrade-an-existing-database-to-a-new-postgresql-major).
+
+- **Agents get cold Go module cache guidance (self-improve) ([#4839](https://github.com/vtmocanu/uzi/pull/4839)).**
+  Agents are told to give required Go build, test, vet and lint commands enough time for a cold module cache, not to run Go commands only to warm it, to report fetch failures or timeouts without weakening a required check, and to find dependency source with `go list -m`.
+
+- **Admin all-users all-time analytics now cover Reliability, Capacity, Quality and Flow as well as Spend ([#4837](https://github.com/vtmocanu/uzi/pull/4837), [#4860](https://github.com/vtmocanu/uzi/pull/4860)).**
+  Each section is stored from its own database snapshot with failure backoff kept per section and shared across replicas, a user or repo delete clears all five sections, and Capacity provider gauges stay live; the Spend-only rolling-upgrade caveat is in docs/usage-analytics.md, and build time per section is reported in the PR for #4837.
+
 ### Security
 
 - **A run can no longer rewrite the repo agents its later claims use ([#3913](https://github.com/vtmocanu/uzi/pull/3913), [#3940](https://github.com/vtmocanu/uzi/pull/3940)).**
@@ -401,6 +1073,29 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Release reference for the credential redaction change (3cec5121f).**
   The same change as the entry above, listed under its current short commit ID.
+
+- **Agent dependencies include patched Hono packages (Refs #4378) ([#4381](https://github.com/vtmocanu/uzi/pull/4381)).**
+  Update the transitive hono and @hono/node-server lockfile entries to 4.13.18 and 2.1.8, clearing their reported advisories.
+
+- **Codex native patch tools stay inert after cold resume ([#4509](https://github.com/vtmocanu/uzi/pull/4509), [#4526](https://github.com/vtmocanu/uzi/pull/4526)).**
+  App-server roots have no default local execution environment, explicitly disable native goals and preserve worker-owned edits; real-binary tests cover refusal and resource-helper behavior across restarts.
+
+- **The API no longer ships a gorilla/websocket version affected by GO-2026-6278 ([#4654](https://github.com/vtmocanu/uzi/pull/4654)).**
+  The indirect `github.com/gorilla/websocket` dependency moves from v1.5.3 to `v1.5.4-0.20240701034025-d67f41855da4`; `govulncheck` reported v1.5.3 as reachable through the Slack Socket Mode client, and upstream has no tagged release carrying the fix.
+
+- **The Claude CLI now reads its global config from a directory the agent cannot write ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4594](https://github.com/vtmocanu/uzi/pull/4594)).**
+  Every Claude CLI start runs with `CLAUDE_CONFIG_DIR=<HOME>/.uzi-claude-config`, a worker-owned directory holding fixed config bytes and links to the run's transcripts, so an `env` block an agent writes to `HOME/.claude.json` or `HOME/.claude/` is not applied; unexpected entries at that path are renamed aside and rebuilt, and the start is refused when that cannot be done or the layout cannot be trusted (a read-only data volume, a home directory failing the ownership and parent-mode checks, a repeated or transient failure preparing the transcript directories, or a directory that keeps changing). With a single uid the directory gives no protection (it is not an integrity boundary), so Claude run variables are delivered only on a two-uid worker: a single-uid worker does not report `run_env_v1`, and a run that carries variables waits for a two-uid worker, while launches without variables still start there. A real OAuth subscription session was not tested against an unsigned stored remote-settings file.
+
+- **Reserve five additional Claude CLI environment names ([#4802](https://github.com/vtmocanu/uzi/pull/4802)).**
+  Repository variables cannot override the harness settings for telemetry host metadata, sandbox paths, attachment delivery, or permission-mode transitions.
+
+- **Update the Go toolchain to 1.27.4 ([#4176](https://github.com/vtmocanu/uzi/pull/4176), [#4823](https://github.com/vtmocanu/uzi/pull/4823)).**
+  API, controller, and worker builds use the Go release that fixes GO-2026-6859 (CVE-2026-97054).
+
+### Removed
+
+- **The old Overview is retired ([#3877](https://github.com/vtmocanu/uzi/pull/3877), [#4553](https://github.com/vtmocanu/uzi/pull/4553)).**
+  `/overview/classic` now redirects to the Overview at `/dashboard`, keeping the query string and hash, and the "Back to the old Overview" link is gone.
 
 ## [0.86.1] - 2026-11-05
 

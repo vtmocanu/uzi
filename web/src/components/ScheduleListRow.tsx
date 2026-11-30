@@ -20,6 +20,8 @@ import { maskRepoPath } from "../lib/demoMask";
 import { humanizeCron } from "../lib/schedulePresets";
 import { nextFireOf } from "../lib/scheduleList";
 import { modelChipText } from "../lib/modelChip";
+import { defaultModelChipSuffix } from "../lib/schedulePreview";
+import { useSchedulePreview } from "../lib/useSchedulePreview";
 import { relativeFromNow } from "./ScheduleModal";
 import { LastRunOutcome, LastFireDetail, RecentFiresPanel, formatStamp } from "./LastRun";
 import { AddAnotherRepo } from "./AddAnotherRepo";
@@ -76,7 +78,13 @@ export function ScheduleListRow({
   onAddRepo,
   onShowInCatalog,
   onEnableElsewhere,
+  revealed,
+  onRevealedBlur,
 }: {
+  // True while this row is the target of a deep-link reveal: the name block shows a ring
+  // and data-revealed until it loses focus (onRevealedBlur).
+  revealed?: boolean;
+  onRevealedBlur?: () => void;
   s: Schedule;
   // The display name (catalog entry name for a default row, target title for a user row).
   name: string;
@@ -210,7 +218,12 @@ export function ScheduleListRow({
               <div
                 id={scheduleNameId(s.id)}
                 tabIndex={-1}
-                className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded font-medium text-fg outline-hidden focus-visible:ring-2 focus-visible:ring-brand/60"
+                data-revealed={revealed ? "true" : undefined}
+                onBlur={revealed ? onRevealedBlur : undefined}
+                className={cx(
+                  "flex flex-wrap items-center gap-x-2 gap-y-1 rounded font-medium text-fg outline-hidden focus-visible:ring-2 focus-visible:ring-brand/60",
+                  revealed && "ring-2 ring-brand/60",
+                )}
               >
                 <span>{name}</span>
                 {isDefault && s.target !== "self_improve" && (
@@ -496,10 +509,22 @@ function UserOptions({ s, showApprove }: { s: Schedule; showApprove: boolean }) 
   );
 }
 
+// The unpinned chip adds the server's prediction (issue #3260) read from the schedule-preview
+// endpoint; a pinned model sends no request, and a loading or failed preview leaves the plain
+// chip. The refresh key covers every stored field that changes the answer.
 function ModelChips({ s }: { s: Schedule }) {
+  const unpinned = !s.model?.trim();
+  const preview = useSchedulePreview(unpinned ? { schedule_id: s.id, target: s.target } : null, {
+    debounceMs: 0,
+    refreshKey: JSON.stringify([s.harness ?? null, s.credential_override ?? null, s.override_subagent_model, s.model ?? null]),
+  });
+  const suffix = unpinned && preview.status === "ready" && preview.preview ? defaultModelChipSuffix(preview.preview) : null;
   return (
     <>
-      <OptionChip>{modelChipText(s.model)}</OptionChip>
+      <OptionChip>
+        {modelChipText(s.model)}
+        {suffix ? ` · ${suffix}` : ""}
+      </OptionChip>
       {s.override_subagent_model && <OptionChip>+ agents</OptionChip>}
     </>
   );

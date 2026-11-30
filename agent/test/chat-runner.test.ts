@@ -6,10 +6,12 @@ import path from "node:path";
 import type { Options as SdkOptions, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ChatExecutor, UZI_SRC_DIR, type SdkQueryFn } from "../src/chat-executor.js";
 import { ChatRunner, type ChatRunnerDefaults } from "../src/chat-runner.js";
+import { StubChatExecutor, STUB_CHAT_PROPOSE } from "../src/chat-executor-stub.js";
 import type { ChatInput, ChatInputSource } from "../src/steering.js";
 import type { WorkerClient } from "../src/client.js";
 import type { ChatClaimResponse, OutgoingMessage, StateRequest } from "../src/protocol.js";
 import { nullLogger } from "./helpers.js";
+import { secretRecordingLogger } from "./runner-harness.js";
 
 // The ChatRunner is exercised with a fake in-memory client (state + message
 // captures), a fake input source (scripted ChatInputs — the ChatSteering channel is
@@ -347,5 +349,109 @@ describe("ChatRunner — resume preflight (issue #105)", () => {
     await runnerWithHome(client, new ChatExecutor(nullLogger(), homeDir, { queryFn }), fakeSource([msg("q"), { kind: "idle" }]))
       .execute(baseClaim({ resume_of_run_id: "prior-run", session_id: SID }));
     assert.strictEqual(options[0]!.resume, SID, "no HOME configured ⇒ the claim's id passes through unchanged");
+  });
+});
+
+describe("ChatRunner — provider gateway key redaction (PRD #4320)", () => {
+  // Assembled at runtime: no provider-token-shaped literal in source.
+  const PROVIDER_KEY = ["gw", "key", "do-not-scan", "5151", "abcdefgh"].join("-");
+  const providerClaim = (): ChatClaimResponse => baseClaim({
+    secrets: {
+      anthropic_oauth_token: "",
+      provider: {
+        provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+        auth_style: "bearer", credential: PROVIDER_KEY, model_map: { sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku" } },
+      },
+    },
+  });
+
+  it("registers the key with the logger, evicts it on terminal, and scrubs it from emitted messages", async () => {
+    const { messages, client } = fakeClient();
+    const queryFn: SdkQueryFn = (params) => (async function* () {
+      for await (const _ of params.prompt) { /* drain */ }
+      yield assistantText(`the gateway echoed ${PROVIDER_KEY}`);
+      yield resultSuccess();
+    })();
+    const { logger, added, removed } = secretRecordingLogger();
+    const executor = new ChatExecutor(nullLogger(), homeDir, { queryFn });
+    await new ChatRunner(client, () => executor, logger, 5, DEFAULTS, JOIN, { makeSource: () => fakeSource([msg("hi"), { kind: "idle" }]) }).execute(providerClaim());
+    assert.ok(added.includes(PROVIDER_KEY), "the provider key was registered with the logger");
+    assert.ok(removed.includes(PROVIDER_KEY), "and evicted when the chat ended");
+    const emitted = JSON.stringify(messages);
+    assert.ok(!emitted.includes(PROVIDER_KEY), "the key never reaches a chat message");
+    assert.ok(emitted.includes("REDACTED"), "it was replaced, not dropped");
+  });
+
+  it("scrubs the escaped-slash JSON and percent-encoded forms of a key containing slashes", async () => {
+    const SLASH_KEY = ["gw", "key", "do-not-scan", "6262", "ab/cd/efgh"].join("-");
+    const jsonSlash = SLASH_KEY.replaceAll("/", "\\/");
+    const pct = encodeURIComponent(SLASH_KEY);
+    const { messages, client } = fakeClient();
+    const queryFn: SdkQueryFn = (params) => (async function* () {
+      for await (const _ of params.prompt) { /* drain */ }
+      yield assistantText(`echo {"key":"${jsonSlash}"} and ?k=${pct}`);
+      yield resultSuccess();
+    })();
+    const { logger, added, removed } = secretRecordingLogger();
+    const claim = providerClaim();
+    claim.secrets = { ...claim.secrets, provider: { ...claim.secrets.provider!, credential: SLASH_KEY } };
+    const executor = new ChatExecutor(nullLogger(), homeDir, { queryFn });
+    await new ChatRunner(client, () => executor, logger, 5, DEFAULTS, JOIN, { makeSource: () => fakeSource([msg("hi"), { kind: "idle" }]) }).execute(claim);
+    const emitted = JSON.stringify(messages);
+    assert.ok(!emitted.includes(jsonSlash) && !emitted.includes(pct) && !emitted.includes(SLASH_KEY), "no encoding reaches a chat message");
+    assert.ok(emitted.includes("REDACTED"));
+    assert.ok(added.includes(jsonSlash) && added.includes(pct), "every form registered with the logger");
+    assert.deepEqual([...removed].sort(), [...added].sort(), "and evicted symmetrically");
+  });
+
+  it("propose_issue's createProposal body carries no key form (the chat's redactor reaches the uzi tools)", async () => {
+    const { client } = fakeClient();
+    const proposals: Array<Record<string, unknown>> = [];
+    (client as unknown as Record<string, unknown>)["createProposal"] = async (runId: string, body: Record<string, unknown>) => {
+      proposals.push(body);
+      return { id: "p1", run_id: runId, title: String(body["title"]), description: String(body["description"]), labels: [], status: "pending", created_at: "2026-07-19T00:00:00Z" };
+    };
+    const { logger } = secretRecordingLogger();
+    await new ChatRunner(client, () => new StubChatExecutor(nullLogger()), logger, 5, DEFAULTS, JOIN, {
+      makeSource: () => fakeSource([msg(`${STUB_CHAT_PROPOSE} g/p title-${PROVIDER_KEY}`), { kind: "idle" }]),
+    }).execute(providerClaim());
+    assert.equal(proposals.length, 1);
+    assert.ok(!JSON.stringify(proposals[0]).includes(PROVIDER_KEY), "the key never reaches createProposal");
+    assert.match(String(proposals[0]!["title"]), /^title-/);
+  });
+
+  async function resultPayloads(claim: ChatClaimResponse): Promise<Record<string, unknown>[]> {
+    const { messages, client } = fakeClient();
+    const queryFn: SdkQueryFn = (params) => (async function* () {
+      for await (const _ of params.prompt) { /* drain */ }
+      yield assistantText("answer");
+      yield {
+        type: "result", subtype: "success", is_error: false, session_id: "sess-1", total_cost_usd: 0.42,
+        usage: { input_tokens: 11, output_tokens: 7 },
+        modelUsage: { "corp-sonnet": { inputTokens: 11, outputTokens: 7, costUSD: 0.42 } },
+      } as unknown as SDKMessage;
+    })();
+    const executor = new ChatExecutor(nullLogger(), homeDir, { queryFn });
+    await new ChatRunner(client, () => executor, nullLogger(), 5, DEFAULTS, JOIN, { makeSource: () => fakeSource([msg("hi"), { kind: "idle" }]) }).execute(claim);
+    return messages.map((m) => m.payload).filter((p) => "modelUsage" in p);
+  }
+
+  it("a provider chat keeps result tokens but drops both vendor cost fields", async () => {
+    const payloads = await resultPayloads(providerClaim());
+    assert.strictEqual(payloads.length, 1, "exactly one result frame carries modelUsage");
+    const p = payloads[0]!;
+    assert.ok(!Object.hasOwn(p, "total_cost_usd"), "total_cost_usd is stripped");
+    const mu = (p["modelUsage"] as Record<string, Record<string, unknown>>)["corp-sonnet"]!;
+    assert.ok(!Object.hasOwn(mu, "costUSD"), "modelUsage costUSD is stripped");
+    assert.strictEqual(mu["inputTokens"], 11);
+    assert.strictEqual(mu["outputTokens"], 7);
+  });
+
+  it("a vendor chat keeps its cost unchanged", async () => {
+    const payloads = await resultPayloads(baseClaim());
+    assert.strictEqual(payloads.length, 1);
+    const p = payloads[0]!;
+    assert.strictEqual(p["total_cost_usd"], 0.42);
+    assert.strictEqual((p["modelUsage"] as Record<string, Record<string, unknown>>)["corp-sonnet"]!["costUSD"], 0.42);
   });
 });

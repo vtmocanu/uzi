@@ -11,6 +11,7 @@ import { oauthApi } from "./oauth";
 import { productTokensApi } from "./productTokens";
 import { egressProfilesApi } from "./egressProfiles";
 import { forgeApi } from "./forge";
+import { issueTrackersApi } from "./issueTrackers";
 import { judgeApi } from "./judge";
 import { memoryApi } from "./memory";
 import { findingsApi } from "./findings";
@@ -18,7 +19,9 @@ import { runsApi } from "./runs";
 import { crossChecksApi } from "./crossChecks";
 import { chatApi } from "./chat";
 import { secretsApi } from "./secrets";
+import { providersApi } from "./providers";
 import { workersApi } from "./workers";
+import { workerSizesApi } from "./workerSizes";
 import { settingsApi } from "./settings";
 import { healthApi } from "./health";
 import { maintenanceApi } from "./maintenance";
@@ -50,9 +53,15 @@ export const mockApi = {
   // ── Secrets ─────────────────────────────────────────────────────────────────
   ...secretsApi,
 
+  // ── Custom providers (PRD #4320 M3) ──────────────────────────────────────────
+  ...providersApi,
+
   ...agentsApi,
 
   ...forgeApi,
+
+  // ── Issue tracker connections (PRD #4173 M6) ────────────────────────────────
+  ...issueTrackersApi,
 
   // ── Egress profiles / site lists (PRD #1906 M1w) ─────────────────────────────
   ...egressProfilesApi,
@@ -61,6 +70,8 @@ export const mockApi = {
 
   // ── Workers ─────────────────────────────────────────────────────────────────
   ...workersApi,
+  // ── Admin worker sizes (PRD #4213) ───────────────────────────────────────────
+  ...workerSizesApi,
 
   ...runsApi,
   ...crossChecksApi,

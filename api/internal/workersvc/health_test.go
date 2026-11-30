@@ -36,6 +36,8 @@ type healthFakeStore struct {
 	ownerCalls []uuid.UUID
 	// onlineErr forces CountOnlineWorkersForUser to fail.
 	onlineErr error
+	// wakingRuns answers RunHasWakingHibernationWake (PRD #4205 M6) by run id.
+	wakingRuns map[uuid.UUID]bool
 
 	Store
 	liveCrossCheck              map[uuid.UUID]bool
@@ -71,6 +73,7 @@ type healthFakeStore struct {
 	// (issue #512 M2) so its claim-time count agrees with the claim path.
 	eligCalls []store.CountOnlineEligibleWorkersForRepoParams
 	writes    []store.SetRunHealthParams
+	marks     []store.MarkRunHealthOwnerHoldParams
 	// leftStatus marks run ids whose SetRunHealth returns 0 rows — the exit race,
 	// where the run changed status between the list read and the health write.
 	leftStatus map[uuid.UUID]bool
@@ -123,7 +126,13 @@ type healthFakeStore struct {
 	satisfyingProtocol    int64
 	satisfyingProtocolErr error
 	// satisfyingCIGuard is the canned CountOnlineWorkersSatisfyingCIConfigGuard answer (PRD #2865).
-	satisfyingCIGuard    int64
+	satisfyingCIGuard int64
+	// issueKeyMissing is the canned IssueKeyWorkerMissingForRepo answer (PRD #4173); the calls are recorded.
+	issueKeyMissing bool
+	issueKeyCalls   []store.IssueKeyWorkerMissingForRepoParams
+	// runEnvMissing is the canned RunEnvWorkerMissingForRun answer (PRD #4416); the calls are recorded.
+	runEnvMissing        bool
+	runEnvCalls          []store.RunEnvWorkerMissingForRunParams
 	satisfyingCIGuardErr error
 	ciGuardCalls         []uuid.UUID
 	// protocolCalls records every lookup's user id, so a test can prove the rung asks about THIS
@@ -317,6 +326,14 @@ func (f *healthFakeStore) CountOnlineWorkersSatisfyingCIConfigGuard(_ context.Co
 	}
 	return f.satisfyingCIGuard, nil
 }
+func (f *healthFakeStore) RunEnvWorkerMissingForRun(_ context.Context, arg store.RunEnvWorkerMissingForRunParams) (bool, error) {
+	f.runEnvCalls = append(f.runEnvCalls, arg)
+	return f.runEnvMissing, nil
+}
+func (f *healthFakeStore) IssueKeyWorkerMissingForRepo(_ context.Context, arg store.IssueKeyWorkerMissingForRepoParams) (bool, error) {
+	f.issueKeyCalls = append(f.issueKeyCalls, arg)
+	return f.issueKeyMissing, nil
+}
 func (f *healthFakeStore) CountOnlineEligibleWorkersForRepo(_ context.Context, arg store.CountOnlineEligibleWorkersForRepoParams) (int64, error) {
 	f.eligCalls = append(f.eligCalls, arg)
 	return f.eligibleWorkers, f.eligibleErr
@@ -334,6 +351,13 @@ func (f *healthFakeStore) RunPriorityClassForRun(_ context.Context, arg store.Ru
 		return "", f.priorityErr
 	}
 	return f.priorityClass[arg.RunID], nil
+}
+func (f *healthFakeStore) MarkRunHealthOwnerHold(_ context.Context, arg store.MarkRunHealthOwnerHoldParams) (int64, error) {
+	f.marks = append(f.marks, arg)
+	if f.leftStatus[arg.ID] {
+		return 0, nil
+	}
+	return 1, nil
 }
 func (f *healthFakeStore) SetRunHealth(_ context.Context, arg store.SetRunHealthParams) (int64, error) {
 	f.writes = append(f.writes, arg)
@@ -1347,6 +1371,10 @@ func TestHealthQueuedReasonChangeRewrites(t *testing.T) {
 	if !w.HealthSince.Valid || !w.HealthSince.Time.Equal(original.Time) {
 		t.Fatalf("health_since = %v, want the preserved original %v (a reason-only change must not reset it)", w.HealthSince, original)
 	}
+}
+
+func (f *healthFakeStore) RunHasWakingHibernationWake(_ context.Context, id uuid.UUID) (bool, error) {
+	return f.wakingRuns[id], nil
 }
 
 // stalledRunRow is a running run that will flag stalled (silent 10m, well under the

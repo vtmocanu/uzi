@@ -103,6 +103,11 @@ func (*BaseFake) UpdateIssueLabels(context.Context, int64, int64, []string, []st
 	return notStubbed("UpdateIssueLabels")
 }
 
+// MoveToColumn implements forge.Forge.
+func (*BaseFake) MoveToColumn(context.Context, int64, int64, forge.ColumnMove) error {
+	return notStubbed("MoveToColumn")
+}
+
 // UpdateIssueDescription implements forge.Forge.
 func (*BaseFake) UpdateIssueDescription(context.Context, int64, int64, string) error {
 	return notStubbed("UpdateIssueDescription")
@@ -244,6 +249,11 @@ func (*BaseFake) ProjectCIConfigPath(context.Context, int64) (string, error) {
 // BranchHead implements forge.Forge.
 func (*BaseFake) BranchHead(context.Context, int64, string) (string, error) {
 	return "", notStubbed("BranchHead")
+}
+
+// LookupCommit implements the optional forge.CommitLookup capability.
+func (*BaseFake) LookupCommit(context.Context, int64, string) (string, error) {
+	return "", notStubbed("LookupCommit")
 }
 
 // RefHead implements forge.Forge.

@@ -1,0 +1,135 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/vtmocanu/uzi/api/internal/uzicli"
+)
+
+const (
+	evalPatchLimit = 2 << 20
+	evalJSONLimit  = 32 << 20
+)
+
+// evalRequest reuses the configured CLI client's transport and redirect policy.
+// The eval routes need a local request adapter because uzicli's request helpers
+// are private.
+func evalRequest(ctx context.Context, env Env, gf *globalFlags, method, path string, payload any, patch bool) ([]byte, error) {
+	client, err := env.client(gf)
+	if err != nil {
+		return nil, err
+	}
+	c, ok := client.(*uzicli.HTTPClient)
+	if !ok {
+		return nil, uzicli.Exitf(uzicli.ExitGeneric, "eval requires the HTTP API client")
+	}
+	base, err := evalBaseURL(c.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := newEvalRequest(ctx, method, base+path, payload, patch)
+	if err != nil {
+		return nil, err
+	}
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, uzicli.Exitf(uzicli.ExitUnreachable, "eval request failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode/100 != 2 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, evalStatusError(resp.StatusCode, body)
+	}
+	limit := int64(evalJSONLimit)
+	if patch {
+		if resp.StatusCode != http.StatusOK {
+			return nil, uzicli.Exitf(uzicli.ExitGeneric, "expected the complete patch, received HTTP %d", resp.StatusCode)
+		}
+		limit = evalPatchLimit
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, uzicli.Exitf(uzicli.ExitUnreachable, "reading eval response: %v", err)
+	}
+	if int64(len(body)) > limit {
+		return nil, uzicli.Exitf(uzicli.ExitGeneric, "eval response exceeds %d bytes", limit)
+	}
+	return body, nil
+}
+
+func newEvalRequest(ctx context.Context, method, endpoint string, payload any, patch bool) (*http.Request, error) {
+	var body io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	accept := "application/json"
+	if patch {
+		accept = "application/octet-stream, text/x-diff, text/plain"
+	}
+	req.Header.Set("Accept", accept)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req, nil
+}
+
+func evalBaseURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", uzicli.Exitf(uzicli.ExitUsage, "configure a valid uzi API base URL with --url or UZI_URL")
+	}
+	host := u.Hostname()
+	if u.Scheme != "https" && (u.Scheme != "http" || (host != "localhost" && !net.ParseIP(host).IsLoopback())) {
+		return "", uzicli.Exitf(uzicli.ExitUsage, "eval requires HTTPS or HTTP on a loopback host")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func evalStatusError(status int, body []byte) error {
+	code := uzicli.ExitGeneric
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		code = uzicli.ExitUsage
+	case http.StatusUnauthorized, http.StatusForbidden:
+		code = uzicli.ExitAuth
+	case http.StatusNotFound, http.StatusGone:
+		code = uzicli.ExitNotFound
+	case http.StatusConflict:
+		code = uzicli.ExitConflict
+	default:
+		if status >= 500 || status == http.StatusTooManyRequests {
+			code = uzicli.ExitUnreachable
+		}
+	}
+	var failure struct {
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(body, &failure)
+	if failure.Error == "" {
+		failure.Error = http.StatusText(status)
+	}
+	if failure.Reason != "" && failure.Reason != failure.Error {
+		failure.Error += " (" + failure.Reason + ")"
+	}
+	return uzicli.Exitf(code, "eval HTTP %d: %s", status, failure.Error)
+}

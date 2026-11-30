@@ -137,7 +137,7 @@ describe("buildClaudeCrossCheckOptions: the checker's confinement", () => {
       assert.equal(o.cwd, s.checkout);
       assert.ok(Number.isInteger(o.maxTurns) && o.maxTurns! > 0 && o.maxTurns! <= 100, "a bounded turn budget");
       assert.equal(typeof o.spawnClaudeCodeProcess, "function", "the runner-uid detached spawn");
-      assert.deepEqual((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins, { "agents-md@builtin": false, "cc-plugin-plugin-authoring@builtin": false });
+      assert.deepEqual((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins, { "agents-md@builtin": false, "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-privacy@builtin": false });
     } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
   });
 
@@ -194,6 +194,31 @@ describe("buildClaudeCrossCheckOptions: the checker's confinement", () => {
       const grep = (p: string) => decide(o, { tool_name: "Grep", tool_input: { pattern: "x", path: p }, cwd: s.checkout });
       assert.notEqual(await grep("/etc"), "allow");
       assert.notEqual(await decide(o, { tool_name: "Glob", tool_input: { pattern: "*", path: "/etc" }, cwd: s.checkout }), "allow");
+    } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+  });
+
+  it("grade hooks reject nested .git paths and patterns", async () => {
+    const s = scratch();
+    try {
+      const marker = path.join(s.checkout, "nested", ".git", "marker");
+      fs.mkdirSync(path.dirname(marker), { recursive: true });
+      fs.writeFileSync(marker, "synthetic marker");
+      const grade = buildClaudeCrossCheckOptions({
+        cwd: s.checkout, homeDir: s.home, oauthToken: TOKEN, log: nullLogger(),
+        secretPaths: [], gate: { passed: true }, brief: "grade", grading: true,
+      });
+      const call = (options: SdkOptions, tool: string, input: Record<string, string>) =>
+        decide(options, { tool_name: tool, tool_input: input, cwd: s.checkout });
+      const plan = build(s);
+      for (const [tool, input] of [
+        ["Read", { file_path: marker }],
+        ["Glob", { pattern: "**/.git/marker" }],
+        ["Grep", { pattern: "marker", glob: "**/.git/marker" }],
+      ] as const) {
+        assert.equal(await call(plan, tool, input), "allow");
+        assert.match(await call(grade, tool, input), /pattern must be relative/, tool);
+      }
+      assert.equal(await call(grade, "Read", { file_path: path.join(s.checkout, "a.ts") }), "allow");
     } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
   });
 

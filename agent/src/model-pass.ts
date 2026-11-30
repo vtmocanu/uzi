@@ -33,17 +33,21 @@ import { uidSplitActive } from "./runner-uid.js";
 import { rmTeardownTree, type TeardownTestDeps } from "./rmtree.js";
 import { LimitReachedError, type RateLimitObservation } from "./limit.js";
 import { errMessage } from "./util.js";
+import { makeTextRedactor, providerKeyForms, redactStrings, type TextRedactor } from "./redact.js";
 import type { Logger } from "./log.js";
 import { codexDeferralReason, type WorkerClient } from "./client.js"; // client.ts imports no runner/model-pass, so the value import of codexDeferralReason adds no cycle
 import { postTerminalState, type TerminalOutboxDeps } from "./terminal-resolve.js";
-import type { StateRequest } from "./protocol.js";
+import type { ClaimProviderBinding, StateRequest } from "./protocol.js";
+import { ProviderLaneUnsupportedError, sdkCredentialFromBinding } from "./provider-binding.js";
 import type { SdkQueryFn } from "./sdk-executor.js"; // type-only — erased at runtime, so no import cycle
-import type { CodexBinding } from "./codex/select.js"; // type-only — erased at runtime, no construction here
+import type { CodexExecutionAuthority } from "./codex/select.js"; // type-only — erased at runtime, no construction here
 import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js"; // type-only — the injected seam, never constructed here
+import { AdviceCallTimeoutError } from "./codex/codex-advice-harness.js";
 import type {
   AdviceRequest,
   AdviceResultPolicy,
   AdviceUsageSnapshot,
+  HarnessTerminal,
 } from "./harness.js"; // type-only — erased at runtime; harness.ts has no SDK import, so no cycle
 
 /** Options for runReadOnlyModelPass — one tool-less, repo-isolated model turn. */
@@ -52,6 +56,9 @@ export interface ReadOnlyModelPassOpts {
    *  judge/review claim carries no Anthropic token at all (PRD #1429 M3, D4's auditor
    *  invariant: no anthropic_oauth_token, no run_credential_epochs row). */
   token?: string;
+  /** PRD #4320: the decoded provider binding of a provider-bound claim. When set, the pass runs under
+   *  it (never `token`) and its model resolves through the bound map (`provider_model_unmapped`). */
+  provider?: ClaimProviderBinding;
   /** The model id; applied to the query only when non-empty. */
   model?: string;
   /** Reasoning effort; applied to the query only when set. */
@@ -98,7 +105,9 @@ export interface ReadOnlyModelPassOpts {
    *  usage-limit death); on a success frame it is a capture side-effect. When omitted
    *  (review/summary), the helper's default applies: throw a generic
    *  `${label} model call returned an error result` on an error frame, return the
-   *  accumulated text on success. */
+   *  accumulated text on success. It receives the raw SDK message OUTSIDE the provider redaction
+   *  seam, so a provider-pass caller must scrub frames upstream, before onResult sees them (as
+   *  judgeProvider's wrapped queryFn does). */
   onResult?(msg: unknown, ctx: { isError: boolean; latest: RateLimitObservation | undefined }): void;
   /** PRD #1429 M3: when set, this pass runs the ISOLATED CODEX advice harness (built via
    *  the injected `buildHarness` factory — never constructed in this file, per
@@ -109,12 +118,35 @@ export interface ReadOnlyModelPassOpts {
   codex?: {
     readonly runId: string;
     readonly claimGeneration?: number;
-    readonly binding: CodexBinding;
+    readonly binding: CodexExecutionAuthority;
     readonly buildHarness: CodexAdviceHarnessFactory;
     /** PRD #2603: "deny" ⇒ the call may not refresh the shared credential (see
      *  CodexAdviceHarnessBuildParams.refresh). Existing callers pass none. */
     readonly refresh?: "deny";
+    /** Issue #4574, judge only: the pass-owned settlement record the provider judge settles from.
+     *  Every other caller passes none, and the pass then behaves exactly as before. */
+    readonly settlement?: ModelPassSettlement;
   };
+}
+
+/**
+ * Issue #4574: the pass-owned settlement record of one provider-bound Codex JUDGE pass. The judge
+ * creates it with every presence flag false and passes it in `codex.settlement`; runCodexAdviceModelPass
+ * is the only writer. The judge settles from it by IDENTITY (the raw advice terminal, the exact error
+ * its policy threw, the exact run-promise rejection, the exact value the pass threw), never from
+ * message text, so a cleanup failure, a finally-block throw, a timeout or an abort can never be read
+ * as the classified provider outcome. The presence flags exist because `undefined` is a throwable value.
+ */
+export interface ModelPassSettlement {
+  terminalSeen: boolean;
+  terminal?: { isError: boolean; classification?: HarnessTerminal["codexClassification"] };
+  policyErrorSet: boolean;
+  policyError?: unknown;
+  rejectionSet: boolean;
+  rejection?: unknown;
+  stop?: "timeout" | "aborted";
+  escapedSet: boolean;
+  escaped?: unknown;
 }
 
 /** The closed reasons a Codex model pass failed because its credential could not be used
@@ -188,11 +220,13 @@ function linkExternalAbort(
   signal: AbortSignal | undefined,
   abort: AbortController,
   label: string,
+  onExternalAbort?: () => void,
 ): { aborted: Promise<never>; unlink(): void } | undefined {
   if (!signal) return undefined;
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_, reject) => {
     onAbort = () => {
+      onExternalAbort?.();
       abort.abort();
       reject(new Error(`${label} model call aborted`));
     };
@@ -207,12 +241,13 @@ function linkExternalAbort(
 /** PRD #2603: the usage-evidence latch of one pass. `observe` keeps the latest snapshot until
  *  `flush`, which delivers it to `onUsage` at most once and closes the latch, so a late
  *  observation after the pass returned can never produce a second delivery. */
-function usageLatch(opts: ReadOnlyModelPassOpts): {
+function usageLatch(opts: ReadOnlyModelPassOpts, scope?: ProviderScope): {
   observe: ((snapshot: AdviceUsageSnapshot) => void) | undefined;
   flush(): void;
 } {
   const onUsage = opts.onUsage;
   if (!onUsage) return { observe: undefined, flush: () => {} };
+  const log = scope?.log ?? opts.log;
   let latest: AdviceUsageSnapshot | undefined;
   let closed = false;
   return {
@@ -224,12 +259,206 @@ function usageLatch(opts: ReadOnlyModelPassOpts): {
       closed = true;
       if (latest === undefined) return;
       try {
-        onUsage(latest);
+        onUsage(scope ? redactStrings(latest, scope.text) : latest);
       } catch (e) {
-        opts.log.warn(`${opts.label} usage callback failed`, { error: errMessage(e) });
+        log.warn(`${opts.label} usage callback failed`, { error: errMessage(e) });
       }
     },
   };
+}
+
+// Provider output redaction (issue #4505). A provider pass runs under a gateway key the worker
+// log may not have registered, and a gateway can echo that key into the model's text, the model
+// ids of the usage evidence, thrown errors and the pass's own log lines. Everything the pass hands
+// back is scrubbed of the key in every form providerKeyForms builds (raw, JSON-escaped, `\/`, HTML-safe
+// \u00XX, percent-encoded). Vendor passes never build a scope.
+
+interface ProviderScope {
+  readonly text: TextRedactor;
+  /** The pass's logger: redacts the message, member names and string fields of plain objects and arrays (up to depth 6)
+   *  before delegating. */
+  readonly log: Logger;
+  /** The value to throw in place of `err`: `err` itself when it carries no key form. */
+  thrown(err: unknown): unknown;
+}
+
+function providerScope(key: string, base: Logger, label: string): ProviderScope {
+  const text = makeTextRedactor(providerKeyForms(key));
+  return { text, log: redactingLogger(base, text), thrown: (err) => sanitizeThrown(err, text, label) };
+}
+
+const MAX_LOG_FIELD_DEPTH = 6;
+
+function redactLogValue(v: unknown, text: TextRedactor): unknown {
+  return redactStrings(v, text, (container, depth) => {
+    if (depth >= MAX_LOG_FIELD_DEPTH) return false;
+    const proto = Object.getPrototypeOf(container);
+    return Array.isArray(container) || proto === Object.prototype || proto === null;
+  });
+}
+
+/** A Logger over `base` that scrubs the message, member names and string fields of plain objects and arrays
+ *  (to a depth of MAX_LOG_FIELD_DEPTH); class instances and deeper values pass through. It never
+ *  touches `base`'s secret registry: addSecret/removeSecret only delegate what a caller explicitly asks. */
+export function redactingLogger(base: Logger, text: TextRedactor): Logger {
+  const emit = (level: "debug" | "info" | "warn" | "error") => (msg: string, fields?: Record<string, unknown>): void => {
+    if (fields === undefined) base[level](text(msg));
+    else base[level](text(msg), redactLogValue(fields, text) as Record<string, unknown>);
+  };
+  const out: Logger = {
+    debug: emit("debug"),
+    info: emit("info"),
+    warn: emit("warn"),
+    error: emit("error"),
+    addSecret: (secret) => base.addSecret(secret),
+    removeSecret: (secret) => base.removeSecret(secret),
+    child: (fields) => redactingLogger(base.child(redactLogValue(fields, text) as Record<string, unknown>), text),
+  };
+  if (base.redactDiagnostic) out.redactDiagnostic = (t) => text(base.redactDiagnostic!(t));
+  return out;
+}
+
+function sanitizeThrown(value: unknown, text: TextRedactor, label: string): unknown {
+  try {
+    return value instanceof Error ? sanitizeError(value, text) : sanitizeNonError(value, text);
+  } catch {
+    return new Error(`${label} model call failed`);
+  }
+}
+
+function safeRead(obj: object, key: string): unknown {
+  try {
+    return (obj as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Project only diagnostic data. Cycles become markers only when a scrub is needed;
+ * key-free graphs keep their original identity. Unreadable edges fail closed. */
+function sanitizeDiagnostic(value: object, text: TextRedactor): object {
+  const active = new WeakSet<object>();
+  const errors = new WeakSet<object>();
+  let changed = false;
+  const scrub: TextRedactor = (s) => {
+    const out = text(s);
+    if (out !== s) changed = true;
+    return out;
+  };
+  const project = (v: unknown): unknown => {
+    if (!v || typeof v !== "object") return v;
+    if (active.has(v)) return "[circular diagnostic]";
+    active.add(v);
+    try {
+      // Arrays have one serialized element projection. Walking their keys first
+      // would duplicate every nested-array subtree before discarding that work.
+      if (Array.isArray(v)) return Array.from(v, project);
+      const keys = new Set(Object.keys(v));
+      // SDKs may throw non-Error diagnostics with hidden or inherited messages.
+      // Include that diagnostic surface even when Object.keys omits it.
+      if ("message" in v) keys.add("message");
+      if (v instanceof Error) {
+        for (const k of ["message", "stack", "name", "cause"]) if (k in v) keys.add(k);
+      }
+      const projected = Object.fromEntries([...keys].map(k => [k, project((v as Record<string, unknown>)[k])]));
+      if (v instanceof Error) errors.add(projected);
+      return projected;
+    } finally {
+      active.delete(v);
+    }
+  };
+  const projected = project(value) as object;
+  const redacted = redactStrings(projected, scrub);
+  if (!changed) return value;
+  // Reattach Error prototypes and standard-field visibility without invoking constructors.
+  const restore = (original: unknown, shape: unknown, clean: unknown): unknown => {
+    if (!shape || typeof shape !== "object" || !clean || typeof clean !== "object") return clean;
+    const out = errors.has(shape) ? Object.create(Object.getPrototypeOf(original)) : clean;
+    const originalNames = new Map<string, string>();
+    for (const name of Object.keys(shape)) {
+      const scrubbed = text(name);
+      if (!originalNames.has(scrubbed)) originalNames.set(scrubbed, name);
+    }
+    for (const [k, child] of Object.entries(clean)) {
+      const oldKey = originalNames.get(k);
+      const old = oldKey === undefined ? undefined : (shape as Record<string, unknown>)[oldKey];
+      const originalChild = oldKey === undefined || !original || typeof original !== "object"
+        ? undefined : (original as Record<string, unknown>)[oldKey];
+      Object.defineProperty(out, k, { value: restore(originalChild, old, child),
+        enumerable: errors.has(shape) ? (Object.getOwnPropertyDescriptor(original, oldKey ?? k)?.enumerable ?? false) : true,
+        writable: true, configurable: true });
+    }
+    return out;
+  };
+  const clean = restore(value, projected, redacted) as object;
+  if (value instanceof Error) {
+    const keys = new Set([...Object.getOwnPropertyNames(value), ...Object.getOwnPropertyNames(clean)]);
+    const safe = [...keys].every(k => {
+      let owner: object | null = value;
+      while (owner && !Object.hasOwn(owner, k)) owner = Object.getPrototypeOf(owner);
+      const before = owner ? Object.getOwnPropertyDescriptor(owner, k) : undefined;
+      const after = Object.getOwnPropertyDescriptor(clean, k);
+      return !before || (after ? (("value" in before && before.writable) || (k === "stack" && before.configurable && typeof before.set === "function")) : before.configurable);
+    });
+    if (safe) {
+      for (const k of keys) {
+        const descriptor = Object.getOwnPropertyDescriptor(clean, k);
+        if (descriptor) Object.defineProperty(value, k, { ...descriptor,
+          configurable: Object.getOwnPropertyDescriptor(value, k)?.configurable ?? true });
+        else Reflect.deleteProperty(value, k);
+      }
+      return value;
+    }
+  }
+  return clean;
+}
+
+function sanitizeError(err: Error, text: TextRedactor): Error {
+  return sanitizeDiagnostic(err, text) as Error;
+}
+
+function sanitizeNonError(value: unknown, text: TextRedactor): unknown {
+  switch (typeof value) {
+    case "string":
+      return text(value);
+    case "number":
+      return text(String(value)) === String(value) ? value : NaN;
+    case "bigint":
+      return text(String(value)) === String(value) ? value : 0n;
+    case "symbol": {
+      const description = value.description;
+      return description !== undefined && text(description) !== description ? Symbol(text(description)) : value;
+    }
+    case "function": {
+      const name = safeRead(value, "name");
+      const shown = safeStringify(value);
+      const redactedName = typeof name === "string" ? text(name) : name;
+      if (shown === text(shown) && redactedName === name) return value;
+      const substitute = function () {};
+      Object.defineProperty(substitute, "name", { value: redactedName, configurable: true });
+      Object.defineProperty(substitute, "toString", { value: () => text(shown), configurable: true, writable: true });
+      return substitute;
+    }
+    case "object": {
+      if (value === null) return value;
+      const clean = sanitizeDiagnostic(value, text);
+      const shown = safeStringify(value);
+      if (clean === value && shown === text(shown)) return value;
+      const substitute = clean === value ? Object.create(Object.getPrototypeOf(value), Object.getOwnPropertyDescriptors(value)) : clean;
+      Object.defineProperty(substitute, "toString", { value: () => text(shown), enumerable: false });
+      return Object.freeze(substitute);
+    }
+    default:
+      return value;
+  }
+}
+
+function safeStringify(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -243,16 +472,24 @@ function usageLatch(opts: ReadOnlyModelPassOpts): {
  * so the Claude path stays byte-identical to before this change.
  */
 export async function runReadOnlyModelPass(opts: ReadOnlyModelPassOpts): Promise<string> {
+  // Internal Codex advice may carry only its own frozen provider authority.
+  // Native Codex and mixed provider authorities refuse before setup.
+  if (opts.provider && (opts.codex
+    ? opts.provider.engine !== "codex" || opts.codex.binding.authMode !== "provider" || opts.codex.binding.providerBinding !== opts.provider || !Object.isFrozen(opts.provider)
+    : opts.provider.engine !== "claude")) throw new ProviderLaneUnsupportedError();
   if (opts.codex) return runCodexAdviceModelPass(opts, opts.codex);
 
   const token = opts.token;
-  if (!token) {
+  if (!token && !opts.provider) {
     // Defensive, not a runtime condition to degrade from: every existing Claude caller
     // (judge-runner.ts/review-runner.ts) already checked for a non-empty token before ever
     // calling this function without `codex` set (see their own "no anthropic token" fallback
     // branches). Reaching here with neither is a programming error.
     throw new Error(`${opts.label} model pass requires a token or a codex claim`);
   }
+  // Issue #4505: only a provider pass is scoped; a vendor pass uses opts.log and its text as-is.
+  const scope = opts.provider ? providerScope(opts.provider.credential, opts.log, opts.label) : undefined;
+  const log = scope?.log ?? opts.log;
   const homeDir = await fs.mkdtemp(path.join(opts.homeRoot, opts.homePrefix));
   // PRD #1809 D7: unregistered after the cleanup attempt in the finally below (or on the
   // chmod failure just after this).
@@ -279,7 +516,7 @@ export async function runReadOnlyModelPass(opts: ReadOnlyModelPassOpts): Promise
   // timeoutMs and the caller falls back.
   const abort = new AbortController();
   const external = linkExternalAbort(opts.signal, abort, opts.label);
-  const usage = usageLatch(opts);
+  const usage = usageLatch(opts, scope);
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -312,18 +549,21 @@ export async function runReadOnlyModelPass(opts: ReadOnlyModelPassOpts): Promise
     ...(usage.observe ? { usageObserver: usage.observe } : {}),
   };
   const runPromise = new ClaudeAdviceHarness({
-    token,
+    credential: opts.provider ? sdkCredentialFromBinding(opts.provider) : { kind: "oauth", token: token! },
     homeDir,
     abort,
     queryFn: opts.queryFn,
     denyReason: opts.denyReason,
-    log: opts.log,
+    log,
     rawResultShim: opts.onResult,
   })
     .run(request, policy)
     .then((r) => r.text);
   try {
-    return await Promise.race(external ? [runPromise, timeout, external.aborted] : [runPromise, timeout]);
+    const text = await Promise.race(external ? [runPromise, timeout, external.aborted] : [runPromise, timeout]);
+    return scope ? scope.text(text) : text;
+  } catch (err) {
+    throw scope ? scope.thrown(err) : err;
   } finally {
     if (timer) clearTimeout(timer);
     external?.unlink();
@@ -343,7 +583,7 @@ export async function runReadOnlyModelPass(opts: ReadOnlyModelPassOpts): Promise
     // fail a run. Sibling writers can remain live even after this query settles, so
     // deletion stays descriptor-pinned; refusal warns and retains the tree.
     await rmTeardownTree(homeDir, opts.teardownTestDeps).catch((e) =>
-      opts.log.warn(`${opts.label} HOME cleanup failed`, { home_dir: homeDir, error: errMessage(e) }),
+      log.warn(`${opts.label} HOME cleanup failed`, { home_dir: homeDir, error: errMessage(e) }),
     );
     // PRD #1809 D7: the pass is over; a dir its cleanup could not remove is now the disk
     // reclaim's to collect.
@@ -386,11 +626,20 @@ async function runCodexAdviceModelPass(
   const owned = ownedSummaryFactories.has(codex.buildHarness);
   const deadlineAt = Date.now() + opts.timeoutMs;
   const abort = new AbortController();
-  const external = linkExternalAbort(opts.signal, abort, opts.label);
-  const usage = usageLatch(opts);
+  const settlement = codex.settlement;
+  const external = linkExternalAbort(opts.signal, abort, opts.label, () => {
+    if (settlement && settlement.stop === undefined) settlement.stop = "aborted";
+  });
+  const text = opts.log.redactDiagnostic ? (s: string) => opts.log.redactDiagnostic!(s) : undefined;
+  const scope: ProviderScope | undefined = codex.binding.authMode === "provider"
+    ? providerScope(codex.binding.providerBinding.credential, opts.log, opts.label) : text ? {
+    text, log: redactingLogger(opts.log, text), thrown: err => sanitizeThrown(err, text, opts.label),
+  } : undefined;
+  const usage = usageLatch(opts, scope);
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
+      if (settlement && settlement.stop === undefined) settlement.stop = "timeout";
       abort.abort();
       reject(new Error(`${opts.label} model call exceeded ${opts.timeoutMs}ms`));
     }, opts.timeoutMs);
@@ -401,13 +650,27 @@ async function runCodexAdviceModelPass(
   const stopped = (): boolean => abort.signal.aborted || Date.now() >= deadlineAt - DEADLINE_SLACK_MS;
   const policy: AdviceResultPolicy = {
     onTerminal: (t, { isError }) => {
+      // Issue #4574: the settlement sees the raw terminal first, and records nothing once a stop is set.
+      if (settlement && settlement.stop === undefined) {
+        settlement.terminalSeen = true;
+        settlement.terminal = { isError, ...(t.codexClassification ? { classification: t.codexClassification } : {}) };
+      }
       if (!isError) return;
       const message = `${opts.label} model call returned an error result`;
-      if (!stopped()) {
-        if (refreshDenied) throw new ModelPassCredentialError("refresh_denied", message);
-        if (terminalCategory(t) === "authentication") throw new ModelPassCredentialError("credential_rejected", message);
+      const failure = (): Error => {
+        if (!stopped()) {
+          if (refreshDenied) return new ModelPassCredentialError("refresh_denied", message);
+          if (terminalCategory(t) === "authentication") return new ModelPassCredentialError("credential_rejected", message);
+        }
+        return new Error(message);
+      };
+      // The error is created, recorded and then thrown: the judge matches the run-promise rejection to it by identity.
+      const error = failure();
+      if (settlement && settlement.stop === undefined) {
+        settlement.policyErrorSet = true;
+        settlement.policyError = error;
       }
-      throw new Error(message);
+      throw error;
     },
   };
   const request: AdviceRequest = {
@@ -424,11 +687,12 @@ async function runCodexAdviceModelPass(
     ...(opts.thinking !== undefined ? { thinking: opts.thinking } : {}),
     ...(usage.observe ? { usageObserver: usage.observe } : {}),
   };
-  const runPromise = (async (): Promise<string> => {
+  const runBody = async (): Promise<string> => {
     const params = {
       runId: codex.runId,
       claimGeneration: codex.claimGeneration,
       binding: codex.binding,
+      ...(scope ? { log: scope.log } : {}),
       signal: abort.signal,
       ...(codex.refresh ? { refresh: codex.refresh } : {}),
       onRefreshDenied: () => { refreshDenied = true; },
@@ -453,9 +717,34 @@ async function runCodexAdviceModelPass(
       }
       throw err;
     }
+  };
+  // Issue #4574: only the judge (a settlement) wraps the body; every other advice caller races runBody()
+  // itself, so its promise-job ordering against the timer and an external abort is unchanged.
+  const runPromise: Promise<string> = !settlement ? runBody() : (async (): Promise<string> => {
+    // Record the exact rejection of the WHOLE body (factory build, harness.run, its cleanup, its policy
+    // error). A timeout shaped rejection is a stop, however it arrived.
+    try {
+      return await runBody();
+    } catch (err) {
+      settlement.rejectionSet = true;
+      settlement.rejection = err;
+      if (settlement.stop === undefined && (err instanceof AdviceCallTimeoutError || stopped())) settlement.stop = "timeout";
+      throw err;
+    }
   })();
   try {
-    return await Promise.race(external ? [runPromise, timeout, external.aborted] : [runPromise, timeout]);
+    const result = await Promise.race(external ? [runPromise, timeout, external.aborted] : [runPromise, timeout]);
+    return scope ? scope.text(result) : result;
+  } catch (err) {
+    // The run promise has already classified credential evidence.
+    const thrown = scope ? scope.thrown(err) : err;
+    // The exact value thrown, computed once (sanitization may return a different object): the judge
+    // matches its caught value to this by identity. A throw from the finally below is never recorded.
+    if (settlement) {
+      settlement.escapedSet = true;
+      settlement.escaped = thrown;
+    }
+    throw thrown;
   } finally {
     if (timer) clearTimeout(timer);
     external?.unlink();
@@ -506,7 +795,10 @@ const ADVICE_FAILURE_REASON_LEN = 500;
  *  sweep excludes judge runs, fact 12). NEVER the verdict/review POST — the caller posts that
  *  separately, before this. The message fence is 0: a judge/review trace is a single advisory usage
  *  frame that never gates api sub-work, so no fence is needed and none can strand the outcome.
- *  Undefined (a test without spill, or a store that failed closed) ⇒ today's un-journaled report. */
+ *  Undefined (a test without spill, or a store that failed closed) ⇒ today's un-journaled report.
+ *
+ *  `scrub` (issue #4574, provider judge only) removes the gateway key's forms from the reported
+ *  failure_reason and from the log line's error text; absent, both are byte-identical to before. */
 export async function safeReportFailed(
   client: Pick<WorkerClient, "reportState">,
   log: Logger,
@@ -516,6 +808,7 @@ export async function safeReportFailed(
   cause?: unknown,
   claimGeneration?: number,
   terminalDeps?: TerminalOutboxDeps,
+  scrub?: (s: string) => string,
 ): Promise<void> {
   try {
     const body: StateRequest =
@@ -528,7 +821,7 @@ export async function safeReportFailed(
           }
         : {
             status: "failed",
-            failure_reason: reason.slice(0, ADVICE_FAILURE_REASON_LEN),
+            failure_reason: (scrub ? scrub(reason) : reason).slice(0, ADVICE_FAILURE_REASON_LEN),
             claim_generation: claimGeneration,
           };
     await postTerminalState(terminalDeps, client, {
@@ -539,6 +832,6 @@ export async function safeReportFailed(
       body,
     });
   } catch (err) {
-    log.warn(`${label} failed-state report failed`, { run_id: runId, error: errMessage(err) });
+    log.warn(`${label} failed-state report failed`, { run_id: runId, error: scrub ? scrub(errMessage(err)) : errMessage(err) });
   }
 }

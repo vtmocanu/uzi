@@ -1355,6 +1355,13 @@ describe("ActivityFeed — usage-limit park (PRD #35)", () => {
     expect(region().textContent).not.toContain("paused");
   });
 
+  it("announces a provider gateway limit death with provider wording, not an Anthropic usage limit", () => {
+    renderFeed([m(1, "limit_hit", { rate_limit_type: "provider_gateway_limit" }, "worker")], { status: "running" });
+    expect(region().textContent).toContain("hit a provider gateway rate limit");
+    expect(region().textContent).not.toContain("Anthropic");
+    expect(region().textContent).not.toContain("usage limit");
+  });
+
   it("🔴 announces FIXED text — the payload is worker-authored and this is read aloud", () => {
     // The announcement is heard out of context, so it interpolates nothing. Also note
     // it does not announce the reset time: the region fires once, at the park, while
@@ -1399,6 +1406,29 @@ describe("ActivityFeed — scope-cap steer_ack (PRD #634)", () => {
     const text = region().textContent ?? "";
     expect(text).toBe("Run finalized at the operator scope ceiling");
     expect(text).not.toContain("onerror");
+  });
+});
+
+// Issue #4201: a token switch whose outcome could not be established parks the run as a
+// plain owner pause. That park must reach the polite live region, with fixed text.
+describe("ActivityFeed — unconfirmed token switch (issue #4201)", () => {
+  const region = () => document.querySelector('[aria-live="polite"]') as HTMLElement;
+
+  it("announces credential_switch_uncertain with FIXED text", () => {
+    renderFeed(
+      [
+        m(1, "status", { event: "init", model: "claude-opus-4-8" }, "lead"),
+        m(2, "credential_switch", { label: "console-key", select_reason: "override_pinned", secret_id: "s", ordinal: 1 }, "worker"),
+        m(3, "credential_switch_uncertain", { text: "<img src=x onerror=alert(1)>" }, "worker"),
+      ],
+      { status: "paused" },
+    );
+    const text = region().textContent ?? "";
+    expect(text).toBe("Run paused: the token switch could not be confirmed");
+    expect(document.body.textContent).toContain("Switched in place to “console-key” (pinned by override)");
+    expect(document.body.textContent).toContain("Could not confirm the token switch. The run is paused until you resume it.");
+    expect(document.body.textContent).not.toContain("unrenderable");
+    expect(document.body.textContent).not.toContain("onerror");
   });
 });
 
@@ -1638,6 +1668,17 @@ describe("summary_usage exclusion (issue #2686)", () => {
     expect(r.getAllByText("real one").length).toBeGreaterThan(0);
     expect(r.queryByText(/unrenderable/i)).toBeNull();
     // The feed filter, not only RunEventRow, must drop it: it is not counted as a message.
+    expect(r.getByText("1 messages")).toBeTruthy();
+  });
+});
+
+describe("codex_usage_checkpoint exclusion", () => {
+  it.each(["agent", "timeline"])("shows no row or count for a usage checkpoint in %s", (view) => {
+    if (view === "timeline") selectTimelineView();
+    const messages = [m(1, "text", { text: "real one" }), m(2, "status", { event: "codex_usage_checkpoint", subtype: "cross_check", modelUsage: {} }, "cross-checker")];
+    const r = renderFeed(messages, { status: "completed" });
+    expect(r.getAllByText("real one").length).toBeGreaterThan(0);
+    expect(r.queryByText(/unrenderable/i)).toBeNull();
     expect(r.getByText("1 messages")).toBeTruthy();
   });
 });

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,12 +47,16 @@ type fakeStore struct {
 	custodyAggregateParams []store.GetCustodyAggregateForOwnerParams
 	enabledIDs             []uuid.UUID
 	enabledErr             error
+	linkedIDs              []uuid.UUID
+	linkedErr              error
 	workers                []store.ListAllWorkersRow
 	workersErr             error
 	workerQueries          atomic.Int32
 	capacityRows           []store.ListOwnersWaitingNoCapacityRow
 	capacityErr            error
 	capacityQueries        atomic.Int32
+	capacityParams         []store.ListOwnersWaitingNoCapacityParams
+	capacityParamsMu       sync.Mutex
 	waitingQueries         atomic.Int32
 	waitingRows            []store.ListWaitingWorkerRunsRow
 	waitingErr             error
@@ -63,6 +68,9 @@ type fakeStore struct {
 	pauseErr               error
 	gaveUp                 []store.ListGaveUpColumnMovesRow
 	gaveUpErr              error
+	gaveUpByCutoff         func(store.ListGaveUpColumnMovesParams) ([]store.ListGaveUpColumnMovesRow, error)
+	gaveUpCalls            []store.ListGaveUpColumnMovesParams
+	gaveUpMu               sync.Mutex
 	custodyOwners          []uuid.UUID
 	custodyErr             error
 	custodySelect          func(context.Context, store.ListOwnersOverCustodyLimitParams) ([]uuid.UUID, error)
@@ -74,6 +82,11 @@ type fakeStore struct {
 	ciwatchErr             error
 	runDisk                []store.WorkerRunDisk
 	runDiskErr             error
+	hibRows                []store.ListAutoHibernationBlockersRow
+	hibErr                 error
+	hibParams              []store.ListAutoHibernationBlockersParams
+	hibSurplusRows         []store.ListAutoHibernationBlockersSurplusModeRow
+	hibSurplusParams       []store.ListAutoHibernationBlockersSurplusModeParams
 }
 
 func (f *fakeStore) RecoveryStorageHealth(ctx context.Context, p store.RecoveryStorageHealthParams) ([]store.RecoveryStorageHealthRow, error) {
@@ -97,6 +110,10 @@ func (f *fakeStore) ListEnabledRepoIDs(context.Context) ([]uuid.UUID, error) {
 	return f.enabledIDs, f.enabledErr
 }
 
+func (f *fakeStore) ListEnabledLinkedRepoIDs(context.Context) ([]uuid.UUID, error) {
+	return f.linkedIDs, f.linkedErr
+}
+
 func (f *fakeStore) ListWorkerUpgradeBlockers(_ context.Context, ids []uuid.UUID) ([]store.ListWorkerUpgradeBlockersRow, error) {
 	f.blockerQueries = append(f.blockerQueries, append([]uuid.UUID(nil), ids...))
 	return f.blockerRows, f.blockerErr
@@ -106,7 +123,10 @@ func (f *fakeStore) ListAllWorkers(context.Context) ([]store.ListAllWorkersRow, 
 	f.workerQueries.Add(1)
 	return f.workers, f.workersErr
 }
-func (f *fakeStore) ListOwnersWaitingNoCapacity(context.Context, store.ListOwnersWaitingNoCapacityParams) ([]store.ListOwnersWaitingNoCapacityRow, error) {
+func (f *fakeStore) ListOwnersWaitingNoCapacity(_ context.Context, arg store.ListOwnersWaitingNoCapacityParams) ([]store.ListOwnersWaitingNoCapacityRow, error) {
+	f.capacityParamsMu.Lock()
+	f.capacityParams = append(f.capacityParams, arg)
+	f.capacityParamsMu.Unlock()
 	f.capacityQueries.Add(1)
 	return f.capacityRows, f.capacityErr
 }
@@ -123,7 +143,13 @@ func (f *fakeStore) CountUsersPausedWithEnabledSchedules(context.Context, pgtype
 func (f *fakeStore) GetInstanceIntakePause(context.Context) (store.InstanceIntakePause, error) {
 	return f.pause, f.pauseErr
 }
-func (f *fakeStore) ListGaveUpColumnMoves(context.Context, store.ListGaveUpColumnMovesParams) ([]store.ListGaveUpColumnMovesRow, error) {
+func (f *fakeStore) ListGaveUpColumnMoves(_ context.Context, arg store.ListGaveUpColumnMovesParams) ([]store.ListGaveUpColumnMovesRow, error) {
+	f.gaveUpMu.Lock()
+	f.gaveUpCalls = append(f.gaveUpCalls, arg)
+	f.gaveUpMu.Unlock()
+	if f.gaveUpByCutoff != nil {
+		return f.gaveUpByCutoff(arg)
+	}
 	return f.gaveUp, f.gaveUpErr
 }
 func (f *fakeStore) ListOwnersOverCustodyLimit(ctx context.Context, arg store.ListOwnersOverCustodyLimitParams) ([]uuid.UUID, error) {
@@ -154,6 +180,16 @@ func (f *fakeStore) ListLargestRunDiskForWorkers(context.Context, store.ListLarg
 	return f.runDisk, f.runDiskErr
 }
 
+func (f *fakeStore) ListAutoHibernationBlockers(_ context.Context, p store.ListAutoHibernationBlockersParams) ([]store.ListAutoHibernationBlockersRow, error) {
+	f.hibParams = append(f.hibParams, p)
+	return f.hibRows, f.hibErr
+}
+
+func (f *fakeStore) ListAutoHibernationBlockersSurplusMode(_ context.Context, p store.ListAutoHibernationBlockersSurplusModeParams) ([]store.ListAutoHibernationBlockersSurplusModeRow, error) {
+	f.hibSurplusParams = append(f.hibSurplusParams, p)
+	return f.hibSurplusRows, f.hibErr
+}
+
 type fakeSettings struct {
 	sourceEnabled  bool
 	sourceURL      string
@@ -170,6 +206,28 @@ type fakeSettings struct {
 	// in this fake, so tests that exercise custody.holds set it explicitly.
 	custodyLimit int32
 	custodyErr   error
+	// hibernation (issue #4207) backs WorkerHibernationEnabled/Auto/IdleAfter.
+	hibEnabled, hibAuto bool
+	hibSurplus          bool
+	hibIdleAfter        time.Duration
+	hibErr              error
+}
+
+func (f *fakeSettings) WorkerHibernationEnabled(context.Context) (bool, error) {
+	return f.hibEnabled, f.hibErr
+}
+func (f *fakeSettings) WorkerHibernationAuto(context.Context) (bool, error) {
+	return f.hibAuto, f.hibErr
+}
+func (f *fakeSettings) WorkerHibernationIdleAfter(context.Context) (time.Duration, error) {
+	return f.hibIdleAfter, f.hibErr
+}
+
+func (f *fakeSettings) WorkerHibernationSurplus(context.Context) (bool, error) {
+	return f.hibSurplus, nil
+}
+func (f *fakeSettings) WorkerHibernationSurplusIdleAfter(context.Context) (time.Duration, error) {
+	return 2 * time.Hour, nil
 }
 
 func (f *fakeSettings) HealthEnabled(context.Context) (bool, error) {
@@ -557,7 +615,7 @@ func TestDB(t *testing.T) {
 		{"danger on schema mismatch", &dbStat{schemaApplied: 190, schemaHead: 192, schemaAtHead: false}, false, sevDanger, "differs from the embedded head"},
 		{"danger on schema read error", &dbStat{schemaErr: errors.New("no goose"), schemaAtHead: false}, false, sevDanger, "Could not read the applied migration"},
 		{"warn on slow ping", &dbStat{pingDur: 400 * time.Millisecond, schemaAtHead: true}, false, sevWarn, "ping is slow"},
-		{"warn on saturated pool", &dbStat{acquiredConns: 18, maxConns: 20, schemaAtHead: true}, false, sevWarn, "near capacity"},
+		{"ok with 7 of 8 in use and no waits", &dbStat{pingDur: time.Millisecond, acquiredConns: 7, maxConns: 8, schemaAtHead: true}, false, sevOK, "schema at head"},
 		{"ok when healthy", &dbStat{pingDur: 5 * time.Millisecond, acquiredConns: 1, maxConns: 20, schemaAtHead: true}, false, sevOK, "schema at head"},
 	}
 	for _, tc := range tests {
@@ -828,24 +886,190 @@ func TestMaintenanceActive(t *testing.T) {
 
 // ---- board.drift -----------------------------------------------------------
 
+func TestBoardDriftThresholdPins(t *testing.T) {
+	if boardDriftAfter != 30*time.Minute {
+		t.Errorf("boardDriftAfter = %v", boardDriftAfter)
+	}
+	if boardRetryWindow != 24*time.Hour {
+		t.Errorf("boardRetryWindow = %v", boardRetryWindow)
+	}
+	if boardDriftWindow != 48*time.Hour {
+		t.Errorf("boardDriftWindow = %v", boardDriftWindow)
+	}
+	if boardDriftSampleCap != 100 {
+		t.Errorf("boardDriftSampleCap = %d", boardDriftSampleCap)
+	}
+}
+
 func TestBoardDrift(t *testing.T) {
 	withIssue := store.ListGaveUpColumnMovesRow{IssueIid: pgtype.Int8{Int64: 42, Valid: true}}
 	noIssue := store.ListGaveUpColumnMovesRow{IssueIid: pgtype.Int8{Valid: false}}
+	repeat := func(r store.ListGaveUpColumnMovesRow, n int) []store.ListGaveUpColumnMovesRow {
+		out := make([]store.ListGaveUpColumnMovesRow, n)
+		for i := range out {
+			out[i] = r
+		}
+		return out
+	}
+	boom := errors.New("boom")
+	const unavailable = "Unavailable (query failed)"
+	const action = "An automation could not move an issue's card; move it by hand or investigate the board sync. " +
+		"A move still retrying can heal on a later eligible retry once the forge is reachable (batch limits and the existing guards still apply)."
+
+	type band struct {
+		rows []store.ListGaveUpColumnMovesRow
+		err  error
+	}
 	for _, tc := range []struct {
-		name       string
-		rows       []store.ListGaveUpColumnMovesRow
-		wantSev    string
-		wantSubstr string
+		name         string
+		retrying     band
+		gaveUp       band
+		wantSev      string
+		wantSummary  string
+		wantEvidence map[string]string // nil means no evidence expected
 	}{
-		{"ok when none", nil, sevOK, "No column move has been given up"},
-		{"issue-less rows do not count (D12)", []store.ListGaveUpColumnMovesRow{noIssue, noIssue}, sevOK, "No column move has been given up"},
-		{"warn on an issue move", []store.ListGaveUpColumnMovesRow{withIssue, noIssue}, sevWarn, "1 issue column move(s) were given up"},
+		{
+			name:    "none is ok with no evidence",
+			wantSev: sevOK, wantSummary: "No issue column move pending for over 30 minutes was found in the last 48 hours (bounded sample).",
+		},
+		{
+			name:     "issue-less rows only, uncapped, is ok",
+			retrying: band{rows: repeat(noIssue, 2)}, gaveUp: band{rows: repeat(noIssue, 3)},
+			wantSev: sevOK, wantSummary: "No issue column move pending for over 30 minutes was found in the last 48 hours (bounded sample).",
+		},
+		{
+			name:     "retrying only",
+			retrying: band{rows: append(repeat(withIssue, 2), noIssue)},
+			wantSev:  sevWarn, wantSummary: "2 issue column move(s) pending for over 30 minutes (2 still retrying, 0 given up)",
+			wantEvidence: map[string]string{"Still retrying": "2", "Given up": "0"},
+		},
+		{
+			name:    "given up only",
+			gaveUp:  band{rows: repeat(withIssue, 4)},
+			wantSev: sevWarn, wantSummary: "4 issue column move(s) pending for over 30 minutes (0 still retrying, 4 given up)",
+			wantEvidence: map[string]string{"Still retrying": "0", "Given up": "4"},
+		},
+		{
+			name:     "both bands",
+			retrying: band{rows: repeat(withIssue, 1)}, gaveUp: band{rows: repeat(withIssue, 2)},
+			wantSev: sevWarn, wantSummary: "3 issue column move(s) pending for over 30 minutes (1 still retrying, 2 given up)",
+			wantEvidence: map[string]string{"Still retrying": "1", "Given up": "2"},
+		},
+		{
+			name:     "capped given-up band reads at least",
+			retrying: band{rows: repeat(withIssue, 3)}, gaveUp: band{rows: repeat(withIssue, 100)},
+			wantSev: sevWarn, wantSummary: "at least 103 issue column move(s) pending for over 30 minutes (3 still retrying, 100 given up)",
+			wantEvidence: map[string]string{"Still retrying": "3", "Given up": "100 (sample capped at 100)"},
+		},
+		{
+			name:     "capped retrying band reads at least",
+			retrying: band{rows: repeat(withIssue, 100)}, gaveUp: band{rows: repeat(withIssue, 1)},
+			wantSev: sevWarn, wantSummary: "at least 101 issue column move(s) pending for over 30 minutes (100 still retrying, 1 given up)",
+			wantEvidence: map[string]string{"Still retrying": "100 (sample capped at 100)", "Given up": "1"},
+		},
+		{
+			name:     "given-up band fails, capped retrying band reads at least",
+			retrying: band{rows: repeat(withIssue, 100)}, gaveUp: band{err: boom},
+			wantSev: sevWarn, wantSummary: "at least 100 issue column move(s) still retrying for over 30 minutes; the given-up band could not be read",
+			wantEvidence: map[string]string{"Still retrying": "100 (sample capped at 100)", "Given up": unavailable},
+		},
+		{
+			name:     "retrying band fails, capped given-up band reads at least",
+			retrying: band{err: boom}, gaveUp: band{rows: repeat(withIssue, 100)},
+			wantSev: sevWarn, wantSummary: "at least 100 issue column move(s) given up after 24 hours; the still-retrying band could not be read",
+			wantEvidence: map[string]string{"Still retrying": unavailable, "Given up": "100 (sample capped at 100)"},
+		},
+		{
+			name:     "capped issue-less band stays ok but shows the cap",
+			retrying: band{rows: repeat(noIssue, 100)},
+			wantSev:  sevOK, wantSummary: "No issue column move pending for over 30 minutes was found in the last 48 hours (bounded sample).",
+			wantEvidence: map[string]string{"Still retrying": "0 (sample capped at 100)", "Given up": "0"},
+		},
+		{
+			name:     "given-up band fails, retrying has moves",
+			retrying: band{rows: repeat(withIssue, 2)}, gaveUp: band{err: boom},
+			wantSev: sevWarn, wantSummary: "2 issue column move(s) still retrying for over 30 minutes; the given-up band could not be read",
+			wantEvidence: map[string]string{"Still retrying": "2", "Given up": unavailable},
+		},
+		{
+			name:     "retrying band fails, given-up has a move",
+			retrying: band{err: boom}, gaveUp: band{rows: repeat(withIssue, 1)},
+			wantSev: sevWarn, wantSummary: "1 issue column move(s) given up after 24 hours; the still-retrying band could not be read",
+			wantEvidence: map[string]string{"Still retrying": unavailable, "Given up": "1"},
+		},
+		{
+			name:     "given-up fails, retrying empty is unknown",
+			retrying: band{}, gaveUp: band{err: boom},
+			wantSev: sevUnknown,
+		},
+		{
+			name:     "retrying fails, given-up empty is unknown",
+			retrying: band{err: boom}, gaveUp: band{},
+			wantSev: sevUnknown,
+		},
+		{
+			name:     "both fail is unknown",
+			retrying: band{err: boom}, gaveUp: band{err: boom},
+			wantSev: sevUnknown,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := newSvc(&fakeStore{gaveUp: tc.rows}, &fakeSettings{})
+			retryCutoff := fixedNow.Add(-boardDriftAfter)
+			giveUpCutoff := fixedNow.Add(-boardRetryWindow)
+			fs := &fakeStore{gaveUpByCutoff: func(arg store.ListGaveUpColumnMovesParams) ([]store.ListGaveUpColumnMovesRow, error) {
+				switch {
+				case arg.GiveupCutoff.Time.Equal(retryCutoff):
+					return tc.retrying.rows, tc.retrying.err
+				case arg.GiveupCutoff.Time.Equal(giveUpCutoff):
+					return tc.gaveUp.rows, tc.gaveUp.err
+				}
+				return nil, errors.New("unexpected cutoff")
+			}}
+			svc := newSvc(fs, &fakeSettings{})
 			c := svc.checkBoardDrift(context.Background(), fixedNow)
-			if c.Severity != tc.wantSev || !strings.Contains(c.Summary, tc.wantSubstr) {
-				t.Fatalf("got %q / %q", c.Severity, c.Summary)
+
+			if len(fs.gaveUpCalls) != 2 {
+				t.Fatalf("calls = %d, want 2", len(fs.gaveUpCalls))
+			}
+			wantBands := []struct{ giveup, prior time.Time }{
+				{fixedNow.Add(-boardDriftAfter), fixedNow.Add(-boardRetryWindow)},
+				{fixedNow.Add(-boardRetryWindow), fixedNow.Add(-boardDriftWindow)},
+			}
+			for i, w := range wantBands {
+				got := fs.gaveUpCalls[i]
+				if !got.GiveupCutoff.Time.Equal(w.giveup) || !got.PriorCutoff.Time.Equal(w.prior) {
+					t.Errorf("call %d cutoffs = (%v, %v), want (%v, %v)", i, got.GiveupCutoff.Time, got.PriorCutoff.Time, w.giveup, w.prior)
+				}
+			}
+
+			if c.Severity != tc.wantSev {
+				t.Fatalf("severity = %q (%q), want %q", c.Severity, c.Summary, tc.wantSev)
+			}
+			wantSummary := tc.wantSummary
+			if tc.wantSev == sevUnknown {
+				wantSummary = "This signal is temporarily unavailable."
+			}
+			if c.Summary != wantSummary {
+				t.Fatalf("summary = %q, want %q", c.Summary, wantSummary)
+			}
+			if tc.wantEvidence == nil {
+				if len(c.Evidence) != 0 {
+					t.Errorf("evidence = %+v, want none", c.Evidence)
+				}
+			} else {
+				if len(c.Evidence) != 2 || c.Evidence[0].Label != "Still retrying" || c.Evidence[1].Label != "Given up" {
+					t.Fatalf("evidence = %+v", c.Evidence)
+				}
+				for _, e := range c.Evidence {
+					if e.Value != tc.wantEvidence[e.Label] {
+						t.Errorf("evidence %q = %q, want %q", e.Label, e.Value, tc.wantEvidence[e.Label])
+					}
+				}
+			}
+			if tc.wantSev == sevWarn {
+				if c.Action == nil || *c.Action != action {
+					t.Errorf("action = %v", c.Action)
+				}
 			}
 		})
 	}
@@ -1186,10 +1410,10 @@ func TestEvaluateRollupAndRegistry(t *testing.T) {
 	// (integrations), so it is 14, not 11; PRD #1809 M6 added fleet.rundisk
 	// (workers), issue #2203 adds forge.sync (integrations), and issue #2213 adds
 	// fleet.quarantine and issue #3142 adds fleet.memory_authority (workers); pricing.codex follows release.check, db.size follows db and
-	// recovery.storage follows custody.holds, making 23 with agentsource.update after release.check and maintenance.active after schedules.paused (PRD #3454).
+	// Hibernation checks follow memory authority: wake, cleanup, automatic policy, retirement; 28 checks total, with issue_tracker.sync after forge.sync.
 	wantIDs := []string{
-		"fleet.roll", "fleet.capacity", "fleet.disk", "fleet.rundisk", "fleet.quarantine", "fleet.memory_authority", "queue.waiting", "queue.undispatched",
-		"controller.report", "db", "db.size", "loops", "forge.ciwatch", "forge.sync", "slack.socket",
+		"fleet.roll", "fleet.capacity", "fleet.disk", "fleet.rundisk", "fleet.quarantine", "fleet.memory_authority", "fleet.hibernation_wake", "fleet.hibernation_cleanup", "fleet.hibernation", "fleet.hibernation_retirement", "queue.waiting", "queue.undispatched",
+		"controller.report", "db", "db.size", "loops", "forge.ciwatch", "forge.sync", "issue_tracker.sync", "slack.socket",
 		"schedules.paused", "maintenance.active", "board.drift", "custody.holds", "recovery.storage", "release.check", "agentsource.update", "pricing.codex",
 	}
 	if len(doc.Checks) != len(wantIDs) {

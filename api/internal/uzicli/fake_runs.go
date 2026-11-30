@@ -172,6 +172,17 @@ func (f *FakeClient) RunInputs(_ context.Context, id string) ([]apitypes.SteerIn
 	return nil, Exitf(ExitNotFound, "run %s not found", id)
 }
 
+// RunInputsMeta is RunInputs plus the canned admin_debug_read marker: RunInputsAdminDebug[id]
+// true models a foreign run served under admin run debug. RunInputsMetaCalls counts calls.
+func (f *FakeClient) RunInputsMeta(ctx context.Context, id string) ([]apitypes.SteerInputDTO, bool, error) {
+	f.RunInputsMetaCalls++
+	in, err := f.RunInputs(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	return in, f.RunInputsAdminDebug[id], nil
+}
+
 // RunLeadConfigHistory mirrors the owner-or-admin endpoint: a key present in LeadConfigHistoryByID
 // is a visible run (return its history, possibly empty); a key absent is a non-owner / unknown run
 // -> ExitNotFound (exit 4), matching the server's 404. Entries is never nil on the way out.
@@ -271,6 +282,20 @@ func (f *FakeClient) SetRunMrRework(_ context.Context, id string, enabled *bool)
 	return f.MrReworkRun, nil
 }
 
+// SetRunCIAutofix records the run id and tri-state pointer before any error branch
+// (like SetRunMrRework) and returns the canned result.
+func (f *FakeClient) SetRunCIAutofix(_ context.Context, id string, enabled *bool) (SetRunCIAutofixResult, error) {
+	f.LastCIAutofixRunID = id
+	f.LastCIAutofixEnabled = enabled
+	if f.SetRunCIAutofixErr != nil {
+		return SetRunCIAutofixResult{}, f.SetRunCIAutofixErr
+	}
+	if f.Err != nil {
+		return SetRunCIAutofixResult{}, f.Err
+	}
+	return f.CIAutofixResult, nil
+}
+
 // RunRework records the run id and guidance it was called with and returns the canned
 // run. It captures BEFORE the error branch (mirroring SetRunMrRework) so a test asserting
 // a 409/404/400 still proves the write was reached with the right args; RunReworkErr wins
@@ -345,7 +370,7 @@ func (f *FakeClient) AcceptCompletionDecision(_ context.Context, id string, crit
 	return f.DecideRun, nil
 }
 
-func (f *FakeClient) CreateRun(_ context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness string) (CreatedRunResult, error) {
+func (f *FakeClient) CreateRun(_ context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string) (CreatedRunResult, error) {
 	f.LastCreateRepoID = repoID
 	f.LastCreateIssueIID = issueIID
 	f.LastCreateWaitOnLimit = waitOnLimit
@@ -355,6 +380,8 @@ func (f *FakeClient) CreateRun(_ context.Context, repoID string, issueIID int64,
 	f.LastCreateAgentSource = agentSource
 	f.LastCreateCredOverride = credOverride
 	f.LastCreateHarness = harness
+	f.LastCreateModel = model
+	f.LastCreateEffort = effort
 	if f.Err != nil {
 		return CreatedRunResult{}, f.Err
 	}

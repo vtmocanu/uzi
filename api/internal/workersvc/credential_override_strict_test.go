@@ -22,6 +22,7 @@ func (s *storedOverrideMetaStore) GetUserSecretMetaByIDOfKind(_ context.Context,
 	s.calls = append(s.calls, p)
 	return s.row, s.err
 }
+
 func TestCheckStoredCredentialOverrideEnabled(t *testing.T) {
 	user, id := uuid.New(), uuid.New()
 	pin := &CredentialOverride{Mode: CredentialOverrideModePinned, SecretID: &id}
@@ -80,4 +81,13 @@ func TestCheckStoredCredentialOverrideEnabled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (s *storedOverrideMetaStore) GetUserProviderSource(context.Context, store.GetUserProviderSourceParams) (store.GetUserProviderSourceRow, error) {
+	return store.GetUserProviderSourceRow{}, nil
+}
+
+// GetUserProviderLaneSources preserves the fixture's unselected-source policy.
+func (f *storedOverrideMetaStore) GetUserProviderLaneSources(context.Context, uuid.UUID) (store.GetUserProviderLaneSourcesRow, error) {
+	return store.GetUserProviderLaneSourcesRow{}, nil
 }

@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,15 +13,19 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/agentsource"
+	"github.com/vtmocanu/uzi/api/internal/analyticsprecompute"
 	"github.com/vtmocanu/uzi/api/internal/anthropic"
 	"github.com/vtmocanu/uzi/api/internal/codexauth"
 	"github.com/vtmocanu/uzi/api/internal/codexusagepoller"
@@ -32,8 +35,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	"github.com/vtmocanu/uzi/api/internal/handler"
 	"github.com/vtmocanu/uzi/api/internal/healthsvc"
+	"github.com/vtmocanu/uzi/api/internal/historyretention"
 	"github.com/vtmocanu/uzi/api/internal/hostedsvc"
 	"github.com/vtmocanu/uzi/api/internal/hub"
+	"github.com/vtmocanu/uzi/api/internal/issuesource"
+	"github.com/vtmocanu/uzi/api/internal/issuetracker"
+	"github.com/vtmocanu/uzi/api/internal/issuetrackersvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/notifysvc"
 	"github.com/vtmocanu/uzi/api/internal/oidc"
@@ -54,6 +61,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/toolseed"
 	"github.com/vtmocanu/uzi/api/internal/usagepoller"
 	"github.com/vtmocanu/uzi/api/internal/vault"
+	"github.com/vtmocanu/uzi/api/internal/weeklylimit"
+	"github.com/vtmocanu/uzi/api/internal/weeklywarn"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
@@ -110,6 +119,20 @@ var (
 // its collector, and a failed assertion silently skips the recovery pass. The production
 // collector is the workersvc Service, so this keeps a signature drift a build error.
 var _ codexusagepoller.Recoverer = (*workersvc.Service)(nil)
+
+// Both pollers hand each written reading to the weekly-limit warning (PRD #4123 M3); a signature
+// drift on either hook must be a build error, not a silently unwired warning.
+var (
+	_ usagepoller.WeeklyWarner      = (*weeklywarn.Warner)(nil)
+	_ codexusagepoller.WeeklyWarner = (*weeklywarn.Warner)(nil)
+)
+
+// Both pollers copy each accepted reading into the raw usage-limit history (issue #4692); a
+// signature drift must be a build error, not a silently unwired history.
+var (
+	_ usagepoller.HistoryRecorder      = (*store.Queries)(nil)
+	_ codexusagepoller.HistoryRecorder = (*store.Queries)(nil)
+)
 
 // codexProviderRequestTimeout bounds nonrotating identity and usage reads in the
 // production codexauth.Client (PRD #1171 M1).
@@ -203,18 +226,27 @@ func run() error {
 	defer stop()
 
 	slog.Info("running migrations")
-	if err := store.Migrate(ctx, cfg.DatabaseURL); err != nil {
+	migrationDSN, releaseMigrationDSN, err := store.RegisterMigrationDSN(cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	err = store.Migrate(ctx, migrationDSN)
+	releaseMigrationDSN()
+	if err != nil {
 		return err
 	}
 
 	// diskFull records SQLSTATE 53100 write failures seen on the api pool; the admin
 	// health db check reads it.
 	diskFull := dbdiskfull.New(time.Now)
-	pool, err := store.OpenPool(ctx, cfg.DatabaseURL, store.WithQueryTracer(&dbdiskfull.Tracer{Signal: diskFull}))
+	pool, err := store.OpenPool(ctx, cfg.DatabaseURL,
+		store.WithQueryTracer(&dbdiskfull.Tracer{Signal: diskFull}),
+		store.WithMaxConns(cfg.DBMaxConns))
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	slog.Info("db pool sized", "max_conns", pool.Config().MaxConns, "source", cfg.DBMaxConnsSource)
 
 	q := store.New(pool)
 
@@ -229,6 +261,12 @@ func run() error {
 	// swapping these two blocks does not compile.
 	templatesDone, err := store.ReconcileBuiltinTemplates(ctx, q)
 	if err != nil {
+		return err
+	}
+	// Seed/refresh the shipped hosted-worker sizes (PRD #4213) before anything serves the
+	// hosted poll or a provision: an existing pristine row tracks the shipped values, an
+	// admin-edited row is kept. A failure aborts boot like the template reconcile above.
+	if err := store.ReconcileBuiltinWorkerSizes(ctx, pool); err != nil {
 		return err
 	}
 	// Same for the builtin agent skills (PRD #16): missing builtin skills are
@@ -282,18 +320,23 @@ func run() error {
 	// Wire the secret cipher + ENV-source overlay (PRD #25): the Slack tokens and
 	// public base URL an operator set via environment win over their DB rows, and
 	// the box seals/opens the secret keys. Only keys actually set appear in the
-	// overlay, so an unconfigured Slack instance stays a strict no-op.
-	slackEnv := map[string]string{}
+	// overlay, so an unconfigured Slack instance stays a strict no-op. The three
+	// ephemeral worker knobs (PRD #4212) join it only when their raw env var is set,
+	// carrying the canonical value config.Load produced (ephemeralSettingsEnv).
+	settingsEnv := map[string]string{}
 	if cfg.SlackBotToken != "" {
-		slackEnv[settings.KeySlackBotToken] = cfg.SlackBotToken
+		settingsEnv[settings.KeySlackBotToken] = cfg.SlackBotToken
 	}
 	if cfg.SlackAppToken != "" {
-		slackEnv[settings.KeySlackAppToken] = cfg.SlackAppToken
+		settingsEnv[settings.KeySlackAppToken] = cfg.SlackAppToken
 	}
 	if cfg.PublicBaseURL != "" {
-		slackEnv[settings.KeyPublicBaseURL] = cfg.PublicBaseURL
+		settingsEnv[settings.KeyPublicBaseURL] = cfg.PublicBaseURL
 	}
-	settingsCache.ConfigureSecrets(box, slackEnv)
+	for k, v := range ephemeralSettingsEnv(os.LookupEnv, &cfg) {
+		settingsEnv[k] = v
+	}
+	settingsCache.ConfigureSecrets(box, settingsEnv)
 
 	// Shared bot-token Slack surface (PRD #25 M3): the run notifier, the account
 	// linker, and the /me/slack test-DM endpoint all post through it. It reads the
@@ -316,7 +359,10 @@ func run() error {
 	wsvc := workersvc.New(q, box, workersvc.Params{
 		// #3150: the claim and the health pill read the custody_hold_limit admin setting through
 		// the same settings cache every other custody consumer uses.
-		CustodyHoldLimit:              settingsCache,
+		CustodyHoldLimit: settingsCache,
+		// PRD #4320: the operator's provider allowlist, re-checked by run creation (api-enforced).
+		ProviderAllowedBaseURLs:       cfg.ProviderAllowedBaseURLs,
+		ProviderAllowLoopback:         cfg.ProviderAllowLoopback,
 		RunTimeout:                    cfg.RunTimeout,
 		RunWallCeiling:                cfg.RunWallCeiling,
 		PlanCrossCheckTimeout:         cfg.PlanCrossCheckTimeout,
@@ -406,14 +452,17 @@ func run() error {
 		// Issue #2545 held-work publication step A switch (UZI_HELD_PUBLICATION, default on).
 		HeldPublication:   cfg.HeldPublication,
 		PublicationResume: cfg.PublicationResume,
+		// Issue #4628 fresh resume gate (UZI_FRESH_RESUME, default off).
+		FreshResume: cfg.FreshResume,
 	})
 
 	// Job files (PRD #1909 M1): the bounded, sealed file store the /api/v1 upload and the worker
 	// transfer routes reach through wsvc.JobFiles(), and the job_files_sweep pass below. The
 	// request deadline is the recovery archive's: both are one bounded upload transaction.
 	// The upload write slots are clamped to half the actual pool (ClampWriteSlots): each streaming
-	// upload holds a pooled connection, and store.OpenPool sets no pool_max_conns, so the pgx
-	// default (max(4, NumCPU)) can equal the fixed slot count.
+	// upload holds a pooled connection. The pool size is explicit (DB_MAX_CONNS, then the
+	// DATABASE_URL pool_max_conns, then the default 20), so the clamp now guards a small
+	// operator-chosen size.
 	jobFiles := workersvc.NewJobFiles(pool, box, workersvc.ClampWriteSlots(pool.Config().MaxConns, workersvc.JobFileLimits{
 		InputFileMaxBytes:      cfg.JobInputFileMaxBytes,
 		InputsMaxFiles:         cfg.JobInputsMaxFiles,
@@ -442,6 +491,10 @@ func run() error {
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	// ONE per-Slack-user flood window shared by thread replies and the interactive path
+	// (question actions, modal opens, view submissions; PRD #4847).
+	slackLimiter := slacksvc.NewLimiter()
+	slackReplier.SetLimiter(slackLimiter)
 
 	// Per-user chat budget (PRD #39): a spend guard on chat create + message posts.
 	// Created here (ahead of the other route limiters) because the Slack chat opener
@@ -482,9 +535,24 @@ func run() error {
 	// Inbound Block Kit actions fan out through an InboundMux to the linker (Confirm
 	// / Not-me) and the gatekeeper (gate buttons); message.im thread replies go to
 	// the replier.
+	// Question card buttons and the Answer modal (PRD #4847 module 2): a fourth InboundMux
+	// member for the slack_q_* actions and the uzi_answer view handler. The modal opener is
+	// the Interactive that routes to it, so it is wired after that is built.
+	slackGateModals := slacksvc.NewGateModals(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
+		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
+	slackInteractive := newSlackInbound(
+		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
+		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
+	slackQuestions.SetModalOpener(slackInteractive)
+	// Request changes and Reject open modals instead of entering a pending reply state (PRD
+	// #4847 module 3); the gatekeeper draws on the shared flood window and opens them through
+	// the Interactive that routes their submissions.
+	slackGate.SetLimiter(slackLimiter)
+	slackGate.SetModalOpener(slackInteractive)
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
-		Inbound:     slacksvc.InboundMux{slackLinker, slackGate, slackChatActions},
+		Inbound:     slackInteractive,
 		Messages:    slackReplier,
 		OnConnected: slackLinker.AutoMatch,
 	})
@@ -599,10 +667,18 @@ func run() error {
 	// profile-bound run says provisioning is off, rather than waiting on a lane worker that the
 	// provisioner will never create.
 	wsvc.SetEphemeralSettings(settingsCache)
+	// Worker hibernation kill-switch (PRD #4205): admission and the disable-wake pass read it.
+	wsvc.SetHibernationSettings(settingsCache)
+	// Automatic idle-worker hibernation (issue #4207): the pass reads worker_hibernation_auto and
+	// worker_hibernation_idle_after on top of the kill-switch above.
+	wsvc.SetHibernationAutoSettings(settingsCache)
+	// Issue #4395: with the active-snapshot kill switch on, memory-authority loss is never
+	// persisted, so the surplus pool policy treats memory authority as unknown.
+	wsvc.SetActiveSnapshotDisabled(cfg.ActiveSnapshotDisabled)
 	// Issue #1965: a profile-bound run on a deployment without the lane says so instead of waiting.
 	wsvc.SetIsolatedLaneEnabled(cfg.IsolatedLaneEnabled())
-	// PRD #2006: lease entry on a worker-reported terminal and lease-arm claims (0 disables).
-	wsvc.SetEphemeralLease(cfg.EphemeralLease)
+	// PRD #2006 / #4212: the lease (lease entry on a worker-reported terminal, lease-arm claims; 0
+	// disables) is read per decision from the settings cache set just above, never snapshotted.
 
 	// Completion-interlock rollout switch (PRD #1226 M1, D1): createRun reads it from the
 	// same settings cache to decide whether to stamp completion_contract_version=1 on a new
@@ -665,6 +741,8 @@ func run() error {
 	// failure is logged redacted and never affects the run. Unconfigured users are
 	// dropped silently, so this is a strict no-op until linking is set up.
 	const notificationUserCap = notifysvc.DefaultUserCap
+	// PRD #4123: one read-only weekly-limit block source for the run DTO and Slack park lines.
+	weeklyLimits := weeklylimit.NewLoader(wsvc)
 	slackNotifier := slacksvc.NewNotifier(
 		q,
 		slackPoster,
@@ -678,7 +756,15 @@ func run() error {
 		slacksvc.WithRunTimeout(cfg.RunTimeout),
 		slacksvc.WithRunWallCeiling(cfg.RunWallCeiling),
 		slacksvc.WithExtensionCap(settingsCache.RunExtensionCapSeconds),
+		// PRD #4123: the seven_day / weekly-reserve park lines append the next-claim switch
+		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
+		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 	)
+	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
+	slackReplier.SetQuestionCardPublisher(slackNotifier)
+	slackQuestions.SetQuestionCardPublisher(slackNotifier)
+	// A re-card or close reconciles a stuck Slack gate claim first (PRD #4847 module 3).
+	slackNotifier.SetGateClaimer(gateSubmitter{wsvc, q})
 	// Notifications write seam (PRD #46 M2): the one place that creates notification
 	// rows. It persists the row first, then delivers best-effort through slackNotifier
 	// (reusing its per-user opt-in gating + drain goroutine via a separate queue). The
@@ -695,6 +781,9 @@ func run() error {
 	// Wire the mid-flight mr_rework abort (#853): when the MR-close watcher observes a
 	// merge/close, cancel any in-flight rework for that MR through workersvc's cancel path.
 	svc.SetReworkCanceller(wsvc)
+	// Wire the early-polling terminal-target cancel (#4616): the poller stops active ci_fix /
+	// mr_rework runs whose bound MR merged or closed (workersvc re-validates under row locks).
+	svc.SetTerminalTargetCanceller(wsvc)
 
 	// A failed run lands no notification row (PRD #1650 D2): the slacksvc failed-run DM
 	// (notifier_state.go) reaches Slack-linked users, and the run page plus the Runs list
@@ -718,7 +807,10 @@ func run() error {
 	// Project a successful uzi-originated column move onto a linked GitHub Projects
 	// v2 Status (PRD #364 M5), best-effort. The same service backs the drag handler.
 	lifecycle.SetProjector(projectSync)
-	wsvc.SetLifecycle(lifecycle)
+	// Usage fold (#4700 M2): the lifecycle also kicks a per-run materialization on a terminal
+	// status; the returned sweeper pass is the safety net registered with sweeper.New below.
+	usageFolder := store.NewUsageFolder(pool, store.UsageFolderOptions{})
+	usageFoldPass := wireUsageFolder(wsvc, lifecycle, usageFolder)
 	// Admin-health loop-beat: the run-lifecycle reconciler is one of the four loops (M2).
 	lifecycle.SetBeat(func() { healthBeats.Beat("lifecycle") })
 	healthBeats.Register("lifecycle", lifecycle.Interval())
@@ -733,6 +825,9 @@ func run() error {
 	// cancel an in-flight sync call — decouples the tick DEADLINE from the poll cadence
 	// (issue #139).
 	engine.SetForgeTimeout(cfg.ForgeHTTPTimeout)
+	// Durable first-import status (issue #4399): the poller claims and settles the
+	// import a repo enable records, so the enable request never imports itself.
+	engine.SetImportStateStore(q)
 	// Autopilot (PRD #19 M4): the poller's post-sync detector turns an autopilot-label
 	// application on a PRD issue into an auto_approve run for the mapped consenting
 	// user (or one explanatory issue comment). Wired post-construction like the other
@@ -797,17 +892,32 @@ func run() error {
 		// Issue #1965: lane workers are provisioned only where the chart enabled the lane.
 		IsolatedLaneEnabled: cfg.IsolatedLaneEnabled(),
 		DockerEnabled:       cfg.WorkerDockerEnabled,
-		MaxPerUser:          cfg.EphemeralMaxPerUser,
-		DefaultSize:         cfg.EphemeralDefaultSize,
 		ProvisionDeadline:   cfg.EphemeralProvisionDeadline,
 		SaturationDelay:     cfg.EphemeralSaturationDelay,
 		BackgroundGrace:     cfg.WorkerBackgroundGrace,
-		// PRD #2006: a finished ephemeral worker's lease (0 disables). The reaper spares a
-		// live lease and provisioning evicts the oldest releasable one at the cap.
-		Lease: cfg.EphemeralLease,
+		// PRD #4212: the per-user cap, default size and lease are admin settings the provisioner
+		// reads per pass from settingsCache (env overlay included), not config here.
 	})
 
-	sweep := sweeper.New(wsvc, cfg.SweepInterval,
+	// PRD #4205 M5: the demand-wake pass. Shares the claim knobs ClaimRun uses so its demand query
+	// agrees with what a woken worker could claim.
+	hibernationWaker := hostedsvc.NewHibernationWaker(q, wsvc, settingsCache, hostedsvc.HibernationWakerConfig{
+		WorkerAffinityGrace:     cfg.WorkerAffinityGrace,
+		WorkerStaleRequeueGrace: cfg.WorkerStaleRequeueGrace,
+		WorkerAffinityCeiling:   cfg.WorkerAffinityCeiling,
+		WorkerHeartbeatStale:    cfg.WorkerHeartbeatStale,
+		BackgroundGrace:         cfg.WorkerBackgroundGrace,
+	})
+
+	capacitySampler, err := workersvc.NewCapacitySampler(pool, cfg.WorkerHeartbeatStale)
+	if err != nil {
+		return err
+	}
+
+	// History retention (issue #4695): off unless UZI_HISTORY_RETENTION is set (24h or more).
+	historyRetention := historyretention.New(pool, cfg.HistoryRetention)
+
+	sweepPasses := []sweeper.Pass{
 		sweeper.Pass{
 			Name: "vault_browser_slots_expired",
 			Run: func(ctx context.Context) (int64, error) {
@@ -891,6 +1001,30 @@ func run() error {
 		// and concurrency-safe. Rides this ticker like the passes above rather than a
 		// goroutine of its own. Flag-off footprint is one settings read: the pass returns
 		// immediately unless the instance kill-switch (ephemeral_workers_enabled) is on.
+		// Worker hibernation settle pass (PRD #4205): withdraws overdue preparations, paces
+		// wakes after the setting is switched off, settles waking workers and flags an
+		// unconfirmed wake. Unconditional: waking a sleeper never depends on the setting.
+		sweeper.Pass{
+			Name: "worker_hibernation_settle",
+			Run:  wsvc.HibernationSettlePass,
+		},
+		// Automatic idle-worker hibernation (issue #4207). It sits AFTER the settle pass so a wake that
+		// settled this tick has already stamped last_wake_settled_at (its grace anchor) before idle
+		// workers are listed, and BEFORE the demand wake so a worker admitted here is seen as
+		// preparing by the wake pass rather than racing it. It is gated inside the pass on
+		// worker_hibernation_enabled AND worker_hibernation_auto and runs at most once a minute.
+		sweeper.Pass{
+			Name: "worker_hibernation_auto",
+			Run:  wsvc.HibernationAutoPass,
+		},
+		// Hibernation demand wake (PRD #4205 M5): wakes a sleeping worker for a queued run no online
+		// worker can claim. It MUST run BEFORE ephemeral_workers_provision so sleeping capacity is
+		// used first and provisioning sees the recorded wake that suppresses a duplicate worker.
+		// Unconditional: it runs whatever ephemeral_workers_enabled and worker_hibernation_enabled say.
+		sweeper.Pass{
+			Name: "worker_hibernation_wake",
+			Run:  hibernationWaker.WakePass,
+		},
 		sweeper.Pass{
 			Name: "ephemeral_workers_provision",
 			Run:  ephemeralProv.ProvisionPass,
@@ -949,6 +1083,24 @@ func run() error {
 			Name: "held_publication",
 			Run:  wsvc.SweepHeldPublications,
 		},
+		// Terminal preservation (issue #4007): reconcile of unknown publications and stale-bound rows
+		// for the refs/uzi-terminal refs; its retire lane is compiled in but disabled
+		// (terminalRetirementEnabled). ALWAYS registered and effect-inert when nothing is due: one
+		// bounded, indexed due-row query, no credential resolution, no forge call, no row write.
+		// It never touches run_held_publications, which SweepHeldPublications alone owns.
+		sweeper.Pass{
+			Name: "terminal_preservation",
+			Run:  wsvc.SweepTerminalPreservations,
+		},
+		// Run environment retired versions (PRD #4416 M2): deletes retired and pending-deletion
+		// secret versions no held run holds a receipt for, then the variable identities nothing
+		// references. ALWAYS registered and effect-inert when there is nothing to sweep: one
+		// bounded owner scan. It locks only the owner's users row (FOR SHARE NOWAIT, a busy owner
+		// is skipped) and never a run or a custody row.
+		sweeper.Pass{
+			Name: "run_env_retired_sweep",
+			Run:  wsvc.SweepRunEnvRetired,
+		},
 		// Prerequisite closure always advances existing rows, regardless of admission knobs.
 		// Its extra share before run liveness is at most a 10s pass plus a 5s in-flight
 		// durable outcome tail (15s), independent of WorkerHeartbeatStale and RunTimeout.
@@ -981,7 +1133,47 @@ func run() error {
 			Name: "notification_slack_redeliver",
 			Run:  redeliverer.Pass,
 		},
-	)
+		// Worker capacity samples (issue #4693): record at most one row per worker per
+		// five-minute bucket, under a cross-replica session advisory lock and a 2 s total
+		// deadline (up to 4 batches of 1000 per tick). Always registered: once every worker
+		// is sampled for the bucket it is one statement inserting nothing.
+		sweeper.Pass{
+			Name: "worker_capacity_samples",
+			Run:  capacitySampler.Pass,
+		},
+		// History retention (issue #4695): opt-in age-based deletion of recorded history under
+		// a cross-replica session lock and a 2 s client budget. Registered but inert while
+		// UZI_HISTORY_RETENTION is unset (the pass returns before touching the database). It
+		// sits before the usage fold pass, which must stay the LAST registered pass.
+		sweeper.Pass{
+			Name: "history_retention",
+			Run:  historyRetention.Pass,
+		},
+		// Usage fold safety net (#4700 M2): registered LAST so a slow fold lane (it can spend up to
+		// its 5 s parent deadline per tick) delays no other extra pass. sweeper.Engine.runOnce
+		// runs every extra pass BEFORE the run-liveness Sweep (Boot included), so the fold pass
+		// can still delay that sweep: by its 5 s parent deadline plus a detached cleanup rollback
+		// that runs after it (at most 2 s, store.usageFolderRollbackTimeout), so about 7 s.
+		usageFoldPass,
+	}
+	// Stored analytics documents (issue #4771): inserted immediately before the last pass, so the
+	// usage fold pass stays last. The pass only schedules a background build and returns at once, so
+	// it delays no other pass. Nothing is constructed or registered when the setting is 0.
+	var analyticsPrecompute *analyticsprecompute.Scheduler
+	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses)
+	if analyticsPrecompute != nil {
+		// Registered after the deferred pool.Close, so it runs first (LIFO) on every return, the
+		// early startup-error returns (TLS setup, listener bind) included. It cancels the process
+		// context and joins any running build before the pool closes; Stop also makes later
+		// Pass calls launch nothing. A Pass that raced the cancel and started a build before Stop
+		// ran is still joined here, and that build fails fast on the cancelled context.
+		// The calls are idempotent; the normal shutdown path below repeats them in its own order.
+		defer func() {
+			stop()
+			analyticsPrecompute.Stop()
+		}()
+	}
+	sweep := sweeper.New(wsvc, cfg.SweepInterval, sweepPasses...)
 	// Admin-health loop-beat: the run-liveness sweeper is one of the four loops (PRD #1484
 	// M2). Registered before Boot so the loops check has its baseline from api start.
 	sweep.SetBeat(func() { healthBeats.Beat("sweeper") })
@@ -1001,6 +1193,21 @@ func run() error {
 	wsvc.SetRepoGuard(pcheck)
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
+	h.SetWeeklyLimit(weeklyLimits)
+	// External issue tracker connections and the repo link (PRD #4173 M4). The link and
+	// the reconnect rule run in transactions on the pool. An empty allowlist
+	// (ISSUE_TRACKER_ALLOWED_BASE_URLS) still boots: Connect then refuses every URL.
+	itSvc := issuetrackersvc.New(q, box, cfg.IssueTrackerBaseURLAllowed, issuetracker.New).
+		UseTransactions(pool, func(tx pgx.Tx) issuetrackersvc.Querier { return q.WithTx(tx) })
+	h.SetIssueTrackerService(itSvc)
+	// The same service is forgesvc's driver source for a linked repo's issue side (DL-5);
+	// without it a linked repo fails closed.
+	svc.SetIssueTrackerDrivers(itSvc)
+	// DL-5: the services M2 left on their own forge factories resolve a linked repo's
+	// issue side through forgesvc too; each fails closed for a linked repo without it.
+	// provisionsvc needs none: enabling a linked repo only records column rows.
+	wsvc.SetIssueSources(svc)
+	lifecycle.SetIssueSources(svc)
 	svc.SetMergedPredecessorRecovery(q, h.RecoveryService())
 
 	var bgWG sync.WaitGroup
@@ -1055,6 +1262,7 @@ func run() error {
 	// schedule that came due while the api was down fire promptly after a restart.
 	if cfg.SchedulerCheckInterval > 0 {
 		scheduler := schedsvc.New(q, wsvc, svc, settingsCache, notifier, vlt, cfg.SchedulerCheckInterval, slog.Default())
+		scheduler.SetIssueSources(svc)
 		scheduler.SetCIRepair(schedsvc.CIRepairConfig{MaxJobs: cfg.CIFixMaxJobs, LogTailBytes: cfg.CIFixLogTailBytes, MaxAttempts: cfg.CIAutofixMaxAttempts, ConfigPaths: cfg.CIAutofixConfigPaths, ArtifactMaxFiles: cfg.CIArtifactMaxFiles, ArtifactMaxBytes: cfg.CIArtifactMaxBytes})
 		// Admin-health loop-beat: the scheduler is one of the four loops (PRD #1484 M2, D15).
 		// Registered ONLY inside this started-block, so a not-started scheduler
@@ -1155,6 +1363,7 @@ func run() error {
 		WorkerEligibilityForHealth: wsvc.WorkerEligibilityForHealth,
 		ResidueQuarantine:          wsvc.ResidueQuarantineFor,
 		MemoryAuthorityLost:        wsvc.MemoryAuthorityLostFor,
+		HibernationRetirement:      wsvc.EvaluateHibernationRetirement,
 		Store:                      q,
 		MaintenanceReadout: func(ctx context.Context) (store.MaintenanceReadout, error) {
 			return store.ReadMaintenanceReadout(ctx, pool)
@@ -1176,6 +1385,7 @@ func run() error {
 		CIWatchRunWindow:             cfg.CIWatchRunWindow,
 		Registry:                     healthBeats,
 		ForgeSyncRegistry:            forgeHealth.ForgeSyncRegistry,
+		IssueTrackerSyncRegistry:     forgeHealth.IssueTrackerSyncRegistry,
 		ForgeSyncInterval:            forgeHealth.ForgeSyncInterval,
 	})
 	// M6 wires the notice fan-out into the SAME reconciler: the persist-first notifysvc
@@ -1336,11 +1546,19 @@ func run() error {
 	// skipped and a master-sealed token still polled. 0 disables it entirely; the
 	// Boot pass runs inside the goroutine (poller precedent) so a slow Anthropic can't
 	// delay serve. Held in an outer var so the token-save handler can poke it (D3b).
+	// PRD #4123 M3: the once-per-observed-weekly-period near-limit DM. Both pollers hand it each
+	// written reading; it shares their configured cadences for its freshness gate.
+	weeklyWarner := weeklywarn.New(weeklywarn.Config{
+		Pool: pool, Queries: q, Publisher: notifier, Blocks: weeklyLimits,
+		ClaudeInterval: cfg.UsagePollInterval, CodexInterval: cfg.CodexUsagePollInterval,
+	})
 	var usageEngine *usagepoller.Engine
 	if cfg.UsagePollInterval > 0 {
 		anthropicClient := anthropic.New(&http.Client{Timeout: cfg.AnthropicHTTPTimeout})
 		usageEngine = usagepoller.New(q, secretopen.NewOpener(vlt, box), anthropicClient, cfg.UsagePollInterval, cfg.UsageProbe, slog.Default())
 		usageEngine.SetNotifier(notifier) // PRD #1020 M2: deliver the loud early-reset DM
+		usageEngine.SetWeeklyWarner(weeklyWarner)
+		usageEngine.SetHistory(q)
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -1370,6 +1588,8 @@ func run() error {
 			codexauth.NewClient(codexauth.WithPerRequestTimeout(codexProviderRequestTimeout)), pool)
 		codexUsageEngine = codexusagepoller.New(q, wsvc, codexReconciler, cfg.CodexUsagePollInterval, slog.Default())
 		codexUsageEngine.SetNotifier(notifier)
+		codexUsageEngine.SetWeeklyWarner(weeklyWarner)
+		codexUsageEngine.SetHistory(q)
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -1450,6 +1670,7 @@ func run() error {
 	// changes (PRD #19 M2). Wired post-construction: the poller is built above but
 	// the signal target is the handler.
 	h.SetReconciler(engine)
+	h.SetInitialImportRequester(engine.RequestImport)
 	// The admin agent-source endpoints (PRD #602 M4) drive the SAME reconciler the
 	// interval loop uses: "Sync now" calls Reconcile, approve-and-apply calls Apply.
 	h.SetAgentSourceReconciler(agentSourceRec)
@@ -1656,12 +1877,27 @@ func run() error {
 	// holding a pooled connection does not make the deferred pool.Close wait that long. Budget: the
 	// HTTP drain above is up to 10 s; the prerequisite drain runs concurrently for up to 5 s,
 	// so 10 s + max(17 s, 5 s) stays inside the default 30 s Kubernetes
-	// termination grace (the chart sets none). A generation that does not return even then (stuck
+	// termination grace (the chart sets none). The usage-fold drain (usageFolder.Wait, bounded by
+	// usageFolderShutdownBudget = 5 s) runs concurrently with this drain, so it also sits under
+	// the 17 s term and adds nothing to the sum. A generation that does not return even then (stuck
 	// outside a context-aware call) is left behind, and is not lost silently: SubmitJobResult
 	// committed a generation_pending refusal row for each generated file with the result, and only
 	// storing the file (or recording its failure) removes it, so an abandoned one (this bound, a
 	// SIGKILL, a crash) stays visible as generation_pending.
+	// Usage-fold kicks (best-effort): drained concurrently with the generated-output drain, bounded
+	// so a stuck materialization cannot hang shutdown. A kick cut short, or a terminal write after
+	// the folder closes, leaves its run for the sweeper pass of the next process.
+	foldWaitCtx, foldWaitCancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)
+	foldDrained := make(chan struct{})
+	go func() {
+		defer close(foldDrained)
+		if err := usageFolder.Wait(foldWaitCtx); err != nil {
+			slog.Warn("shutdown: usage fold kicks still in flight at the drain deadline", "error", err)
+		}
+	}()
 	generatedDrained, prerequisiteErr := drainShutdownWork(wsvc.DrainPrerequisiteClosures, wsvc.DrainGeneratedOutputs)
+	<-foldDrained
+	foldWaitCancel()
 	if !generatedDrained {
 		slog.Warn("shutdown: generated job outputs still in flight at the drain deadline")
 	}
@@ -1670,6 +1906,11 @@ func run() error {
 	}
 	stop() // cancel ctx so the poller + sweeper + reconciler Run return (covers the server-error path too)
 	bgWG.Wait()
+	// bgWG joined the sweeper, so no pass starts a new analytics build; ctx is cancelled, which
+	// cancels a running one. Join it before the deferred pool.Close.
+	if analyticsPrecompute != nil {
+		analyticsPrecompute.Stop()
+	}
 	// The HTTP server has drained, so no new inline Notify can be fired; wait for
 	// any in-flight ones to finish before the deferred pool.Close so they don't
 	// race a closing pool.
@@ -1678,6 +1919,10 @@ func run() error {
 }
 
 const prerequisiteShutdownBudget = 5 * time.Second
+
+// usageFolderShutdownBudget bounds the wait for in-flight usage-fold kicks at shutdown,
+// matching the sibling drain budget above.
+const usageFolderShutdownBudget = 5 * time.Second
 
 // drainShutdownWork joins the prerequisite drain alongside the existing generated-output
 // drain. Call after HTTP shutdown and before pool.Close. Each callback owns its bounded
@@ -1706,11 +1951,10 @@ func (g gateSubmitter) GetRun(ctx context.Context, userID, runID uuid.UUID) (sto
 	return g.svc.GetRun(ctx, userID, runID)
 }
 
-// SubmitInput adapts the Slack gate's reject/revise paths (and the replier's follow_up) to the
-// run service. Approve goes through SubmitApproval (which carries the agent source); this
-// carries no selection (reject_plan / revise_plan / follow_up — never approve_plan from the
-// gate). expectedGateRevision is the revision of the Slack card the verdict came from (PRD
-// #1795 M5); nil (a legacy card, a follow_up) keeps the unbound pre-#1795 behaviour.
+// SubmitInput adapts the replier's non-verdict inputs (follow_up) to the run service.
+// No Slack gate verdict uses it: approve, reject and revise go through the claim
+// (SubmitClaimedGate, PRD #4847). It carries no selection. expectedGateRevision binds an input
+// to a card's revision (PRD #1795 M5); nil (a follow_up) keeps the unbound behaviour.
 func (g gateSubmitter) SubmitInput(ctx context.Context, userID, runID uuid.UUID, kind, body string, expectedGateRevision *int64) error {
 	_, err := g.svc.SubmitInputWithOptions(ctx, userID, runID, kind, body, nil,
 		workersvc.SubmitInputOptions{ExpectedGateRevision: expectedGateRevision})
@@ -1756,51 +2000,227 @@ func translateGateSubmitErr(err error) error {
 		return slacksvc.ErrReviseCapReached
 	case errors.Is(err, workersvc.ErrInvalidSelection):
 		return slacksvc.ErrSelectionRejected
+	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
+		// Issue #4479: the interactive run is finishing; the replier tells the user.
+		return slacksvc.ErrFollowUpFinalizing
 	}
 	return err
 }
 
-// SubmitAnswer adapts the Slack clarification reply (PRD #88 M3): the replier passes
-// the question id it derived from the thread plus the reply text, and the JSON body is
-// built HERE from workersvc.AnswerBody — the same type the web and CLI paths marshal.
-//
-// That is the point of routing it through main rather than letting slacksvc marshal
-// its own struct: the wire shape is declared exactly once, so Slack cannot drift into
-// a second contract for the same input kind. It is the same trade SubmitApproval makes
-// above, for the same reason — keeping the translation here keeps slacksvc free of a
-// workersvc import.
-//
-// The two sentinels are translated for the same reason ErrInvalidSelection is: the run
-// can leave the question between the replier reading its status and this call landing,
-// and a silent drop would leave the user with neither a ✅ nor an explanation.
-func (g gateSubmitter) SubmitAnswer(ctx context.Context, userID, runID uuid.UUID, questionID, text string) error {
-	body, err := answerInputBody(questionID, text)
-	if err != nil {
-		return err
+// slackViewRouter registers the modal submission handlers by callback_id: the Answer modal on
+// the question handler, and the Request-changes and Reject modals on the gate-modal handler
+// (PRD #4847).
+func slackViewRouter(questions, gates slacksvc.ViewHandler) slacksvc.ViewRouter {
+	return slacksvc.ViewRouter{
+		slacksvc.CallbackAnswer: questions,
+		slacksvc.CallbackRevise: gates,
+		slacksvc.CallbackReject: gates,
 	}
-	_, err = g.svc.SubmitInput(ctx, userID, runID, "answer", string(body), nil)
+}
+
+// Slack plan-gate claim adapter (PRD #4847 m4): slacksvc.GateClaimer over the store and workersvc.
+var _ slacksvc.GateClaimer = gateSubmitter{}
+
+// ClaimGate is the atomic anchor claim (store.ClaimSlackRunGate); no row means it was lost.
+func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequest) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.ClaimSlackRunGate(ctx, store.ClaimSlackRunGateParams{
+		Kind: req.Kind, ClaimID: req.ClaimID, RunID: req.RunID, GateTs: req.GateTS,
+		GateRevision: req.GateRevision, Allowed: req.Allowed,
+	})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+// SubmitClaimedGate writes the claimed verdict through the service's transactional gate path,
+// fenced by SlackGatePrecondition and correlated by the claim id as the input's client_ref.
+func (g gateSubmitter) SubmitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest) error {
+	return submitClaimedGate(ctx, req, g.svc.SubmitInputWithOptions)
+}
+
+// claimedGateSubmitFunc is workersvc.Service.SubmitInputWithOptions, the seam a test fakes.
+type claimedGateSubmitFunc func(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *workersvc.AgentSelection, opts workersvc.SubmitInputOptions) (workersvc.SubmitInputResult, error)
+
+// submitClaimedGate builds the claimed write's options (Precondition bound to the anchor
+// coordinates and claim, ClientRef == claim id) and submits through submit.
+func submitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest, submit claimedGateSubmitFunc) error {
+	opts := workersvc.SubmitInputOptions{
+		ExpectedGateRevision: req.ExpectedGateRevision,
+		Precondition:         workersvc.SlackGatePrecondition(req.ChannelID, req.RootTS, req.GateTS, req.GateRevision, req.ClaimID),
+		ClientRef:            req.ClaimID,
+	}
+	var (
+		kind string
+		sel  *workersvc.AgentSelection
+	)
+	switch req.Kind {
+	case slacksvc.GateClaimApprove:
+		kind, sel = "approve_plan", &workersvc.AgentSelection{Source: req.Source, Exclusions: []string{}}
+	case slacksvc.GateClaimRevise:
+		kind = "revise_plan"
+	case slacksvc.GateClaimReject:
+		kind = "reject_plan"
+	default:
+		return fmt.Errorf("unknown gate claim kind %q", req.Kind)
+	}
+	body := req.Body
+	if kind == "approve_plan" {
+		body = ""
+	}
+	_, err := submit(ctx, req.UserID, req.RunID, kind, body, sel, opts)
+	return translateClaimedGateErr(err)
+}
+
+func (g gateSubmitter) SettleGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.SettleSlackRunGateClaim(ctx, store.SettleSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+func (g gateSubmitter) RestoreGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.RestoreSlackRunGateClaim(ctx, store.RestoreSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+func (g gateSubmitter) ClearGateClaim(ctx context.Context, runID, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
+	msg, err := g.q.ClearSlackRunGateClaim(ctx, store.ClearSlackRunGateClaimParams{RunID: runID, ClaimID: claimID})
+	return msg, wroteRow(err), claimWriteErr(err)
+}
+
+// wroteRow and claimWriteErr split a fenced :one write's error: pgx.ErrNoRows is "the fence
+// refused, nothing written", not a failure.
+func wroteRow(err error) bool { return err == nil }
+
+func claimWriteErr(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+// ReconcileGateClaim runs workersvc.ReconcileSlackGateClaim and maps its outcome.
+func (g gateSubmitter) ReconcileGateClaim(ctx context.Context, runID, claimID uuid.UUID) (slacksvc.GateReconcileResult, error) {
+	r, err := g.svc.ReconcileSlackGateClaim(ctx, runID, claimID)
+	if err != nil {
+		return slacksvc.GateReconcileResult{}, translateClaimedGateErr(err)
+	}
+	out := map[workersvc.GateReconcileOutcome]slacksvc.GateReconcileOutcome{
+		workersvc.GateReconcileNoClaim:  slacksvc.GateReconcileNoClaim,
+		workersvc.GateReconcileSettled:  slacksvc.GateReconcileSettled,
+		workersvc.GateReconcileRestored: slacksvc.GateReconcileRestored,
+		workersvc.GateReconcileCleared:  slacksvc.GateReconcileCleared,
+		workersvc.GateReconcilePending:  slacksvc.GateReconcilePending,
+	}[r.Outcome]
+	return slacksvc.GateReconcileResult{Outcome: out, Row: r.Row, ClaimKind: r.ClaimKind, InputKind: r.InputKind}, nil
+}
+
+// translateClaimedGateErr classifies a claimed-gate write for the Slack handlers:
+//
+//   - nil: the verdict landed (an earlier attempt's commit included).
+//   - slacksvc.ErrGateCommitUncertain: COMMIT returned an error (any error). Checked first, so a
+//     pgx or pg cause can never be read as a definite failure.
+//   - slacksvc.ErrGateNotWritten (also matching the specific slacksvc sentinel when one exists):
+//     a typed failure raised before COMMIT was issued, including statement-raised lock_timeout
+//     and statement_timeout. Nothing was written.
+//   - anything else (a context deadline, a transport error) passes through unclassified and must
+//     be treated as uncertain by the caller.
+func translateClaimedGateErr(err error) error {
+	var mismatch *workersvc.GateRevisionMismatchError
+	notWritten := func(specific error) error {
+		if specific == nil {
+			return fmt.Errorf("%w: %w", slacksvc.ErrGateNotWritten, err)
+		}
+		return errors.Join(slacksvc.ErrGateNotWritten, specific, err)
+	}
 	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return fmt.Errorf("%w: %w", slacksvc.ErrGateCommitUncertain, err)
+	case errors.As(err, &mismatch):
+		return notWritten(slacksvc.ErrGateRevisionMismatch)
+	case errors.Is(err, workersvc.ErrGateClaimLost):
+		return notWritten(slacksvc.ErrGateClaimLost)
+	case errors.Is(err, workersvc.ErrPlanRevisionPending):
+		return notWritten(slacksvc.ErrPlanRevisionPending)
+	case errors.Is(err, workersvc.ErrReviseCapReached):
+		return notWritten(slacksvc.ErrReviseCapReached)
+	case errors.Is(err, workersvc.ErrInvalidSelection):
+		return notWritten(slacksvc.ErrSelectionRejected)
+	case errors.Is(err, workersvc.ErrRunTerminal), errors.Is(err, workersvc.ErrRunNotFound),
+		// Transaction setup (BEGIN, SET LOCAL, the initial run lock) failed before any write.
+		errors.Is(err, workersvc.ErrGateTxNotStarted),
+		errors.Is(err, workersvc.ErrCapabilityUnmet), errors.Is(err, workersvc.ErrReconciliationRequired),
+		errors.Is(err, workersvc.ErrSemanticGateMismatch), errors.Is(err, workersvc.ErrGateClaimNotApplicable),
+		// The plan's milestones moved under the approve: refused before COMMIT while the run can
+		// still be at the claimed revision, so the claim is restored (PRD #4847 D15), not kept as
+		// a superseded gate.
+		errors.Is(err, workersvc.ErrApprovalMilestonesMoved),
+		isStatementTimeout(err):
+		return notWritten(nil)
+	}
+	return err
+}
+
+// isStatementTimeout reports a lock_timeout (55P03) or statement_timeout (57014 "statement
+// timeout") raised by a statement. Both fire before COMMIT is issued, so the transaction never
+// committed. A 57014 from a client-side cancel is not matched: that stays unclassified.
+func isStatementTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "55P03" || (pgErr.Code == "57014" && strings.Contains(pgErr.Message, "statement timeout"))
+}
+
+// SubmitAnswers adapts the Slack clarification answer (PRD #88 M3, PRD #4847 module 2) to
+// workersvc.SubmitAnswers. The wire body is built inside workersvc from its own AnswerBody,
+// so Slack cannot drift into a second contract for the same input kind, and slacksvc stays
+// free of a workersvc import.
+//
+// The question id and the answers pass through UNMODIFIED: the id is compared for equality
+// against runs.open_question_id and never parsed for meaning, and answers are index-aligned
+// with the question payload (the replier sends exactly one, at index 0, deliberately: repeating
+// one message under every question would assert it answers each).
+//
+// The anchor coordinates become a workersvc Precondition that runs under the run lock: it
+// locks the run's slack_run_messages row and refuses unless channel, root, question ts and
+// question id still match, so an answer written against a card a re-card replaced is refused.
+//
+// The run can leave the question between the replier reading its status and this call
+// landing, so the sentinels are translated rather than letting a silent drop leave the user
+// with neither a check nor an explanation.
+func (g gateSubmitter) SubmitAnswers(ctx context.Context, userID, runID uuid.UUID, questionID string, answers []string, opts slacksvc.AnswerOptions) error {
+	mode := workersvc.AnswerRequired
+	if opts.Mode == slacksvc.AnswerRecordOnly {
+		mode = workersvc.AnswerRecordOnly
+	}
+	_, err := g.svc.SubmitAnswers(ctx, userID, runID, questionID, answers, workersvc.AnswerOptions{
+		Precondition: workersvc.SlackAnswerAnchorPrecondition(opts.ChannelID, opts.RootTS, opts.QuestionTS, opts.QuestionID, opts.QuestionDigest),
+		Mode:         mode,
+		Label:        opts.Label,
+	})
+	return translateAnswerErr(err)
+}
+
+// translateAnswerErr maps workersvc's answer sentinels onto slacksvc's. ErrCommitUncertain is
+// checked first: it wraps the underlying commit error, which must never be read as any other
+// outcome.
+func translateAnswerErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return slacksvc.ErrAnswerUncertain
+	case errors.Is(err, workersvc.ErrAnswerAlreadySubmitted):
+		return slacksvc.ErrAnswerAlreadySubmitted
+	case errors.Is(err, workersvc.ErrAnswerCardReplaced):
+		return slacksvc.ErrAnswerCardReplaced
 	case errors.Is(err, workersvc.ErrStaleAnswer):
 		return slacksvc.ErrAnswerStale
 	case errors.Is(err, workersvc.ErrRunNotAwaitingInput):
 		return slacksvc.ErrNotAwaitingInput
+	case errors.Is(err, workersvc.ErrInvalidAnswer):
+		return slacksvc.ErrAnswerInvalid
 	}
 	return err
-}
-
-// answerInputBody encodes a Slack reply as the `answer` steering-input body. Split out
-// of SubmitAnswer so the two claims it makes are testable without a run service:
-//
-//   - the reply lands as EXACTLY ONE answer, at index 0. The worker aligns answers with
-//     the question payload's `questions` array, so a card carrying several questions
-//     shows the rest as unanswered to the lead. That is deliberate — repeating one
-//     message's prose under every question would assert it answers each of them, and a
-//     lead that re-asks is a visible failure where a wrong assumption is a silent one.
-//   - the question id passes through UNMODIFIED. It is compared for equality against
-//     runs.open_question_id and never parsed for meaning, so anything that trimmed,
-//     normalised or defaulted it here would break the identity guard silently.
-func answerInputBody(questionID, text string) ([]byte, error) {
-	return json.Marshal(workersvc.AnswerBody{QuestionID: questionID, Answers: []string{text}})
 }
 
 // LiveChatForUser adapts the Slack chat opener's Decision 3 refusal to the run
@@ -1863,7 +2283,7 @@ func (g gateSubmitter) ContinueChat(ctx context.Context, userID, runID uuid.UUID
 // (PRD #191 Decision 5): it rides SubmitChatMessage (turn cap + terminal 409 enforced
 // at the boundary), drops the result the replier does not use, and translates the two
 // user-facing sentinels into the slacksvc ones so the replier can say which happened —
-// the same translate-in-main pattern SubmitInput/SubmitApproval/SubmitAnswer use to
+// the same translate-in-main pattern SubmitInput/SubmitApproval/SubmitAnswers use to
 // keep slacksvc free of a workersvc import.
 func (g gateSubmitter) SubmitChatMessage(ctx context.Context, userID, runID uuid.UUID, message string) error {
 	_, err := g.svc.SubmitChatMessage(ctx, userID, runID, message)
@@ -1883,20 +2303,33 @@ func (g gateSubmitter) SubmitChatMessage(ctx context.Context, userID, runID uuid
 // failure (retry), all without a workersvc import on the slacksvc side.
 func (g gateSubmitter) ConfirmProposalForUser(ctx context.Context, userID, runID, propID uuid.UUID) (slacksvc.CreatedIssue, error) {
 	ci, err := g.svc.ConfirmProposalForUser(ctx, userID, runID, propID)
+	if err != nil {
+		return slacksvc.CreatedIssue{}, translateConfirmProposalErr(err)
+	}
+	return slacksvc.CreatedIssue{IID: ci.IID, WebURL: ci.WebURL, Title: ci.Title}, nil
+}
+
+// translateConfirmProposalErr maps a workersvc confirm failure to the slacksvc sentinel. The
+// issue-write refusal on a linked repo is matched BEFORE ErrForgeIssueWrite because workersvc
+// wraps it inside that error: retrying can never succeed, so Slack must not say "press Create
+// again".
+func translateConfirmProposalErr(err error) error {
 	switch {
 	case errors.Is(err, workersvc.ErrProposalNotPending):
-		return slacksvc.CreatedIssue{}, slacksvc.ErrChatProposalHandled
+		return slacksvc.ErrChatProposalHandled
 	case errors.Is(err, workersvc.ErrProposalNotFound):
-		return slacksvc.CreatedIssue{}, slacksvc.ErrChatProposalGone
+		return slacksvc.ErrChatProposalGone
+	case errors.Is(err, workersvc.ErrRepoNeverEnabled):
+		return slacksvc.ErrChatProposalRepoNeverEnabled
+	case errors.Is(err, issuesource.ErrIssueWriteNotOffered):
+		return slacksvc.ErrChatProposalLinkedRepo
 	case errors.Is(err, workersvc.ErrProposalRepoGone),
 		errors.Is(err, workersvc.ErrForgeBuild),
 		errors.Is(err, workersvc.ErrForgeIssueWrite),
 		errors.Is(err, workersvc.ErrForgesUnavailable):
-		return slacksvc.CreatedIssue{}, slacksvc.ErrChatProposalForge
-	case err != nil:
-		return slacksvc.CreatedIssue{}, err
+		return slacksvc.ErrChatProposalForge
 	}
-	return slacksvc.CreatedIssue{IID: ci.IID, WebURL: ci.WebURL, Title: ci.Title}, nil
+	return err
 }
 
 // DismissProposalForUser adapts the Slack proposal card's Dismiss (PRD #191 M4): the
@@ -1976,7 +2409,8 @@ func (g gateSubmitter) SteerRunFromCard(ctx context.Context, userID, runID uuid.
 		return nil
 	case errors.Is(err, workersvc.ErrChatInputNotAllowed),
 		errors.Is(err, workersvc.ErrRunNotFound),
-		errors.Is(err, workersvc.ErrRunTerminal):
+		errors.Is(err, workersvc.ErrRunTerminal),
+		errors.Is(err, workersvc.ErrFollowUpFinalizing):
 		return errors.New(steerRunCardMessage(err))
 	default:
 		slog.Error("slack steer-run card", "run_id", runID, "error", err)
@@ -1996,6 +2430,9 @@ func steerRunCardMessage(err error) string {
 		return "That run isn't yours, or it no longer exists."
 	case errors.Is(err, workersvc.ErrRunTerminal):
 		return "That run has already finished."
+	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
+		// Issue #4479: the worker is finalizing the run; retrying cannot succeed.
+		return "That run is finishing; your follow-up was not delivered."
 	default:
 		return "Couldn't steer that run right now — try again, or steer it in uzi."
 	}
@@ -2006,6 +2443,7 @@ func steerRunCardMessage(err error) string {
 func isInternalStartRunErr(err error) bool {
 	switch {
 	case errors.Is(err, workersvc.ErrRepoNotFound), errors.Is(err, workersvc.ErrIssueNotFound),
+		errors.Is(err, workersvc.ErrRepoNeverEnabled),
 		errors.Is(err, workersvc.ErrNotPRDIssue),
 		errors.Is(err, workersvc.ErrActiveRunExists), errors.Is(err, workersvc.ErrBranchInUse),
 		errors.Is(err, workersvc.ErrDescriptionTooLarge), errors.Is(err, workersvc.ErrForgeIssueRead):
@@ -2022,6 +2460,12 @@ func startRunCardMessage(err error) string {
 	switch {
 	case errors.Is(err, workersvc.ErrRepoNotFound):
 		return "That repo isn't yours, or it no longer exists."
+	case errors.Is(err, store.ErrRepoSourceLocked):
+		// Checked first: ErrRepoSourceLocked matches ErrRepoNeverEnabled under errors.Is, but
+		// enabling the repo is refused, so the never-enabled advice would be wrong.
+		return "That repo's issues were on an issue tracker link that was removed, so it can't be used in uzi."
+	case errors.Is(err, workersvc.ErrRepoNeverEnabled):
+		return "That repo has never been enabled; enable it in uzi first."
 	case errors.Is(err, workersvc.ErrIssueNotFound):
 		return "That issue isn't on this repo's board."
 	case errors.Is(err, workersvc.ErrNotPRDIssue):

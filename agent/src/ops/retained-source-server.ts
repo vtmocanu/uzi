@@ -30,14 +30,17 @@ import { ATTEMPT_ID_RE } from "../attempt-path.js";
 import type { AuthorityRuntime, AuthorityScope } from "../authority-runtime.js";
 import type { DindPruneGate } from "../dind-prune.js";
 import type {
-  GitCache, RetainedDiscardResult, RetainedHoldsSnapshot, RetainedHomeBinding, RetainedInspectResult, RetainedLifecycleSnapshot, RetainedSourceSelector,
+  GitCache, RetainedDiscardResult, RetainedHoldsSnapshot, RetainedHomeBinding, RetainedInspectResult, RetainedLifecycleSnapshot, RetainedSourceEvidence, RetainedSourceSelector,
 } from "../git.js";
 import type { Logger } from "../log.js";
+import type { FreshResumeState } from "../client.js";
+import { classifyFreshState } from "../fresh-resume.js";
 import { hasRetainedHomeMarker, removeRetainedHomeMarker } from "../retained-homes.js";
 import type { DescribeLocalRecordsResult, OperatorRequestSignals, ResolveLocalRecordResult } from "../recovery.js";
 import type { RecoveryHoldsResponse, RunOwnershipResponse } from "../protocol.js";
 import { RUN_TERMINAL_STATUSES } from "../recovery-settlement.js";
 import { errMessage, sleep as realSleep } from "../util.js";
+import { hibernationWriters } from "../hibernation-inventory.js";
 
 /** Protocol constants. The self-contained client (retained-source.mjs) duplicates them on purpose
  *  (it imports nothing from the worker); retained-source-client-packaging.test.ts asserts they agree. */
@@ -87,10 +90,13 @@ export interface RetainedSourceRunnerPort {
 
 export interface RetainedSourceServerDeps {
   dataDir: string;
-  git: Pick<GitCache, "inspectRetainedSources" | "discardStoppedSource" | "discardProtectedSource">;
+  /** `readFreshJournal` (with the client's `getFreshResumeState`) is how the guarded discard of a `fresh_pending` attempt learns that
+   *  the server refused or cancelled its transfer before any seed. Absent: such an attempt stays blocked. */
+  git: Pick<GitCache, "inspectRetainedSources" | "discardStoppedSource" | "discardProtectedSource"> & Partial<Pick<GitCache, "readFreshJournal">>;
   client: {
     listRecoveryHolds(runId: string): Promise<RecoveryHoldsResponse>;
     getRunOwnership(runId: string): Promise<RunOwnershipResponse>;
+    getFreshResumeState?(runId: string, frid: string, liveGeneration: number, signal?: AbortSignal): Promise<FreshResumeState | null>;
   };
   /** Undefined ⇒ every destructive request refuses. */
   gate: DindPruneGate | undefined;
@@ -447,7 +453,10 @@ export class RetainedSourceServer {
   ): Promise<{ ok: boolean; op: "resolve-local-record"; result: ResolveLocalRecordResult }> {
     const now = this.deps.now ?? Date.now;
     const sleep = this.deps.sleep ?? ((ms: number) => realSleep(ms));
-    if (gate.heldBy("terminal_maintenance")) return this.resolveRefusal("worker_not_idle");
+    if (gate.heldBy("terminal_maintenance") || gate.heldBy("hibernation") || gate.heldBy("hibernation_inventory")) return this.resolveRefusal("worker_not_idle");
+    // PRD #4208: a latched worker (hibernation inventory) refuses, like any other busy refusal.
+    const writer = hibernationWriters.enter("retained_ops");
+    if (!writer) return this.resolveRefusal("worker_not_idle");
     gate.close("retained_ops");
     // The gate reopens only after the coordinator call returned (settled), never on a deadline or a
     // client disconnect: the coordinator's own deadline is cooperative and it owns the work until then.
@@ -476,6 +485,7 @@ export class RetainedSourceServer {
       return { ok: result.kind === "retired", op: "resolve-local-record", result };
     } finally {
       gate.open("retained_ops");
+      writer();
     }
   }
 
@@ -616,7 +626,9 @@ export class RetainedSourceServer {
     const sleep = this.deps.sleep ?? ((ms: number) => realSleep(ms));
     // 2. Close the claim gate. From here until the finally, only `retained_ops` is ours to reopen.
     // Never alongside the #3031 terminal producer's writer exclusion.
-    if (gate.heldBy("terminal_maintenance")) return this.refusal("worker_not_idle");
+    if (gate.heldBy("terminal_maintenance") || gate.heldBy("hibernation") || gate.heldBy("hibernation_inventory")) return this.refusal("worker_not_idle");
+    const writer = hibernationWriters.enter("retained_ops");
+    if (!writer) return this.refusal("worker_not_idle");
     gate.close("retained_ops");
     try {
       // 3. Wait for in-flight claims to drain (a claim stays counted until its run is in the active set).
@@ -642,7 +654,9 @@ export class RetainedSourceServer {
           const [holds, lifecycle] = await Promise.all([this.readHolds(sel.runId), this.readLifecycle(sel.runId)]);
           if (holds.state === "unknown") return this.refusal("holds_unknown");
           if (clientGone()) return this.refusal("client_disconnected");
+          const freshNegative = await this.readFreshNegative(ev);
           const opts = {
+            ...(freshNegative ? { freshTransferNegative: freshNegative } : {}),
             selector: sel, confirm: req.confirm, holds, lifecycle, isLivePath: ctx.isLivePath, quiesce: ctx.quiesce,
             barePath: ev.barePath, signal: this.shutdown.signal,
             // issue #3644: the retained-home marker of an independent restore lives under the worker's data dir. The guarded discard of
@@ -675,7 +689,23 @@ export class RetainedSourceServer {
     } finally {
       // 8. The boundary was released by withRetainedSourceBoundary; reopen only our own gate owner.
       gate.open("retained_ops");
+      writer();
     }
+  }
+
+  /** issue #4628: the attempt id of a `fresh_pending` source whose transfer the server reports `refused` or `cancelled` with no seed,
+   *  asked outside the bare lock. Any failure or other answer is undefined (the attempt stays blocked). */
+  private async readFreshNegative(ev: RetainedSourceEvidence): Promise<ReadonlySet<string> | undefined> {
+    const readJournal = this.deps.git.readFreshJournal;
+    const readState = this.deps.client.getFreshResumeState;
+    if (ev.kind !== "attempt" || ev.ledgerState !== "fresh_pending" || !readJournal || !readState) return undefined;
+    try {
+      const journal = await readJournal.call(this.deps.git, ev.barePath, ev.branch);
+      if (journal === undefined || journal.attemptId !== ev.attempt) return undefined;
+      const generation = typeof ev.generation === "number" && ev.generation > 0 ? ev.generation : journal.generation;
+      const state = await readState.call(this.deps.client, ev.runId, journal.frid, generation, this.shutdown.signal);
+      return classifyFreshState(journal, state).kind === "negative" ? new Set([ev.attempt]) : undefined;
+    } catch { return undefined; }
   }
 
   // ─── diagnostics ────────────────────────────────────────────────────────────────────────

@@ -65,6 +65,20 @@ func (f *FakeClient) RecoveryHolds(_ context.Context) (apitypes.RecoveryCustodyH
 	return f.RecoveryHoldsResult, nil
 }
 
+// RecoveryHoldsScoped records the (user, run) selector and returns RecoveryHoldsScopedResult
+// (RecoveryHoldsScopedErr, then the blanket Err, win). A test models a server predating admin
+// run debug by leaving OwnerID empty.
+func (f *FakeClient) RecoveryHoldsScoped(_ context.Context, userID, runID string) (apitypes.RecoveryCustodyHoldsDTO, error) {
+	f.RecoveryHoldsScopedCalls = append(f.RecoveryHoldsScopedCalls, RecoveryHoldsScopedCall{UserID: userID, RunID: runID})
+	if f.RecoveryHoldsScopedErr != nil {
+		return apitypes.RecoveryCustodyHoldsDTO{}, f.RecoveryHoldsScopedErr
+	}
+	if f.Err != nil {
+		return apitypes.RecoveryCustodyHoldsDTO{}, f.Err
+	}
+	return f.RecoveryHoldsScopedResult, nil
+}
+
 // DiscardRecoveryHold records the (run, hold) discard IN ORDER — FIRST, so a test can assert a
 // discard was (or was NOT) attempted — then returns DiscardHoldErr (or the blanket Err). The
 // recording is the seam that proves a cancelled/declined prompt or a non-TTY refusal performed
@@ -75,4 +89,34 @@ func (f *FakeClient) DiscardRecoveryHold(_ context.Context, runID, holdID string
 		return f.DiscardHoldErr
 	}
 	return f.Err
+}
+
+// FreshResumeStartCall is one recorded StartFreshResume attempt (issue #4628).
+type FreshResumeStartCall struct {
+	RunID   string
+	Request apitypes.FreshResumeStartRequest
+}
+
+// FreshResumePreview returns the canned preview (FreshResumePreviewErr, then the blanket Err, win).
+func (f *FakeClient) FreshResumePreview(_ context.Context, _ string) (apitypes.FreshResumePreviewDTO, error) {
+	if f.FreshResumePreviewErr != nil {
+		return apitypes.FreshResumePreviewDTO{}, f.FreshResumePreviewErr
+	}
+	if f.Err != nil {
+		return apitypes.FreshResumePreviewDTO{}, f.Err
+	}
+	return f.FreshResumePreviewResult, nil
+}
+
+// StartFreshResume records the request FIRST, then returns FreshResumeStartErr (or the blanket Err),
+// else the canned result.
+func (f *FakeClient) StartFreshResume(_ context.Context, runID string, req apitypes.FreshResumeStartRequest) (apitypes.FreshResumeStartDTO, error) {
+	f.FreshResumeStartCalls = append(f.FreshResumeStartCalls, FreshResumeStartCall{RunID: runID, Request: req})
+	if f.FreshResumeStartErr != nil {
+		return apitypes.FreshResumeStartDTO{}, f.FreshResumeStartErr
+	}
+	if f.Err != nil {
+		return apitypes.FreshResumeStartDTO{}, f.Err
+	}
+	return f.FreshResumeStartResult, nil
 }

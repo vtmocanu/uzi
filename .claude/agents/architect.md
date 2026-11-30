@@ -76,7 +76,7 @@ Run this only when the dispatch asks for it; never start it on your own or fold 
 
 Components your designs map onto: `web` (Vite + React SPA, nginx-unprivileged,
 reverse-proxies `/api/*` same-origin), `api` (Go: chi + pgx + sqlc + goose, sole
-holder of secrets/keys), `db` (postgres:17), `agent` (Node 22 + tsx worker on the
+holder of secrets/keys), `db` (postgres:18.7), `agent` (Node 22 + tsx worker on the
 Claude Agent SDK, profile-gated, outbound-only to `api`). Read `ARCHITECTURE.md`
 before any cross-service design. Load-bearing internal boundaries: `internal/forge`
 (interface + neutral types; drivers `gitlab.go`, `forgejo.go`, `github.go`, and no

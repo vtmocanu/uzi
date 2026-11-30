@@ -27,8 +27,11 @@ const testHost = "https://issues.example.com"
 
 // fakeQuerier is an in-memory Querier keyed like the real table.
 type fakeQuerier struct {
-	mu   sync.Mutex
-	rows []store.IssueTrackerConnection
+	mu    sync.Mutex
+	rows  []store.IssueTrackerConnection
+	repos map[uuid.UUID]*fakeRepo // link-side state; see link_fake_test.go
+	// deleteErr, when set, is what DeleteIssueTrackerConnectionForUser answers.
+	deleteErr error
 }
 
 func (f *fakeQuerier) UpsertIssueTrackerConnection(_ context.Context, a store.UpsertIssueTrackerConnectionParams) (store.IssueTrackerConnection, error) {
@@ -77,6 +80,9 @@ func (f *fakeQuerier) GetIssueTrackerConnectionForUser(_ context.Context, a stor
 func (f *fakeQuerier) DeleteIssueTrackerConnectionForUser(_ context.Context, a store.DeleteIssueTrackerConnectionForUserParams) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return 0, f.deleteErr
+	}
 	for i, r := range f.rows {
 		if r.ID == a.ID && r.UserID == a.UserID {
 			f.rows = append(f.rows[:i], f.rows[i+1:]...)
@@ -96,6 +102,18 @@ type fakeDriver struct {
 	projectErr error
 	tags       []issuetracker.Tag
 	tagErr     error
+	// listStatesErr is what ListStates returns; nil means an empty, successful list.
+	listStatesErr error
+	// stateFieldErr is what CheckStateField returns; nil means a plain State field.
+	stateFieldErr error
+}
+
+func (d *fakeDriver) CheckStateField(context.Context, issuetracker.ProjectRef) error {
+	return d.stateFieldErr
+}
+
+func (d *fakeDriver) ListStates(context.Context, string) ([]issuetracker.State, error) {
+	return nil, d.listStatesErr
 }
 
 func (d *fakeDriver) ListTags(context.Context) ([]issuetracker.Tag, error) {
@@ -478,17 +496,17 @@ func TestDriverForOpensTokenAndPassesOptions(t *testing.T) {
 		ProjectID:      4173,
 		EligibilityTag: issuetracker.TagRef{ID: "5-3", Name: "uzi"},
 	}
-	if _, err := h.svc.DriverFor(ctx, user, c.ID, binding, "State", "Open", "Done"); err != nil {
+	if _, err := h.svc.DriverFor(ctx, user, c.ID, binding, issuetracker.StateMapping{Field: "State", Open: "Open", Closed: "Done"}); err != nil {
 		t.Fatal(err)
 	}
 	want := issuetracker.Options{
 		BaseURL: testHost, Token: tok, Project: binding.Project, ProjectID: 4173, EligibilityTag: binding.EligibilityTag,
 		StateField: "State", OpenState: "Open", ClosedState: "Done",
 	}
-	if len(h.built) != 1 || h.built[0] != want {
+	if len(h.built) != 1 || !reflect.DeepEqual(h.built[0], want) {
 		t.Errorf("built = %+v, want %+v", h.built, want)
 	}
-	_, err = h.svc.DriverFor(ctx, uuid.New(), c.ID, binding, "", "", "")
+	_, err = h.svc.DriverFor(ctx, uuid.New(), c.ID, binding, issuetracker.StateMapping{})
 	_ = wantKind(t, err, KindNotFound)
 }
 
@@ -502,7 +520,7 @@ func TestDriverForFailsClosedWhenAllowlistEmptied(t *testing.T) {
 	}
 	h.built = nil
 	h.allow = map[string]bool{}
-	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, "", "", "")
+	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, issuetracker.StateMapping{})
 	_ = wantKind(t, err, KindBadRequest)
 	if len(h.built) != 0 {
 		t.Error("driver built after the allowlist was emptied")
@@ -524,7 +542,7 @@ func TestDriverForRefusesTamperedRow(t *testing.T) {
 	// A row whose base URL was rewritten no longer opens: the AAD differs.
 	h.allow["https://evil.example.com"] = true
 	h.q.rows[0].BaseUrl = "https://evil.example.com"
-	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, "", "", "")
+	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, issuetracker.StateMapping{})
 	e := wantKind(t, err, KindInternal)
 	if e.Message != "internal error" || len(h.built) != 0 {
 		t.Errorf("message = %q, built = %d", e.Message, len(h.built))
@@ -532,7 +550,7 @@ func TestDriverForRefusesTamperedRow(t *testing.T) {
 	// A row with a non-strict URL is refused before opening.
 	h.allow["https://evil.example.com/x"] = true
 	h.q.rows[0].BaseUrl = "https://evil.example.com/x"
-	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, "", "", "")
+	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, issuetracker.StateMapping{})
 	_ = wantKind(t, err, KindBadRequest)
 }
 
@@ -548,7 +566,7 @@ func TestDriverForRefusesNonCanonicalStoredURL(t *testing.T) {
 	// Strict-valid and allowlisted, but not the canonical stored form.
 	h.allow["https://ISSUES.example.com"] = true
 	h.q.rows[0].BaseUrl = "https://ISSUES.example.com"
-	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, "", "", "")
+	_, err = h.svc.DriverFor(ctx, user, c.ID, issuetracker.Binding{}, issuetracker.StateMapping{})
 	_ = wantKind(t, err, KindBadRequest)
 	if len(h.built) != 0 {
 		t.Error("driver built for a non-canonical stored URL")
@@ -579,42 +597,18 @@ func TestDriverForRefusesPartialOrMalformedBinding(t *testing.T) {
 		"no project":          mutate(func(b *issuetracker.Binding) { b.Project = issuetracker.ProjectRef{} }),
 		"negative project id": mutate(func(b *issuetracker.Binding) { b.ProjectID = -1 }),
 		"half project":        mutate(func(b *issuetracker.Binding) { b.Project.ID = "" }),
-		"bad project id":      mutate(func(b *issuetracker.Binding) { b.Project.ID = "x" }),
+		"bad project id":      mutate(func(b *issuetracker.Binding) { b.Project.ID = "x/y" }),
 		"bad short name":      mutate(func(b *issuetracker.Binding) { b.Project.ShortName = "1bad" }),
-		"bad tag id":          mutate(func(b *issuetracker.Binding) { b.EligibilityTag.ID = "x" }),
+		"bad tag id":          mutate(func(b *issuetracker.Binding) { b.EligibilityTag.ID = "../x" }),
 		"bad tag name":        mutate(func(b *issuetracker.Binding) { b.EligibilityTag.Name = "a}b" }),
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := h.svc.DriverFor(ctx, user, c.ID, b, "", "", "")
+			_, err := h.svc.DriverFor(ctx, user, c.ID, b, issuetracker.StateMapping{})
 			_ = wantKind(t, err, KindBadRequest)
 		})
 	}
 	if len(h.built) != 0 {
 		t.Error("driver built for a partial or malformed binding")
-	}
-}
-
-func TestListStatesUsesEmptyProjectRefAndValidatesID(t *testing.T) {
-	h := newHarness(t)
-	ctx := context.Background()
-	user := uuid.New()
-	c, err := h.svc.Connect(ctx, user, "youtrack", testHost, testToken("t"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.built = nil
-	// The double's ListStates is unstubbed and errors; only the build matters here.
-	_, _ = h.svc.ListStates(ctx, user, c.ID, "0-1")
-	if len(h.built) != 1 || h.built[0].Project != (issuetracker.ProjectRef{}) {
-		t.Errorf("built = %+v, want one build with an empty Project", h.built)
-	}
-	h.built = nil
-	for _, bad := range []string{"", "abc", "0-1/../x", "1-", "0-1\n"} {
-		_, err = h.svc.ListStates(ctx, user, c.ID, bad)
-		_ = wantKind(t, err, KindBadRequest)
-	}
-	if len(h.built) != 0 {
-		t.Error("driver built for a bad project id")
 	}
 }
 
@@ -634,11 +628,6 @@ func TestListProjectsAndStates(t *testing.T) {
 	h.template.projectErr = errors.New("boom")
 	_, err = h.svc.ListProjects(ctx, user, c.ID)
 	_ = wantKind(t, err, KindBadGateway)
-	// ListStates is not stubbed on the double: its error surfaces as a bad gateway, not a panic.
-	_, err = h.svc.ListStates(ctx, user, c.ID, "0-1")
-	_ = wantKind(t, err, KindBadGateway)
-	_, err = h.svc.ListStates(ctx, uuid.New(), c.ID, "0-1")
-	_ = wantKind(t, err, KindNotFound)
 }
 
 func TestListTags(t *testing.T) {

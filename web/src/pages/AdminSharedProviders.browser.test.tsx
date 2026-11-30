@@ -1,0 +1,166 @@
+import "../index.css";
+import { afterEach, expect, it, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { AdminSharedProviders } from "./AdminSharedProviders";
+import { api, type AdminSharedProvider } from "../lib/api";
+
+// PRD #4324 M4: Admin → Shared providers at phone width. A long fixed endpoint, the counts and
+// the delete confirmation must wrap inside the card, never push the page sideways, and the
+// Cancel takes focus (never the destructive button) with a visible focus ring.
+vi.mock("../lib/api", async original => {
+  const actual = await original<typeof import("../lib/api")>();
+  return { ...actual, api: { adminListSharedProviders: vi.fn(), listProviders: vi.fn(), adminDeleteSharedProvider: vi.fn(), adminPatchSharedProvider: vi.fn() } };
+});
+afterEach(cleanup);
+
+it("keeps the card, fixed facts and delete confirmation inside a 390px viewport", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/card/anthropic/v1";
+  const row: AdminSharedProvider = {
+    id: "s1", name: "platform-gateway-with-a-rather-long-name", engine: "claude", retired: false, current_revision: 2,
+    protocol: "anthropic_messages", base_url: url, auth_style: "x_api_key",
+    model_map: { haiku: { model: "platform-small", context_window: 65536 } },
+    credential_mode: "per_user_key", selected_user_count: 2, attached_key_count: 5,
+  };
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [url], providers: [] });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  const list = await screen.findByRole("list", { name: "Shared providers" });
+  const fixed = within(list).getByTestId("fixed-facts");
+  expect(fixed.scrollWidth).toBeLessThanOrEqual(fixed.clientWidth + 1);
+  await userEvent.click(within(list).getByRole("button", { name: `Delete ${row.name}` }));
+  const group = within(list).getByRole("group", { name: `Confirm deleting ${row.name}` });
+  expect(within(group).getByTestId("delete-keys-s1").textContent).toMatch(/5 personal keys/);
+  expect(within(group).getByTestId("delete-selected-s1").textContent).toMatch(/2 users/);
+  const confirm = within(group).getByRole("button", { name: "Delete definition and keys" }) as HTMLButtonElement;
+  expect(confirm.disabled).toBe(true);
+  // Focus lands on Cancel, the safe choice. Keyboard focus shows the global
+  // :focus-visible ring (a programmatic focus after a mouse click deliberately does not).
+  const cancel = within(group).getByRole("button", { name: "Cancel" });
+  expect(document.activeElement).toBe(cancel);
+  await userEvent.tab({ shift: true });
+  await userEvent.tab();
+  expect(document.activeElement).toBe(cancel);
+  expect(cancel.matches(":focus-visible")).toBe(true);
+  expect(getComputedStyle(cancel).boxShadow).not.toBe("none"); // the index.css ring-2 ring
+  expect(group.scrollWidth).toBeLessThanOrEqual(group.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+  expect(mock.adminDeleteSharedProvider).not.toHaveBeenCalled();
+});
+
+// Issue #4633: the create form defaults to Claude at phone width; Codex drops x-api-key and
+// swaps in its own slots, and the longer Codex form still wraps inside the viewport.
+it("defaults the create form to Claude at 390px, and a switch to Codex hides x-api-key without overflow", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/form/openai/v1";
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [url], providers: [] });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  await userEvent.click(await screen.findByRole("button", { name: "New shared provider" }));
+  const formEl = screen.getByRole("form", { name: "New shared provider" });
+  const form = within(formEl);
+  const engine = form.getByLabelText("Engine") as HTMLSelectElement;
+  expect(engine.value).toBe("claude");
+  expect(form.getByLabelText("Haiku model (required)")).toBeTruthy();
+  const auth = () => form.getByLabelText("Auth style") as HTMLSelectElement;
+  expect([...auth().options].map(o => o.value)).toEqual(["bearer", "x_api_key"]);
+  await userEvent.selectOptions(engine, "codex");
+  expect([...auth().options].map(o => o.value)).toEqual(["bearer"]);
+  expect(form.queryByLabelText("Haiku model (required)")).toBeNull();
+  expect(form.getByLabelText("Default model (required)")).toBeTruthy();
+  await userEvent.selectOptions(form.getByLabelText("Base URL"), url);
+  expect(formEl.scrollWidth).toBeLessThanOrEqual(formEl.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+it("keeps the Codex edit form's focus order: name, then each Codex slot's model and window, then Save", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const row: AdminSharedProvider = {
+    id: "c1", name: "codex-gateway", engine: "codex", retired: false, current_revision: 1,
+    protocol: "openai_responses", base_url: "https://gateway.example.com/v1", auth_style: "bearer",
+    model_map: { default: { model: "gw-code" } }, credential_mode: "per_user_key", selected_user_count: 0, attached_key_count: 0,
+  };
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [row.base_url], providers: [] });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  await userEvent.click(await screen.findByRole("button", { name: "Edit codex-gateway" }));
+  const formEl = screen.getByRole("form", { name: "Edit codex-gateway" });
+  const form = within(formEl);
+  expect(form.queryByLabelText("Haiku model (required)")).toBeNull();
+  const expected = [
+    form.getByLabelText("Provider name"),
+    form.getByLabelText("Default model (required)"),
+    form.getByLabelText("Default context window"),
+    form.getByLabelText("gpt-6-astra model"),
+    form.getByLabelText("gpt-6-astra context window"),
+  ];
+  expected[0].focus();
+  for (const el of expected.slice(1)) {
+    await userEvent.tab();
+    expect(document.activeElement).toBe(el);
+  }
+  // The last slot's window is followed by Save, then Cancel.
+  form.getByLabelText("gpt-6-luna context window").focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(form.getByRole("button", { name: "Save changes" }));
+  await userEvent.tab();
+  expect(document.activeElement).toBe(form.getByRole("button", { name: "Cancel" }));
+  expect(formEl.scrollWidth).toBeLessThanOrEqual(formEl.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+// Issue #4540: an operator_key card (staged notice, key controls) and the organization-key
+// create form (six disclosures, acknowledgment gate) at phone width.
+it("keeps an organization-key card, its staged notice and key controls inside 390px", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/card/anthropic/v1";
+  const row: AdminSharedProvider = {
+    id: "o1", name: "organization-gateway-with-a-rather-long-name", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: url, auth_style: "bearer",
+    model_map: { haiku: { model: "org-small" } },
+    credential_mode: "operator_key", selected_user_count: 0, attached_key_count: 0,
+    operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z" },
+  };
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [url], providers: [] });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  const panel = await screen.findByTestId("operator-key-o1");
+  expect(within(panel).getByTestId("staged-notice-o1").textContent).toMatch(/Staged: not yet available to users or runs/);
+  for (const name of [
+    `Replace organization key for ${row.name}`,
+    `Disable organization key for ${row.name}`,
+    `Test organization key for ${row.name}`,
+    `Delete organization key for ${row.name}`,
+  ]) {
+    expect(within(panel).getByRole("button", { name })).toBeTruthy();
+  }
+  expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+it("shows the six disclosures at 390px and gates Create on the acknowledgment", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const url = "https://gateway.example.com/a/very/long/path/that/must/wrap/inside/the/form/anthropic/v1";
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [url], providers: [] });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  await userEvent.click(await screen.findByRole("button", { name: "New shared provider" }));
+  const formEl = screen.getByRole("form", { name: "New shared provider" });
+  const form = within(formEl);
+  await userEvent.selectOptions(form.getByLabelText("Credential source"), "operator_key");
+  const group = form.getByRole("group", { name: "Organization key disclosures" });
+  expect(group.querySelectorAll("li").length).toBe(6);
+  const create = form.getByRole("button", { name: "Create shared provider" }) as HTMLButtonElement;
+  expect(create.disabled).toBe(true);
+  await userEvent.click(form.getByRole("checkbox", { name: /acknowledge/i }));
+  expect(create.disabled).toBe(false);
+  expect(formEl.scrollWidth).toBeLessThanOrEqual(formEl.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});

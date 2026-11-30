@@ -6,11 +6,13 @@ import { rmTreePinned } from "./rmtree.js";
 import { isGoWorkClean, removeGoWorkLeaves, type GoWorkRemoval } from "./go-work.js";
 import { dropRunCaches, isNoop, type DropRunCachesOptions, type RunCacheDropResult } from "./run-caches.js";
 import { isLiveModelPassHome } from "./model-pass.js";
+import { isLiveEvalGradeWorkspace } from "./eval-grade.js";
 import { HELPER_SLACK_MS, scanRunProcesses } from "./run-procs.js";
 import { DEFAULT_RECLAIM_MAX_CONSECUTIVE_FAILURES, TERMINAL_RUN_STATUSES, type RunStatusLookup } from "./home-reclaim.js";
 import type { RunDiskLocks } from "./run-disk-locks.js";
 import { hasRetainedHomeMarker } from "./retained-homes.js";
 import { errMessage, parseRunDirName, sleep } from "./util.js";
+import { asWriter } from "./hibernation-inventory.js";
 
 /**
  * PRD #1809 D7: the running, non-destructive disk reclaim. The startup sweep
@@ -22,7 +24,7 @@ import { errMessage, parseRunDirName, sleep } from "./util.js";
  *      sweep confirms it (home-reclaim.ts: every kind of not-knowing skips);
  *  (b) the rebuildable caches (D2, `dropRunCaches`) of a run PARKED WITH ITS PROCESS ENDED:
  *      api status `limit_wait`, `recovery_wait` or `paused`. Everything else in that HOME
- *      (the transcript, `.claude.json`, unknown files) stays for the resume. A gate status
+ *      (the transcript, `.uzi-claude-config`, unknown files) stays for the resume. A gate status
  *      (`awaiting_approval`, `awaiting_input`, `awaiting_followup`) keeps a live executor
  *      and is never eligible; nor is `queued`, `claimed` or `running`;
  *  (c) a model-pass HOME (`uzi-judge-*`, `uzi-review-*`, `uzi-summary-*`) whose pass is
@@ -61,7 +63,7 @@ import { errMessage, parseRunDirName, sleep } from "./util.js";
 const PROCESS_ENDED_PARK_STATUSES: ReadonlySet<string> = new Set(["limit_wait", "recovery_wait", "paused"]);
 
 /** The ephemeral HOMEs `runReadOnlyModelPass` creates under the HOME root (its `homePrefix`es). */
-const MODEL_PASS_HOME_RE = /^uzi-(?:judge|review|summary)-/;
+const MODEL_PASS_HOME_RE = /^uzi-(?:judge|review|summary|eval-grade)-/;
 
 /**
  * The margin {@link modelPassMinAgeMs} adds to the longest model-pass timeout: the abort
@@ -92,7 +94,9 @@ const MODEL_PASS_AGE_MARGIN_MS = 15 * 60_000;
  *    every writer stopped. Removal remains descriptor-pinned even after the age guard.
  */
 export function modelPassMinAgeMs(timeoutsMs: readonly number[]): number {
-  return Math.max(0, ...timeoutsMs) + MODEL_PASS_AGE_MARGIN_MS;
+  let longest = 0;
+  for (const timeoutMs of timeoutsMs) longest = Math.max(longest, timeoutMs);
+  return longest + MODEL_PASS_AGE_MARGIN_MS;
 }
 
 /** The bound with the built-in timeouts (judge and review 5 min, summary 60 s), for tests. */
@@ -453,6 +457,14 @@ async function listDirs(
 /** Budget cap for the default liveness scan (run-procs.ts SCAN_BUDGET_MS is its own default). */
 const PROCESSES_CLEAR_MAX_BUDGET_MS = 30_000;
 
+let testProcessesClearScan: typeof scanRunProcesses | undefined;
+
+/** TEST ONLY: wraps the scan the default processesClear runs. No environment/config selects this
+ *  override; undefined restores the production default. */
+export function setDefaultProcessesClearScanForTests(scan: typeof scanRunProcesses | undefined): void {
+  testProcessesClearScan = scan;
+}
+
 /**
  * The default {@link DiskReclaimDeps.processesClear}. Linux only, the same platform rule as the
  * runner's quiesceRun fold so the two gates cannot disagree; elsewhere there is no scan to run.
@@ -467,7 +479,7 @@ async function defaultProcessesClear(home: string, budgetMs: number): Promise<bo
   const scanBudgetMs = Math.min(PROCESSES_CLEAR_MAX_BUDGET_MS, budgetMs - HELPER_SLACK_MS);
   if (scanBudgetMs <= 0) return false;
   try {
-    const scan = await scanRunProcesses(home, undefined, [], { budgetMs: scanBudgetMs });
+    const scan = await (testProcessesClearScan ?? scanRunProcesses)(home, undefined, [], { budgetMs: scanBudgetMs });
     return scan.complete && scan.pids.length === 0;
   } catch {
     return false;
@@ -487,7 +499,7 @@ export async function runDiskReclaimPass(deps: DiskReclaimDeps): Promise<DiskRec
     ((home: string, l: Logger, o: { deadlineMs: number }) =>
       removeGoWorkLeaves(home, l, { select: { kind: "all" }, deadline: Date.now() + o.deadlineMs, reason: "disk_reclaim_parked" }));
   const memo = deps.cachesDropped;
-  const isModelPassLive = deps.isModelPassLive ?? isLiveModelPassHome;
+  const isModelPassLive = deps.isModelPassLive ?? ((directory) => isLiveModelPassHome(directory) || isLiveEvalGradeWorkspace(directory));
   const now = deps.now ?? Date.now;
   const modelPassMinAgeMs = deps.modelPassMinAgeMs ?? DEFAULT_MODEL_PASS_MIN_AGE_MS;
   const maxEntries = deps.maxEntries ?? DEFAULT_PASS_MAX_ENTRIES;
@@ -1036,7 +1048,7 @@ export class DiskPressureController {
     // microtask, so even a reclaim that throws synchronously settles through the catch below
     // and clears inFlight after it was set, never before.
     const pass: Promise<void> = Promise.resolve()
-      .then(reclaim)
+      .then(() => asWriter("disk_reclaim", reclaim))
       .then(
         () => undefined,
         (err: unknown) => this.opts.log.warn("disk reclaim pass failed", { reason, error: errMessage(err) }),

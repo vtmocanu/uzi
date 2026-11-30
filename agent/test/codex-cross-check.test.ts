@@ -1,9 +1,15 @@
+import { assertNoTtlOverrides } from "./codex-no-ttl-overrides.js";
+import { assertNoNativeServers } from "./codex-no-native-servers.js";
 import { rangeScanBytes } from "../src/codex/broker.js";
 import type { CodexOperationRequest, CodexOperationDecision } from "../src/protocol.js";
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough, Writable } from "node:stream";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { rootCertificates } from "node:tls";
 import { CodexCrossCheck, CrossCheckMalformedError, PLAN_VERDICT_SCHEMA, validateVerdict, validateCodeFindings, OWNER_GUIDANCE_LABEL, REPO_INSTRUCTIONS_DIFF_NOTE, codeCrossCheckBrief, crossCheckBrief, crossCheckPrompt, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
 import type { CodexRootHandle, CodexLaunchSpec, CodexEffectLaunchSpec } from "../src/codex/launcher.js";
 import { wireFileopHelper, type FileopHelperHandle } from "../src/codex/fileop-client.js";
@@ -12,8 +18,10 @@ import type { ClaimResponse } from "../src/protocol.js";
 import type { WorkerClient } from "../src/client.js";
 import type { Logger } from "../src/log.js";
 import { recordingLogger } from "./helpers.js";
+import { readBytesReply } from "./codex-search-fakes.js";
 import { CheckActivityRecorder } from "../src/cross-check-activity.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
+import { captureExtraCa } from "../src/codex/extra-ca.js";
 
 const verdict = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
 
@@ -56,7 +64,7 @@ const claim = (subscription = false): ClaimResponse => ({
   required_tools: [], size_class: "small", base_commit: "a".repeat(40), planning_diff: "diff" },
 } as ClaimResponse);
 
-type Frame = { id?: number | string; method?: string; params?: Record<string, any>; result?: any };
+type Frame = { id?: number | string; method?: string; params?: Record<string, any>; result?: any; error?: { message?: string } };
 type Emit = (frame: unknown) => void;
 
 // Both injected roots speak the real NDJSON contracts. The fileop stand-in exposes
@@ -111,6 +119,7 @@ function rig(options: {
  coalesced?: boolean;
  queuedResponse?: boolean;
  failUsage?: boolean;
+ failCheckpoint?: boolean;
  claim?: ClaimResponse;
  rpcFailure?: string;
  rpcError?: unknown;
@@ -123,9 +132,10 @@ function rig(options: {
  holdStat?: boolean;
  refresh?: boolean;
  activity?: CheckActivityRecorder;
- fileopReply?: (op: { op: string; path: string }) => Record<string, unknown> | undefined;
+ fileopReply?: (op: FileopRequest) => Record<string, unknown> | undefined;
  onFileopRequest?: (op: FileopRequest & { id: number }, emit: Emit) => boolean;
  wireFileop?: CrossCheckModelDeps["wireFileop"];
+ deps?: Partial<CrossCheckModelDeps>;
 } = {}) {
  const requests: Frame[] = [];
  const ops: string[] = [];
@@ -196,13 +206,14 @@ function rig(options: {
    data: Buffer.from("export const anchor = true;").toString("base64"), size: Buffer.byteLength("export const anchor = true;") });
  });
  const deps: CrossCheckModelDeps = {
+  ...options.deps,
   wireFileop: options.wireFileop,
   prepareHome: async () => {},
   launchFileop: async (spec) => { specs.push(spec); return fileop; },
   launchProvider: async (spec) => { specs.push(spec); return provider; },
  };
  let releases = 0;
- const client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">> = {
+ const client: Pick<WorkerClient, "releaseCodex" | "refreshCodex"> & Partial<Pick<WorkerClient, "releaseEvalGradeCodex" | "codexAdmissionReporter" | "hasFeature" | "codexOperationNegotiation" | "checkCodexOperationAdmission" | "retainCodexOperationFlight">> = {
   codexAdmissionReporter: () => options.admissionReporter,
   hasFeature: () => !!options.operationRead,
   codexOperationNegotiation: options.operationRead ? 1 : 0,
@@ -211,6 +222,13 @@ function rig(options: {
   releaseCodex: async () => { releases++; return options.subscription
    ? { auth_mode: "subscription", access_token: "released-token", generation: 7, chatgpt_account_id: "account", chatgpt_plan_type: null }
    : { auth_mode: "api_key", access_token: "released-token" }; },
+  releaseEvalGradeCodex: async (_id, capability, authMode) => {
+   assert.equal(capability, "grade-release-cap");
+   assert.equal(authMode, "subscription");
+   releases++;
+   return { auth_mode: "subscription", access_token: "released-token", generation: 7,
+    chatgpt_account_id: "account", chatgpt_plan_type: null };
+  },
   refreshCodex: async (_run, request, expected) => {
    if (!options.refresh) throw new Error("unused");
    refreshes.push({ request, expected });
@@ -221,23 +239,36 @@ function rig(options: {
  const recorded = recordingLogger();
  const log = { ...recorded.logger, addSecret: (s: string) => secrets.add(s), removeSecret: (s: string) => secrets.delete(s) } as unknown as Logger;
  const checker = new CodexCrossCheck(client, log, deps);
- return { logs: recorded.lines, get releases() { return releases; }, requests, ops, specs, disposed, secrets, usage, refreshes, terminal, fail: () => failProvider(new Error("root failed")),
+ return { checker, logs: recorded.lines, get releases() { return releases; }, requests, ops, specs, disposed, secrets, usage, refreshes, terminal, fail: () => failProvider(new Error("root failed")),
   run: (signal = new AbortController().signal, cleanupConfirmed?: () => void) => {
    const c = options.claim ?? claim(options.subscription);
    if (options.round !== undefined) c.cross_check!.round = options.round;
    return checker.run(c, "/checkout", "/owned", signal, async (payload) => {
     usage.push(payload); if (options.failUsage && payload.event === "result") throw new Error("usage failed");
+    if (options.failCheckpoint && payload.event === "codex_usage_checkpoint") throw new Error("checkpoint failed");
    }, cleanupConfirmed, options.activity);
   } };
 }
 
 it("production turn/start sends the unchanged Plan schema and omits Code schema without a capture adapter", async () => {
- for (const stage of ["plan", "code"] as const) {
+ for (const stage of ["plan", "code"] as const) for (let invocation = 0; invocation < 2; invocation++) {
   const r = rig({ claim: stage === "plan" ? claim() : codeClaim(),
    notes: emit => r.terminal(emit, stage === "plan" ? verdict : '{"findings":[]}') });
   await r.run();
   const turns = r.requests.filter(frame => frame.method === "turn/start");
   assert.equal(turns.length, 1);
+  const threads = r.requests.filter(frame => frame.method === "thread/start");
+  assert.equal(threads.length, 1);
+  assertNoNativeServers(threads[0]!.params!.config);
+  for (const frame of [threads[0]!, turns[0]!]) {
+   assert.equal(frame.params!.model, "unknown-check-model");
+   assertNoTtlOverrides(frame.params, stage + " cross-check " + frame.method + " full params");
+  }
+  assert.equal(turns[0]!.params!.effort, "high");
+  assert.equal(threads[0]!.params!.ephemeral, true);
+  assert.equal(r.requests.some(f => f.method === "thread/resume"), false);
+  assert.deepEqual(threads[0]!.params!.environments, [], stage + " thread disables native environments");
+  assert.deepEqual(turns[0]!.params!.environments, [], stage + " turn disables native environments");
   if (stage === "plan") {
    assert.deepEqual(turns[0]!.params!.outputSchema, PLAN_VERDICT_SCHEMA);
    assert.equal(turns[0]!.params!.outputSchema.properties.summary.maxLength, 4096);
@@ -458,6 +489,7 @@ function assertOneAttempt(r: ReturnType<typeof rig>, turn = true): void {
  assert.equal(r.requests.filter((f) => f.method === "thread/start").length, 1);
  assert.equal(r.requests.filter((f) => f.method === "turn/start").length, turn ? 1 : 0);
  for (const frame of r.requests.filter((f) => f.method === "thread/start" || f.method === "turn/start")) {
+  assertNoTtlOverrides(frame.params, "cross-check one attempt " + frame.method + " full params");
   assert.equal(frame.params!.model, "gpt-6-astra");
   if (frame.method === "turn/start") assert.equal(frame.params!.effort, "xhigh");
  }
@@ -670,6 +702,7 @@ it("uses claimed model/effort, required wrappers, real Read broker and strict co
  assert.equal(thread.config.shell_tool, false);
  assert.equal(thread.config.project_doc_max_bytes, 0);
  assert.deepEqual(thread.environments, []);
+ assert.deepEqual(r.requests.find((f) => f.method === "turn/start")!.params!.environments, []);
  assert.equal(r.requests.find((f) => f.method === "turn/start")!.params!.effort, "high");
  assert.equal((r.specs[1] as CodexLaunchSpec).crossCheckReadOnly, true);
  assert.ok((r.specs[0] as CodexEffectLaunchSpec).args.includes("--cross-check"));
@@ -1449,7 +1482,7 @@ function activityRig(calls: { tool: string; arguments: Record<string, unknown> }
  return { r, events, recorder };
 }
 const bodyOf = (lines: number): string => Buffer.from(Array.from({ length: lines }, (_, i) => "line " + (i + 1)).join("\n") + "\n").toString("base64");
-const activityReply = (op: { op: string; path: string }): Record<string, unknown> | undefined => {
+const activityReply = (op: FileopRequest): Record<string, unknown> | undefined => {
  if (op.op === "stat" && op.path === ".") return undefined;
  if (op.path === "multi.ts" && op.op === "read") return { ok: true, data: bodyOf(50), size: Buffer.from(bodyOf(50), "base64").length };
  if (op.path === "big.ts") return { ok: false, code: "E_OVERSIZE" };
@@ -1457,6 +1490,7 @@ const activityReply = (op: { op: string; path: string }): Record<string, unknown
  if (op.op === "list" && op.path === "src") return { ok: true, entries: [{ name: "f.ts", type: "file" }] };
  if (op.path === "src/f.ts") {
   const body = Buffer.from("a\nneedle SECRET_QUERY_xyz\n");
+  if (op.op === "read_bytes") return { ...readBytesReply(body, op) };
   return { ok: true, data: body.toString("base64"), size: body.length };
  }
  return undefined;
@@ -1602,6 +1636,7 @@ it("activity: a ceiling-truncated Search with a match records ok with matches_tr
  const body = Buffer.from("needle\n");
  const { r, events } = activityRig([{ tool: "Search", arguments: { query: "needle", path: "src" } }], (op) => {
   if (op.op === "list" && op.path === "src") return { ok: true, truncated: true, entries: [{ name: "f.ts", type: "file" }] };
+  if (op.op === "read_bytes" && op.path === "src/f.ts") return { ...readBytesReply(body, op) };
   if (op.path === "src/f.ts") return { ok: true, data: body.toString("base64"), size: body.length };
   return undefined;
  });
@@ -1614,7 +1649,7 @@ it("activity: a file-path Search (list E_NOT_DIR from the helper, then stat and 
  const { r, events } = activityRig([{ tool: "Search", arguments: { query: "needle", path: "src/f.ts" } }], (op) => {
   if (op.op === "list" && op.path === "src/f.ts") return { ok: false, code: "E_NOT_DIR" };
   if (op.op === "stat" && op.path === "src/f.ts") return { ok: true, exists: true, type: "file", size: body.length };
-  if (op.op === "read" && op.path === "src/f.ts") return { ok: true, data: body.toString("base64"), size: body.length };
+  if (op.op === "read_bytes" && op.path === "src/f.ts") return { ...readBytesReply(body, op) };
   return undefined;
  });
  assert.equal(await r.run(), verdict);
@@ -1649,6 +1684,7 @@ it("activity: a Search with more than 20 matches records matches_truncated", asy
  const body = Buffer.from(Array.from({ length: 30 }, () => "needle").join("\n") + "\n");
  const { r, events } = activityRig([{ tool: "Search", arguments: { query: "needle", path: "src" } }], (op) => {
   if (op.op === "list" && op.path === "src") return { ok: true, entries: [{ name: "f.ts", type: "file" }] };
+  if (op.op === "read_bytes" && op.path === "src/f.ts") return { ...readBytesReply(body, op) };
   if (op.path === "src/f.ts") return { ok: true, data: body.toString("base64"), size: body.length };
   return undefined;
  });
@@ -1705,4 +1741,324 @@ it("M3 actual checker gets a fresh admit immediately before its actual turn", as
  assert.equal(reads.length, 1);
  assert.equal(reads[0]!.kind, "checker");
  assert.equal(r.requests.filter(frame => frame.method === "turn/start").length, 1);
+});
+
+// Issue #4842: running-usage checkpoints. The event name is a literal on purpose: it is the wire contract.
+const CHECKPOINT = "codex_usage_checkpoint";
+const usageBucket = (n: number) => ({ inputTokens: 10 * n, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 3 * n, reasoningOutputTokens: 0, totalTokens: 13 * n });
+const usageNote = (emit: Emit, n: number): void => {
+ emit({ method: "thread/tokenUsage/updated", params: { threadId: "thread", turnId: "turn",
+  tokenUsage: { total: usageBucket(n), last: usageBucket(1) } } });
+};
+const toolCall = (emit: Emit): void => {
+ emit({ id: 90, method: "item/tool/call", params: { threadId: "thread", turnId: "turn", callId: "read", tool: "Read", arguments: { path: "anchor.ts" } } });
+};
+const checkpoints = (usage: Record<string, unknown>[]) => usage.filter((p) => p.event === CHECKPOINT);
+const tokensOf = (payload: Record<string, unknown>) => {
+ const entry = (payload.modelUsage as Record<string, { inputTokens: number; outputTokens: number }>)["unknown-check-model"]!;
+ return { inputTokens: entry.inputTokens, outputTokens: entry.outputTokens };
+};
+
+for (const stage of ["plan", "code"] as const) {
+ it("a cancelled " + stage + " check has already posted a usage checkpoint with the recorded tokens", async () => {
+  const controller = new AbortController();
+  let replied!: () => void;
+  const toolReplied = new Promise<void>((resolve) => { replied = resolve; });
+  const r = rig({ claim: stage === "plan" ? claim() : codeClaim(),
+   notes: (emit) => { usageNote(emit, 1); toolCall(emit); },
+   onToolReply: () => replied() });
+  const work = r.run(controller.signal);
+  const settled = assert.rejects(work);
+  await toolReplied;
+  const before = checkpoints(r.usage);
+  assert.equal(before.length, 1);
+  assert.equal(before[0]!.subtype, "cross_check");
+  assert.deepEqual(tokensOf(before[0]!), { inputTokens: 10, outputTokens: 3 });
+  assert.equal(r.usage.some((p) => p.event === "result"), false, "the turn is still open");
+  controller.abort();
+  await settled;
+  assert.equal(checkpoints(r.usage).length, 1, "a clean flush adds nothing when nothing changed");
+  assert.equal(r.usage.at(-1)!.event, "result");
+ });
+}
+
+it("an abort before any usage posts no checkpoint", async () => {
+ const r = rig({ holdTurn: true });
+ const controller = new AbortController();
+ const work = r.run(controller.signal);
+ await new Promise((resolve) => setImmediate(resolve));
+ controller.abort();
+ await assert.rejects(work);
+ assert.equal(checkpoints(r.usage).length, 0);
+});
+
+function fakeTimers() {
+ const pending: { fn: () => void; ms: number; id: number }[] = [];
+ let next = 1;
+ const cleared: number[] = [];
+ return {
+  pending, cleared,
+  setTimer: (fn: () => void, ms: number) => { const id = next++; pending.push({ fn, ms, id }); return id as unknown as ReturnType<typeof setTimeout>; },
+  clearTimer: (timer: ReturnType<typeof setTimeout>) => {
+   const id = timer as unknown as number;
+   cleared.push(id);
+   const at = pending.findIndex((p) => p.id === id);
+   if (at >= 0) pending.splice(at, 1);
+  },
+ };
+}
+
+it("coalesces notes inside one interval into one immediate and one trailing checkpoint carrying the latest totals", async () => {
+ const timers = fakeTimers();
+ const clock = { now: 1_000 };
+ const controller = new AbortController();
+ let replied!: () => void;
+ const toolReplied = new Promise<void>((resolve) => { replied = resolve; });
+ const r = rig({ deps: { usageCheckpointIntervalMs: 10_000, now: () => clock.now, setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+  notes: (emit) => { usageNote(emit, 1); usageNote(emit, 2); usageNote(emit, 3); toolCall(emit); },
+  onToolReply: () => replied() });
+ const settled = assert.rejects(r.run(controller.signal));
+ await toolReplied;
+ assert.deepEqual(checkpoints(r.usage).map(tokensOf), [{ inputTokens: 10, outputTokens: 3 }], "only the first offer is immediate");
+ assert.equal(timers.pending.length, 1, "a single trailing timer");
+ assert.equal(timers.pending[0]!.ms, 10_000);
+ clock.now += 10_000;
+ timers.pending[0]!.fn();
+ assert.deepEqual(checkpoints(r.usage).map(tokensOf), [{ inputTokens: 10, outputTokens: 3 }, { inputTokens: 30, outputTokens: 9 }]);
+ controller.abort();
+ await settled;
+ assert.equal(checkpoints(r.usage).length, 2, "the fired timer left nothing dirty");
+});
+
+it("flushes a dirty pending checkpoint at the top of finally and the result stays last", async () => {
+ const timers = fakeTimers();
+ const controller = new AbortController();
+ let replied!: () => void;
+ const toolReplied = new Promise<void>((resolve) => { replied = resolve; });
+ const r = rig({ deps: { now: () => 5, setTimer: timers.setTimer, clearTimer: timers.clearTimer },
+  notes: (emit) => { usageNote(emit, 1); usageNote(emit, 2); toolCall(emit); },
+  onToolReply: () => replied() });
+ const settled = assert.rejects(r.run(controller.signal));
+ await toolReplied;
+ assert.equal(checkpoints(r.usage).length, 1);
+ assert.equal(timers.pending.length, 1);
+ controller.abort();
+ await settled;
+ const cps = checkpoints(r.usage);
+ assert.deepEqual(cps.map(tokensOf), [{ inputTokens: 10, outputTokens: 3 }, { inputTokens: 20, outputTokens: 6 }]);
+ assert.equal(timers.pending.length, 0, "the trailing timer was cleared");
+ assert.equal(timers.cleared.length, 1);
+ assert.equal(r.usage.at(-1)!.event, "result");
+ assert.equal(r.usage.indexOf(cps[1]!) < r.usage.length - 1, true);
+ assert.deepEqual(tokensOf(r.usage.at(-1)!), { inputTokens: 20, outputTokens: 6 });
+});
+
+it("caps offers per claim", async () => {
+ const r = rig({ deps: { usageCheckpointIntervalMs: 0, usageCheckpointCap: 2, now: () => 1 },
+  notes: (emit) => { for (let n = 1; n <= 5; n++) usageNote(emit, n); r.terminal(emit); } });
+ await r.run();
+ assert.deepEqual(checkpoints(r.usage).map(tokensOf), [{ inputTokens: 10, outputTokens: 3 }, { inputTokens: 20, outputTokens: 6 }]);
+ assert.equal(r.usage.at(-1)!.event, "result");
+ assert.deepEqual(tokensOf(r.usage.at(-1)!), { inputTokens: 50, outputTokens: 15 });
+});
+
+it("a duplicate or stale usage note offers no checkpoint while a newer one does", async () => {
+ // Interval 0 and a fixed clock: pacing never defers an offer, so only adoption gates it.
+ const r = rig({ deps: { usageCheckpointIntervalMs: 0, now: () => 1 },
+  notes: (emit) => { usageNote(emit, 1); usageNote(emit, 1); usageNote(emit, 1); usageNote(emit, 2); usageNote(emit, 2); r.terminal(emit); } });
+ await r.run();
+ assert.deepEqual(checkpoints(r.usage).map(tokensOf), [{ inputTokens: 10, outputTokens: 3 }, { inputTokens: 20, outputTokens: 6 }],
+  "one offer per adopted total, none for repeats");
+ assert.equal(r.usage.at(-1)!.event, "result");
+});
+
+{
+ const bucket = { inputTokens: 1000, cachedInputTokens: 600, cacheWriteInputTokens: 100, outputTokens: 200, reasoningOutputTokens: 50, totalTokens: 1200 };
+ const half = { inputTokens: 500, cachedInputTokens: 300, cacheWriteInputTokens: 50, outputTokens: 100, reasoningOutputTokens: 25, totalTokens: 600 };
+ // `last` is the increment since the previous note, as a real app-server reports it.
+ const note = (emit: Emit, total: typeof bucket, last: typeof bucket): void => {
+  emit({ method: "thread/tokenUsage/updated", params: { threadId: "thread", turnId: "turn", tokenUsage: { total, last } } });
+ };
+ type Entry = { costStatus: string; costUSD?: number };
+ const entryOf = (payload: Record<string, unknown>): Entry => Object.values(payload.modelUsage as Record<string, Entry>)[0]!;
+ const provider = (): ClaimResponse => {
+  const c = claim();
+  c.secrets = { forge_pat: "", provider: { provider_id: "gw-1", revision: 2, engine: "codex", protocol: "openai_responses",
+   base_url: "https://gw.example.test/v1", auth_style: "bearer", credential: "gw-credential-12345678",
+   model_map: { default: { model: "gw/default-model" } } } } as unknown as ClaimResponse["secrets"];
+  return c;
+ };
+ const cases: { name: string; subscription?: boolean; claim: () => ClaimResponse; status: string }[] = [
+  { name: "subscription", subscription: true, claim: () => { const c = claim(true); c.config = { default_model: "gpt-6.1-sol", default_effort: "high" }; return c; }, status: "metered" },
+  { name: "api_key", claim: () => { const c = claim(); c.config = { default_model: "gpt-6.1-sol", default_effort: "high" }; return c; }, status: "metered" },
+  { name: "provider", claim: provider, status: "unreported" },
+ ];
+ for (const t of cases) {
+  it("checkpoint cost agrees with the result: " + t.name + " binding: the checkpoint and the result carry the same costStatus and the checkpoint never exceeds the result", async () => {
+   const r = rig({ subscription: t.subscription, claim: t.claim(), deps: { usageCheckpointIntervalMs: 0, now: () => 1 },
+    notes: (emit) => { note(emit, half, half); note(emit, bucket, half); r.terminal(emit); } });
+   await r.run();
+   const cps = checkpoints(r.usage);
+   assert.equal(cps.length, 2);
+   const final = entryOf(r.usage.at(-1)!);
+   assert.equal(final.costStatus, t.status);
+   for (const cp of cps) {
+    const e = entryOf(cp);
+    assert.equal(e.costStatus, final.costStatus);
+    if (t.status === "metered") assert.ok(e.costUSD! <= final.costUSD!, "checkpoint cost " + e.costUSD + " exceeds result " + final.costUSD);
+    else assert.equal(e.costUSD, undefined);
+   }
+   if (t.status === "metered") assert.ok(entryOf(cps[0]!).costUSD! < final.costUSD!, "an earlier checkpoint is strictly cheaper");
+  });
+ }
+}
+
+it("a failing checkpoint post never changes the outcome and the result is last", async () => {
+ const r = rig({ failCheckpoint: true, notes: (emit) => { usageNote(emit, 1); r.terminal(emit); } });
+ assert.equal(await r.run(), verdict);
+ assert.equal(checkpoints(r.usage).length, 1);
+ assert.equal(r.usage.at(-1)!.event, "result");
+ assert.equal(r.usage.at(-1)!.is_error, false);
+});
+
+it("native Codex grade sends the exact frozen prompt and refuses a subscription refresh", async () => {
+ const result = {
+  rubric_version: 1, verdict: "pass", findings: [],
+  criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+   "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
+ };
+ const resultText = JSON.stringify(result);
+ const r = rig({ subscription: true, refresh: true,
+  notes: emit => emit({ id: 91, method: "account/chatgptAuthTokens/refresh",
+   params: { reason: "unauthorized", previousAccountId: "untrusted-hint" } }),
+  onToolReply: (frame, emit) => {
+   assert.equal(frame.id, 91);
+   assert.equal(frame.error?.message, "codex authentication refresh unavailable");
+   assert.equal(frame.result, undefined);
+   r.terminal(emit, resultText);
+  },
+ });
+ let clean = false;
+ const prompt = "Frozen issue and proposed change";
+ const text = await r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, prompt, "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => { clean = true; });
+ assert.equal(text, resultText);
+ assert.equal(r.releases, 1);
+ assert.equal(r.refreshes.length, 0);
+ assert.equal(clean, true);
+ const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
+ assert.deepEqual(turn.input, [{ type: "text", text: prompt }]);
+ assert.deepEqual(turn.outputSchema.required, ["rubric_version", "criteria", "verdict", "findings"]);
+});
+
+it("provider Codex grade uses the frozen gateway and startup CA without a vendor release", async t => {
+ const root = mkdtempSync(path.join(os.tmpdir(), "eval-grade-ca-"));
+ t.after(() => rmSync(root, { recursive: true, force: true }));
+ const caFile = path.join(root, "extra-ca.pem");
+ writeFileSync(caFile, rootCertificates[0]!);
+ const codexExtraCa = captureExtraCa(caFile);
+ assert.ok(codexExtraCa);
+ const text = JSON.stringify({ rubric_version: 1, verdict: "pass", findings: [],
+  criteria: Object.fromEntries(["solves_issue", "acceptance_criteria", "correctness", "tests", "scope_discipline",
+   "maintainability"].map(name => [name, { score: null, evidence: "No evidence in the diff" }])),
+ });
+ const calls = [
+  { tool: "uzi_read", arguments: { path: "anchor.ts" } },
+  { tool: "uzi_read", arguments: { path: ".git/marker" } },
+  { tool: "uzi_read", arguments: { path: "../sibling/marker" } },
+  { tool: "Write", arguments: { path: "anchor.ts", content: "changed" } },
+ ];
+ const replies = new Map<number | string | undefined, Frame>();
+ const r = rig({
+  deps: { codexExtraCa },
+  notes: emit => calls.forEach((call, index) => emit({
+   id: 100 + index, method: "item/tool/call",
+   params: { threadId: "thread", turnId: "turn", callId: String(index), ...call },
+  })),
+  onToolReply: (frame, emit) => {
+   replies.set(frame.id, frame);
+   if (replies.size === calls.length) r.terminal(emit, text);
+  },
+ });
+ const grade = {
+  ...claim(), kind: "eval_grade", config: { default_model: "default" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString() },
+  secrets: { forge_pat: "", provider: { provider_id: "gateway-fixture", revision: 2, engine: "codex",
+   protocol: "openai_responses", base_url: "https://gateway.example.test/v1", auth_style: "bearer",
+   credential: "fixture-gateway-credential", model_map: { default: { model: "gateway/reviewer" } },
+  } },
+ } as const;
+ const signal = new AbortController().signal;
+ assert.equal(await r.checker.runGrade(grade, "Frozen proposal", "/checkout", "/owned", signal,
+  async () => {}, () => {}), text);
+ assert.equal(r.releases, 0);
+ assert.deepEqual(r.refreshes, []);
+ const launch = r.specs.find(spec => "providerBinding" in spec);
+ assert.ok(launch && "providerBinding" in launch);
+ assert.equal(launch.providerBinding?.base_url, grade.secrets.provider.base_url);
+ assert.equal(launch.codexExtraCa, codexExtraCa);
+ // The boot entry is side-effecting. Pin the constructor on the actual grade lane,
+ // so a bundle passed only by this fixture cannot make the wiring test pass.
+ const boot = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+ assert.ok(/^\s*const gradeCodex = new CodexCrossCheck\(client, log, \{\s*codexExtraCa:\s*config\.codexExtraCa\s*\}\);/m.test(boot),
+  "the worker boot must pass its startup CA to the single-grade checker");
+ const turn = r.requests.find(frame => frame.method === "turn/start")!.params!;
+ assert.equal(turn.model, "gateway/reviewer");
+ const thread = r.requests.find(frame => frame.method === "thread/start")!.params!;
+ assert.deepEqual(thread.dynamicTools.map((tool: { name: string }) => tool.name).sort(), ["uzi_read", "uzi_search"]);
+ assert.equal(thread.config.shell_tool, false);
+ assert.deepEqual(thread.environments, []);
+ assert.equal(launch.crossCheckReadOnly, true);
+ assert.ok((r.specs[0] as CodexEffectLaunchSpec).args.includes("--cross-check"));
+ assert.deepEqual(r.ops, ["stat", "read"], "only the allowed callback reaches fileop");
+ assert.deepEqual(calls.map((_, index) => replies.get(100 + index)?.result?.success), [true, false, false, false]);
+ assert.match(replies.get(100)!.result.contentItems[0].text, /export const anchor = true/);
+ assert.match(replies.get(101)!.result.contentItems[0].text, /\.git directory/);
+ assert.match(replies.get(102)!.result.contentItems[0].text, /outside/);
+ assert.match(replies.get(103)!.result.contentItems[0].text, /not granted/);
+ const refused = rig();
+ let cleaned = false;
+ await assert.rejects(refused.checker.runGrade({
+  ...grade, eval_grade: { ...grade.eval_grade, codex_capability: "contradictory" },
+ }, "Frozen proposal", "/checkout", "/owned", signal, async () => {}, () => { cleaned = true; }));
+ assert.equal(cleaned, true);
+ assert.deepEqual(refused.specs, []);
+ assert.equal(refused.releases, 0);
+ cleaned = false;
+ await assert.rejects(refused.checker.runGrade({
+  ...grade, config: { default_model: "missing-slot" },
+ }, "Frozen proposal", "/checkout", "/owned", signal, async () => {}, () => { cleaned = true; }));
+ assert.equal(cleaned, true);
+ assert.deepEqual(refused.specs, []);
+ assert.equal(refused.releases, 0);
+});
+
+it("classifies a streamed grade larger than the result budget as malformed", async () => {
+ const r = rig({ subscription: true, notes: emit => {
+  emit(diagnosticDelta({ delta: "é".repeat(32768) }));
+  emit(diagnosticDelta({ delta: "x" }));
+ } });
+ await assert.rejects(r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, "Frozen proposal", "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => {}), { message: "malformed eval grade result" });
+});
+
+it("classifies disagreeing streamed and completed grade text as malformed", async () => {
+ const r = rig({ subscription: true, notes: emit => {
+  emit(diagnosticDelta({ delta: "partial" }));
+  emit(diagnosticCompletion({ text: "{}" }));
+ } });
+ await assert.rejects(r.checker.runGrade({
+  ...claim(true), kind: "eval_grade", secrets: { forge_pat: "" },
+  eval_grade: { mode: "single", harness: "codex", wall_deadline_at: new Date(Date.now() + 10_000).toISOString(),
+   codex_capability: "grade-release-cap", codex_auth_mode: "subscription" },
+ }, "Frozen proposal", "/checkout", "/owned",
+  new AbortController().signal, async () => {}, () => {}), { message: "malformed eval grade result" });
 });

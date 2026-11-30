@@ -51,7 +51,7 @@ func seedHoldCase(t *testing.T, env codexTestEnv, tc codexHoldCase) holdCaseFixt
 	t.Helper()
 	userID, workerID, repoID := env.seedCodexInfra(t)
 	env.exec(`UPDATE workers SET protocol_capabilities = $2, last_heartbeat_at = now() WHERE id = $1`,
-		workerID, []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexCustomModelV1})
+		workerID, []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexCustomModelV1})
 	fx := holdCaseFixture{userID: userID, workerID: workerID}
 	if tc.alias == "static" {
 		aliasID := env.seedStaticAPIKey(t, userID, "codex-key-"+uuid.NewString(), codexToken("sk"))
@@ -267,7 +267,7 @@ func TestClaimQuarantinedAccountNeverClaimedLiveDB(t *testing.T) {
 	fx.setAccount(t, "coord_state = 'quarantined'")
 	before := mustRun(t, env, fx.runID)
 	holds := countRunHolds(t, env, fx.runID)
-	for _, snap := range []*ActiveSnapshot{nil, {SnapshotEpoch: 1, RegisterNonce: "nonce-B", Active: []ActiveRunEntry{}}} {
+	for _, snap := range []*ActiveSnapshot{nil, {SnapshotEpoch: 1, RegisterNonce: "nonce-A", Active: []ActiveRunEntry{}}} {
 		payload, err := fx.svc.Claim(env.ctx, fx.claimant(t, true), snap)
 		if err != nil || payload != nil {
 			t.Fatalf("Claim = (%v, %v), want idle", payload != nil, err)

@@ -14,6 +14,7 @@ import {
   type Worker,
 } from "../lib/api";
 import { useAuth } from "../auth/AuthContext";
+import { RECORDED_EFFECTIVE_SCENARIOS } from "../mocks/data/effectiveSettings";
 
 // IssueView loads four endpoints and, for Promote (PRD #764), calls promoteIssue.
 // Mock the api and useAuth so the test stays offline.
@@ -27,12 +28,19 @@ vi.mock("../lib/api", async (importOriginal) => {
       listWorkers: vi.fn(),
       listSecrets: vi.fn(),
       getMySettings: vi.fn(),
+      getEffectiveSettings: vi.fn(),
+      previewStartSettings: vi.fn(),
       promoteIssue: vi.fn(),
       createRun: vi.fn(),
     },
   };
 });
-vi.mock("../auth/AuthContext", () => ({ useAuth: vi.fn() }));
+vi.mock("../auth/AuthContext", () => {
+  const useAuth = vi.fn();
+  // The run-start preview store reads the signed-in user through useOptionalAuth; serve it from
+  // the same mocked value so one mockReturnValue(useAuth) drives both.
+  return { useAuth, useOptionalAuth: () => useAuth() };
+});
 
 const mockApi = vi.mocked(api);
 
@@ -263,6 +271,47 @@ describe("IssueView — the forge title and description carry no format characte
   });
 });
 
+describe("IssueView run history — closed retained recovery detail", () => {
+  it.each(["source_end_declined", "private-unknown-detail", null, undefined] as const)(
+    "renders RunHistoryRow detail %s without exposing unknown values",
+    async detail => {
+      setAuth();
+      mockApi.getIssue.mockResolvedValue({ issue: anIssue() });
+      mockApi.listRuns.mockResolvedValue({
+        runs: [aRunItem({
+          status: "recovery_wait",
+          recovery_wait_cause: "retained_recovery_adoption_failed",
+          // Exercise a newer server's unknown value at the API boundary.
+          recovery_wait_detail: detail as RunListItem["recovery_wait_detail"],
+          recovery_retry_not_before: "2099-01-01T00:00:00Z",
+        })],
+      });
+      renderIssueView();
+      const link = await screen.findByRole("link", { name: "view →" });
+      expect(link.getAttribute("href")).toBe("/runs/run-1");
+      const row = link.closest("li");
+      expect(row).not.toBeNull();
+      const history = within(row!);
+      if (detail === "source_end_declined") {
+        expect(history.getByText("source-use end declined")).toBeTruthy();
+        const guidance = history.getByTitle(/earlier flight declined source-use end/).getAttribute("title")!;
+        expect(guidance).toContain("unchanged worker registration is refused (409)");
+        expect(guidance).toContain("different worker registration only enables a guarded attempt");
+        expect(guidance).toContain("verified backup");
+        expect(guidance).toContain("Only the run owner");
+        expect(guidance).toContain("Cancel remains available");
+        expect(guidance).toContain("no scheduled retry");
+      } else {
+        expect(history.getByText("retained recovery integrity hold")).toBeTruthy();
+        expect(history.queryByTitle(/earlier flight declined source-use end/)).toBeNull();
+      }
+      expect(row!.textContent).not.toContain("private-unknown-detail");
+      expect(row!.outerHTML).not.toContain("private-unknown-detail");
+      expect(row!.textContent).not.toContain("2099");
+    },
+  );
+});
+
 // issue #1486: a run-history row's MR/PR link is reconstructed from the issue's project
 // URL when the run has no persisted mr_web_url, and that reconstruction must be
 // forge-aware. A github issue + github run must produce a /pull/<n> link, not GitLab's
@@ -312,6 +361,27 @@ it.each([["paused", "Codex policy hold"], ["queued", "queued"], ["completed", "c
   expect(await screen.findByText(label)).toBeTruthy();
   expect(screen.queryByText("codex policy_hold")).toBeNull();
   if (status !== "paused") expect(screen.queryByText("Codex policy hold")).toBeNull();
+});
+
+// Issue #3250: only codex_policy_hold and the new run-override hold print the park label in a
+// history row; every other pre-existing hold keeps the de-underscored status word.
+it.each([
+  ["provider_unavailable", "provider unavailable"],
+  ["iteration_budget_exhausted", "iteration budget_exhausted"],
+  ["credential_disabled", "credential disabled"],
+  ["credentials_reset", "credentials reset"],
+  ["base_attestation_missing", "base attestation_missing"],
+  ["repo_agent_source_unavailable", "repo agent_source_unavailable"],
+  ["credential_switch_settling", "credential switch_settling"],
+  ["credential_switch_unsettled", "credential switch_unsettled"],
+  ["run_override_unavailable", "model choice unavailable: owner hold"],
+  ["run_env_history_unavailable", "variable history unavailable: owner hold"],
+] as const)("history label for a paused run held on %s", async (hold, label) => {
+  setAuth();
+  mockApi.getIssue.mockResolvedValue({ issue: anIssue() });
+  mockApi.listRuns.mockResolvedValue({ runs: [aRunItem({ status: "paused", hold_reason: hold })] });
+  renderIssueView();
+  expect(await screen.findByText(label)).toBeTruthy();
 });
 
 // issue #2004: a resumed run's started_at is reset to the last leg, so the history row's
@@ -485,6 +555,11 @@ describe("IssueView autopilot badge (PRD #102 review M-1)", () => {
 // A worker and an Anthropic token, the facts a runnable Start needs (shared by the
 // Start gate suite and the #1727 navigation suite).
 const aWorker = (): Worker => ({
+  hibernation_state: "none",
+  hibernation_reason: null,
+  hibernated_at: null,
+  wake_requested_at: null,
+  wake_error: null,
   id: "w1",
   name: "laptop",
   status: "online",
@@ -550,65 +625,109 @@ describe("IssueView Start gate (PRD #764)", () => {
     await waitFor(() => expect(startBtn().disabled).toBe(false));
   });
 
-  // PRD #1429 M4a, D2: the harness picker appears ONLY when the user has a usable
-  // credential for BOTH harnesses — a single-harness (Claude-only) user's flow stays
-  // byte-identical to today, with no redundant picker.
-  it("hides the harness picker for a Claude-only user (today's flow, unchanged)", async () => {
+  // PRD #3250 M2: Start run stays one click; the harness and token pickers moved into the
+  // Run options dialog, opened by the secondary Options button. The rows keep their PRD
+  // #1429 gates (D2, Fix 1, Fix 2), now asserted inside the dialog.
+  const openOptions = async () => {
+    await screen.findByText("A small typo fix");
+    const button = await screen.findByRole("button", { name: "Run options for #7" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    button.focus();
+    fireEvent.click(button);
+    return { button, dialog: screen.getByRole("dialog", { name: "Run options for #7" }) };
+  };
+  const bothUsable = () => [aToken(), { ...aToken(), id: "sec-codex", kind: "openai_api_key" as const }];
+
+  it("renders no inline pickers; Options sits beside one-click Start run", async () => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: bothUsable() });
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
+    renderIssueView();
+
+    await screen.findByText("A small typo fix");
+    await screen.findByRole("button", { name: /start run/i });
+    expect(screen.getByRole("button", { name: "Run options for #7" }).textContent).toBe("Options");
+    expect(screen.queryByLabelText(/Harness/)).toBeNull();
+    expect(screen.queryByLabelText(/Anthropic token/)).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("one-click Start run sends the empty start object (today's body)", async () => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: bothUsable() });
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
+    mockApi.createRun.mockResolvedValue({ run: { id: "run-1" } as unknown as Run });
+    renderIssueView();
+
+    await screen.findByText("A small typo fix");
+    const start = (await screen.findByRole("button", { name: /start run/i })) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(mockApi.createRun).toHaveBeenCalled());
+    expect(mockApi.createRun.mock.calls).toEqual([["repo-1", 7, {}]]);
+  });
+
+  it("puts Options under the same gate as Start run", async () => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
+    renderIssueView();
+
+    await screen.findByText("A small typo fix");
+    const options = (await screen.findByRole("button", { name: "Run options for #7" })) as HTMLButtonElement;
+    expect(options.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("hides the Harness row for a Claude-only user; the token row shows", async () => {
     setAuth();
     mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
     mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
     mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
     renderIssueView();
 
-    await screen.findByText("A small typo fix");
-    await screen.findByRole("button", { name: /start run/i });
-    expect(screen.queryByLabelText("Harness for this run")).toBeNull();
-    // The Anthropic picker is still there — unaffected by the harness feature.
-    expect(screen.getByLabelText("Anthropic token for this run")).toBeTruthy();
+    const { dialog } = await openOptions();
+    expect(within(dialog).queryByLabelText("Harness")).toBeNull();
+    expect(within(dialog).getByLabelText("Anthropic token")).toBeTruthy();
   });
 
-  it("shows the harness picker once BOTH harnesses are usable, defaulting to inherit", async () => {
+  it("shows the Harness row once BOTH harnesses are usable, defaulting to inherit, with the token row", async () => {
     setAuth();
     mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
-    mockApi.listSecrets.mockResolvedValue({
-      secrets: [aToken(), { ...aToken(), id: "sec-codex", kind: "openai_api_key" }],
-    });
+    mockApi.listSecrets.mockResolvedValue({ secrets: bothUsable() });
     mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
     renderIssueView();
 
-    await screen.findByText("A small typo fix");
-    const picker = (await screen.findByLabelText("Harness for this run")) as HTMLSelectElement;
-    expect(picker.value).toBe("inherit");
+    const { dialog } = await openOptions();
+    expect((within(dialog).getByLabelText("Harness") as HTMLSelectElement).value).toBe("inherit");
+    // Usage-free inherit with both usable resolves to Claude, so the token row stays.
+    expect(within(dialog).getByLabelText("Anthropic token")).toBeTruthy();
   });
 
-  it("sends the picked harness on Start and hides the Anthropic picker once Codex is chosen", async () => {
+  it("keyboard only: open, pick Codex, start; the token row hides and the harness rides the body", async () => {
     setAuth();
     mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
-    mockApi.listSecrets.mockResolvedValue({
-      secrets: [aToken(), { ...aToken(), id: "sec-codex", kind: "openai_api_key" }],
-    });
+    mockApi.listSecrets.mockResolvedValue({ secrets: bothUsable() });
     mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
     mockApi.createRun.mockResolvedValue({ run: { id: "run-codex-1" } as unknown as Run });
     renderIssueView();
 
-    await screen.findByText("A small typo fix");
-    const picker = (await screen.findByLabelText("Harness for this run")) as HTMLSelectElement;
-    fireEvent.change(picker, { target: { value: "codex" } });
-    // Once harness=codex is chosen, the Anthropic picker (irrelevant to a Codex run) hides.
-    expect(screen.queryByLabelText("Anthropic token for this run")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: /start run/i }));
+    const { dialog } = await openOptions();
+    const harness = within(dialog).getByLabelText("Harness") as HTMLSelectElement;
+    harness.focus();
+    fireEvent.change(harness, { target: { value: "codex" } });
+    expect(within(dialog).queryByLabelText("Anthropic token")).toBeNull();
+    const start = within(dialog).getByRole("button", { name: "Start run" });
+    start.focus();
+    fireEvent.click(start);
     await waitFor(() => expect(mockApi.createRun).toHaveBeenCalled());
-    expect(mockApi.createRun).toHaveBeenCalledWith("repo-1", 7, undefined, undefined, "codex");
+    expect(mockApi.createRun.mock.calls).toEqual([["repo-1", 7, { harness: "codex" }]]);
   });
 
-  // Fix 2 (M4a review): a Codex-only user never sees the harness picker (only one
-  // harness is usable — D2), so `harness` stays "inherit". Gating the Anthropic
-  // TokenPicker on the raw picker value alone left it visible for this user even though
-  // the run WILL resolve to Codex — using it 422s. Paired with the positive control
-  // below (a Claude-only / both-usable user DOES see it) so this is not a vacuous
-  // "never renders" assertion.
-  it("hides the Anthropic token picker for a Codex-only user, even with no explicit harness pick", async () => {
+  it("hides both the Harness and the token rows for a Codex-only user", async () => {
     setAuth();
     mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
     mockApi.listSecrets.mockResolvedValue({
@@ -617,58 +736,15 @@ describe("IssueView Start gate (PRD #764)", () => {
     mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
     renderIssueView();
 
-    await screen.findByText("A small typo fix");
-    await screen.findByRole("button", { name: /start run/i });
-    // Single-harness user: no redundant harness picker either (D2).
-    expect(screen.queryByLabelText("Harness for this run")).toBeNull();
-    expect(screen.queryByLabelText("Anthropic token for this run")).toBeNull();
+    const { dialog } = await openOptions();
+    expect(within(dialog).queryByLabelText("Harness")).toBeNull();
+    expect(within(dialog).queryByLabelText("Anthropic token")).toBeNull();
   });
 
-  // Positive control for the case above: a Claude-only user (the pre-existing,
-  // single-harness flow) still sees the Anthropic picker — the fix must not hide it
-  // universally.
-  it("still shows the Anthropic token picker for a Claude-only user", async () => {
+  it("hides the token row for a both-usable user whose default_harness is codex", async () => {
     setAuth();
     mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
-    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
-    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
-    renderIssueView();
-
-    await screen.findByText("A small typo fix");
-    expect(await screen.findByLabelText("Anthropic token for this run")).toBeTruthy();
-  });
-
-  // Positive control: a both-usable user with the harness picker left on inherit (the
-  // untouched default) also still sees the Anthropic picker. The usage-free resolver
-  // answer for inherit with both usable is Claude; creation of an eligible implicit issue
-  // run may pick by weekly limits instead (#3845), so hiding it here would be wrong.
-  it("still shows the Anthropic token picker for a both-usable user on the untouched inherit default", async () => {
-    setAuth();
-    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
-    mockApi.listSecrets.mockResolvedValue({
-      secrets: [aToken(), { ...aToken(), id: "sec-codex", kind: "openai_api_key" }],
-    });
-    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
-    renderIssueView();
-
-    await screen.findByText("A small typo fix");
-    const picker = (await screen.findByLabelText("Harness for this run")) as HTMLSelectElement;
-    expect(picker.value).toBe("inherit");
-    expect(screen.getByLabelText("Anthropic token for this run")).toBeTruthy();
-  });
-
-  // Fix 1 (M4a review follow-up, D11 rule 2): a both-usable user who set a Codex
-  // default_harness (Run Defaults) and leaves the picker on the untouched "inherit"
-  // default must ALSO have the Anthropic picker hidden — the run resolves to Codex via
-  // D11 rule 2 (a usable default wins), and touching the Anthropic picker would 422.
-  // Paired with the positive control directly above (both-usable, no default, still
-  // shows the picker) so this is not a vacuous "never renders" assertion.
-  it("hides the Anthropic token picker for a both-usable user whose default_harness is codex", async () => {
-    setAuth();
-    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
-    mockApi.listSecrets.mockResolvedValue({
-      secrets: [aToken(), { ...aToken(), id: "sec-codex", kind: "openai_api_key" }],
-    });
+    mockApi.listSecrets.mockResolvedValue({ secrets: bothUsable() });
     mockApi.getMySettings.mockResolvedValue({
       settings: {
         harness_overflow_enabled: false,
@@ -688,13 +764,71 @@ describe("IssueView Start gate (PRD #764)", () => {
     mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
     renderIssueView();
 
-    await screen.findByText("A small typo fix");
-    // The harness picker still shows (both are usable — D2) and stays on the untouched
-    // "inherit" default...
-    const picker = (await screen.findByLabelText("Harness for this run")) as HTMLSelectElement;
-    expect(picker.value).toBe("inherit");
-    // ...but the Anthropic picker is hidden: D11 rule 2 resolves this inherit pick to Codex.
-    expect(screen.queryByLabelText("Anthropic token for this run")).toBeNull();
+    const { dialog } = await openOptions();
+    expect((within(dialog).getByLabelText("Harness") as HTMLSelectElement).value).toBe("inherit");
+    // D11 rule 2 resolves this inherit pick to Codex.
+    expect(within(dialog).queryByLabelText("Anthropic token")).toBeNull();
+  });
+
+  it("Escape closes the dialog and restores focus to Options", async () => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
+    renderIssueView();
+
+    const { button, dialog } = await openOptions();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("a 422 shows inside the dialog, which stays open with its choices", async () => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
+    const text = "opus cannot run on this harness; choose a Claude model";
+    mockApi.createRun.mockRejectedValueOnce(new ApiError(422, text, { code: "model_incompatible_with_harness", harness: "claude" }));
+    renderIssueView();
+
+    const { dialog } = await openOptions();
+    fireEvent.change(within(dialog).getByLabelText("Reasoning effort"), { target: { value: "xhigh" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start run" }));
+    await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toBe(text));
+    expect(mockApi.createRun.mock.calls).toEqual([["repo-1", 7, { effort: "xhigh" }]]);
+    expect((within(dialog).getByLabelText("Reasoning effort") as HTMLSelectElement).value).toBe("xhigh");
+    // The page banner stays clear: the refusal belongs to the dialog.
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  // The issue can be closed on the forge, or lose its uzi label, after the page loaded.
+  // A Start from the dialog is then refused, and the settle reload returns the issue
+  // closed or ineligible: the dialog must stay mounted (Board's rule) so the refusal is
+  // seen there, with the choices kept, rather than vanishing with the Options button.
+  it.each([
+    ["closed", { closed: true, state: "closed" }],
+    ["ineligible", { labels: ["documentation"] }],
+  ] as const)("a refusal stays visible in the dialog when the reload returns the issue %s", async (_name, after) => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
+    mockApi.getIssue
+      .mockResolvedValueOnce({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) })
+      .mockResolvedValue({ issue: anIssue({ ...after, has_prd_link: false } as Partial<IssueDetail>) });
+    const text = "issue #7 is not uzi's to run: it is closed or no longer carries the uzi label";
+    mockApi.createRun.mockRejectedValueOnce(new ApiError(422, text));
+    renderIssueView();
+
+    const { dialog } = await openOptions();
+    fireEvent.change(within(dialog).getByLabelText("Reasoning effort"), { target: { value: "xhigh" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start run" }));
+    // The settle reload has landed: the page no longer offers Start or Options.
+    await waitFor(() => expect(mockApi.getIssue).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Run options for #7" })).toBeNull());
+    const still = screen.getByRole("dialog", { name: "Run options for #7" });
+    expect(within(still).getByRole("alert").textContent).toBe(text);
+    expect((within(still).getByLabelText("Reasoning effort") as HTMLSelectElement).value).toBe("xhigh");
   });
 
   // Issue #856 M3: a completed prior run that still owns an open MR makes the
@@ -744,8 +878,8 @@ describe("IssueView Start gate (PRD #764)", () => {
     expect(confirmMsg).toContain("Start a new run anyway?");
     expect(confirmMsg).not.toContain("--force");
     await waitFor(() => expect(mockApi.createRun).toHaveBeenCalledTimes(2));
-    expect(mockApi.createRun.mock.calls[0]).toEqual(["repo-1", 7, undefined]);
-    expect(mockApi.createRun.mock.calls[1]).toEqual(["repo-1", 7, true]);
+    expect(mockApi.createRun.mock.calls[0]).toEqual(["repo-1", 7, {}]);
+    expect(mockApi.createRun.mock.calls[1]).toEqual(["repo-1", 7, {}, true]);
     await screen.findByText("run page");
     confirmSpy.mockRestore();
   });
@@ -792,7 +926,7 @@ describe("IssueView Start gate (PRD #764)", () => {
     // cleared (button re-enabled). Like Board, the forced-retry failure now stays on
     // screen (issue #1727): settlement and its reload no longer wipe it.
     await waitFor(() => expect(mockApi.createRun).toHaveBeenCalledTimes(2));
-    expect(mockApi.createRun.mock.calls[1]).toEqual(["repo-1", 7, true]);
+    expect(mockApi.createRun.mock.calls[1]).toEqual(["repo-1", 7, {}, true]);
     await waitFor(() => expect(startBtn().disabled).toBe(false));
     expect(screen.getByText("boom while forcing")).toBeTruthy();
     confirmSpy.mockRestore();
@@ -1165,7 +1299,7 @@ describe("IssueView — an action outcome cannot land on the next issue (#1727)"
     await screen.findByText("Issue A");
     await waitFor(() => expect(startBtn().disabled).toBe(false));
     fireEvent.click(startBtn());
-    await waitFor(() => expect(mockApi.createRun).toHaveBeenCalledWith("repo-1", 7, undefined));
+    await waitFor(() => expect(mockApi.createRun).toHaveBeenCalledWith("repo-1", 7, {}));
 
     fireEvent.click(screen.getByRole("button", { name: "go to B" }));
     await screen.findByText("Issue B");
@@ -1415,6 +1549,11 @@ describe("IssueView — a first-visit outcome cannot land on a return visit (#17
 
 describe("IssueView — the picked credential resets on issue navigation (PRD #1247)", () => {
   const aWorker = (): Worker => ({
+    hibernation_state: "none",
+    hibernation_reason: null,
+    hibernated_at: null,
+    wake_requested_at: null,
+    wake_error: null,
     id: "w1",
     name: "laptop",
     status: "online",
@@ -1474,7 +1613,7 @@ describe("IssueView — the picked credential resets on issue navigation (PRD #1
     );
   }
 
-  it("returns the token picker to inherit after navigating to another issue", async () => {
+  it("closes Run options and returns the token to inherit after navigating to another issue", async () => {
     setAuth();
     mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
     mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
@@ -1503,19 +1642,27 @@ describe("IssueView — the picked credential resets on issue navigation (PRD #1
     );
 
     await screen.findByText("Issue A");
-    // Pin the token for issue A (the user CHANGING the selection).
-    const pickerA = screen.getByLabelText("Anthropic token for this run") as HTMLSelectElement;
+    // Pin the token for issue A in its Run options dialog (the user CHANGING the selection).
+    fireEvent.click(await screen.findByRole("button", { name: "Run options for #7" }));
+    const pickerA = within(screen.getByRole("dialog", { name: "Run options for #7" })).getByLabelText(
+      "Anthropic token",
+    ) as HTMLSelectElement;
     const opt = (await within(pickerA).findByRole("option", { name: /console-key/ })) as HTMLOptionElement;
     fireEvent.change(pickerA, { target: { value: opt.value } });
     expect(pickerA.value).toBe("sec-1");
 
-    // Navigate to issue B (same route element, no remount).
+    // Navigate to issue B (same route element, no remount): the dialog closes.
     fireEvent.click(screen.getByRole("button", { name: "go to B" }));
     await screen.findByText("Issue B");
+    expect(screen.queryByRole("dialog")).toBeNull();
 
-    // The pin must not carry over: issue B's picker seeds back to inherit. On the old code
-    // the `credential` state survives the route change and this reads "sec-1".
-    const pickerB = screen.getByLabelText("Anthropic token for this run") as HTMLSelectElement;
+    // The pin must not carry over: issue B's dialog opens on inherit.
+    const optionsB = (await screen.findByRole("button", { name: "Run options for #8" })) as HTMLButtonElement;
+    await waitFor(() => expect(optionsB.disabled).toBe(false));
+    fireEvent.click(optionsB);
+    const pickerB = within(screen.getByRole("dialog", { name: "Run options for #8" })).getByLabelText(
+      "Anthropic token",
+    ) as HTMLSelectElement;
     await waitFor(() => expect(pickerB.value).toBe("mode:inherit"));
   });
 });
@@ -1623,4 +1770,181 @@ it.each([
   renderIssueView();
   const badge = await screen.findByText(label);
   expect(badge.classList.contains("text-warn")).toBe(true);
+});
+
+// Issue #3261: the open "If it started now" list under the start row, driven by the shared
+// preview store with the page's data identity as its refresh generation.
+describe("IssueView — run-start preview (#3261)", () => {
+  const SCENARIO = RECORDED_EFFECTIVE_SCENARIOS[0];
+  const named = (name: string) => structuredClone(SCENARIO.start_previews.find((p) => p.name === name)!.response);
+  const gets = () => mockApi.getEffectiveSettings.mock.calls.length;
+  const posts = () => mockApi.previewStartSettings.mock.calls.length;
+
+  beforeEach(async () => {
+    // Earlier tests in this file render a signed-in page too; a preview read they scheduled as
+    // their tree unmounted can land just after afterEach cleared the mocks. Let it land, then
+    // reset, so the counts below are this test's own.
+    await new Promise((r) => setTimeout(r, 0));
+    mockApi.getEffectiveSettings.mockReset();
+    mockApi.previewStartSettings.mockReset();
+    setAuth();
+    mockApi.getEffectiveSettings.mockResolvedValue(structuredClone(SCENARIO.get));
+    mockApi.previewStartSettings.mockResolvedValue(named("claude"));
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi"], has_prd_link: false }) });
+  });
+
+  it("renders the server values open by default, with one GET and one default POST for the page load", async () => {
+    renderIssueView();
+    const button = await screen.findByRole("button", { name: /If it started now: Claude · opus · medium/ });
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const panel = document.getElementById(button.getAttribute("aria-controls")!)!;
+    expect(within(panel).getByText("Model").nextElementSibling?.textContent).toContain("opus");
+    expect(within(panel).getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/settings/models");
+    expect([gets(), posts()]).toEqual([1, 1]);
+    expect(mockApi.previewStartSettings.mock.calls[0][0]).toEqual({ harness: null, credential_override: null });
+  });
+
+  it("a reload after a refused start is a new generation: one more GET and POST", async () => {
+    mockApi.createRun.mockRejectedValueOnce(new ApiError(422, "no PRD"));
+    renderIssueView();
+    await screen.findByRole("button", { name: /If it started now/ });
+    const start = (await screen.findByRole("button", { name: /^start run$/i })) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect([gets(), posts()]).toEqual([2, 2]));
+    expect(await screen.findByText("no PRD")).toBeTruthy();
+  });
+
+  it("a preview failure leaves Start enabled and shows the error text", async () => {
+    mockApi.previewStartSettings.mockRejectedValue(new Error("boom"));
+    renderIssueView();
+    expect(await screen.findByText("Preview unavailable; Start will validate your choices.")).toBeTruthy();
+    const start = (await screen.findByRole("button", { name: /^start run$/i })) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+  });
+
+  it("chosen at create lists each alternative", async () => {
+    mockApi.previewStartSettings.mockResolvedValue(named("default start"));
+    renderIssueView();
+    const button = await screen.findByRole("button", { name: /If it started now: Chosen when started/ });
+    const panel = document.getElementById(button.getAttribute("aria-controls")!)!;
+    expect(within(panel).getByText("Claude").nextElementSibling?.textContent).toContain("opus");
+    expect(within(panel).getByText("Codex").nextElementSibling?.textContent).toContain("gpt-6-sol");
+  });
+});
+
+// PRD 4173 M6: an issue of a repo linked to an issue tracker carries issue_key and the
+// stored eligibility tag name. The page names the key, decides eligibility by the tag,
+// hides the autopilot badge (D12) and links to the issue tracker.
+describe("IssueView — a repo linked to an issue tracker (PRD 4173 M6)", () => {
+  const linked = (over: Partial<IssueDetail> = {}) =>
+    anIssue({
+      issue_key: "ABC-12",
+      eligibility_label: "send-to-uzi",
+      labels: ["send-to-uzi"],
+      web_url: "https://youtrack.example.com/issue/ABC-12",
+      ...over,
+    });
+
+  it("shows the key in the header and the breadcrumb once loaded, never #7", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({ issue: linked() });
+    const { container } = renderIssueView();
+    await screen.findByText("A small typo fix");
+    const crumb = container.querySelector("nav")!;
+    expect(crumb.textContent).toContain("ABC-12");
+    expect(crumb.textContent).not.toContain("#7");
+    expect(screen.getByRole("heading", { level: 1 }).parentElement!.textContent).toContain("ABC-12");
+    expect(container.textContent).not.toContain("#7");
+  });
+
+  it("keeps #iid on an unlinked repo's page", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue() });
+    const { container } = renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(container.querySelector("nav")!.textContent).toContain("#7");
+    expect(screen.getByRole("heading", { level: 1 }).parentElement!.textContent).toContain("#7");
+  });
+
+  it("names the key in the Options button", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({ issue: linked() });
+    renderIssueView();
+    expect(await screen.findByRole("button", { name: "Run options for ABC-12" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Run options for #7" })).toBeNull();
+  });
+
+  it("names the key in the Run options dialog", async () => {
+    setAuth();
+    mockApi.listWorkers.mockResolvedValue({ workers: [aWorker()] });
+    mockApi.listSecrets.mockResolvedValue({ secrets: [aToken()] });
+    mockApi.getIssue.mockResolvedValue({ issue: linked() });
+    renderIssueView();
+    const button = await screen.findByRole("button", { name: "Run options for ABC-12" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    expect(screen.getByRole("dialog", { name: "Run options for ABC-12" })).toBeTruthy();
+  });
+
+  it("offers Promote on a linked issue without the eligibility tag, even with the uzi label and a bot assignment", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({
+      issue: linked({ labels: ["uzi", "bug"], assignee_ids: [4021] }),
+    });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(screen.getByRole("button", { name: /Promote to send-to-uzi/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /start run/i })).toBeNull();
+  });
+
+  it("is runnable by the eligibility tag alone", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({ issue: linked({ labels: ["send-to-uzi"] }) });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(screen.getByRole("button", { name: /start run/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Promote to/ })).toBeNull();
+  });
+
+  it("hides the autopilot badge on a linked repo and keeps it on an unlinked one", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({ issue: linked({ labels: ["send-to-uzi", "autopilot"] }) });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(screen.queryByTitle(/Autopilot: a run starts automatically/)).toBeNull();
+    cleanup();
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue({ labels: ["uzi", "autopilot"] }) });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(screen.getByTitle(/Autopilot: a run starts automatically/)).toBeTruthy();
+  });
+
+  it("reads the link Open in issue tracker, and Open on GitLab on an unlinked repo", async () => {
+    setAuth();
+    mockApi.getIssue.mockResolvedValue({ issue: linked() });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(screen.getByRole("button", { name: "Open in issue tracker" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Open on/ })).toBeNull();
+    cleanup();
+    mockApi.getIssue.mockResolvedValue({ issue: anIssue() });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    expect(screen.getByRole("button", { name: "Open on GitLab" })).toBeTruthy();
+  });
+
+  it("follows the eligibility tag, not the configured uzi label, in the run badge", async () => {
+    setAuth(); // the configured uzi label is "uzi"
+    mockApi.getIssue.mockResolvedValue({
+      issue: linked({ eligibility_label: "ready-for-uzi", labels: ["ready-for-uzi"] }),
+    });
+    renderIssueView();
+    await screen.findByText("A small typo fix");
+    const badge = screen.getByTitle("This issue carries the ready-for-uzi tag, so uzi will run it.");
+    expect(badge.textContent).toBe("ready-for-uzi");
+    expect(screen.queryByTitle(/assigned to the uzi bot/)).toBeNull();
+  });
 });

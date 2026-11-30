@@ -42,6 +42,12 @@ const (
 type project struct {
 	id, shortName, name string
 	next                int64 // last number handed out in this project
+	// stateMachine makes the project's State field one a state-machine
+	// workflow runs, so its issues render the state-machine shape.
+	stateMachine bool
+	// extraMachineField, when set, adds a second custom field of that name,
+	// run by a state machine, to the project's issues. Inert when empty.
+	extraMachineField string
 }
 
 type user struct{ id, login string }
@@ -81,19 +87,49 @@ type comment struct {
 	author  string
 }
 
+// Activity categories the fake records and serves.
+const (
+	catTags        = "TagsCategory"
+	catIssueCreate = "IssueCreatedCategory"
+	catSummary     = "SummaryCategory"
+	catDescription = "DescriptionCategory"
+	catCommentText = "CommentTextCategory"
+)
+
 type activity struct {
 	id        string
+	category  string
 	timestamp int64
-	author    string
+	author    string   // login; empty is a null author
+	target    string   // comment id, for catCommentText
 	added     []string // tag ids
 	removed   []string
 }
 
 type stateValue struct {
-	id, name string
-	resolved bool
-	ordinal  int
+	id, name      string
+	localizedName string
+	resolved      bool
+	archived      bool
+	ordinal       int
 }
+
+// StateFieldShape is how an issue's response presents its State custom field.
+// The non-plain shapes are THIS FAKE'S OWN: YouTrack documents neither. They
+// model a State field the connection's token cannot read (for example
+// restricted visibility), so a driver can be tested against a response it must
+// refuse to write a State through.
+type StateFieldShape string
+
+const (
+	// StateFieldPlain lists the State as a typed StateIssueCustomField (or, in a
+	// state-machine project, as a StateMachineIssueCustomField).
+	StateFieldPlain StateFieldShape = ""
+	// StateFieldAbsent lists no State entry in the issue's customFields.
+	StateFieldAbsent StateFieldShape = "absent"
+	// StateFieldUntyped lists a State entry that has no "$type" key.
+	StateFieldUntyped StateFieldShape = "untyped"
+)
 
 type issue struct {
 	id          string
@@ -105,12 +141,30 @@ type issue struct {
 	updated     int64
 	resolved    *int64
 	reporter    string
+	stateID     string   // id of the issue's State value; empty reads as the first state
 	tags        []string // tag ids, oldest first
 	comments    []*comment
 	activities  []*activity
+	// stateShape is how the issue's State field is listed. A shape other than
+	// plain overrides the project's state-machine shape.
+	stateShape StateFieldShape
+	// idReadableSet makes issueJSON serve idReadableOverride as "idReadable",
+	// even when it is empty. Only the wire value changes: lookups and aliases
+	// keep using readable().
+	idReadableSet      bool
+	idReadableOverride string
 }
 
 func (i *issue) readable() string { return fmt.Sprintf("%s-%d", i.project.shortName, i.number) }
+
+// wireReadable is the "idReadable" the issue is served with: readable(), unless
+// a test overrode it. Nothing that resolves an issue may use it.
+func (i *issue) wireReadable() string {
+	if i.idReadableSet {
+		return i.idReadableOverride
+	}
+	return i.readable()
+}
 
 // model is the in-memory YouTrack state. Server.mu guards every field.
 type model struct {
@@ -122,6 +176,9 @@ type model struct {
 	stateField string
 	clock      int64
 	seq        int64
+	textSeq    int64 // separate from seq so recording text activities shifts no other id
+	// listFailure, when non-zero, is the status the issues listing answers.
+	listFailure int
 }
 
 func newModel() *model {
@@ -158,6 +215,14 @@ func (m *model) now() int64 {
 func (m *model) nextID(prefix int) string {
 	m.seq++
 	return fmt.Sprintf("%d-%d", prefix, m.seq)
+}
+
+// textActivityID is the id of an issue-created, summary, description or comment
+// text activity. It has its own counter so that recording these, which the fake
+// began to do after tests pinned the ids it hands out, leaves those ids alone.
+func (m *model) textActivityID() string {
+	m.textSeq++
+	return fmt.Sprintf("3-t%d", m.textSeq)
 }
 
 func (m *model) projectByID(id string) *project {
@@ -203,8 +268,8 @@ func covers(s sharing, userID string) bool {
 	return false
 }
 
-// visibleTo reports whether the user can see the tag.
-func (t *tag) visibleTo(userID string) bool { return t.owner == userID || covers(t.read, userID) }
+// visibleToBot reports whether the bot can see the tag.
+func (t *tag) visibleToBot() bool { return t.owner == BotID || covers(t.read, BotID) }
 
 // usableBy reports whether the user can apply the tag to an issue.
 func (t *tag) usableBy(userID string) bool { return t.owner == userID || covers(t.use, userID) }
@@ -213,7 +278,7 @@ func (t *tag) usableBy(userID string) bool { return t.owner == userID || covers(
 func (m *model) visibleTags() []*tag {
 	var out []*tag
 	for _, t := range m.tags {
-		if t.visibleTo(BotID) {
+		if t.visibleToBot() {
 			out = append(out, t)
 		}
 	}
@@ -227,6 +292,7 @@ func (m *model) newIssue(p *project, summary, description string) *issue {
 		id: m.nextID(2), project: p, number: p.next, summary: summary, description: description,
 		created: ts, updated: ts, reporter: BotLogin,
 	}
+	i.activities = append(i.activities, &activity{id: m.textActivityID(), category: catIssueCreate, timestamp: ts, author: BotLogin})
 	m.issues = append(m.issues, i)
 	m.aliases[i.readable()] = i
 	return i
@@ -263,7 +329,7 @@ func (m *model) addTag(i *issue, t *tag, author string) {
 	ts := m.now()
 	i.tags = append(i.tags, t.id)
 	i.updated = ts
-	i.activities = append(i.activities, &activity{id: m.nextID(3), timestamp: ts, author: author, added: []string{t.id}})
+	i.activities = append(i.activities, &activity{id: m.nextID(3), category: catTags, timestamp: ts, author: author, added: []string{t.id}})
 }
 
 func (m *model) removeTag(i *issue, t *tag, author string) {
@@ -279,7 +345,16 @@ func (m *model) removeTag(i *issue, t *tag, author string) {
 	}
 	i.tags = kept
 	i.updated = ts
-	i.activities = append(i.activities, &activity{id: m.nextID(3), timestamp: ts, author: author, removed: []string{t.id}})
+	i.activities = append(i.activities, &activity{id: m.nextID(3), category: catTags, timestamp: ts, author: author, removed: []string{t.id}})
+}
+
+func (m *model) stateByID(id string) *stateValue {
+	for k := range m.states {
+		if m.states[k].id == id {
+			return &m.states[k]
+		}
+	}
+	return nil
 }
 
 func (m *model) stateByName(name string) *stateValue {
@@ -305,9 +380,10 @@ func (m *model) issueJSON(i *issue) map[string]any {
 		resolved = *i.resolved
 	}
 	return map[string]any{
+		"customFields":    m.customFieldsJSON(i),
 		"$type":           "Issue",
 		"id":              i.id,
-		"idReadable":      i.readable(),
+		"idReadable":      i.wireReadable(),
 		"numberInProject": i.number,
 		"summary":         i.summary,
 		"description":     i.description,
@@ -318,6 +394,65 @@ func (m *model) issueJSON(i *issue) map[string]any {
 		"tags":            tags,
 		"project":         map[string]any{"id": i.project.id, "shortName": i.project.shortName, "$type": "Project"},
 	}
+}
+
+// issueStateValue is the State value issue i holds, whatever shape it is
+// listed in: its recorded value, or for a resolved issue with none the first
+// resolved one (so it never reads as open), or else the first state.
+func (m *model) issueStateValue(i *issue) *stateValue {
+	v := m.stateByID(i.stateID)
+	if v == nil && i.resolved != nil {
+		// A resolved issue with no recorded State value reads as the first
+		// resolved one, so it never reads as open.
+		for k := range m.states {
+			if m.states[k].resolved && !m.states[k].archived {
+				v = &m.states[k]
+				break
+			}
+		}
+	} else if v == nil && len(m.states) > 0 {
+		v = &m.states[0]
+	}
+	return v
+}
+
+// customFieldsJSON is the issue's custom fields: its State, under the current
+// name of the State field and of the State value, as YouTrack lists it.
+func (m *model) customFieldsJSON(i *issue) []map[string]any {
+	v := m.issueStateValue(i)
+	var value any
+	if v != nil {
+		value = map[string]any{"$type": "StateBundleElement", "name": v.name, "id": v.id}
+	}
+	if i.stateShape == StateFieldAbsent {
+		// No State entry at all; the extra state-machine field, if set, stays,
+		// so a driver cannot take any machine field for the State.
+		fields := []map[string]any{}
+		if n := i.project.extraMachineField; n != "" {
+			fields = append(fields, map[string]any{
+				"$type": "StateMachineIssueCustomField", "name": n, "id": "94-" + i.id, "value": value,
+			})
+		}
+		return fields
+	}
+	if i.stateShape == StateFieldUntyped {
+		return []map[string]any{{"name": m.stateField, "value": value}}
+	}
+	if i.project.stateMachine {
+		// The documented state-machine shape: the value, plus the events that
+		// can fire from it.
+		return []map[string]any{{
+			"$type": "StateMachineIssueCustomField", "name": m.stateField, "id": "92-" + i.id, "value": value,
+			"possibleEvents": []map[string]any{{"$type": "Event", "id": "93-" + i.id, "presentation": "Start progress"}},
+		}}
+	}
+	fields := []map[string]any{{"$type": "StateIssueCustomField", "name": m.stateField, "value": value}}
+	if n := i.project.extraMachineField; n != "" {
+		fields = append(fields, map[string]any{
+			"$type": "StateMachineIssueCustomField", "name": n, "id": "94-" + i.id, "value": value,
+		})
+	}
+	return fields
 }
 
 // userJSON is the wire user for a login. A login the fake does not know is

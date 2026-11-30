@@ -14,8 +14,8 @@ import (
 
 // mountMeRoutes registers the current-user route groups: /me/secrets, /me/cli-tokens,
 // /me/product-tokens, /me/memory, /me/workers, /me/runs, /me/schedules, the consent
-// PUTs, /me/rate-limits and /me/settings. authLimiter is mounted per user on the
-// product-token mint only.
+// PUTs, /me/rate-limits, /me/settings and /me/env. authLimiter is mounted per user on the
+// product-token mint and on the four /me/env writes (PUT, DELETE, disable, enable).
 func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 	// Current-user secrets (per-user, encrypted at rest). No admin read
 	// path to other users' secret values by design.
@@ -87,6 +87,45 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 		})
 	})
 
+	// Model providers (PRD #4320 M1): user-defined Anthropic-compatible endpoints, plus the admin-shared
+	// definitions (PRD #4324): reads, the key routes, Test and source selection see those too, while the
+	// owner mutation routes (PATCH, endpoint, retire, delete) reach only the caller's own. Reads, create,
+	// the name/model-map edit and retire are RequireUser (a CLI `uzi provider` command can drive
+	// them): none reveals or replaces a credential, and the destination they can set is bound to
+	// the operator allowlist. Everything that handles the key or moves the destination (key
+	// set/rotate/delete/enable, the endpoint edit, delete) stays cookie-only, DELIBERATELY, for the
+	// same reason /me/secrets writes are: a stolen uzc_ must not replace a key or repoint the
+	// destination the key is sent to.
+	r.Route("/me/providers", func(r chi.Router) {
+		r.Group(func(r chi.Router) {
+			r.Use(h.requireUser())
+			r.Get("/", h.ListMyProviders)
+			r.Post("/", h.CreateMyProvider)
+			r.Get("/{id}", h.GetMyProvider)
+			r.Patch("/{id}", h.PatchMyProvider)
+			r.Post("/{id}/retire", h.RetireMyProvider)
+			// The Claude provider source (PRD #4320 M4): selecting or clearing which provider the
+			// caller's Claude runs use. RequireUser (a CLI `uzi provider use` can drive it, plan
+			// decision P1): it reveals no key and cannot move a destination, and a select is
+			// refused unless the provider is visible to the caller (their own, or an admin-shared definition), usable and allowlisted. A static path,
+			// matched ahead of /{id}.
+			r.Put("/claude-source", h.SetMyClaudeProviderSource)
+			r.Put("/codex-source", h.SetMyCodexProviderSource)
+			// The Test probe sends the stored key to the stored (allowlisted) destination and
+			// returns only two outcome words, so a Bearer caller can run it but cannot read the
+			// key or move the destination. Rate-limited by its own in-memory admission limiter.
+			r.Post("/{id}/test", h.TestMyProvider)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(h.requireAuth())
+			r.Put("/{id}/key", h.PutMyProviderKey)
+			r.Delete("/{id}/key", h.DeleteMyProviderKey)
+			r.Patch("/{id}/key/enabled", h.PatchMyProviderKeyEnabled)
+			r.Patch("/{id}/endpoint", h.PatchMyProviderEndpoint)
+			r.Delete("/{id}", h.DeleteMyProvider)
+		})
+	})
+
 	// CLI token management (PRD #64): the credential the `uzi` CLI presents as a
 	// Bearer token. Cookie-only, DELIBERATELY (Decision 16) — never RequireUser:
 	// a Bearer-reachable CRUD would let a stolen uzc_ mint replacements (revocation
@@ -139,6 +178,23 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 		r.Use(h.requireUser())
 		r.Get("/", h.ListMyMemory)
 		r.Delete("/{id}", h.DeleteMyMemory)
+	})
+
+	// User-level run environment variables (PRD #4416 M4): the set every repo of the caller
+	// inherits. The list is RequireUser so the CLI's Bearer token reads it (`uzi env list`:
+	// names, kinds, descriptions and PLAIN values only; a secret's value is in no response). The
+	// writes are cookie and CSRF only, like every secret write and the repo env writes, behind
+	// authLimiter (the per-user secret-write budget), which runs AFTER the auth that populates
+	// the user key. Owner scope is the authenticated user; there is no repo to check.
+	r.Route("/me/env", func(r chi.Router) {
+		r.With(h.requireUser()).Get("/", h.ListMyEnvVars)
+		r.Group(func(r chi.Router) {
+			r.Use(h.requireAuth())
+			r.With(authLimiter.PerUserMiddleware).Put("/{name}", h.PutMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Post("/{name}/disable", h.DisableMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Post("/{name}/enable", h.EnableMyEnvVar)
+			r.With(authLimiter.PerUserMiddleware).Delete("/{name}", h.DeleteMyEnvVar)
+		})
 	})
 
 	// Fleet upgrade summary for the Workers nav badge (PRD #113 M6). Its own
@@ -221,6 +277,13 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 	// session user, never the body.
 	r.With(h.requireUser()).Put("/me/usage-reserve", h.SetUsageReserve)
 
+	// Current-user weekly-limit warning margin (PRD #4123): how many percentage points below its
+	// effective weekly limit a credential must be before the early banner shows (0 = off). A
+	// dedicated route rather than a widened /me/usage-reserve, whose body requires both reserve
+	// fields. RequireUser like the reserve (`uzi settings warning-margin` over a uzc_ Bearer); cookie
+	// writes require CSRF. Identity is the session user, never the body.
+	r.With(h.requireUser()).Put("/me/weekly-warning-margin", h.SetWeeklyWarningMargin)
+
 	// Current-user Codex account mode (issue #3719): "default" binds the default alias,
 	// "auto" picks among the aliases the user pooled. RequireUser, so a uzc_ CLI Bearer
 	// works (`uzi settings codex-mode`). The pool flags are the per-alias consent and the
@@ -233,6 +296,54 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 	// Harness overflow chooses among the caller's existing harness credentials. Like
 	// account mode, it is owner-scoped and Bearer-reachable; cookie writes require CSRF.
 	r.With(h.requireUser()).Put("/me/harness-overflow", h.SetHarnessOverflowEnabled)
+
+	// Current-user model and effort defaults (PRD #3264, `uzi settings set|reset`): a closed
+	// allowlist of the worker-model lanes, ordinary effort, judge and summary models and the
+	// judge harness, written in one transaction. RequireUser, so a uzc_ CLI Bearer works;
+	// PUT /me/settings (the whole settings surface) stays cookie-only above.
+	//
+	// Two different arguments cover the fields.
+	//
+	// The worker model and effort lanes and default_harness are NON-ADDITIVE: per-run
+	// model/effort/harness overrides already exist on requireUser POST /repos/{id}/runs (a run
+	// can pin its harness at create) and schedule create, so a Bearer that sets
+	// default_effort=max only raises the spend of runs the user already consented to. CAVEAT, as for /me/rate-limits (D23): this rests on those routes staying
+	// RequireUser; if that authority is ever narrowed, revisit this mount.
+	//
+	// The judge, summary and task-review lanes (judge_model, codex_judge_model, summary_model,
+	// codex_summary_model, task_review_model, codex_task_review_model, task_review_effort,
+	// codex_task_review_effort), judge_runs_on and cross_check_pins (the checker's per-stage,
+	// per-harness model and effort) are a DELIBERATE NEW Bearer authority: before this route
+	// they were writable only through cookie-only PutMySettings, and CreateRun takes no judge,
+	// summary, task-review or checker override (nor does handoff). They redirect which model, effort or harness
+	// already-enabled judge, summary and cross-check work uses and never enable it (pins cannot
+	// turn cross-check on): the consent switches
+	// (/me/judge, /me/cross-check, autopilot, ...) stay cookie-only and the handler's
+	// allowlist rejects their keys. The authority is bounded by a token that can already
+	// create runs and spend.
+	//
+	// The planning lanes (planning_claude_model, planning_claude_effort, planning_codex_model,
+	// planning_codex_effort) are a deliberate new Bearer authority of the same kind as the
+	// judge lanes: no per-run planning override exists, so they are not covered by the
+	// non-additive argument. They are owner-only (the caller's own settings), and PRD #3263
+	// (module A) makes them reachable over the CLI token through this shared route.
+	//
+	// A uza_ admin token reaches handlers with IsAdmin=true; that is irrelevant here, the
+	// handler has no admin branch and the identity is the authenticated user, never the body.
+	r.With(h.requireUser()).Put("/me/model-settings", h.PutMyModelSettings)
+
+	// The caller's own agent templates for the CLI (PRD #3264 M3): a restricted list (identity,
+	// the two model pins, customized, editable; no prompt body, description or tools) and a
+	// pin-only write. Owner-scoped and Bearer-reachable, and only for the caller's OWN
+	// scope='user' templates: builtin and global templates stay web/admin-only through the
+	// cookie-only /api/agent-templates routes, and the pin route answers 403 for them even to
+	// an admin. A uza_ admin_ro token reaches handlers with IsAdmin=true, but neither handler
+	// has an admin branch (the list passes IsAdmin=false), so the list hides other users'
+	// templates even from an admin (D4, D5). Pins only choose a model for a template the
+	// caller already owns and can already edit in full in the web UI; the same Bearer cannot
+	// reach the prompt, tools or description.
+	r.With(h.requireUser()).Get("/me/agent-templates", h.ListMyAgentTemplates)
+	r.With(h.requireUser()).Put("/me/agent-templates/{id}/model-pins", h.PutMyAgentTemplateModelPins)
 
 	// Current-user Claude rate-limit meters (PRD #53): the caller's own 5h/7d
 	// windows. Self-scoped; admins use /api/admin/rate-limits for everyone.

@@ -7,6 +7,7 @@
 # requires: REPO_ID UZI_BIN UZI_TOKEN_VAL
 # provides: -
 # handoff:  -
+# handoff-holds: FRESH_ID
 # mutates:  -
 # restores: -
 # =============================================================================
@@ -67,7 +68,8 @@
 #                                                    api/internal/store/custody_episode_livedb_test.go
 #   per-run custody nudge SUPPRESSED for the
 #     episode reconciler (M6) ..................... api/internal/workersvc/health_custody_nudge_test.go
-#   board alert + Workers resolution surface (M6) . web/src/components/CustodyBoardAlert.test.tsx,
+#   Held work card + Workers resolution surface (M6) web/src/components/HeldWorkCard.test.tsx,
+#                                                    web/src/pages/OverviewNext.test.tsx ("Held work card"),
 #                                                    web/src/components/RecoveryHoldsSurface.test.tsx
 #   No scenario in the matrix is uncovered; this phase is the integrated proof M7 asks for.
 # =============================================================================
@@ -188,7 +190,7 @@ SEEDED="$(db_psql "SELECT count(*) FROM recovery_custody_holds
                      WHERE user_id = '$ADMIN_ID' AND original_worker_identity = '$SEED_IDENT' AND state = 'open'")"
 [ "$SEEDED" = "$LIMIT" ] || fail "seeding did not create exactly $LIMIT open seed holds (got '$SEEDED')"
 
-# The owner-wide aggregate (GET /api/recovery/holds, read by the board alert / Workers surface /
+# The owner-wide aggregate (GET /api/recovery/holds, read by the Overview Held work card / Workers surface /
 # `uzi run recovery`) must show admission pressure at or above the limit (baseline included),
 # agree with total custody, and echo the configured limit (default 8). One snapshot.
 AGG_LINE="$(custody_aggregate)" || fail "custody aggregate unreadable"
@@ -283,7 +285,7 @@ done <<< "$HOLD_IDS_RAW"
 REC_JSON="$(uzi_cli run recovery "$WEDGE_RUN" --json)" || fail "uzi run recovery --json failed (exit $?)"
 WANT_IDS="$(printf '%s\n' "${HOLD_IDS[@]}" | jq -R . | jq -sc 'sort')"
 printf '%s' "$REC_JSON" | jq -e --argjson want "$WANT_IDS" \
-  'map({id, state}) | sort_by(.id) == ($want | map({id: ., state: "open"}))' >/dev/null \
+  'map(select(.unattached != true)) | map({id, state}) | sort_by(.id) == ($want | map({id: ., state: "open"}))' >/dev/null \
   || fail "uzi run recovery did not list exactly the $K open attached hold(s) on run $WEDGE_RUN (want $WANT_IDS; got $REC_JSON)"
 pass "owner CLI lists exactly the $K attached open hold(s) on run $WEDGE_RUN"
 
@@ -349,7 +351,9 @@ printf '%s' "$AFTER_SNAPSHOT" | jq -e --arg h "$FRESH_ID" '[.holds[]? | select(.
 pass "episode cleared: blocked_runs=0, open_holds=$AFTER_OPEN, admission_counted_holds=$AFTER_COUNTED (< $LIMIT); fresh hold $FRESH_ID remains open"
 
 # --- 5) cleanup: leave the owner as we found it (self-cleaning; phases 73-76 run after this one) ---
-# Cancel the wedge run so the end-of-phase quarantine finds nothing to reap, then remove
+# Cancel the wedge run so the driver's end-of-phase boundary finds no non-terminal run or worker
+# row left from it. The wedge run's fresh hold (FRESH_ID) stays open by design (the cancel keeps
+# its evidence) and is declared to the boundary through the `handoff-holds:` header. Then remove
 # ONLY this phase's seed fixtures (matched by SEED_IDENT, in any state). The seeds carry
 # no captures/chunks, so a plain delete is FK-safe; the standalone reset script is for the
 # throwaway store-it/e2e DB boundary, not this in-suite fixture cleanup.

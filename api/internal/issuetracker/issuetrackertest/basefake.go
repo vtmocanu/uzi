@@ -55,6 +55,11 @@ func (*BaseFake) UpdateIssueLabels(context.Context, int64, int64, []string, []st
 	return notStubbed("UpdateIssueLabels")
 }
 
+// MoveToColumn implements issuetracker.Driver.
+func (*BaseFake) MoveToColumn(context.Context, int64, int64, forge.ColumnMove) error {
+	return notStubbed("MoveToColumn")
+}
+
 // UpdateIssueDescription implements issuetracker.Driver.
 func (*BaseFake) UpdateIssueDescription(context.Context, int64, int64, string) error {
 	return notStubbed("UpdateIssueDescription")
@@ -98,4 +103,9 @@ func (*BaseFake) ListTags(context.Context) ([]issuetracker.Tag, error) {
 // ListStates implements issuetracker.Driver.
 func (*BaseFake) ListStates(context.Context, string) ([]issuetracker.State, error) {
 	return nil, notStubbed("ListStates")
+}
+
+// CheckStateField implements issuetracker.Driver.
+func (*BaseFake) CheckStateField(context.Context, issuetracker.ProjectRef) error {
+	return notStubbed("CheckStateField")
 }

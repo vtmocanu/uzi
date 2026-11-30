@@ -1,7 +1,11 @@
+import { EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY } from "./eval-grade-contract.js";
 import { policyOwnershipGeneration } from "./policy-resolve.js";
+import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "./provider-binding.js";
+import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
 import type { Outbox, PendingFinalize } from "./outbox.js";
@@ -14,10 +18,12 @@ import type { CrossCheckRunner } from "./cross-check-runner.js";
 import type { IsolatedRunner } from "./isolated-runner.js";
 import type { Logger } from "./log.js";
 import type { Config } from "./config.js";
+import { CLAUDE_PHASE_MODELS_CAPABILITY, CODEX_PHASE_MODELS_CAPABILITY } from "./lead-config-report.js";
 import type { ActiveSnapshot, ClaimResponse, OutboxHeartbeatEntry, PublicationResumeEntry, StateAck, StateRequest, WorkerStats } from "./protocol.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { DindPruneController, DindPruneGate } from "./dind-prune.js";
 import type { DindMaintenanceController } from "./dind-maintenance.js";
+import type { HibernationCachePruneController } from "./hibernation-cache-prune.js";
 import { makeTerminalOutboxDeps, resolvePendingTerminal, type SendTerminalState } from "./terminal-resolve.js";
 import { dataVolumeUsedFraction, StatsCollector } from "./stats.js";
 import type { DiskPressureController } from "./disk-reclaim.js";
@@ -26,10 +32,11 @@ import { uidSplitActive } from "./runner-uid.js";
 import { errMessage, sleep } from "./util.js";
 import { toolchainPreflight, type PreflightResult } from "./toolchain-preflight.js";
 import { memoryLauncherPreflight, type MemoryLauncherPreflightResult } from "./claude-command/preflight.js";
-import { CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "./codex/codex-runtime-probe.js";
+import { CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY } from "./codex/codex-runtime-probe.js";
 import { residueQuarantine } from "./residue-quarantine.js";
 import type { WorkerMemoryRuntime } from "./worker-memory-runtime.js";
 import { reportProofTiming } from "./report-proof-timing.js";
+import { asWriter, asWriterWhenOpen, hibernationWriters, type HibernationInventoryController } from "./hibernation-inventory.js";
 
 class UnsupportedMemoryAPI extends Error {}
 
@@ -118,8 +125,8 @@ export class Worker {
     // issue #1759 M3: the DinD prune controller, present only on a docker worker with
     // UZI_DIND_PRUNE_ENABLED=true (createDindPrune). Its gate pauses BOTH claim loops while
     // a prune holds it; the heartbeat feeds it the custody flag; run() starts its loop.
-    // Issue #3891: that loop also runs the optional anonymous-volume leg, which ignores
-    // idleness and custody and never holds the gate.
+    // Issue #3891: that loop also runs the optional anonymous-volume leg, and issue #4291's
+    // BuildKit regular-cache leg; both ignore idleness and custody and never hold the gate.
     private readonly dindPrune?: DindPruneController,
     // PRD #1809 D5/D7: the disk-pressure controller, present when UZI_DISK_RECLAIM or
     // UZI_DISK_ADMISSION is on. The heartbeat feeds it each data-volume sample, the run lane
@@ -160,6 +167,12 @@ export class Worker {
     // issue #2471 M1: the guarded-command launcher preflight, run only when the memory guard is
     // enabled. Injectable so tests need no supervisor; production launches the real probe.
     private readonly launcherPreflight: () => Promise<MemoryLauncherPreflightResult> = () => memoryLauncherPreflight(),
+    // PRD #4206: the hibernation cache prune; present only with Docker wiring and the prune flag on.
+    private readonly hibernationPrune?: HibernationCachePruneController,
+    // PRD #4208 M1: present only on the DinD lane with epoch participation. Its presence is what
+    // advertises `hibernation_inventory_v1`; its heartbeat report and member handling live here.
+    private readonly hibernation?: HibernationInventoryController,
+    private readonly executeEvalGrade?: (claim: ClaimResponse, signal: AbortSignal) => Promise<void>,
   ) {
     // Existing constructor callers with a real outbox/client also reconcile after restart.
     if (!this.terminalRejections && outbox && typeof client.reportTerminalRejections === "function" &&
@@ -549,7 +562,7 @@ export class Worker {
       // journaled bundle bytes with NO forge PAT. Fire-and-forget and fully swallowed — a
       // resume failure must never block the claim loops, and the source stays protected by
       // the journal + the server custody hold regardless.
-      void this.runner.resumePendingRecoveries(signal, bootRecoveries).catch((err) => {
+      void asWriterWhenOpen("recovery_resume", () => this.runner.resumePendingRecoveries(signal, bootRecoveries), signal).catch((err) => {
         this.log.warn("recovery: restart resume sweep failed", { error: errMessage(err) });
       });
       // PRD #1391 M2: admit any spill tail a crash may have lost, then drain the outbox
@@ -578,9 +591,10 @@ export class Worker {
       // exists. The claim loops themselves additionally stay closed while the pending set exceeds the
       // cap (`pending_overflow`, checked each iteration in claimLoop), and message drain stays in the
       // background above. The heartbeat promise is created once and awaited alongside the claim loops.
-      await this.resolveBootTerminals(signal);
+      await asWriterWhenOpen("boot_terminals", () => this.resolveBootTerminals(signal), signal);
       try {
-        await this.crossCheckRunner?.cleanupBootCodeSnapshots?.(bootCodeSnapshots, signal);
+        await asWriterWhenOpen("boot_terminals",
+          async () => { await this.crossCheckRunner?.cleanupBootCodeSnapshots?.(bootCodeSnapshots, signal); }, signal);
       } catch {
         this.log.warn("code snapshot boot cleanup failed; snapshots retained");
       }
@@ -593,13 +607,17 @@ export class Worker {
       // controller). Its loop never throws.
       const dindPrune = this.dindPrune ? this.dindPrune.loop(signal) : Promise.resolve();
       const dindMaintenance = this.dindMaintenance?.loop(signal) ?? Promise.resolve();
+      const hibernationPrune = this.hibernationPrune?.loop(signal, async (report) => {
+        // Shutdown best effort: one last heartbeat carrying the in-flight step as unknown.
+        await this.client.heartbeat(undefined, undefined, undefined, undefined, undefined, undefined, report);
+      }) ?? Promise.resolve();
       // PRD #1809 D7: the periodic disk reclaim, only when enabled. Its loop never throws.
       const diskReclaim = this.diskPressure ? this.diskPressure.loop(signal) : Promise.resolve();
       // The retained-source channel joins the same abort and shutdown lifecycle as claim loops.
       const retainedSource = this.retainedSource?.serve(signal).catch((err) => {
         this.log.warn("retained-source channel stopped", { error: errMessage(err) });
       }) ?? Promise.resolve();
-      tasks.push(settlement, dindPrune, dindMaintenance, diskReclaim, retainedSource, this.claimLoop(signal), this.chatClaimLoop(signal), this.crossCheckClaimLoop(signal));
+      tasks.push(settlement, dindPrune, dindMaintenance, hibernationPrune, diskReclaim, retainedSource, this.claimLoop(signal), this.chatClaimLoop(signal), this.crossCheckClaimLoop(signal));
       await Promise.all(tasks);
     } finally {
       // Boot/registration failures also stop and join loops already started.
@@ -617,7 +635,7 @@ export class Worker {
   private async settlementLoop(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
-        await this.runner.settlePendingPredecessors(signal);
+        await asWriter("settlement_sweep", () => this.runner.settlePendingPredecessors(signal));
       } catch (err) {
         this.log.warn("recovery settlement: sweep failed", { error: errMessage(err) });
       }
@@ -980,6 +998,14 @@ export class Worker {
           // is safe to land now. An image WITHOUT this flag keeps working on legacy claims, and the
           // held-state `set-token` verb 409s naming the worker.
           "credential_switch_v1",
+          // Issue #4201: this image applies a pending Claude credential switch IN PLACE (proof before
+          // apply, the write-ahead op ledger, the post-apply seq rebase, the epoch ordinal on every frame)
+          // instead of releasing the claim. Advertised LAST of the m2 changes: once the api sees it, it
+          // keeps draining /inputs while a switch is pending, which only a worker that handles the
+          // switch in place can take.
+          "credential_switch_in_place_v1",
+          "codex_credential_switch_v1",
+          "codex_switch_stopped_v1",
           // #2944: generation-stamped checkpoint/input/memory requests and fresh-transcript
           // checkpoint restoration. Distinct from the API feature milestone_reconciliation_v1.
           "milestone_reconciliation_claim_v1",
@@ -1018,12 +1044,22 @@ export class Worker {
           // clause then lets only a worker advertising 'job_files_v1' claim it, so an api rolled
           // ahead of the fleet never hands a new-protocol job to an image without this.
           "job_files_v1",
+          // This image isolates eval trial delivery and uploads artifacts to the API.
+          "eval_trial_v1",
+          ...(this.executeEvalGrade ? ["eval_grade_v1", EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY] : []),
           // PRD #2149 M1: claims requiring a plan cross-check park at the human gate
           // until the checker arrives in M2. The server only offers them to workers
           // that advertise this fail-closed gate.
           "cross_check_v1",
           "cross_check_rounds_v1",
           "cross_check_pins_v1",
+          // Issue #3258: this image applies `agents[].effort` template pins on both harnesses
+          // (Claude AgentDefinition.effort, Codex per-role effort). Advertised unconditionally.
+          "template_effort_v1",
+          // PRD #1570: this image applies the owner-configured task-review model and effort
+          // (claim.task_review_model, claim.task_review_effort) on both harnesses. The api
+          // sends them only to a worker advertising this. Advertised unconditionally.
+          "task_review_settings_v1",
           // PRD #2460: this image runs a Codex lead's checked plan gate and a Claude plan
           // checker (claude-cross-check.ts). Advertised UNCONDITIONALLY: the Claude SDK is
           // always present, and the api requires it of a worker claiming a Claude child.
@@ -1047,6 +1083,39 @@ export class Worker {
           "ci_config_guard_v1",
           "repo_agent_source_v1",
           "agent_source_request_v1",
+          // PRD #4173: this image renders a linked run's references by claim.issue_key and never
+          // writes Closes #<iid>. Advertised UNCONDITIONALLY: the api offers a run on a linked
+          // repo only to a worker advertising it.
+          "issue_key_v1",
+          // PRD #3252: this image resolves a Claude claim's plan_phase (planning model/effort) for the
+          // plan turns and the implementation values for the implement turns. Advertised
+          // UNCONDITIONALLY; the api sends plan_phase only to a worker advertising it.
+          CLAUDE_PHASE_MODELS_CAPABILITY,
+          // PRD #4320 / #4505: activated 2026-11-19 with the gateway-redirect risk accepted
+          // (ADR-4320). Advertised UNCONDITIONALLY: the api offers a provider-bound run only to a
+          // worker advertising it, and client.ts requireProviderCapability still refuses a provider
+          // claim on a registration that did not advertise it.
+          CLAUDE_PROVIDER_CAPABILITY,
+          // run_env_v1: this image decodes run_env / run_env_redact, injects the variables into the
+          // lead lane's env and registers the secret forms for redaction. Advertised only under the
+          // uid split (uidSplitActive); a single-uid worker does not advertise it, so the api's
+          // placement clause keeps runs that carry variables (or secret receipts) off it.
+          // sdk-executor's phaseSetup refusal (assertRunEnvDeliverable) is the second check.
+          // run_env_v2 (PRD #4416 M4): the same decoder also accepts user-scope variables at the
+          // doubled bounds. Same uid-split condition as run_env_v1; the api sends user scope only
+          // to a worker advertising it.
+          ...(uidSplitActive() ? [RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY] : []),
+          // PRD #4322 M1a: this image runs a Claude provider-bound JUDGE (judge-runner.ts provider path).
+          // Advertised UNCONDITIONALLY: the api places a provider judge only on a worker advertising it
+          // (placement 00534), and client.ts requireProviderCapability refuses a provider judge claim on
+          // a registration that did not advertise it.
+          CLAUDE_PROVIDER_JUDGE_CAPABILITY,
+          // PRD #4322 M1b: this image runs a Claude provider-bound JOB (job-runner.ts provider path:
+          // exact-key result/output redaction, staged output capture, provider gateway-limit
+          // settlement). Advertised UNCONDITIONALLY: the api places a provider job only on a worker
+          // advertising it, and client.ts requireProviderCapability refuses a provider job claim on a
+          // registration that did not advertise it.
+          CLAUDE_PROVIDER_JOB_CAPABILITY,
           // Verified artifact files use Linux descriptor anchoring; other hosts remain logs-only.
           ...(process.platform === "linux" ? ["ci_artifacts_v1"] : []),
         ];
@@ -1078,20 +1147,38 @@ export class Worker {
         if (this.config.codexHarness?.advertise) {
           protocolCapabilities.push(CODEX_HARNESS_CAPABILITY);
           protocolCapabilities.push(CODEX_RUNTIME_V2_CAPABILITY);
+          protocolCapabilities.push(CODEX_RUNTIME_V3_CAPABILITY);
           protocolCapabilities.push(CODEX_COMPLETION_INTERLOCK_CAPABILITY);
           // PRD #1551 (D6): this build's renderer can pass a validated custom worker-root
           // model through unchanged, so advertise the custom-model capability under the same
           // gate. The API holds a custom-root Codex run for a worker that lacks it.
           protocolCapabilities.push(CODEX_CUSTOM_MODEL_CAPABILITY);
+          protocolCapabilities.push(CODEX_PHASE_MODELS_CAPABILITY);
+          // PRD #4323: this build runs a provider-bound Codex claim on the frozen binding (the
+          // gateway key only, the mapped gateway model passed through unchanged), so it advertises
+          // codex_provider_v1 under the same gate and strictly with codex_custom_model_v1 above.
+          protocolCapabilities.push(CODEX_PROVIDER_CAPABILITY);
+          // Issue #4574: this build runs a Codex provider-bound JUDGE (judge-runner.ts
+          // judgeCodexProvider), so it advertises codex_provider_judge_v1 under the same gate.
+          protocolCapabilities.push(CODEX_PROVIDER_JUDGE_CAPABILITY);
         }
         // issue #3639: the settlement capability rides only with the pressure capability (the same guard), so a worker
         // that cannot park for memory never offers to deliver a settlement receipt.
         if (this.config.memoryGuard?.enabled) protocolCapabilities.push("worker_memory_pressure_v1", "worker_memory_authority_claim_v1", "memory_park_settlement_v1");
         if (this.config.crossCheckSlots > 0) {
           protocolCapabilities.push("cross_check_lane_v1");
-          if (this.crossCheckRunner && this.config.codexHarness?.advertise) protocolCapabilities.push("cross_check_code_v1");
+          if (this.crossCheckRunner && this.config.codexHarness?.advertise) {
+            protocolCapabilities.push("cross_check_code_v1");
+            // Issue #4574 M2: this build runs a Codex provider-bound cross-check (cross-check-runner.ts
+            // provider branch), so it advertises codex_provider_checker_v1 under the Codex harness gate
+            // with a cross-check slot and runner.
+            protocolCapabilities.push(CODEX_PROVIDER_CHECKER_CAPABILITY);
+          }
         }
         protocolCapabilities.push("pending_outcome_scoped_claim_v1");
+        // Issue #4628: fresh resume destination. Only a hosted slot (a UUID UZI_POD_UID) is a destination, and the api also
+        // requires recovery_inventory_v1 (advertised unconditionally above), so the pair is what makes a worker eligible.
+        protocolCapabilities.push(...freshResumeCapabilities());
         // The compact policy hold promises a durable local outcome journal and the active-run snapshot
         // registry. Advertise only while both are usable; these are the same preconditions
         // RunRunner.executeClaimInAttempt checks before it reserves a policy flight, so a claim the
@@ -1100,6 +1187,9 @@ export class Worker {
           protocolCapabilities.push("provider_policy_hold_v1");
         }
         if (this.dindMaintenance) protocolCapabilities.push("dind_maintenance_v1");
+        // PRD #4206: offered only when the prune is enabled and a docker host is wired (main.ts builds the controller then).
+        if (this.hibernationPrune) protocolCapabilities.push("hibernation_cache_prune_v1");
+        if (this.hibernation) protocolCapabilities.push("hibernation_inventory_v1");
         // Issue #1324: publication_resume_v1 promises a durable local publication-intent record, so it is
         // advertised only while the outbox that holds it is usable. Without it the api never enrolls this
         // worker's runs and an ordinary finalize runs exactly as before.
@@ -1131,6 +1221,7 @@ export class Worker {
         });
         this.dindPrune?.setWorkerId(res.worker_id);
         this.dindMaintenance?.register(res.register_nonce, this.client.hasFeature("dind_maintenance_v1"));
+        this.hibernationPrune?.register(res.register_nonce);
         if (!this.finalizeRegistrationAccepted) {
           this.finalizeRegistrationAccepted = true;
           for (const { entry, identity } of offeredIdentities.slice(0, 256)) {
@@ -1203,16 +1294,29 @@ export class Worker {
         // the background when due; it never awaits a measure).
         const runDisk = this.runDisk?.current();
         if (sample && runDisk) sample.run_disk = runDisk;
+        // PRD #4206: a maintenance ACK goes first; the cache prune report waits for the next heartbeat.
+        const ack = this.dindMaintenance?.acknowledgement();
+        const hibernationReport = ack ? undefined : this.hibernationPrune?.report();
+        const hibernationExclusion = this.hibernation?.exclusionReport();
         const retaining = await this.client.heartbeat(
           sample,
           this.outboxEntries(),
           this.buildActiveSnapshot(),
-          { sample: stats.latestDindSample, ack: this.dindMaintenance?.acknowledgement() },
+          { sample: stats.latestDindSample, ack },
           // issue #2213: the quarantine latch (the client sends it only when negotiated).
           residueQuarantine(),
           this.outbox?.unusableRootReason?.(),
+          hibernationReport,
+          hibernationExclusion,
         );
         ok = true;
+        if (hibernationExclusion && this.client.hibernationExclusionDelivered(hibernationExclusion)) {
+          this.hibernation?.acknowledgeExclusion(hibernationExclusion);
+        }
+        if (hibernationReport) {
+          const outcome = this.client.hibernationReportOutcome;
+          this.hibernationPrune?.reported(hibernationReport, outcome === "none" ? "failed" : outcome);
+        }
         // Heartbeat negotiation can grow or shrink support without a new incarnation.
         // Preserve maintenance identity/custody/fences; only its optional-use gate changes.
         this.dindMaintenance?.updateNegotiation(this.client.hasFeature("dind_maintenance_v1"));
@@ -1223,8 +1327,15 @@ export class Worker {
         // the prune fail closed on a stale flag.
         this.dindPrune?.recordCustody(retaining, sentAtMs);
         this.dindMaintenance?.observe(this.client.latestDindMaintenance, retaining, sentAtMs);
+        this.hibernationPrune?.observe(this.client.latestHibernationCachePrune, retaining, sentAtMs);
+        // A successful heartbeat that no longer negotiates the feature is an explicit "none" (null,
+        // not undefined), so an active hold releases instead of leaking; a failed one stays unknown.
+        this.hibernation?.observe(this.client.hasFeature("hibernation_inventory_v1")
+          ? this.client.latestHibernationInventory : null);
       } catch (err) {
         this.dindMaintenance?.observe(undefined, undefined, sentAtMs);
+        this.hibernationPrune?.observe(undefined, undefined, sentAtMs);
+        this.hibernation?.observe(undefined);
         this.log.warn("heartbeat failed", { error: errMessage(err) });
       }
       // PRD #1809 D5: the data volume's used fraction from THIS tick's sample, checked
@@ -1251,16 +1362,16 @@ export class Worker {
         });
         // Issue #1512: also re-resolve journaled terminals that have no message records (the
         // drainer never visits those). Fire-and-forget for the same reason as the drain above.
-        void this.sweepPendingTerminals(signal).catch((err) => {
+        void asWriter("terminal_sweep", () => this.sweepPendingTerminals(signal)).catch((err) => {
           this.log.warn("outbox terminal sweep failed", { error: errMessage(err) });
         });
-        void this.sweepPendingFinalizes(signal).catch((err) => {
+        void asWriter("finalize_sweep", () => this.sweepPendingFinalizes(signal)).catch((err) => {
           this.log.warn("outbox finalize sweep failed", { error: errMessage(err) });
         });
         // issue #3181: re-deliver a credential-switch hold-settled acknowledgement that failed at the
         // end of its flight. Fire-and-forget and single-flight inside the runner.
         if (typeof this.runner.retryPendingHoldSettled === "function") {
-          void this.runner.retryPendingHoldSettled().catch((err) => {
+          void asWriter("hold_settled_retry", () => this.runner.retryPendingHoldSettled()).catch((err) => {
             this.log.warn("credential switch hold acknowledgement retry failed", { error: errMessage(err) });
           });
         }
@@ -1271,7 +1382,8 @@ export class Worker {
         // heartbeat's send time, so a credential rejection newer than it keeps the pass closed. A
         // runner double without the method has nothing to re-drive.
         if (sampledAtMs !== undefined && typeof this.runner.resumeLiveRecoveries === "function") {
-          void this.runner.resumeLiveRecoveries(sampledAtMs, signal).catch((err) => {
+          const redriveAt = sampledAtMs;
+          void asWriter("recovery_redrive", () => this.runner.resumeLiveRecoveries(redriveAt, signal)).catch((err) => {
             this.log.warn("recovery: live re-drive failed", { error: errMessage(err) });
           });
         }
@@ -1360,6 +1472,9 @@ export class Worker {
     const outbox = this.outbox;
     if (!outbox) return;
     if (this.draining) return; // single-flight
+    // PRD #4208: a latched worker skips the pass; the next heartbeat tick retries.
+    const writer = hibernationWriters.enter("outbox_drain");
+    if (!writer) return;
     this.draining = true;
     try {
       for (const runId of outbox.runsWithPending()) {
@@ -1386,6 +1501,7 @@ export class Worker {
       }
     } finally {
       this.draining = false;
+      writer();
     }
   }
 
@@ -1554,7 +1670,11 @@ export class Worker {
           const releaseProtection = this.terminalRejections?.protectExecution(claim.run_id);
           let exec: Promise<void>;
           try {
-            exec = claim.kind === "cross_check"
+            exec = claim.kind === "eval_grade"
+            ? this.executeEvalGrade?.(claim, signal) ?? Promise.reject(new Error("no eval grade runner wired"))
+            : claim.kind === "eval_trial" || claim.eval_trial !== undefined || claim.secrets?.forge_fetch_pat !== undefined
+            ? this.runner.execute(claim)
+            : claim.kind === "cross_check"
             ? this.crossCheckRunner
               ? this.crossCheckRunner.execute(claim, signal)
               : this.client.reportState(claim.run_id, { status: "failed", claim_generation: claim.claim_generation,
@@ -1586,6 +1706,7 @@ export class Worker {
             releaseProtection?.();
             this.dindPrune?.noteActivityEnded();
             this.dindMaintenance?.noteActivityEnded();
+            this.hibernationPrune?.noteActivityEnded();
           });
         }
       } catch (err) {
@@ -1694,6 +1815,7 @@ export class Worker {
             active.delete(run);
             this.dindPrune?.noteActivityEnded();
             this.dindMaintenance?.noteActivityEnded();
+            this.hibernationPrune?.noteActivityEnded();
           });
         }
       } catch (err) {

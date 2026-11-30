@@ -188,7 +188,11 @@ type FakeClient struct {
 	// LastCreateHarness captures PRD #1429 M5's create-time explicit harness selection (""
 	// when --harness was omitted), so a test can assert the CLI forwarded the validated
 	// claude|codex value (or sent none at all).
-	LastCreateHarness  string
+	LastCreateHarness string
+	// LastCreateModel and LastCreateEffort capture PRD #3250's start-time model and effort
+	// ("" when --model / --effort was omitted).
+	LastCreateModel    string
+	LastCreateEffort   string
 	InputResp          apitypes.RunInputResponse
 	LastInputRunID     string
 	LastInputKind      string
@@ -322,6 +326,13 @@ type FakeClient struct {
 	MrReworkRun         apitypes.RunDTO
 	SetRunMrReworkErr   error
 
+	// SetRunCIAutofix capture, mirroring the MR-rework fields above: the run id, the
+	// tri-state pointer, the canned result, and a write-specific error.
+	LastCIAutofixRunID   string
+	LastCIAutofixEnabled *bool
+	CIAutofixResult      SetRunCIAutofixResult
+	SetRunCIAutofixErr   error
+
 	// RunRework capture (PRD #1202 M1): LastReworkRunID is the run id `uzi run rework`
 	// targeted; LastReworkGuidance is the guidance it sent (from -m or stdin, "" when
 	// none). ReworkRun is the canned success reply; RunReworkErr wins over the blanket Err
@@ -375,6 +386,36 @@ type FakeClient struct {
 	Effective    *apitypes.EffectiveSettingsDTO
 	EffectiveErr error
 
+	// PutModelSettings capture (PRD #3264): ModelSettingsCalls counts the writes (zero proves a
+	// command refused before any request), LastModelSettingsPatch is a copy of the last patch
+	// (a nil value is a clear). ModelSettingsResult, when set, is the canned reply; otherwise the
+	// patch is applied to Settings and that is returned. PutModelSettingsErr wins over the blanket
+	// Err while the capture still proves the write was reached.
+	ModelSettingsCalls     int
+	LastModelSettingsPatch map[string]*string
+	ModelSettingsResult    *ModelSettingsResult
+	PutModelSettingsErr    error
+	// PutCrossCheckPins capture: the same counters and canned reply as above, shared with
+	// ModelSettingsCalls/ModelSettingsResult/PutModelSettingsErr; LastCrossCheckPins is a copy of
+	// the last cells sent. Without a canned reply the cells are applied to Settings.CrossCheckPins.
+	LastCrossCheckPins []CrossCheckPinWire
+
+	// Agent-template pin capture (PRD #3264 M3). AgentTemplates is what the list answers (also
+	// updated by a write); AgentTemplateListErr fails the list; AgentTemplateListCalls and
+	// AgentTemplatePutCalls count requests (zero proves a refusal before any request);
+	// LastAgentTemplateID and LastAgentTemplatePatch record the last write (a nil value is a
+	// clear); AgentTemplatePutResult is a canned reply and AgentTemplatePutErr fails the write
+	// (it wins over the blanket Err while the capture still proves the write was reached).
+	AgentTemplates          []AgentTemplatePins
+	AgentTemplateListErr    error
+	AgentTemplateListCalls  int
+	AgentTemplatePutCalls   int
+	LastAgentTemplateID     string
+	LastAgentTemplatePatch  map[string]*string
+	AgentTemplatePutResult  *AgentTemplatePinsResult
+	AgentTemplatePutErr     error
+	AgentTemplateListResult *AgentTemplateListResult
+
 	// SchedulePreview and SchedulePreviewErr drive PreviewScheduleSettings; with both unset the
 	// fake answers 404 like a foreign schedule. SchedulePreviewIDs records the ids asked for.
 	SchedulePreview    *apitypes.ScheduleSettingsPreviewDTO
@@ -386,6 +427,33 @@ type FakeClient struct {
 	ReserveCalls     int
 	LastReservePct   *int
 	LastReservePause bool
+
+	// SetWeeklyWarningMargin capture (PRD #4123): call count and the margin the command sent.
+	MarginCalls   int
+	LastMarginPts int
+
+	// SharedProviders drives AdminListSharedProviders and AdminGetSharedProvider (PRD #4324); an id
+	// not in the list is an ExitNotFound error, like the server's 404. SharedProviderGets counts gets.
+	SharedProviders    []apitypes.AdminSharedProviderDTO
+	SharedProviderGets int
+
+	// Model providers (PRD #4320): ProviderList drives ListProviders; ProviderResult and
+	// ProviderProbe are the canned replies of the writes and the test; the Last* fields record
+	// what the command sent.
+	ProviderList        apitypes.ProviderListDTO
+	ProviderResult      apitypes.ProviderDTO
+	ProviderProbe       *apitypes.ProviderProbeDTO
+	LastProviderCreate  *apitypes.ProviderCreateRequest
+	LastProviderPatch   *apitypes.ProviderPatchRequest
+	LastProviderID      string
+	ProviderRetireCalls int
+	ProviderTestCalls   int
+	// ProviderSourceCalls counts provider source writes; LastProviderSource is the id it was last
+	// asked to select (nil = clear) and ProviderSourceSet says it was called at all.
+	LastProviderSourceEngine string
+	ProviderSourceCalls      int
+	ProviderSourceSet        bool
+	LastProviderSource       *string
 
 	// Secrets drives ListSecrets (PRD #104 M2).
 	Secrets                  []apitypes.SecretDTO
@@ -637,6 +705,20 @@ type FakeClient struct {
 	LastResyncProjectSyncRepoID string
 	ResyncProjectSyncErr        error
 
+	// Repo run variables (PRD #4416): ListRepoEnv returns RepoEnvResult (or Err) and
+	// records the repo id it was asked about.
+	RepoEnvResult         apitypes.RunEnvListDTO
+	LastListRepoEnvRepoID string
+	// User-level run variables (PRD #4416 M4): ListMyEnv returns MyEnvResult (or Err) and
+	// counts its calls.
+	MyEnvResult    apitypes.RunEnvListDTO
+	ListMyEnvCalls int
+	// Issue tracker CLI reads (PRD #4173 M6): the canned connections and states replies;
+	// LastIssueTrackerStatesRepoID records the repo id the states read was asked about.
+	IssueTrackerConnections      []IssueTrackerConnection
+	IssueTrackerStatesResult     IssueTrackerStates
+	LastIssueTrackerStatesRepoID string
+
 	// GetRunHook, when non-nil, drives GetRun instead of the static RunByID map. It
 	// is the sequencing seam `uzi run wait`'s tests need: a poll loop calls GetRun
 	// repeatedly, so a test scripts a per-call STATUS SEQUENCE (and injects a
@@ -740,6 +822,34 @@ type FakeClient struct {
 	DiscardHoldCalls    []DiscardHoldCall
 	DiscardHoldErr      error
 
+	// Fresh resume (issue #4628). FreshResumePreviewResult/Err back FreshResumePreview;
+	// FreshResumeStartResult/Err back StartFreshResume and FreshResumeStartCalls records each
+	// request in order so a test can assert the request_id reuse rule and that a declined
+	// confirm sent nothing.
+	FreshResumePreviewResult apitypes.FreshResumePreviewDTO
+	FreshResumePreviewErr    error
+	FreshResumeStartResult   apitypes.FreshResumeStartDTO
+	FreshResumeStartErr      error
+	FreshResumeStartCalls    []FreshResumeStartCall
+
+	// Admin run debug (issue #4198). RecoveryHoldsScopedResult/Err back RecoveryHoldsScoped and
+	// RecoveryHoldsScopedCalls records each selector; AdminRunsDebugResult/Err back
+	// AdminListRunsDebug and AdminListRunsDebugCalls records each filter pair;
+	// RunInputsAdminDebug[id]=true makes RunInputsMeta report the admin_debug_read marker and
+	// RunInputsMetaCalls counts calls.
+	RecoveryHoldsScopedResult apitypes.RecoveryCustodyHoldsDTO
+	RecoveryHoldsScopedErr    error
+	RecoveryHoldsScopedCalls  []RecoveryHoldsScopedCall
+	AdminRunsDebugResult      apitypes.AdminRunsDebugDTO
+	AdminRunsDebugErr         error
+	AdminListRunsDebugCalls   []AdminListRunsDebugCall
+	RunInputsAdminDebug       map[string]bool
+	// AdminRunWritersOut/Err back AdminRunWriters (issue #4618); the Err wins over the blanket Err.
+	AdminRunWritersOut   apitypes.RunWritersDTO
+	AdminRunWritersErr   error
+	AdminRunWritersCalls []AdminRunWritersCall
+	RunInputsMetaCalls   int
+
 	// Owner held-publication list + early expiry (issue #2545). HeldPublicationsResult backs
 	// HeldPublications and HeldExpireResult backs ExpireHeldPublications; HeldErr wins over the
 	// blanket Err. HeldExpireCalls records each run id expired IN ORDER, so a CLI test proves NO
@@ -769,6 +879,26 @@ type LabelCall struct {
 }
 
 var _ Client = (*FakeClient)(nil)
+
+// RecoveryHoldsScopedCall is one RecoveryHoldsScoped selector.
+type RecoveryHoldsScopedCall struct {
+	UserID string
+	RunID  string
+}
+
+// AdminRunWritersCall is one AdminRunWriters argument set.
+type AdminRunWritersCall struct {
+	RepoID string
+	Branch string
+	MRIID  int64
+}
+
+// AdminListRunsDebugCall is one AdminListRunsDebug filter set.
+type AdminListRunsDebugCall struct {
+	UserID   string
+	Since    string
+	Statuses []string
+}
 
 // FindingIssueDraft records the evidence id and returns its canned draft, or a not-found exit
 // when FindingDrafts has no entry for it.

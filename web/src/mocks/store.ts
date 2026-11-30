@@ -9,6 +9,7 @@ import { seedUnifiedProgress } from "./data/unifiedProgress";
 import { mockGatedCheckedMessages } from "./data/planCrossCheckGated";
 import { overviewNextOtherRunOwners, overviewNextOwnAskingMessages, overviewNextRuns } from "./data/overviewNext";
 import { deriveMockProgress, foreignCooldownRun } from "./runProgress";
+import { issueKey } from "../lib/issueTrackerText";
 import { mockScenario } from "./mockScenario";
 import {
   mockAdmin,
@@ -35,6 +36,14 @@ import {
   mockRuns,
   mockSeededMessages,
   mockUnreadableQuestionMessages,
+  issueTrackerScenario,
+  mockLinkedBoard,
+  mockLinkedMapping,
+  mockLinkedRepo,
+  mockLinkedRunId,
+  mockLinkedRunIssue,
+  mockUnmappedMapping,
+  seedsLinkedRepo,
 } from "./data";
 
 export interface MockState {
@@ -174,6 +183,7 @@ function seed(): MockState {
   messages.set("run-unjudged", []);
   // PRD #3257 M2: the judge-skipped fixture, an empty log for the same reason.
   messages.set("run-judge-skipped", []);
+  for (const s of ["claude", "codex", "unusable", "unmapped"]) messages.set(`run-judge-skipped-provider-${s}`, []);
   // Generated history runs reuse the done transcript (the closed-MR run precedent
   // above): opening one from the past list shows a full run view, not a 404 alert.
   // Shared row objects, same as closed-MR run — nothing mutates a seeded message.
@@ -224,10 +234,10 @@ function seed(): MockState {
     }
   }
   // ?mock=overview-calm (PRD #3878): the viewer has active runs but nothing needs a decision,
-  // so the Overview preview's decision card stays hidden. Drop every own run that could list
-  // as one: a plan/question wait, a parked run, or a finished run with a pull request. (The
-  // mock graph cannot import lib/overview, so mockApi.overviewCalm.test.ts checks the result
-  // against overviewDecisions.)
+  // so the default Overview's decision card stays hidden. Drop every own run that could list
+  // as one: a plan/question wait, a parked run, a finished run with a pull request, or a run
+  // whose weekly-limit block is warning tier. (The mock graph cannot import lib/overview, so
+  // mockApi.overviewCalm.test.ts checks the result against overviewDecisions.)
   if (mockScenario() === "overview-calm") {
     const decisionStatus = new Set<string>([
       "awaiting_approval", "awaiting_input", "awaiting_followup",
@@ -235,7 +245,8 @@ function seed(): MockState {
     ]);
     for (const r of runs.values()) {
       if (r.id in mockOtherRunOwners) continue;
-      if (decisionStatus.has(r.status) || r.mr_iid != null) runs.delete(r.id);
+      // PRD #4123: a warning-tier weekly-limit block lists as a `limit` decision too.
+      if (decisionStatus.has(r.status) || r.mr_iid != null || r.weekly_limit?.tier === "warning") runs.delete(r.id);
     }
   }
   const proposals = new Map<string, IssueProposal>();
@@ -254,6 +265,49 @@ function seed(): MockState {
         } : null,
       })),
     });
+  }
+  // ?mock=issue-tracker-linked / issue-tracker-unmapped / issue-tracker-state-machine (PRD #4173 M8): the linked repo's
+  // board with keyed cards placed by its State mapping, and one finished run on ATL-23
+  // (a copy of run-done without its one-off fixtures), so the runs list and the issue page
+  // show issue keys.
+  const issueTracker = issueTrackerScenario(mockScenario());
+  if (seedsLinkedRepo(issueTracker)) {
+    const mapping = issueTracker === "issue-tracker-unmapped" ? mockUnmappedMapping : mockLinkedMapping;
+    const linkedBoard = mockLinkedBoard(mockLinkedRepo, mapping);
+    boards.set(mockLinkedRepo.id, linkedBoard);
+    const done = runs.get("run-done");
+    if (done) {
+      const { completion_pending: _pending, semantic_drift: _drift, ...base } = done;
+      const key = issueKey(mockLinkedRepo.issue_tracker_link?.project_short_name ?? "", mockLinkedRunIssue.n);
+      const seeded = {
+        ...base,
+        id: mockLinkedRunId,
+        repo_id: mockLinkedRepo.id,
+        issue_iid: mockLinkedRunIssue.n,
+        issue_key: key,
+        issue_title: mockLinkedRunIssue.title,
+        issue_description: "Uploads that fail on a weak signal should retry on their own.",
+        branch: `agent/issue-${mockLinkedRunIssue.n}`,
+        mr_web_url: `${mockLinkedRepo.web_url}/-/merge_requests/7`,
+        mr_iid: 7,
+        mr_state: "opened",
+      };
+      runs.set(mockLinkedRunId, seeded);
+      messages.set(mockLinkedRunId, [...mockDoneMessages]);
+      // The ATL-23 card shows that run, as the server's board does for an issue's latest run.
+      const card = linkedBoard.cards.find((c) => c.iid === mockLinkedRunIssue.n);
+      if (card) {
+        card.latest_run = {
+          id: seeded.id, status: seeded.status, mr_iid: seeded.mr_iid, mr_web_url: seeded.mr_web_url,
+          mr_state: seeded.mr_state, failure_reason: seeded.failure_reason, fail_origin: seeded.fail_origin ?? null,
+          stop_kind: seeded.stop_kind, stop_reason: seeded.stop_reason, health: seeded.health,
+          health_reason: seeded.health_reason, health_since: seeded.health_since,
+          owner_name: "Robin Diaz", worker_name: seeded.worker_name ?? null, is_mine: true, run_count: 1,
+          first_started_at: seeded.first_started_at ?? null, finished_at: seeded.finished_at,
+          auto_approve_blocked_reasons: [], created_at: seeded.created_at, updated_at: seeded.updated_at,
+        };
+      }
+    }
   }
   if (mockScenario() === "account-cooldown") {
     for (const board of boards.values()) for (const card of board.cards) {

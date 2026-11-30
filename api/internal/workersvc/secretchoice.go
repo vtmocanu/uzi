@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -266,20 +267,43 @@ func (s *Service) openAnthropic(ctx context.Context, userID uuid.UUID, secretID 
 		return claimCred{}, fmt.Errorf("%w: Anthropic token %q is disabled; enable it in Settings", errCredentialDisabled, meta.Label)
 	}
 
-	tok, err := secretopen.OpenByID(ctx, s.q, s.vlt, s.box, userID, meta.ID)
+	// Kind-scoped open (PRD #4320 D2): an id that resolves to a provider key (or any non-Anthropic
+	// row) is refused as no credential and never opened. The by-id meta read above stays
+	// kind-agnostic so the existing lookup counts and failure texts are unchanged.
+	tok, err := secretopen.OpenByIDOfKind(ctx, s.q, s.vlt, s.box, userID, meta.ID, store.KindAnthropicToken)
+	if err != nil {
+		return claimCred{}, mapAnthropicOpenError(err)
+	}
+	return claimCred{ID: meta.ID, Label: meta.Label, Token: tok}, nil
+}
+
+// mapAnthropicOpenError maps a secretopen failure to the claim lane's domain errors, so the
+// claim open (openAnthropic) and the in-place apply's in-transaction open (openAnthropicSealed)
+// classify the same failure the same way. A nil error stays nil.
+func mapAnthropicOpenError(err error) error {
 	switch {
 	case err == nil:
-		return claimCred{ID: meta.ID, Label: meta.Label, Token: tok}, nil
+		return nil
 	case errors.Is(err, secretopen.ErrVaultLocked):
-		return claimCred{}, errVaultLocked
+		return errVaultLocked
 	case errors.Is(err, secretopen.ErrNoSecret):
-		return claimCred{}, errNoModelCredential
+		return errNoModelCredential
 	case errors.Is(err, secretopen.ErrUndecryptable):
-		return claimCred{}, fmt.Errorf("%w: Anthropic token could not be decrypted", errCredentialUnavailable)
+		return fmt.Errorf("%w: Anthropic token could not be decrypted", errCredentialUnavailable)
 	default:
 		// A DB lookup/internal error, surfaced verbatim (carries no secret bytes).
-		return claimCred{}, err
+		return err
 	}
+}
+
+// openAnthropicSealed decrypts the ciphertext of ONE Anthropic token row the caller already holds
+// (a locked row read inside a transaction), dispatching on that row's sealed_with: 'master' and
+// 'master_aad' open under the process box, 'dek' needs the owner's vault unlocked (errVaultLocked
+// otherwise). Unlike openAnthropic it reads nothing, so it cannot decrypt a row other than the
+// one whose bytes it is given.
+func (s *Service) openAnthropicSealed(userID uuid.UUID, sealedWith string, ciphertext []byte) ([]byte, error) {
+	tok, err := secretopen.OpenSealed(s.vlt, s.box, userID, store.KindAnthropicToken, sealedWith, ciphertext)
+	return tok, mapAnthropicOpenError(err)
 }
 
 // recordRunCredential persists WHICH credential a claim spent, on the run it was
@@ -302,10 +326,7 @@ func (s *Service) recordRunCredential(ctx context.Context, run store.Run, cred c
 	// because there is no reading behind those choices; NULL also on D14's retry,
 	// where the credential actually spent is the fallback and the measured headroom
 	// described the one that would not open.
-	headroom := pgtype.Int2{}
-	if choice.headroom != nil {
-		headroom = pgtype.Int2{Int16: *choice.headroom, Valid: true}
-	}
+	headroom := headroomParam(choice)
 	// The RUN-LANE claim path (emitSwitchMessage) emits a 'credential_switch' run message on an
 	// APPLIED token switch, ATOMICALLY with the credential write + epoch journal, so the message
 	// and the journal can never disagree about which token this claim spends (PRD #1247 M9, D7/D14).
@@ -320,6 +341,15 @@ func (s *Service) recordRunCredential(ctx context.Context, run store.Run, cred c
 		return run.LastSeq, nil
 	}
 	return s.recordRunCredentialTx(ctx, run, cred, choice, headroom)
+}
+
+// headroomParam is the raw headroom of a pick as the SetRunAnthropicSecret parameter (NULL for every
+// lane without a reading behind its choice).
+func headroomParam(choice secretChoice) pgtype.Int2 {
+	if choice.headroom == nil {
+		return pgtype.Int2{}
+	}
+	return pgtype.Int2{Int16: *choice.headroom, Valid: true}
 }
 
 // credentialWriter is the two-statement credential-record surface shared by the transactional
@@ -391,6 +421,9 @@ type credentialSwitchMessagePayload struct {
 	Label        *string `json:"label"`
 	SelectReason string  `json:"select_reason"`
 	SecretID     string  `json:"secret_id"`
+	// Ordinal is the in-generation switch epoch an in-place apply opened (issue #4201); omitted on
+	// the claim path's message, whose epoch is the claim's base.
+	Ordinal int32 `json:"ordinal,omitempty"`
 }
 
 // pendingSwitchBroadcast carries the just-inserted switch message out of the transaction so the
@@ -799,12 +832,25 @@ func (s *Service) ownerJudgeBindMode(ctx context.Context, userID uuid.UUID) (str
 // pool-wait resume) can ask the same question the full-row claimExclude asks, without
 // materialising a whole store.Run. uuid.Nil means "exclude nothing".
 func (s *Service) claimExcludeFor(limitDead pgtype.UUID, retryNotBefore pgtype.Timestamptz) uuid.UUID {
+	// The clock is read only when there is something to compare: a bare-literal Service (several
+	// direct-assembly tests) has no clock and a run with no dead credential never needed one.
+	if !limitDead.Valid || !retryNotBefore.Valid {
+		return uuid.Nil
+	}
+	return claimExcludeAt(limitDead, retryNotBefore, s.now())
+}
+
+// claimExcludeAt is claimExcludeFor evaluated at an explicit instant, with no Service and no clock,
+// so the next-claim preview and the claim path share one rule. A window still closed keeps
+// excluding the dead credential; once retry_not_before has reopened (or when there is no reset stamp
+// to wait on) the exclusion relaxes to uuid.Nil.
+func claimExcludeAt(limitDead pgtype.UUID, retryNotBefore pgtype.Timestamptz, now time.Time) uuid.UUID {
 	if !limitDead.Valid {
 		return uuid.Nil
 	}
 	// Window still closed → keep excluding. Relax (Nil) once retry_not_before has
 	// reopened, and also when there is no reset stamp to wait on.
-	if retryNotBefore.Valid && retryNotBefore.Time.After(s.now()) {
+	if retryNotBefore.Valid && retryNotBefore.Time.After(now) {
 		return uuid.UUID(limitDead.Bytes)
 	}
 	return uuid.Nil
@@ -897,42 +943,95 @@ func (s *Service) autoChoice(ctx context.Context, run store.Run) (secretChoice, 
 	}
 	// PRD #3522 M3: with the weekly usage reserve enforced for this run, a pooled token the reserve
 	// blocks is never a candidate (the pool is not crossed to find another: only the owner's own
-	// pooled tokens below their threshold remain). allCands keeps the unfiltered pool so the
-	// failure path below can tell a pool the reserve emptied (hold) from a pool that was empty
-	// anyway (pool_wait, as today).
-	gate := reserveGateFrom(ctx)
-	allCands := cands
-	if gate != nil {
-		cands = gate.dropBlocked(cands)
+	// pooled tokens below their threshold remain). decideAuto keeps the unfiltered pool so the
+	// failure path can tell a pool the reserve emptied (hold) from a pool that was empty anyway
+	// (pool_wait, as today).
+	dec := decideAuto(autoInput{cands: cands, exclude: exclude, gate: reserveGateFrom(ctx), policy: s.p.Autoselect, now: s.now()})
+	switch dec.kind {
+	case autoPicked:
+		id := dec.id
+		h := dec.headroom
+		return secretChoice{secretID: &id, reason: dec.reason, headroom: &h}, nil
+	case autoFloor:
+		id := dec.id
+		return secretChoice{secretID: &id, reason: dec.reason}, nil
+	case autoReserveHeld:
+		return secretChoice{}, dec.heldErr
 	}
-	out := autoselect.Select(cands, exclude, s.p.Autoselect, s.now())
+	return secretChoice{}, errAutoPoolEmpty
+}
+
+// autoInput is everything decideAuto reads: the owner's pooled candidates as the claim read them,
+// the run's dead-credential exclusion, the reserve gate (nil when the reserve does not apply), the
+// operator policy and the instant. It carries no store, no context and no clock.
+type autoInput struct {
+	cands   []autoselect.Candidate
+	exclude uuid.UUID
+	gate    *reserveGate
+	policy  autoselect.Policy
+	now     time.Time
+}
+
+type autoDecisionKind int
+
+const (
+	// autoPicked: the selector named a measurable pooled token (id, reason, headroom).
+	autoPicked autoDecisionKind = iota
+	// autoFloor: nothing was measurable but a pooled token remains; the best one is spent as
+	// pool_stale with no headroom.
+	autoFloor
+	// autoReserveHeld: something pooled was spendable and only the weekly reserve took it away
+	// (heldErr is the reserve hold the claim requeues on).
+	autoReserveHeld
+	// autoPoolEmpty: genuinely nothing pooled to spend (errAutoPoolEmpty).
+	autoPoolEmpty
+)
+
+// autoDecision is decideAuto's answer. id, reason and headroom are set for autoPicked and autoFloor
+// (headroom only for autoPicked); heldErr for autoReserveHeld.
+type autoDecision struct {
+	kind     autoDecisionKind
+	id       uuid.UUID
+	reason   string
+	headroom int16
+	heldErr  error
+}
+
+// decideAuto is the pure heart of autoChoice: the steps after the candidate read, in order. It is
+// shared with the next-claim preview (NextClaimReason) so the preview names the credential the claim
+// would spend, by construction.
+func decideAuto(in autoInput) autoDecision {
+	cands := in.cands
+	allCands := cands
+	if in.gate != nil {
+		cands = in.gate.dropBlocked(cands)
+	}
+	out := autoselect.Select(cands, in.exclude, in.policy, in.now)
 	if out.Picked {
-		id := out.SecretID
 		// The gauge is a SMALLINT 0..100 and headroom is derived from it by subtraction,
 		// so the value is in range by construction and the narrowing cannot truncate.
 		// runs.anthropic_headroom_pct carries a CHECK BETWEEN 0 AND 100 as the backstop.
 		h := int16(out.Headroom) //nolint:gosec // G115: Headroom is 0..100 by construction (see comment above; DB CHECK 0..100), so the narrowing cannot truncate
-		return secretChoice{secretID: &id, reason: string(out.Reason), headroom: &h}, nil
+		return autoDecision{kind: autoPicked, id: out.SecretID, reason: string(out.Reason), headroom: h}
 	}
 	// NOT picked. The auto lane NEVER resolves the non-pooled owner default (#754).
 	// Floor spends the best pooled token — always unmeasured here, since a measurable
 	// one would have been Picked as best_of_pool — recorded as pool_stale, no headroom.
-	if floorID, ok := autoselect.Floor(cands, exclude, s.now()); ok {
-		id := floorID
-		return secretChoice{secretID: &id, reason: string(autoselect.ReasonPoolStale)}, nil
+	if floorID, ok := autoselect.Floor(cands, in.exclude, in.now); ok {
+		return autoDecision{kind: autoFloor, id: floorID, reason: string(autoselect.ReasonPoolStale)}
 	}
 	// PRD #3522 M3: something pooled WAS spendable and only the weekly reserve took it away: hold
 	// the run (queued, with the reserve reason) instead of waiting in pool_wait for a pool that is
 	// not empty.
-	if gate != nil {
-		if _, ok := autoselect.Floor(allCands, exclude, s.now()); ok {
-			return secretChoice{}, gate.autoHeldErr(exclude)
+	if in.gate != nil {
+		if _, ok := autoselect.Floor(allCands, in.exclude, in.now); ok {
+			return autoDecision{kind: autoReserveHeld, heldErr: in.gate.autoHeldErr(in.exclude)}
 		}
 	}
 	// Genuinely nothing pooled to spend (empty pool, or the only pooled token is the
 	// excluded dead credential). Do NOT spend the default and do NOT hard-fail — signal
 	// an empty-pool hold that finishRunClaim holds in pool_wait (PRD #754 M4).
-	return secretChoice{}, errAutoPoolEmpty
+	return autoDecision{kind: autoPoolEmpty}
 }
 
 // autoFloorRetry recomputes an auto credential after a picked (or floored) token

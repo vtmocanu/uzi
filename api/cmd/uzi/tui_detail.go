@@ -785,7 +785,7 @@ func (m tuiModel) detailHeaderLines() []string {
 		crumb += m.pal.faint.Render(" · " + m.renderer.Plain(d.run.Kind, 12))
 	}
 	if d.run.IssueIID != nil {
-		styledIID := m.pal.title.Render("#" + itoa(int(*d.run.IssueIID)))
+		styledIID := m.pal.title.Render(issueRef(*d.run.IssueIID, m.renderer.Plain(d.run.IssueKey, tuiIssueKeyCells)))
 		crumb += m.pal.faint.Render(" · ") + m.issueLink(d.run, styledIID)
 	}
 
@@ -825,6 +825,9 @@ func (m tuiModel) detailHeaderLines() []string {
 			cost = "n/a"
 		default:
 			cost = "n/a"
+			if providerCostUnknown(d.run) {
+				cost = "unknown"
+			}
 		}
 		statusTag += m.pal.faint.Render(" · " + cost)
 	}
@@ -875,6 +878,53 @@ func (m tuiModel) detailHeaderLines() []string {
 		left = padVisual(clampVisual(left, target), target) + combinedRight
 	}
 	return []string{clampVisual(left, m.width)}
+}
+
+// checkDetailLines expands the server's live completion and cross-check facts below the
+// compact state token. Each item is one bounded physical row, charged by the transcript
+// viewport so a narrow terminal never loses its footer. Milestone ids are model text.
+func (m tuiModel) checkDetailLines() []string {
+	r := m.detail.run
+	var lines []string
+	add := func(text string, style lipgloss.Style) {
+		lines = append(lines, clampVisual(style.Render(m.renderer.Plain(text, 240)), m.width))
+	}
+	if label := completionPhaseLabel(r.CompletionPhase); label != "" {
+		text := label
+		if r.CompletionPhase == "reworking" {
+			// Put the fixed attempt count before model-authored ids, whose bounded list
+			// can be clipped on a narrow terminal without hiding the count.
+			if r.CompletionAttempts > 0 {
+				text += " · attempt " + itoa(r.CompletionAttempts)
+			}
+			if len(r.CompletionUnmet) > 0 {
+				ids := make([]string, 0, len(r.CompletionUnmet))
+				for _, id := range r.CompletionUnmet {
+					ids = append(ids, m.renderer.Plain(id, 32))
+				}
+				text += " · unmet: " + strings.Join(ids, ", ")
+			}
+		}
+		ink := m.pal.indigo
+		switch r.CompletionPhase {
+		case "reworking":
+			ink = m.pal.amber
+		case "blocked":
+			ink = m.pal.alarm
+		}
+		add(text, lipgloss.NewStyle().Foreground(ink))
+	}
+	if label := crossCheckActiveLabel(r.CrossCheckActive); label != "" {
+		add(label, lipgloss.NewStyle().Foreground(m.pal.indigo))
+	}
+	if label := planCrossCheckGateText(r); label != "" {
+		ink := m.pal.amber
+		if r.PlanCrossCheckGateReason != nil && *r.PlanCrossCheckGateReason == "block" {
+			ink = m.pal.alarm
+		}
+		add(label, lipgloss.NewStyle().Foreground(ink))
+	}
+	return lines
 }
 
 // providerDetailLines uses the CLI's policy clauses without clipping away action
@@ -965,6 +1015,9 @@ func (m tuiModel) renderDetail() string {
 	for _, hl := range m.detailHeaderLines() {
 		sb.WriteString(hl + "\n")
 	}
+	for _, line := range m.checkDetailLines() {
+		sb.WriteString(line + "\n")
+	}
 
 	// The park line (PRD #35). The status word alone is already in the header, and it
 	// is not enough: "limit_wait" tells a user their run stopped and nothing about
@@ -999,6 +1052,12 @@ func (m tuiModel) renderDetail() string {
 	// clampVisual is the narrow-terminal backstop keeping it one physical row, which
 	// transcriptViewport charges (the #379 invariant).
 	if line := fitVaultParkLine(d.run, m.width); line != "" {
+		sb.WriteString(clampVisual(m.pal.state(crewWaiting).Render(m.renderer.Plain(line, 240)), m.width) + "\n")
+	}
+	// The weekly-limit line (PRD #4123): one row after the vault park line, same wait ink.
+	// Owner-authored labels reach it only through renderer.Plain; clampVisual keeps it one physical
+	// row, which transcriptBudgetWithoutDiskGuidance charges (the #379 invariant).
+	if line := weeklyLimitTUILine(d.run); line != "" {
 		sb.WriteString(clampVisual(m.pal.state(crewWaiting).Render(m.renderer.Plain(line, 240)), m.width) + "\n")
 	}
 	// The disk park line (PRD #1809 M5), same slot, ink and shedding as the vault park line: a

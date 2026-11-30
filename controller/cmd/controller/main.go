@@ -96,6 +96,7 @@ func main() {
 		EpochReclaimDeletionCanaryID:  cfg.WorkerEpochReclaimDeletionCanaryID,
 		EpochScratchDeletion:          cfg.WorkerEpochScratchDeletion,
 		RetireScratchOutcomesDisabled: !cfg.WorkerRetireScratchOutcomes,
+		RetireScratchReclaimDisabled:  !cfg.WorkerRetireScratchReclaim,
 		DinDImage:                     cfg.WorkerDinDImage,
 		// Config carries the POSITIVE `rootless` bool (matching the chart value); the
 		// render side carries the NEGATIVE `non-rootless` so its zero value is the safe
@@ -121,12 +122,22 @@ func main() {
 		// at boot, just below.
 		MaxPVCStorage:               cfg.WorkerMaxPVCStorage,
 		DockerMaxPVCStorage:         cfg.WorkerDockerMaxPVCStorage,
+		MaxCPU:                      cfg.WorkerMaxCPU,
+		MaxMemory:                   cfg.WorkerMaxMemory,
+		DockerMaxCPU:                cfg.WorkerDockerMaxCPU,
+		DockerMaxMemory:             cfg.WorkerDockerMaxMemory,
+		IsolatedMaxCPU:              cfg.WorkerIsolatedMaxCPU,
+		IsolatedMaxMemory:           cfg.WorkerIsolatedMaxMemory,
 		ServiceAccountName:          cfg.WorkerServiceAccount,
 		APIURL:                      cfg.WorkerAPIURL,
 		StorageClass:                cfg.WorkerStorageClass,
 		PriorityClassName:           cfg.WorkerPriorityClassName,
 		NodeSelector:                cfg.WorkerNodeSelector,
+		DeploymentLabels:            cfg.WorkerDeploymentLabels,
+		DeploymentAnnotations:       cfg.WorkerDeploymentAnnotations,
 		Tolerations:                 cfg.WorkerTolerations,
+		NewPlacementNodeSelector:    cfg.WorkerNewPlacementNodeSelector,
+		NewPlacementTolerations:     cfg.WorkerNewPlacementTolerations,
 		MaxConcurrentRuns:           cfg.WorkerMaxConcurrentRuns,
 		MemoryGuardEnabled:          cfg.WorkerMemoryGuardEnabled,
 		MemoryGuardReserveBytes:     cfg.WorkerMemoryGuardReserveBytes,
@@ -137,6 +148,9 @@ func main() {
 		MemoryGuardMaxInterventions: cfg.WorkerMemoryGuardMaxInterventions,
 		GoBuildParallelism:          cfg.WorkerGoBuildParallelism,
 		GoMaxProcs:                  cfg.WorkerGoMaxProcs,
+		GoMemLimit:                  cfg.WorkerGoMemLimit,
+		RunCacheCapMaxBytes:         cfg.WorkerRunCacheCapMaxBytes,
+		RunCacheCapFraction:         cfg.WorkerRunCacheCapFraction,
 		CrossCheckSlots:             cfg.WorkerCrossCheckSlots,
 		// The Codex uid-split worker profile (PRD #1493 M1): when on, the worker + seed-nix
 		// containers start as root with a short capability set so the image entrypoint can
@@ -147,11 +161,13 @@ func main() {
 		// Per-run Codex command-cache byte budget; empty renders no env (worker default).
 		CommandCacheRunBytes: cfg.WorkerCommandCacheRunBytes,
 		APICAPEM:             cfg.APICAPEM,
+		ExtraCAPEM:           cfg.WorkerExtraCAPEM,
 		// Where the join-token Secret mounts (issue #1761); empty keeps /run/secrets.
 		SecretMountPath: cfg.WorkerSecretMountPath,
 		// The docker worker's gated DinD prune (issue #1759) rides the disk self-heal
 		// toggle: one knob governs every automatic reclaim.
-		DinDPruneEnabled: cfg.WorkerDiskRecycleEnabled,
+		DinDPruneEnabled:        cfg.WorkerDiskRecycleEnabled,
+		DinDBuilderPruneEnabled: cfg.WorkerDinDBuilderPruneEnabled,
 		// The isolated research lane (PRD #1906 M5). Empty namespace = lane off: an
 		// isolated worker is then skipped, never rendered into Namespace. The fetcher URL
 		// and CA reach isolated pods only (UZI_FETCHER_URL, and UZI_FETCHER_CA_FILE
@@ -221,6 +237,7 @@ func main() {
 		// the line you read first when a worker is running the wrong code.
 		"worker_image", cfg.WorkerImageRepo+"/agent-<template>:"+cfg.WorkerImageTag,
 		"worker_ca_relayed", len(cfg.APICAPEM) > 0,
+		"worker_extra_ca", len(cfg.WorkerExtraCAPEM) > 0,
 		// The docker tier's posture at a glance: whether this controller will render
 		// docker workers at all, and into which privileged namespace (empty = off, and
 		// docker workers in the poll are then skipped, not rendered into the default).

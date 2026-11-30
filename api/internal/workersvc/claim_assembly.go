@@ -22,6 +22,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgecred"
 	"github.com/vtmocanu/uzi/api/internal/issueinput"
+	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 	"github.com/vtmocanu/uzi/api/internal/leadcfg"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
@@ -195,6 +196,42 @@ var errForgeOriginClaimRefused = errors.New("forge origin snapshot is unknown or
 // CLAIMING worker, not just the run, because since PRD #104 M3 the credential a
 // run spends can depend on which worker picked it up.
 func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimPayload, error) {
+	if run.Kind == runkind.EvalGrade {
+		return nil, ErrRunNotOwned
+	}
+	evalTrial := run.Kind == runkind.EvalTrial
+	if evalTrial && !slices.Contains(wkr.ProtocolCapabilities, capability.EvalTrialV1) {
+		return nil, errors.New(reasonNoEvalTrialCapableWorker)
+	}
+	if evalTrial && !providerBoundRun(run) {
+		q, ok := s.q.(evalVendorClaimReader)
+		if !ok {
+			return nil, errors.New("eval vendor claim store unavailable")
+		}
+		if err := checkEvalVendorClaim(ctx, q, run); err != nil {
+			return nil, err
+		}
+	}
+	var frozen *EvalTrialSettings
+	var frozenCandidate EvalCandidateSettings
+	if evalTrial {
+		q, ok := s.q.(evalSettingsClaimReader)
+		if !ok {
+			return nil, errors.New("eval trial settings store unavailable")
+		}
+		var err error
+		frozen, frozenCandidate, err = evalSettingsForClaim(ctx, q, run)
+		if err != nil {
+			return nil, err
+		}
+		if frozen != nil && !slices.Contains(wkr.ProtocolCapabilities, capability.TemplateEffortV1) {
+			for _, agent := range frozenCandidate.Agents {
+				if agent.Effort != nil {
+					return nil, errPhaseModelsCapabilityMissing
+				}
+			}
+		}
+	}
 	pending, pendingErr := CompletionPending(run)
 	if pendingErr != nil {
 		return nil, pendingErr
@@ -208,7 +245,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// connection, so it MUST fork before GetRunClaimContext (which INNER-JOINs
 	// repos → forge_connections and returns no rows for a repo-less judge run, which
 	// the no-rows branch below would then fail as an owner mismatch, #1691)
-	// and before the bot-PAT open. Its claim carries only the Anthropic token.
+	// and before the bot-PAT open. A vendor judge's claim carries only the Anthropic token; a
+	// provider-bound judge (Claude or Codex) carries only its frozen provider binding, and a provider refusal
+	// fails it terminally (credential_unavailable) rather than parking it (PRD #4322 D-G).
 	// PRD #1906 M3: a profile-bound run (runs.egress_profile_id) is claimed only as an
 	// isolated research claim (isolateClaim, at the end). Refuse, before anything is opened,
 	// the shapes that cannot be isolated: the judge lane below has no isolation, and a Codex
@@ -217,6 +256,20 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	isolated := run.EgressProfileID.Valid
 	if isolated && (run.Kind == runkind.Judge || run.Harness == harnessCodex) {
 		return nil, errIsolatedClaimRefused
+	}
+	// Provider claims support ordinary engine-aware lanes only; refuse unsupported
+	// shapes before context or credential reads, without entering a vendor ladder. A Claude or
+	// Codex judge is supported (PRD #4322 M1a, #4574 M1); the worker capability check below gates it.
+	// A provider-bound Codex cross-check checker is supported (PRD #4574 M2); a Claude one stays refused.
+	// A Claude job is supported (PRD #4322 M1b); a provider-bound Codex job (a data error) stays refused,
+	// and a profile-bound (isolated) provider job is refused by the isolated term.
+	if providerBoundRun(run) && ((run.Kind == runkind.Job && run.Harness != harnessClaude) || (run.Kind == runkind.CrossCheck && run.Harness != harnessCodex) ||
+		isolated || (run.Harness != harnessClaude && run.Harness != harnessCodex) ||
+		(run.Harness == harnessCodex && run.Kind == runkind.Chat)) {
+		return nil, errProviderLaneClaimRefused
+	}
+	if providerBoundRun(run) && !workerSupportsProvider(wkr, run.Harness, run.Kind) {
+		return nil, errProviderLaneClaimRefused
 	}
 	// PRD #1906 M5 (Decision 9): the Go backstop of ClaimRun's two-way isolated-lane clause. A
 	// profile-bound run on a worker outside the lane, or an unbound run on a lane worker, means
@@ -306,6 +359,15 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		return nil, fmt.Errorf("claim context: %w", err)
 	}
 
+	var trial *ClaimEvalTrial
+	if evalTrial {
+		var err error
+		trial, err = s.evalTrialClaim(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// #66 D1 layer 3, the claim backstop: this is the single ForgePAT-attach choke
 	// point (the PAT is decrypted just below and shipped at ~1790), reached ONLY by
 	// PAT-bearing runs — the judge lane forked above, and chat is claimed on a
@@ -334,6 +396,14 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			Overridden: rc.GuardrailOverrideReason.Valid,
 		})
 		if res.Blocked {
+			if class, ok := res.TransientForgeCause(); ok {
+				// The only blocker is an unreadable forge that may recover: finishRunClaimTx parks a
+				// started run on it instead of failing it terminally.
+				return nil, guardrailForgeTransientError{
+					class: class,
+					msg:   errGuardrailBlockedClaim.Error() + ": " + strings.Join(res.BlockMessages(), "; "),
+				}
+			}
 			return nil, fmt.Errorf("%w: %s", errGuardrailBlockedClaim, strings.Join(res.BlockMessages(), "; "))
 		}
 	}
@@ -366,16 +436,36 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		botPAT = []byte(gitToken)
 	}
 
+	// A trial's only forge credential goes to the worker's checkout seam.
+	var forgeFetchPAT string
+	if evalTrial {
+		forgeFetchPAT, botPAT = string(botPAT), nil
+	}
+
 	// PRD #1429 M2 (D4): claim assembly is HARNESS-AUTHORITATIVE — the Codex/Claude split is
 	// decided HERE, BEFORE the Anthropic credential ladder, not after the payload is built. A
 	// Codex run NEVER traverses the ladder: claimSecretID / openWithAutoRetry / recordRunCredential
-	// are skipped, so it opens no Anthropic credential, writes no run_credential_epochs Anthropic
-	// row, and carries no anthropic_oauth_token (anthropic stays nil → AnthropicOAuthToken == "").
+	// are skipped, so it opens no Anthropic credential, never calls SetRunAnthropicSecret and carries
+	// no anthropic_oauth_token (anthropic stays nil → AnthropicOAuthToken == ""). Its credential
+	// epoch (the bound Codex secret, select_reason codex_binding) is journaled by recordCodexEpoch
+	// inside the exact-mint finish transaction, before payload delivery (issue #4202).
 	// Its Codex secrets are attached just below, in the harnessCodex block after the payload
 	// literal. A Claude run keeps the exact existing ladder — byte-identical.
 	var anthropic []byte
+	var providerBinding *ClaimProviderBinding
 	recordedLastSeq := run.LastSeq
-	if run.Harness != harnessCodex {
+	if providerBoundRun(run) {
+		// PRD #4320 module 5: a provider-bound run takes this branch BEFORE the vendor ladder. Its
+		// claim carries ONE `provider` binding built from the run's frozen binding and no Anthropic
+		// credential: claimSecretID, openWithAutoRetry, recordRunCredential and SetRunAnthropicSecret
+		// are never called (runs.anthropic_secret_id and anthropic_rejected_at are never written), the
+		// claiming worker's anthropic_bind_mode is ignored, and `anthropic` stays nil.
+		pb, err := s.assembleProviderBinding(ctx, wkr, run)
+		if err != nil {
+			return nil, err
+		}
+		providerBinding = pb
+	} else if run.Harness != harnessCodex {
 		// Which credential this claim spends: the claiming worker's binding for ordinary
 		// runs, the owner's judge binding for self_improve, the owner's default when
 		// neither names one (PRD #104 D1). Resolution is per-claim, which is what makes a
@@ -414,9 +504,12 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// M7): builtin/global defaults ± the owner's overlay + the owner's own
 	// allocated user templates. The reserved-name check (M6) guarantees at most
 	// one lead-matching template can exist, so the payload can never carry two.
-	templates, err := s.q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
-	if err != nil {
-		return nil, fmt.Errorf("list claim agent templates: %w", err)
+	var templates []store.AgentTemplate
+	if frozen == nil {
+		templates, err = s.q.ListClaimAgentTemplates(ctx, pgconv.UUID(run.UserID))
+		if err != nil {
+			return nil, fmt.Errorf("list claim agent templates: %w", err)
+		}
 	}
 
 	// PRD #1551 M4 (D4): read the per-harness model lane matching the ALREADY-FROZEN run
@@ -437,8 +530,11 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	}
 	var defaultModel pgtype.Text
 	var leadSettings LeadSettings
+	var leadInput LeadSettingsInput
 	leadResolved := false
-	if checkerResolution == nil && (harness != HarnessCodex || !isReviewRun) {
+	if frozen != nil {
+		defaultModel = pgconv.TextPtr(frozenCandidate.Model)
+	} else if checkerResolution == nil && (harness != HarnessCodex || !isReviewRun) {
 		lanes, lerr := s.q.GetUserHarnessModelDefaults(ctx, run.UserID)
 		if lerr != nil {
 			return nil, fmt.Errorf("harness model defaults lookup: %w", lerr)
@@ -454,11 +550,30 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		// and a subagent template's own model: pin still wins. An INCOMPATIBLE frozen model
 		// records the existing visible fallback note and falls back to the lane, or the harness
 		// default when that lane is unset or dropped.
-		leadSettings = resolveLeadSettings(LeadSettingsInput{
-			Harness:   harness,
-			RunModel:  run.Model,
-			LaneModel: laneModel,
-		})
+		leadInput = LeadSettingsInput{
+			Harness:         harness,
+			RunModel:        run.Model,
+			RunModelSource:  run.ModelSource,
+			RunEffort:       run.Effort,
+			RunEffortSource: run.EffortSource,
+			LaneModel:       laneModel,
+			TemplateEffort:  leadTemplateEffort(templates, harness),
+		}
+		// Only lead-lane claims read planning defaults; errors fail the claim.
+		if leadcfg.LeadLane(run.Kind, run.ReviewTargetRunID.Valid, run.EgressProfileID.Valid) {
+			model, effort, perr := s.readPlanningDefaults(ctx, run.UserID, harness)
+			if perr != nil {
+				return nil, fmt.Errorf("planning defaults lookup: %w", perr)
+			}
+			leadInput.PlanningModel, leadInput.PlanningEffort = model, effort
+		}
+		leadSettings = resolveLeadSettings(leadInput)
+		// PRD #3250: a run_override model or effort the claim cannot honor parks the run (never a
+		// fallback). Checked before any fallback note, the custom-Codex capability re-check and the
+		// late effort read, so a held run writes no harness_model_fallback line.
+		if u := leadSettings.Unhonorable; u != nil {
+			return nil, &runOverrideUnavailableError{Setting: u.Setting, Value: u.Value, Harness: u.Harness}
+		}
 		leadResolved = true
 		defaultModel = leadSettings.Model
 		if leadSettings.DroppedLaneModel.Valid {
@@ -473,6 +588,11 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		defaultModel = pgconv.TextPtr(checkerResolution.Model)
 	}
 
+	// Issue #3258 N6: stored subagent effort pins ride the claim only to a worker advertising
+	// template_effort_v1. The withheld-pins feed line is recorded at the end of assembly, once no
+	// later refusal or isolation strip can make it misleading.
+	templateEffortSupported := slices.Contains(wkr.ProtocolCapabilities, capability.TemplateEffortV1)
+
 	// PRD #1551 M4 (D6): post-claim custom-Codex capability re-check. ClaimRun commits BEFORE
 	// assembleClaim runs (service.go), so the owner's Codex lane could have flipped to a CUSTOM
 	// (non-curated) id in the window between the claim's SQL gate and here. For an ordinary
@@ -482,24 +602,27 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// review run left defaultModel nil above and is exempt; judge/chat never reach here. A custom
 	// id is exactly one harnessModelCompatible rejects for the Codex harness (non-empty,
 	// non-curated), so the same closed vocabulary decides the claim gate and this re-check.
-	if harness == HarnessCodex && !isReviewRun &&
-		defaultModel.Valid && !harnessModelCompatible(HarnessCodex, defaultModel.String) &&
-		!slices.Contains(wkr.ProtocolCapabilities, capability.CodexCustomModelV1) {
-		return nil, errCustomModelCapabilityMissing
+	if harness == HarnessCodex && !isReviewRun && defaultModel.Valid {
+		if err := requireCodexCustomModelCapability(run, defaultModel.String, wkr.ProtocolCapabilities); err != nil {
+			return nil, err
+		}
 	}
 
-	// The run owner's per-user default reasoning effort (PRD #617). NULL now
-	// resolves to the uzi default `medium` at this sink (via resolveHarnessEffortPtr /
-	// agenttmpl.ResolveHarnessEffort, issue #1157); an explicit level is carried and
-	// the owner's `runtime` choice (PRD #3247) yields no default_effort at all. Unlike
-	// DefaultModel there is no per-schedule freeze — the owner's per-user value is the
-	// only source, except for a checker child, which carries its frozen cross-check
+	// The run owner's per-user default reasoning effort (PRD #617). Ordinary lanes resolve NULL
+	// to the built-in medium; the lead lane also applies its template tier below the user's choice.
+	// An explicit level is carried and
+	// the owner's `runtime` choice (PRD #3247) yields no default_effort at all. A start-time
+	// run_override effort frozen onto the run (runs.effort, PRD #3250) wins over the owner's value
+	// through leadEffortFor (or the lead-specific helper below), except for a
+	// checker child, which carries its frozen cross-check
 	// resolution (an unpinned checker is CrossCheckDefaultEffort). That checker effort
 	// is always a canonical level (validated pin or high), never `runtime`, so it
 	// passes through resolveHarnessEffortPtr unchanged and the worker's ordinary
 	// preference cannot omit it.
 	var defaultEffort pgtype.Text
-	if checkerResolution != nil {
+	if frozen != nil {
+		defaultEffort = pgconv.TextPtr(frozenCandidate.Effort)
+	} else if checkerResolution != nil {
 		defaultEffort = pgconv.TextOrNull(checkerResolution.Effort)
 	} else {
 		defaultEffort, err = s.readUserDefaultEffort(ctx, run.UserID, Harness(run.Harness))
@@ -509,12 +632,45 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	}
 	// PRD #3244: the effort column is read here, after the model block and its notes (statement
 	// order unchanged), so the effort half of the lead settings is completed now. A lead-lane claim
-	// ships resolveLeadEffort's value as DefaultEffort (nil for the owner's runtime default), so the
-	// value and its source come from one agenttmpl.ResolveHarnessEffort call.
+	// ships leadEffortWithTemplate's value as DefaultEffort (nil for the owner's runtime default), so the
+	// value and its source come from one resolver.
 	var defaultModelSource, defaultEffortSource *string
+	if evalTrial {
+		source := string(leadcfg.ModelSourceRunOverride)
+		defaultModelSource, defaultEffortSource = &source, &source
+	}
 	shippedEffort := resolveHarnessEffortPtr(harness, defaultEffort)
+	if frozen != nil {
+		shippedEffort = frozenCandidate.Effort
+	} else if checkerResolution == nil {
+		// PRD #3250: a frozen run_override effort ships on every non-checker claim, including the
+		// lanes the lead block skips (a Codex review). An out-of-set one parks here, before any
+		// payload exists; the lead block above already caught it for the lanes it covers.
+		eff, _, bad := leadEffortFor(harness, run.Effort, run.EffortSource, defaultEffort)
+		if bad {
+			return nil, &runOverrideUnavailableError{Setting: "effort", Value: run.Effort.String, Harness: harness}
+		}
+		shippedEffort = eff
+	}
 	if leadResolved && leadcfg.LeadLane(run.Kind, run.ReviewTargetRunID.Valid, run.EgressProfileID.Valid) {
-		leadSettings.Effort, leadSettings.EffortSource = resolveLeadEffort(harness, defaultEffort)
+		leadSettings.Effort, leadSettings.EffortSource, _ = leadEffortWithTemplate(harness, run.Effort, run.EffortSource, defaultEffort, leadTemplateEffort(templates, harness))
+		// PRD #3252: re-derive the plan pair over the same input with the late-read user effort; the
+		// precedence rule stays in resolvePlanPhase.
+		leadInput.UserEffort = defaultEffort
+		leadSettings.Plan = resolvePlanPhase(leadInput, leadSettings)
+		// A claim carrying a plan_phase needs its harness capability, including when the owner's
+		// planning setting changed after SQL admission. Requeue retains Codex claim provenance
+		// (ADR-4476), so another worker cannot take over a rejected Codex claim.
+		if leadSettings.Plan != nil && !slices.Contains(wkr.ProtocolCapabilities, phaseModelsCapability(harness)) {
+			return nil, errPhaseModelsCapabilityMissing
+		}
+		// Resolve the final plan before checking custom passthrough: effort-only planning inherits
+		// the effective root model, and a planning model may differ from the implementation root.
+		if harness == HarnessCodex && leadSettings.Plan != nil && leadSettings.Plan.Model != nil {
+			if err := requireCodexCustomModelCapability(run, *leadSettings.Plan.Model, wkr.ProtocolCapabilities); err != nil {
+				return nil, err
+			}
+		}
 		shippedEffort = leadSettings.Effort
 		es := string(leadSettings.EffortSource)
 		defaultEffortSource = &es
@@ -537,19 +693,24 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// Re-assembled on every claim, including resume — a skill deleted between claim
 	// and resume simply disappears from the resumed session (accepted; the worker
 	// logs it). All skill content is user data, never a secret.
-	skillRows, err := s.q.ListRunSkillAllocations(ctx, pgconv.UUID(run.UserID))
-	if err != nil {
-		return nil, fmt.Errorf("list run skill allocations: %w", err)
-	}
-	skills := assembleRunSkills(skillRows, s.p.SkillsMaxPerRun)
-
-	// Tier-1 tool packages for the worker's provisioning engine (PRD #18 M4): the
-	// owner's per-repo profile, re-validated against the current allowlist. A
-	// rejected package fails the claim (errToolPackagesRejected → the run is failed
-	// in Claim, not delivered). The tier-2 opt-in flag rides from the repos row.
-	toolPackages, err := s.resolveTooling(ctx, run)
-	if err != nil {
-		return nil, err
+	var skills assembledSkills
+	var agents []ClaimAgent
+	var toolPackages []string
+	if frozen != nil {
+		skills = assembledSkills{union: frozen.Skills, dropped: frozen.SkillsDropped}
+		agents = frozenCandidate.Agents
+		toolPackages = frozen.ToolPackages
+	} else {
+		skillRows, err := s.q.ListRunSkillAllocations(ctx, pgconv.UUID(run.UserID))
+		if err != nil {
+			return nil, fmt.Errorf("list run skill allocations: %w", err)
+		}
+		skills = assembleRunSkills(skillRows, s.p.SkillsMaxPerRun)
+		agents = agentsFromTemplates(templates, skills.perTemplate, run.Harness, templateEffortSupported)
+		toolPackages, err = s.resolveTooling(ctx, run)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// A ci_fix run carries no issue and instead delivers the failed-pipeline
@@ -559,6 +720,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		v := run.IssueIid.Int64
 		issueIID = &v
 	}
+	issueKey := linkedIssueKey(run, rc.IssueTrackerProjectShort)
 	var pipeline *ClaimPipeline
 	if run.Kind == runkind.CIFix {
 		pipeline = claimPipelineFromSnapshot(run.FailureSnapshot)
@@ -665,6 +827,38 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// Run-summary model for this claim's harness (see resolveClaimSummaryModel).
 	summaryModel := s.resolveClaimSummaryModel(ctx, run)
 
+	// PRD #1570: a REVIEW run resolves the owner's task-review settings (ResolveTaskReview, the rule
+	// the effective-settings view also uses). They ride the claim only to a worker advertising
+	// task_review_settings_v1; for one that lacks it, a configured value is withheld and the feed
+	// notice is recorded at the end of assembly. A non-review claim never carries them.
+	var taskReviewModel, taskReviewEffort *string
+	var taskReviewWithheld []string
+	if isReviewRun {
+		tr, terr := s.resolveUserTaskReview(ctx, run.UserID, harness)
+		if terr != nil {
+			return nil, terr
+		}
+		if slices.Contains(wkr.ProtocolCapabilities, capability.TaskReviewSettingsV1) {
+			// Omitted when unset (PRD #1570): the worker's own built-in applies, so the wire carries
+			// only an owner's configured, re-validated model.
+			if tr.ModelSource == agenttmpl.WorkerDefaultSourceUserDefault && tr.Model != "" {
+				m := tr.Model
+				taskReviewModel = &m
+			}
+			// The resolved level (inherited from the worker effort when unset), nil for Runtime default.
+			taskReviewEffort = tr.EffortLevelPtr()
+		} else {
+			if tr.ModelSource == agenttmpl.WorkerDefaultSourceUserDefault {
+				taskReviewWithheld = append(taskReviewWithheld, taskReviewModelSettingName)
+			}
+			// An inherited built-in level counts: the old worker sends none, a change from the
+			// resolved view. No notice when the resolved effort is Runtime default.
+			if tr.EffortLevelPtr() != nil {
+				taskReviewWithheld = append(taskReviewWithheld, taskReviewEffortSettingName)
+			}
+		}
+	}
+
 	// PRD #517 M5: deliver the interactive-task park idle backstop ONLY on an interactive
 	// task claim (the sole path that parks on awaitFollowUp). Left zero for every other run
 	// so omitempty keeps its claim byte-identical to today's wire; the worker falls back to
@@ -767,12 +961,14 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		return nil, err
 	}
 	payload := &ClaimPayload{
+		EvalTrial:             trial,
 		CheckpointCoordinates: coordinates,
 		CIRepair:              ciRepair,
 		InventoryGuarded:      inventoryGuarded,
 		RunID:                 run.ID.String(),
 		Kind:                  run.Kind,
 		IssueIID:              issueIID,
+		IssueKey:              issueKey,
 		IssueTitle:            run.IssueTitle,
 		IssueDescription:      run.IssueDescription,
 		// PRD #381: the structured comments snapshot, decoded above. omitempty keeps a
@@ -912,7 +1108,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		// PRD #362 Decision 8: the model the inline run-summary generator runs on,
 		// resolved user-value-wins above. nil (omitted) when settings are unwired, so
 		// an old worker's wire shape is unchanged.
-		SummaryModel: summaryModel,
+		SummaryModel:     summaryModel,
+		TaskReviewModel:  taskReviewModel,
+		TaskReviewEffort: taskReviewEffort,
 		// PRD #362 M3c (Decision 3): tell the worker whether the intent summary is
 		// already set, so a resume/re-claim skips INTENT generation rather than
 		// re-spending the owner's token. Derived straight off the run row.
@@ -931,9 +1129,11 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			// App's bot login; commit and PR attribution still use rc.BotUsername.
 			ForgeUsername:       gitCredentialUsername(rc.ForgeType, rc.BotUsername, string(botPAT)),
 			ForgePAT:            string(botPAT),
+			ForgeFetchPAT:       forgeFetchPAT,
 			AnthropicOAuthToken: string(anthropic),
+			Provider:            providerBinding,
 		},
-		Agents:        agentsFromTemplates(templates, skills.perTemplate, run.Harness),
+		Agents:        agents,
 		Skills:        skills.union,
 		SkillsDropped: skills.dropped,
 		Config: ClaimConfig{
@@ -965,6 +1165,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			DefaultEffort:               shippedEffort,
 			DefaultModelSource:          defaultModelSource,
 			DefaultEffortSource:         defaultEffortSource,
+			PlanPhase:                   leadSettings.Plan,
 			CodexCatalogContext:         claimCodexCatalogContext(run),
 			AttributionEnabled:          attributionEnabled,
 			// PRD #305 M3: deliver the flag frozen onto the run at fire time (M1). Read
@@ -1019,7 +1220,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// indicated by either M1 sentinel fails closed the same way. An ordinary Claude run
 	// (harness='claude', no codex fields) skips this entirely and its claim JSON stays
 	// byte-identical to today's (ClaimSecrets.Codex stays nil ⇒ no `codex` key).
-	if run.Harness == harnessCodex {
+	// A validated provider binding supplies exclusive authority; vendor runs, including
+	// deleted aliases with a null FK, still enter the harness-authoritative path.
+	if run.Harness == harnessCodex && providerBinding == nil {
 		codex, err := s.codexClaimSecrets(ctx, wkr, run)
 		if err != nil {
 			// finishRunClaim (claim_recovery.go) settles every outcome in one exact-claim
@@ -1041,12 +1244,36 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			return nil, fmt.Errorf("%w: %w", errCredentialUnavailable, err)
 		}
 		payload.Secrets.Codex = codex
+		// Issue #4201: journal the Codex binding this claim spends as the generation's epoch row,
+		// so a run's credential history is complete for both harnesses.
+	}
+
+	// PRD #4416 M2: the run environment variables of a lead-lane run. Isolated runs are excluded
+	// (RunEnvDelivered), and stripForIsolation clears both lists as a backstop. The snapshot of
+	// what was delivered rides unexported on the payload for finishRunClaimTx's re-check.
+	// A Codex claim has minted its capability by now, so the failure carries the minted identity
+	// (the cross-check lane's crossCheckAssemblyError idiom) for finishRunClaimTx to settle.
+	if err := s.attachRunEnv(ctx, wkr, run, payload); err != nil {
+		return nil, crossCheckAssemblyError(payload, err)
 	}
 
 	// PRD #1798 D9: the existing PR's description record, for a PR-producing run whose PR
 	// already exists. Best-effort (a read error omits it); nil keeps the wire unchanged.
 	// Skipped for a profile-bound run (it has no PR, and stripForIsolation clears it anyway).
-	if !isolated {
+	if frozen != nil {
+		payload.evalSettings = frozen
+		payload.Repo.SkillsEnabled = frozen.RepoSkills
+		payload.Repo.ClaudemdEnabled = frozen.RepoClaudemd
+		payload.Config.RepoDevboxOptIn = frozen.RepoDevbox
+		payload.Config.RunTimeoutSeconds = int(frozen.WallSeconds)
+		payload.Config.MaxIterations = int(frozen.MaxIterations)
+		payload.Config.IdleTimeoutSeconds = frozen.IdleSeconds
+		payload.Config.PlanMaxRevisions = frozen.PlanMaxRevisions
+		payload.Config.SkillMaxBytes = frozen.SkillMaxBytes
+		payload.Config.SkillsMaxPerRun = frozen.SkillsMaxPerRun
+	}
+
+	if !isolated && !evalTrial {
 		payload.PrDescription = s.claimPrDescription(ctx, run)
 	}
 
@@ -1117,6 +1344,18 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		return nil, err
 	}
 	payload.PublicationResume = resume
+	if err := assertClaimSecretsExclusive(payload.Secrets); err != nil {
+		return nil, fmt.Errorf("%w: %w", errCredentialUnavailable, err)
+	}
+	// Issue #3258 N6: last, so no refusal above and no isolation strip (payload.Agents empty)
+	// leaves a feed line naming pins the claim never carried.
+	if !templateEffortSupported && !isolated && len(payload.Agents) > 0 && hasWithheldTemplateEffort(templates, run.Harness) {
+		payload.LastSeq = s.recordTemplateEffortOmittedNote(ctx, run, payload.LastSeq)
+	}
+	// PRD #1570: also last, for the same reason; no notice when nothing configured was withheld.
+	if len(taskReviewWithheld) > 0 {
+		payload.LastSeq = s.recordTaskReviewSettingsOmittedNote(ctx, run, payload.LastSeq, taskReviewWithheld)
+	}
 	return payload, nil
 }
 
@@ -1290,20 +1529,30 @@ func firstNonEmptyLine(s string) string {
 // flag rides separately (set from the repos row in assembleClaim); the worker does
 // the tier-2 extraction after clone (PRD #18 M5).
 func (s *Service) resolveTooling(ctx context.Context, run store.Run) (toolPackages []string, err error) {
-	// assembleClaim only reaches resolveTooling for a run-lane (issue/ci_fix) run,
-	// whose repo_id is always non-NULL (runs_kind_shape), so the conversion is safe.
-	profile, err := s.q.GetRepoToolProfile(ctx, store.GetRepoToolProfileParams{UserID: run.UserID, RepoID: uuid.UUID(run.RepoID.Bytes)})
+	return resolveClaimToolProfile(ctx, s.q, run.UserID, uuid.UUID(run.RepoID.Bytes))
+}
+
+type claimToolReader interface {
+	GetRepoToolProfile(context.Context, store.GetRepoToolProfileParams) (store.RepoToolProfile, error)
+	ListToolAllowlist(context.Context) ([]store.ToolAllowlist, error)
+}
+
+func resolveClaimToolProfile(ctx context.Context, q claimToolReader, ownerID, repoID uuid.UUID) ([]string, error) {
+	profile, err := q.GetRepoToolProfile(ctx, store.GetRepoToolProfileParams{UserID: ownerID, RepoID: repoID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return []string{}, nil
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return []string{}, nil // no profile ⇒ no tier-1 provisioning
-		}
 		return nil, fmt.Errorf("get repo tool profile: %w", err)
 	}
-	desired := decodePackageList(profile.Packages)
+	return validateClaimToolPackages(ctx, q, decodePackageList(profile.Packages))
+}
+
+func validateClaimToolPackages(ctx context.Context, q claimToolReader, desired []string) ([]string, error) {
 	if len(desired) == 0 {
 		return []string{}, nil
 	}
-	rules, err := s.loadToolRules(ctx)
+	rules, err := loadClaimToolRules(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -1334,8 +1583,8 @@ func (s *Service) resolveTooling(ctx context.Context, run store.Run) (toolPackag
 // loadToolRules projects the DB tool_allowlist into the toolprofile.Rules map the
 // pure resolver consumes, via the shared loader (identical to the write-time
 // loader in the handler, so save and claim can never diverge).
-func (s *Service) loadToolRules(ctx context.Context) (toolprofile.Rules, error) {
-	rows, err := s.q.ListToolAllowlist(ctx)
+func loadClaimToolRules(ctx context.Context, q claimToolReader) (toolprofile.Rules, error) {
+	rows, err := q.ListToolAllowlist(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list tool allowlist: %w", err)
 	}
@@ -1373,6 +1622,19 @@ func (e legacyReviewClaimError) Error() string {
 }
 
 func (e legacyReviewClaimError) Unwrap() error { return errGuardrailBlockedClaim }
+
+// guardrailForgeTransientError is the claim-time guardrail block whose only cause is an unreadable
+// forge that may recover (privcheck.GuardResult.TransientForgeCause). It reads exactly like the
+// terminal block and unwraps to errGuardrailBlockedClaim, so a never-started run, a kind that cannot
+// park, or any caller that does not look for it fails the run as before; finishRunClaimTx parks a
+// started run instead. It carries no transport error, only the scrubbed class.
+type guardrailForgeTransientError struct {
+	class forge.ErrorClass
+	msg   string
+}
+
+func (e guardrailForgeTransientError) Error() string { return e.msg }
+func (e guardrailForgeTransientError) Unwrap() error { return errGuardrailBlockedClaim }
 
 // planCrossCheckCodexLeadSupported reports whether the claim should carry
 // plan_cross_check_codex_lead: this api accepts a Codex lead's checked-plan submission,
@@ -1449,4 +1711,61 @@ func (s *Service) resolveClaimSummaryModel(ctx context.Context, run store.Run) *
 	}
 	m := agenttmpl.ResolveSummaryModel(string(harness), user, instance).Model
 	return &m
+}
+
+// selectReasonCodexBinding is the run_credential_epochs.select_reason of a Codex claim: the run's
+// frozen Codex binding, never a ladder pick.
+const selectReasonCodexBinding = "codex_binding"
+
+// codexEpochWriter writes binding metadata only; capability bytes never enter the journal.
+type codexEpochWriter interface {
+	RecordCodexCredentialEpoch(context.Context, store.RecordCodexCredentialEpochParams) error
+}
+
+// recordCodexEpoch is retained for existing journal callers. Claim delivery uses
+// the transaction-bound writer below and handles every error.
+func (s *Service) recordCodexEpoch(ctx context.Context, run store.Run) error {
+	return recordCodexEpoch(ctx, s.q, run)
+}
+
+func recordCodexEpoch(ctx context.Context, q codexEpochWriter, run store.Run) error {
+	return q.RecordCodexCredentialEpoch(ctx, store.RecordCodexCredentialEpochParams{
+		RunID:           run.ID,
+		ClaimGeneration: run.ClaimGeneration,
+		SecretID:        run.CodexSecretID,
+		Label:           run.CodexSecretLabel,
+		SelectReason:    pgconv.TextOrNull(selectReasonCodexBinding),
+	})
+}
+
+// linkedIssueKey is the issue tracker key (PRD #4173) of an issue run on a linked
+// repo: the repo link's project short name and the run's issue number. It is empty
+// for an unlinked repo (a NULL short) and for every run that is not an issue run.
+func linkedIssueKey(run store.Run, projectShort pgtype.Text) string {
+	if run.Kind != runkind.Issue || !run.IssueIid.Valid || !projectShort.Valid || projectShort.String == "" {
+		return ""
+	}
+	return issuetracker.IssueKey(projectShort.String, run.IssueIid.Int64)
+}
+
+// phaseModelsCapability selects the protocol for the run's harness.
+func phaseModelsCapability(h Harness) string {
+	if h == HarnessCodex {
+		return capability.CodexPhaseModelsV1
+	}
+	return capability.ClaudePhaseModelsV1
+}
+
+// requireCodexCustomModelCapability returns errCustomModelCapabilityMissing when a Codex run's
+// effective model is not in the curated vocabulary and the worker lacks codex_custom_model_v1. A
+// provider-bound run is exempt: its model names are slots in the frozen provider map, resolved by
+// the worker, never vendor models. Phase-model capability is checked separately.
+func requireCodexCustomModelCapability(run store.Run, model string, caps []string) error {
+	if providerBoundRun(run) {
+		return nil
+	}
+	if !harnessModelCompatible(HarnessCodex, model) && !slices.Contains(caps, capability.CodexCustomModelV1) {
+		return errCustomModelCapabilityMissing
+	}
+	return nil
 }

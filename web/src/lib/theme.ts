@@ -116,6 +116,7 @@ export const DEFAULT_APPEARANCE_MODE: AppearanceMode = "dark";
 export const DEFAULT_LIGHT_THEME: Theme = "hall";
 export const DEFAULT_DARK_THEME: Theme = "ember";
 export const DEFAULT_TYPEFACE: Typeface = "system";
+export const DEFAULT_SIDEBAR_MOTION = true;
 
 // AppearanceInput is the raw nullable per-field shape both resolveAppearance
 // arguments take: user overrides and instance defaults are each a bag of
@@ -165,9 +166,10 @@ export function resolveAppearance(
 // appearance, refresh the pre-paint cache, and keep the live system-mode
 // listener in one place. Supersedes the legacy applyTheme: it stamps BOTH
 // data-theme (the painted polarity's theme) and data-font (the typeface), caches
-// the whole appearance under APPEARANCE_STORAGE_KEY for the pre-paint script, and
-// arms/tears down a single matchMedia listener so "system" mode re-themes live
-// when the OS colour scheme flips.
+// the whole appearance (including sidebarMotion, which drives data-motion) under
+// APPEARANCE_STORAGE_KEY for the pre-paint script, and arms/tears down a single
+// matchMedia listener so "system" mode re-themes live when the OS colour scheme
+// flips.
 // ---------------------------------------------------------------------------
 
 // APPEARANCE_STORAGE_KEY is the pre-paint cache slot the external
@@ -198,6 +200,7 @@ export function applyAppearance(a: {
   light: string;
   dark: string;
   typeface: string;
+  sidebarMotion: boolean;
 }): void {
   // Narrow defensively: cached / wire data may be stale or tampered, so every
   // field falls back to its compiled default rather than stamping a bogus value.
@@ -210,11 +213,15 @@ export function applyAppearance(a: {
     mode === "system" ? (prefersDark() ? "dark" : "light") : mode;
   document.documentElement.dataset.theme = polarity === "dark" ? dark : light;
   document.documentElement.dataset.font = typeface;
+  // Preserve a resolved choice, including false; older or malformed payloads use
+  // the compiled default until the server supplies an authoritative value.
+  const sidebarMotion = typeof a.sidebarMotion === "boolean" ? a.sidebarMotion : DEFAULT_SIDEBAR_MOTION;
+  document.documentElement.dataset.motion = sidebarMotion ? "on" : "off";
 
   try {
     localStorage.setItem(
       APPEARANCE_STORAGE_KEY,
-      JSON.stringify({ mode, light, dark, typeface }),
+      JSON.stringify({ mode, light, dark, typeface, sidebarMotion }),
     );
   } catch {
     // Storage unavailable (private mode / disabled): theming still works; only

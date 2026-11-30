@@ -1,15 +1,16 @@
-import { isAccountingStatus, isProgressNote, isSummaryUsage } from "../lib/accountingStatus";
+import { isAccountingStatus, isProgressNote, isSummaryUsage, isUsageCheckpoint } from "../lib/accountingStatus";
 import { activityStatusLine } from "../lib/checkActivity";
 import { PlanCrossCheckEvent } from "./PlanCrossCheck";
 import type { PlanCrossCheckSummary } from "../lib/apiTypes";
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import type { RunMessage } from "../lib/api";
 import type { PhaseUsage } from "../lib/runUsage";
-import { feedWindowLabel, parseFeedInstant, usageLimitLabel } from "../lib/limitWait";
+import { feedWindowLabel, PROVIDER_GATEWAY_LIMIT, parseFeedInstant, usageLimitLabel } from "../lib/limitWait";
 import { formatTokens, formatCost } from "../lib/formatTokens";
 import { useNow } from "../lib/useNow";
 import { Markdown } from "./Markdown";
 import { cx } from "./ui";
+import { stripUnsafeChars } from "../lib/safeText";
 import {
   BotIcon,
   CircleIcon,
@@ -23,12 +24,14 @@ import { parseAnswerPayload, parseQuestionsForDisplay } from "../lib/runQuestion
 import { FindingCard } from "./FindingCard";
 import { PlanMissingCard } from "./PlanMissingCard";
 import { parseDraftPlanCapture } from "./DraftPlanCapture";
+import { CREDENTIAL_SWITCH_UNCERTAIN_TEXT, describeCredentialSwitch } from "../lib/credentialSwitchFeed";
 
 // Terse, per-kind rendering of a run's event stream — one readable line per
 // event instead of a JSON dump. Kinds come from agent/src/sdk-messages.ts (the
 // SDK mapping) plus the runner's own worker emissions:
 //   text | thinking | tool_use | tool_result | status | error | plan
 //   | limit_wait | limit_hit (PRD #35)
+//   | credential_switch | credential_switch_uncertain (PRD #1247 M9, issue #4201)
 // Anything else falls through to a muted unknown-kind line (RunMessage.kind is a
 // free string; the raw frame is always available in the worker's debug log).
 //
@@ -1011,7 +1014,9 @@ function LimitRow({
   payload?: Record<string, unknown>;
   parked?: boolean;
 }) {
-  const window = feedWindowLabel(payload?.["rate_limit_type"]);
+  // PRD #4320: a provider gateway-limit park is not a subscription window; its row names the gateway.
+  const gateway = payload?.["rate_limit_type"] === PROVIDER_GATEWAY_LIMIT;
+  const window = gateway ? null : feedWindowLabel(payload?.["rate_limit_type"]);
   const resetsAt = parseFeedInstant(payload?.["resets_at"]);
   const detail = [
     window,
@@ -1042,9 +1047,13 @@ function LimitRow({
           be accurate — but judge-runner.ts reports the same structured facts on its
           own failure path and gaining a feed line there is a one-line change. The
           outcome is true for every emitter; the cause is true for the current one. */}
-      {parked
-        ? `${usageLimitLabel(harness)} reached — paused until it resets`
-        : `${usageLimitLabel(harness)} reached — the run failed here`}
+      {gateway
+        ? parked
+          ? "Provider gateway rate limit reached — paused, retrying or waiting for you to resume"
+          : "Provider gateway rate limit reached — the run failed here"
+        : parked
+          ? `${usageLimitLabel(harness)} reached — paused until it resets`
+          : `${usageLimitLabel(harness)} reached — the run failed here`}
       {detail && <span className="font-normal opacity-90">({detail})</span>}
     </div>
   );
@@ -1072,7 +1081,7 @@ export const RunEventRow = memo(function RunEventRow({
   phaseUsage?: PhaseUsage;
   onFindingMutation?: () => void;
 }) {
-  if (isAccountingStatus(msg) || isProgressNote(msg) || isSummaryUsage(msg)) return null;
+  if (isAccountingStatus(msg) || isProgressNote(msg) || isSummaryUsage(msg) || isUsageCheckpoint(msg)) return null;
   const rec = asRecord(msg.payload);
   switch (msg.kind) {
     case "text": {
@@ -1301,6 +1310,38 @@ export const RunEventRow = memo(function RunEventRow({
         />
       );
     }
+    // Issue #3250: a run parked because its chosen model or effort cannot run on its harness.
+    // Every payload string is worker/server-authored: React text only, length-capped.
+    case "run_override_unavailable": {
+      const setting = asString(rec?.["setting"]);
+      const value = asString(rec?.["value"]);
+      const harnessName = asString(rec?.["harness"]);
+      if (!setting && !value && !harnessName) return <UnrenderableRow kind={msg.kind} rec={rec} />;
+      return (
+        <div className="rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-sm" data-testid="run-override-unavailable">
+          <div className="text-xs font-semibold text-warn">Model choice unavailable</div>
+          <p className="text-xs text-muted">
+            {setting ? truncate(stripUnsafeChars(setting), 48) : "setting"}
+            {value ? ` "${truncate(stripUnsafeChars(value), 120)}"` : ""} cannot run on
+            {harnessName ? ` the ${truncate(stripUnsafeChars(harnessName), 48)} harness` : " this harness"}.
+          </p>
+        </div>
+      );
+    }
+    // PRD #1247 M9 / issue #4201: the server's token-switch record. An in-place switch
+    // (ordinal >= 1) kept the run's worker and working directory; one without an ordinal is
+    // a claim-time switch. The status-style MetaLine is the same escaped React-text sink
+    // `status` uses; the label is sanitized in describeCredentialSwitch.
+    case "credential_switch":
+      return <MetaLine text={describeCredentialSwitch(msg.payload)} />;
+    // Issue #4201: the switch outcome could not be established, so the run parked as a
+    // plain owner pause. Warn-toned like a limit park; fixed copy, nothing interpolated.
+    case "credential_switch_uncertain":
+      return (
+        <div className="rounded-md border border-warn/40 bg-warn/10 px-2 py-1 text-xs text-warn" data-testid="credential-switch-uncertain">
+          {CREDENTIAL_SWITCH_UNCERTAIN_TEXT}
+        </div>
+      );
     default:
       return <UnrenderableRow kind={msg.kind} rec={rec} />;
   }

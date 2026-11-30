@@ -7,6 +7,7 @@ import type { OutgoingMessage, StateAck, PlanCrossCheckReconciliation } from "./
 import type { PayloadRedactor, TextRedactor } from "./redact.js";
 import { clampUtf8Bytes } from "./decisions-memo.js";
 import { emptyCounts, countsTotal, sanitizePayload, sanitizeText } from "./sanitize.js";
+import { oldCumulativeFromModelUsage } from "./old-cumulative.js";
 import { UsageRecorder } from "./usage-recorder.js";
 import { errMessage, sleep } from "./util.js";
 
@@ -136,6 +137,13 @@ interface Buffered {
    * A rejected tombstone is the one true drop, and it trips the breaker.
    */
   tombstoned?: boolean;
+  /**
+   * Issue #4842: a worker-internal "optional" frame (a Codex usage checkpoint). Its delivery failure
+   * never trips, spills or tombstones, and never starts the required failure clock. Never on the
+   * wire or in the outbox (those carry `msg` only). {@link tombstone} rebuilds the item without it,
+   * so a replacement marker is ordinary required traffic.
+   */
+  optional?: true;
 }
 
 /** What one message costs on the wire, measured the way client.ts sends it. */
@@ -191,6 +199,8 @@ function tombstone(item: Buffered, event: TombstoneEvent, reason: string, redact
   if (item.msg.agent !== undefined) msg.agent = item.msg.agent;
   if (item.msg.agent_instance !== undefined) msg.agent_instance = item.msg.agent_instance;
   if (item.msg.agent_label !== undefined) msg.agent_label = item.msg.agent_label;
+  // The marker takes the original's seq, so it stays in the original's credential epoch.
+  if (item.msg.credential_epoch_ordinal !== undefined) msg.credential_epoch_ordinal = item.msg.credential_epoch_ordinal;
   return { msg, bytes: messageBytes(msg), tombstoned: true };
 }
 
@@ -202,6 +212,10 @@ export interface PermanentFailureInfo {
 }
 
 export interface MessageBatcherOptions {
+  /** Issue #4201: whether `credential_switch_apply_v1` is negotiated with the api. Read at each emit;
+   *  a frame's `credentialEpochOrdinal` reaches the wire only while this answers true AND the ordinal
+   *  is above 0, so an older api never receives the field. Absent ⇒ never stamped. */
+  credentialEpochsNegotiated?: () => boolean;
   /**
    * Called ONCE when the breaker trips. It must not travel through the batcher:
    * `concat` is order-preserving, so an emitted explanation queues behind the
@@ -311,11 +325,47 @@ export interface CandidateTransportReservation {
   cancel(): void;
 }
 
+/** Why a credential-switch hold could not be prepared. */
+export interface CredentialSwitchHoldPreparation {
+  prepared: boolean;
+  reason?: "cancelled" | "spilled" | "outbox_undrained" | "unflushed" | "usage_unconfirmed" | "unavailable" | "overflow";
+}
+
+/** Issue #4201: a counted-once hold on sequence assignment around an in-place credential switch.
+ *  Modelled on {@link CandidateTransportReservation}, but it leaves the already-numbered buffer to
+ *  flush normally: only NEW emits are held, unnumbered, until the apply's server seq is known. */
+export interface CredentialSwitchHold {
+  /** Flush what is already numbered and prove the transport is empty. Safe to repeat after a
+   *  retryable failure; the hold stays open until released or cancelled. */
+  prepare(deadlineMs?: number, signal?: AbortSignal): Promise<CredentialSwitchHoldPreparation>;
+  /** After a successful apply: number the held frames from `messageSeq` + 1 (the server's apply
+   *  frame already owns `messageSeq`). False, with the hold still open, when refused. */
+  release(opts: { messageSeq: number }): boolean;
+  /** Nothing was applied: number the held frames from the current tail and resume. */
+  cancel(): void;
+}
+
+interface SwitchHoldState {
+  state: "open" | "prepared" | "done";
+  held: { msg: Omit<OutgoingMessage, "seq">; bytes: number; tombstoned: boolean }[];
+  bytes: number;
+}
+
 /** Cap on the seqs {@link MessageBatcher.tombstonedSeqs} remembers. */
 const MAX_TOMBSTONE_SEQS = 1024;
 
+/** Issue #4842: the largest an optional frame may be on the wire (sanitized and redacted form). A
+ *  larger one is dropped at emit() without consuming a seq. Small enough that the companion rule's
+ *  extra bytes stay far under the server's 1 MiB cap. */
+export const OPTIONAL_MAX_BYTES = 4 * 1024;
+
+/** Widest signed-32-bit seq, used as the placeholder when measuring an optional frame before it is numbered. */
+const PLACEHOLDER_SEQ = 0x7fffffff;
+
 export class MessageBatcher {
   private reservation: TransportReservation | undefined;
+  private switchHold: SwitchHoldState | undefined;
+  private readonly credentialEpochsNegotiated: () => boolean;
   private buffer: Buffered[] = [];
   /** Consecutive FAILED flushes; drives the backoff delay and resets on any 2xx. */
   private consecutiveFailures = 0;
@@ -330,6 +380,8 @@ export class MessageBatcher {
    *  Entered after `transientTripMs` of unbroken transient failures (instead of
    *  tripping); left only by {@link rearm} once the outbox has drained. */
   private spilled = false;
+  /** Issue #4842: sticky; set when the batcher first spills, never cleared by rearm. */
+  private everSpilled = false;
   /** PRD #1391 M2: the [first,last] seq range of messages the spill buffer cap has
    *  dropped and not yet written as a range record. The next spill flush writes ONE
    *  durable range record covering it; {@link rearm} materialises any remainder as
@@ -349,6 +401,18 @@ export class MessageBatcher {
   private seq: number;
   private readonly tombstoned = new Set<number>();
   private tombstoneOverflow = false;
+  /** Issue #4842: seqs of optional frames replaced by a marker. Kept apart from {@link tombstoned}
+   *  so a checkpoint's replacement never reads as lost required content (tombstonedSeqs() consumers). */
+  private readonly optionalTombstoned = new Set<number>();
+  private optionalTombstoneOverflow = false;
+  /** Issue #4842: consecutive failures of POSTs that carried only optional frames. Drives backoff
+   *  only (see nextDelayMs); never the breaker or the spill clock. */
+  private optionalFailures = 0;
+  /** Issue #4842: highest seq such that every seq up to it was acknowledged over the network. Starts
+   *  at the claim's last_seq; advances only on a successful network post that is contiguous with it. */
+  private delivered: number;
+  /** Issue #4842: the batch of the network POST currently in flight (or being failure-handled). */
+  private postingBatch: Buffered[] | undefined;
   /** Seqs written to the outbox (bounded like {@link tombstoned}). Never cleared: a retired
    *  segment does not prove the original payload arrived, since replay may tombstone it. */
   private readonly journalOnly = new Set<number>();
@@ -389,14 +453,37 @@ export class MessageBatcher {
     opts: MessageBatcherOptions = {},
   ) {
     this.seq = lastSeq;
+    this.delivered = lastSeq;
     this.redact = redact ?? ((p) => p);
     this.redactText = redactText ?? ((s) => s);
     this.permanentFailureHandler = opts.onPermanentFailure;
+    this.credentialEpochsNegotiated = opts.credentialEpochsNegotiated ?? (() => false);
     this.outbox = opts.outbox;
     this.generation = opts.generation ?? 0;
     this.transientTripMs = opts.transientTripMs ?? TRANSIENT_TRIP_MS;
     this.spillBufferBytes = opts.spillBufferBytes ?? 2 * 1024 * 1024;
-    this.usage = new UsageRecorder({ client, runId, claimGeneration: this.generation, log });
+    this.usage = new UsageRecorder({ client, runId, claimGeneration: this.generation, log, redactText: this.redactText });
+  }
+
+  /** The newest session-cumulative `modelUsage` reading as an old_cumulative map (see
+   *  oldCumulativeFromModelUsage); undefined before any such result frame and after a fresh session. */
+  private sessionCumulative: Record<string, number> | undefined;
+
+  /** The last known cumulative reading of the current session, for the in-place credential switch's
+   *  apply. Informational only. */
+  lastSessionCumulative(): Record<string, number> | undefined {
+    return this.sessionCumulative === undefined ? undefined : { ...this.sessionCumulative };
+  }
+
+  private captureSessionCumulative(msg: EmittedMessage): void {
+    const p = msg.payload;
+    if (p["event"] === "init" && p["fresh_session"] === true) {
+      // A new session starts a new cumulative count.
+      this.sessionCumulative = undefined;
+    } else if (p["event"] === "result" && p["usage_basis"] === "session_cumulative" &&
+        (msg.kind === "status" || msg.kind === "error")) {
+      this.sessionCumulative = oldCumulativeFromModelUsage(p["modelUsage"], this.log);
+    }
   }
 
   emit(msg: EmittedMessage): void {
@@ -417,7 +504,37 @@ export class MessageBatcher {
       });
       return;
     }
-    if (!this.reservation) this.seq += 1;
+    // Issue #4842: an over-size optional frame is dropped BEFORE a seq is consumed, so the stream
+    // stays gapless. Measured in its sanitized, redacted wire form with the widest placeholder seq.
+    if (msg.optional === true) {
+      const wireBytes = this.optionalWireBytes(msg);
+      if (wireBytes > OPTIONAL_MAX_BYTES) {
+        this.log.warn("optional run message too large; dropped without a seq", {
+          run_id: this.runId,
+          kind: msg.kind,
+          agent: msg.agent,
+          bytes: wireBytes,
+          optional_max_bytes: OPTIONAL_MAX_BYTES,
+        });
+        return;
+      }
+      // At most one optional item is ever outstanding (buffered or in flight), and none while the
+      // batcher is spilled or tripped: a dropped optional consumes no seq, so the stream stays gapless
+      // and the optional class cannot grow the buffer past the spill cap during an outage. Not
+      // gated on reservation/switchHold: held frames lose the optional flag and travel as required.
+      if (this.tripped || this.spilled || this.optionalOutstanding()) {
+        this.log.warn("optional run message dropped without a seq; another optional is outstanding or the batcher cannot take it", {
+          run_id: this.runId,
+          kind: msg.kind,
+          agent: msg.agent,
+          tripped: this.tripped,
+          spilled: this.spilled,
+        });
+        return;
+      }
+    }
+    this.captureSessionCumulative(msg);
+    if (!this.reservation && !this.switchHold) this.seq += 1;
     // SANITIZE BEFORE REDACT, and the order is a security property, not a style
     // choice. The redactors are exact-substring matchers (`redact.ts`), so a secret
     // carrying an embedded NUL does not match and survives redaction — and
@@ -445,6 +562,8 @@ export class MessageBatcher {
       out.payload["plan_md"] = clampUtf8Bytes(full, 32_768);
       out.payload["truncated"] = out.payload["plan_md"] !== full;
     }
+    if (msg.credentialEpochOrdinal !== undefined && msg.credentialEpochOrdinal > 0 &&
+        this.credentialEpochsNegotiated()) out.credential_epoch_ordinal = msg.credentialEpochOrdinal;
     if (msg.agent !== undefined) out.agent = this.redactText(sanitizeText(msg.agent, counts));
     // PRD #99: copied the same way as `agent` — present only when the frame had
     // them, so the API's pgText("") maps absence to SQL NULL rather than "".
@@ -473,7 +592,9 @@ export class MessageBatcher {
     // the size survives the re-buffer on failure. A message above the HARD cap can
     // never be delivered at any batch size, so it is tombstoned right here — which
     // deletes the unsplittable-oversize case from the flush state machine entirely.
-    let item: Buffered = { msg: out, bytes: messageBytes(out) };
+    // A frame held under a reservation or a credential-switch hold loses its optional flag (held
+    // frames carry no per-item flag): it is treated as required traffic, the conservative direction.
+    let item: Buffered = { msg: out, bytes: messageBytes(out), ...(msg.optional === true ? { optional: true as const } : {}) };
     if (item.bytes > MAX_MESSAGE_BYTES) {
       this.log.warn("run message too large for the api to accept; replaced with a marker", {
         run_id: this.runId,
@@ -483,7 +604,8 @@ export class MessageBatcher {
         max_message_bytes: MAX_MESSAGE_BYTES,
       });
       item = tombstone(item, "message_truncated", "the api cannot accept a message this large", this.redactText);
-      this.recordTombstone(out.seq);
+      // A held frame has no seq yet; releaseSwitchHold records its tombstone once it is numbered.
+      if (!this.switchHold) this.recordTombstone(out.seq);
     }
     // Every outgoing run message passes through here — the single chokepoint for
     // dumping raw frames to the operator's `docker logs` at debug level (PRD #11
@@ -507,6 +629,15 @@ export class MessageBatcher {
       r.bytes += bytes;
       return;
     }
+    if (this.switchHold) {
+      const h = this.switchHold;
+      const bytes = item.bytes + 10; // room for the eventual signed32-bit seq
+      if (h.bytes + bytes > this.spillBufferBytes) throw new Error("credential switch hold refused an event");
+      const { seq: _seq, ...held } = item.msg;
+      h.held.push({ msg: held, bytes, tombstoned: item.tombstoned === true });
+      h.bytes += bytes;
+      return;
+    }
     // PRD #1391 M2: while SPILLED, cap the in-memory buffer. A message that would push
     // it over the cap is DROPPED and folded into a pending range record the next spill
     // flush writes durably (never a per-frame sync, never unbounded memory). The first
@@ -527,7 +658,40 @@ export class MessageBatcher {
       return;
     }
     this.buffer.push(item);
+    if (item.optional !== true) {
+      // Issue #4842: a required emission ends the optional backoff and replaces an armed
+      // optional-only backoff timer with the normal cadence (a required frame must not wait out a
+      // checkpoint's backoff). A required backoff (consecutiveFailures) stays.
+      if (this.optionalFailures > 0 && this.consecutiveFailures === 0 && this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.optionalFailures = 0;
+    }
     this.scheduleFlush();
+  }
+
+  /** Issue #4842: whether an optional item is still undelivered, buffered or in the POST in flight. */
+  private optionalOutstanding(): boolean {
+    return this.buffer.some((b) => b.optional === true) ||
+      (this.postingBatch?.some((b) => b.optional === true) ?? false);
+  }
+
+  /** Issue #4842: the wire size of an optional frame, measured the way emit() builds it but with a
+   *  placeholder seq and without consuming one. */
+  private optionalWireBytes(msg: EmittedMessage): number {
+    const counts = emptyCounts();
+    const probe: OutgoingMessage = {
+      seq: PLACEHOLDER_SEQ,
+      kind: this.redactText(sanitizeText(msg.kind, counts)) as OutgoingMessage["kind"],
+      payload: this.redact(sanitizePayload(msg.payload, counts)),
+    };
+    if (msg.credentialEpochOrdinal !== undefined && msg.credentialEpochOrdinal > 0 &&
+        this.credentialEpochsNegotiated()) probe.credential_epoch_ordinal = msg.credentialEpochOrdinal;
+    if (msg.agent !== undefined) probe.agent = this.redactText(sanitizeText(msg.agent, counts));
+    if (msg.agentInstance !== undefined) probe.agent_instance = this.redactText(sanitizeText(msg.agentInstance, counts));
+    if (msg.agentLabel !== undefined) probe.agent_label = this.redactText(sanitizeText(msg.agentLabel, counts));
+    return messageBytes(probe);
   }
 
   /** Sum of the buffered messages' wire bytes (the spill-buffer-cap accounting). */
@@ -561,7 +725,7 @@ export class MessageBatcher {
    * ACK ends the attempt and retains the reservation and original replay.
    */
   reserveCandidateTransport(): CandidateTransportReservation {
-    if (this.reservation || this.closed || this.tripped ||
+    if (this.reservation || this.switchHold || this.closed || this.tripped ||
       !Number.isSafeInteger(this.generation) || this.generation <= 0 ||
       !Number.isInteger(this.seq) || this.seq < 0 || this.seq > 0x7fffffff)
       throw new Error("candidate transport cannot be reserved");
@@ -609,6 +773,91 @@ export class MessageBatcher {
     };
   }
 
+  /** Issue #4201: stop numbering new frames until an in-place credential switch resolves. Refused
+   *  (throws) when a candidate reservation or another hold exists, or the batcher is closed or
+   *  tripped. New emits are buffered unnumbered under the reservation byte cap (an emit past it
+   *  throws, as a reservation's does). */
+  holdForCredentialSwitch(): CredentialSwitchHold {
+    if (this.reservation || this.switchHold || this.closed || this.tripped ||
+        !Number.isInteger(this.seq) || this.seq < 0 || this.seq > 0x7fffffff)
+      throw new Error("credential switch hold cannot be taken");
+    const h: SwitchHoldState = { state: "open", held: [], bytes: 0 };
+    this.switchHold = h;
+    const live = (): boolean => this.switchHold === h && h.state !== "done";
+    return {
+      prepare: async (deadlineMs = 3000, signal) => {
+        if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0)
+          throw new RangeError("credential switch deadline must be a nonnegative safe integer");
+        if (!live()) return { prepared: false, reason: "cancelled" };
+        const expiry = AbortSignal.any([AbortSignal.timeout(Math.max(0, Math.min(deadlineMs, 30_000))),
+          ...(signal ? [signal] : [])]);
+        const refusal = await this.proveSwitchTransport(deadlineMs, expiry, live);
+        if (refusal) return { prepared: false, reason: refusal };
+        h.state = "prepared";
+        return { prepared: true };
+      },
+      release: ({ messageSeq }) => {
+        if (!live() || h.state !== "prepared" || this.closed || this.tripped ||
+            this.reservation || this.buffer.length !== 0 || this.pendingRangeFirst !== undefined ||
+            !Number.isSafeInteger(messageSeq) || messageSeq < this.seq || messageSeq > 0x7fffffff ||
+            messageSeq + h.held.length > 0x7fffffff) return false;
+        // The server's apply frame owns the seqs up to messageSeq; everything before the hold was
+        // proven delivered by prepare(), so delivery is contiguous across it.
+        if (this.delivered === this.seq) this.delivered = messageSeq;
+        this.seq = messageSeq;
+        this.endSwitchHold(h);
+        return true;
+      },
+      cancel: () => { if (live()) this.endSwitchHold(h); },
+    };
+  }
+
+  /** Number the held frames from the current tail, hand them to the buffer and end the hold. */
+  private endSwitchHold(h: SwitchHoldState): void {
+    for (const item of h.held) {
+      const msg: OutgoingMessage = { ...item.msg, seq: ++this.seq };
+      if (item.tombstoned) this.recordTombstone(msg.seq);
+      this.buffer.push({ msg, bytes: messageBytes(msg), ...(item.tombstoned ? { tombstoned: true } : {}) });
+    }
+    h.held = [];
+    h.state = "done";
+    if (this.switchHold === h) this.switchHold = undefined;
+    if (this.buffer.length) this.scheduleFlush();
+  }
+
+  /** The refusal reason, or undefined when everything numbered so far is delivered and the outbox
+   *  and usage tail are empty. Flush attempts that make no progress are bounded. */
+  private async proveSwitchTransport(
+    deadlineMs: number, expiry: AbortSignal, live: () => boolean,
+  ): Promise<CredentialSwitchHoldPreparation["reason"] | undefined> {
+    const unavailable = (): boolean => expiry.aborted || !live() || this.closed || this.tripped ||
+      this.reservation !== undefined || this.outbox?.isDisabled() === true;
+    try {
+      await this.inFlight;
+      if (unavailable()) return live() ? "unavailable" : "cancelled";
+      if (this.spilled) return "spilled";
+      if (!await this.usage.drainConfirmed(Math.min(deadlineMs, 3000), expiry)) return "usage_unconfirmed";
+      let failed = 0;
+      while (this.buffer.length > 0 || this.pendingRangeFirst !== undefined) {
+        if (unavailable()) return live() ? "unavailable" : "cancelled";
+        if (this.spilled) return "spilled";
+        const before = this.buffer.length + this.pendingRangeWidth();
+        await this.flushMessages(expiry);
+        await this.inFlight;
+        if (this.buffer.length + this.pendingRangeWidth() < before) continue;
+        if (++failed >= CLOSE_MAX_FAILED_ATTEMPTS) return "unflushed";
+      }
+      if (unavailable()) return live() ? "unavailable" : "cancelled";
+      if (this.spilled) return "spilled";
+      if (this.outbox?.hasUndrainedMessages(this.runId)) return "outbox_undrained";
+      if (!await this.usage.drainConfirmed(Math.min(deadlineMs, 3000), expiry)) return "usage_unconfirmed";
+      if (unavailable()) return live() ? "unavailable" : "cancelled";
+      return undefined;
+    } catch {
+      return "unavailable";
+    }
+  }
+
   private releaseReservation(r: TransportReservation, p: PlanCrossCheckReconciliation): boolean {
     const tail = p.leadLastSeq;
     if (this.reservation !== r || r.state !== "prepared" || this.closed || this.tripped ||
@@ -619,6 +868,7 @@ export class MessageBatcher {
         p.claimGeneration !== this.generation || !Number.isSafeInteger(p.claimGeneration) || p.claimGeneration <= 0 ||
         p.planCrossCheckSettled !== true || !Number.isInteger(tail) ||
         tail < r.tail || tail > 0x7fffffff || tail + r.held.length > 0x7fffffff) return false;
+    if (this.delivered === this.seq) this.delivered = tail; // the server's frames own the gap
     this.seq = tail;
     for (const item of r.held) {
       const msg = { ...item.msg, seq: ++this.seq };
@@ -688,6 +938,7 @@ export class MessageBatcher {
         try {
           await this.client.postMessages(this.runId, batch.map((b) => b.msg), this.generation, expiry);
           r.replay = undefined;
+          this.noteDelivered(batch.map((b) => b.msg));
         } catch (err) {
           r.replay = batch;
           this.buffer = batch.concat(this.buffer);
@@ -735,6 +986,60 @@ export class MessageBatcher {
     return lowest;
   }
 
+  /** Issue #4842: highest seq through which every seq was acknowledged over the NETWORK, starting at
+   *  the claim's `last_seq`. Advances on each successful network post (normal, bisect sub-batch,
+   *  replacement marker, pending-range chunk) that is contiguous with it; never on outbox journaling.
+   *  After a spill the journaled seqs are never acknowledged here, so it stops short of them for the
+   *  rest of the flight. Read-only. */
+  deliveredThroughSeq(): number {
+    return this.delivered;
+  }
+
+  /** Issue #4842: lowest not-yet-delivered NON-optional seq across the in-flight batch, the buffer and
+   *  the pending dropped-range (journaled seqs count as handed off, as in {@link undeliveredFromSeq}),
+   *  or undefined. A replacement marker and a range tombstone are required traffic, so they count. */
+  undeliveredRequiredFromSeq(): number | undefined {
+    let lowest = this.pendingRangeFirst;
+    for (const list of [this.postingBatch ?? [], this.buffer]) {
+      for (const b of list) {
+        if (b.optional === true) continue;
+        if (lowest === undefined || b.msg.seq < lowest) lowest = b.msg.seq;
+      }
+    }
+    return lowest;
+  }
+
+  /** Issue #4842: seqs of optional frames that were replaced by a marker. Bounded like
+   *  {@link tombstonedSeqs} and entirely separate from it. Read-only. */
+  optionalTombstonedSeqs(): { seqs: ReadonlySet<number>; overflow: boolean } {
+    return { seqs: this.optionalTombstoned, overflow: this.optionalTombstoneOverflow };
+  }
+
+  private recordOptionalTombstone(seq: number): void {
+    if (this.optionalTombstoned.has(seq)) return;
+    if (this.optionalTombstoned.size >= MAX_TOMBSTONE_SEQS) {
+      this.optionalTombstoneOverflow = true;
+      return;
+    }
+    this.optionalTombstoned.add(seq);
+  }
+
+  /** Record a replaced item in the set its class belongs to: an optional original goes to the
+   *  optional set, never to {@link tombstoned}. */
+  private recordReplacement(item: Buffered): void {
+    if (item.optional === true) this.recordOptionalTombstone(item.msg.seq);
+    else this.recordTombstone(item.msg.seq);
+  }
+
+  /** Advance {@link deliveredThroughSeq} for an acknowledged network post of `msgs`, only when it is
+   *  contiguous with (or overlaps) what is already delivered. */
+  private noteDelivered(msgs: readonly { seq: number }[]): void {
+    if (msgs.length === 0) return;
+    const first = msgs[0]!.seq;
+    const last = msgs[msgs.length - 1]!.seq;
+    if (first <= this.delivered + 1 && last > this.delivered) this.delivered = last;
+  }
+
   /** Seqs whose content was replaced by a tombstone (emit-time oversize, a single message the api
    *  rejected as too large (413), a permanently rejected single message, a bisected poison). Bounded: past {@link MAX_TOMBSTONE_SEQS} entries the set
    *  stops growing and `overflow` is set. Read-only. */
@@ -776,6 +1081,11 @@ export class MessageBatcher {
    *  #1391 M2). Observability for the drainer/tests; the flush target follows it. */
   isSpilled(): boolean {
     return this.spilled;
+  }
+
+  /** Issue #4842: whether the batcher has EVER spilled this flight (sticky across {@link rearm}). */
+  hasEverSpilled(): boolean {
+    return this.everSpilled;
   }
 
   /** Buffered-item count. Observability for the drainer/tests (mirrors {@link isSpilled}). */
@@ -877,10 +1187,15 @@ export class MessageBatcher {
    * measured on the unfixed batcher, 62 posts in 400ms with a flat 6.49ms gap.
    */
   private nextDelayMs(): number {
-    if (this.consecutiveFailures === 0) return this.batchMs;
-    const backoff = Math.min(this.batchMs * 2 ** this.consecutiveFailures, MAX_BACKOFF_MS);
+    // Issue #4842: optional-only failures back off like required ones but are counted apart.
+    const failures = Math.max(this.consecutiveFailures, this.optionalFailures);
+    if (failures === 0) return this.batchMs;
+    const backoff = Math.min(this.batchMs * 2 ** failures, MAX_BACKOFF_MS);
     const jitter = backoff * BACKOFF_JITTER * (Math.random() * 2 - 1);
-    return Math.max(0, Math.round(backoff + jitter));
+    const delay = Math.max(0, Math.round(backoff + jitter));
+    // Issue #4842: an optional-driven backoff never exceeds the cap even with jitter; the required
+    // path keeps its existing (jittered past the cap) behaviour.
+    return this.optionalFailures > this.consecutiveFailures ? Math.min(delay, MAX_BACKOFF_MS) : delay;
   }
 
   private scheduleFlush(): void {
@@ -907,16 +1222,22 @@ export class MessageBatcher {
    * gap path, and concurrency would break the single-flight `inFlight` invariant
    * `close()` depends on.
    */
-  private takePrefix(): Buffered[] {
+  private takePrefix(allowCompanion = false): Buffered[] {
     // A 413 means the local byte accounting under-counted, so the next prefix is
     // additionally capped by message COUNT until something lands.
-    const limit = this.splitLimit ?? this.buffer.length;
+    // Issue #4842 companion rule (network flush only): an optional head always travels with the
+    // required frame behind it, exempt from the soft byte target (bounded by OPTIONAL_MAX_BYTES +
+    // MAX_MESSAGE_BYTES, under the server cap) and from splitLimit when that is undefined or >= 2, so a
+    // large required frame can never be starved behind a held checkpoint.
+    const companion = allowCompanion && this.buffer.length >= 2 && this.buffer[0]!.optional === true &&
+      this.buffer[1]!.optional !== true && (this.splitLimit === undefined || this.splitLimit >= 2);
+    const limit = companion ? Math.max(this.splitLimit ?? this.buffer.length, 2) : (this.splitLimit ?? this.buffer.length);
     let total = FRAMING_BYTES;
     let n = 0;
     for (const item of this.buffer) {
       if (n >= limit) break;
       const next = total + item.bytes + 1; // +1 for the separating comma
-      if (n > 0 && next > MAX_BATCH_BYTES) break;
+      if (n > 0 && next > MAX_BATCH_BYTES && !(companion && n < 2)) break;
       total = next;
       n += 1;
     }
@@ -941,6 +1262,15 @@ export class MessageBatcher {
    * One explicit flush attempt follows the join; failure leaves replay for the existing scheduler.
    */
   async flushOwned(signal: AbortSignal): Promise<boolean> {
+    return this.flushOwnedBoundary(signal, true);
+  }
+
+  /** Join and acknowledge canonical messages independently of estimated usage tail. */
+  async flushOwnedMessages(signal: AbortSignal): Promise<boolean> {
+    return this.flushOwnedBoundary(signal, false);
+  }
+
+  private async flushOwnedBoundary(signal: AbortSignal, drainUsage: boolean): Promise<boolean> {
     const abortOwned = (): void => this.inFlightAbort?.abort(signal.reason);
     signal.addEventListener("abort", abortOwned, { once: true });
     try {
@@ -948,7 +1278,7 @@ export class MessageBatcher {
       await this.inFlight;
       if (signal.aborted || this.reservation || this.closed || this.tripped || this.spilled ||
           this.outbox?.hasUndrainedMessages(this.runId)) return false;
-      const usageConfirmed = await this.usage.drainConfirmed(undefined, signal);
+      const usageConfirmed = !drainUsage || await this.usage.drainConfirmed(undefined, signal);
       if (!usageConfirmed || signal.aborted || this.reservation || this.closed ||
           this.tripped || this.spilled) return false;
       await this.flushMessages(signal);
@@ -1078,6 +1408,7 @@ export class MessageBatcher {
         );
         lo = mid; // confirmed clean by a 2xx
         progressed = true; // a sub-batch was persisted
+        this.noteDelivered(half.map((b) => b.msg));
       } catch (err) {
         const verdict = classify(err);
         const reserved = this.reservation as TransportReservation | undefined;
@@ -1085,6 +1416,30 @@ export class MessageBatcher {
           reserved.ownedAttemptFailed = true;
           reserved.replay = half;
           return { remaining: batch.slice(lo), progressed };
+        }
+        // Issue #4842: a half that carried only optional frames says nothing about the required
+        // ones. A transient or fatal verdict abandons the search with the window handed back
+        // untouched: never a trip, a tombstone or a narrowed poison window. A 413 or permanent
+        // verdict replaces the optional item in place with the same-seq marker (required traffic)
+        // before the requeue, so the required stream behind it can drain, and that replacement
+        // counts as progress like an isolated poison.
+        if (half.every((b) => b.optional === true)) {
+          // A 413 or a permanent (400/422) verdict on the optional-only half: the checkpoint itself is
+          // what the api refuses, so it is replaced in place by its same-seq marker, which lets the
+          // required frames behind it drain. Transient and fatal keep the abandon shape.
+          if (verdict === "oversize" || verdict === "permanent") {
+            const replaced = this.replaceOptionalInPlace(batch, lo, mid);
+            return { remaining: batch.slice(lo), progressed: progressed || replaced };
+          }
+          this.log.warn("bisection abandoned on an optional-only half failure; will retry", {
+            run_id: this.runId,
+            error: errMessage(err),
+          });
+          return { remaining: batch.slice(lo), progressed };
+        }
+        if (verdict === "oversize" && half[0]!.optional === true) {
+          const replaced = this.replaceOptionalInPlace(batch, lo, mid);
+          return { remaining: batch.slice(lo), progressed: progressed || replaced };
         }
         if (verdict === "fatal") {
           this.trip(`the api rejected the run's messages with ${errMessage(err)}`, batch[lo]!.msg.seq);
@@ -1127,7 +1482,7 @@ export class MessageBatcher {
     // contiguous, and post it alone.
     const poison = batch[lo]!;
     const marker = tombstone(poison, "message_dropped", "payload rejected by the api", this.redactText);
-    this.recordTombstone(poison.msg.seq);
+    this.recordReplacement(poison);
     this.log.warn("isolated a permanently-rejected message; replacing it with a tombstone", {
       run_id: this.runId,
       seq: poison.msg.seq,
@@ -1138,6 +1493,7 @@ export class MessageBatcher {
     try {
       await this.client.postMessages(this.runId, [marker.msg], this.generation, signal);
       progressed = true; // the poison was isolated and tombstoned
+      this.noteDelivered([marker.msg]);
       return { remaining: batch.slice(lo + 1), progressed };
     } catch (err) {
       const reserved = this.reservation as TransportReservation | undefined;
@@ -1155,6 +1511,31 @@ export class MessageBatcher {
       this.trip(`the api rejected even the worker's replacement marker for seq ${poison.msg.seq}`, poison.msg.seq);
       return { remaining: [], progressed };
     }
+  }
+
+  /** Issue #4842: replace every optional item of `batch[from, to)` in place with the existing
+   *  same-seq replacement marker (non-optional, so ordinary required traffic) and record its seq in
+   *  the optional set. Returns whether anything was replaced. */
+  private replaceOptionalInPlace(batch: Buffered[], from: number, to: number): boolean {
+    let replaced = false;
+    for (let i = from; i < to; i++) {
+      const item = batch[i]!;
+      if (item.optional !== true) continue;
+      this.recordOptionalTombstone(item.msg.seq);
+      batch[i] = tombstone(item, "message_dropped", "usage checkpoint replaced after the api rejected it", this.redactText);
+      this.log.warn("replaced an optional message with a marker after the api rejected its batch", {
+        run_id: this.runId,
+        seq: item.msg.seq,
+        kind: item.msg.kind,
+        bytes: item.bytes,
+      });
+      replaced = true;
+    }
+    // The marker is required traffic: post it alone so a required frame behind it can never share a
+    // POST with it (a 400 on that pair would otherwise tombstone the required frame unprobed). A
+    // successful post clears splitLimit in doFlush.
+    if (replaced) this.splitLimit = 1;
+    return replaced;
   }
 
   /**
@@ -1175,8 +1556,9 @@ export class MessageBatcher {
         // so each chunk is fully sent before the next is pulled (memory stays bounded to
         // one chunk and chunks stay ascending).
         if (this.buffer.length === 0 && this.pendingRangeFirst !== undefined) this.refillPendingRangeChunk();
-        const batch = this.takePrefix();
+        const batch = this.takePrefix(true);
         if (batch.length === 0) break;
+        this.postingBatch = batch;
         try {
           await this.client.postMessages(
             this.runId,
@@ -1186,16 +1568,23 @@ export class MessageBatcher {
           );
           // Any success clears the backoff, the failure clock and the split limit.
           this.consecutiveFailures = 0;
+          this.optionalFailures = 0;
           this.failingSince = undefined;
           this.splitLimit = undefined;
+          this.postingBatch = undefined;
+          this.noteDelivered(batch.map((b) => b.msg));
         } catch (err) {
-          if (signal?.aborted) {
-            this.buffer = batch.concat(this.buffer);
-            const reserved = this.reservation as TransportReservation | undefined;
-            if (reserved) { reserved.ownedAttemptFailed = true; reserved.replay = batch; }
-            break;
+          try {
+            if (signal?.aborted) {
+              this.buffer = batch.concat(this.buffer);
+              const reserved = this.reservation as TransportReservation | undefined;
+              if (reserved) { reserved.ownedAttemptFailed = true; reserved.replay = batch; }
+              break;
+            }
+            if (await this.handleFailure(batch, err, signal)) break;
+          } finally {
+            this.postingBatch = undefined;
           }
-          if (await this.handleFailure(batch, err, signal)) break;
         }
       }
     } finally {
@@ -1203,6 +1592,17 @@ export class MessageBatcher {
       if ((this.buffer.length > 0 || this.pendingRangeFirst !== undefined) && !this.closed && !this.tripped)
         this.scheduleFlush();
     }
+  }
+
+  /** Issue #4842: whether a just-failed optional-only batch of `n` items (already re-buffered at the
+   *  head) may be retried at once: a required frame sits right behind it and the companion rule will
+   *  carry both. At most one immediate retry per required emission holds structurally: the retry is
+   *  always a mixed [optional, required...] POST, so its failure is classified as a mixed batch and
+   *  never re-enters the optional-only arm that grants the retry. */
+  private canRetryOptionalWithRequired(n: number): boolean {
+    const next = this.buffer[n];
+    return next !== undefined && next.optional !== true &&
+      (this.splitLimit === undefined || this.splitLimit >= 2);
   }
 
   /**
@@ -1220,6 +1620,30 @@ export class MessageBatcher {
       return true;
     }
     const lastSeq = batch[0]?.msg.seq ?? this.seq;
+
+    // Issue #4842: classify by the batch that was actually POSTED, never the live buffer (a required
+    // frame emitted while this POST was held must not make an optional-only failure read as required).
+    // An optional-only failure, whatever its verdict, never trips, spills, tombstones or touches the
+    // required failure clock: the batch goes back at the head.
+    if (batch.length > 0 && batch.every((b) => b.optional === true)) {
+      this.buffer = batch.concat(this.buffer);
+      if (this.canRetryOptionalWithRequired(batch.length)) {
+        // A required frame arrived behind the held checkpoint: one immediate retry, as one
+        // [checkpoint, required...] POST (companion rule).
+        this.log.warn("optional message post failed; retrying at once with the required frame behind it", {
+          run_id: this.runId,
+          error: errMessage(err),
+        });
+        return false;
+      }
+      this.optionalFailures += 1;
+      this.log.warn("optional message post failed; holding it with backoff", {
+        run_id: this.runId,
+        optional_failures: this.optionalFailures,
+        error: errMessage(err),
+      });
+      return true;
+    }
 
     // A rejected TOMBSTONE is the one true drop. The marker is worker-minted ASCII
     // a few hundred bytes long, so if the api refuses even that, the problem is not
@@ -1245,7 +1669,11 @@ export class MessageBatcher {
         // it would read as "the same batch failed N times" and trip the breaker on
         // a perfectly healthy run — Decision 4's failure mode arriving through the
         // 413 door.
-        this.splitLimit = Math.max(1, Math.floor(batch.length / 2));
+        // Issue #4842: a mixed batch (an optional checkpoint plus required frames) is replaced FIRST:
+        // the checkpoint becomes its same-seq marker (required traffic), so under splitLimit the
+        // required stream drains in order and no optional item can pin the head.
+        const replacedOptional = this.replaceOptionalInPlace(batch, 0, batch.length);
+        this.splitLimit = replacedOptional ? 1 : Math.max(1, Math.floor(batch.length / 2));
         this.buffer = batch.concat(this.buffer);
         this.consecutiveFailures = 0;
         this.failingSince = undefined;
@@ -1371,6 +1799,7 @@ export class MessageBatcher {
       return;
     }
     this.spilled = true;
+    this.everSpilled = true;
     this.consecutiveFailures = 0;
     this.failingSince = undefined;
     this.log.warn("message batcher entered spill mode: flushing to the outbox instead of the network", {
@@ -1568,6 +1997,9 @@ export class MessageBatcher {
    * close cannot outlive the owning boundary on an independent HTTP timeout. */
   async close(signal?: AbortSignal): Promise<void> {
     this.closed = true;
+    // Issue #4201: a switch hold still open at close (a fence or option A stop) releases its frames at
+    // the current tail, so they drain like any other buffered frame.
+    if (this.switchHold) this.endSwitchHold(this.switchHold);
     if (this.reservation) {
       const r = this.reservation;
       r.state = "failed";

@@ -4,7 +4,7 @@
 // session makes ZERO requests to /api/admin/health, with a positive control that an ADMIN
 // session does make it. Both consolidate on the ONE provider mounted in AppShell, so the
 // gate is proven where it actually lives. Asserted on the mocked api CALL LOG (vi.fn), the
-// same "no request" seam AppShell/CustodyBoardAlert tests use.
+// same "no request" seam AppShell tests use.
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -51,7 +51,7 @@ describe("HealthStatusProvider — the isAdmin fetch gate", () => {
     vi.mocked(useAuth).mockReturnValue({ user: { is_admin: true } } as never);
     const doc = healthySilentDoc();
     doc.checks.find((c) => c.id === "agentsource.update")!.severity = "warn";
-    doc.counts = { ok: 22, warn: 1, danger: 0, unknown: 0, na: 0 };
+    doc.counts = { ...doc.counts, ok: doc.counts.ok - 1, warn: doc.counts.warn + 1 };
     mockApi.getAdminHealth.mockResolvedValueOnce(doc).mockRejectedValueOnce(new Error("offline"));
     renderProvider();
     await act(async () => { await Promise.resolve(); });

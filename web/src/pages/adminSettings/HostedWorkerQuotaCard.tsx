@@ -1,7 +1,9 @@
 import { useState, type FormEvent } from "react";
-import { api, type AppSettings, type SettingsResponse } from "../../lib/api";
+import { api, type AppSettings, type SettingSource, type SettingsResponse, type UpdateSettingsPayload } from "../../lib/api";
 import { errorMessage } from "../../lib/apiError";
 import { Alert, Button, Card, Field, Input, SectionTitle } from "../../components/ui";
+import { SettingControl } from "./SettingControl";
+import type { NamedWorkerSize } from "../../lib/workerSizes";
 
 // Mirrors validateHostedWorkerQuota in settings_hosted.go; the API rechecks every write.
 function quotaError(value: string): string | null {
@@ -16,9 +18,13 @@ function displayQuota(value: string): string {
   return quotaError(value) === null ? String(Number(value.trim())) : value;
 }
 
-export function HostedWorkerQuotaCard({ settings, onSaved }: {
+export function HostedWorkerQuotaCard({ settings, sources = {}, defaults, sizeOptions, onSaved }: {
   settings: AppSettings;
-  onSaved: (resp: SettingsResponse) => void;
+  sources?: Record<string, SettingSource>;
+  defaults?: Record<string, string>;
+  /** The worker sizes the default-size selector offers (PRD #4213), lifted from Admin → Workers. */
+  sizeOptions?: readonly NamedWorkerSize[];
+  onSaved: (resp: SettingsResponse, sent: UpdateSettingsPayload) => void;
 }) {
   const savedValue = displayQuota(settings.hosted_worker_quota);
   const [value, setValue] = useState(savedValue);
@@ -35,8 +41,9 @@ export function HostedWorkerQuotaCard({ settings, onSaved }: {
     setNotice("");
     setBusy(true);
     try {
-      const resp = await api.updateSettings({ hosted_worker_quota: value });
-      onSaved(resp);
+      const payload: UpdateSettingsPayload = { hosted_worker_quota: value };
+      const resp = await api.updateSettings(payload);
+      onSaved(resp, payload);
       setValue(displayQuota(resp.settings.hosted_worker_quota));
       setNotice("Hosted worker quota saved.");
     } catch (err) {
@@ -75,6 +82,17 @@ export function HostedWorkerQuotaCard({ settings, onSaved }: {
           {busy ? "Saving…" : "Save hosted worker quota"}
         </Button>
       </form>
+      <SettingControl
+        settingKey="hosted_default_size"
+        label="Default size for new workers"
+        kind="size"
+        helper="Size the provision form preselects for a new worker; a request still names its size. Existing workers keep their size."
+        value={settings.hosted_default_size ?? ""}
+        source={sources["hosted_default_size"]}
+        defaultValue={defaults?.["hosted_default_size"]}
+        sizeOptions={sizeOptions}
+        onSaved={onSaved}
+      />
     </Card>
   );
 }

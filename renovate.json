@@ -50,7 +50,7 @@
     },
     {
       "customType": "regex",
-      "description": "Pinned CI Postgres env reference: the step-managed database keeps its tag and digest grouped with docker-compose.yml.",
+      "description": "Pinned CI Postgres env reference: keep the pull mirror in the workflow and look up release timestamps from Docker Hub alongside the Compose pins.",
       "managerFilePatterns": [
         "/^\\.github/workflows/ci\\.yml$/"
       ],
@@ -58,6 +58,37 @@
         "(?:^|\\n)[ \\t]*UZI_CI_PG_IMAGE: (?<depName>mirror\\.gcr\\.io/library/postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[0-9a-f]{64})(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker",
+      "packageNameTemplate": "postgres",
+      "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Packaged-proof PostgreSQL defaults: preserve environment overrides while updating both scripts with the shared postgres group.",
+      "managerFilePatterns": [
+        "/^e2e/codex-m3b/(?:testserver|run-lifecycle)\\.sh$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*(?:CDR_M3B_PG_IMAGE|PG_IMAGE)=\"\\$\\{CDR_M3B_PG_IMAGE:-(?<depName>postgres):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[0-9a-f]{64})\\}\"(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Update tag-only PostgreSQL test and benchmark defaults with the digest-pinned images.",
+      "managerFilePatterns": [
+        "/^e2e/(?:run-store-it|reset-recovery-tables(?:\\.live\\.test|\\.test)?)\\.sh$/",
+        "/^scripts/measure-run-message-rollups\\.sh$/",
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)(?:PGIMAGE|IMAGE)=\"\\$\\{(?:UZI_STORE_IT_PG_IMAGE|UZI_ROLLUP_M0_PG_IMAGE):-postgres:(?<currentValue>[A-Za-z0-9._-]+)\\}\"",
+        "(?:^|\\n)POSTGRES_TEST_IMAGE=postgres:(?<currentValue>[A-Za-z0-9._-]+)(?:\\r?\\n|$)",
+        "(?:^|\\n)[ \\t]*(?:UZI_STORE_IT_PG_IMAGE:[ \\t]*|(?:- run:[ \\t]*)?(?:\\./)?scripts/docker-pull-fallback\\.sh[ \\t]+(?:--print-ref[ \\t]+)?)[\"']?(?:mirror\\.gcr\\.io/library/|docker\\.io/library/)?postgres:(?<currentValue>[A-Za-z0-9._-]+)[\"']?[ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "docker",
+      "depNameTemplate": "postgres",
+      "depTypeTemplate": "postgres-floating",
       "versioningTemplate": "docker"
     },
     {
@@ -229,9 +260,13 @@
       "automerge": false
     },
     {
-      "description": "Postgres is pinned twice: docker-compose.yml (`postgres`) and ci.yml's test-codex-refresh-lostreply-e2e UZI_CI_PG_IMAGE env pin (the single LiveDB execution), which pulls through the mirror.gcr.io Docker Hub cache (`mirror.gcr.io/library/postgres`, #2621). Both must stay on the same tag and digest so the CI LiveDB lane tests the engine the stack ships, so they share one branch (#2622); scripts/check-postgres-pin-parity.sh gates the result.",
+      "description": "Keep the six pinned PostgreSQL images and the tag-only CI, LiveDB, reset and benchmark defaults on one tested release. The m3b paths trigger packaged-proof PR coverage and the pin parity guard rejects partial bumps.",
       "matchDepNames": ["postgres", "mirror.gcr.io/library/postgres"],
       "groupName": "postgres"
+    },
+    {
+      "matchDepTypes": ["postgres-floating"],
+      "pinDigests": false
     }
   ]
 }

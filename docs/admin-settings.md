@@ -96,29 +96,63 @@ nobody's screen changes until an admin or a user opts into `system` mode or
 a light theme. See [Theming](./theming.md) for how themes and polarity work
 and how to add a theme.
 
+## Instance model defaults
+
+**Admin → Instance → Instance model defaults** (after **Credential protection**,
+before **Forge labels**; also reachable as **Model defaults** from the command
+menu) sets the instance default model for the [run judge](./judge.md) and for
+[run summaries](./run-summaries.md), one per harness, in one grid: rows **Judge
+model** and **Summary model**, columns **Claude** and **Codex**. A run reads only
+the lane of its own harness. The four keys are `judge_model`,
+`codex_judge_model`, `summary_model` and `codex_summary_model`.
+
+- Each column offers only that harness's models, with the same validation as
+  the per-user pickers. The Claude lanes (`judge_model`, `summary_model`) take
+  an alias or a custom model ID and refuse a Codex id; the Claude summary
+  picker lists `opus`, `sonnet`, `haiku` and `fable` plus **Other (custom model
+  ID)**, and an invalid ID (interior spaces, control or format characters, or
+  too long) or an empty custom ID is blocked before save, with a message
+  beneath the picker. An unchanged stored value does not block saving the other
+  lanes. A Claude lane (judge or summary) holding a Codex id shows a **Not a
+  Claude model** warning; choose **Default** to clear it. Model keys store values trimmed, and
+  a whitespace-only value stores empty and reads as source `default`. The Codex judge lane
+  (`codex_judge_model`) takes curated Codex ids only. The Codex summary lane
+  (`codex_summary_model`) takes the Codex role models, including `gpt-6-luna`,
+  with no custom ID.
+- **Default · <built-in> (built-in)** resets a lane to the built-in (`opus`,
+  `gpt-6.2-sol`, `haiku`, `gpt-6-luna` for the four lanes in order), which the
+  lane then follows, including future changes to it. Picking a model pins it.
+- A key set from the environment shows read-only as **Set from the
+  environment** and is never sent on save.
+- One **Save model defaults** button sends only the model keys you changed, in
+  one request; the server writes them in one transaction.
+- A rejected value (a 400 reading `<key>: <message>`) shows under that field.
+  Other validation errors show on the card. A server error or network failure
+  warns that the save may or may not have been applied and tells you to reload.
+- A user's own choice under **Settings → Models** still wins over these
+  defaults; the admin value applies while they haven't chosen.
+
+The judge kill-switch, enforcement, cooldown and daily budget stay on the
+[Run judge](#run-judge) card, and the Now-line kill switch stays on the
+[Run summaries](#run-summaries) card; each has its own **Save** and neither
+sends a model key.
+
 ## Run judge
 
-A global kill-switch for the [run judge](./judge.md), plus the model it runs
-on (**Claude judge model**, `opus` by default — the judge's recommendations feed
-self-improvement; pin a cheaper alias
-like `haiku` or `sonnet` to spend less, and **Codex judge model**, `gpt-6.1-sol`
-by default, for judges of Codex runs). Each field is a model picker. The
-**Default · opus (built-in)** option of the Claude field and the
-**Default · gpt-6.1-sol (built-in)** option of the Codex field reset the
-instance value to the built-in, so it follows future changes to uzi's built-in
-default; saving an empty or whitespace-only `judge_model` through the admin API
-does the same (a blank instance value falls through to the built-in; a user's
-blank personal value instead inherits the instance value). The judge model keys
-store values trimmed, and a whitespace-only value stores empty and is reported
-as source `default`. This switch
-only arms the feature instance-wide; each user still opts in under their own
-Settings, and the judge always spends that user's own credential for the harness it runs on
-(each user's [Judge runs on](./judge.md#judge-runs-on) choice, default the reviewed run's
-harness), never the admin's and never charged to the other provider. A **Not a Claude model** warning appears under the Claude field
-when its stored value is a Codex id, which Claude judges skip. Changing a
-field to an invalid model ID (interior spaces, control or format characters,
-or too long) is blocked before save, with a message beneath the picker; an
-unchanged stored value does not block saving other settings.
+The **Run judge** card holds the global kill-switch for the [run judge](./judge.md),
+the enforcement checkbox, and the per-user spend guards below, with its own
+**Save**. That Save never sends a model key: the judge models (**Claude judge
+model**, `opus` by default, and **Codex judge model**, `gpt-6.2-sol` by default)
+are set in the **Instance model defaults** card, see
+[Instance model defaults](#instance-model-defaults). The card shows the current
+choice as a read-only **Instance default: Claude … · Codex … · users may
+override.** line with a link to **Model defaults**. The judge's recommendations
+feed self-improvement; pin a cheaper alias like `haiku` or `sonnet` in
+**Instance model defaults** to spend less. This switch only arms the feature instance-wide; each user still opts in
+under their own Settings, and the judge always spends that user's own credential
+for the harness it runs on (each user's [Judge runs on](./judge.md#judge-runs-on)
+choice, default the reviewed run's harness), never the admin's and never charged
+to the other provider.
 
 As an admin, you can also review every user's judge recommendations at once,
 in an attribution-hidden **All users** view on the Judge page, and mark them
@@ -128,15 +162,15 @@ done or file an issue from there — see
 **Upgrade note:** an instance that already had the judge enabled, with no
 `judge_model` pinned, starts spending `opus` the moment it upgrades to a
 version carrying this default — there's no migration that preserves the old
-(cheaper) value. Pin **Claude judge model** to `haiku` or `sonnet` before upgrading
-if you want to keep spending where it was.
+(cheaper) value. Pin **Claude judge model** (in **Instance model defaults**) to
+`haiku` or `sonnet` before upgrading if you want to keep spending where it was.
 
 **Upgrade note (per-harness judge model):** if the instance `judge_model`
 held a Codex id, Claude judges now skip it with a note and run on the built-in
 `opus` instead of the SDK default; a curated Codex id is also copied into
-`codex_judge_model`. **Admin → Instance → Run judge** shows the **Not a Claude
-model** warning on the Claude field while such a value is stored; choose
-**Default** there to clear it.
+`codex_judge_model`. **Admin → Instance → Instance model defaults** shows the
+**Not a Claude model** warning on the Claude judge field while such a value is
+stored; choose **Default** there to clear it.
 
 The judge has one model setting per harness; a judge run uses the lane of its
 own run's harness (user lane, then instance lane, then built-in):
@@ -144,14 +178,14 @@ own run's harness (user lane, then instance lane, then built-in):
 | Setting | Default | Controls |
 |---|---|---|
 | `judge_model` | empty (built-in `opus`) | The instance Claude judge model. Claude aliases and ids only; Codex ids are rejected. |
-| `codex_judge_model` | empty (built-in `gpt-6.1-sol`) | The instance Codex judge model. Must be one of the curated Codex models (the ones the Codex worker model picker offers); no custom ids. An empty or whitespace-only value resets it to the built-in. Users set their own value under **Settings → Run defaults → Run judge → Codex judge model**; a blank personal value inherits this one. |
+| `codex_judge_model` | empty (built-in `gpt-6.2-sol`) | The instance Codex judge model. Must be one of the curated Codex models (the ones the Codex worker model picker offers); no custom ids. An empty or whitespace-only value resets it to the built-in. Users set their own value under **Settings → Models → Helper runs → Judge model**; a blank personal value inherits this one. |
 
 A value not valid for the run's harness is skipped with a
 `harness_model_fallback` note and resolution falls through. A Codex id
 previously stored in `judge_model` is copied into `codex_judge_model` on
 upgrade; the Claude key is left unchanged. The instance Codex judge
-model is set in **Admin → Instance → Run judge → Codex judge model** or through
-the admin settings API (`codex_judge_model`).
+model is set in **Admin → Instance → Instance model defaults** (Judge model
+row, Codex column) or through the admin settings API (`codex_judge_model`).
 
 ### Judge mode: off, optional, enforced
 
@@ -181,8 +215,8 @@ If your users hold Anthropic **subscription** plans rather than metered
 console keys, remember that an enforced `opus` judge spends their
 plan/rate-limit **quota**, not dollars — a busy judge can eat into the quota
 their real runs need. Pin **Claude judge model** to `haiku`/`sonnet` before
-enforcing, or leave enforcement off and let users opt in with their own
-per-user model choice (**Settings → Run defaults → Run judge → Claude judge model** and **Codex judge model**).
+enforcing (in **Instance model defaults**), or leave enforcement off and let users opt in with their own
+per-user model choice (**Settings → Models → Helper runs → Judge model**, one value per harness).
 
 ### Spend guards
 
@@ -203,28 +237,15 @@ and no queued run.
 
 ## Run summaries
 
-The **Run summaries** card sets the instance default model for
-[run summaries](./run-summaries.md), one per harness, side by side:
-**Claude summary model** (`summary_model`) and **Codex summary model**
-(`codex_summary_model`). A run reads only the lane of its own harness.
+The **Run summaries** card holds only the **Model-written Now line** kill
+switch, with its own **Save** that sends only `now_summary_enabled`. The
+instance default summary models (**Claude summary model**, `summary_model`, and
+**Codex summary model**, `codex_summary_model`) are set in
+[Instance model defaults](#instance-model-defaults). A run reads only the lane
+of its own harness.
 
-- **Claude summary model** is a picker of the curated Claude models (`opus`,
-  `sonnet`, `haiku`, `fable`) plus **Other (custom model ID)**. A Codex model
-  is refused here: choose it in the Codex picker.
-- **Codex summary model** is a picker of the Codex role models (including
-  `gpt-6-luna`), with no custom ID. A Claude alias is refused here.
-- Each picker has a reset option, `Default · <model> (built-in)`, naming what
-  it follows (`haiku` for Claude, `gpt-6-luna` for Codex). It is selected
-  while the instance has not pinned a model, and choosing it and saving clears
-  the pin so the lane follows the built-in again, including future changes to
-  it. Saving sends only the lanes you changed.
-- In the Claude picker, an invalid ID (interior spaces, control or format
-  characters, or too long) or an empty custom ID is blocked before save, with a message beneath the
-  picker; an unchanged stored value does not block saving the other controls.
-
-Each user can override either lane for their own runs from **Settings → Run
-defaults → Run summaries**, with a **Claude summary model** and a **Codex
-summary model** picker. Their **Default** option names the model and where it
+Each user can override either lane for their own runs from **Settings →
+Models → Helper runs → Summary model**, with a Claude and a Codex picker. Their **Default** option names the model and where it
 comes from (for example `Default · haiku (built-in)`); the admin value applies
 while they haven't chosen. Codex intent and plan summaries run at low effort.
 Both lanes spend the run owner's own credential for the run's harness: an
@@ -235,8 +256,9 @@ refused or slow summaries are skipped without changing the run's outcome.
 **Model-written Now line** (`now_summary_enabled`, on by default) is the
 instance kill switch for the [Now summary](./run-activity.md#now-summary): the
 one-sentence "what the run is doing right now" line on the run progress card,
-the TUI detail and `uzi run get`. It is a checkbox in the same **Run
-summaries** card as the summary models. Off stops the summary for every user,
+the TUI detail and `uzi run get`. It is a checkbox in the **Run summaries**
+card; when the key is set from the environment the checkbox is disabled and
+shows **Set from the environment**. Off stops the summary for every user,
 whatever their own **Settings → Run defaults → Run summaries** choice; on lets
 each user's own setting decide (also on by default). The effective setting
 for a run is the admin switch AND the run owner's setting, and reaches a
@@ -303,16 +325,100 @@ single setting bounds self-service provisioning:
 
 | Setting | Default | Controls |
 |---|---|---|
-| `hosted_worker_quota` | 2 | Maximum persistent hosted workers each user may provision, from 0 to 20. Every size counts as one. Zero disables self-service provisioning without changing existing workers. Ephemeral workers have a separate cap. |
+| `hosted_worker_quota` | 2 | Maximum persistent hosted workers each user may provision, from 0 to 20. Every size counts as one. Zero disables self-service provisioning without changing existing workers. Ephemeral workers have a [separate cap](#ephemeral-workers). |
+| `hosted_default_size` | `l` | Size the persistent provision form preselects: any existing size, shipped (`s`, `m`, `l`, `l-highmem`) or admin-added; an unknown name is refused. Only the preselection changes: the provision API still requires an explicit size, and existing workers keep theirs. |
 
-Edit it in the **Hosted worker quota** card on **Admin → Instance**. The value
-must be an integer from `0` to `20`; it saves independently of the other cards.
+Edit them in the **Hosted worker quota** card on **Admin → Workers**. The quota
+must be an integer from `0` to `20`; each setting saves independently of the other cards.
+Saving an empty default size (**Reset to default**) restores `l`; the quota itself has no reset and needs a number.
+
+The same tab has a **Worker sizes** card that edits what each shipped size provides
+(CPU, memory, data and DinD disk), resets it to the shipped values, and adds or
+removes sizes; see [Editing sizes](./hosted-workers.md#editing-sizes-admins). The
+default-size settings here and under [Ephemeral workers](#ephemeral-workers) may name
+any existing size, shipped or admin-added, and a size either one names cannot be
+removed. The environment override `UZI_EPHEMERAL_DEFAULT_SIZE` (chart
+`workers.ephemeralDefaultSize`) still accepts shipped names only, because it is
+validated at boot before the size table exists.
 
 Every size counts the same 1 against this quota; see
 [Hosted workers](./hosted-workers.md#type-and-size). This setting exists (and
 is editable) on every instance, including compose ones — it's simply inert
 there, since hosting itself is off unless an admin turns it on for the
 deployment (see [Configuration](./configuration.md#hosted-k8s-workers-prd-58)).
+
+## Ephemeral workers
+
+The **Ephemeral workers** card on **Admin → Workers** holds the instance switch
+(`ephemeral_workers_enabled`) and three settings that tune
+[ephemeral hosted workers](./hosted-workers.md#ephemeral-worker-lease). All of them need
+[hosted workers](./hosted-workers.md) turned on for the deployment.
+
+| Setting | Default | Controls | Env that overrides it |
+|---|---|---|---|
+| `ephemeral_max_per_user` | 2 | Maximum concurrent ephemeral workers each user may hold, from 0 to 20. `0` stops ephemeral provisioning for everyone. | `UZI_EPHEMERAL_MAX_PER_USER` |
+| `ephemeral_default_size` | `m` | Size every new ephemeral worker is provisioned at: any existing size, shipped or admin-added (the environment override accepts shipped names only). | `UZI_EPHEMERAL_DEFAULT_SIZE` (chart `workers.ephemeralDefaultSize`) |
+| `ephemeral_lease` | `2h` | How long an idle ephemeral worker stays available to its owner's next run on the same repository and branch after a run completes. A Go duration from `0s` to `2h`; `0` means no lease. | `UZI_EPHEMERAL_LEASE` (chart `workers.ephemeralLease`) |
+
+A write that is out of range (a negative or non-integer cap, an unknown size, a lease
+above `2h` or not a duration) is refused with a field error and the stored value is
+unchanged. Saving an empty or whitespace-only value resets the setting to its default;
+surrounding whitespace is trimmed otherwise.
+
+**Environment wins.** When the environment variable in the last column is set to a
+non-blank value, it takes precedence over the saved value: the field shows
+**Set by environment** and is disabled, and `PUT /api/admin/settings` for that key is
+refused with `409`. The environment value is interpreted as it always was, so an install
+that already sets one behaves the same after upgrading:
+
+- The cap is read leniently: a non-numeric value or `0` becomes `2` (a leading number is kept), and a value above
+  `20` is honoured. So `UZI_EPHEMERAL_MAX_PER_USER=0` still means `2` and locks the field.
+  To stop ephemeral provisioning, unset the variable and save `0` here, or turn the
+  ephemeral workers switch off.
+- An unknown size falls back to `m`.
+- The lease is read strictly, any duration from `0` to `2h`; anything else refuses to
+  boot the api.
+
+Unset the variable (on the chart, leave `workers.ephemeralLease` and
+`workers.ephemeralDefaultSize` unset) to edit the field again.
+
+**Changes take effect without a restart.** The provisioner reads the cap, size and
+lease on every pass, and the reaper and hibernation wake pass read the lease on every pass; run claims, the lease started when a
+run completes, worker health and the worker list's lease expiry read the current lease.
+Other api replicas see a change within the settings cache TTL.
+
+- **Lease expiry is lease start plus the current lease.** Shortening the lease releases
+  leased idle workers whose new expiry has already passed on the next reaper pass;
+  lengthening it extends the existing leases; `0` releases every leased idle worker on the
+  next pass, except ones under a custody hold.
+- **Lowering the cap evicts nothing.** An owner above the new cap keeps the workers they
+  have, and gets no new ephemeral worker until theirs are released.
+- **Existing workers keep their size.** The default size applies to workers provisioned
+  after the change.
+
+**Upgrade note.** The chart's `workers.ephemeralLease` and `workers.ephemeralDefaultSize`
+now default to unset and render their environment variable only when set (an explicit
+`0` lease still renders). An install that sets either value keeps it, and sees that field
+locked until the value is unset; an install that never set them gets editable fields with
+the same defaults (`2h` and `m`), so behaviour on upgrade is unchanged. Setting
+`UZI_EPHEMERAL_LEASE` in `api.config` or `api.secretEnv` now fails the chart render: set it
+through `workers.ephemeralLease` instead, so there is one source. The `UZI_EPHEMERAL_DEFAULT_SIZE`
+guard is unchanged.
+
+## Worker hibernation
+
+| Setting | Default | Controls |
+|---|---|---|
+| `worker_hibernation_enabled` | `false` | Whether admins may [hibernate](./hosted-workers.md#hibernation) idle persistent hosted workers (Deployment scaled to 0, worker row, join-token Secret and volumes kept). Turning it off wakes every hibernated or still-hibernating worker, at most 10 per sweeper pass. Waking is never gated by this setting. |
+| `worker_hibernation_auto` | `false` | Whether the api [hibernates idle workers automatically](./hosted-workers.md#automatic-hibernation). Effective only while `worker_hibernation_enabled` is on. Enable it only once the [PRD #4206](../prds/4206-worker-hibernation-cache-cleanup.md) cache cleanup is deployed, including the worker support it needs: a worker image that advertises the `hibernation_cache_prune_v1` capability (see [Cache cleanup before sleep](./hosted-workers.md#cache-cleanup-before-sleep)). |
+| `worker_hibernation_idle_after` | `336h` | How long a worker must show no run activity before automatic hibernation considers it. A Go duration from `1h` to `2160h`. |
+| `worker_hibernation_surplus` | `false` | Whether the automatic pass also keeps a [warm reserve](./hosted-workers.md#surplus-warm-reserve): among an owner's interchangeable workers, one idle ready worker stays awake and the pool's other idle workers are hibernated after the surplus threshold. With it on, an owner's pooled workers also share an [owner-wide long idle clock](./hosted-workers.md#owner-wide-long-clock), and the api [wakes one hibernated member](./hosted-workers.md#surplus-warm-reserve) when a pool has no warm worker. Effective only while `worker_hibernation_enabled` and `worker_hibernation_auto` are both on. |
+| `worker_hibernation_surplus_idle_after` | `2h` | How long a surplus worker must show no run activity before the surplus rule hibernates it. A Go duration from `15m` to `336h`. The pass uses the shorter of this and `worker_hibernation_idle_after`; the settings card shows a hint when this value is longer. |
+
+Edit them in the **Worker hibernation** card on **Admin → Workers**. Hibernate and
+Wake are per-worker buttons in **Admin → Health**. Roll back migrations before an
+older api if you downgrade; see
+[Downgrading](./hosted-workers.md#downgrading).
 
 ## Maintenance mode
 
@@ -336,7 +442,7 @@ unit together:
 |---|---|---|
 | `custody_hold_limit` | 8 | The per-owner admission limit, a whole number from 1 to 1000. There is no zero or "unlimited" value. One deployment-wide value, applied separately to every owner. |
 
-Edit it in the **Custody hold limit** card on **Admin → Instance settings**. The
+Edit it in the **Custody hold limit** card on **Admin → Workers**. The
 settings API and the form refuse `0`, negatives, non-integers, signs such as `+12`
 and anything above 1000.
 
@@ -367,7 +473,8 @@ and anything above 1000.
   - new run-lane claims are refused (the dedicated cross-check lane is unaffected,
     but legacy checker children claimed through the ordinary run lane wait that cycle);
   - queued runs show "new runs are paused: the custody hold limit setting could not
-    be read; an admin should check Admin → Instance settings";
+    be read; an admin should check Admin → Workers settings" (an older server may still
+    show the previous wording, which named Admin → Instance);
   - the held-work listing (`GET /api/recovery/holds`, `uzi run recovery`) returns a
     generic error;
   - the `custody.holds` health check reports `unknown` and names `custody_hold_limit`.

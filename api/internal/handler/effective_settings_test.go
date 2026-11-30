@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/settings"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
@@ -29,11 +30,12 @@ func TestStartRefusalMapsTheCreateSentinels(t *testing.T) {
 		{"plain explicit refusal", workersvc.ErrNoCredentialForHarness, refusal{Token: "no_credential_for_harness"}}, //nolint:gosec // G101: refusal-reason tokens, not secrets
 		{"all credentials disabled", workersvc.ErrHarnessCredentialDisabled, refusal{"no_credential_for_harness", "credential_disabled"}},
 		{"codex pool unavailable", workersvc.ErrCodexPoolUnavailable, refusal{"no_credential_for_harness", "codex_pool_unavailable"}},
-		{"neither usable", workersvc.ErrNoUsableCredential, refusal{Token: "no_usable_credential"}},                                     //nolint:gosec // G101: refusal-reason tokens, not secrets
-		{"disabled pinned token", workersvc.ErrCredentialDisabled, refusal{Token: "credential_disabled"}},                               //nolint:gosec // G101: refusal-reason tokens, not secrets
-		{"missing, deleted or foreign token", workersvc.ErrCredentialOverrideSecretNotFound, refusal{Token: "credential_not_found"}},    //nolint:gosec // G101: refusal-reason tokens, not secrets
-		{"codex harness", workersvc.ErrCredentialOverrideHarnessUnsupported, refusal{Token: "credential_override_harness_unsupported"}}, //nolint:gosec // G101: refusal-reason tokens, not secrets
-		{"pinned without a token", workersvc.ErrCredentialOverridePinnedNeedsSecret, refusal{Token: "credential_override_invalid"}},     //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"neither usable", workersvc.ErrNoUsableCredential, refusal{Token: "no_usable_credential"}},                                                            //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"disabled pinned token", workersvc.ErrCredentialDisabled, refusal{Token: "credential_disabled"}},                                                      //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"missing, deleted or foreign token", workersvc.ErrCredentialOverrideSecretNotFound, refusal{Token: "credential_not_found"}},                           //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"codex harness", workersvc.ErrCredentialOverrideHarnessUnsupported, refusal{Token: "credential_override_harness_unsupported"}},                        //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"provider source (wraps codex, checked first)", workersvc.ErrCredentialOverrideProviderSource, refusal{Token: "credential_override_provider_source"}}, //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"pinned without a token", workersvc.ErrCredentialOverridePinnedNeedsSecret, refusal{Token: "credential_override_invalid"}},                            //nolint:gosec // G101: refusal-reason tokens, not secrets
 		{"wrapped sentinel", fmt.Errorf("create: %w", workersvc.ErrHarnessCredentialDisabled), refusal{"no_credential_for_harness", "credential_disabled"}},
 	}
 	for _, c := range cases {
@@ -83,7 +85,7 @@ func TestCommonAlternativeRefusal(t *testing.T) {
 }
 
 func pinCell(stage, harness string, pin, effort *string, resolvedModel *string, resolvedEffort, modelSource, effortSource string) crossCheckPinDTO {
-	def := "gpt-6.1-sol"
+	def := "gpt-6.2-sol"
 	return crossCheckPinDTO{Stage: stage, Harness: harness, Model: pin, Effort: effort, WorkerDefaultModel: &def,
 		ResolvedModel: resolvedModel, ResolvedEffort: resolvedEffort, ModelSource: modelSource, EffortSource: effortSource, Active: true}
 }
@@ -92,7 +94,7 @@ func fourPins(mut func(*crossCheckPinDTO)) []crossCheckPinDTO {
 	var out []crossCheckPinDTO
 	for _, s := range []string{"plan", "code"} {
 		for _, h := range []string{"claude", "codex"} {
-			m := "gpt-6.1-sol"
+			m := "gpt-6.2-sol"
 			c := pinCell(s, h, nil, nil, &m, "high", "worker default", "cross-check default")
 			if mut != nil {
 				mut(&c)
@@ -146,7 +148,7 @@ func TestCrossCheckEffectiveCellsMapTheTokens(t *testing.T) {
 	if m := models[1]; m.Model == nil || *m.Model != pin || m.ResolvedModel != pin || m.Source != "cross_check_pin" || m.DefaultSource != "cross_check_worker_default" {
 		t.Errorf("pinned model cell = %+v", m)
 	}
-	if m := models[0]; m.Source != "cross_check_worker_default" || m.ResolvedModel != "gpt-6.1-sol" || m.FixedAt != "claim" {
+	if m := models[0]; m.Source != "cross_check_worker_default" || m.ResolvedModel != "gpt-6.2-sol" || m.FixedAt != "claim" {
 		t.Errorf("worker-default model cell = %+v", m)
 	}
 	if m := models[2]; m.ResolvedModel != "" || len(m.Notes) != 1 || m.Notes[0] != "sdk_default" {
@@ -248,7 +250,21 @@ func previewRequest(body string) *http.Request {
 func TestStartPreviewRejectsMalformedRequests(t *testing.T) {
 	huge := `{"harness":null,"credential_override":{"mode":"pinned","secret_id":"` + strings.Repeat("a", startPreviewBodyLimit) + `"}}`
 	cases := map[string]string{ //nolint:gosec // G101: malformed request-body fixtures keyed by case name, not secrets
-		"unknown field":            `{"harness":null,"credential_override":null,"model":"opus"}`,
+		"unknown field": `{"harness":null,"credential_override":null,"label":"opus"}`,
+		// PRD #3250: model and effort are shape-checked exactly like run create (no trim).
+		"empty model":              `{"model":""}`,
+		"blank model":              `{"model":"   "}`,
+		"leading space":            `{"model":" opus"}`,
+		"trailing space":           `{"model":"opus "}`,
+		"interior space":           `{"model":"op us"}`,
+		"101 byte model":           `{"model":"` + strings.Repeat("a", 101) + `"}`,
+		"bidi control model":       "{\"model\":\"opus\u202e\"}",
+		"model wrong type":         `{"model":7}`,
+		"upper case effort":        `{"effort":"HIGH"}`,
+		"unknown effort":           `{"effort":"ultra"}`,
+		"padded effort":            `{"effort":" high"}`,
+		"empty effort":             `{"effort":""}`,
+		"effort wrong type":        `{"effort":["high"]}`,
 		"unknown nested field":     `{"credential_override":{"mode":"auto","label":"x"}}`,
 		"trailing value":           `{"harness":null} {"harness":null}`,
 		"oversize body":            huge,
@@ -323,5 +339,25 @@ func TestEffectiveSettingsStoreErrorIs500WithNoPartialBody(t *testing.T) {
 		if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"internal error"}` {
 			t.Errorf("%s: body %q, want only the generic error envelope", name, body)
 		}
+	}
+}
+
+// TestStartPreviewBodyBoundAdmitsALongestModel: the 1 KiB body bound still admits a
+// maximal-field request, a 100-byte model with every other member present (PRD #3250 section 8).
+func TestStartPreviewBodyBoundAdmitsALongestModel(t *testing.T) {
+	model := strings.Repeat("m", 100)
+	body := `{"harness":"codex","credential_override":{"mode":"pinned","secret_id":"` + uuid.NewString() + `"},"model":"` + model + `","effort":"xhigh"}`
+	if len(body) >= startPreviewBodyLimit {
+		t.Fatalf("test body is %d bytes, not under the %d byte bound", len(body), startPreviewBodyLimit)
+	}
+	var req apitypes.StartPreviewRequest
+	if err := httpx.DecodeJSONStrictBounded(previewRequest(body), &req, startPreviewBodyLimit); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if req.Model == nil || *req.Model != model || req.Effort == nil || *req.Effort != "xhigh" {
+		t.Fatalf("decoded model/effort = %v / %v", req.Model, req.Effort)
+	}
+	if msg := validateRunStartOptions(req.Model, req.Effort); msg != "" {
+		t.Fatalf("a 100-byte model and xhigh were refused: %s", msg)
 	}
 }

@@ -125,8 +125,10 @@ export async function restoreTreeWritability(target: string): Promise<void> {
  *
  * The HOME root is created by the worker (uid `worker`), but everything the agent
  * writes inside it is owned by `runner`: the SDK CLI runs as `runner`, so the Go
- * module cache (`0555` dirs) and the SDK's private `0700` `.claude/projects` are
- * runner-owned. The worker cannot `chmod` a directory it does not own and cannot even
+ * module cache (`0555` dirs) and the private `0700` `.claude`, `.claude/projects` and
+ * `.claude/tasks` (created as the runner by claude-global-config.ts, or by the CLI) are
+ * runner-owned. The worker-owned `.uzi-claude-config` (0555 with one uid) is removed by the
+ * worker's own pass. The worker cannot `chmod` a directory it does not own and cannot even
  * `scandir` a runner-private one, so {@link rmTreeForce} fails EACCES and the HOME
  * leaks on the data volume (measured: 0.3-1.6 GB per run, a 20 GB volume filled).
  *
@@ -273,7 +275,7 @@ async function purgeChildrenAsAgents(target: string): Promise<void> {
  * relative to that HOME. Each is refilled on demand by its tool (`go build` refills the
  * build cache, `go` re-downloads modules, `npm` refills its content cache), so dropping
  * one costs a resumed run time, never state. Nothing outside this list is ever deleted
- * by {@link rmHomeSubtree}: the session transcript, `.claude.json`, `go/bin` and every
+ * by {@link rmHomeSubtree}: the session transcript, `.uzi-claude-config`, `go/bin` and every
  * unknown file stay. Adding an entry needs code evidence that it is rebuildable.
  *
  * The one other name {@link rmHomeSubtree} accepts is not a cache: the park-only managed Go
@@ -436,6 +438,18 @@ function drain(dirFd, limit, spend, skip, each, onFirst) {
  * any child in it is pinned; phase `emptied` pauses after a child directory was emptied and
  * before it is `rmdir`ed through its parent.
  *
+ * Issue #4263 `empty-fd` mode: `node -e <script> fd:3 - <max> <budgetMs> empty-fd <dev:ino> "" pinned - 1
+ * <maxDepth>`, selected by the mode `empty-fd`, which REQUIRES the exact home token `fd:3` together with strict
+ * `oneFs` `1`, `<rel>` `-` and `<rootExpect>` `-` (anything else exits 6; every other grammar above is unchanged).
+ * Exit 7: fd 3 cannot be fstat'd or reopened (this uid cannot open it). The caller passes an
+ * `O_PATH|O_NOFOLLOW|O_DIRECTORY` pin of the directory as child fd 3. The script fstats fd 3 (exit 3 unless it is a
+ * directory with `<dev>:<ino>` equal to `<expect>`), reopens the fd-3 magic link `O_RDONLY|O_DIRECTORY` (no
+ * `O_NOFOLLOW`: it is the magic link), and empties it with the SAME strict walk as `remove` (one st_dev, re-pin and
+ * compare before each descendant `rmdir`, symlinks unlinked never followed, entry/depth/time caps, never a chmod),
+ * but never removes the directory itself. It prints `UZI-SCRATCH-EMPTIED <dev>:<ino>` and exits 0 only if the
+ * still-open fd 3 then lists no entry; otherwise exit 3 > 9 > 8 > 4 as in strict mode. The receipt is not proof of
+ * emptiness for the caller, whose own `rmdir` of the directory is.
+ *
  * Issue #4043 STRICT scratch mode: three trailing arguments after `<sync> <phase>` (`<sync>` may be
  * the empty string, which turns the seams off): `<rootExpect> <oneFs> <maxDepth>`. Absent (every
  * caller above), the script behaves exactly as described so far. `<rootExpect>` (`<dev>:<ino>`, or
@@ -465,12 +479,15 @@ const [home, rel, maxArg, budgetArg, mode = "remove", expect = "-", sync, phase 
   rootExpect = "", oneFs = "", maxDepthArg = ""] = process.argv.slice(1);
 const maxEntries = Number(maxArg);
 const budgetMs = Number(budgetArg);
-if (!home || !home.startsWith("/") || !rel || !(maxEntries >= 0) || !(budgetMs >= 0)) process.exit(6);
-if (mode !== "remove" && mode !== "empty") process.exit(6);
+const fdMode = mode === "empty-fd";
+if (!home || !(fdMode ? home === "fd:3" : home.startsWith("/")) || !rel || !(maxEntries >= 0) || !(budgetMs >= 0)) process.exit(6);
+if (mode !== "remove" && mode !== "empty" && !fdMode) process.exit(6);
 if (oneFs !== "" && oneFs !== "1") process.exit(6);
 const strict = oneFs === "1";
 const maxDepth = strict ? Number(maxDepthArg) : Infinity;
-if (strict && (mode !== "remove" || rel.includes("/") || rel === "." || rel === ".." || !/^\\d+:\\d+$/.test(expect) || !/^\\d+:\\d+$/.test(rootExpect) ||
+if (strict && !fdMode && (mode !== "remove" || rel.includes("/") || rel === "." || rel === ".." || !/^\\d+:\\d+$/.test(expect) || !/^\\d+:\\d+$/.test(rootExpect) ||
+    !(Number.isInteger(maxDepth) && maxDepth >= 0))) process.exit(6);
+if (fdMode && (!strict || rel !== "-" || rootExpect !== "-" || !/^\\d+:\\d+$/.test(expect) ||
     !(Number.isInteger(maxDepth) && maxDepth >= 0))) process.exit(6);
 let rootDev;
 let changed = false;
@@ -498,10 +515,20 @@ function otherDev(name) {
   try { return fs.readFileSync(sync + ".otherdev", "utf8") === name; } catch { return false; }
 }
 const verdict = (e) => (e.code === "ENOENT" ? 2 : e.code === "ELOOP" || e.code === "ENOTDIR" ? 3 : 7);
-const parts = rel.split("/");
+const parts = fdMode ? [] : rel.split("/");
 let parentFd;
 let leafPin;
-try {
+if (fdMode) {
+  // The caller's O_PATH pin of the directory is inherited as fd 3. Identity first, nothing touched on a mismatch.
+  try {
+    const st = fs.fstatSync(3, { bigint: true });
+    if (!st.isDirectory() || st.dev + ":" + st.ino !== expect) process.exit(3);
+    rootDev = st.dev;
+  } catch (e) {
+    process.exit(7);
+  }
+  leafPin = 3;
+} else try {
   leafPin = fs.openSync(home, PIN);
   if (rootExpect !== "" && rootExpect !== "-") {
     const rootSt = fs.fstatSync(leafPin, { bigint: true });
@@ -516,7 +543,7 @@ try {
 } catch (e) {
   process.exit(verdict(e));
 }
-if (expect !== "-") {
+if (expect !== "-" && !fdMode) {
   const st = fs.fstatSync(leafPin, { bigint: true });
   if (st.dev + ":" + st.ino !== expect) process.exit(3);
 }
@@ -603,6 +630,21 @@ function emptyDir(dirFd, isLeaf, depth) {
   }, isLeaf ? () => pause("listed") : undefined);
 }
 emptyDir(leafFd, true, 0);
+if (fdMode) {
+  // Empty the inherited directory, never remove it. Receipt only if the still-open fd 3 lists nothing.
+  fs.closeSync(leafFd);
+  if (changed) process.exit(3);
+  if (devSkipped) process.exit(9);
+  if (exhausted || depthHit) process.exit(8);
+  let left = 1;
+  try {
+    const st = fs.fstatSync(3, { bigint: true });
+    if (st.dev + ":" + st.ino === expect) left = readSome(3, 1, new Set(), () => true).length;
+  } catch {}
+  if (left !== 0) process.exit(4);
+  fs.writeSync(1, "UZI-SCRATCH-EMPTIED " + expect + "\\n");
+  process.exit(0);
+}
 if (mode === "empty") {
   let left;
   try { left = readSome(leafFd, 1, new Set(), () => true).length; } catch { left = 1; }
@@ -2084,6 +2126,56 @@ export async function censusScratchRoot(
     [root, rootExpect, leaf ?? "-", String(lim.rootEntries), String(lim.leafEntries), String(lim.totalEntries),
       String(lim.depth), String(Math.max(0, Math.floor(timeoutMs) - HELPER_SLACK_MS))],
     timeoutMs, "", { joinOnTimeout: true, killAsHelperUid: helperUidKillerFor(runnerCommand) });
+}
+
+/**
+ * Issue #4420: create-or-adopt one run-owned scratch leaf directly under the scratch root, as
+ * `node -e <script> <root> <rootExpect> <leaf> <ownerUid>`. It re-pins `<root>` from `/` component by
+ * component ({@link PINNED_PRELUDE}; a missing component exits 2, a symlink or non-directory 3, anything
+ * else 7) and exits 3 unless the root's dev:ino equals `<rootExpect>`. `<leaf>` must match the run leaf
+ * grammar (`run-<lowercase uuid>`, exit 6 otherwise). It then `mkdir`s `<leaf>` (mode 0700) relative to
+ * the pinned root descriptor (EEXIST: an existing leaf; other errors exit 8), opens it `O_NOFOLLOW |
+ * O_DIRECTORY` through the same descriptor (exit 9), and requires a directory owned by `<ownerUid>`
+ * (exit 10). A leaf this call created is `fchmod`ed to 0700 on that descriptor; an existing leaf is
+ * never chmodded. The final mode must be exactly 0700 (exit 11). The only stdout is the receipt
+ * `UZI-RUN-TMP created|reused <dev>:<ino>` plus a newline. No chown, no removal, no recursion.
+ */
+export const RUN_TMPDIR_SCRIPT = `${PINNED_PRELUDE}
+const [rootArg, expect, leaf, uidArg] = process.argv.slice(1);
+const owner = /^\\d{1,15}$/.test(uidArg || "") ? Number(uidArg) : -1;
+if (!rootArg ||!rootArg.startsWith("/") || !expect || !/^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(leaf || "") ||
+    !Number.isSafeInteger(owner) || owner < 0) process.exit(6);
+const parts = rootArg.split("/").slice(1);
+if (parts.length === 0 || parts.some((x) => x === "" || x === "." || x === "..")) process.exit(6);
+let rootFd;
+try {
+  rootFd = fs.openSync("/", PIN);
+  for (const part of parts) { const next = fs.openSync(at(rootFd, part), PIN); fs.closeSync(rootFd); rootFd = next; }
+} catch (e) {
+  process.exit(e.code === "ENOENT" ? 2 : e.code === "ELOOP" || e.code === "ENOTDIR" ? 3 : 7);
+}
+const rst = fs.fstatSync(rootFd, { bigint: true });
+if (rst.dev + ":" + rst.ino !== expect) process.exit(3);
+const leafPath = at(rootFd, leaf);
+let fresh = false;
+try { fs.mkdirSync(leafPath, 0o700); fresh = true; } catch (e) { if (e.code !== "EEXIST") process.exit(8); }
+let fd;
+try { fd = fs.openSync(leafPath, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW); } catch { process.exit(9); }
+let st = fs.fstatSync(fd, { bigint: true });
+if (!st.isDirectory() || Number(st.uid) !== owner) process.exit(10);
+if (fresh) { fs.fchmodSync(fd, 0o700); st = fs.fstatSync(fd, { bigint: true }); }
+if ((Number(st.mode) & 0o7777) !== 0o700) process.exit(11);
+process.stdout.write("UZI-RUN-TMP " + (fresh ? "created" : "reused") + " " + st.dev + ":" + st.ino + "\\n");
+`;
+
+/** Issue #4420: run {@link RUN_TMPDIR_SCRIPT} as the runner uid (the only uid that can traverse a 0700
+ * split root), joined on timeout and killed through the matching group killer under the uid split.
+ * `wrap` is a test seam; production passes none. */
+export async function runTmpdirHelper(
+  root: string, rootExpect: string, leaf: string, ownerUid: number, timeoutMs: number, wrap: CommandWrapper = runnerCommand,
+): Promise<{ code: number; stdout: string }> {
+  return runAgentHelper(wrap, RUN_TMPDIR_SCRIPT, [root, rootExpect, leaf, String(ownerUid)],
+    timeoutMs, "", { joinOnTimeout: true, killAsHelperUid: helperUidKillerFor(wrap) });
 }
 
 /**

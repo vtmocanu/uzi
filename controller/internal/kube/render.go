@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -83,12 +84,40 @@ const (
 	// AS RENDERED HERE, which sidesteps diffing against server-defaulted state
 	// entirely: the standard Helm checksum/config idiom.
 	AnnotationSpecHash = "uzi.dev/spec-hash"
+
+	// AnnotationPlacement stamps a worker's PVCs with the placement they were created
+	// under. Only a worker whose PVCs ALL carry placementNew renders the new-placement
+	// nodeSelector/tolerations (RenderConfig.withPlacement); an unstamped worker keeps
+	// the global placement, so legacy workers never move.
+	AnnotationPlacement = "uzi.dev/placement"
+
+	// placementNew is the AnnotationPlacement value that opts a worker into the new
+	// placement.
+	placementNew = "new"
+
+	// AnnotationCodexExtraCA is set at create time on a worker's /data PVC, and only
+	// when the worker's Secret was just written with the codexExtraCACertKey entry. It
+	// can also be added to an existing claim by stampCodexCAClaim's confirmed patch right
+	// after a confirmed Secret write. The
+	// Secret is write-once and the controller cannot read it back, so this claim stamp is
+	// the durable evidence that the key exists; the pod template renders UZI_CODEX_CA_FILE
+	// only on that evidence (RenderConfig.withCodexCA).
+	//
+	// It is also written on a retained worker Deployment (never rendered by RenderDeployment)
+	// during a retained /data recycle: recycleWorkerVolumes syncs it to the claim's stamp
+	// immediately before the claim delete, so the evidence survives a controller restart
+	// between the delete and the replacement claim's create. See codex_ca.go.
+	AnnotationCodexExtraCA = "uzi.dev/codex-extra-ca"
+
+	// codexExtraCAWritten is the AnnotationCodexExtraCA value.
+	codexExtraCAWritten = "written"
 )
 
 // Secret keys, and the paths they mount at.
 const (
-	tokenKey  = "worker_token"
-	caCertKey = "ca.crt"
+	tokenKey            = "worker_token"
+	caCertKey           = "ca.crt"
+	codexExtraCACertKey = "codex-extra-ca.crt"
 	// fetcherCACertKey carries the uzi-fetcher's CA in an ISOLATED lane worker's
 	// per-worker Secret (PRD #1906 M5), next to ca.crt, so it mounts at
 	// <secret mount>/fetcher-ca.crt and UZI_FETCHER_CA_FILE points there. It is relayed
@@ -448,8 +477,11 @@ type RenderConfig struct {
 	// worker pod. Negative on purpose: the zero value keeps the default (records on)
 	// and leaves existing templates byte-identical.
 	RetireScratchOutcomesDisabled bool
-	RollConcurrency               int
-	RollTargetVersion             string
+	// RetireScratchReclaimDisabled renders UZI_RETIRE_SCRATCH_RECLAIM=0 into every
+	// worker pod. Negative for the same reason as RetireScratchOutcomesDisabled.
+	RetireScratchReclaimDisabled bool
+	RollConcurrency              int
+	RollTargetVersion            string
 	// Namespace is the dedicated worker namespace: it contains nothing but hosted
 	// workers, which is what bounds a compromised controller.
 	Namespace string
@@ -513,6 +545,16 @@ type RenderConfig struct {
 	// invariant is a per-tier minimum rather than an equality.
 	MaxPVCStorage       string
 	DockerMaxPVCStorage string
+	// Per-tier CPU/memory LIMIT ceilings an admin-defined size is checked against at
+	// render time (PRD #4213, chart LimitRange max). Raw quantities; empty = no check.
+	// Distinct from MaxPVCStorage: the PVC ceilings gate startup against the compiled-in
+	// builtins, these gate each desired worker against the sizes the api sends.
+	MaxCPU            string
+	MaxMemory         string
+	DockerMaxCPU      string
+	DockerMaxMemory   string
+	IsolatedMaxCPU    string
+	IsolatedMaxMemory string
 	// DinDDataSize overrides the DinD daemon's data-root PVC size (issue #224 M-a).
 	// Empty ⇒ the preset table's per-size default (preset.Size.DinDDataSize, issue
 	// #3890); a non-empty value is a cluster-wide override that wins over every preset.
@@ -537,6 +579,13 @@ type RenderConfig struct {
 	// so one knob governs every automatic reclaim. Docker-only, so it never touches a
 	// plain worker's spec/hash.
 	DinDPruneEnabled bool
+	// DinDBuilderPruneEnabled gates the pressure-only builder-cache prune leg (issue #4291).
+	// Rendered as UZI_DIND_BUILDER_PRUNE_ENABLED on docker workers only — "true" iff this
+	// is set AND the worker is not ephemeral, else "false". Rendered independently of
+	// DinDPruneEnabled: the agent ANDs the two, so the master still disables this leg.
+	// Wired from UZI_WORKER_DIND_BUILDER_PRUNE_ENABLED. Docker-only, so it never touches a
+	// plain worker's spec/hash.
+	DinDBuilderPruneEnabled bool
 	// ServiceAccountName is the workers' own zero-permission SA. It carries the
 	// imagePullSecrets (so the controller need not know about Harbor) and its token is
 	// never automounted.
@@ -560,10 +609,21 @@ type RenderConfig struct {
 	// (json omitempty), so an install that clears it hashes exactly as before this
 	// field existed. Changing it re-hashes the template and rolls every worker.
 	NodeSelector map[string]string
+	// DeploymentLabels / DeploymentAnnotations are the operator's extra metadata on every
+	// worker Deployment's OWN metadata (never the pod template, so they move no spec
+	// hash). config refuses a label that would replace one objectLabels stamps.
+	DeploymentLabels      map[string]string
+	DeploymentAnnotations map[string]string
 	// Tolerations are rendered onto every worker pod, all three tiers. Nil renders no
 	// tolerations key (json omitempty), so an install without them hashes exactly as
 	// before this field existed. Changing them re-hashes the template and rolls.
 	Tolerations []corev1.Toleration
+	// NewPlacementNodeSelector / NewPlacementTolerations are the opt-in second placement,
+	// applied only to a worker whose PVCs all carry the AnnotationPlacement=new stamp (see
+	// withPlacement). For such a worker each REPLACES, never merges with, NodeSelector /
+	// Tolerations. Unset, they change nothing and legacy hashes stay byte-identical.
+	NewPlacementNodeSelector map[string]string
+	NewPlacementTolerations  []corev1.Toleration
 	// MaxConcurrentRuns is the per-worker slot cap rendered into the pod's
 	// WORKER_MAX_CONCURRENT_RUNS. Zero (a RenderConfig{} built in a test, or a caller
 	// that never set it) renders "1", so the default stays 1 everywhere; see config.go,
@@ -584,6 +644,15 @@ type RenderConfig struct {
 	// (and its spec hash) byte-identical.
 	GoBuildParallelism int
 	GoMaxProcs         int
+	// GoMemLimit renders WORKER_GO_MEMLIMIT. Empty omits the env, so unset
+	// leaves the pod template and spec hash byte-identical.
+	GoMemLimit string
+	// RunCacheCapMaxBytes / RunCacheCapFraction are relayed verbatim as the worker
+	// container's UZI_RUN_CACHE_CAP_MAX_BYTES / UZI_RUN_CACHE_CAP_FRACTION. Empty omits
+	// the env (no trimming or parsing here; the worker parses leniently), so unset config
+	// leaves the pod template and its spec hash byte-identical.
+	RunCacheCapMaxBytes string
+	RunCacheCapFraction string
 	// CrossCheckSlots is rendered as WORKER_CROSS_CHECK_SLOTS without a fallback:
 	// zero disables cross-checks. config.Load supplies the production default 1.
 	CrossCheckSlots int
@@ -591,6 +660,10 @@ type RenderConfig struct {
 	// controller already creates — no new RBAC verb, so Decision 1's Secrets line
 	// stays verbatim. Empty means the worker verifies against the system roots.
 	APICAPEM []byte
+	// ExtraCAPEM is the operator's extra CA bundle (UZI_WORKER_EXTRA_CA_FILE), appended
+	// after APICAPEM in the same Secret entry so a worker trusts both: Node reads one
+	// NODE_EXTRA_CA_CERTS file. Empty leaves the entry exactly APICAPEM.
+	ExtraCAPEM []byte
 	// UIDSplit opts into the Codex uid-split worker profile (PRD #1493 M1). When true the
 	// worker + seed-nix containers start as root with a short fixed capability set (see
 	// podTemplate) so the image's root entrypoint branch can establish Codex's three-identity
@@ -634,6 +707,23 @@ type RenderConfig struct {
 	// per-worker Secret under fetcherCACertKey and pointed at by UZI_FETCHER_CA_FILE.
 	// Only isolated workers get either.
 	FetcherCAPEM []byte
+
+	// codexCAInSecret is set per worker by Materializer.renderCfgFor (withCodexCA): true
+	// only when durable evidence says the worker's Secret carries codexExtraCACertKey.
+	// Unexported and unhashed itself; it gates UZI_CODEX_CA_FILE, which is.
+	codexCAInSecret bool
+}
+
+// withCodexCA returns the config to render a worker with, recording whether its Secret
+// is known to carry the Codex CA key.
+func (c RenderConfig) withCodexCA(inSecret bool) RenderConfig {
+	c.codexCAInSecret = inSecret
+	return c
+}
+
+// secretCarriesCodexCA reports whether RenderSecret writes the Codex CA key for w.
+func secretCarriesCodexCA(cfg RenderConfig, w protocol.DesiredWorker) bool {
+	return !w.Isolated && len(cfg.ExtraCAPEM) > 0
 }
 
 // secretMountPath is the effective join-token Secret mount directory.
@@ -646,6 +736,19 @@ func (c RenderConfig) secretMountPath() string {
 
 func (c RenderConfig) tokenPath() string  { return c.secretMountPath() + "/" + tokenKey }
 func (c RenderConfig) caCertPath() string { return c.secretMountPath() + "/" + caCertKey }
+
+// workerCABundle is what a worker trusts beyond the system roots: the api's CA, then the
+// operator's extra CA. A PEM bundle is a plain concatenation; the newline keeps a file
+// without a trailing one from gluing two certificates' armor lines together.
+func (c RenderConfig) workerCABundle() []byte {
+	switch {
+	case len(c.ExtraCAPEM) == 0:
+		return c.APICAPEM
+	case len(c.APICAPEM) == 0:
+		return c.ExtraCAPEM
+	}
+	return append(append(append([]byte{}, c.APICAPEM...), '\n'), c.ExtraCAPEM...)
+}
 
 // fetcherCACertPath is where an isolated worker finds the fetcher CA: the join-token
 // Secret's mount, key fetcherCACertKey.
@@ -698,12 +801,22 @@ func IsOurs(labels map[string]string) (string, bool) {
 // never updated (the controller cannot read Secrets back, and delete+recreate would
 // destroy the join token — which after delivery is the only copy in existence). So
 // a CA ROOT rotation strands existing workers, and the remedy is v1's answer to
-// everything: delete + reprovision. The chart's caDuration is 5 years precisely
+// everything: delete + reprovision. The operator's extra CA (ExtraCAPEM) shares the
+// entry and the limit: adding or changing it reaches workers created afterwards. The
+// Codex key is written here whenever secretCarriesCodexCA, but the pod only references
+// it (UZI_CODEX_CA_FILE) on durable evidence it exists: the create-time
+// AnnotationCodexExtraCA stamp on the /data claim, or, while no claim exists, the in-process
+// carry or the retained Deployment's record covering the window until that claim is
+// created (see codex_ca.go). The chart's caDuration is 5 years precisely
 // because re-trusting a new root means touching every worker at once.
 func RenderSecret(cfg RenderConfig, w protocol.DesiredWorker, token string) *corev1.Secret {
 	data := map[string][]byte{tokenKey: []byte(token)}
-	if len(cfg.APICAPEM) > 0 {
-		data[caCertKey] = cfg.APICAPEM
+	if ca := cfg.workerCABundle(); len(ca) > 0 {
+		data[caCertKey] = ca
+	}
+	if secretCarriesCodexCA(cfg, w) {
+		// Codex gets only the operator CA, without the API trust in workerCABundle.
+		data[codexExtraCACertKey] = cfg.ExtraCAPEM
 	}
 	// The fetcher CA (PRD #1906 M5), isolated workers only. Written once at creation like
 	// the api CA, from the bundle the controller read once at boot: a rotated fetcher CA
@@ -1034,11 +1147,17 @@ func RenderDeployment(cfg RenderConfig, w protocol.DesiredWorker, spec preset.Sp
 	tmpl.Annotations[AnnotationSpecHash] = hash
 
 	replicas := int32(1)
+	labels := maps.Clone(cfg.DeploymentLabels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	maps.Copy(labels, objectLabels(w.ID)) // provenance always wins
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      deploymentName(w.ID),
-			Namespace: cfg.namespaceFor(w),
-			Labels:    objectLabels(w.ID),
+			Name:        deploymentName(w.ID),
+			Namespace:   cfg.namespaceFor(w),
+			Labels:      labels,
+			Annotations: maps.Clone(cfg.DeploymentAnnotations),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -1115,17 +1234,42 @@ func podTemplate(cfg RenderConfig, w protocol.DesiredWorker, spec preset.Spec) c
 	if cfg.RetireScratchOutcomesDisabled {
 		env = append(env, corev1.EnvVar{Name: "UZI_RETIRE_SCRATCH_OUTCOMES", Value: "0"})
 	}
+	if cfg.RetireScratchReclaimDisabled {
+		env = append(env, corev1.EnvVar{Name: "UZI_RETIRE_SCRATCH_RECLAIM", Value: "0"})
+	}
 	if cfg.GoBuildParallelism > 0 {
 		env = append(env, corev1.EnvVar{Name: "WORKER_GO_BUILD_PARALLELISM", Value: strconv.Itoa(cfg.GoBuildParallelism)})
 	}
 	if cfg.GoMaxProcs > 0 {
 		env = append(env, corev1.EnvVar{Name: "WORKER_GO_MAXPROCS", Value: strconv.Itoa(cfg.GoMaxProcs)})
 	}
-	if len(cfg.APICAPEM) > 0 {
+	if cfg.GoMemLimit != "" {
+		env = append(env, corev1.EnvVar{Name: "WORKER_GO_MEMLIMIT", Value: cfg.GoMemLimit})
+	}
+	if cfg.RunCacheCapMaxBytes != "" {
+		env = append(env, corev1.EnvVar{Name: "UZI_RUN_CACHE_CAP_MAX_BYTES", Value: cfg.RunCacheCapMaxBytes})
+	}
+	if cfg.RunCacheCapFraction != "" {
+		env = append(env, corev1.EnvVar{Name: "UZI_RUN_CACHE_CAP_FRACTION", Value: cfg.RunCacheCapFraction})
+	}
+	if len(cfg.workerCABundle()) > 0 {
 		// Node reads this path before startup and agent/src/client.ts uses plain fetch
-		// with no custom dispatcher, so trusting the cluster CA is pure pod spec —
-		// nothing in agent/ parses a CA today and nothing needs to.
+		// with no custom dispatcher, so trusting the cluster CA (plus any extra CA) is
+		// pure pod spec. Codex provider trust uses the separate extra-only bundle below.
 		env = append(env, corev1.EnvVar{Name: "NODE_EXTRA_CA_CERTS", Value: cfg.caCertPath()})
+	}
+	if secretCarriesCodexCA(cfg, w) && cfg.codexCAInSecret {
+		// Only with evidence the key exists in THIS worker's write-once Secret: a pod whose
+		// Secret predates the extra CA would crash on the missing file.
+		env = append(env, corev1.EnvVar{Name: "UZI_CODEX_CA_FILE", Value: cfg.secretMountPath() + "/" + codexExtraCACertKey})
+	}
+	if len(cfg.ExtraCAPEM) > 0 && (!cfg.UIDSplit || w.Isolated) {
+		// The Claude CLI's own trust (agent/src/sdk-env.ts): only when an extra CA exists,
+		// since the CLI never dials the api. Not under the uid split: the CLI then runs as
+		// `runner`, which cannot read the root:worker 0440 Secret file, and every Node
+		// process the agent starts would warn about it. An isolated lane worker never takes
+		// the split (see uidSplit below), so its CLI can read the file and gets the path.
+		env = append(env, corev1.EnvVar{Name: "UZI_CLI_CA_FILE", Value: cfg.caCertPath()})
 	}
 	if w.Isolated {
 		// The isolated lane's fetcher (PRD #1906 M5): the agent reads exactly these two
@@ -1196,6 +1340,14 @@ func podTemplate(cfg RenderConfig, w protocol.DesiredWorker, spec preset.Spec) c
 			prune = "true"
 		}
 		env = append(env, corev1.EnvVar{Name: "UZI_DIND_PRUNE_ENABLED", Value: prune})
+
+		// The builder-cache prune leg gate (issue #4291): same docker-only, always-explicit,
+		// non-ephemeral rule, rendered independently of the master above (the agent ANDs them).
+		builderPrune := "false"
+		if cfg.DinDBuilderPruneEnabled && !w.Ephemeral {
+			builderPrune = "true"
+		}
+		env = append(env, corev1.EnvVar{Name: "UZI_DIND_BUILDER_PRUNE_ENABLED", Value: builderPrune})
 	}
 
 	// The Codex command sandbox mode (PRD #1493 M1), worker container only. Normalize an
@@ -1566,6 +1718,25 @@ func specHash(tmpl corev1.PodTemplateSpec) string {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// NewPlacementSet reports whether the opt-in second placement is configured: a
+// non-empty selector or non-empty tolerations.
+func (c RenderConfig) NewPlacementSet() bool {
+	return len(c.NewPlacementNodeSelector) > 0 || len(c.NewPlacementTolerations) > 0
+}
+
+// withPlacement returns the config to render a worker with. For a stamped worker (every
+// PVC carries AnnotationPlacement=new) and a configured new placement, NodeSelector and
+// Tolerations are REPLACED by the new-placement ones (never merged; an empty new
+// selector renders no nodeSelector). Otherwise c is returned unchanged.
+func (c RenderConfig) withPlacement(stamped bool) RenderConfig {
+	if !stamped || !c.NewPlacementSet() {
+		return c
+	}
+	c.NodeSelector = c.NewPlacementNodeSelector
+	c.Tolerations = c.NewPlacementTolerations
+	return c
 }
 
 // SpecHashOf exposes the hash of what we WOULD render, so the reconciler can

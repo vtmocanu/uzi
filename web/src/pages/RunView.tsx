@@ -2,6 +2,8 @@
 // states get a hero banner: the MR link is the run's entire output and must
 // not hide in chrome. The breadcrumb keeps PRD #12's in-app board / issue links.
 
+import { FreshResumeSection } from "../components/FreshResumeSection";
+import { freshResumeEligible } from "../lib/freshResumeText";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
@@ -21,7 +23,7 @@ import { mergeRequestUrl } from "../lib/forgeUrls";
 import { errorMessage } from "../lib/apiError";
 import { changedMilestones } from "../lib/milestoneReset";
 import { MilestoneResetHistory } from "./runView/MilestoneResetHistory";
-import { canToggleWaitOnLimit, formatCountdown, runWindowLabel, usageLimitPhrase } from "../lib/limitWait";
+import { canToggleWaitOnLimit, formatCountdown, isProviderGatewayLimit, providerGatewayLimitDetail, providerGatewayLimitHeadline, runWindowLabel, usageLimitPhrase } from "../lib/limitWait";
 import {
   budgetRightLabel,
   extendBudgetView,
@@ -31,6 +33,7 @@ import {
 } from "../lib/budget";
 import { ExtendTimePopover } from "../components/ExtendTimePopover";
 import { canReworkNow, canToggleMrRework, effectiveMrRework } from "../lib/mrRework";
+import { canToggleCiAutofix, effectiveCiAutofix } from "../lib/ciAutofix";
 import { repoAgentFolder } from "../lib/repoAgentFolder";
 import { stripUnsafeChars } from "../lib/safeText";
 import { leadConfigView, leadConfigViewInput } from "../lib/leadConfig";
@@ -58,20 +61,26 @@ import {
   codexAdmissionText,
   accountCooldownText,
   displayHealthReason,
+  healthHint,
   queuedBlockerPrecedesCodexAdmission,
   isStoppedRun,
   isRejectedRun,
+  isNonCompletionHold,
+  completionPanelEarlyReturn,
+  completionPanelHeld,
   milestoneBadge,
   mrChipState,
   mrChipSuffix,
   mrChipTitle,
   shadowSignal,
   shouldShowHealthFlag,
+  sourceEndDeclinedCopy,
 } from "../lib/runBadge";
 import { latestActivity } from "../lib/runActivity";
 import { stageForMessages } from "../lib/runStage";
 import { PlainMarkdownExcerpt } from "../components/PlainMarkdownExcerpt";
 import { RunProgressCard, runProgressCardVisible } from "../components/RunProgressCard";
+import { WeeklyLimitBanner, weeklyLimitParked } from "../components/WeeklyLimitBanner";
 import { forgeNounLower, forgeNounSentence, mrAbbrev, mrRefSymbol } from "../lib/forgeNoun";
 import { pauseOrigin, type PauseOrigin } from "../lib/pauseOrigin";
 import { useRunStream } from "../lib/useRunStream";
@@ -115,6 +124,7 @@ import { summaryCollapse } from "../lib/prefs";
 import { ExternalLinkIcon } from "../components/icons";
 import { gateMismatchMessage, PlanPanel, SeededPlanPanel, type GateMismatch } from "./runView/PlanPanel";
 import { CapabilitySources } from "./runView/CapabilitySources";
+import { InjectedEnvSection } from "./runView/InjectedEnvSection";
 import { FullPlanPanel } from "./runView/FullPlanPanel";
 import { CompletionPending } from "./runView/CompletionPending";
 import { SemanticDrift } from "./runView/SemanticDrift";
@@ -380,6 +390,7 @@ export function HealthFlag({ run }: { run: Run }) {
   const primaryAdmission = !maintenance && !reserve && !queuedBlockerPrecedesCodexAdmission(run) ? admission : null;
   const cooldown = accountCooldownText(run, now);
   const reason = displayHealthReason(run);
+  const hint = healthHint(run);
   const show = !maintenance && !reserve && !primaryAdmission && shouldShowHealthFlag(run.health, run.status);
   const queueAdvice = !maintenance && !reserve && !primaryAdmission && !show && run.status === "queued" ? reason : null;
   const since = run.health_since ? Date.parse(run.health_since) : NaN;
@@ -447,6 +458,8 @@ export function HealthFlag({ run }: { run: Run }) {
           {reason && <span className="font-normal"> — {reason}</span>}
         </span>
       )}
+      {/* Issue #4257: the fixed owner hint for a withheld run, from the web's own copy. */}
+      {show && hint && <span data-health-hint className="text-xs text-muted">{hint}</span>}
       {/* ALWAYS MOUNTED, empty until a flag arrives — mirrors RunView's parkAnnounce
           region and Board.tsx's S5 pattern. This is what actually announces the flag: a
           region that already exists narrates its next content change, where one mounted
@@ -471,12 +484,12 @@ function policyBlocksContinuation(run: Run): boolean {
 // never durability across workers. Policy cases have their own presentation.
 export function CompletionStatePanel({ run }: { run: Run }) {
   if (policyBlocksContinuation(run)) return null;
-  if (run.status === "paused" && (run.hold_reason === "provider_unavailable" || run.hold_reason === "iteration_budget_exhausted")) return null;
+  // A non-completion hold (NON_COMPLETION_HOLDS: credential, provider, token-switch,
+  // base-attestation, repo-agent source, iteration, run-override ...) is not a completion state;
+  // its own badge, panel and announcement cover it.
+  if (completionPanelEarlyReturn(run)) return null;
   const phase = run.completion_phase ?? "";
-  // PRD #1732: a credential_disabled hold is not a completion state; its own panel covers it.
-  // Token-switch, base-attestation and repo-agent source holds have their own panels.
-  const held = run.hold_reason != null && run.hold_reason !== "credential_disabled" && run.hold_reason !== "credentials_reset" && run.hold_reason !== "provider_unavailable" &&
-    run.hold_reason !== "base_attestation_missing" && run.hold_reason !== "repo_agent_source_unavailable" && credentialSwitchHold(run) === null;
+  const held = completionPanelHeld(run);
   if (phase === "" && !held) return null;
   const unmet = run.completion_unmet ?? [];
   const attempts = run.completion_attempts ?? 0;
@@ -685,6 +698,7 @@ export function LimitWaitPanel({
   canSteer = true,
   onToggle,
   onStop,
+  onResume,
 }: {
   run: Run;
   busy: boolean;
@@ -701,6 +715,9 @@ export function LimitWaitPanel({
   // was the faintest text on the page (4.56 contrast) and named a control the user
   // then had to hunt for past the whole activity feed.
   onStop: () => void;
+  // PRD #4320: owner Resume of a provider gateway-limit park (the only limit_wait the server lets
+  // its owner resume). Omitted by the settings-disclosure mount, which never shows a parked run.
+  onResume?: () => void;
 }) {
   const parked = run.status === "limit_wait";
   // Only while parked: off the park there is no clock, and a 1s interval running
@@ -770,6 +787,7 @@ export function LimitWaitPanel({
   // tokens can pay for it". Naming a second credential specifically would be a guess —
   // the DTO carries no field saying which leg of the computation won.
   const resumesEarly = hasReset && Number.isFinite(retryMs) && retryMs < resetsMs;
+  const gateway = isProviderGatewayLimit(run.rate_limit_type);
 
   // Seconds on a multi-hour horizon are noise (web-ux nit): toLocaleString() renders
   // "01:37:11" for an instant that is only known to within a poll interval anyway.
@@ -807,10 +825,15 @@ export function LimitWaitPanel({
               which is the kind that stops the next person from checking.) */}
           <p role="status" className="text-sm font-semibold text-warn">
             <span aria-hidden="true">⏸ </span>
-            {`Paused on ${usageLimitPhrase(run.harness)}`}
+            {gateway ? providerGatewayLimitHeadline() : `Paused on ${usageLimitPhrase(run.harness)}`}
           </p>
           <p className="mt-0.5 text-xs text-muted">
-            {countdown ? (
+            {gateway ? (
+              <>
+                {providerGatewayLimitDetail(run.retry_not_before, now)}
+                {attemptClause && ` ${attemptClause}`}
+              </>
+            ) : countdown ? (
               <>
                 Resumes in <span className="tabular-nums text-fg">{countdown}</span>
                 {resumesEarly && windowClause ? (
@@ -825,7 +848,7 @@ export function LimitWaitPanel({
               // into a negative would read as a fault where there is none.
               <>Resuming shortly.{windowClause && ` ${capitalise(windowClause)}.`}</>
             )}
-            {attemptClause && ` ${attemptClause}`}
+            {!gateway && attemptClause && ` ${attemptClause}`}
           </p>
           {/* Keep the recovery limits legible alongside the Stop control. */}
           <p className="mt-1.5 text-xs text-muted">
@@ -841,6 +864,9 @@ export function LimitWaitPanel({
             side they wrap as one unit and stay legible from 390px up. */}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           {toggle}
+          {gateway && canSteer && onResume && (
+            <Button size="sm" disabled={busy} onClick={onResume}>Resume</Button>
+          )}
           {/* Non-owner (#183): no live Stop — inert text stating who can, never a greyed
               button that 404s. Mirrors the PlanPanel/QuestionPanel non-owner branches. */}
           {canSteer ? (
@@ -954,14 +980,8 @@ export function PausedPanel({
     run.status !== "paused" ||
     policyBlocksContinuation(run) ||
     run.hold_reason === "completion_blocked" ||
-    run.hold_reason === "credential_disabled" ||
-    run.hold_reason === "credentials_reset" ||
-    run.hold_reason === "provider_unavailable" ||
-    run.hold_reason === "iteration_budget_exhausted" ||
-    // Issue #3181: the token-switch holds have their own panel and Resume gating.
-    credentialSwitchHold(run) !== null ||
-    run.hold_reason === "base_attestation_missing" ||
-    run.hold_reason === "repo_agent_source_unavailable"
+    // Every non-completion hold has its own panel or Resume gating (NON_COMPLETION_HOLDS).
+    isNonCompletionHold(run.hold_reason)
   )
     return null;
 
@@ -1039,6 +1059,115 @@ export function PausedPanel({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Issue #4617: the per-run "automatically fix CI failures" panel. A checkbox showing the
+ * EFFECTIVE value (run override ?? owner default ?? on) plus, once the run carries an
+ * explicit override, a "Reset to default" button that sends null. Owner-only
+ * (canSteer=false renders nothing) and limited to runs that own a fixable branch
+ * (canToggleCiAutofix). The write and its result are LOCAL to the panel: the server may
+ * answer that another run governs the branch, or that CI fixes already in flight keep their
+ * own setting, and those are states shown inline, as are errors, never the page banner.
+ * `onChanged` lets the page refresh the run after a successful write.
+ */
+export function CiAutofixPanel({
+  run,
+  busy,
+  canSteer = true,
+  userDefault,
+  onChanged,
+}: {
+  run: Run;
+  busy: boolean;
+  canSteer?: boolean;
+  userDefault: boolean | null;
+  onChanged?: () => void | Promise<unknown>;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [governingId, setGoverningId] = useState<string | null>(null);
+  const [inflightIds, setInflightIds] = useState<string[]>([]);
+
+  if (!canSteer) return null;
+  if (!canToggleCiAutofix(run)) return null;
+  const effective = effectiveCiAutofix(run, userDefault);
+  const overridden = run.ci_autofix_enabled != null;
+  const disabled = busy || saving;
+
+  const save = async (enabled: boolean | null) => {
+    setError("");
+    setGoverningId(null);
+    setInflightIds([]);
+    setSaving(true);
+    try {
+      const res = await api.setRunCiAutofix(run.id, enabled);
+      setGoverningId(res.ci_autofix_governing_run_id ?? null);
+      setInflightIds(res.ci_autofix_inflight_fix_run_ids ?? []);
+      await onChanged?.();
+    } catch (e) {
+      setError(errorMessage(e, "Could not update the CI autofix setting."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const shortId = (id: string) => id.slice(0, 8);
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-3 px-1">
+        <label className="flex items-center gap-2 text-xs">
+          <input
+            type="checkbox"
+            className="h-4 w-4 accent-brand"
+            checked={effective}
+            disabled={disabled}
+            onChange={(e) => save(e.target.checked)}
+          />
+          <span className="text-muted">Automatically fix CI failures on this branch</span>
+        </label>
+        {overridden && (
+          <button
+            type="button"
+            className="text-xs font-medium text-muted transition-colors hover:text-fg disabled:opacity-50"
+            disabled={disabled}
+            onClick={() => save(null)}
+          >
+            Reset to default
+          </button>
+        )}
+      </div>
+      {error && (
+        <p role="status" aria-live="polite" className="px-1 text-xs font-medium text-warn">
+          {error}
+        </p>
+      )}
+      {governingId && (
+        <p role="status" className="px-1 text-xs text-muted">
+          Run{" "}
+          <Link to={`/runs/${governingId}`} className="underline hover:text-fg">
+            {shortId(governingId)}
+          </Link>{" "}
+          governs automatic CI fixes on this branch; change it there.
+        </p>
+      )}
+      {inflightIds.length > 0 && (
+        <p role="status" className="px-1 text-xs text-muted">
+          CI fixes in flight on this branch keep their own setting:{" "}
+          {inflightIds.map((id, i) => (
+            <span key={id}>
+              {i > 0 && ", "}
+              <Link to={`/runs/${id}`} className="underline hover:text-fg">
+                {shortId(id)}
+              </Link>
+            </span>
+          ))}
+          ; cancel them or set it on them too.
+        </p>
+      )}
     </div>
   );
 }
@@ -1495,10 +1624,11 @@ function WorkerDecisionPanel({ run, ownerProof, busy, onResume, onCancel }: {
   onCancel: () => void;
 }) {
   const adoptionFailed = run.recovery_wait_cause === "retained_recovery_adoption_failed";
-  // Closed set: only the two known values change anything; null, absent or any other value
+  // Closed set: only known values change anything; null, absent or any other value
   // keeps the generic adoption-failure behaviour and the raw string is never rendered.
   const adoptionDetail = adoptionFailed ? run.recovery_wait_detail : null;
   const secretActive = adoptionDetail === "secret_remediation_active";
+  const sourceEndDeclined = adoptionDetail === "source_end_declined";
   const proofUnknown = adoptionDetail === "remediation_proof_unknown";
   const resumeReasonId = useId();
   const idleStall = run.recovery_wait_cause === "codex_idle_stall";
@@ -1538,10 +1668,11 @@ function WorkerDecisionPanel({ run, ownerProof, busy, onResume, onCancel }: {
         {memoryHeld && " Only the run owner can resume or cancel this run."}{" "}
         This hold has no scheduled retry. Credential changes, messages and capture expiry do not release it.</>}
       </p>
-      {adoptionFailed && !secretActive && <p className="mt-1.5 text-xs text-warn">
+      {adoptionFailed && !secretActive && !sourceEndDeclined && <p className="mt-1.5 text-xs text-warn">
         Resume starts another recovery episode. If the underlying block persists, the run can hold again. Each new claim adds a custody hold. Resolve the cause before resuming.
         {proofUnknown && ` ${ADOPTION_DETAIL_COPY.remediation_proof_unknown}`}
       </p>}
+      {sourceEndDeclined && <p className="mt-1.5 text-xs text-warn">{sourceEndDeclinedCopy}</p>}
       {secretActive && <p id={resumeReasonId} className="mt-1.5 text-xs text-warn">
         {ADOPTION_DETAIL_COPY.secret_remediation_active}
       </p>}
@@ -1583,6 +1714,7 @@ function WorkerDecisionPanel({ run, ownerProof, busy, onResume, onCancel }: {
           <Button variant="ghost" size="sm" disabled={busy} onClick={onCancel}>Cancel</Button>
         </div>
       ) : <p className="mt-1.5 text-xs text-muted">Only the run owner can resume or cancel this hold.</p>}
+      {ownerProof && freshResumeEligible(run) && <FreshResumeSection run={run} busy={busy} />}
     </div>
   );
 }
@@ -1670,6 +1802,62 @@ function BaseAttestationHoldPanel({ run, ownerProof = false, busy = false, onCan
     {ownerProof ? <div className="mt-3 flex gap-2">
       <Button size="sm" variant="danger" disabled={busy} onClick={onCancel}>Cancel</Button>
     </div> : <p className="mt-2 text-xs text-muted">Only the run owner can cancel this hold.</p>}
+  </Card>;
+}
+
+// Issue #3250: the run's chosen model or effort cannot run on its harness, so the agent never
+// started. Resume re-checks at the next claim and parks again unless the choice has become
+// available on that harness (e.g. a narrowing release was rolled back); otherwise the owner
+// cancels and starts a new run with a different choice. No Stop (not a milestone issue run's
+// completed scope) and no "session continues" claim.
+function RunOverrideHoldPanel({ run, ownerProof, busy, onResume, onCancel }: {
+  run: Run; ownerProof: boolean; busy: boolean; onResume: () => void; onCancel: () => void;
+}) {
+  if (run.status !== "paused" || run.hold_reason !== "run_override_unavailable") return null;
+  return <Card className="p-4">
+    <h2 className="text-sm font-semibold text-warn">Model choice unavailable: waiting for owner</h2>
+    <p className="mt-1 text-xs text-muted">The model or effort chosen for this run cannot run on this harness. The agent was not started.</p>
+    <p className="mt-1 text-xs text-muted">Resume retries only if the choice has become available on that harness. Otherwise, Cancel and start a new run with a different choice. This run does not resume automatically.</p>
+    {ownerProof ? <div className="mt-3 flex gap-2">
+      <Button size="sm" disabled={busy} onClick={onResume}>Resume</Button>
+      <Button size="sm" variant="danger" disabled={busy} onClick={onCancel}>Cancel</Button>
+    </div> : <p className="mt-2 text-xs text-muted">Only the run owner can Resume or Cancel this hold.</p>}
+  </Card>;
+}
+
+// PRD #4416 M2: a receipted secret variable version the run was given is missing or cannot be
+// opened, so the run's output cannot be masked and the agent was not started. Resume re-attempts the
+// claim and parks again while the version is still missing; otherwise the owner cancels.
+function RunEnvHistoryHoldPanel({ run, ownerProof, busy, onResume, onCancel }: {
+  run: Run; ownerProof: boolean; busy: boolean; onResume: () => void; onCancel: () => void;
+}) {
+  if (run.status !== "paused" || run.hold_reason !== "run_env_history_unavailable") return null;
+  return <Card className="p-4">
+    <h2 className="text-sm font-semibold text-warn">Variable history unavailable: waiting for owner</h2>
+    <p className="mt-1 text-xs text-muted">The run is paused because a secret variable version it was given can no longer be read, so its output cannot be masked. The agent was not started for this attempt.</p>
+    <p className="mt-1 text-xs text-muted">Resume retries once the variable history is restored; it pauses again while the version is still missing. Otherwise, Cancel the run. This run does not resume automatically.</p>
+    {ownerProof ? <div className="mt-3 flex gap-2">
+      <Button size="sm" disabled={busy} onClick={onResume}>Resume</Button>
+      <Button size="sm" variant="danger" disabled={busy} onClick={onCancel}>Cancel</Button>
+    </div> : <p className="mt-2 text-xs text-muted">Only the run owner can Resume or Cancel this hold.</p>}
+  </Card>;
+}
+
+// Issue #3252: the runtime did not switch between the planning and implementation model or effort,
+// so the worker parked the run rather than implement on the wrong model. Resume retries on a new
+// claim; Cancel ends the run. This run does not resume automatically.
+function PhaseSwitchHoldPanel({ run, ownerProof, busy, onResume, onCancel }: {
+  run: Run; ownerProof: boolean; busy: boolean; onResume: () => void; onCancel: () => void;
+}) {
+  if (run.status !== "paused" || run.hold_reason !== "phase_switch_unavailable") return null;
+  return <Card className="p-4">
+    <h2 className="text-sm font-semibold text-warn">Planning switch unavailable: waiting for owner</h2>
+    <p className="mt-1 text-xs text-muted">The runtime did not switch between the planning and implementation model or effort, so the run was parked.</p>
+    <p className="mt-1 text-xs text-muted">Resume retries on a new claim. Otherwise, Cancel to end the run. This run does not resume automatically.</p>
+    {ownerProof ? <div className="mt-3 flex gap-2">
+      <Button size="sm" disabled={busy} onClick={onResume}>Resume</Button>
+      <Button size="sm" variant="danger" disabled={busy} onClick={onCancel}>Cancel</Button>
+    </div> : <p className="mt-2 text-xs text-muted">Only the run owner can Resume or Cancel this hold.</p>}
   </Card>;
 }
 
@@ -2221,6 +2409,9 @@ export function RunView() {
   // the session User, so it is fetched here. Best-effort — a failed read leaves null,
   // which effectiveMrRework treats as the default-ON state.
   const [mrReworkDefault, setMrReworkDefault] = useState<boolean | null>(null);
+  // Issue #4617: the owner's CI-autofix default. It rides the session user (User
+  // .ci_autofix_enabled, not /me/settings); null = never overrode, which reads as ON.
+  const ciAutofixDefault = useOptionalAuth()?.user?.ci_autofix_enabled ?? null;
 
   // Resolve the repo's web URL (for the MR link); the run itself does not carry
   // it. Best-effort — the MR iid is shown as text if the repo is not resolvable.
@@ -2531,7 +2722,7 @@ export function RunView() {
                   : run.recovery_wait_cause === "retained_recovery_adoption_failed"
                     ? // Issue #4177: the closed-set detail is part of the key so a detail change at
                       // the same cause re-announces; null or any other value adds no suffix.
-                      `retained_recovery_adoption_failed${run.recovery_wait_detail === "secret_remediation_active" || run.recovery_wait_detail === "remediation_proof_unknown" ? `:${run.recovery_wait_detail}` : ""}`
+                      `retained_recovery_adoption_failed${run.recovery_wait_detail === "source_end_declined" || run.recovery_wait_detail === "secret_remediation_active" || run.recovery_wait_detail === "remediation_proof_unknown" ? `:${run.recovery_wait_detail}` : ""}`
                   : (run.recovery_wait_cause === "retained_recovery_exhausted" || run.recovery_wait_cause === "codex_idle_stall" || run.recovery_wait_cause === "retained_continuation_unwitnessed")
                     ? effectiveRunStatus(run)
                   : run.recovery_wait_cause === "worker_requeue_exhausted"
@@ -2549,6 +2740,10 @@ export function RunView() {
               ? "credential_disabled"
             : run?.status === "paused" && run.hold_reason === "credentials_reset"
               ? "credentials_reset"
+            : run?.status === "paused" && run.hold_reason === "provider_destination_not_allowed"
+              ? "provider_destination_not_allowed"
+            : run?.status === "paused" && run.hold_reason === "provider_binding_stale"
+              ? "provider_binding_stale"
             : run?.status === "paused" && run.hold_reason === "credential_switch_settling"
               ? "credential_switch_settling"
             : run?.status === "paused" && run.hold_reason === "credential_switch_unsettled"
@@ -2557,6 +2752,12 @@ export function RunView() {
               ? "base_attestation_missing"
             : run?.status === "paused" && run.hold_reason === "repo_agent_source_unavailable"
               ? "repo_agent_source_unavailable"
+            : run?.status === "paused" && run.hold_reason === "run_override_unavailable"
+              ? "run_override_unavailable"
+            : run?.status === "paused" && run.hold_reason === "run_env_history_unavailable"
+              ? "run_env_history_unavailable"
+            : run?.status === "paused" && run.hold_reason === "phase_switch_unavailable"
+              ? "phase_switch_unavailable"
             : run?.status === "paused"
               ? "paused"
             : "";
@@ -2577,6 +2778,8 @@ export function RunView() {
           ? "The run is waiting for a pooled Anthropic token. Add a token to the pool and it resumes automatically."
           : parkKey === "retained_recovery_adoption_failed:secret_remediation_active"
             ? "Integrity hold: the retained source is held under an active secret-scan remediation. The agent did not start. Local work and its custody are preserved. Resume is unavailable. Only the run owner can Cancel. There is no scheduled retry."
+          : parkKey === "retained_recovery_adoption_failed:source_end_declined"
+            ? sourceEndDeclinedCopy
           : parkKey.startsWith("retained_recovery_adoption_failed")
             ? "Integrity hold: retained adoption failed, a predecessor needs remediation review, or this release does not support the predecessor. The agent did not start. Local work and its custody are preserved. Only the run owner can Resume or Cancel. There is no scheduled retry."
           : parkKey === "retained_continuation_unwitnessed"
@@ -2621,10 +2824,20 @@ export function RunView() {
               ? "The run is waiting because a credential it needs is disabled. Enable it and the run resumes automatically."
             : parkKey === "credentials_reset"
               ? "The run is waiting because your account's credentials were reset. Add a credential in Settings and the run resumes automatically."
+            : parkKey === "provider_destination_not_allowed"
+              ? "The operator no longer allows this run's provider URL. The run waits for the operator to allow the URL again and then continues by itself. Resume is not available; you can Cancel the run."
+            : parkKey === "provider_binding_stale"
+              ? "The run's provider or its key changed after the run was created, so it cannot continue. Resume is not available. Cancel the run and start a new one, which uses the current key."
             : parkKey === "base_attestation_missing"
               ? "The run is held because its retained work is not attested to the planned base commit. The agent was not started. Recover the work or start a successor run."
             : parkKey === "repo_agent_source_unavailable"
               ? "The repository's agent definitions could not be read. The agent was not started. Only the run owner can Resume when the revision is available, or Cancel. There is no automatic retry."
+            : parkKey === "run_override_unavailable"
+              ? "Model choice unavailable. The run's chosen model or effort cannot run on its harness. Resume retries only if the choice has become available on that harness; otherwise Cancel and start a new run with a different choice."
+            : parkKey === "run_env_history_unavailable"
+              ? "Variable history unavailable. A secret variable version the run was given can no longer be read, so its output cannot be masked. Resume retries once the variable history is restored; otherwise Cancel the run."
+            : parkKey === "phase_switch_unavailable"
+              ? "Planning switch unavailable. The runtime did not switch between the planning and implementation model or effort. Resume retries on a new claim; otherwise Cancel to end the run."
             : parkKey === "iteration_budget_exhausted:spent"
               ? "Iteration limit reached. The remaining wall budget is spent. Extend time, then explicitly Resume, or Cancel. Extend leaves the run paused."
             : parkKey === "iteration_budget_exhausted"
@@ -2721,6 +2934,8 @@ export function RunView() {
                 await api.setRunMrRework(run.id, enabled);
                 await refreshRun();
               })} />}
+            {!policyBlocked && <CiAutofixPanel run={run} busy={busy} canSteer={canSteer} userDefault={ciAutofixDefault}
+              onChanged={refreshRun} />}
           </RunSettingsDisclosure>
           {policyBlocked ? canSteer && <Button variant="danger" size="sm" disabled={busy} onClick={() => cancelRun()}>Cancel run</Button> : <RunControls run={run} busy={busy} canSteer={canSteer} terminal={terminal}
             onStop={() => cancelRun()} onPause={(mode) => act(async () => { await api.pauseRun(run.id, mode); await refreshRun(); })} />}
@@ -2822,20 +3037,10 @@ export function RunView() {
                   + the "Completion blocked" StatusPill cover it. */}
               {!policyBlocked && run.status === "paused" &&
                 run.hold_reason !== "completion_blocked" &&
-                // PRD #1732: a credential_disabled hold resumes on Enable (its panel), and a
-                // plain Resume would only park it again.
-                run.hold_reason !== "credential_disabled" &&
-                // PRD #3989 M3: the server refuses Resume (409) for a credentials_reset hold; it
-                // resumes on its own once a credential is added.
-                run.hold_reason !== "credentials_reset" &&
-                run.hold_reason !== "provider_unavailable" &&
-                run.hold_reason !== "iteration_budget_exhausted" &&
-                // Issue #3181: the token-switch holds offer Resume in their own panel, which
-                // shows the server's settling refusal inline.
-                credentialSwitchHold(run) === null &&
-                // Issue #3194: Resume is refused by the server for a base-attestation hold.
-                run.hold_reason !== "base_attestation_missing" &&
-                run.hold_reason !== "repo_agent_source_unavailable" &&
+                // The non-completion holds (NON_COMPLETION_HOLDS) have their own panel (an
+                // Enable, a credential add, the token-switch refusal inline) or are refused by
+                // the server; run_override_unavailable has RunOverrideHoldPanel.
+                !isNonCompletionHold(run.hold_reason) &&
                 (canSteer ? (
                   <Button
                     size="sm"
@@ -3021,7 +3226,8 @@ export function RunView() {
               <RunHarnessDecision run={run} />
               {/* Only a requested or released switch adds a second token chip. The
                   stored choice and applied history live in Run settings. */}
-              {(run.credential_switch === "requested" || run.credential_switch === "released") && (
+              {/* A provider run spends no Anthropic token and the server refuses credential switches on it. */}
+              {!run.provider_id && (run.credential_switch === "requested" || run.credential_switch === "released") && (
                 <RunCredentialOverride run={run} />
               )}
               {settingsStates.map(state => <Badge key={state} tone="neutral">{state}</Badge>)}
@@ -3037,6 +3243,10 @@ export function RunView() {
                 </Badge>
               )}
             </div>
+            {/* PRD #4123: the weekly-limit block sits directly under the chip row that
+                carries <RunCredential>, since it is about that credential. Server-computed;
+                absent unless the credential is parked on or near its weekly limit. */}
+            <WeeklyLimitBanner block={run.weekly_limit} parked={weeklyLimitParked(run)} />
           </div>
         }
       />
@@ -3050,6 +3260,7 @@ export function RunView() {
           <CapabilitySources provenance={run.capability_provenance} />
         </section>
       )}
+      <InjectedEnvSection vars={run.injected_env} />
       {/* PRD #1795 D5: a refused plan verdict whose refetch shows the run has left the gate.
           The panel that would word it has unmounted, so the page says it instead. */}
       {revisionMismatch && run.status !== "awaiting_approval" && (
@@ -3244,6 +3455,24 @@ export function RunView() {
           if (isCurrent()) await refreshRun();
         }); }}
         onCancel={() => { void cancelRun(); }} />
+      <RunOverrideHoldPanel run={run} ownerProof={canSteer && run.id === id} busy={busy}
+        onResume={() => { void act(async (isCurrent) => {
+          await api.resumeRun(run.id);
+          if (isCurrent()) await refreshRun();
+        }); }}
+        onCancel={() => { void cancelRun(); }} />
+      <RunEnvHistoryHoldPanel run={run} ownerProof={canSteer && run.id === id} busy={busy}
+        onResume={() => { void act(async (isCurrent) => {
+          await api.resumeRun(run.id);
+          if (isCurrent()) await refreshRun();
+        }); }}
+        onCancel={() => { void cancelRun(); }} />
+      <PhaseSwitchHoldPanel run={run} ownerProof={canSteer && run.id === id} busy={busy}
+        onResume={() => { void act(async (isCurrent) => {
+          await api.resumeRun(run.id);
+          if (isCurrent()) await refreshRun();
+        }); }}
+        onCancel={() => { void cancelRun(); }} />
       <PausedPanel
         run={run}
         origin={pauseOrigin(run, messages, pauseOriginReady)}
@@ -3286,6 +3515,11 @@ export function RunView() {
             busy={busy}
             canSteer={canSteer}
             onStop={() => cancelRun()}
+            onResume={() => act(async (isCurrent) => {
+              const requestRunId = run.id;
+              await api.resumeRun(requestRunId);
+              if (isCurrent()) await refreshRun();
+            })}
             onToggle={(enabled) =>
               act(async () => {
                 await api.setRunWaitOnLimit(run.id, enabled);
@@ -3412,7 +3646,7 @@ export function RunView() {
 
       {/* PRD #88: ALWAYS MOUNTED, empty until a park announces itself — see the note at
           parkAnnounce for why the region cannot live inside QuestionPanel. sr-only
-          because the panel below already carries the message for everyone else. The
+          because the visible panels already carry the message for everyone else. The
           effect fires after mount, so the region exists before its content changes even
           on a page load that arrives at an already-parked run. */}
       <div className="sr-only" role="status" aria-live="polite">
@@ -3523,7 +3757,7 @@ export function RunView() {
           {/* PRD #1429 M4b (D7): the server-truthed per-run cost_status, distinct from
               the client-derived `usage` above — "" on a pre-M1 run reads defensively
               as cost-unavailable inside the panel, never as a complete $0. */}
-          <RunUsagePanel usage={usage} costStatus={run.usage?.cost_status ?? ""} harness={run.harness} />
+          <RunUsagePanel usage={usage} costStatus={run.usage?.cost_status ?? ""} harness={run.harness} provider={!!run.provider_id} />
         </Card>
       )}
 
@@ -3731,6 +3965,7 @@ export function RunHeading({ run }: { run: Run }) {
       <h1 className="truncate text-xl font-semibold tracking-tight text-fg">{stripUnsafeChars(run.issue_title)}</h1>
       <RunIssueRef
         issueIid={run.issue_iid}
+        issueKey={run.issue_key}
         issueWebUrl={run.issue_web_url}
         kind={run.kind}
         forgeType={run.forge_type}

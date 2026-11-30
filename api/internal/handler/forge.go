@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -25,6 +24,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
 	"github.com/vtmocanu/uzi/api/internal/provisionsvc"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -202,7 +202,77 @@ func repoToDTO(r store.Repo) apitypes.RepoDTO {
 		}
 		dto.GuardrailOverride = ov
 	}
+	if r.IssueTrackerConnectionID.Valid {
+		link := &apitypes.RepoIssueTrackerLinkDTO{
+			ConnectionID:     uuid.UUID(r.IssueTrackerConnectionID.Bytes).String(),
+			ProjectID:        r.IssueTrackerProjectID.String,
+			ProjectShortName: r.IssueTrackerProjectShort.String,
+			TagID:            r.EligibilityTagID.String,
+			TagName:          r.EligibilityTagName.String,
+		}
+		if r.IssueTrackerLinkedAt.Valid {
+			link.LinkedAt = r.IssueTrackerLinkedAt.Time
+		}
+		dto.IssueTrackerLink = link
+	}
+	// IssueTrackerLinkable is not set here: whether a link can succeed depends on the
+	// operator's allowlist and the user's connections, which the user-facing handlers
+	// resolve once per request through linkableFor.
 	return dto
+}
+
+// linkableFor reports whether the link control should be offered for a repo: it is
+// never-enabled, not already linked, and a link could succeed (offered, from
+// issueTrackerLinkOffered). Advisory only; the link service still decides (PRD #4173 M6
+// follow-up, issue #27).
+func linkableFor(r store.Repo, offered bool) bool {
+	return awaitingLink(r) && offered
+}
+
+// awaitingLink reports whether a repo could take a link at all: never enabled and not
+// yet linked. It is the part of linkableFor that needs no query.
+func awaitingLink(r store.Repo) bool {
+	return r.AwaitingFirstEnable && !r.IssueTrackerConnectionID.Valid
+}
+
+// issueTrackerLinkOffered reports whether linking is possible at all for this user: the
+// operator configured an issue tracker base URL allowlist, or the user already holds a
+// connection. A store error logs and reads as not offered, so the control stays hidden
+// rather than promising a link that may be refused (PRD #4173 M6 follow-up, issue #27).
+func (h *Handler) issueTrackerLinkOffered(ctx context.Context, userID uuid.UUID) bool {
+	if len(h.cfg.IssueTrackerAllowedBaseURLs) > 0 {
+		return true
+	}
+	conns, err := h.q.ListIssueTrackerConnectionsByUser(ctx, userID)
+	if err != nil {
+		slog.Warn("issue tracker link offer: list connections", "error", err)
+		return false
+	}
+	return len(conns) > 0
+}
+
+// repoDTOForUser is repoToDTO plus the user-facing issue_tracker_linkable flag, for the
+// handlers that answer with one repo. It runs setLinkable over that one repo, so the
+// rule lives in one place.
+func (h *Handler) repoDTOForUser(ctx context.Context, userID uuid.UUID, r store.Repo) apitypes.RepoDTO {
+	dtos := []apitypes.RepoDTO{repoToDTO(r)}
+	h.setLinkable(ctx, userID, []store.Repo{r}, dtos)
+	return dtos[0]
+}
+
+// setLinkable fills IssueTrackerLinkable on the DTOs of repos, asking
+// issueTrackerLinkOffered at most once and only if some repo could be linkable.
+func (h *Handler) setLinkable(ctx context.Context, userID uuid.UUID, repos []store.Repo, dtos []apitypes.RepoDTO) {
+	offered, asked := false, false
+	for i, rp := range repos {
+		if !awaitingLink(rp) {
+			continue
+		}
+		if !asked {
+			offered, asked = h.issueTrackerLinkOffered(ctx, userID), true
+		}
+		dtos[i].IssueTrackerLinkable = linkableFor(rp, offered)
+	}
 }
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -223,6 +293,13 @@ type createConnectionRequest struct {
 	ForgeType string `json:"forge_type"`
 	BaseURL   string `json:"base_url"`
 	Token     string `json:"token"`
+	// Replace is the explicit opt-in to rotate an EXISTING connection's credential.
+	// Without it, a create that targets a (user, forge_type, base_url) already
+	// connected is refused with 409 rather than silently overwriting the stored
+	// token and bot identity. The Settings form reads as "add a repo", so a user
+	// re-submitting the same host would otherwise destroy the credential they
+	// already had. A plain bool, so absence means "do not replace".
+	Replace bool `json:"replace"`
 }
 
 // CreateConnection connects (or reconnects/rotates) a bot PAT. It validates the
@@ -263,20 +340,62 @@ func (h *Handler) CreateConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := h.provisioner().ConnectForge(r.Context(), user.ID, req.ForgeType, req.BaseURL, req.Token)
-	if err != nil {
-		var pe *provisionsvc.Error
-		if errors.As(err, &pe) && pe.Kind == provisionsvc.KindOverPrivileged {
-			httpx.JSON(w, http.StatusUnprocessableEntity, map[string]any{
-				"error":      pe.Message,
-				"violations": pe.Violations,
-			})
+	// A create that targets an already-connected (user, forge_type, base_url) must
+	// not silently rotate that connection's credential. The Settings form reads as
+	// "add a repo", so a user re-submitting the same host would otherwise destroy
+	// the token and bot identity they already had. Refuse with 409 and name the
+	// existing connection, so the caller can either enable a repo on it (the thing
+	// they probably meant) or re-submit with replace=true to rotate it deliberately.
+	//
+	// The refusal is the store's create-only insert, not a read followed by an
+	// upsert. ON CONFLICT DO NOTHING makes it atomic, so two concurrent creates
+	// cannot both pass a lookup and have the second overwrite the first. The cost is
+	// that a duplicate now pays the token verification before the conflict is
+	// detected, where a pre-flight lookup could have refused it for free; the
+	// atomicity is worth more than the saved round trip, and the create-only path
+	// shares validateConnection with the upsert path so the two cannot drift.
+	//
+	// h.q == nil is the validation-only test seam (issue #223): there is no store to
+	// be atomic against, and validation is all those tests reach.
+	prov := h.provisioner()
+	if req.Replace || h.q == nil {
+		conn, err := prov.ConnectForge(r.Context(), user.ID, req.ForgeType, req.BaseURL, req.Token)
+		if err != nil {
+			writeConnectError(w, err)
 			return
 		}
-		writeProvisionError(w, err)
+		httpx.JSON(w, http.StatusCreated, map[string]any{"connection": connToDTO(conn)})
+		return
+	}
+	conn, created, err := prov.ConnectForgeCreateOnly(r.Context(), user.ID, req.ForgeType, req.BaseURL, req.Token)
+	if err != nil {
+		writeConnectError(w, err)
+		return
+	}
+	if !created {
+		httpx.JSON(w, http.StatusConflict, map[string]any{
+			"error":         "a connection to this forge already exists; enable a repository on it, or resend with replace=true to rotate its credential",
+			"code":          "forge_connection_exists",
+			"connection_id": conn.ID.String(),
+		})
 		return
 	}
 	httpx.JSON(w, http.StatusCreated, map[string]any{"connection": connToDTO(conn)})
+}
+
+// writeConnectError maps a connect failure to its wire response: the
+// over-privileged 422 carries the violations the form renders, everything else
+// goes through the shared provisioning mapping.
+func writeConnectError(w http.ResponseWriter, err error) {
+	var pe *provisionsvc.Error
+	if errors.As(err, &pe) && pe.Kind == provisionsvc.KindOverPrivileged {
+		httpx.JSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error":      pe.Message,
+			"violations": pe.Violations,
+		})
+		return
+	}
+	writeProvisionError(w, err)
 }
 
 // ListConnections returns the current user's forge connections.
@@ -515,6 +634,18 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 		h.writeConnectionHeldConflict(r.Context(), w, id, user.ID, held)
 		return
 	}
+	// Issue #4007: a pointer-bearing terminal preservation keeps refs/uzi-terminal/<run-id> on the
+	// forge and needs the connection's credential to retire it. Refuse with a 409 naming the refs.
+	terminal, err := h.q.CountLiveTerminalPreservationsForConnection(r.Context(), store.CountLiveTerminalPreservationsForConnectionParams{ConnectionID: id, UserID: user.ID})
+	if err != nil {
+		slog.Error("count terminal refs for connection delete", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if terminal > 0 {
+		h.writeConnectionTerminalConflict(r.Context(), w, id, user.ID, terminal)
+		return
+	}
 	prerequisites, err := h.q.CountLivePrerequisiteClosuresForConnection(r.Context(), store.CountLivePrerequisiteClosuresForConnectionParams{ConnectionID: id, UserID: user.ID})
 	if err != nil {
 		slog.Error("count prerequisite closures for connection delete", "error", err)
@@ -536,6 +667,11 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 		// Same race for a held publication recorded between its count and this delete.
 		if isHeldRestrict(err) {
 			h.writeConnectionHeldConflict(r.Context(), w, id, user.ID, -1)
+			return
+		}
+		// Same race for a terminal preservation recorded between its count and this delete.
+		if isTerminalRestrict(err) {
+			h.writeConnectionTerminalConflict(r.Context(), w, id, user.ID, -1)
 			return
 		}
 		if isPrerequisiteRestrict(err) {
@@ -600,6 +736,7 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 	// A store error degrades gracefully (empty map → field stays nil), never failing
 	// the whole list, matching the docker-allowlist direction.
 	syncLinks := syncLinksForRepos(r.Context(), h.q, repoIDs, "list projects")
+	envCounts := h.envVarCountsForUser(r.Context(), user.ID, "list projects")
 	// PRD #1432: the member's latest override-request per repo, so a not-yet-enabled
 	// blocked repo can surface what they already asked for. Non-fatal on error — this
 	// is enrichment like GuardrailBlocked, so a store failure logs and leaves the map
@@ -614,6 +751,7 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, rp := range repos {
 		d := repoToDTO(rp)
+		d.EnvVarCount = envCounts[rp.ID]
 		d.Pipeline = pipelines[rp.ID]
 		d.GuardrailBlocked = guardrailBlockedForRepo(report, rp.ID.String(), rp.GuardrailOverrideReason.Valid)
 		d.DockerAllowlisted = allowSet[rp.ID]
@@ -632,6 +770,7 @@ func (h *Handler) ListProjects(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, d)
 	}
+	h.setLinkable(r.Context(), user.ID, repos, out)
 	httpx.JSON(w, http.StatusOK, map[string]any{"repos": out})
 }
 
@@ -741,8 +880,10 @@ func (h *Handler) ListRepos(w http.ResponseWriter, r *http.Request) {
 	// PRD #576 M2: batch-load each repo's GitHub Projects v2 sync-health once, keyed by
 	// repo id, degrading gracefully on a store error (see syncLinksForRepos).
 	syncLinks := syncLinksForRepos(r.Context(), h.q, repoIDs, "list repos")
+	envCounts := h.envVarCountsForUser(r.Context(), user.ID, "list repos")
 	for _, rp := range repos {
 		d := repoToDTO(rp)
+		d.EnvVarCount = envCounts[rp.ID]
 		d.Pipeline = pipelines[rp.ID]
 		d.GuardrailBlocked = guardrailBlockedForRepo(reports[rp.ConnectionID], rp.ID.String(), rp.GuardrailOverrideReason.Valid)
 		d.DockerAllowlisted = allowSet[rp.ID]
@@ -752,6 +893,7 @@ func (h *Handler) ListRepos(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, d)
 	}
+	h.setLinkable(r.Context(), user.ID, repos, out)
 	httpx.JSON(w, http.StatusOK, map[string]any{"repos": out})
 }
 
@@ -830,7 +972,6 @@ func (h *Handler) SetRepoEnabled(w http.ResponseWriter, r *http.Request) {
 			writeProvisionError(w, err)
 			return
 		}
-		h.importAfterEnable(r.Context(), user.ID, id)
 	} else {
 		var err error
 		repo, err = h.q.SetRepoEnabledForUser(r.Context(), store.SetRepoEnabledForUserParams{ID: id, Enabled: false, UserID: user.ID})
@@ -849,31 +990,17 @@ func (h *Handler) SetRepoEnabled(w http.ResponseWriter, r *http.Request) {
 		h.invalidateRepoSync(id)
 	}
 
-	httpx.JSON(w, http.StatusOK, map[string]any{"repo": repoToDTO(repo)})
-}
+	// The enable committed a waiting first import (EnableRepoForUser); wake the
+	// poller to run it instead of importing on this request, which a large repo
+	// would stretch past the gateway timeout and have cancelled (issue #4399). The
+	// request is a hint: the poller's regular ticks run an owed import regardless.
+	if req.Enabled && h.requestInitialImport != nil {
+		h.requestInitialImport(id)
+	}
 
-// importAfterEnable imports the issues of a repo that was just enabled. The
-// enable creates the board columns, so GetBoard's first-open seed, which used
-// to run this import, no longer fires; without it a new board stays empty
-// until the poller's first tick. Best effort: the enable already succeeded,
-// and the poller or Refresh retries a failed import.
-func (h *Handler) importAfterEnable(ctx context.Context, userID, repoID uuid.UUID) {
-	if h.svc == nil {
-		return
-	}
-	row, err := h.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: repoID, UserID: userID})
-	if err != nil {
-		slog.Warn("import after enable: read repo", "error", err)
-		return
-	}
-	tr, err := h.issueTrackerForRepo(ctx, row.ID, row.ForgeType, row.BaseUrl, row.TokenCiphertext)
-	if err != nil {
-		slog.Warn("import after enable: build forge", "error", err)
-		return
-	}
-	if _, err := h.svc.FullSync(ctx, row.ID, row.ForgeProjectID, tr); err != nil {
-		slog.Warn("import after enable failed; the poller retries", "repo", row.PathWithNamespace, "error", err)
-	}
+	dto := h.repoDTOForUser(r.Context(), user.ID, repo)
+	dto.EnvVarCount = h.envVarCountForRepo(r.Context(), user.ID, repo.ID)
+	httpx.JSON(w, http.StatusOK, map[string]any{"repo": dto})
 }
 
 // DeleteRepo removes a single repo row (PRD #357), cascading its derived data
@@ -967,6 +1094,17 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 		h.writeRepoHeldConflict(r.Context(), w, id, user.ID, held)
 		return
 	}
+	// Issue #4007: the same guard for a pointer-bearing terminal preservation ref of one of the repo's runs.
+	terminal, err := h.q.CountLiveTerminalPreservationsForRepo(r.Context(), store.CountLiveTerminalPreservationsForRepoParams{RepoID: id, UserID: user.ID})
+	if err != nil {
+		slog.Error("count terminal refs for repo delete", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if terminal > 0 {
+		h.writeRepoTerminalConflict(r.Context(), w, id, user.ID, terminal)
+		return
+	}
 	prerequisites, err := h.q.CountLivePrerequisiteClosuresForRepo(r.Context(), store.CountLivePrerequisiteClosuresForRepoParams{RepoID: id, UserID: user.ID})
 	if err != nil {
 		slog.Error("count prerequisite closures for repo delete", "error", err)
@@ -991,6 +1129,10 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 			h.writeRepoHeldConflict(r.Context(), w, id, user.ID, -1)
 			return
 		}
+		if isTerminalRestrict(err) {
+			h.writeRepoTerminalConflict(r.Context(), w, id, user.ID, -1)
+			return
+		}
 		if isPrerequisiteRestrict(err) {
 			count, countErr := h.q.CountLivePrerequisiteClosuresForRepo(r.Context(), store.CountLivePrerequisiteClosuresForRepoParams{RepoID: id, UserID: user.ID})
 			if countErr != nil {
@@ -1009,8 +1151,7 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 const prerequisiteRestrictConstraint = "recovery_prerequisite_closures_live_run_id_fkey"
 
 func isPrerequisiteRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == prerequisiteRestrictConstraint
+	return pgerror.IsRestrictViolation(err, prerequisiteRestrictConstraint)
 }
 
 // writePrerequisiteConflict also covers a marker committed after the pre-count.
@@ -1033,11 +1174,10 @@ const salvageRefListCap = 5
 // handlers match it by name so only a salvage restriction maps to the salvage 409.
 const salvageRestrictConstraint = "run_salvage_live_run_id_fkey"
 
-// isSalvageRestrict reports whether err is the foreign-key violation (23503) raised when a
+// isSalvageRestrict reports whether err is the RESTRICT violation raised when a
 // delete cascades onto a run that a live salvage row still points at.
 func isSalvageRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == salvageRestrictConstraint
+	return pgerror.IsRestrictViolation(err, salvageRestrictConstraint)
 }
 
 // salvageConflictRow is one live salvage row a removal 409 names: the run, its salvage state
@@ -1050,7 +1190,7 @@ type salvageConflictRow struct {
 }
 
 // writeRepoSalvageConflict writes the repo-removal salvage 409 (owner-scoped). count < 0
-// means the caller hit the 23503 race and has no count yet, so it is re-read here.
+// means the caller hit the RESTRICT race and has no count yet, so it is re-read here.
 func (h *Handler) writeRepoSalvageConflict(ctx context.Context, w http.ResponseWriter, repoID, userID uuid.UUID, count int64) {
 	if count < 0 {
 		n, err := h.q.CountLiveSalvageForRepo(ctx, store.CountLiveSalvageForRepoParams{RepoID: repoID, UserID: userID})
@@ -1143,11 +1283,10 @@ const heldRefListCap = 5
 // handlers match it by name so only a held restriction maps to the held 409.
 const heldRestrictConstraint = "run_held_publications_live_run_id_fkey"
 
-// isHeldRestrict reports whether err is the foreign-key violation (23503) raised when a delete
+// isHeldRestrict reports whether err is the RESTRICT violation raised when a delete
 // cascades onto a run that a live held publication still points at.
 func isHeldRestrict(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == heldRestrictConstraint
+	return pgerror.IsRestrictViolation(err, heldRestrictConstraint)
 }
 
 // heldConflictRow is one live held publication a removal 409 names.
@@ -1224,6 +1363,96 @@ func writeHeldConflict(w http.ResponseWriter, what string, count int64, rows []h
 			"Remove the %s after the block lifts", what, count, named, what),
 		"held_refs":  refs,
 		"held_count": count,
+	})
+}
+
+// terminalRefListCap bounds how many live terminal preservations a removal 409 names; the total
+// is always reported in terminal_count.
+const terminalRefListCap = 5
+
+// terminalRestrictConstraint is run_terminal_preservations' live pointer FK (migration 00448).
+// The handlers match it by name so only a terminal restriction maps to the terminal 409.
+const terminalRestrictConstraint = "run_terminal_preservations_live_run_id_fkey"
+
+// isTerminalRestrict reports whether err is the RESTRICT violation raised when a delete
+// cascades onto a run that a pointer-bearing terminal preservation still points at.
+func isTerminalRestrict(err error) bool {
+	return pgerror.IsRestrictViolation(err, terminalRestrictConstraint)
+}
+
+// terminalConflictRow is one pointer-bearing terminal preservation a removal 409 names.
+type terminalConflictRow struct {
+	RunID uuid.UUID
+	State string
+	Ref   string
+}
+
+// writeRepoTerminalConflict writes the repo-removal terminal-preservation 409 (owner-scoped).
+// count < 0 means the guard raced: the count is re-read so the response still reports a total.
+func (h *Handler) writeRepoTerminalConflict(ctx context.Context, w http.ResponseWriter, repoID, userID uuid.UUID, count int64) {
+	if count < 0 {
+		n, err := h.q.CountLiveTerminalPreservationsForRepo(ctx, store.CountLiveTerminalPreservationsForRepoParams{RepoID: repoID, UserID: userID})
+		if err != nil {
+			slog.Error("count terminal refs for repo delete", "error", err)
+		}
+		count = n
+	}
+	rows, err := h.q.ListLiveTerminalRefsForRepo(ctx, store.ListLiveTerminalRefsForRepoParams{RepoID: repoID, UserID: userID, Lim: terminalRefListCap})
+	if err != nil {
+		slog.Error("list terminal refs for repo delete", "error", err)
+	}
+	named := make([]terminalConflictRow, 0, len(rows))
+	for _, row := range rows {
+		named = append(named, terminalConflictRow{RunID: row.RunID, State: row.State, Ref: row.Ref})
+	}
+	writeTerminalConflict(w, "repo", count, named)
+}
+
+// writeConnectionTerminalConflict is writeRepoTerminalConflict for a forge connection removal.
+func (h *Handler) writeConnectionTerminalConflict(ctx context.Context, w http.ResponseWriter, connID, userID uuid.UUID, count int64) {
+	if count < 0 {
+		n, err := h.q.CountLiveTerminalPreservationsForConnection(ctx, store.CountLiveTerminalPreservationsForConnectionParams{ConnectionID: connID, UserID: userID})
+		if err != nil {
+			slog.Error("count terminal refs for connection delete", "error", err)
+		}
+		count = n
+	}
+	rows, err := h.q.ListLiveTerminalRefsForConnection(ctx, store.ListLiveTerminalRefsForConnectionParams{ConnectionID: connID, UserID: userID, Lim: terminalRefListCap})
+	if err != nil {
+		slog.Error("list terminal refs for connection delete", "error", err)
+	}
+	named := make([]terminalConflictRow, 0, len(rows))
+	for _, row := range rows {
+		named = append(named, terminalConflictRow{RunID: row.RunID, State: row.State, Ref: row.Ref})
+	}
+	writeTerminalConflict(w, "connection", count, named)
+}
+
+// writeTerminalConflict writes the removal 409 for pointer-bearing terminal preservations. what
+// is "repo" or "connection", count the total number of such rows, rows the (at most
+// terminalRefListCap) rows named. terminal_refs lists every named refs/uzi-terminal ref;
+// terminal_count is the total. A lookup that failed or raced still refuses: the count is floored
+// at the number of rows named, and at 1.
+func writeTerminalConflict(w http.ResponseWriter, what string, count int64, rows []terminalConflictRow) {
+	refs := make([]string, 0, len(rows))
+	parts := make([]string, 0, len(rows)+1)
+	for _, row := range rows {
+		refs = append(refs, row.Ref)
+		parts = append(parts, row.Ref+" ("+row.State+")")
+	}
+	count = max(count, int64(len(rows)), 1)
+	named := ""
+	if len(parts) > 0 {
+		if int64(len(rows)) < count {
+			parts = append(parts, fmt.Sprintf("and %d more", count-int64(len(rows))))
+		}
+		named = " (" + strings.Join(parts, "; ") + ")"
+	}
+	httpx.JSON(w, http.StatusConflict, map[string]any{
+		"error": fmt.Sprintf("this %s has %d terminal-preservation ref(s) of finished runs still on the forge%s; "+
+			"a ref clears when its retirement completes against the forge, so remove the %s after the block lifts", what, count, named, what),
+		"terminal_refs":  refs,
+		"terminal_count": count,
 	})
 }
 
@@ -1424,7 +1653,9 @@ func (h *Handler) PatchRepo(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	response := map[string]any{"repo": repoToDTO(repo)}
+	repoDTO := h.repoDTOForUser(r.Context(), user.ID, repo)
+	repoDTO.EnvVarCount = h.envVarCountForRepo(r.Context(), user.ID, repo.ID)
+	response := map[string]any{"repo": repoDTO}
 	var overlap []string
 	for _, cap := range repo.RequiredCapabilities {
 		if slices.Contains(repo.IgnoredInferredCapabilities, cap) {
@@ -1438,9 +1669,15 @@ func (h *Handler) PatchRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 // provisioner builds the shared provisioning service over the handler's
-// collaborators. It is cheap, so it is built per call.
+// collaborators. It is cheap, so it is built per call. The enable runs in a
+// transaction over h.pool (PRD #4173 D13); a handler without a pool leaves
+// transactions off.
 func (h *Handler) provisioner() *provisionsvc.Service {
-	return provisionsvc.New(h.q, h.svc, h.pcheck, h.cfg.ForgeBaseURLAllowed)
+	svc := provisionsvc.New(h.q, h.svc, h.pcheck, h.cfg.ForgeBaseURLAllowed)
+	if h.pool != nil {
+		svc.UseTransactions(h.pool, func(tx pgx.Tx) provisionsvc.Store { return h.q.WithTx(tx) })
+	}
+	return svc
 }
 
 // writeProvisionError maps a provisionsvc error to the status and body the
@@ -1459,6 +1696,8 @@ func writeProvisionError(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusNotFound, pe.Message)
 	case provisionsvc.KindBadGateway:
 		httpx.Error(w, http.StatusBadGateway, pe.Message)
+	case provisionsvc.KindConflict:
+		httpx.Error(w, http.StatusConflict, pe.Message)
 	default:
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 	}

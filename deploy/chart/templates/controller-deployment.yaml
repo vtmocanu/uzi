@@ -25,6 +25,12 @@ metadata:
   labels:
     {{- include "uzi.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+    {{- with include "uzi.workloadLabels" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+  {{- with include "uzi.workloadAnnotations" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
 spec:
   replicas: {{ .Values.workers.controller.replicaCount }}
   strategy:
@@ -67,6 +73,11 @@ spec:
         # and every poll is silently dropped by the default-deny — which looks like an
         # api outage from here, not a policy mismatch.
         app.kubernetes.io/component: controller
+      {{- with (.Values.workers.extraCA | default dict).pem }}
+      annotations:
+        # The controller reads the extra CA once at boot: roll it when the inline bundle changes.
+        checksum/worker-extra-ca: {{ . | sha256sum }}
+      {{- end }}
     spec:
       {{- if .Values.appPriorityClass.enabled }}
       priorityClassName: {{ .Values.appPriorityClass.name | default (printf "%s-app" .Release.Name) }}
@@ -160,6 +171,17 @@ spec:
             - name: UZI_WORKER_NODE_SELECTOR
               value: {{ toJson . | quote }}
             {{- end }}
+            # workloadLabels / workloadAnnotations reach the worker Deployments too, as JSON
+            # objects; the controller validates them at boot (a label may not replace one
+            # it stamps, since those are its teardown provenance).
+            {{- with .Values.workloadLabels }}
+            - name: UZI_WORKER_DEPLOYMENT_LABELS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- with .Values.workloadAnnotations }}
+            - name: UZI_WORKER_DEPLOYMENT_ANNOTATIONS
+              value: {{ toJson . | quote }}
+            {{- end }}
             # The worker pods' tolerations, as a JSON array. An empty list or null renders
             # no env (no tolerations). Anything but a list or null fails the render rather
             # than being silently skipped by `with`.
@@ -170,6 +192,31 @@ spec:
             {{- with $tolerations }}
             - name: UZI_WORKER_TOLERATIONS
               value: {{ toJson . | quote }}
+            {{- end }}
+            # The opt-in second placement (see values.yaml workers.newPlacement). The parent
+            # must be a map or null (null = off; the field reads below run only for a map);
+            # each field gets the same type guard as its global twin. Empty renders no env.
+            {{- $newPlacement := .Values.workers.newPlacement }}
+            {{- if not (or (kindIs "map" $newPlacement) (kindIs "invalid" $newPlacement)) }}
+            {{- fail (printf "workers.newPlacement must be a map with nodeSelector and tolerations, or null; got %s %v" (kindOf $newPlacement) $newPlacement) }}
+            {{- end }}
+            {{- if kindIs "map" $newPlacement }}
+            {{- $npSelector := $newPlacement.nodeSelector }}
+            {{- if not (or (kindIs "map" $npSelector) (kindIs "invalid" $npSelector)) }}
+            {{- fail (printf "workers.newPlacement.nodeSelector must be a map of label key to value, or null; got %s %v" (kindOf $npSelector) $npSelector) }}
+            {{- end }}
+            {{- with $npSelector }}
+            - name: UZI_WORKER_NEW_PLACEMENT_NODE_SELECTOR
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- $npTolerations := $newPlacement.tolerations }}
+            {{- if not (or (kindIs "slice" $npTolerations) (kindIs "invalid" $npTolerations)) }}
+            {{- fail (printf "workers.newPlacement.tolerations must be a list of toleration objects, or null; got %s %v" (kindOf $npTolerations) $npTolerations) }}
+            {{- end }}
+            {{- with $npTolerations }}
+            - name: UZI_WORKER_NEW_PLACEMENT_TOLERATIONS
+              value: {{ toJson . | quote }}
+            {{- end }}
             {{- end }}
             # The default worker PriorityClass name (issue #1341). Gated on the bool, not
             # `with`: when enabled the class name always has a chart default, and the
@@ -212,10 +259,28 @@ spec:
             - name: UZI_WORKER_GO_MAXPROCS
               value: {{ $goMaxProcs | quote }}
             {{- end }}
+            {{- $goMemLimit := include "uzi.workerGoMemLimit" (dict "root" .) }}
+            {{- if $goMemLimit }}
+            - name: UZI_WORKER_GO_MEMLIMIT
+              value: {{ $goMemLimit | quote }}
+            {{- end }}
+            {{- /* Per-run cache cap (#4576): strings relayed verbatim, only when nonempty. */}}
+            {{- $runCacheCapMaxBytes := include "uzi.workerRunCacheCapSetting" (dict "name" "runCacheCapMaxBytes" "root" .) }}
+            {{- if $runCacheCapMaxBytes }}
+            - name: UZI_WORKER_RUN_CACHE_CAP_MAX_BYTES
+              value: {{ $runCacheCapMaxBytes | quote }}
+            {{- end }}
+            {{- $runCacheCapFraction := include "uzi.workerRunCacheCapSetting" (dict "name" "runCacheCapFraction" "root" .) }}
+            {{- if $runCacheCapFraction }}
+            - name: UZI_WORKER_RUN_CACHE_CAP_FRACTION
+              value: {{ $runCacheCapFraction | quote }}
+            {{- end }}
             - name: UZI_WORKER_EPOCH_SCRATCH_DELETION
               value: {{ .Values.workers.epochReclaim.scratchDeletion | quote }}
             - name: UZI_WORKER_RETIRE_SCRATCH_OUTCOMES
               value: {{ .Values.workers.epochReclaim.retireScratchOutcomes | quote }}
+            - name: UZI_WORKER_RETIRE_SCRATCH_RECLAIM
+              value: {{ .Values.workers.epochReclaim.retireScratchReclaim | quote }}
             - name: UZI_WORKER_POD_EPOCH_RUNTIME
               value: {{ .Values.workers.docker.podEpochReclaim.runtime | quote }}
             # Validated in worker-invariants.yaml: empty or one canonical lowercase UUID.
@@ -257,6 +322,11 @@ spec:
             # values.yaml (workers.diskRecycleEnabled: true) and is always rendered.
             - name: UZI_WORKER_DISK_RECYCLE_ENABLED
               value: {{ .Values.workers.diskRecycleEnabled | quote }}
+            # Issue #4291: the pressure-only DinD builder-cache prune leg, subordinate to the
+            # master above (the agent ANDs them). Always explicit, never `with`-gated, so an
+            # explicit false is honoured; the default lives in values.yaml.
+            - name: UZI_WORKER_DIND_BUILDER_PRUNE_ENABLED
+              value: {{ .Values.workers.dindBuilderPruneEnabled | quote }}
             # The PVC-age thrash guard (Decision D6): a worker back at pressure within
             # this cooldown is a CAPACITY signal (working set exceeds nixSize) — it is
             # capacity-warned and skipped, not recycled again. An ordinary Go duration.
@@ -315,6 +385,16 @@ spec:
             {{- with .Values.workers.limitRange.maxPVCStorage }}
             - name: UZI_WORKER_MAX_PVC_STORAGE
               value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.workers.limitRange.max }}
+            {{- with .cpu }}
+            - name: UZI_WORKER_MAX_CPU
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .memory }}
+            - name: UZI_WORKER_MAX_MEMORY
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             # The Codex uid-split profile (PRD #1493 M4). Each renders ONLY when set away
@@ -427,7 +507,22 @@ spec:
             - name: UZI_WORKER_DOCKER_MAX_PVC_STORAGE
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.workers.docker.limitRange.max }}
+            {{- with .cpu }}
+            - name: UZI_WORKER_DOCKER_MAX_CPU
+              value: {{ . | quote }}
             {{- end }}
+            {{- with .memory }}
+            - name: UZI_WORKER_DOCKER_MAX_MEMORY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if include "uzi.workerExtraCAConfigMap" . }}
+            # workers.extraCA: relayed into each worker's Secret after the api's CA.
+            - name: UZI_WORKER_EXTRA_CA_FILE
+              value: {{ printf "%s/ca.crt" (include "uzi.controllerWorkerExtraCADir" .) | quote }}
             {{- end }}
             {{- if include "uzi.isolatedLaneEnabled" . }}
             # The isolated lane (PRD #1906 M6). All three together or none: the controller
@@ -441,6 +536,18 @@ spec:
               value: {{ include "uzi.fetcherURL" . | quote }}
             - name: UZI_WORKER_ISOLATED_FETCHER_CA_FILE
               value: {{ printf "%s/ca.crt" (include "uzi.controllerFetcherCADir" .) | quote }}
+            {{- if .Values.workers.isolatedLane.limitRange.enabled }}
+            {{- with .Values.workers.isolatedLane.limitRange.max }}
+            {{- with .cpu }}
+            - name: UZI_WORKER_ISOLATED_MAX_CPU
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .memory }}
+            - name: UZI_WORKER_ISOLATED_MAX_MEMORY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- end }}
           resources:
             {{- toYaml .Values.workers.controller.resources | nindent 12 }}
@@ -451,6 +558,11 @@ spec:
             {{- if .Values.api.tls.enabled }}
             - name: api-ca
               mountPath: {{ include "uzi.controllerCADir" . }}
+              readOnly: true
+            {{- end }}
+            {{- if include "uzi.workerExtraCAConfigMap" . }}
+            - name: worker-extra-ca
+              mountPath: {{ include "uzi.controllerWorkerExtraCADir" . }}
               readOnly: true
             {{- end }}
             {{- if include "uzi.isolatedLaneEnabled" . }}
@@ -526,6 +638,16 @@ spec:
               - key: ca.crt
                 path: ca.crt
             defaultMode: 0440
+        {{- end }}
+        {{- with include "uzi.workerExtraCAConfigMap" . }}
+        # A CA bundle is public material, so a ConfigMap, projected by key.
+        - name: worker-extra-ca
+          configMap:
+            name: {{ . }}
+            items:
+              {{- $extra := $.Values.workers.extraCA | default dict }}
+              - key: {{ if $extra.pem }}ca.crt{{ else }}{{ ($extra.configMap | default dict).key | default "ca.crt" }}{{ end }}
+                path: ca.crt
         {{- end }}
         - name: tmp
           emptyDir:

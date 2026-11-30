@@ -1,10 +1,10 @@
 import { accountCooldownText } from "../lib/runBadge";
-import { isAccountingStatus, isProgressNote, isSummaryUsage } from "../lib/accountingStatus";
+import { isAccountingStatus, isProgressNote, isSummaryUsage, isUsageCheckpoint } from "../lib/accountingStatus";
 import { planCheckEventText } from "./PlanCrossCheck";
 import type { PlanCrossCheckSummary } from "../lib/apiTypes";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Run, RunMessage } from "../lib/api";
-import { usageLimitPhrase } from "../lib/limitWait";
+import { PROVIDER_GATEWAY_LIMIT, usageLimitPhrase } from "../lib/limitWait";
 import { formatTokens } from "../lib/formatTokens";
 import { prefs } from "../lib/prefs";
 import { isRevisingRun } from "../lib/runBadge";
@@ -23,6 +23,7 @@ import {
 import { ChevronRightIcon } from "./icons";
 import { cx } from "./ui";
 import { parseDraftPlanCapture } from "./DraftPlanCapture";
+import { isInPlaceSwitch } from "../lib/credentialSwitchFeed";
 
 // Each agent gets a stable accent so consecutive blocks are scannable — the
 // same role that avatars + status colors play on a chat message list.
@@ -372,9 +373,14 @@ function agentOneLiner(latest: RunMessage | undefined, detail?: PlanCrossCheckSu
     // without the surrounding row's context. The window, reset and attempt are on
     // the feed row itself, where they go through the closed lookup.
     case "limit_wait":
-      return "Paused on a usage limit";
+      // PRD #4320: a closed comparison against one fixed literal, never an interpolation.
+      return (latest.payload as { rate_limit_type?: unknown } | null)?.rate_limit_type === PROVIDER_GATEWAY_LIMIT
+        ? "Waiting on a provider gateway rate limit"
+        : "Paused on a usage limit";
     case "limit_hit":
-      return "Hit a usage limit";
+      return (latest.payload as { rate_limit_type?: unknown } | null)?.rate_limit_type === PROVIDER_GATEWAY_LIMIT
+        ? "Hit a provider gateway rate limit"
+        : "Hit a usage limit";
     // PRD #634: the worker acknowledged an operator scope directive and finalized the
     // committed slice at the ceiling. `text` is worker-authored; it renders here as a
     // plain escaped string child (same as the `status`/`text` cases above), truncated to
@@ -383,6 +389,12 @@ function agentOneLiner(latest: RunMessage | undefined, detail?: PlanCrossCheckSu
       const t = (latest.payload as { text?: string } | null)?.text ?? "";
       return truncate(t.trim(), 80) || "Finalized at the scope ceiling";
     }
+    // Issue #4201. Fixed phrases, like the limit_* cases: the lane header never carries the
+    // user-authored token label.
+    case "credential_switch":
+      return isInPlaceSwitch(latest.payload) ? "Switched token in place" : "Switched token";
+    case "credential_switch_uncertain":
+      return "Paused: token switch unconfirmed";
     default:
       return "";
   }
@@ -591,7 +603,7 @@ export function ActivityFeed({
     prefs.set(VIEW_KEY, next);
   };
 
-  const presentationMessages = useMemo(() => messages.filter((m) => !isAccountingStatus(m) && !isProgressNote(m) && !isSummaryUsage(m)), [messages]);
+  const presentationMessages = useMemo(() => messages.filter((m) => !isAccountingStatus(m) && !isProgressNote(m) && !isSummaryUsage(m) && !isUsageCheckpoint(m)), [messages]);
   const toolIndex = useMemo(() => buildToolIndex(presentationMessages), [presentationMessages]);
 
   const capped = presentationMessages.length > CAP_TRIGGER && !showAll;
@@ -860,7 +872,10 @@ export function ActivityFeed({
         // usage-limit park — the run stops taking new milestones and nothing else on
         // the page says so at the moment it happens. Announce it so a screen-reader
         // user is not left in silence at the cap.
-        mm.kind === "steer_ack"
+        mm.kind === "steer_ack" ||
+        // Issue #4201: an unconfirmed token switch parks the run for its owner; announce it
+        // like a usage-limit park.
+        mm.kind === "credential_switch_uncertain"
       )
         meaningful = mm;
     }
@@ -887,15 +902,21 @@ export function ActivityFeed({
                   // the region fires once, at the park, and the run view's countdown
                   // is the surface that stays true as the clock moves.
                   meaningful.kind === "limit_wait"
-                  ? `Run paused on ${usageLimitPhrase(run.harness)}`
+                  ? (meaningful.payload as { rate_limit_type?: unknown } | null)?.rate_limit_type === PROVIDER_GATEWAY_LIMIT
+                    ? "Run waiting on a provider gateway rate limit"
+                    : `Run paused on ${usageLimitPhrase(run.harness)}`
                   : meaningful.kind === "limit_hit"
-                    ? `Run hit ${usageLimitPhrase(run.harness)}`
+                    ? (meaningful.payload as { rate_limit_type?: unknown } | null)?.rate_limit_type === PROVIDER_GATEWAY_LIMIT
+                      ? "Run hit a provider gateway rate limit"
+                      : `Run hit ${usageLimitPhrase(run.harness)}`
                     : // Fixed phrase, matching the limit_* treatment: the steer_ack
                       // payload is worker-authored, and this is read aloud out of
                       // context, so it interpolates nothing from the payload.
                       meaningful.kind === "steer_ack"
                       ? "Run finalized at the operator scope ceiling"
-                      : describeStatus(meaningful.payload);
+                      : meaningful.kind === "credential_switch_uncertain"
+                        ? "Run paused: the token switch could not be confirmed"
+                        : describeStatus(meaningful.payload);
     }
 
     if (terminal && !seen.terminal) next = "Run finished";

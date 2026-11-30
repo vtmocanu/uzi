@@ -57,13 +57,22 @@ func (h *Handler) SetRunCredential(w http.ResponseWriter, r *http.Request) {
 		secretID = &id
 	}
 
+	// Issue #4628: a held run's token switch can change no guarded column, so read the transfer first.
+	if h.refuseIfFreshResumeActive(w, r, user.ID, runID) {
+		return
+	}
 	res, err := h.wsvc.SetRunCredential(r.Context(), user.ID, runID, req.Mode, secretID)
 	if err != nil {
-		// The Codex refusal is unchanged. For a run in an unresolved policy episode only, name the
+		// For either Codex refusal, an unresolved policy episode still names the
 		// continuation that does apply, so the owner is not left at a dead end (issue #3607).
-		if errors.Is(err, workersvc.ErrCredentialOverrideHarnessUnsupported) {
+		if errors.Is(err, workersvc.ErrCodexSwitchIneligible) ||
+			(errors.Is(err, workersvc.ErrCredentialOverrideHarnessUnsupported) && !errors.Is(err, workersvc.ErrCredentialOverrideProviderSource)) {
 			if held, rerr := h.q.GetRunByIDForUser(r.Context(), store.GetRunByIDForUserParams{ID: runID, UserID: user.ID}); rerr == nil && blocksOrdinaryResume(held) {
-				httpx.Error(w, http.StatusUnprocessableEntity, "a credential override is not supported on the codex harness."+
+				message := "a credential override is not supported on the codex harness"
+				if errors.Is(err, workersvc.ErrCodexSwitchIneligible) {
+					message = workersvc.ErrCodexSwitchIneligible.Error()
+				}
+				httpx.Error(w, http.StatusUnprocessableEntity, message+"."+
 					" Resume this policy hold with POST /api/runs/"+runID.String()+"/resume-now, an explicit mode and expected_episode_id.")
 				return
 			}
@@ -72,7 +81,7 @@ func (h *Handler) SetRunCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body := map[string]any{"run": runToDTO(res.Run, h.runPriorityClass(r.Context(), res.Run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)}
+	body := map[string]any{"run": h.runDTO(r.Context(), res.Run)}
 	if res.Warning != "" {
 		body["warning"] = res.Warning
 	}
@@ -89,6 +98,10 @@ func (h *Handler) writeSetRunCredentialError(w http.ResponseWriter, err error) {
 	var workerUnsupported *workersvc.CredentialSwitchWorkerUnsupportedError
 	var ownerHeld *workersvc.RunOwnerHeldError
 	switch {
+	case writeFreshResumeInProgress(w, err):
+		// Issue #4628: a fresh resume transfer owns the run; the guard refused the switch write.
+	case errors.Is(err, workersvc.ErrCodexSwitchIneligible):
+		httpx.Error(w, http.StatusUnprocessableEntity, workersvc.ErrCodexSwitchIneligible.Error())
 	case errors.Is(err, workersvc.ErrRunNotFound):
 		httpx.Error(w, http.StatusNotFound, "run not found")
 	case errors.As(err, &workerUnsupported):

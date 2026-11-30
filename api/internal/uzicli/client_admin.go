@@ -1,8 +1,13 @@
 package uzicli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -81,6 +86,141 @@ func (c *HTTPClient) AdminListRunSummaries(ctx context.Context) ([]apitypes.RunS
 		return nil, err
 	}
 	return env.Runs, nil
+}
+
+// errAdminRunDebugUnsupported is the clear refusal for a server that predates admin run debug.
+const errAdminRunDebugUnsupported = "this server does not support admin run debug listing (needs a server with UZI_ADMIN_RUN_DEBUG support)"
+
+// AdminListRunsDebug is GET /api/admin/runs?state=all (issue #4198). A server without the feature
+// ignores the query: it answers a bare JSON array or its active-runs envelope, which has no
+// "truncated" key. Either is refused so a partial listing is never shown as every run.
+//
+// statuses, when non-empty, is sent as status=a,b and the reply is checked with
+// CheckAdminRunsDebugStatusFilter, because a server that predates the filter ignores it.
+func (c *HTTPClient) AdminListRunsDebug(ctx context.Context, userID, since string, statuses []string) (apitypes.AdminRunsDebugDTO, error) {
+	q := url.Values{}
+	q.Set("state", "all")
+	if userID != "" {
+		q.Set("user", userID)
+	}
+	if since != "" {
+		q.Set("since", since)
+	}
+	if len(statuses) > 0 {
+		q.Set("status", strings.Join(statuses, ","))
+	}
+	path := "/api/admin/runs?" + q.Encode()
+	resp, body, err := c.doJSONRead(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return apitypes.AdminRunsDebugDTO{}, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return apitypes.AdminRunsDebugDTO{}, statusError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(body, &keys) != nil {
+		// Not a JSON object: an array (older server) or garbage.
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+			return apitypes.AdminRunsDebugDTO{}, Exitf(ExitGeneric, "%s", errAdminRunDebugUnsupported)
+		}
+		return apitypes.AdminRunsDebugDTO{}, Exitf(ExitGeneric, "malformed response from uzi (%s)", "/api/admin/runs")
+	}
+	if _, ok := keys["truncated"]; !ok {
+		return apitypes.AdminRunsDebugDTO{}, Exitf(ExitGeneric, "%s", errAdminRunDebugUnsupported)
+	}
+	var out apitypes.AdminRunsDebugDTO
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apitypes.AdminRunsDebugDTO{}, Exitf(ExitGeneric, "malformed response from uzi (%s): %v", "/api/admin/runs", err)
+	}
+	if out.Runs == nil {
+		out.Runs = []apitypes.RunSummaryItemDTO{}
+	}
+	if err := CheckAdminRunsDebugStatusFilter(out, statuses); err != nil {
+		return apitypes.AdminRunsDebugDTO{}, err
+	}
+	return out, nil
+}
+
+// AdminRunWriters is GET /api/admin/run-writers (issue #4618): the active ci_fix / mr_rework
+// writers for a repo and branch (and optionally an MR), across all owners. mrIID 0 means no MR.
+// The body is decoded strictly: it must be a JSON object whose "complete" key is a boolean and
+// whose "writers" key is an array, so an unrelated or partial reply is never read as "no writers".
+func (c *HTTPClient) AdminRunWriters(ctx context.Context, repoID, branch string, mrIID int64) (apitypes.RunWritersDTO, error) {
+	const route = "/api/admin/run-writers"
+	q := url.Values{}
+	q.Set("repo", repoID)
+	q.Set("branch", branch)
+	if mrIID > 0 {
+		q.Set("mr_iid", strconv.FormatInt(mrIID, 10))
+	}
+	resp, body, err := c.doJSONRead(ctx, http.MethodGet, route+"?"+q.Encode(), nil)
+	if err != nil {
+		return apitypes.RunWritersDTO{}, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return apitypes.RunWritersDTO{}, statusError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
+	}
+	malformed := Exitf(ExitGeneric, "malformed response from uzi (%s)", route)
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(body, &keys) != nil || keys == nil {
+		return apitypes.RunWritersDTO{}, malformed
+	}
+	// "complete" must be a JSON boolean (a string, number or null is refused) and "writers" an
+	// array (null or absent is refused).
+	// A key that matches these names only case-insensitively is refused: encoding/json would
+	// otherwise match it as well, so the DTO fields are decoded from the validated raw values.
+	for k := range keys {
+		if k != "writers" && k != "complete" && (strings.EqualFold(k, "writers") || strings.EqualFold(k, "complete")) {
+			return apitypes.RunWritersDTO{}, malformed
+		}
+	}
+	var out apitypes.RunWritersDTO
+	if raw, ok := keys["complete"]; !ok || json.Unmarshal(raw, &out.Complete) != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return apitypes.RunWritersDTO{}, malformed
+	}
+	if raw, ok := keys["writers"]; !ok || !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) || json.Unmarshal(raw, &out.Writers) != nil {
+		return apitypes.RunWritersDTO{}, malformed
+	}
+	if out.Writers == nil {
+		out.Writers = []apitypes.RunWriterDTO{}
+	}
+	return out, nil
+}
+
+// errAdminRunsStatusUnsupported is the refusal for a server that ignored the status filter.
+const errAdminRunsStatusUnsupported = "this uzi server does not support --status; upgrade the server"
+
+// CheckAdminRunsDebugStatusFilter refuses a reply that does not prove the server applied the
+// requested status filter: the echoed status_filter must equal the requested set and every row's
+// status must be in it. No statuses requested is always fine. HTTPClient and FakeClient both call
+// it, so the CLI and the HTTP client share one guard.
+func CheckAdminRunsDebugStatusFilter(out apitypes.AdminRunsDebugDTO, statuses []string) error {
+	if len(statuses) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(statuses))
+	for _, s := range statuses {
+		want[s] = struct{}{}
+	}
+	got := make(map[string]struct{}, len(out.StatusFilter))
+	for _, s := range out.StatusFilter {
+		got[s] = struct{}{}
+	}
+	ok := len(got) == len(want)
+	for s := range want {
+		if _, in := got[s]; !in {
+			ok = false
+		}
+	}
+	for _, r := range out.Runs {
+		if _, in := want[r.Status]; !in {
+			ok = false
+		}
+	}
+	if !ok {
+		return Exitf(ExitGeneric, "%s", errAdminRunsStatusUnsupported)
+	}
+	return nil
 }
 
 // AdminHealth reads the admin health document (PRD #1484 M3): GET /api/admin/health,
@@ -223,6 +363,29 @@ func (c *HTTPClient) AdminGetEgressProfile(ctx context.Context, name string) (ap
 		return apitypes.EgressProfileDTO{}, err
 	}
 	return env.EgressProfile, nil
+}
+
+// AdminListSharedProviders reads every admin-shared provider definition with its selected-user and
+// attached-key counts (PRD #4324): GET /api/admin/providers, envelope {"providers": [...]}.
+func (c *HTTPClient) AdminListSharedProviders(ctx context.Context) ([]apitypes.AdminSharedProviderDTO, error) {
+	var out apitypes.AdminSharedProviderListDTO
+	if err := c.get(ctx, "/api/admin/providers", &out); err != nil {
+		return nil, err
+	}
+	return out.Providers, nil
+}
+
+// AdminGetSharedProvider reads one shared definition by id (PRD #4324): GET
+// /api/admin/providers/{id}, envelope {"provider": {...}}. A personal provider id is the
+// server's 404 (exit 4).
+func (c *HTTPClient) AdminGetSharedProvider(ctx context.Context, id string) (apitypes.AdminSharedProviderDTO, error) {
+	var env struct {
+		Provider apitypes.AdminSharedProviderDTO `json:"provider"`
+	}
+	if err := c.get(ctx, "/api/admin/providers/"+url.PathEscape(id), &env); err != nil {
+		return apitypes.AdminSharedProviderDTO{}, err
+	}
+	return env.Provider, nil
 }
 
 func (c *HTTPClient) AdminUsage(ctx context.Context) (apitypes.AdminUsageDTO, error) {

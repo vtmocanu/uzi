@@ -10,8 +10,8 @@ running, plan-approved run; then hand it to `uzi-lander`, which lands the PR. Ma
 once is the normal case. This repo is **GitHub**: use `gh` only (never `glab`/`tea`), and
 CI is **GitHub Actions** (`.github/workflows/`).
 
-uzi never touches `main` (four guardrail layers). The merge and every CI fix are a local
-session's job, not uzi's; that session runs `uzi-lander`.
+uzi never touches `main` (four guardrail layers). `uzi-lander` owns repair coordination
+and merging. Use one fixer per target: local, branch `ci_fix`, or scheduled `ci_watch`.
 
 ## Load the tools; do not duplicate them
 
@@ -93,8 +93,17 @@ Plan steering is done with the buddy bound by `session-peers` (`buddy: @NAME`);
 
    ```
    # build the flag from the decision: --mr-rework=false (off) | --mr-rework (on) | omit (inherit)
-   <this skill's directory>/scripts/create-run.sh REPO_ID ISSUE_NUM --mr-rework=false
+   # then add the chosen effort, if any: --effort high | --effort xhigh | the user's level
+   <this skill's directory>/scripts/create-run.sh REPO_ID ISSUE_NUM --mr-rework=false [--effort high|xhigh]
    ```
+
+   **Choose the effort per issue** (table and examples: `.agents/skills/uzi-watcher/effort.md`).
+   An explicit user effort wins verbatim. Otherwise urgent or trust-boundary → `--effort
+   xhigh`; PRD-sized (by scope) or `priority::high` → `--effort high`; else omit `--effort`
+   (Default: the server applies the owner's Settings, never write `--effort medium`). The
+   stronger level wins on overlap. State the effort and a one-line issue-specific reason
+   before creating. The script's retries reuse the same flags. The effort never authorizes
+   a `--harness`/`--token` pin, a settings change or a gate bypass.
 
    Pass `--mr-rework` (v0.70.0) to control whether uzi auto-reworks this run's MR from
    review comments — the decision, the three-way flag, and when to ask the user live in the
@@ -185,6 +194,10 @@ before the run reaches its park cap by freeing the worker's `/data`); `0` disabl
 same turn, investigate, then launch the printed `REARM=` line in the background. It acks that
 health episode, so a run that stays stalled in it (a long test suite) stops only on a park,
 a terminal state, a new episode or a stale heartbeat. A missed re-arm is how a question parks unseen.
+`publication_withheld` never clears without action, so its ack expires after
+`WATCH_WITHHELD_ACK_MAX_SECS` (default 1800, `0` disables) per re-arm and stops again with
+`ack_expired=1`. After a `uzi run follow-up` meant to clear it, confirm with `uzi run inputs`
+that the follow-up reached a prompt, then that the withheld state clears.
 For exit 4 with `health_reason` "your vault is locked", hand the owner `! uzi vault unlock`
 (requires their password); only they can unlock it. After unlock, launch the printed `REARM=` in the background.
 
@@ -194,14 +207,16 @@ message) and answer with `uzi run answer`. A completion-interlock question is di
 plain answer cannot exempt a frozen milestone. Record the decision with `uzi run decide RUN`
 (`--continue`, `--partial <kept ids> --reason '...'` or `--accept <ids> --reason '...'`), on the
 live question or on a run already parked in the completion hold. Then re-arm the poller with
-the answered question's seq as its 6th arg (`min-question-seq`, script header). **Never answer with "keep waiting"**
+the answered question's seq as its 6th arg (`min-question-seq`, script header). Decide within
+the question's live window: when it expires the run parks `paused` with hold `completion_blocked`.
+`uzi run decide --continue` re-queues that held run; generic `uzi run resume` refuses the hold. **Never answer with "keep waiting"**
 (e.g. for a dependency PR to merge): an answer resumes the run, and a run with nothing to do spends
 its iteration budget on no-op turns (#2657). At iteration exhaustion, eligible runs with
 negotiated `iteration_park_version: 1` and authoritative persisted `completion_attempts = 0`
 park needing explicit owner Resume. Prior-attempt, excluded and legacy runs keep their
 existing dispositions, including possible completion holds or failure. Leave the question
 unanswered, or answer and immediately `uzi run pause RUN --now`. A run at `limit_wait` is
-parked on an Anthropic usage limit and resumes itself — keep waiting. `recovery_wait` with cause
+parked on an Anthropic usage limit and resumes itself — keep waiting. The exception is a provider gateway limit park (`rate_limit_type` `provider_gateway_limit`) with a null `retry_not_before`: it waits for its owner, so the poller stops on it (`STOP=limit_wait:provider_gateway_limit`); back up, then the owner Resumes or Cancels. `recovery_wait` with cause
 `worker_requeue_exhausted` never resumes itself: the poller always stops on it
 (`STOP=recovery_wait:worker_requeue_exhausted`, exit 0, whatever the stop set, even one naming `recovery_wait`). Back up the
 work (*Recovering a failed run's work*), then `uzi run resume` or cancel. It stops the same way on
@@ -312,6 +327,21 @@ Check these traps before every approve:
   the plan must say how the gate is attempted and which lane covers it if it fails.
   Otherwise `revise`. A missing `/proc` alone does not make a gate blocked. This covers
   human-reviewed plan gates only; unattended (autopilot/sweep) plans get no such review.
+- **An impossible universal proof rule.** Classify each behavioural seam before approving
+  baseline-restoring mutations: changed behaviour needs a base-restoring mutant; preserved
+  behaviour needs baseline-role evidence plus a sensitivity control (guard removal; a behavioural
+  mutation of the seam only when it has no guard) through the
+  candidate's real path; novel ordering where the base refused the operation needs
+  baseline-refusal evidence plus a call-relocation ordering control through that path. Split
+  mixed requirements. Helper-only reds do not discharge integration requirements; no executable
+  proof means unvalidated.
+- **A step requiring unavailable network git.** Run agents cannot fetch. Verify the run's local
+  `origin/main` and ancestry before approving offline migration renumbering
+  (`MIGRATION_RENUMBER_NO_FETCH=1`); never bypass the guard or describe that ref as current
+  without evidence. Authorize necessary in-run renumbering before LiveDB proofs, updating
+  references by migration identity. Leave fresh-main integration to the lander when unavailable
+  in-run. The lander reviews the integration/renumber delta, revalidates affected proofs and
+  requires exact-head CI.
 
 Each is a `revise` (or, for a genuine plan/PRD conflict, a question to the user), not a
 reject — the rest of a good plan stays.
@@ -660,7 +690,7 @@ commit that merely removes the literal still ships the one that added it). Do NO
 secret-history rewriting on the OTHER failures, which have their own `fail_origin`: the
 behind-on-workflows rejection is `workflow_scope_missing`, a base-align conflict is
 `finalize_base_align_conflict`, and a generic gate/agent failure is `agent_failure`;
-`limit_wait` is a separate parked status, not a `fail_origin`, and clears on its own.
+`limit_wait` is a separate parked status, not a `fail_origin`, and clears on its own (a provider gateway park with no retry time waits for the owner).
 Report the `failure_reason` verbatim and decide re-run vs. revise vs. hand back to the user.
 
 **A run that hit its wall-clock time limit is `paused` with `hold_reason:
@@ -720,7 +750,8 @@ gives no plan gate, no `--harness` or `--token`, and an MR that closes nothing.
    the AGENTS.md *Two harnesses* exceptions: `claude` for Claude SDK work or after a Codex
    provider safety-policy refusal (`fail_origin` `provider_policy_refusal`), `codex` for
    Codex SDK work. Leave `--token` off unless the user authorized a specific credential
-   override; never pin an excluded credential. Verify `harness`, `auto_approve=false` and
+   override; never pin an excluded credential. Re-choose the effort per *The loop, per run* step 2 (`effort.md`; a
+   successor does not inherit a run-level effort). Verify `harness`, `auto_approve=false` and
    `credential_override` (null when the server chose) from `uzi run get`. At the gate, require the plan to build on the existing
    commits and finish the in-progress milestone, and co-review it with the buddy.
 
@@ -758,7 +789,8 @@ ids on the same way.
 
 ## Keep this skill (and its scripts) current
 
-This skill and its `scripts/` (`create-run.sh` to create a run through the label-sync
+This skill, its references (`effort.md` for the per-issue effort choice, `resume-recipe.md`)
+and its `scripts/` (`create-run.sh` to create a run through the label-sync
 retry; `watch-run.sh` to poll a uzi run to a gate, park or
 terminal state; `backup-runs.sh` / `backup-loop.sh` to snapshot in-flight run work from
 worker PVCs) are living documents — **update them in the same session you find them

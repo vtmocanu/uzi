@@ -16,8 +16,7 @@ import { scheduleSkipReasonLabel } from "../lib/scheduleSkipReasons";
 import type { LastFireStarted, LastFire, LastFireSkip, Schedule, ScheduleSkipReason } from "../lib/api";
 import { useAuth } from "../auth/AuthContext";
 import { api, type Run } from "../lib/api";
-import { credentialSwitchHold } from "../lib/credentialSwitchHold";
-import { parkLabel } from "../lib/runBadge";
+import { offersOwnerActionsLink, parkLabel } from "../lib/runBadge";
 
 // Outcomes use the fire-time snapshot, including after the selector has been edited.
 export function labelRemovalOutcome(run: LastFireStarted): string | null {
@@ -36,6 +35,7 @@ const SKIP_REASON_TONES: Record<ScheduleSkipReason, BadgeTone> = {
   already_running: "neutral",
   description_too_large: "neutral",
   fetch_failed: "warning",
+  consumer_gate_busy: "warning",
   // A locked owner vault (self_improve, PRD #590) is benign and self-resolving: the
   // cycle re-fires on schedule once the vault is unlocked, so it reads neutral like the
   // other self-resolving skips.
@@ -64,6 +64,13 @@ const SKIP_REASON_TONES: Record<ScheduleSkipReason, BadgeTone> = {
   credential_disabled: "warning",
   // #3719: Codex auto mode with a pool but no eligible account. Actionable in Settings.
   codex_pool_unavailable: "warning",
+  // PRD #4320 M4: a provider-sourced owner's fire was refused at creation. Owner-fixable.
+  provider_source_unusable: "warning",
+  provider_lane_unsupported: "warning",
+  provider_model_unmapped: "warning",
+  provider_binding_stale: "warning",
+  provider_destination_not_allowed: "warning",
+  credential_override_provider_source: "warning",
   // PRD #2865 (ci_watch): self-resolving outcomes of a CI-repair fire read neutral; a halted
   // episode or a repo without a default branch needs the owner, so it reads amber.
   ci_green: "neutral",
@@ -165,8 +172,7 @@ function CurrentStartedRun({ runId }: { runId: string }) {
   return <span className="text-[11.5px] text-muted">
     {current?.run ? `Current: ${parkLabel(current.run)}` : current?.unavailable ? "Current state unavailable" : "Loading current state…"}
     {current?.run && (
-      (current.run.status === "paused" && (current.run.hold_reason === "provider_unavailable" || current.run.hold_reason === "iteration_budget_exhausted")) ||
-      credentialSwitchHold(current.run) !== null) &&
+      offersOwnerActionsLink(current.run)) &&
       <Link className="ml-2 underline" to={`/runs/${runId}`}>View owner actions</Link>}
   </span>;
 }

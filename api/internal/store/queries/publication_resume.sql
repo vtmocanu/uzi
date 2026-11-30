@@ -87,6 +87,18 @@ UPDATE run_publication_resume SET
 WHERE run_id = @run_id AND state = 'active'
 RETURNING *;
 
+-- name: MarkPublicationClaimParked :execrows
+-- Issue #4689: the side-row half of a claim-time forge park of an enrolled run (ParkClaimForgeUnreachable).
+-- Same clock and counter semantics as MarkPublicationParked (the wait clock starts at the first park and
+-- is never reset, park_total grows, hold_reason is set only on an owner hold), but no flight ran, so it
+-- never touches the custodian (worker_id), the handoff, the episode or the intent. @now comes from Go.
+UPDATE run_publication_resume SET
+    wait_started_at = COALESCE(wait_started_at, sqlc.arg('now')::timestamptz),
+    first_wait_at   = COALESCE(first_wait_at, sqlc.arg('now')::timestamptz),
+    park_total      = park_total + 1,
+    hold_reason     = sqlc.narg('hold_reason')::text
+WHERE run_id = sqlc.arg('run_id') AND state = 'active';
+
 -- name: GetRunForgeOriginCooldownUntil :one
 -- The per-origin cooldown (issue #3585) of the failing origin stamped on the run's current claim:
 -- the Git origin, or for the api surface the server-derived api_origin (issue #1324 D9). Read after
@@ -148,7 +160,8 @@ RETURNING *;
 WITH candidates AS MATERIALIZED (
     SELECT r.id FROM runs r
     JOIN run_publication_resume p ON p.run_id = r.id AND p.state = 'active' AND p.handoff IS NULL
-    WHERE r.status = 'queued'
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+      AND r.status = 'queued'
       AND (
           -- The custodian is the side row's worker_id (runs.worker_id is cleared by the resume
           -- writers); a NULL one is held.
@@ -188,7 +201,8 @@ WITH candidates AS MATERIALIZED (
         health = 'ok', health_reason = NULL, health_since = NULL,
         updated_at = now()
     FROM candidates c
-    WHERE runs.id = c.id AND runs.status = 'queued'
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id = c.id AND runs.status = 'queued'
     RETURNING runs.id, runs.user_id
 ), marked AS (
     UPDATE run_publication_resume p SET hold_reason = 'publication_custodian_unavailable'

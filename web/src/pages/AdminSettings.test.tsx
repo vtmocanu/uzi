@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { AdminSettings } from "./AdminSettings";
 import { AdminHealth } from "./AdminHealth";
 import { healthySilentDoc } from "../mocks/data/health";
@@ -58,7 +58,7 @@ const settings = (over: Partial<import("../lib/api").AppSettings> = {}) => ({
   judge_enabled: "false",
   judge_model: "opus",
   // The server reports the built-in as the effective value of an unset key (source "default").
-  codex_judge_model: "gpt-6.1-sol",
+  codex_judge_model: "gpt-6.2-sol",
   judge_enforce_all: "false",
   judge_cooldown_seconds: "60",
   judge_daily_budget: "0",
@@ -128,7 +128,7 @@ const response = (
   } as Record<string, Src>,
   defaults: {
     judge_model: "opus",
-    codex_judge_model: "gpt-6.1-sol",
+    codex_judge_model: "gpt-6.2-sol",
     summary_model: "haiku",
     codex_summary_model: "gpt-6-luna",
   },
@@ -274,7 +274,7 @@ describe("agent-source Health navigation", () => {
     const check = doc.checks.find((c) => c.id === "agentsource.update")!;
     check.severity = "warn";
     check.action = "Untrusted action https://example.com/#arbitrary";
-    doc.counts = { ok: 22, warn: 1, danger: 0, unknown: 0, na: 0 };
+    doc.counts = { ...doc.counts, ok: doc.counts.ok - 1, warn: doc.counts.warn + 1 };
     mockApi.getAdminHealth.mockResolvedValue(doc);
     let resolveSettings!: (value: ReturnType<typeof response>) => void;
     mockApi.getSettings.mockReturnValue(new Promise((resolve) => { resolveSettings = resolve; }));
@@ -301,7 +301,8 @@ describe("agent-source Health navigation", () => {
     await waitFor(() => expect(mockApi.getAgentSource).toHaveBeenCalledTimes(1));
     const section = document.getElementById("agent-source")!;
     expect(section).toBeTruthy();
-    expect(scroll.mock.contexts).toContain(section);
+    // The deep-link jump runs two frames after the load (it waits for the pinned offset).
+    await waitFor(() => expect(scroll.mock.contexts).toContain(section));
     expect(scroll).toHaveBeenCalledWith({ block: "start" });
     await within(section).findByRole("heading", { name: /Agent source/ });
     scroll.mockClear();
@@ -669,7 +670,9 @@ describe("AdminSettings", () => {
   });
 });
 
-describe("AdminSettings — run judge (PRD #46)", () => {
+describe("AdminSettings — run judge policy (PRD #46, #3259)", () => {
+  const judgeSave = () => screen.getByRole("button", { name: /save run judge settings/i }) as HTMLButtonElement;
+
   it("says where the judge's results appear, with no inbox (PRD #1650)", async () => {
     mockApi.getSettings.mockResolvedValue(response({}));
     const { container } = renderPage();
@@ -678,41 +681,50 @@ describe("AdminSettings — run judge (PRD #46)", () => {
     // Positive half first: the results' real homes. The negative below is the
     // did-the-retired-copy-come-back guard and stays paired with it.
     expect(text).toContain(
-      "producing a verdict and recommendations on the Judge page and the run\u2019s page, plus a Slack DM when that user has linked Slack.",
+      "producing a verdict and recommendations on the Judge page and the run’s page, plus a Slack DM when that user has linked Slack.",
     );
     expect(text).not.toMatch(/inbox/i);
   });
 
-  it("loads the current global toggle and judge model", async () => {
-    mockApi.getSettings.mockResolvedValue(
-      response({ judge_enabled: "true", judge_model: "sonnet" }, {}, { judge_model: "db" }),
-    );
+  it("loads the current global toggle", async () => {
+    mockApi.getSettings.mockResolvedValue(response({ judge_enabled: "true" }));
     renderPage();
     const toggle = (await screen.findByLabelText(/Enable the run judge for this instance/i)) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
-    expect((screen.getByLabelText("Claude judge model") as HTMLSelectElement).value).toBe("sonnet");
   });
 
-  it("saves the global toggle and judge model together", async () => {
-    mockApi.updateSettings.mockResolvedValue(response({ judge_enabled: "true", judge_model: "haiku" }));
+  it("saves the toggle with only the four policy keys and no model key", async () => {
+    mockApi.updateSettings.mockResolvedValue(response({ judge_enabled: "true" }));
     renderPage();
     await screen.findByLabelText(/Enable the run judge for this instance/i);
     fireEvent.click(screen.getByLabelText(/Enable the run judge for this instance/i));
-    fireEvent.change(screen.getByLabelText("Claude judge model"), { target: { value: "haiku" } });
-
-    const btn = screen.getByRole("button", { name: /save run judge settings/i }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(false);
-    fireEvent.click(btn);
-
+    expect(judgeSave().disabled).toBe(false);
+    fireEvent.click(judgeSave());
     await waitFor(() =>
       expect(mockApi.updateSettings).toHaveBeenCalledWith({
         judge_enabled: "true",
-        judge_model: "haiku",
-        // enforce-all stays off (fixture default), the spend guards keep their loaded
-        // values (PRD #69 M4/M5): the card sends the whole judge group on one save.
         judge_enforce_all: "false",
         judge_cooldown_seconds: "60",
         judge_daily_budget: "0",
+      }),
+    );
+    const payload = mockApi.updateSettings.mock.calls[0][0];
+    expect(payload).not.toHaveProperty("judge_model");
+    expect(payload).not.toHaveProperty("codex_judge_model");
+  });
+
+  it("saves cooldown and budget edits", async () => {
+    mockApi.updateSettings.mockResolvedValue(response({ judge_cooldown_seconds: "300", judge_daily_budget: "5" }));
+    renderPage();
+    fireEvent.change(await screen.findByLabelText("Per-user cooldown (seconds)"), { target: { value: "300" } });
+    fireEvent.change(screen.getByLabelText("Per-user daily budget (runs)"), { target: { value: "5" } });
+    fireEvent.click(judgeSave());
+    await waitFor(() =>
+      expect(mockApi.updateSettings).toHaveBeenCalledWith({
+        judge_enabled: "false",
+        judge_enforce_all: "false",
+        judge_cooldown_seconds: "300",
+        judge_daily_budget: "5",
       }),
     );
   });
@@ -727,7 +739,7 @@ describe("AdminSettings — run judge (PRD #46)", () => {
     fireEvent.click(screen.getByLabelText(/Enable the run judge for this instance/i));
     expect((screen.getByLabelText(/Enforce the judge on every run/i) as HTMLInputElement).disabled).toBe(false);
     fireEvent.click(screen.getByLabelText(/Enforce the judge on every run/i));
-    fireEvent.click(screen.getByRole("button", { name: /save run judge settings/i }));
+    fireEvent.click(judgeSave());
     await waitFor(() =>
       expect(mockApi.updateSettings).toHaveBeenCalledWith(
         expect.objectContaining({ judge_enabled: "true", judge_enforce_all: "true" }),
@@ -735,394 +747,226 @@ describe("AdminSettings — run judge (PRD #46)", () => {
     );
   });
 
-  it("renders Default selected when the judge model follows the built-in", async () => {
+  it("forces enforce-all off in the payload when the kill-switch is turned off", async () => {
+    mockApi.getSettings.mockResolvedValue(response({ judge_enabled: "true", judge_enforce_all: "true" }));
+    mockApi.updateSettings.mockResolvedValue(response({ judge_enabled: "false", judge_enforce_all: "false" }));
     renderPage();
-    const select = (await screen.findByLabelText("Claude judge model")) as HTMLSelectElement;
-    expect(select.value).toBe("inherit");
-    expect(select.options[select.selectedIndex].textContent).toBe("Default \u00b7 opus (built-in)");
-    // The Codex lane follows its source, not its (non-empty) effective value.
-    const codex = (await screen.findByLabelText("Codex judge model")) as HTMLSelectElement;
-    expect(codex.value).toBe("inherit");
-    expect(codex.options[codex.selectedIndex].textContent).toBe("Default \u00b7 gpt-6.1-sol (built-in)");
-    // Judge and summary cards each show a Claude and a Codex lane.
-    expect(screen.getAllByText("Follows the built-in model.")).toHaveLength(4);
-  });
-
-  it("resets to the built-in by sending an empty judge model", async () => {
-    mockApi.updateSettings.mockResolvedValue(response({}));
-    mockApi.getSettings.mockResolvedValue(response({ judge_model: "haiku" }, {}, { judge_model: "db" }));
-    renderPage();
-    const select = (await screen.findByLabelText("Claude judge model")) as HTMLSelectElement;
-    expect(select.value).toBe("haiku");
-    fireEvent.change(select, { target: { value: "inherit" } });
-    fireEvent.click(screen.getByRole("button", { name: /save run judge settings/i }));
+    fireEvent.click(await screen.findByLabelText(/Enable the run judge for this instance/i));
+    fireEvent.click(judgeSave());
     await waitFor(() =>
-      expect(mockApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ judge_model: "" })),
+      expect(mockApi.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ judge_enabled: "false", judge_enforce_all: "false" }),
+      ),
     );
   });
 
-  it("leaves the judge model out of the save when it did not change", async () => {
-    mockApi.updateSettings.mockResolvedValue(response({ judge_enabled: "true" }));
-    renderPage();
-    await screen.findByLabelText("Claude judge model");
-    fireEvent.click(screen.getByLabelText(/Enable the run judge for this instance/i));
-    fireEvent.click(screen.getByRole("button", { name: /save run judge settings/i }));
-    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalled());
-    expect(mockApi.updateSettings.mock.calls[0][0]).not.toHaveProperty("judge_model");
-  });
-
-  it("does not show the raw judge key names in the help text", async () => {
+  it("does not show the raw judge key names or the retired picker copy", async () => {
     const { container } = renderPage();
-    await screen.findByLabelText("Claude judge model");
-    // Positive control: the help text this guards is rendered.
-    expect(container.textContent ?? "").toContain("each harness has its own judge model");
-    expect(container.textContent ?? "").not.toContain("judge_model");
+    await screen.findByLabelText(/Enable the run judge for this instance/i);
+    const text = container.textContent ?? "";
+    // Positive control: the card's instance-default line is rendered.
+    expect(text).toContain("users may override");
+    expect(text).not.toContain("judge_model");
+    expect(text).not.toContain("each harness has its own judge model");
+    expect(text).not.toContain("pickers above");
+    expect(text).not.toContain("Claude judge model");
+    expect(text).not.toContain("Codex judge model");
   });
 
   it("says each judge spends the user's own credential, following their Judge runs on choice", async () => {
     const { container } = renderPage();
-    await screen.findByLabelText("Codex judge model");
-    const text = container.textContent ?? "";
-    expect(text).toContain("that user\u2019s own credential (Anthropic or Codex) for the harness");
-    expect(text).toContain("that user\u2019s own Claude or Codex credential, following their \u201cJudge runs on\u201d choice");
+    await screen.findByLabelText(/Enable the run judge for this instance/i);
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain("that user’s own credential for the harness");
+    expect(text).toContain("that user’s own Claude or Codex credential, following their “Judge runs on” choice");
     expect(text).toContain("never charged to the other provider");
-    expect(text).not.toContain("for the run\u2019s provider");
+    expect(text).toContain("Consider a cheaper judge model in Model defaults before enforcing.");
+    expect(text).not.toContain("for the run’s provider");
   });
 
-  // PRD #3245 D8: no hard-coded built-in when the server sends no defaults.
+  it("shows the instance default read-only, built-in when unpinned", async () => {
+    renderPage();
+    const line = await screen.findByTestId("judge-instance-default");
+    expect(line.textContent).toContain(
+      "Instance default: Claude opus (built-in) · Codex gpt-6.2-sol (built-in)",
+    );
+  });
+
+  it("shows pinned values and an env note in the instance default line", async () => {
+    mockApi.getSettings.mockResolvedValue(
+      response({ judge_model: "sonnet", codex_judge_model: "gpt-6-sol" }, {}, { judge_model: "db", codex_judge_model: "env" }),
+    );
+    renderPage();
+    const line = await screen.findByTestId("judge-instance-default");
+    expect(line.textContent).toContain("Claude sonnet");
+    expect(line.textContent).toContain("Codex gpt-6-sol, from the environment");
+  });
+});
+
+describe("AdminSettings — instance model defaults grid (PRD #3245, #3248, #3259)", () => {
+  const gridSave = () => screen.getByRole("button", { name: "Save model defaults" }) as HTMLButtonElement;
+  const lane = (name: string) => screen.findByLabelText(name) as Promise<HTMLSelectElement>;
+
+  it("loads Default selected for all four lanes when unpinned, naming the built-ins", async () => {
+    renderPage();
+    const expected: [string, string][] = [
+      ["Judge model, Claude", "Default · opus (built-in)"],
+      ["Judge model, Codex", "Default · gpt-6.2-sol (built-in)"],
+      ["Summary model, Claude", "Default · haiku (built-in)"],
+      ["Summary model, Codex", "Default · gpt-6-luna (built-in)"],
+    ];
+    for (const [name, label] of expected) {
+      const select = await lane(name);
+      expect(select.value, name).toBe("inherit");
+      expect(select.options[select.selectedIndex].textContent, name).toBe(label);
+    }
+    expect(gridSave().disabled).toBe(true);
+  });
+
+  it("loads pinned values from the GET", async () => {
+    mockApi.getSettings.mockResolvedValue(
+      response(
+        { judge_model: "sonnet", codex_summary_model: "gpt-6-astra" },
+        {},
+        { judge_model: "db", codex_summary_model: "db" },
+      ),
+    );
+    renderPage();
+    expect((await lane("Judge model, Claude")).value).toBe("sonnet");
+    expect((await lane("Summary model, Codex")).value).toBe("gpt-6-astra");
+  });
+
+  it("offers the curated Codex judge options exactly, with no custom entry", async () => {
+    renderPage();
+    const select = await lane("Judge model, Codex");
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(["inherit", ...CODEX_CURATED_MODELS]);
+  });
+
   it("labels the reset neutrally when the server sends no defaults", async () => {
     mockApi.getSettings.mockResolvedValue({ ...response({}), defaults: undefined });
     renderPage();
-    const claude = (await screen.findByLabelText("Claude judge model")) as HTMLSelectElement;
-    const codex = screen.getByLabelText("Codex judge model") as HTMLSelectElement;
+    const claude = await lane("Judge model, Claude");
+    const codex = await lane("Judge model, Codex");
     expect(claude.options[claude.selectedIndex].textContent).toBe("Default (built-in)");
     expect(codex.options[codex.selectedIndex].textContent).toBe("Default (built-in)");
+  });
+
+  it("saves only model keys: no judge policy key and no now_summary_enabled", async () => {
+    mockApi.updateSettings.mockResolvedValue(
+      response({ judge_model: "haiku", summary_model: "opus" }, {}, { judge_model: "db", summary_model: "db" }),
+    );
+    renderPage();
+    fireEvent.change(await lane("Judge model, Claude"), { target: { value: "haiku" } });
+    fireEvent.change(screen.getByLabelText("Summary model, Claude"), { target: { value: "opus" } });
+    fireEvent.click(gridSave());
+    await waitFor(() =>
+      expect(mockApi.updateSettings).toHaveBeenCalledWith({ judge_model: "haiku", summary_model: "opus" }),
+    );
+    const payload = mockApi.updateSettings.mock.calls[0][0];
+    for (const k of ["judge_enabled", "judge_enforce_all", "judge_cooldown_seconds", "judge_daily_budget", "now_summary_enabled"]) {
+      expect(payload, k).not.toHaveProperty(k);
+    }
+    await screen.findByText("Model defaults saved.");
+  });
+
+  it("resets a pinned lane by sending an empty string", async () => {
+    mockApi.getSettings.mockResolvedValue(response({ summary_model: "sonnet" }, {}, { summary_model: "db" }));
+    mockApi.updateSettings.mockResolvedValue(response({}));
+    renderPage();
+    fireEvent.change(await lane("Summary model, Claude"), { target: { value: "inherit" } });
+    fireEvent.click(gridSave());
+    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith({ summary_model: "" }));
   });
 
   it("refuses to save an empty custom Claude judge model instead of resetting it", async () => {
     mockApi.getSettings.mockResolvedValue(response({ judge_model: "haiku" }, {}, { judge_model: "db" }));
     renderPage();
-    const select = (await screen.findByLabelText("Claude judge model")) as HTMLSelectElement;
+    const select = await lane("Judge model, Claude");
     expect(select.value).toBe("haiku");
     fireEvent.change(select, { target: { value: "custom" } });
-    const btn = screen.getByRole("button", { name: /save run judge settings/i }) as HTMLButtonElement;
-    // ModelSelect reports custom mode through an effect; await the card's validation.
     expect((await screen.findByText("Enter a model ID, or choose Default.")).getAttribute("role")).toBe("alert");
-    expect(btn.disabled).toBe(true);
-    fireEvent.submit(btn.closest("form")!);
+    expect(gridSave().disabled).toBe(true);
+    fireEvent.submit(gridSave().closest("form")!);
     expect(mockApi.updateSettings).not.toHaveBeenCalled();
-    // A filled ID clears the refusal (the positive half above proves the query) and saves.
-    mockApi.updateSettings.mockResolvedValue(response({ judge_model: "claude-opus-4-8" }, {}, { judge_model: "db" }));
-    fireEvent.change(screen.getByLabelText("Custom Claude judge model ID"), { target: { value: "claude-opus-4-8" } });
-    await waitFor(() => expect(screen.queryByText("Enter a model ID, or choose Default.")).toBeNull());
-    fireEvent.click(btn);
-    await waitFor(() =>
-      expect(mockApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ judge_model: "claude-opus-4-8" })),
-    );
   });
 
-  // gpt-6-luna is a Codex role model but not a curated one, so it pins the warning to
-  // the role set (CODEX_ROLE_MODELS), not the curated picker list.
-  it.each(["gpt-6-sol", "gpt-6-luna"])("warns when the stored instance Claude judge model is a Codex id (%s, AC5)", async (id) => {
-    mockApi.getSettings.mockResolvedValue(response({ judge_model: id }, {}, { judge_model: "db" }));
+  it("shows the judge card's instance default from the new grid value after a grid save", async () => {
+    mockApi.updateSettings.mockResolvedValue(response({ judge_model: "haiku" }, {}, { judge_model: "db" }));
     renderPage();
-    const select = (await screen.findByLabelText("Claude judge model")) as HTMLSelectElement;
-    expect(select.value).toBe("custom");
-    const warning = screen.getByText(
-      "Not a Claude model: Claude judges use the built-in opus. Choose Default to clear it.",
-    );
-    expect(warning.getAttribute("role")).toBe("status");
-    // Choosing Default (the remedy) takes the warning away before the save.
-    fireEvent.change(select, { target: { value: "inherit" } });
-    expect(
-      screen.queryByText("Not a Claude model: Claude judges use the built-in opus. Choose Default to clear it."),
-    ).toBeNull();
+    const line = await screen.findByTestId("judge-instance-default");
+    expect(line.textContent).toContain("Claude opus (built-in)");
+    fireEvent.change(await lane("Judge model, Claude"), { target: { value: "haiku" } });
+    fireEvent.click(gridSave());
+    await waitFor(() => expect(screen.getByTestId("judge-instance-default").textContent).toContain("Instance default: Claude haiku"));
+    expect(screen.getByTestId("judge-instance-default").textContent).not.toContain("opus (built-in)");
   });
 });
 
-describe("AdminSettings — Codex judge model (PRD #3245)", () => {
-  const codexSelect = () => screen.findByLabelText("Codex judge model") as Promise<HTMLSelectElement>;
-  const saveBtn = () => screen.getByRole("button", { name: /save run judge settings/i }) as HTMLButtonElement;
+describe("AdminSettings — run summaries Now line (PRD #2603, #3259)", () => {
+  const nowSave = () => screen.getByRole("button", { name: "Save run summary controls" }) as HTMLButtonElement;
 
-  it("renders Default selected, labelled with the built-in, when the source is default", async () => {
-    renderPage();
-    const select = await codexSelect();
-    expect(select.value).toBe("inherit");
-    expect(select.options[select.selectedIndex].textContent).toBe("Default \u00b7 gpt-6.1-sol (built-in)");
-    // Curated only: the four curated models and no custom escape hatch.
-    expect(Array.from(select.options).map((o) => o.value)).toEqual(["inherit", ...CODEX_CURATED_MODELS]);
-  });
-
-  it("shows a stored value as selected", async () => {
-    mockApi.getSettings.mockResolvedValue(
-      response({ codex_judge_model: "gpt-6-sol" }, {}, { codex_judge_model: "db" }),
-    );
-    renderPage();
-    expect((await codexSelect()).value).toBe("gpt-6-sol");
-  });
-
-  it("sends the changed Codex value", async () => {
-    mockApi.updateSettings.mockResolvedValue(
-      response({ codex_judge_model: "gpt-6-astra" }, {}, { codex_judge_model: "db" }),
-    );
-    renderPage();
-    fireEvent.change(await codexSelect(), { target: { value: "gpt-6-astra" } });
-    fireEvent.click(saveBtn());
-    await waitFor(() =>
-      expect(mockApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ codex_judge_model: "gpt-6-astra" })),
-    );
-    expect(mockApi.updateSettings.mock.calls[0][0]).not.toHaveProperty("judge_model");
-  });
-
-  it("choosing Default sends an empty value (the reset)", async () => {
-    mockApi.getSettings.mockResolvedValue(
-      response({ codex_judge_model: "gpt-6-sol" }, {}, { codex_judge_model: "db" }),
-    );
-    mockApi.updateSettings.mockResolvedValue(response({}));
-    renderPage();
-    const select = await codexSelect();
-    expect(select.value).toBe("gpt-6-sol");
-    fireEvent.change(select, { target: { value: "inherit" } });
-    fireEvent.click(saveBtn());
-    await waitFor(() =>
-      expect(mockApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ codex_judge_model: "" })),
-    );
-    // After the save the response's default source selects Default again.
-    await waitFor(() => expect((screen.getByLabelText("Codex judge model") as HTMLSelectElement).value).toBe("inherit"));
-  });
-
-  it("leaves an unchanged Codex value out of the save", async () => {
-    mockApi.getSettings.mockResolvedValue(
-      response({ codex_judge_model: "gpt-6-sol" }, {}, { codex_judge_model: "db" }),
-    );
-    mockApi.updateSettings.mockResolvedValue(response({ judge_enabled: "true", codex_judge_model: "gpt-6-sol" }, {}, { codex_judge_model: "db" }));
-    renderPage();
-    await codexSelect();
-    fireEvent.click(screen.getByLabelText(/Enable the run judge for this instance/i));
-    fireEvent.click(saveBtn());
-    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalled());
-    // Positive half: the save did go out, carrying the toggle.
-    expect(mockApi.updateSettings.mock.calls[0][0]).toMatchObject({ judge_enabled: "true" });
-    expect(mockApi.updateSettings.mock.calls[0][0]).not.toHaveProperty("codex_judge_model");
-  });
-});
-
-describe("AdminSettings — ephemeral workers (PRD #649 M1)", () => {
-  it("loads the current ephemeral-workers kill-switch value", async () => {
-    mockApi.getSettings.mockResolvedValue(response({ ephemeral_workers_enabled: "true" }));
-    renderPage();
-    const toggle = (await screen.findByLabelText(
-      /Auto-provision workers on demand for this instance/i,
-    )) as HTMLInputElement;
-    expect(toggle.checked).toBe(true);
-  });
-
-  it("reflects the seeded off value and stays disabled until toggled", async () => {
-    renderPage();
-    const toggle = (await screen.findByLabelText(
-      /Auto-provision workers on demand for this instance/i,
-    )) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
-    const btn = screen.getByRole("button", {
-      name: /save ephemeral workers settings/i,
-    }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(true);
-  });
-
-  it("saves the flipped kill-switch as a string bool", async () => {
-    mockApi.updateSettings.mockResolvedValue(response({ ephemeral_workers_enabled: "true" }));
-    renderPage();
-    await screen.findByLabelText(/Auto-provision workers on demand for this instance/i);
-    fireEvent.click(screen.getByLabelText(/Auto-provision workers on demand for this instance/i));
-
-    const btn = screen.getByRole("button", {
-      name: /save ephemeral workers settings/i,
-    }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(false);
-    fireEvent.click(btn);
-
-    await waitFor(() =>
-      expect(mockApi.updateSettings).toHaveBeenCalledWith(
-        expect.objectContaining({ ephemeral_workers_enabled: "true" }),
-      ),
-    );
-  });
-});
-
-describe("AdminSettings — run summaries (PRD #362)", () => {
-  it("loads the current summary model", async () => {
-    mockApi.getSettings.mockResolvedValue(response({ summary_model: "sonnet" }, {}, { summary_model: "db" }));
-    renderPage();
-    expect((await screen.findByLabelText("Claude summary model") as HTMLSelectElement).value).toBe("sonnet");
-  });
-
-  it("shows the Codex summary lane on Default when unpinned, with the built-in named", async () => {
-    mockApi.getSettings.mockResolvedValue(response());
-    renderPage();
-    const codex = (await screen.findByLabelText("Codex summary model")) as HTMLSelectElement;
-    expect(codex.value).toBe("inherit");
-    expect(Array.from(codex.options).map((o) => o.text)).toContain("Default · gpt-6-luna (built-in)");
-  });
-
-  it("saves the summary model through the settings update path", async () => {
-    mockApi.updateSettings.mockResolvedValue(response({ summary_model: "opus" }, {}, { summary_model: "db" }));
-    renderPage();
-    fireEvent.change(await screen.findByLabelText("Claude summary model"), { target: { value: "opus" } });
-    const btn = screen.getByRole("button", { name: /save run summary settings/i }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(false);
-    fireEvent.click(btn);
-    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith({ summary_model: "opus" }));
-  });
-
-  it("reads the Now-line kill switch, defaulting to on", async () => {
+  it("reads the Now-line kill switch", async () => {
     mockApi.getSettings.mockResolvedValue(response({ now_summary_enabled: "false" }));
     renderPage();
-    expect((await screen.findByLabelText("Model-written Now line") as HTMLInputElement).checked).toBe(false);
+    expect(((await screen.findByLabelText("Model-written Now line")) as HTMLInputElement).checked).toBe(false);
   });
 
   it("reads an absent Now-line kill switch (older server) as on", async () => {
     mockApi.getSettings.mockResolvedValue(response({ now_summary_enabled: undefined }));
     renderPage();
-    expect((await screen.findByLabelText("Model-written Now line") as HTMLInputElement).checked).toBe(true);
+    expect(((await screen.findByLabelText("Model-written Now line")) as HTMLInputElement).checked).toBe(true);
   });
 
-  it("saves only the Now-line kill switch when the model is unchanged (PRD #2603)", async () => {
+  it("saves only the Now-line kill switch", async () => {
     mockApi.getSettings.mockResolvedValue(response({ now_summary_enabled: "true" }));
     mockApi.updateSettings.mockResolvedValue(response({ now_summary_enabled: "false" }));
     renderPage();
     fireEvent.click(await screen.findByLabelText("Model-written Now line"));
-    fireEvent.click(screen.getByRole("button", { name: /save run summary settings/i }));
+    fireEvent.click(nowSave());
     await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith({ now_summary_enabled: "false" }));
   });
 
-  it("resets a pinned summary model by sending an empty string", async () => {
-    mockApi.getSettings.mockResolvedValue(response({ summary_model: "sonnet" }, {}, { summary_model: "db" }));
-    mockApi.updateSettings.mockResolvedValue(response({}));
-    renderPage();
-    fireEvent.change(await screen.findByLabelText("Claude summary model"), { target: { value: "inherit" } });
-    fireEvent.click(screen.getByRole("button", { name: /save run summary settings/i }));
-    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith({ summary_model: "" }));
+  it("carries no summary model picker or retired copy", async () => {
+    const { container } = renderPage();
+    await screen.findByLabelText("Model-written Now line");
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("Claude summary model");
+    expect(text).not.toContain("Codex summary model");
+    expect(text).not.toContain("Save run summary settings");
   });
 });
 
-
-describe("AdminSettings — docker repo allowlist (PRD #89 M-allow)", () => {
-  // The global stored set must survive edits, including deleted/unresolved IDs.
-  const twoRepos = () =>
-    mockApi.adminListDockerAllowlistRepos.mockResolvedValue({
-      repos: [
-        { id: "repo-uzi", path_with_namespace: "vtmocanu/uzi", enabled: true, owner_email: "admin@example.com", connection_id: "conn-1", forge_type: "gitlab", base_url: "https://gitlab.example.com" },
-        { id: "repo-two", path_with_namespace: "vtmocanu/two", enabled: true, owner_email: "dana@example.com", connection_id: "conn-2", forge_type: "github", base_url: "https://github.com" },
-      ] as unknown as import("../lib/api").AdminDockerAllowlistRepo[],
-    });
-  const saveBtn = () =>
-    screen.getByRole("button", { name: /save repo allowlist/i }) as HTMLButtonElement;
-
-  it("keeps Save disabled until the selection changes (dirty-check)", async () => {
-    mockApi.getSettings.mockResolvedValue(response({ docker_repo_allowlist: "repo-uzi" }));
-    twoRepos();
+describe("AdminSettings — model defaults placement (#3259)", () => {
+  it("places the judge, summaries and grid cards in their anchored sections", async () => {
     renderPage();
-
-    // Selection equals the stored value → nothing to save.
-    await screen.findByLabelText(/vtmocanu\/two/);
-    expect(saveBtn().disabled).toBe(true);
-
-    fireEvent.click(screen.getByLabelText(/vtmocanu\/two/));
-    expect(saveBtn().disabled).toBe(false);
+    await screen.findByLabelText(/Enable the run judge for this instance/i);
+    expect(within(document.getElementById("run-judge")!).getByRole("button", { name: "Save run judge settings" })).toBeTruthy();
+    expect(within(document.getElementById("run-summaries")!).getByLabelText("Model-written Now line")).toBeTruthy();
+    expect(within(document.getElementById("model-defaults")!).getByLabelText("Judge model, Claude")).toBeTruthy();
+    expect(document.getElementById("model-defaults")!.querySelector("#run-judge")).toBeNull();
   });
 
-  it("saves the ticked repos as comma-separated ids and PRESERVES ids that are unresolved or deleted", async () => {
-    // repo-other no longer resolves to an existing repository.
-    mockApi.getSettings.mockResolvedValue(response({ docker_repo_allowlist: "repo-uzi,repo-other" }));
-    twoRepos();
-    mockApi.updateSettings.mockResolvedValue(
-      response({ docker_repo_allowlist: "repo-other,repo-two,repo-uzi" }),
-    );
+  it("omits the Model defaults pill when the settings failed to load, like its card", async () => {
+    mockApi.getSettings.mockRejectedValue(new Error("boom"));
     renderPage();
-
-    // The deleted id is surfaced as preserved, not dropped.
-    expect(await screen.findByText(/unresolved\/deleted repositories \(preserved\)/i)).toBeTruthy();
-
-    // Tick another owner’s repo and save. The deleted repo ID rides through untouched.
-    fireEvent.click(await screen.findByLabelText(/vtmocanu\/two/));
-    fireEvent.click(saveBtn());
-
-    await waitFor(() => {
-      expect(mockApi.updateSettings).toHaveBeenCalledWith({
-        docker_repo_allowlist: "repo-other,repo-two,repo-uzi",
-      });
-    });
+    const nav = await screen.findByRole("navigation", { name: "Sections on this page" });
+    expect(nav.querySelector('a[href="#forge-labels"]')).not.toBeNull();
+    expect(nav.querySelector('a[href="#model-defaults"]')).toBeNull();
+    expect(document.getElementById("model-defaults")).toBeNull();
   });
 
-  it("removing the only visible repo writes an empty (fail-closed) allowlist", async () => {
-    mockApi.getSettings.mockResolvedValue(response({ docker_repo_allowlist: "repo-uzi" }));
-    mockApi.adminListDockerAllowlistRepos.mockResolvedValue({
-      repos: [{ id: "repo-uzi", path_with_namespace: "vtmocanu/uzi", enabled: true, owner_email: "admin@example.com", connection_id: "conn-1", forge_type: "gitlab", base_url: "https://gitlab.example.com" }] as unknown as import("../lib/api").AdminDockerAllowlistRepo[],
-    });
-    mockApi.updateSettings.mockResolvedValue(response({ docker_repo_allowlist: "" }));
+  it("lists Model defaults in the section index between Credential protection and Forge labels", async () => {
     renderPage();
-
-    // The stored repo is ticked; untick it and save → empty string (fail-closed).
-    const box = (await screen.findByLabelText(/vtmocanu\/uzi/)) as HTMLInputElement;
-    expect(box.checked).toBe(true);
-    fireEvent.click(box);
-    fireEvent.click(saveBtn());
-
-    await waitFor(() => {
-      expect(mockApi.updateSettings).toHaveBeenCalledWith({ docker_repo_allowlist: "" });
-    });
-  });
-
-  it("does not show the unresolved indicator when the repos list fails to load", async () => {
-    mockApi.getSettings.mockResolvedValue(response({ docker_repo_allowlist: "repo-uzi,repo-other" }));
-    mockApi.adminListDockerAllowlistRepos.mockRejectedValue(new Error("network"));
-    renderPage();
-
-    // No unresolved count is meaningful until the admin list has loaded.
-    expect(await screen.findByText(/could not load repositories/i)).toBeTruthy();
-    expect(screen.queryByText(/unresolved\/deleted repositories/i)).toBeNull();
+    const nav = await screen.findByRole("navigation", { name: "Sections on this page" });
+    await waitFor(() => expect(nav.querySelector('a[href="#model-defaults"]')).not.toBeNull());
+    const hrefs = Array.from(nav.querySelectorAll("a")).map((a) => a.getAttribute("href"));
+    expect(hrefs.indexOf("#model-defaults")).toBe(hrefs.indexOf("#vault-policy") + 1);
+    expect(hrefs.indexOf("#forge-labels")).toBe(hrefs.indexOf("#model-defaults") + 1);
+    expect(nav.querySelector('a[href="#run-summaries"]')).toBeNull();
+    expect(nav.textContent).toContain("Model defaults");
   });
 });
 
-describe("AdminSettings — capability-aware scheduling kill-switch (PRD #84 M2)", () => {
-  const toggle = () =>
-    screen.getByLabelText(/enable capability-aware scheduling/i) as HTMLInputElement;
-  const saveBtn = () =>
-    screen.getByRole("button", { name: /save capability scheduling/i }) as HTMLButtonElement;
-
-  it("renders the toggle checked (default ON) with Save disabled until changed", async () => {
-    renderPage();
-    await screen.findByText("Capability-aware scheduling");
-    expect(toggle().checked).toBe(true);
-    expect(saveBtn().disabled).toBe(true);
-
-    fireEvent.click(toggle());
-    expect(saveBtn().disabled).toBe(false);
-  });
-
-  it("saves the flag OFF through the settings PATCH", async () => {
-    mockApi.updateSettings.mockResolvedValue(response({ capability_aware_scheduling: "false" }));
-    renderPage();
-    await screen.findByText("Capability-aware scheduling");
-
-    fireEvent.click(toggle());
-    fireEvent.click(saveBtn());
-
-    await waitFor(() =>
-      expect(mockApi.updateSettings).toHaveBeenCalledWith({ capability_aware_scheduling: "false" }),
-    );
-  });
-
-  it("disables the toggle when the setting is fixed by the environment", async () => {
-    mockApi.getSettings.mockResolvedValue(
-      response({ capability_aware_scheduling: "true" }, {}, { capability_aware_scheduling: "env" }),
-    );
-    renderPage();
-    await screen.findByText("Capability-aware scheduling");
-    expect(toggle().disabled).toBe(true);
-    expect(saveBtn().disabled).toBe(true);
-  });
-});
 
 describe("AdminSettings — completion check kill-switch (issue #1626)", () => {
   const toggle = () => screen.getByLabelText(/enable the completion check/i) as HTMLInputElement;
@@ -1352,10 +1196,10 @@ describe("AdminSettings — agent source (PRD #602 M5)", () => {
     for (const role of source.staged!.roles) {
       const row = within(c.getByText(role.name, { selector: "code" }).closest("li")!);
       expect(row.getByText("Claude model").nextElementSibling?.textContent).toBe(
-        role.claude_model || (role.name === "lead" ? "Default · SDK/account default (built-in)" : "Default · lead's model"),
+        role.claude_model || (role.name === "lead" ? "Default · SDK/account default (built-in)" : "Default · follows lead"),
       );
       expect(row.getByText("Codex model").nextElementSibling?.textContent).toBe(
-        role.codex_model || (role.name === "lead" ? "Default · built-in (gpt-6.1-sol)" : "Default · lead's model"),
+        role.codex_model || (role.name === "lead" ? "Default · built-in (gpt-6.2-sol)" : "Default · follows lead"),
       );
       expect(row.queryByText("Model", { exact: true })).toBeNull();
     }
@@ -1838,17 +1682,6 @@ describe("DockerAllowlistCard — instance identities", () => {
   });
 });
 
-describe("AdminSettings hosted worker quota (#2960)", () => {
-  it("renders the current quota control and section link", async () => {
-    mockApi.getSettings.mockResolvedValue({ ...response(), settings: { ...settings(), hosted_worker_quota: "3" } });
-    renderPage();
-    const quota = await screen.findByRole("spinbutton", { name: "Hosted workers per user" });
-    expect((quota as HTMLInputElement).value).toBe("3");
-    expect(screen.getByRole("button", { name: "Save hosted worker quota" })).toHaveProperty("disabled", true);
-    expect(screen.getByRole("link", { name: "Hosted worker quota" }).getAttribute("href")).toBe("#hosted-worker-quota");
-  });
-});
-
 
 describe("vault policy", () => {
   it("shows the policy, count and threat model even without migration", async () => {
@@ -1921,5 +1754,160 @@ describe("browser grant lifetime", () => {
     expect(await screen.findByText("lifetime failed")).toBeTruthy();
     fireEvent.change(input, { target: { value: "7" } });
     expect((screen.getByRole("button", { name: "Save browser grant lifetime" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("AdminSettings forwards moved worker anchors to Admin → Workers", () => {
+  function Where() {
+    const { pathname, hash } = useLocation();
+    return <output data-testid="where">{pathname + hash}</output>;
+  }
+  function renderRoutes(initial: string | string[], initialIndex?: number) {
+    return render(
+      <MemoryRouter initialEntries={Array.isArray(initial) ? initial : [initial]} initialIndex={initialIndex}>
+        <Link to="/admin/settings#hosted-worker-quota">Quota link</Link>
+        <Link to="/admin/settings#review-bots">Bots link</Link>
+        <Where />
+        <Routes>
+          <Route path="/admin/settings" element={<AdminSettings />} />
+          <Route path="/admin/workers" element={<div>workers page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+  }
+
+  it.each([
+    "docker-allowlist",
+    "hosted-worker-quota",
+    "custody-hold-limit",
+    "ephemeral-workers",
+    "worker-hibernation",
+    "capability-scheduling",
+  ])("redirects /admin/settings#%s on mount", async (id) => {
+    renderRoutes(`/admin/settings#${id}`);
+    await screen.findByText("workers page");
+    expect(screen.getByTestId("where").textContent).toBe(`/admin/workers#${id}`);
+  });
+
+  it("replaces the history entry, so Back skips the redirecting URL", async () => {
+    function Back() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate(-1)}>Back</button>;
+    }
+    render(
+      <MemoryRouter initialEntries={["/somewhere", "/admin/settings#ephemeral-workers"]} initialIndex={1}>
+        <Back />
+        <Where />
+        <Routes>
+          <Route path="/somewhere" element={<div>somewhere page</div>} />
+          <Route path="/admin/settings" element={<AdminSettings />} />
+          <Route path="/admin/workers" element={<div>workers page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByText("workers page");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await screen.findByText("somewhere page");
+    expect(screen.getByTestId("where").textContent).toBe("/somewhere");
+  });
+
+  it("redirects when the hash changes after mount, and leaves Instance anchors alone", async () => {
+    renderRoutes("/admin/settings");
+    await screen.findByLabelText("uzi label");
+    fireEvent.click(screen.getByRole("link", { name: "Bots link" }));
+    await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/admin/settings#review-bots"));
+    expect(screen.queryByText("workers page")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Quota link" }));
+    await screen.findByText("workers page");
+    expect(screen.getByTestId("where").textContent).toBe("/admin/workers#hosted-worker-quota");
+  });
+
+  it("no longer renders the moved cards or lists them in its section index", async () => {
+    renderPage();
+    const nav = await screen.findByRole("navigation", { name: "Sections on this page" });
+    for (const id of ["docker-allowlist", "hosted-worker-quota", "ephemeral-workers", "worker-hibernation", "capability-scheduling"]) {
+      expect(nav.querySelector(`a[href="#${id}"]`), id).toBeNull();
+    }
+    await screen.findByLabelText("uzi label");
+    await waitFor(() => expect(document.getElementById("review-bots")).not.toBeNull());
+    for (const id of ["docker-allowlist", "hosted-worker-quota", "custody-hold-limit", "ephemeral-workers", "worker-hibernation", "capability-scheduling"]) {
+      expect(document.getElementById(id), id).toBeNull();
+    }
+    expect(nav.querySelector('a[href="#review-bots"]')).not.toBeNull();
+  });
+});
+
+describe("sibling-card save responses (#4530)", () => {
+  const judgeToggle = () => screen.getByLabelText(/Enable the run judge for this instance/i) as HTMLInputElement;
+  const judgeSaveButton = () => screen.getByRole("button", { name: /save run judge settings/i }) as HTMLButtonElement;
+
+  it("keeps another card's confirmed key when an older save returns last", async () => {
+    let finishGrid!: (value: ReturnType<typeof response>) => void;
+    mockApi.updateSettings.mockImplementation(patch => {
+      if ("judge_model" in patch) return new Promise(resolve => { finishGrid = resolve; });
+      if ("judge_enabled" in patch) return Promise.resolve(response({ judge_enabled: "true" }));
+      throw new Error("unexpected settings patch");
+    });
+    renderPage();
+    fireEvent.change(await screen.findByLabelText("Judge model, Claude"), { target: { value: "haiku" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save model defaults" }));
+    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith({ judge_model: "haiku" }));
+    fireEvent.click(judgeToggle());
+    fireEvent.click(judgeSaveButton());
+    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ judge_enabled: "true" })));
+    await waitFor(() => expect(judgeSaveButton().disabled).toBe(true));
+    // The older grid response still carries the pre-judge-save value of judge_enabled.
+    await act(async () => { finishGrid(response({ judge_model: "haiku", judge_enabled: "false" }, {}, { judge_model: "db" })); });
+    expect(judgeToggle().checked).toBe(true);
+    fireEvent.click(judgeToggle());
+    expect(judgeToggle().checked).toBe(false);
+    expect(judgeSaveButton().disabled).toBe(false);
+  });
+
+  it("does not reset the label form, SSO status line or other confirmed keys on a card save", async () => {
+    mockApi.getSettings.mockResolvedValue({
+      ...response({ uzi_label: "uzi" }),
+      oidc_status: "degraded",
+      oidc_provider_name: "Acme ID",
+    });
+    mockApi.updateSettings.mockImplementation(patch => {
+      if ("judge_enabled" in patch) return Promise.resolve(response({ judge_enabled: "true" }));
+      // PUT responses leave the GET-only oidc fields empty and may carry older values.
+      if ("health_stall_seconds" in patch) {
+        return Promise.resolve({
+          // Unsent secret and source entries differ too: they must not leak into page state.
+          ...response(
+            { health_stall_seconds: "901", uzi_label: "older", judge_enabled: "false" },
+            { slack_bot_token: true },
+            { health_queued_seconds: "env" },
+          ),
+          oidc_status: "",
+          oidc_provider_name: "",
+        });
+      }
+      throw new Error("unexpected settings patch");
+    });
+    renderPage();
+    expect(await screen.findByText("Single sign-on (Acme ID)")).toBeTruthy();
+    expect(screen.getAllByText("degraded").length).toBeGreaterThan(0);
+    fireEvent.change(input("uzi label"), { target: { value: "edited" } });
+    fireEvent.click(judgeToggle());
+    fireEvent.click(judgeSaveButton());
+    await waitFor(() => expect(judgeSaveButton().disabled).toBe(true));
+    fireEvent.change(screen.getByLabelText("Stalled after (seconds of silence)"), { target: { value: "901" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save run health" }));
+    await waitFor(() => expect(mockApi.updateSettings).toHaveBeenCalledWith({ health_stall_seconds: "901" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("Stalled after (seconds of silence)") as HTMLInputElement).value).toBe("901"),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save run health" })).toHaveProperty("disabled", true));
+    expect(screen.getByText("Single sign-on (Acme ID)")).toBeTruthy();
+    expect(screen.getAllByText("degraded").length).toBeGreaterThan(0);
+    expect(input("uzi label").value).toBe("edited");
+    expect(judgeToggle().checked).toBe(true);
+    expect(judgeSaveButton().disabled).toBe(true);
+    // secrets and sources merge only the sent keys, too.
+    expect((screen.getByLabelText(/Stuck queued after/i) as HTMLInputElement).disabled).toBe(false);
+    expect(screen.queryByPlaceholderText(/configured ✓/)).toBeNull();
   });
 });

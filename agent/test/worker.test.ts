@@ -1,8 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { Worker } from "../src/worker.js";
+import { CODEX_PHASE_MODELS_CAPABILITY } from "../src/lead-config-report.js";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { probeCodexRuntime, CODEX_PROBE_EXPECTATION } from "../src/codex/codex-runtime-probe.js";
+import { resolveCodexHarnessAvailability } from "../src/codex/codex-capability.js";
 import path from "node:path";
+import os from "node:os";
 import { Outbox } from "../src/outbox.js";
 import type { Executor, RunContext } from "../src/executor.js";
 import { api, client, fx, gitlabClaim, fakeGitlab, runnerWith, installHarness, deferred, worktreeDirFor } from "./runner-harness.js";
@@ -17,7 +22,7 @@ import type { JudgeRunner } from "../src/judge-runner.js";
 import type { JobRunner } from "../src/job-runner.js";
 import type { ReviewRunner } from "../src/review-runner.js";
 import type { ClaimResponse, ChatClaimResponse, WorkerStats } from "../src/protocol.js";
-import { CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "../src/codex/codex-runtime-probe.js";
+import { CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY } from "../src/codex/codex-runtime-probe.js";
 import { ActiveRunRegistry } from "../src/active-run-registry.js";
 import { StatsCollector } from "../src/stats.js";
 import { recordingLogger } from "./helpers.js";
@@ -988,8 +993,10 @@ describe("Worker — job dispatch and capability (PRD #1908 M4)", () => {
     assert.ok(caps?.includes("task_checkpoint_coordinates_v1"), "task checkpoint consumer capability is on the register wire");
     assert.ok(caps?.includes("job_runner_v1"), "job_runner_v1 is on the register wire");
     assert.ok(caps?.includes("job_files_v1"), "job_files_v1 (PRD #1909 M1 rollout gate) is on the register wire next to job_runner_v1");
+    assert.ok(caps?.includes("eval_trial_v1"), "forge-silent eval delivery is advertised on registration");
     assert.ok(caps?.includes("cross_check_v1"), "cross_check_v1 is advertised even when Codex is unavailable on this worker");
     assert.ok(caps?.includes("cross_check_pins_v1"), "cross-check pins are advertised independently of Codex availability");
+    assert.ok(caps?.includes("template_effort_v1"), "template effort pins (issue #3258) are advertised independently of Codex availability");
     assert.ok(caps?.includes("cross_check_codex_lead_v1"), "the Claude checker capability is advertised independently of Codex availability");
     assert.ok(caps?.includes("cross_check_gated_v1"), "the gated plan cross-check capability (PRD #3708 M2) is advertised independently of Codex availability");
     assert.ok(caps?.includes("cross_check_semantic_plan_v1") && caps?.includes("completion_semantic_publication_v1"), "the dormant semantic capabilities are advertised independently of Codex availability");
@@ -1028,6 +1035,9 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     "recovery_prerequisite_closure_v1",
     "recovery_run_open_holds_v1",
     "credential_switch_v1",
+    "credential_switch_in_place_v1",
+    "codex_credential_switch_v1",
+    "codex_switch_stopped_v1",
     "milestone_reconciliation_claim_v1",
     "codex_refresh_recovery_v1",
     "codex_account_park_v1",
@@ -1039,9 +1049,12 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     "advice_claim_fence_v1",
     "job_runner_v1",
     "job_files_v1",
+    "eval_trial_v1",
     "cross_check_v1",
     "cross_check_rounds_v1",
     "cross_check_pins_v1",
+    "template_effort_v1",
+    "task_review_settings_v1",
     "cross_check_codex_lead_v1",
     "cross_check_gated_v1",
     "cross_check_semantic_plan_v1",
@@ -1050,8 +1063,15 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     "ci_config_guard_v1",
     "repo_agent_source_v1",
     "agent_source_request_v1",
+    "issue_key_v1",
+    "claude_phase_models_v1",
+    "claude_provider_v1",
+    "claude_provider_judge_v1",
+    "claude_provider_job_v1",
     ...(process.platform === "linux" ? ["ci_artifacts_v1"] : []),
   ];
+  // #4007 slice B is production-dark: its capability is never advertised in any permutation below.
+  const TERMINAL_PRESERVATION_CAP = "recovery_terminal_preservation_v1";
   // A client whose register() captures the protocol-capabilities argument (5th param) so a
   // test can assert exactly what the worker advertised, then idles both claim lanes.
   function capturingClient(): { client: WorkerClient; captured: () => string[] | undefined } {
@@ -1092,8 +1112,55 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     for (let i = 0; i < 300 && captured() === undefined; i++) await tick();
     controller.abort();
     await done;
+    assert.ok(!captured()?.includes(TERMINAL_PRESERVATION_CAP), `${TERMINAL_PRESERVATION_CAP} must never be advertised (#4007 slice B is production-dark)`);
     return captured();
   }
+
+  it("registers v1/v2/v3 together only after receipt and isolation proof", async () => {
+    const prefix = fs.mkdtempSync(path.join(os.tmpdir(), "m2-worker-receipt-"));
+    try {
+      const version = CODEX_PROBE_EXPECTATION.version;
+      const versionRoot = path.join(prefix, version);
+      // Tiny synthetic member contents; archive digest binds the receipt, not these bytes.
+      const names = ["bin/codex", "bin/codex-code-mode-host", "codex-package.json", "codex-path/rg", "codex-resources/bwrap"];
+      const members = names.map(member => {
+        const abs = path.join(versionRoot, member);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, member);
+        fs.chmodSync(abs, 0o755);
+        return { member, path: abs, mode: "755", sha256: createHash("sha256").update(member).digest("hex") };
+      });
+      const valid = { schemaVersion: 1, codexVersion: version, targetArch: "amd64",
+        muslTarget: "x86_64-unknown-linux-musl", lockDigest: CODEX_PROBE_EXPECTATION.lockDigest.amd64,
+        prefix, versionRoot, members };
+      const faults = ["valid", "stale169", "json", "schema", "digest", "missing", "duplicate", "unexpected", "arch", "musl", "uid", "landlock", "landlock-error"] as const;
+      // Thirteen serial cases; failure stops this proof and cleanup always removes our fixture.
+      for (const fault of faults) {
+        const receipt = structuredClone(valid);
+        if (fault === "stale169") receipt.codexVersion = "0.169.0";
+        if (fault === "schema") receipt.schemaVersion = 2;
+        if (fault === "digest") receipt.lockDigest = "0".repeat(64);
+        if (fault === "missing") receipt.members.pop();
+        if (fault === "duplicate") receipt.members[4] = receipt.members[0]!;
+        if (fault === "unexpected") receipt.members[4]!.member = "extra";
+        if (fault === "arch") receipt.targetArch = "arm64";
+        if (fault === "musl") receipt.muslTarget = "aarch64-unknown-linux-musl";
+        fs.writeFileSync(path.join(prefix, `${version}.receipt.json`), fault === "json" ? "{" : JSON.stringify(receipt));
+        const probed = await probeCodexRuntime({ prefix, arch: "amd64" });
+        const codexHarness = resolveCodexHarnessAvailability({
+          receiptCapable: probed.capable, receiptReason: probed.reason,
+          uidSplit: fault !== "uid", mode: "required",
+          landlock: fault === "landlock" ? "unavailable" : fault === "landlock-error" ? "error" : "available",
+        });
+        const caps = await advertisedCapabilities(fakeConfig({ codexHarness }));
+        for (const cap of [CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY]) {
+          assert.equal(caps?.includes(cap), fault === "valid", `${fault}: ${cap}`);
+        }
+      }
+    } finally {
+      fs.rmSync(prefix, { recursive: true, force: true });
+    }
+  });
 
   it("appends codex_harness_v1 when the combined availability result advertises", async () => {
     const caps = await advertisedCapabilities(
@@ -1101,7 +1168,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     );
     assert.deepStrictEqual(
       caps,
-      [...ALWAYS_PRESENT_PROTOCOL_CAPS, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, "pending_outcome_scoped_claim_v1"],
+      [...ALWAYS_PRESENT_PROTOCOL_CAPS, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY, CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_PHASE_MODELS_CAPABILITY, "codex_provider_v1", "codex_provider_judge_v1", "pending_outcome_scoped_claim_v1"],
       "an advertising result appends codex_harness_v1 then codex_custom_model_v1 (PRD #1551 D6) after the always-present protocol caps (v2 by PRD #1349 M1, credential_switch_v1 by PRD #1247 M5b, wall_park_v1 by PRD #1497 M2)",
     );
   });
@@ -1110,6 +1177,8 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     const caps = await advertisedCapabilities(
       fakeConfig({ codexHarness: { advertise: true, degraded: true, landlock: "unavailable" } }),
     );
+    assert.ok(caps?.includes(CODEX_RUNTIME_V2_CAPABILITY));
+    assert.ok(caps?.includes(CODEX_RUNTIME_V3_CAPABILITY));
     assert.ok(
       caps?.includes(CODEX_HARNESS_CAPABILITY),
       "a degraded best-effort worker still advertises codex_harness_v1 (it can run Codex, unconfined)",
@@ -1140,6 +1209,23 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     );
   });
 
+  it("advertises run_env_v1 and run_env_v2 only under the uid split", async () => {
+    const prior = process.env.UZI_UID_SPLIT;
+    try {
+      process.env.UZI_UID_SPLIT = "1";
+      const on = await advertisedCapabilities(fakeConfig());
+      assert.ok(on?.includes("run_env_v1"), "v1 advertised with the split active");
+      assert.ok(on?.includes("run_env_v2"), "v2 advertised with the split active");
+      delete process.env.UZI_UID_SPLIT;
+      const off = await advertisedCapabilities(fakeConfig());
+      assert.ok(!off?.includes("run_env_v1"), "v1 not advertised without the split");
+      assert.ok(!off?.includes("run_env_v2"), "v2 not advertised without the split");
+    } finally {
+      if (prior === undefined) delete process.env.UZI_UID_SPLIT;
+      else process.env.UZI_UID_SPLIT = prior;
+    }
+  });
+
   it("advertises codex_refresh_recovery_v1 without API protocol_features or Codex availability requirements", async () => {
     for (const advertise of [true, false]) {
       const caps = await advertisedCapabilities(
@@ -1149,6 +1235,8 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
       assert.ok(caps?.includes("recovery_archive_v1"), "recovery_archive_v1 always present");
       assert.ok(caps?.includes("recovery_archive_v2"), "recovery_archive_v2 always present (PRD #1349 M1)");
       assert.ok(caps?.includes("credential_switch_v1"), "credential_switch_v1 always present (PRD #1247 M5b)");
+      assert.ok(caps?.includes("credential_switch_in_place_v1"), "credential_switch_in_place_v1 always present (issue #4201): this image applies a pending Claude credential switch in place");
+      assert.ok(caps?.includes("input_receipts_v1"), "the api drains /inputs during a pending switch only for a worker with both input_receipts_v1 and the in-place capability");
       assert.ok(caps?.includes("codex_account_park_v1"), "W7 account park is advertised on registration");
       assert.ok(caps?.includes("codex_refresh_recovery_v1"), "refresh recovery is advertised even when register returns no protocol_features");
       assert.ok(caps?.includes("wall_park_v1"), "wall_park_v1 always present (PRD #1497 M2)");
@@ -1164,6 +1252,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     for (const advertise of [true, false]) {
       const caps = await advertisedCapabilities(fakeConfig({ codexHarness: { advertise, degraded: false, landlock: "available" } }));
       assert.equal(caps?.includes(CODEX_RUNTIME_V2_CAPABILITY), advertise);
+      assert.equal(caps?.includes(CODEX_PHASE_MODELS_CAPABILITY), advertise);
     }
   });
 

@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/issuesource"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/schedtmpl"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -145,9 +145,35 @@ func (s *Service) maybeFileProposal(ctx context.Context, run store.Run, proposal
 		slog.Warn("file proposal: load repo", "run_id", run.ID, "error", err)
 		return
 	}
+	// PRD 4173 D13: nothing is filed on a never-enabled repo; skipped before the audit
+	// row and the forge write.
+	if err := store.RefuseNeverEnabled(repo.AwaitingFirstEnable, repo.IssueSourceLocked); err != nil {
+		slog.Warn("file proposal: skipped", "run_id", run.ID, "error", err)
+		return
+	}
+	// PRD #4173 M5 review: the proposal label is uzi's own marker, never an opt-in. On a
+	// linked repo whose eligibility tag has that name the filed issue would be tagged
+	// eligible, so nothing is filed: refused before the forge build, the audit row and
+	// the issue tracker write.
+	if repo.IssueTrackerConnectionID.Valid {
+		if err := issuesource.RefuseEligibilityMarkers(repo.EligibilityTagName.String, labels...); err != nil {
+			slog.Warn("file proposal: refused", "run_id", run.ID, "error", err)
+			return
+		}
+	}
 	f, err := s.forges.ForgeForConnection(repo.ForgeType, repo.BaseUrl, repo.TokenCiphertext)
 	if err != nil {
 		slog.Warn("file proposal: build forge", "run_id", run.ID, "error", err)
+		return
+	}
+	// A linked repo files through its resolver (PRD #4173 M5), never the forge, whose
+	// project number means nothing there. It is resolved before the audit row so a failed
+	// resolution leaves no pending row behind. The labels are the proposal marker alone:
+	// a scheduled proposal carries no eligibility tag, so the next linked full sync evicts
+	// it from the cache.
+	tr, err := issuesource.For(ctx, s.issueSources, repo.IssueTrackerConnectionID.Valid, run.UserID, repo.ID, f)
+	if err != nil {
+		slog.Warn("file proposal: resolve issue tracker", "run_id", run.ID, "error", err)
 		return
 	}
 
@@ -173,7 +199,6 @@ func (s *Service) maybeFileProposal(ctx context.Context, run store.Run, proposal
 		return
 	}
 
-	var tr forge.IssueTracker = f
 	created, err := tr.CreateIssue(ctx, repo.ForgeProjectID, proposal.Title, proposal.Body, labels)
 	if err != nil {
 		// err is already PAT-redacted by the driver. The pending audit row stays for

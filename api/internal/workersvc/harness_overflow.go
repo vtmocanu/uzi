@@ -29,6 +29,43 @@ type harnessCreationOrigin struct {
 	Explicit          *Harness
 	Model             *string
 	AnthropicOverride bool
+	// InheritFrom is the source run of a SUCCESSOR (mr_rework, task child, chat continuation; PRD
+	// #4320). A provider-bound source gives a provider-bound successor with the binding copied
+	// verbatim and the owner's current source never read; a vendor source gives a vendor successor
+	// resolved WITHOUT the owner's provider source. Nil for a fresh creation.
+	InheritFrom *store.Run
+	// CheckerLane marks a plan or code cross-check child creation (PRD #4574 M2). Under the shared
+	// secret-mutation lock, taken before the source read as JobLane's is, checkerLaneDecision decides
+	// the lane from LeadProviderBound, the checker engine and one GetUserProviderLaneSources read:
+	// Refused returns ErrProviderLaneUnsupported before any resolution, Vendor resolves vendor
+	// credentials only (vendorOnly), and Provider resolves the owner's source and freezes it (a
+	// resolution that carries no source is ProviderSourceUnusableError, never a vendor child). It
+	// requires an explicit recognized harness and is mutually exclusive with JudgeLane and JobLane.
+	CheckerLane bool
+	// LeadProviderBound is the lead's frozen provider boundness as the caller read it under the lead
+	// row lock. createRunAtomic has no lead row, so the create closure re-asserts it against the
+	// locked lead and a mismatch is Refused. Only meaningful with CheckerLane.
+	LeadProviderBound bool
+	// JudgeLane marks a judge creation (PRD #4322 M1a). The judge's own pin policy and provider
+	// sources decide its lane in the create transaction under the shared secret-mutation lock: a
+	// Claude judge is vendor (pinned with a credential, or no Claude source) or provider-bound to
+	// the owner's Claude source; a Codex judge is vendor (no Codex source) or provider-bound to the
+	// owner's Codex source (PRD #4574 M1). It
+	// requires an explicit recognized harness and is mutually exclusive with CheckerLane.
+	JudgeLane bool
+	// JobLane marks a job creation (PRD #4322 M1b). Under the shared secret-mutation lock, taken
+	// before the lane read, a job whose owner selected no Claude source is a vendor job (resolved
+	// exactly as before), and one whose owner selected a Claude source is provider-bound to it (frozen
+	// under the same lock, then verified against its model map); a job on a site list (JobSiteList) with
+	// a Claude source selected is refused (ErrProviderLaneUnsupported), usable or not. It requires an
+	// explicit recognized harness and is mutually exclusive with CheckerLane and JudgeLane.
+	JobLane bool
+	// JobSiteList says the job names an egress profile (a site list). Only meaningful with JobLane.
+	JobSiteList bool
+	// ConsumerGateRepo, when valid, makes createRunAtomic take that repository's shared terminal
+	// consumer gate as the first lock of the create transaction (issue #4488, ADR-4007 T3). The zero
+	// value gates nothing.
+	ConsumerGateRepo pgtype.UUID
 }
 
 func (o harnessCreationOrigin) eligible(p store.GetHarnessCreationPolicyRow) bool {
@@ -146,7 +183,7 @@ func codexOverflowEvidence(c codexselect.Candidate, reason codexselect.Reason, d
 // defaults. The query joins gauges on enablement_rev; rejected rows do not count.
 // Reserve loading is independent of gauge loading, including when reserve is off.
 func (s *Service) claudeOverflowEvidence(ctx context.Context, q *store.Queries, userID uuid.UUID, now time.Time, destination bool) (overflowEvidence, error) {
-	snap, err := buildReserveSnapshot(ctx, q, userID, now, s.reserveIntervals())
+	snap, err := buildReserveSnapshot(ctx, q, userID, now, s.reserveIntervals(), false)
 	if err != nil {
 		return overflowEvidence{}, err
 	}
@@ -243,6 +280,13 @@ func (s *Service) evaluateCreationOverflow(ctx context.Context, q *store.Queries
 	if automaticHarnessEligible(res, explicit, origin, p) {
 		// The overflow toggle is irrelevant here: an unset default has no preferred harness.
 		return s.evaluateAutomaticHarness(ctx, q, userID, res)
+	}
+	if res.ClaudeSourceSet || res.CodexSourceSet {
+		// A set provider source (usable or not, PRD #4320 D13): unknown provider usage is
+		// never compared with vendor readings, and the run never moves to the other engine's vendor
+		// credential. Exits before the other-side resolution, in either direction.
+		d.Reason = harnessReasonExcluded
+		return res, nil, nil
 	}
 	if res.DefaultUnset {
 		d.Reason = harnessReasonExcluded

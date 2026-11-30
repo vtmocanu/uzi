@@ -2,6 +2,9 @@
 
 uzi's current MVP is a docker-compose stack of three always-on services (`web`, `api`, `db`) plus one opt-in, profile-gated service (`agent`, a per-user worker — PRD #4), with three trust boundaries: the inbound edge at nginx, the API's outbound calls to the forge (GitLab, Forgejo or GitHub), and the API's connection to each user's worker. This document describes that shape; see [docs/auth-design.md](docs/auth-design.md) for the auth surface, and [docs/proc-hardening.md](docs/proc-hardening.md) for the worker/agent process-isolation detail the Secrets and Guardrails sections below summarize.
 
+The full-tree npm audit and its narrowly bounded, maintainer-approved temporary
+exceptions are recorded in [ADR-4435](adr/4435-npm-audit-exceptions.md).
+
 ## Services
 
 ```
@@ -24,7 +27,7 @@ uzi's current MVP is a docker-compose stack of three always-on services (`web`, 
 │                         │                                    │
 │                         ▼                                    │
 │                 ┌───────────────┐                           │
-│                 │      db       │  postgres:17               │
+│                 │      db       │  postgres:18.7             │
 │                 │               │  named volume: pgdata      │
 │                 └───────────────┘                            │
 └──────────────────────────────────────────────────────────────┘
@@ -32,7 +35,7 @@ uzi's current MVP is a docker-compose stack of three always-on services (`web`, 
 
 - **`web`** (`web/Dockerfile`) — a Vite/React SPA built at image build time and served by `nginxinc/nginx-unprivileged`. Its `nginx.conf` does two jobs: serve the built static assets, and reverse-proxy `/api/*` to `api:8080`. The SPA and API therefore share one origin (`http://127.0.0.1:8080`) — no CORS configuration exists anywhere in the stack.
 - **`api`** (`api/Dockerfile`) — a statically linked Go binary (`chi` router) on `gcr.io/distroless/static-debian12`, running as `nonroot`. Serves `/api/auth/*`, `/api/admin/*`, `/api/agent-templates/*`, `/api/me/secrets/*`, `/api/worker/*` (the worker protocol, PRD #4), `/api/ws`, `/api/health`, `/api/version` (unauthenticated build info — version, founding date, uptime, plus the source commit, build time and commit count on a release image; read by the SPA footer and by the `uzi` CLI, [PRD #175](prds/done/175-build-info-popover.md)), among others. Runs its own DB migrations and builtin-template reconciliation at startup before it starts accepting traffic (see below).
-- **`db`** — stock `postgres:17`, digest-pinned in `docker-compose.yml`. Data lives in the named volume `pgdata`; it is not a bind mount, so it survives container recreation but is bound to the Docker volume store on this host.
+- **`db`** — stock `postgres:18.7`, digest-pinned in `docker-compose.yml`. Data lives in the named volume `pgdata`; it is not a bind mount, so it survives container recreation but is bound to the Docker volume store on this host.
 - **`agent`** (`agent/templates/<name>/Dockerfile`, opt-in via `docker compose --profile agent up`) — one worker per user: a Node 26 + git + bash container (not distroless — the Claude Agent SDK's Bash tool needs a real shell) that connects *outbound only* and executes runs. The image is built from a curated **template** selected by `WORKER_TEMPLATE` (PRD #18: `base`, or heavy-dep variants like `jvm`). Its outbound reach is `api`, the forge (git clone/fetch/push over HTTPS, the PAT injected as a Basic-auth header, not a session), **plus**, when a run has tier-1 tool packages to provision, the **nix substituters** the devbox engine fetches from (`cache.nixos.org` and any configured extras) — provisioning runs before the SDK in a secret-scrubbed subprocess (PRD #18 M3, [docs/worker-setup.md](docs/worker-setup.md#tool-provisioning)). The substituters are the one NEW egress PRD #18 adds to that set; the nix store lives on its own `agentnix` volume (at `/nix`) so it is a first-run-only fetch. Every worker also ships the `docker` CLI on `PATH` (PRD #83: `docker-cli`/`-compose`/`-buildx` baked into every template; no `dockerd`, no host `docker.sock`, anywhere in the image) — inert until an optional **docker-capable** worker adds a rootless Docker-in-Docker sidecar: its own container (compose) or pod sidecar (k8s), sharing only the daemon socket. The sidecar mounts none of the worker's join token, `/data`, or `/nix`, so a container the agent launches (`docker run -v ...`) can bind-mount none of them — the universal separate-mount-namespace invariant that holds on every track. Standing the sidecar up opens one genuinely new outbound set, pulled container images from a registry, which this PRD does not filter — that is [PRD #50](prds/50-llm-egress-proxy.md)'s job. See [Agent runtime](#agent-runtime-workers-runs-live-view) below, [docs/worker-setup.md](docs/worker-setup.md) for the operator procedure, and [docs/worker-docker.md](docs/worker-docker.md) for the docker sidecar.
 
 All images are pulled/built by digest or pinned tag in `docker-compose.yml`, not floating `latest`.
@@ -44,7 +47,7 @@ All images are pulled/built by digest or pinned tag in `docker-compose.yml`, not
 - **The session cookie is the only credential**, and it is `HttpOnly` — never readable by any JavaScript running in the SPA, including an XSS payload. See [docs/auth-design.md](docs/auth-design.md) for the full cookie/CSRF/revocation design.
 - **`GET /api/version` is the one endpoint that publishes a runtime fact, and it does so on purpose.** It is unauthenticated *and* unrate-limited: mounted directly under `r.Route("/api")` with only `Recoverer` + `RequestID` above it, pinned `noLimiter` by `route_limiter_mounts_test.go`, and in k8s reachable through `deploy/chart/templates/web-ingress.yaml`, which by default publishes the SPA origin at path `/` with no auth annotation (both are chart values, so a hardened override could narrow them; the enforced property is the route mount, not the chart). Most of the body is public by construction — the version *is* the chart's image tag, the commit is in the repo. `uptime_seconds` is not: it describes this **process**, not this image. It is published deliberately ([PRD #175](prds/done/175-build-info-popover.md), severity Low) because process age is worth real debugging time and discloses no identity, topology or schedule. Two things follow. "It carries no secret" is not the whole test — a field can be secret-free and still be a runtime disclosure. And **any new surface for this body republishes uptime by default**: an `/about` page or a signed-out footer, both named as follow-ups in that PRD, would widen the audience with nothing in the code to notice. Re-decide it there rather than inheriting this decision.
 - **The in-app changelog (issue #415) is not one of those new surfaces.** It is a build-time-bundled (`?raw` import) read of the repo-root `CHANGELOG.md`, rendered in a drawer opened from that same version popover; it adds no new service, no new API route, and no new trust boundary, and it reuses the `runningVersion` the popover already carries from `GET /api/version` rather than fetching it again — so it renders inside the same authenticated app, not a wider audience for that endpoint's body.
-- **The upstream-release check (PRD #836) gives `api` a new outbound-egress destination: `api.github.com`.** On a schedule (`api/internal/releasecheck`, default 6h) `api` — the only component that makes THIS release-check request (its own egress; the agent worker's outbound reach is the separate tiered egress of ADR-0285) — polls `GET https://api.github.com/repos/vtmocanu/uzi/releases/latest`, persists the remote facts to `app_settings`, and derives `update_available`/`far_behind`/`security` at **read time**, with zero egress on every subsequent read. `GET /api/version` then serves those derived fields alongside the existing build info, so `web` and the CLI still never call GitHub themselves. This is unrelated to the worker egress tiers below (ADR-0285): it is `api`'s own egress, gated off entirely by an admin runtime toggle for an air-gapped install, and it targets a compile-time-constant URL rather than a user-supplied one, so it does not go through the forge/agent-source SSRF allowlists. See [ADR-836](adr/0836-upstream-release-check.md) and [docs/updates.md](docs/updates.md).
+- **The upstream-release check (PRD #836) gives `api` a new outbound-egress destination: `api.github.com`.** On a schedule (`api/internal/releasecheck`, default 6h) `api` — the only component that makes THIS release-check request (its own egress; the agent worker's outbound reach is the separate tiered egress of ADR-0285) — polls `GET https://api.github.com/repos/vtmocanu/uzi/releases/latest` (plus the release list and, since #4314, the two Homebrew formula files in `vtmocanu/homebrew-tap`, all compile-time-constant paths on the same host and client), persists the remote facts to `app_settings`, and derives `update_available`/`far_behind`/`security` at **read time**, with zero egress on every subsequent read. `GET /api/version` then serves those derived fields alongside the existing build info, so `web` and the CLI still never call GitHub themselves. This is unrelated to the worker egress tiers below (ADR-0285): it is `api`'s own egress, gated off entirely by an admin runtime toggle for an air-gapped install, and it targets a compile-time-constant URL rather than a user-supplied one, so it does not go through the forge/agent-source SSRF allowlists. See [ADR-836](adr/0836-upstream-release-check.md) and [docs/updates.md](docs/updates.md).
 - **Instance branding (PRD #685) is the other deliberately public endpoint pair.** `GET /api/branding` and `GET /api/branding/logo/{slot}` are unauthenticated by design, same as `GET /api/version` above, because the app mark and the optional "POWERED BY" brand they carry must render for a signed-out visitor too. Config (modes, flags, company text) lives in the existing `app_settings` KV store, admin-writable via `PUT /admin/settings`; logo bytes live in a separate `branding_assets` table and are served only from the cacheable image route, never inlined into the JSON, keeping the anonymous response small. A `MIT © Vlad Mocanu` credit is gated on a build-time source constant `SHOW_LICENSE_CREDIT` (`web/src/lib/flags.ts`), default OFF/hidden, and when enabled renders in the signed-in sidebar version row, the signed-out `PublicShell` footer, and the Admin → Branding live preview; it is still not admin-editable. See [docs/branding.md](docs/branding.md).
 
 ## Request flow: an authenticated API call
@@ -137,6 +140,8 @@ Migration `00002_forge.sql` adds four tables, all scoped down to `forge_connecti
 
 `api/internal/poller.Engine` (`main.go`) is started as a single background goroutine alongside the HTTP server. Each tick, for every enabled repo, it either runs an incremental pull — two fetches, the `uzi`-labelled set (`state=all`, PRD #764 M5 keys this on the configured `uzi_label` rather than the old `PRD` label) plus PRD #102 M6's additive open, no-label set, each bounded by its own high-water mark in `forgesvc.Marks{PRD, Open}` (the struct field is still named `PRD` in code; never the client clock; the max `updated_at` that fetch itself returned) — or, every `FORGE_RECONCILE_EVERY`-th tick (and always on a repo's first poll after being enabled), a full reconcile: fetch both complete sets with no lower bound, upsert everything, and evict cache rows absent from their union. Eviction is the only way to observe de-labeling, closing-with-label-removed, or deletion, which an `updated_after`-filtered query structurally cannot report. Per-repo state (`marks forgesvc.Marks`, poll count) lives only in the `Engine`'s in-memory map — a disabled repo simply drops out and a re-enabled one starts over with a fresh full reconcile.
 
+Enabling a repo no longer runs its first import in the request (issue #4399). `SetRepoEnabled` records a `waiting` import on the repo row (`repos.initial_import_*`, migration `00465`) and calls `Engine.RequestImport` (`uzi server setup` records the same `waiting` import but cannot wake the poller, so its import starts on the next tick), which coalesces per repo and wakes the poller; the wake pass runs only those repos' first full reconcile inside the same `Run` goroutine as the ticks, so the poller never syncs a repo concurrently with itself. The poller claims the import `running` and settles it `succeeded` (also for zero issues) or `failed` with a coarse error class, and a failed import is retried on the next tick; after an api restart any `waiting`, `running` or `failed` import is picked up on the first tick. Claim and finish are guarded by an `initial_import_generation` bumped by each enable that owes an import (re-enabling an already-enabled repo whose import succeeded changes nothing), so a completion from an older enable never overwrites a newer one. The board response carries this as `initial_import` (null for repos enabled before the change and not re-enabled since), which the web board renders as a banner. The board's Refresh and first-open seeding still import inside their own request.
+
 Writes are forge-first: a board move (`POST /api/repos/:id/issues/:iid/move`) calls `UpdateIssueLabels` before touching the cache, and only updates the cache on success — a failed forge write leaves the card where it was (snap-back), never an optimistically-moved card the forge disagrees with.
 
 **PRD-link patch** (`forgesvc.SyncPRDLinkPatches`, PRD #72 M5) rides the same tick and is the one place uzi rewrites an issue's *description*. An `issue` run whose lead reports it moved the PRD file the issue links stores that path plus a pending marker on the run; once the run's MR is observed `merged`, the pass reads the live description (`GetIssue` — the cache has no description column), substitutes only the occurrences matching that path, writes back via `UpdateIssueDescription`, and settles the marker. Edge-triggered, so it never re-fires and never fights a human's later edit; `closed`-unmerged and superseded-while-open settle without patching, so an abandoned branch is not polled forever. Two properties are load-bearing: it is scoped `kind = 'issue'` (a `self_improve` run's issue is a reused backlog container whose description is a live control document), and the **targets come from the run's own queue-time issue snapshot, never from the agent's declaration** — the agent says where the file went, not which link to touch, so it can only ever redirect a link the issue already carried. That bound is the whole claim and it is easy to overstate: targeting is by *basename* against the snapshot's links, so on an issue that links several PRDs the declaration does pick which one is repointed, and nothing verifies the move happened. Bounded to one issue's own links, basename-matched, `prdpath.Validate`-passing — description integrity, not security; tightening it is a design question (uzi has no notion of *the* PRD when an issue links several) rather than a fix. It deliberately does not reuse `mr_watch`'s candidate prefilter: that requires `i.state = 'opened'`, and a merge closes the issue through the MR's `Closes #N` before `SyncMRStates` runs, so the candidate would be evicted deterministically rather than occasionally.
@@ -181,7 +186,8 @@ The endpoints that call out to the forge on a user's behalf (`.../verify`, `.../
 
 An agent template (`agent_templates` table) is the definition of one role an
 agent can play: name, description, optional per-harness model pins (`model`
-for Claude, `codex_model` for Codex), an optional tools allowlist, and a prompt
+for Claude, `codex_model` for Codex), optional per-harness effort pins
+(`effort`, `codex_effort`), an optional tools allowlist, and a prompt
 body. It is not itself an agent; it is the recipe a later release renders into
 a running one.
 
@@ -197,19 +203,43 @@ a running one.
   and no agent-source sync replaced, so admin edits survive restarts and future
   releases add or upgrade builtins without a non-re-runnable SQL seed; a boot warning is logged if
   a non-builtin row already occupies a builtin's name.
+- **Task-review settings ride review claims behind a capability (PRD #1570).** A
+  task-review claim carries the owner's configured, re-validated `task_review_model`
+  and `task_review_effort` (resolved per harness; the worker effort when unset) only to a worker advertising `task_review_settings_v1`; absent, the worker runs its
+  built-in. For an older worker the api withholds it and writes one
+  `task_review_settings_omitted` run-feed notice per claim generation; the review still
+  runs, on the built-in.
+- **Effort pins are projected per family, behind a capability.** The claim
+  carries a subagent's `effort` for the run's harness only, and only to a worker
+  advertising `template_effort_v1`; for an older worker the api omits the pins
+  and, when at least one subagent pin was withheld, writes one run-feed notice
+  per claim generation. The lead template's
+  effort is not projected as a pin: it is a tier of the lead's own effort
+  (run override, then the user's preference, then the lead template, then
+  medium). See [PRD #3258](prds/done/3258-per-harness-template-effort.md).
 - **The `lead` is the main thread, not a subagent.** The worker
   (`agent/src/agents.ts`) selects the first delivered own template matching
   `lead`/`orchestrator` case-insensitively and routes its body and delivered
   harness pin into the main thread. Every own lead-shaped template is withheld
   from subagents; repo templates, including `lead`, remain ordinary subagents.
-  Both harnesses use this rule. Run models follow the frozen schedule pin,
-  the owner's per-harness lane, the selected lead's harness pin, then the
-  SDK/account default for Claude or `gpt-6.1-sol` for Codex.
+  Both harnesses use this rule. Run models follow the model chosen when the
+  run was started (`runs.model_source = 'run_override'`), else the frozen
+  schedule pin (`schedule_pin`), then the owner's per-harness lane, the selected
+  lead's harness pin, then the SDK/account default for Claude or `gpt-6.2-sol`
+  for Codex. The root/planning fallback and independent Codex judge built-in
+  are `gpt-6.2-sol` (#4626); explicit user, instance, run, schedule and template
+  choices are not migrated. Task review and PR descriptions retain `gpt-6-sol`,
+  summaries `gpt-6-luna`. A run-chosen model or effort is validated at create (a bad
+  shape is a 400; a model the harness cannot run is a 422
+  `model_incompatible_with_harness`), frozen across requeue and reclaim, and,
+  if the claim can no longer honor it, parks the run `paused` on hold
+  `run_override_unavailable` instead of substituting another value
+  ([PRD #3250](prds/done/3250-run-start-model-effort.md)).
   A subagent's delivered pin wins when set;
   otherwise it follows the resolved main-thread model, subject to the schedule's
   subagent override. See [docs/worker-model.md](docs/worker-model.md). The same
-  claim carries the owner's
-  per-user **reasoning effort** (`users.default_effort`, PRD #617): set, it applies
+  claim carries the run's chosen **reasoning effort** (`runs.effort`), else the
+  owner's per-user effort (`users.default_effort`, PRD #617): set, it applies
   to the SDK top-level effort for the main thread and its subagents; unset, the SDK
   default (`high`) applies. See [docs/worker-effort.md](docs/worker-effort.md).
 - **Per-harness pins (PRD #3249).** The template API validates `model` as
@@ -488,6 +518,126 @@ a Bearer-reachable mint would let a stolen CLI token replace a user's
 credentials. See [docs/anthropic-token.md](docs/anthropic-token.md) for the
 user-facing flow and `prds/done/104-named-anthropic-tokens.md` for the rationale.
 
+## Custom model providers (PRD #4320)
+
+A user can register an Anthropic-compatible gateway as a **provider** (`model_providers`
+with immutable `model_provider_revisions`) and select it as their Claude source
+(`users.claude_provider_id`). Its key is a separate vault kind, `anthropic_compatible_key`,
+never a default and never auto-eligible, so it cannot reach Anthropic and a subscription token
+cannot reach a gateway. The trust boundary is the operator allowlist
+`UZI_PROVIDER_ALLOWED_BASE_URLS`: exact URLs with a path, enforced **by the api only** at
+save/edit, the Test probe, run creation and the issue and chat claims. The worker validates the
+binding's shape and holds no copy of the list.
+
+A run freezes its binding (`runs.model_provider_*`: provider, revision, key mode, key secret,
+the key's `enablement_rev`) in the create transaction. There is deliberately no foreign key from
+`runs` to the provider tables, so a revoked binding is detected at the next claim and parks the
+run (`provider_destination_not_allowed`, or `provider_binding_stale`), never nulled into a
+vendor fallback. A provider run's claim carries one `provider` object and no
+`anthropic_oauth_token`; the worker maps it onto the SDK env in `buildSdkEnv`. Issue runs wait out
+a gateway 429 or overload as `limit_wait` (`provider_gateway_limit`) on a 1, 5, 15 minute
+schedule and then for the owner; chat ends the turn instead. Usage is recorded with
+`cost_status='unreported'`. The isolated lane refuses provider-sourced
+owners (`provider_lane_unsupported`), as does a site-list job; the cross-check lane refuses them except for the
+Codex checker rows described below. An ordinary job (no `egress_profile`) no
+longer does (PRD #4322 M1b): `CreateJobRun` freezes the owner's Claude source under the secret-mutation lock
+and validates one canonical job model, its claim carries only the provider binding (no Anthropic token or
+run credential epoch) and needs `claude_provider_job_v1` plus `claude_provider_v1` on a non-Docker worker,
+a provider refusal fails it as `credential_unavailable` and a gateway limit fails it (jobs never park),
+and the worker scrubs the bound key from results and scans every output file for its bytes (byte-exact only;
+accidental-publication protection, not a defence against the job's own agent). The judge no longer refuses for Claude (PRD #4322 M1a): its
+lane decision (`decideJudgeLane`, taken under the shared secret-mutation lock in `createRunAtomic`)
+freezes the owner's Claude source onto the judge in the creation transaction, unless the owner pinned
+a vendor Anthropic token (`judgeLaneDecision.Vendor` from `decideJudgeLane`, which sends the provider run's trace to Anthropic). A provider
+judge's claim carries only the provider binding and needs `claude_provider_judge_v1` in addition to
+`claude_provider_v1` (claim, placement, hibernation wake, both ephemeral reap predicates, health);
+revocation or an unmapped model at assembly or the final locked re-check fails it terminally
+(`credential_unavailable`), never parked, and a gateway limit fails it with fixed text. It sends the
+judged trace, a vendor run's included, to the gateway. Design: [PRD #4322](prds/4322-custom-providers-server-lanes.md);
+user docs: [docs/judge.md](docs/judge.md#a-judge-on-a-model-provider).
+
+The Codex judge follows the same freeze (PRD #4574 M1): for an owner whose Codex source is a provider,
+the creation transaction freezes that provider and revision onto the judge, with no vendor fallback and
+no pin that keeps it a vendor judge (a source change between decision and freeze fails creation with
+`ErrJudgePolicyChanged`). The claim carries only the provider binding and needs `codex_provider_judge_v1`
+(claim, placement, wake, reap, demand, health). The worker resolves the server-sent Codex judge model
+through the provider's map (exact key, else the required `default`; a map without `default` is an unusable
+source, never `provider_model_unmapped`). A typed settlement seam on the Codex pass classifies terminals:
+a gateway 429/529 fails the judge with `provider_gateway_limit` and no review, a revoked binding is
+`credential_unavailable`, timeouts, aborts and unclassified errors fail with no review, and other
+classified errors keep the scrubbed fallback review. The judged trace goes to the Codex gateway and any
+redirect it issues. User docs:
+[docs/judge.md](docs/judge.md#a-codex-judge-on-a-model-provider).
+
+The Test probe is dialed from the api, ignores proxy variables, never follows a redirect and
+admits private gateway ranges (refusing link-local, metadata, unspecified and, without the dev
+flag, loopback addresses).
+
+**Activated without the relay (owner decision 2026-11-19).** Workers advertise `claude_provider_v1` by
+default, so a provider-bound run starts on a current worker; an older worker never claims one and
+the run queues ("no worker that supports model providers is online"). The pinned Claude CLI follows
+gateway redirects (the key can be re-sent to another path on the same host under both auth styles,
+and the request body to any `Location` host), so the operator allowlist is the only control on where
+provider traffic starts; the loopback relay (#4496) is parked. Worker-side, the bound key is redacted
+(raw and encoded forms) from model, run, chat and forge-bound output, and an exact-key scan blocks
+any forge upload (branch push, checkpoint packs, held publication) whose objects carry it. Ephemeral
+provisioning counts a provider-bound run as demand and reaps an online ephemeral worker without the
+capability. Design record, route split, inheritance rules and rollback hazards:
+[adr/4320-custom-model-providers.md](adr/4320-custom-model-providers.md); user docs:
+[docs/providers.md](docs/providers.md).
+
+**Codex engine (PRD #4323).** The same core serves a second engine arm: a provider with engine
+`codex` and protocol `openai_responses` (Bearer only), keyed by `openai_compatible_key` and selected
+per engine in `users.codex_provider_id` (`uzi provider use`; clearing names `--engine`). Resolution,
+freezing and the claim checks are engine-parameterized, not copied. A Codex provider claim is
+**provider-only**: the key travels only in `claim.secrets.provider`, there is no `secrets.codex`
+block (the decoder refuses both), no vendor release or refresh is called, and
+`/codex/release` and `/codex/refresh` refuse the run. The worker advertises `codex_provider_v1`
+with the Codex harness capabilities; the api admits the claim only to a worker with
+`codex_provider_v1` + `codex_harness_v1` + `codex_runtime_v2`, so the api rolls before the workers.
+The issue/task/prompt/self_improve lane, its in-run advice, summary and task-review passes, and
+retries, resume and cold resume use the frozen binding (provider, revision, key `enablement_rev`);
+`mr_rework` and follow-ups inherit it, CI-fix and handoff resolve the owner's current Codex source.
+Interim refusals (`provider_lane_unsupported`): the Codex judge half is resolved
+(#4574 M1: a Codex-source owner's judge runs on the provider; earlier skip rows are historical).
+Cross-check (#4574 M2; hosted acceptance #4761 pending): a plan or code checker
+whose engine is Codex runs on the owner's selected, usable Codex source (the Provider lane). One
+`checkerLaneDecision` (`harness_resolver.go`) returns Refused, Vendor or Provider from the lead's
+provider-boundness, the checker engine and the owner's lane sources, under the shared secret-mutation lock
+(the `CheckerLane` origin in `harness_overflow.go`); a Provider decision never resolves to vendor, and a
+selected but unusable source refuses (`provider_source_unusable`). Rows still refused (plan: human gate;
+code: `checker_unavailable`): a Claude checker under a provider-bound lead or a selected Claude source; and
+Codex-lead checks for owners with both sources until #4322 M2. A Codex checker with no Codex source is Vendor
+whatever the lead or a Claude source, so CV/XV and CP/XV run on the vendor Codex credential (#4762; the
+guard sees one provider side for CP/XV, host compared only when both sides are provider-bound; hosted
+acceptance pending). (AI-synced 2026-11-28, #4762)
+A Codex checker claim needs a custody of exactly one Codex credential source; a provider-bound one (not a
+vendor checker) also needs `codex_provider_checker_v1` (migration 00554), and every provider-bound checker claim takes the lead lock first, so a provider refusal on
+a checker child settles the check `checker_unavailable` and never parks the child. At code-stage creation the
+lead's worker must advertise the capability (the checker runs there), else the check fails fast; at the plan
+stage the child waits up to its deadline. A same-model guard (`cross_check_same_model.go`, identity functions
+in `api/internal/providers`, pinned by a shared fixture) compares the lead's and checker's resolved model ids
+(and gateway host when both are provider-bound) in claim assembly, reading the lead's reported
+`run_lead_configs` row for the check's generation and phase; same model or unresolved evidence settles
+`checker_unavailable`, and vendor/vendor pairs read nothing new. See [ADR-4320 D9](adr/4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23)
+and [Cross-check](docs/cross-check.md#checks-on-a-codex-model-provider). Jobs and chat stay Claude-only. The pinned runtime follows redirects and does not bound
+model-response ingestion (accepted, owner decisions 2026-11-19 and 2026-11-22);
+[ADR-4320, Codex engine](adr/4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23)
+records the claim ordering and recovery model.
+
+**Admin-shared definitions (PRD #4324).** An admin can publish a keyless Claude or Codex definition
+(`owner_user_id IS NULL`, `credential_mode = 'per_user_key'`) from Admin → Shared providers; the
+engine is chosen at creation and never changes. Every user sees it next to their own providers,
+attaches their own sealed key and selects it as their Claude or Codex source; uzi's admin UI and API never show
+a key (whoever operates the gateway receives it), and a Codex definition's admin-chosen URL receives every recipient's key (the accepted
+redirect risk). Endpoint and auth style are fixed at creation (admin
+edits change only the name and model map), keys and selections (Claude and, since #4633, Codex)
+are pinned to the definition's scope by composite foreign keys to `model_providers (scope_owner_id, id)`,
+Test results are kept per user, and delete is refused while anyone has it selected. With no usable
+key a run is refused, never sent on the vendor credential.
+Design record, lock orders and migration failure model:
+[adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md).
+
 ## Claude rate-limit visibility (PRD #53)
 
 A background engine (`api/internal/usagepoller`, the same `Boot()` immediate
@@ -507,7 +657,12 @@ per-token readings — and the SPA renders them as meters in three places: a
 Settings card, a sidebar micro-meter, and an Admin → Rate limits table. See
 [prds/done/53-rate-limits.md](prds/done/53-rate-limits.md) (especially its Design
 Decisions) for the full rationale, including the vault-locked staleness
-rule and the failure/backoff semantics; user-facing behavior is in
+rule and the failure/backoff semantics; the gauges keep no history themselves,
+but every accepted reading is also copied best effort, after the gauge write,
+into raw five-minute `anthropic_usage_samples` / `codex_usage_samples` rows with
+no default deletion (an opt-in, off-by-default `UZI_HISTORY_RETENTION` sweeper pass can expire them by age, #4695; PRD #4692,
+[prds/done/4692-provider-usage-limit-history.md](prds/done/4692-provider-usage-limit-history.md),
+[docs/provider-usage-history.md](docs/provider-usage-history.md)); user-facing behavior is in
 [docs/rate-limits.md](docs/rate-limits.md).
 
 ## Codex account rate-limit visibility (PRD #1209)
@@ -635,17 +790,31 @@ issue, no branch and nobody's attention, and would silently pile up. Because
 the token rides the claim rather than the worker, re-pointing a worker is
 complete server-side — no restart, no re-minted join token. Since PRD #1247
 `claimSecretID` also consults, ahead of the worker's own bind mode, a
-per-run (or per-schedule) credential override the owner can set or change at
-any time — queued, parked, at the plan gate, or mid-run — and a mid-run
-switch never rewrites a live claim in place: it reuses the same custody
-`runs.claim_generation` (below) plus a new `claim_released_at` fence to force
-the switch to cross an actual claim boundary, so the run always resumes with
-the new token rather than swapping it out from under a running turn. For a
-run carrying retained recovery authority the worker first proves the run's
-processes stopped; if it cannot, the run is held `paused` for the owner
-(`credential_switch_settling`, then `credential_switch_unsettled`) instead of
-releasing the claim; see
-[adr/1247-per-run-token-selection.md](adr/1247-per-run-token-selection.md).
+per-run (or per-schedule) credential override that, for Claude, the owner can set or change at
+any time — queued, parked, at the plan gate, or mid-run. A mid-run switch
+reuses the same custody `runs.claim_generation` (below) as its fence. On a
+worker that negotiated `credential_switch_in_place_v1` (against an api serving
+`credential_switch_apply_v1`) it is applied **in place** (issue #4201): once
+the worker has proven its own processes quiescent, it asks the fenced,
+idempotent `POST /api/worker/runs/{id}/credential-switch/apply` route, which in
+one transaction journals a child epoch (`run_credential_switch_epochs`),
+withdraws the switch stamp and appends the `credential_switch` feed message,
+and returns the token only after COMMIT. The worker, claim generation and
+working directory stay the same and the SDK restarts on the new token,
+resuming the same session where the provider allows (otherwise a fresh session
+in the same directory, with a notice). A legacy Claude worker without the capability still crosses an actual claim
+boundary: it releases the claim (`claim_released_at` fence) and the next claim
+delivers the token. Where quiescence cannot be proven the run is held `paused`
+for the owner (`credential_switch_settling`, then `credential_switch_unsettled`)
+instead; an apply whose outcome the worker cannot prove becomes a plain owner
+pause (`credential_switch_uncertain`; the worker posts that feed line itself
+through its own message stream, not the server). See
+[adr/1247-per-run-token-selection.md](adr/1247-per-run-token-selection.md) and
+[adr/4201-in-place-credential-switch.md](adr/4201-in-place-credential-switch.md).
+Codex uses its separate owner-authorized fenced live-switch path: running or
+worker-held awaiting states only; claimed returns 409, queued and every park
+return 422. It changes the committed binding without a release/reclaim fallback;
+cross-account thread resume is attempted and remains unproven with real accounts.
 
 Since PRD #111 the bind mode is three-valued — `default`, `pinned` or `auto`
 — and `auto` ranks the owner's opted-in tokens, by default the soonest weekly
@@ -905,7 +1074,7 @@ DTO also exposes read-only `worker_default_model` counterfactual metadata
 using the existing allocated lead/orchestrator selection in native SQL name
 order when the Claude worker model is unset; a null first-template model
 then means SDK/account default. Codex without a saved worker model falls
-back to `gpt-6.1-sol`.
+back to `gpt-6.2-sol`.
 
 A non-null model or effort pin in the Codex cell requires
 `cross_check_pins_v1`; unpinned checks still accept older
@@ -925,7 +1094,7 @@ Other startup failures retain #2149 handling, including model errors with
 worker defaults or effort-only pins. Both pin cells are active; the Claude cell
 applies to the Claude checker of a Codex lead. At Default, both checker stages
 follow the checker family's model lane, then the first delivered lead's pin for
-that family, then the Claude SDK default or Codex's `gpt-6.1-sol`. Template
+that family, then the Claude SDK default or Codex's `gpt-6.2-sol`. Template
 fallbacks retain `worker default` model provenance. Checker effort stays
 independent: an explicit effort pin wins, otherwise `high` with
 `cross-check default` provenance. A pinned Claude model rejected by the SDK
@@ -1012,7 +1181,11 @@ and it is not re-checked.
 
 With findings, the lead gets one repair turn and reports a disposition per
 finding through `report_cross_check_dispositions` (worker-authenticated,
-write-once). The worker renders the outcome into the MR description's "Code
+write-once). When every finding is a minor `Coverage uncertainty:` verification
+caveat, or no implementation iteration is left, no repair turn runs and
+the worker finalizes with an empty batch, so each finding is recorded as
+not reported (`CodeCrossCheckGate.done` in
+`agent/src/code-cross-check-gate.ts`). The worker renders the outcome into the MR description's "Code
 cross-check" section (`renderCodeCrossCheck` in `agent/src/pr-description.ts`);
 the run page and `uzi run get` read the same stored summary.
 
@@ -1238,7 +1411,9 @@ chain in the diagram above, with no intervening `running`.
   captures uncommitted mid-milestone work as a throwaway `wip(park):` commit that
   the checkpoint broker ([PRD #628](prds/done/628-cross-worker-resume-durability.md))
   carries off the worker and adoption peels back to uncommitted (exact recovery
-  same-worker, best-effort cross-worker, bounded by `WORKER_AFFINITY_CEILING`;
+  same-worker, best-effort cross-worker, bounded by `WORKER_AFFINITY_CEILING`,
+  except that a claimed Codex run is never given to another worker, see
+  [ADR-4476](adr/4476-codex-claim-provenance.md);
   the marker never commits core dumps or files over 8 MiB, and one under a
   verified coverage wrapper is peeled at successor adopt). A
   resumed run whose plan is provably reviewed and whose work recovered continues
@@ -1278,6 +1453,17 @@ chain in the diagram above, with no intervening `running`.
   not claimed until the new vault exists and is unlocked. See
   [docs/vault-threat-model.md](docs/vault-threat-model.md#admin-issued-account-reset).
 
+- **claimed → paused (`provider_destination_not_allowed` / `provider_binding_stale`)**
+  (PRD #4320): a provider-bound run whose frozen binding was revoked is refused at its next
+  claim, never inside a held claim. `provider_destination_not_allowed` (the operator removed
+  the URL from `UZI_PROVIDER_ALLOWED_BASE_URLS`) is re-queued by the promoter once the URL is
+  allowed again; `provider_binding_stale` (its key was rotated, disabled or deleted, or its
+  provider revision is gone) is final for that run, and a manual resume of either is refused
+  with 409. Neither falls back to a vendor credential. A gateway 429 or overload parks an
+  issue run as `limit_wait` instead (1, 5, 15 minutes, then the owner). See
+  [adr/4320-custom-model-providers.md](adr/4320-custom-model-providers.md). Active on workers that
+  advertise `claude_provider_v1`; an older worker leaves a provider run queued.
+
 - **running → recovery_wait → queued** (issue #1197): an SDK turn
   that comes back **positively empty** (zero reported turns, no model activity,
   no plan, no question and no completion signal) is
@@ -1308,7 +1494,8 @@ chain in the diagram above, with no intervening `running`.
   rather than failing. An owner/worker/actual-Git-origin cooldown filters new
   claims until due, then serializes one ordinary recovery trial. Expiry is
   unverified; safe early affinity escape requires complete guarded source
-  disposition evidence. These placement hints grant no execution or custody
+  disposition evidence (never for a claimed Codex run, see
+  [ADR-4476](adr/4476-codex-claim-provenance.md)). These placement hints grant no execution or custody
   authority. A forge outage met later, while publishing finished work (#1324),
   parks the run in the same status with `recovery_wait_phase=publication`
   instead: the agent saves an HMAC-sealed write-ahead intent and enrolls it
@@ -1330,6 +1517,55 @@ chain in the diagram above, with no intervening `running`.
   auto-resume on its own**: it is wound down explicitly with `uzi run stop`,
   or by its worker-side idle timeout. See
   [docs/handoff.md](docs/handoff.md#interactive-mode).
+- **awaiting_followup → running (finalize admission)** (issue #4479, feature
+  `followup_finalize_admission_v1`). When the follow-up wait ends idle or
+  stopped, the worker finalizes the run, and its publication intent can enroll
+  only against a `running` run. So before finalizing, the worker reports
+  `followup_finalize` with the `followup_park_seq` it read from this park's
+  ACK. `AdmitRunFollowupFinalize` is one fenced UPDATE under the claim-mutation
+  locks that moves exactly that park back to `running` and stamps
+  `followup_finalize_generation = claim_generation`.
+  - **Refusals.** A deliverable cancel always refuses, with `cancel_pending`
+    when the park is still at that seq or already admitted at it. A
+    pending follow-up refuses an idle finalize (`followup_pending`), but a
+    server-stamped stop does not. Anything else refuses with
+    `followup_finalize_refused`, and a superseded claim with `stale_claim`. A
+    lost ACK replays read-only to applied, unless a cancel became deliverable in
+    the meantime.
+  - **Authority.** The worker finalizes only on an applied
+    `followup_finalize_admitted` ACK. An unconfirmed reply keeps the flight and
+    custody and publishes nothing. It retries until a cancel, a shutdown, a
+    lifecycle abort or the claim fence ends it, and sends nothing while the
+    feature is withdrawn.
+  - **Stale-worker recovery.** If admission committed but its ACK was lost,
+    the worker can still report `awaiting_followup` in its snapshot. Both
+    snapshot readopt paths restore `running` for that same admitted generation
+    instead of recreating a park. The park sequence and admission stamp stay
+    unchanged; the worker still needs the explicit admission replay ACK before
+    finalizing. An unadmitted park still restores `awaiting_followup`.
+  - **Triggers (migration 00495).** They bind every writer, old api pods
+    included:
+    - `runs_followup_park_identity_trg` numbers each logical park. A retried
+      report, or a same-generation snapshot re-adopt of a numbered park, keeps
+      its seq. It also skips (`RETURN NULL`) any re-park after admission on the
+      same unreleased claim.
+    - `run_user_inputs_followup_finalize_trg` refuses every follow-up insert
+      on the interactive task once admission is live (SQLSTATE `UZ415`), until a
+      re-claim bumps the generation or the claim is released. Web, chat and
+      policy resume answer 409 `follow_up_finalizing`; Slack answers with a
+      "run is finishing" message.
+  - **Residuals.**
+    - An old worker on a new api still hangs at enrollment until it is upgraded.
+    - A park ACKed by an old api or pod carries no seq, so no admission is sent.
+    - A follow-up that arrives before a stop is admitted loses to the stop, as
+      before.
+    - A stop finalize followed by a forge outage still ends through
+      `CancelRunByWorker`, while an idle finalize parks in `recovery_wait`.
+    - The pre-existing #552-class delayed park onto a running run is unchanged.
+    - During a rolling deploy an old pod answers a refused follow-up with 500
+      rather than 409.
+    - The migration's Down loses the seq and generation values of any run that
+      is mid-finalize.
 - **running → paused (owner request)** ([PRD #1190](prds/done/1190-run-pause-resume.md)) — the
   owner-requested twin of `limit_wait`: `pause` (default: after the milestone
   or turn in flight; `--now`: drop it) is a **flag** on the still-running run,
@@ -1437,8 +1673,24 @@ chain in the diagram above, with no intervening `running`.
   `refs/uzi-recovery/<run-id>` ref rather than deleting or overwriting it. See
   [ADR-1810](adr/1810-checkpoint-retention-follows-custody.md).
   This same affinity leg is what lets a **paused** run's `resume` fall open
-  to a different worker once the pinned one is stale or gone; see
+  to a different worker once the pinned one is stale or gone (not for a Codex run at
+  generation >= 1, which stays held for its recorded worker, see
+  [ADR-4476](adr/4476-codex-claim-provenance.md)); see
   [ADR-1190](adr/1190-run-pause-invariants.md).
+
+- **Codex claim provenance** ([ADR-4476](adr/4476-codex-claim-provenance.md), issue #4476).
+  `runs` records the worker and generation of the last admitted Codex claim
+  (`claim_provenance_worker_id`, `claim_provenance_generation`). `ClaimRun` and its
+  provisioning/wake mirrors admit a Codex-indicating run at `claim_generation >= 1`
+  only for that worker at the current generation, through
+  `fn_codex_claim_provenance_admits`; a trigger (`trg_runs_claim_provenance_guard`)
+  lets the pair change only in an admitted `+1` claim. The affinity ceiling, the
+  stale-requeue grace, a deleted owner row, forge-origin owner pins and the
+  cross-check exemption do not override it, so the run waits for its worker
+  or is cancelled by the owner. Run health reports `waiting_worker` with "held for
+  worker NAME" or "predecessor provenance unavailable" (`workersvc/health.go`).
+  Claude runs are unchanged. There is no backfill and no rollback fence, and
+  predecessor quiescence is not proven (see the ADR's residuals).
 
 - **The checkpoint net survives a branch behind `main` on `.github/workflows`**
   ([PRD #1062](prds/done/1062-checkpoint-durability-completion.md), completing
@@ -1456,7 +1708,7 @@ chain in the diagram above, with no intervening `running`.
   run stays pinned to its prior worker while that worker's row exists and it is
   either draining or heartbeating, bounded by `WORKER_AFFINITY_CEILING` (default
   2h of queue dwell after promotion). A deleted worker, a stale non-draining
-  worker (after `WORKER_STALE_REQUEUE_GRACE` for a run the stale-worker sweeper requeued), or an expired ceiling lets another eligible worker claim it.
+  worker (after `WORKER_STALE_REQUEUE_GRACE` for a run the stale-worker sweeper requeued), or an expired ceiling lets another eligible worker claim it, except a Codex run already claimed once, which only the worker recorded for its current generation may claim ([ADR-4476](adr/4476-codex-claim-provenance.md)).
   `WORKER_AFFINITY_GRACE` (default 2m) remains the chat lane's grace.
   A run the stale-worker sweeper requeued is additionally held for its previous
   worker, while that worker's row exists, for `WORKER_STALE_REQUEUE_GRACE` (default
@@ -1733,7 +1985,7 @@ chain in the diagram above, with no intervening `running`.
   release, committed → generation-bound capture, unverifiable → retain), and
   owners can list retained holds and discard one exact held source
   (`GET /api/recovery/holds` + aggregate; `uzi run recovery` /
-  `uzi run discard`; a Dashboard board alert and Workers resolution surface),
+  `uzi run discard`; an Overview held-work card and Workers resolution surface),
   with the per-run custody Slack nudge coalesced into one owner-level
   blocked-custody episode DM. See [docs/run-recovery.md](docs/run-recovery.md),
   [PRD #1296](prds/done/1296-durable-run-recovery.md),
@@ -1795,6 +2047,10 @@ chain in the diagram above, with no intervening `running`.
   exact old-journal clearing, while lost proof retains remaining artifacts.
   See [ADR-1296](adr/1296-durable-run-recovery.md) and
   [ADR-2417](adr/2417-guarded-local-retention.md) for the dated amendments.
+  The retained predecessor FINAL pass (#2969) stays disabled; its command-uid
+  writer-exclusion enablement contract, incomplete and pending owner decisions or
+  missing mechanisms,
+  is [ADR-4001](adr/4001-command-uid-writer-exclusion.md).
   Older/successor holds and unstamped older completions gain no completed-publication authority;
   failed/cancelled/parked runs and other kinds keep their existing policy.
   A separate server-discard phase (#2506, maintainer decision 2026-10-14)
@@ -1984,6 +2240,19 @@ chain in the diagram above, with no intervening `running`.
   the remaining residual, container-per-run, belongs to the k8s-operator path (see
   Not yet in scope, below).
 
+**Fresh resume (#4628).** A run held at a worker-exhaustion `recovery_wait` can be
+resumed by its owner on a *different* persistent hosted worker, seeded from durable
+evidence the server selects (a recovery capture or the checkpoint ref) rather than from
+the lost worker's source. The flow crosses the api, the destination worker and the
+database: an owner start writes a `run_fresh_resumes` row, the destination claims it in
+its ordinary claim transaction, seeds a new attempt in its own bare, and reports a
+receipt; a `runs` trigger (`UZ416`) keeps every other writer off the run's status,
+worker and claim generation while the transfer is pending or claimed, and excludes the
+original worker after seeding. Gated by `UZI_FRESH_RESUME` (default off). Design,
+authority chain and accepted limits:
+[adr/4628-fresh-resume-durable-evidence.md](adr/4628-fresh-resume-durable-evidence.md);
+operator and owner behaviour: [docs/run-recovery.md](docs/run-recovery.md#fresh-resume-on-a-separate-hosted-worker).
+
 ### Secrets: who holds what
 
 Three tiers, deliberately narrower at each step, are the primary directive's
@@ -2003,12 +2272,22 @@ defense-in-depth *on top of* this, not instead of it):
    whose values are readable on argv in the process table). The PAT is never
    written to on-disk git config and never enters the agent subprocess's
    environment.
-3. **The agent subprocess** (the Claude Agent SDK's own process) gets *only*
-   `CLAUDE_CODE_OAUTH_TOKEN`, `HOME`, `PATH` — none of the worker's own env
-   (join token, PAT) is inherited; `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`
-   are explicitly unset so they can't outrank the OAuth token. The agent only
-   edits files and makes local commits; when it signals done, the worker
-   performs the push and MR.
+3. **The agent subprocess** (the Claude Agent SDK's own process) gets a
+   replacement environment built by `buildSdkEnv`: the worker-set keys
+   (`CLAUDE_CODE_OAUTH_TOKEN`, `HOME`, `PATH`, …) plus, on a lead-lane run,
+   the repo's run environment variables ([ADR-4416](adr/4416-run-env-vars.md)).
+   None of the worker's own env (join token, PAT) is inherited;
+   `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` are explicitly unset so they
+   can't outrank the OAuth token. Repo variables are folded in at the lowest
+   precedence. Existing keys, protected git-config carriers and names denied by
+   the pinned rules (`fixtures/run-env/name-rules.json`) are dropped. The rules
+   reserve worker credentials and harness controls; allowed application-setting
+   overlaps are recorded in ADR-4416. The agent can read every value it is
+   given. Output redaction and publication checks cover the registered secret
+   forms; an incomplete publication scan withholds the publish. Exact-match and
+   multiline limitations are recorded in ADR-4416. The agent only edits
+   files and makes local commits; when it signals done, the worker performs the
+   push and MR.
 
 This means "worker disk/agent env contain no PAT" (a Success Criterion) holds
 structurally, not by policy — the agent has no credential to push with in the
@@ -2455,7 +2734,7 @@ platform is deployed. The release/deploy runbook is [deploy/README.md](deploy/RE
 the design rationale (Decision Log, the compose→chart adaptations) is
 `prds/done/52-cicd-argocd-deploy.md` — this section is the map, not a duplicate of it.
 
-- **compose** (`docker-compose.yml`) — `web` + `api` + `db` (`postgres:17`) +
+- **compose** (`docker-compose.yml`) — `web` + `api` + `db` (`postgres:18.7`) +
   the opt-in `agent`, secrets from `./.env`, published to `127.0.0.1:8080` only.
   The path this whole document otherwise describes.
 - **k8s** (`deploy/chart/`, an umbrella chart) — `web` (Deployment/Service/
@@ -2529,6 +2808,10 @@ trust boundary](#serverworker-trust-boundary) and
 under PRD #58: there is now a published worker image too
 (`.../uzi/agent-{base,jvm}:<tag>`, built on every `v*` tag), and an optional
 in-cluster alternative — see the next section.
+
+### Runtime web modules (PRD #4686)
+
+Operators can add trusted UI modules to the web app without rebuilding the web image. The list is deployment configuration (chart `web.modules[]`, or the compose generator `scripts/web-modules-gen.py`), rendered into files the `web` nginx reads at start: `/modules.json` (the public list the SPA fetches) and one `location ^~ /modules/<id>/` proxy per module, resolved at request time. The SPA registers each module with the Module Federation runtime and loads its page on first visit; failures stay on that page. Module discovery and asset serving do not involve the `api`. The api dedicated to modules is per-user storage (issue #4784; modules still hold the signed-in user's full authority over every other API): cookie-only `GET`/`PUT`/`DELETE /api/modules/{module_id}/user-data`, one revision-checked JSON document per module id per user, where the module id is a namespace in the user's own account, not a permission (see [docs/web-modules.md](docs/web-modules.md#per-user-storage)). There is no new privilege or credential, and no trust boundary beyond the module itself, which runs with full page authority as the signed-in user and is the operator's trust decision (`/modules.json` and module files are unauthenticated). Module locations drop session headers and the upstream's cache, cookie and security headers, and the CSP stays `script-src 'self'`. Operator reference: [docs/web-modules.md](docs/web-modules.md); module authors: [docs/web-modules-dev.md](docs/web-modules-dev.md); rationale: [prds/done/4686-runtime-web-modules.md](prds/done/4686-runtime-web-modules.md).
 
 ### Worker controller (k8s only)
 
@@ -2624,10 +2907,26 @@ mounts none of the join token or `/nix`, and from #3153 it mounts only the
 at `/data/runner`), never the whole volume. That is a mount-view property; it
 does not bound rootful dind device reach.
 
-New persistent workers preselect the large preset; new ephemeral workers default
-to medium via `workers.ephemeralDefaultSize`. The decision, partial supersession,
+New persistent workers preselect the admin `hosted_default_size` (shipped default
+large; the provision API still requires an explicit size); new ephemeral workers
+default to the admin `ephemeral_default_size` (shipped default medium), which a
+chart `workers.ephemeralDefaultSize` or `UZI_EPHEMERAL_DEFAULT_SIZE` value pins and
+locks. The decision, partial supersession,
 capacity cost, and preservation of existing stored sizes are recorded in
 [ADR-2240](adr/2240-hosted-worker-default-size.md).
+
+Sizes themselves live in the api's `worker_sizes` table as integers (CPU and
+memory request and limit, data and DinD disk). The api seeds and refreshes the
+shipped sizes at boot, and admins edit, add and remove sizes on **Admin →
+Workers**; the default-size settings may name any existing size, while the env
+and chart overrides stay limited to shipped names because they are validated
+before the table exists. The integers ride inline on each `DesiredWorker`, and the
+controller resolves a worker's resources from them, falling back to its
+compiled-in presets only when they are absent. It refuses values above its chart
+ceilings and reports `size_refused` or `pvc_rejected`, which surface in Admin
+health. A size a worker or a default-size setting references cannot be deleted.
+See [ADR-4213](adr/4213-admin-worker-sizes.md) and
+[PRD #4213](prds/4213-admin-worker-sizes.md).
 
 **Codex on a hosted worker needs a third identity, and that is opt-in.** The
 restricted-tier namespace above starts every worker single-uid, which is one
@@ -2955,13 +3254,18 @@ pressure. All non-terminal worker-owned runs, including parks and approval waits
 block it. Requested maintenance drains unrelated run, chat and cross-check
 claims while owned runs and pinned plan checkers may finish; only an atomic terminal-only claim fence, drained local activity and fresh
 custody clearance permit gated anonymous-volume prune and stop authorization.
-One narrow exception (#3891): a separate worker-side pressure-only leg runs
+Two narrow pressure-only exceptions. The first (#3891): a separate worker-side pressure-only leg runs
 exactly `docker volume prune -f` (server API >=1.42, request pinned to 1.42 in
 its own child env) on a busy or custody-held non-ephemeral worker after two
 fresh samples at or above 85%, without closing the claim gate or waiting for
 idle, terminal runs or custody; it defers only while maintenance holds its
-fence and touches no PVC. It rides the same default-on flag. See ADR-1759 D8,
-"Exception — #3891", in
+fence and touches no PVC. It rides the same default-on flag. A second separate
+pressure-only leg (#4291) runs exactly `docker builder prune -f --filter
+type=regular --filter until=24h --max-used-space 4GiB` on busy or custody-held
+non-ephemeral workers under the same pressure rule, never touching the claim
+gate, custody or images; it needs the master flag plus its own default-on
+`workers.dindBuilderPruneEnabled`. See ADR-1759 D8, "Exception — #3891" and
+"Exception — #4291", in
 [adr/1759-dind-data-metering-and-prune.md](adr/1759-dind-data-metering-and-prune.md).
 The controller observes the old Deployment and pods gone before deleting only
 `dind-data`, then publishes replacement readiness before reopening claims.
@@ -3005,7 +3309,7 @@ Docker-only ReplicaSet-list permission, bounded observations and upgrade policy.
 
 ### Admin in-app health (PRD #1484)
 
-An admin-only, read-only Health tab, Overview card and `uzi admin health`
+An admin-only, read-only Health tab, Overview header health chip and `uzi admin health`
 show the full closed registry of checks over worker rolls/capacity, the queue,
 the controller's own liveness, background loops, the database, integrations,
 and housekeeping. The app-wide Danger banner (with a per-admin 1h snooze)
@@ -3091,9 +3395,15 @@ thresholds and the notice contract.
 
 Issue-sync failure streaks have shipped as `forge.sync`
 ([#2203](https://github.com/vtmocanu/uzi/issues/2203)), separate from deferred
-freshness. The private `api/cmd/server/forge_sync.go` wiring used by startup and
-tests connects `poller.SetSyncAttempt` to an empty process-local
-`healthsvc.SyncRegistry` after seed and before polling, and gives health the
+freshness. A repo linked to an
+issue tracker reports its issue-sync streaks to a second registry that feeds
+`issue_tracker.sync`; for such a repo `forge.sync` measures a cheap code-host
+probe (one project lookup per poll tick) instead, so a revoked forge token and
+an issue tracker outage show on different checks, and the code-host steps run
+whatever the probe returns. The private `api/cmd/server/forge_sync.go` wiring used by startup and
+tests connects `poller.SetSyncAttempt` and `poller.SetIssueTrackerSyncAttempt`
+to two empty process-local `healthsvc.SyncRegistry` values after seed and
+before polling (the handler's repo-sync invalidator resets both), and gives health the
 same engine's effective interval. Each repo attempt binds at `syncRepo`
 start; client-construction failures and returned `FullSync`/`IncrementalSync`
 outcomes feed the registry. Success is reported before sibling sync work,
@@ -3152,3 +3462,15 @@ land.
 ## Release authorization
 
 The release workflow (manual dispatch and opt-in nightly RCs) isolates App credentials from repository code: preparation uses the shared cutter and coverage policy, then a separate job validates a bundle and atomically pushes permitted refs. RC and stable use separate principals; stable requires an Environment reviewer. The local fallback remains. [ADR-3512](adr/3512-release-automation.md) records the accepted main-write trust boundary, staged rollout and deferred recovery work.
+
+
+### Codex runtime admission baseline
+
+Runtime 0.171.0 adds `codex_runtime_v3` alongside the compatible
+`codex_harness_v1` and `codex_runtime_v2` advertisements. ClaimRun and placement
+require all three when harness is `codex`, `codex_material_revision` is non-null,
+or `codex_secret_id` is non-null, independently of `required_capabilities`,
+`fn_worker_can_claim` and the capability-aware switch. See
+[ADR-1106](adr/1106-codex-harness.md) for the audit and
+[rollout ordering](docs/configuration.md#current-codex-worker-baseline) for
+API-first waiting, worker-first compatibility and the weaker Down baseline.

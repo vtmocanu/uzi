@@ -213,7 +213,7 @@ func resolveProgressNoteCost(harness, model string, mu progressNoteModelUsage) (
 	marker := resolveCostStatusMarker(mu.CostStatus)
 	emitted, present := resolveCostUSD(mu.CostUSD)
 	costStatus, costUSD := deriveUsageCost(harness, marker, emitted, present)
-	if harness != harnessCodex && !present {
+	if harness != harnessCodex && harness != costLaneProviderUnpriced && !present {
 		costStatus, costUSD = priceProgressNoteEntry(model, mu)
 	}
 	return costStatus, costUSD
@@ -285,22 +285,23 @@ func foldPrefixedModelUsage(ctx context.Context, q usageFoldQuerier, run store.R
 		if model == "" {
 			continue
 		}
-		costStatus, costUSD := resolveProgressNoteCost(run.Harness, model, mu)
+		costStatus, costUSD := resolveProgressNoteCost(usageCostLane(run), model, mu)
 		if err := q.UpsertRunUsage(ctx, store.UpsertRunUsageParams{
-			RunID:               run.ID,
-			SessionID:           sessionID,
-			Model:               truncateRunes(prefix+model, maxUsageModelRunes),
-			LineageEpoch:        m.Seq,
-			InputTokens:         nonNegTokens(mu.InputTokens),
-			CacheReadTokens:     nonNegTokens(mu.CacheReadInputTokens),
-			CacheCreationTokens: nonNegTokens(mu.CacheCreationInputTokens),
-			OutputTokens:        nonNegTokens(mu.OutputTokens),
-			CostUsd:             costUSD,
-			Harness:             run.Harness,
-			CostStatus:          costStatus,
-			UsageBasis:          usageBasisPerLeg,
-			LineageIndex:        0,
-			ClaimGeneration:     pgconv.Int8Ptr(m.ClaimGeneration),
+			RunID:                  run.ID,
+			SessionID:              sessionID,
+			Model:                  truncateRunes(prefix+model, maxUsageModelRunes),
+			LineageEpoch:           m.Seq,
+			InputTokens:            nonNegTokens(mu.InputTokens),
+			CacheReadTokens:        nonNegTokens(mu.CacheReadInputTokens),
+			CacheCreationTokens:    nonNegTokens(mu.CacheCreationInputTokens),
+			OutputTokens:           nonNegTokens(mu.OutputTokens),
+			CostUsd:                costUSD,
+			Harness:                run.Harness,
+			CostStatus:             costStatus,
+			UsageBasis:             usageBasisPerLeg,
+			LineageIndex:           0,
+			ClaimGeneration:        pgconv.Int8Ptr(m.ClaimGeneration),
+			CredentialEpochOrdinal: pgconv.Int4Ptr32(m.CredentialEpochOrdinal),
 		}); err != nil {
 			return fmt.Errorf("fold %s usage (run %s, model %s): %w", what, run.ID, model, err)
 		}

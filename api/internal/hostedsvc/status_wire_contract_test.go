@@ -53,6 +53,12 @@ func TestStatusReportConsumerContract(t *testing.T) {
 	if got.PollIntervalSeconds != 10 {
 		t.Errorf("PollIntervalSeconds = %d, want 10", got.PollIntervalSeconds)
 	}
+	if got.Hibernation != 2 {
+		t.Errorf("Hibernation = %d, want 2 (PRD #4208 protocol version)", got.Hibernation)
+	}
+	if got.AdminSizes != 1 {
+		t.Errorf("AdminSizes = %d, want 1 (PRD #4213 admin-size support version)", got.AdminSizes)
+	}
 	if got.ReportedAt.IsZero() {
 		t.Error("ReportedAt did not decode; it is display-only but it must still arrive")
 	}
@@ -74,6 +80,15 @@ func TestStatusReportConsumerContract(t *testing.T) {
 		pacing.RetainedImage == nil || *pacing.RetainedImage != "0.11.6" ||
 		pacing.RetainedVersion == nil || *pacing.RetainedVersion != "0.11.6" {
 		t.Errorf("workers[0].Pacing lost golden values: %+v", pacing)
+	}
+	marker, err := workersvc.ParseRollMarkerReport(stuck.RollMarker)
+	if err != nil || marker == nil {
+		t.Fatalf("workers[0].RollMarker did not normalize: %v, %+v", err, marker)
+	}
+	if marker.State != "present" || !marker.Canary || !marker.Completed || marker.TargetVersion != "0.11.7" ||
+		marker.CoverageGroup != "0123456789abcdef" || !marker.Reservation ||
+		marker.Blocked == nil || *marker.Blocked != "waiting_for_registration" {
+		t.Errorf("workers[0].RollMarker lost golden values: %+v", marker)
 	}
 	if stuck.Phase != "stuck" {
 		t.Errorf("workers[0].Phase = %q, want stuck", stuck.Phase)
@@ -133,6 +148,21 @@ func TestStatusReportConsumerContract(t *testing.T) {
 	}
 	if capacity.BlockingReason == nil || *capacity.BlockingReason != "scheduler capacity: insufficient cpu" {
 		t.Errorf("workers[2].BlockingReason = %v, want fixed CPU reason", capacity.BlockingReason)
+	}
+}
+
+// An old controller (pre-#4213) sends no admin_sizes: the api must read 0, and the field
+// must not be required for the rest of the report to decode.
+func TestStatusReportWithoutAdminSizesDecodesAsZero(t *testing.T) {
+	var got StatusReport
+	if err := json.Unmarshal([]byte(`{"kind":"fleet","poll_interval_seconds":10,"worker_image_tag":"0.11.6","hibernation":1,"workers":[]}`), &got); err != nil {
+		t.Fatalf("decode old-controller report: %v", err)
+	}
+	if got.AdminSizes != 0 {
+		t.Fatalf("AdminSizes = %d, want 0 for an old controller", got.AdminSizes)
+	}
+	if got.Hibernation != 1 || got.Kind != "fleet" {
+		t.Fatalf("old-controller report lost other fields: %+v", got)
 	}
 }
 

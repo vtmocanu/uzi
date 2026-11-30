@@ -66,7 +66,7 @@ func newCompactPolicyFx(t *testing.T) *compactPolicyFx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fx.caps = []string{capability.ProviderPolicyHoldV1, capability.CodexHarnessV1, capability.CodexRuntimeV2}
+	fx.caps = []string{capability.ProviderPolicyHoldV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
 	cliMustExec(t, pool, "UPDATE workers SET protocol_capabilities=$2,status='online' WHERE id=$1", worker.ID, fx.caps)
 	fx.workerID, fx.workerToken = worker.ID, token
 	fx.exec = func(sql string, args ...any) { cliMustExec(t, pool, sql, args...) }
@@ -89,8 +89,10 @@ func (fx *compactPolicyFx) seedRun() uuid.UUID {
 	fx.t.Helper()
 	id := uuid.New()
 	fx.exec(`INSERT INTO runs(id,user_id,repo_id,issue_iid,issue_title,issue_description,kind,status,harness,worker_id,claim_generation,session_id,started_at)
-		VALUES($1,$2,$3,$4,'policy fixture','desc','issue','running','codex',$5,1,'original-session',now())`,
+		VALUES($1,$2,$3,$4,'policy fixture','desc','issue','running','codex',$5,0,'original-session',now())`,
 		id, fx.owner, fx.repo, 36070+int64(id[0])+int64(id[1])*256, fx.workerID)
+	// The run was claimed once by this worker: generation 1 with its provenance recorded.
+	seedClaimProvenance(fx.t, fx.exec, id, fx.workerID, 1)
 	return id
 }
 
@@ -398,14 +400,14 @@ func TestPolicyRecoveryVerifiedRouteLiveDB(t *testing.T) {
 	}
 }
 
-// Set-token keeps its Codex refusal. On a run in an unresolved policy episode the same 422 only
+// Set-token keeps the active-only Codex refusal. On an unresolved policy episode the 422 also
 // gains the pointer to the continuation that applies; nothing is written.
 func TestSetTokenOnPolicyHeldCodexRunLiveDB(t *testing.T) {
 	fx := newCompactPolicyFx(t)
 	run := fx.seedRun()
 	fx.hold(run, 1, "same_conversation", false, strings.Repeat("a", 40))
 	hint := ". Resume this policy hold with POST /api/runs/" + run.String() + "/resume-now, an explicit mode and expected_episode_id."
-	const base = "a credential override is not supported on the codex harness"
+	base := workersvc.ErrCodexSwitchIneligible.Error()
 	overrides := `SELECT concat_ws('|',credential_override_mode,credential_override_secret_id::text) FROM runs WHERE id=$1`
 	before, overridesBefore := fx.state(run), fx.query(overrides, run)
 	for _, client := range []string{"cookie", "bearer"} {
@@ -428,7 +430,7 @@ func TestSetTokenOnPolicyHeldCodexRunLiveDB(t *testing.T) {
 	if fx.state(run) != before || fx.query(overrides, run) != overridesBefore {
 		t.Fatal("refused set-token changed the run row, an override column or the inputs")
 	}
-	// Once the episode is resolved the refusal is the unchanged Codex message with no pointer.
+	// Once the episode is resolved the active-only refusal carries no policy pointer.
 	episode := fx.query("SELECT policy_outcome_id::text FROM runs WHERE id=$1", run)
 	if resp := fx.resumeAs("bearer", run, resumeBody("preserve", episode, "")); resp.Code != http.StatusOK {
 		t.Fatalf("resume = %d %s", resp.Code, resp.Body.String())

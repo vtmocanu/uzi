@@ -53,6 +53,11 @@ func (s *Service) workerEligibilityForHealth(ctx context.Context, now time.Time,
 	if allowlist == nil {
 		allowlist = []uuid.UUID{}
 	}
+	// PRD #4212: the live lease, one read per detector call; a failed read fails the call.
+	lease, err := s.currentEphemeralLease(ctx)
+	if err != nil {
+		return store.CountOnlineWorkersClaimableForRunRow{}, err
+	}
 	return s.q.CountOnlineWorkersClaimableForRun(ctx, store.CountOnlineWorkersClaimableForRunParams{
 		RunID:                    runID,
 		HeartbeatCutoff:          pgconv.Time(now.Add(-s.p.WorkerHeartbeatStale)),
@@ -64,7 +69,7 @@ func (s *Service) workerEligibilityForHealth(ctx context.Context, now time.Time,
 		WorkerDockerEnabled:      s.effectiveDockerTier,
 		CapabilityAware:          capAware,
 		CodexCuratedModels:       codexCuratedModelsSlice(),
-		EphemeralLease:           LeaseInterval(s.ephemeralLease),
+		EphemeralLease:           LeaseInterval(lease),
 	})
 }
 
@@ -96,7 +101,7 @@ type Settings interface {
 }
 
 // Health flag values. These mirror the CHECK constraint on runs.health; keep them
-// in sync with migration 00057.
+// in sync with migrations 00057, 00377 and 00460.
 const (
 	healthOK                     = "ok"
 	healthStalled                = "stalled"
@@ -105,6 +110,9 @@ const (
 	healthWaitingWorker          = "waiting_worker"
 	healthWaitingAccountCooldown = "waiting_account_cooldown"
 	healthApprovalIdle           = "approval_idle"
+	// healthPublicationWithheld (issue #4257) is a running run whose worker reported that
+	// checkpoint publication is withheld by a secret-scan restriction.
+	healthPublicationWithheld = "publication_withheld"
 )
 
 // Reason templates. FIXED, server-controlled strings: they never carry a tool name,
@@ -136,6 +144,13 @@ const (
 	// fn_run_admitted_during_intake_pause): ClaimRun matches no row for it, so no worker gap is the
 	// cause. Same fixed-string contract and healthWaitingWorker enum as its siblings.
 	reasonMaintenance = "waiting: uzi is in maintenance mode"
+	// reasonWakingFromHibernation (PRD #4205 M6) is emitted for a queued run whose recorded wake
+	// (hibernation_wakes) names a worker that is waking and has not failed its wake. It is an
+	// expected, transient wait mapped to the healthWaitingWorker enum like its siblings, with its
+	// per-run Slack nudge suppressed (the state is still written and broadcast), so it never
+	// escalates by itself: once the sweeper stamps wake_error (the wake outlived WorkerWakeTimeout)
+	// the run falls through to the ordinary queued reasons. Fixed string, no worker name.
+	reasonWakingFromHibernation = "your worker is waking from hibernation"
 	// reasonStaleRequeuePinPrefix opens both expected owner-hold reasons: stale requeue
 	// (#2705) and draining or maintenance (#3000). Unlike its fixed
 	// siblings they embed values (the deadline and the worker name). isStaleRequeuePinReason
@@ -216,6 +231,17 @@ const (
 	// NON-BYPASSABLE block: ClaimRun's standalone guard clause sits outside fn_worker_can_claim,
 	// required_capabilities and the capability-aware kill-switch, so an all-old-image fleet
 	// leaves the run queued until a worker that enforces the guard comes online.
+	// reasonNoIssueKeyCapableWorker (PRD #4173) is emitted for a queued run on a LINKED repo
+	// whose owner has no online worker self-reporting 'issue_key_v1': ClaimRun's standalone
+	// issue_key clause can never be satisfied until a worker that renders references by
+	// issue_key (and never closes #<iid>) comes online.
+	// reasonNoRunEnvCapableWorker (PRD #4416 M2/M4) is emitted for a queued lead-lane run that
+	// receives repo or user variables (an effective variable, or a secret delivery receipt) whose
+	// owner has no online worker satisfying ClaimRun's standalone run_env clause ('run_env_v2', or
+	// 'run_env_v1' when no user-scope variable is effective): it can never be satisfied until a
+	// worker that injects the variables comes online.
+	reasonNoRunEnvCapableWorker             = "no online worker supports run environment variables: repo variables need a worker reporting run_env_v1, and user-level variables need one reporting run_env_v2 (a current worker image); both need the two-uid worker split (UZI_UID_SPLIT, or UZI_WORKER_UID_SPLIT on hosted workers)"
+	reasonNoIssueKeyCapableWorker           = "no online worker renders linked issue references (issue_key_v1); upgrade a worker"
 	reasonNoCIConfigGuardCapableWorker      = "no online worker enforces the CI-config push guard (ci_config_guard_v1); provision a capable worker"
 	reasonNoRepoAgentSourceCapableWorker    = "no regular online worker accepting new intake reads repo agents at a recorded default-branch revision (repo_agent_source_v1); upgrade a worker"
 	reasonNoAgentSourceRequestCapableWorker = "no regular online worker accepting new intake honours the run's requested agent source (agent_source_request_v1); upgrade a worker"
@@ -232,8 +258,32 @@ const (
 	// D3-fixed user-visible text. In M5A only internal test-only Codex rows exist, so this rung is
 	// reachable only for them (no public origin can create a Codex run yet). Maps to the SAME
 	// healthWaitingWorker enum (no migration — runs.health_reason is free text).
-	reasonNoCodexCapableWorker  = "no Codex-capable worker is online"
-	reasonNoCurrentCodexRuntime = "no worker with the current Codex runtime is online; waiting for the worker roll"
+	reasonNoCodexCapableWorker = "no Codex-capable worker is online"
+	// reasonNoProviderCapableWorker (PRD #4320 module 5) is emitted for a PROVIDER-BOUND queued run
+	// (runs.model_provider_key_mode set) whose owner has NO online worker advertising the
+	// provider protocol for the frozen engine (plus the Codex harness/runtime on that same worker).
+	// Like reasonNoCodexCapableWorker it names a
+	// NON-BYPASSABLE block: ClaimRun's dedicated provider clause sits outside fn_worker_can_claim,
+	// required_capabilities and the capability-aware kill-switch, so the run waits until a worker that
+	// supports that engine's provider claims comes online. Claude provider execution is activated
+	// (#4505); Codex advertisement remains gated on completed delivery. The hosted worker fleet
+	// is pinned separately from the app tier. Maps to the SAME healthWaitingWorker enum
+	// (runs.health_reason is free text).
+	reasonNoProviderCapableWorker = "no worker that supports model providers is online"
+	// reasonNoProviderJudgeCapableWorker (PRD #4322 M1a) replaces it for a provider-bound Claude
+	// JUDGE: such a judge needs claude_provider_judge_v1 on top of claude_provider_v1 (the claim
+	// clause counted by CountOnlineWorkersSatisfyingProvider with Kind), so a fleet that only
+	// supports ordinary provider runs still leaves the judge queued, and this names why.
+	reasonNoProviderJudgeCapableWorker = "no worker that supports provider judges (claude_provider_judge_v1) is online"
+	// reasonNoCodexProviderJudgeCapableWorker (PRD #4574 M1) is the Codex twin: a provider-bound
+	// Codex JUDGE needs codex_provider_judge_v1 on top of the Codex provider trio and
+	// codex_provider_v1, so a fleet supporting only ordinary Codex provider runs leaves it queued.
+	reasonNoCodexProviderJudgeCapableWorker = "no worker that supports Codex provider judges (codex_provider_judge_v1) is online"
+	// reasonNoProviderJobCapableWorker (PRD #4322 M1b) is the job counterpart: a provider-bound JOB
+	// needs claude_provider_job_v1 (and claude_provider_v1) on a non-Docker job runner, so a fleet that
+	// only supports ordinary provider runs or vendor jobs still leaves it queued, and this names why.
+	reasonNoProviderJobCapableWorker = "no worker that supports provider jobs (claude_provider_job_v1) is online"
+	reasonNoCurrentCodexRuntime      = "no worker with the current Codex runtime is online; waiting for the worker roll"
 	// reasonNoCustomCodexCapableWorker (PRD #1551 M4, D6) is emitted for a CUSTOM-Codex-root queued
 	// run (harness='codex', not task-review/judge/chat, whose effective worker-root model is a
 	// non-curated id) whose owner has NO online worker advertising BOTH 'codex_harness_v1' AND
@@ -244,7 +294,11 @@ const (
 	// online (rather than silently running Astra). Placed one rung below the plain Codex-harness rung
 	// so the more general "no Codex-capable worker" reason keeps precedence when the fleet has no
 	// Codex worker at all. Maps to the SAME healthWaitingWorker enum (runs.health_reason is free text).
-	reasonNoCustomCodexCapableWorker     = "no worker supporting custom Codex models is online"
+	reasonNoCustomCodexCapableWorker = "no worker supporting custom Codex models is online"
+	// reasonNoPhaseModelsCapableWorker (PRDs #3252/#3253) is emitted for a queued lead-lane run whose
+	// owner has a planning value set and has NO online worker advertising the harness's phase-models capability:
+	// ClaimRun's phase-models clause can never be satisfied until a current worker comes online.
+	reasonNoPhaseModelsCapableWorker     = "no worker supporting separate planning settings is online"
 	reasonNoCodexCompletionCapableWorker = "no online worker implements the Codex completion interlock (codex_completion_interlock_v1); provision a capable worker"
 	// reasonNoJobCapableWorker (PRD #1908, D-A) is emitted for a queued kind='job' run whose owner has
 	// NO online non-docker worker advertising the 'job_runner_v1' protocol capability. Like
@@ -297,8 +351,8 @@ const (
 	// Distinct from reasonAllWorkersBusy: allowlisting, not a free slot, unblocks it. The
 	// variant is chosen by the run OWNER's is_admin (repoNotDockerAllowedReason), so an admin
 	// viewing someone else's run sees the owner's variant, not their own.
-	reasonRepoNotDockerAllowedAdmin  = "this repo isn't on the Docker worker repo allowlist, so your Docker workers can't run it; add it under Admin → Instance → Docker worker repo allowlist"
-	reasonRepoNotDockerAllowedMember = "this repo isn't on the Docker worker repo allowlist, so your Docker workers can't run it; ask an admin to add it under Admin → Instance → Docker worker repo allowlist"
+	reasonRepoNotDockerAllowedAdmin  = "this repo isn't on the Docker worker repo allowlist, so your Docker workers can't run it; add it under Admin → Workers → Docker worker repo allowlist"
+	reasonRepoNotDockerAllowedMember = "this repo isn't on the Docker worker repo allowlist, so your Docker workers can't run it; ask an admin to add it under Admin → Workers → Docker worker repo allowlist"
 	// reasonCustodyLimit (PRD #1296 M4, D4) is emitted for a queued run whose OWNER is at
 	// the custody-hold admission limit — they hold >= the custody_hold_limit setting's
 	// admission-counted open holds (ADR-2445), so ClaimRun's owner-scoped custody-admission clause matches no row and
@@ -316,7 +370,13 @@ const (
 	// (claimLane fails closed on an unreadable limit), so no custody-gated run is admitted and
 	// the honest cause is the instance-wide setting, not the owner's holds or the fleet. Same
 	// healthWaitingWorker enum; no nudge (see detectRunHealth).
-	reasonCustodyLimitUnavailable = "new runs are paused: the custody hold limit setting could not be read; an admin should check Admin → Instance settings"
+	reasonCustodyLimitUnavailable = "new runs are paused: the custody hold limit setting could not be read; an admin should check Admin → Workers settings"
+	// reasonCustodyLimitUnavailableLegacy is a compatibility READER only, never emitted: the
+	// pre-#4423 wording of reasonCustodyLimitUnavailable, from before the custody hold limit
+	// moved to Admin → Workers (#4212). A run row persisted by an older server keeps this text
+	// until the next health tick rewrites it, and QueuedReasonPrecedesCodexAdmission must give
+	// it the same precedence as the current text. Stored values are not rewritten.
+	reasonCustodyLimitUnavailableLegacy = "new runs are paused: the custody hold limit setting could not be read; an admin should check Admin → Instance settings"
 	// reasonCodexAccountUnavailable (PRD #1590 M2, D2) is emitted for a queued Codex subscription
 	// run that ClaimRun's account gate excludes: its linked account is quarantined, or a re-login
 	// on its alias is in flight or has just linked the same identity with newer material. No
@@ -510,7 +570,45 @@ func (s *Service) detectRunHealth(ctx context.Context, now time.Time) int64 {
 	var changed int64
 	for _, r := range runs {
 		target, reason := s.healthTargetFor(ctx, now, r, th)
-		if r.Health == target && textEq(r.HealthReason, reason) {
+		// Issue #4507: the draining/maintenance owner hold leaves no trace in the projection once it
+		// clears, so a quiet named Codex provenance hold observed under it is persisted as an
+		// episode-keyed marker (health_owner_hold_since). ownerHold is clock-bounded, never the
+		// pinnable flag alone.
+		_, ownerHeld := s.ownerHold(now, r)
+		ownerQuiet := isCodexProvenanceHoldReason(reason) && reason != codexProvenanceUnavailableText && ownerHeld
+		// Issue #4476: a provenance hold that began inside a quiet window (see quietCodexHold below)
+		// keeps the same reason text after the window ends, so the unchanged-reason skip would never
+		// nudge it. Once the window has passed and this episode was never nudged, re-evaluate it.
+		// Only the named reason can start quiet (the unavailable one nudges on entry), only an
+		// episode a window could have covered by time qualifies (quietWindowCoveredEpisode), the
+		// window must have ended (quietWindowEnded), and the cooldown gates it here too, so a
+		// cooled-down run is not rewritten every tick. Issue #4507: an owner hold the detector observed
+		// and committed (health_owner_hold_active, the episode-keyed marker) keeps the ceiling deadline
+		// even when the stale grace expired earlier; a hold that began and cleared between two ticks,
+		// or whose marker write failed, falls back to the pre-#4507 timing (quietWindowEnded): the
+		// stale-grace end when the stale pin covered the episode, otherwise the affinity ceiling.
+		quietHoldEnded := r.Health == target && textEq(r.HealthReason, reason) &&
+			isCodexProvenanceHoldReason(reason) && reason != codexProvenanceUnavailableText &&
+			!s.quietCodexHold(now, r, reason) && s.quietWindowCoveredEpisode(r) && s.quietWindowEnded(now, r) &&
+			r.HealthSince.Valid && (!r.HealthNotifiedAt.Valid || r.HealthNotifiedAt.Time.Before(r.HealthSince.Time)) &&
+			(cooldown == 0 || !r.HealthNotifiedAt.Valid || now.Sub(r.HealthNotifiedAt.Time) >= cooldown)
+		if r.Health == target && textEq(r.HealthReason, reason) && !quietHoldEnded &&
+			(target != healthPublicationWithheld || r.HealthSince.Valid && r.PublicationWithheldSince.Valid && r.HealthSince.Time.Equal(r.PublicationWithheldSince.Time)) {
+			// The owner hold may begin mid-episode: stamp the marker alone (no other health column, no
+			// broadcast, not counted). Guarded by the episode just read, so a changed episode matches
+			// zero rows; a failed write falls back to the pre-#4507 timing (stale-grace end if the stale pin
+			// covered the episode, else the affinity ceiling).
+			if ownerQuiet && !r.HealthOwnerHoldActive && r.HealthSince.Valid && r.HealthReason.Valid {
+				if _, err := s.q.MarkRunHealthOwnerHold(ctx, store.MarkRunHealthOwnerHoldParams{
+					ID:           r.ID,
+					Status:       r.Status,
+					Health:       r.Health,
+					HealthReason: r.HealthReason,
+					HealthSince:  r.HealthSince,
+				}); err != nil {
+					slog.Error("health: mark owner hold", "run_id", r.ID, "error", err)
+				}
+			}
 			continue // nothing changed — skip the write (and, later, its broadcast)
 		}
 		// Nudge-worthiness (Decision 7): only the ok→flagged transition (a new
@@ -550,7 +648,15 @@ func (s *Service) detectRunHealth(ctx context.Context, now time.Time) int64 {
 		// re-nudge, and the cooldown term below still applies.
 		enteredRunBound := reason == apitypes.ReasonCustodyRunHoldBound &&
 			(!r.HealthReason.Valid || r.HealthReason.String != apitypes.ReasonCustodyRunHoldBound)
-		nudge := target != healthOK && (r.Health == healthOK || leftPin || enteredRunBound || (leftAccountCooldown && independentFault)) &&
+		// Issue #4257: publication_withheld never nudges itself, so a run leaving it into a real fault
+		// (stalled, looping, ...) is a new episode no earlier DM described: nudge-eligible, cooldown applies.
+		leftWithheld := r.Health == healthPublicationWithheld && target != healthPublicationWithheld && target != healthOK
+		// Issue #4476: the unavailable-provenance hold never resolves on its own, so entering it from
+		// any other state nudges (cooldown applies), like entry into the per-run custody bound. The
+		// only state-keyed suppression it must beat is leftAdmission below; every other suppression
+		// is keyed on a reason or target the unavailable text never matches.
+		enteredProvenanceUnavailable := reason == codexProvenanceUnavailableText && !textEq(r.HealthReason, reason)
+		nudge := target != healthOK && (r.Health == healthOK || leftPin || leftWithheld || enteredRunBound || enteredProvenanceUnavailable || quietHoldEnded || (leftAccountCooldown && independentFault)) &&
 			(cooldown == 0 || !r.HealthNotifiedAt.Valid || now.Sub(r.HealthNotifiedAt.Time) >= cooldown)
 		// PRD #1349 M6 (D10): SUPPRESS the per-run Slack nudge for the custody-limit reason. The
 		// owner-level custody-episode reconciler (slacksvc) coalesces this crossing into ONE owner
@@ -588,7 +694,7 @@ func (s *Service) detectRunHealth(ctx context.Context, now time.Time) int64 {
 		// Leaving a Codex admission wait is also quiet (the run restarts its clock), EXCEPT when it
 		// enters the per-run custody bound (#4162): that is the run's own condition, so it nudges
 		// like any other entry into the bound, e.g. after an admin lowers custody_hold_limit.
-		if reason == reasonMaintenance || apitypes.IsCodexAdmissionReason(reason) || (leftAdmission && !enteredRunBound) || target == healthWaitingAccountCooldown {
+		if reason == reasonMaintenance || apitypes.IsCodexAdmissionReason(reason) || (leftAdmission && !enteredRunBound && !enteredProvenanceUnavailable) || target == healthWaitingAccountCooldown {
 			nudge = false
 		}
 		// PRD #3522 M3: the weekly usage reserve is the owner's own deliberate limit, not a stuck
@@ -596,9 +702,21 @@ func (s *Service) detectRunHealth(ctx context.Context, now time.Time) int64 {
 		if isReserveHoldReason(reason) {
 			nudge = false
 		}
+		// PRD #4205 M6: a wake of the owner's hibernated worker is an expected, transient wait
+		// (the sweeper fails it past WorkerWakeTimeout); a worker-pickup nudge per queued run is noise.
+		if reason == reasonWakingFromHibernation {
+			nudge = false
+		}
 		// Issues #2705/#3000: both owner-hold reasons are expected waiting; a worker-pickup
 		// nudge would be noise. Match the prefix shared by their deadline and worker name.
 		if isStaleRequeuePinReason(reason) {
+			nudge = false
+		}
+		// Issue #4476: a held Codex run naming its recorded worker is quiet while the
+		// stale-requeue or draining/maintenance window would also hold the run (a routine
+		// roll); after the windows it nudges like any stuck run. The unavailable-provenance
+		// reason never resolves on its own, so it is never suppressed.
+		if s.quietCodexHold(now, r, reason) {
 			nudge = false
 		}
 		// A live plan or code cross-check is expected waiting. A worker-pickup nudge would
@@ -608,13 +726,19 @@ func (s *Service) detectRunHealth(ctx context.Context, now time.Time) int64 {
 			(r.Status == "running" && isManualCordonWaitReason(reason)) {
 			nudge = false
 		}
+		// Issue #4257: Slack is out of scope for the publication-withheld flag; the state is still
+		// written and broadcast below.
+		if target == healthPublicationWithheld {
+			nudge = false
+		}
 		// PRD #3522 M3: a run leaving the reserve hold (the line was raised, the week reset) but
 		// still waiting restarts its "stuck for" clock like leaving maintenance, so the hold is not
 		// counted as time stuck; it is not nudge-eligible on that tick either (r.Health is not ok).
 		leftReserve := target != healthOK && r.Health == healthWaitingWorker && r.HealthReason.Valid &&
 			isReserveHoldReason(r.HealthReason.String) && !isReserveHoldReason(reason)
 		since := healthSince(now, target, r)
-		if leftPin || leftMaintenance || leftReserve || leftAdmission || leftAccountCooldown {
+		// publication_withheld keeps the projected (clamped worker) since whatever state it came from.
+		if target != healthPublicationWithheld && (leftPin || leftMaintenance || leftReserve || leftAdmission || leftAccountCooldown) {
 			since = pgconv.Time(now)
 		}
 		notifiedAt := pgtype.Timestamptz{}
@@ -626,6 +750,7 @@ func (s *Service) detectRunHealth(ctx context.Context, now time.Time) int64 {
 			HealthReason:     pgconv.TextOrNull(reason),
 			HealthSince:      since,
 			HealthNotifiedAt: notifiedAt, // NULL → COALESCE preserves the existing stamp
+			MarkOwnerHold:    ownerQuiet,
 			ID:               r.ID,
 			Status:           r.Status, // exit-race scope: no-ops if the run left this status
 		})
@@ -738,7 +863,7 @@ type liveCodeCrossCheckReader interface {
 }
 
 // runningTarget computes the flag for a running run, priority persist-looping >
-// tool-looping > live plan cross-check > live code cross-check > stalled > long tool call > silent delegation > near-timeout
+// tool-looping > live plan cross-check > live code cross-check > stalled > long tool call > silent delegation > publication withheld (issue #4257) > near-timeout
 // (Decision 3, extended by PRD #108 M4, #1170 D5, issue #2046 and issue #3950): looping is the strongest evidence of
 // pathology, and near-timeout is a budget-relative backstop that must not mask a
 // more specific signal.
@@ -927,6 +1052,14 @@ func (s *Service) runningTarget(ctx context.Context, now time.Time, r store.List
 			}
 			return healthStalled, reasonSilentDelegation
 		}
+	}
+
+	// publication withheld (issue #4257): the worker reported, under the fence the read projection
+	// applies, that checkpoint publication is withheld by a secret-scan restriction. Below every
+	// liveness arm so a wedged run still reads as wedged, above the budget-relative near-timeout
+	// backstop. The account-cooldown branch above stays ahead of it.
+	if r.PublicationWithheldSince.Valid {
+		return healthPublicationWithheld, apitypes.ReasonCheckpointPublicationWithheld
 	}
 
 	// near timeout: active running time (wall clock since start minus paused-at-a-gate
@@ -1299,7 +1432,7 @@ type healthEligibilityResult struct {
 func QueuedReasonPrecedesCodexAdmission(reason string) bool {
 	switch reason {
 	case reasonHandoffSetup, reasonVaultLocked, reasonCustodyLimit, apitypes.ReasonCustodyRunHoldBound,
-		reasonCustodyLimitUnavailable, reasonCodexAccountUnavailable:
+		reasonCustodyLimitUnavailable, reasonCustodyLimitUnavailableLegacy, reasonCodexAccountUnavailable:
 		return true
 	default:
 		return false
@@ -1388,6 +1521,12 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	if r.EgressProfileID.Valid {
 		return s.isolatedLaneReason(ctx, r)
 	}
+	// Issue #4476: a Codex run held by claim provenance outranks the manual-cordon, owner-hold and
+	// stale-requeue-pin texts below, which all promise "another worker may take it after that"
+	// (false here). Account prerequisites already ran before this point and still outrank it.
+	if r.CodexProvenanceHeld {
+		return codexProvenanceHoldReason(r.CodexProvenanceWorkerName, r.CodexProvenanceRestartRequired)
+	}
 	// Availability and manual diagnostics share one projection. Manual intent must
 	// remain visible alongside an automatic owner hold, but a claimable continuation
 	// is not blocked by either soft intent.
@@ -1422,6 +1561,17 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	if early {
 		return ""
 	}
+	// PRD #4205 M6: a hibernated worker is not online, so without this rung the run would read
+	// "no online worker". A failed read falls through rather than inventing a reason.
+	if q, ok := s.q.(interface {
+		RunHasWakingHibernationWake(context.Context, uuid.UUID) (bool, error)
+	}); ok {
+		if waking, werr := q.RunHasWakingHibernationWake(ctx, r.ID); werr != nil {
+			slog.Error("health: read hibernation wake", "run_id", r.ID, "error", werr)
+		} else if waking {
+			return reasonWakingFromHibernation
+		}
+	}
 	if eligibilityErr == nil && eligibility.ForgeBlocked > 0 && eligibility.Claimable == 0 {
 		return reasonForgeOriginWait
 	}
@@ -1446,6 +1596,24 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		return reason
 	} else if DrainOnlyEligibleForHealth(eligibility) {
 		return ReasonWorkersUpgrading
+	}
+	if r.Kind == runkind.EvalTrial || r.Kind == runkind.EvalGrade {
+		protocol, unavailable := capability.EvalTrialV1, reasonNoEvalTrialCapableWorker
+		if r.Kind == runkind.EvalGrade {
+			protocol, unavailable = capability.EvalGradeV1, "no worker that supports eval grading is online"
+		}
+		workers, err := s.q.ListWorkersByUser(ctx, r.UserID)
+		if err != nil {
+			slog.Error("health: list eval workers", "run_id", r.ID, "error", err)
+		} else if !slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
+			return w.Status == "online" && !w.IsolatedLane &&
+				slices.Contains(w.ProtocolCapabilities, protocol) &&
+				(!r.EvalGradePairwise || slices.Contains(w.ProtocolCapabilities, capability.EvalGradePairwiseV1)) &&
+				(r.Kind != runkind.EvalGrade || !r.ModelProviderKeyMode.Valid ||
+					workerSupportsProvider(store.Worker{ProtocolCapabilities: w.ProtocolCapabilities}, r.Harness, r.Kind))
+		}) {
+			return unavailable
+		}
 	}
 	n, err := s.q.CountOnlineWorkersForUser(ctx, r.UserID)
 	if err != nil {
@@ -1500,6 +1668,36 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			slog.Error("health: count online workers satisfying CI-config guard", "run_id", r.ID, "error", gerr)
 		} else if g == 0 {
 			return reasonNoCIConfigGuardCapableWorker
+		}
+	}
+	// PRD #4173: a run on a LINKED repo with no online issue_key_v1 worker is unplaceable; a
+	// failed read falls through like the rungs above.
+	if r.RepoLinked && r.RepoID.Valid {
+		if q, ok := s.q.(interface {
+			IssueKeyWorkerMissingForRepo(context.Context, store.IssueKeyWorkerMissingForRepoParams) (bool, error)
+		}); ok {
+			missing, merr := q.IssueKeyWorkerMissingForRepo(ctx, store.IssueKeyWorkerMissingForRepoParams{RepoID: uuid.UUID(r.RepoID.Bytes), UserID: r.UserID})
+			if merr != nil {
+				slog.Error("health: check issue_key_v1 workers for linked repo", "run_id", r.ID, "error", merr)
+			} else if missing {
+				return reasonNoIssueKeyCapableWorker
+			}
+		}
+	}
+	// PRD #4416 M2/M4: a lead-lane run that receives repo or user variables with no online run_env worker
+	// is unplaceable. The lane is decided in SQL from the run row (the review-target half is not
+	// on the health row), so the Go pre-gate only skips the lookup for kinds that never receive
+	// variables; a failed read falls through like the rungs above.
+	if r.RepoID.Valid && RunEnvDelivered(r.Kind, false, r.EgressProfileID.Valid) {
+		if q, ok := s.q.(interface {
+			RunEnvWorkerMissingForRun(context.Context, store.RunEnvWorkerMissingForRunParams) (bool, error)
+		}); ok {
+			missing, merr := q.RunEnvWorkerMissingForRun(ctx, store.RunEnvWorkerMissingForRunParams{RunID: r.ID, UserID: r.UserID})
+			if merr != nil {
+				slog.Error("health: check run_env workers for run", "run_id", r.ID, "error", merr)
+			} else if missing {
+				return reasonNoRunEnvCapableWorker
+			}
 		}
 	}
 	sourceCapablePeerConfirmed := false
@@ -1579,6 +1777,33 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			return reasonNoCurrentCodexRuntime
 		}
 	}
+	// Provider-bound runs need one worker satisfying their frozen engine's full
+	// provider protocol intersection. Keep this ahead of the priority re-label.
+	// Read errors fall through, as with the other capability rungs.
+	if r.ModelProviderKeyMode.Valid {
+		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind}
+		if r.EvalGradePairwise {
+			params.EvalGradeRunID = pgconv.UUID(r.ID)
+		}
+		c, cerr := s.q.CountOnlineWorkersSatisfyingProvider(ctx, params)
+		if cerr != nil {
+			slog.Error("health: count online workers satisfying provider", "run_id", r.ID, "error", cerr)
+		} else if c == 0 {
+			if r.Kind == runkind.Judge && r.Harness == harnessClaude {
+				return reasonNoProviderJudgeCapableWorker
+			}
+			if r.Kind == runkind.Judge && r.Harness == harnessCodex {
+				return reasonNoCodexProviderJudgeCapableWorker
+			}
+			if r.Kind == runkind.Job && r.Harness == harnessClaude {
+				return reasonNoProviderJobCapableWorker
+			}
+			// A provider-bound Codex plan or code checker (PRD #4574 M2) reads this generic reason: no
+			// dedicated string exists for codex_provider_checker_v1, which the same count requires for kind
+			// cross_check. The cross-check rungs below are never reached for such a run while this count is 0.
+			return reasonNoProviderCapableWorker
+		}
+	}
 	// PRD #1551 M4 (D6): a CUSTOM-Codex-root run whose owner has NO online worker advertising BOTH
 	// codex_harness_v1 AND codex_custom_model_v1 is genuinely UNPLACEABLE — the run's non-bypassable
 	// custom-model claim clause can never be satisfied. r.CodexCustomRoot is the SQL-computed
@@ -1588,11 +1813,21 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// capable worker" block must not be hidden behind a yield/restored message.
 	// Aged runs and the gated early Docker probe reach this lookup; read errors fall through.
 	if r.CodexCustomRoot {
-		c, cerr := s.q.CountOnlineWorkersSatisfyingCustomCodex(ctx, r.UserID)
+		c, cerr := s.q.CountOnlineWorkersSatisfyingCustomCodex(ctx, store.CountOnlineWorkersSatisfyingCustomCodexParams{UserID: r.UserID, PhaseModelsRequired: r.PhaseModelsRequired})
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying custom codex", "run_id", r.ID, "error", cerr)
 		} else if c == 0 {
 			return reasonNoCustomCodexCapableWorker
+		}
+	}
+	// A lead-lane run with planning settings needs its harness-specific phase capability.
+	// r.PhaseModelsRequired is the SQL projection of ClaimRun's clause.
+	if r.PhaseModelsRequired {
+		c, cerr := s.q.CountOnlineWorkersSatisfyingPhaseModels(ctx, store.CountOnlineWorkersSatisfyingPhaseModelsParams{UserID: r.UserID, Harness: r.Harness})
+		if cerr != nil {
+			slog.Error("health: count online workers satisfying phase models", "run_id", r.ID, "error", cerr)
+		} else if c == 0 {
+			return reasonNoPhaseModelsCapableWorker
 		}
 	}
 	// PRD #1908 (D-A): a queued JOB whose owner has NO online non-docker worker advertising
@@ -1602,12 +1837,26 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		// PRD #1909 M1: a job stamped with runs.job_protocol also needs 'job_files_v1'. A profile-bound
 		// job (PRD #1976, runs.egress_profile_id) never reaches this rung: queuedReason returns
 		// isolatedLaneReason for it first, and this count excludes ephemeral (lane) workers.
+		// PRD #4322 M1b: a provider-bound job also needs claude_provider_v1 and claude_provider_job_v1 on
+		// the SAME non-Docker worker (RequiresProviderJob).
 		c, cerr := s.q.CountOnlineWorkersSatisfyingJobRunner(ctx, store.CountOnlineWorkersSatisfyingJobRunnerParams{
-			UserID: r.UserID, RequiresJobFiles: r.JobProtocol.Valid,
+			UserID: r.UserID, RequiresJobFiles: r.JobProtocol.Valid, RequiresProviderJob: r.ModelProviderKeyMode.Valid,
 		})
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying job runner", "run_id", r.ID, "error", cerr)
 		} else if c == 0 {
+			if r.ModelProviderKeyMode.Valid {
+				// Tell a fleet with no job runner at all from one whose job runners lack the provider
+				// capabilities: the second count drops only the provider requirement.
+				base, berr := s.q.CountOnlineWorkersSatisfyingJobRunner(ctx, store.CountOnlineWorkersSatisfyingJobRunnerParams{
+					UserID: r.UserID, RequiresJobFiles: r.JobProtocol.Valid,
+				})
+				if berr != nil {
+					slog.Error("health: count online workers satisfying job runner (base)", "run_id", r.ID, "error", berr)
+				} else if base > 0 {
+					return reasonNoProviderJobCapableWorker
+				}
+			}
 			return reasonNoJobCapableWorker
 		}
 	}
@@ -1676,6 +1925,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				// capableIgnoringCodexLead: a worker that would qualify but for
 				// cross_check_codex_lead_v1, which only a Claude checker child needs.
 				capableIgnoringCodexLead := false
+				capableIgnoringRuntimeV3 := false
 				claudeChecker := run.Kind == "cross_check" && run.Harness == harnessClaude
 				for _, worker := range workers {
 					if worker.Status == "online" && store.WorkerAcceptsNewIntake(store.Worker{
@@ -1683,12 +1933,21 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 						DrainingSince:     worker.DrainingSince,
 						MaintenanceFenced: worker.MaintenanceFenced,
 						MaintenancePhase:  worker.MaintenancePhase,
+						HibernationState:  worker.HibernationState,
 					}) && !worker.Ephemeral && !worker.IsolatedLane &&
 						slices.Contains(worker.ProtocolCapabilities, capability.CrossCheckV1) &&
 						slices.Contains(worker.ProtocolCapabilities, requiredProtocol) &&
 						(!r.CrossCheckPinRequired || slices.Contains(worker.ProtocolCapabilities, capability.CrossCheckPinsV1)) &&
 						(!r.CodexCustomRoot || slices.Contains(worker.ProtocolCapabilities, capability.CodexCustomModelV1)) &&
-						(run.Harness != harnessCodex || (slices.Contains(worker.ProtocolCapabilities, capability.CodexHarnessV1) && slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV2))) {
+						(!r.PhaseModelsRequired || slices.Contains(worker.ProtocolCapabilities, phaseModelsCapability(Harness(r.Harness)))) &&
+						((run.Harness != harnessCodex && !run.CodexMaterialRevision.Valid && !run.CodexSecretID.Valid) || (slices.Contains(worker.ProtocolCapabilities, capability.CodexHarnessV1) && slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV2))) {
+						requiresRuntime := run.Harness == harnessCodex || run.CodexMaterialRevision.Valid || run.CodexSecretID.Valid
+						if requiresRuntime && !slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV3) {
+							if !claudeChecker || slices.Contains(worker.ProtocolCapabilities, capability.CrossCheckCodexLeadV1) {
+								capableIgnoringRuntimeV3 = true
+							}
+							continue
+						}
 						capableIgnoringCodexLead = true
 						if !claudeChecker || slices.Contains(worker.ProtocolCapabilities, capability.CrossCheckCodexLeadV1) {
 							capable = true
@@ -1697,6 +1956,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 					}
 				}
 				if !capable {
+					if capableIgnoringRuntimeV3 {
+						return reasonNoCurrentCodexRuntime
+					}
 					if capableIgnoringCodexLead {
 						return reasonNoCrossCheckCodexLeadCapableWorker
 					}
@@ -1785,7 +2047,13 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				}
 			}
 		}
-		if claimable, cerr := s.q.CountOnlineWorkersClaimableForRun(ctx, store.CountOnlineWorkersClaimableForRunParams{
+		// PRD #4212: the live lease, read once for this count (this block is per run, not a loop). A
+		// failed read skips the count, as a failed count below does: the reason falls through to the
+		// generic ones.
+		lease, lerr := s.currentEphemeralLease(ctx)
+		if lerr != nil {
+			slog.Error("health: ephemeral lease for released-worker reason", "run_id", r.ID, "error", lerr)
+		} else if claimable, cerr := s.q.CountOnlineWorkersClaimableForRun(ctx, store.CountOnlineWorkersClaimableForRunParams{
 			RunID:                    r.ID,
 			CodexCuratedModels:       codexCuratedModelsSlice(),
 			AffinityCutoff:           pgconv.Time(now.Add(-s.p.WorkerAffinityCeiling)),
@@ -1796,7 +2064,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			DockerRepoAllowlist:      allowlist,
 			WorkerDockerEnabled:      s.effectiveDockerTier,
 			CapabilityAware:          capAware,
-			EphemeralLease:           LeaseInterval(s.ephemeralLease),
+			EphemeralLease:           LeaseInterval(lease),
 		}); cerr != nil {
 			slog.Error("health: count workers claimable for run", "run_id", r.ID, "error", cerr)
 		} else if claimable.Claimable == 0 {
@@ -1845,6 +2113,11 @@ func (s *Service) youngQueuedTarget(ctx context.Context, now time.Time, r store.
 	// Profile-specific placement reasons are not early health flags.
 	if r.EgressProfileID.Valid {
 		return healthOK, ""
+	}
+	// Issue #4476: a provenance-held Codex run is never claimable by another worker, so it carries
+	// the held reason from the first tick instead of waiting out the young-run grace.
+	if r.CodexProvenanceHeld {
+		return healthWaitingWorker, codexProvenanceHoldReason(r.CodexProvenanceWorkerName, r.CodexProvenanceRestartRequired)
 	}
 	_, stalePinned := s.staleRequeuePin(now, r)
 	_, ownerHeld := s.ownerHold(now, r)
@@ -2239,6 +2512,101 @@ func isStaleRequeuePinReason(reason string) bool {
 			strings.HasSuffix(reason, " to finish draining or maintenance"+heldRepoAgentSourceGapSuffix))
 }
 
+const (
+	codexProvenanceHoldPrefix      = "held for worker "
+	codexProvenanceHoldSuffix      = ": wait for it or cancel the run; only the worker that last ran this Codex run may resume it"
+	codexProvenanceRestartSuffix   = ": restart it or cancel the run; its previous process was released; only the worker that last ran this Codex run may resume it"
+	codexProvenanceUnavailableText = "held: predecessor provenance unavailable; cancel the run; no worker may resume this Codex run"
+)
+
+// codexProvenanceHoldReason renders the waiting reason for a Codex run ClaimRun refuses to offer
+// to any other worker (issue #4476). name is the recorded provenance worker, never runs.worker_id;
+// "" means the provenance is missing or stale, so no worker may resume the run. The text is a pure
+// function of the recorded name and restart fence, so unchanged state has stable text.
+func codexProvenanceHoldReason(name string, restart bool) string {
+	if name == "" {
+		return codexProvenanceUnavailableText
+	}
+	if restart {
+		return codexProvenanceHoldPrefix + name + codexProvenanceRestartSuffix
+	}
+	return codexProvenanceHoldPrefix + name + codexProvenanceHoldSuffix
+}
+
+// quietCodexHold reports a provenance hold naming its recorded worker while the stale-requeue or
+// draining/maintenance window would also hold the run (a routine roll or a short stale return):
+// expected waiting, so not nudged. The unavailable-provenance reason never resolves on its own and
+// is never quiet. When the window ends, detectRunHealth nudges the episode once (quietHoldEnded).
+// Issue #4507: while the owner hold is in force the detector also persists the episode marker
+// (health_owner_hold_active) so the nudge waits for the ceiling even after the hold clears.
+func (s *Service) quietCodexHold(now time.Time, r store.ListActiveRunsForHealthRow, reason string) bool {
+	if !isCodexProvenanceHoldReason(reason) || reason == codexProvenanceUnavailableText {
+		return false
+	}
+	_, pinned := s.staleRequeuePin(now, r)
+	_, ownerHeld := s.ownerHold(now, r)
+	return pinned || ownerHeld
+}
+
+// quietWindowCoveredEpisode reports whether a window could have covered this episode by time: the
+// owner-hold end (updated_at + WorkerAffinityCeiling, see ownerHold) or the stale-requeue pin end
+// (min of status_since + WorkerStaleRequeueGrace and that ceiling, see staleRequeuePin) is after
+// health_since. The pinnable flags are deliberately ignored: they can drop mid-window (worker row
+// replaced, drain ended, origin-owner pins flipped) and the run would then stay silent forever.
+// The pin end never exceeds the ceiling end, so the ceiling end alone decides. A recent updated_at
+// therefore still nudges once at the time-window end (accepted).
+func (s *Service) quietWindowCoveredEpisode(r store.ListActiveRunsForHealthRow) bool {
+	if !r.HealthSince.Valid || !r.UpdatedAt.Valid {
+		return false
+	}
+	return r.UpdatedAt.Time.Add(s.p.WorkerAffinityCeiling).After(r.HealthSince.Time)
+}
+
+// quietWindowEnded reports whether the window that could have quieted the episode is over. With a
+// owner-hold flag still set (and quietCodexHold already false), the window ended by its own clock
+// (the ceiling end), so it is over. Issue #4507: when the detector observed and committed an owner
+// hold in this episode (HealthOwnerHoldActive), the window runs to the ceiling end even if the
+// stale grace expired earlier; only holds so recorded are remembered, so one that began and cleared
+// between two ticks, or whose marker write failed, falls back to the pre-#4507 timing below: the
+// stale-grace end when the stale pin covered the episode, otherwise the affinity ceiling. A
+// stale-only episode still ends at grace expiry. A stale-requeue flag proves nothing alone (it
+// outlives the grace): the pin end (min of status_since + grace and the ceiling end) must be after
+// health_since and passed. Otherwise the run waits for the affinity ceiling end (updated_at +
+// WorkerAffinityCeiling), the latest instant any window can run to. It is only meaningful together
+// with quietWindowCoveredEpisode.
+func (s *Service) quietWindowEnded(now time.Time, r store.ListActiveRunsForHealthRow) bool {
+	if r.OwnerHoldPinnable {
+		return true
+	}
+	if !r.UpdatedAt.Valid {
+		return false
+	}
+	ceilingEnd := r.UpdatedAt.Time.Add(s.p.WorkerAffinityCeiling)
+	if r.HealthOwnerHoldActive {
+		return !now.Before(ceilingEnd)
+	}
+	// stale_requeue_pinnable has no time component in SQL and stays true long after the grace, so the
+	// flag alone proves nothing: the pin end must lie after health_since (it covered the episode)
+	// and have passed.
+	if s.p.WorkerStaleRequeueGrace > 0 && r.StaleRequeuePinnable && r.StatusSince.Valid && r.HealthSince.Valid {
+		pinEnd := r.StatusSince.Time.Add(s.p.WorkerStaleRequeueGrace)
+		if ceilingEnd.Before(pinEnd) {
+			pinEnd = ceilingEnd
+		}
+		if pinEnd.After(r.HealthSince.Time) && !now.Before(pinEnd) {
+			return true
+		}
+	}
+	return !now.Before(ceilingEnd)
+}
+
+// isCodexProvenanceHoldReason matches the wait, restart and unavailable texts.
+func isCodexProvenanceHoldReason(reason string) bool {
+	return reason == codexProvenanceUnavailableText ||
+		(strings.HasPrefix(reason, codexProvenanceHoldPrefix) &&
+			(strings.HasSuffix(reason, codexProvenanceHoldSuffix) || strings.HasSuffix(reason, codexProvenanceRestartSuffix)))
+}
+
 func isCodeCrossCheckWaitingReason(reason string) bool {
 	return strings.HasPrefix(reason, "waiting until ") && strings.HasSuffix(reason, reasonCodeCrossCheckWaitingSuffix)
 }
@@ -2252,6 +2620,10 @@ func healthSince(now time.Time, target string, r store.ListActiveRunsForHealthRo
 	switch {
 	case target == healthOK:
 		return pgtype.Timestamptz{}
+	case target == healthPublicationWithheld:
+		// The clamped worker-reported since, so the pill ages from when publication was first
+		// withheld rather than from the detector's first tick.
+		return r.PublicationWithheldSince
 	case r.Health == target:
 		return r.HealthSince
 	default:

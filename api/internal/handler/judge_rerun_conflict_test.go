@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -35,6 +37,27 @@ type rerunStore struct {
 	// judgeRunsOn is the owner's users.judge_runs_on (PRD #3257) that RerunJudge reads to
 	// resolve the judge harness; the zero value is "same as the run".
 	judgeRunsOn pgtype.Text
+
+	// judgePolicy is the owner's judge lane policy (PRD #4322 M1a) that the create decision reads;
+	// the zero value is the default pin policy with no source.
+	judgePolicy       store.GetUserJudgeLanePolicyRow
+	judgePolicyErr    error
+	judgePolicyOwners []uuid.UUID
+	ciphertextReads   int
+	// noToken makes the default Anthropic token row absent (the 422 for a missing token).
+	noToken bool
+}
+
+func (s *rerunStore) GetUserJudgeLanePolicy(_ context.Context, owner uuid.UUID) (store.GetUserJudgeLanePolicyRow, error) {
+	s.judgePolicyOwners = append(s.judgePolicyOwners, owner)
+	if owner != s.ownerID {
+		return store.GetUserJudgeLanePolicyRow{}, errors.New("unexpected judge policy owner")
+	}
+	p := s.judgePolicy
+	if p.JudgeAnthropicBindMode == "" {
+		p.JudgeAnthropicBindMode = workersvc.BindModeDefault
+	}
+	return p, s.judgePolicyErr
 }
 
 func (s *rerunStore) GetUserByID(_ context.Context, id uuid.UUID) (store.User, error) {
@@ -42,6 +65,10 @@ func (s *rerunStore) GetUserByID(_ context.Context, id uuid.UUID) (store.User, e
 }
 
 func (s *rerunStore) GetUserSecretCiphertext(_ context.Context, _ store.GetUserSecretCiphertextParams) (store.GetUserSecretCiphertextRow, error) {
+	s.ciphertextReads++
+	if s.noToken {
+		return store.GetUserSecretCiphertextRow{}, pgx.ErrNoRows
+	}
 	// The owner has a token to spend, so the gate above the enqueue passes and the 409
 	// under test is reached rather than the 422 for a missing token.
 	return store.GetUserSecretCiphertextRow{Ciphertext: []byte{0x1}}, nil

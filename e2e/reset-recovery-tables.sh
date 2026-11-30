@@ -3,7 +3,7 @@
 # THROWAWAY test database. HARNESS ISOLATION ONLY.
 #
 # WHY THIS EXISTS. The store-it suite (e2e/run-store-it.sh) runs every *LiveDB test in
-# seven packages against ONE shared throwaway Postgres (`-p 1`), and — as run-store-it.sh
+# thirteen packages against ONE shared throwaway Postgres (`-p 1`), and — as run-store-it.sh
 # itself documents for `workers` — nothing truncates a table between package binaries, so
 # rows one package's test seeds outlive it. The recovery tables (recovery_custody_holds,
 # recovery_captures, recovery_capture_chunks, custody_episode_notices) are seeded by the
@@ -35,7 +35,7 @@
 # Usage:
 #   UZI_TEST_DATABASE_URL=postgres://uzi:PASS@127.0.0.1:PORT/uzi?sslmode=disable e2e/reset-recovery-tables.sh
 #   e2e/reset-recovery-tables.sh --dsn 'postgres://uzi:PASS@127.0.0.1:PORT/uzi?sslmode=disable'
-# Delivery: a host `psql` if present, else a throwaway postgres:17 container on the host
+# Delivery: a host `psql` if present, else a throwaway PostgreSQL container on the host
 # network (Linux/CI, where the throwaway DB is published on host loopback), matching
 # run-store-it.sh's image knob UZI_STORE_IT_PG_IMAGE.
 set -euo pipefail
@@ -76,7 +76,7 @@ case "$DSN" in
     exit 3 ;;
 esac
 
-PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:17}"
+PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18.7}"
 
 # run_psql — read the SQL script from stdin. Host psql if available, else a throwaway
 # postgres container sharing the host network so the loopback DSN resolves.

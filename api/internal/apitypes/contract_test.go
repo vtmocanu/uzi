@@ -74,6 +74,12 @@ func contractCases() []contractCase {
 		newContractCase[RunDTO]("run"),
 		newContractCase[RunListItemDTO]("run_list_item"),
 		newContractCase[RunSummaryItemDTO]("run_summary_item"),
+		// Issue #4198: the admin run debug listing envelope; its runs slice is non-omitempty
+		// (the zero.json carries a null the handler normalizes to []).
+		newContractCase[AdminRunsDebugDTO]("admin_runs_debug"),
+		// Issue #4198: the run inputs envelope (GET /api/runs/{id}/inputs); inputs is
+		// non-omitempty (zero.json carries a null the handler normalizes to []).
+		newContractCase[RunInputsEnvelopeDTO]("run_inputs_envelope"),
 		newContractCase[CrossCheckHistoryDTO]("cross_check_history"),
 		newContractCase[CrossCheckHistoryAvailabilityDTO]("cross_check_history_availability"),
 		// M2 — the rest of the apitypes hot set.
@@ -101,6 +107,9 @@ func contractCases() []contractCase {
 		newContractCase[AdminUsageDTO]("admin_usage"),
 		newContractCase[RunOutcomesDTO]("run_outcomes"),
 		newContractCase[UserSettingsDTO]("user_settings"),
+		newContractCase[ProviderDTO]("provider"),
+		newContractCase[AdminSharedProviderDTO]("admin_shared_provider"),
+		newContractCase[AdminSharedProviderListDTO]("admin_shared_provider_list"),
 		// PRD #3254 M2: the effective-settings view. The model and effort cells embed the shared
 		// settings cells, so the full fixtures carry the embedded fields inline (like
 		// RunListItemDTO). The start-preview body is a request too: its full.json round-trips
@@ -248,6 +257,39 @@ func contractCases() []contractCase {
 		newContractCase[ResetLinkPreviewRequest]("reset_link_preview_request"),
 		newContractCase[ResetLinkPreviewDTO]("reset_link_preview"),
 		newContractCase[ResetLinkRedeemRequest]("reset_link_redeem_request"),
+		// Issue #4334: the admin repo-activity envelope; repos is non-omitempty (the
+		// zero.json carries a null the handler normalizes to []) and last_run_at is
+		// present-as-null.
+		newContractCase[AdminRepoActivityDTO]("admin_repo_activity"),
+		// Issue #4518: the admin worker-sizes envelope; sizes, advisories, refusals and
+		// refusal_totals are non-omitempty (the zero.json carries nulls the handler
+		// normalizes to []/{}).
+		newContractCase[AdminWorkerSizesDTO]("admin_worker_sizes"),
+		// Issue #4684: the scoped usage analytics responses. The options lists, the envelope
+		// buckets/rolling and every Spend panel slice are non-omitempty (the zero.json carries
+		// nulls the handler normalizes to []); users/users_reason and history_start are
+		// present-as-null by design.
+		newContractCase[AnalyticsOptionsDTO]("analytics_options"),
+		newContractCase[AnalyticsSpendDTO]("analytics_spend"),
+		// Issue #4771: the stored all-time Spend response, the Spend body plus a snapshot member.
+		newContractCase[AnalyticsSpendSnapshotDTO]("analytics_spend_snapshot"),
+		// Issue #4685: the Reliability response. Its envelope and panel slices are non-omitempty
+		// (the zero.json carries nulls the handler normalizes to []); reason and latest_failure
+		// are present-as-null by design and totals.previous is omitempty.
+		newContractCase[AnalyticsReliabilityDTO]("analytics_reliability"),
+		// Issue #4731: the Capacity response; every slice is non-omitempty and the nullable
+		// measures are present-as-null.
+		newContractCase[AnalyticsCapacityDTO]("analytics_capacity"),
+		// Issue #4730: the Quality response. Every array (envelope buckets/rolling, the
+		// per-measure buckets, kinds, limitations) is non-omitempty (the zero.json carries
+		// nulls the handler normalizes to []); history_start, the section reasons, the
+		// coverage and not_tracked numbers and the effective repo/harness are present-as-null.
+		newContractCase[AnalyticsQualityDTO]("analytics_quality"),
+		// Issue #4729: the scoped run Flow response. Every slice (envelope, waiting states,
+		// bucket cells, histogram, limitations, filters.kinds) is non-omitempty (the zero.json
+		// carries nulls the handler normalizes to []); the nullable percentiles, filters.repo,
+		// filters.harness and the not_applicable reasons are present-as-null by design.
+		newContractCase[AnalyticsFlowDTO]("analytics_flow"),
 	}
 }
 

@@ -247,14 +247,13 @@ A few things are specific to Codex:
   account live as long as another enabled login points at it: its meter
   keeps updating and the disabled row says so. The account goes quiet only
   when every login for it is disabled.
-- **A Codex run keeps the login it started with.** A Codex run that was
-  created with a login you later disable waits, showing **waiting:
-  credential disabled**, and resumes when you enable that login again. It
-  is never moved to another login or to Claude, and Codex runs have no
-  per-run token switch.
+- **Disabling does not select a replacement.** A Codex run bound to a login
+  you later disable waits, showing **waiting: credential disabled**, and
+  resumes when you enable that login again. Eligible live runs also have an
+  explicit owner switch; see [Switching a live run](#switching-a-live-run).
 - **An account reset fails queued Codex runs created before it.** An
   admin-issued [account reset](auth-design.md) deletes your Codex logins. A
-  Codex run created before the reset keeps its fixed login, which is now
+  Codex run created before the reset keeps its committed binding, whose login is now
   gone, so its next claim fails with "the bound Codex login is unavailable
   after your account reset; start a new run". A Codex run already executing
   when the reset lands is not stopped: it may finish on the credential its
@@ -269,6 +268,97 @@ A few things are specific to Codex:
   for a new paste (the **Credential action required** state above) if that
   fails. How long an unused login stays valid at OpenAI is outside uzi's
   control.
+
+## Switching a live run
+
+On an eligible live Codex run, the owner can choose an enabled, owner-owned
+**Codex subscription** or **OpenAI API key** in the web credential picker,
+or use its label from `uzi token list`:
+
+```sh
+uzi run set-token <run-id> <label>
+```
+
+This is an explicit choice: Codex does not accept `--auto`, `--default` or
+`--inherit` here, and does not use Anthropic pool or worker-binding rules.
+The server accepts `running` and worker-held `awaiting_approval`,
+`awaiting_input` or `awaiting_followup`, then applies at the next safe
+boundary. A claimed run returns 409. Queued runs and every park return 422,
+including worker-held `limit_wait` and `recovery_wait`. Lane eligibility
+is decided by the server. An unresolved policy episode rejects both request
+and apply; changing credentials cannot consent to a policy continuation.
+A busy refresh lease or refresh intent refuses the switch; retry as directed.
+
+A successful switch keeps the worker, claim generation and worktree, without
+an attempt, custody or reclaim transition. The new credential gets fresh
+worker-owned authority and a fresh `CODEX_HOME`; only session data is copied,
+not `auth.json`. The worker attempts the saved session ID. Only a confirmed
+provider refusal permits a fresh thread in the same directory, with
+`resume_lineage_break` / `credential_switch_resume_refused`; preservation
+requirements still hold and can refuse the fresh thread.
+
+If persistence fails before teardown, the old credential may continue only
+after an exact-operation acknowledgement confirms non-application and the worker
+proves it still owns the run. Unproven teardown keeps
+the work and custody under `credential_switch_settling`, then
+`credential_switch_unsettled`. An uncertain apply uses a plain owner pause
+with a `credential_switch_uncertain` feed message. Neither old nor new
+credential executes until the uncertainty is resolved. No release/reclaim
+fallback is added.
+
+### When a Codex run hits its weekly limit
+
+Codex runs are **account-bound** for automatic selection: a run keeps the account it was created with, and a parked run does not move to another pooled account. A run parked on the 7-day window (or paused by the weekly reserve) therefore shows the reason `account_bound`, plus a fix list. Pooling another account (`uzi token pool --on --kind codex -- <label>`) or `uzi settings codex-mode auto` affects **future** runs only. For a live run, `uzi run set-token <run> -- <label>` applies only where the switch above does; queued and parked runs refuse it, so those fixes are not offered for a parked run. See [Why the run did not move to another token](run-limit-wait.md#why-the-run-did-not-move-to-another-token).
+
+### Recovery and acceptance limits
+
+Normal recovery after actual worker loss can create a new claim and checkout.
+It uses the database-committed Codex binding, a new capability and epoch ordinal
+0, rather than resolving the Anthropic selection ladder. The candidate saved
+session ID comes from `claim.session_id`; path, rollout and provider checks
+still decide whether it can resume. A fresh working directory has an explicit
+lineage break. Missing session IDs now produce an explicit notice on retained
+recovery. Preservation refuses a fresh directory or missing conversation
+instead of silently starting over.
+
+Crash recovery gives two separate guarantees. The server fences stale uzi
+operations: a fresh claim increments the generation, remints the capability and
+records the baseline, and stale applies and capabilities are refused. That does
+not prove the old processes stopped. On the worker, same-worker retained
+recovery runs the predecessor quiescence proof before the run starts. The
+design property is that until it passes, the delivered Codex material (old or
+new) is not used for login, provider start, refresh or release. The evidence is
+narrower: same-worker retained recovery for an OpenAI API key switched to a
+subscription, with release and refresh controlled before the proof; request
+bodies, launches and requests are asserted only, and other credential
+directions are uncredited. If the proof finds survivors or cannot be
+verified, the run ends `failed` with the `quiescence_failed` blocker
+(`worker_residue_blocked`) and keeps its clone and custody. That is a terminal
+failure, not an owner pause.
+
+If the predecessor's host is unreachable, uzi cannot prove it stopped, and
+neither a different credential nor revoking the old uzi capability stops a
+provider credential that predecessor already holds. This case is an
+owner-recorded limitation, unvalidated and uncredited. The owner's stated
+requirement is that the new credential is never used while the predecessor is
+unproven. The [claim-provenance restriction](#a-codex-run-held-for-its-last-worker)
+now refuses a fresh Codex claim on another worker, even after affinity expiry
+or deletion of the previous worker. Missing or stale provenance also refuses a
+fresh claim. This is not proof that the old process stopped: a replacement under
+the same worker id can still claim while its predecessor incarnation runs, and
+the local quiescence proof cannot see the other pod. That same-worker
+new-incarnation gap remains unvalidated and uncredited. Claude cross-worker
+reclaim and the predecessor's forge PAT remain outside this restriction
+([ADR-4476](../adr/4476-codex-claim-provenance.md#residuals-claude-runs-and-the-forge-pat)).
+The unreachable host may still hold the old credential, and the new one too if
+the switch had already applied there.
+
+If a worker host is lost, revoke or rotate every credential delivered to that host at the provider (OpenAI): the old one, and the new one if the switch had already applied there. For an API key, rotate the key; for a ChatGPT subscription login, sign out of or revoke its sessions. Removing a credential in uzi, or switching away from it, does not stop a copy an unreachable host already holds.
+
+This is not a universal crash-resume or storage-durability guarantee.
+Cross-account provider acceptance is **unproven**: evidence uses fakes, and
+owner acceptance with two real accounts remains pending and non-closing.
+See [ADR-4201](../adr/4201-in-place-credential-switch.md#codex-live-owner-switch-2026-11-15).
 
 ## Letting uzi pick the account
 
@@ -389,14 +479,40 @@ and uzi never falls back to your default login:
 Accounts that are merely at capacity are not "unusable": a run is still created
 on the one releasing soonest (`pool_exhausted`) and waits as any run does.
 
+### A Codex run held for its last worker
+
+Once a Codex run has been claimed, only the worker that last ran it may claim it
+again. Another worker, including a new ephemeral one, is never offered the run,
+even after the stale-requeue grace or the affinity ceiling would have released a
+Claude run. A run that was never claimed is unaffected.
+
+When a run is held, its health reason says so:
+
+- "held for worker NAME: wait for it or cancel the run; only the worker that last
+  ran this Codex run may resume it". Wait for that worker to come back (for
+  example after a restart or a drain), or cancel the run with `uzi run cancel <id>`.
+- "held for worker <name>: restart it or cancel the run; its previous process was
+  released; only the worker that last ran this Codex run may resume it". Restart
+  the recorded worker process so it registers with a new nonce, or cancel the
+  run. Waiting for the same released process does not make it claimable.
+- "held: predecessor provenance unavailable; cancel the run; no worker may resume
+  this Codex run". No worker can resume it. This is the state of any Codex run at
+  generation 1 or later when this rule was deployed (including a paused or parked
+  one), or that was claimed while an older api was serving claims. Cancel it with `uzi run cancel <id>`.
+
+A run that its own worker is still running in its current flight keeps going; the
+hold applies at the next fresh claim. See [admin health](admin-health.md) for the
+reasons and their alarm effect and [run recovery](run-recovery.md) for the upgrade
+and rollback behaviour.
+
 ### What does not change
 
-- **A run never switches account after creation.** A resume, a usage-limit park
-  or a restart keeps the account it was created on, and the
+- **Auto-selection does not switch an existing run.** A resume, a usage-limit park
+  or a restart keeps its committed account binding, and the
   [admission wait](rate-limits.md#temporary-account-admission-waits) and
   [reserve](rate-limits.md#weekly-usage-reserve) apply to that account. A
   [disabled](#disabling-a-credential) login still makes its runs wait.
-- **Per-run token choices are unchanged.** Codex runs still have no per-run
-  token switch.
+- **Live switches require an explicit owner choice.** They do not use the pool;
+  see [Switching a live run](#switching-a-live-run).
 - **Out of scope:** pooling OpenAI API keys, and Codex chat. Neither is chosen
   by this mode.

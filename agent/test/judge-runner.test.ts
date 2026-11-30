@@ -193,6 +193,23 @@ function replyingQueryFnWithUsage(text: string): SdkQueryFn {
 }
 
 describe("JudgeRunner", () => {
+  for (const capability of [undefined, null, 42, {}, ""]) {
+    it(`malformed subscription capability ${JSON.stringify(capability)} lands deterministic fallback`, async () => {
+      const { client, calls } = fakeClient(emptyTrace);
+      let modelCalls = 0;
+      const queryFn: SdkQueryFn = (() => { modelCalls++; throw new Error("unexpected Claude call"); }) as unknown as SdkQueryFn;
+      const codexAdviceHarnessFactory = (async () => { modelCalls++; throw new Error("unexpected Codex call"); }) as never;
+      const runner = new JudgeRunner(client, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn, codexAdviceHarnessFactory });
+      await runner.execute(judgeClaim({ secrets: { forge_pat: "", anthropic_oauth_token: "claude-fallback-forbidden",
+        codex: { auth_mode: "subscription", access_token: "fixture-access", capability,
+          generation: 3, chatgpt_account_id: "fixture-account", chatgpt_plan_type: null } } as never }));
+      assert.equal(modelCalls, 0);
+      assert.equal(calls.review?.review.status, "failed");
+      assert.equal(calls.review?.review.recommendations[0]?.target, "jq");
+      assert.equal(calls.states.at(-1)?.body.status, "completed");
+    });
+  }
+
   for (const failure of ["transient", "stale"] as const) {
     it(`Judge usage post failure: ${failure}`, async () => {
       const { client, calls } = fakeClient(emptyTrace);
@@ -685,10 +702,10 @@ describe("JudgeRunner", () => {
   // PRD #1551 (M2, D5): the Codex JUDGE path is unchanged — it still passes only the claim's
   // (trimmed) judge_model. With judge_model UNSET the advice request carries an empty model,
   // which renderCodexAdvice drops and codex-advice-harness resolves to the provider default
-  // (gpt-6.1-sol) via `rendered.model ?? provider.model`. The judge NEVER adopts the review
+  // (gpt-6.2-sol) via `rendered.model ?? provider.model`. The judge NEVER adopts the review
   // model or a worker default. Discriminating: were the judge to inject gpt-6-sol/a lane model,
   // req.model would not be empty.
-  it("a Codex judge with judge_model unset passes an empty model (→ provider gpt-6.1-sol fallback) (PRD #1551)", async () => {
+  it("a Codex judge with judge_model unset passes an empty model (→ provider gpt-6.2-sol fallback) (PRD #1551)", async () => {
     const { client } = fakeClient(emptyTrace);
     let reqModel: string | undefined = "UNSET";
     const codexModelJson = JSON.stringify({ verdict: "ok", summary: "codex advice", recommendations: [] });

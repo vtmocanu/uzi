@@ -1,0 +1,88 @@
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Answer uzi",
+    "emoji": false
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Scope\nShould retries also apply to system hooks, or only project webhooks?",
+        "emoji": false
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "q0_choice",
+      "label": {
+        "type": "plain_text",
+        "text": "Pick one",
+        "emoji": false
+      },
+      "element": {
+        "type": "radio_buttons",
+        "action_id": "answer_choice",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Project webhooks only",
+              "emoji": false
+            },
+            "value": "0",
+            "description": {
+              "type": "plain_text",
+              "text": "keep it small",
+              "emoji": false
+            }
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Both",
+              "emoji": false
+            },
+            "value": "1"
+          }
+        ]
+      },
+      "optional": true
+    },
+    {
+      "type": "input",
+      "block_id": "q0_text",
+      "label": {
+        "type": "plain_text",
+        "text": "Details (optional)",
+        "emoji": false
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "answer_text",
+        "multiline": true,
+        "max_length": 2000
+      },
+      "hint": {
+        "type": "plain_text",
+        "text": "Sent to the run as your answer. Max 2000 characters.",
+        "emoji": false
+      },
+      "optional": true
+    }
+  ],
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": false
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send answer",
+    "emoji": false
+  },
+  "private_metadata": "{\"v\":1}",
+  "callback_id": "uzi_answer"
+}

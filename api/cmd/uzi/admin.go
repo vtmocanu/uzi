@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -48,15 +49,64 @@ func newAdminCmd(env Env, gf *globalFlags) *cobra.Command {
 		},
 	}
 
+	var runsAll bool
+	var runsUser, runsSince, runsStatus string
 	runs := &cobra.Command{
 		Use:   "runs",
-		Short: "List active runs across the factory (newest 500)",
-		Long:  "List the newest 500 non-terminal runs across all users, excluding chat, judge, and cross-check runs.",
-		Args:  cobra.NoArgs,
+		Short: "List active runs across the factory (newest 500), or every run with --all",
+		Long: "List the newest 500 non-terminal runs across all users, excluding chat, judge, and cross-check runs.\n\n" +
+			"--all lists runs of every status instead (admin run debug, read-only, audited), newest first, " +
+			"capped at 500: narrow with --user <uuid|email> (one owner), --since <RFC3339> (created at or after) " +
+			"and --status <a,b> (comma-separated run statuses, e.g. failed,cancelled). " +
+			"It needs the server flag UZI_ADMIN_RUN_DEBUG and an admin_ro (uza_) token. --json then emits " +
+			"the {runs, truncated} envelope.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Flag presence, not value, decides: an explicitly empty --user, --since or --status
+			// (e.g. an unset shell variable) is a usage error, never a silent widening.
+			userSet, sinceSet, statusSet := cmd.Flags().Changed("user"), cmd.Flags().Changed("since"), cmd.Flags().Changed("status")
+			var statuses []string
+			userEmail := ""
+			if !runsAll {
+				if userSet || sinceSet || statusSet {
+					return uzicli.Exitf(uzicli.ExitUsage, "--user, --since and --status need --all")
+				}
+			} else {
+				if statusSet {
+					var err error
+					if statuses, err = parseAdminRunsStatuses(runsStatus); err != nil {
+						return err
+					}
+				}
+				if userSet {
+					switch id, err := uuid.Parse(runsUser); {
+					case err == nil:
+						runsUser = id.String()
+					case strings.Contains(runsUser, "@"):
+						userEmail, runsUser = runsUser, ""
+					default:
+						return uzicli.Exitf(uzicli.ExitUsage, "invalid --user %q: a user UUID or email is required", cellText(runsUser))
+					}
+				}
+				if sinceSet {
+					if _, err := time.Parse(time.RFC3339, runsSince); err != nil {
+						return uzicli.Exitf(uzicli.ExitUsage, "invalid --since %q: an RFC3339 time such as 2026-01-02T15:04:05Z is required", cellText(runsSince))
+					}
+				}
+			}
 			c, err := env.client(gf)
 			if err != nil {
 				return err
+			}
+			if runsAll {
+				if userEmail != "" {
+					id, err := resolveAdminUserEmail(cmd, env, c, userEmail)
+					if err != nil {
+						return err
+					}
+					runsUser = id
+				}
+				return runAdminRunsAll(cmd, env, gf, c, runsUser, runsSince, statuses)
 			}
 			rs, err := c.AdminListRuns(cmd.Context())
 			if err != nil {
@@ -66,13 +116,13 @@ func newAdminCmd(env Env, gf *globalFlags) *cobra.Command {
 			if p.Format == uzicli.FormatJSON {
 				return p.JSON(rs)
 			}
-			rows := make([][]string, 0, len(rs))
-			for _, r := range rs {
-				rows = append(rows, []string{r.ID, strOr(r.OwnerEmail, "-"), r.Kind, r.TriggerSource, runStatusCell(r), runTitle(r.RunDTO)})
-			}
-			return p.Table([]string{"ID", "OWNER", "KIND", "TRIGGER", "STATUS", "TITLE"}, rows)
+			return renderAdminRunRows(p, rs)
 		},
 	}
+	runs.Flags().BoolVar(&runsAll, "all", false, "list runs of every status (admin run debug; needs UZI_ADMIN_RUN_DEBUG on the server)")
+	runs.Flags().StringVar(&runsUser, "user", "", "with --all: only this owner's runs (user UUID or email)")
+	runs.Flags().StringVar(&runsSince, "since", "", "with --all: only runs created at or after this RFC3339 time")
+	runs.Flags().StringVar(&runsStatus, "status", "", "with --all: only runs in these statuses (comma-separated, e.g. failed,cancelled)")
 
 	workers := &cobra.Command{
 		Use:   "workers",
@@ -162,6 +212,7 @@ func newAdminCmd(env Env, gf *globalFlags) *cobra.Command {
 			for _, w := range ws {
 				printWorkerManualDetail(p, w.WorkerDTO)
 				printWorkerDrainDetail(p, w.WorkerDTO)
+				printWorkerHibernationDetail(p, w.WorkerDTO)
 			}
 			return nil
 		},
@@ -199,7 +250,10 @@ func newAdminCmd(env Env, gf *globalFlags) *cobra.Command {
 	usage := &cobra.Command{
 		Use:   "usage",
 		Short: "Show token/cost usage across the factory",
-		Args:  cobra.NoArgs,
+		Long: "RUNS counts primary work runs (issue, task, prompt, job, self_improve) with recorded usage. " +
+			"Finished, failed and fail rate count every terminal run except chat (helper runs included), including runs with no recorded usage. " +
+			"Tokens and cost also include helper runs (judge, cross_check, mr_rework, ci_fix); chat is excluded.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if usageWindow != "lifetime" && usageWindow != "last_7_days" {
 				return uzicli.Exitf(uzicli.ExitUsage, "invalid --window %q: choose lifetime or last_7_days", usageWindow)
@@ -455,7 +509,7 @@ func newAdminCmd(env Env, gf *globalFlags) *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(users, runs, workers, health, usage, rateLimits, cliTokens, products, guardrailImpact, blockedRepos, newAdminAgentSourceCmd(env, gf), newAdminReviewCmd(env, gf), newAdminReviewBotsCmd(env, gf), newAdminEgressProfileCmd(env, gf), newAdminMaintenanceCmd(env, gf))
+	cmd.AddCommand(users, runs, workers, health, usage, rateLimits, cliTokens, products, guardrailImpact, blockedRepos, newAdminAgentSourceCmd(env, gf), newAdminReviewCmd(env, gf), newAdminReviewBotsCmd(env, gf), newAdminEgressProfileCmd(env, gf), newAdminProviderCmd(env, gf), newAdminMaintenanceCmd(env, gf), newAdminRunWritersCmd(env, gf))
 	return cmd
 }
 
@@ -1079,4 +1133,92 @@ func tsCell(t *time.Time) string {
 		return "-"
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// renderAdminRunRows prints the admin runs table shared by the active listing and --all.
+func renderAdminRunRows(p *uzicli.Printer, rs []apitypes.RunListItemDTO) error {
+	rows := make([][]string, 0, len(rs))
+	for _, r := range rs {
+		rows = append(rows, []string{r.ID, strOr(r.OwnerEmail, "-"), r.Kind, r.TriggerSource, runStatusCell(r), runTitle(r.RunDTO)})
+	}
+	return p.Table([]string{"ID", "OWNER", "KIND", "TRIGGER", "STATUS", "TITLE"}, rows)
+}
+
+// adminRunsTruncatedNote is the stderr line printed when --all hit the server's row cap.
+const adminRunsTruncatedNote = "note: showing the newest 500 runs; narrow with --user, --since or --status"
+
+// parseAdminRunsStatuses splits a --status value on commas and dedupes it in order. An empty
+// value, an empty element or a status outside apitypes.RunStatuses is a usage error.
+func parseAdminRunsStatuses(v string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range strings.Split(v, ",") {
+		if s == "" {
+			return nil, uzicli.Exitf(uzicli.ExitUsage, "invalid --status %q: expected comma-separated run statuses without empty entries", cellText(v))
+		}
+		if !apitypes.IsRunStatus(s) {
+			return nil, uzicli.Exitf(uzicli.ExitUsage, "invalid --status %q: unknown run status (one of %s)", cellText(s), strings.Join(apitypes.RunStatuses, ", "))
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+// resolveAdminUserEmail maps an email to a user UUID through `admin users`, matching
+// case-insensitively. No match is not-found and several matches are ambiguous; every
+// server-supplied value is rendered through cellText.
+func resolveAdminUserEmail(cmd *cobra.Command, env Env, c uzicli.Client, email string) (string, error) {
+	users, err := c.AdminListUsers(cmd.Context())
+	if err != nil {
+		return "", hintOnForeignReadRefusal(env, err)
+	}
+	var ids []string
+	for _, u := range users {
+		if strings.EqualFold(u.Email, email) {
+			ids = append(ids, u.ID)
+		}
+	}
+	switch len(ids) {
+	case 0:
+		return "", uzicli.Exitf(uzicli.ExitNotFound, "no user with email %q", cellText(email))
+	case 1:
+		id, err := uuid.Parse(ids[0])
+		if err != nil {
+			return "", uzicli.Exitf(uzicli.ExitGeneric, "the server returned an invalid user id %q for %q", cellText(ids[0]), cellText(email))
+		}
+		return id.String(), nil
+	}
+	shown := make([]string, len(ids))
+	for i, id := range ids {
+		shown[i] = cellText(id)
+	}
+	return "", uzicli.Exitf(uzicli.ExitGeneric, "email %q matches %d users (%s); pass --user <uuid>", cellText(email), len(ids), strings.Join(shown, ", "))
+}
+
+// runAdminRunsAll is `uzi admin runs --all`: the admin run debug listing. A refused read (403
+// without the flag or token) keeps the server's message in the returned error and adds the
+// prerequisites hint on stderr.
+func runAdminRunsAll(cmd *cobra.Command, env Env, gf *globalFlags, c uzicli.Client, userID, since string, statuses []string) error {
+	out, err := c.AdminListRunsDebug(cmd.Context(), userID, since, statuses)
+	if err != nil {
+		return hintOnForeignReadRefusal(env, err)
+	}
+	p := env.printer(gf)
+	if out.Runs == nil {
+		out.Runs = []apitypes.RunSummaryItemDTO{}
+	}
+	if out.Truncated {
+		_, _ = fmt.Fprintln(env.Stderr, adminRunsTruncatedNote)
+	}
+	if p.Format == uzicli.FormatJSON {
+		return p.JSON(out)
+	}
+	rs := make([]apitypes.RunListItemDTO, 0, len(out.Runs))
+	for _, s := range out.Runs {
+		rs = append(rs, s.ListItem())
+	}
+	return renderAdminRunRows(p, rs)
 }

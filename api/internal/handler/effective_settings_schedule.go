@@ -139,6 +139,9 @@ func scheduleSaveRefusal(err error) (refusal, bool) {
 		return refusal{Token: refusalCredentialNotFound}, true
 	case errors.Is(err, workersvc.ErrCredentialOverrideLaneNotSwitchable):
 		return refusal{Token: refusalLaneNotSwitchable}, true
+	case errors.Is(err, workersvc.ErrCredentialOverrideProviderSource):
+		// Checked before the Codex arm below, which this sentinel wraps.
+		return refusal{Token: refusalOverrideProviderSource}, true
 	case errors.Is(err, workersvc.ErrCredentialOverrideHarnessUnsupported):
 		return refusal{Token: refusalOverrideUnsupported}, true
 	case errors.Is(err, workersvc.ErrCredentialOverridePinnedNeedsSecret), errors.Is(err, workersvc.ErrCredentialOverrideInvalidMode):
@@ -294,7 +297,11 @@ func scheduleFireRefusal(err error) (refusal, bool) {
 	if reason, ok := schedsvc.SkipReasonForErr(err); ok {
 		switch reason {
 		case schedsvc.SkipCredentialDisabled, schedsvc.SkipNoUsableCredential,
-			schedsvc.SkipCodexOverrideConflict, schedsvc.SkipCodexPoolUnavailable:
+			schedsvc.SkipCodexOverrideConflict, schedsvc.SkipCodexPoolUnavailable,
+			// PRD #4320 M4: the provider-source refusals a fire records, each its own token.
+			schedsvc.SkipProviderSourceUnusable, schedsvc.SkipProviderLaneUnsupported,
+			schedsvc.SkipProviderModelUnmapped, schedsvc.SkipProviderBindingStale,
+			schedsvc.SkipProviderDestinationNotAllowed, schedsvc.SkipCredentialOverrideProviderSource:
 			return refusal{Token: string(reason)}, true
 		}
 		return refusal{}, false
@@ -368,6 +375,7 @@ type scheduleBranch struct {
 	effort     *apitypes.EffectiveEffortCellDTO
 	credential *apitypes.CredentialDTO
 	subagents  *apitypes.EffectiveSubagentsDTO
+	plan       *apitypes.EffectivePlanPhaseDTO
 	refused    refusal
 	// tokenFixed is set for a self_improve claim whose judge binding is not auto: the binding, not a
 	// ranker, decides the token. It follows the bind mode, because an auto binding with an empty pool
@@ -404,7 +412,7 @@ func (h *Handler) scheduleBranch(ctx context.Context, d scheduleDraft, hn worker
 	}
 	b.model = &model
 
-	effort := effortSettingCell(string(hn), lead.UserEffort)
+	effort := leadEffortSettingCell(string(hn), lead)
 	if hn == workersvc.HarnessCodex {
 		effort.CatalogDefault = h.codexCatalogDefaultForModel(ctx, d.userID, lead.Model)
 	}
@@ -426,6 +434,7 @@ func (h *Handler) scheduleBranch(ctx context.Context, d scheduleDraft, hn worker
 	}
 	b.credential = credentialDTO(cred)
 	b.subagents = subagentsDTO(lead.Subagents)
+	b.plan = planPhaseDTO(lead.Plan)
 	return b, nil
 }
 
@@ -452,6 +461,7 @@ func scheduleAlternatives(branches []scheduleBranch) ([]apitypes.ScheduleAlterna
 			alt.Refusal, alt.RefusalDetail = b.refused.ptrs()
 		} else {
 			alt.WorkerModel, alt.WorkerEffort, alt.Credential, alt.Subagents = b.model, b.effort, b.credential, b.subagents
+			alt.PlanPhase = b.plan
 		}
 		alts = append(alts, alt)
 		refusals = append(refusals, b.refused)
@@ -494,6 +504,7 @@ func (h *Handler) buildScheduleSettingsPreview(ctx context.Context, d scheduleDr
 			return dto, nil
 		}
 		dto.WorkerModel, dto.WorkerEffort, dto.Credential, dto.Subagents = b.model, b.effort, b.credential, b.subagents
+		dto.PlanPhase = b.plan
 		// The judge binding fixes the token; an auto binding picks one at the claim instead.
 		if b.tokenFixed {
 			dto.Notes = append(dto.Notes, noteTokenFixed)

@@ -12,6 +12,8 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/issueinput"
+	"github.com/vtmocanu/uzi/api/internal/issuesource"
+	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -39,9 +41,12 @@ type RepoGuard interface {
 // callers (web handler, Slack card) render. Kept local so the return type does not
 // leak forge.Issue across the service boundary.
 type CreatedIssue struct {
-	IID    int64
-	WebURL string
-	Title  string
+	IID int64
+	// IssueKey is the issue tracker key of IID (project short name + "-" + IID) when the
+	// target repo is linked to an issue tracker (PRD #4173 M6); empty otherwise.
+	IssueKey string
+	WebURL   string
+	Title    string
 }
 
 // Composite-op sentinels (PRD #191 M1). The caller (web handler, Slack card) maps
@@ -133,6 +138,12 @@ func (s *Service) ConfirmProposalForUser(ctx context.Context, userID, runID, pro
 		}
 		return CreatedIssue{}, err
 	}
+	// PRD 4173 D13: no issue is created on a never-enabled repo. The claim reverts so the
+	// proposal stays pending; nothing has touched the forge.
+	if err := store.RefuseNeverEnabled(repo.AwaitingFirstEnable, repo.IssueSourceLocked); err != nil {
+		s.revertProposal(ctx, propID)
+		return CreatedIssue{}, err
+	}
 
 	f, err := s.forges.ForgeForConnection(repo.ForgeType, repo.BaseUrl, repo.TokenCiphertext)
 	if err != nil {
@@ -147,12 +158,23 @@ func (s *Service) ConfirmProposalForUser(ctx context.Context, userID, runID, pro
 		}
 	}
 
-	var tr forge.IssueTracker = f
+	// PRD #4173 DL-5: a linked repo creates through its resolver, never the forge. The
+	// labels map the uzi label to the link's stored eligibility name and drop the
+	// autopilot label (D12, D14); a proposal without the uzi label carries no eligibility
+	// tag. A failure reverts the claim, so the proposal stays pending.
+	tr, err := issuesource.For(ctx, s.issueSources, repo.IssueTrackerConnectionID.Valid, userID, repo.ID, f)
+	if err != nil {
+		s.revertProposal(ctx, propID)
+		return CreatedIssue{}, fmt.Errorf("%w: %v", ErrForgeBuild, err)
+	}
+	if repo.IssueTrackerConnectionID.Valid {
+		labels = issuesource.LinkedLabels(labels, s.uziLabel(ctx), s.autopilotLabel(ctx), repo.EligibilityTagName.String)
+	}
 	created, err := tr.CreateIssue(ctx, repo.ForgeProjectID, claim.Title, claim.Description, labels)
 	if err != nil {
 		s.revertProposal(ctx, propID)
 		// err is already PAT-redacted by the driver.
-		return CreatedIssue{}, fmt.Errorf("%w: %v", ErrForgeIssueWrite, err)
+		return CreatedIssue{}, fmt.Errorf("%w: %w", ErrForgeIssueWrite, err)
 	}
 
 	// Settle confirming -> confirmed with the created iid. This row is ours (we hold
@@ -162,7 +184,11 @@ func (s *Service) ConfirmProposalForUser(ctx context.Context, userID, runID, pro
 		slog.Error("confirm proposal: mark confirmed after issue creation",
 			"proposal", propID.String(), "issue_iid", created.IID, "error", err)
 	}
-	return CreatedIssue{IID: created.IID, WebURL: created.WebURL, Title: created.Title}, nil
+	var issueKey string
+	if repo.IssueTrackerConnectionID.Valid && repo.IssueTrackerProjectShort.Valid && repo.IssueTrackerProjectShort.String != "" {
+		issueKey = issuetracker.IssueKey(repo.IssueTrackerProjectShort.String, created.IID)
+	}
+	return CreatedIssue{IID: created.IID, IssueKey: issueKey, WebURL: created.WebURL, Title: created.Title}, nil
 }
 
 // revertProposal best-effort returns a claimed ('confirming') proposal to pending
@@ -194,8 +220,9 @@ func (s *Service) DismissProposalForUser(ctx context.Context, userID, runID, pro
 // Eligibility is the single uzi_label gate CreateRun enforces (PRD #764 M1); this
 // composite no longer computes any PRD-link bypass. It returns the CreateRun
 // sentinels unchanged (ErrNotPRDIssue, ErrActiveRunExists, …) plus the forge
-// sentinels above.
-func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, waitOnLimit, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride) (store.Run, error) {
+// sentinels above. model and effort (PRD #3250) are the manual request's optional start-time
+// choice, passed straight to CreateRun; the chat start card passes none.
+func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, waitOnLimit, mrReworkEnabled *bool, force bool, seed *SeededPlan, requested *AgentSelection, explicit *Harness, rawOverride *RawCredentialOverride, model, effort *string) (store.Run, error) {
 	if s.forges == nil {
 		return store.Run{}, ErrForgesUnavailable
 	}
@@ -206,11 +233,19 @@ func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID,
 		}
 		return store.Run{}, err
 	}
+	// PRD 4173 D13: refused before the forge read below; CreateRun repeats the gate.
+	if err := store.RefuseNeverEnabled(repo.AwaitingFirstEnable, repo.IssueSourceLocked); err != nil {
+		return store.Run{}, err
+	}
 	f, err := s.forges.ForgeForConnection(repo.ForgeType, repo.BaseUrl, repo.TokenCiphertext)
 	if err != nil {
 		return store.Run{}, fmt.Errorf("%w: %v", ErrForgeBuild, err)
 	}
-	capture, err := issueinput.FetchWithTimeout(ctx, f, f, repo.ForgeProjectID, issueIID, repo.BotForgeUserID, issueinput.InteractiveAssessmentTimeout)
+	tr, err := issuesource.For(ctx, s.issueSources, repo.IssueTrackerConnectionID.Valid, userID, repo.ID, f)
+	if err != nil {
+		return store.Run{}, fmt.Errorf("%w: %v", ErrForgeBuild, err)
+	}
+	capture, err := issueinput.FetchWithTimeout(ctx, f, tr, repo.ForgeProjectID, issueIID, repo.BotForgeUserID, issueinput.InteractiveAssessmentTimeout)
 	if err != nil {
 		if forge.IsIssueResponseTooLarge(err) {
 			return store.Run{}, fmt.Errorf("%w: %w", ErrDescriptionTooLarge, err)
@@ -225,7 +260,7 @@ func (s *Service) StartRunForUser(ctx context.Context, userID, repoID uuid.UUID,
 	// credential override (D5). Both are threaded straight into CreateRun, which resolves D11 and
 	// validates the override INSIDE the create transaction against the resolved harness — the old
 	// pre-transaction effective-harness guess is gone. The web board / chat start card pass nil/nil.
-	return s.CreateRun(issueinput.WithCapture(ctx, capture), userID, repo.ID, issueIID, capture.Issue.Description, waitOnLimit, mrReworkEnabled, force, seed, requested, explicit, rawOverride)
+	return s.CreateRun(issueinput.WithCapture(ctx, capture), userID, repo.ID, issueIID, capture.Issue.Description, waitOnLimit, mrReworkEnabled, force, seed, requested, explicit, rawOverride, model, effort)
 }
 
 // StartRunForUserByPath is StartRunForUser keyed by the human repo PATH the chat
@@ -247,5 +282,5 @@ func (s *Service) StartRunForUserByPath(ctx context.Context, userID uuid.UUID, r
 	// open-MR dedup.
 	// explicit is the chat start_run card's optional harness (PRD #1429 M2 / D2); nil rawOverride:
 	// the start card carries no per-run token choice, so the run inherits the worker binding.
-	return s.StartRunForUser(ctx, userID, repoID, issueIID, waitOnLimit, nil, false, seed, nil, explicit, nil /*rawOverride*/)
+	return s.StartRunForUser(ctx, userID, repoID, issueIID, waitOnLimit, nil, false, seed, nil, explicit, nil /*rawOverride*/, nil /*model*/, nil /*effort*/)
 }

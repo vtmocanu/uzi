@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"strings"
 	"time"
 
@@ -34,6 +35,17 @@ const finishRunClaimAttempts = 3
 // finishRunClaimRetryDelay is the pause between those attempts. A var so a test can shrink it.
 var finishRunClaimRetryDelay = 75 * time.Millisecond
 
+// A baseline failure is recoverable only after an explicit successful rollback.
+// Commit errors never receive this marker, even if a subsequent read finds no row.
+type codexBaselineRolledBack struct {
+	cause error
+	epoch int64
+	hash  []byte
+}
+
+func (e *codexBaselineRolledBack) Error() string { return e.cause.Error() }
+func (e *codexBaselineRolledBack) Unwrap() error { return e.cause }
+
 type codexMintedClaimError struct {
 	cause error
 	epoch int64
@@ -46,11 +58,15 @@ func (e *codexMintedClaimError) Unwrap() error { return e.cause }
 type claimRecoveryIdentity struct {
 	workerID        uuid.UUID
 	recoveryCapable bool
+	// freshID is the claimed fresh resume transfer this claim took (issue #4628); uuid.Nil for every
+	// other claim. While it is set, no assembly arm may write the run: each refuses the transfer.
+	freshID uuid.UUID
 }
 
 // claimFinishQueries is the statement surface of finishRunClaim's exact-claim transaction.
 // *store.Queries bound to the pgx transaction satisfies it.
 type claimFinishQueries interface {
+	RecordCodexCredentialEpoch(context.Context, store.RecordCodexCredentialEpochParams) error
 	GetRunOwnedByWorkerForUpdate(ctx context.Context, arg store.GetRunOwnedByWorkerForUpdateParams) (store.Run, error)
 	LockCodexAliasForShareNowait(ctx context.Context, arg store.LockCodexAliasForShareNowaitParams) (store.LockCodexAliasForShareNowaitRow, error)
 	LockCodexAccountForShareNowait(ctx context.Context, arg store.LockCodexAccountForShareNowaitParams) (uuid.UUID, error)
@@ -60,7 +76,14 @@ type claimFinishQueries interface {
 	ParkRunCodexAccountUnavailable(ctx context.Context, arg store.ParkRunCodexAccountUnavailableParams) (store.Run, error)
 	LockSecretEnablementForShareNowait(ctx context.Context, arg store.LockSecretEnablementForShareNowaitParams) (bool, error)
 	ParkCredentialDisabledRun(ctx context.Context, arg store.ParkCredentialDisabledRunParams) (int64, error)
+	ParkRunOverrideUnavailableRun(ctx context.Context, arg store.ParkRunOverrideUnavailableRunParams) (int64, error)
+	InsertRunOverrideUnavailableMessage(ctx context.Context, arg store.InsertRunOverrideUnavailableMessageParams) (int32, error)
 	GetUserCredentialsResetAt(ctx context.Context, id uuid.UUID) (pgtype.Timestamptz, error)
+	LockUserVaultStateForKeyShareNowait(ctx context.Context, userID uuid.UUID) (store.LockUserVaultStateForKeyShareNowaitRow, error)
+	ListRunEnvEffectiveKeysForRun(ctx context.Context, runID uuid.UUID) ([]store.ListRunEnvEffectiveKeysForRunRow, error)
+	ListRunEnvRedactKeysForRun(ctx context.Context, runID uuid.UUID) ([]store.ListRunEnvRedactKeysForRunRow, error)
+	UpsertRunEnvReceipt(ctx context.Context, arg store.UpsertRunEnvReceiptParams) error
+	ParkRunEnvHistoryUnavailableRun(ctx context.Context, arg store.ParkRunEnvHistoryUnavailableRunParams) (int64, error)
 	RequeueClaimAssemblyExact(ctx context.Context, arg store.RequeueClaimAssemblyExactParams) (int64, error)
 	FailClaimAssemblyExact(ctx context.Context, arg store.FailClaimAssemblyExactParams) (int64, error)
 }
@@ -112,8 +135,21 @@ type claimTestHooks struct {
 	afterMint func(ctx context.Context, run store.Run)
 	// afterAssembly runs with assembleClaim's result, before finishRunClaim.
 	afterAssembly func(ctx context.Context, run store.Run, payload *ClaimPayload, err error)
+	// afterRunEnvLock runs inside finishRunClaimTx once the owner's users row is held FOR KEY SHARE
+	// (PRD #4416), before the recompute: the seam that proves a writer waits behind the finish.
+	afterRunEnvLock func(ctx context.Context, run store.Run)
 	// afterChatAssembly runs after a successful assembleChatClaim, before finishChatClaim.
 	afterChatAssembly func(ctx context.Context, run store.Run)
+	// beforeClaimParkCommit runs after the claim-time forge park's writes, before its commit (issue #4689).
+	beforeClaimParkCommit func(context.Context) error
+	// commitAckLost makes the claim-time forge park return an error AFTER a successful commit,
+	// simulating a lost acknowledgement.
+	commitAckLost bool
+	// intentRead runs just before the claim-time forge park reads the publication intent.
+	intentRead func() error
+	// sideRowWrite runs between the claim-time forge park's run update and its side-row update, on the
+	// same transaction.
+	sideRowWrite func(ctx context.Context, q *store.Queries) error
 }
 
 // This matches the kind and capability half of ClaimRun's hold CTE, using the boolean passed
@@ -140,24 +176,34 @@ func runClaimOpenedCustody(run store.Run, recoveryCapable bool) bool {
 // assembleAndFinishRunClaim is the run lane's single post-ClaimRun tail, shared by both
 // Claim return paths so each outcome goes through the same exact-claim transaction.
 func (s *Service) assembleAndFinishRunClaim(ctx context.Context, wkr store.Worker, run store.Run, recoveryCapable bool) (*ClaimPayload, error) {
-	return s.assembleAndFinishRunClaimRef(ctx, wkr, run, recoveryCapable, nil)
+	return s.assembleAndFinishRunClaimRef(ctx, wkr, run, recoveryCapable, nil, nil)
 }
 
 // assembleAndFinishRunClaimRef is assembleAndFinishRunClaim carrying the memory-park reference
-// claimRunInTx built inside the claim transaction (issue #3639); nil attaches nothing.
-func (s *Service) assembleAndFinishRunClaimRef(ctx context.Context, wkr store.Worker, run store.Run, recoveryCapable bool, ref *MemoryParkReference) (*ClaimPayload, error) {
+// claimRunInTx built inside the claim transaction (issue #3639); nil attaches nothing. fresh is the
+// claimed transfer row of a fresh claim (issue #4628), nil for every other claim: it adds the claim
+// payload's fresh_resume object and turns every assembly refusal in finishRunClaimTx into a refusal of
+// that transfer.
+func (s *Service) assembleAndFinishRunClaimRef(ctx context.Context, wkr store.Worker, run store.Run, recoveryCapable bool, ref *MemoryParkReference, fresh *store.RunFreshResume) (*ClaimPayload, error) {
+	if run.Kind == runkind.EvalGrade {
+		return s.assembleGradeClaim(ctx, wkr, run)
+	}
 	if h := s.claimHooks; h != nil && h.beforeAssembly != nil {
 		h.beforeAssembly(ctx, run)
 	}
 	payload, err := s.assembleClaim(ctx, wkr, run)
 	if payload != nil {
 		payload.MemoryParkReference = ref
+		payload.FreshResume = freshResumePayload(fresh)
 	}
 	if h := s.claimHooks; h != nil && h.afterAssembly != nil {
 		h.afterAssembly(ctx, run, payload, err)
 	}
-	return s.finishRunClaim(ctx, run, payload, err,
-		claimRecoveryIdentity{workerID: wkr.ID, recoveryCapable: recoveryCapable})
+	identity := claimRecoveryIdentity{workerID: wkr.ID, recoveryCapable: recoveryCapable}
+	if fresh != nil {
+		identity.freshID = fresh.ID
+	}
+	return s.finishRunClaim(ctx, run, payload, err, identity)
 }
 
 // finishRunClaim checks even successful payloads against the exact mint and current
@@ -175,12 +221,19 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 	// the visible reserve reason. It is deliberately NOT mapped by claudeCheckerClaimError, so a held
 	// Claude checker stays queued and expires through its own cc.deadline_at path.
 	transient := errors.Is(assemblyErr, store.ErrVaultSealStale) || errors.Is(assemblyErr, errVaultLocked) || errors.Is(assemblyErr, errAutoPoolEmpty) ||
-		errors.Is(assemblyErr, errCustomModelCapabilityMissing) || errors.Is(assemblyErr, errCrossCheckPinsCapabilityMissing) ||
-		errors.Is(assemblyErr, errReserveHeld)
+		errors.Is(assemblyErr, errCustomModelCapabilityMissing) || errors.Is(assemblyErr, errPhaseModelsCapabilityMissing) || errors.Is(assemblyErr, errCrossCheckPinsCapabilityMissing) ||
+		errors.Is(assemblyErr, errReserveHeld) ||
+		errors.Is(assemblyErr, errRunEnvCapabilityMissing) || errors.Is(assemblyErr, errRunEnvStale)
 	// errCredentialDisabled is its own non-terminal classification (PRD #1732 D14): neither
-	// transient nor terminal, so it must pass this early return to reach the fenced park.
-	if assemblyErr != nil && !transient && !claimAssemblyTerminal(assemblyErr) &&
-		!errors.Is(assemblyErr, errCredentialDisabled) {
+	// transient nor terminal, so it must pass this early return to reach the fenced park. So is
+	// errRunOverrideUnavailable (PRD #3250), which parks on its own hold.
+	// PRD #4320 module 5: a provider claim refusal (revoked binding) is its own non-terminal
+	// classification, like errCredentialDisabled: it parks the run for the owner
+	// (except a provider judge, which finishRunClaimTx fails terminally, PRD #4322 D-G).
+	_, providerRefused := isProviderClaimRefusal(assemblyErr)
+	if run.Kind != runkind.EvalTrial && assemblyErr != nil && !transient && !claimAssemblyTerminal(assemblyErr) &&
+		!errors.Is(assemblyErr, errCredentialDisabled) && !errors.Is(assemblyErr, errRunOverrideUnavailable) && !providerRefused &&
+		!errors.Is(assemblyErr, errRunEnvHistoryUnavailable) {
 		return nil, assemblyErr
 	}
 	for attempt := 1; ; attempt++ {
@@ -194,8 +247,37 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 				// transition (clients render the hold reason), published like the promoter's
 				// paused -> queued.
 				s.publishSwept(run.ID, "paused")
+			case freshRefusedSettle:
+				// Issue #4628: an assembly arm refused the fresh transfer and the run is back at its
+				// held recovery_wait. That restored state is the only transition to publish; the run
+				// neither failed nor paused, so neither of those goes out.
+				s.publishSwept(run.ID, "recovery_wait")
+			case claimForgeParkSettle:
+				// Issue #4689: the claim-time forge park committed; recovery_wait is the only
+				// transition to publish (no failed notify).
+				s.publishSwept(run.ID, "recovery_wait")
 			}
 			return out, nil
+		}
+		var baseline *codexBaselineRolledBack
+		if errors.As(err, &baseline) {
+			// One fresh settlement transaction, fenced by the original exact mint.
+			// A moved identity is idle; failure here is returned without further retries.
+			cause := &codexMintedClaimError{
+				cause: fmt.Errorf("%w: codex baseline recording failed", errCredentialUnavailable),
+				epoch: baseline.epoch, hash: baseline.hash,
+			}
+			_, status, settleErr := s.finishRunClaimTx(ctx, run, nil, cause, false, identity)
+			if settleErr != nil {
+				return nil, errors.Join(err, settleErr)
+			}
+			switch status {
+			case "failed":
+				s.notify(run.ID, "failed")
+			case freshRefusedSettle:
+				s.publishSwept(run.ID, "recovery_wait")
+			}
+			return nil, err
 		}
 		if errors.Is(err, errClaimRecoveryNoTx) && assemblyErr != nil {
 			return nil, fmt.Errorf("%w: %w", err, assemblyErr)
@@ -220,20 +302,31 @@ func isClaudeCheckerChild(run store.Run) bool {
 	return run.Kind == runkind.CrossCheck && run.Harness == harnessClaude
 }
 
-// claudeCheckerClaimError maps a Claude cross-check child's assembly-time credential
-// failure to the bare errCheckerPinUnavailable sentinel (PRD #2460, acceptance 4), so the
+// isProviderCheckerChild reports a provider-bound cross-check child (PRD #4574 M2). Like a Claude
+// checker it decides its check at claim time instead of parking on a binding that may never recover.
+func isProviderCheckerChild(run store.Run) bool {
+	return run.Kind == runkind.CrossCheck && providerBoundRun(run)
+}
+
+// claudeCheckerClaimError maps a checker child's (Claude or provider-bound) assembly-time
+// credential failure to the bare errCheckerPinUnavailable sentinel (PRD #2460, acceptance 4), so the
 // lead-first path decides failed/checker_unavailable instead of the child waiting on a
 // credential that may never come. errAutoPoolEmpty counts: it means "nothing pooled to
 // spend", and the auto lane never spends the owner's non-pooled default (secretchoice.go
-// autoChoice), so waiting for a check that has a deadline serves nothing. errVaultLocked
+// autoChoice), so waiting for a check that has a deadline serves nothing. A provider checker
+// child also maps a providerClaimRefusal (revoked or rotated binding), which would otherwise park
+// it; errProviderLaneClaimRefused already wraps errCredentialUnavailable. errVaultLocked
 // is NOT mapped: a locked vault is transient and a later claim may succeed. The sentinel
 // carries no credential detail. The finalizer selects the stage-specific failure
 // reason; the sentinel retains its legacy plan text. Other run shapes return err unchanged.
 func claudeCheckerClaimError(run store.Run, err error) error {
-	if err == nil || !isClaudeCheckerChild(run) || errors.Is(err, errVaultLocked) || errors.Is(err, store.ErrVaultSealStale) {
+	if err == nil || (!isClaudeCheckerChild(run) && !isProviderCheckerChild(run)) || errors.Is(err, errVaultLocked) || errors.Is(err, store.ErrVaultSealStale) {
 		return err
 	}
 	if errors.Is(err, errCredentialUnavailable) || errors.Is(err, errCredentialDisabled) || errors.Is(err, errAutoPoolEmpty) {
+		return errCheckerPinUnavailable
+	}
+	if _, ok := isProviderClaimRefusal(err); ok && isProviderCheckerChild(run) {
 		return errCheckerPinUnavailable
 	}
 	return err
@@ -242,13 +335,40 @@ func claudeCheckerClaimError(run store.Run, err error) error {
 // finishRunClaimTx is one attempt of finishRunClaim's transaction. It returns the payload to
 // deliver (nil for idle) and the status it committed that the caller must publish ("failed"
 // for a terminal failure, "paused" for the credential_disabled park, "" otherwise), or an
-// error after which nothing was committed.
+// error. A commit error can be ambiguous and must never trigger settlement.
 func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *ClaimPayload, assemblyErr error, transient bool, identity claimRecoveryIdentity) (*ClaimPayload, string, error) {
 	q, err := s.beginClaimFinish(ctx)
 	if err != nil {
 		return nil, "", err
 	}
 	defer func() { _ = q.Rollback(ctx) }()
+	var evalClaim lockedEvalTrial
+	if run.Kind == runkind.EvalTrial {
+		live, ok := q.(pgxClaimFinishTx)
+		if !ok {
+			return nil, "", errClaimRecoveryNoTx
+		}
+		// Secret mutators take the owner lock before worker and run rows.
+		if !providerBoundRun(run) {
+			if err := store.LockSecretMutationShared(ctx, live.tx, run.UserID); err != nil {
+				return nil, "", err
+			}
+		}
+		worker, err := live.GetWorkerForUpdate(ctx, identity.workerID)
+		if err != nil {
+			return nil, "", err
+		}
+		evalClaim, err = lockEvalTrial(ctx, live.Queries, worker, run.ID)
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
+			return nil, "", nil
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if !evalClaim.active() || evalClaim.run.Status != "claimed" {
+			return nil, "", nil
+		}
+	}
 	if len(run.CheckpointCoordinates) > 0 {
 		live, ok := q.(pgxClaimFinishTx)
 		if !ok {
@@ -277,7 +397,7 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	var checkerLead store.Run
 	var checkerStage string
 	var checkerQueries *store.Queries
-	if run.Kind == runkind.CrossCheck && (errors.Is(assemblyErr, errCheckerPinUnavailable) || isClaudeCheckerChild(run)) {
+	if run.Kind == runkind.CrossCheck && (errors.Is(assemblyErr, errCheckerPinUnavailable) || isClaudeCheckerChild(run) || isProviderCheckerChild(run)) {
 		live, ok := q.(pgxClaimFinishTx)
 		if !ok {
 			return nil, "", errClaimRecoveryNoTx
@@ -309,6 +429,20 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		}
 		if checkerLead.UserID != run.UserID {
 			return nil, "", nil
+		}
+	}
+	if identity.freshID != uuid.Nil {
+		// Issue #4628: a fresh claim's refusal restores the run's pre-claim tuple, which needs the
+		// predecessor worker (W1) locked before the run row. NOWAIT, because this transaction may already
+		// hold W2's worker row FOR UPDATE (optInRunFences takes it only for a checkpoint-coordinate or
+		// publication-enrolled run; any other run holds no worker lock here): a held conflicting lock is
+		// 55P03, which finishRunClaim's bounded retry handles like the alias and account locks.
+		live, ok := q.(pgxClaimFinishTx)
+		if !ok {
+			return nil, "", errClaimRecoveryNoTx
+		}
+		if err := lockFreshSavedWorkerNoWait(ctx, live.Queries, identity.freshID); err != nil {
+			return nil, "", err
 		}
 	}
 	locked, err := q.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{
@@ -343,10 +477,59 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	if locked.CodexClaimEpoch != epoch || !bytes.Equal(locked.CodexCapHash, hash) {
 		return nil, "", nil // superseded mint; never settle a newer claim's custody
 	}
+	if run.Kind == runkind.EvalTrial {
+		live := q.(pgxClaimFinishTx)
+		expired, err := evalTrialExpired(ctx, live.tx, evalClaim.trial)
+		if err != nil {
+			return nil, "", err
+		}
+		if expired {
+			return s.finishEvalClaimRefusal(ctx, live, evalClaim, evalWallExceeded, "agent_failure")
+		}
+		frozen, _, err := evalSettingsForClaim(ctx, live.Queries, locked)
+		if errors.Is(err, ErrEvalConfigurationInvalidated) || errors.Is(assemblyErr, ErrEvalConfigurationInvalidated) ||
+			(err == nil && payload != nil && !reflect.DeepEqual(frozen, payload.evalSettings)) {
+			return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "provisioning_failed")
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if !providerBoundRun(run) {
+			err := checkEvalVendorClaim(ctx, live.Queries, locked)
+			if errors.Is(err, errEvalVendorBindingStale) {
+				return s.invalidateEvalClaim(ctx, live, evalClaim, err.Error(), "credential_unavailable")
+			}
+			if err != nil {
+				return nil, "", err
+			}
+		} else if err := checkEvalProviderClaim(ctx, live.Queries, locked); err != nil {
+			if errors.Is(err, ErrEvalConfigurationInvalidated) {
+				return s.invalidateEvalClaim(ctx, live, evalClaim, EvalConfigurationInvalidated, "credential_unavailable")
+			}
+			return nil, "", err
+		}
+
+	}
+
+	// Issue #4689: a transient forge guardrail block of an already-released claim has nothing to
+	// settle (the sweeper or a report already ended this claim). Idle before any write, where the
+	// terminal arm would have failed to match and rolled back.
+	var forgeTransient guardrailForgeTransientError
+	forgeSentinel := errors.As(assemblyErr, &forgeTransient)
+	if forgeSentinel && locked.ClaimReleasedAt.Valid {
+		return nil, "", nil
+	}
+
+	// A lead-lane claim whose assembly carries a run-environment snapshot takes the owner's
+	// users-row lock immediately before the recompute below (see checkRunEnv's lock).
+	runEnvLocked := assemblyErr == nil && payload != nil && payload.runEnv != nil
+	// A cross-check child that carries the lead's redact versions takes the same lock and compares
+	// the epoch they were opened at; it has no key snapshot and records no receipts.
+	redactFenced := assemblyErr == nil && payload != nil && payload.runEnv == nil && payload.redactEpochSet
 
 	holdClass := false
 	var authorityErr error
-	if run.Harness == harnessCodex {
+	if run.Harness == harnessCodex && !providerBoundRun(locked) {
 		holdClass, authorityErr, err = classifyLockedCodexClaim(ctx, q, locked)
 		if err != nil {
 			return nil, "", err
@@ -368,6 +551,41 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if credDisabled, err = claimCredentialDisabled(ctx, q, locked, payload); err != nil {
 			return nil, "", err
 		}
+	}
+	// PRD #4320 module 5 (D9): a PROVIDER-BOUND run's claim is re-checked here, under the run lock held
+	// above, against the frozen binding: the key row is locked FOR SHARE NOWAIT (55P03 rolls back for
+	// finishRunClaim's bounded retry, a missing row is stale) and the frozen URL must still be on the
+	// operator allowlist. A refusal (from assembly, or found now) delivers nothing and parks the run
+	// `paused` with hold_reason = the literal (a provider JUDGE is the exception: PRD #4322 D-G fails it
+	// terminally, credential_unavailable, below); it never falls back to a vendor credential. Revocation
+	// applies at this claim only: a claim already delivered is never re-checked.
+	providerRefusal, _ := isProviderClaimRefusal(assemblyErr)
+	if providerRefusal == nil && assemblyErr == nil && payload != nil && providerBoundRun(locked) {
+		reason, rerr := s.lockedProviderRefusal(ctx, q, locked)
+		if rerr != nil {
+			return nil, "", rerr
+		}
+		if reason != "" {
+			providerRefusal = &providerClaimRefusal{Reason: reason}
+			payload, assemblyErr = nil, providerRefusal
+			if isProviderCheckerChild(run) {
+				// PRD #4574 M2: a provider checker child never parks. The binding changed after
+				// assembly: decide the check unavailable under the lead lock already held, deliver
+				// nothing, and clear providerRefusal (the park arm below keys on it).
+				payload, assemblyErr, providerRefusal = nil, errCheckerPinUnavailable, nil
+			}
+		}
+	}
+	// Provider-bound judges, jobs and eval trials settle refusals without parking.
+	// Its refusal (from assembly, or found by the locked re-check above) settles terminally through
+	// the generic FailClaimAssemblyExact arm below, with fail_origin credential_unavailable and the
+	// refusal reason as the typed failure_reason.
+	if providerRefusal != nil && run.Kind == runkind.EvalTrial {
+		return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, providerRefusal.Error(), "credential_unavailable")
+	}
+	if providerRefusal != nil && (run.Kind == runkind.Judge || run.Kind == runkind.Job) {
+		assemblyErr = fmt.Errorf("%w: %w", errCredentialUnavailable, providerRefusal)
+		payload, providerRefusal = nil, nil
 	}
 	// PRD #3989 review rework: an account reset deletes the owner's secrets in the same
 	// transaction that stamps credentials_reset_at, under the run lock held here, and the FK
@@ -417,6 +635,10 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	// errCheckerPinUnavailable above). A user with no marker, or a run created after it, keeps
 	// today's terminal failure.
 	parkReason := holdCredentialDisabled
+	if providerRefusal != nil {
+		// Parked through the same exact-claim park as a disabled credential, with the provider reason.
+		credDisabled, parkReason = true, providerRefusal.Reason
+	}
 	if !credDisabled && errors.Is(assemblyErr, errNoModelCredential) &&
 		run.Kind != runkind.Job && run.Kind != runkind.Judge && run.Kind != runkind.CrossCheck {
 		reset := resetSeen
@@ -435,7 +657,18 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	holdClass = holdClass && (assemblyErr == nil || origin == "credential_unavailable" || transient) &&
 		runClaimOpenedCustody(run, true)
 	decision := assemblyErr
-	if credDisabled {
+	// PRD #3250: an unhonorable run_override model or effort is decided like the disabled credential:
+	// a distinct non-terminal park that the authority rewrite and the hold class never touch.
+	var overrideErr *runOverrideUnavailableError
+	overrideUnavailable := !credDisabled && errors.As(assemblyErr, &overrideErr)
+	runEnvHistory := !credDisabled && !overrideUnavailable && errors.Is(assemblyErr, errRunEnvHistoryUnavailable)
+	if overrideUnavailable {
+		holdClass, transient = false, false
+	} else if runEnvHistory {
+		// PRD #4416: decided from assembly like the override park, before the lock-time
+		// authority rewrite below can turn it into a terminal credential failure.
+		holdClass, transient = false, false
+	} else if credDisabled {
 		// A distinct non-terminal outcome: never a transient requeue, never the account
 		// park, and never rewritten into a failure by the authority rewrite below. The owner
 		// re-enabling (or reassigning) the credential resumes it through the promoter.
@@ -453,6 +686,79 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			transient = false
 		}
 	}
+	// PRD #4416 M2: recompute both run-environment lists under the owner's users row and compare
+	// them with the assembly snapshot. Any change (create, rotation, delete, disable, enable), or
+	// a non-empty set on a worker without run_env_v1 (or a user-scope variable on one without run_env_v2), returns the run to queued with nothing
+	// delivered; a receipted version that went missing parks it.
+	//
+	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users), taken as late as possible
+	// so nothing else locks after it, and held to commit: every run_env_vars writer, the account
+	// reset and the user delete lock the users row FOR UPDATE (except the retired-version sweeper,
+	// which never deletes a version a non-terminal run holds, and the repo-delete cascade, which
+	// removes the runs with the rows; see LockUserVaultStateForKeyShareNowait), which conflicts with it, so the
+	// recompute sees every committed variable write and the next one waits for the receipts. A
+	// plain update of a non-key users column does not conflict. 55P03 rolls the transaction back
+	// into finishRunClaim's bounded retry: the claim never waits, parks or fails on the lock.
+	runEnvPark := runEnvHistory || errors.Is(decision, errRunEnvHistoryUnavailable)
+	if decision == nil && (runEnvLocked || redactFenced) {
+		vaultState, err := q.LockUserVaultStateForKeyShareNowait(ctx, locked.UserID)
+		if err != nil {
+			return nil, "", err
+		}
+		if h := s.claimHooks; h != nil && h.afterRunEnvLock != nil {
+			h.afterRunEnvLock(ctx, run)
+		}
+		var envDecision error
+		if runEnvLocked {
+			envDecision, err = checkRunEnv(ctx, q, locked, payload.runEnv, vaultState.VaultEpoch)
+			if err != nil {
+				return nil, "", err
+			}
+		} else if payload.redactEpoch != vaultState.VaultEpoch {
+			envDecision = errRunEnvStale
+		}
+		if envDecision != nil {
+			decision, payload = envDecision, nil
+			runEnvPark = errors.Is(envDecision, errRunEnvHistoryUnavailable)
+			holdClass, transient = false, !runEnvPark
+		}
+	}
+	if runEnvPark {
+		holdClass, transient = false, false
+	}
+
+	// Issue #4689: a STARTED run whose claim-time guardrail read failed only transiently parks on
+	// forge_unreachable instead of failing terminally. The sentinel's origin is guardrail_blocked, so
+	// holdClass and transient stayed false above and the authority rewrite was skipped. A never-started
+	// run, a stamped stop, a fresh transfer and the kinds that cannot park keep every existing path.
+	parkEligible := forgeSentinel && identity.freshID == uuid.Nil &&
+		locked.FirstStartedAt.Valid &&
+		(!locked.StopKind.Valid || locked.StopKind.String == "") &&
+		locked.Kind != runkind.Judge && locked.Kind != runkind.Job && locked.Kind != runkind.CrossCheck &&
+		!credDisabled && !overrideUnavailable
+	var livePark pgxClaimFinishTx
+	var parkPlan claimForgeParkPlan
+	if parkEligible {
+		var ok bool
+		if livePark, ok = q.(pgxClaimFinishTx); !ok {
+			return nil, "", errClaimRecoveryNoTx
+		}
+		// The intent is read before the custody release below and under the run lock held here, so the
+		// enrolled/ordinary choice and the retry boundary come from one consistent view. A fresh-row or
+		// intent race between this read and the park statement matches 0 rows (ParkClaimForgeUnreachable
+		// re-checks both) and returns errClaimRecoveryStale: the transaction rolls back and the claim stays
+		// claimed for the sweeper, an accepted boundary.
+		if h := s.claimHooks; h != nil && h.intentRead != nil {
+			if err := h.intentRead(); err != nil {
+				return nil, "", err
+			}
+		}
+		parkPlan, err = s.planClaimForgePark(ctx, livePark.Queries, locked)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+
 	if decision == nil {
 		if locked.Kind == runkind.Task && len(locked.CheckpointCoordinates) > 0 && payload != nil {
 			live, ok := q.(pgxClaimFinishTx)
@@ -480,11 +786,35 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			decision, origin = serr, "provisioning_failed"
 			holdClass, transient = false, false
 		} else {
+			if runEnvLocked {
+				// The receipts commit with the claim: a claim that fails the size check above
+				// records none, because nothing was delivered.
+				if err := writeRunEnvReceipts(ctx, q, locked, payload.runEnv); err != nil {
+					return nil, "", err
+				}
+			}
+			if locked.Harness == harnessCodex && payload != nil && payload.Secrets.Codex != nil {
+				if err := recordCodexEpoch(ctx, q, locked); err != nil {
+					if rollbackErr := q.Rollback(ctx); rollbackErr != nil {
+						return nil, "", errors.Join(err, rollbackErr)
+					}
+					return nil, "", &codexBaselineRolledBack{cause: err, epoch: epoch, hash: hash}
+				}
+			}
 			if err := q.Commit(ctx); err != nil {
 				return nil, "", err
 			}
 			return payload, "", nil
 		}
+	}
+
+	if run.Kind == runkind.EvalTrial {
+		if errors.Is(decision, errToolPackagesRejected) || errors.Is(decision, errCredentialUnavailable) ||
+			errors.Is(decision, errCredentialDisabled) || errors.Is(decision, errRunOverrideUnavailable) ||
+			errors.Is(decision, errClaimTooLarge) {
+			return s.invalidateEvalClaim(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
+		}
+		return s.finishEvalClaimRefusal(ctx, q.(pgxClaimFinishTx), evalClaim, decision.Error(), origin)
 	}
 
 	expected := 0
@@ -552,8 +882,37 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			}
 		}
 	}
+	if identity.freshID != uuid.Nil {
+		// Issue #4628, V1: every assembly arm below would write the run (a park, a requeue, a failure),
+		// which would strand a claimed transfer or fail a run the owner can still resume from its
+		// original worker. A fresh claim refuses the transfer instead, restoring the held run. The
+		// custody release above already freed W2's generation hold, so no hold of the attempt is left.
+		return s.refuseFreshAtAssembly(ctx, q, run, identity, freshAssemblyReason(overrideUnavailable, credDisabled, holdClass, transient, decision), expected)
+	}
 	var n int64
+	var overrideMsg []byte
+	var overrideSeq int32
 	switch {
+	case overrideUnavailable:
+		// The same exact-claim fence as the credential park below; the feed line is written under the
+		// run lock held here, so a rolled-back park leaves no message and a stale claim writes neither.
+		n, err = q.ParkRunOverrideUnavailableRun(ctx, store.ParkRunOverrideUnavailableRunParams{
+			ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
+		})
+		if err == nil && n == 1 {
+			var raw []byte
+			if raw, err = runOverrideUnavailablePayload(overrideErr); err == nil {
+				overrideMsg = raw
+				overrideSeq, err = q.InsertRunOverrideUnavailableMessage(ctx, store.InsertRunOverrideUnavailableMessageParams{RunID: run.ID, Payload: raw})
+			}
+		}
+	case runEnvPark:
+		// The same exact-claim fence as the parks below; the payload was never delivered. The run
+		// neither resumes nor publishes until the owner acts (hold reason
+		// run_env_history_unavailable).
+		n, err = q.ParkRunEnvHistoryUnavailableRun(ctx, store.ParkRunEnvHistoryUnavailableRunParams{
+			ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
+		})
 	case credDisabled:
 		// Status exactly 'claimed' at this generation and worker with an unreleased claim (the
 		// query's fence, which admits any hold_reason: a resumed completion_blocked annotation
@@ -580,6 +939,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			ReserveHoldReason: pgconv.TextOrNull(reserveHeldReasonOf(decision)),
 			ID:                run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
 		})
+	case parkEligible:
+		// Issue #4689. Its own commit tail: the park settles a different status than the arms above.
+		return s.commitClaimForgePark(ctx, q, livePark, run, identity, forgeTransient, parkPlan, expected)
 	default:
 		failureReason := decision.Error()
 		if checkerStage == "code" && errors.Is(decision, errCheckerPinUnavailable) {
@@ -619,18 +981,127 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	if checkerEvent != nil && s.bcast != nil {
 		s.bcast.PublishMessage(checkerLead.ID, checkerSeq, "cross_check", "", "", "", checkerEvent, s.now())
 	}
+	if overrideMsg != nil && s.bcast != nil {
+		s.bcast.PublishMessage(run.ID, overrideSeq, runOverrideUnavailableKind, "", "", "", overrideMsg, s.now())
+	}
 	if expected == 1 {
 		// PRD #1810 D3: the exact hold's release committed with the outcome above; if it was
 		// the run's last open hold, a retained checkpoint of the run is now owed its delete.
 		s.SettleRetainedCheckpoint(run.ID)
 	}
 	switch {
-	case credDisabled:
+	case overrideUnavailable, credDisabled, runEnvPark:
 		return nil, "paused", nil
 	case !holdClass && !transient:
 		return nil, "failed", nil
 	}
 	return nil, "", nil
+}
+
+// claimForgeParkSettle is finishRunClaimTx's settle value for the issue #4689 claim-time forge
+// park: the run is now recovery_wait / forge_unreachable, so that is the only transition to publish.
+const claimForgeParkSettle = "forge_parked"
+
+// claimForgeParkPlan is the retry decision of one claim-time forge park, taken under the run lock.
+type claimForgeParkPlan struct {
+	enrolled   bool
+	countPark  bool
+	retry      pgtype.Timestamptz // NULL is the owner hold
+	holdReason pgtype.Text        // side-row hold reason, enrolled runs only
+	now        time.Time
+}
+
+// planClaimForgePark reads the run's active publication intent and decides the retry boundary,
+// mirroring the worker-path parks. An ordinary continuation follows the pre-clone forge cap
+// (forgepark.go: a finite RunForgeUnreachableMaxParks reached by forge_park_count holds for the
+// owner without counting another park); an enrolled run follows the publication elapsed bound
+// (parkPublicationForgeUnreachable: RunProviderParkMaxDuration from the side row's wait_started_at,
+// zero disables the hold) and never counts against the pre-clone cap. Any intent read error other
+// than no-rows is returned so the transaction rolls back.
+func (s *Service) planClaimForgePark(ctx context.Context, q *store.Queries, locked store.Run) (claimForgeParkPlan, error) {
+	intent, err := q.GetActivePublicationResume(ctx, locked.ID)
+	enrolled := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return claimForgeParkPlan{}, err
+	}
+	now := s.now()
+	plan := claimForgeParkPlan{enrolled: enrolled, now: now}
+	backoff := now.Add(s.recoveryParkFallbackFor(locked.RecoveryWaitCount) + recoveryParkJitter())
+	if enrolled {
+		start := now
+		if intent.WaitStartedAt.Valid {
+			start = intent.WaitStartedAt.Time
+		}
+		if bound := s.p.RunProviderParkMaxDuration; bound > 0 && now.Sub(start) >= bound {
+			plan.holdReason = pgconv.TextOrNull(publicationHoldRetryExhausted)
+		} else {
+			plan.retry = pgconv.Time(backoff)
+		}
+		return plan, nil
+	}
+	maxParks := s.p.RunForgeUnreachableMaxParks
+	if maxParks != 0 && int(locked.ForgeParkCount) >= maxParks {
+		return plan, nil
+	}
+	plan.countPark = true
+	plan.retry = pgconv.Time(backoff)
+	return plan, nil
+}
+
+// commitClaimForgePark writes the claim-time forge park and commits it. The run park runs first and
+// any non-1 count fails before a side-row write; the enrolled side-row update follows in the same
+// transaction. Every error leaves through the caller's deferred rollback with nothing published.
+//
+// claim_released_at stays NULL to match the worker-path forge parks. The handoff is kept because no
+// flight ran. A 0-row side-row update is defensive: every side-row writer serializes on the run
+// lock this transaction holds, and ParkClaimForgeUnreachable already proved the intent active.
+// No forge-origin observation or cooldown is written and no custody is released beyond the
+// pre-switch release.
+func (s *Service) commitClaimForgePark(ctx context.Context, q claimFinishTx, live pgxClaimFinishTx, run store.Run, identity claimRecoveryIdentity, cause guardrailForgeTransientError, plan claimForgeParkPlan, expected int) (*ClaimPayload, string, error) {
+	n, err := live.ParkClaimForgeUnreachable(ctx, store.ParkClaimForgeUnreachableParams{
+		ID: run.ID, WorkerID: pgconv.UUID(identity.workerID), ClaimGeneration: run.ClaimGeneration,
+		Publication: plan.enrolled, CountPark: plan.countPark, RetryNotBefore: plan.retry,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if n != 1 {
+		return nil, "", errClaimRecoveryStale
+	}
+	h := s.claimHooks
+	if plan.enrolled {
+		if h != nil && h.sideRowWrite != nil {
+			if err := h.sideRowWrite(ctx, live.Queries); err != nil {
+				return nil, "", err
+			}
+		}
+		n, err := live.MarkPublicationClaimParked(ctx, store.MarkPublicationClaimParkedParams{
+			Now: pgconv.Time(plan.now), HoldReason: plan.holdReason, RunID: run.ID,
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		if n != 1 {
+			return nil, "", errClaimRecoveryStale
+		}
+	}
+	if h != nil && h.beforeClaimParkCommit != nil {
+		if err := h.beforeClaimParkCommit(ctx); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := q.Commit(ctx); err != nil {
+		return nil, "", err
+	}
+	if h != nil && h.commitAckLost {
+		return nil, "", errors.New("claim forge park commit acknowledgement lost")
+	}
+	slog.Info("claim parked on a transient forge guardrail read", "run", run.ID, "class", cause.class,
+		"enrolled", plan.enrolled, "owner_hold", !plan.retry.Valid)
+	if expected == 1 {
+		s.SettleRetainedCheckpoint(run.ID)
+	}
+	return nil, claimForgeParkSettle, nil
 }
 
 // The hold reasons the exact-claim park writes (ParkCredentialDisabledRun, and the chat twin).
@@ -644,8 +1115,9 @@ const (
 const codexResetFailureReason = "the bound Codex login is unavailable after your account reset; start a new run"
 
 // claimCredentialsReset reports whether the run's owner redeemed an account reset link after the
-// run was created (PRD #3989). It is a plain read: it takes no users row lock, so it adds no edge to
-// the run-then-users lock order. A missing marker or user is "no".
+// run was created (PRD #3989). It is a plain read that takes no users row lock of its own, so it adds no
+// edge to the run-then-users lock order (a lead-lane claim's finisher takes the users row FOR
+// KEY SHARE NOWAIT separately, after the run lock; PRD #4416). A missing marker or user is "no".
 func claimCredentialsReset(ctx context.Context, q claimFinishQueries, locked store.Run) (bool, error) {
 	marker, err := q.GetUserCredentialsResetAt(ctx, locked.UserID)
 	if errors.Is(err, pgx.ErrNoRows) {

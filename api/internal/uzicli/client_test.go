@@ -918,7 +918,7 @@ func TestHTTPClientOnlyReturnsExitError(t *testing.T) {
 		{"start-cli-auth", func(c *HTTPClient) error { _, e := c.StartCLIAuth(context.Background(), "ch", "desc"); return e }},
 		{"poll-cli-auth", func(c *HTTPClient) error { _, e := c.PollCLIAuth(context.Background(), "req", "ver"); return e }},
 		{"create-run", func(c *HTTPClient) error {
-			_, e := c.CreateRun(context.Background(), "p1", 7, nil, nil, false, nil, "", nil, "")
+			_, e := c.CreateRun(context.Background(), "p1", 7, nil, nil, false, nil, "", nil, "", "", "")
 			return e
 		}},
 		{"submit-run-input", func(c *HTTPClient) error {
@@ -1071,7 +1071,7 @@ func TestCreateRunWireBodyOmitsAbsentWaitOnLimit(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, tc.in, nil, false, nil, "", nil, ""); err != nil {
+			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, tc.in, nil, false, nil, "", nil, "", "", ""); err != nil {
 				t.Fatalf("CreateRun: %v", err)
 			}
 			if !strings.Contains(body, `"issue_iid":42`) {
@@ -1119,7 +1119,7 @@ func TestCreateRunWireBodyMrRework(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, tc.in, false, nil, "", nil, ""); err != nil {
+			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, tc.in, false, nil, "", nil, "", "", ""); err != nil {
 				t.Fatalf("CreateRun: %v", err)
 			}
 			if got := strings.Contains(body, "mr_rework_enabled"); got != tc.wantPresent {
@@ -1167,7 +1167,7 @@ func TestCreateRunWireBodyCredentialOverride(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, nil, false, nil, "", tc.in, ""); err != nil {
+			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, nil, false, nil, "", tc.in, "", "", ""); err != nil {
 				t.Fatalf("CreateRun: %v", err)
 			}
 			if got := strings.Contains(body, "credential_override"); got == tc.wantAbsent {
@@ -1271,7 +1271,7 @@ func TestCreateRunWireBodyForce(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, nil, tc.in, nil, "", nil, ""); err != nil {
+			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, nil, tc.in, nil, "", nil, "", "", ""); err != nil {
 				t.Fatalf("CreateRun: %v", err)
 			}
 			if got := strings.Contains(body, "force"); got != tc.wantPresent {
@@ -1328,6 +1328,52 @@ func TestSetRunMrReworkWire(t *testing.T) {
 			}
 			if run.ID != "r1" {
 				t.Errorf("decoded run id = %q, want r1", run.ID)
+			}
+		})
+	}
+}
+
+// TestSetRunCIAutofixWire asserts `SetRunCIAutofix` PUTs /api/runs/{id}/ci-autofix with the
+// tri-state `enabled` on the wire (nil is `null`, NOT omitted) and decodes the governing
+// run id and in-flight fix ids alongside the run.
+func TestSetRunCIAutofixWire(t *testing.T) {
+	tr := true
+	fa := false
+	for _, tc := range []struct {
+		name     string
+		in       *bool
+		wantBody string
+	}{
+		{"explicit true", &tr, `{"enabled":true}`},
+		{"explicit false", &fa, `{"enabled":false}`},
+		{"nil clears to inherit", nil, `{"enabled":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotMethod, gotPath, body string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod, gotPath = r.Method, r.URL.Path
+				b, _ := io.ReadAll(r.Body)
+				body = strings.TrimSpace(string(b))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"run":{"id":"r1","status":"completed"},"ci_autofix_governing_run_id":"g1","ci_autofix_inflight_fix_run_ids":["f1","f2"]}`))
+			}))
+			defer srv.Close()
+
+			res, err := newTestClient(srv).SetRunCIAutofix(context.Background(), "r1", tc.in)
+			if err != nil {
+				t.Fatalf("SetRunCIAutofix: %v", err)
+			}
+			if gotMethod != http.MethodPut || gotPath != "/api/runs/r1/ci-autofix" {
+				t.Errorf("request = %s %s, want PUT /api/runs/r1/ci-autofix", gotMethod, gotPath)
+			}
+			if body != tc.wantBody {
+				t.Errorf("body = %s, want %s", body, tc.wantBody)
+			}
+			if res.Run.ID != "r1" || res.GoverningRunID == nil || *res.GoverningRunID != "g1" {
+				t.Errorf("decoded run/governing = %q/%v", res.Run.ID, res.GoverningRunID)
+			}
+			if len(res.InflightFixRunIDs) != 2 || res.InflightFixRunIDs[0] != "f1" || res.InflightFixRunIDs[1] != "f2" {
+				t.Errorf("inflight = %v, want [f1 f2]", res.InflightFixRunIDs)
 			}
 		})
 	}
@@ -1565,7 +1611,7 @@ func TestCreateRunWireBodySeededPlan(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, nil, false, tc.seed, tc.agentSource, nil, ""); err != nil {
+			if _, err := newTestClient(srv).CreateRun(context.Background(), "p1", 42, nil, nil, false, tc.seed, tc.agentSource, nil, "", "", ""); err != nil {
 				t.Fatalf("CreateRun: %v", err)
 			}
 			for _, want := range tc.wantContains {

@@ -8,16 +8,23 @@ import { establishProcessBoundary } from "./restore-boundary.js";
 import { AuthorityRuntime } from "./authority-runtime.js";
 import { createLogger, type Logger } from "./log.js";
 import { startMainWatchdog } from "./main-watchdog.js";
+import {
+  hibernationWriters, HibernationInventoryController,
+} from "./hibernation-inventory.js";
+import { createHibernationCensus } from "./hibernation-census.js";
+import { scratchLayout } from "./pod-epoch-scratch.js";
 import { maintenanceBootstrapRoots, readMaintenancePosture, recordMaintenanceBootstrap, snapshotMaintenanceBootstrap, terminalMaintenanceProof } from "./run-quiescence.js";
 import { MaintenanceWriterExclusion } from "./maintenance-exclusion.js";
 import { WorkerClient, RequestError } from "./client.js";
-import { GitCache, readRetireScratchOutcomesActivation, type GitCacheOptions } from "./git.js";
+import { GitCache, readRetireScratchOutcomesActivation, readRetireScratchReclaimActivation, type GitCacheOptions } from "./git.js";
 import { StubExecutor, waitForStubOutboxCut } from "./executor.js";
 import { SdkExecutor } from "./sdk-executor.js";
-import { selectCodexBinding, CodexSelectionError } from "./codex/select.js";
+import { createCodexProviderExecutionAuthority, selectCodexBinding, CodexSelectionError } from "./codex/select.js";
 import { CodexExecutor, FailClosedExecutor, CODEX_PRODUCTION_PROVIDER, makeProductionCodexAdviceHarnessFactory } from "./codex/codex-executor.js";
 import { ChatExecutor, type ChatExecutorLike } from "./chat-executor.js";
 import { StubChatExecutor } from "./chat-executor-stub.js";
+import { CredentialSwitchOpLedger } from "./credential-switch-op-ledger.js";
+import { RecoveryMaintenance } from "./recovery-maintenance.js";
 import { RunRunner, type ExecutorFactory, type RunExecution, type RunExecutorAddress, type RunnerOptions } from "./runner.js";
 import { ChatRunner } from "./chat-runner.js";
 import { Outbox, deriveTerminalReserveBytes } from "./outbox.js";
@@ -27,7 +34,9 @@ import { IsolatedExecutor } from "./isolated-executor.js";
 import { IsolatedRunner } from "./isolated-runner.js";
 import { ReviewRunner } from "./review-runner.js";
 import { CrossCheckRunner } from "./cross-check-runner.js";
-import { stubClaudeCrossCheckQueryFn } from "./claude-cross-check.js";
+import { runEvalGrade } from "./eval-grade.js";
+import { CodexCrossCheck } from "./codex/cross-check.js";
+import { ClaudeCrossCheck, stubClaudeCrossCheckQueryFn } from "./claude-cross-check.js";
 import { SummaryRunner } from "./summary-runner.js";
 import { stubJudgeQueryFn } from "./judge-runner-stub.js";
 import { defaultQueryFn } from "./sdk-messages.js";
@@ -37,8 +46,10 @@ import { Worker } from "./worker.js";
 import { WorkerMemoryRuntime } from "./worker-memory-runtime.js";
 import { createDindPrune, DindPruneGate } from "./dind-prune.js";
 import { createDindVolumePrune } from "./dind-volume-prune.js";
+import { createDindBuilderPrune } from "./dind-builder-prune.js";
 import { RetainedSourceServer } from "./ops/retained-source-server.js";
 import { DindMaintenanceController } from "./dind-maintenance.js";
+import { HibernationCachePruneController } from "./hibernation-cache-prune.js";
 import { reclaimStrandedRunHomes, type RunStatusLookup } from "./home-reclaim.js";
 import { CachesDroppedMemo, DiskPressureController, modelPassMinAgeMs, runDiskReclaimPass } from "./disk-reclaim.js";
 import { RunDiskSampler } from "./run-disk.js";
@@ -49,6 +60,7 @@ import { DiskGovernor } from "./cache-cap.js";
 import { sampleVolume } from "./stats.js";
 import { errMessage, runDirKey } from "./util.js";
 import { uidSplitActive } from "./runner-uid.js";
+import { probeRunnerGroupTrust, type ManagedBareGroupTrust } from "./runner-group-trust.js";
 import { resolveDockerWiring, dockerSidecarExpected, type DockerWiring } from "./docker-wiring.js";
 import { probeCodexRuntime } from "./codex/codex-runtime-probe.js";
 import { landlockProbeForMode, resolveCodexHarnessAvailability } from "./codex/codex-capability.js";
@@ -59,7 +71,7 @@ import type { CommandSandboxMode } from "./config.js";
 import { ensureRunnerTmpdir } from "./runner-tmpdir.js";
 import { createPodEpoch, restoreEpochRuntimeTmpdir } from "./pod-epoch-lock.js";
 import { inspectPodEpochBootstrap } from "./pod-epoch-bootstrap.js";
-import { PodEpochSettlementError, readEpochReclaimDeletionActivation, readEpochScratchDeletionActivation, runPodEpochShadow, type PodEpochDeletionDeps, type PodEpochScratchDeps } from "./pod-epoch-reclaim.js";
+import { PodEpochSettlementError, readEpochReclaimDeletionActivation, readEpochScratchDeletionActivation, runPodEpochShadow, type PodEpochDeletionDeps, type PodEpochRetireDeps, type PodEpochScratchDeps } from "./pod-epoch-reclaim.js";
 import { armShutdownResultDeadline, finishWorkerShutdown, type ShutdownGate, type ShutdownLog } from "./shutdown-barrier.js";
 
 export function buildWorkerGitCache(
@@ -69,13 +81,26 @@ export function buildWorkerGitCache(
   /** issue #3404 M2: the production GitCache always asks the completion authority before a hooked
    *  effect; with no active transaction a hooked effect refuses before it runs. */
   authority: Pick<AuthorityRuntime, "hooks">,
+  /** The once-per-process runner-group probe result; absent means the allowance is off. */
+  managedBareGroupTrust?: ManagedBareGroupTrust,
 ): GitCache {
   return new GitCache(config.dataDir, log, undefined, {
     recoveryDecodedLimitBytes: config.recoveryDecodedLimitBytes,
     terminalRecordProtection,
+    managedBareGroupTrust,
     authority: authority.hooks,
     authorityRequired: true,
   });
+}
+
+/**
+ * Issue #4201: the ONE write-ahead ledger for the in-place credential switch on `dataDir` (its per-run lock
+ * and entry cache live in the instance, so every runner of this process shares this one). The worker
+ * advertises credential_switch_in_place_v1 unconditionally, so a RunRunner built without this ledger would
+ * advertise the apply route and silently run the v1 release path: startup passes this result to the runner.
+ */
+export function buildCredentialSwitchLedger(dataDir: string): NonNullable<RunnerOptions["credentialSwitchLedger"]> {
+  return new CredentialSwitchOpLedger(dataDir);
 }
 
 /** The publication fixture is inert outside the stub lane and its exclusive sentinel. */
@@ -125,8 +150,37 @@ export function buildPodEpochScratchDeps(parts: {
   git: PodEpochScratchDeps["git"];
   dockerHost: string | undefined;
   activation?: boolean;
+  /** Issue #4420: the read-only authority slot accessor and the (already initialised) outbox, for `run-<uuid>` leaves. */
+  authority?: PodEpochScratchDeps["authority"];
+  outbox?: PodEpochScratchDeps["outbox"];
 }): PodEpochScratchDeps {
-  return { activation: parts.activation === true, git: parts.git, quiesce: () => terminalMaintenanceProof(3, parts.dockerHost) };
+  return {
+    activation: parts.activation === true, git: parts.git, quiesce: () => terminalMaintenanceProof(3, parts.dockerHost),
+    ...(parts.authority ? { authority: parts.authority } : {}),
+    ...(parts.outbox ? { outbox: parts.outbox } : {}),
+  };
+}
+
+/**
+ * The production dependencies of the pod-epoch retire-scratch reclaim (issue #4263). The switch permits phase entry only;
+ * these dependencies carry no test sentinel or seam. `runnerRoot` is the same `<dataDir>/runner` the GitCache uses.
+ */
+export function buildPodEpochRetireDeps(parts: {
+  authority: PodEpochRetireDeps["authority"];
+  runner: Pick<RunRunner, "withSourceReservation">;
+  git: PodEpochRetireDeps["git"];
+  dockerHost: string | undefined;
+  dataDir: string;
+  activation?: boolean;
+}): PodEpochRetireDeps {
+  return {
+    activation: parts.activation === true,
+    authority: parts.authority,
+    reserve: (runId, action) => parts.runner.withSourceReservation(runId, action),
+    quiesce: bound => terminalMaintenanceProof(3, parts.dockerHost, bound),
+    git: parts.git,
+    runnerRoot: path.join(parts.dataDir, "runner"),
+  };
 }
 
 /** Only the stub lane may accelerate retry spacing. No predicates or pass cap change. */
@@ -235,6 +289,7 @@ const SHUTDOWN_RESULT_DEADLINE_MS = 35_000;
  *  supplies lightweight stand-ins (a `nullLogger()`, a throwaway `WorkerClient`, a
  *  temp dir, a fabricated `DockerWiring`). */
 export interface BuildRunExecutorDeps {
+  codexExtraCa?: import("./codex/extra-ca.js").ValidatedExtraCa;
   codexAdviceHarnessFactory?: import("./codex/codex-executor.js").CodexAdviceHarnessFactory;
   log: Logger;
   client: WorkerClient;
@@ -252,6 +307,9 @@ export interface BuildRunExecutorDeps {
   /** Issue #3675: per-run command-cache rotation threshold in bytes (0 disables;
    *  absent leaves the executor's rotation off). */
   codexCommandCacheRunBytes?: number;
+  /** Provider first-response allowance override for the baked private-CA fixture only;
+   *  `main()` never sets it, so production keeps the 120 s default. */
+  codexProviderFirstResponseMs?: number;
 }
 
 /**
@@ -303,12 +361,18 @@ export function buildIsolatedExecutor(deps: { log: Logger; executorKind: Executo
 }
 
 export function buildRunExecutor(runId: string, codex: ClaimCodexSecrets | undefined, deps: BuildRunExecutorDeps, addr: RunExecutorAddress = {}): RunExecution {
+  // Provider authority is exclusive and cannot fall back to vendor credentials.
+  if (addr.provider && (!(["claude", "codex"] as string[]).includes(addr.provider.engine) || codex !== undefined)) {
+    return { executor: new FailClosedExecutor("provider_lane_unsupported") };
+  }
   const dirKey = runDirKey(runId, addr.generation);
   const keyOpt = addr.generation === undefined ? {} : { dirKey };
   const { log, client, sdkHomeRoot, executorKind, stubPlanGate, workerTokenFile, dockerWiring, codexCommandSandbox, codexSandboxDegraded } = deps;
   let selection;
   try {
-    selection = selectCodexBinding({ codex });
+    selection = addr.provider?.engine === "codex"
+      ? { kind: "codex" as const, binding: createCodexProviderExecutionAuthority(addr.provider) }
+      : selectCodexBinding({ codex });
   } catch (err) {
     if (err instanceof CodexSelectionError) {
       return { executor: new FailClosedExecutor(err.message) };
@@ -348,6 +412,7 @@ export function buildRunExecutor(runId: string, codex: ClaimCodexSecrets | undef
       runHome,
       {
         binding: selection.binding,
+        codexExtraCa: deps.codexExtraCa,
         summaryClaimCodex: codex,
         codexAdviceHarnessFactory: deps.codexAdviceHarnessFactory,
         client,
@@ -375,6 +440,7 @@ export function buildRunExecutor(runId: string, codex: ClaimCodexSecrets | undef
         // once the last sink settles — so run()'s finally must leave the registry ALIVE.
         deferRegistryTeardown: true,
         ...(deps.codexCommandCacheRunBytes === undefined ? {} : { commandCacheRunBytes: deps.codexCommandCacheRunBytes }),
+        ...(deps.codexProviderFirstResponseMs === undefined ? {} : { providerFirstResponseMs: deps.codexProviderFirstResponseMs }),
       },
     );
     return { executor, homeDir: runHome };
@@ -428,6 +494,8 @@ async function mainBody(): Promise<void> {
   // protected startup access. Runtime shutdown hooks are installed once built.
   const controller = new AbortController();
   let shutdownRuntime: (() => void) | undefined;
+  // PRD #4208: the hibernation inventory controller (DinD lane with epoch participation only).
+  let hibernation: HibernationInventoryController | undefined;
   // issue #4066: the shutdown budget starts at the FIRST signal, or at barrier entry when no signal came; a repeated
   // signal resets nothing. The observer is
   // armed with a lazily bound snapshot: the authority runtime (and the git cache) may not exist yet at an early signal.
@@ -473,6 +541,8 @@ async function mainBody(): Promise<void> {
   const epochScratchDeletion = readEpochScratchDeletionActivation(process.env);
   // Read here so an invalid value refuses startup, like the activation switches above.
   const retireScratchOutcomes = readRetireScratchOutcomesActivation(process.env);
+  // Issue #4263: on unless `UZI_RETIRE_SCRATCH_RECLAIM=0`; it permits the verified pass's retire-scratch phase and proves nothing.
+  const retireScratchReclaim = readRetireScratchReclaimActivation(process.env);
   const epochEnabled = process.env.UZI_EPOCH_LOCK === "1";
   if (epochEnabled && process.env.UZI_DATA_DIR !== "/data") {
     throw new Error("epoch workers require UZI_DATA_DIR=/data");
@@ -516,6 +586,7 @@ async function mainBody(): Promise<void> {
   log.info("go concurrency defaults", {
     build_parallelism: config.goConcurrency.buildParallelism ?? "unset",
     max_procs: config.goConcurrency.maxProcs ?? "unset",
+    mem_limit: config.goConcurrency.memLimit ?? "unset",
   });
   // #3031 E6: bounded, non-gating posture diagnostics; the producer never gates on them.
   const bootstrap = maintenanceBootstrapRoots();
@@ -647,10 +718,17 @@ async function mainBody(): Promise<void> {
   const memory = config.memoryGuard?.enabled
     ? new WorkerMemoryRuntime(config.memoryGuard, client, log, { secrets: [config.workerToken] })
     : undefined;
+  // Probed once per process, outside any epoch scope, before the authority runtime and GitCache are built (so the
+  // shutdown snapshot never sees an authority without its GitCache) and before
+  // runPodEpochShadow. Never throws; anything unproven yields state "off".
+  const managedBareGroupTrust = await probeRunnerGroupTrust();
+  log.info("managed_bare_group_trust", managedBareGroupTrust.state === "trusted"
+    ? { state: managedBareGroupTrust.state, gid: managedBareGroupTrust.gid }
+    : { state: managedBareGroupTrust.state, reason: managedBareGroupTrust.reason });
   // Issue #3404 M2 U3: the authority runtime over the W capability acquired at startup. Every
   // production path that reaches a hooked GitCache effect opens its transaction through it.
   const authority = new AuthorityRuntime({ lifetime: requireWorkerLifetime(), workerToken: config.workerToken, log });
-  const git = buildWorkerGitCache(config, log, (runId) => outbox.hasPhysicalTerminalProtection(runId), authority);
+  const git = buildWorkerGitCache(config, log, (runId) => outbox.hasPhysicalTerminalProtection(runId), authority, managedBareGroupTrust);
   shutdownAuthority = authority;
   shutdownGit = git;
   // issue #4066: every graceful exit below runs this barrier before its stop log (join, seal, drain, one decision).
@@ -721,7 +799,8 @@ async function mainBody(): Promise<void> {
   // executor — so SdkExecutor.spawnedPids and killAgentTree are private to the run,
   // never shared across two concurrent runs (the B1 pre-push reap) — and gets its
   // OWN HOME `agent-home/<runId>` so the SDK's process-global $HOME/.claude state
-  // (history/todos/shell-snapshots/~/.claude.json) can't race or leak between runs.
+  // (history, todos and shell-snapshots live under HOME/.claude; the worker-prepared CLI config dir
+  // is HOME/.uzi-claude-config) can't race or leak between runs.
   // The runner removes it on terminal.
   //
   // This comment used to end "the runId keeps it stable across resume (a requeue keeps
@@ -745,6 +824,7 @@ async function mainBody(): Promise<void> {
     client,
     sdkHomeRoot,
     executorKind: config.executor,
+    codexExtraCa: config.codexExtraCa,
     codexAdviceHarnessFactory,
     stubPlanGate: config.stubPlanGate,
     workerTokenFile: config.workerTokenFile,
@@ -777,7 +857,7 @@ async function mainBody(): Promise<void> {
   // stub now DOES short-circuit a codex-bound claim to StubExecutor before it ever
   // reaches the codex branch. Only this judge/review advice lane keeps the old
   // always-real-CodexAdviceHarness shape.)
-  const codexAdviceHarnessFactory = makeProductionCodexAdviceHarnessFactory(client, log, sdkHomeRoot);
+  const codexAdviceHarnessFactory = makeProductionCodexAdviceHarnessFactory(client, log, sdkHomeRoot, { codexExtraCa: config.codexExtraCa });
 
   // PRD #1809 D7: the per-run lock the runner and the disk reclaim share (run-disk-locks.ts).
   const diskLocks = new RunDiskLocks();
@@ -794,6 +874,7 @@ async function mainBody(): Promise<void> {
     config: {
       capEnabled: config.runCacheCapEnabled,
       capFraction: config.runCacheCapFraction,
+      capMaxBytes: config.runCacheCapMaxBytes,
       lowWater: config.runCacheLowWater,
       maxConcurrentRuns: config.maxConcurrentRuns,
       hardStopEnabled: config.diskHardStopEnabled,
@@ -821,6 +902,8 @@ async function mainBody(): Promise<void> {
   const runner = new RunRunner(client, git, makeExecutor, log, config.messageBatchMs, config.workerToken, {
     authority,
     maintenanceExclusion,
+    // Issue #4201: the ONE write-ahead ledger for the in-place credential switch on this data dir.
+    credentialSwitchLedger: buildCredentialSwitchLedger(config.dataDir),
     memoryRuntime: memory,
     // issue #3639: the guard timing the memory-receipt gate derives its sample wait from.
     ...(memoryGuardTiming ? { memoryGuardTiming } : {}),
@@ -934,6 +1017,8 @@ async function mainBody(): Promise<void> {
     // PRD #2460: the Claude checker's path guard denies the same worker-credential set as the other
     // read-only Claude lanes. Under UZI_EXECUTOR=stub its model call is a canned APPROVE (no network).
     secretPaths: [...SECRET_PATH_PREFIXES, ...workerSecretDenyPaths(config.workerTokenFile)],
+    // Issue #4574 M2: the private-CA bundle a provider-bound Codex checker's launch carries (as advice does).
+    codexExtraCa: config.codexExtraCa,
     ...(config.executor === "stub" ? { claudeQueryFn: stubClaudeCrossCheckQueryFn } : {}),
   });
 
@@ -961,8 +1046,9 @@ async function mainBody(): Promise<void> {
   // The job lane (PRD #1908 M4): a slim runner for `job` claims, the repo-less run kind. Its
   // per-run workspaces live under `<dataDir>/jobs`, outside the clone and attempt roots. Under
   // UZI_E2E_EXECUTOR=stub the model call is the stub job queryFn (no live Anthropic).
+  const jobsRoot = path.join(config.dataDir, "jobs");
   const jobRunner = new JobRunner(client, log, {
-    jobsRoot: path.join(config.dataDir, "jobs"),
+    jobsRoot,
     secretPaths: workerSecretDenyPaths(config.workerTokenFile),
     joinToken: config.workerToken,
     activeRuns,
@@ -1007,11 +1093,14 @@ async function mainBody(): Promise<void> {
   // issue #3891: the pressure-only anonymous-volume leg rides on the same enablement
   // predicate and runs inside the controller's loop; it only reads the gate and needs no
   // idle probe or custody (it runs on busy and custody-held workers by design).
+  // issue #4291: the BuildKit regular-cache leg is the third such leg; it additionally needs
+  // UZI_DIND_BUILDER_PRUNE_ENABLED (absent means on) and likewise only reads the gate.
   const dindPrune = createDindPrune(config, {
     gate: dindGate,
     isIdle: () => worker?.isIdle() ?? false,
     log,
     volumeLeg: createDindVolumePrune(config, { gate: dindGate, log }),
+    builderLeg: createDindBuilderPrune(config, { gate: dindGate, log }),
   });
   if (dindPrune) log.info("dind prune enabled", { docker_host_wired: true });
   const dindMaintenance = config.dockerWiring.dockerHost !== undefined
@@ -1022,6 +1111,16 @@ async function mainBody(): Promise<void> {
         isIdle: () => worker?.isIdle() ?? false,
         log,
         threshold: () => client.diskPressureThreshold,
+      })
+    : undefined;
+  // PRD #4206: the hibernation cache prune shares the claim gate; same enablement as the pressure prune.
+  const hibernationPrune = config.dindPruneEnabled === true && config.dockerWiring.dockerHost !== undefined
+    ? new HibernationCachePruneController({
+        gate: dindGate,
+        dockerHost: config.dockerWiring.dockerHost,
+        heartbeatIntervalMs: config.heartbeatIntervalMs,
+        isIdle: () => worker?.isIdle() ?? false,
+        log,
       })
     : undefined;
   // A run's api status for both HOME reclaims. A 404 is the API ANSWERING not-found (the
@@ -1095,6 +1194,68 @@ async function mainBody(): Promise<void> {
     isIdle: () => worker?.isIdle() ?? false,
   });
   notifyRetained = () => { void retainedSource.reportRetained(); };
+  // PRD #4208 M1: the hibernation inventory runs its exclusion only where a mechanism is
+  // proven: the DinD lane (Docker wired, not the isolated lane) holding the pod-epoch lock in a
+  // supported mode (`laneSupported`). Its presence is what advertises `hibernation_inventory_v1`.
+  // A Docker-scoped worker without that mechanism (degraded wiring: sidecar expected but no daemon
+  // reachable, or epoch mode unsupported/undefined) still builds the controller and answers
+  // `unsupported` naming dind_prune (#4369), taking no gate, latch or EX. The census seam walks the
+  // whole data volume (hibernation-census.ts); the shutdown seam recomputes only the walk fingerprint.
+  const hibWiring = hibernationControllerWiring(config, process.env, epochOwnership?.mode);
+  if (hibWiring) {
+    // The volume census (hibernation-census.ts): top-level names come from the same config the writers use, the worker's
+    // own TMPDIR is walked like everything else (a non-empty one is unknown), and the scratch root is the shipped layout's.
+    const scratch = scratchLayout(process.env);
+    const volumeCensus = createHibernationCensus({
+      dataDir: config.dataDir,
+      layout: { outbox: path.basename(config.outboxDataDir), agentHome: path.basename(sdkHomeRoot), jobs: path.basename(jobsRoot) },
+      workerTmpDirs: process.env.TMPDIR ? [process.env.TMPDIR] : [],
+      ...("refused" in scratch ? {} : { scratchRoot: scratch.root }),
+      ...(config.dockerWiring.dockerHost !== undefined ? { dockerHost: config.dockerWiring.dockerHost } : {}),
+      git, client, ownership: epochOwnership,
+    });
+    hibernation = new HibernationInventoryController({
+      registry: hibernationWriters,
+      gate: dindGate,
+      client,
+      ownership: epochOwnership,
+      laneSupported: hibWiring.laneSupported,
+      dockerStorage: hibWiring.dockerStorage,
+      podUid: () => process.env.UZI_POD_UID,
+      isIdle: () => worker?.isIdle() ?? false,
+      proof: () => terminalMaintenanceProof(3, config.dockerWiring.dockerHost),
+      census: volumeCensus.census,
+      recomputeFingerprint: volumeCensus.fingerprint,
+      fatalExit: (reason) => {
+        log.error("uzi-agent exiting", { cause: reason, phase: lifecyclePhase, exit_code: 1 });
+        process.exit(1);
+      },
+      log,
+    });
+  }
+  const gradeClaude = new ClaudeCrossCheck(log, {
+    secretPaths: [...SECRET_PATH_PREFIXES, ...workerSecretDenyPaths(config.workerTokenFile)],
+    ...(config.executor === "stub" ? { queryFn: stubClaudeCrossCheckQueryFn } : {}),
+  });
+  const gradeCodex = new CodexCrossCheck(client, log, { codexExtraCa: config.codexExtraCa });
+  const executeEvalGrade = config.executor === "stub" ? undefined : async (
+    claim: Parameters<typeof runEvalGrade>[0],
+    signal: AbortSignal,
+  ) => {
+    let seq = 0;
+    let tail = Promise.resolve();
+    await runEvalGrade(claim, {
+      client, git, claude: gradeClaude, codex: gradeCodex, log, homeRoot: sdkHomeRoot,
+      pairwise: { queryFn: defaultQueryFn, buildCodex: codexAdviceHarnessFactory },
+      deadline: Date.parse(claim.eval_grade?.wall_deadline_at ?? ""), signal,
+      postUsage(payload) {
+        const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload };
+        tail = tail.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
+        return tail;
+      },
+    });
+  };
+
   worker = new Worker(
     config,
     client,
@@ -1122,11 +1283,16 @@ async function mainBody(): Promise<void> {
     dindGate,
     retainedSource,
     memory,
+    undefined,
+    hibernationPrune,
+    hibernation,
+    executeEvalGrade,
   );
 
   // Preserve shutdown ordering: revoke memory, initiate run-lane drain, then
   // abort loops. The early signal handler also cancels startup lock waits.
   shutdownRuntime = () => {
+    hibernation?.stop();
     if (shutdownDeadlineAt !== undefined) authority.beginShutdown(shutdownDeadlineAt);
     void worker.shutdownMemory();
     runner.shutdown();
@@ -1148,16 +1314,6 @@ async function mainBody(): Promise<void> {
   // and holds a wall-clock deadline: when the api is unreachable nothing can be
   // reclaimed anyway, and a worker restarting while the api is unhealthy is a
   // CORRELATED failure, not an exotic one — they roll together.
-  // Issue #3153: `<dataDir>/runner` persists across pod replacements, so inspect `.retire-*`
-  // scratch parents a previous process left behind. Strictly before worker.run() (the claim loop
-  // and every retire/recovery path). Removes nothing: every parent, empty ones included, is retained
-  // and counted in one warning. Never throws. Parents newer than this process are not counted as retained.
-  // Unless UZI_RETIRE_SCRATCH_OUTCOMES=0 it then adds read-only, bounded observation records (one
-  // absolute 30 s budget, the abort signal of this process); it still removes nothing.
-  await git.inspectRetireScratchAtStartup(Date.now() - process.uptime() * 1000,
-    { outcomes: retireScratchOutcomes, signal: controller.signal })
-    .catch((err) => log.warn("runner retire scratch inspection threw", { error: errMessage(err) }));
-
   if (config.homeReclaimEnabled) {
     await reclaimStrandedRunHomes(
       sdkHomeRoot,
@@ -1193,14 +1349,29 @@ async function mainBody(): Promise<void> {
     return;
   }
 
+  let retireReport;
   if (epochBootstrap && epochOwnership && epochConsumption) {
     const result = await runPodEpochShadow({
       bootstrap: epochBootstrap, ownership: epochOwnership, consumption: epochConsumption,
       dockerHost: config.dockerWiring.dockerHost, git, client, signal: controller.signal, log,
       deletion: buildPodEpochDeletionDeps({ authority, runner, git, dockerHost: config.dockerWiring.dockerHost, activation: epochReclaimDeletion }),
-      scratch: buildPodEpochScratchDeps({ git, dockerHost: config.dockerWiring.dockerHost, activation: epochScratchDeletion }),
+      scratch: buildPodEpochScratchDeps({
+        git, dockerHost: config.dockerWiring.dockerHost, activation: epochScratchDeletion,
+        authority: {
+          peekSlot: (clonePath, bound) => authority.peekSlot(clonePath, bound), peekAllSlots: (max, bound) => authority.peekAllSlots(max, bound),
+          inspectMaintenance: (runId, bound) => new RecoveryMaintenance({
+            root: path.join(config.dataDir, "recovery-maintenance"), workerToken: config.workerToken,
+          }).inspectRun(runId, bound),
+        }, outbox,
+      }),
+      retire: buildPodEpochRetireDeps({ authority, runner, git, dockerHost: config.dockerWiring.dockerHost, dataDir: config.dataDir, activation: retireScratchReclaim }),
     });
-    if (result !== undefined) log.info("pod_epoch_reclaim", { ...result });
+    if (result !== undefined) {
+      // The per-parent report is for the retire-scratch inspector below, not for the operator log line.
+      const { retire_report, ...logged } = result;
+      retireReport = retire_report;
+      log.info("pod_epoch_reclaim", { ...logged });
+    }
   }
   if (controller.signal.aborted) {
     const gate = await finishShutdown();
@@ -1211,9 +1382,34 @@ async function mainBody(): Promise<void> {
     return;
   }
 
+  // Issue #3153: `<dataDir>/runner` persists across pod replacements, so inspect the `.retire-*` scratch parents that
+  // remain. Strictly before worker.run() (the claim loop and every retire/recovery path), and since issue #4263 AFTER the
+  // verified pod-epoch pass: the pass is the only thing that removes a bound parent, and this inspection reports what it
+  // reclaimed and why it kept the rest. The inspector itself removes nothing and never throws. Parents newer than this
+  // process are not counted as retained. Unless UZI_RETIRE_SCRATCH_OUTCOMES=0 it adds read-only, bounded observation
+  // records (one absolute 30 s budget, the abort signal of this process).
+  await git.inspectRetireScratchAtStartup(Date.now() - process.uptime() * 1000,
+    { outcomes: retireScratchOutcomes, signal: controller.signal,
+      reclaim: { enabled: retireScratchReclaim, ...(retireReport ? { report: retireReport } : {}) } })
+    .catch((err) => log.warn("runner retire scratch inspection threw", { error: errMessage(err) }));
+
   lifecyclePhase = "worker";
   await worker.run(controller.signal);
   const gate = await finishShutdown();
+  // PRD #4208: only now, after every other shutdown writer has joined (run lanes, outbox,
+  // recoveries, the shutdown barrier), recompute the content fingerprint and report the held
+  // exclusion. It must finish by the barrier deadline, so it is skipped when too little of that
+  // deadline remains and otherwise capped at 15 s (see hibernationFinalizeBudgetMs).
+  if (hibernation) {
+    const left = hibernationFinalizeBudgetMs(shutdownDeadlineAt, Date.now());
+    if (left !== undefined) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        hibernation.finalizeAtShutdown(),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, left); }),
+      ]).finally(() => clearTimeout(timer));
+    }
+  }
   lifecyclePhase = "stopped";
   log.info("uzi-agent stopped", {
     cause: shutdownSignal ? "signal" : "worker_returned",
@@ -1221,6 +1417,56 @@ async function mainBody(): Promise<void> {
     exit_code: gate.exitCode,
     shutdown_result: gate.result,
   });
+}
+
+/**
+ * Whether the hibernation lane supports exclusion (`laneSupported`): the DinD lane only (Docker
+ * wired, not the isolated fetcher lane) holding the pod-epoch lock in a supported mode
+ * (`ownershipMode` undefined = no epoch ownership). It does not decide whether the controller is
+ * built or the capability advertised; that is `hibernationDockerScope`.
+ */
+export function hibernationParticipates(
+  config: { dockerWiring: { dockerHost?: string }; fetcherUrl?: string; fetcherCaFile?: string },
+  ownershipMode: string | undefined,
+): boolean {
+  return config.dockerWiring.dockerHost !== undefined && !(config.fetcherUrl && config.fetcherCaFile) &&
+    ownershipMode !== undefined && ownershipMode !== "unsupported";
+}
+
+/**
+ * The controller deps decision for mainBody: undefined when no controller is built (outside
+ * Docker scope), else whether exclusion can run on this lane and that Docker storage is in scope.
+ */
+export function hibernationControllerWiring(
+  config: { dockerWiring: { dockerHost?: string }; fetcherUrl?: string; fetcherCaFile?: string },
+  env: NodeJS.ProcessEnv,
+  ownershipMode: string | undefined,
+): { laneSupported: boolean; dockerStorage: true } | undefined {
+  if (!hibernationDockerScope(config, env)) return undefined;
+  return { laneSupported: hibernationParticipates(config, ownershipMode), dockerStorage: true };
+}
+
+/**
+ * Whether the worker's inventory scope includes Docker daemon storage: a daemon is wired or the
+ * DinD sidecar is expected, outside the isolated fetcher lane. Such a worker always builds the
+ * hibernation controller so it can name `dind_prune` uncovered (or answer `unsupported`).
+ */
+export function hibernationDockerScope(
+  config: { dockerWiring: { dockerHost?: string }; fetcherUrl?: string; fetcherCaFile?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (config.dockerWiring.dockerHost !== undefined || dockerSidecarExpected(env)) &&
+    !(config.fetcherUrl && config.fetcherCaFile);
+}
+
+/**
+ * Time the shutdown hibernation finalize may take: at most 15 s and never past the shutdown barrier
+ * deadline `deadlineAt` (epoch ms; undefined = no barrier, full 15 s). Undefined when under 3 s
+ * remain, so the finalize is skipped rather than overrunning the barrier.
+ */
+export function hibernationFinalizeBudgetMs(deadlineAt: number | undefined, nowMs: number): number | undefined {
+  const left = deadlineAt === undefined ? 15_000 : Math.min(15_000, deadlineAt - nowMs);
+  return left >= 3_000 ? left : undefined;
 }
 
 // PRD #1429 M6: only auto-run `main()` when this module is the process ENTRYPOINT

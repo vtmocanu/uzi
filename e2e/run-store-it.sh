@@ -12,10 +12,11 @@
 #     quota that lets four workers through here.
 #
 # Spins up a THROWAWAY Postgres, points UZI_TEST_DATABASE_URL at it, applies the
-# real goose migrations, seeds fixtures, and runs every *LiveDB test in the seven
-# packages that carry one (store, handler, forgesvc, schedsvc, workersvc, recovery, poller -- the
-# list on the `go test` line below; ci.yml runs this script once, via
-# `task test:codex-refresh-lostreply-e2e`, for both CI contexts).
+# real goose migrations, seeds fixtures, and runs every *LiveDB test in the thirteen
+# packages that carry one (store, handler, forgesvc, evalsvc, schedsvc, workersvc, recovery, poller,
+# hostedsvc, issuetrackersvc, runlifecycle, weeklywarn, analyticsprecompute -- the ALL_PKGS list below). ci.yml splits that list across two jobs with UZI_STORE_IT_GROUP:
+# `task test:livedb-workersvc` and `task test:codex-refresh-lostreply-e2e` (group rest);
+# `test-api-store-it` requires both.
 # Isolated: unique container + published loopback port, torn down on exit; never
 # touches the user's own stacks or DBs.
 #
@@ -34,7 +35,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="uzi-store-it-$$"
 PORT="$(( 20000 + (RANDOM % 20000) ))"
 PGPASS="$(openssl rand -hex 16)"
-PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:17}"
+PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:18.7}"
 # How long to wait for the throwaway Postgres to accept connections. Widened from
 # a hard-coded 30 (issue #171): on a daemon busy with mutation containers, 30s
 # timed out and produced a RUN=0 PASS=0 FAIL=0 log that reads exactly like the
@@ -42,6 +43,65 @@ PGIMAGE="${UZI_STORE_IT_PG_IMAGE:-postgres:17}"
 PGWAIT="${UZI_STORE_IT_PG_WAIT_SECS:-120}"
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
+
+# ALL_PKGS is the ONE list of packages carrying *LiveDB tests (see the sweep comment
+# below). UZI_STORE_IT_GROUP splits it for CI's two LiveDB jobs (#4232):
+#   unset      every package (the local default; unchanged behavior)
+#   workersvc  ./internal/workersvc/... alone (the longest package)
+#   rest       every other package, in list order; the opt-in combined proofs below
+#              follow this group's sweep on the same database (ADR-1766 amendment)
+# Any other value, the empty string included, refuses before Docker starts: a typo
+# must not quietly run nothing or everything. The opt-in proofs are refused with
+# `workersvc`, so a proof never runs after a partial sweep it was not designed to follow.
+ALL_PKGS=(
+  ./internal/store/...
+  ./internal/handler/...
+  ./internal/forgesvc/...
+  ./internal/evalsvc/...
+  ./internal/schedsvc/...
+  ./internal/workersvc/...
+  ./internal/recovery/...
+  ./internal/poller/...
+  ./internal/hostedsvc/...
+  ./internal/issuetrackersvc/...
+  ./internal/runlifecycle/...
+  ./internal/weeklywarn/...
+  ./internal/analyticsprecompute/...
+)
+if [ -z "${UZI_STORE_IT_GROUP+set}" ]; then
+  PKGS=("${ALL_PKGS[@]}")
+else
+  case "$UZI_STORE_IT_GROUP" in
+    workersvc)
+      # Derived from ALL_PKGS, never a second copy: exactly one entry must match.
+      PKGS=()
+      for p in "${ALL_PKGS[@]}"; do
+        [ "$p" != ./internal/workersvc/... ] || PKGS+=("$p")
+      done
+      if [ "${#PKGS[@]}" -ne 1 ]; then
+        echo "run-store-it: UZI_STORE_IT_GROUP=workersvc matched ${#PKGS[@]} ALL_PKGS entries (want exactly 1)" >&2
+        exit 2
+      fi
+      for opt in UZI_TASK_CHECKPOINT_RECOVERY_E2E UZI_CODEX_REFRESH_LOSTREPLY_E2E \
+        UZI_HEARTBEAT_PROTOCOL_REFRESH_E2E UZI_CI_ARTIFACTS_E2E UZI_STALE_WORKER_CANCEL_E2E; do
+        if [ -n "${!opt:-}" ]; then
+          echo "run-store-it: $opt is not allowed with UZI_STORE_IT_GROUP=workersvc (combined proofs follow the rest group or the full sweep)" >&2
+          exit 2
+        fi
+      done
+      ;;
+    rest)
+      PKGS=()
+      for p in "${ALL_PKGS[@]}"; do
+        [ "$p" = ./internal/workersvc/... ] || PKGS+=("$p")
+      done
+      ;;
+    *)
+      echo "run-store-it: invalid UZI_STORE_IT_GROUP='$UZI_STORE_IT_GROUP' (want workersvc or rest; unset it to run every package)" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 cleanup() {
   local code=$?
@@ -118,8 +178,8 @@ cd "$ROOT/api"
 # here, not by ci.yml -- while their own skip messages named this script. A *LiveDB
 # test in a package this line does not list never runs anywhere, and `go test
 # ./...` prints `ok` for it all the same. When a *LiveDB test lands in a new
-# package, add the package HERE (the one list; ci.yml carries none), in the same
-# commit.
+# package, add the package to ALL_PKGS (the one list; ci.yml carries none), in the
+# same commit.
 #
 # -p 1 IS LOAD-BEARING, NOT A SPEED KNOB — do not drop it to parallelize the run.
 # go test runs PACKAGE binaries concurrently by default, and these packages share
@@ -138,19 +198,14 @@ cd "$ROOT/api"
 # second one failed on the UNIQUE constraint). Derive token hashes from a fresh
 # uuid, the way handler/hosted_provision_livedb_test.go documents.
 #
-# PKGS is the ONE list (ci.yml runs this script, not a copy), and the
+# ALL_PKGS (near the top) is the ONE list (ci.yml runs this script, not a copy), and the
 # per-package check below is what makes a stale list visible: a listed package that
 # contributes zero *LiveDB tests prints `ok <pkg> 0.01s [no tests to run]`, which the
 # aggregate exit code and the aggregate PASS count both read as green.
-PKGS=(
-  ./internal/store/...
-  ./internal/handler/...
-  ./internal/forgesvc/...
-  ./internal/schedsvc/...
-  ./internal/workersvc/...
-  ./internal/recovery/...
-  ./internal/poller/...
-)
+#
+# PKGS, the selected group, is chosen before the database starts (UZI_STORE_IT_GROUP),
+# so the per-package guards check exactly the group that ran. A new package lands in
+# the `rest` group automatically.
 # EXPLICIT XXXXXX template, NOT `mktemp -t <name>`: GNU coreutils rejects a `-t`
 # template with too few X's (it needs >=3 consecutive; this one had none) with "too
 # few X's in template", while BSD/macOS accepts it, so that form fails only on the
@@ -164,12 +219,26 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/uzi-store-it-log.XXXXXX")" || {
 # exhausted workersvc's cumulative 30m budget before completion (the last test
 # passes in isolation); allow 45m for the complete inventory. The #3343 baseline
 # also exhausted store's 10m budget after 525 passing cases; its then-running test
-# passes in isolation. Store and handler get 20m. Selection, assertions, race/skip
-# checks and serialization stay the same. Other packages reset to 10m each iteration.
+# passes in isolation, so store got 20m (handler already had 20m from #3055).
+# #4502 then saw store hit that
+# 20m cap twice on main CI (runs 44541811624 at b2ae51d5 and 44561146162 at
+# b4ebbd33, both ~1200.1s) while recent successful samples took 704.1-1162.9s, seven
+# of nine at least 987s, prompting a 30m cap. Main at 9f93c988 then took 1732s
+# for the same store tree that took 1152s at c7332170, and #4594 hit 30m twice.
+# Allow 35m for store as headroom while #4142 tracks runtime reduction. Main at ddb179cd
+# (v0.87.0-rc.28) then took 2020.3s of that 2100s budget, and later trees add more store
+# LiveDB tests, so store gets 45m, as workersvc has.
+# Handler then hit its 20m cap on main CI run 45915026653 (6eb2acf0, no test hung:
+# the package ran out of time) after green main samples of 709-1005s and 862s
+# on the PR run; allow 30m for handler as the same kind of headroom.
+# Selection, assertions, race/skip checks and serialization stay the same. Other
+# packages reset to 10m each iteration.
 for p in "${PKGS[@]}"; do
   timeout=10m
-  if [ "$p" = "./internal/store/..." ] || [ "$p" = "./internal/handler/..." ]; then
-    timeout=20m
+  if [ "$p" = "./internal/store/..." ]; then
+    timeout=45m
+  elif [ "$p" = "./internal/handler/..." ]; then
+    timeout=30m
   elif [ "$p" = "./internal/workersvc/..." ]; then
     timeout=45m
   fi
@@ -240,19 +309,50 @@ fi
 
 # This opt-in leg shares the live throwaway DSN but is outside the LiveDB name
 # filter. Existing Go-only CI lanes neither require Node nor prove this composition.
+# It composes the real worker client (and, for the fresh resume proof, the real run runner)
+# with the real handler and Postgres. The explicit -timeout bounds the whole leg (the fresh
+# resume proof alone measured about 131s of test time (about 137s wall) under -race on one worker; every Node child is bounded
+# separately by the test), where Go's default 10m would otherwise be the only fence.
 if [ -n "${UZI_CODEX_REFRESH_LOSTREPLY_E2E:-}" ]; then
   E2E_LOG="$(mktemp "${TMPDIR:-/tmp}/codex-recovery-log.XXXXXX")"
-  UZI_TEST_DATABASE_URL="$DSN" go test -buildvcs=false -count=1 -v -race -p 1 \
-    -run '^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall)E2E$' ./internal/handler/... 2>&1 | tee "$E2E_LOG"
+  UZI_TEST_DATABASE_URL="$DSN" go test -buildvcs=false -count=1 -v -race -p 1 -timeout 30m \
+    -run '^Test(Codex(RefreshLostReply|RetainedStop)|PrerequisiteClosureRelease|RecoveryRestoreWorkerClientSmall|FreshResumeSeparateWorker)E2E$' ./internal/handler/... 2>&1 | tee "$E2E_LOG"
   # A named RUN and PASS are mandatory; inspect all indentation levels for skips.
   if grep -q -- '--- SKIP:' "$E2E_LOG"; then
-    echo "combined Codex proof skipped: $E2E_LOG" >&2
+    echo "combined recovery proof skipped: $E2E_LOG" >&2
     exit 1
   fi
-  for proof in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E; do
+  for proof in TestCodexRefreshLostReplyE2E TestCodexRetainedStopE2E TestPrerequisiteClosureReleaseE2E TestRecoveryRestoreWorkerClientSmallE2E TestFreshResumeSeparateWorkerE2E; do
     if ! grep -Fxq "=== RUN   $proof" "$E2E_LOG" ||
       ! grep -q "^--- PASS: $proof " "$E2E_LOG"; then
-      echo "combined Codex proof did not run and pass: $proof ($E2E_LOG)" >&2
+      echo "combined recovery proof did not run and pass: $proof ($E2E_LOG)" >&2
+      exit 1
+    fi
+  done
+  # The fresh resume proof's subtests are each pinned by name: a renamed or dropped subtest must
+  # fail here, not shrink the proof. Their PASS lines are indented (nested t.Run).
+  fresh_resume_name=TestFreshResumeSeparateWorkerE2E
+  fresh_resume_cases=(
+    capture
+    checkpoint_ref
+    lost_seeded_reply_graceful_restart
+    lost_seeded_reply_sigkill_restart
+    changed_attempt_id
+    unverifiable_bundle_abandon
+    evidence_refused
+    evidence_refused/expired
+    evidence_refused/ambiguous
+    evidence_refused/unbound
+    stale_claim_refused
+    w1_unchanged
+    receipt_replay_current_authority
+    receipt_replay_current_authority/cancel
+    receipt_replay_current_authority/requeue_and_reclaim
+  )
+  for fresh_resume_case in "${fresh_resume_cases[@]}"; do
+    if ! grep -Fxq "=== RUN   $fresh_resume_name/$fresh_resume_case" "$E2E_LOG" ||
+      ! grep -Eq "^[[:space:]]*--- PASS: $fresh_resume_name/$fresh_resume_case \\(" "$E2E_LOG"; then
+      echo "combined recovery proof did not run and pass: $fresh_resume_name/$fresh_resume_case ($E2E_LOG)" >&2
       exit 1
     fi
   done

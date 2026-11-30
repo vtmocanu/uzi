@@ -1,8 +1,147 @@
 # ADR-1783: Confirmed run quiescence and attempt-unique clone paths
 
+
 **Status**: Accepted and implemented (M1-M3)
 **Date**: 2026-09-27
 **Related**: GitHub issue vtmocanu/uzi#1783
+
+## Amendment 2026-11-23 — #4632: inventory source proof serialized against same-key seeds
+
+The retained-recovery inventory proof runs unmarked runner-uid git in a failed
+predecessor's clone. A same-key attempt seed sweeps every non-live path of the
+clone key and read that git as unattributed residue, failing the successor.
+
+- **Bare-lock section.** Each clone's proof (before-scan, runner git, after-scan)
+  runs as one section under the repository's bare lock `B`
+  (`GitCache.withInventorySourceLock`). Lock wait is 30 s; the section budget is
+  12 s; every scan in it, the before-scan included, has 3 s, and the status read
+  3 s. A nested call, a boundary
+  scope that releases `B` itself, an expired lock wait or an active reclaim
+  admission refuses `source_lock_unavailable`. A queued seed waits for the
+  flight-boundary `A` wait of 30 s (`codexBoundaryDeadlineMs`); each section ahead
+  of it adds at most 15 s (12 s plus the seed probe), `B` is FIFO, and there is no
+  end-to-end bound.
+- **Stage latch.** Work runs as tracked stages. At the deadline, an abort or the
+  section's end a latch closes: no new stage or git call starts (the content
+  proof polls it before each git call). The stage gate also checks the clock
+  (`Date.now() >= deadlineAt`) before each stage, so a continuation running after
+  `D` but before the deadline timer fires cannot start another stage. A late
+  callback never changes the verdict, and abandoned work stays tracked until it
+  settles. A section that cannot show
+  its work settled refuses `source_settlement_unproven`.
+- **Forced-helper scans.** The section's scans always run through the helper
+  (`forceHelper`), because the in-process scan exempts the scanner's own
+  descendants and would not see the proof's git.
+- **In-memory exclusion.** Before spawning, the section installs an entry keyed by
+  (bare, clone key); a leftover entry is first cleared lazily (2 s). An entry
+  clears only when the body ran to its end, git started, everything settled, the
+  after-scan was quiescent and at least 1 s remains, and a fresh observe-only
+  probe reads clear. The probe never signals a process. Verdict
+  (`inventoryClearVerdict`): unmarked in-scope residue blocks; processes marked
+  to another live, protected or terminal attempt do not. Any unverified result,
+  an undefined result or an unknown reason is not clear. Inventory descendants
+  are not necessarily readable by the scanner: a clone-configured hook could
+  leave a non-dumpable, unmarked descendant, which reads
+  `unreadable_unattributed`. Revised 2026-11-23 on the owner's review of MR
+  !4643: the worker cannot establish that an unreadable process is unrelated to
+  the inventory operation, and the admitted seed's sweep can still meet it and
+  take the terminal residue path, so an unreadable-only result is not clear (this
+  replaces the earlier accepted boundary that treated it as clear). Consequence:
+  a non-dumpable runner-uid process that persists keeps probes unverified only
+  while nothing positively attributes it (see Helper bounds). An attributed peer,
+  such as the Codex supervisor (`uzi-codex-super`, measured on the uzi worker),
+  no longer blocks. While an unattributed one persists the exclusion stands:
+  same-key seeds wait once, retry once and stop for retry nonterminally with
+  custody kept, and persistent stranding can exhaust requeues. The production
+  probe carries a deadline, and with it a per-PID access denial reaches
+  attribution instead of failing the table, so the verdict rule above is what
+  decides it.
+- **Helper bounds.** Before- and after-scan helpers also get their bound from the
+  parent-side group kill at the gate deadline (`run-quiescence.ts`) and the
+  section race. The inventory before- and after-scans (opt-in
+  `QuiesceRunRequest.helperDeadline`, set only by the runner's inventory quiesce
+  wrapper) and observe-only probes carry `deadlineAt` into the helper's
+  `ScanRequest`, so the helper's own scan and kill gates stop no later than `D`. Other helper
+  scans (the #3980 gate checkpoints, terminal preservation) do not carry it,
+  deliberately: forwarding it would let an attributed non-dumpable peer (the Codex
+  supervisor) block them.
+  In a scan whose serialized request carries `deadlineAt`, a per-PID EACCES or
+  EPERM on a process's `environ` or `cwd` is not a table failure. It reaches the
+  existing attribution (`attributedToOtherLive`): the pid, its pgid, sid or an
+  ancestor must be a recorded root, of another live attempt or a worker-launched
+  root, with matching pid and start time. Only such a positively attributed
+  process is exempt; there is no exemption by ancestry alone or by start-time
+  cutoff. An unattributed or ambiguous one (a start-time mismatch, say) reads
+  `unreadable_unattributed`: the scan is unverified, the clear verdict is not
+  clear and the exclusion stays. Still fail closed: any other errno, listPids,
+  status or stat read failures, the byte, PID and work budgets, and the deadline
+  itself. For the opted-in signalling inventory scans the
+  `mayKillUnreadableUnattributed` reap (uid split, no other live attempt or
+  claim) and the #3915 late-root re-proof are reachable again, as before the
+  deadline was forwarded. The #3980 checkpoints and terminal preservation do not
+  carry the serialized deadline and are unchanged. An expired helper result of a
+  deadline-forwarded scan is withdrawn as unverified in every result state, so a
+  late `survivors` result can never read clear.
+  Revised 2026-11-23 on the owner's review of MR !4643: the earlier accepted
+  liveness cost (any unreadable runner-uid process, including an attributed peer,
+  blocked inventory proofs) is withdrawn.
+- **Ambient scopes.** The section is bound by the ambient boundary, recovery
+  operation, report and maintenance-budget scopes `withLock` honours: their
+  signals abort it and their remaining time caps `D`. The predecessor path also
+  gates every stage start on its grant staying live. A section that observed an
+  abort reports `aborted` and is `source_settlement_unproven`, like a timeout. The
+  final clear removes an entry only if no abort or deadline latched while its
+  probe was pending. Every read, scope discovery and probe of a clear is tracked
+  on the key's entries, so a timed-out one keeps the key unsettled until it ends.
+  The result reports `heldMs`, the time `B` was held.
+- **Scope-classed clears.** A full clear sweeps the same scope as a seed
+  (`nonLiveKeyPaths`) and removes the settled entries. A restore clear uses the
+  narrower restore seed scope and only admits that seed; the entry stays. A full
+  clear is deferred (`full_probe_deferred_restore`) while a restore entry holds
+  the branch.
+- **Refusals.** Same-key canonical and attempt seeds, restore seeds and orphan
+  reclaims refuse nonterminally while the key is excluded
+  (`InventorySourceExclusionRefusal`, not an authority refusal). The runner waits
+  once (30 s), retries once, then stops the claim for retry with custody kept. A
+  restore seed refused twice is refused `inventory_source_exclusion`. Reclaims
+  take a per-target-key admission under `B`, held for the whole proof, which
+  makes a section refuse `source_lock_unavailable` meanwhile.
+- **Restart boundary.** The registry is process memory. A worker restart is
+  safe only where the PID namespace ends with the worker (tini as PID 1, or
+  docker-init over tini); other postures are logged once as not namespace-scoped
+  and fall back to the unchanged seed sweep after a restart. A census stat read
+  that fails other than by vanishing (ENOENT, ESRCH), for example EACCES, also
+  makes the posture not scoped.
+- **Timing changes.** The inventory status read has a 3 s timeout instead of the
+  10 min git default. The predecessor content proof is bounded by the section and
+  fails closed on large trees; that path is disabled in production
+  (`predecessorFinalForTests`).
+- **Accepted boundaries.** Operator discards do not consult the registry. The
+  `PendingRecoveryCaptureError` recovery capture is ungated (pre-existing).
+  Containers are not covered by the probe. A descendant that forges a marker
+  escapes the clear. A canonical reseed is over-excluded. While unmarked residue
+  persists, a same-key claim waits once, retries once and stops, so repeated
+  claims can exhaust requeues; base would instead have failed the seed
+  terminally (`worker_residue_blocked`), since seed mode kills attempt-marked (own or
+  terminal) residue, and, under the uid split with no other claim, unreadable
+  unattributed processes, but a readable unmarked in-scope process survives as
+  `unattributed_in_scope`. The clear's bare-config reads and observe-only probe
+  can outlive the section's budget on expiry, but stay tracked until they settle;
+  none of them runs in the clone.
+- **Rollout.** The checks `source_lock_unavailable` and
+  `source_settlement_unproven` are new; older workers do not emit or retry them.
+
+## Amendment 2026-11-15 — #4365: definitive declined source end
+
+A retired source-owner sink whose admission barrier has joined can record a
+process-local definitive no-end witness for its exact key and lease epoch when
+unjoined tails or remediation prevent ending source use. The owner-held detail
+`source_end_declined` requires that positive evidence; retirement alone, queued
+ends, pending operations and unconfirmed ends keep transient bounded retry.
+This witness grants no reuse, quiescence, publication or disposal authority and
+is lost on restart. The existing bare-writer and independent-restore guards
+remain in force. See [ADR-4365](4365-retained-source-end-hold.md) for registration
+fences, mixed-version Resume behavior, incident uncertainty and verification.
 
 ## Context
 
@@ -160,7 +299,11 @@ authority. See [ADR-1597's residual boundaries](1597-midturn-checkpoint-durabili
 14. The ledger is compacted per seed, but identities for present paths remain.
     Compaction is not a bound on identity metadata or retained bytes. As inventory
     grows, existing per-seed process/teardown scope over non-live paths and ledger
-    compaction work also grow; no cap skips safety checks.
+    compaction work also grow; no cap skips safety checks. Since issue #4263,
+    compaction may be skipped (ledger unchanged) when another bare's retire
+    evidence is unreadable or unidentifiable, or its foreign scan exceeds its
+    bare, byte, record or time bounds, and such a skip can persist
+    worker-wide until an operator clears it; see ADR-3153.
 
 ### Option A — the accepted resume trade-off
 
@@ -265,7 +408,10 @@ authority. See [ADR-1597's residual boundaries](1597-midturn-checkpoint-durabili
   not a design gap. The compaction that removes obsolete ledger entries
   (`compactAttemptLedger`) is itself best-effort: it catches its own failure,
   logs "attempt ledger compaction failed; the ledger is left as it was", and
-  leaves the ledger uncompacted rather than failing the run. A volume without
+  leaves the ledger uncompacted rather than failing the run. Since issue #4263
+  it also skips, ledger unchanged, when another bare's retire evidence is
+  unreadable or unidentifiable, or the foreign scan exceeds its bounds (see ADR-3153); that skip can persist worker-wide
+  until an operator clears it. A volume without
   hard link support therefore degrades to unbounded ledger growth over time,
   not a hard failure.
 - Legacy journaled root-owned canonical retire (residue that predates M3) is a
@@ -478,12 +624,12 @@ authority. See [ADR-1597's residual boundaries](1597-midturn-checkpoint-durabili
   Codex completion capture therefore stops and retains after runner.shutdown;
   the typed #3109 graceful-shutdown checkpoint path remains separate and unchanged.
 
-  Both direct and retained Codex credential-switch entries retain/refuse before
-  capture or credential work. Codex per-run overrides remain unsupported under D9
-  ([override refusal](../api/internal/workersvc/credential_override.go) and
-  [run creation](../api/internal/workersvc/service.go)); only the
-  [Claude executor](../agent/src/sdk-executor.ts) invokes the switch callback.
-  Claude behavior is unchanged. Codex recovery-park
+  These legacy direct and retained Codex capture-switch entries retain/refuse
+  before capture or credential work. The separate owner-authorized live Codex
+  switch applies within the same claim without release/reclaim; see
+  [ADR-4201](4201-in-place-credential-switch.md#codex-live-owner-switch-2026-11-15).
+  Anthropic-only override inputs still reject Codex at run creation. Claude
+  capture behavior is unchanged. Codex recovery-park
   cleanup skips its post-scope clone diagnostic at the original cleanup site, after
   the original guards, preserving sourceExitDenied and retention latches. Claude
   and stale reasons retain their prior paths; subsequent C defers release-capable
@@ -1932,7 +2078,9 @@ the admission rules of the [ADR-1197 #3644 amendment](1197-transient-recovery-pa
 - **No effect on P.** The park changes none of P's bytes (journal, slot, clone, HOME,
   provision) and reaps nothing. Resume claims again, holds again unchanged on this
   release, and adds a claim and an open custody hold, except that a run already at its own `custody_hold_limit` bound is requeued with no claim and no hold (#4162). The parked run holds P's hold
-  and the current generation's.
+  and the current generation's. A permanent message failure (the batcher breaker) in this hold or
+  anywhere from route selection until the seed hands off reports no `failed` and reaps nothing (#4644; see the
+  [ADR-1197 #3644 amendment](1197-transient-recovery-park.md#amendment-2026-11-09-3644-an-unsupported-predecessor-holds-for-its-owner)).
 - **Hosted.** An owner-held hosted run blocks its worker's ordinary image roll (the run is
   non-terminal) until the owner cancels or discards it.
 - **Unchanged.** A stale claim, a credential switch, lost ownership and an owner Cancel
@@ -1989,3 +2137,181 @@ supervisor spawn and confirmed disposal by run ID, PID and start
 time. These records are diagnostic only. The observed occurrence supports the
 snapshot-race explanation but does not establish which claim spawned its
 supervisor.
+
+## Amendment 2026-11-19: group-writable managed bare under runner-group trust (#4486)
+
+Under the uid split, the worker runs with umask `002`. On a setgid data volume, its managed bare
+repositories are therefore `2775` worker:worker. The automatic content proof's `topology()` refused
+every group-writable managed bare (`unowned alternate store`). As a result, neither pod-epoch attempt
+reclaim nor the hibernation census could prove these clones. This amendment admits group write only
+under the trust contract below. Every other refusal is unchanged.
+
+### P1: process-level runner-group trust
+
+`agent/src/runner-group-trust.ts` probes once per worker process at startup, outside any epoch
+scope and before the GitCache is built. It spawns `/bin/cat /proc/self/status` through
+`runnerCommand` and through `commandRootCommand`. Trust holds only when all of these are true:
+
+- **Worker identity:** the worker is uid and gid 10001, and that gid is not 10002, 10003 or 10004.
+- **Child identity:** both children exit 0. All four `Uid:` fields equal 10002 or 10003, and all
+  four `Gid:` fields equal that identity's primary gid.
+- **Group exclusion:** gid 10001 is absent from the `Gid:` and `Groups:` lines.
+- **Capabilities:** `CapEff`, `CapPrm`, `CapInh` and `CapAmb` are 0, `CapBnd` is 0 or 0xc0, and
+  `NoNewPrivs` is 1.
+
+Any other outcome leaves the allowance off for the process. That includes single-uid, a spawn error,
+a timeout and unparsable output. The probe never throws, and it adds no startup-fatal path. It
+measures the actual effect of `setpriv --init-groups` on the pod `fsGroup`.
+
+### P2: every untrusted spawn goes through the launcher (static audit)
+
+P2 is a static invariant pinned by the runner-uid wrapper tests, not runtime evidence. The audit
+below is exhaustive for in-tree, non-test TypeScript and `.mjs` under `agent/src` at `6ac884bd7`. It
+was assembled from four sources:
+
+- `git grep -n child_process` over `agent/src`.
+- A spawn-family call pattern (`spawn`, `spawnSync`, `execFile`, `execFileSync`, `execSync`, `fork`,
+  `nodeSpawn`, `execFileAsync`, `.spawn(`, `promisify(`).
+- A sweep for the wrapper callers.
+- A trace of the git.ts helpers (`execScoped`, `runGitAsRunner`, `spawnGit`,
+  `spawnJoinedEpochChild`).
+
+Class (a) is a worker-trusted launch of a trusted binary. Class (b) is an untrusted surface.
+
+| Site | Launches | Class | Wrapper |
+|---|---|---|---|
+| `runner-uid.ts` `runnerSpawn` | any runner command; callers `sdk-spawn.ts` `spawnDetached` (the SDK CLI for every executor) and `env-probe.ts` `spawnRunnerProbe` | b | `runnerCommand` |
+| `env-probe.ts` `spawnRunnerProbe` | run-start environment probe as the runner | b | `runnerSpawn` (`runnerCommand`) |
+| `runner-uid.ts` kill helpers | `setpriv … kill` | a | `setprivArgsForUid` |
+| `provision.ts` `defaultRun` | devbox/nix, provision hooks | b | `runnerCommand` |
+| `provision.ts` `defaultPathProbe` | fixed worker-authored PATH probe script | a | identity chosen by the caller |
+| `js-deps.ts` `execInstall` | npm/pnpm/yarn install | b | `runnerCommand`, checked by `canonicalInstall` |
+| `self-improve.ts` check runner | agent-authored check command | b | `runnerCommand` |
+| `executor.ts` `readWorktreeHeadSha`, `StubExecutor.git` | git in the runner clone | b | `runnerCommand` |
+| `tick-spawner.ts` boundary spawn | boundary argv | b for identity `command`, a for `worker_pat` | `runnerCommand` |
+| `run-quiescence.ts` helper spawns | quiescence helpers | b | the caller's `wrap`, `runnerCommand` by default |
+| `rmtree.ts`, `run-procs.ts` helpers | worker-authored scripts run as the agent uids | a | `runnerCommand` / `commandRootCommand` |
+| `codex/launcher.ts` | supervisor and the Codex provider, setup, command and effect roots | b | `runnerCommand` / `commandRootCommand` / `workerBoundaryCommand` |
+| `codex/codex-capability.ts`, `authority-lock.ts`, `dind-*prune.ts`, `hibernation-cache-prune.ts`, `codex/launcher.ts` `id -u` | fixed trusted binaries | a | none |
+| `git.ts` `runGitAsRunner` / `runGitAsRunnerBytes` / `spawnGitAsRunnerWithStdin` | runner git; cwd is always a clone or worktree | b | `runnerCommand` |
+| `git.ts` `execScoped` / `execMeteredNative` / `spawnJoinedEpochChild` | argv supplied by the caller | set by the caller | the caller wraps; the epoch path is also checked by `preflightEpochNative` |
+| `git.ts` `spawnGit` and the worker `execScoped` callers | worker git on a bare or worker path; gitleaks | a | none |
+| eval and replay CLIs (`pr-description-eval*`, `code-cross-check-replay*`) | npm-script tooling, not on the worker run path | — | none |
+| `runner-group-trust.ts` P1 probe | `/bin/cat` of its own status file, once at startup | a (worker-authored fixed binary, run as the agent uids) | `runnerCommand` / `commandRootCommand` |
+
+The audit table was taken at `6ac884bd7`, plus the last row, which this amendment adds. The audit found no class (b) site that bypasses a wrapper on the split path. One residual is
+accepted for a static P2. `execScoped`, `execMeteredNative` and `spawnJoinedEpochChild` take an
+arbitrary command and rely on the caller to wrap it. Outside the epoch preflight, no guard would
+catch a future unwrapped untrusted launch.
+
+Creation invariant (runner access to the bare):
+
+- **Runner access to the bare is read-only.** Only two runner launches reference a managed bare:
+  the git.ts seed and attempt `clone --shared --no-checkout -- <bare> <clone>`. Both read the bare
+  and write only the clone, whose `objects/info/alternates` names the bare.
+- **Other runner git stays in the clone.** Every other runner git runs with the clone or worktree as
+  its cwd.
+- **The bare is worker-built.** Bare creation, config and fetch all run as the worker uid
+  (`clone --bare`, `config`, `fetch`).
+
+### P3: no untrusted container mounts `/data/repos`
+
+ADR-3153 pins this with `TestDindContainersMountOnlyTheRunnerSubPathOfTheDataVolume`. The rootful
+DinD daemon's reach remains the accepted #3831 residual.
+
+### The `topology()` allowance: S1 to S4
+
+The allowance applies per managed store in the alternate graph. Only the issued probe result counts:
+the consumer accepts a value only if the module issued it (a `WeakSet`).
+
+- **S1, store ownership and mode.** A wrong uid or a world-writable store is refused, unchanged. A
+  store that is not group-writable is admitted whatever its gid, unchanged. A group-writable store
+  needs issued trusted trust, `process.getgid()` equal to the trust gid (re-checked at use), and a
+  store gid equal to the trust gid. Otherwise the refusal is `unowned alternate store`.
+- **S3, ancestors.** Runs in both passes and uses `lstat` only. Every ancestor from the repos root up
+  to and including the data dir must be a directory, owned by the worker uid or 0, and not
+  world-writable (sticky is no mitigation). It may be group-writable only with the trusted gid.
+- **S4, `core.sharedRepository`.** Runs in both passes. Under the allowance it is refused: a byte scan
+  in the topology-only pass, a key check in the full pass.
+- **S2, bare tree, filesystem and ACLs.** Runs in full passes only, after the topology walk and before
+  content:
+  - a bounded walk of the whole bare tree, charged against the existing limits (an overflow is
+    unknown), where every path passes the S1 predicate;
+  - `statfs` of the bare and its ancestors must report ext4, xfs, btrfs, tmpfs or overlay;
+  - an ACL observation by `/usr/bin/getfacl --absolute-names --physical --skip-base --numeric --
+    <paths>`, in chunks of 512 paths with the ancestors in every chunk. It runs as the worker with
+    `PATH=/usr/bin:/bin` and `LC_ALL=C`, through a new audited epoch-native launch shape. Any output,
+    error, timeout or missing binary is unknown.
+
+Every full snapshot re-runs all of this, including the final store re-check. A proof takes 3 full
+snapshots, and any metadata change between snapshots is refused.
+
+### Fail-closed mapping
+
+Every refusal is the existing unknown (`AutomaticCompletenessUnknown`). It flows through the unchanged
+settlement-uncertain and fatal policy for the discard, and to `completeness_unknown` in the
+hibernation census. Nothing becomes a keep or an admission.
+
+### Image and rollout
+
+The base and jvm images install Alpine `acl` (`getfacl`, `setfacl`; `getfacl 2.3.2`), with a
+fail-closed build assert. `scripts/agent-runtime-key.sh` hashes the runtime stage, so the worker
+runtime key changes, the runtime image rebuilds, and the release worker-tag autobump rolls the fleet.
+A worker on an older image has no `getfacl`, so group-writable bares stay refused (unknown), as today.
+
+A pod-epoch-real case proves, in both images, admission under the real probe and the real `getfacl`.
+It also proves that runner (10002) and runner-cmd (10003) get `EACCES` in `<bare>/objects` and `EPERM`
+on `setfacl`, that an access ACL on the store, an inherited default ACL and a non-inherited ACL on the
+repos root each refuse, and that a `chgrp` to 10002, 10003 or 10004 at `2775` refuses.
+
+### Feasibility
+
+Measured in the base image with the real `getfacl`, on a full-history bare of this repository: 65,055
+packed objects in a pack of 173,397 KiB (about 170 MiB), plus 3,000 loose objects, 2775 gid 10001,
+real probe trusted.
+
+- **Paths and calls:** 3,293 walked paths per snapshot, in 7 `getfacl` calls (21 per proof).
+- **`getfacl` time:** 114 to 142 ms per snapshot. The slowest single call took 22 ms, against the
+  60 s per-call timeout.
+- **Whole proof:** about 53.2 s, against 51.1 s for a 0755 bare (n=3 each). Of the ~2.1 s
+  difference, `getfacl` accounts for ~0.4 s. The rest is attributed to the S2 walk, which this run
+  did not time; a host run of the walk measured about 0.5 s per snapshot.
+- **Limit usage per snapshot (same 3,000 loose objects):**
+  - The snapshot-wide directory-entry counter (host run) reached about 556 of
+    `maxDirectoryEntries` (16,384), about 3.4%. S2 lists the bare's whole tree, including the
+    objects root a second time and the refs, hooks and logs.
+  - The loose-leaf counter (host run) reached 6,000 of `maxMetadataRecords` (131,072), about 4.6%,
+    because loose objects are charged twice.
+  - The physical-object occurrence count, derived from `count-objects` rather than logged, predates
+    this change. It is the tightest of these record and entry counters: about 68,000 of the same
+    131,072 cap, about 52%.
+  - The per-snapshot content byte budget (`maxObjectStoreBytes`, 4 GiB) is closer still. S2 charges
+    it only for path and name bytes (under 1 MB here), not for object content. A derived lower bound for this bare is about 77% (the summed logical size of
+    the objects reachable from HEAD); it was not measured.
+
+Cost scales with paths. This is one measured point, not a worst case.
+
+### Residuals
+
+- A trusted operator's ACL or `chmod` change on the store or its ancestors after the proof is not
+  excluded.
+- The data dir's parent is not checked (S3 stops at the data dir).
+- The rootful DinD daemon's reach stays the accepted #3831 residual.
+- A failed probe turns the allowance off for the process lifetime.
+- P2 rests on the static audit and the runner-uid wrapper tests, not on runtime evidence.
+- `statfs` covers only the bare top and its ancestors, not a mount nested inside the bare. Creating
+  one needs a mount privilege the runner lacks.
+- For group-writable stores, loose objects are charged twice against the limits. This halves their
+  effective budget and fails closed.
+- Inherited gap, unchanged by this change by design ("keep today's admitted shapes"): the inner
+  directories of a non-group-writable bare are still not mode-checked, as before. It is filed
+  separately as an incidental finding.
+
+## Amendment 2026-11-25, #4628: `fresh_pending` and `fresh_unbound` ledger states
+
+Decision record (AI-synced 2026-11-25). A fresh resume seeds a new attempt on a different worker from server-held evidence ([ADR-4628](4628-fresh-resume-durable-evidence.md)). Two attempt-ledger states are added for that seed, and `agent/src/ledger-reader-table.ts` (the table of every ledger consumer and how it reads each state) is extended with them:
+
+- **`fresh_pending`** is written before the seed (step L1, after the fresh journal `uzi-freshresume.<branch>.journal` is written at L0). A consumer that reads the ledger treats it as an attempt that may hold a seed in progress, so an ordinary discard adds the `ledger_fresh` blocker unless the transfer is named in `freshTransferNegative` (the guarded fresh discard).
+- **`fresh_unbound`** is a seed that never reached its receipt commit. It is already proven negative, adds no blocker, and is the one fresh state an ordinary discard may retire.
+
+A `ready` fresh journal is decided locally and sets the ledger aside; a `seeding` journal reads the attempt's entry. An agent build that predates these states reads either value as unknown evidence for the **whole bare**, and fails closed (an accepted limit recorded in ADR-4628).

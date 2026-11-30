@@ -2061,6 +2061,9 @@ const server = https.createServer(
       if (method === "GET" && rest === "/labels") return send(res, 200, ISSUE_CONTRACT ? Object.values(labelCatalog) : []);
       if (method === "POST" && rest === "/labels") {
         const body = await readBody(req);
+        // A handled write that leaves no state; the log line is what the eval
+        // zero-forge-writes phase scans for (e2e/lib.sh fake_write_lines).
+        log("label created", JSON.stringify(String(body.name || "label")));
         if (ISSUE_CONTRACT) return send(res, 201, catalogLabel(String(body.name || "label"), body.color || "#cccccc"));
         return send(res, 201, { id: 1, name: body.name || "label", color: body.color || "#cccccc" });
       }

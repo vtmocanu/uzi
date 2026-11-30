@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,6 +75,60 @@ func TestCreateAutoCIFixRunApproves(t *testing.T) {
 	}
 }
 
+func TestCreateAutoCIFixRunRefusesOptedOutSelectedRun(t *testing.T) {
+	// Issue #4617: the in-transaction recheck refuses an automatic fix when the branch's
+	// selected run has CI-autofix explicitly off, and nothing is inserted.
+	user, repo := uuid.New(), uuid.New()
+	fs := &fakeStore{selectedRun: &store.GetCIAutofixSelectedRunRow{
+		ID: uuid.New(), UserID: user, RunCiAutofixEnabled: pgtype.Bool{Bool: false, Valid: true},
+	}}
+	svc := New(fs, newBox(t), testParams())
+	_, err := svc.CreateAutoCIFixRun(context.Background(), user, repo, "agent/issue-7", "t", "d", sampleSnapshot(), nil)
+	if !errors.Is(err, ErrCIAutofixIneligible) {
+		t.Fatalf("err = %v, want ErrCIAutofixIneligible", err)
+	}
+	if fs.ciFixRunParams != nil {
+		t.Fatal("an ineligible automatic fix must not insert a run")
+	}
+}
+
+func TestCreateAutoCIFixRunRefusesForeignSelectedRun(t *testing.T) {
+	user, repo := uuid.New(), uuid.New()
+	fs := &fakeStore{selectedRun: &store.GetCIAutofixSelectedRunRow{
+		ID: uuid.New(), UserID: uuid.New(), RunCiAutofixEnabled: pgtype.Bool{Bool: true, Valid: true},
+	}}
+	svc := New(fs, newBox(t), testParams())
+	_, err := svc.CreateAutoCIFixRun(context.Background(), user, repo, "agent/issue-7", "t", "d", sampleSnapshot(), nil)
+	if !errors.Is(err, ErrCIAutofixIneligible) {
+		t.Fatalf("err = %v, want ErrCIAutofixIneligible", err)
+	}
+	if fs.ciFixRunParams != nil {
+		t.Fatal("an ineligible automatic fix must not insert a run")
+	}
+}
+
+func TestCreateCIFixRunManualIgnoresOptOut(t *testing.T) {
+	// The manual Fix-CI path never refuses on the override; it copies the selected run's
+	// value (false here) onto the new run.
+	user, repo := uuid.New(), uuid.New()
+	fs := &fakeStore{
+		ciFixRunResult: store.Run{ID: uuid.New(), Kind: runkind.CIFix},
+		selectedRun: &store.GetCIAutofixSelectedRunRow{
+			ID: uuid.New(), UserID: user, RunCiAutofixEnabled: pgtype.Bool{Bool: false, Valid: true},
+		},
+	}
+	svc := New(fs, newBox(t), testParams())
+	if _, err := svc.CreateCIFixRun(context.Background(), user, repo, "agent/issue-7", "t", "d", sampleSnapshot(), nil); err != nil {
+		t.Fatalf("CreateCIFixRun: %v", err)
+	}
+	if fs.ciFixRunParams == nil {
+		t.Fatal("manual fix must insert a run")
+	}
+	if got := fs.ciFixRunParams.CiAutofixEnabled; !got.Valid || got.Bool {
+		t.Fatalf("CiAutofixEnabled = %+v, want explicit false", got)
+	}
+}
+
 func TestCreateAutoCIFixRunRunsSameGuards(t *testing.T) {
 	// The auto path must hit the same cross-kind same-branch exclusion as the manual
 	// one, so the M6 detector gets ErrBranchInUse to swallow on a race.
@@ -105,7 +160,7 @@ func TestCreateRunRefusesWhenCIFixActiveOnBranch(t *testing.T) {
 	// ci_fix run is already fixing agent/issue-9 (they would share one worktree).
 	fs := &fakeStore{issueByID: store.Issue{Title: "T", Labels: uziLabels(), HasPrdLink: true}, activeBranchRefRuns: 1}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), uuid.New(), uuid.New(), 9, "d", nil, nil, false, nil, nil, nil, nil); err != ErrBranchInUse {
+	if _, err := svc.CreateRun(context.Background(), uuid.New(), uuid.New(), 9, "d", nil, nil, false, nil, nil, nil, nil, nil, nil); err != ErrBranchInUse {
 		t.Fatalf("err = %v, want ErrBranchInUse", err)
 	}
 }

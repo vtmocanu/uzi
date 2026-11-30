@@ -31,6 +31,13 @@ func labelNameProblem(name string) bool {
 	return bad
 }
 
+// LabelNameProblem reports whether name is empty, over 200 bytes, or holds a brace, an
+// invisible character, or a character a State name may not hold (a blank filler, a
+// variation selector or another ignorable code point, see stateNameProblem). A board
+// column of a linked repo sits next to States on the board and in the mapping, so it
+// gets both rules.
+func LabelNameProblem(name string) bool { return labelNameProblem(name) || stateNameProblem(name) }
+
 func (y *youTrack) checkLabelNames(names ...[]string) error {
 	for _, list := range names {
 		for _, n := range list {
@@ -42,16 +49,13 @@ func (y *youTrack) checkLabelNames(names ...[]string) error {
 	return nil
 }
 
-// issueQuery builds the YouTrack search query for ListIssues. tagNames are the
-// live tag names to narrow by (see queryTagNames); every one has passed
-// labelNameProblem, so none can close its brace group. The date floor is one UTC
-// day early: the query's granularity is a day, and the driver filters again on
-// the exact millisecond.
-func issueQuery(shortName string, tagNames []string, opts forge.ListIssuesOptions) string {
+// issueQuery builds the YouTrack search query for a ListIssues without labels:
+// the project, state and date terms. A tag name is never sent in a query; a
+// listing with labels pages the tag's issues by id instead. The date floor
+// is one UTC day early: the query's granularity is a day, and the driver
+// filters again on the exact millisecond.
+func issueQuery(shortName string, opts forge.ListIssuesOptions) string {
 	parts := []string{"project: {" + shortName + "}"}
-	for _, l := range tagNames {
-		parts = append(parts, "tag: {"+l+"}")
-	}
 	switch opts.State {
 	case forge.StateOpened:
 		parts = append(parts, "#Unresolved")

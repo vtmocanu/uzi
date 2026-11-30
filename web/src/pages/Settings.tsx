@@ -3,8 +3,9 @@
 // SettingsShell so tokens/forge/access are one discoverable area. The token
 // LIST itself is AnthropicTokens (PRD #104 M6) — this page owns the fetch so the
 // list and the rate-limit meters refresh together. Run-behavior defaults
-// (autopilot, usage-limit park, judge, CI autofix, MR review rework, worker
-// model) moved to the Run defaults tab (RunDefaults.tsx), and appearance +
+// (autopilot, usage-limit park, judge, CI autofix, MR review rework) moved to the
+// Run defaults tab (RunDefaults.tsx), model choices to the Models tab
+// (ModelsSettings.tsx), and appearance +
 // demo-mode moved to the Appearance tab (AppearanceSettings.tsx): this tab is
 // who you are and what you hold, those are how your runs behave and how uzi looks.
 
@@ -16,10 +17,12 @@ import { useAsyncData } from "../lib/useAsyncData";
 import { Alert, Card, SectionTitle } from "../components/ui";
 import { AnthropicTokens } from "../components/AnthropicTokens";
 import { CodexCredentials } from "../components/CodexCredentials";
+import { Providers } from "../components/Providers";
 import { SettingsShell } from "../components/SettingsShell";
 import { RateLimitCard } from "../components/RateLimitMeters";
 import { CodexRateLimitCard } from "../components/CodexRateLimitMeters";
 import { VaultSettings, VaultIntroduction } from "../components/VaultSettings";
+import { RunEnvPanel } from "../components/RepoEnvPanel";
 import { SlackNotifications } from "../components/SlackNotifications";
 import { prefs } from "../lib/prefs";
 import { emitSidebarTokensChanged } from "../lib/sidebarTokens";
@@ -30,7 +33,7 @@ import { maskEmail, maskName } from "../lib/demoMask";
 const ROTATE_NOTICE_KEY = "uzi.vault.rotateNoticeDismissed";
 
 export function Settings() {
-  const { user, vaultMode } = useAuth();
+  const { user, vaultMode, vaultUnlocked } = useAuth();
   const [rotateDismissed, setRotateDismissed] = useState(() => prefs.get(ROTATE_NOTICE_KEY, false));
   const dismissRotate = () => {
     prefs.set(ROTATE_NOTICE_KEY, true);
@@ -124,7 +127,7 @@ export function Settings() {
   const demoMode = useDemoMode();
 
   return (
-    <SettingsShell description="Your Anthropic tokens, OpenAI / Codex credentials, vault, and account.">
+    <SettingsShell description="Your Anthropic tokens, OpenAI / Codex credentials, custom providers, vault, and account.">
       {(loadError || error) && <Alert message={loadError || error} />}
       {notice && <Alert tone="success" message={notice} />}
 
@@ -154,6 +157,10 @@ export function Settings() {
         accountMode={codexAccountMode}
         onAccountModeChange={setCodexAccountMode}
       />
+
+      {/* Custom providers (PRD #4320 M3). Self-contained: loads its own list and
+          reports into its own alert slots. */}
+      <Providers />
 
       {/* Codex per-account rate-limit meters (PRD #1209 M3). Self-gates: hidden when
           no subscription account is linked (an API-key-only default supplies none). The
@@ -190,6 +197,13 @@ export function Settings() {
       <RateLimitCard allDisabled={secrets.length > 0 && secrets.every((s) => s.enabled === false)} />
 
       <VaultSettings key={`vault-${user?.id}`} onChanged={reload} settings={data?.userId === user?.id ? data?.settings : undefined} settingsLoading={loading} settingsError={loadError} />
+
+      {/* User-level run environment variables (PRD #4416 M4), after the vault card: plain values are withheld while it is locked. */}
+      {user && (
+        <Card>
+          <RunEnvPanel key={`env-${user.id}`} scope={{ kind: "user" }} vaultUnlocked={vaultUnlocked} />
+        </Card>
+      )}
 
       <SlackNotifications />
 

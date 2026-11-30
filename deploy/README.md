@@ -52,7 +52,7 @@ deploys. uzi follows the Model-B release shape.
 | Brought up by | `docker compose up` | `docker compose -f compose.yaml up -d --no-build db api web` | ArgoCD (auto-sync) from `argo-apps` `apps/uzi/` |
 | web / api images | built locally | `ghcr.io/vtmocanu/uzi/{web,api}:${UZI_VERSION}` | `ghcr.io/vtmocanu/uzi/{web,api}:<tag>` |
 | controller / agent images | n/a (compose runs no controller) | no controller; `ghcr.io/vtmocanu/uzi/agent-base:${UZI_VERSION}` | `ghcr.io/vtmocanu/uzi/controller:<tag>`, `ghcr.io/vtmocanu/uzi/agent-{base,jvm}:<tag>` (PRD #58 M6) |
-| Postgres | `postgres:17` container | digest-pinned `postgres:17` container | CNPG `Cluster` (`postgres-uzi-cluster`, 1 instance, `standard`) |
+| Postgres | `postgres:18.7` container | digest-pinned `postgres:18.7` container | CNPG `Cluster` (`postgres-uzi-cluster`, 1 instance, `standard`) |
 | Secrets | `./.env` | private `/opt/uzi/.env`; worker token mounted as a Compose secret | Infisical (`/uzi` folder) + CNPG-generated `-app` creds |
 | Public URL | `http://127.0.0.1:8080` | `https://your_domain` through an existing TLS proxy to loopback web | `https://uzi.example.com` (ingress-nginx, `*.example.com` wildcard TLS) |
 | Worker | `docker compose --profile agent` | `docker compose -f compose.yaml --profile agent up -d --no-build agent` | laptop workers unchanged; **hosted workers ship but are OFF** — see [Hosted workers](#hosted-workers-prd-58) |
@@ -534,11 +534,10 @@ into `argo-apps:apps/uzi/values/dev-cluster.yaml` (re-verify if the cluster chan
   only `TRUSTED_PROXIES` (pod net) would remain between a rogue pod and a forged
   `X-Forwarded-For`.
 
-- **`postgresql:16.4` present in `cloudnative-pg`** — confirmed via `crane ls`
-  (`16.10` also mirrored; `16.3` is **not**). The CNPG cluster pins
-  `registry.example.com/cloudnative-pg/postgresql:16.4` (also what a sibling app
-  uses on the cluster). PG16 is a fleet-consistency choice, not an operator ceiling — the
-  dev-cluster CNPG operator 1.23.5 supported up to PG17 (the fleet now runs 1.30.1).
+- **PostgreSQL 18 in CNPG.** Pin an operand image such as
+  `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie` or an exact mirror of
+  that image in the deployment values. Existing clusters follow the
+  [PostgreSQL major-upgrade runbook](../docs/vps-deployment.md#upgrade-an-existing-database-to-a-new-postgresql-major).
 
 - **Forge egress.** The api dials `gitlab.example.com` from the cluster (issue
   sync, MR creation); `FORGE_ALLOWED_BASE_URLS` is set to it. Confirm dev-cluster
@@ -581,6 +580,15 @@ component in uzi holding a kube credential (the api holds none and must never ho
 one). It polls the api outbound, listens on nothing, and materializes each hosted
 worker's Deployment + Secret + PVCs into the `uzi-workers` namespace, which contains
 nothing else by design.
+
+### Workload metadata for admission policies
+
+`workloadLabels` and `workloadAnnotations` add labels and annotations to every
+Deployment and StatefulSet the chart renders and to every hosted worker Deployment the
+controller creates, e.g. a policy exemption annotation or a required owner label. They
+go on the workload's own metadata, not the pod template, so no worker or app pod rolls;
+an existing worker picks them up the next time the controller updates its Deployment.
+Values must be strings, and a label uzi already sets, or any `uzi.dev/` key, is refused.
 
 ### Expanding existing worker data volumes
 
@@ -757,6 +765,31 @@ controller protection, and unverified on a live cluster. Replace `<ns>`, `<claim
 6. **Uncordon:** `uzi worker uncordon <worker-id>` (or the Workers page). This removes
    only your manual hold; any automatic drain, maintenance or custody fence still applies.
 
+### Per-run cache cap
+
+`workers.runCacheCapMaxBytes` and `workers.runCacheCapFraction` set the
+worker's per-run cache ceiling (`UZI_RUN_CACHE_CAP_MAX_BYTES`) and cap
+fraction (`UZI_RUN_CACHE_CAP_FRACTION`) per deployment. Both are empty by
+default. When set, the chart renders the controller env
+`UZI_WORKER_RUN_CACHE_CAP_MAX_BYTES` / `UZI_WORKER_RUN_CACHE_CAP_FRACTION`,
+and the controller relays each to the worker container as the matching
+`UZI_RUN_CACHE_CAP_*` env, only when nonempty.
+
+Both values must be strings: quote them in YAML or use `--set-string` (which
+splits on commas). A typed value (an integer or boolean via `--set`, an
+unquoted number, or an unquoted `off`) fails the render with "must be a
+string", even with the controller disabled. A decimal passed through `--set`
+(for example `0.25`) stays a string and renders.
+
+The controller does not trim or parse the values and never fails boot over
+them. An invalid string reaches the worker, whose lenient parser falls back
+to its default instead of crash-looping; `off` for the ceiling disables it.
+Empty values keep the worker defaults (15 GiB ceiling, 0.5 fraction) and
+leave the pod template and spec hash unchanged. Setting or changing a value
+changes the spec and rolls the hosted fleet once through the normal roll
+process. See [Worker disk safety](../docs/configuration.md#worker-disk-safety-prd-1809)
+and the [controller table](../docs/configuration.md#controller).
+
 ### Cross-check capacity
 
 `workers.crossCheckSlots` defaults to 1 for persistent and ephemeral hosted
@@ -850,7 +883,7 @@ which takes uzi down. It fails closed, but the blast radius is the whole product
 | `workers.drainDeadline` | `"24h"` | Compatible Go duration (`"1h"`, `"30m"`), with unchanged positive-only parsing; exposed as `UZI_WORKER_DRAIN_DEADLINE`. Now bounds only independent **nondrifted** pressure/nix-size maintenance, which can interrupt busy runs. After the fixed #3852 controller deploys, Docker maintenance preserves /data even under ForceRoll; only plain hosted pressure recycle can delete it unless custody-held. No elapsed timer permits busy spec-hash/generation replacement or associated recycle, even with no pacing entry/plain drain; shortening this value no longer forces image upgrades. No new knob. |
 | `workers.forceRoll` | `false` | **Global** emergency bypass of pacing, holds, incarnation proof and busy deferral for drifted workers, plus busy deferral for independent maintenance. May interrupt runs and lose all capacity; neither targeted nor a recovery guarantee. Docker data and custody-held plain data remain protected, and independent DinD readiness/identity/pod-absence guards remain authoritative; DinD has no deadline or ForceRoll bypass. No automatic rollback. Restore `false` after the emergency. |
 | `workers.storageClass` | `""` (cluster default) | `standard` on dev-cluster. |
-| `workers.storageClassRead.create` | `true` | Renders the controller's one ClusterRole, `<fullname>-controller-storageclass-read` (`get` on `storageclasses`, nothing else), and its ClusterRoleBinding (#3890). Size-only PVC expansion reads the claim's StorageClass for `allowVolumeExpansion`, and a StorageClass is cluster-scoped, so a namespaced Role cannot grant it: an owner-authorized exception to the chart's namespace-only RBAC. `false` (or custom RBAC) makes expansion fail closed with `class-lookup-forbidden`; creation, recycling and rolls are unaffected. |
+| `workers.storageClassRead.create` | `true` | Renders the controller's one ClusterRole, `<fullname>-controller-storageclass-read` (`get` on `storageclasses`, nothing else), and its ClusterRoleBinding (#3890). Size-only PVC expansion reads the claim's StorageClass for `allowVolumeExpansion`, and a StorageClass is cluster-scoped, so a namespaced Role cannot grant it: an owner-authorized exception to the chart's namespace-only RBAC. The same read lets the controller confirm `WaitForFirstConsumer` for the paused-restore bind-timeout exemption (#4468). `false` (or custom RBAC) makes expansion fail closed with `class-lookup-forbidden` and disables that exemption, so a waiting paced restore's `WaitForFirstConsumer` claims can be reported stranded after the bind timeout, and that report keeps the restore unadmitted at zero replicas, so its claims cannot bind and its roll pool stays held until the class read is restored or an operator intervenes; creation, recycling and other rolls are otherwise unaffected. |
 | `workers.nodeSelector` | `kubernetes.io/arch: amd64` | Rendered onto every hosted worker pod (plain, docker, isolated), next to the docker tier's soft anti-affinity. The default exists because the published agent images are amd64 only. With your own arm64-capable `workers.image.repository`, override it or clear it with `nodeSelector: null` (`{}` does not clear it: Helm merges it into the default). Changing it re-hashes every worker's pod template: persistent workers roll through the normal paced drain, while run-bound workers are outside pacing but keep the busy-drift deferral. |
 | `workers.tolerations` | `[]` | Tolerations rendered onto every hosted worker pod (plain, docker, isolated), as Kubernetes toleration objects using operator `Equal` or `Exists` (the feature-gated `Lt`/`Gt` are refused at boot), e.g. `[{key: uzi, operator: Equal, value: "true", effect: NoSchedule}]` to run workers on tainted, dedicated nodes. A toleration only permits those nodes; to keep workers off all others, label the dedicated nodes and add the label to `workers.nodeSelector` (keep the arch key). The controller validates the list at boot. Empty renders nothing and leaves the worker pod template hash unchanged; changing it rolls the workers like a `workers.nodeSelector` change. The api, web and controller pods are not affected. |
 
@@ -1062,7 +1095,7 @@ full reasoning.
   `docker:dind` image's automatic `0.0.0.0:2375` listener is suppressed), so the
   unauthenticated root daemon is never reachable off-pod.
 - Claim-time repo allowlist — the `docker_repo_allowlist`
-  setting (**Admin → Instance → Docker worker repo allowlist**): a docker-capable worker only claims repo-bearing runs whose repo is on it (repo-less judge runs stay claimable, see `api/internal/store/queries/runtime.sql`). This is
+  setting (**Admin → Workers → Docker worker repo allowlist**): a docker-capable worker only claims repo-bearing runs whose repo is on it (repo-less judge runs stay claimable, see `api/internal/store/queries/runtime.sql`). This is
   the acceptance's likelihood control and **must be populated before any real
   work runs on a non-rootless cluster**, not an optional follow-up.
 - Soft anti-affinity — keeps the api pod (holding `UZI_SECRET_KEY`) and CNPG off
@@ -1128,12 +1161,12 @@ must be a boolean. This grants no attestation; undeclared/unattested keeps scrat
 Older controllers or absent env leave scratch off; older workers ignore the env,
 so rendered `1` is not proof. The worker image must include #4171 (`7cd46526`).
 
-`.retire-*` retirement scratch is observation only (#4143): each worker startup
+`.retire-*` retirement scratch outcome records (#4143) are observation only: each worker startup
 logs bounded per-parent outcome rows (parents only) and one total line (whenever
 records are on and the runner root is a directory that was listed, even with
 zero parents; none when the root is missing, a symlink, not a directory or
 unlistable, which logs `runner retire scratch inspection failed`; `runner retire
-scratch outcomes failed` replaces it if the outcome step itself throws) and keeps every parent, with no reclaim. Chart `workers.epochReclaim.retireScratchOutcomes` is a strict
+scratch outcomes failed` replaces it if the outcome step itself throws). The records delete nothing themselves; the separate switch below gates the retire-scratch epoch phase, which deletes no bound parent on a uid-split pod. Chart `workers.epochReclaim.retireScratchOutcomes` is a strict
 boolean, default `true`; a non-boolean fails rendering. `false` makes the
 controller render worker `UZI_RETIRE_SCRATCH_OUTCOMES=0` on every worker (Docker
 or not); default renders are unchanged, so upgrading does not roll workers,
@@ -1145,6 +1178,22 @@ fails the boolean guard, as `scratchDeletion` does: use
 See [startup disable and observation](../docs/run-recovery.md#runner-tmpdir-scratch-reclaim-startup-disable-and-observation)
 for safe replacement, evidence and startup-only limits; hosted observation and
 the keep-default decision remain pending on #4043.
+
+Chart `workers.epochReclaim.retireScratchReclaim` (#4263) is a strict boolean,
+default `true`; a non-boolean fails rendering. It gates the verified-epoch retire-scratch
+phase for **bound** `.retire-*` parents (uid-split Docker workers only; that phase never
+deletes a bound parent, because a split retire never writes `settled`; see
+[Disk-full residual](../docs/worker-docker.md#disk-full-residual-on-the-data-volume)
+and [ADR-3153](../adr/3153-runner-shared-pvc-subpath.md)). `false` makes the
+controller render worker `UZI_RETIRE_SCRATCH_RECLAIM=0` on every worker; the pass
+then reads no binding and unsets none, while binding writes continue. Default renders
+are unchanged, so upgrading does not roll workers; disabling rolls the worker
+template and takes effect at the next worker startup, so the new default is live
+only on workers that start on an image with the feature. A rendered `0` is a no-op
+on older worker images. `helm upgrade --reuse-values` from an older release lacks
+the key and fails the boolean guard, as `retireScratchOutcomes` does: use
+`--reset-then-reuse-values` or `-f`. Hosted rollout observation and the
+keep-default decision remain pending on #4143.
 
 | Declaration | Audited stack |
 |---|---|
@@ -1530,6 +1579,18 @@ The controller reads the CA via `UZI_API_CA_FILE` and pins it *exclusively* (the
 system roots are not also trusted). There is no skip-verification knob in this path
 and there must not be one — an unverified peer is the attack the encryption exists
 to stop.
+
+**Extra CA for private-CA hosts.** `workers.extraCA` adds a bundle the workers trust
+next to the api's CA: set `pem` inline, or `configMap.name`/`key` for an existing
+ConfigMap in the release namespace (a trust-manager `Bundle` target works). The
+controller appends it after the api CA in each worker's Secret, and the worker plus
+the Claude Code CLI it starts trust both (the CLI not under `workers.uidSplit`, except on isolated-lane workers, which never take the split).
+Workers verify the api with that same bundle, so the extra CA is also trusted for the
+worker-to-api connection: keep it as narrow as your hosts allow. It needs
+`api.tls.enabled`, covers HTTPS from Node only (not git clone), and, like the api CA,
+is written at worker creation: restart the controller after editing an existing
+ConfigMap, and reprovision existing workers after any change (a paced roll does not
+rewrite an existing worker's Secret).
 
 Related trap, worth one line so nobody "simplifies" the projection away: do **not**
 mount the `uzi-ca` Secret instead. That one holds the **CA private key**, which is

@@ -91,6 +91,13 @@ func dialSocketMode(ctx context.Context, client *http.Client, botToken, appToken
 	)
 	sm := socketmode.New(api, socketmode.OptionDebug(debug))
 
+	// Interactive envelopes go through handleInteractive: block actions are ACKed and
+	// laned or run inline, view_submissions are admitted to a per-user lane. On exit
+	// the lanes are stopped (queued items dropped; running handlers finish).
+	interactive, stopInteractive := newInteractiveDeps(ctx, inbound)
+	defer stopInteractive()
+	sockAck := socketAcker{sm: sm, ctx: ctx}
+
 	// slack-go's managed connection runs under a child context we own. On every
 	// exit path we cancel it and wait for the goroutine to drain, so this call
 	// never leaves a RunContext goroutine behind.
@@ -103,7 +110,9 @@ func dialSocketMode(ctx context.Context, client *http.Client, botToken, appToken
 	// report to the supervisor.
 	shutdown := func(report error) error {
 		cancelRun()
-		<-runDone
+		if err := <-runDone; err != nil {
+			slog.Debug("slacksvc: socket mode run ended", "error", Redact(err.Error()))
+		}
 		return report
 	}
 
@@ -148,18 +157,19 @@ func dialSocketMode(ctx context.Context, client *http.Client, botToken, appToken
 				return shutdown(errSocketInvalidAuth)
 
 			case socketmode.EventTypeInteractive:
-				// Ack before doing any work so Slack does not retry the envelope.
+				req := socketmode.Request{}
 				if ackable(evt) {
-					_ = sm.Ack(*evt.Request)
+					req = *evt.Request
 				}
-				if inbound != nil {
-					if cb, ok := evt.Data.(slack.InteractionCallback); ok {
-						slog.Info("slacksvc: interactive received",
-							"callback_type", string(cb.Type),
-							"action_ids", actionIDs(cb)) // ids only, never values
-						routeInteractive(ctx, inbound, cb)
-					}
+				cb, ok := evt.Data.(slack.InteractionCallback)
+				if !ok {
+					ackReq(sockAck, req)
+					continue
 				}
+				slog.Info("slacksvc: interactive received",
+					"callback_type", string(cb.Type),
+					"action_ids", actionIDs(cb)) // ids only, never values
+				handleInteractive(ctx, sockAck, interactive, req, cb)
 				continue
 
 			case socketmode.EventTypeEventsAPI:
@@ -205,13 +215,7 @@ func routeInteractive(ctx context.Context, inbound InboundHandler, cb slack.Inte
 		if ba == nil {
 			continue
 		}
-		inbound.HandleBlockAction(ctx, BlockAction{
-			SlackUserID: cb.User.ID,
-			ActionID:    ba.ActionID,
-			Value:       ba.Value,
-			ChannelID:   cb.Container.ChannelID,
-			MessageTS:   cb.Container.MessageTs,
-		})
+		inbound.HandleBlockAction(ctx, blockActionFrom(cb, ba))
 	}
 }
 

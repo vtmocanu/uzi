@@ -2,6 +2,7 @@ package issuetrackersvc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/google/uuid"
 
@@ -15,8 +16,9 @@ import (
 // AAD, used only to build the driver, and never returned or logged. binding is
 // the empty issuetracker.Binding for a connection-level driver, or all of the
 // project, the repository's forge project id and the eligibility tag; a partial
-// or malformed one is refused before anything is read.
-func (s *Service) DriverFor(ctx context.Context, userID, connID uuid.UUID, binding issuetracker.Binding, stateField, open, closed string) (issuetracker.Driver, error) {
+// or malformed one is refused before anything is read. states is the repo's
+// stored state mapping, or the zero StateMapping for a connection-level driver.
+func (s *Service) DriverFor(ctx context.Context, userID, connID uuid.UUID, binding issuetracker.Binding, states issuetracker.StateMapping) (issuetracker.Driver, error) {
 	if issuetracker.ValidBinding(binding) != nil {
 		return nil, &Error{Kind: KindBadRequest, Message: "invalid project binding"}
 	}
@@ -47,9 +49,10 @@ func (s *Service) DriverFor(ctx context.Context, userID, connID uuid.UUID, bindi
 		Project:        binding.Project,
 		ProjectID:      binding.ProjectID,
 		EligibilityTag: binding.EligibilityTag,
-		StateField:     stateField,
-		OpenState:      open,
-		ClosedState:    closed,
+		StateField:     states.Field,
+		OpenState:      states.Open,
+		ClosedState:    states.Closed,
+		ColumnStates:   states.Columns,
 	})
 	if err != nil {
 		s.log.Error("build issue tracker driver", "kind", row.Kind, "error", err)
@@ -60,7 +63,7 @@ func (s *Service) DriverFor(ctx context.Context, userID, connID uuid.UUID, bindi
 
 // ListProjects lists the projects the connection's token can see.
 func (s *Service) ListProjects(ctx context.Context, userID, connID uuid.UUID) ([]issuetracker.Project, error) {
-	d, err := s.DriverFor(ctx, userID, connID, issuetracker.Binding{}, "", "", "")
+	d, err := s.DriverFor(ctx, userID, connID, issuetracker.Binding{}, issuetracker.StateMapping{})
 	if err != nil {
 		return nil, err
 	}
@@ -71,26 +74,10 @@ func (s *Service) ListProjects(ctx context.Context, userID, connID uuid.UUID) ([
 	return projects, nil
 }
 
-// ListStates lists the issue states of one project of the connection.
-func (s *Service) ListStates(ctx context.Context, userID, connID uuid.UUID, projectID string) ([]issuetracker.State, error) {
-	if !issuetracker.ValidProjectID(projectID) {
-		return nil, &Error{Kind: KindBadRequest, Message: "invalid project id"}
-	}
-	d, err := s.DriverFor(ctx, userID, connID, issuetracker.Binding{}, "", "", "")
-	if err != nil {
-		return nil, err
-	}
-	states, err := d.ListStates(ctx, projectID)
-	if err != nil {
-		return nil, &Error{Kind: KindBadGateway, Message: "could not list states: " + err.Error()}
-	}
-	return states, nil
-}
-
 // ListTags lists the tags the connection's token can see, with their owners and
 // sharing settings.
 func (s *Service) ListTags(ctx context.Context, userID, connID uuid.UUID) ([]issuetracker.Tag, error) {
-	d, err := s.DriverFor(ctx, userID, connID, issuetracker.Binding{}, "", "", "")
+	d, err := s.DriverFor(ctx, userID, connID, issuetracker.Binding{}, issuetracker.StateMapping{})
 	if err != nil {
 		return nil, err
 	}
@@ -99,4 +86,52 @@ func (s *Service) ListTags(ctx context.Context, userID, connID uuid.UUID) ([]iss
 		return nil, &Error{Kind: KindBadGateway, Message: "could not list tags: " + err.Error()}
 	}
 	return tags, nil
+}
+
+// StateMachineRefusal is the reason a project whose State field is run by a state machine
+// is refused: at link, on the state mapping, and on a board move of a linked repo. cause is
+// the driver's error; the remedy it carries (issuetracker.WithRemedy) names the fix in that
+// issue tracker, with a kind-neutral fallback (PRD #4765 A1).
+func StateMachineRefusal(short string, cause error) string {
+	remedy := issuetracker.RemedyOf(cause)
+	if remedy == "" {
+		remedy = "remove the state-machine rule from the State field in the issue tracker"
+	}
+	return "project " + short + " uses a state-machine workflow on its State field; uzi needs a plain State field. " +
+		"Link a project with a plain State field, or " + remedy + "."
+}
+
+// StateFieldUnreadableRefusal is the reason a project whose State field uzi cannot read as
+// a plain State field is refused: at link, on the states GET and PUT, and on a board move
+// of a linked repo. cause is the driver's error, which names the issue.
+func StateFieldUnreadableRefusal(short string, cause error) string {
+	return "uzi could not read project " + short + "'s State field as a plain State field (" + cause.Error() + "). " +
+		"The connection's account may not be allowed to see the State field, or the project has no field by that name. " +
+		stateFieldUnreadableRemedy(cause)
+}
+
+// stateFieldUnreadableRemedy is the remedy cause carries, or a kind-neutral one.
+func stateFieldUnreadableRemedy(cause error) string {
+	if remedy := issuetracker.RemedyOf(cause); remedy != "" {
+		return remedy
+	}
+	return "Let that account see the State field in the issue tracker, or link a project whose State field it can read."
+}
+
+// checkStateField runs the driver's State field check: a state machine is a Conflict
+// with StateMachineRefusal, a State field the connection cannot read as a plain one is a
+// Conflict with StateFieldUnreadableRefusal (the read succeeded and what YouTrack returned
+// refuses it), and any other failure, a failed read included, a BadGateway naming the project.
+func checkStateField(ctx context.Context, d issuetracker.Driver, project issuetracker.ProjectRef) error {
+	err := d.CheckStateField(ctx, project)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, issuetracker.ErrStateMachineField):
+		return &Error{Kind: KindConflict, Message: StateMachineRefusal(project.ShortName, err)}
+	case errors.Is(err, issuetracker.ErrStateFieldUnreadable):
+		return &Error{Kind: KindConflict, Message: StateFieldUnreadableRefusal(project.ShortName, err)}
+	default:
+		return &Error{Kind: KindBadGateway, Message: "could not check project " + project.ShortName + "'s State field: " + err.Error()}
+	}
 }

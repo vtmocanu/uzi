@@ -9,6 +9,9 @@ import (
 
 // Every non-chat predicate site has a disposition. Load predicates must use the
 // per-claim marker; excluding every child would lose legacy run-slot accounting.
+// The three *RunOutcomes queries are outside this literal-predicate inventory: their non-chat
+// predicate lives in fn_outcome_kind (#4577) and deliberately includes cross_check lane
+// children (see usage_primary_kind_sql_test.go).
 func TestCrossCheckLaneSQLExclusionParity(t *testing.T) {
 	type disposition struct {
 		file, name string
@@ -21,7 +24,9 @@ func TestCrossCheckLaneSQLExclusionParity(t *testing.T) {
 		{"runtime", "CountInProgressRunsForUser", 1, ""},
 		{"runtime", "ListRunsForUser", 1, ""},
 		{"runtime", "ListActiveRunsAll", 1, ""},
+		{"runtime", "ListRunsAdminDebug", 1, ""},
 		{"runtime", "ListAllWorkers", 1, ""},
+		{"runtime", "HasQueuedRunForUser", 1, "idle precheck repeats ClaimRun target conjuncts (incl. NOT cross_check_lane) and admits nothing; ClaimRun stays authoritative (#4602)"},
 		{"runtime", "ClaimRun", 5, "selection and harness gates retain legacy children; load sites are separately pinned"},
 		{"runtime", "RunHasPendingOutcomeLease", 1, "pending outcome fence applies to children"},
 		{"runtime", "CancelRunServerSideWithPendingOutcome", 2, "cancellation fences retain children"},
@@ -35,15 +40,12 @@ func TestCrossCheckLaneSQLExclusionParity(t *testing.T) {
 		{"runtime", "LockFailRunsMissingFromSnapshot", 4, "snapshot fences and lifecycle locks retain children"},
 		{"runtime", "failRunsMissingFromSnapshotLocked", 8, "snapshot fences and lifecycle failure retain children"},
 		{"runtime", "RequeueRunsMissingFromSnapshot", 6, "snapshot fences and lifecycle recovery retain children"},
-		{"runtime", "SelfUsage", 1, "usage measures actual billed work, including children"},
-		{"runtime", "AdminUsageTotals", 1, "usage measures actual billed work, including children"},
-		{"runtime", "AdminUsagePerUser", 1, "usage measures actual billed work, including children"},
+		{"runtime", "SelfUsage", 1, "usage sums measure actual billed work including children; run counts use fn_usage_primary_kind (#4209)"},
+		{"runtime", "AdminUsageTotals", 1, "usage sums measure actual billed work including children; run counts use fn_usage_primary_kind (#4209)"},
+		{"runtime", "AdminUsagePerUser", 1, "usage sums measure actual billed work including children; run counts use fn_usage_primary_kind (#4209)"},
 		{"runtime", "SelfPRCounts", 1, "cross_check and judge runners never report mr_iid; a child echoing its parent's PR dedups to the earlier parent"},
 		{"runtime", "FactoryPRCounts", 1, "cross_check and judge runners never report mr_iid; a child echoing its parent's PR dedups to the earlier parent"},
 		{"runtime", "PRCountsPerUser", 1, "cross_check and judge runners never report mr_iid; a child echoing its parent's PR dedups to the earlier parent"},
-		{"runtime", "SelfRunOutcomes", 5, ""},
-		{"runtime", "AdminRunOutcomes", 5, ""},
-		{"runtime", "AdminRunOutcomesPerUser", 5, ""},
 		{"runtime", "CreateGateVerdictInput", 1, "gate content identity, not lane occupancy"},
 		{"runtime", "CreateRunReviseInputIfUnderCap", 1, "gate content identity, not lane occupancy"},
 		{"runtime", "CreateApprovePlanInput", 1, "gate content identity, not lane occupancy"},
@@ -80,7 +82,7 @@ func TestCrossCheckLaneSQLExclusionParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for name, body := range namedQueryBlocks(string(raw)) {
+		for name, body := range expandedQueryBlocks(t, string(raw)) {
 			body = comments.ReplaceAllString(body, "")
 			sites := predicate.FindAllStringIndex(body, -1)
 			if len(sites) == 0 {

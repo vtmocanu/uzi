@@ -225,7 +225,9 @@ runs. The worker keeps its clone and HOME; verified local captures can
 contain unpublished work. These are not a guarantee of recovery after
 losing that worker's storage: another worker can recover published work or
 an available verified recovery copy, not an unverified capture or every
-latest edit. Pending pause requests are satisfied and cleared by this hold.
+latest edit. A Codex run that has been claimed once is never taken by another
+worker; it stays held for its last worker until the owner cancels it
+([Codex runs held](./run-recovery.md#codex-runs-held-for-their-last-worker)). Pending pause requests are satisfied and cleared by this hold.
 
 Typed reporting requires the negotiated `recovery_cause_provider_outage`
 feature. Old workers, or new workers against an API without it, send untyped
@@ -320,7 +322,8 @@ owner extension first.
    held parks keep source custody; an available earlier archive may omit latest
    local work. Losing the original storage can still lose that work. Another
    worker may resume from a published checkpoint after worker loss or affinity
-   expiry without the original local recovery journal.
+   expiry without the original local recovery journal (not a Codex run that has
+   been claimed once, which only its last worker may resume).
 
 Finite retry timestamps, including due ones, mean timed recovery. A NULL retry
 means an owner hold with no countdown; omitted timing means unknown. Default
@@ -424,7 +427,8 @@ log follow and the watcher stop for the owner decision; explicit `--until` keeps
 its status set. Retained sources can block image rolls and occupy storage; each
 fresh claim opens another counted custody hold and repeated failures can leave
 retained successor paths. Keep the original worker storage: a peer after worker
-loss or affinity expiry may use a published checkpoint behind the retained work.
+loss or affinity expiry may use a published checkpoint behind the retained work
+(except a Codex run that has been claimed once, which no peer takes).
 
 A temporary API connection problem during the worker's read-only ownership
 check, after the successor was verified and journaled, is retried in place
@@ -450,10 +454,56 @@ receive this retry treatment.
 
 Owner authorization remains bound to the recorded repository path, device and
 inode. A changed storage identity refuses execution; Resume cannot override that
-check. With the source journal still valid, the run re-holds instead of failing
-and keeps its local work and custody. Export/recover the retained work rather than
-expecting Resume alone to rebind changed storage. Reholding does
-not rebind the owner record or consume the pending execution grant.
+check. Two holds cover it:
+
+- Every journal that is already blocked keeps today's disposition unchanged.
+  For an `adoption_failed` or `budget_exhausted` blocker that is the existing
+  re-hold: with the source journal still valid, the run re-holds instead of
+  failing and keeps its local work and custody. Any other blocker still ends
+  the run failed with local work and custody kept, as today. Export/recover the retained work
+  rather than expecting Resume alone to rebind changed storage. Reholding does
+  not rebind the owner record or consume the pending execution grant. On the
+  renewal-check path the logged warning is still
+  `retained adoption renewal evidence unavailable`; only its diagnostic cause
+  now reads `recovery owner binding changed: bare storage identity`, and only
+  for an `adoption_failed` blocker. The disposition is unchanged.
+- A device or inode change alone (for example a pod replacement remounting the
+  data volume) found on the first reservation of a claim on a journal that is
+  not blocked now parks at `recovery_wait` / `retained_recovery_adoption_failed`
+  with guidance, instead of failing. The recorded path, branch, key and run must
+  still match, and the journal's reservation must be the recorded one. Execution
+  stays refused: the owner record is not rebound, no execution grant is consumed
+  and nothing is captured or sent to a model. A Resume holds again and adds a
+  custody hold, up to the custody hold limit, so inspect with
+  `uzi run recovery <run>` and export/recover the work rather than Resume. The
+  hold needs the API feature and a running acknowledgement, as for the other
+  adoption-failed holds. A definitive refusal (400) of the park leaves the run
+  nonterminal, and the ordinary missing-flight requeue accounting applies. A
+  park that cannot be confirmed may still have been applied with its
+  acknowledgement lost, in which case the owner hold stands; otherwise the same
+  requeue accounting applies. At the cap the disposition is the owner hold
+  `recovery_wait` / `worker_requeue_exhausted` when recovery evidence or
+  unresolved custody is recorded (which a retained run normally has), otherwise
+  `worker_lost`. A storage-identity change detected later in the same
+  reservation, after the read-only check passed, is not held: it fails closed as
+  `preservation_failed` with work and custody kept on the worker.
+
+The claim's exit keeps the predecessor's refs unchanged when the owed tip is
+already pinned. Otherwise it performs the usual single additive owed pin. On an
+inventory-guarded exit the existing refusal-provenance admission record is
+written as on any guarded exit. A Codex exit whose terminal disposal is unproven
+skips owed retention, as before. The park does not reap the run's processes or
+drop its Claude caches. See the
+[ADR-1197 #4627 amendment](../adr/1197-transient-recovery-park.md#amendment-2026-11-23-4627-a-changed-bare-storage-identity-holds-for-its-owner).
+
+An owed (`refs/uzi-owed/...`) or refusal
+(`refs/uzi-incoming/.../refused-...`) retention ref found at a wrong target is
+no longer silently moved. The worker logs
+`retention ref target mismatch; ref left untouched` and leaves it: the run's
+owed inventory stays fail-closed and custody is kept. Inspect the run with
+`uzi run recovery <run>`, then export or recover its work, or discard or settle
+the run's holds through the existing routes. This applies wherever a retention
+ref is written, not only to the storage-identity hold.
 
 The adoption path (not the issue #4058 remediation hold) requires API feature
 support, exact persisted `adoption_failed` evidence, current ownership and proven quiescence. Missing support or unconfirmed
@@ -466,6 +516,10 @@ Other permanent blockers end the run **failed**, keeping local work and
 custody, without automatic reclaim or failed-run Resume. The adoption retry
 does not clear missing source, invalid clock, preservation failure, missing
 needed prerequisites, oversized fallback or decoded-history blockers.
+A first-iteration storage-identity mismatch on a journal that is not blocked is
+no longer among them (see above). A mismatch on a later iteration, a changed
+reservation, and a not-blocked adopting journal that would need legacy
+attribution repair still end on this path.
 Actual quiescence failure uses `worker_residue_blocked`.
 Transient capture, forge or disk failures consume the same reserved budget.
 These bounds do not change the healthy provider/empty-turn park budgets or
@@ -517,6 +571,32 @@ Resume. Downgrading workers during pending recovery is unsupported: older
 workers may drop its durable recovery fields. See
 [Recovering unpublished work](./run-recovery.md#retained-source-failure-and-local-proof).
 
+### Source-end declined hold
+
+A retained continuation may stop at `retained_recovery_adoption_failed` with
+detail `source_end_declined`: the previous flight definitively could not end
+its source use. It is owner-held, with no automatic retry. Pending work,
+queued source ends and uncertain end reports keep their existing bounded retry;
+they do not establish this detail.
+
+1. Read `uzi run recovery <id>`. Export an available archive and verify your
+   backup before considering discard; it may omit the latest work.
+2. On an upgraded API, **Resume** requires a different, nonempty current
+   registration for the retained worker. An unchanged or missing registration
+   or unavailable worker is refused even while heartbeats continue. A new
+   registration permits one explicit guarded attempt; it does not prove that
+   the old process died or its sources are usable. Nothing restarts the worker
+   or resumes the run automatically.
+3. **Cancel** remains available and keeps source custody. If the worker cannot
+   return, Resume may remain refused permanently. Arrange separately authorized
+   recovery from retained storage, an available archive or eligible verified
+   restore. Discard is a separate decision after backup verification.
+
+The CLI/TUI and web show the source-end hold and conditional Resume guidance.
+An older API may clear the detail and requeue on Resume under the existing cap;
+the worker's source guards still apply. Upgrade serving APIs before relying on
+the new refusal. See [the implementation boundary](../adr/4365-retained-source-end-hold.md).
+
 ### Unwitnessed continuation hold
 
 A retained continuation is a run with an open custody hold from an earlier claim
@@ -560,8 +640,9 @@ page shows "unwitnessed continuation hold" with Resume and Cancel.
 Resume requeues the run on the same worker (its local sources stay there) and
 starts a new requeue episode. The worker registration that was released cannot
 claim it again: the run continues only after that worker re-registers (for
-example after its own restart) or on a different worker once the original
-worker's claim affinity lapses (or it goes stale). A re-registration is
+example after its own restart) or, for a Claude run, on a different worker once the original
+worker's claim affinity lapses (or it goes stale). A Codex run that has been
+claimed once is held for the original worker and is never offered to another. A re-registration is
 not proof that the earlier source use ended. The worker still refuses a source
 that is in use, and a repeated refusal is bounded again in the new episode.
 Nothing restarts the worker for you.
@@ -605,7 +686,13 @@ a new checkpoint or an available recovery archive.
 An **online** worker is heartbeating to uzi; it may still be unable to reach
 the forge directly. An applied exhausted clone/fetch retry group updates a
 cooldown for that authenticated owner, worker and canonical actual Git
-origin. Repositories sharing that origin share the cooldown on that worker;
+origin. A publication park after an exhausted transient failure (see
+[Forge unreachable while publishing](#forge-unreachable-while-publishing))
+updates it too: the stamped Git origin for a push or base refresh, the
+API origin for merge request creation. Its retry time is then the later of the
+capped backoff and that origin's cooldown. A worker-reported publication
+hold updates no cooldown, since the forge did not fail.
+Repositories sharing that origin share the cooldown on that worker;
 another worker or origin has its own admission decision.
 
 Before the cooldown is due, that worker cannot claim the affected origin.
@@ -618,7 +705,8 @@ reservation while leaving reachability unverified. Legacy workers without
 direct success reporting serialize the origin during the active flight;
 a stopped flight does not keep a perpetual reservation.
 
-A sibling can bypass ordinary affinity immediately only with complete
+A sibling can bypass ordinary affinity immediately (never for a Codex run that
+has been claimed once, which only its last worker claims) only with complete
 immutable guarded positive FINAL/source dispositions for generations 1..G
 and no open hold in any generation. Missing or nonguarded history,
 multiple/conflicting sources and local-only work remain protected.
@@ -688,6 +776,42 @@ is not treated as proof that the run ended. The same applies to the
 data-volume park and to a claim already enrolled for publication whose clone
 fails; the later publishing park below is a separate path.
 
+### Refused by the guardrail at claim
+
+The default-branch guardrail also runs when uzi assigns a run to a worker.
+If the **api** could not read the forge at that moment (verifying the bot
+token, or reading the default branch's protection, including a GitHub
+ruleset) because of a timeout, a 5xx, a rate limit, or a network failure
+(connection refused, reset or unreachable, or a temporary DNS failure), the
+guardrail still refuses fail-closed: no payload and no credential reach the
+worker.
+
+What happens next depends on the run:
+
+- **A run that has already started once parks** in `recovery_wait` with
+  cause `forge_unreachable`, but only when that unreadable protection is the
+  only blocking finding. A run that never started fails with
+  `guardrail_blocked`, as before.
+- **An ordinary started run** counts against `forge_park_count` and
+  `RUN_FORGE_UNREACHABLE_MAX_PARKS` (`0` = unlimited) with the usual backoff.
+  At the cap it holds for owner **Resume** with a NULL retry time.
+- **A publication-enrolled run** keeps its publication phase, intent,
+  custodian worker, handoff and episode clock, and leaves `forge_park_count`
+  unchanged. It is bounded by `RUN_PROVIDER_PARK_MAX_DURATION` instead: at
+  that bound it holds for owner Resume with `publication_retry_exhausted`.
+  After Resume the next park starts a new episode clock.
+- **No worker cooldown and no worker health evidence is recorded**, because
+  the failed read happened on the api, not on the worker. The claim's own
+  half-open reservations are released by the existing lifecycle cleanup.
+
+Everything else still fails immediately as `guardrail_blocked`: an auth
+failure (401/403, a revoked or expired token), an unprotected branch or any
+other blocking finding, a client-build failure, an unknown error class,
+NXDOMAIN, certificate/TLS and address errors, a cancelled forge call, and a stop
+or cancel requested during the claim. If the claim request itself is
+cancelled or its deadline expires, nothing is written and the run stays claimed for the sweeper. See
+[ADR-1392](../adr/1392-forge-unreachable-preclone-park.md) for the design.
+
 ## Forge unreachable while publishing
 
 A run whose work is finished can meet the same kind of forge outage at
@@ -700,15 +824,24 @@ permission errors, history or movement proofs, local git errors, aborts and
 residue blocks. The hops after the merge request exists are unchanged and
 are not covered: description publish, title read/write and PR-head verify.
 
-One refusal that looks permanent is retried: a push refused only with git's
-bare `! [remote rejected] <src> -> <dst> (failed)` line, with no other
-diagnostic (observed from GitHub; reason undocumented, and whether it is transient is unproven). It is treated as
+Three refusals that look permanent are retried. Two are a push refused only
+with git's bare `! [remote rejected] <src> -> <dst> (failed)` or
+`! [remote rejected] <src> -> <dst> (missing necessary objects)` line, with no
+other diagnostic (both observed from GitHub; reasons undocumented, and whether
+they are transient is unproven). The third is GitHub's server error:
+`! [remote rejected] <src> -> <dst> (Internal Server Error)` together with its
+complete banner, the three lines `remote: Internal Server Error`,
+`remote: Request ID <uppercase hex groups joined by colons>` and `remote: Time <UTC timestamp>`, each exactly
+once. An `(Internal Server Error)` line without that banner, a partial or
+repeated banner, a second ref line or any other non-empty `remote:` line
+(an empty `remote:` line is ordinary framing) stays permanent, and a banner beside a `(failed)` or
+`(missing necessary objects)` line keeps that push permanent. Each retried refusal is treated as
 transient and the same non-forced push is retried on the same schedule, with
 the full publication proof on every attempt. If it keeps failing, it is
 classified `publication_forge_unreachable` like any other exhausted push. Any
 other reason, a `[rejected]` line, authentication, protected-branch or hook
 refusals, workflow scope and push protection stay permanent. A deterministic
-refusal that prints only `(failed)` is therefore retried too: a run that is not
+refusal that prints only one of those shapes is therefore retried too: a run that is not
 enrolled pays about 31 s of backoff before failing, and an enrolled run retries
 until a publication park at or past the hold threshold
 (`RUN_PROVIDER_PARK_MAX_DURATION`); the threshold is checked only at park
@@ -964,9 +1097,11 @@ Logging in with a different ChatGPT account does not resume the run: it
 fails with `credential_unavailable` and a reason naming the change. The
 same happens if the credential is deleted while the run waits, or if the
 account's credential revision no longer matches the one the run started
-with. `uzi run set-token` does not accept Codex credentials; a Codex subscription run whose
-credential is gone cannot be re-pointed at a different one, only
-cancelled and re-created.
+with. `uzi run set-token` refuses Codex runs in `recovery_wait` (422),
+including worker-held parks. A waiting run whose credential is gone cannot
+be re-pointed here; cancel it and create a new run. The separate
+[live owner switch](codex-credentials.md#switching-a-live-run) does not
+bypass this hold or turn a re-login into consent to change identity.
 
 ### Where you'll see it
 
@@ -1257,8 +1392,14 @@ A Claude run on an Anthropic API key can reach the **spend limit** its
 Anthropic organization or workspace sets. uzi does not fail that run. It parks
 it in `recovery_wait` with cause `anthropic_spend_limit`, keeps the worker's
 work and custody, and waits for you. This is not the usage window behind
-[`limit_wait`](run-limit-wait.md), and credit depletion (an exhausted prepaid
-or promotional balance) is **not** covered by this hold.
+[`limit_wait`](run-limit-wait.md).
+
+The same hold also covers an **exhausted prepaid credit balance** on the API
+key (issue #4426). The run feed's hold line then names the provider sentence
+`Credit balance is too low` in parentheses. The remedy is to top up the
+organization's credit, then Resume, or to Switch token. The hold's badge and
+guidance still say "spend limit"; read "raise the limit" as "add credit" for
+this case.
 
 ### What you'll see
 
@@ -1294,11 +1435,14 @@ it. Nothing switches credentials for you. The only exits are yours:
 
   Resume uses this run's current credential selection. If it still selects the capped token, raise the limit first. To choose another token now, use Switch token or `uzi run set-token`.
 
-  That last sentence applies only to the kinds that accept a credential
-  switch: not `chat`, `judge`, `self_improve` or `job` runs. In auto mode,
-  Resume re-ranks the pool and may pick the capped token again, or another
-  pooled token; excluding the capped token is follow-up
+  The "To choose another token now" sentence applies only to the kinds that
+  accept a credential switch: not `chat`, `judge`, `self_improve` or `job`
+  runs. In auto mode, Resume re-ranks the pool and may pick the capped token
+  again, or another pooled token; excluding the capped token is follow-up
   [#4163](https://github.com/vtmocanu/uzi/issues/4163).
+
+  For an exhausted credit balance, on every run kind, "raise the limit" means
+  top up the organization's prepaid credit before Resume.
 - **Switch token** (web **Switch token** / **Run with another token**, or
   `uzi token list` then `uzi run set-token <id> <label>`) points the run at a
   different token.
@@ -1306,17 +1450,21 @@ it. Nothing switches credentials for you. The only exits are yours:
 
 ### What triggers it
 
-A narrow, documented text match. Anthropic exposes no structured signal for a
-spend limit (checked against Claude Agent SDK 0.3.316), so uzi matches the
-provider text of the lead's terminal result. The hold applies only when that
+A narrow, documented text match. The lead's terminal result frame carries no
+structured signal for a spend limit (checked against Claude Agent SDK 0.3.316)
+or for credit depletion (checked against 0.3.319), so uzi matches the provider
+text of that result. The hold applies only when that
 result is a failure with terminal reason `api_error` and HTTP status 400, and
 the provider message, after removing one leading `API Error: 400 ` or
 `API Error: ` wrapper, **starts with** one of:
 
 - `You have reached your specified API usage limits.` (organization limit)
 - `You have reached your specified workspace API usage limits.` (workspace limit)
+- `Credit balance is too low` (exhausted prepaid credit balance)
 
-See Anthropic's [errors page](https://platform.claude.com/docs/en/api/errors).
+See Anthropic's [errors page](https://platform.claude.com/docs/en/api/errors)
+for the two spend-limit sentences. The credit sentence is the Claude CLI's own
+text for Anthropic's credit-balance error, which it reports without a wrapper.
 The sentence anywhere other than the start, any other 400, a 429 or 402, other
 terminal reasons, successful turns and subagent errors keep their existing
 handling. A spend-limit terminal wins over earlier rate-limit evidence in the

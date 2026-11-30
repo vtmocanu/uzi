@@ -200,7 +200,7 @@ describe("StatusPill", () => {
       label: "future status", tone: "text-neutral-fg", pulse: false,
     },
   ])("renders $name with its label, tone and activity", ({ run, label, tone, pulse }) => {
-    // Dashboard and RunsList pass this same effective status to the shared pill.
+    // OverviewRunRow and RunsList pass this same effective status to the shared pill.
     const { container } = render(<StatusPill status={effectiveRunStatus(run)} />);
     const pill = container.firstElementChild as HTMLElement;
     expect(pill.textContent).toBe(label);
@@ -328,6 +328,17 @@ describe("StatusPill", () => {
     // A distinct label from the plain failure it is a sub-state of.
     expect(container.textContent).not.toContain("failed");
     // Not pulsing — a failed run is terminal, not live work.
+    expect(pill.querySelector(".animate-pulse")).toBeNull();
+  });
+
+  it("renders a paused run held on run_override_unavailable as a static warning 'model choice unavailable: owner hold' (issue #3250)", () => {
+    // The raw status is paused; effectiveRunStatus overlays the hold so the pill does not read
+    // as the owner's info-toned "paused". The word comes from NON_COMPLETION_HOLDS, the table the
+    // board badge reads, so the two surfaces cannot drift.
+    const { container } = render(<StatusPill status="run_override_unavailable" />);
+    const pill = container.firstElementChild as HTMLElement;
+    expect(container.textContent?.trim()).toBe("model choice unavailable: owner hold");
+    expect(pill.className).toContain("text-warn");
     expect(pill.querySelector(".animate-pulse")).toBeNull();
   });
 });

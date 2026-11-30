@@ -3,13 +3,15 @@
 //
 // Two production surfaces decide trust, and NEITHER takes repo input:
 //   1. the config.toml builders (config.ts) — a FIXED native-disabled template pinning
-//      `project_doc_max_bytes = 0` + an explicit `trust_level = "untrusted"` and every native
-//      feature (agents/plugins/apps/shell_tool/code_mode*/unified_exec/hooks/multi_agent) off. They
+//      `project_doc_max_bytes = 0` + an explicit `trust_level = "untrusted"` and fixed feature
+//      settings. Removed apply_patch_freeform and catalog-overridden code_mode* keys do not
+//      prove runtime suppression; native patch stays advertised under the host. The builders
 //      accept only model/projectPath/authMode and REJECT any unknown key, so an AGENTS.md /
 //      .codex/agents / .codex/rules / hook / MCP / plugin / app value cannot be smuggled in.
 //   2. the CodexHarness thread construction — re-asserting the untrusted config on thread/start AND
 //      thread/resume, and an empty `environments: []` on every turn/start, so a resumed root cannot
-//      inherit a native execution environment.
+//      inherit a native execution environment. thread/resume has no environments field.
+//      Root thread/start also selects []; the launcher replaces env with CODEX_EXEC_SERVER_URL=none.
 //
 // The executor leg drives the REAL CodexExecutor over an in-memory transport and inspects the
 // thread/start (start), thread/resume (resume) and turn/start (subsequent turn) requests — proving
@@ -31,8 +33,14 @@ import {
   EXEC_WORKSPACE,
   type ExecModules,
 } from "./harness-exec.js";
+import { CODEX_PROBE_EXPECTATION } from "../../agent/src/codex/codex-runtime-probe.js";
+import { assertNoTtlOverrides, assertNoTtlOverridesToml } from "../../agent/test/codex-no-ttl-overrides.js";
+import { loadProtocolModules, runProtocolTurn, P_SUITE_DEADLINE_MS } from "./harness-p.js";
+import { P_LAYER_SKIP } from "./p-platform.js";
+import { dummyCredential } from "./fake-provider.js";
+import { message } from "../codex-m0/harness.mjs";
 import { recordEvidence } from "./evidence.js";
-import { CODEX_U_TRUST_CONSTRUCTION_TITLE } from "./titles-c3.js";
+import { CODEX_U_TRUST_CONSTRUCTION_TITLE, CODEX_P_NO_TTL_TITLES } from "./titles-c3.js";
 
 let mods: UModules;
 let execMods: ExecModules;
@@ -52,16 +60,16 @@ describe("codex U repository trust construction (real config builders + real exe
     const production = mods.config.buildCodexProductionConfigToml({ model: "gpt-6-astra", projectPath, authMode: "subscription" });
     const loopback = mods.config.buildCodexLoopbackTestConfigToml({ model: "gpt-6-astra", projectPath, authMode: "api_key" }, "http://127.0.0.1:44444/v1");
 
-    // Every native EXECUTION feature the fixed template pins off in BOTH postures. code_mode_host is
+    // Exact false config entries in BOTH postures, not proof of runtime suppression. code_mode_host is
     // NOT here: it is the authority-free run-lane callback-routing host — off on the default/advice
     // lane and enabled on the run lane — asserted posture-by-posture, not an always-off grant.
-    const otherNativeOff = ["hooks = false", "code_mode = false", "code_mode_only = false", "unified_exec = false", "shell_tool = false", "apply_patch_freeform = false", "apps = false", "plugins = false"];
+    const otherNativeOff = ["goals = false", "hooks = false", "code_mode = false", "code_mode_only = false", "unified_exec = false", "shell_tool = false", "apply_patch_freeform = false", "apps = false", "plugins = false"];
 
     for (const [label, toml] of [["production", production], ["loopback", loopback]] as const) {
       assert.match(toml, /project_doc_max_bytes = 0/, `${label} pins project_doc_max_bytes = 0`);
       assert.match(toml, /\[projects\."\/work\/repo"\]\ntrust_level = "untrusted"/, `${label} pins the project explicitly untrusted`);
       for (const off of otherNativeOff) {
-        assert.ok(toml.includes(off), `${label} disables native feature: ${off}`);
+        assert.ok(toml.split("[features]\n")[1]!.split("\n[")[0]!.split("\n").includes(off), `${label} disables native feature: ${off}`);
       }
       // DEFAULT/advice posture: the callback-routing host is OFF on the default (advice/stock) lane.
       assert.match(toml, /^code_mode_host = false$/m, `${label} keeps code_mode_host off on the default/advice lane`);
@@ -73,14 +81,14 @@ describe("codex U repository trust construction (real config builders + real exe
 
     // RUN-LANE posture: the SAME fixed template driven with the trusted launcher-fixed
     // codeModeHost:true enables ONLY the authority-free code-mode host (code_mode_host = true); every
-    // OTHER native feature stays off and the project stays untrusted — the host is not a trust or
+    // OTHER tested feature key stays false and the project stays untrusted — the host is not a trust or
     // native-execution grant, so no repo input decides it either.
     const productionRun = mods.config.buildCodexProductionConfigToml({ model: "gpt-6-astra", projectPath, authMode: "subscription", codeModeHost: true });
     const loopbackRun = mods.config.buildCodexLoopbackTestConfigToml({ model: "gpt-6-astra", projectPath, authMode: "api_key", codeModeHost: true }, "http://127.0.0.1:44444/v1");
     for (const [label, toml] of [["production (run lane)", productionRun], ["loopback (run lane)", loopbackRun]] as const) {
       assert.match(toml, /^code_mode_host = true$/m, `${label} enables the run-lane code_mode_host = true`);
       for (const off of otherNativeOff) {
-        assert.ok(toml.includes(off), `${label} keeps every OTHER native feature off: ${off}`);
+        assert.ok(toml.split("[features]\n")[1]!.split("\n[")[0]!.split("\n").includes(off), `${label} keeps every OTHER native feature off: ${off}`);
       }
       assert.match(toml, /\[projects\."\/work\/repo"\]\ntrust_level = "untrusted"/, `${label} keeps the project untrusted on the run lane`);
       assert.doesNotMatch(toml, /trust_level = "trusted"/, `${label} never promotes trust on the run lane`);
@@ -116,10 +124,11 @@ describe("codex U repository trust construction (real config builders + real exe
 
     // RESUME + subsequent TURN: a resumed run (sessionId) re-asserts untrusted on thread/resume.
     const resumeRig = makeExecRig(execMods, (c) => {
-      if (c.method === "thread/resume") return { thread: { id: "resumed-1" } };
+      if (c.method === "thread/resume") return { thread: { id: rec(c.params).threadId }, model: rec(c.params).model };
       if (c.method === "thread/start") return { thread: { id: "th-1" } };
       if (c.method === "turn/start") {
-        c.transport.push(threadStarted("resumed-1")).push(signalDone("resumed-1", "tn-1")).push(turnCompleted("completed", "resumed-1", "tn-1"));
+        const threadId = rec(c.params).threadId as string;
+        c.transport.push(threadStarted(threadId)).push(signalDone(threadId, "tn-1")).push(turnCompleted("completed", threadId, "tn-1"));
         return { turn: { id: "tn-1" } };
       }
       return {};
@@ -130,6 +139,11 @@ describe("codex U repository trust construction (real config builders + real exe
     assert.deepEqual(rec(resume.params).config, untrustedConfig, "thread/resume RE-asserts the project untrusted with project_doc_max_bytes=0");
     const resumeTurn = resumeRig.transport.requests.find((r) => r.method === "turn/start");
     assert.ok(resumeTurn, "the resumed run issued a subsequent turn/start");
+    assert.equal(resumeRig.transport.requests.filter(r => r.method === "thread/resume").length, 1);
+    assert.equal(resumeRig.transport.requests.filter(r => r.method === "turn/start").length, 1);
+    assert.equal(rec(resume.params).threadId, "prior-session");
+    assert.equal(rec(resumeTurn.params).threadId, "prior-session", "the sole turn continues the saved thread");
+    assert.equal(resumeRig.transport.requests.some(r => r.method === "thread/start"), false, "no fresh fallback");
     assert.deepEqual(rec(resumeTurn.params).environments, [], "the subsequent turn/start reasserts an empty environment selection");
 
     // NEGATIVE ORACLE: no repo AGENTS.md/.codex content or trust promotion rode ANY construction
@@ -140,3 +154,46 @@ describe("codex U repository trust construction (real config builders + real exe
     recordEvidence(CODEX_U_TRUST_CONSTRUCTION_TITLE, "pass");
   });
 });
+
+// Bounded API-key loopback observations through launchCodexRoot. These prove absence
+// on the exercised request path, not subscription routing or all upstream inheritance.
+for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"] as const) {
+  it(CODEX_P_NO_TTL_TITLES[model],
+    { skip: P_LAYER_SKIP, timeout: P_SUITE_DEADLINE_MS }, async (t) => {
+      const protocol = await loadProtocolModules();
+      const obs = await runProtocolTurn(protocol, {
+        model, effort: "medium", credential: dummyCredential(),
+        grants: { role: "lead", phase: "implement", allowedTools: new Set(["Read"]), allowedSkills: new Set(), isRoot: true },
+        respond: () => [message("bounded cache construction control")],
+        spawnCommand: async () => { throw new Error("no command callback expected"); },
+        fileop: { op: async () => { throw new Error("no file callback expected"); } },
+      });
+      assert.equal(obs.binaryEvidence.version, `codex-cli ${CODEX_PROBE_EXPECTATION.version}`);
+      assert.equal(obs.binaryEvidence.integrity, true);
+      assert.equal(obs.turnStatus, "completed");
+      assert.deepEqual(obs.providerErrors, []);
+      assert.ok(obs.providerRequests.length > 0, "actual binary produced provider requests");
+      for (const body of obs.providerRequests) {
+        assert.equal(body.model, model, "selected model reached every actual provider request");
+        assert.ok(Array.isArray(body.input) && body.input.length > 0, "normal structured request input is present");
+        assertNoTtlOverrides(body, model + " actual provider request");
+      }
+      assert.ok(obs.emittedConfigTomls.length > 0, "production launcher emitted actual config.toml");
+      for (const toml of obs.emittedConfigTomls) {
+        const config = assertNoTtlOverridesToml(toml, model + " actual emitted config");
+        assert.equal(config.model, model);
+        assert.equal(config.model_provider, protocol.CODEX_M3B_LOOPBACK_PROVIDER_NAME);
+        assert.equal(config.project_doc_max_bytes, 0);
+      }
+      assert.equal(obs.threadParams.model, model);
+      assert.equal(obs.turnParams.model, model);
+      assert.deepEqual(obs.threadParams.environments, []);
+      assert.deepEqual(obs.turnParams.environments, []);
+      assert.ok(Array.isArray(obs.turnParams.input) && obs.turnParams.input.length > 0);
+      assertNoTtlOverrides(obs.threadParams, model + " exercised thread/start");
+      assertNoTtlOverrides(obs.turnParams, model + " exercised turn/start");
+      recordEvidence(CODEX_P_NO_TTL_TITLES[model], "pass");
+      t.diagnostic(JSON.stringify({ model, requests: obs.providerRequests.length, configs: obs.emittedConfigTomls.length,
+        version: obs.binaryEvidence.version, integrity: obs.binaryEvidence.integrity, elapsedMs: obs.elapsedMs }));
+    });
+}

@@ -217,13 +217,19 @@ just refused it back up. Its meter also reads 100% for the window it hit as
 soon as the pause happens, so every other run's claim ranks it as exhausted
 too — see [Paused on a usage limit](run-limit-wait.md).
 
+### When a parked run did not switch
+
+A run parked on the 7-day window says why it stayed on its token: pinned, not auto, a usable token outside the pool, an exhausted pool, or no alternative at all. If the reason is that another token has headroom but is not pooled, `uzi token pool --on --kind anthropic -- <label>` adds it to the pool; a pinned run is switched with `uzi run set-token <run-id> -- <label>`. See [Why the run did not move to another token](run-limit-wait.md#why-the-run-did-not-move-to-another-token).
+
 ### "Auto" means "only my pool"
 
 **An `auto` worker never spends a token you have not opted into the pool** —
 not even your default, if you kept it out. If it can pick, it does. If it
 can't pick but the pool has a non-rejected value with no usable reading,
 it spends the **best non-rejected pooled token anyway**, stale reading and all,
-rather than reach outside the pool. A rejected value is excluded even at this
+rather than reach outside the pool. At that last resort it passes over a token
+whose last reading showed a usage window at 100% with its reset still ahead,
+unless every pooled token looks like that. A rejected value is excluded even at this
 last-resort floor. If the pool is empty or every pooled value is rejected,
 the run **holds**, waiting for a spendable pooled token (or for you to resume
 it yourself).
@@ -315,7 +321,7 @@ Four modes:
 
 | Mode | Meaning |
 |---|---|
-| **Inherit** (default) | No override — the run follows whatever the worker is bound to, exactly as today. |
+| **Inherit** (default) | No override — the run follows whatever the worker is bound to, exactly as today. The picker's option reads **Default · worker's token (worker binding)** wherever it renders (the start dialog, the plan gate, a run's token switch and the schedule modal). |
 | **Pin** to a named token | Spend that token, whatever the worker is bound to. |
 | **Auto** | Auto-select from your pool for this run, even on a worker that is itself pinned or set to default. |
 | **Default** | Spend your default token, even on a worker that is pinned or set to auto. |
@@ -327,8 +333,8 @@ regardless of the worker.
 
 ### Where you can pick it
 
-- **Starting a run**: the token picker in the start dialog, or
-  `uzi run create --token <label>|auto|default|inherit`.
+- **Starting a run**: the token picker in the Run options dialog (**Options**
+  beside **Start run**), or `uzi run create --token <label>|auto|default|inherit`.
 - **A schedule**: the same picker in the schedule modal, or
   `uzi schedule create/edit --token <label>|auto|default|inherit`; every run
   the schedule fires inherits its choice.
@@ -342,9 +348,16 @@ regardless of the worker.
   run picks the choice up at its next claim; a run parked on
   [a usage limit, a pooled-token wait, or a transient recovery
   park](run-limit-wait.md) promotes straight back to `queued`; a running run
-  or one held at the plan gate switches when the worker next releases its
-  claim, losing at most the step in flight (the run page says so before you
-  confirm). Switching to a token that looks tight can warn instead of refuse
+  or one held at the plan gate switches in one of two ways. On a worker
+  that supports **in-place switching** (and an api that serves it), the run
+  keeps its worker, claim and working directory: the worker proves its own
+  processes stopped, gets the new token from one fenced step, and restarts
+  the agent on it, resuming the same session where the provider allows. If the
+  provider refuses that session, the run continues in a fresh session in the
+  same directory and the feed notes the break (`resume_lineage_break`, reason
+  `credential_switch_resume_refused`). An older worker releases its claim at
+  the next opportunity instead, losing at most the step in flight (the run
+  page says so before you confirm); the next claim then carries the token. Switching to a token that looks tight can warn instead of refuse
   — see [Claude rate limits](rate-limits.md).
 
   A run parked on an owner hold (for example worker memory pressure, worker
@@ -355,7 +368,7 @@ regardless of the worker.
   A run that still carries [retained recovery work](run-recovery.md) takes a
   stricter route. Before it reports the switch, the worker first proves the
   run's own processes stopped, within a bounded allowance. If that is
-  proven, the switch releases as above. If it is not, the run is **held for
+  proven, the switch goes ahead as above. If it is not, the run is **held for
   you** instead (`paused`, `credential_switch_settling` then
   `credential_switch_unsettled`) and nothing is released until you choose
   Resume or Cancel; see [Credential-switch holds](run-recovery.md#credential-switch-holds).
@@ -363,13 +376,32 @@ regardless of the worker.
   reporting a terminal state and the run stays non-terminal: an API without
   the `credential_switch_hold` protocol feature (mixed-version rollout), a
   hold report the API refuses or that stays unconfirmed after one retry and
-  an ownership read, and a retained flight whose ownership read shows the run
+  an ownership read (this is the v1, op-less path; an in-place, op-carrying
+  held or uncertain report instead retries transient failures, meaning
+  transport errors, 5xx, 408 and 429, on a capped exponential backoff, with an
+  ownership read from the fifth attempt, until it is confirmed, refused, the
+  claim goes stale or the run is stopped, and any other failure ends it
+  unconfirmed with work and custody kept), and a retained flight whose
+  ownership read shows the run
   at an `awaiting_*` gate. An unconfirmed report may already have applied; the
   worker still acknowledges it after its own operations join, as described in
   [Credential-switch holds](run-recovery.md#credential-switch-holds).
   In each case, the next claim's predecessor proof still
   fails closed. In a narrow race a refused `set-token` can still save the
   token you chose.
+
+  **When an in-place switch cannot be confirmed.** The worker proved its
+  processes stopped, but it cannot tell whether the new token took effect (the
+  reply was lost, or the token can no longer be handed out). It does not guess
+  and does not go back to the old token: the run **pauses for you** with no
+  hold reason and a `credential_switch_uncertain` message in its feed (the
+  worker posts it, so you see it in the run feed). Choose
+  **Resume** (`uzi run resume <run-id>`); Resume re-reads the token from the
+  run's current choice, so whatever `set-token` last set is the token that
+  runs. See [Paused after an uncertain token switch](run-pause.md#paused-after-an-uncertain-token-switch).
+  Per-epoch usage in the run view is computed from the usage the run
+  reported while each token was active; usage reported on a side channel
+  that carries no epoch is not attributed to a token.
 
   **Known limitation on a cross-check human gate.** If the run is held at a
   [Plan cross-check](cross-check.md) human gate (a gated check, or a required
@@ -704,8 +736,8 @@ enabling: rotate them to address that exposure.
   unreadable when that key is replaced. Protected tokens already sealed under
   a DEK remain decryptable with their password-wrapped key; replacing the
   server key alone does not invalidate them. See [Vault choice](#vault-choice).
-- **Which model runs against it?** See [Worker model](./worker-model.md),
-  further down the Settings page, to pick or override the Claude model your
-  runs use.
-- **Looking for the theme picker?** It's the **Appearance** section further
-  down this same Settings page; see [Appearance](./appearance.md).
+- **Which model runs against it?** The **Models** tab, right after Account &
+  tokens in Settings, picks or overrides the Claude model your runs use; see
+  [Worker model](./worker-model.md).
+- **Looking for the theme picker?** It's the **Appearance** tab, the last one
+  in Settings; see [Appearance](./appearance.md).

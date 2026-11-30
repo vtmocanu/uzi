@@ -6,7 +6,7 @@
 // Active-state logic keeps a parent lit on child routes.
 
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { api, MOCK_MODE, type Branding, type BuildInfo, type HealthDoc, type Repo } from "../lib/api";
 import { prefs } from "../lib/prefs";
@@ -30,7 +30,9 @@ import { JudgeTodoContext } from "./JudgeTodoContext";
 import { FindingsOpenContext, FindingsOpenValueContext } from "./FindingsOpenContext";
 import { BuildInfoPopover } from "./BuildInfoPopover";
 import { ChangelogDrawer } from "./ChangelogDrawer";
-import { NAV_SECTIONS, type NavBadgeKey } from "./navItems";
+import { type NavBadgeKey } from "./navItems";
+import { useNavSections } from "../modules/nav";
+import { sidebarMotionGlyph, useNavIconMotion } from "./sidebarMotion";
 import { CommandMenu } from "./CommandMenu";
 import { CommandMenuContext } from "./CommandMenuContext";
 import { isApplePlatform } from "../lib/platform";
@@ -430,9 +432,10 @@ type NavItemBadge =
     }
   | { badge?: undefined; badgeLabel?: undefined };
 
-function NavItem({
+export function NavItem({
   to,
   icon,
+  motionKey,
   label,
   exactOnly = false,
   indent = false,
@@ -445,6 +448,10 @@ function NavItem({
 }: NavItemBadge & {
   to: string;
   icon?: ReactNode;
+  // Opt-in animated glyph (issue #4510): a sidebarMotionGlyph key (a NAV_SECTIONS key, or
+  // `module-<icon>` for a runtime module entry) whose glyph replaces `icon`. Only the
+  // top-level destinations and module entries pass it; repo child rows do not.
+  motionKey?: string;
   label: string;
   exactOnly?: boolean;
   indent?: boolean;
@@ -481,6 +488,9 @@ function NavItem({
   healthPip?: HealthDoc["counts"] | null;
 }) {
   const { pathname } = useLocation();
+  const motion = useNavIconMotion();
+  const motionGlyph = motionKey ? sidebarMotionGlyph(motionKey) : undefined;
+  const iconNode = motionGlyph ? motionGlyph() : icon;
   const active = exactOnly ? pathname === to : isNavActive(pathname, to);
   const hasBadge = badge > 0;
   const alert = badgeTone === "alert";
@@ -494,7 +504,11 @@ function NavItem({
   return (
     <Link
       to={to}
-      onClick={onNavigate}
+      ref={motion.ref as RefObject<HTMLAnchorElement>}
+      onClick={() => {
+        onNavigate?.();
+        if (motionGlyph) motion.onClick();
+      }}
       aria-current={active ? "page" : undefined}
       title={collapsed ? label : undefined}
       className={cx(
@@ -514,9 +528,9 @@ function NavItem({
         active ? "bg-raised font-medium text-fg" : "text-muted hover:bg-raised/60 hover:text-fg",
       )}
     >
-      {icon && (
+      {iconNode && (
         <span className={cx("relative text-base", active ? "text-brand" : "text-faint group-hover:text-muted")}>
-          {icon}
+          {iconNode}
           {collapsed && hasBadge && (
             <span
               aria-hidden="true"
@@ -649,6 +663,8 @@ function SidebarContent({
   const navigate = useNavigate();
   const location = useLocation();
   const demoMode = useDemoMode();
+  // NAV_SECTIONS merged with the runtime module list (PRD #4686); re-renders when it resolves.
+  const navSections = useNavSections();
   // The Admin entry's health pip (PRD #1484 M5): a severity entry point in the sidebar (D1),
   // fed by the ONE shared HealthStatusProvider — no second poll here, and a non-admin never
   // fetches (the provider's isAdmin gate leaves doc null, so no pip). NavItem derives the
@@ -804,7 +820,7 @@ function SidebarContent({
       </div>
 
       <nav className="flex-1 space-y-1 overflow-y-auto px-2 pb-4 lg:space-y-0.5 lg:pb-2">
-        {NAV_SECTIONS.map((section, i) => {
+        {navSections.map((section) => {
           const items = section.items
             .filter((def) => !def.adminOnly || user?.is_admin)
             .map((def) => (
@@ -812,6 +828,7 @@ function SidebarContent({
                 <NavItem
                   to={def.to}
                   icon={def.icon}
+                  motionKey={def.motionKey ?? def.key}
                   label={def.label}
                   exactOnly={def.exactOnly}
                   onNavigate={onNavigate}
@@ -836,12 +853,15 @@ function SidebarContent({
                   ))}
               </Fragment>
             ));
+          // A labelled section whose items are all hidden (a Modules section holding only
+          // admin-only entries, for a non-admin) renders nothing, not an empty heading.
+          if (section.group !== null && items.length === 0) return null;
           return section.leading ? (
-            <div key={i} className="space-y-0.5 pt-3 lg:pt-2">
+            <div key={section.id} className="space-y-0.5 pt-3 lg:pt-2">
               {items}
             </div>
           ) : (
-            <NavGroup key={i} label={section.group ?? undefined} collapsed={collapsed}>
+            <NavGroup key={section.id} label={section.group ?? undefined} collapsed={collapsed}>
               {items}
             </NavGroup>
           );
@@ -1052,6 +1072,28 @@ export function AppShell({ children }: { children: ReactNode }) {
   // hook order stays stable; the listener is active only while signed in.
   const [menuOpen, setMenuOpen] = useState(false);
   const openNavRef = useRef<HTMLButtonElement>(null);
+  // The mobile bar's measured height feeds --app-bar-h (index.css), which every sticky
+  // offset below the bar reads (Board toolbar, PinnedBlock). Hidden at lg+ (height 0),
+  // the last measured value is kept.
+  // State, not a ref object: AppShell renders <PublicShell> while signed out, so the bar
+  // mounts later (after sign-in) and the effect must re-run when it appears.
+  const [appBar, setAppBar] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const bar = appBar;
+    if (!bar || typeof ResizeObserver === "undefined") return;
+    const write = () => {
+      const h = bar.getBoundingClientRect().height;
+      if (h > 0) {
+        document.documentElement.style.setProperty("--app-bar-h", `${h}px`);
+        // PinnedBlock's stuck observer reads its sticky `top` once; tell it the offset moved.
+        window.dispatchEvent(new CustomEvent("uzi:app-bar-h"));
+      }
+    };
+    write();
+    const ro = new ResizeObserver(write);
+    ro.observe(bar);
+    return () => ro.disconnect();
+  }, [appBar]);
   // Opening from the mobile drawer: the drawer unmounts in the same commit the menu
   // mounts, so a drawer link holding focus would vanish and Modal would record <body> as
   // the opener. Move focus to the always-present "Open navigation" button first, so Escape
@@ -1286,7 +1328,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     // The ONE admin-health poll for the whole app (PRD #1484 M5). Mounted here, above both
-    // the sidebar (the Admin pip) and the main pane (the danger banner + Overview card + the
+    // the sidebar (the Admin pip) and the main pane (the danger banner + Overview HealthChip + the
     // Health page), so every consumer reads one provider and the isAdmin gate lives in one
     // place. A non-admin session never fetches the admin endpoint.
     <HealthStatusProvider>
@@ -1328,7 +1370,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* Mobile top bar + sheet */}
       {/* `frame` (PRD #1167 M4): the mobile top bar is separate from SidebarContent, so
           it carries its own frame marker to go ember-dark under Hall. Inert elsewhere. */}
-      <div className="frame sticky top-0 z-20 flex items-center gap-3 border-b border-edge bg-surface px-4 py-3 lg:hidden">
+      <div ref={setAppBar} className="frame sticky top-0 z-20 flex items-center gap-3 border-b border-edge bg-surface px-4 py-3 lg:hidden">
         <button
           ref={openNavRef}
           onClick={() => setMobileOpen(true)}
@@ -1374,8 +1416,8 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <main className="min-w-0 px-4 py-6 sm:px-6 lg:py-8">
         <div data-page-content-column={fullBleed ? undefined : ""} className={cx(!fullBleed && "mx-auto w-full max-w-[68rem]")}>
-          {/* Header slot (PRD #3878): a page that wants its header above the banners (the
-              /overview/next preview) portals it here through InShellHeader. Empty on every
+          {/* Header slot (PRD #3878, promoted by #3877): the default Overview at /dashboard
+              portals its header above the banners through InShellHeader. Empty on every
               other page, where `empty:hidden` leaves it out of layout. Its position, like
               the stack's, is fixed on every route, so neither remounts on navigation. */}
           <div ref={setHeaderSlot} className="empty:hidden" />

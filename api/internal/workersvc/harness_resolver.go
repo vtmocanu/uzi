@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/codexselect"
+	"github.com/vtmocanu/uzi/api/internal/providers"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -191,7 +193,7 @@ const (
 const codexAccountModeAuto = "auto"
 
 // resolvedHarness is the full result of resolveRunHarness: the chosen harness and, when
-// that harness is Codex, the selected Codex credential. Codex is nil for a Claude run.
+// that harness uses vendor Codex, the selected credential. Provider runs leave Codex nil.
 type resolvedHarness struct {
 	Harness        Harness
 	Codex          *codexCredentialChoice
@@ -208,12 +210,21 @@ type resolvedHarness struct {
 	// DefaultSkipped is true when users.default_harness named a harness with no usable credential
 	// and no explicit harness was given, so the resolver fell through to the availability rules.
 	DefaultSkipped bool
+	// ClaudeSourceSet is true when the owner selected a Claude provider source (usable or not;
+	// PRD #4320 M4). Either source flag excludes automatic harness choice and
+	// for creation overflow in either direction.
+	ClaudeSourceSet bool
+	CodexSourceSet  bool
+	// ProviderSource is the usable provider source a run will freeze; nil for a vendor run
+	// (null source or an inherited vendor successor).
+	ProviderSource *providerSource
 }
 
 // automaticHarnessEligible reports whether creation picks the harness by soonest weekly reset
 // (#3845): an unset default, no explicit harness, both harnesses usable and an eligible origin.
 func automaticHarnessEligible(res resolvedHarness, explicit *Harness, origin harnessCreationOrigin, p store.GetHarnessCreationPolicyRow) bool {
-	return res.DefaultUnset && explicit == nil && res.BothUsable && origin.eligible(p)
+	// A set provider source is never compared with vendor weekly readings.
+	return res.DefaultUnset && explicit == nil && res.BothUsable && !res.ClaudeSourceSet && !res.CodexSourceSet && origin.eligible(p)
 }
 
 // harnessResolverStore is the narrow C1-frozen read surface the store-backed resolver
@@ -227,6 +238,8 @@ func automaticHarnessEligible(res resolvedHarness, explicit *Harness, origin har
 // CountEnabledCodexSecrets); the any-credential variants are read only to classify an explicit
 // refusal as disabled-not-absent (errHarnessCredentialDisabled).
 type harnessResolverStore interface {
+	providerLaneSourceReader
+	engineProviderSourceReader
 	UserHasAnthropicToken(ctx context.Context, userID uuid.UUID) (bool, error)
 	UserHasEnabledAnthropicToken(ctx context.Context, userID uuid.UUID) (bool, error)
 	GetUserDefaultHarness(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
@@ -282,19 +295,71 @@ func (s *Service) resolveRunHarness(ctx context.Context, userID uuid.UUID, expli
 // leave a Codex row bound to a vanished credential. *store.Queries satisfies harnessResolverStore,
 // so a qtx derived via WithTx is a valid q here. resolveRunHarness is the ambient-q wrapper.
 func (s *Service) resolveRunHarnessQ(ctx context.Context, userID uuid.UUID, explicit *Harness, q harnessResolverStore) (resolvedHarness, error) {
-	// Claude usability is "does the user hold an ENABLED Anthropic token" (PRD #1732 D15: a
-	// slot whose tokens are all disabled has no default and counts as unavailable, so a new
-	// implicit request falls back as it would for a token-less user).
+	return s.resolveRunHarnessMode(ctx, userID, explicit, q, false)
+}
+
+// claudeAvailability is the Claude half of the availability facts. Without a provider source (the
+// null path, and every vendorOnly resolution) it is exactly today's rule: "does the user hold an
+// ENABLED Anthropic token" (PRD #1732 D15: a slot whose tokens are all disabled has no default and
+// counts as unavailable, so a new implicit request falls back as it would for a token-less user).
+// A usable provider source makes Claude usable regardless of any Anthropic token; a set but
+// unusable one makes it unusable (the caller then refuses rather than fall back). vendorOnly skips
+// the source read entirely: an inherited vendor successor resolves vendor credentials as today and
+// never consults the owner's current source (PRD #4320: successors use the source run's binding).
+func (s *Service) claudeAvailability(ctx context.Context, q harnessResolverStore, userID uuid.UUID, vendorOnly bool) (bool, ProviderSourceResult, error) {
+	var src ProviderSourceResult
+	if !vendorOnly {
+		var err error
+		src, err = ResolveProviderSource(ctx, q, userID, string(HarnessClaude), s.providerAllow)
+		if err != nil {
+			return false, ProviderSourceResult{}, fmt.Errorf("harness resolve: %w", err)
+		}
+		switch src.State {
+		case ProviderSourceUsable:
+			return true, src, nil
+		case ProviderSourceUnusable:
+			return false, src, nil
+		}
+	}
 	claudeUsable, err := q.UserHasEnabledAnthropicToken(ctx, userID)
 	if err != nil {
-		return resolvedHarness{}, fmt.Errorf("harness resolve: anthropic token check: %w", err)
+		return false, src, fmt.Errorf("harness resolve: anthropic token check: %w", err)
+	}
+	return claudeUsable, src, nil
+}
+
+// resolveRunHarnessMode is resolveRunHarnessQ with the provider-source switch. vendorOnly resolves
+// as if the owner had no provider source (see claudeAvailability).
+//
+// With a set source (PRD #4320 module 4):
+//   - usable: Claude is usable, and a Claude result carries ProviderSource;
+//   - unusable: Claude is NOT usable and the result is the typed ErrProviderSourceUnusable BEFORE any
+//     same- or cross-engine fallback, unless the caller pinned Codex outright (explicit codex) or
+//     the owner's stored default is a usable Codex. An unset default (automatic) never picks Codex
+//     around an unusable source.
+func (s *Service) resolveRunHarnessMode(ctx context.Context, userID uuid.UUID, explicit *Harness, q harnessResolverStore, vendorOnly bool) (resolvedHarness, error) {
+	claudeUsable, src, err := s.claudeAvailability(ctx, q, userID, vendorOnly)
+	if err != nil {
+		return resolvedHarness{}, err
 	}
 
 	// Codex usability + the selected credential in one pass, so the fact that decided
 	// availability is the exact credential a Codex run then binds (no re-read, no lock).
-	codexChoice, codexUsable, err := s.resolveUsableCodexCredential(ctx, userID, q)
-	if err != nil {
-		return resolvedHarness{}, err
+
+	var codexSrc ProviderSourceResult
+	if !vendorOnly {
+		codexSrc, err = ResolveProviderSource(ctx, q, userID, string(HarnessCodex), s.providerAllow)
+		if err != nil {
+			return resolvedHarness{}, err
+		}
+	}
+	var codexChoice codexCredentialChoice
+	codexUsable := codexSrc.State == ProviderSourceUsable
+	if !codexSrc.Set() {
+		codexChoice, codexUsable, err = s.resolveUsableCodexCredential(ctx, userID, q)
+		if err != nil {
+			return resolvedHarness{}, err
+		}
 	}
 
 	userDefault, defaultUnset, err := s.userDefaultHarness(ctx, userID, q)
@@ -302,6 +367,39 @@ func (s *Service) resolveRunHarnessQ(ctx context.Context, userID uuid.UUID, expl
 		return resolvedHarness{}, err
 	}
 	bothUsable := claudeUsable && codexUsable
+	preferred := explicit
+	if preferred == nil {
+		preferred = userDefault
+	}
+	// A selected source refuses on its own preferred engine even when both sources are broken.
+	if preferred != nil && *preferred == HarnessClaude && src.State == ProviderSourceUnusable {
+		return resolvedHarness{}, src.Err()
+	}
+	if preferred != nil && *preferred == HarnessCodex && codexSrc.State == ProviderSourceUnusable {
+		return resolvedHarness{}, codexSrc.Err()
+	}
+	if codexSrc.State == ProviderSourceUnusable {
+		claudeWins := explicit != nil && *explicit == HarnessClaude
+		if explicit == nil {
+			claudeWins = userDefault != nil && *userDefault == HarnessClaude && claudeUsable
+		}
+		if !claudeWins {
+			return resolvedHarness{}, codexSrc.Err()
+		}
+	}
+
+	if src.State == ProviderSourceUnusable {
+		// Claude would be the answer unless Codex is pinned outright or is the usable stored default.
+		codexWins := false
+		if explicit != nil {
+			codexWins = *explicit == HarnessCodex
+		} else {
+			codexWins = userDefault != nil && *userDefault == HarnessCodex && codexUsable
+		}
+		if !codexWins {
+			return resolvedHarness{}, src.Err()
+		}
+	}
 
 	h, rule, err := resolveHarness(resolveHarnessInput{
 		explicit:    explicit,
@@ -318,17 +416,20 @@ func (s *Service) resolveRunHarnessQ(ctx context.Context, userID uuid.UUID, expl
 	defaultSkipped := explicit == nil && userDefault != nil &&
 		!(harnessAvailability{claudeUsable: claudeUsable, codexUsable: codexUsable}).usable(*userDefault)
 
+	out := resolvedHarness{Harness: h, DefaultUnset: defaultUnset, BothUsable: bothUsable, Rule: rule, DefaultSkipped: defaultSkipped, ClaudeSourceSet: src.Set(), CodexSourceSet: codexSrc.Set()}
+	selected := src
 	if h == HarnessCodex {
-		// resolveHarness returns Codex only when codexUsable was true, so the choice is
-		// populated. Guard defensively: an unpopulated choice would mean the two facts
-		// disagreed, which must never ship a Codex run with no credential.
-		if !codexUsable {
-			return resolvedHarness{}, errNoUsableCredential
+		selected = codexSrc
+		if !selected.Set() {
+			out.Codex = &codexChoice
 		}
-		choice := codexChoice
-		return resolvedHarness{Harness: HarnessCodex, Codex: &choice, DefaultUnset: defaultUnset, BothUsable: bothUsable, Rule: rule, DefaultSkipped: defaultSkipped}, nil
 	}
-	return resolvedHarness{Harness: h, DefaultUnset: defaultUnset, BothUsable: bothUsable, Rule: rule, DefaultSkipped: defaultSkipped}, nil
+	if selected.State == ProviderSourceUsable {
+		bound := selected.Source
+		out.ProviderSource = &bound
+	}
+
+	return out, nil
 }
 
 // explicitHarnessRefusal classifies an explicit harness's no-usable-credential refusal (PRD
@@ -370,23 +471,67 @@ func explicitHarnessRefusal(ctx context.Context, q harnessResolverStore, userID 
 	return errNoCredentialForHarness
 }
 
-// BothHarnessesUsable applies the same credential rules as run creation when a user
-// enables plan cross-check. In particular, Codex must be usable under the user's
-// codex_account_mode (resolveUsableCodexCredential); no usage score is read.
+// BothHarnessesUsable is the consent toggle's check (T, PRD #4574 M2, owner decision Q3). Each half
+// follows the lane decision, with the lead's provider-boundness unknown (false) at enable time:
+//   - Codex half: checkerLaneDecision for a Codex checker. Provider (a selected Codex source) is usable
+//     exactly when that source is usable, and a selected but unusable source is not usable even with a
+//     usable vendor Codex credential (a Provider decision never resolves to vendor). A selected Claude
+//     source no longer refuses the Codex half (#4762): with no Codex source it is Vendor. Vendor keeps today's rule: the
+//     Codex credential must be usable under the user's codex_account_mode (resolveUsableCodexCredential);
+//     no usage score is read.
+//   - Claude half: a selected Claude source is usable exactly when that source is usable (a selected but
+//     unusable source is not usable even with a vendor Anthropic token); with no Claude source, today's
+//     vendor Anthropic check. This follows how Claude runs resolve, not the Claude-checker decision.
 func (s *Service) BothHarnessesUsable(ctx context.Context, userID uuid.UUID) (bool, error) {
 	q, ok := s.harnessStore()
 	if !ok {
 		return false, errHarnessStoreUnavailable
 	}
-	claude, err := q.UserHasEnabledAnthropicToken(ctx, userID)
+	sources, err := q.GetUserProviderLaneSources(ctx, userID)
 	if err != nil {
-		return false, fmt.Errorf("harness resolve: anthropic token check: %w", err)
+		return false, err
 	}
-	if !claude {
+	var codexVendor bool
+	switch checkerLaneDecision(false, HarnessCodex, sources) {
+	case checkerLaneRefused:
+		// Defensive: unreachable since #4762 (a Codex checker is never Refused; this site always asks for Codex).
 		return false, nil
+	case checkerLaneProvider:
+		usable, err := s.providerSourceUsable(ctx, q, userID, HarnessCodex)
+		if err != nil || !usable {
+			return false, err
+		}
+	default:
+		codexVendor = true
+	}
+	if sources.ClaudeProviderID.Valid {
+		usable, err := s.providerSourceUsable(ctx, q, userID, HarnessClaude)
+		if err != nil || !usable {
+			return false, err
+		}
+	} else {
+		claude, _, err := s.claudeAvailability(ctx, q, userID, true)
+		if err != nil {
+			return false, err
+		}
+		if !claude {
+			return false, nil
+		}
+	}
+	if !codexVendor {
+		return true, nil
 	}
 	_, codex, err := s.resolveUsableCodexCredential(ctx, userID, q)
 	return codex, err
+}
+
+// providerSourceUsable reports whether the owner's selected source for an engine is usable.
+func (s *Service) providerSourceUsable(ctx context.Context, q harnessResolverStore, userID uuid.UUID, engine Harness) (bool, error) {
+	src, err := ResolveProviderSource(ctx, q, userID, string(engine), s.providerAllow)
+	if err != nil {
+		return false, err
+	}
+	return src.State == ProviderSourceUsable, nil
 }
 
 // ResolveSettingsHarness resolves the harness the settings surface projects the legacy
@@ -397,14 +542,15 @@ func (s *Service) BothHarnessesUsable(ctx context.Context, userID uuid.UUID) (bo
 // errNoCredentialForHarness both map to (HarnessClaude, nil), matching the zero-credential
 // projection D3 requires. Only a genuine store error propagates. It is reads only (no lock).
 func (s *Service) ResolveSettingsHarness(ctx context.Context, userID uuid.UUID) (Harness, error) {
-	res, err := s.resolveRunHarness(ctx, userID, nil)
+	q, ok := s.harnessStore()
+	if !ok {
+		return "", errHarnessStoreUnavailable
+	}
+	pref, _, err := s.userDefaultHarness(ctx, userID, q)
 	if err != nil {
-		if errors.Is(err, errCredentialUnavailable) || errors.Is(err, errNoCredentialForHarness) {
-			return HarnessClaude, nil
-		}
 		return "", err
 	}
-	return res.Harness, nil
+	return s.ResolveSettingsHarnessWithDefault(ctx, userID, pref)
 }
 
 // ResolveSettingsHarnessWithDefault applies the D11 preference order to a proposed
@@ -418,13 +564,34 @@ func (s *Service) ResolveSettingsHarnessWithDefault(ctx context.Context, userID 
 	if !ok {
 		return "", errHarnessStoreUnavailable
 	}
-	claudeUsable, err := q.UserHasEnabledAnthropicToken(ctx, userID)
-	if err != nil {
-		return "", fmt.Errorf("harness resolve: anthropic token check: %w", err)
-	}
-	_, codexUsable, err := s.resolveUsableCodexCredential(ctx, userID, q)
+	claudeUsable, src, err := s.claudeAvailability(ctx, q, userID, false)
 	if err != nil {
 		return "", err
+	}
+	codexSrc, err := ResolveProviderSource(ctx, q, userID, string(HarnessCodex), s.providerAllow)
+	if err != nil {
+		return "", err
+	}
+	codexUsable := codexSrc.State == ProviderSourceUsable
+	if !codexSrc.Set() {
+		_, codexUsable, err = s.resolveUsableCodexCredential(ctx, userID, q)
+		if err != nil {
+			return "", err
+		}
+	}
+	if proposed != nil && *proposed == HarnessClaude && src.State == ProviderSourceUnusable {
+		return HarnessClaude, nil
+	}
+	if proposed != nil && *proposed == HarnessCodex && codexSrc.State == ProviderSourceUnusable {
+		return HarnessCodex, nil
+	}
+	if codexSrc.State == ProviderSourceUnusable && (proposed == nil || *proposed != HarnessClaude || !claudeUsable) {
+		return HarnessCodex, nil
+	}
+
+	if src.State == ProviderSourceUnusable && (proposed == nil || *proposed != HarnessCodex || !codexUsable) {
+		// A set Claude source never projects to Codex (creation refuses rather than fall back).
+		return HarnessClaude, nil
 	}
 	h, _, err := resolveHarness(resolveHarnessInput{
 		userDefault: proposed,
@@ -640,12 +807,45 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	if len(origins) > 0 {
 		origin = origins[0]
 	}
+	inherit := origin.InheritFrom
+	inheritedProvider := inherit != nil && providerBoundRun(*inherit)
 	if s.txBeginner == nil {
 		// No transaction available. Resolve via the ambient queries to learn the harness:
 		// Codex fails closed (it needs the atomic freeze); Claude keeps the cheap path.
-		res, err := s.resolveRunHarness(ctx, userID, explicit)
+		if inheritedProvider {
+			// A provider binding's re-check and insert need one transaction: fail closed.
+			return store.Run{}, resolvedHarness{}, errProviderCreateRequiresTx
+		}
+		if (origin.CheckerLane || origin.JudgeLane || origin.JobLane) && (explicit == nil || (*explicit != HarnessClaude && *explicit != HarnessCodex)) {
+			return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+		}
+		rq, ok := s.harnessStore()
+		if !ok {
+			return store.Run{}, resolvedHarness{}, errHarnessStoreUnavailable
+		}
+		if origin.CheckerLane {
+			if err := s.checkerLaneNonAtomic(ctx, rq, userID, *explicit, origin.LeadProviderBound); err != nil {
+				return store.Run{}, resolvedHarness{}, err
+			}
+		}
+		if origin.JobLane {
+			if err := s.jobLaneNonAtomic(ctx, rq, userID, *explicit, origin.JobSiteList); err != nil {
+				return store.Run{}, resolvedHarness{}, err
+			}
+		}
+		if origin.JudgeLane {
+			if err := s.judgeLaneNonAtomic(ctx, userID, *explicit); err != nil {
+				return store.Run{}, resolvedHarness{}, err
+			}
+		}
+		res, err := s.resolveRunHarnessMode(ctx, userID, explicit, rq, inherit != nil || origin.CheckerLane || origin.JudgeLane || origin.JobLane)
 		if err != nil {
 			return store.Run{}, resolvedHarness{}, err
+		}
+		if res.ProviderSource != nil {
+			// A provider freeze takes the secret and provider locks in the create transaction;
+			// there is no safe non-atomic insert (the resolver's Claude path is fail-closed here).
+			return store.Run{}, resolvedHarness{}, errProviderCreateRequiresTx
 		}
 		// An overflow or automatic decision needs the shared lock and the fence, so it refuses
 		// rather than decide without them.
@@ -665,6 +865,14 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		if !ok {
 			return store.Run{}, resolvedHarness{}, errHarnessStoreUnavailable
 		}
+		if origin.ConsumerGateRepo.Valid {
+			// Test-only path: a gated create still takes the gate, in a transaction of its own.
+			run, err := s.insertGatedNoBeginner(ctx, q, origin.ConsumerGateRepo.Bytes, res, insert)
+			if err != nil {
+				return store.Run{}, resolvedHarness{}, err
+			}
+			return run, res, nil
+		}
 		run, err := insert(q, res)
 		if err != nil {
 			return store.Run{}, resolvedHarness{}, err
@@ -681,10 +889,157 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	defer func() { _ = tx.Rollback(ctx) }()
 	qtx := store.New(tx)
 
+	// Issue #4488: the consumer gate is the FIRST thing the transaction does, before the provider
+	// lane check, the inherited-provider freeze, the secret lock and every closure lock.
+	if origin.ConsumerGateRepo.Valid {
+		if err := s.takeConsumerGate(ctx, tx, origin.ConsumerGateRepo.Bytes); err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+	}
+
+	// A judge decides its lane under the shared secret-mutation lock (PRD #4322 M1a): the lock is
+	// taken after the consumer gate and before the policy read, and held to commit, so every writer
+	// of the pin policy and the sources (all exclusive) is ordered before this read or after commit.
+	var judgeDec judgeLaneDecision
+	if origin.JudgeLane {
+		if explicit == nil || (*explicit != HarnessClaude && *explicit != HarnessCodex) {
+			return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+		}
+		if err := store.LockSecretMutationShared(ctx, tx, userID); err != nil {
+			return store.Run{}, resolvedHarness{}, fmt.Errorf("judge lane: secret lock: %w", err)
+		}
+		dec, err := decideJudgeLaneFor(ctx, qtx, userID, *explicit)
+		if err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		judgeDec = dec
+		if s.judgeDecidedHook != nil {
+			s.judgeDecidedHook(ctx)
+		}
+		if dec.Vendor && *explicit == HarnessClaude {
+			if err := requireJudgeAnthropicDefault(ctx, qtx, userID); err != nil {
+				return store.Run{}, resolvedHarness{}, err
+			}
+		}
+	}
+	providerJudge := origin.JudgeLane && !judgeDec.Vendor
+	// A job decides its lane under the same shared lock (PRD #4322 M1b), taken BEFORE the source read
+	// and held to commit: every writer of the sources takes it exclusively, so the read below is ordered
+	// before such a write (the create commits with the binding it read, and the writer then proceeds) or
+	// after its commit (the create reflects it). jobProvider is true when the owner selected a Claude
+	// source, which this create then freezes; false is the vendor job, resolved exactly as before. A Codex
+	// job is a data error and keeps the legacy refusal for a selected source.
+	jobProvider := false
+	if origin.JobLane {
+		if explicit == nil || (*explicit != HarnessClaude && *explicit != HarnessCodex) {
+			return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+		}
+		if err := store.LockSecretMutationShared(ctx, tx, userID); err != nil {
+			return store.Run{}, resolvedHarness{}, fmt.Errorf("job lane: secret lock: %w", err)
+		}
+		sources, err := qtx.GetUserProviderLaneSources(ctx, userID)
+		if err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		if s.jobDecidedHook != nil {
+			s.jobDecidedHook(ctx)
+		}
+		switch {
+		case *explicit == HarnessCodex:
+			if sources.ClaudeProviderID.Valid || sources.CodexProviderID.Valid {
+				return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+			}
+		case sources.ClaudeProviderID.Valid:
+			if origin.JobSiteList {
+				return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+			}
+			jobProvider = true
+		}
+	}
+	// A checker child decides its lane under the same shared lock (PRD #4574 M2), taken BEFORE the
+	// source read and held to commit, at the JobLane position: every writer of the sources takes it
+	// exclusively, so the one decision below is ordered before such a write or after its commit. The
+	// creation closure takes the lead row lock only after this (secret lock, then lead row). It is
+	// taken on every checker creation, Vendor and Refused included.
+	checkerProvider := false
+	if origin.CheckerLane {
+		if explicit == nil || (*explicit != HarnessClaude && *explicit != HarnessCodex) {
+			return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+		}
+		if err := store.LockSecretMutationShared(ctx, tx, userID); err != nil {
+			return store.Run{}, resolvedHarness{}, fmt.Errorf("checker lane: secret lock: %w", err)
+		}
+		sources, err := qtx.GetUserProviderLaneSources(ctx, userID)
+		if err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		if s.checkerDecidedHook != nil {
+			s.checkerDecidedHook(ctx)
+		}
+		switch checkerLaneDecision(origin.LeadProviderBound, *explicit, sources) {
+		case checkerLaneRefused:
+			return store.Run{}, resolvedHarness{}, ErrProviderLaneUnsupported
+		case checkerLaneProvider:
+			checkerProvider = true
+		}
+	}
+	if inheritedProvider {
+		// A successor of a provider-bound run uses the SOURCE RUN's binding and never consults the
+		// owner's current source (PRD #4320 inheritance).
+		run, res, err := s.createInheritedProviderRun(ctx, tx, qtx, userID, explicit, insert, *inherit)
+		if err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		if err := s.beforeCommit(run); err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		return run, res, nil
+	}
+	// A successor of a vendor run resolves vendor credentials as today, WITHOUT the owner's
+	// provider source (vendorOnly): the source run's lineage, not the owner's setting, decides.
+	// A Vendor checker (cross-check, PRD #4574 M2) does the same: its lane was decided from the
+	// sources read under the shared secret lock taken above, and a vendor checker stamps no binding.
+	// A vendor job (no Claude source under the shared lock the job lane takes) is vendorOnly too; the
+	// lock, not a snapshot, is what makes that read final.
+	// A vendor judge needs vendorOnly for a different reason: its pin policy can choose vendor while
+	// a Claude source IS selected (pinned with a credential), so the resolver must not consult the
+	// source. A provider judge (Claude or Codex) never reaches resolve(): it stamps all five binding
+	// columns from the source frozen under the shared lock (freezeProviderJudge). A provider JOB and a Provider
+	// checker (a Codex checker under a selected Codex source, PRD #4574 M2) are the guarded lanes that
+	// consult the source: each resolves it (usable, or typed ErrProviderSourceUnusable) and freezes it
+	// below, while a vendor job or a Vendor checker is vendorOnly.
+	vendorOnly := inherit != nil || origin.JudgeLane || (origin.JobLane && !jobProvider) || (origin.CheckerLane && !checkerProvider)
+	resolve := func() (resolvedHarness, error) {
+		return s.resolveRunHarnessMode(ctx, userID, explicit, qtx, vendorOnly)
+	}
+
 	// Re-read the credential/default facts and resolve D11 INSIDE the transaction that commits.
-	res, err := s.resolveRunHarnessQ(ctx, userID, explicit, qtx)
-	if err != nil {
-		return store.Run{}, resolvedHarness{}, err
+	// A provider judge never reaches the vendor resolver (its token checks would refuse an owner
+	// with no vendor credential): it freezes the Claude or Codex source directly, under the locks above.
+	var res resolvedHarness
+	if providerJudge {
+		frozen, ferr := s.freezeProviderJudge(ctx, tx, qtx, userID, judgeDec)
+		if ferr != nil {
+			return store.Run{}, resolvedHarness{}, ferr
+		}
+		if judgeDec.Harness == HarnessCodex {
+			res = resolvedHarness{Harness: HarnessCodex, CodexSourceSet: true, ProviderSource: &frozen}
+		} else {
+			res = resolvedHarness{Harness: HarnessClaude, ClaudeSourceSet: true, ProviderSource: &frozen}
+		}
+	} else {
+		res, err = resolve()
+		if err != nil {
+			return store.Run{}, resolvedHarness{}, err
+		}
+		if (jobProvider || checkerProvider) && res.ProviderSource == nil {
+			// The lane read saw a Claude source but the resolution carries none: never fall through to a
+			// vendor job or checker under a selected source.
+			return store.Run{}, resolvedHarness{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
+		}
 	}
 
 	policy, err := qtx.GetHarnessCreationPolicy(ctx, userID)
@@ -704,7 +1059,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 			s.codexSelectLockedHook(ctx)
 		}
 		// Re-resolve after the mutation lock, including default-account promotions.
-		res, err = s.resolveRunHarnessQ(ctx, userID, explicit, qtx)
+		res, err = resolve()
 		if err != nil {
 			return store.Run{}, resolvedHarness{}, err
 		}
@@ -746,8 +1101,21 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		pick = *decisionPick
 	}
 
+	if res.ProviderSource != nil && !providerJudge {
+		// Freeze: secret-mutation lock (shared) THEN the provider row's share lock, then re-read and
+		// re-validate, so a rotation, edit, retire or URL change commits either before this read or
+		// after this transaction. Replaces the pre-lock source with what is committed now.
+		frozen, ferr := s.freezeProviderSource(ctx, tx, qtx, userID, res.Harness)
+		if ferr != nil {
+			return store.Run{}, resolvedHarness{}, ferr
+		}
+		res.ProviderSource = &frozen
+	}
 	run, err := insert(qtx, res)
 	if err != nil {
+		return store.Run{}, resolvedHarness{}, err
+	}
+	if err := s.verifyRunBinding(ctx, qtx, run, res); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
 
@@ -788,7 +1156,7 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 		}
 	}
 
-	if res.Harness == HarnessCodex {
+	if res.Harness == HarnessCodex && res.ProviderSource == nil {
 		// resolveRunHarness returns Codex only with a populated choice; guard defensively so a
 		// disagreement never freezes a Codex run with no credential.
 		if res.Codex == nil {
@@ -842,6 +1210,9 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 	if err := s.persistHarnessDecision(ctx, qtx, &run, res.Decision); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
+	if err := s.beforeCommit(run); err != nil {
+		return store.Run{}, resolvedHarness{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.Run{}, resolvedHarness{}, err
 	}
@@ -863,4 +1234,333 @@ func codexDefaultMeta(ctx context.Context, q harnessResolverStore, userID uuid.U
 		return store.GetDefaultUserSecretMetaRow{}, false, fmt.Errorf("harness resolve: read default %s: %w", kind, err)
 	}
 	return row, true, nil
+}
+
+// verifyRunBinding is the fail-closed assertion every creation ends with: the inserted row carries
+// EXACTLY the resolution's binding (all NULL for a vendor run). An insert closure that forgot the
+// five binding params (a sqlc.narg trap: unstamped = NULL) would otherwise silently turn a
+// provider-sourced owner's run into a vendor run. For a provider run it also checks the lead model
+// and every enabled template's model against the frozen map (provider_model_unmapped).
+func (s *Service) verifyRunBinding(ctx context.Context, q *store.Queries, run store.Run, res resolvedHarness) error {
+	if !bindingOf(res).equalsRun(run) {
+		return errProviderBindingMismatch
+	}
+	if res.ProviderSource == nil {
+		return nil
+	}
+	if run.Harness != res.ProviderSource.Engine || run.AnthropicSecretID.Valid || run.CodexSecretID.Valid || run.CodexAuthMode.Valid || run.CredentialOverrideSecretID.Valid {
+		return errProviderBindingMismatch
+	}
+	if run.Kind == runkind.Judge {
+		// A judge runs one model, not a lead plus templates: validate it strictly (PRD #4322 M1a).
+		return s.checkProviderJudgeModel(ctx, q, run, *res.ProviderSource)
+	}
+	if run.Kind == runkind.CrossCheck {
+		// A checker's model is decided at claim time (the same-model guard resolves it then), so
+		// creation validates only the frozen map: no lead or template model is read (PRD #4574 M2).
+		if providers.ValidateModelMapForEngine(res.ProviderSource.Engine, res.ProviderSource.ModelMap) != nil {
+			return errProviderBindingMismatch
+		}
+		return nil
+	}
+	if run.Kind == runkind.Job {
+		// A job runs one model, not a lead plus templates: validate it strictly (PRD #4322 M1b).
+		return s.checkProviderJobModel(ctx, q, run, *res.ProviderSource)
+	}
+	return s.checkProviderModels(ctx, q, run, *res.ProviderSource)
+}
+
+// providerLaneSourceReader reads both source selections in one owner snapshot.
+type providerLaneSourceReader interface {
+	GetUserProviderLaneSources(context.Context, uuid.UUID) (store.GetUserProviderLaneSourcesRow, error)
+}
+
+// refuseProviderLane uses selection presence only, before any credential work.
+// A Claude source blocks both lanes; a Codex source additionally blocks the Codex lane.
+func (s *Service) refuseProviderLane(ctx context.Context, q providerLaneSourceReader, userID uuid.UUID, lane Harness) error {
+	if lane != HarnessClaude && lane != HarnessCodex {
+		return ErrProviderLaneUnsupported
+	}
+	sources, err := q.GetUserProviderLaneSources(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if sources.ClaudeProviderID.Valid || (lane == HarnessCodex && sources.CodexProviderID.Valid) {
+		return ErrProviderLaneUnsupported
+	}
+	return nil
+}
+
+// checkerLaneKind is the outcome of checkerLaneDecision.
+type checkerLaneKind int
+
+const (
+	// checkerLaneRefused: the checker has no lane (ErrProviderLaneUnsupported, the stage's
+	// unavailable sink).
+	checkerLaneRefused checkerLaneKind = iota
+	// checkerLaneVendor: the checker resolves vendor credentials only (today's path).
+	checkerLaneVendor
+	// checkerLaneProvider: the checker is provider-bound to the owner's source for its engine,
+	// frozen under the shared secret-mutation lock; an unusable source fails closed.
+	checkerLaneProvider
+)
+
+// checkerLaneDecision is the one pure decision for a cross-check checker creation, its recheck and its
+// attestation (PRD #4574 M2), over the lead's provider-boundness, the checker's engine and one
+// GetUserProviderLaneSources read:
+//   - Codex checker: a selected Codex source is Provider; otherwise Vendor, whatever the lead's
+//     provider-boundness or a selected Claude source (CV/XV and CP/XV run the vendor Codex checker,
+//     #4762; the same-model guard still reads the lead's frozen binding at claim).
+//   - Claude checker: a selected Claude source or a provider-bound lead is Refused (PRD #4322 M2 widens
+//     it), else Vendor.
+//
+// Any other engine is Refused.
+func checkerLaneDecision(leadProviderBound bool, checkerEngine Harness, sources store.GetUserProviderLaneSourcesRow) checkerLaneKind {
+	switch checkerEngine {
+	case HarnessCodex:
+		if sources.CodexProviderID.Valid {
+			return checkerLaneProvider
+		}
+		return checkerLaneVendor
+	case HarnessClaude:
+		if leadProviderBound || sources.ClaudeProviderID.Valid {
+			return checkerLaneRefused
+		}
+		return checkerLaneVendor
+	default:
+		return checkerLaneRefused
+	}
+}
+
+// checkerLaneNonAtomic is the checker lane check for the creation paths that have no transaction (no
+// beginner wired, or the in-memory fake store), so no secret-mutation lock: Refused keeps
+// ErrProviderLaneUnsupported, Vendor proceeds to today's outcome per checker engine, and only a
+// Provider decision fails closed with errProviderCreateRequiresTx (its freeze needs the atomic create).
+func (s *Service) checkerLaneNonAtomic(ctx context.Context, q providerLaneSourceReader, userID uuid.UUID, lane Harness, leadProviderBound bool) error {
+	if lane != HarnessClaude && lane != HarnessCodex {
+		return ErrProviderLaneUnsupported
+	}
+	sources, err := q.GetUserProviderLaneSources(ctx, userID)
+	if err != nil {
+		return err
+	}
+	switch checkerLaneDecision(leadProviderBound, lane, sources) {
+	case checkerLaneRefused:
+		// For a Codex checker this is unreachable since #4762; it still guards the Claude checker.
+		return ErrProviderLaneUnsupported
+	case checkerLaneProvider:
+		return errProviderCreateRequiresTx
+	}
+	return nil
+}
+
+// jobLaneNonAtomic is the job lane check for the creation paths that have no transaction (no beginner
+// wired, or the in-memory fake store), so no secret-mutation lock: it can refuse and can admit a vendor
+// job, but it cannot freeze a provider binding, so a selected Claude source fails closed with
+// errProviderCreateRequiresTx (ErrProviderLaneUnsupported for a site-list job, as in the transaction).
+// A Codex job keeps the legacy refusal of any selected source.
+func (s *Service) jobLaneNonAtomic(ctx context.Context, q providerLaneSourceReader, userID uuid.UUID, lane Harness, siteList bool) error {
+	if lane == HarnessCodex {
+		return s.refuseProviderLane(ctx, q, userID, lane)
+	}
+	if lane != HarnessClaude {
+		return ErrProviderLaneUnsupported
+	}
+	sources, err := q.GetUserProviderLaneSources(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if sources.ClaudeProviderID.Valid {
+		if siteList {
+			return ErrProviderLaneUnsupported
+		}
+		return errProviderCreateRequiresTx
+	}
+	return nil
+}
+
+// judgeLanePolicyReader reads the judge's creation policy in one owner snapshot.
+type judgeLanePolicyReader interface {
+	GetUserJudgeLanePolicy(context.Context, uuid.UUID) (store.GetUserJudgeLanePolicyRow, error)
+}
+
+// judgeLanePolicy is the one read of the judge's authoritative creation decision (PRD #4322 M1a):
+// the judge pin policy and both lane sources in a single statement. It is meant to run in the
+// create transaction under the shared secret-mutation lock, and every caller goes through it so the
+// store's caller pin for GetUserJudgeLanePolicy names exactly this file.
+func judgeLanePolicy(ctx context.Context, q judgeLanePolicyReader, userID uuid.UUID) (store.GetUserJudgeLanePolicyRow, error) {
+	return q.GetUserJudgeLanePolicy(ctx, userID)
+}
+
+// ErrJudgePolicyChanged: a provider judge's policy (its Claude or Codex source, and for a Claude
+// judge its pin policy) read under the shared secret-mutation lock differs from the one its decision
+// used. Every writer of those
+// inputs holds the exclusive lock, so this is defence in depth against a lock-bypassing commit.
+// The create is refused with no vendor fallback; the automatic path logs and records no skip, the
+// manual path answers 409 judge_policy_changed.
+var ErrJudgePolicyChanged = errors.New("judge_policy_changed")
+
+// judgeLaneDecision is the judge's creation decision over one policy read (PRD #4322 M1a).
+type judgeLaneDecision struct {
+	// Vendor is true when the judge resolves vendor credentials only; false is the provider branch
+	// (a Claude judge bound to the owner's Claude source, or a Codex judge bound to the owner's
+	// Codex source).
+	Vendor bool
+	// Harness is the judge's engine (Claude or Codex); it selects which source the provider branch
+	// freezes and which drift rule applies.
+	Harness Harness
+	// Policy is the read the decision was taken over, kept to compare against the locked re-read.
+	Policy store.GetUserJudgeLanePolicyRow
+}
+
+// decideJudgeLane is the pure judge lane decision:
+//   - Codex judge: a selected Codex source is the provider branch; no Codex source is vendor. The
+//     Anthropic judge pin does not apply to a Codex judge.
+//   - Claude judge: pinned to a credential (mode 'pinned' with a non-NULL secret, as judgeChoice
+//     reads it) is vendor despite any source; otherwise no Claude source is vendor, and a Claude
+//     source is the provider branch.
+//
+// A harness other than Claude or Codex is ErrProviderLaneUnsupported.
+func decideJudgeLane(h Harness, p store.GetUserJudgeLanePolicyRow) (judgeLaneDecision, error) {
+	switch h {
+	case HarnessCodex:
+		return judgeLaneDecision{Vendor: !p.CodexProviderID.Valid, Harness: HarnessCodex, Policy: p}, nil
+	case HarnessClaude:
+		pinned := p.JudgeAnthropicBindMode == BindModePinned && p.JudgeAnthropicSecretID.Valid
+		return judgeLaneDecision{Vendor: pinned || !p.ClaudeProviderID.Valid, Harness: HarnessClaude, Policy: p}, nil
+	default:
+		return judgeLaneDecision{}, ErrProviderLaneUnsupported
+	}
+}
+
+// decideJudgeLaneFor reads the policy through judgeLanePolicy and decides. Callers in the create
+// transaction hold the shared secret-mutation lock; the no-transaction and fake-store branches
+// have none and refuse the provider branch (errProviderCreateRequiresTx) before it freezes anything.
+func decideJudgeLaneFor(ctx context.Context, q judgeLanePolicyReader, userID uuid.UUID, h Harness) (judgeLaneDecision, error) {
+	if h != HarnessClaude && h != HarnessCodex {
+		return judgeLaneDecision{}, ErrProviderLaneUnsupported
+	}
+	p, err := judgeLanePolicy(ctx, q, userID)
+	if err != nil {
+		return judgeLaneDecision{}, err
+	}
+	return decideJudgeLane(h, p)
+}
+
+// judgeTokenReader is the default-credential presence read of the vendor Claude judge branch.
+type judgeTokenReader interface {
+	GetUserSecretCiphertext(context.Context, store.GetUserSecretCiphertextParams) (store.GetUserSecretCiphertextRow, error)
+}
+
+// requireJudgeAnthropicDefault is the vendor Claude judge's presence check: the owner has a default
+// Anthropic token row (an enabled or disabled one; the resolver classifies that). No row is
+// ErrNoAnthropicToken, which rolls the create back so the automatic path can record its
+// no_usable_credential skip afterwards and the manual path can answer 422.
+func requireJudgeAnthropicDefault(ctx context.Context, q judgeTokenReader, userID uuid.UUID) error {
+	if _, err := q.GetUserSecretCiphertext(ctx, store.GetUserSecretCiphertextParams{UserID: userID, Kind: store.KindAnthropicToken}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoAnthropicToken
+		}
+		return err
+	}
+	return nil
+}
+
+// judgePolicyDrift compares a provider judge's frozen source and a locked re-read of its pin policy
+// with its decision. Precedence: the frozen provider id first, then the pin policy. A Codex judge has
+// no pin policy: it compares only the selected Codex source (decision, frozen and the locked re-read)
+// and ignores the Anthropic pin.
+func judgePolicyDrift(dec judgeLaneDecision, frozen uuid.UUID, now store.GetUserJudgeLanePolicyRow) error {
+	switch dec.Harness {
+	case HarnessCodex:
+		if !dec.Policy.CodexProviderID.Valid || uuid.UUID(dec.Policy.CodexProviderID.Bytes) != frozen ||
+			!now.CodexProviderID.Valid || uuid.UUID(now.CodexProviderID.Bytes) != frozen {
+			return ErrJudgePolicyChanged
+		}
+		return nil
+	case HarnessClaude:
+		if !dec.Policy.ClaudeProviderID.Valid || uuid.UUID(dec.Policy.ClaudeProviderID.Bytes) != frozen {
+			return ErrJudgePolicyChanged
+		}
+		if now.JudgeAnthropicBindMode != dec.Policy.JudgeAnthropicBindMode || now.JudgeAnthropicSecretID != dec.Policy.JudgeAnthropicSecretID {
+			return ErrJudgePolicyChanged
+		}
+		return nil
+	default:
+		// Fail closed: only Claude and Codex judges have a provider lane.
+		return ErrJudgePolicyChanged
+	}
+}
+
+// judgeLaneNonAtomic is the judge decision for the creation paths that have no transaction (no
+// beginner wired, or the in-memory fake store), so no secret-mutation lock: a vendor decision
+// proceeds (with the vendor Claude judge's default-token presence check), and the provider branch
+// fails closed with errProviderCreateRequiresTx since it cannot freeze under the lock.
+func (s *Service) judgeLaneNonAtomic(ctx context.Context, userID uuid.UUID, h Harness) error {
+	pr, ok := s.q.(judgeLanePolicyReader)
+	if !ok {
+		return errHarnessStoreUnavailable
+	}
+	dec, err := decideJudgeLaneFor(ctx, pr, userID, h)
+	if err != nil {
+		return err
+	}
+	if !dec.Vendor {
+		return errProviderCreateRequiresTx
+	}
+	if h == HarnessClaude {
+		tr, ok := s.q.(judgeTokenReader)
+		if !ok {
+			return errHarnessStoreUnavailable
+		}
+		return requireJudgeAnthropicDefault(ctx, tr, userID)
+	}
+	return nil
+}
+
+// freezeProviderJudge freezes a provider judge's source under the shared secret-mutation lock the
+// caller already holds: freezeProviderSource takes the provider row's share lock and re-reads, so a
+// cleared, unusable, invisible or retired source is ErrProviderSourceUnusable (typed where the freeze
+// returns one). Only then is the frozen provider compared with the decision's, and the pin policy
+// re-read and compared (ErrJudgePolicyChanged), in that precedence. It never touches the vendor
+// credential resolver.
+func (s *Service) freezeProviderJudge(ctx context.Context, tx store.DBTX, qtx *store.Queries, userID uuid.UUID, dec judgeLaneDecision) (providerSource, error) {
+	frozen, err := s.freezeProviderSource(ctx, tx, qtx, userID, dec.Harness)
+	if err != nil {
+		return providerSource{}, err
+	}
+	now, err := judgeLanePolicy(ctx, qtx, userID)
+	if err != nil {
+		return providerSource{}, err
+	}
+	if err := judgePolicyDrift(dec, frozen.ProviderID, now); err != nil {
+		return providerSource{}, err
+	}
+	return frozen, nil
+}
+
+// createInheritedProviderRun creates a successor of a provider-bound run (mr_rework, task child,
+// chat continuation): harness from the source run, the binding copied verbatim, the owner's
+// CURRENT source never read. The copied binding is re-validated first: a rotated or disabled key is
+// provider_binding_stale, a no-longer-allowlisted URL provider_destination_not_allowed.
+func (s *Service) createInheritedProviderRun(ctx context.Context, tx store.DBTX, qtx *store.Queries, userID uuid.UUID, explicit *Harness, insert func(q *store.Queries, resolved resolvedHarness) (store.Run, error), src store.Run) (store.Run, resolvedHarness, error) {
+	if src.UserID != userID || (src.Harness != string(HarnessClaude) && src.Harness != string(HarnessCodex)) || (explicit != nil && string(*explicit) != src.Harness) {
+		return store.Run{}, resolvedHarness{}, errProviderBindingMismatch
+	}
+	bound, err := s.inheritProviderBinding(ctx, tx, qtx, src)
+	if err != nil {
+		return store.Run{}, resolvedHarness{}, err
+	}
+	res := resolvedHarness{Harness: Harness(src.Harness), ClaudeSourceSet: src.Harness == string(HarnessClaude), CodexSourceSet: src.Harness == string(HarnessCodex), ProviderSource: &bound}
+	if bindingOf(res) != bindingOfRun(src) {
+		return store.Run{}, resolvedHarness{}, errProviderBindingMismatch
+	}
+	run, err := insert(qtx, res)
+	if err != nil {
+		return store.Run{}, resolvedHarness{}, err
+	}
+	if err := s.verifyRunBinding(ctx, qtx, run, res); err != nil {
+		return store.Run{}, resolvedHarness{}, err
+	}
+	return run, res, nil
 }

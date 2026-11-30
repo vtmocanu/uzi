@@ -44,11 +44,14 @@ func sampleStatusReport() StatusReport {
 		Kind: "fleet", ReportedAt: time.Date(2026, 7, 26, 10, 0, 0, 0, time.UTC),
 		PollIntervalSeconds: 10,
 		WorkerImageTag:      "0.11.7",
+		Hibernation:         2,
+		AdminSizes:          AdminSizesProtocolVersion,
 		Workers: []WorkerStatus{
 			{
 				// The motivating incident, in fixture form: an init container wedged in
 				// CrashLoopBackOff reseeding the browser's nix closure.
 				Pacing:            &Pacing{State: "waiting_evidence", TargetImage: "harbor.example.com/uzi/agent-base:0.11.7", TargetVersion: "0.11.7", CanaryID: &canary, BlockingWorkerID: &canary, BlockingReason: &blockingReason, RetainedImage: &retained, RetainedVersion: &retained},
+				RollMarker:        &RollMarker{State: RollMarkerPresent, Canary: true, Completed: true, TargetVersion: "0.11.7", CoverageGroup: "0123456789abcdef", Reservation: true, Blocked: &blockingReason},
 				ID:                "11111111-1111-1111-1111-111111111111",
 				Phase:             PhaseStuck,
 				PhaseSince:        &phaseSince,
@@ -126,5 +129,21 @@ func TestPhaseEnumLiterals(t *testing.T) {
 		if tc.got != tc.want {
 			t.Errorf("phase literal = %q, want %q — the api matches on the string, not the constant", tc.got, tc.want)
 		}
+	}
+}
+
+// An old controller (pre-#4213) never sends admin_sizes: the field is omitted rather
+// than written as 0, so the api reads it as "no admin-size support".
+func TestStatusReportOmitsAdminSizesWhenUnset(t *testing.T) {
+	out, err := json.Marshal(StatusReport{Kind: "fleet"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["admin_sizes"]; ok {
+		t.Fatalf("admin_sizes present on a report that did not set it: %s", out)
 	}
 }

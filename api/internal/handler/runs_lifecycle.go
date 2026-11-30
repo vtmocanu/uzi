@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
@@ -54,15 +57,17 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		// A POINTER, so "the caller said false" and "the caller said nothing" stay
 		// distinct — a plain bool would make every existing client silently override
 		// the user's own Settings default with false the moment this field shipped.
-		// The web start button omits it and inherits the default (the user ruled
-		// against a start-run modal on 2026-07-27); the per-run toggle is
-		// PUT /api/runs/{id}/wait-on-limit.
+		// The web omits it and inherits the default: Start run stays one click (the user
+		// ruled against a start-run modal on 2026-07-27), and the optional Run options
+		// dialog (PRD #3250) carries harness, token, model and effort, not wait-on-limit.
+		// The per-run toggle is PUT /api/runs/{id}/wait-on-limit.
 		WaitOnLimit *bool `json:"wait_on_limit"`
 		// PRD #841 M2: the per-run MR-rework override for CLI and API callers. A POINTER
 		// so "the caller said false" and "the caller said nothing" stay distinct — nil
 		// leaves the run inheriting the owner default live (D1), true/false stamp an
-		// explicit override. The web start button omits it; the per-run toggle is
-		// PUT /api/runs/{id}/mr-rework.
+		// explicit override. The web omits it: Start run stays one click, and the optional
+		// Run options dialog (PRD #3250) carries harness, token, model and effort, not MR
+		// rework. The per-run toggle is PUT /api/runs/{id}/mr-rework.
 		MrReworkEnabled *bool `json:"mr_rework_enabled"`
 		// PRD #209 seeded plan: an externally-authored plan and its optional agent
 		// roster. A POINTER so absence (an ordinary run planned from the issue) stays
@@ -101,6 +106,11 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		// implicit D11 resolution. An invalid enum is a 400. The web start dialog picker is M4a and
 		// the `uzi run create --harness` flag is M5; this handler accepts the field now.
 		Harness string `json:"harness"`
+		// PRD #3250: the optional start-time model and reasoning effort. POINTERS so an absent
+		// key stays distinct from a present one; unlike every other surface the values are NOT
+		// trimmed (see validateRunStartOptions). Only this handler can produce a run_override.
+		Model  *string `json:"model"`
+		Effort *string `json:"effort"`
 	}
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
@@ -171,15 +181,68 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		rawOverride = &workersvc.RawCredentialOverride{Mode: req.CredentialOverride.Mode, SecretID: secretID}
 	}
 
+	// PRD #3250: shape-check the start-time model/effort before any forge read (after the
+	// credential-override parse above, so its malformed-secret_id 400 keeps precedence), then fast-fail an
+	// explicit harness that cannot serve the model (D11 cannot fall back from an explicit one). The
+	// authoritative check, on the harness the create resolves to, runs inside the create transaction.
+	if msg := validateRunStartOptions(req.Model, req.Effort); msg != "" {
+		httpx.Error(w, http.StatusBadRequest, msg)
+		return
+	}
+	if req.Model != nil && explicit != nil && !workersvc.RunOverrideModelHonorable(*explicit, *req.Model) {
+		h.writeModelIncompatible(w, &workersvc.ModelIncompatibleError{Model: *req.Model, Harness: *explicit})
+		return
+	}
+
 	// The forge GetIssue snapshot, the uzi-label eligibility gate and the description
 	// cap all live inside StartRunForUser (PRD #191 M1), shared with the Slack/web chat
 	// start-run card.
-	run, err := h.wsvc.StartRunForUser(r.Context(), user.ID, repo.ID, req.IssueIID, req.WaitOnLimit, req.MrReworkEnabled, req.Force, seed, requested, explicit, rawOverride)
+	run, err := h.wsvc.StartRunForUser(r.Context(), user.ID, repo.ID, req.IssueIID, req.WaitOnLimit, req.MrReworkEnabled, req.Force, seed, requested, explicit, rawOverride, req.Model, req.Effort)
 	if err != nil {
 		h.writeStartRunError(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)))
+	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), h.runDTO(r.Context(), run)))
+}
+
+// validateRunStartOptions is the pure shape step for the start-time model and effort (PRD #3250).
+// Inputs are NOT trimmed: a present value is refused if empty, if it contains any whitespace
+// (leading, trailing or interior), or if agenttmpl's validators reject the exact string. The
+// validators trim, so a changed result also means whitespace. It returns the 400 message, or ""
+// when both are well formed. Every other surface keeps trim-then-blank.
+func validateRunStartOptions(model, effort *string) string {
+	if model != nil {
+		const blank = "model must not contain whitespace; omit it to use your default"
+		if *model == "" || strings.IndexFunc(*model, unicode.IsSpace) >= 0 {
+			return blank
+		}
+		m, err := agenttmpl.ValidateModel(*model)
+		if err != nil {
+			return err.Error()
+		}
+		if m != *model {
+			return blank
+		}
+	}
+	if effort != nil {
+		const bad = "effort must be one of low, medium, high, xhigh, max"
+		e, err := agenttmpl.ValidateEffort(*effort)
+		if err != nil || e == "" || e != *effort {
+			return bad
+		}
+	}
+	return ""
+}
+
+// writeModelIncompatible writes the 422 for a run_override model the run's harness cannot serve,
+// following the issue_has_open_mr / no_credential_for_harness precedent: a stable code and the
+// resolved harness beside the complete, surface-neutral error text.
+func (h *Handler) writeModelIncompatible(w http.ResponseWriter, e *workersvc.ModelIncompatibleError) {
+	httpx.JSON(w, http.StatusUnprocessableEntity, map[string]any{
+		"error":   e.Error(),
+		"code":    "model_incompatible_with_harness",
+		"harness": string(e.Harness),
+	})
 }
 
 // parseHarnessParam parses the optional public harness enum (PRD #1429 M2, D2), shared by the
@@ -222,6 +285,9 @@ func (h *Handler) writeCredentialOverrideError(w http.ResponseWriter, err error)
 		httpx.Error(w, http.StatusNotFound, "credential override token not found")
 	case errors.Is(err, workersvc.ErrCredentialOverrideLaneNotSwitchable):
 		httpx.Error(w, http.StatusConflict, "this run's lane does not support a credential override")
+	case errors.Is(err, workersvc.ErrCredentialOverrideProviderSource):
+		// PRD #4320 D8: checked before the codex wording below, which it wraps.
+		httpx.Error(w, http.StatusUnprocessableEntity, "a credential override is not supported while your source is a model provider")
 	case errors.Is(err, workersvc.ErrCredentialOverrideHarnessUnsupported):
 		httpx.Error(w, http.StatusUnprocessableEntity, "a credential override is not supported on the codex harness")
 	case errors.Is(err, workersvc.ErrCredentialOverridePinnedNeedsSecret):
@@ -282,7 +348,7 @@ func (h *Handler) CreateTaskRun(w http.ResponseWriter, r *http.Request) {
 		h.writeStartRunError(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)))
+	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), h.runDTO(r.Context(), run)))
 }
 
 // DispatchTaskRun stamps a task run's dispatch gate (PRD #400 Decision 6): the CLI
@@ -311,7 +377,7 @@ func (h *Handler) DispatchTaskRun(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"run": runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)})
+	httpx.JSON(w, http.StatusOK, map[string]any{"run": h.runDTO(r.Context(), run)})
 }
 
 // writeStartRunError maps the StartRunForUser* sentinels to an HTTP status + message.
@@ -331,6 +397,12 @@ func (h *Handler) writeStartRunError(w http.ResponseWriter, r *http.Request, err
 		})
 		return
 	}
+	if writeProviderCreateRefusal(w, err) {
+		return // PRD #4320: provider_source_unusable, provider_model_unmapped, provider_lane_unsupported, ...
+	}
+	if writeTerminalConsumerGateRefusal(w, err) {
+		return // issue #4488: 503 + Retry-After (busy, retryable) or 409 (target run identity)
+	}
 	switch {
 	case errors.Is(err, workersvc.ErrContinuedIssueNotFound):
 		httpx.Error(w, http.StatusNotFound, err.Error())
@@ -344,6 +416,9 @@ func (h *Handler) writeStartRunError(w http.ResponseWriter, r *http.Request, err
 		httpx.Error(w, http.StatusBadGateway, err.Error())
 	case errors.Is(err, workersvc.ErrRepoNotFound):
 		httpx.Error(w, http.StatusNotFound, "repo not found")
+	case errors.Is(store.MapNeverEnabled(err), store.ErrRepoNeverEnabled):
+		// PRD 4173 D13: the service gate, or the database guard's UZ413.
+		writeNeverEnabled(w, err)
 	case errors.Is(err, workersvc.ErrIssueNotFound):
 		httpx.Error(w, http.StatusNotFound, "issue not found on this repo's board")
 	case errors.Is(err, workersvc.ErrDescriptionTooLarge):
@@ -399,6 +474,17 @@ func (h *Handler) writeStartRunError(w http.ResponseWriter, r *http.Request, err
 	case errors.Is(err, workersvc.ErrBranchInUse):
 		// Issue #1626: an active ci_fix OR mr_rework on agent/issue-<iid> holds the branch.
 		httpx.Error(w, http.StatusConflict, "a CI-fix or MR-rework run is already working this issue's branch; cancel it before starting an issue run")
+	case errors.Is(err, workersvc.ErrInvalidRunEffort):
+		httpx.Error(w, http.StatusBadRequest, "effort must be one of low, medium, high, xhigh, max")
+	case errors.Is(err, workersvc.ErrModelIncompatibleWithHarness):
+		// PRD #3250: the run's resolved harness cannot serve the chosen run_override model.
+		var mie *workersvc.ModelIncompatibleError
+		if errors.As(err, &mie) {
+			h.writeModelIncompatible(w, mie)
+			return
+		}
+		slog.Error("start run: model incompatibility without detail", "error", err)
+		httpx.Error(w, http.StatusInternalServerError, "internal error")
 	case errors.Is(err, workersvc.ErrHarnessCredentialDisabled):
 		// PRD #1732 D15: an explicit harness whose credentials are all disabled. Still the
 		// stable no_credential_for_harness refusal (no run, no fallback), naming Settings.
@@ -435,6 +521,40 @@ func (h *Handler) writeStartRunError(w http.ResponseWriter, r *http.Request, err
 	}
 }
 
+// detailCrossCheckActive reuses the live probes mirrored by the list query. It is
+// called only after GetRun's viewer gate, so the unscoped probes disclose nothing.
+func (h *Handler) detailCrossCheckActive(ctx context.Context, run store.Run) (*string, error) {
+	if h.q == nil { // unit handlers without a store have no live-check rows to read
+		return nil, nil
+	}
+	if run.Status != "claimed" && run.Status != "running" {
+		return nil, nil
+	}
+	if runkind.PlanCrossCheckable(run.Kind) && (run.PlanCrossCheckRequired || run.PlanCrossCheckGated) {
+		plan, err := h.q.HasLivePlanCrossCheck(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+		if plan {
+			return crossCheckActive(true, false), nil
+		}
+	}
+	if run.Status != "running" || !run.CodeCrossCheckRequired || run.ReportOnly {
+		return nil, nil
+	}
+	_, err := h.q.GetLiveCodeCrossCheckDeadline(ctx, store.GetLiveCodeCrossCheckDeadlineParams{
+		LeadRunID: run.ID,
+		ServerNow: pgtype.Timestamptz{Time: h.clock(), Valid: true},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return crossCheckActive(false, true), nil
+}
+
 // GetRun returns one run visible to the viewer (owner, or any run for an admin).
 func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	user, ok := mw.UserFromContext(r.Context())
@@ -456,8 +576,9 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	dto := runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)
+	dto := h.runDTO(r.Context(), run)
 	dto.HarnessDecision = harnessDecisionForViewer(run, user)
+	dto.WeeklyLimit = h.weeklyLimitForViewer(r.Context(), user, []store.Run{run})[run.ID]
 	h.overlayCreatedIssues(r.Context(), run, &dto)
 	dto.CapabilityProvenance = workersvc.CapabilityProvenanceForRun(run)
 	if user.ID == run.UserID {
@@ -514,6 +635,15 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 		applyRevising(&dto, revising[run.ID])
 	}
 	h.overlayPlanCrossCheckSummary(r.Context(), user.ID, run, &dto)
+	h.overlayInjectedEnv(r.Context(), user.ID, run, &dto)
+	// The detail read needs the same live presence signal as the run lists. Reuse the
+	// health probes that the list SQL mirrors, after the viewer gate above, so direct
+	// TUI entry and its metadata refresh do not depend on an older board row.
+	if active, activeErr := h.detailCrossCheckActive(r.Context(), run); activeErr != nil {
+		slog.Error("get run cross-check state", "run_id", run.ID, "error", activeErr)
+	} else {
+		dto.CrossCheckActive = active
+	}
 	// PRD #1064 M2: the server-derived "now" line. runToDTO stays pure, so the field is
 	// set here in the caller from the batched lookup (one run this time). null for a
 	// terminal run (no "now") and, via the batched query, for a run with no tool_use
@@ -545,6 +675,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// PRD #1590 D6: the derived owner action of a run held on its Codex account (null
 	// otherwise). Best-effort, and queried only for such a held run.
 	h.overlayCodexAccountActions(r.Context(), &dto)
+	h.overlayProviderNames(r.Context(), &dto)
 	// PRD #3454: queue_reason "maintenance" for a queued run the intake pause holds back.
 	h.overlayQueueReasons(r.Context(), &dto)
 	h.overlayRunForgeOriginCooldowns(r.Context(), &dto)
@@ -680,7 +811,19 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	if epochs, err := h.wsvc.RunCredentialEpochs(r.Context(), run.ID, run.UserID); err != nil {
 		slog.Error("list run credential epochs", "run_id", run.ID, "error", err)
 	} else {
-		dto.CredentialEpochs = credentialEpochsToDTO(epochs)
+		// Issue #4201: the in-place switch epochs and the per-epoch usage legs. Best-effort like the
+		// journal itself: a failed read degrades to the base epochs without usage.
+		switches, swErr := h.wsvc.RunCredentialSwitchEpochs(r.Context(), run.ID, run.UserID)
+		if swErr != nil {
+			slog.Error("list run credential switch epochs", "run_id", run.ID, "error", swErr)
+			switches = nil
+		}
+		legs, legErr := h.wsvc.RunUsageByCredentialEpoch(r.Context(), run.ID)
+		if legErr != nil {
+			slog.Error("list run usage by credential epoch", "run_id", run.ID, "error", legErr)
+			legs = nil
+		}
+		dto.CredentialEpochs = credentialEpochsToDTO(epochs, switches, legs)
 		// PRD #1247 Step A (D14): credentialSwitchState derives credential_switch purely from
 		// the run row. Since issue #1422 the reclaimed generation's epoch write clears the
 		// switch stamp in the DB, so a switch applied after that landed already reads null.
@@ -957,6 +1100,14 @@ func (h *Handler) CreateRunInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Issue #4628: pause, pause_cancel, extend, scope and a milestone stop (a scope-ceiling write) can
+	// write runs columns the fresh resume guard does not watch, so an active transfer is read here and
+	// refused before the write. Cancel stays allowed (the guard admits it).
+	if (req.Kind == "pause" || req.Kind == "pause_cancel" || req.Kind == "extend" || req.Kind == "scope" || req.Kind == "stop") &&
+		h.refuseIfFreshResumeActive(w, r, user.ID, id) {
+		return
+	}
+
 	// PRD #84 M4 4c: the "run without the capability" user override (Decision 12). When the
 	// owner approves WITH override_capabilities, the override entry point BYPASSES the
 	// capability approval gate and clears the run's inferred/hinted required_capabilities —
@@ -1024,6 +1175,10 @@ func (h *Handler) CreateRunInput(w http.ResponseWriter, r *http.Request) {
 			// The confirmed discard lost the pending-lease race while the run stayed active.
 			// Nothing was cancelled; surface a retryable state conflict rather than false success.
 			httpx.ErrorReason(w, http.StatusConflict, err.Error(), "outcome_pending_changed")
+		case errors.Is(err, workersvc.ErrFollowUpFinalizing):
+			// Issue #4479: the interactive task's worker is finalizing the run (its followup_finalize
+			// admission is live), so the follow-up would never be delivered. 409 with a typed reason.
+			httpx.ErrorReason(w, http.StatusConflict, "run is finishing; your follow-up was not delivered", "follow_up_finalizing")
 		case errors.Is(err, workersvc.ErrStopNotInteractive):
 			// 409: a run-state conflict. Only an interactive task run's park honors a
 			// graceful stop; on any other run nothing would wind it down.
@@ -1072,8 +1227,13 @@ func (h *Handler) CreateRunInput(w http.ResponseWriter, r *http.Request) {
 			// built the run-specific sentence (cap-exceeded names the per-extension maximum,
 			// limit-reached the room left), so surface it verbatim.
 			httpx.Error(w, http.StatusConflict, err.Error())
+		case writeFreshResumeInProgress(w, err):
+			// Issue #4628: a fresh resume transfer owns the run's status, worker and generation, so a
+			// pause, extend, answer or other guarded owner write is a 409, never a 500.
 		case errors.Is(err, workersvc.ErrReviseCapReached):
 			httpx.Error(w, http.StatusConflict, "plan revision limit reached")
+		case errors.Is(err, workersvc.ErrEvalInputNotAllowed):
+			httpx.ErrorReason(w, http.StatusConflict, err.Error(), "eval_input_not_allowed")
 		case errors.Is(err, workersvc.ErrChatInputNotAllowed):
 			// 409: a chat run must steer through the chat message endpoint, which
 			// enforces the turn cap. The generic /inputs follow_up path would bypass it.
@@ -1223,10 +1383,12 @@ func runDeepLink(baseURL string, runID uuid.UUID) string {
 
 // ListRunInputs returns a run's follow_up steer queue (newest-first) with delivery
 // status (PRD #95). RequireUser (so a CLI token works — Decision 8) and OWNER-ONLY:
-// the run is resolved via GetRunByIDForUser, so a non-owner — including an admin_ro
-// token on another user's run — gets 404, never an error banner. This closes a real
-// read leak (follow-ups are never mirrored into run_messages). A non-owner viewer's
-// queue card therefore renders empty/silent.
+// the run is resolved via GetRunByIDForUser, so a non-owner gets 404, never an error
+// banner. This closes a real read leak (follow-ups are never mirrored into
+// run_messages). A non-owner viewer's queue card therefore renders empty/silent.
+// The one exception is admin run debug (UZI_ADMIN_RUN_DEBUG): a live admin's admin_ro
+// CLI token may read a foreign non-chat run's queue, audited once; any other caller,
+// a cookie session included, still gets 404.
 func (h *Handler) ListRunInputs(w http.ResponseWriter, r *http.Request) {
 	user, ok := mw.UserFromContext(r.Context())
 	if !ok {
@@ -1238,11 +1400,29 @@ func (h *Handler) ListRunInputs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := h.wsvc.ListFollowUpInputs(r.Context(), user.ID, id)
-	if err != nil {
-		if errors.Is(err, workersvc.ErrRunNotFound) {
+	debug := false
+	if errors.Is(err, workersvc.ErrRunNotFound) {
+		run, actor, tokenID, ok := h.adminRunDebugForeignRun(w, r, id, "list run inputs")
+		if !ok {
+			return
+		}
+		if run.Kind == "chat" {
 			httpx.Error(w, http.StatusNotFound, "run not found")
 			return
 		}
+		rows, err = h.wsvc.ListFollowUpInputs(r.Context(), run.UserID, id)
+		if err != nil {
+			if errors.Is(err, workersvc.ErrRunNotFound) {
+				httpx.Error(w, http.StatusNotFound, "run not found")
+				return
+			}
+			slog.Error("list run inputs: admin debug", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		debug = true
+		auditRunDebugRead(r, actor, tokenID, adminRunDebugRouteInputs, id, run.UserID)
+	} else if err != nil {
 		slog.Error("list run inputs", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1251,7 +1431,7 @@ func (h *Handler) ListRunInputs(w http.ResponseWriter, r *http.Request) {
 	for _, i := range rows {
 		out = append(out, steerInputToDTO(i))
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"inputs": out})
+	httpx.JSON(w, http.StatusOK, apitypes.RunInputsEnvelopeDTO{Inputs: out, AdminDebugRead: debug})
 }
 
 // codexPoolUnavailableCode is the typed, nonsecret reason a refused Codex start carries beside the

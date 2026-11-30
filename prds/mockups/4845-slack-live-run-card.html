@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>uzi Slack mock</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: a Slack-like client frame (sidebar, channel pane, optional thread pane) with a
+   mock toolbar above it. Colours mimic Slack's own light/dark clients; annotations use a
+   separate highlighter palette so they read as "about the design", not part of it. */
+:root {
+  --bg: #ffffff; --fg: #1d1c1d; --muted: #616061; --line: #e2e2e2; --hover: #f8f8f8;
+  --side: #3f0e40; --side-fg: #e7d9e8; --side-active: #1164a3;
+  --link: #1264a3; --btn-line: #bbbbbb; --primary: #007a5a; --primary-fg: #fff;
+  --danger: #e01e5a; --quote: #dddddd; --code-bg: #f6f6f6; --code-fg: #c01343;
+  --card: #fbfbfb; --chip: #f0f0f0;
+  --ok: #2bac76; --warn: #ecb22e; --err: #e01e5a; --run: #1d9bd1;
+  --anno: #fff3b0; --anno-line: #d9a400; --anno-fg: #5a4300;
+  --toolbar: #f4f1f6;
+  --font: "Lato", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --mono: "JetBrains Mono", Monaco, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #1a1d21; --fg: #d1d2d3; --muted: #9a9b9d; --line: #35373b; --hover: #222529;
+  --side: #19171d; --side-fg: #cfc3cf; --side-active: #1164a3;
+  --link: #1d9bd1; --btn-line: #565856; --primary: #007a5a; --primary-fg: #fff;
+  --danger: #e8648c; --quote: #4a4d52; --code-bg: #232529; --code-fg: #e8912d;
+  --card: #1f2226; --chip: #2a2d31;
+  --anno: #3d3510; --anno-line: #b38a00; --anno-fg: #f0dc8a; --toolbar: #121016;
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #1a1d21; --fg: #d1d2d3; --muted: #9a9b9d; --line: #35373b; --hover: #222529;
+  --side: #19171d; --side-fg: #cfc3cf; --side-active: #1164a3;
+  --link: #1d9bd1; --btn-line: #565856; --primary: #007a5a; --primary-fg: #fff;
+  --danger: #e8648c; --quote: #4a4d52; --code-bg: #232529; --code-fg: #e8912d;
+  --card: #1f2226; --chip: #2a2d31;
+  --anno: #3d3510; --anno-line: #b38a00; --anno-fg: #f0dc8a; --toolbar: #121016;
+  color-scheme: dark }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.46668 var(--font); }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: var(--mono); font-size: 12px; }
+code { background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line); border-radius: 3px; padding: 1px 3px; }
+b { font-weight: 700; }
+
+/* ---------- toolbar ---------- */
+.toolbar { background: var(--toolbar); border-bottom: 1px solid var(--line); padding-block: 10px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+.toolbar h1 { font-size: 16px; margin: 0; font-weight: 900; }
+.toolbar h1 small { font-weight: 400; color: var(--muted); font-size: 13px; margin-left: 6px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.tab { border: 1px solid var(--btn-line); background: var(--bg); color: var(--fg); border-radius: 6px; padding: 4px 10px;
+  font: 700 13px var(--font); cursor: pointer; }
+.tab[aria-selected="true"] { background: var(--side-active); color: #fff; border-color: var(--side-active); }
+.toggles { display: flex; gap: 14px; flex-wrap: wrap; margin-left: auto; font-size: 13px; color: var(--muted); align-items: center; }
+.toggles label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.toggles button { font: 13px var(--font); }
+
+/* ---------- client frame ---------- */
+.client { display: grid; grid-template-columns: 220px minmax(0, 1fr); height: calc(100% - 54px); min-height: 640px; }
+.client.with-thread { grid-template-columns: 220px minmax(0, 1fr) minmax(0, 420px); }
+.sidebar { background: var(--side); color: var(--side-fg); padding: 12px 0; font-size: 15px; overflow: auto; }
+.ws { font-weight: 900; color: #fff; padding: 0 16px 12px; font-size: 18px; border-bottom: 1px solid rgba(255,255,255,.1); }
+.side-sec { padding: 10px 0 4px 16px; font-size: 13px; opacity: .75; }
+.side-item { padding: 3px 16px; display: flex; gap: 8px; align-items: center; cursor: default; }
+.side-item.active { background: var(--side-active); color: #fff; }
+.app-dot { width: 20px; height: 20px; border-radius: 4px; background: linear-gradient(135deg, #2d2a2e, #555); color: #f5c542;
+  display: grid; place-items: center; font: 900 11px var(--font); flex: none; }
+.pane { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--line); }
+.pane-head { border-bottom: 1px solid var(--line); padding: 10px 20px; display: flex; gap: 10px; align-items: center; min-height: 49px; }
+.pane-head b { font-size: 17px; font-weight: 900; }
+.pane-tabs { display: flex; gap: 16px; margin-left: 16px; font-size: 13px; color: var(--muted); }
+.pane-tabs span.on { color: var(--fg); font-weight: 700; border-bottom: 2px solid var(--fg); padding-bottom: 4px; }
+.pane-body { overflow: auto; padding: 8px 0 28px; flex: 1; }
+.thread { display: flex; flex-direction: column; min-width: 0; }
+.thread[hidden] { display: none !important; }
+
+/* ---------- messages ---------- */
+.msg { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; padding: 8px 20px; }
+.msg:hover { background: var(--hover); }
+.avatar { width: 36px; height: 36px; border-radius: 6px; background: linear-gradient(135deg, #2d2a2e, #4c4850);
+  color: #f5c542; display: grid; place-items: center; font: 900 14px var(--font); }
+.avatar.human { background: #7c5cbf; color: #fff; }
+.who { font-weight: 900; font-size: 15px; }
+.app-tag { font-size: 10px; font-weight: 700; background: var(--chip); color: var(--muted); border-radius: 2px; padding: 0 3px; margin: 0 4px; vertical-align: 2px; }
+.ts { color: var(--muted); font-size: 12px; }
+.edited { color: var(--muted); font-size: 12px; }
+.blocks { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; min-width: 0; }
+.section { white-space: pre-wrap; overflow-wrap: anywhere; }
+.context { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: center; }
+.context .sep { opacity: .5; }
+.quote { border-left: 4px solid var(--quote); padding-left: 12px; color: var(--fg); overflow-wrap: anywhere; }
+.bar { font-family: var(--mono); font-size: 14px; letter-spacing: -1px; }
+.bar-line { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.bar-line .meta { font-size: 14px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.btn { border: 1px solid var(--btn-line); background: var(--bg); color: var(--fg); border-radius: 4px; padding: 0 12px; height: 28px;
+  font: 700 13px var(--font); cursor: pointer; }
+.btn:hover { background: var(--hover); }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
+.btn.danger { color: var(--danger); border-color: var(--danger); }
+.btn:focus-visible, .tab:focus-visible { outline: 3px solid var(--run); outline-offset: 1px; }
+.replies { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--link); font-weight: 700; margin-top: 4px; cursor: pointer; }
+.replies .mini { width: 20px; height: 20px; border-radius: 4px; font-size: 9px; }
+.replies span.last { color: var(--muted); font-weight: 400; }
+.reaction { display: inline-flex; gap: 4px; align-items: center; border: 1px solid var(--line); border-radius: 12px; padding: 0 8px; font-size: 12px; margin-top: 4px; width: fit-content; }
+.divider { border-top: 1px solid var(--line); margin: 10px 20px; position: relative; }
+.divider span { position: absolute; left: 50%; top: -10px; transform: translateX(-50%); background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 0 12px; font-size: 12px; font-weight: 700; }
+
+/* plan block (Slack renders a folded task list) */
+.plan { border: 1px solid var(--line); border-radius: 8px; background: var(--card); max-width: 620px; }
+.plan summary { list-style: none; cursor: pointer; padding: 8px 12px; display: flex; gap: 8px; align-items: center; font-weight: 700; font-size: 14px; }
+.plan summary::-webkit-details-marker { display: none; }
+.plan summary .chev { transition: transform .15s; color: var(--muted); }
+.plan[open] summary .chev { transform: rotate(90deg); }
+.plan summary .cur { font-weight: 400; color: var(--muted); }
+.tasks { list-style: none; margin: 0; padding: 0 12px 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.task { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 8px; font-size: 14px; }
+.task .det { color: var(--muted); font-size: 12px; }
+.task .out { font-size: 12px; }
+.st { width: 16px; height: 16px; border-radius: 50%; margin-top: 2px; border: 2px solid var(--muted); }
+.st.complete { background: var(--ok); border-color: var(--ok); position: relative; }
+.st.complete::after { content: ""; position: absolute; left: 4px; top: 1px; width: 4px; height: 8px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.st.in_progress { border-color: var(--run); border-top-color: transparent; animation: spin 1s linear infinite; }
+.st.error { background: var(--err); border-color: var(--err); }
+.st.pending { border-style: dotted; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .st.in_progress { animation: none; border-top-color: var(--run); } }
+
+/* annotations */
+.anno { display: none; background: var(--anno); color: var(--anno-fg); border-left: 3px solid var(--anno-line); font: 12px/1.4 var(--font);
+  padding: 3px 8px; border-radius: 0 4px 4px 0; }
+body.annotate .anno { display: block; }
+.anno code { background: transparent; border: 0; color: inherit; padding: 0; font-size: 11px; }
+.anno b { color: inherit; }
+
+/* gallery */
+.gallery { padding: 16px 20px; display: grid; gap: 18px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr)); }
+.state-card { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); min-width: 0; }
+.state-card h3 { margin: 0; padding: 8px 14px; font-size: 13px; background: var(--chip); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 8px; }
+.state-card h3 span { font-weight: 400; color: var(--muted); }
+
+/* modal */
+.modal-stage { padding: 24px 20px; display: flex; flex-wrap: wrap; gap: 28px; justify-content: center; align-items: flex-start; }
+.modal { width: min(100%, 520px); background: var(--bg); border-radius: 8px; box-shadow: 0 18px 48px rgba(0,0,0,.35); border: 1px solid var(--line); }
+.modal header { padding: 18px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); }
+.modal header b { font-size: 20px; font-weight: 900; }
+.modal .mbody { padding: 18px 24px; display: flex; flex-direction: column; gap: 14px; }
+.modal footer { padding: 14px 24px; display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--line); }
+.field label { font-weight: 700; display: block; margin-bottom: 6px; }
+.field .hint { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.field textarea, .field input[type=text], .field select { width: 100%; font: 15px var(--font); border: 1px solid var(--btn-line); border-radius: 4px; padding: 8px 10px; background: var(--bg); color: var(--fg); }
+.radio { display: flex; flex-direction: column; gap: 8px; }
+.radio label { font-weight: 400; display: flex; gap: 8px; align-items: flex-start; margin: 0; }
+.alert { border-radius: 6px; padding: 8px 12px; font-size: 14px; border: 1px solid var(--line); background: var(--card); }
+.alert.warn { border-color: var(--warn); }
+
+/* app home */
+.home { padding: 16px 24px 32px; display: flex; flex-direction: column; gap: 14px; max-width: 900px; }
+.home h2 { font-size: 22px; font-weight: 900; margin: 6px 0 0; }
+.home h4 { font-size: 15px; font-weight: 900; margin: 10px 0 0; }
+.hdivider { border-top: 1px solid var(--line); }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; }
+.row .accessory { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.stats { display: flex; flex-wrap: wrap; gap: 10px 26px; }
+.stat b { display: block; font-size: 20px; font-weight: 900; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font-size: 13px; }
+.pref { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.pref .d { color: var(--muted); font-size: 13px; }
+.sel { border: 1px solid var(--btn-line); border-radius: 4px; padding: 3px 8px; font: 13px var(--font); background: var(--bg); color: var(--fg); }
+
+/* before/after */
+.compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 18px; padding: 16px 20px; }
+.compare > div { border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.compare h3 { margin: 0; padding: 8px 14px; font-size: 13px; background: var(--chip); border-bottom: 1px solid var(--line); }
+
+.notes { padding: 12px 20px; color: var(--muted); font-size: 13px; max-width: 900px; }
+.notes ul { margin: 6px 0; padding-left: 18px; }
+
+@media (max-width: 860px) {
+  .client, .client.with-thread { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .sidebar { display: none; }
+  .thread { border-top: 1px solid var(--line); }
+}
+</style>
+</head>
+<body class="annotate">
+
+<div class="toolbar">
+  <h1>uzi × Slack <small>design mock · not wired to anything</small></h1>
+  <div class="tabs" role="tablist" aria-label="Mock screens">
+    <button class="tab" role="tab" data-view="live" aria-selected="true">Live run card</button>
+    <button class="tab" role="tab" data-view="states" aria-selected="false">All states</button>
+    <button class="tab" role="tab" data-view="modals" aria-selected="false">Modals</button>
+    <button class="tab" role="tab" data-view="home" aria-selected="false">App Home</button>
+    <button class="tab" role="tab" data-view="prefs" aria-selected="false">Notifications &amp; digest</button>
+    <button class="tab" role="tab" data-view="compare" aria-selected="false">Today vs proposed</button>
+  </div>
+  <div class="toggles">
+    <label><input type="checkbox" id="t-anno" checked> Annotations</label>
+    <label><input type="checkbox" id="t-live" checked> Simulate live updates</label>
+    <label><input type="checkbox" id="t-dark"> Dark</label>
+  </div>
+</div>
+
+<div class="client with-thread" id="client">
+  <nav class="sidebar" aria-label="Workspace">
+    <div class="ws">Acme Eng</div>
+    <div class="side-sec">Channels</div>
+    <div class="side-item"># general</div>
+    <div class="side-item"># eng</div>
+    <div class="side-sec">Direct messages</div>
+    <div class="side-item">Ana Popescu</div>
+    <div class="side-sec">Apps</div>
+    <div class="side-item active" id="side-uzi"><span class="app-dot">u</span> uzi</div>
+  </nav>
+
+  <main class="pane" id="pane">
+    <div class="pane-head">
+      <span class="app-dot">u</span><b>uzi</b>
+      <div class="pane-tabs"><span id="ptab-home">Home</span><span id="ptab-msg" class="on">Messages</span><span>About</span></div>
+    </div>
+    <div class="pane-body" id="view"></div>
+  </main>
+
+  <aside class="thread" id="thread">
+    <div class="pane-head"><b>Thread</b><span class="ts">uzi</span></div>
+    <div class="pane-body" id="thread-body"></div>
+  </aside>
+</div>
+
+<template id="tpl-dummy"></template>
+
+<script>
+/* ---------- sample data (fictional) ---------- */
+const BASE = "https://uzi.example.com";
+const RUN = {
+  repo: "acme/api", iid: 4812, title: "Retry forge webhooks on 502 with backoff",
+  harness: "Claude", model: "opus-5-5", worker: "hw-3f2a",
+  pr: 4744, budgetMin: 120,
+  milestones: [
+    { id: "M1", title: "Classify retryable webhook failures", took: 6 },
+    { id: "M2", title: "Exponential backoff with jitter in the forge client", took: 14 },
+    { id: "M3", title: "Persist retry attempts and surface them on the run", took: null },
+    { id: "M4", title: "CLI and web show the retry history", took: null },
+    { id: "M5", title: "Docs, changelog fragment and regression tests", took: null },
+  ],
+  notes: [
+    "Writing the migration that adds webhook_attempts",
+    "Wiring the attempt counter into the delivery loop",
+    "Reviewer is checking the backoff cap against the deadline",
+    "Running the forge package tests with -race",
+  ],
+  acts: [
+    ["coder", "Edit", "api/internal/forge/webhook.go"],
+    ["coder", "Bash", "Run focused webhook tests"],
+    ["reviewer", "Read", "api/internal/forge/retry.go"],
+    ["tester", "Bash", "Run go test -race on forge"],
+  ],
+};
+const sim = { elapsed: 18, done: 2, pct: 46, inTok: 1240000, outTok: 84000, cost: 4.31, tick: 0, edits: 7, lastEdit: "14:32:10" };
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtTok = n => n >= 1e6 ? (n / 1e6).toFixed(2).replace(/0$/, "") + "M" : Math.round(n / 1000) + "k";
+const bar = (pct, cells = 12) => { const f = Math.round(pct / 100 * cells); return "█".repeat(f) + "░".repeat(cells - f); };
+const anno = html => `<div class="anno">${html}</div>`;
+const ctx = parts => `<div class="context">${parts.filter(Boolean).join('<span class="sep">·</span>')}</div>`;
+const btn = (label, kind = "", title = "") => `<button class="btn ${kind}" type="button" title="${esc(title)}">${label}</button>`;
+const runLink = `<a href="#">Open in uzi</a>`;
+const ref = `<code>${RUN.repo}#${RUN.iid}</code>`;
+
+function header(glyph, label, extra = "") {
+  return `<div class="section">${glyph} <b>${label}</b> · ${ref} · <b>${esc(RUN.title)}</b>${extra}</div>`;
+}
+
+function planBlock(done, inProgress, open, errAt = -1, title) {
+  const ms = RUN.milestones;
+  const tasks = ms.map((m, i) => {
+    let st = i < done ? "complete" : (i === done && inProgress ? "in_progress" : "pending");
+    if (i === errAt) st = "error";
+    let det = "";
+    if (st === "in_progress") det = "in progress";
+    const out = "";
+    return `<li class="task"><span class="st ${st}" aria-label="${st}"></span><div><div>${m.id} · ${esc(m.title)}</div>${det ? `<div class="det">${det}</div>` : ""}${out}</div></li>`;
+  }).join("");
+  const cur = ms[Math.min(done, ms.length - 1)];
+  const t = title ?? `Milestones ${done}/${ms.length}`;
+  return `<details class="plan" ${open ? "open" : ""}><summary><span class="chev">▸</span>${t}${inProgress ? ` <span class="cur">· now ${cur.id}</span>` : ""}</summary><ul class="tasks">${tasks}</ul></details>`;
+}
+
+/* ---------- the live card ---------- */
+function liveCard(opts = {}) {
+  const s = sim;
+  const note = RUN.notes[s.tick % RUN.notes.length];
+  const act = RUN.acts[s.tick % RUN.acts.length];
+  const phase = act[0] === "coder" ? "implement" : act[0] === "reviewer" ? "review" : "validate";
+  const cur = RUN.milestones[s.done];
+  const left = RUN.budgetMin - s.elapsed;
+  return `
+  ${header("▶️", "Running")}
+  ${anno("<b>section</b>: status glyph + word, issue ref, title. Same as today's root line, so search and muscle memory carry over.")}
+  <div class="bar-line"><span class="bar">${bar(s.pct)}</span><span class="meta"><b>${s.pct}%</b> · Milestone ${s.done + 1} of ${RUN.milestones.length} · ${esc(cur.title)} · <i>${phase}</i></span></div>
+  ${anno("<b>rich_text</b> (one section, preformatted bar). From <code>RunDTO.progress</code>: <code>pct</code>, <code>milestone_done/total</code>, <code>active_milestone_id</code>, <code>phase</code>. Server-derived, same numbers as web, CLI and TUI. No invented ETA.")}
+  <div class="quote">${esc(note)}</div>
+  <div class="context"><span>Last activity 14:31 · ${esc(act[0])} · ${esc(act[1])} · ${esc(act[2])}</span></div>
+  ${anno("<b>section</b> quote = <code>progress.now_note</code>: only when <code>state=percent</code>, an active frozen milestone exists and the owner's now-summary setting is on. Under it, <code>current_activity</code> = the newest recorded tool frame, so it carries its own time. Both untrusted: plain-text rich_text elements, secrets scrubbed, bounded.")}
+  ${ctx([
+    `⏱ Started 14:14 · ${RUN.budgetMin - left} of ${RUN.budgetMin} min budget used`,
+    `🤖 ${RUN.harness} · ${RUN.model} (configured)`,
+    `🔢 ${fmtTok(s.inTok)} in · ${fmtTok(s.outTok)} out`,
+    `💲 ${s.cost.toFixed(2)} est.`,
+    `🔀 <a href="#">PR #${RUN.pr}</a>`,
+  ])}
+  ${anno("<b>context</b>: start as a date token (<code>first_started_at</code>) and pause-aware budget used (<code>budget_used/total_seconds</code>). Model = current lead-config phase: observed model, else requested model labelled \"configured\", else harness only. <code>usage</code> is a lagging rollup (result frames + progress-note folds); dollars only for <code>cost_status=metered</code>. No CI status in v1.")}
+  ${planBlock(s.done, true, opts.open ?? false)}
+  ${anno("<b>plan</b> block: one task per frozen milestone (title + status only; uzi persists no per-milestone timing). Every task carries a status incl. <code>pending</code> (production precedent; not in Slack's static list), with a per-write <code>block_id</code> and a rich_text fallback on <code>invalid_blocks</code>. See PRD 1. ≤49 tasks + an overflow line outside the plan; the active milestone always stays visible.")}
+  <div class="actions">${btn("Open in uzi")}</div>
+  ${anno("PRD 1 card is read-only: actions stay in the thread. PRD 2 adds <b>Cancel run</b> (confirm dialog → <code>cancel</code>; an open PR stays open) and <b>Extend</b> (live cap + admission, bound to the displayed budget state, replay-protected).")}
+  ${ctx([`Updated ${s.lastEdit}`, runLink])}
+  ${anno("<b>context</b> footer: Slack date tokens (start, last activity, updated) render per viewer without edits, so an idle card costs no API calls. Edits are silent (no notification), driven by run events, coalesced, ≥20 s apart for telemetry-only changes, immediate for status/gate/terminal changes, skipped when the rendered blocks hash is unchanged.")}
+  `;
+}
+
+function botMsg(time, body, opts = {}) {
+  return `<div class="msg"><div class="avatar">u</div><div><div><span class="who">uzi</span><span class="app-tag">APP</span><span class="ts">${time}</span>${opts.edited ? ' <span class="edited">(edited)</span>' : ""}</div><div class="blocks">${body}</div>${opts.replies ? `<div class="replies" data-open-thread><span class="avatar mini">u</span>${opts.replies} <span class="last">Last reply ${opts.last ?? "today at 14:22"}</span></div>` : ""}</div></div>`;
+}
+function humanMsg(time, text) {
+  return `<div class="msg"><div class="avatar human">V</div><div><div><span class="who">you</span> <span class="ts">${time}</span></div><div class="blocks"><div class="section">${text}</div></div></div></div>`;
+}
+
+/* ---------- views ---------- */
+function viewLive() {
+  return `
+  <div class="divider"><span>Today</span></div>
+  ${botMsg("13:41", completedCompact(), { replies: "3 replies", last: "today at 13:41" })}
+  ${botMsg("14:14", `<div id="live-card">${liveCard({ open: true })}</div>`, { edited: true, replies: "4 replies" })}
+  <div class="notes"><b>What changes for the user.</b>
+    <ul>
+      <li>The run's root message becomes the live card. It is edited in place, so it never pings; the thread only gets messages that need you (plan, question, failure, done).</li>
+      <li>Milestone replies keep today's default; PRD 5 adds a "Card only" preference that turns them off because the plan block already shows them.</li>
+      <li>Older finished runs collapse to one line (see the 13:41 message), so the DM stays scannable.</li>
+    </ul></div>`;
+}
+
+function completedCompact() {
+  return `${header("✅", "Completed", "")}
+  ${ctx([`5/5 milestones`, `1 h 12 min`, `🔢 3.1M in · 212k out`, `💲 9.80 est.`, `🔀 <a href="#">PR #4731</a>`, runLink])}
+  ${anno("Terminal state: buttons removed, plan block collapsed into one context line; only post-terminal state changes re-render it. Same message, same permalink.")}`;
+}
+
+function threadLive() {
+  return `
+  ${botMsg("14:14", `<div class="section">📋 <b>Plan ready for review</b> · revision 1</div><div class="quote">Five milestones: classify retryable failures, add backoff with jitter, persist attempts, show them in CLI and web, then docs and tests. Touches api/internal/forge and one migration.</div><div class="actions">${btn("Approve", "primary")}${btn("Request changes")}${btn("Reject", "danger")}</div>`)}
+  ${botMsg("14:16", `<div class="section">✔️ Plan approved by you · revision 1</div>`)}
+  ${anno("Gate card closes itself: buttons replaced by the outcome line (existing behaviour).")}
+  ${botMsg("14:39", `<div class="section">❓ <b>Needs your answer</b></div><div class="quote">Should retries also apply to GitLab system hooks, or only project webhooks?</div><div class="actions">${btn("Project webhooks only")}${btn("Both")}${btn("Answer…", "primary")}</div>${ctx(["Or reply in this thread"])}`)}
+  ${anno("Suggested options become buttons (<code>question.options</code>, never a closed set). <b>Answer…</b> opens a modal. A thread reply still works. Every press is bound to <code>question_id</code>; a second press gets \"Already submitted\" (one atomic receipt per run + question).")}
+  ${humanMsg("14:41", "Project webhooks only for now")}
+  <div style="padding:0 20px 0 64px"><span class="reaction">✅ 1</span></div>
+  ${botMsg("14:41", `<div class="section">Answer submitted. The card says \"Question closed\" once the run moves on.</div>`)}
+  `;
+}
+
+function stateCard(title, sub, body) {
+  return `<div class="state-card"><h3>${title}<span>${sub}</span></h3>${botMsg("14:14", body)}</div>`;
+}
+
+function viewStates() {
+  const s = sim;
+  return `<div class="gallery">
+  ${stateCard("Queued", "waiting for a worker", `${header("🕒", "Queued")}
+    <div class="section">Waiting for a free worker · queued 3 min</div>
+    ${ctx(["Reason: no idle worker with Docker", "🤖 Claude", runLink])}
+    ${anno("<code>progress.state=queued</code> + the queue reason the API already exposes, and queue age. No ordinal position (not exposed).")}`)}
+
+  ${stateCard("Planning", "before the gate", `${header("🧭", "Planning")}
+    <div class="section">Planning · 4 min</div>
+    ${ctx(["Last activity 14:12 · lead · Read · api/internal/forge/webhook.go"])}
+    ${ctx(["🔢 210k in · 9k out", "💲 0.61 est.", runLink])}
+    ${anno("<code>progress.state=planning</code>: no percent, no now-note (needs a frozen milestone), no plan block yet.")}`)}
+
+  ${stateCard("Plan gate", "needs you", `${header("⏸️", "Plan ready for review")}
+    <div class="section">Revision 2 · waiting 3 min · <b>review it in the thread ↓</b></div>
+    ${ctx(["Full plan and Approve / Request changes / Reject are in the thread", runLink])}
+    ${anno("The gate stays a thread-only surface: the gatekeeper authorizes by the thread message's ts (<code>gate_ts</code>). The card only says a decision is waiting and points there.")}`)}
+
+  ${stateCard("Question", "needs you", `${header("❓", "Needs your answer")}
+    <div class="section">1 question · asked 2 min ago · <b>answer in the thread ↓</b></div>
+    ${ctx(["Run waits until you answer", runLink])}
+    ${anno("Card summarises; the thread question card carries the buttons and modal (PRD 3). One-click suggestions only for a single single-select question; otherwise the modal handles multiple items / multiselect / free text. \"Submitted\" until the worker settles it.")}`)}
+
+  ${stateCard("Running", "normal", liveCard({ open: false }))}
+
+  ${stateCard("Near deadline", "15 min left", `${header("⏰", "Running")}
+    <div class="bar-line"><span class="bar">${bar(84)}</span><span class="meta"><b>84%</b> · Milestone 5 of 5 · Docs, changelog and tests</span></div>
+    ${ctx(["⏱ Started 12:26 · <b>12 min of budget left</b> (deadline 14:26)", "🔢 2.9M in · 190k out", "💲 9.10 est.", runLink])}
+    <div class="actions">${btn("Extend 1 h", "primary")}${btn("Cancel run", "danger")}</div>
+    ${anno("PRD 2. Extend appears inside the last 15 min of the budget (one scheduled invalidation at <code>deadline_at − 15 min</code> so a quiet run still shows it). Today this is a text hint to run <code>uzi run extend</code>.")}`)}
+
+  ${stateCard("Usage limit", "parked", `${header("⏳", "Paused · usage limit")}
+    <div class="section">Claude limit reached. Retry eligible at <b>16:00</b> (in 47 min).</div>
+    ${planBlock(3, false, false)}
+    ${ctx([runLink])}
+    ${anno("<code>limit_wait</code> / provider park: held line from the park fields, \"retry eligible at\" only for a timed park. No checkpoint promise.")}`)}
+
+  ${stateCard("Stalled", "health", `${header("💤", "Running · no progress for 25 min")}
+    <div class="section">Milestone 4 of 5</div>
+    ${ctx(["Last activity 14:07 · tester · Bash", runLink])}
+    ${anno("<code>progress.state=stalled</code> has no percent: show the milestone count only. The existing threaded nudge still pings (30 min cooldown).")}`)}
+
+  ${stateCard("Completed", "terminal", `${header("✅", "Completed")}
+    ${ctx(["5/5 milestones", "1 h 12 min", "🔢 3.1M in · 212k out", "💲 9.80 est.", `🔀 <a href="#">PR #${RUN.pr}</a>`, runLink])}
+    ${anno("One stable final card: outcome, milestones, duration, final usage, publication link. Partial / scope-capped completion, cancelled-with-PR and publication holds keep their existing labels. No buttons. Telemetry and the sweep stop; post-terminal state changes (publication hold, needs landing) still re-render. CI status deferred.")}`)}
+
+  ${stateCard("Failed", "terminal", `${header("❌", "Failed")}
+    <div class="quote">Push rejected: the branch touches .github/workflows and the worker token lacks workflow scope.</div>
+    ${ctx(["4/5 milestones", "1 h 3 min", "🔢 2.4M in · 160k out", "💲 7.70 est.", runLink])}
+    ${anno("Failure reason bounded to 500 runes (existing). No failing-milestone verdict (not persisted).")}`)}
+
+  ${stateCard("Subscription credential", "no dollar figure", `${header("▶️", "Running")}
+    <div class="bar-line"><span class="bar">${bar(30)}</span><span class="meta"><b>30%</b> · Milestone 2 of 5</span></div>
+    ${ctx(["⏱ 22 min", "🤖 Codex · gpt-6", "🔢 980k in · 51k out", "💲 subscription", runLink])}
+    ${anno("<code>cost_status=subscription</code>: tokens yes, dollars no. <code>unreported</code> → \"cost unavailable\".")}`)}
+  </div>`;
+}
+
+function viewModals() {
+  return `<div class="modal-stage">
+    <div class="modal" role="dialog" aria-label="Answer question">
+      <header><b>Answer uzi</b><span class="ts">✕</span></header>
+      <div class="mbody">
+        <div class="section">${ref} · <b>${esc(RUN.title)}</b></div>
+        <div class="quote">Should retries also apply to GitLab system hooks, or only project webhooks?</div>
+        <div class="field"><label>Pick one</label>
+          <div class="radio">
+            <label><input type="radio" name="q1" id="q1a" checked> Project webhooks only</label>
+            <label><input type="radio" name="q1" id="q1b"> Both</label>
+            <label><input type="radio" name="q1" id="q1c"> Something else (write below)</label>
+          </div></div>
+        <div class="field"><label for="q1t">Details (optional)</label><textarea id="q1t" rows="3" maxlength="2000">System hooks can come later as a separate issue.</textarea><div class="hint">Sent to the run as your answer. Max 2000 characters.</div></div>
+      </div>
+      <footer>${btn("Cancel")}${btn("Send answer", "primary")}</footer>
+      ${anno("<code>views.open</code> from the Answer button's trigger_id (3 s). <code>private_metadata</code> = run id + <code>question_id</code>; <code>view_submission</code> re-checks the owner and that the question is still open, else returns a field error.")}
+    </div>
+
+    <div class="modal" role="dialog" aria-label="Request plan changes">
+      <header><b>Request plan changes</b><span class="ts">✕</span></header>
+      <div class="mbody">
+        <div class="section">${ref} · Plan revision 2</div>
+        <div class="field"><label for="rc">What should change?</label><textarea id="rc" rows="5">Split M3: persist attempts first, surface them on the run in a separate milestone. Keep the migration additive.</textarea></div>
+        <div class="field"><label for="rcm">Milestone (optional)</label><select id="rcm"><option>Whole plan</option><option>M3 · Persist retry attempts</option></select></div>
+      </div>
+      <footer>${btn("Cancel")}${btn("Send to planner", "primary")}</footer>
+      ${anno("Replaces \"press Request changes, then reply in the thread\". Bound to <code>gate_revision</code>; a newer plan makes the submission fail with \"this plan was replaced\".")}
+    </div>
+
+    <div class="modal" role="dialog" aria-label="Cancel run">
+      <header><b>Cancel this run?</b><span class="ts">✕</span></header>
+      <div class="mbody">
+        <div class="section">${ref} · <b>${esc(RUN.title)}</b></div>
+        <div class="alert warn">An open PR stays open. Work not yet pushed or captured may be lost.</div>
+        <div class="field"><label for="why">Reason (optional)</label><input type="text" id="why" value="Superseded by #4820"></div>
+      </div>
+      <footer>${btn("Keep running")}${btn("Cancel run", "danger")}</footer>
+      ${anno("Could be a plain Block Kit <code>confirm</code> dialog (no modal machinery). Modal shown for the optional reason; PRD picks the confirm dialog first.")}
+    </div>
+  </div>`;
+}
+
+function viewHome() {
+  return `<div class="home">
+    <h2>Your uzi</h2>
+    ${anno("App Home tab, <code>views.publish</code> per user on <code>app_home_opened</code> and on each of that user's run events (debounced 10 s). Only the linked, confirmed owner's own data. Socket Mode is enough.")}
+    <div class="stats">
+      <div class="stat"><b>3</b><span>running</span></div>
+      <div class="stat"><b>2</b><span>waiting on you</span></div>
+      <div class="stat"><b>5</b><span>finished in 24 h</span></div>
+      <div class="stat"><b>11.2M</b><span>tokens, last 7 days</span></div>
+    </div>
+    <div class="hdivider"></div>
+    <h4>Waiting on you</h4>
+    <div class="row"><div>⏸️ <b>Plan ready</b> · <code>acme/api#4830</code> · Rate-limit the public jobs API<div class="context">Revision 1 · waiting 12 min</div></div><div class="accessory">${btn("Open thread", "primary")}</div></div>
+    <div class="row"><div>❓ <b>Question</b> · <code>acme/api#4812</code> · Retry forge webhooks on 502<div class="context">Asked 2 min ago</div></div><div class="accessory">${btn("Open thread", "primary")}</div></div>
+    <div class="hdivider"></div>
+    <h4>Running</h4>
+    <div class="row"><div><code>acme/api#4812</code> · Retry forge webhooks on 502<div class="context"><span class="mono">${bar(46, 10)}</span> 46% · M3 of 5 · 18 min · $4.31</div></div><div class="accessory">${btn("Open thread")}</div></div>
+    <div class="row"><div><code>acme/web#311</code> · Dark mode for the billing page<div class="context"><span class="mono">${bar(80, 10)}</span> 80% · M4 of 5 · 41 min · subscription</div></div><div class="accessory">${btn("Open thread")}</div></div>
+    <div class="row"><div><code>acme/api#4799</code> · Self-improvement<div class="context">⏳ Usage limit · resumes 16:00</div></div><div class="accessory">${btn("Open thread")}</div></div>
+    <div class="hdivider"></div>
+    <h4>Finished in the last 24 h</h4>
+    <div class="row"><div>✅ <code>acme/api#4790</code> · Flaky: retry test timing <div class="context">PR #4731 · 1 h 12 min · $9.80</div></div><div class="accessory">${btn("Open PR")}</div></div>
+    <div class="row"><div>❌ <code>acme/infra#88</code> · Bump chart defaults<div class="context">Push rejected (workflow scope) · 22 min</div></div><div class="accessory">${btn("Open in uzi")}</div></div>
+    <div class="hdivider"></div>
+    <div class="actions">${btn("Notification settings")}${btn("Open uzi", "primary")}</div>
+    ${anno("Buttons are links only: the run's DM thread once its permalink is verified for the current anchor, otherwise the uzi web run page. A view is ≤100 blocks: at most 10 waiting, 10 running, 10 finished, then \"Open uzi for more\". 7-day tokens from the existing usage read; dollars only with a \"partial\" label.")}
+  </div>`;
+}
+
+function viewPrefs() {
+  const sel = (opts, v) => `<select class="sel">${opts.map(o => `<option ${o === v ? "selected" : ""}>${o}</option>`).join("")}</select>`;
+  const P = ["Ping me", "Card only", "Off"];
+  return `<div class="home">
+    <h2>Notifications</h2>
+    ${anno("uzi web Settings → Notifications and <code>uzi settings slack</code> (PRD 5a/5b), shown here for layout only. \"Card only\" = the live card updates silently, no thread reply. Decisions (plan, question), holds you must act on and account notices always post; defaults equal today's behaviour.")}
+    <div class="pref"><div><b>Plan ready · question · needs your action</b><div class="d">Always posted: the one message you act on</div></div><span class="d">Always</span></div>
+    <div class="pref"><div><b>Run finished</b><div class="d">Completed, failed, cancelled</div></div>${sel(["Ping me", "Card only"], "Ping me")}</div>
+    <div class="pref"><div><b>Progress</b><div class="d">Milestone lines, usage-limit pause and resume</div></div>${sel(["Ping me", "Card only"], "Ping me")}</div>
+    <div class="pref"><div><b>Health</b><div class="d">Stalled, looping, near deadline, waiting for a worker</div></div>${sel(["Ping me", "Card only"], "Ping me")}</div>
+    <div class="pref"><div><b>Automation</b><div class="d">Scheduled runs paused, CI auto-fix and MR rework stopped, judge reviews</div></div>${sel(["Ping me", "Digest only", "Off"], "Ping me")}</div>
+    <div class="pref"><div><b>Quiet hours</b><div class="d">Pings wait until the end; cards still update (PRD 5b)</div></div><span>${sel(["Off", "22:00–08:00", "19:00–09:00"], "Off")}</span></div>
+    <div class="pref"><div><b>Daily digest</b><div class="d">What waits on you, what finished, latest schedule fires, 7-day usage (PRD 5b)</div></div>${sel(["Off", "08:30", "09:00"], "Off")}</div>
+    <div class="hdivider"></div>
+    <h4>Daily digest (DM)</h4>
+  </div>
+  ${botMsg("08:30", `<div class="section">☀️ <b>Your uzi digest</b> · Tuesday 2 Dec</div>
+    <div class="section"><b>Waiting on you (2)</b>\n⏸️ Plan ready · <a href="#">acme/api#4830</a> Rate-limit the public jobs API · 9 h\n❓ Question · <a href="#">acme/api#4812</a> Retry forge webhooks on 502 · 11 h</div>
+    <div class="section"><b>Finished overnight (5)</b>\n✅ 4 completed · PRs <a href="#">#4731</a> <a href="#">#4733</a> <a href="#">#4735</a> <a href="#">#4736</a>\n❌ 1 failed · <a href="#">acme/infra#88</a> push rejected (workflow scope)</div>
+    <div class="section"><b>Scheduled (latest fire each)</b>\nbug-triage fired · planned-sweep skipped (not eligible) · self-improve opened <a href="#">#4737</a></div>
+    ${ctx(["Last 7 days: 22.4M tokens · $212.90 est. (metered runs)", `<a href="#">Notification settings</a>`])}
+    ${anno("<code>chat.postMessage</code> at the user's chosen time (uzi-side timer, not Slack reminders). Built from existing run, schedule and usage reads. Skipped when there is nothing to say.")}`)}
+  `;
+}
+
+function viewCompare() {
+  const today = `<div class="section">✅ <b>Completed</b> · <code>${RUN.repo}#${RUN.iid}</code> · <b>${esc(RUN.title)}</b></div>${ctx(["🧩 5/5 milestones", `🔀 <a href="#">PR #${RUN.pr}</a>`, runLink])}`;
+  const todayRun = `<div class="section">▶️ <b>Running</b> · <code>${RUN.repo}#${RUN.iid}</code> · <b>${esc(RUN.title)}</b></div>${ctx(["🧩 2/5 milestones", runLink])}`;
+  return `<div class="compare">
+    <div><h3>Today: root message while running</h3>${botMsg("14:14", todayRun, { edited: true, replies: "4 replies" })}
+      <div class="notes">No percent, no current step, no time used or left, no tokens or cost, no controls. Each milestone is a separate threaded message (\"🧩 1/3 · working …\").</div></div>
+    <div><h3>Proposed: live card while running</h3>${botMsg("14:14", liveCard({ open: false }), { edited: true, replies: "2 replies" })}</div>
+    <div><h3>Today: finished</h3>${botMsg("15:26", today, { edited: true, replies: "6 replies" })}</div>
+    <div><h3>Proposed: finished</h3>${botMsg("15:26", `${header("✅", "Completed")}${ctx(["5/5 milestones", "1 h 12 min", "🔢 3.1M in · 212k out", "💲 9.80 est.", `🔀 <a href="#">PR #${RUN.pr}</a>`, runLink])}`, { edited: true, replies: "2 replies" })}</div>
+  </div>`;
+}
+
+/* ---------- wiring ---------- */
+const views = { live: viewLive, states: viewStates, modals: viewModals, home: viewHome, prefs: viewPrefs, compare: viewCompare };
+let current = "live";
+function render() {
+  document.getElementById("view").innerHTML = views[current]();
+  const showThread = current === "live";
+  document.getElementById("thread").hidden = !showThread;
+  document.getElementById("client").classList.toggle("with-thread", showThread);
+  document.getElementById("thread-body").innerHTML = showThread ? threadLive() : "";
+  const homeTab = current === "home" || current === "prefs";
+  document.getElementById("ptab-home").className = homeTab ? "on" : "";
+  document.getElementById("ptab-msg").className = homeTab ? "" : "on";
+}
+document.querySelectorAll(".tab").forEach(t => t.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach(x => x.setAttribute("aria-selected", x === t ? "true" : "false"));
+  current = t.dataset.view; render();
+  try { history.replaceState(null, "", "#" + current); } catch (e) {}
+}));
+document.getElementById("t-anno").addEventListener("change", e => document.body.classList.toggle("annotate", e.target.checked));
+document.getElementById("t-dark").addEventListener("change", e => document.documentElement.setAttribute("data-theme", e.target.checked ? "dark" : "light"));
+
+function step() {
+  if (!document.getElementById("t-live").checked) return;
+  const s = sim;
+  s.tick++; s.elapsed += 1; s.inTok += 38000 + Math.round(Math.random() * 20000); s.outTok += 2500 + Math.round(Math.random() * 1500);
+  s.cost = +(s.cost + 0.12 + Math.random() * 0.05).toFixed(2);
+  s.pct = Math.min(99, s.pct + 2);
+  const newDone = Math.min(4, Math.floor(s.pct / 20));
+  s.done = Math.max(s.done, newDone);
+  if (s.pct >= 99) { s.pct = 46; s.done = 2; s.elapsed = 18; s.inTok = 1240000; s.outTok = 84000; s.cost = 4.31; }
+  const d = new Date(); s.lastEdit = d.toTimeString().slice(0, 8);
+  const card = document.getElementById("live-card");
+  if (card) { const open = card.querySelector("details")?.open; card.innerHTML = liveCard({ open }); }
+}
+setInterval(step, 3000);
+
+document.addEventListener("click", e => { if (e.target.closest("[data-open-thread]")) { current = "live"; render(); } });
+const h = (location.hash || "").slice(1);
+if (views[h]) { current = h; document.querySelectorAll(".tab").forEach(x => x.setAttribute("aria-selected", x.dataset.view === h ? "true" : "false")); }
+render();
+</script>
+</body>
+</html>

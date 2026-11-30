@@ -6,17 +6,13 @@ import { useAsyncData } from "../lib/useAsyncData";
 import { hasAnthropicToken, hasAnyCodexCredential, isCodexUsable } from "../lib/hasToken";
 import { startRunGate } from "../lib/runStream";
 import { firstStartIso } from "../lib/runDuration";
-import { startRunWithCredential } from "../lib/startRun";
-import { INHERIT_SELECTION, type CredentialSelection } from "../lib/credentialOverride";
-import {
-  bothHarnessesUsable,
-  effectiveHarnessIsCodex,
-  INHERIT_HARNESS,
-  type HarnessSelection,
-} from "../lib/harnessSelection";
-import { TokenPicker } from "../components/TokenPicker";
-import { HarnessPicker } from "../components/HarnessPicker";
-import { activeRunInHistory, effectiveRunStatus, parkLabel, isStoppedRun, isRejectedRun, mrChipState, runStatusTone } from "../lib/runBadge";
+import { DEFAULT_RUN_START_OPTIONS, startRunWithOptions, type RunStartOptions } from "../lib/startRun";
+import type { HarnessSelection } from "../lib/harnessSelection";
+import { RunOptionsDialog, type RunOptionsStartCallbacks } from "../components/RunOptionsDialog";
+import { StartPreview } from "../components/StartPreview";
+import { StartPreviewProvider } from "../lib/startPreviewStore";
+import { DEFAULT_START_PREVIEW_REQUEST } from "../lib/startPreview";
+import { activeRunInHistory, effectiveRunStatus, historyShowsParkLabel, parkLabel, sourceEndDeclinedCopy, isStoppedRun, isRejectedRun, mrChipState, runStatusTone } from "../lib/runBadge";
 import { mergeRequestUrl, projectWebUrlFromIssue } from "../lib/forgeUrls";
 import { chipLabels } from "../lib/labelChips";
 import { canPromote, isUziCard } from "../lib/boardCards";
@@ -24,11 +20,12 @@ import { Markdown } from "../components/Markdown";
 import { MrChip } from "../components/MrChip";
 import { forgePlatform } from "../lib/forgeNoun";
 import { formatDuration } from "../components/RunEvent";
-import { Alert, Badge, Button, Card, Field } from "../components/ui";
+import { Alert, Badge, Button, Card } from "../components/ui";
 import { ClockIcon } from "../components/icons";
 import { ScheduleModal } from "../components/ScheduleModal";
 import { useAuth } from "../auth/AuthContext";
 import { stripUnsafeChars } from "../lib/safeText";
+import { issueRef } from "../lib/issueRef";
 import { useDemoMode } from "../lib/demoMode";
 import { maskUsername } from "../lib/demoMask";
 
@@ -85,16 +82,13 @@ export function IssueView() {
   const [promoting, setPromoting] = useState(false);
   // PRD #241: the "Schedule…" entry point, pre-pinned to this issue.
   const [scheduling, setScheduling] = useState(false);
-  // PRD #1247 M7: the token the run will spend, chosen before Start run. Default
-  // inherit (shown explicitly) so an untouched start follows the worker binding.
-  const [credential, setCredential] = useState<CredentialSelection>(INHERIT_SELECTION);
-  // PRD #1429 M4a: the harness the run will start on, chosen before Start run. Default
-  // inherit (the picker is shown only when both harnesses are usable — D2), so an
-  // untouched start follows the server's D11 resolver exactly as before this milestone.
-  const [harness, setHarness] = useState<HarnessSelection>(INHERIT_HARNESS);
+  // PRD #3250 M2: whether the Run options dialog is open. Start run stays one click with
+  // defaults; the harness, token, model and effort choices live in that dialog (mounted
+  // once here, keyed by iid), replacing the inline harness and token pickers.
+  const [optionsOpen, setOptionsOpen] = useState(false);
   // PRD #1247: this component is reused across route-param changes without remounting (the
-  // data effect below keys on [repoId, iidNum] and refetches), so reset the picked
-  // credential to inherit when the route identity changes (no-op at mount). Issue #961
+  // data effect below keys on [repoId, iidNum] and refetches), so close the Run options
+  // dialog when the route identity changes (no-op at mount). Issue #961
   // item 4a: the same reset drops a start/promote error, so it cannot bleed onto the next
   // issue — a route change, not every refetch, is what makes that error stale. Issue #1727
   // review: it also drops the previous issue and its busy flags, so while the next issue
@@ -106,8 +100,7 @@ export function IssueView() {
     setIssue(null);
     setStarting(false);
     setPromoting(false);
-    setCredential(INHERIT_SELECTION);
-    setHarness(INHERIT_HARNESS);
+    setOptionsOpen(false);
     setActionError("");
   }, [repoId, iidNum]);
   // Unmount ends every attempt too, so a late outcome never triggers a reload.
@@ -150,6 +143,18 @@ export function IssueView() {
     // just cleared the previous issue and the page would otherwise sit blank.
     { fallback: "Failed to load the issue", skeleton: "deps" },
   );
+  // Issue #3261: the run-start preview generation. useAsyncData sets a fresh `data` object
+  // on every successful load (first load, a route change, reload() after a start or
+  // promote) and keeps the old one on failure, so a bump per data identity is a bump per
+  // successful refresh of the start prerequisites. null before the first data and after a
+  // route change.
+  const [previewGeneration, setPreviewGeneration] = useState<number | null>(null);
+  useEffect(() => {
+    setPreviewGeneration(null);
+  }, [repoId, iidNum]);
+  useEffect(() => {
+    if (data) setPreviewGeneration((g) => (g ?? 0) + 1);
+  }, [data]);
   const runs = data?.runs ?? [];
   const hasWorker = data?.hasWorker ?? false;
   const hasToken = data?.hasToken ?? false;
@@ -157,18 +162,14 @@ export function IssueView() {
   const hasCodexCredential = data?.hasCodexCredential ?? false;
   const tokens = data?.tokens ?? [];
   const defaultHarness = data?.defaultHarness ?? null;
-  // D2: the harness control appears only when BOTH harnesses are usable — a
-  // single-harness user (Claude-only or Codex-only) sees no picker at all.
-  const showHarnessPicker = bothHarnessesUsable(hasToken, codexUsable);
-  // Fix 2 (M4a review): gate the Anthropic TokenPicker on the EFFECTIVE harness, not the
-  // raw picker selection — a Codex-only user never sees the harness picker (showHarnessPicker
-  // is false), so `harness` stays "inherit" even though the run WILL resolve to Codex. Fix 1
-  // (M4a review follow-up): also thread the viewer's default_harness, so a BOTH-usable user
-  // who set a Codex default (Run Defaults) and leaves the picker on "inherit" gets the same
-  // hide — touching the Anthropic picker in that case 422s (D11 rule 2 resolves them to Codex).
-  const startingOnCodex = effectiveHarnessIsCodex(harness, hasToken, codexUsable, defaultHarness);
+  // The harness-availability facts shared by one-click Start run and the Run options dialog.
+  const startFacts = { claudeUsable: hasToken, codexUsable, defaultHarness };
 
-  const startRun = async () => {
+  // startRun creates the run through the shared helper, which builds the body from the
+  // options once and preserves it across the open-MR force retry (issue #856). One-click
+  // Start run passes the defaults and surfaces errors on the page banner; the Run options
+  // dialog passes its choices and callbacks, so a refusal shows inside the dialog.
+  const startRun = async (options: RunStartOptions = DEFAULT_RUN_START_OPTIONS, ui?: RunOptionsStartCallbacks) => {
     if (!issue) return;
     // Act only on the issue the route shows: this render's repoId paired with the issue
     // it holds must be the current route identity, or the click would start a run on a
@@ -179,23 +180,27 @@ export function IssueView() {
     const live = () => routeKeyRef.current === attemptKey && routeGenRef.current === attemptGen;
     setActionError("");
     setStarting(true);
-    // The shared helper carries the chosen credential override AND harness, and
-    // preserves both across the open-MR force retry (issue #856). onSettled clears the
-    // starting flag and reloads the run history, but leaves the error onError just set
-    // on screen (issue #1727): the next attempt clears it above.
-    await startRunWithCredential(repoId, issue.iid, credential, {
+    // onSettled clears the starting flag and reloads the run history, but leaves the
+    // error onError just set on screen (issue #1727): the next attempt clears it above.
+    await startRunWithOptions(repoId, issue.iid, options, startFacts, {
       // encodeURIComponent the id: per-call-site open-redirect hardening (see
       // safeNextPath in Login.tsx). A no-op for today's UUID ids.
-      onCreated: (runId) => navigate(`/runs/${encodeURIComponent(runId)}`),
+      onCreated: (runId) => {
+        setOptionsOpen(false);
+        navigate(`/runs/${encodeURIComponent(runId)}`);
+      },
       onError: (msg) => {
-        if (live()) setActionError(msg);
+        if (!live()) return;
+        if (ui) ui.onError(msg);
+        else setActionError(msg);
       },
       onSettled: () => {
         if (!live()) return;
         setStarting(false);
+        ui?.onSettled();
         reload();
       },
-    }, harness);
+    });
   };
 
   // PRD #764, #767 M5. The detail page drives its Start/Promote affordance off the
@@ -203,8 +208,16 @@ export function IssueView() {
   // cannot disagree: an issue is runnable if it carries `uzi` OR is assigned to the
   // repo's bot. The bot id rides the issue-detail payload (per-connection), not the
   // session. A runnable issue offers Start run; a non-runnable one offers Promote.
-  const isEligible = !!issue && isUziCard(issue, uziLabel, issue.bot_forge_user_id);
-  const promotable = !!issue && canPromote(issue, uziLabel, issue.bot_forge_user_id);
+  //
+  // On a repo linked to an issue tracker the payload carries `eligibility_label` and the
+  // same two predicates decide by that tag alone (PRD 4173 M6): `linked` is also what
+  // hides the autopilot badge (autopilot never acts there) and renames the forge link.
+  const eligibilityLabel = issue?.eligibility_label;
+  const linked = !!eligibilityLabel;
+  const runLabel = eligibilityLabel || uziLabel; // the label or tag that makes an issue uzi's
+  const ref = issueRef(issue?.iid ?? iidNum, issue?.issue_key);
+  const isEligible = !!issue && isUziCard(issue, uziLabel, issue.bot_forge_user_id, eligibilityLabel);
+  const promotable = !!issue && canPromote(issue, uziLabel, issue.bot_forge_user_id, eligibilityLabel);
 
   // Promote (Decision 15; PRD #764): add the `uzi` label forge-first, then adopt the
   // returned card's labels — no optimistic update. Both outcomes are dropped when the
@@ -235,26 +248,29 @@ export function IssueView() {
     }
   };
 
-  const gate = issue
-    ? startRunGate({
-        closed: issue.closed,
-        hasWorker,
-        claudeUsable: hasToken,
-        codexUsable,
-        hasCodexCredential,
-        harness,
-        activeRunExists: activeRunInHistory(runs),
-      })
-    : null;
+  const gateFor = (harness: HarnessSelection) =>
+    issue
+      ? startRunGate({
+          closed: issue.closed,
+          hasWorker,
+          claudeUsable: hasToken,
+          codexUsable,
+          hasCodexCredential,
+          harness,
+          activeRunExists: activeRunInHistory(runs),
+        })
+      : null;
+  const gate = gateFor("inherit");
 
   return (
+    <StartPreviewProvider generation={previewGeneration}>
     <div className="space-y-5">
       <nav className="flex items-center gap-1.5 text-xs text-faint">
         <Link to={`/repos/${repoId}/board`} className="hover:text-fg">
           Board
         </Link>
         <span>/</span>
-        <span className="text-muted">#{iid}</span>
+        <span className="text-muted">{issue ? ref : `#${iid}`}</span>
       </nav>
 
       {(loadError || actionError) && <Alert message={loadError || actionError} />}
@@ -267,7 +283,7 @@ export function IssueView() {
               <div className="flex flex-wrap items-center gap-2">
                 {/* Issue #124: forge-supplied, untrusted (see Board). */}
                 <h1 className="truncate text-2xl font-semibold">{stripUnsafeChars(issue.title)}</h1>
-                <span className="text-sm text-faint">#{issue.iid}</span>
+                <span className="text-sm text-faint">{ref}</span>
               </div>
               <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
                 {/* S3: `wrap` plus a bounded width, because a column name is
@@ -306,7 +322,7 @@ export function IssueView() {
                   autopilotLabel,
                   columnLabels: [issue.column],
                 })
-                  .filter((l) => l !== uziLabel)
+                  .filter((l) => l !== runLabel)
                   .map((l) => (
                   <span
                     key={l}
@@ -323,7 +339,7 @@ export function IssueView() {
                     never did, which is that the issue is armed for an unattended run.
                     Mirrors RunView's autopilot badge so one fact reads one way. Without
                     it, an armed issue shows nothing at all until a run exists. */}
-                {issue.labels.includes(autopilotLabel) && (
+                {!linked && issue.labels.includes(autopilotLabel) && (
                   <Badge tone="brand" title="Autopilot: a run starts automatically, with the plan auto-approved">
                     {autopilotLabel}
                   </Badge>
@@ -336,12 +352,12 @@ export function IssueView() {
                     assignment-only issue does not carry. An issue with neither offers
                     Promote instead (below). */}
                 {isEligible &&
-                  (issue.labels.includes(uziLabel) ? (
+                  (issue.labels.includes(runLabel) ? (
                     <Badge
                       tone="brand"
-                      title={`This issue carries the ${uziLabel} label, so uzi will run it.`}
+                      title={`This issue carries the ${stripUnsafeChars(runLabel)} ${linked ? "tag" : "label"}, so uzi will run it.`}
                     >
-                      {uziLabel}
+                      {stripUnsafeChars(runLabel)}
                     </Badge>
                   ) : (
                     <Badge
@@ -376,10 +392,10 @@ export function IssueView() {
                 <Button
                   variant="secondary"
                   disabled={promoting}
-                  title={`Add the ${uziLabel} label so uzi can work this issue`}
+                  title={`Add the ${stripUnsafeChars(runLabel)} ${linked ? "tag" : "label"} so uzi can work this issue`}
                   onClick={promote}
                 >
-                  {promoting ? "…" : `Promote to ${uziLabel}`}
+                  {promoting ? "…" : `Promote to ${stripUnsafeChars(runLabel)}`}
                 </Button>
               )}
               {/* Schedule… (PRD #241 M5, mock §3): opens the schedule modal
@@ -392,7 +408,7 @@ export function IssueView() {
               )}
               {isHttpsUrl(issue.web_url) && (
                 <a href={issue.web_url} target="_blank" rel="noreferrer">
-                  <Button variant="ghost">Open on {forgePlatform(issue.forge_type)}</Button>
+                  <Button variant="ghost">{linked ? "Open in issue tracker" : `Open on ${forgePlatform(issue.forge_type)}`}</Button>
                 </a>
               )}
             </div>
@@ -423,53 +439,49 @@ export function IssueView() {
               be noise. Keyed on eligibility (PRD #196 M4), so a runnable `bug` issue
               DOES show Start run. */}
           {!issue.closed && isEligible && gate && (
-            <div className="flex flex-wrap items-end gap-3">
-              {/* PRD #1429 M4a: choose the harness the run starts on, shown ONLY when
-                  both harnesses are usable (D2) — a single-harness user never sees this
-                  redundant picker. */}
-              {showHarnessPicker && (
-                <Field label="Harness" htmlFor="start-run-harness">
-                  <HarnessPicker
-                    id="start-run-harness"
-                    label="Harness for this run"
-                    className="h-9 w-40 text-sm"
-                    value={harness}
-                    onChange={setHarness}
-                    disabled={starting}
-                  />
-                </Field>
-              )}
-              {/* PRD #1247 M7: choose the token the run spends before starting it. Inherit
-                  (the default, shown explicitly) follows the worker's binding. Hidden when
-                  the run will EFFECTIVELY start on Codex — an explicit pick, OR (M4a review
-                  fix) a Codex-only user whose picker is hidden but who WILL resolve to Codex
-                  implicitly — a Codex run spends a Codex credential, never an Anthropic one,
-                  so the picker would be noise (and using it would 422). */}
-              {!startingOnCodex && (
-                <Field label="Anthropic token" htmlFor="start-run-token">
-                  <TokenPicker
-                    id="start-run-token"
-                    label="Anthropic token for this run"
-                    className="h-9 w-56 text-sm"
-                    value={credential}
-                    onChange={setCredential}
-                    tokens={tokens}
-                    disabled={!gate.enabled || starting}
-                  />
-                </Field>
-              )}
-              <div>
+            // PRD #3250 M2 (user decision P1): Start run stays one click with defaults; the
+            // secondary Options button opens the Run options dialog under the same gate.
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant={gate.enabled ? "primary" : "ghost"}
                   disabled={!gate.enabled || starting}
                   title={gate.enabled ? "Queue an agent run for this issue" : gate.reason}
-                  onClick={startRun}
+                  onClick={() => startRun()}
                 >
                   {starting ? "Starting…" : "Start run"}
                 </Button>
-                {!gate.enabled && <p className="mt-1 text-xs text-faint">{gate.reason}</p>}
+                <Button
+                  variant="secondary"
+                  disabled={!gate.enabled || starting}
+                  aria-label={`Run options for ${ref}`}
+                  title={gate.enabled ? "Choose the harness, token, model or effort for this run" : gate.reason}
+                  onClick={() => setOptionsOpen(true)}
+                >
+                  Options
+                </Button>
               </div>
+              {!gate.enabled && <p className="mt-1 text-xs text-faint">{gate.reason}</p>}
+              <StartPreview variant="open" request={DEFAULT_START_PREVIEW_REQUEST} className="mt-2" />
             </div>
+          )}
+          {/* Mounted on the open flag alone (Board's rule), not on closed/eligible: the
+              Options button above is offered only under the start gate, but a refused
+              Start reloads the issue, and if it came back closed or ineligible a stricter
+              mount would unmount the dialog with the refusal unseen. The dialog's own gate
+              and the server refusal explain the reason inside it, choices kept. */}
+          {optionsOpen && issue && (
+            <RunOptionsDialog
+              key={issue.iid}
+              issueIid={issue.iid}
+              issueKey={issue.issue_key}
+              issueTitle={issue.title}
+              facts={startFacts}
+              gate={(harness) => gateFor(harness) ?? { enabled: false, reason: "" }}
+              tokens={tokens}
+              onStart={(options, ui) => startRun(options, ui)}
+              onClose={() => setOptionsOpen(false)}
+            />
           )}
 
           <Card className="space-y-3">
@@ -501,6 +513,7 @@ export function IssueView() {
         />
       )}
     </div>
+    </StartPreviewProvider>
   );
 }
 
@@ -553,9 +566,11 @@ function RunHistoryRow({ run, projectWebUrl }: { run: RunSummaryItem; projectWeb
         </div>
       </div>
       <div className="flex items-center gap-2">
-        <Badge tone={runStatusTone(effectiveRunStatus(run), run.stop_kind, run.fail_origin)}>
-          {stopped ? "stopped" : isRejectedRun(run.status, run.fail_origin) ? "rejected" : ((run.status === "paused" && run.hold_reason === "codex_policy_hold") || run.recovery_wait_cause === "forge_unreachable" || run.recovery_wait_cause === "retained_recovery_exhausted" || run.recovery_wait_cause === "codex_idle_stall" || run.recovery_wait_cause === "retained_recovery_adoption_failed" || run.recovery_wait_cause === "retained_continuation_unwitnessed" || (run.status === "recovery_wait" && run.recovery_wait_cause === "anthropic_spend_limit")) ? parkLabel(run) : effectiveRunStatus(run).replace("_", " ")}
-        </Badge>
+        <span title={run.status === "recovery_wait" && run.recovery_wait_cause === "retained_recovery_adoption_failed" && run.recovery_wait_detail === "source_end_declined" ? sourceEndDeclinedCopy : undefined}>
+          <Badge tone={runStatusTone(effectiveRunStatus(run), run.stop_kind, run.fail_origin)}>
+            {stopped ? "stopped" : isRejectedRun(run.status, run.fail_origin) ? "rejected" : (historyShowsParkLabel(run) || run.recovery_wait_cause === "forge_unreachable" || run.recovery_wait_cause === "retained_recovery_exhausted" || run.recovery_wait_cause === "codex_idle_stall" || run.recovery_wait_cause === "retained_recovery_adoption_failed" || run.recovery_wait_cause === "retained_continuation_unwitnessed" || (run.status === "recovery_wait" && run.recovery_wait_cause === "anthropic_spend_limit")) ? parkLabel(run) : effectiveRunStatus(run).replace("_", " ")}
+          </Badge>
+        </span>
         {/* Every run here is the viewer's own (the endpoint is owner-scoped), so
             the run view is always reachable — no is_mine gate needed. */}
         <Link to={`/runs/${run.id}`} className="text-xs text-brand hover:text-brand-hover">

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/issuetracker"
 )
 
 // Calling every method keeps each one reachable for `deadcode -test`, since the
@@ -26,6 +27,7 @@ func TestBaseFakeMethodsNotStubbed(t *testing.T) {
 		{"GetIssue", func(b *BaseFake) error { _, err := b.GetIssue(ctx, 1, 2); return err }},
 		{"CreateIssue", func(b *BaseFake) error { _, err := b.CreateIssue(ctx, 1, "t", "d", nil); return err }},
 		{"UpdateIssueLabels", func(b *BaseFake) error { return b.UpdateIssueLabels(ctx, 1, 2, nil, nil) }},
+		{"MoveToColumn", func(b *BaseFake) error { return b.MoveToColumn(ctx, 1, 2, forge.ColumnMove{}) }},
 		{"UpdateIssueDescription", func(b *BaseFake) error { return b.UpdateIssueDescription(ctx, 1, 2, "d") }},
 		{"SetIssueState", func(b *BaseFake) error { return b.SetIssueState(ctx, 1, 2, forge.StateClosed) }},
 		{"ListIssueLabelEvents", func(b *BaseFake) error { _, err := b.ListIssueLabelEvents(ctx, 1, 2); return err }},
@@ -35,9 +37,10 @@ func TestBaseFakeMethodsNotStubbed(t *testing.T) {
 		{"ListProjects", func(b *BaseFake) error { _, err := b.ListProjects(ctx); return err }},
 		{"ListTags", func(b *BaseFake) error { _, err := b.ListTags(ctx); return err }},
 		{"ListStates", func(b *BaseFake) error { _, err := b.ListStates(ctx, "p"); return err }},
+		{"CheckStateField", func(b *BaseFake) error { return b.CheckStateField(ctx, issuetracker.ProjectRef{}) }},
 	}
-	if len(methods) != 15 {
-		t.Fatalf("expected 15 methods, got %d", len(methods))
+	if len(methods) != 17 {
+		t.Fatalf("expected 17 methods, got %d", len(methods))
 	}
 	b := &BaseFake{}
 	for _, m := range methods {

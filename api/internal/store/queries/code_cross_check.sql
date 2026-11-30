@@ -31,12 +31,14 @@ SELECT * FROM cross_checks WHERE checker_run_id = @child_id;
 
 -- name: CreateCodeCrossCheckChild :one
 -- Preserve the lead's frozen inference policy; declared requirements keep their repo-hint source.
+-- The five model_provider_* columns (PRD #4574 M2) are stamped from sqlc.narg parameters: all NULL is a vendor checker, all set is a provider-bound checker. createRunAtomic decides the lane under the shared secret-mutation lock (checkerLaneDecision) and verifyRunBinding asserts the inserted row equals the resolution, so an unstamped provider decision fails closed (errProviderBindingMismatch).
+-- Code stage only: the child runs on the lead's worker, so a provider-bound stamp additionally requires that worker to carry the Codex provider capabilities and codex_provider_checker_v1 (the SQL twin of workerSupportsProvider for kind cross_check); a vendor stamp (model_provider_id NULL) is unaffected.
 INSERT INTO runs (id, user_id, repo_id, kind, target_run_id, harness, priority,
  report_only, budget_wall_seconds, dispatched_at, auto_approve, issue_title,
- issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, worker_id)
+ issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, worker_id, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
 SELECT @child_id, lead.user_id, lead.repo_id, 'cross_check', lead.id, @child_harness::text, 2,
  true, @budget_wall_seconds::int, now(), true, lead.issue_title, lead.issue_description,
- COALESCE(repo.required_capabilities, '{}'), COALESCE(repo.required_capabilities, '{}'), lead.ignored_inferred_capabilities, 'cross_check', lead.worker_id
+ COALESCE(repo.required_capabilities, '{}'), COALESCE(repo.required_capabilities, '{}'), lead.ignored_inferred_capabilities, 'cross_check', lead.worker_id, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint
 FROM runs lead JOIN repos repo ON repo.id = lead.repo_id JOIN workers w ON w.id = lead.worker_id
 WHERE lead.id = @lead_run_id AND lead.user_id = @user_id AND lead.worker_id = @worker_id
  AND lead.claim_generation = @claim_generation AND lead.claim_released_at IS NULL
@@ -46,6 +48,10 @@ WHERE lead.id = @lead_run_id AND lead.user_id = @user_id AND lead.worker_id = @w
  AND 'cross_check_code_v1' = ANY(w.protocol_capabilities)
  AND 'cross_check_lane_v1' = ANY(w.protocol_capabilities)
  AND w.max_cross_check_slots > 0 AND NOT w.isolated_lane AND NOT w.maintenance_fenced
+ AND (sqlc.narg('model_provider_id')::uuid IS NULL OR
+      ('codex_provider_v1' = ANY(w.protocol_capabilities) AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+       AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
+       AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)))
  AND NOT lead.report_only AND lead.fix_verdict IS DISTINCT FROM 'not_code'
  AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = lead.id AND cc.stage = 'code')
 RETURNING *;
@@ -126,7 +132,7 @@ WITH expired AS (
  RETURNING cc.*
 ), cancelled AS (
  UPDATE runs child SET status = 'cancelled', status_since = now(), finished_at = now(), updated_at = now(),
- claim_released_at = now() FROM expired cc WHERE child.id = cc.checker_run_id
+ claim_released_at = now() FROM expired cc WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = child.id AND frt.state IN ('pending', 'claimed')) AND child.id = cc.checker_run_id
  AND child.status NOT IN ('completed','failed','cancelled')
 )
 SELECT * FROM expired;
@@ -200,7 +206,20 @@ ORDER BY cc.deadline_at LIMIT 100;
 
 -- name: GetCodeCrossCheckRepoInputsForUpdate :one
 -- Called only after locking and validating the current owned lead generation.
+-- FOR NO KEY UPDATE, not FOR UPDATE: it still conflicts with every UPDATE of repos, FOR SHARE
+-- and DELETE, which is all freezing the repo inputs needs, but it does not conflict with
+-- KEY SHARE. That compatibility is deliberate: the vault conversion holds the users row FOR
+-- UPDATE and then takes KEY SHARE on the owner's env-bearing repos (LockVaultEnvReposKeyShare,
+-- convertMaterial in internal/vault/conversion.go), while the child-run insert that follows
+-- this read needs KEY SHARE on the users row. FOR UPDATE here would close that cycle (40P01).
 SELECT repo.code_cross_check_guidance, repo.cross_check_repo_instructions_enabled
 FROM repos repo JOIN forge_connections c ON c.id = repo.connection_id
 WHERE repo.id = @repo_id AND c.user_id = @user_id
-FOR UPDATE OF repo;
+FOR NO KEY UPDATE OF repo;
+
+-- name: GetPlanCrossCheckRepoInstructionsConsent :one
+-- Plan-only consent to deliver the repo's root CLAUDE.md to the plan checker. Both flags are
+-- read from one repos row version in one statement; no row lock is taken.
+SELECT (repo.repo_claudemd_enabled AND repo.cross_check_repo_instructions_enabled)::boolean AS consent
+FROM repos repo JOIN forge_connections c ON c.id = repo.connection_id
+WHERE repo.id = @repo_id AND c.user_id = @user_id;

@@ -1,3 +1,4 @@
+import { EVAL_ARTIFACT_LIMIT, type EvalArtifact } from "./eval-trial.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -29,12 +30,30 @@ import type { CredentialFreeCaptureContext } from "./harness.js";
 import type { CommandSandboxMode } from "./config.js";
 import { validateCaptureGitRequest } from "./credential-free-capture.js";
 import { processGroupAlive } from "./tick-spawner.js";
+import { syncDirectory } from "./authority-lock.js";
+import { isIssuedManagedBareGroupTrust, type ManagedBareGroupTrust } from "./runner-group-trust.js";
 import { RUNNER_UID, WORKER_UID, killRunnerGroupOnly, killRunnerGroup, runnerCommand, runnerPath, runnerTmpdir, uidSplitActive } from "./runner-uid.js";
 import { unmarkedSpawnEnv, workerSpawnEnv } from "./worker-spawn-mark.js";
 import { PINNED_SUBTREE_SCRIPT, SCRATCH_DELETE_LIMITS, TREE_NAME_RE, censusScratchRoot, rmRunnerTeardownTree } from "./rmtree.js";
-import { absorbBareConfigValue, classifyScratchSettlement, isNeverRemovedScratchName, newPathSink, parseScratchCensus, postCensusOf, readProtectedStores, type ProtectedPathsRead, type Settlement } from "./pod-epoch-scratch.js";
+import { absorbBareConfigValue, canonicalRunnerAlias, classifyScratchSettlement, isNeverRemovedScratchName, newPathSink, parseScratchCensus, postCensusOf, protectedLeaves, readProtectedStores, type ProtectedPathsRead, type Settlement } from "./pod-epoch-scratch.js";
+import {
+  ENDED, activeRetention, classifyRunDataDirRecords, isRunUuid, judgeAuthoritySlot, judgeRetainedEvidence, judgeRunRefListing, unknownRetention, type MaintenanceInspection, type RunRetention,
+} from "./pod-epoch-run-retention.js";
+import type { AuthorityReadBound, SlotSnapshot } from "./completion-authority.js";
 import { classifyForgeError, withForgeRetry } from "./forge-retry.js";
 import { RunDiskLocks } from "./run-disk-locks.js";
+import {
+  INVENTORY_FULL_PROBE_MIN_MS,
+  INVENTORY_LAZY_CLEAR_MS,
+  INVENTORY_LOCK_ACQUIRE_MS,
+  INVENTORY_SECTION_BUDGET_MS,
+  InventoryExclusionRegistry,
+  InventorySourceExclusionRefusal,
+  SEED_CLEAR_BUDGET_MS,
+  detectNamespaceRestartBoundary,
+  withinDeadline,
+  type ExclusionEntry,
+} from "./inventory-exclusion.js";
 import {
   ATTEMPT_ID_RE,
   attemptClonePath,
@@ -50,6 +69,7 @@ import {
 import { GitIndexError, indexUnchanged, readBoundedIndex, readSmallRegularFile, statSignature, withClosingHandle, type BoundedIndex } from "./git-index.js";
 import { InvalidRecoveryClonePathError, recoveryProgress, recoverySource, sameRecoverySource, type RecoveryBlocker, type RecoveryProgress, type RecoverySource } from "./recovery-progress.js";
 import { parseSourceFence, serializeSourceFence, type CompletionSourceFence } from "./completion-source.js";
+import { freshJournalJson, freshJournalKey, freshJournalKeyBranch, parseFreshJournal, type FreshJournal } from "./fresh-journal.js";
 import {
   RestoreCompositeBlockedError, RestoreCompositeError, RestoreSeedError, attemptIdStartMs, holdingNamePrefix, isHoldingName, parseRestoreValue,
   restoreDigest, restoreEnvelopeJson, restoreJournalKey, restoreKeyBranch, restoreProtects, restoreRefProtection, restoreTombstoneJson, type RestoreBasis, type RestoreRefProtection, type RestoreStage,
@@ -67,7 +87,10 @@ import {
   gitleaksArgs,
   gitleaksReportWellFormed,
   gitleaksStdinArgs,
+  literalMatcher,
   parseGitleaksReport,
+  PROVIDER_KEY_RULE_ID,
+  RUN_ENV_RULE_ID,
   scanIsTrustworthy,
   stripAnsiSgr,
   type SecretFinding,
@@ -200,12 +223,18 @@ const CODE_SHA = codePattern(/^[a-f0-9]{40}(?![\s\S])/);
 const CODE_UUID = codePattern(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?![\s\S])/);
 const CODE_READER_KEY = codePattern(/^cross-check-[A-Za-z0-9_-]{1,128}-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?![\s\S])/);
 const CODE_MAX_READERS = 128;
-type LocalMetadataDirectory = "uzi-owed" | "uzi-code-snapshots";
+type LocalMetadataDirectory = "uzi-owed" | "uzi-code-snapshots" | "info/uzi-refusals";
 interface RecoveryPhysicalWarningScope {
   emitted: boolean;
 }
 const codeGeneration = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
 const codeTerminal = (value: string): boolean => ["completed", "failed", "cancelled"].includes(value);
+
+/** Outcome of {@link GitCache.terminalDefaultBranch}: a positively read branch, a proven absence, or an unknowable state. */
+export type TerminalDefaultBranch =
+  | { kind: "resolved"; name: string }
+  | { kind: "absent" }
+  | { kind: "unknown"; detail: string };
 
 export interface CodeSnapshotReaderProof {
   childId: string;
@@ -442,6 +471,46 @@ export class RecoveryBudgetExhaustedError extends Error {
   constructor() { super("recovery budget exhausted"); }
 }
 
+/** The owner record's bare storage identity (device or inode) differs while its path, branch, key and run
+ *  match. Thrown only by readRecoveryOwner under exactly that condition; every other binding change keeps the
+ *  generic "recovery owner binding changed". The message deliberately avoids the substrings the runner maps
+ *  on (clock, budget, blocked). `recorded`/`current` are non-secret device/inode strings. */
+export class RecoveryOwnerBareIdentityError extends Error {
+  constructor(readonly recorded: { dev: string; ino: string }, readonly current: { dev: string; ino: string },
+    readonly record: RecoveryOwnerRecord) {
+    super("recovery owner binding changed: bare storage identity");
+    this.name = "RecoveryOwnerBareIdentityError";
+  }
+}
+
+/** issue #4627: the only form of the bare-identity error that authorizes the runner's owner hold. Constructed at
+ *  exactly one site, the read-only probe in reserveRecoveryIteration, after every probe fence passed and before
+ *  anything was written. A RecoveryOwnerBareIdentityError raised by any other owner read (the ordinary read, a
+ *  write's readback) stays the base class and keeps today's preservation_failed path. Same message as the base. */
+export class RecoveryOwnerBareIdentityHoldError extends RecoveryOwnerBareIdentityError {
+  constructor(probed: RecoveryOwnerBareIdentityError) {
+    super(probed.recorded, probed.current, probed.record);
+    this.name = "RecoveryOwnerBareIdentityHoldError";
+  }
+}
+
+/** Typed only when both identities parse as `[path, dev, ino]` string triples with the same path and a
+ *  differing device or inode. Anything else (path change, unparsable value) answers undefined. */
+function bareIdentityDifference(recorded: string, current: string):
+  { recorded: { dev: string; ino: string }; current: { dev: string; ino: string } } | undefined {
+  const parse = (raw: string): [string, string, string] | undefined => {
+    try {
+      const v: unknown = JSON.parse(raw);
+      return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === "string")
+        ? [v[0] as string, v[1] as string, v[2] as string] : undefined;
+    } catch { return undefined; }
+  };
+  const a = parse(recorded);
+  const b = parse(current);
+  if (!a || !b || a[0] !== b[0] || (a[1] === b[1] && a[2] === b[2])) return undefined;
+  return { recorded: { dev: a[1], ino: a[2] }, current: { dev: b[1], ino: b[2] } };
+}
+
 export class ScratchPublicationError extends Error {
   readonly code = "scratch_publication_refused";
   readonly kind: ScratchPublicationKind;
@@ -515,34 +584,74 @@ export function annotateRetainedSuccessorError<T>(error: T, reason: string): T {
  *  or `agent/issue-404` decide the verdict. A failure without retained stderr is permanent. */
 export function classifyGitStderr(error: unknown): "transient" | "permanent" {
   const retained = error instanceof Error ? retainedGitDiagnostics.get(error) : undefined;
-  const stderr = retained?.stderr.trim();
-  return stderr ? classifyGitStderrText(stderr) : "permanent";
+  const raw = retained?.stderr ?? "";
+  // The #4716 shape check reads the untrimmed text so a malformed first banner line is never
+  // erased; the legacy rule keeps reading the trimmed text exactly as before.
+  return classifyPushStderr(raw, raw.trim());
 }
 
-const BARE_REMOTE_REJECTED_FAILED = /^\s*!\s+\[remote rejected\]\s+\S+\s+->\s+\S+\s+\(failed\)\s*$/;
+const BARE_REMOTE_REJECTED_RETRYABLE = /^\s*!\s+\[remote rejected\]\s+\S+\s+->\s+\S+\s+\((?:failed|missing necessary objects)\)\s*$/;
 const PUSH_FRAMING_LINES: RegExp[] = [
   /^To \S+\s*$/,
-  BARE_REMOTE_REJECTED_FAILED,
+  BARE_REMOTE_REJECTED_RETRYABLE,
   /^error: failed to push some refs to '[^']*'\s*$/,
   /^remote:\s*$/,
   /^\s*$/,
 ];
 
 /**
- * Classify push stderr text (#3929, ADR-0284 amendment). GitHub was observed refusing a push with a
+ * Classify push stderr text (#3929, #4438, ADR-0284 amendment). GitHub was observed refusing a push with a
  * bare ` ! [remote rejected] <sha> -> <branch> (failed)` and no stated reason (cause undocumented and
- * unproven); the permanent `remote rejected` pattern would fail that fast. By decision, that shape is
- * transient only when at least one bare `(failed)` status line is present and every line is a whole git
- * framing line (`To <url>`, the bare status line, `error: failed to push some refs`, empty `remote:`).
+ * unproven), and later with `(missing necessary objects)` (#4438, cause also unproven); the permanent
+ * `remote rejected` pattern would fail those fast. By decision, retrying them is a policy exception: the
+ * shape is transient only when at least one bare `(failed)` or `(missing necessary objects)` status line
+ * is present and every line is a whole git framing line (`To <url>`, the bare status line,
+ * `error: failed to push some refs`, empty `remote:`).
  * Any other line, a `remote:` diagnostic included, may state a reason and keeps today's classification.
  * Framing lines carry the branch and URL, so they are matched whole (`agent/issue-404` must not decide);
  * nothing inside any other line is masked.
+ * A third, separate exception (#4716) accepts GitHub's `(Internal Server Error)` refusal only together
+ * with its complete `remote:` banner; see {@link isGitHubIseRefusal}.
  */
 export function classifyGitStderrText(stderr: string): "transient" | "permanent" {
-  if (!stderr.trim()) return "permanent";
+  return classifyPushStderr(stderr, stderr);
+}
+
+// #4716: GitHub's server-error refusal, observed as a three-line `remote:` banner plus one
+// `(Internal Server Error)` ref-status line. Each line is matched whole and case-sensitively,
+// with only trailing spaces or tabs (git's sideband padding) allowed.
+const ISE_STATUS = /^\s*!\s+\[remote rejected\]\s+\S+\s+->\s+\S+\s+\(Internal Server Error\)[ \t]*$/;
+const ISE_BANNER: RegExp[] = [
+  /^remote: Internal Server Error[ \t]*$/,
+  /^remote: Request ID [0-9A-F]+(?::[0-9A-F]+)+[ \t]*$/,
+  /^remote: Time \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z[ \t]*$/,
+];
+const ISE_BASE_FRAMING = PUSH_FRAMING_LINES.filter((re) => re !== BARE_REMOTE_REJECTED_RETRYABLE);
+
+/**
+ * True only for the exact GitHub-observed server-error shape (#4716, ADR-0284 amendment): exactly one
+ * `! [remote rejected] <src> -> <dst> (Internal Server Error)` line, each of the three banner lines
+ * (`remote: Internal Server Error`, `remote: Request ID <HEX>(:<HEX>)+`, `remote: Time
+ * YYYY-MM-DDTHH:MM:SSZ`) exactly once, and otherwise only the ref-status-free framing lines. Any other
+ * line, a second ref-status line of any kind or a repeated or missing banner line keeps today's
+ * classification. The banner never widens the `(failed)` / `(missing necessary objects)` rule.
+ */
+function isGitHubIseRefusal(raw: string): boolean {
+  const lines = raw.split(/\r?\n|\r/);
+  const count = (re: RegExp) => lines.filter((l) => re.test(l)).length;
+  if (count(ISE_STATUS) !== 1 || ISE_BANNER.some((re) => count(re) !== 1)) return false;
+  return lines.every((l) => ISE_STATUS.test(l) || ISE_BANNER.some((re) => re.test(l)) || ISE_BASE_FRAMING.some((re) => re.test(l)));
+}
+
+/** `raw` feeds only the #4716 shape check; `legacy` is exactly the input the pre-#4716 rule read. */
+function classifyPushStderr(raw: string, legacy: string): "transient" | "permanent" {
+  if (!legacy.trim()) return "permanent";
+  if (isGitHubIseRefusal(raw)) return "transient";
+  const stderr = legacy;
   const lines = stderr.split(/\r?\n|\r/);
   // Every other line, any other `remote rejected` reason or a `[rejected]` line included, is not framing.
-  if (lines.some((l) => BARE_REMOTE_REJECTED_FAILED.test(l)) && lines.every((l) => PUSH_FRAMING_LINES.some((re) => re.test(l)))) {
+  // Both retryable reasons (`failed`, `missing necessary objects`) are a policy exception (#3929, #4438).
+  if (lines.some((l) => BARE_REMOTE_REJECTED_RETRYABLE.test(l)) && lines.every((l) => PUSH_FRAMING_LINES.some((re) => re.test(l)))) {
     return "transient";
   }
   return classifyForgeError(new Error(stderr));
@@ -743,6 +852,11 @@ interface CheckpointPackOptions {
   /** issue #2753: false on non-GitHub forges: the chain skips GATE 3 and takes realTip's own tree
    *  instead of swapping in P's `.github/workflows` subtree. Absent/true: today's GitHub behaviour. */
   chainWorkflowSwap?: boolean;
+  /** The server-confirmed checkpoint ref tip, as the unpinned path's source of the BLOB-ONLY
+   *  confirmed omission (see {@link CheckpointRange.confirmedBlobSha}). Separate from
+   *  `markerTrustedTip`, which is the park-marker trust contract. Ignored when a pinned range is
+   *  supplied: then only `pinned.confirmedBlobSha` counts. */
+  confirmedBlobTip?: string;
 }
 
 /** Copy only the identity fields before any await, including waiting for B. */
@@ -955,8 +1069,52 @@ export interface InventoryContentProofBounds {
   maxContentBytes?: number;
   /** Epoch ms the caller's operation ends; the proof's total budget is clipped to it. A passed deadline is unreadable. */
   deadlineAt?: number;
+  /** Polled before every git call: true makes the call unreadable, so an abandoned inventory section starts no new git. */
+  stopped?: () => boolean;
 }
 export const INVENTORY_CONTENT_PROOF_BOUNDS = { maxEntries: 50_000, maxBytes: 8 * 1024 * 1024, maxContentBytes: 256 * 1024 * 1024 } as const;
+
+/** issue #4632: what the registered observe-only probe is asked about one clone key. */
+export interface InventoryExclusionProbeRequest {
+  bare: string;
+  cloneKey: string;
+  canonicalPath: string;
+  targetPaths: string[];
+  deadlineAt: number;
+  protectedMarkers?: string[];
+}
+/** The runner registers this; without one every clear is `not_clear` (fail closed). */
+export type InventoryExclusionProbe = (req: InventoryExclusionProbeRequest) => Promise<"clear" | "not_clear">;
+export type InventoryStageResult<R> = { ok: true; value: R } | { ok: false; why: "stopped" | "deadline" };
+/** What the body of {@link GitCache.withInventorySourceLock} sees. Callbacks arriving after `stopped()` never change the verdict. */
+export interface InventorySection {
+  readonly deadlineAt: number;
+  /** True once the deadline passed, the caller aborted or the section ended. Poll it before every git call. */
+  stopped(): boolean;
+  /** Call before the first git process of the section may start. Keeps the entry until a full clear. */
+  markGitStarted(): void;
+  /** Runs `fn` as tracked work: refused once stopped, abandoned (but still tracked until it settles) at the deadline. */
+  stage<R>(fn: () => Promise<R>): Promise<InventoryStageResult<R>>;
+  /** Reports whether the after-scan found the clone quiescent; only a true value lets step 7 clear. */
+  afterScanQuiescent(v: boolean): void;
+  noteAbort(): void;
+}
+export type InventoryKeptReason = "full_probe_skipped" | "full_probe_not_clear" | "full_probe_deferred_restore" | "unsettled";
+export type InventorySourceLockResult<T> =
+  /** `heldMs` (time B was held, from acquisition to just before returning) is absent when B was never acquired. */
+  | { kind: "refused"; check: "source_lock_unavailable" | "source_settlement_unproven"; detail: string; heldMs?: number }
+  /** `aborted`: an abort (caller signal, ambient scope or `live` going false) was observed after the section started. */
+  | { kind: "ran"; value: T | undefined; timedOut: boolean; aborted: boolean; entryKept: boolean; keptReason?: InventoryKeptReason; heldMs: number };
+export interface InventorySourceLockOptions {
+  clonePath: string;
+  branch: string;
+  isLive: (p: string) => boolean;
+  deadlineMs?: number;
+  signal?: AbortSignal;
+  /** Checked before every stage starts; false latches the section as aborted. */
+  live?: () => boolean;
+  log?: Logger;
+}
 /** Used by the PREDECESSOR path only; the ordinary terminal FINAL keeps `worktreeStatus`.
  *  Total wall budget for the WHOLE content proof (or the whole residue listing), shared by all of its git calls:
  *  each call's timeout is the time left in it, and an exhausted budget is unreadable. */
@@ -976,7 +1134,7 @@ function splitNulRecords(buf: Buffer): Buffer[] | undefined {
 }
 /** Wall-clock ceiling on the preserved_patch scan (the patch is already byte-capped by
  *  REVIEW_DIFF_MAX_BYTES, so gitleaks stdin finishes in well under a second in practice). */
-const PATCH_SCAN_TIMEOUT_MS = 2 * 60_000;
+export const PATCH_SCAN_TIMEOUT_MS = 2 * 60_000;
 
 export type BoundaryProcessSpawner = (request: BoundaryProcessRequest) => Promise<BoundaryProcessHandle>;
 
@@ -1018,6 +1176,16 @@ export interface CheckpointRange {
   scanFloorShas?: string[];
   /** Captured server-named origin tracking commit; only its reachable blobs may be omitted. */
   defaultBlobSha?: string;
+  /** Captured server-confirmed checkpoint tip. A BLOB-ONLY omission authority: blobs reachable from
+   *  it may be left out of the selective pack, but it is never a commit/tree exclusion, a scan floor
+   *  or a pack floor. Used only when it is an ancestor of the packed candidate; part of the
+   *  immutable replay set. When it is an ancestor of the raw tip it is also a scan floor through
+   *  `confirmedTip` (see `scanFloorShas`); otherwise (e.g. a chain/overlay candidate that descends
+   *  from it while the raw tip does not) it is not. Either way,
+   *  omitting blobs cannot publish unscanned content: omission only removes objects from the
+   *  pack and the scan range is unchanged. terminal-range.ts
+   *  intentionally does not persist this field: no terminal producer sets it. */
+  confirmedBlobSha?: string;
   /** issue #3242: TRANSPORT-only pack exclusions, replacing `^excludeSha` in the pack (never the
    *  scan, never the floor validation). Set only for a zero range (`tipSha === excludeSha`) with no
    *  origin branch: the pack would otherwise be empty, and the broker cannot prove it will fetch the
@@ -1046,6 +1214,17 @@ export interface GitCacheOptions {
   recoveryDecodedLimitBytes?: number;
   /** Physical terminal custody, rooted at the configured outbox by the caller. */
   terminalRecordProtection?: (runId: string) => Promise<boolean>;
+  /** Result of the once-per-process runner-group probe (runner-group-trust.ts). Absent means the
+   *  group-writable managed bare allowance is off. */
+  managedBareGroupTrust?: ManagedBareGroupTrust;
+  /** Test-only seam (issue #4486): replaces the getfacl launch of the group-writable managed bare proof. It receives
+   *  the exact path list of each chunk (the ancestor paths first); a throw is an observed ACL. Production never passes it. */
+  managedBareAclObserve?: (paths: string[]) => Promise<void>;
+  /** Test-only seam (issue #4486): the getfacl executable, so a real launch of an absent binary is testable. The
+   *  audited launch shape admits this path only when it was configured. Production never passes it. */
+  managedBareGetfaclBin?: string;
+  /** Test-only seam (issue #4486): replaces `fs.statfs` of the group-writable managed bare proof. Production never passes it. */
+  managedBareStatfs?: (target: string) => Promise<{ type: number | bigint }>;
   /** The gitleaks executable. Default `"gitleaks"` (PATH outside a boundary scope, the image's
    *  absolute `/usr/local/bin/gitleaks` inside one via resolveBoundaryExecutable). A test injects an
    *  absolute path to a shim. */
@@ -1053,6 +1232,9 @@ export interface GitCacheOptions {
   /** Test-only override of {@link MAX_OWED_CANDIDATES_PER_RUN} so the cap boundary is cheap to
    *  exercise. Production never passes it. */
   maxOwedCandidates?: number;
+  /** Test-only process identity for refusal admissions; defaults to {@link WORKER_PROCESS_NONCE}, so a
+   *  second cache with another value stands in for a different worker process. */
+  processNonce?: string;
   /** issue #2733 — test-only overrides of {@link CHECKPOINT_CHAIN_MAX_WRAPPERS} /
    *  {@link CHECKPOINT_CHAIN_MAX_DIFF_BYTES} so the bound-exhaustion refusals are cheap to exercise.
    *  Production never passes it. */
@@ -1061,7 +1243,8 @@ export interface GitCacheOptions {
    *  Production never passes it, so the real provisioner runs and fails closed off Linux. */
   scratchProvisioner?: (clonePath: string) => Promise<void>;
   /** issue #1783 M2 — test-only seam for the runner-uid deletions (operator discard's, and M3's
-   *  canonical-path free). `split` overrides {@link uidSplitActive} for these deletions alone; `run`
+   *  canonical-path free). `split` overrides {@link uidSplitActive} for these deletions alone, and also selects the
+   *  retire-binding keep-vs-remove posture of retireRunnerClone (issue #4263); `run`
    *  executes the ALREADY runner-wrapped delete argv in place of the real spawn. Production never
    *  passes it. The rest drive the REAL spawn/timeout/close-wait path of runRunnerUidDelete
    *  (and so must not be combined with `run`): `spawn` stands in for the detached spawn of the
@@ -1077,6 +1260,8 @@ export interface GitCacheOptions {
     closeWaitMs?: number;
     lstat?: (p: string) => Promise<Stats>;
   };
+  /** Test-only: the clock and timers of cleanupArchivedRecoveryPin (issue #4091). Production never passes it. */
+  archivedPinClockForTest?: { now(): number; schedule(fn: () => void, ms: number): () => void };
   /** issue #1783 M3 — test-only fs seam for the canonical-path free (freeCanonicalClonePath):
    *  `lstat` replaces the validation lstat of the repo dir and the canonical path, `rename` the
    *  quarantine rename, `residueUuid` the residue name's uuid. Production never passes it. */
@@ -1085,6 +1270,18 @@ export interface GitCacheOptions {
     rename?: (from: string, to: string) => Promise<void>;
     residueUuid?: () => string;
   };
+  /** issue #4263 — test-only step hook of the retirement-scratch binding lifecycle in retireRunnerClone. It is awaited at
+   *  each named step ({@link RetireBindingStep}); an error it throws takes that step's own failure path (a failure before
+   *  the clone is moved fails the retire closed, a failure in a metadata step after it leaves the binding where it was),
+   *  and a throw from a step with no failure path simulates a crash at that point. Production never passes it. */
+  retireBindingStep?: (step: RetireBindingStep) => void | Promise<void>;
+  /** issue #4263 — test-only: LOWER (never raise) the foreign-bare scan limits of compactAttemptLedger, and replace its clock
+   *  (milliseconds) so a deadline can be exercised. A value above the production limit is ignored. Production never passes it. */
+  compactForeignScanForTest?: { maxBares?: number; maxConfigBytes?: number; maxRecords?: number; deadlineMs?: number; now?: () => number };
+  /** issue #4416 — test-only: the clock of the object scan (scanObjectsGrouped, and through it the path pass), and an optional
+   *  hook called as the scan reaches each stage (`path_stream`: each chunk the path pass reads), immediately before that stage's deadline check, so a test can move the
+   *  clock at an exact point instead of racing the real one. Production never passes it. */
+  objectScanClockForTest?: { now: () => number; atStage?: (stage: "before_path_pass" | "path_pass" | "path_stream" | "object_pass") => void };
   /** issue #3239 — test-only seams inside {@link GitCache.commitWipMarker}, in firing order:
    *  `afterOmissionCheck` after the omission scan and before staging (to race a file past the
    *  cap); `afterCommit` right after the commit call returns and BEFORE the backstop reads the
@@ -1171,6 +1368,14 @@ interface WipMarkerOptions {
 const CHECKPOINT_SCAN_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 /** Most distinct blob oids (old + new side) the scanned commits may touch. */
 const CHECKPOINT_SCAN_MAX_OBJECTS = 100_000;
+/** Most paths (one per name emitted by the commit-diff path pass of scanObjectsGrouped, tree entries included). */
+const CHECKPOINT_SCAN_MAX_PATHS = 1_000_000;
+/** Most path bytes the commit-diff path pass reads (streamed, never buffered whole). */
+const CHECKPOINT_SCAN_MAX_PATH_BYTES = 256 * 1024 * 1024;
+/** Longest single path the path pass accepts; a longer token is garbled framing, not a path. */
+const CHECKPOINT_SCAN_MAX_PATH_TOKEN_BYTES = 1024 * 1024;
+/** The only file name a path-pass finding carries: the path itself may be the secret. */
+const PATH_WITHHELD = "[path withheld]";
 /** Most merge commits whose own contribution is scanned separately (see scanMergeContribution). */
 const CHECKPOINT_SCAN_MAX_MERGES = 32;
 /** A gitleaks run that lasted to within this margin of the scan deadline is classed `deadline`. */
@@ -1186,7 +1391,11 @@ export type CheckpointScanUntrustedReason =
   | "deadline"
   | "too_many_merges"
   | "merge_diff_too_large"
-  | "scan_untrusted";
+  | "scan_untrusted"
+  /** The exact-key scan ({@link GitCache.scanObjectsForLiterals}) could not prove the range free of the run's provider key. */
+  | "provider_key_scan_untrusted"
+  /** The exact-value scan of the run's secret variables ({@link GitCache.scanObjectsForRunEnv}) could not prove the range free of them. */
+  | "variable_scan_untrusted";
 
 /** issue #1597 M2: the result of {@link GitCache.secretScanCheckpointRange}. */
 export interface CheckpointScanResult {
@@ -1242,6 +1451,15 @@ const RUNNER_CLONE_BUSY_MARKERS = [
 // while staying an order of magnitude under runGit's 64 MiB maxBuffer.
 const REVIEW_DIFF_MAX_BYTES = 512 * 1024;
 
+/** `diff` capped at REVIEW_DIFF_MAX_BYTES with a truncation marker, cut on a byte boundary (a cut through a
+ *  multi-byte rune yields at most one U+FFFD). Text within the cap is returned as is. */
+export function capReviewDiff(diff: string): string {
+  const buf = Buffer.from(diff, "utf8");
+  if (buf.byteLength <= REVIEW_DIFF_MAX_BYTES) return diff;
+  const marker = `\n… diff truncated at ${REVIEW_DIFF_MAX_BYTES} bytes (${buf.byteLength} total) …\n`;
+  return buf.subarray(0, REVIEW_DIFF_MAX_BYTES).toString("utf8") + marker;
+}
+
 // PRD #1296 M3 (D4/D5) — durable-recovery bundle limits.
 // The maximum COMPLETE bundle byte size the worker will produce before it declares the
 // source un-archivable within limits (needs_action) rather than emitting an oversized
@@ -1256,6 +1474,14 @@ export const RECOVERY_CHUNK_BYTES = 1024 * 1024;
 // checks out on `git clone recovered.bundle`, and that can never collide with a real run
 // branch or a stale bare mirror ref (it is created and deleted under the bare lock).
 export const RECOVERY_BUNDLE_REF = "refs/heads/recovered-source";
+// Node script (run as `node -e SCRIPT <path>`) that prints the sha256 hex of a file, streaming it so a large
+// `.git/index` is never held in memory whole. Prints "absent" for ENOENT and "error" for any other failure; it
+// writes only once, never writes to stderr and never throws.
+export const TERMINAL_INDEX_HASH_SCRIPT =
+  `const fs=require("fs"),c=require("crypto");let done=false;const out=(s)=>{if(!done){done=true;process.stdout.write(s)}};` +
+  `try{const h=c.createHash("sha256");const s=fs.createReadStream(process.argv[1]);` +
+  `s.on("data",(d)=>h.update(d));s.on("end",()=>out(h.digest("hex")));` +
+  `s.on("error",(e)=>out(e&&e.code==="ENOENT"?"absent":"error"))}catch(e){out(e&&e.code==="ENOENT"?"absent":"error")}`;
 
 /** Inspect at most 16 KiB of retained bytes; never load the pack to parse its header. */
 export async function readRecoveryBundleHeader(bundlePath: string, sourceSha: string): Promise<{
@@ -1775,11 +2001,11 @@ class AuthorityRefusedError extends Error {
 
 /** The retained journal does not carry the exact fence an install or retirement expected. */
 class CompletionSourceFenceError extends Error {
-  constructor(message: string) { super(message); this.name = "CompletionSourceFenceError"; }
+  constructor(message: string, readonly kind?: "fence_conflict") { super(message); this.name = "CompletionSourceFenceError"; }
 }
 
 /** issue #3645: true for the refusal a non-certified retirement raises on a fenced journal. The class stays private. */
-export function isCompletionSourceFenceError(e: unknown): boolean {
+export function isCompletionSourceFenceError(e: unknown): e is CompletionSourceFenceError {
   return e instanceof CompletionSourceFenceError;
 }
 
@@ -2080,7 +2306,14 @@ function attemptLedgerKey(branch: string): string {
 }
 
 /** One attempt ledger state (see {@link attemptLedgerKey}). */
-export type AttemptLedgerState = "live" | "abandoned" | "retired" | "reclaimed";
+export type AttemptLedgerState = "live" | "abandoned" | "retired" | "reclaimed" | "fresh_pending" | "fresh_unbound";
+
+/** issue #4628: a fresh-resume destination attempt that is not (yet) bound to the run's recovery journal. `fresh_pending` is
+ *  written before the seed (L1); `fresh_unbound` marks a seed that did not reach its receipt commit. Neither is ever adopted by an
+ *  ordinary claim; both are kept until the guarded discard (see ledger-reader-table.ts for every parser caller's disposition). */
+export function isFreshLedgerState(state: AttemptLedgerState | "none" | undefined): state is "fresh_pending" | "fresh_unbound" {
+  return state === "fresh_pending" || state === "fresh_unbound";
+}
 
 /** One attempt ledger value. */
 export interface AttemptLedgerEntry {
@@ -2089,6 +2322,19 @@ export interface AttemptLedgerEntry {
   clonePath: string;
   state: AttemptLedgerState;
 }
+
+/** issue #4007 M3: {@link GitCache.readTerminalAttribution}'s result. */
+export type TerminalAttribution =
+  | { kind: "verified";
+      attempts: Array<{ attemptId: string; clonePath: string; branch: string; state: AttemptLedgerState }>;
+      journal: Array<{ branch: string; clonePath: string; attemptId?: string }>;
+      stoppedMarkers: Array<{ branch: string; clonePath: string }>;
+      protected: Array<{ branch: string; key: string; clonePaths: string[] }>;
+      owedRoots: string[] }
+  | { kind: "unknown"; cause: string };
+
+/** issue #4007 M3: why {@link GitCache.readTerminalCloneLocalRefs} refused. */
+export type TerminalLocalRefReason = "stash" | "linked_worktree" | "not_ancestor" | "stderr" | "cap" | "unreadable";
 
 // ---- issue #3638: the cooperative memory-park record (strict v1 parser) ---------------------------------------
 
@@ -2440,6 +2686,92 @@ export interface IndependentSeedInput {
   deadlineMs?: number;
 }
 
+/** issue #4628: the artifact a fresh resume seeds from. `ref` is the bare ref that must resolve to `sha` (the fetched capture ref,
+ *  or the broker-owned checkpoint ref); `sha` is the server-named evidence sha. */
+export interface FreshSeedArtifact {
+  kind: "capture" | "checkpoint_ref";
+  artifactRef: string;
+  artifactSha: string;
+}
+
+/** issue #4628: a git config write met an existing `config.lock`. It is never removed and never retried: whoever holds it (a live
+ *  git, or a crash that left it stale) owns it, and the fresh resume stops nonterminally. */
+export class FreshConfigLockedError extends Error {
+  constructor(options?: ErrorOptions) { super("bare config.lock exists; not removed, not retried", options); this.name = "FreshConfigLockedError"; }
+}
+
+/** issue #4628: a fresh seed refusal before or during L2. `step` names where it stopped. */
+export class FreshSeedError extends Error {
+  constructor(readonly reason: string, readonly step: string, cause?: unknown) {
+    super(`fresh resume seed refused (${reason}) at ${step}`, cause === undefined ? undefined : { cause });
+    this.name = "FreshSeedError";
+  }
+}
+
+/** issue #4628: everything {@link GitCache.seedFreshAttempt} needs. The callbacks run under the bare lock. */
+export interface FreshSeedInput {
+  barePath: string;
+  branch: string;
+  key: string;
+  runId: string;
+  /** The destination attempt A, minted by the caller from the claim generation (never a `gx` id). */
+  attemptId: string;
+  /** The transfer id. */
+  frid: string;
+  /** G', the claim generation the transfer was claimed at; it must be the one A's id carries. */
+  generation: number;
+  artifact: FreshSeedArtifact;
+  selfContained?: boolean;
+  isLive(clonePath: string): boolean;
+  /** The seed-time sweep over the key's non-live paths (the same sweep an attempt seed runs). */
+  beforeSeed(nonLivePaths: string[], canonicalPath: string): Promise<void>;
+  onSeeded?(clonePath: string): void;
+  signal?: AbortSignal;
+  /** Bounds the whole seed, queued lock waits included. */
+  deadlineMs?: number;
+}
+
+/** issue #4628: the inputs of {@link GitCache.commitFreshReceipt}. */
+export interface FreshCommitInput {
+  barePath: string;
+  branch: string;
+  runId: string;
+  clonePath: string;
+  attemptId: string;
+  frid: string;
+  generation: number;
+  sha: string;
+  /** The `wip(park)` marker a seed peeled with `reset --soft`, journaled as lineage like markRecoveryCapture does. */
+  peeledMarker?: string;
+}
+
+/**
+ * issue #4628: why the bare already holds local state for `branch` that a fresh resume must not seed on top of, as stable tokens
+ * (empty means none). Pure over one `config --null --list` output. A non-empty (not cleared) recovery journal, attempt-ledger
+ * entry, restore entry or fresh journal on the branch counts; so does any attempt-ledger entry of `runId` on another branch, a
+ * stopped marker of `runId` and a retained descriptor of `runId`. A cleared (empty) value is no state.
+ */
+export function freshLocalState(entries: readonly string[], branch: string, runId: string): string[] {
+  const out = new Set<string>();
+  for (const item of entries) {
+    if (!item) continue;
+    const nl = item.indexOf("\n");
+    const key = nl < 0 ? item : item.slice(0, nl);
+    const value = nl < 0 ? "" : item.slice(nl + 1);
+    if (!key.startsWith("uzi-")) continue;
+    const valueless = nl < 0;
+    if (!valueless && value === "") continue;
+    if (key === recoveryCaptureKey(branch)) out.add("recovery_journal");
+    else if (key === attemptLedgerKey(branch)) out.add("attempt_ledger");
+    else if (freshJournalKeyBranch(key) === branch) out.add("fresh_journal");
+    else if (restoreKeyBranch(key) === branch) out.add("restore_entry");
+    else if (/^uzi-attempts\..+\.entry$/.test(key) && parseAttemptLedgerEntry(value)?.runId === runId) out.add("attempt_ledger_other_branch");
+    else if (key === stoppedMarkerKey(runId)) out.add("stopped_marker");
+    else if (key === `uzi-retained.${runId}.journal`) out.add("retained_descriptor");
+  }
+  return [...out].sort();
+}
+
 /** issue #3644: a restore composite's predecessor, as the inventory readers report it. Its path is never read. */
 export interface RetainedPredecessor { clonePath: string; branch: string; runId: string; attemptId: string; generation: number }
 
@@ -2472,7 +2804,8 @@ export function parseAttemptLedgerEntry(value: string): AttemptLedgerEntry | und
   const o = parsed as Record<string, unknown>;
   if (typeof o.attemptId !== "string" || !ATTEMPT_ID_RE.test(o.attemptId)) return undefined;
   if (typeof o.runId !== "string" || typeof o.clonePath !== "string") return undefined;
-  if (o.state !== "live" && o.state !== "abandoned" && o.state !== "retired" && o.state !== "reclaimed") return undefined;
+  if (o.state !== "live" && o.state !== "abandoned" && o.state !== "retired" && o.state !== "reclaimed" &&
+      o.state !== "fresh_pending" && o.state !== "fresh_unbound") return undefined;
   return { attemptId: o.attemptId, runId: o.runId, clonePath: o.clonePath, state: o.state };
 }
 
@@ -2485,6 +2818,353 @@ function attemptLedgerValue(entry: AttemptLedgerEntry): string {
     state: entry.state,
   });
 }
+
+// ─── issue #4263 — retirement-scratch bindings ─────────────────────────────────────────────
+//
+// Each `<runnerRoot>/.retire-<uuid>/` retirement scratch parent is bound durably in the bare
+// config key `uzi-retire-scratch.<uuid>.binding`, so its parent is kept and identifiable (C-prime: no retire
+// writes `settled`; the verified pass deletes no bound parent and only clears the binding of a gone one). The value
+// is canonical JSON (field order below, no whitespace, no device number); a reader accepts ONLY a value
+// that re-serializes to itself. The key prefix is not an attribution prefix and not a protected-record
+// family. Existing readers: the attribution readers ignore the prefix, except the #4420 run-leaf classifier
+// (`scanRunBareConfig`), whose catch-all keeps a run's TMPDIR leaf while any binding value names the run (fail
+// closed; a split-pod non-completion binding stays `intent`, so that leaf is kept with it); `collectEpochScratchProtectedPaths` absorbs absolute
+// paths from the JSON value into its protected set and returns `unknown` on a valueless `uzi-*` key (both fail closed);
+// binding entries count toward existing readers' config-entry caps (the ACK reader's is 1024). See
+// test/retire-binding-old-readers.test.ts.
+
+/** Most binding keys one bare may carry, counting every entry under the `uzi-retire-scratch.` prefix (valid or not);
+ *  a bare over the cap reads as `unknown`, never as a truncated list. */
+export const RETIRE_BINDING_MAX_PER_BARE = 64;
+/** Issue #4263: the finite bounds of the foreign-bare scan compactAttemptLedger runs (see GitCache.scanForeignAttemptIds). A test
+ *  may only LOWER them ({@link GitCacheOptions.compactForeignScanForTest}). */
+const COMPACT_FOREIGN_SCAN_LIMITS = { maxBares: 1024, maxConfigBytes: 16 * 1024 * 1024, maxRecords: 131_072, deadlineMs: 5000 } as const;
+type CompactForeignSkipReason = "bare_cap" | "bytes_cap" | "records_cap" | "deadline" | "unreadable" | "binding_unknown" |
+  "binding_undecodable" | "ledger_unidentified";
+
+const RETIRE_BINDING_PREFIX = "uzi-retire-scratch.";
+const RETIRE_BINDING_KEY_RE = /^uzi-retire-scratch\.([0-9a-f-]{36})\.binding$/;
+const RETIRE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const RETIRE_RUN_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
+const RETIRE_POD_RE = /^[A-Za-z0-9_-]{0,160}$/;
+const RETIRE_INODE_RE = /^(0|[1-9][0-9]{0,19})$/;
+const RETIRE_CLASSES = ["completion", "verified_successor", "owner_terminal", "owner_terminal_covered", "other"] as const;
+const RETIRE_PHASES = ["intent", "settled", "removing"] as const;
+
+/** The disposition class a caller passes to retireRunnerClone; it is the binding's `class`. */
+export type RetireDispositionClass = (typeof RETIRE_CLASSES)[number];
+
+/** The named points of the binding lifecycle at which {@link GitCacheOptions.retireBindingStep} is awaited. */
+export type RetireBindingStep =
+  | "parent-created" | "parent-pinned" | "root-synced" | "cap-checked"
+  | "intent-write" | "intent-sync" | "intent-written"
+  | "renamed" | "rename-dir-sync" | "move-verified"
+  | "journal-cleared" | "ledger-appended" | "config-sync"
+  | "removing-write" | "removing-sync" | "removing-written"
+  | "removed" | "root-synced-after-rm" | "unset" | "unset-sync" | "unset-done"
+  | "unmoved-unset" | "unmoved-unset-sync" | "unmoved-unset-done"
+  | "recover-clone-dir-sync" | "recover-root-sync" | "compact-foreign-scanned";
+
+export interface RetireBinding {
+  v: 1;
+  class: RetireDispositionClass;
+  attemptId: string;
+  runId: string;
+  branch: string;
+  clonePath: string;
+  phase: (typeof RETIRE_PHASES)[number];
+  parentIno: string;
+  cloneIno: string;
+  pod: string;
+}
+
+export function retireBindingKey(uuid: string): string {
+  return `${RETIRE_BINDING_PREFIX}${uuid}.binding`;
+}
+
+/** The uuid a well-formed binding key names, else undefined. */
+export function parseRetireBindingKey(key: string): string | undefined {
+  const m = RETIRE_BINDING_KEY_RE.exec(key);
+  return m && RETIRE_UUID_RE.test(m[1]!) ? m[1] : undefined;
+}
+
+/** One binding value in the documented field order. */
+export function retireBindingValue(b: RetireBinding): string {
+  return JSON.stringify({
+    v: b.v, class: b.class, attemptId: b.attemptId, runId: b.runId, branch: b.branch,
+    clonePath: b.clonePath, phase: b.phase, parentIno: b.parentIno, cloneIno: b.cloneIno, pod: b.pod,
+  });
+}
+
+/** At most 4096 chars, no C0/DEL control characters and no bidi controls. */
+function retireTextOk(s: string): boolean {
+  if (s.length > 4096) return false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return false;
+  }
+  return true;
+}
+
+/** A non-zero inode that fits an unsigned 64-bit integer. */
+function retireInodeOk(s: string): boolean {
+  return RETIRE_INODE_RE.test(s) && BigInt(s) !== 0n && BigInt(s) <= 18446744073709551615n;
+}
+
+/** Strict decode of one binding: the key uuid must be valid and the raw text must be exactly the canonical serialization. */
+export function parseRetireBinding(keyUuid: string, raw: string): { ok: true; binding: RetireBinding } | { ok: false } {
+  const bad = { ok: false } as const;
+  if (!RETIRE_UUID_RE.test(keyUuid) || raw === "") return bad;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return bad; }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return bad;
+  const o = parsed as Record<string, unknown>;
+  const str = (k: string): string | undefined => typeof o[k] === "string" ? o[k] as string : undefined;
+  const cls = str("class"), phase = str("phase"), attemptId = str("attemptId"), runId = str("runId"), branch = str("branch");
+  const clonePath = str("clonePath"), parentIno = str("parentIno"), cloneIno = str("cloneIno"), pod = str("pod");
+  if (o.v !== 1 || cls === undefined || phase === undefined || attemptId === undefined || runId === undefined ||
+    branch === undefined || clonePath === undefined || parentIno === undefined || cloneIno === undefined || pod === undefined) return bad;
+  if (!(RETIRE_CLASSES as readonly string[]).includes(cls) || !(RETIRE_PHASES as readonly string[]).includes(phase)) return bad;
+  if (!ATTEMPT_ID_RE.test(attemptId) || !RETIRE_RUN_ID_RE.test(runId) || branch === "") return bad;
+  if (!retireTextOk(branch) || branch.startsWith("-") || !retireTextOk(clonePath)) return bad;
+  if (!path.isAbsolute(clonePath) || path.resolve(clonePath) !== clonePath) return bad;
+  if (!retireInodeOk(parentIno) || !retireInodeOk(cloneIno) || !RETIRE_POD_RE.test(pod)) return bad;
+  const binding: RetireBinding = {
+    v: 1, class: cls as RetireBinding["class"], attemptId, runId, branch, clonePath,
+    phase: phase as RetireBinding["phase"], parentIno, cloneIno, pod,
+  };
+  return retireBindingValue(binding) === raw ? { ok: true, binding } : bad;
+}
+
+/** One `uzi-retire-scratch.*` entry of a bare: `key` is the full config key, `uuid` is set only when the key is a well-formed
+ *  binding key, and `parsed` is undefined for a malformed, valueless or duplicated entry. */
+export interface RetireBindingRead { key: string; uuid?: string; raw: string; parsed?: RetireBinding }
+export type RetireBindingsRead = { state: "read"; bindings: RetireBindingRead[] } | { state: "unknown" };
+
+// ─── issue #4263 M4 — bound-parent evidence and decisions ────────────────────────────────────
+
+/** Why a bound retire-scratch parent is kept; fixed tokens only. */
+export type RetireKeepReason =
+  | "conflict" | "malformed_binding" | "bound_intent" | "interrupted_removal" | "class_ineligible"
+  | "ledger_missing" | "ledger_mismatch" | "protected_by_retained_source" | "custody" | "canonical_present" | "settled_kept";
+
+/** One bare's raw metadata as the retire-scratch reclaim reads it under that bare's lock. */
+export interface RetireScratchBareEvidence {
+  barePath: string;
+  bindings: RetireBindingRead[];
+  /** Every raw attempt-ledger value in config order. */
+  ledger: Array<{ branch: string; raw: string }>;
+  /** Every absolute path any `uzi-*` value names, except the attempt ledger and the bindings themselves. */
+  protectedPaths: string[];
+  /** Branches that carry a non-empty restore entry. */
+  restoreBranches: string[];
+  /** Non-empty recovery journals, raw. */
+  recovery: Array<{ branch: string; raw: string }>;
+  /** Run ids with a stopped-canonical marker. */
+  stoppedRuns: string[];
+}
+
+export type RetireScratchEvidenceRead = { state: "read"; bares: RetireScratchBareEvidence[] } | { state: "unknown"; reason: string };
+
+export type RetireBindingExam = { kind: "keep"; reason: RetireKeepReason } | { kind: "ready"; binding: RetireBinding; raw: string };
+
+const RETIRE_RECLAIM_CLASSES: ReadonlySet<string> = new Set(["verified_successor", "owner_terminal"]);
+
+function retireCanonicalRetired(b: RetireBinding): string {
+  return attemptLedgerValue({ attemptId: b.attemptId, runId: b.runId, clonePath: b.clonePath, state: "retired" });
+}
+
+/**
+ * The last canonical ledger value for the binding's attempt across the bare's branches, undefined when none, or "tainted"
+ * when any NON-canonical value (reordered, padded, extra field, unparseable) still names the attempt id: such a value could
+ * be a later state this reader cannot interpret, so no earlier canonical `retired` stays authoritative over it.
+ * Also "tainted" (issue #4263) when ANY canonical value for the attempt id, earlier or last, names a (branch, runId, clonePath)
+ * different from the binding's: an attempt id has one identity, so a second one is conflicting history, not a superseded state.
+ * Only same-identity values (live then retired) are accepted.
+ */
+function retireLedgerLast(evidence: RetireScratchBareEvidence, b: RetireBinding): { branch: string; raw: string; entry: AttemptLedgerEntry } | undefined | "tainted" {
+  const attemptId = b.attemptId;
+  let last: { branch: string; raw: string; entry: AttemptLedgerEntry } | undefined;
+  for (const { branch, raw } of evidence.ledger) {
+    const entry = parseAttemptLedgerEntry(raw);
+    if (entry && raw === attemptLedgerValue(entry)) {
+      if (entry.attemptId === attemptId) {
+        if (branch !== b.branch || entry.runId !== b.runId || entry.clonePath !== b.clonePath) return "tainted";
+        last = { branch, raw, entry };
+      }
+    } else if (raw.includes(attemptId) || retireParsedNamesAttempt(raw, attemptId)) return "tainted";
+  }
+  return last;
+}
+
+/** Issue #4263: does ANOTHER decoded binding (a different key) name the same attempt id with a different (branch, runId, clonePath)? */
+function retireOtherBindingConflicts(evidence: RetireScratchBareEvidence, key: string, b: RetireBinding): boolean {
+  return evidence.bindings.some(o => o.key !== key && o.parsed !== undefined && o.parsed.attemptId === b.attemptId &&
+    (o.parsed.branch !== b.branch || o.parsed.runId !== b.runId || o.parsed.clonePath !== b.clonePath));
+}
+
+/**
+ * Issue #4263: does ANOTHER bare hold evidence that could give the attempt id a second identity? An attempt id belongs to
+ * one clone of one bare, so the single-bare checks cannot clear it: a different bare's binding or ledger value naming the
+ * same id (whatever its runId, clonePath or branch) conflicts. Fail closed: a hit is any undecodable binding entry, any
+ * decoded binding naming the id, and any ledger value not POSITIVELY identified as a different attempt. A value is exempt
+ * only when it is canonical with another id, or non-canonical, not containing the id text, and parsing to an object whose
+ * `attemptId` is a well-formed string other than the id.
+ */
+export function retireCrossBareConflict(others: readonly RetireScratchBareEvidence[], attemptId: string): boolean {
+  for (const o of others) {
+    if (o.bindings.some(b => b.parsed === undefined || b.parsed.attemptId === attemptId)) return true;
+    for (const { raw } of o.ledger) {
+      const e = parseAttemptLedgerEntry(raw);
+      if (e && raw === attemptLedgerValue(e)) {
+        if (e.attemptId === attemptId) return true;
+        continue;
+      }
+      if (raw.includes(attemptId) || retireParsedNamesAttempt(raw, attemptId)) return true;
+      if (retireIdentifiedAttempt(raw) === undefined) return true;
+    }
+  }
+  return false;
+}
+
+/** Issue #4263: the attempt id a ledger value POSITIVELY identifies: its own id when canonical, else the well-formed string
+ *  `attemptId` of the non-null, non-array object it parses to. Undefined when the value cannot be attributed to an attempt. */
+function retireIdentifiedAttempt(raw: string): string | undefined {
+  const e = parseAttemptLedgerEntry(raw);
+  if (e && raw === attemptLedgerValue(e)) return e.attemptId;
+  let other: unknown;
+  try { other = JSON.parse(raw); } catch { return undefined; }
+  if (typeof other !== "object" || other === null || Array.isArray(other)) return undefined;
+  const id = (other as { attemptId?: unknown }).attemptId;
+  return typeof id === "string" && ATTEMPT_ID_RE.test(id) ? id : undefined;
+}
+
+/** Does a non-canonical value parse (JSON escapes decoded, so the id need not appear literally) to an object naming the attempt? */
+function retireParsedNamesAttempt(raw: string, attemptId: string): boolean {
+  if (parseAttemptLedgerEntry(raw)?.attemptId === attemptId) return true;
+  try {
+    const v: unknown = JSON.parse(raw);
+    return typeof v === "object" && v !== null && (v as { attemptId?: unknown }).attemptId === attemptId;
+  } catch { return false; }
+}
+
+/** Does any recorded path equal, lie under, or contain the parent or the binding's clone path? Alias-aware for the parent. */
+function retireNamed(evidence: RetireScratchBareEvidence, runnerRoot: string, parentName: string, clonePath: string): boolean {
+  if (protectedLeaves(evidence.protectedPaths, runnerRoot, [parentName]).has(parentName)) return true;
+  return pathNamed(evidence.protectedPaths, clonePath);
+}
+
+/** Does a recorded store path name the retire parent (`<runnerRoot>/.retire-<uuid>`) or the binding's clone path, alias-aware? */
+export function storesNameRetireParent(recorded: readonly string[], runnerRoot: string, uuid: string, clonePath: string): boolean {
+  return pathNamed(recorded, path.join(runnerRoot, `.retire-${uuid}`)) || pathNamed(recorded, clonePath);
+}
+
+/** Does any recorded path equal, lie under, or contain `target`, treating `/data/runner-shared/...` as `/data/runner/...`? */
+function pathNamed(recorded: readonly string[], target: string): boolean {
+  const t = canonicalRunnerAlias(target);
+  return recorded.some(p => { const r = canonicalRunnerAlias(p); return isWithinPath(r, t) || isWithinPath(t, r); });
+}
+
+function retireJournalOf(evidence: RetireScratchBareEvidence, branch: string): RecoveryJournalEntry | "unparseable" | undefined {
+  const raw = evidence.recovery.find(r => r.branch === branch)?.raw;
+  if (raw === undefined) return undefined;
+  try { return parseRecoveryJournal(raw); } catch { return "unparseable"; }
+}
+
+/**
+ * Pure decision over one bare's evidence for the binding `uuid`: the metadata half of every keep reason. It reads no
+ * filesystem and writes nothing; the async half (custody stores, quarantine, canonical footprint) is checked by the locked
+ * context. `acrossBares` is the number of bindings that name the uuid over all bares (the nomination pass supplies it).
+ */
+export function evaluateRetireBinding(input: {
+  evidence: RetireScratchBareEvidence; uuid: string; runnerRoot: string; expectRaw?: string; acrossBares?: number;
+  otherBares?: readonly RetireScratchBareEvidence[];
+}): RetireBindingExam {
+  const keep = (reason: RetireKeepReason): RetireBindingExam => ({ kind: "keep", reason });
+  const { evidence, uuid } = input;
+  const own = evidence.bindings.filter(b => b.key === retireBindingKey(uuid));
+  if (own.length !== 1 || (input.acrossBares ?? 1) !== 1) return keep("conflict");
+  const entry = own[0]!;
+  if (input.expectRaw !== undefined && entry.raw !== input.expectRaw) return keep("conflict");
+  const b = entry.parsed;
+  if (!b) return keep("malformed_binding");
+  if (b.phase === "intent") return keep("bound_intent");
+  if (b.phase === "removing") return keep("interrupted_removal");
+  // C-prime (#4263 [7]): no writer produces `settled`; a pre-existing one is kept, never reclaimed.
+  if (b.phase === "settled") return keep("settled_kept");
+  if (!RETIRE_RECLAIM_CLASSES.has(b.class)) return keep("class_ineligible");
+  if (retireOtherBindingConflicts(evidence, entry.key, b)) return keep("conflict");
+  if (input.otherBares && retireCrossBareConflict(input.otherBares, b.attemptId)) return keep("conflict");
+  const last = retireLedgerLast(evidence, b);
+  if (last === "tainted") return keep("ledger_mismatch");
+  if (!last) return keep("ledger_missing");
+  if (last.branch !== b.branch || last.raw !== retireCanonicalRetired(b)) return keep("ledger_mismatch");
+  const parentName = `.retire-${uuid}`;
+  const journal = retireJournalOf(evidence, b.branch);
+  if (journal === "unparseable" || evidence.restoreBranches.includes(b.branch) ||
+      retireNamed(evidence, input.runnerRoot, parentName, b.clonePath)) return keep("protected_by_retained_source");
+  if (evidence.stoppedRuns.includes(b.runId) || journal?.remediationRecovery !== undefined) return keep("custody");
+  return { kind: "ready", binding: b, raw: entry.raw };
+}
+
+/** The two metadata-only resolutions of a binding whose parent directory is gone (see {@link RetireScratchLocked.recoverGone}). */
+export function evaluateRetireRecovery(input: {
+  evidence: RetireScratchBareEvidence; uuid: string; runnerRoot: string; expectRaw: string;
+  canonical: { present: boolean; ino?: string }; otherBares?: readonly RetireScratchBareEvidence[];
+}): "case1" | "case2" | "unresolved" {
+  const { evidence, uuid } = input;
+  const own = evidence.bindings.filter(b => b.key === retireBindingKey(uuid));
+  const b = own.length === 1 && own[0]!.raw === input.expectRaw ? own[0]!.parsed : undefined;
+  if (!b) return "unresolved";
+  if (retireOtherBindingConflicts(evidence, own[0]!.key, b)) return "unresolved";
+  if (input.otherBares && retireCrossBareConflict(input.otherBares, b.attemptId)) return "unresolved";
+  const last = retireLedgerLast(evidence, b);
+  if (!last || last === "tainted" || last.branch !== b.branch || last.entry.runId !== b.runId || last.entry.clonePath !== b.clonePath) return "unresolved";
+  const journal = retireJournalOf(evidence, b.branch);
+  if (journal === "unparseable" || evidence.restoreBranches.includes(b.branch)) return "unresolved";
+  const named = pathNamed(evidence.protectedPaths, b.clonePath);
+  if (last.raw === retireCanonicalRetired(b)) {
+    return !input.canonical.present && !named && journal?.completionSourceFence === undefined ? "case1" : "unresolved";
+  }
+  if (b.phase === "intent" && input.canonical.present && input.canonical.ino === b.cloneIno && named &&
+      journal !== undefined && journal.clonePath === b.clonePath) return "case2";
+  return "unresolved";
+}
+
+/** What the retire-scratch reclaim may do to one bare while it holds that bare's lock. */
+export interface RetireScratchLocked {
+  /** Fresh evidence of this bare. */
+  evidence(): Promise<RetireScratchBareEvidence>;
+  /** The full keep/ready decision for `uuid` (metadata, custody stores, quarantine, canonical footprint). */
+  examine(uuid: string, expectRaw: string, acrossBares?: number, otherBares?: readonly RetireScratchBareEvidence[]): Promise<RetireBindingExam>;
+  /** Durably write the `removing` phase; the binding must still read exactly `settledRaw`. Returns the written value. */
+  markRemoving(uuid: string, settledRaw: string): Promise<string>;
+  /** Durably unset a binding that still reads exactly `expectRaw`. */
+  unset(uuid: string, expectRaw: string): Promise<void>;
+  /** Metadata-only resolution of a binding whose parent is gone; `unresolved` leaves the binding untouched. */
+  recoverGone(uuid: string, expectRaw: string, otherBares?: readonly RetireScratchBareEvidence[]): Promise<"recovered" | "metadata_unresolved">;
+}
+
+/** The live binding of one retireRunnerClone call (issue #4263): the scratch parent, its pin until the move is verified,
+ *  and the last value durably written under the bare lock. */
+interface RetireBound {
+  uuid: string;
+  parent: string;
+  binding: RetireBinding;
+  /** The raw config value last written (and synced) for this binding; an unset must still find exactly this. */
+  raw: string;
+  pin: FileHandle | undefined;
+  /** The device of the clone as pinned when the retire began; the moved clone must still sit on it. */
+  cloneDev: bigint;
+  /** The clone was verified at `<parent>/clone` (inode and device) and the directories holding it were synced. */
+  moveVerified: boolean;
+  /** The journal clear and the `retired` ledger append were synced after the move (recorded for the step order; no settle decision reads it). */
+  durable: boolean;
+}
+
+/** Linux O_PATH is not in Node's fs.constants; elsewhere a plain read-only directory open stands in. */
+const RETIRE_PIN_FLAGS = (process.platform === "linux" ? 0o10000000 : fsConstants.O_RDONLY)
+  | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
 
 // ─── issue #1786 — retained stopped sources ────────────────────────────────────────────────
 //
@@ -2657,6 +3337,26 @@ export interface RetainedSourceEvidence {
   epochJournalExtraFields?: true;
 }
 
+/** Issue #4420 m2: {@link GitCache.classifyEpochScratchRunRetention}'s options. */
+export interface EpochScratchRunRetentionOptions {
+  /** The server verdicts the caller read for this run; the retained-group inspection evaluates against them. */
+  lifecycle: RetainedLifecycleSnapshot;
+  holds: RetainedHoldsSnapshot;
+  signal: AbortSignal;
+  /** Absolute wall-clock deadline. */
+  deadline: number;
+  /** Read-only authority slot accessor (AuthorityRuntime.peekSlot); absent makes a retired entry unknown. */
+  peekSlot?: (clonePath: string, bound?: AuthorityReadBound) => Promise<SlotSnapshot | null>;
+  /** Pass-scoped memo of the worker-wide retained census, so N run leaves cost one census. */
+  discovery?: { value?: Promise<EpochRetainedDiscoveryResult> };
+  /** Pass-scoped memo of each bare's `config --local --null --list` text (keyed by bare path), so N run leaves read each bare once. */
+  memo?: { bareConfigs?: Map<string, Promise<string>>; slots?: Promise<SlotSnapshot[]> };
+  /** Read-only, bounded enumeration of every authority slot (AuthorityRuntime.peekAllSlots); absent makes the run unknown (`authority_inventory`). */
+  peekAllSlots?: (max: number, bound?: AuthorityReadBound) => Promise<SlotSnapshot[]>;
+  /** The authenticated recovery-maintenance read (RecoveryMaintenance.inspectRun); absent makes a present maintenance store unknown. */
+  inspectMaintenance?: (runId: string, bound?: AuthorityReadBound) => Promise<MaintenanceInspection>;
+}
+
 /** The server's lifecycle verdict for a run, read by the caller (never by GitCache) before it
  *  inspects or discards. `terminal` is positive evidence; every other state keeps a marker-less
  *  canonical source. */
@@ -2679,7 +3379,23 @@ export interface EpochRetainedLimits {
   maxObjectStoreBytes?: number;
 }
 
+/**
+ * Diagnostic-only counters of retained-source work; no decision may read them. ms values are rounded per call.
+ * A `work` sink counts everything its public call does, including GitCache calls made from the call's own
+ * callbacks, except a nested retained inspect/discover call, which installs its own (possibly absent) sink.
+ * None of the pod-epoch callbacks call git today.
+ */
+export type RetainedWorkCounters = {
+  gathers: number; gather_ms: number; tree_walks: number; tree_entries: number; tree_ms: number;
+};
+
+export function newRetainedWorkCounters(): RetainedWorkCounters {
+  return { gathers: 0, gather_ms: 0, tree_walks: 0, tree_entries: 0, tree_ms: 0 };
+}
+
 export interface EpochRetainedDiscoveryOptions {
+  /** Optional diagnostic sink for gather and tree-walk work performed by this call. */
+  work?: RetainedWorkCounters;
   signal?: AbortSignal;
   /** Absolute wall-clock deadline. */
   deadline?: number;
@@ -2699,6 +3415,8 @@ export interface EpochRetainedDiscoveryResult {
 }
 
 export interface RetainedInspectOptions {
+  /** Optional diagnostic sink for gather and tree-walk work performed by this call, including GitCache calls its callbacks make (a nested retained inspect/discover call uses its own sink). */
+  work?: RetainedWorkCounters;
   signal?: AbortSignal;
   /** Absolute wall-clock deadline, also covering measurement and queued locks. */
   deadline?: number;
@@ -2723,6 +3441,50 @@ export interface RetainedInspectOptions {
   budgetMs?: number;
   /** Test seam: smaller caps on the measurement walk than the defaults. */
   measureCaps?: RetainedMeasureCaps;
+}
+
+/** One epoch group of {@link GitCache.inspectEpochRetainedGroups}; each field behaves as in {@link RetainedInspectOptions}. */
+export interface EpochInspectGroupRequest {
+  selector: RetainedSourceSelector;
+  holds: RetainedHoldsSnapshot;
+  lifecycle: RetainedLifecycleSnapshot;
+  maxPhysicalPaths: number;
+  beforeTree?: (clonePath: string) => void;
+  measureCaps?: RetainedMeasureCaps;
+}
+
+export interface EpochInspectGroupsOptions {
+  /** Optional diagnostic sink for gather and tree-walk work performed by this call. */
+  work?: RetainedWorkCounters;
+  signal?: AbortSignal;
+  deadline?: number;
+  barePath: string;
+  requests: EpochInspectGroupRequest[];
+  maxDescriptors?: number;
+  epochLimits?: EpochRetainedLimits;
+  isLivePath: (clonePath: string) => boolean;
+  now?: () => number;
+  budgetMs?: number;
+}
+
+interface InspectBatchCommon {
+  epoch: boolean;
+  barePath: string | undefined;
+  maxDescriptors: number | undefined;
+  signal: AbortSignal | undefined;
+  deadline: number | undefined;
+  budgetMs: number | undefined;
+  now: (() => number) | undefined;
+  isLivePath: (clonePath: string) => boolean;
+}
+
+interface InspectBatchRequest {
+  selector: RetainedSourceSelector | undefined;
+  holds: RetainedHoldsSnapshot | undefined;
+  lifecycle: RetainedLifecycleSnapshot | undefined;
+  maxPhysicalPaths: number | undefined;
+  beforeTree: ((clonePath: string) => void) | undefined;
+  measureCaps: RetainedMeasureCaps | undefined;
 }
 
 export interface RetainedInspectResult {
@@ -3045,6 +3807,9 @@ export interface RetainedDiscardOptions {
   signal?: AbortSignal;
   /** The single operation deadline (default {@link RETAINED_OP_DEADLINE_MS}). */
   deadlineMs?: number;
+  /** issue #4628: attempt ids whose fresh resume transfer the server reports `refused` or `cancelled` before any seed. The guarded
+   *  discard retires a `fresh_pending` attempt only when it is named here; a `fresh_unbound` one needs no such proof. */
+  freshTransferNegative?: ReadonlySet<string>;
 }
 
 export type RetainedSourceOutcome = "removed" | "retained" | "missing" | "unknown";
@@ -3120,9 +3885,36 @@ export function readRetireScratchOutcomesActivation(env: NodeJS.ProcessEnv): boo
   throw new Error("UZI_RETIRE_SCRATCH_OUTCOMES must be unset, empty, 0 or 1");
 }
 
+/** Reads `UZI_RETIRE_SCRATCH_RECLAIM` (issue #4263): whether the verified pod-epoch pass runs its retire-scratch
+ *  phase (since C-prime it deletes no bound parent; it clears the binding of a gone one). On by default; `0` restores observation only. Anything else refuses startup. The
+ *  switch permits the phase and proves nothing: every gate in the pass still applies. */
+export function readRetireScratchReclaimActivation(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.UZI_RETIRE_SCRATCH_RECLAIM;
+  if (raw === undefined || raw === "" || raw === "1") return true;
+  if (raw === "0") return false;
+  throw new Error("UZI_RETIRE_SCRATCH_RECLAIM must be unset, empty, 0 or 1");
+}
+
 type RetireScratchWalkReason = "entry_cap" | "time_cap" | "unreadable" | "cross_device" | "changed" | "vanished";
 type RetireScratchBytesState = "measured" | "partial" | "unknown";
-type RetireScratchSources = { state: "read"; paths: string[] } | { state: "unknown" } | { state: "not_attempted" };
+/** `bindings` are the decoded phase of every `uzi-retire-scratch.*` entry by uuid (`malformed` when undecodable); undefined or
+ *  `unknown` when they could not be read. */
+type RetireScratchBindingPhase = "intent" | "settled" | "removing" | "malformed";
+type RetireScratchSources = {
+  state: "read"; paths: string[]; bindings?: Map<string, RetireScratchBindingPhase> | "unknown";
+} | { state: "unknown" } | { state: "not_attempted" };
+
+/** One parent's outcome as the verified pod-epoch pass reports it to the startup inspector (issue #4263). */
+export interface RetireScratchParentOutcome {
+  name: string;
+  outcome: "reclaimed" | "kept";
+  /** Fixed token; for `reclaimed` always `reclaimed`. */
+  reason: string;
+  bytes: number;
+  bytesState: "measured" | "partial" | "unknown";
+}
+/** The retire-scratch phase as the pass reports it; `parents` holds one entry per parent the phase examined. */
+export interface RetireScratchPassReport { state: string; reason: string; parents: RetireScratchParentOutcome[] }
 
 interface RetireScratchWalkCtx {
   now: () => number;
@@ -3290,6 +4082,19 @@ const RETENTION_WARNING_INTERVAL_MS = 3600_000;
  *  never resolves from a runner-writable PATH), and its deadline. */
 const RETENTION_RM_BIN = "/bin/rm";
 const RETENTION_RM_TIMEOUT_MS = 120_000;
+/** The audited ACL observer of a group-writable managed bare (issue #4486): the image's absolute getfacl, its fixed
+ *  argv prefix and environment, and the bounds of one launch. A launch lists extended ACL entries only
+ *  (`--skip-base`), so a clean tree prints nothing at all. */
+const GETFACL_BIN = "/usr/bin/getfacl";
+const GETFACL_ARGS_PREFIX: readonly string[] = ["--absolute-names", "--physical", "--skip-base", "--numeric", "--"];
+const GETFACL_ENV: Readonly<Record<string, string>> = { PATH: "/usr/bin:/bin", LC_ALL: "C" };
+const GETFACL_CHUNK_PATHS = 512;
+const GETFACL_TIMEOUT_MS = 60_000;
+const GETFACL_MAX_BUFFER = 4096;
+/** Filesystem magic numbers (statfs f_type) on which the permission bits and ACL observation of a group-writable
+ *  managed bare are meaningful: ext4, xfs, btrfs, tmpfs, overlayfs. Anything else (a network or FUSE
+ *  filesystem, which can enforce access outside the mode bits) is UNKNOWN. */
+const MANAGED_BARE_FS_TYPES: ReadonlySet<number> = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630]);
 /** After the timeout's group kill, how long the delete waits for the rm's 'close' (its stderr
  *  pipe shut: every holder of it gone) before declaring the rm possibly still alive. */
 const RETENTION_RM_CLOSE_WAIT_MS = 10_000;
@@ -3300,6 +4105,54 @@ export type JoinedEpochChild =
   | { joined: true; spawned: true; ticket: { settle(): void }; code: number | null; signal: NodeJS.Signals | null;
       stdout: string; stderr: string; stdoutBytes?: Buffer; stderrBytes?: Buffer; failure: unknown }
   | { joined: true; spawned: false; provenance?: "not-spawned"; ticket: { settle(): void }; failure: unknown };
+
+/** Issue #4263: one bound retire-scratch parent to empty and remove (see {@link GitCache.discardRetireScratchParent}). */
+export interface RetireScratchDiscardInput {
+  scope: PodEpochReclaimScope;
+  /** Absolute path of the runner root; only used to fsync it and to key the unsettled entry. */
+  root: string;
+  /** An open `O_PATH` descriptor of the runner root (>= 3), pinned by the caller. */
+  rootPin: number;
+  /** Decimal `st_dev` of the runner root. */
+  rootDev: string;
+  /** Decimal `mnt_id` of the runner root's mount; the parent and clone pins must report the same `mnt_id:` in fdinfo. */
+  rootMntId: string;
+  /** `.retire-<uuid>`: must match the retire binding key grammar. */
+  parentName: string;
+  /** Decimal inodes bound for the parent and its `clone`. */
+  parentIno: string;
+  cloneIno: string;
+  /** Absolute wall-clock deadline in milliseconds. */
+  deadline: number;
+  maxEntries: number;
+  maxDepth: number;
+  signal: AbortSignal;
+  /** Synchronous liveness check; throws to deny. Called before, and again after, the helper. */
+  live: () => void;
+  /**
+   * The caller's final pre-effect observation; rejects to deny. Every identity, posture and budget refusal precedes it,
+   * so the M4 caller records its durable `removing` phase here: a refusal after this callback returned is `not_live`
+   * only, and the caller must then treat the binding as `removing`.
+   */
+  beforeEffect: () => Promise<void>;
+}
+
+export type RetireScratchDiscardResult =
+  | { kind: "removed" }
+  /** Nothing was touched. */
+  | { kind: "refused"; reason: string }
+  /**
+   * The tree (or part of it) is kept; the binding must stay. `stderrBytes` is a bounded length, never content.
+   * Residue after the clone `rmdir` (for example `rmdir_parent_failed`, `parent_unverified`, `parent_still_linked`,
+   * `parent_identity_changed`, `fsync_failed`; not exhaustive) is permanent: the clone is already gone, so the M4 caller
+   * keeps the binding at `removing` permanently (owner decision) and never retries it. `removal_error` (an unexpected
+   * throw in the worker's own removal) can occur on either side of the clone `rmdir`; it is residue all the same.
+   * The parent is removed by name, so a rename-and-replace of that name between the final identity check and the
+   * `rmdir` can remove only an EMPTY directory planted there (`rmdir` never removes content); it is then reported as
+   * `parent_unverified`, never `removed`, because the pinned parent still has links. The root is a sticky, worker-owned
+   * directory (checked as `root_posture`), so no other uid can perform that swap.
+   */
+  | { kind: "residue"; reason: string; exit: number | null; stderrBytes?: number };
 
 /** Issue #4043: one admitted scratch leaf to delete (see {@link GitCache.discardEpochScratchLeaf}). */
 export interface EpochScratchDiscardInput {
@@ -3522,7 +4375,11 @@ export interface RunnerClone {
    *  issue #3644 adds `"restore_pin"`: an independent restore seeded the clone from a verified pin SHA in the
    *  bare alone ({@link GitCache.seedIndependentAttempt}). It is NOT a continuation of the predecessor's work
    *  (the predecessor's later bytes are absent), and it carries no verified capture. */
-  seededFrom: "origin" | "tracking" | "default" | "checkpoint" | "restore_pin";
+  seededFrom: "origin" | "tracking" | "default" | "checkpoint" | "restore_pin" | "fresh_resume";
+  /** issue #4628: set only for `seededFrom: "fresh_resume"`. `artifactSha` is the server-named evidence sha; `executionBase` is the
+   *  commit the clone actually sits on after the structural overlay peel and the `wip(park)` reset (the two differ whenever either
+   *  normalization ran, so the artifact sha is never mistaken for the execution base). */
+  freshResume?: { artifactSha: string; executionBase: string; peeledOverlay: boolean; wipRecovered: boolean };
   /** PRD #122 M8 — true when a mirrored checkpoint ref existed but LOST to origin/default
    *  because it had diverged (not a strict descendant of the floor). Origin/default wins on
    *  divergence — never a silent merge or discard — and the runner emits a LOUD worker
@@ -3667,7 +4524,13 @@ export type TrackingUpdateResult =
   | { kind: "updated"; trackingRef: string; candidateSha: string; retainedShas: string[];
       displacedSha?: string; divergence: "none" | "ancestor" | "divergent" | "unknown" | "foreign" }
   | { kind: "not_updated"; reason: "ownership_unknown" | "preservation_failed" | "owed_limit" |
-      "receipt_pending_failed" | "tracking_update_failed" | "owner_stamp_failed" | "receipt_commit_failed" };
+      "receipt_pending_failed" | "tracking_update_failed" | "owner_stamp_failed" | "receipt_commit_failed";
+      /** issue #4481: the incoming head fetchAgentBranch refused at the owed cap (`owed_limit` only). */
+      refusedSha?: string };
+/** {@link GitCache.owedTipRetained}: the write-free twin of retainCurrentOwedCandidate's result. `unretained`
+ *  means the tip is not provably retained by an exact existing owed pin; nothing was written and the caller
+ *  decides whether to run retainCurrentOwedCandidate. */
+export type OwedTipRetainedResult = TrackingUpdateResult | { kind: "unretained" };
 /** One validated read of a bare's owed metadata (see GitCache.readOwedMetadataUnderLock). */
 interface OwedMetadata {
   names: string[];
@@ -3725,10 +4588,127 @@ function preservationReason(cause: unknown): "owed_limit" | "preservation_failed
 /** Thrown under the bare lock by `pinOwedUnderLock` at {@link MAX_OWED_CANDIDATES_PER_RUN}; every
  *  pin-producing caller maps it to the `owed_limit` refusal rather than a generic failure. */
 class OwedCandidateLimitError extends Error {
-  constructor() {
+  /** `sealed`: a final seal covers this generation, so nothing was recorded. `alreadyLedgered`: the
+   *  refused head was in the refusal ledger before this refusal. Both are false when recording failed. */
+  constructor(readonly sha?: string, readonly sealed = false, readonly alreadyLedgered = false) {
     super("owed candidate limit reached");
     this.name = "OwedCandidateLimitError";
   }
+}
+
+/** A retention ref (owed pin or refused-head ref) already exists at a different target; it is left untouched. */
+export class RetentionRefTargetMismatchError extends Error {
+  constructor(readonly ref: string) {
+    super("retention ref target mismatch");
+    this.name = "RetentionRefTargetMismatchError";
+  }
+}
+
+/** issue #4481: a head refused at the owed cap is recorded under `<bare>/info/uzi-refusals/` (a directory
+ *  older workers never read) and kept alive under `refs/uzi-incoming/<run>/<generation>/`, so the failed
+ *  run can later release custody once every refused head is proven covered. */
+const REFUSAL_DIRECTORY = "info/uzi-refusals" as const;
+const REFUSAL_PATHS = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
+export type RefusalPath = (typeof REFUSAL_PATHS)[number];
+/** One random value per worker process: an admission written by another process is never trusted. */
+export const WORKER_PROCESS_NONCE = randomUUID();
+const REFUSAL_MAX_GENERATIONS = 1024;
+interface RefusalEntry { generation: number; sha: string; path: RefusalPath }
+interface RefusalLedger { runId: string; branch: string; barePath: string; entries: RefusalEntry[] }
+interface RefusalAdmission { runId: string; generation: number; branch: string; barePath: string; process: string }
+interface RefusalFinal { runId: string; generation: number; sourceSha: string; evidenceDigest: string; process: string }
+interface RefusalCleanup {
+  version: 1; runId: string; generation: number; branch: string; barePath: string; finalDigest: string;
+  stages: Array<{ ref: string; generation: number; tip: string }>;
+  /** Anchored in-progress-import stages (see {@link isRefusalImportRef}) the sealed cleanup removes first. They are
+   *  not part of `finalDigest`: the refused ref and ledger row that anchor each one carry the evidence. */
+  importStages: Array<{ ref: string; generation: number; tip: string }>;
+  ledgerEntries: Array<{ generation: number; sha: string }>;
+}
+interface RefusalStage { ref: string; generation: number; sha: string }
+export type RefusalReleaseGate =
+  | { kind: "none" }
+  | { kind: "eligible"; evidenceDigest: string }
+  | { kind: "ineligible"; reason: string };
+export type RefusalSealResult = "sealed" | "matches" | "mismatch" | "ineligible" | "none";
+const refusalKeys = (v: unknown, keys: string): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).sort().join(",") === keys;
+const refusalGeneration = (v: unknown, min: number): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+const refusalOid = (v: unknown): v is string => typeof v === "string" && OWED_OID.test(v);
+const refusalRun = (v: unknown): v is string => typeof v === "string" && OWED_RUN_ID.test(v);
+const refusalText = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 4096;
+const refusalProcess = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9-]{8,64}$/.test(v);
+const refusalDigest = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+/** Strict parsers: any deviation answers undefined, never throws, so a malformed record only makes the gate ineligible. */
+function parseRefusalLedger(v: unknown): RefusalLedger | undefined {
+  if (!refusalKeys(v, "barePath,branch,entries,runId,version") || v.version !== 1 || !refusalRun(v.runId) ||
+      !refusalText(v.branch) || !refusalText(v.barePath) || !Array.isArray(v.entries) ||
+      v.entries.length > MAX_OWED_CANDIDATES_PER_RUN) return undefined;
+  const seen = new Set<string>();
+  for (const e of v.entries as unknown[]) {
+    if (!refusalKeys(e, "generation,path,sha") || !refusalGeneration(e.generation, 0) || !refusalOid(e.sha) ||
+        !(REFUSAL_PATHS as readonly unknown[]).includes(e.path) || seen.has(`${e.generation}:${e.sha}`)) return undefined;
+    seen.add(`${e.generation}:${e.sha}`);
+  }
+  return { runId: v.runId, branch: v.branch, barePath: v.barePath, entries: v.entries as RefusalEntry[] };
+}
+function parseRefusalAdmission(v: unknown): RefusalAdmission | undefined {
+  if (!refusalKeys(v, "barePath,branch,generation,process,protocol,runId,version") || v.version !== 1 || v.protocol !== 1 ||
+      !refusalRun(v.runId) || !refusalGeneration(v.generation, 1) || !refusalText(v.branch) ||
+      !refusalText(v.barePath) || !refusalProcess(v.process)) return undefined;
+  return { runId: v.runId, generation: v.generation, branch: v.branch, barePath: v.barePath, process: v.process };
+}
+function parseRefusalFinal(v: unknown): RefusalFinal | undefined {
+  if (!refusalKeys(v, "evidenceDigest,generation,process,runId,sourceSha,version") || v.version !== 1 ||
+      !refusalRun(v.runId) || !refusalGeneration(v.generation, 1) || !refusalOid(v.sourceSha) ||
+      !refusalDigest(v.evidenceDigest) || !refusalProcess(v.process)) return undefined;
+  return { runId: v.runId, generation: v.generation, sourceSha: v.sourceSha, evidenceDigest: v.evidenceDigest, process: v.process };
+}
+function parseRefusalCleanup(v: unknown): RefusalCleanup | undefined {
+  if (!refusalKeys(v, "barePath,branch,finalDigest,generation,importStages,ledgerEntries,runId,stages,version") || v.version !== 1 ||
+      !refusalRun(v.runId) || !refusalGeneration(v.generation, 1) || !refusalText(v.branch) || !refusalText(v.barePath) ||
+      !refusalDigest(v.finalDigest) || !Array.isArray(v.stages) || !Array.isArray(v.importStages) || !Array.isArray(v.ledgerEntries) ||
+      v.stages.length > 256 || v.importStages.length > 256 || v.ledgerEntries.length > MAX_OWED_CANDIDATES_PER_RUN) return undefined;
+  for (const s of [...v.stages as unknown[], ...v.importStages as unknown[]]) {
+    if (!refusalKeys(s, "generation,ref,tip") || !refusalGeneration(s.generation, 0) || !refusalOid(s.tip) ||
+        !refusalText(s.ref)) return undefined;
+  }
+  for (const e of v.ledgerEntries as unknown[]) {
+    if (!refusalKeys(e, "generation,sha") || !refusalGeneration(e.generation, 0) || !refusalOid(e.sha)) return undefined;
+  }
+  return v as unknown as RefusalCleanup;
+}
+function refusalEvidenceDigest(entries: Array<{ generation: number; sha: string }>, stages: Array<{ ref: string; sha: string }>): string {
+  const lines = [...entries.map(e => `L ${e.generation} ${e.sha}`).sort(), ...stages.map(s => `S ${s.ref} ${s.sha}`).sort()];
+  return createHash("sha256").update(lines.join("\n")).digest("hex");
+}
+/** issue #4481: an in-progress import's private stage, `refs/uzi-incoming/<run>/<generation>/import-<process>-<uuid>`.
+ *  Only this exact leaf shape is ever treated as an import stage; any other leaf besides `refused-<sha>` is plain evidence. */
+const REFUSAL_IMPORT_LEAF = /^import-[A-Za-z0-9-]{8,64}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const refusalLeaf = (ref: string): string => ref.slice(ref.lastIndexOf("/") + 1);
+/** Bound on the process-local record of finished import producers (see GitCache.finishedImportStages). */
+const FINISHED_IMPORT_STAGE_LIMIT = 4096;
+/** The process nonce embedded in an import stage leaf `import-<nonce>-<uuid>`; the uuid is the last 36 characters. */
+const importLeafNonce = (ref: string): string => { const leaf = refusalLeaf(ref); return leaf.slice("import-".length, leaf.length - 37); };
+const isRefusalImportRef = (ref: string): boolean => REFUSAL_IMPORT_LEAF.test(refusalLeaf(ref));
+/** The generations named by `<prefix><run>-<generation>.json` files for exactly this run. */
+function refusalFileGenerations(names: string[], prefix: string, runId: string): number[] {
+  const pattern = new RegExp(`^${prefix}-${runId}-([1-9][0-9]*)\\.json$`);
+  const out: number[] = [];
+  for (const n of names) { const m = pattern.exec(n); if (m) out.push(Number(m[1])); }
+  return out;
+}
+const REFUSAL_TEMP_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Whether a leftover `.tmp-*` entry of `info/uzi-refusals` blocks `runId`. A refusal-directory writer names its
+ *  temp `.tmp-<runId>-<uuid>`; run ids may contain `-`, so the uuid is peeled off the END of the name. Only a temp
+ *  that is positively another run's (a valid run id plus a uuid) is ignored: this run's own temp, and any temp
+ *  without a recognisable run tag (including the untagged `.tmp-<uuid>` form), fails closed. */
+function refusalTempBlocks(name: string, runId: string): boolean {
+  if (!name.startsWith(".tmp-")) return false;
+  const uuidAt = name.length - 36;
+  if (uuidAt < 6 || name[uuidAt - 1] !== "-" || !REFUSAL_TEMP_UUID.test(name.slice(uuidAt))) return true;
+  const tag = name.slice(5, uuidAt - 1);
+  return tag === runId || !OWED_RUN_ID.test(tag);
 }
 
 export type InventoryReadCause =
@@ -3790,6 +4770,10 @@ interface GatheredBare {
   ledger: Map<string, AttemptLedgerEntry & { branch: string }>;
 }
 
+// Eval capture bounds, shared by the pre-model base preflight and the artifact capture.
+const EVAL_PATH_LIMIT = 8192;
+const EVAL_METADATA_LIMIT = 2 * 1024 * 1024;
+
 export class GitCache {
   // Credentialed preparation proof, scoped to an exact authorized task destination.
   private readonly taskCheckpointFreshness = new Map<string, string | null>();
@@ -3827,8 +4811,15 @@ export class GitCache {
    *  inside it: it is not custody (nothing reads it to release or retire anything), and the
    *  recovery restart sweep treats every entry under `recovery/` as a runId. */
   readonly recoveryArchiveRoot: string;
+  /** The per-run markers recording that a run was handed variables on this worker. A
+   *  SIBLING of `recovery/`, never inside it: the recovery restart sweep treats every entry under it as a runId. */
+  readonly runEnvSeenRoot: string;
   /** Per-bare-path serialization: git's lockfiles can't take parallel mutations. */
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** The current holder of each `locks` key, keyed the same way: an identity token whose `since`
+   *  (performance.now()) is when that holder acquired the lock. Diagnostic only: a waiter that aborts
+   *  before acquisition logs how long the holder had held it. Set and cleared inside withLock's `run`. */
+  private readonly lockHolders = new Map<string, { since: number }>();
   /** Per-key warning timestamps, bounded by LRU eviction and reset on restart.
    * These throttle diagnostics only and confer no deletion authority. */
   private readonly retentionWarnings = new Map<string, number>();
@@ -3836,6 +4827,12 @@ export class GitCache {
   // At capacity, pinning still works but returns no retirement receipt (retention).
   private readonly codeSnapshotFreshReceipts = new Set<string>();
   private readonly boundaryProcesses = new AsyncLocalStorage<BoundaryProcessScope>();
+  /** issue #4632: the bare-lock keys held by the current async context (see {@link GitCache.withLock}). */
+  private readonly heldLocks = new AsyncLocalStorage<ReadonlySet<string>>();
+  /** issue #4632: same-key exclusions of retained-recovery inventory sections. In memory by design. */
+  private readonly inventoryExclusion = new InventoryExclusionRegistry();
+  private inventoryProbe: InventoryExclusionProbe | undefined;
+  private restartBoundaryChecked = false;
   /** issue #3780: attempt records, keyed token -> `barePath\0branch`. Written only under the bare lock by
    *  promoteTrackingUnderLock; a new GitCache (a restart) starts empty, so stranded state stays refused. */
   private readonly trackingAttempts = new WeakMap<TrackingAttemptToken, Map<string, TrackingAttemptRecord>>();
@@ -3872,6 +4869,9 @@ export class GitCache {
     signal: AbortSignal; deadline: number; budget?: MaintenanceBudget; closureBudget: ClosureBudget;
     closureCache: { identities: Map<string, Map<string, ClosureObject>>; entries: number };
   }>();
+
+  // Diagnostic-only work sink for the active public retained call (undefined when the caller passed none).
+  private readonly retainedWorkScope = new AsyncLocalStorage<RetainedWorkCounters | undefined>();
 
   // Each public invocation owns its sidecars, including concurrent calls on this cache.
   private readonly retainedCauseScope = new AsyncLocalStorage<{
@@ -3952,6 +4952,23 @@ export class GitCache {
     if (rm?.length === 3 && rm[0] === "-rf" && rm[1] === "--" &&
         this.epochNativePaths().includes(rm[2]!) && identity === "command" &&
         Object.entries(env).every(([k, v]) => v === undefined || k === "PATH" && v === "/usr/bin:/bin")) return env;
+    // The ACL observer of a group-writable managed bare (issue #4486): exactly the getfacl binary (the configured
+    // override only when one was configured), worker identity and never runner-wrapped, the fixed argv prefix, the
+    // exact two-variable environment, and only canonical absolute paths under the repos root or its ancestor chain.
+    if (command === this.managedBareGetfaclBin) {
+      const repos = path.resolve(this.reposRoot);
+      const ancestors = this.managedBareAncestors() ?? [];
+      const names = Object.entries(env).filter(([, v]) => v !== undefined);
+      const paths = args.slice(GETFACL_ARGS_PREFIX.length);
+      if (identity === "worker_pat" && ancestors.length > 0 &&
+          names.length === Object.keys(GETFACL_ENV).length &&
+          names.every(([k, v]) => GETFACL_ENV[k] === v) &&
+          args.length > GETFACL_ARGS_PREFIX.length && GETFACL_ARGS_PREFIX.every((arg, i) => args[i] === arg) &&
+          paths.length <= ancestors.length + GETFACL_CHUNK_PATHS &&
+          paths.every(p => !p.includes("\0") && path.isAbsolute(p) && path.resolve(p) === p &&
+            (ancestors.includes(p) || p === repos || p.startsWith(repos + path.sep)))) return env;
+      return refuse();
+    }
     if (!git) return refuse();
     // Accept only values the existing credential-free builders actually emit.
     // No credential pair, config override, loader variable or caller-selected path
@@ -4036,6 +5053,41 @@ export class GitCache {
       GIT_ATTR_NOSYSTEM: "1", GIT_CONFIG_NOSYSTEM: "1" };
   }
 
+  /** The directories from the repos root up to and including the data directory, which a group-writable managed bare
+   *  depends on (issue #4486). Undefined when the repos root is not the data directory's own `repos`. */
+  private managedBareAncestors(): string[] | undefined {
+    const repos = path.resolve(this.reposRoot), data = path.resolve(this.dataDirRoot);
+    if (repos !== path.join(data, "repos")) return undefined;
+    const chain = [repos];
+    while (chain[chain.length - 1] !== data) chain.push(path.dirname(chain[chain.length - 1]!));
+    return chain;
+  }
+
+  /** One chunk of the ACL observation of a group-writable managed bare. Any ACL entry, any output, a failed or
+   *  absent executable, a timeout or an overrun is UNKNOWN, and never another error class (a lost reclaim
+   *  exclusion or an expired proof deadline excepted: the caller observes those). */
+  private async observeManagedBareAcl(paths: string[], automatic: AutomaticPreservation): Promise<void> {
+    const unknown = (message: string, cause?: unknown): never => {
+      throw new AutomaticCompletenessUnknown(`unowned alternate store: ${message}`, cause === undefined ? undefined : { cause });
+    };
+    if (this.managedBareAclObserveSeam) {
+      try { await this.managedBareAclObserveSeam([...paths]); }
+      catch (error) { return unknown("acl observed", error); }
+      return;
+    }
+    let result: { stdout: string; stderr: string };
+    try {
+      result = await this.automaticPreservationRead(automatic, () => this.execScoped(
+        this.managedBareGetfaclBin, [...GETFACL_ARGS_PREFIX, ...paths],
+        { env: { ...GETFACL_ENV }, timeout: GETFACL_TIMEOUT_MS, maxBuffer: GETFACL_MAX_BUFFER }, "worker_pat"));
+    } catch (error) {
+      if (error instanceof AutomaticCompletenessUnknown) throw error;
+      automatic.checkLive();
+      return unknown("acl observation failed", error);
+    }
+    if (result.stdout !== "" || result.stderr !== "") unknown("acl observed");
+  }
+
   /** The `-c` pins every Git launch of the epoch native scope carries; `core.worktree` only for a clone-side read. */
   private epochNativePins(cwd: string | undefined, state: { paths: readonly string[] }): string[] {
     return [...EPOCH_CLONE_READ_PINS, ...(cwd !== undefined && cwd === state.paths[0] ? [`core.worktree=${cwd}`] : [])];
@@ -4081,8 +5133,11 @@ export class GitCache {
       const cwd = args[gitPosition] === "-C" ? args[gitPosition + 1] : undefined;
       const present = new Set(args.flatMap((arg, i) => arg === "-c" ? [args[i + 1]!] : []));
       const attr = `--attr-source=${EPOCH_EMPTY_TREE_OID}`;
-      args.splice(position, 0, ...(state.attrSource === true && !versionOnly && !args.includes(attr) ? [attr] : []),
-        ...this.epochNativePins(cwd, state).filter(pin => !present.has(pin)).flatMap(pin => ["-c", pin]));
+      // Array-literal rebuild, not a splice with an argument spread: the pin count is data-derived.
+      args = [...args.slice(0, position),
+        ...(state.attrSource === true && !versionOnly && !args.includes(attr) ? [attr] : []),
+        ...this.epochNativePins(cwd, state).filter(pin => !present.has(pin)).flatMap(pin => ["-c", pin]),
+        ...args.slice(position)];
       this.requireEpochNativePins(args, gitPosition, state, versionOnly);
       args.splice(position, 0, "-c", "core.multiPackIndex=false", "-c", "core.commitGraph=false",
         "-c", "pack.writeReverseIndex=false", "-c", "pack.readReverseIndex=false",
@@ -4151,14 +5206,16 @@ export class GitCache {
     scope: PodEpochReclaimScope, command: string, args: string[],
     options: { env: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number; cwd?: string; input?: string | Buffer;
       bytes?: true; encoding?: "latin1"; identity: BoundaryProcessRequest["identity"];
-      signals: readonly AbortSignal[]; deadline: number },
+      signals: readonly AbortSignal[]; deadline: number;
+      /** One extra descriptor handed to the child as fd 3; the scope's EX lock is then fd 4. */
+      extraFd?: number },
   ): Promise<JoinedEpochChild> {
     const identity = options.identity;
     const ticket = scope.beginMutation();
     const deps = this.epochNativeTestDependencies;
     let child: ChildProcess;
     try {
-      const stdio = scope.inheritStdio(["pipe", "pipe", "pipe"]);
+      const stdio = scope.inheritStdio(options.extraFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", options.extraFd]);
       child = (deps?.spawn ?? spawn)(command, args, {
         env: options.env, cwd: options.cwd, detached: true, stdio,
       });
@@ -4488,6 +5545,200 @@ export class GitCache {
   }
 
   /**
+   * Issue #4263: the fixed argv the retire-scratch `empty-fd` helper may launch. Exactly ONE wrapper is
+   * accepted, `runnerCommand` (the uid split must be active: single-uid it would run as the worker, so this
+   * refuses), never `commandRootCommand`, a worker wrapper, a retry identity or a chmod step. The argv is
+   * `[...wrap, "-e", PINNED_SUBTREE_SCRIPT, "fd:3", "-", <max>, <budget>, "empty-fd", <dev:ino>, "", "pinned", "-",
+   * "1", <depth>]` with env `{ PATH }`, cwd `/` and identity `command`.
+   */
+  private validateEpochRetireEmptyLaunch(command: string, args: readonly string[], env: NodeJS.ProcessEnv,
+    cwd: string | undefined, identity: BoundaryProcessRequest["identity"]): void {
+    const refuse = (): never => { throw new Error("epoch retire empty launch unaudited"); };
+    if (!uidSplitActive()) return refuse();
+    const wrap = runnerCommand(process.execPath, []);
+    if (command !== wrap.command || identity !== "command" || cwd !== "/") return refuse();
+    const keys = Object.keys(env);
+    if (keys.length !== 1 || keys[0] !== "PATH" || env.PATH !== "/usr/bin:/bin") return refuse();
+    if (args.length !== wrap.args.length + 13 || !wrap.args.every((arg, i) => args[i] === arg)) return refuse();
+    const [dash, script, home, rel, max, budget, mode, expect, sync, phase, rootExpect, oneFs, depth] = args.slice(wrap.args.length);
+    const lim = SCRATCH_DELETE_LIMITS;
+    const canon = (s: string | undefined, lo: number, hi: number): boolean =>
+      s !== undefined && /^[1-9][0-9]{0,9}$/.test(s) && Number(s) >= lo && Number(s) <= hi;
+    if (dash !== "-e" || script !== PINNED_SUBTREE_SCRIPT || home !== "fd:3" || rel !== "-" ||
+        !canon(max, 1, lim.maxEntries) || !canon(budget, EPOCH_SCRATCH_MIN_DELETE_BUDGET_MS, lim.budgetMs) ||
+        mode !== "empty-fd" || !/^[0-9]+:[0-9]+$/.test(expect!) || sync !== "" || phase !== "pinned" ||
+        rootExpect !== "-" || oneFs !== "1" || !canon(depth, 1, lim.maxDepth)) return refuse();
+  }
+
+  /**
+   * Issue #4263: empty and remove one bound `<runnerRoot>/.retire-<uuid>/clone` (worker-owned 0700 parent, runner-owned
+   * clone) with no chmod, no chown, no privilege increase and no raw fallback. The caller (the verified pod-epoch
+   * phase) owns every authority check; this method owns the identity and launch guarantees. Preflight (nothing is
+   * touched, `refused`; any unexpected throw is `preflight_failed`): the root is a worker-owned sticky directory, the
+   * parent pins through `rootPin` to a worker-owned 0700 directory with the bound inode on the root's device holding
+   * exactly `clone`, `clone` pins to the bound inode and device, and both pins report `rootMntId` (else
+   * `mount_changed`). Then the strict
+   * `empty-fd` helper runs as the runner with the clone pin as child fd 3 (the EX lock is fd 4). The helper's receipt
+   * is never taken as emptiness: the worker's own `rmdir` of `clone` and then of the parent (whose pin must then report
+   * `st_nlink` 0) is. Any helper
+   * non-receipt, rmdir failure, identity change or fsync failure is `residue` (the tree is kept). A child that cannot
+   * be proven joined stops the scope, leaves the unsettled entry and throws `epochScratchUnresolved`.
+   * Helper stderr is never read into a message; only its bounded byte length is reported.
+   */
+  async discardRetireScratchParent(input: RetireScratchDiscardInput): Promise<RetireScratchDiscardResult> {
+    const refused = (reason: string): RetireScratchDiscardResult => ({ kind: "refused", reason });
+    const scope = input?.scope;
+    const dec = /^[1-9][0-9]{0,19}$/;
+    const parentMatch = typeof input?.parentName === "string" ? /^\.retire-([0-9a-f-]{36})$/.exec(input.parentName) : null;
+    if (!scope || ["assertExclusive", "beginMutation", "inheritStdio", "stop", "stopped"]
+        .some(name => typeof scope[name as keyof PodEpochReclaimScope] !== "function") ||
+        !Number.isInteger(input.rootPin) || input.rootPin < 3 || typeof input.root !== "string" || !path.isAbsolute(input.root) ||
+        !parentMatch || !RETIRE_UUID_RE.test(parentMatch[1]!) ||
+        typeof input.rootMntId !== "string" || !dec.test(input.rootMntId) || !dec.test(String(input.rootDev)) || !dec.test(String(input.parentIno)) || !dec.test(String(input.cloneIno)) ||
+        typeof input.live !== "function" || typeof input.beforeEffect !== "function" || !(input.signal instanceof AbortSignal) ||
+        !Number.isFinite(input.deadline) || !Number.isInteger(input.maxEntries) || input.maxEntries < 1 ||
+        input.maxEntries > SCRATCH_DELETE_LIMITS.maxEntries || !Number.isInteger(input.maxDepth) || input.maxDepth < 1 ||
+        input.maxDepth > SCRATCH_DELETE_LIMITS.maxDepth) return refused("invalid_input");
+    if (!uidSplitActive()) return refused("split_inactive");
+    const procFd = "/proc/self/fd/";
+    const parentName = input.parentName;
+    const rootDev = BigInt(input.rootDev), parentIno = BigInt(input.parentIno), cloneIno = BigInt(input.cloneIno);
+    const parentPath = path.resolve(input.root, parentName);
+    const isNoEnt = (e: unknown) => (e as NodeJS.ErrnoException)?.code === "ENOENT";
+    let parentPin: FileHandle | undefined, clonePin: FileHandle | undefined;
+    let key: string | undefined;
+    let joined: JoinedEpochChild | undefined;
+    const release = () => {
+      if (key === undefined) return;
+      const pending = (this.unsettledDeletes.get(key) ?? 1) - 1;
+      if (pending > 0) this.unsettledDeletes.set(key, pending);
+      else this.unsettledDeletes.delete(key);
+      key = undefined;
+    };
+    try {
+      // ---- preflight: nothing below may have an effect ----
+      try {
+        input.signal.throwIfAborted();
+        if (Date.now() >= input.deadline) return refused("deadline");
+        scope.assertExclusive();
+        if (scope.stopped()) return refused("scope_stopped");
+        input.live();
+      } catch { return refused("not_live"); }
+      const self = BigInt(process.getuid?.() ?? -1);
+      // The root must be worker-owned and sticky: only then can no other uid rename or unlink the parent's name.
+      // The `rst.uid !== self` half of this check is exercised only by the root/real worker-UID lane (M6): an
+      // unprivileged test cannot create a root owned by another uid.
+      try {
+        const rst = await fs.stat(`${procFd}${input.rootPin}`, { bigint: true });
+        if (!rst.isDirectory() || rst.uid !== self || (rst.mode & 0o1000n) === 0n) return refused("root_posture");
+      } catch { return refused("preflight_failed"); }
+      try { parentPin = await fs.open(`${procFd}${input.rootPin}/${parentName}`, RETIRE_PIN_FLAGS); }
+      catch (e) { return refused(isNoEnt(e) ? "parent_missing" : "not_directory"); }
+      try {
+        const pst = await parentPin.stat({ bigint: true });
+        if (!pst.isDirectory()) return refused("not_directory");
+        if (pst.uid !== self) return refused("wrong_owner");
+        if ((pst.mode & 0o7777n) !== 0o700n) return refused("wrong_mode");
+        if (pst.ino !== parentIno || pst.dev !== rootDev) return refused("identity_changed");
+        const names: string[] = [];
+        const dir = await fs.opendir(`${procFd}${parentPin.fd}`);
+        try { for (let e = await dir.read(); e !== null && names.length < 2; e = await dir.read()) names.push(e.name); }
+        finally { await dir.close(); }
+        if (names.length !== 1 || names[0] !== "clone") return refused("unexpected_entries");
+        try { clonePin = await fs.open(`${procFd}${parentPin.fd}/clone`, RETIRE_PIN_FLAGS); }
+        catch (e) { return refused(isNoEnt(e) ? "clone_missing" : "not_directory"); }
+        const cst = await clonePin.stat({ bigint: true });
+        if (!cst.isDirectory()) return refused("not_directory");
+        if (cst.ino !== cloneIno || cst.dev !== rootDev) return refused("clone_identity_changed");
+        // Both pins must sit on the caller's mount: an unreadable fdinfo counts as a mismatch. A clone on a different
+        // mount_id than the root (a same-device bind mount) is not pinned by any test: creating one needs a bind mount
+        // (CAP_SYS_ADMIN), which neither the unit tests nor the real worker-UID lane have. That half is backed by the
+        // phase-level mount/bind classifier.
+        const mntId = async (fd: number): Promise<string | undefined> => {
+          try {
+            const ids = (await fs.readFile(`/proc/self/fdinfo/${fd}`, "utf8")).split("\n").filter(line => line.startsWith("mnt_id:"));
+            return ids.length === 1 ? /^mnt_id:[ \t]+(\d+)$/.exec(ids[0]!)?.[1] : undefined;
+          } catch { return undefined; }
+        };
+        if (await mntId(parentPin.fd) !== input.rootMntId || await mntId(clonePin.fd) !== input.rootMntId) return refused("mount_changed");
+      } catch { return refused("preflight_failed"); }
+
+      // ---- launch admission ----
+      const joinAllowance = 2 * (this.epochNativeTestDependencies?.joinMs ?? EPOCH_NATIVE_JOIN_MS);
+      const childDeadline = input.deadline - joinAllowance;
+      const budgetMs = Math.floor(Math.min(SCRATCH_DELETE_LIMITS.budgetMs,
+        childDeadline - Date.now() - SCRATCH_DELETE_LIMITS.killSlackMs));
+      if (budgetMs < EPOCH_SCRATCH_MIN_DELETE_BUDGET_MS) return refused("budget_exhausted");
+      const env = { PATH: "/usr/bin:/bin" };
+      const expect = `${rootDev}:${cloneIno}`;
+      const wrapped = runnerCommand(process.execPath, ["-e", PINNED_SUBTREE_SCRIPT, "fd:3", "-", String(input.maxEntries),
+        String(budgetMs), "empty-fd", expect, "", "pinned", "-", "1", String(input.maxDepth)]);
+      try { this.validateEpochRetireEmptyLaunch(wrapped.command, wrapped.args, env, "/", "command"); }
+      catch { return refused("launch_unaudited"); }
+      try { await input.beforeEffect(); input.live(); input.signal.throwIfAborted(); scope.assertExclusive(); }
+      catch { return refused("not_live"); }
+      if (scope.stopped()) return refused("scope_stopped");
+
+      // ---- the single runner pass ----
+      key = parentPath;
+      this.unsettledDeletes.set(key, (this.unsettledDeletes.get(key) ?? 0) + 1);
+      const unresolved = (cause?: unknown): never => {
+        scope.stop();
+        throw Object.assign(new Error("epoch retire scratch discard unresolved"),
+          { epochScratchUnresolved: true, ...(cause === undefined ? {} : { cause }) });
+      };
+      try {
+        joined = await this.spawnJoinedEpochChild(scope, wrapped.command, wrapped.args, {
+          env, cwd: "/", timeout: budgetMs + SCRATCH_DELETE_LIMITS.killSlackMs, identity: "command",
+          signals: [input.signal], deadline: childDeadline, extraFd: clonePin.fd,
+        });
+      } catch (error) { return unresolved(error); }
+      if (scope.stopped()) return unresolved();
+      const settle = () => { release(); joined!.ticket.settle(); };
+      if (!joined.spawned) {
+        settle();
+        return { kind: "residue", reason: "not_spawned", exit: null };
+      }
+      const exit = joined.code;
+      const stderrBytes = Math.min(Buffer.byteLength(joined.stderr), 65_536);
+      const receipt = !joined.failure && joined.signal === null && exit === 0 && joined.stdout === `UZI-SCRATCH-EMPTIED ${expect}\n`;
+      const residue = (reason: string): RetireScratchDiscardResult => { settle(); return { kind: "residue", reason, exit, stderrBytes }; };
+      if (!receipt) {
+        const byExit: Record<number, string> = { 3: "helper_identity", 4: "helper_remaining", 7: "helper_unopenable", 8: "helper_budget", 9: "helper_other_fs" };
+        return residue(joined.failure ? "helper_interrupted" : joined.signal !== null ? "helper_signal" : byExit[exit ?? -1] ?? "helper_failed");
+      }
+      try { input.live(); } catch { return residue("not_live"); }
+
+      // ---- the worker's own removal: the receipt is not emptiness proof, a successful rmdir is ----
+      const same = async (p: string, ino: bigint): Promise<boolean> => {
+        try { const st = await fs.lstat(p, { bigint: true }); return st.isDirectory() && st.ino === ino && st.dev === rootDev; }
+        catch { return false; }
+      };
+      const clonePath = `${procFd}${parentPin.fd}/clone`;
+      const parentViaRoot = `${procFd}${input.rootPin}/${parentName}`;
+      try {
+        if ((await clonePin.stat({ bigint: true })).ino !== cloneIno || !(await same(clonePath, cloneIno))) return residue("clone_identity_changed");
+        try { await fs.rmdir(clonePath); } catch { return residue("rmdir_clone_failed"); }
+        const pst2 = await parentPin.stat({ bigint: true });
+        if (pst2.ino !== parentIno || !(await same(parentViaRoot, parentIno))) return residue("parent_identity_changed");
+        try { await fs.rmdir(parentViaRoot); } catch { return residue("rmdir_parent_failed"); }
+        // The rmdir above is by name: only the pinned parent reporting no links proves it was the bound directory.
+        let unlinked = false;
+        try { unlinked = (await parentPin.stat({ bigint: true })).nlink === 0n; } catch { return residue("parent_unverified"); }
+        if (!unlinked) return residue("parent_unverified");
+        try { await fs.lstat(parentViaRoot); return residue("parent_still_linked"); }
+        catch (e) { if (!isNoEnt(e)) return residue("parent_unverified"); }
+        try { await syncDirectory(input.root); } catch { return residue("fsync_failed"); }
+      } catch { return residue("removal_error"); }
+      settle();
+      return { kind: "removed" };
+    } finally {
+      await clonePin?.close().catch(() => undefined);
+      await parentPin?.close().catch(() => undefined);
+    }
+  }
+
+  /**
    * Registers a copied, immutable binding for the worker coordinator. Raw journal bytes stay
    * private, outside the capability and inspect output. Registration alone permits no effects.
    */
@@ -4639,8 +5890,8 @@ export class GitCache {
    * One streaming pass, no retries: a failed bare or exhausted cap stops sibling discovery and
    * makes every reported count a lower bound. All started filesystem work is awaited. */
   async discoverEpochRetainedSources(opts: EpochRetainedDiscoveryOptions = {}): Promise<EpochRetainedDiscoveryResult> {
-    return this.retainedCauseScope.run({ prefix: "census", errors: new WeakMap(), counted: new Set() },
-      () => this.discoverEpochRetainedSourcesScoped(opts));
+    return this.retainedWorkScope.run(opts.work, () => this.retainedCauseScope.run({ prefix: "census", errors: new WeakMap(), counted: new Set() },
+      () => this.discoverEpochRetainedSourcesScoped(opts)));
   }
 
   private async discoverEpochRetainedSourcesScoped(opts: EpochRetainedDiscoveryOptions): Promise<EpochRetainedDiscoveryResult> {
@@ -4733,7 +5984,7 @@ export class GitCache {
    * already uses, under the same bare lock, bounds and recovery operation), then the four recovery
    * stores through a bounded fd-relative walk. Anything unreadable, malformed, truncated or over a cap
    * is `unknown`/`malformed` with a fixed reason token and no paths: the caller then refuses scratch. */
-  async collectEpochScratchProtectedPaths(opts: { signal: AbortSignal; deadline: number }): Promise<ProtectedPathsRead> {
+  async collectEpochScratchProtectedPaths(opts: { signal: AbortSignal; deadline: number; excludeDisposition?: boolean }): Promise<ProtectedPathsRead> {
     const sink = newPathSink();
     const limits = this.epochLimits();
     const outcome = async (): Promise<ProtectedPathsRead> => {
@@ -4748,6 +5999,9 @@ export class GitCache {
             const nl = item.indexOf("\n");
             const key = nl < 0 ? item : item.slice(0, nl);
             if (!key.startsWith("uzi-")) continue;
+            // `excludeDisposition`: the retire-scratch binding and the attempt ledger are the reclaim's own disposition
+            // records (they name the very clone path under test), not retained sources; every other record still counts.
+            if (opts.excludeDisposition && (key.startsWith(RETIRE_BINDING_PREFIX) || /^uzi-attempts\..+\.entry$/.test(key))) continue;
             // A valueless record is not a cleared value: other protection readers treat it as
             // undecodable. Refuse every valueless uzi-* key rather than silently omitting one.
             if (nl < 0) return { state: "unknown", reason: "bare_value_unparseable" };
@@ -4782,6 +6036,331 @@ export class GitCache {
     } catch {
       return { state: "unknown", reason: opts.signal.aborted ? "protected_aborted" : Date.now() >= opts.deadline ? "protected_deadline" : "bare_unreadable" };
     }
+  }
+
+  /**
+   * Issue #4420 m2: whether every LOCAL record of `runId` has positively ended, so the run's TMPDIR leaf
+   * (`run-<runId>` under the runner scratch root) may be reclaimed. Read-only, under the same scope as
+   * {@link collectEpochScratchProtectedPaths} (epoch limits plus a recovery operation); it creates and mutates no
+   * authority record, git config, ref or store, and never throws. `ended` only when EVERY source was observed
+   * and ended: ENOENT on a store root, run directory or the bare repos root is observed-absent (ended for that source);
+   * any other error, cap, symlink or special file, or malformed value is `unknown`; a live record is `active`.
+   * Sources: (1) per bare, the attempt ledger (state AND footprint AND authority slot), the recovery and restore
+   * journals, stopped/retained/recovery-owner records and the run's refs; (2) custody (recovery and settlement
+   * records plus terminal protection); (3) the run's dataDir records (pod-epoch-run-retention.ts); (4) the retained
+   * groups, judged by {@link judgeRetainedEvidence}. The outbox is NOT read here (see runScratchPhase). Source tokens
+   * are a fixed vocabulary.
+   */
+  async classifyEpochScratchRunRetention(runId: string, opts: EpochScratchRunRetentionOptions): Promise<RunRetention> {
+    try {
+      const id = runId.toLowerCase();
+      if (!isRunUuid(id)) return unknownRetention("run_id");
+      const limits = this.epochLimits();
+      const local = await this.epochRetained.run(limits, () => this.withRecoveryOperation(opts.signal, opts.deadline,
+        () => this.classifyRunLocalRecords(runId, id, opts, limits)));
+      if (local.state !== "ended") return local;
+      return await this.classifyRunRetainedGroups(id, opts);
+    } catch {
+      return unknownRetention(opts.signal.aborted ? "aborted" : "classifier");
+    }
+  }
+
+  /** The run's ref listing, judged by judgeRunRefListing. Unlike runGit this keeps stderr and the exit code: a plain
+   * failure or any stderr is unknown; residue and boundary aborts rethrow (as strictGitRead does). */
+  private async listRunRefs(bare: string, id: string): Promise<RunRetention> {
+    try {
+      const out = await this.execScoped("git", withDir(bare, ["for-each-ref", "--count=1", "--format=%(refname)",
+        `refs/uzi-owed/${id}/`, `refs/uzi-recovery-episode/${id}/`, `refs/uzi-recovery-pin/${id}/`,
+        `refs/uzi-coverage/${id}/`, `refs/uzi-settle/${id}/`, `refs/uzi-archive/${id}/`, `refs/uzi-incoming/${id}/`,
+        `refs/uzi-cross-check/${id}`]),
+      { env: gitEnv(), timeout: GIT_TIMEOUT_MS });
+      return judgeRunRefListing({ code: 0, stdout: out.stdout, stderr: out.stderr });
+    } catch (err) {
+      if (err instanceof RunResidueBlockedError) throw err;
+      const abort = this.boundaryAbortError(err);
+      if (abort) throw abort;
+      this.checkRecoveryInterruption();
+      return unknownRetention("run_refs");
+    }
+  }
+
+  /** Read-only, bounded look at the bare's loose and packed ref storage for the run's refs. Called only after a clean,
+   * empty listing, so any run-named entry that is not an ordinary readable ref is something git declined to list:
+   * unknown, never ended. */
+  private async judgeRunRefStorage(bare: string, id: string, config: string, limits: Required<EpochRetainedLimits>): Promise<RunRetention> {
+    const refuse = unknownRetention("run_refs");
+    const probe = async (p: string): Promise<Stats | null | "error"> => this.retainedIO(async () => {
+      try { return await fs.lstat(p); }
+      catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : "error"; }
+    });
+    // Reftable or any other ref storage extension: the loose/packed layout below does not describe it.
+    for (const item of config.split("\0")) {
+      const nl = item.indexOf("\n");
+      if ((nl < 0 ? item : item.slice(0, nl)).toLowerCase() === "extensions.refstorage") return refuse;
+    }
+    const reftable = await probe(path.join(bare, "reftable"));
+    if (reftable !== null) return refuse;
+    // An absent location passes; a symlink, non-directory or unreadable one at any ancestor is unknown (git reads a
+    // dangling symlink at an ancestor as a missing ref).
+    const dirAt = async (p: string): Promise<"absent" | "dir" | "bad"> => {
+      const st = await probe(p);
+      if (st === null) return "absent";
+      return st !== "error" && st.isDirectory() && !st.isSymbolicLink() ? "dir" : "bad";
+    };
+    let entries = 0;
+    const walk = async (dir: string): Promise<boolean> => {
+      this.checkRecoveryInterruption();
+      const handle = await fs.opendir(dir, { bufferSize: 1 });
+      try {
+        for (;;) {
+          const ent = await this.retainedIO(() => handle.read());
+          if (!ent) return true;
+          if (++entries > limits.maxDirectoryEntries) return false;
+          if (!ent.isDirectory() || ent.isSymbolicLink()) return false;
+          if (!await walk(path.join(dir, ent.name))) return false;
+        }
+      } finally { await handle.close(); }
+    };
+    try {
+      const refsDir = path.join(bare, "refs");
+      const top = await dirAt(refsDir);
+      if (top === "bad") return refuse;
+      if (top === "dir") {
+        for (const family of ["uzi-owed", "uzi-recovery-episode", "uzi-recovery-pin", "uzi-coverage", "uzi-settle", "uzi-archive", "uzi-incoming", "uzi-cross-check"]) {
+          const famDir = path.join(refsDir, family);
+          const fam = await dirAt(famDir);
+          if (fam === "bad") return refuse;
+          if (fam === "absent") continue;
+          const leaf = path.join(famDir, id);
+          if (family === "uzi-cross-check") {
+            if (await probe(leaf) !== null) return refuse;
+            continue;
+          }
+          const run = await dirAt(leaf);
+          if (run === "bad") return refuse;
+          if (run === "dir" && !await walk(leaf)) return refuse;
+        }
+      }
+    } catch (err) {
+      if (err instanceof RunResidueBlockedError || isAbortLike(err) || this.boundaryAbortError(err)) throw err;
+      this.checkRecoveryInterruption();
+      return refuse;
+    }
+    // packed-refs, size-bounded before it is read.
+    const packedPath = path.join(bare, "packed-refs");
+    const packed = await probe(packedPath);
+    if (packed === null) return ENDED;
+    if (packed === "error" || !packed.isFile() || packed.size > limits.maxMetadataBytes) return refuse;
+    let text: string;
+    try { text = await this.retainedIO(() => fs.readFile(packedPath, "utf8")); }
+    catch (err) {
+      if (err instanceof RunResidueBlockedError || isAbortLike(err) || this.boundaryAbortError(err)) throw err;
+      this.checkRecoveryInterruption();
+      return refuse;
+    }
+    const prefixes = [`refs/uzi-owed/${id}/`, `refs/uzi-recovery-episode/${id}/`, `refs/uzi-recovery-pin/${id}/`,
+      `refs/uzi-coverage/${id}/`, `refs/uzi-settle/${id}/`, `refs/uzi-archive/${id}/`, `refs/uzi-incoming/${id}/`];
+    const cross = `refs/uzi-cross-check/${id}`;
+    for (const line of text.split("\n")) {
+      if (prefixes.some(p => line.includes(p))) return refuse;
+      for (let at = line.indexOf(cross); at >= 0; at = line.indexOf(cross, at + 1)) {
+        const next = line[at + cross.length];
+        if (next === undefined || next === "/" || /\s/.test(next)) return refuse;
+      }
+    }
+    return ENDED;
+  }
+
+  private async classifyRunLocalRecords(runId: string, id: string, opts: EpochScratchRunRetentionOptions,
+      limits: Required<EpochRetainedLimits>): Promise<RunRetention> {
+    const ledger: Array<AttemptLedgerEntry & { bare: string; branch: string }> = [];
+    let configBytes = 0;
+    for (const bare of await this.retainedBares(undefined, { strict: true })) {
+      this.checkRecoveryInterruption();
+      const found = await this.withLock(bare, async (): Promise<RunRetention | { ledger: Array<AttemptLedgerEntry & { branch: string }> }> => {
+        await this.assertRecoveryBare(bare);
+        // Pass-scoped memo: each bare's config listing is read once per pass. This is safe only because the pass holds
+        // exclusive pod-epoch ownership before admission and no other writer runs during it, so the config cannot change
+        // under the memo. A memoized failure re-throws for every leaf
+        // (unknown through the caller's catch). The byte cap is still charged per leaf against the memoized length.
+        let pending = opts.memo?.bareConfigs?.get(bare);
+        if (!pending) {
+          pending = this.runGit(bare, ["config", "--local", "--null", "--list"]);
+          if (opts.memo) (opts.memo.bareConfigs ??= new Map()).set(bare, pending);
+        }
+        const config = await pending;
+        if ((configBytes += config.length) > limits.maxMetadataBytes) return unknownRetention("bare_config");
+        const scanned = this.scanRunBareConfig(config, id);
+        if ("state" in scanned) return scanned;
+        // The run's pins and anchors. One bounded listing (`--count=1`: any match is enough); a read failure or any
+        // stderr is unknown("run_refs") from listRunRefs. Refs are keyed by the run id (a UUID survives the sanitising of
+        // the archive ref's id); refs/uzi-cross-check/<runId> is a single ref.
+        const listing = await this.listRunRefs(bare, id);
+        if (listing.state !== "ended") return listing;
+        // for-each-ref skips a ref it cannot read, so a clean empty listing proves little: read the loose and packed
+        // storage directly (read-only, bounded) for anything under the run's prefixes.
+        const storage = await this.judgeRunRefStorage(bare, id, config, limits);
+        if (storage.state !== "ended") return storage;
+        return scanned;
+      }, opts.signal);
+      if ("state" in found) return found;
+      for (const entry of found.ledger) ledger.push({ ...entry, bare });
+    }
+    for (const entry of ledger) {
+      if (entry.state !== "retired") return activeRetention(`ledger_${entry.state}`);
+    }
+    // Keys of slots the ledger loop attributed to this run and judged ended (a verified missing footprint).
+    const attributedEnded = new Set<string>();
+    for (const entry of ledger) {
+      // The census's path/attempt identity contract, before any probe: a row naming a path that is not this bare's
+      // canonical attempt clone (or whose attempt id differs from the path's) would probe an unrelated location as
+      // missing, so the run is unknown, never ended.
+      const parsed = parseAttemptPath(entry.clonePath, path.resolve(this.runnerRoot));
+      const key = parsed?.key ?? "";
+      if (!parsed || parsed.attemptId !== entry.attemptId || entry.runId === "" || !/^[A-Za-z0-9_-]+$/.test(key) ||
+          this.clonePathShape(entry.clonePath, this.runnerClonePath(entry.bare, key))?.attemptId !== entry.attemptId ||
+          attemptGenerationEvidence(entry.attemptId).unreadable) {
+        return unknownRetention("attempt_ledger");
+      }
+      // The footprint first: an authority slot never stands in for it.
+      const footprint = await this.epochFootprintState(entry.clonePath);
+      if (footprint === "present") return activeRetention("attempt_footprint");
+      if (footprint === "unknown") return unknownRetention("attempt_footprint");
+      if (!opts.peekSlot) return unknownRetention("authority_slot");
+      let slot: SlotSnapshot | null;
+      try { slot = await this.retainedIO(() => opts.peekSlot!(entry.clonePath, { signal: opts.signal, deadline: opts.deadline })); }
+      catch { this.checkRecoveryInterruption(); return unknownRetention("authority_slot"); }
+      const judged = judgeAuthoritySlot(footprint, slot);
+      if (judged.state !== "ended") return judged;
+      if (slot != null && typeof slot.key === "string") attributedEnded.add(slot.key);
+    }
+    // Every slot is judged. A slot whose publication cohort names this run is a live authority record even when no
+    // ledger entry of the run remains to name its clone path (ledger compaction can drop one); a cohort naming
+    // another run is excluded. A slot with no publication carries no run identity, so it is excluded only when the
+    // ledger loop above attributed it to this run and judged it ended; every other publication-less slot (active,
+    // retiring, pending, unexpected state, malformed, or an unattributed tombstone whose footprint cannot be
+    // verified) is unknown. Read-only, capped, once per pass; any failure, an unreadable or unauthenticated slot, a
+    // cap or a missing accessor is unknown.
+    if (!opts.peekAllSlots) return unknownRetention("authority_inventory");
+    let slots: SlotSnapshot[];
+    try {
+      const bound = { signal: opts.signal, deadline: opts.deadline };
+      const inventory = opts.memo
+        ? (opts.memo.slots ??= this.retainedIO(() => opts.peekAllSlots!(limits.maxDirectoryEntries, bound)))
+        : this.retainedIO(() => opts.peekAllSlots!(limits.maxDirectoryEntries, bound));
+      slots = await inventory;
+    } catch { this.checkRecoveryInterruption(); return unknownRetention("authority_inventory"); }
+    for (const slot of slots) {
+      if (slot == null || typeof slot !== "object") return unknownRetention("authority_inventory");
+      if (slot.publication === null) {
+        // Attributed by key AND itself still an ended tombstone: a differing snapshot of the same key is unresolved.
+        if (typeof slot.key === "string" && attributedEnded.has(slot.key) && judgeAuthoritySlot("missing", slot).state === "ended") continue;
+        return unknownRetention("authority_inventory");
+      }
+      if (slot.publication === undefined || typeof slot.publication !== "object") return unknownRetention("authority_inventory");
+      const cohortRun = slot.publication.cohort?.runId;
+      if (typeof cohortRun !== "string") return unknownRetention("authority_inventory");
+      if (cohortRun.toLowerCase() === id) return activeRetention("authority_slot");
+    }
+    // custodyHeld folds an unreadable store into "held" (fail closed), so that case reads as active here.
+    if (await this.custodyHeld(runId)) return activeRetention("custody");
+    return classifyRunDataDirRecords(path.dirname(this.reposRoot), id, {
+      interrupt: () => this.checkRecoveryInterruption(), maxDirectoryEntries: limits.maxDirectoryEntries,
+      // The classifier's own interruption bound travels with every maintenance read.
+      ...(opts.inspectMaintenance ? { inspectMaintenance: (id: string) => opts.inspectMaintenance!(id, { signal: opts.signal, deadline: opts.deadline }) } : {}),
+    });
+  }
+
+  /**
+   * One bare's config, for one run. Pure. The attempt ledger yields the run's entries (last value per attemptId
+   * wins); every other family yields a keep or is ignored. Matching is case-insensitive on the run id.
+   * `uzi-trackowner.<branch>.owner` is DELIBERATELY IGNORED (owner decision, issue #4420): it is seed provenance for
+   * refs/uzi-runner/<branch> (written by promoteTrackingUnderLock and the attempt repair, read by readTrackingOwner,
+   * preserved by cleanupRecoveryGeneration), not retention of a TMPDIR leaf, so its presence neither keeps nor
+   * releases. Any other `uzi-*` key is ignored unless it names the run; a #4263 `uzi-retire-scratch.<uuid>.binding`
+   * value always carries its runId, so it keeps that run's leaf for as long as the binding exists.
+   */
+  private scanRunBareConfig(config: string, id: string): RunRetention | { ledger: Array<AttemptLedgerEntry & { branch: string }> } {
+    const protectedFamily = /^uzi-(?:recovery|retained|attempts|stopped|recoveryowner|restore)\./;
+    const ledger = new Map<string, AttemptLedgerEntry & { branch: string }>();
+    const journals = new Map<string, string>();
+    for (const item of config.split("\0")) {
+      const nl = item.indexOf("\n");
+      const key = nl < 0 ? item : item.slice(0, nl);
+      if (!key.startsWith("uzi-") || key.startsWith("uzi-trackowner.")) continue;
+      // A valueless record is not a cleared value: it cannot be interpreted, so it is unknown, never skipped.
+      if (nl < 0) { if (protectedFamily.test(key)) return unknownRetention("bare_config"); continue; }
+      const value = item.slice(nl + 1);
+      const lowKey = key.toLowerCase();
+      let m = /^uzi-attempts\.(.+)\.entry$/.exec(key);
+      if (m) {
+        const entry = parseAttemptLedgerEntry(value);
+        if (!entry) return unknownRetention("attempt_ledger");
+        // One attempt id must keep one identity: a later row of another run, branch or path would otherwise fold
+        // over this run's row before the run filter below and release its clone.
+        const prev = ledger.get(entry.attemptId);
+        if (prev && (prev.branch !== m[1] || prev.runId !== entry.runId || prev.clonePath !== entry.clonePath)) return unknownRetention("attempt_ledger");
+        ledger.set(entry.attemptId, { ...entry, branch: m[1]! });
+        continue;
+      }
+      m = /^uzi-recovery\.(.+)\.clone$/.exec(key);
+      if (m) { journals.set(m[1]!, value); continue; }
+      if (restoreKeyBranch(key) !== undefined) {
+        if (value === "") continue;
+        try {
+          const parsed = parseRestoreValue(value);
+          const named = parsed.kind === "entry" ? parsed.remainder.runId : parsed.successor.runId;
+          if (typeof named !== "string" || named.toLowerCase() === id || value.toLowerCase().includes(id)) return activeRetention("restore_journal");
+        } catch { return unknownRetention("restore_journal"); }
+        continue;
+      }
+      const family = /^uzi-(stopped|retained|recoveryowner)\.([^.]+)\./.exec(lowKey);
+      if (family) {
+        if (family[2] === id) {
+          if (value === "") continue;
+          return activeRetention(family[1] === "stopped" ? "stopped_marker" : family[1] === "retained" ? "retained_descriptor" : "recovery_owner");
+        }
+        if (value !== "" && !value.startsWith("/")) { try { JSON.parse(value); } catch { return unknownRetention("bare_config"); } }
+        continue;
+      }
+      if (protectedFamily.test(key)) { if (value !== "" && value.toLowerCase().includes(id)) return activeRetention("bare_config"); continue; }
+      if (lowKey.includes(id) || value.toLowerCase().includes(id)) return activeRetention("bare_config");
+    }
+    for (const raw of journals.values()) {
+      if (raw === "") continue;
+      try { parseRecoveryJournal(raw); } catch { return unknownRetention("recovery_journal"); }
+      if (raw.toLowerCase().includes(id)) return activeRetention("recovery_journal");
+    }
+    return { ledger: [...ledger.values()].filter(entry => entry.runId.toLowerCase() === id) };
+  }
+
+  /** The run's retained groups from the worker-wide census, inspected against the caller's server verdicts. */
+  private async classifyRunRetainedGroups(id: string, opts: EpochScratchRunRetentionOptions): Promise<RunRetention> {
+    const discover = () => this.discoverEpochRetainedSources({ signal: opts.signal, deadline: opts.deadline, maxPhysicalPaths: 200 });
+    const census = await (opts.discovery ? (opts.discovery.value ??= discover()) : discover());
+    // An incomplete or overflowing inventory may have omitted this run's groups: unknown.
+    if (!census.inventoryComplete || census.unreadable > 0 || census.overflow > 0) return unknownRetention("retained_inventory");
+    const byBare = new Map<string, typeof census.groups>();
+    for (const group of census.groups) {
+      if (group.selector.runId.toLowerCase() !== id) continue;
+      byBare.set(group.barePath, [...(byBare.get(group.barePath) ?? []), group]);
+    }
+    for (const [barePath, groups] of byBare) {
+      const inspected = await this.inspectEpochRetainedGroups({
+        barePath, maxDescriptors: 200, isLivePath: () => false, signal: opts.signal, deadline: opts.deadline,
+        budgetMs: Math.max(1, opts.deadline - Date.now()),
+        requests: groups.map(group => ({ selector: group.selector, holds: opts.holds, lifecycle: opts.lifecycle, maxPhysicalPaths: group.paths.length })),
+      });
+      if (!Array.isArray(inspected) || inspected.length !== groups.length) return unknownRetention("retained_inventory");
+      for (const result of inspected) {
+        if (result.partial || result.unreadable > 0) return unknownRetention("retained_inventory");
+        for (const source of result.sources) {
+          const judged = judgeRetainedEvidence(source);
+          if (judged.state !== "ended") return judged;
+        }
+      }
+    }
+    return ENDED;
   }
 
   /** Local recovery clocks, including queued locks and actual child settlement. */
@@ -4895,7 +6474,33 @@ export class GitCache {
   private readonly scratchProvisioner: ((clonePath: string) => Promise<void>) | undefined;
   /** See {@link GitCacheOptions.retentionDelete}; undefined in production. */
   private readonly retentionDeleteSeam: GitCacheOptions["retentionDelete"];
+  /** See {@link GitCacheOptions.retireBindingStep}; undefined in production. */
+  private readonly retireBindingStepSeam: GitCacheOptions["retireBindingStep"];
+  private readonly objectScanClock: GitCacheOptions["objectScanClockForTest"];
+  /** The foreign-bare scan limits of compactAttemptLedger: the production constants, lowered only by the test seam. */
+  private readonly compactForeignLimits: { maxBares: number; maxConfigBytes: number; maxRecords: number; deadlineMs: number };
+  private readonly compactForeignNow: () => number;
+  private readonly archivedPinClock: NonNullable<GitCacheOptions["archivedPinClockForTest"]>;
   private readonly terminalRecordProtection: GitCacheOptions["terminalRecordProtection"];
+  private readonly managedBareGroupTrustValue: GitCacheOptions["managedBareGroupTrust"];
+  private readonly dataDirRoot: string;
+  private readonly managedBareAclObserveSeam: GitCacheOptions["managedBareAclObserve"];
+  private readonly managedBareGetfaclBin: string;
+  private readonly managedBareStatfsSeam: GitCacheOptions["managedBareStatfs"];
+  /** issue #4481: this cache's process identity for refusal admissions and seals. */
+  private readonly processNonce: string;
+  /** issue #4481: in-process fence, run id to the highest closed refusal generation. */
+  private readonly closedRefusalGenerations = new Map<string, number>();
+  /** issue #4481: runs whose refusal recording failed in this process; their gate and seal stay ineligible. */
+  private readonly refusalRecordingFailed = new Set<string>();
+  /** issue #4481: what the chokepoint reported per refused sha for one import's options object. */
+  private readonly refusalNotes = new WeakMap<object, Map<string, { sealed: boolean; alreadyLedgered: boolean }>>();
+  /** issue #4481: attributed import stages of fetchAgentBranch calls in flight in this process, from before their fetch
+   *  until the whole import returns. The refusal gate and cleanup plan treat any as an import in progress. */
+  private readonly liveImportStages = new Set<string>();
+  /** issue #4481: attributed import stages whose producing import returned (success or failure) in this process.
+   *  Bounded at {@link FINISHED_IMPORT_STAGE_LIMIT} by evicting the oldest; an evicted stage is simply unproven. */
+  private readonly finishedImportStages = new Set<string>();
   /** See {@link GitCacheOptions.canonicalFree}; undefined in production. */
   private readonly canonicalFreeSeam: GitCacheOptions["canonicalFree"];
   /** See {@link GitCacheOptions.wipCapture}; undefined in production. */
@@ -4934,20 +6539,43 @@ export class GitCache {
     this.restoreSyncSeam = opts.restoreDurability;
     this.checkpointPackBounds = opts.checkpointPackBounds ?? {};
     this.maxOwedCandidates = opts.maxOwedCandidates ?? MAX_OWED_CANDIDATES_PER_RUN;
+    this.processNonce = opts.processNonce ?? WORKER_PROCESS_NONCE;
     this.chainMaxWrappers = opts.checkpointChainBounds?.maxWrappers ?? CHECKPOINT_CHAIN_MAX_WRAPPERS;
     this.chainMaxDiffBytes = opts.checkpointChainBounds?.maxDiffBytes ?? CHECKPOINT_CHAIN_MAX_DIFF_BYTES;
     this.scratchProvisioner = opts.scratchProvisioner;
     this.retentionDeleteSeam = opts.retentionDelete;
+    this.retireBindingStepSeam = opts.retireBindingStep;
+    this.objectScanClock = opts.objectScanClockForTest;
+    const lowered = (production: number, requested: number | undefined): number =>
+      typeof requested === "number" && requested >= 0 ? Math.min(production, requested) : production;
+    const foreignSeam = opts.compactForeignScanForTest;
+    this.compactForeignLimits = {
+      maxBares: lowered(COMPACT_FOREIGN_SCAN_LIMITS.maxBares, foreignSeam?.maxBares),
+      maxConfigBytes: lowered(COMPACT_FOREIGN_SCAN_LIMITS.maxConfigBytes, foreignSeam?.maxConfigBytes),
+      maxRecords: lowered(COMPACT_FOREIGN_SCAN_LIMITS.maxRecords, foreignSeam?.maxRecords),
+      deadlineMs: lowered(COMPACT_FOREIGN_SCAN_LIMITS.deadlineMs, foreignSeam?.deadlineMs),
+    };
+    this.compactForeignNow = foreignSeam?.now ?? (() => Date.now());
+    this.archivedPinClock = opts.archivedPinClockForTest ?? {
+      now: () => Date.now(),
+      schedule: (fn, ms) => { const handle = setTimeout(fn, ms); return () => clearTimeout(handle); },
+    };
     this.canonicalFreeSeam = opts.canonicalFree;
     this.wipCaptureSeam = opts.wipCapture;
     this.reposRoot = path.join(dataDir, "repos");
     this.runnerRoot = path.join(dataDir, "runner");
     this.terminalRecordProtection = opts.terminalRecordProtection;
+    this.managedBareGroupTrustValue = opts.managedBareGroupTrust;
+    this.dataDirRoot = dataDir;
+    this.managedBareAclObserveSeam = opts.managedBareAclObserve;
+    this.managedBareGetfaclBin = opts.managedBareGetfaclBin ?? GETFACL_BIN;
+    this.managedBareStatfsSeam = opts.managedBareStatfs;
     this.runnerHoldingRoot = path.join(dataDir, "runner-quarantine");
     this.recoveryRoot = path.join(dataDir, "recovery");
     this.recoveryMaintenanceRoot = path.join(dataDir, "recovery-maintenance");
     this.recoverySettlementRoot = path.join(dataDir, "recovery-settlement");
     this.recoveryArchiveRoot = path.join(dataDir, "recovery-archive");
+    this.runEnvSeenRoot = path.join(dataDir, "run-variables-seen");
   }
 
   private authorityRefusal(op: string): Error {
@@ -5095,6 +6723,264 @@ export class GitCache {
    *  files OUTSIDE its (already-aborted) boundary scope, so no other bare op interleaves. */
   withBareLock<T>(barePath: string, fn: () => Promise<T>): Promise<T> {
     return this.withLock(barePath, fn);
+  }
+
+  /** True when the current async context already holds the bare lock `key` (set by {@link GitCache.withLock}). */
+  private holdsLock(key: string): boolean {
+    return this.heldLocks.getStore()?.has(key) === true;
+  }
+
+  /** issue #4632: registered by the runner; see {@link InventoryExclusionProbe}. */
+  setInventoryExclusionProbe(fn: InventoryExclusionProbe): void {
+    this.inventoryProbe = fn;
+  }
+
+  /** Resolves when every piece of work an inventory section of this key started has settled (the runner's bounded wait). */
+  inventoryExclusionSettled(barePath: string, cloneKey: string): Promise<void> {
+    return this.inventoryExclusion.settled(barePath, cloneKey);
+  }
+
+  /**
+   * issue #4632: try to clear the key's exclusion, under an already held bare lock. `full` removes every settled entry on a
+   * clear verdict; `restore` only admits this one call (the entry stays). No entry admits at once. A `full` clear under a
+   * restore entry is deferred without any probe or lstat. The probe runs only when everything an entry started has settled,
+   * and a verdict that arrives after `deadlineAt` is not trusted. Any failure is `not_clear`. Every read, scope discovery
+   * and probe the call races against the deadline is registered as pending on every entry of the key, so a timed-out one
+   * keeps the key unsettled (no removal, no admission) until it has really settled. `stillLive` is checked synchronously
+   * right before a removal; it defaults to the call's own deadline check.
+   */
+  private async clearExclusion(
+    bare: string, branch: string, canonical: string, isLive: (p: string) => boolean, cls: "full" | "restore",
+    deadlineAt: number, opaque?: ReadonlySet<string>, protectedMarkers?: string[], stillLive?: () => boolean,
+  ): Promise<"admit" | "deferred_restore" | "not_clear"> {
+    const { cloneKey } = cloneKeyOf(canonical);
+    const reg = this.inventoryExclusion;
+    if (!reg.excluded(bare, cloneKey)) return "admit";
+    // Sampled before this call registers any work of its own, so it cannot block itself.
+    const settledAtStart = reg.allPendingSettled(bare, cloneKey);
+    const track = <R,>(work: Promise<R>): Promise<R> => {
+      for (const e of reg.entriesOf(bare, cloneKey)) reg.trackPending(e, work);
+      return work;
+    };
+    try {
+      let entries: string[] | undefined;
+      if (cls === "full") {
+        entries = await withinDeadline(track(this.configEntries(bare)), deadlineAt);
+        if (this.restoreHolder(entries, branch) !== undefined) return "deferred_restore";
+      }
+      if (!settledAtStart) return "not_clear";
+      const probe = this.inventoryProbe;
+      if (!probe) return "not_clear";
+      const ledger = await withinDeadline(track(this.readAttemptLedger(bare, branch, entries)), deadlineAt);
+      const targetPaths = await withinDeadline(track(cls === "full"
+        ? this.nonLiveKeyPaths(canonical, ledger, isLive)
+        : this.restoreSeedSweepPaths(canonical, ledger, isLive, opaque ?? new Set())), deadlineAt);
+      const before = reg.entriesOf(bare, cloneKey).map((e) => e.id);
+      const verdict = await withinDeadline(track(probe({
+        bare, cloneKey, canonicalPath: canonical, targetPaths, deadlineAt,
+        ...(protectedMarkers ? { protectedMarkers } : {}),
+      })), deadlineAt);
+      if (Date.now() > deadlineAt || verdict !== "clear" || (stillLive && !stillLive())) return "not_clear";
+      if (cls === "full") {
+        for (const e of reg.entriesOf(bare, cloneKey)) {
+          if (before.includes(e.id) && reg.entrySettled(e)) reg.removeEntry(bare, cloneKey, e.id);
+        }
+      }
+      return "admit";
+    } catch {
+      return "not_clear";
+    }
+  }
+
+  /** Seed-site guard (under the held bare lock): refuses nonterminally while the key is excluded and cannot be cleared. */
+  private async refuseExcludedKey(
+    bare: string, branch: string, canonical: string, isLive: (p: string) => boolean, cls: "full" | "restore",
+    opaque?: ReadonlySet<string>, protectedMarkers?: string[],
+  ): Promise<void> {
+    const { cloneKey } = cloneKeyOf(canonical);
+    if (!this.inventoryExclusion.excluded(bare, cloneKey)) return;
+    const verdict = await this.clearExclusion(bare, branch, canonical, isLive, cls, Date.now() + SEED_CLEAR_BUDGET_MS, opaque, protectedMarkers);
+    if (verdict === "admit") return;
+    throw new InventorySourceExclusionRefusal(bare, cloneKey, canonical, verdict === "deferred_restore" ? "deferred_restore" : "excluded");
+  }
+
+  /**
+   * issue #4632: run a retained-recovery inventory proof as a section under the repo's bare lock B, with a same-key exclusion
+   * installed for as long as anything the section started may still be in scope of a same-key seed's sweep. Never nests
+   * under B and never runs under a scope that releases the lock itself.
+   */
+  async withInventorySourceLock<T>(
+    barePath: string, opts: InventorySourceLockOptions, body: (section: InventorySection) => Promise<T>,
+  ): Promise<InventorySourceLockResult<T>> {
+    const refused = (check: "source_lock_unavailable" | "source_settlement_unproven", detail: string): InventorySourceLockResult<T> =>
+      ({ kind: "refused", check, detail });
+    if (this.holdsLock(barePath)) return refused("source_lock_unavailable", "nested inside the bare lock");
+    if (this.boundaryProcesses.getStore()?.beforeLockRelease) return refused("source_lock_unavailable", "a boundary scope releases the bare lock itself");
+    // The section is bound by the same ambient scopes withLock honours (boundary, recovery operation, report proof,
+    // maintenance budget): their signals abort it and their remaining time caps D, measured from this call.
+    let ambientSignals: AbortSignal[];
+    let ambientDeadlineAt = Infinity;
+    try {
+      const boundary = this.boundaryProcesses.getStore();
+      const recovery = this.recoveryOperation();
+      const report = this.reportProofs.getStore();
+      const maintenance = MaintenanceBudget.current();
+      ambientSignals = [boundary?.signal, recovery?.signal, report?.signal, MaintenanceBudget.signal()]
+        .filter((s): s is AbortSignal => s !== undefined);
+      const remaining = Math.min(recovery ? this.recoveryRemaining(recovery) : Infinity,
+        report ? report.deadline - Date.now() : Infinity, maintenance ? maintenance.remainingMs() : Infinity);
+      if (remaining <= 0 || ambientSignals.some((s) => s.aborted)) return refused("source_lock_unavailable", "the ambient scope is already over");
+      ambientDeadlineAt = Date.now() + remaining;
+    } catch {
+      return refused("source_lock_unavailable", "the ambient scope is already over");
+    }
+    const signal = AbortSignal.any([...ambientSignals, ...(opts.signal ? [opts.signal] : [])]);
+    const acquire = AbortSignal.any([AbortSignal.timeout(INVENTORY_LOCK_ACQUIRE_MS), signal]);
+    let acquired = false;
+    try {
+      return await this.withLock(barePath, async () => {
+        acquired = true;
+        return this.runInventorySection(barePath, { ...opts, signal }, body, ambientDeadlineAt);
+      }, acquire);
+    } catch (err) {
+      if (!acquired && err instanceof Error && err.message === GIT_LOCK_WAIT_ABORT_MESSAGE) {
+        return refused("source_lock_unavailable", "the bare lock was not acquired in time");
+      }
+      throw err;
+    }
+  }
+
+  private async runInventorySection<T>(
+    barePath: string, opts: InventorySourceLockOptions, body: (section: InventorySection) => Promise<T>,
+    ambientDeadlineAt: number = Infinity,
+  ): Promise<InventorySourceLockResult<T>> {
+    const reg = this.inventoryExclusion;
+    const log = opts.log ?? this.log;
+    const { cloneKey, canonicalPath } = cloneKeyOf(opts.clonePath);
+    // B is held from here (the start of the locked fn) until just before this returns.
+    const startedAt = Date.now();
+    const heldMs = (): number => Date.now() - startedAt;
+    const deadlineAt = Math.min(startedAt + (opts.deadlineMs ?? INVENTORY_SECTION_BUDGET_MS), ambientDeadlineAt);
+    // (1) A leftover entry of an earlier section is cleared lazily; a key that stays excluded is not provable.
+    const lazy = await this.clearExclusion(barePath, opts.branch, canonicalPath, opts.isLive, "full", Math.min(deadlineAt, startedAt + INVENTORY_LAZY_CLEAR_MS));
+    if (reg.excluded(barePath, cloneKey)) return { kind: "refused", check: "source_settlement_unproven", detail: `same-key exclusion not cleared (${lazy})`, heldMs: heldMs() };
+    // (2) A reclaim in flight may already be sweeping this key.
+    const age = reg.admissionAge(barePath, cloneKey);
+    if (age !== undefined) return { kind: "refused", check: "source_lock_unavailable", detail: `a reclaim admission is active (age ${age} ms)`, heldMs: heldMs() };
+    // (3)
+    const entry: ExclusionEntry = { id: randomUUID(), clonePath: opts.clonePath, gitStarted: false, pending: new Set() };
+    reg.addEntry(barePath, cloneKey, entry);
+    if (!this.restartBoundaryChecked) {
+      this.restartBoundaryChecked = true;
+      const boundary = detectNamespaceRestartBoundary();
+      if (!boundary.scoped) log.warn("inventory exclusion: restart boundary not namespace-scoped; same-key exclusion does not survive a worker restart", { detail: boundary.detail });
+    }
+    // (4)
+    let latch = false;
+    let aborted = false;
+    let timedOut = false;
+    let scanQuiescent = false;
+    let wake!: () => void;
+    const stopSignal = new Promise<void>((resolve) => { wake = resolve; });
+    const stop = (why: "abort" | "deadline"): void => {
+      latch = true;
+      if (why === "abort") aborted = true; else timedOut = true;
+      wake();
+    };
+    const timer = setTimeout(() => stop("deadline"), Math.max(0, deadlineAt - Date.now()));
+    const onAbort = (): void => stop("abort");
+    if (opts.signal?.aborted) onAbort(); else opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const section: InventorySection = {
+      deadlineAt,
+      stopped: () => latch,
+      markGitStarted: () => { entry.gitStarted = true; },
+      stage: async <R,>(fn: () => Promise<R>): Promise<InventoryStageResult<R>> => {
+        if (latch) return { ok: false, why: "stopped" };
+        // The deadline timer can lag D (a busy event loop): a continuation running after D must not start a stage.
+        if (Date.now() >= deadlineAt) { stop("deadline"); return { ok: false, why: "deadline" }; }
+        if (opts.live && !opts.live()) { stop("abort"); return { ok: false, why: "stopped" }; }
+        let work: Promise<R>;
+        try { work = fn(); } catch (error) { work = Promise.reject(error); }
+        reg.trackPending(entry, work);
+        const outcome = await Promise.race([
+          work.then((value) => ({ k: "value" as const, value }), (error: unknown) => ({ k: "error" as const, error })),
+          stopSignal.then(() => ({ k: "stop" as const })),
+        ]);
+        if (outcome.k === "stop") { latch = true; return { ok: false, why: timedOut ? "deadline" : "stopped" }; }
+        if (outcome.k === "error") throw outcome.error;
+        return { ok: true, value: outcome.value };
+      },
+      afterScanQuiescent: (v: boolean) => { if (!latch) scanQuiescent = v; },
+      noteAbort: () => { if (!latch) stop("abort"); },
+    };
+    const result = await Promise.race([
+      (async () => body(section))().then((value) => ({ k: "done" as const, value }), (error: unknown) => ({ k: "threw" as const, error })),
+      stopSignal.then(() => ({ k: "stopped" as const })),
+    ]);
+    // Step 7: only a body that ran to its end, started git, settled everything and found the clone quiescent may clear.
+    let probe: "skipped" | "cleared" | "not_clear" | "deferred_restore" = "skipped";
+    if (result.k === "done" && entry.gitStarted && reg.entrySettled(entry) && !aborted && !timedOut && scanQuiescent
+        && deadlineAt - Date.now() >= INVENTORY_FULL_PROBE_MIN_MS) {
+      // An abort or the deadline while the probe is pending latches; the clear then keeps the entry.
+      const verdict = await this.clearExclusion(barePath, opts.branch, canonicalPath, opts.isLive, "full", deadlineAt,
+        undefined, undefined, () => !latch && !aborted);
+      probe = verdict === "admit" ? "cleared" : verdict;
+    }
+    latch = true;
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+    const settled = reg.entrySettled(entry);
+    if (!entry.gitStarted && settled) reg.removeEntry(barePath, cloneKey, entry.id);
+    const entryKept = reg.entriesOf(barePath, cloneKey).some((e) => e.id === entry.id);
+    let keptReason: InventoryKeptReason | undefined;
+    if (entryKept) {
+      keptReason = !settled ? "unsettled" : probe === "not_clear" ? "full_probe_not_clear"
+        : probe === "deferred_restore" ? "full_probe_deferred_restore" : "full_probe_skipped";
+      const exit = result.k === "threw" ? "body_error" : timedOut ? "deadline" : aborted ? "abort" : "done";
+      if (keptReason === "unsettled" || timedOut || aborted) {
+        log.warn("recovery: inventory_source_settlement_unproven", { bare: barePath, key: cloneKey, clone: opts.clonePath, exit, elapsed_ms: Date.now() - startedAt });
+      } else {
+        log.info("recovery: inventory_source_exclusion_retained", { bare: barePath, key: cloneKey, reason: keptReason });
+      }
+    }
+    if (result.k === "threw") throw result.error;
+    return {
+      kind: "ran", value: result.k === "done" ? result.value : undefined, timedOut, aborted, entryKept,
+      ...(keptReason ? { keptReason } : {}), heldMs: heldMs(),
+    };
+  }
+
+  /**
+   * issue #4632: run `fn` (a reclaim of the targets' clones) with a per-call admission on every target key, so an inventory
+   * section refuses meanwhile. The keys are cleared first under the bare lock, which is released before `fn` runs.
+   */
+  async withReclaimAdmission<T>(
+    barePath: string, targets: Array<{ path: string; branch: string }>, isLive: (p: string) => boolean, fn: () => Promise<T>,
+  ): Promise<T> {
+    const id = randomUUID();
+    const registered: string[] = [];
+    try {
+      await this.withBareLock(barePath, async () => {
+        const keys = new Map<string, { canonical: string; branch: string }>();
+        for (const t of targets) {
+          const k = cloneKeyOf(t.path);
+          if (!keys.has(k.cloneKey)) keys.set(k.cloneKey, { canonical: k.canonicalPath, branch: t.branch });
+        }
+        for (const [cloneKey, k] of keys) {
+          const verdict = await this.clearExclusion(barePath, k.branch, k.canonical, isLive, "full", Date.now() + SEED_CLEAR_BUDGET_MS);
+          if (verdict !== "admit" || this.inventoryExclusion.excluded(barePath, cloneKey)) {
+            throw new InventorySourceExclusionRefusal(barePath, cloneKey, k.canonical, verdict === "deferred_restore" ? "deferred_restore" : "excluded");
+          }
+        }
+        for (const cloneKey of keys.keys()) {
+          this.inventoryExclusion.addAdmission(barePath, cloneKey, id);
+          registered.push(cloneKey);
+        }
+      });
+      return await fn();
+    } finally {
+      for (const cloneKey of registered) this.inventoryExclusion.removeAdmission(barePath, cloneKey, id);
+    }
   }
 
   /**
@@ -5302,6 +7188,47 @@ export class GitCache {
   private async isRemoteBranchName(barePath: string, name: string): Promise<boolean> {
     if (!name || name.startsWith("-")) return false;
     return (await this.tryGit(barePath, ["check-ref-format", `refs/heads/${name}`])) === 0;
+  }
+
+  /** Prepare the worker bare for a trial under the caller's recovery deadline. */
+  async ensureEvalBase(repoUrl: string, commit: string, pat?: string, username?: string,
+    options?: { grading: true }): Promise<string> {
+    if (!SHA40_RE.test(commit)) throw new Error("invalid eval base");
+    const barePath = this.barePathFor(repoUrl);
+    return this.withLock(barePath, async () => {
+      if (options?.grading) assertResidueQuarantineOpen("git");
+      await fs.mkdir(this.reposRoot, { recursive: true });
+      if (await lstatPresent(barePath)) {
+        await this.assertOwedBare(barePath);
+        await this.assertBareOriginIdentity(barePath, repoUrl);
+        await this.assertBareNotShallow(barePath);
+      } else {
+        await this.assertWorkerBareDirectory(this.reposRoot);
+        await fs.mkdir(barePath);
+        try {
+          await this.runGit(barePath, ["init", "--bare", "--template=", "--object-format=sha1"]);
+          await this.runGit(barePath, ["config", BARE_CACHE_ORIGIN_KEY_CONFIG, repoUrl]);
+          await this.runGit(barePath, ["config", "remote.origin.url", repoUrl]);
+          // A later ordinary run can refresh this same cache.
+          await this.runGit(barePath, ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+          await this.disableAutoMaintenance(barePath);
+        } catch (error) {
+          await fs.rm(barePath, { recursive: true, force: true });
+          throw error;
+        }
+      }
+      const present = async () => (await this.tryGitStdout(barePath,
+        ["--no-replace-objects", "rev-parse", "--verify", `${commit}^{commit}`],
+        { GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL })) === commit;
+      if (!(await present())) {
+        // Use the claim URL and an empty refmap so the shared cache's origin mapping is never applied.
+        if (options?.grading) assertResidueQuarantineOpen("git");
+        await this.runGit(barePath, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+          "--no-write-fetch-head", "--refmap=", "--", repoUrl, commit], pat, httpScopeForUrl(repoUrl), username);
+        if (!(await present())) throw new Error("eval base unavailable");
+      }
+      return barePath;
+    });
   }
 
   /** Clone the repo bare if absent, else fetch to refresh. Returns the bare path. */
@@ -5664,6 +7591,152 @@ export class GitCache {
   }
 
   /**
+   * The terminal-preservation lane's default-branch lookup. Unlike {@link defaultBranchName} (which collapses every
+   * failed read into "absent"), it separates three answers: `resolved` (a commit-bearing default ref was positively
+   * read), `absent` (every read completed normally and proved there is no default ref at all) and `unknown` (any read
+   * failed, was cut short, or met a shape it cannot classify: a dangling or broken ref, a detached HEAD, a throw).
+   * Only `absent` may fall back to "main"; `unknown` must keep the output. Because git treats a dangling symlink or an
+   * empty directory at a loose ref path as a missing ref, the loose storage of origin/HEAD and every candidate is
+   * lstat'ed too: a symlink, directory or other non-regular entry, an unreadable path, or a loose file git did not
+   * account for makes the answer `unknown`.
+   */
+  async terminalDefaultBranch(barePath: string): Promise<TerminalDefaultBranch> {
+    const unknown = (detail: string): TerminalDefaultBranch => ({ kind: "unknown", detail });
+    const originHead = await this.strictGitRead(barePath, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
+    if (!originHead.ok) return unknown(`origin/HEAD read failed: ${originHead.detail}`);
+    const originTarget = originHead.code === 0 ? originHead.stdout.trim() : undefined;
+    if (originHead.code === 0 && !originTarget?.startsWith("refs/")) return unknown("origin/HEAD target is not a ref");
+    const head = await this.strictGitRead(barePath, ["symbolic-ref", "--quiet", "HEAD"]);
+    if (!head.ok) return unknown(`HEAD read failed: ${head.detail}`);
+    const headTarget = head.code === 0 ? head.stdout.trim() : undefined;
+    if (head.code === 0 && !headTarget?.startsWith("refs/")) return unknown("HEAD target is not a ref");
+
+    const candidates: { ref: string; headRung: boolean }[] = [];
+    const add = (ref: string | undefined, headRung = false): void => {
+      if (ref && !candidates.some(c => c.ref === ref)) candidates.push({ ref, headRung });
+    };
+    add(originTarget);
+    for (const ref of ["refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"]) add(ref);
+    add(headTarget, true);
+
+    const symbolic = new Set<string>();
+    for (const { ref } of candidates) {
+      const sym = await this.strictGitRead(barePath, ["symbolic-ref", "--quiet", ref]);
+      if (!sym.ok) return unknown(`symbolic-ref ${ref} failed: ${sym.detail}`);
+      if (sym.code === 0) symbolic.add(ref);
+    }
+
+    const listing = await this.strictGitRead(barePath, ["for-each-ref",
+      "--format=%(refname)%00%(objecttype)%00%(*objecttype)", "refs/remotes/origin/HEAD", ...candidates.map(c => c.ref)]);
+    if (!listing.ok) return unknown(`for-each-ref failed: ${listing.detail}`);
+    if (listing.code !== 0 || listing.stderr.trim() !== "") return unknown("for-each-ref reported a problem");
+    // for-each-ref prefix-matches a pattern (refs/heads/main also lists refs/heads/main/x): keep exact names only.
+    const counted = new Set<string>();
+    const listed = new Set<string>();
+    for (const row of listing.stdout.split("\n")) {
+      if (row === "") continue;
+      const [refname, type, peeled] = row.split("\0");
+      // origin/HEAD is listed only to catch a non-symbolic one (loose or packed) that the symbolic-ref read missed.
+      if (refname === "refs/remotes/origin/HEAD") {
+        if (originHead.code === 1) return unknown("refs/remotes/origin/HEAD exists but is not a symbolic ref");
+        continue;
+      }
+      if (refname === undefined || !candidates.some(c => c.ref === refname)) continue;
+      listed.add(refname);
+      if (type === "commit" || (type === "tag" && peeled === "commit")) counted.add(refname);
+      else return unknown(`${refname} does not name a commit`);
+    }
+
+    // git reads a dangling symlink or an empty directory at a loose ref path as a missing ref without any error, so
+    // check the loose storage ourselves before any resolved/absent decision.
+    for (const ref of ["refs/remotes/origin/HEAD", ...candidates.map(c => c.ref)]) {
+      const state = await this.terminalLooseRefState(barePath, ref);
+      if (state.kind === "unknown") return unknown(state.detail);
+      if (state.kind !== "regular") continue;
+      if (ref === "refs/remotes/origin/HEAD") {
+        if (originHead.code === 1) return unknown("refs/remotes/origin/HEAD is a loose file git did not read as a symbolic ref");
+      } else if (!symbolic.has(ref) && !listed.has(ref)) {
+        return unknown(`${ref} is a loose ref file git did not list`);
+      }
+    }
+
+    if (originTarget && !counted.has(originTarget)) return unknown(`origin/HEAD target ${originTarget} is not a readable commit ref`);
+    for (const ref of symbolic) if (!listed.has(ref)) return unknown(`${ref} is a dangling symbolic ref`);
+    const first = candidates.find(c => counted.has(c.ref));
+    if (first) {
+      if (first.headRung) return { kind: "resolved", name: "HEAD" };
+      const name = first.ref.replace(/^refs\/remotes\/origin\//, "").replace(/^refs\/heads\//, "");
+      return name ? { kind: "resolved", name } : unknown(`${first.ref} has no short name`);
+    }
+    if (originHead.code === 1 && head.code === 0 && symbolic.size === 0 && listed.size === 0) return { kind: "absent" };
+    return unknown("no default branch could be proven absent");
+  }
+
+  /** Terminal-local lstat of a loose ref path: none (ENOENT/ENOTDIR), a regular file, or unknown (anything else). */
+  private async terminalLooseRefState(barePath: string, ref: string):
+    Promise<{ kind: "none" | "regular" } | { kind: "unknown"; detail: string }> {
+    if (!ref.startsWith("refs/") || ref.split("/").some(seg => seg === ".." || seg === "." || seg === "")) {
+      return { kind: "unknown", detail: `${ref} is not a safe ref path` };
+    }
+    try {
+      // This lstat does not observe the report-proof signal or window; the lane's post-lookup window check covers it.
+      const st = await fs.lstat(path.join(barePath, ref));
+      if (st.isFile()) return { kind: "regular" };
+      // A directory holding entries is a namespace (refs/heads/main/x), which can never be this ref; an empty one is
+      // read by git as a missing ref, so it proves nothing.
+      if (st.isDirectory() && (await fs.readdir(path.join(barePath, ref))).length > 0) return { kind: "none" };
+      return { kind: "unknown", detail: `${ref} is not a regular loose ref file` };
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return { kind: "unknown", detail: `lstat ${ref} failed: ${String(code ?? err)}` };
+    }
+    // The path is missing. git also reads a dangling symlink at an ANCESTOR as a missing ref, so walk the ancestors.
+    const segs = ref.split("/");
+    for (let i = 1; i < segs.length; i++) {
+      const anc = segs.slice(0, i).join("/");
+      try {
+        const st = await fs.lstat(path.join(barePath, anc));
+        if (st.isDirectory()) continue;
+        // The reftable layout keeps a stub regular file at refs/heads; it is accepted only in a repository that actually
+        // stores its refs in a reftable/ directory. Nothing else non-directory is acceptable.
+        if (st.isFile() && anc === "refs/heads" &&
+            (await fs.lstat(path.join(barePath, "reftable")).then(r => r.isDirectory(), () => false))) return { kind: "none" };
+        return { kind: "unknown", detail: `ancestor ${anc} of ${ref} is not a directory` };
+      } catch (err) {
+        const code = (err as { code?: unknown }).code;
+        if (code === "ENOENT") return { kind: "none" };
+        return { kind: "unknown", detail: `lstat ancestor ${anc} failed: ${String(code ?? err)}` };
+      }
+    }
+    return { kind: "none" };
+  }
+
+  /**
+   * A git read whose exit status is trusted only when it is a genuine, in-window, ordinary exit: 0, or exactly 1 (the
+   * "no such symref / nothing" answer). A timeout, kill, signal, output overrun, spawn failure, a lapsed or aborted
+   * report-proof window, or any other exit is `ok: false`. Residue and boundary aborts rethrow, as in tryGitExit.
+   */
+  private async strictGitRead(cwd: string, args: string[]):
+    Promise<{ ok: true; code: 0 | 1; stdout: string; stderr: string } | { ok: false; detail: string }> {
+    try {
+      const out = await this.execScoped("git", withDir(cwd, args), { env: gitEnv(), timeout: GIT_TIMEOUT_MS });
+      return { ok: true, code: 0, stdout: out.stdout, stderr: out.stderr };
+    } catch (err) {
+      if (err instanceof RunResidueBlockedError) throw err;
+      const abort = this.boundaryAbortError(err);
+      if (abort) throw abort;
+      const e = err as { code?: unknown; killed?: unknown; signal?: unknown; outputExceeded?: unknown; stderr?: unknown };
+      const budget = this.reportProofs.getStore();
+      const windowOpen = !budget || (!budget.signal.aborted && Date.now() < budget.deadline);
+      if (windowOpen && e.code === 1 && e.killed !== true && (e.signal === null || e.signal === undefined) && e.outputExceeded !== true) {
+        return { ok: true, code: 1, stdout: "", stderr: typeof e.stderr === "string" ? e.stderr : "" };
+      }
+      const why = windowOpen ? `exit ${String(e.code)}${e.killed === true ? " (killed)" : ""}` : "report-proof window ended";
+      return { ok: false, detail: why };
+    }
+  }
+
+  /**
    * Seed the run's RUNNER CLONE on branch `agent/issue-{iid}` (PRD #51 M3). The
    * working tree lives ONLY here (the worker is bare-only). If the branch already
    * exists at origin (a resume, or a prior run on the same issue — fetched into the
@@ -5845,7 +7918,7 @@ export class GitCache {
     resume = false,
     expectedCheckpointTip?: string,
     attempt?: AttemptSeedOptions,
-    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean; evalBase?: string },
   ): Promise<RunnerClone> {
     if (attempt) return this.attemptCloneForBranch(barePath, branch, key, runId, resume, expectedCheckpointTip, attempt, opts);
     return this.withLock(barePath, async () => {
@@ -5884,6 +7957,8 @@ export class GitCache {
       }
       const warningScope: RecoveryPhysicalWarningScope = { emitted: false };
       if ((await this.journaledClonePaths(barePath, warningScope)).has(clonePath)) throw new Error("retained predecessor blocks canonical reuse");
+      // issue #4632: a retained inventory proof's work may still be in scope of this key.
+      await this.refuseExcludedKey(barePath, branch, clonePath, reseed.isLive, "full");
       // issue #3404: a fresh seed on this repo waits for any unresolved shared-bare mutation, before any effect.
       await this.assertBareClear(barePath, "seed-canonical");
       await this.admitSource(clonePath, "seed-canonical");
@@ -6110,7 +8185,7 @@ export class GitCache {
     resume: boolean,
     expectedCheckpointTip: string | undefined,
     attempt: AttemptSeedOptions,
-    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean; evalBase?: string },
   ): Promise<RunnerClone> {
     // A key must never be mistaken for a retained artifact (or be one): a git branch component
     // cannot start with `.`, so a key derived from a valid branch never does either.
@@ -6143,6 +8218,8 @@ export class GitCache {
       if (await this.pathPresent(clonePath)) {
         throw new Error(`${REASON_WORKER_RESIDUE_BLOCKED}: the fresh attempt clone path already exists (${sanitizeForLog(path.basename(clonePath), 160)}); nothing seeded`);
       }
+      // issue #4632: a retained inventory proof's work may still be in scope of this key.
+      await this.refuseExcludedKey(barePath, branch, canonical, attempt.isLive, "full");
       // issue #3404: a fresh seed on this repo waits for any unresolved shared-bare mutation, before any effect.
       await this.assertBareClear(barePath, "seed-attempt");
       await this.admitSource(clonePath, "seed-attempt");
@@ -6304,7 +8381,7 @@ export class GitCache {
           await fs.lstat(p);
           try { await fs.lstat(attemptPath); continue; }
           catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
-          if (!identitiesComplete || entry?.state === "reclaimed" || entry?.state === "live" ||
+          if (!identitiesComplete || entry?.state === "reclaimed" || entry?.state === "live" || isFreshLedgerState(entry?.state) ||
               named(attemptPath) || named(p) || predicates.isLive(attemptPath) || predicates.isLive(p)) continue;
           orphanedSkills.count++;
         } else {
@@ -6603,7 +8680,9 @@ export class GitCache {
     runId: string | undefined,
     resume: boolean,
     expectedCheckpointTip: string | undefined,
-    opts?: { selfContained?: boolean; recoveryTip?: string; restoreTip?: string; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean },
+    opts?: { selfContained?: boolean; recoveryTip?: string; restoreTip?: string; checkpointKey?: string | null; checkpointWriteUnresolved?: boolean;
+      /** issue #4628: a fresh resume seeds from the server-named artifact. `artifactSha` stays separate from the execution base. */
+      freshResume?: FreshSeedArtifact; evalBase?: string },
   ): Promise<RunnerClone> {
     // (A bare block: the body below kept its original indentation when issue #1783 M2 lifted it
     // out of runnerCloneForBranch's lock callback, so its diff stays reviewable.)
@@ -6620,7 +8699,7 @@ export class GitCache {
       // documented above. All three candidate refs live in the bare (the clone does not
       // necessarily carry the default branch), so the resolution happens here.
       const originRef = `refs/remotes/origin/${branch}`;
-      const publicationFloor = await this.capturePublicationFloor(barePath, originRef);
+      const publicationFloor = opts?.evalBase === undefined ? await this.capturePublicationFloor(barePath, originRef) : undefined;
       const trackingRef = runnerTrackingRef(branch);
       // issue #781 — disjoint-history guard. Resolve the default ref ONCE up front, then
       // qualify EACH candidate base ref: it counts as existing only if it also shares
@@ -6682,6 +8761,8 @@ export class GitCache {
       const verifiedCapture = !!opts?.recoveryTip;
       // issue #3644: a restore pin never sets verifiedCapture (it is not a captured episode) and is never a task seed.
       if (opts?.restoreTip !== undefined && (opts.recoveryTip !== undefined || taskCheckpoint)) throw new Error("restore pin cannot seed a task or a captured episode");
+      if (opts?.freshResume !== undefined && (opts.recoveryTip !== undefined || opts.restoreTip !== undefined || taskCheckpoint))
+        throw new Error("fresh resume cannot seed a task, a captured episode or a restore pin");
       if (taskCheckpoint && !verifiedCapture && opts?.checkpointWriteUnresolved !== false)
         throw new Error("task checkpoint write unresolved or unknown; recovery retained");
       if (taskCheckpoint && !verifiedCapture && !ownedHere) {
@@ -6705,7 +8786,11 @@ export class GitCache {
       let baseRef: string;
       let seededFrom: RunnerClone["seededFrom"];
       let checkpointSetAside = false;
-      if (ownedHere && originExists) {
+      if (opts?.evalBase !== undefined) {
+        if (!SHA40_RE.test(opts.evalBase)) throw new Error("invalid eval base");
+        baseRef = opts.evalBase;
+        seededFrom = "default";
+      } else if (ownedHere && originExists) {
         // Both present: prefer the recovered local work ONLY when it strictly descends
         // from origin; on divergence origin wins so a published commit is never dropped.
         const descends = await this.isAncestor(barePath, originRef, trackingRef);
@@ -6837,7 +8922,21 @@ export class GitCache {
         seededFrom = "restore_pin";
         checkpointSetAside = false;
       }
+      // issue #4628: a fresh resume seeds from the server-named artifact SHA, resolved in the bare and nowhere else: the tracking
+      // ref, the origin branch and the mirrored checkpoint are not consulted for the base. The artifact ref (the unsealed capture's
+      // fetched ref, or the broker-owned checkpoint ref) must still resolve to exactly that SHA now, under the caller's bare lock.
+      if (opts?.freshResume !== undefined) {
+        const artifact = opts.freshResume;
+        if (!SHA40_RE.test(artifact.artifactSha) || !defaultRef ||
+            !await this.sharesHistory(barePath, artifact.artifactSha, defaultRef)) throw new Error("fresh resume history cannot be verified");
+        const refSha = (await this.tryGitStdout(barePath, ["rev-parse", "--verify", `${artifact.artifactRef}^{commit}`])).trim();
+        if (refSha !== artifact.artifactSha) throw new Error("fresh resume artifact ref does not equal the server sha");
+        baseRef = artifact.artifactSha;
+        seededFrom = "fresh_resume";
+        checkpointSetAside = false;
+      }
       let baseSha = (await this.runGit(barePath, ["rev-parse", "--verify", `${baseRef}^{commit}`])).trim();
+      if (opts?.evalBase !== undefined && baseSha !== opts.evalBase) throw new Error("eval base unavailable");
       // PRD #1062 M2 (#1036) — peel a `.github/workflows` overlay transport wrapper. When the
       // adopted base is a `ckpt(overlay):` commit (built by checkpointPack for a branch behind
       // `main` on workflows, pushed UNCHANGED by the broker), its swapped `.github/workflows`
@@ -6856,7 +8955,12 @@ export class GitCache {
       // DISCARD the agent's real commit (this peel throws the tip's tree away — unlike the
       // wip-park soft-reset, which keeps it). A subject prefix is not provenance across the agent
       // trust boundary; seededFrom is.
-      if (seededFrom === "checkpoint" && (await this.isOverlayMarker(barePath, baseSha))) {
+      // issue #4628: a fresh resume from a checkpoint ref is the same broker-owned ref the agent cannot push to, so it gets the peel
+      // (with the part-2 structural checks below); a captured bundle is agent-writable content, so an overlay subject there is a
+      // forgery and is never peeled.
+      let overlayPeeled = false;
+      if ((seededFrom === "checkpoint" || (seededFrom === "fresh_resume" && opts?.freshResume?.kind === "checkpoint_ref")) &&
+          (await this.isOverlayMarker(barePath, baseSha))) {
         const overlaySha = baseSha;
         // The real tip is the LAST parent. Count parents (`rev-list --parents -n 1` prints
         // "<commit> <p1> [<p2> …]"), then read `<sha>^<n>` where n = parent count.
@@ -6904,6 +9008,7 @@ export class GitCache {
           (changedPaths.length > 0 && changedPaths.every((p) => p.startsWith(".github/workflows/")));
         if (/^[0-9a-f]{40}$/.test(realTip) && isOverlayStructure) {
           baseSha = realTip;
+          overlayPeeled = true;
           this.log.info("runner clone: peeled .github/workflows overlay wrapper to its realTip", {
             branch,
             overlay_sha: overlaySha,
@@ -6940,7 +9045,7 @@ export class GitCache {
       // the marker HERE, before those counts are computed, and `reset --soft` the checkout
       // back to the parent after `checkout -b` below, so the marker's tree lands as
       // uncommitted changes and the marker never enters the history the agent builds on.
-      const adoptedMarker = (seededFrom === "tracking" || seededFrom === "checkpoint")
+      const adoptedMarker = (seededFrom === "tracking" || seededFrom === "checkpoint" || seededFrom === "fresh_resume")
         && await this.isWipParkMarker(barePath, baseSha);
       const markerParent = adoptedMarker
         ? (await this.tryGitStdout(barePath, ["rev-parse", "--verify", `${baseSha}^^{commit}`])).trim()
@@ -7234,7 +9339,9 @@ export class GitCache {
       const recoveredMarkerSha = willRecoverMarker ? baseSha : recoveredCheckpointMarkerSha;
       return { path: clonePath, branch, publicationFloor, priorCommits, baseCommit: effectiveBase, defaultBranchCommit, seededFrom, checkpointSetAside, wipRecovered,
         adoptedSource: baseSha, ...(recoveredCheckpointMarkerSha !== "" ? { wipCherryPicked: true } : {}),
-        ...(wipRecovered && recoveredMarkerSha !== "" ? { recoveredMarkerSha } : {}) };
+        ...(wipRecovered && recoveredMarkerSha !== "" ? { recoveredMarkerSha } : {}),
+        ...(opts?.freshResume !== undefined ? { freshResume: { artifactSha: opts.freshResume.artifactSha, executionBase: effectiveBase,
+          peeledOverlay: overlayPeeled, wipRecovered } } : {}) };
     }
   }
 
@@ -7575,6 +9682,8 @@ export class GitCache {
     };
     if (opts.checkpointImportMode === "milestone") await this.maskCheckpointCooperation(prepare);
     else await prepare();
+    // issue #4481: a closed refusal generation stages, pins and writes nothing.
+    if (this.refusalGenerationClosed(opts.context)) return { kind: "not_updated", reason: "ownership_unknown" };
     opts.checkpointStep?.("checkpoint_import_lock_wait");
     const authenticate = async (): Promise<boolean> => {
       this.checkCheckpointCooperation();
@@ -7593,25 +9702,87 @@ export class GitCache {
       }
       return true;
     };
-    const stage = `refs/uzi-incoming/${randomUUID()}`;
-    const acquireIncoming = async (): Promise<string> => {
+    // issue #4481: a positive generation attributes the stage to its run, so a refused head's stage survives
+    // as evidence; every other fetch keeps the flat name.
+    const stageGeneration = opts.context.generation;
+    const stage = stageGeneration !== null && Number.isSafeInteger(stageGeneration) && stageGeneration > 0
+      ? `refs/uzi-incoming/${opts.context.runId}/${stageGeneration}/import-${this.processNonce}-${randomUUID()}`
+      : `refs/uzi-incoming/${randomUUID()}`;
+    const attributedStage = stage.startsWith(`refs/uzi-incoming/${opts.context.runId}/`);
+    // issue #4481: set once this import's own CAS delete of its stage succeeded, so a stage this import deleted is
+    // not recorded as a finished producer. An import that never wrote its stage (closed while waiting, failed
+    // authentication or transport) is still recorded; that only spends a slot of the bounded record (fail closed).
+    let stageDeleted = false;
+    const deleteStage = async (oid: string): Promise<void> => {
+      await this.runGit(barePath, ["update-ref", "-d", stage, oid]);
+      stageDeleted = true;
+    };
+    /** The stage's oid by a raw exact-ref read, before any validation; undefined when it cannot be read. */
+    const rawStageOid = async (): Promise<string | undefined> => {
+      try {
+        const out = await this.runGit(barePath, ["for-each-ref", "--format=%(refname) %(objectname)", stage]);
+        const lines = out.split("\n").filter((line) => line.startsWith(stage + " "));
+        const oid = lines.length === 1 ? lines[0]!.slice(stage.length + 1) : undefined;
+        return oid !== undefined && OWED_OID.test(oid) ? oid : undefined;
+      } catch { return undefined; }
+    };
+    /** True when the ledger names `sha` but neither a refused ref nor an owed pin does: the stage is its sole anchor. */
+    const stageIsSoleAnchor = async (sha: string): Promise<boolean> => {
+      const runId = opts.context.runId;
+      const ledger = await this.readRefusalRecord(barePath, `refusals-${runId}.json`, parseRefusalLedger);
+      if (ledger.state === "invalid") return true;
+      if (ledger.state === "absent" || !ledger.value.entries.some((e) => e.sha === sha)) return false;
+      const refs = (await this.runGit(barePath, ["for-each-ref", "--format=%(refname) %(objectname)",
+        `refs/uzi-incoming/${runId}/`, `refs/uzi-owed/${runId}/`])).split("\n").filter(Boolean);
+      return !refs.some((line) => {
+        const [ref, oid] = line.split(" ");
+        return oid === sha && (ref === `refs/uzi-owed/${runId}/${sha}` ||
+          (ref!.startsWith(`refs/uzi-incoming/${runId}/`) && refusalLeaf(ref!) === `refused-${sha}`));
+      });
+    };
+    /** One CAS attempt to drop this import's attributed stage after a throw between the fetch and promotion. A moved
+     *  stage fails the CAS and stays; an unreadable fetch result, a sole-anchor stage, a boundary abort and any cleanup
+     *  error leave the stage to the refusal evidence rules. Caller holds the bare lock. */
+    const dropFailedStage = async (expected: string | undefined, cause: unknown): Promise<void> => {
+      if (!attributedStage || expected === undefined || this.boundaryAbortError(cause)) return;
+      try {
+        if (await stageIsSoleAnchor(expected)) return;
+        await deleteStage(expected);
+      } catch { /* the original failure is the one reported */ }
+    };
+    const closedResult: TrackingUpdateResult = { kind: "not_updated", reason: "ownership_unknown" };
+    // undefined: the refusal generation closed while this import waited for the bare lock; nothing was written.
+    const acquireIncoming = async (): Promise<string | undefined> => {
       this.checkCheckpointCooperation();
+      if (this.refusalGenerationClosed(opts.context)) return undefined;
       opts.checkpointStep?.("checkpoint_import_transport");
+      if (attributedStage) this.liveImportStages.add(stage);
       // Ordinary transport failures (including boundary aborts) deliberately throw.
       await this.runGit(barePath, [
         "-c", "protocol.file.allow=user", "fetch", "--refmap=", "--no-tags",
         "--no-write-fetch-head", `file://${clonePath}`, `+refs/heads/${branch}:${stage}`,
       ]);
-      opts.checkpointStep?.("checkpoint_import_poststage");
-      const incoming = await this.resolveCommitStrict(barePath, stage);
-      await this.requireOwedCommit(barePath, incoming);
-      if (opts.expectedCandidateSha !== undefined && incoming !== opts.expectedCandidateSha) {
-        throw new Error("checkpoint candidate changed during acquisition");
+      const fetchedOid = attributedStage ? await rawStageOid() : undefined;
+      try {
+        opts.checkpointStep?.("checkpoint_import_poststage");
+        const incoming = await this.resolveCommitStrict(barePath, stage);
+        await this.requireOwedCommit(barePath, incoming);
+        if (opts.expectedCandidateSha !== undefined && incoming !== opts.expectedCandidateSha) {
+          throw new Error("checkpoint candidate changed during acquisition");
+        }
+        this.checkCheckpointCooperation();
+        return incoming;
+      } catch (cause) {
+        await dropFailedStage(fetchedOid, cause);
+        throw cause;
       }
-      this.checkCheckpointCooperation();
-      return incoming;
     };
     const promoteIncoming = async (incoming: string, authenticated = true): Promise<TrackingUpdateResult> => {
+      if (this.refusalGenerationClosed(opts.context)) {
+        // Closed after the stage was fetched: drop only our own private stage, pin and promote nothing.
+        await deleteStage(incoming).catch(() => undefined);
+        return closedResult;
+      }
       // No observation survives an unlocked phase: preservation and CAS use current B custody.
       let observed = authenticated ? await this.observeTrackingUnderLock(barePath, branch) : undefined;
       if (observed) this.dropTrackingAttempt(opts.attemptToken, barePath, branch);
@@ -7629,14 +9800,24 @@ export class GitCache {
         // The producing fetch context proves only incoming, never the unknown shared head.
         result = await this.maskCheckpointCooperation(async (): Promise<TrackingUpdateResult> => {
           try {
-            await this.pinOwedUnderLock(opts.context, incoming);
+            await this.pinOwedUnderLock(opts.context, incoming, "P1");
             return { kind: "not_updated", reason: "ownership_unknown" };
           } catch (cause) {
             const abort = this.boundaryAbortError(cause);
             if (abort) throw abort;
+            this.noteRefusal(opts, cause);
             return { kind: "not_updated", reason: preservationReason(cause) };
           }
         });
+      }
+      // issue #4481: the incoming head's refusal is recorded before any soft-deadline return, so a refused stage
+      // that is kept is never left without its ledger row and refused ref. The chokepoint may have refused a
+      // different head (a displaced one), in which case no note exists for the incoming one.
+      let incomingNote: { sealed: boolean; alreadyLedgered: boolean } | undefined;
+      if (result.kind === "not_updated" && result.reason === "owed_limit") {
+        result = { ...result, refusedSha: incoming };
+        incomingNote = this.refusalNotes.get(opts)?.get(incoming);
+        if (!incomingNote) incomingNote = await this.maskCheckpointCooperation(() => this.recordRefusalUnderLock(opts.context, incoming, "P2"));
       }
       // Ownership has settled. A stop now retains the private stage rather than
       // moving a stall into optional anchor lookup or staging cleanup.
@@ -7651,12 +9832,22 @@ export class GitCache {
         // Delete it only after an independently verified durable anchor exists.
         try {
           if (result.kind === "updated" && await this.checkedTrackingSha(barePath, branch) === incoming) {
-            await this.runGit(barePath, ["update-ref", "-d", stage, incoming]);
+            await deleteStage(incoming);
           } else if (await this.hasOwedAnchorUnderLock(barePath, opts.context.runId, incoming)) {
-            await this.runGit(barePath, ["update-ref", "-d", stage, incoming]);
+            await deleteStage(incoming);
           } else if (result.kind === "not_updated" && result.reason === "owed_limit") {
-            // At the cap the incoming head is deliberately unpreserved; the stopped clone is kept.
-            await this.runGit(barePath, ["update-ref", "-d", stage, incoming]);
+            // issue #4481: at the cap the stage is the refused head's evidence and is kept. Only a duplicate
+            // of an already-ledgered head (the refusal ledger and its refused ref anchor it) is released.
+            // The incoming head was recorded above. A flat (unattributed) stage is no evidence of any run: it is
+            // deleted as before.
+            const note = incomingNote ?? { sealed: false, alreadyLedgered: false };
+            // An attributed duplicate is released only when its refused ref is verified at the incoming head;
+            // an absent, mismatched or unreadable ref (checkedRefSha throws) keeps the stage.
+            if (!attributedStage) await deleteStage(incoming);
+            else if (note.alreadyLedgered && !note.sealed &&
+              await this.checkedRefSha(barePath, `refs/uzi-incoming/${opts.context.runId}/${opts.context.generation}/refused-${incoming}`) === incoming) {
+              await deleteStage(incoming);
+            }
           }
         } catch (cause) {
           // An inconclusive owner with a successfully preserved incoming pin is
@@ -7680,8 +9871,11 @@ export class GitCache {
       // Canonical imports keep their single B section and need no source authority.
       return this.withLock(barePath, () => {
         const importBranch = async () => {
-          const authenticated = await authenticate();
-          return promoteIncoming(await acquireIncoming(), authenticated);
+          try {
+            const authenticated = await authenticate();
+            const incoming = await acquireIncoming();
+            return incoming === undefined ? closedResult : await promoteIncoming(incoming, authenticated);
+          } finally { this.finishImportStage(stage, attributedStage && !stageDeleted); }
         };
         return opts.checkpointImportMode === "milestone"
           ? this.withCheckpointHardOnly(importBranch, false) : importBranch();
@@ -7699,14 +9893,23 @@ export class GitCache {
     // HOME on this refusal; no imported incoming pin is claimed on this path.
     if (!authenticated) return { kind: "not_updated", reason: "ownership_unknown" };
     const importBranch = async () => {
-      const incoming = await this.withLock(barePath, acquireIncoming);
-      return withSourceAuthority(() => this.withLock(barePath, async () => {
-        const authenticated = await authenticate();
-        if (await this.resolveCommitStrict(barePath, stage) !== incoming)
-          throw new Error("checkpoint private stage changed before promotion");
-        await this.requireOwedCommit(barePath, incoming);
-        return promoteIncoming(incoming, authenticated);
-      }));
+      try {
+        const incoming = await this.withLock(barePath, acquireIncoming);
+        if (incoming === undefined) return closedResult;
+        return await withSourceAuthority(() => this.withLock(barePath, async () => {
+          const authenticated = await authenticate();
+          try {
+            if (await this.resolveCommitStrict(barePath, stage) !== incoming)
+              throw new Error("checkpoint private stage changed before promotion");
+            await this.requireOwedCommit(barePath, incoming);
+          } catch (cause) {
+            // The expected oid is the acquired incoming: a stage that moved fails the CAS and is retained.
+            await dropFailedStage(incoming, cause);
+            throw cause;
+          }
+          return promoteIncoming(incoming, authenticated);
+        }));
+      } finally { this.finishImportStage(stage, attributedStage && !stageDeleted); }
     };
     return opts.checkpointImportMode === "milestone"
       ? this.withCheckpointHardOnly(importBranch, false) : importBranch();
@@ -7771,7 +9974,7 @@ export class GitCache {
       if (!observed.sha) continue;
       if (observed.owner?.runId === opts.context.runId &&
           !(await this.remotelyCovers(barePath, observed.sha, opts.remotelyConfirmedSha))) {
-        await this.pinOwedUnderLock(await this.producingContext(barePath, ancestorBranch, observed.owner), observed.sha);
+        await this.pinOwedUnderLock(await this.producingContext(barePath, ancestorBranch, observed.owner), observed.sha, "P4");
       }
       conflicts.push({ candidate, sha: observed.sha, branch: ancestorBranch });
     }
@@ -7828,6 +10031,363 @@ export class GitCache {
     return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
   }
 
+  /** Snapshot the run's worktree and verify the binary patch in a separate index. */
+  /**
+   * Preflight for an eval trial, before any model call: reports whether the base tree is one
+   * captureEvalArtifact can ever stage. A base holding a gitlink (submodule) or another
+   * unsupported entry, or over the path or listing budget, makes every capture fail, so the
+   * trial is refused before it spends model budget. The capture keeps its own checks.
+   */
+  async evalBaseSupported(clonePath: string, base: string): Promise<boolean> {
+    if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    const result = await this.runGitAsRunnerBytes(clonePath, [
+      "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", base,
+    ], { maxBuffer: EVAL_METADATA_LIMIT });
+    if (result.exceeded) return false;
+    if (result.code !== 0) throw new Error("eval base listing failed");
+    let leaves = 0;
+    for (const row of result.stdout.toString().split("\0")) {
+      if (!row || /^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
+      if (!/^(100644|100755|120000) blob [0-9a-f]{40}\t/.test(row)) return false;
+      if (++leaves > EVAL_PATH_LIMIT) return false;
+    }
+    return true;
+  }
+
+  async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
+    if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
+    const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
+    const conversionRepo = index + ".conversion";
+    const identity = {
+      GIT_AUTHOR_DATE: "@0 +0000",
+      GIT_COMMITTER_DATE: "@0 +0000",
+      GIT_AUTHOR_NAME: "Uzi Eval",
+      GIT_COMMITTER_NAME: "Uzi Eval",
+      GIT_AUTHOR_EMAIL: "eval@uzi.invalid",
+      GIT_COMMITTER_EMAIL: "eval@uzi.invalid",
+    };
+    // These bounds apply before staging any candidate bytes and before diff/pack decode.
+    const sourceLimit = 64 * 1024 * 1024;
+    const pathLimit = EVAL_PATH_LIMIT;
+    const metadataLimit = EVAL_METADATA_LIMIT;
+    const env = { GIT_INDEX_FILE: index, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
+    const git = (args: string[], input?: Buffer, extraEnv?: NodeJS.ProcessEnv) => this.runGitAsRunner(
+      clonePath, ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", ...args],
+      { env: { ...env, ...extraEnv }, input },
+    );
+    const bytes = (args: string[], input?: Buffer) => this.runGitAsRunnerBytes(clonePath, args, {
+      env, input, maxBuffer: EVAL_ARTIFACT_LIMIT + 1,
+    });
+    try {
+      const parent = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+      const tree = await this.stageEvalTree(clonePath, parent, base, conversionRepo, env, sourceLimit, pathLimit, metadataLimit);
+      if (await git(["ls-tree", tree, "--", ".uzi/scratch"])) throw new Error("tracked eval scratch");
+      // The binary diff and patch round trip can inflate both sides before emitting
+      // any output. Size the exact changed blobs first, including deletions.
+      const diffBlobs = async (from: string, to: string) => {
+        const raw = await this.runGitAsRunnerBytes(clonePath, [
+          "diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", from, to, "--",
+        ], { env, maxBuffer: metadataLimit });
+        if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
+        return this.parseRawDiffZ(raw.stdout.toString("latin1")).map(entry => entry.oid);
+      };
+      const sizes = await this.wipBlobSizes(clonePath, [
+        ...await diffBlobs(base, tree), ...await diffBlobs(tree, base),
+      ]);
+      let changedBytes = 0;
+      for (const size of sizes.values()) {
+        changedBytes += size;
+        if (changedBytes > sourceLimit) throw new Error("eval changed blob budget exceeded");
+      }
+      const message = Buffer.from("Eval artifact\n");
+      const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
+      const neutral = parent === base ? head : (await git(["commit-tree", tree, "-p", base], message, identity)).trim();
+
+      const patch = await bytes(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--"]);
+      if (!patch.exceeded && patch.code !== 0) throw new Error("eval diff failed");
+      // The bounded producer stops at overflow. Its size header is the observed lower bound.
+      const patchSize = patch.exceeded ? EVAL_ARTIFACT_LIMIT + 1 : patch.stdout.length;
+      if (patchSize <= EVAL_ARTIFACT_LIMIT) {
+        await git(["read-tree", "--reset", base]);
+        if (patchSize > 0) await git(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], patch.stdout);
+        if ((await git(["write-tree"])).trim() !== tree) throw new Error("eval patch tree mismatch");
+      }
+
+      if (patchSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize: 0 };
+      const containsCredential = (bytes: Buffer) =>
+        credentials.some(value => value.length > 0 && bytes.includes(value));
+      if (sizes.size > 0) {
+        // A changed path can reuse a blob already present at base (and therefore
+        // absent from the pack). Binary patches can still carry that blob.
+        const input = Buffer.from([...sizes.keys()].join("\n") + "\n");
+        const objects = await this.runGitAsRunnerBytes(clonePath, ["cat-file", "--batch"], {
+          env, input, maxBuffer: changedBytes + sizes.size * 128,
+        });
+        if (objects.exceeded || objects.code !== 0) throw new Error("eval changed blob scan refused");
+        let offset = 0;
+        for (const [oid, size] of sizes) {
+          this.checkCheckpointCooperation();
+          const header = Buffer.from(`${oid} blob ${size}\n`);
+          const start = offset + header.length;
+          const end = start + size;
+          const body = objects.stdout.subarray(start, end);
+          if (!objects.stdout.subarray(offset, start).equals(header) || objects.stdout[end] !== 10 ||
+              createHash("sha1").update(`blob ${size}\0`).update(body).digest("hex") !== oid ||
+              containsCredential(body)) throw new Error("eval changed blob scan refused");
+          offset = end + 1;
+        }
+        if (offset !== objects.stdout.length) throw new Error("eval changed blob scan refused");
+      }
+      const scan = await this.scanObjectsForRunEnv(clonePath, { tip: neutral, excludes: [base] },
+        [{ name: "eval_credentials", forms: credentials }],
+        { caps: { maxObjects: pathLimit * 2, maxTotalBytes: sourceLimit + metadataLimit } });
+      if (!scan.trusted || scan.findings.length > 0 ||
+          containsCredential(patch.stdout)) {
+        throw new Error("eval artifact credential scan refused");
+      }
+      const pack = await bytes(["pack-objects", "--stdout", "--thin", "--revs", "--quiet",
+        "--window=0", "--no-reuse-object", "--no-reuse-delta"],
+        Buffer.from(`${neutral}\n^${base}\n`));
+      if (!pack.exceeded && pack.code !== 0) throw new Error("eval pack failed");
+      const packSize = pack.exceeded ? EVAL_ARTIFACT_LIMIT + 1 : pack.stdout.length;
+      if (packSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize };
+      if (containsCredential(pack.stdout)) {
+        throw new Error("eval artifact credential scan refused");
+      }
+      return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
+    } finally {
+      await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
+        fs.rm(conversionRepo, { recursive: true, force: true })]);
+    }
+  }
+
+  private async stageEvalTree(
+    clonePath: string, parent: string, base: string, conversionRepo: string,
+    env: NodeJS.ProcessEnv, sourceLimit: number, pathLimit: number, metadataLimit: number,
+  ): Promise<string> {
+    const read = async (args: string[], selectedEnv = env, input?: Buffer, maxBuffer = metadataLimit,
+      noConfigMatch = false): Promise<Buffer> => {
+      const result = await this.runGitAsRunnerBytes(clonePath, [
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args,
+      ], { env: selectedEnv, input, maxBuffer });
+      if (noConfigMatch && result.code === 1 && result.stderr.length === 0) return result.stdout;
+      if (result.exceeded || result.code !== 0) throw new Error("eval staging Git command failed");
+      return result.stdout;
+    };
+    const rows = (bytes: Buffer) => {
+      const decoded = bytes.toString();
+      if (!Buffer.from(decoded).equals(bytes) || (decoded && !decoded.endsWith("\0"))) {
+        throw new Error("invalid eval path listing");
+      }
+      return decoded ? decoded.slice(0, -1).split("\0") : [];
+    };
+    const tracked = new Map<string, { mode: string; oid: string }>();
+    const paths = new Set<string>();
+    const addPath = (names: Set<string>, name: string) => {
+      if (name.split("/").some(piece => !piece || piece === "." || piece === ".." || piece.toLowerCase() === ".git") ||
+          name === ".uzi/scratch" || name.startsWith(".uzi/scratch/")) throw new Error("unsupported eval path");
+      names.add(name);
+      if (names.size > pathLimit) throw new Error("eval staging path budget exceeded");
+    };
+    // Bound both trees before read-tree can materialize either index. Include
+    // directory records in the byte bound, even when the tree has no leaves.
+    for (const commit of new Set([parent, base])) {
+      const names = commit === parent ? paths : new Set<string>();
+      for (const row of rows(await read(["ls-tree", "-r", "-t", "-z", commit]))) {
+        if (/^040000 tree [0-9a-f]{40}\t/.test(row)) continue;
+        const match = /^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s.exec(row);
+        if (!match) throw new Error("unsupported eval index entry");
+        const [, mode, oid, name] = match;
+        addPath(names, name!);
+        if (commit === parent) tracked.set(name!, { mode: mode!, oid: oid! });
+      }
+    }
+    const worktreeEnv = { ...env, GIT_INDEX_FILE: undefined };
+    for (const row of rows(await read(["ls-files", "--stage", "-z"], worktreeEnv))) {
+      const match = /^(100644|100755|120000) [0-9a-f]{40} 0\t(.+)$/s.exec(row);
+      if (!match) throw new Error("unsupported eval index entry");
+      addPath(paths, match[2]!);
+    }
+    for (const name of rows(await read(["ls-files", "-z", "--others", "--exclude-standard",
+      "--", ":(exclude,top).uzi/scratch"], worktreeEnv))) addPath(paths, name);
+
+    await read(["read-tree", parent]);
+    const sizes = await this.wipBlobSizes(clonePath, [...tracked.values()].map(entry => entry.oid));
+    const config = [`--git-dir=${conversionRepo}`, `--work-tree=${clonePath}`, "-c", "core.attributesFile=/dev/null"];
+    const conversionEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
+    const cleanEnv = { ...conversionEnv, GIT_OBJECT_DIRECTORY: path.join(clonePath, ".git/objects") };
+    const attrs = ["text", "crlf", "eol", "ident", "working-tree-encoding", "filter"];
+    const converted = new Set<string>();
+    const filtered = new Set<string>();
+    let autoCrlf = false;
+    if (paths.size > 0) {
+      // Use only built-in clean conversions. The capture runs after quiescence
+      // and this fresh repository has no candidate-supplied filter drivers.
+      await read(["init", "--bare", "--template=", "--object-format=sha1", conversionRepo], conversionEnv);
+      for (const [key, fallback] of [["core.autocrlf", "false"], ["core.eol", "native"], ["core.safecrlf", "false"],
+        ["core.checkRoundtripEncoding", "SHIFT-JIS"]] as const) {
+        const value = (await read(["config", "--default", fallback, "--get", key])).toString().trim();
+        if (key === "core.autocrlf") autoCrlf = !["", "false", "no", "off", "0"].includes(value.toLowerCase());
+        config.push("-c", `${key}=${value}`);
+      }
+      const infoDir = path.join(clonePath, ".git/info");
+      const attrFile = await fs.lstat(infoDir).then(async stat => {
+        if (!stat.isDirectory()) throw new Error("unsupported eval Git info directory");
+        return readSmallRegularFile(path.join(infoDir, "attributes"), metadataLimit);
+      }).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (attrFile) {
+        const conversionInfo = path.join(conversionRepo, "info");
+        await fs.mkdir(conversionInfo, { recursive: true });
+        await fs.writeFile(path.join(conversionInfo, "attributes"), attrFile.bytes, { mode: 0o644 });
+      }
+      // Read driver config as data. Never copy it into the conversion repository.
+      const filterConfig = new Map<string, string | undefined>();
+      for (const row of rows(await read(["config", "--null", "--get-regexp",
+        "^filter\\..*\\.(clean|process|required)$"], env, undefined, metadataLimit, true))) {
+        const separator = row.indexOf("\n");
+        if (separator < 0) filterConfig.set(row, undefined);
+        else filterConfig.set(row.slice(0, separator), row.slice(separator + 1));
+      }
+      const hasCleanFilter = (driver: string) => {
+        const prefix = "filter." + driver + ".";
+        const required = prefix + "required";
+        return [prefix + "clean", prefix + "process"].some(key => filterConfig.has(key) && filterConfig.get(key) !== "") ||
+          (filterConfig.has(required) && !/^(?:false|no|off|[+-]?0+[kmg]?)?$/i.test(filterConfig.get(required) ?? "true"));
+      };
+      const values = rows(await read([...config, "check-attr", "-z", "--stdin", ...attrs], cleanEnv,
+        Buffer.from([...paths].join("\0") + "\0"), metadataLimit * attrs.length));
+      let offset = 0;
+      for (const name of paths) {
+        for (const attr of attrs) {
+          const [file, key, value] = values.slice(offset, offset + 3);
+          offset += 3;
+          if (file !== name || key !== attr || value === undefined) throw new Error("invalid eval attribute listing");
+          // check-attr renders literal driver names such as "set" the same as
+          // attribute states. Refuse an ambiguous match to a configured driver.
+          if (attr === "filter") {
+            if (hasCleanFilter(value)) filtered.add(name);
+          } else if (value !== "unspecified" && value !== "unset") {
+            converted.add(name);
+          }
+        }
+      }
+      if (offset !== values.length) throw new Error("invalid eval attribute listing");
+    }
+    let remaining = sourceLimit;
+    // Allow expanded checkouts and large unchanged blobs, with one allowance
+    // for all worktree payload reads, regardless of the equality verdict.
+    let verificationRemaining = sourceLimit * 2;
+    const chargeVerification = (size: number) => {
+      if (size > verificationRemaining) throw new Error("eval staging verification budget exceeded");
+      verificationRemaining -= size;
+    };
+    const removals: string[] = [];
+    const updates: string[] = [];
+    const statPath = (rel: string) => fs.lstat(path.join(clonePath, rel)).catch(error => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    const directories = new Map<string, boolean>();
+    const directoryExists = async (dir: string): Promise<boolean> => {
+      if (dir === ".") return true;
+      const known = directories.get(dir);
+      if (known !== undefined) return known;
+      const exists = await directoryExists(path.posix.dirname(dir)) &&
+        (await statPath(dir))?.isDirectory() === true;
+      directories.set(dir, exists);
+      return exists;
+    };
+    for (const name of paths) {
+      this.checkCheckpointCooperation();
+      const prior = tracked.get(name);
+      const file = path.join(clonePath, name);
+      const stat = await directoryExists(path.posix.dirname(name))
+        ? await statPath(name) : undefined;
+      if (!stat || stat.isDirectory()) {
+        if (prior) removals.push(`0 ${"0".repeat(40)}\t${name}\0`);
+        continue;
+      }
+      let data: Buffer;
+      let mode: string;
+      const convert = stat.isFile() && (converted.has(name) || autoCrlf);
+      if (stat.isSymbolicLink()) {
+        data = await fs.readlink(file, { encoding: "buffer" });
+        chargeVerification(data.length);
+        mode = "120000";
+      } else {
+        const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+        try {
+          const opened = await handle.stat();
+          if (!opened.isFile()) throw new Error("unsupported eval staging file");
+          if (filtered.has(name)) throw new Error("unsupported eval clean filter");
+          mode = opened.mode & 0o100 ? "100755" : "100644";
+          if (opened.size > remaining && (!prior || prior.mode !== mode ||
+              (!convert && sizes.get(prior.oid) !== opened.size))) {
+            throw new Error("eval staging input budget exceeded");
+          }
+          chargeVerification(opened.size);
+          if (!convert && opened.size > remaining) {
+            // Verify large unchanged blobs in fixed memory. Size alone or the
+            // candidate-controlled index stat cache cannot establish equality.
+            const hash = createHash("sha1").update(`blob ${opened.size}\0`);
+            const chunk = Buffer.alloc(64 * 1024);
+            let offset = 0;
+            while (offset < opened.size) {
+              this.checkCheckpointCooperation();
+              const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, opened.size - offset), offset);
+              if (!bytesRead) throw new Error("eval staging input changed");
+              hash.update(chunk.subarray(0, bytesRead));
+              offset += bytesRead;
+            }
+            if ((await handle.stat()).size !== opened.size) throw new Error("eval staging input changed");
+            if (hash.digest("hex") === prior?.oid) continue;
+            throw new Error("eval staging input budget exceeded");
+          }
+          data = Buffer.alloc(opened.size);
+          let offset = 0;
+          while (offset < data.length) {
+            this.checkCheckpointCooperation();
+            const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          if (offset !== opened.size || (await handle.stat()).size !== opened.size) {
+            throw new Error("eval staging input changed");
+          }
+        } finally { await handle.close(); }
+      }
+      const hashArgs = convert ? [...config, "hash-object", `--path=${name}`] : ["hash-object"];
+      const hashEnv = convert ? cleanEnv : env;
+      let oid: string;
+      if (convert) {
+        oid = (await read([...hashArgs, "--stdin"], hashEnv, data)).toString().trim();
+        if (!SHA40_RE.test(oid)) throw new Error("eval staged blob identity mismatch");
+      } else {
+        oid = createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+      }
+      if (prior?.oid === oid && prior.mode === mode) continue;
+      remaining -= data.length;
+      if (remaining < 0) throw new Error("eval staging input budget exceeded");
+      if (prior?.oid !== oid) {
+        const writeArgs = [...hashArgs, "-w", "--stdin"];
+        if ((await read(writeArgs, hashEnv, data)).toString().trim() !== oid) {
+          throw new Error("eval staged blob identity mismatch");
+        }
+      }
+      updates.push(`${mode} ${oid}\t${name}\0`);
+    }
+    if (removals.length || updates.length) {
+      await read(["update-index", "-z", "--index-info"], env, Buffer.from(removals.concat(updates).join("")));
+    }
+    const tree = (await read(["write-tree"])).toString().trim();
+    if (!SHA40_RE.test(tree)) throw new Error("eval staged tree unavailable");
+    return tree;
+  }
+
   /** Read-only: the bare's origin ref tip for the default branch, or undefined when the name or ref is absent. */
   async defaultBranchTip(barePath: string, name: string): Promise<string | undefined> {
     if (!(await this.isRemoteBranchName(barePath, name))) return undefined;
@@ -7877,9 +10437,12 @@ export class GitCache {
     await this.validateOwedContext(barePath, branch, opts.context);
     this.validateConfirmedSha(opts.remotelyConfirmedSha);
     await this.requireOwedCommit(barePath, sha);
+    // issue #4481: a closed refusal generation moves, pins and records nothing.
+    if (this.refusalGenerationClosed(opts.context)) return { kind: "not_updated", reason: "ownership_unknown" };
     opts.checkpointStep?.("checkpoint_lock_wait");
     return this.withLock(barePath, async () => {
       opts.checkpointStep?.("checkpoint_bridge");
+      if (this.refusalGenerationClosed(opts.context)) return { kind: "not_updated", reason: "ownership_unknown" };
       if ((await this.readRecoveryCapture(barePath, branch))?.remediationRecovery)
         throw new Error("remediation tracking rebind requires proof");
       let observed = await this.observeTrackingUnderLock(barePath, branch);
@@ -7927,9 +10490,12 @@ export class GitCache {
     await this.validateOwedContext(barePath, branch, c);
     this.validateConfirmedSha(opts.remotelyConfirmedSha);
     await this.requireOwedCommit(barePath, candidateSha);
+    // issue #4481: a closed refusal generation moves, pins and records nothing.
+    if (this.refusalGenerationClosed(c)) return { kind: "not_updated", reason: "ownership_unknown" };
     opts.checkpointStep?.("checkpoint_lock_wait");
     return this.withLock(barePath, async () => {
       opts.checkpointStep?.("checkpoint_bridge");
+      if (this.refusalGenerationClosed(c)) return { kind: "not_updated", reason: "ownership_unknown" };
       const read = () => this.readRemediationUnderLock(barePath, branch, source, {}, "runtime-restrictions");
       const record = await read();
       if (!record) throw new Error("remediation transformation requires enrollment");
@@ -7969,7 +10535,7 @@ export class GitCache {
       const result = await this.maskCheckpointCooperation(async () => {
         // Preserve S independently even when a remote confirmation covers it. Promotion
         // receives no producingSource, so it cannot rewrite the remediation journal.
-        await this.pinOwedUnderLock(c, record.ownedTip);
+        await this.pinOwedUnderLock(c, record.ownedTip, "P5");
         const promoted = await this.promoteTrackingUnderLock(barePath, branch, candidateSha, observed,
           { ...opts, checkpointStep: undefined });
         if (promoted.kind === "not_updated") return promoted;
@@ -8716,15 +11282,16 @@ export class GitCache {
         (input.deadline !== undefined && !Number.isFinite(input.deadline))) {
       return { state: "retained", reason: "invalid_identity" };
     }
-    const deadline = Math.min(Date.now() + 30_000, input.deadline ?? Infinity);
+    const clock = this.archivedPinClock;
+    const deadline = Math.min(clock.now() + 30_000, input.deadline ?? Infinity);
     const stop = new AbortController();
     const abort = () => stop.abort();
     input.signal?.addEventListener("abort", abort, { once: true });
     if (input.signal?.aborted) abort();
-    const timer = setTimeout(abort, Math.max(0, deadline - Date.now()));
+    const cancelTimer = clock.schedule(abort, Math.max(0, deadline - clock.now()));
     const check = (): void => {
       if (input.signal?.aborted) refuse("cancelled");
-      if (Date.now() >= deadline || stop.signal.aborted) refuse("deadline");
+      if (clock.now() >= deadline || stop.signal.aborted) refuse("deadline");
     };
     // Racing only bounds the caller's wait. Every continuation checks again, so a late filesystem
     // completion cannot enter a Git mutation. Locks remain held until that continuation settles.
@@ -8801,7 +11368,7 @@ export class GitCache {
       const isBareProbe = cwd !== root;
       const child = await this.spawnGit(cwd,
         [...(isBareProbe ? ["--git-dir", cwd] : []), "--no-replace-objects", ...args], stdin, {
-        timeoutMs: deadline - Date.now(), stderrMaxBytes: 65536, cancelOnAbandon: true,
+        timeoutMs: deadline - clock.now(), stderrMaxBytes: 65536, cancelOnAbandon: true,
         env: { GIT_CONFIG_GLOBAL: "/dev/null", ...(isBareProbe && pinCommonDir ? { GIT_COMMON_DIR: cwd } : {}) },
       });
       activeChildren.add(child.exited);
@@ -8995,7 +11562,7 @@ export class GitCache {
             `option no-deref\ndelete ${ref} ${input.sourceSha}\nprepare\n`, {
               // The native timeout is only a backstop past the caller deadline: the teardown below gets
               // PREPARED_ABORT_GRACE_MS to let Git exit on its own before anything sends SIGTERM.
-              keepStdinOpen: true, timeoutMs: Math.max(1, deadline - Date.now()) + PREPARED_ABORT_GRACE_MS,
+              keepStdinOpen: true, timeoutMs: Math.max(1, deadline - clock.now()) + PREPARED_ABORT_GRACE_MS,
               stderrMaxBytes: 65536, cancelOnAbandon: true,
               env: { GIT_CONFIG_GLOBAL: "/dev/null", GIT_COMMON_DIR: chosen.bare },
             }).catch(async (): Promise<never> => {
@@ -9093,12 +11660,12 @@ export class GitCache {
             if (committed) child.cancel();
             else {
               sendAbort();
-              let graceTimer: ReturnType<typeof setTimeout> | undefined;
+              let cancelGrace: (() => void) | undefined;
               const exitedInGrace = await Promise.race([
                 child.exited.then(() => true, () => true),
-                new Promise<boolean>(resolve => { graceTimer = setTimeout(() => resolve(false), PREPARED_ABORT_GRACE_MS); }),
+                new Promise<boolean>(resolve => { cancelGrace = clock.schedule(() => resolve(false), PREPARED_ABORT_GRACE_MS); }),
               ]);
-              clearTimeout(graceTimer);
+              cancelGrace?.();
               if (!exitedInGrace) child.cancel();
             }
             const code = await child.exited;
@@ -9140,10 +11707,10 @@ export class GitCache {
       const reasons: Reason[] = ["invalid_identity", "unsafe_metadata", "ambiguous", "scan_limit",
         "target_changed", "ineligible", "cancelled", "deadline", "git_failure"];
       return { state: "retained", reason: input.signal?.aborted ? "cancelled" :
-        Date.now() >= deadline ? "deadline" : reasons.includes(message as Reason) ? message as Reason : "unsafe_metadata" };
+        clock.now() >= deadline ? "deadline" : reasons.includes(message as Reason) ? message as Reason : "unsafe_metadata" };
     } finally {
       if (!attemptSettled) { continuationCounted = true; this.abandonedPinContinuations += 1; }
-      clearTimeout(timer);
+      cancelTimer();
       input.signal?.removeEventListener("abort", abort);
       await Promise.all(activeChildren);
     }
@@ -9575,7 +12142,7 @@ export class GitCache {
           const sourceKey = shape?.key ?? path.basename(journal.clonePath);
           await this.attributedRecovery(barePath, branch, sourceKey, journal, journal, false, snapshot);
         }
-        relevant.push(...protectedRecords.map(r => r.journal));
+        for (const r of protectedRecords) relevant.push(r.journal);
         if (relevant.some(j => j.remediationRecovery && j.remediationRecovery.branch !== branch))
           fail("identity", "restriction record branch mismatch");
         return { activeRaw, protectedRaw, relevant, activeSource };
@@ -9677,7 +12244,7 @@ export class GitCache {
         serializeSourceFence(journal.completionSourceFence) !== serializeSourceFence(want);
       if (replacing && (opts.replaceStale === undefined ||
           serializeSourceFence(journal.completionSourceFence!) !== serializeSourceFence(parseSourceFence(opts.replaceStale.expectedOld)))) {
-        throw new CompletionSourceFenceError("completion source already carries a different fence");
+        throw new CompletionSourceFenceError("completion source already carries a different fence", "fence_conflict");
       }
       if (journal.completionSourceFence === undefined || replacing) {
         await this.writeRecovery(barePath, branch, { ...journal, completionSourceFence: want });
@@ -10758,9 +13325,21 @@ export class GitCache {
       // issue #1786: a retained stopped canonical clone is never adopted or captured.
       await this.assertNoStoppedMarker(barePath, journal.clonePath, journal);
       if (journal.runId !== runId) throw new ForeignRetainedRecoveryError();
-      await this.checkedRecovery(barePath, branch, key, journal);
+      // issue #4627: a not-blocked journal with a typed bare-identity mismatch is read without the legacy
+      // attribution repair (its ledger append), so the claim can hold without any write.
+      const repair = !(journal.recovery?.stage !== "blocked" &&
+        await this.typedBareIdentityChange(barePath, branch, key, runId));
+      await this.checkedRecovery(barePath, branch, key, journal, false, undefined, repair);
       return { barePath, journal };
     });
+  }
+
+  /** Read-only probe: the typed bare-identity error when the owner record read raises it, else undefined.
+   *  Every other error is swallowed so the caller's existing sequence (and its error precedence) is unchanged. */
+  private async typedBareIdentityChange(barePath: string, branch: string, key: string, runId: string):
+    Promise<RecoveryOwnerBareIdentityError | undefined> {
+    try { await this.readRecoveryOwner(barePath, branch, key, runId); return undefined; }
+    catch (error) { return error instanceof RecoveryOwnerBareIdentityError ? error : undefined; }
   }
 
   /**
@@ -10814,8 +13393,15 @@ export class GitCache {
     if (!entries.length) return undefined;
     if (entries.length !== 1 || !entries[0]!.startsWith(name + "\n")) throw new Error("duplicate or missing recovery owner record");
     const record = parseRecoveryOwner(entries[0]!.slice(name.length + 1));
-    if (record.bare !== await this.recoveryOwnerBareIdentity(barePath) || record.branch !== branch ||
-        record.key !== key || record.runId !== runId) throw new Error("recovery owner binding changed");
+    const identity = await this.recoveryOwnerBareIdentity(barePath);
+    if (record.bare !== identity || record.branch !== branch ||
+        record.key !== key || record.runId !== runId) {
+      if (record.bare !== identity && record.branch === branch && record.key === key && record.runId === runId) {
+        const typed = bareIdentityDifference(record.bare, identity);
+        if (typed) throw new RecoveryOwnerBareIdentityError(typed.recorded, typed.current, record);
+      }
+      throw new Error("recovery owner binding changed");
+    }
     return record;
   }
 
@@ -10904,6 +13490,28 @@ export class GitCache {
     if (!Number.isSafeInteger(episode) || (episode as number) < 0) episode = undefined;
     return this.withLock(barePath, async () => {
       await this.assertNoRestoreEntry(barePath, branch, expected.runId); // issue #3644: P's key is never touched while a restore entry exists
+      // issue #4627: a typed bare-identity mismatch is classified read-only BEFORE the repairing read below.
+      const typedChange = await this.typedBareIdentityChange(barePath, branch, key, expected.runId);
+      if (typedChange) {
+        // Step 1: the read-only source check (allowLegacyRepair=false) refuses a changed source first.
+        const probed = await this.checkedRecovery(barePath, branch, key, expected, false, undefined, false);
+        const probedOld = probed.recovery;
+        // Step 2: the same pure stale fence as below.
+        if (probedOld?.claimGeneration !== undefined && (claimGeneration === undefined || claimGeneration < probedOld.claimGeneration)) {
+          throw new Error("stale recovery claim fence");
+        }
+        // Step 3: a blocked journal keeps today's disposition: the blocked error before the owner read for
+        // a non-renewable blocker, the generic binding error for the two renewable ones.
+        if (probedOld?.stage === "blocked") {
+          if (probedOld.blocker !== "budget_exhausted" && probedOld.blocker !== "adoption_failed") throw new Error("recovery episode is blocked");
+          throw new Error("recovery owner binding changed");
+        }
+        // Step 4: only the exact committed reservation may surface the typed error.
+        if (probedOld === undefined || typedChange.record.state !== "committed" ||
+            !ownerJournalMatches(typedChange.record, probed)) throw new Error("recovery owner binding changed");
+        // Step 5: nothing was written; only here does the hold-authorizing form reach the runner.
+        throw new RecoveryOwnerBareIdentityHoldError(typedChange);
+      }
       const journal = await this.checkedRecovery(barePath, branch, key, expected);
       const old = journal.recovery;
       if (old?.claimGeneration !== undefined && (claimGeneration === undefined || claimGeneration < old.claimGeneration)) {
@@ -11267,7 +13875,7 @@ export class GitCache {
         if (commit.message.startsWith("uzi recovery coverage ")) {
           lookalike = true;
           if (++lookalikes > MAX_AGGREGATES) return fail("wrapper_lookalike_bound", true);
-          queue.push(...commit.parents);
+          for (const parent of commit.parents) queue.push(parent);
           continue;
         }
         leaves.add(sha);
@@ -11275,7 +13883,7 @@ export class GitCache {
       }
       aggregates.push({ fp: m[1]!, tree: commit.tree, author: commit.author, committer: commit.committer });
       if (aggregates.length > MAX_AGGREGATES) return fail("wrapper_aggregate_bound", true);
-      queue.push(...commit.parents);
+      for (const parent of commit.parents) queue.push(parent);
     }
     if (leaves.size > MAX_LEAVES) return fail("wrapper_leaf_bound", true);
     const markerLeaves = new Set<string>();
@@ -11584,7 +14192,9 @@ export class GitCache {
           projected = parseRemediationRecovery(closed);
           const tracking = await this.committedTrackingOwnershipUnderLock(barePath, branch, expected.runId, remediation.ownedTip);
           if (tracking.kind !== "owned") throw new Error("remediation marker tracking changed");
-          await this.pinOwedUnderLock(tracking.context, executionTip!);
+          // issue #4481: a closed refusal generation pins nothing and records nothing.
+          if (this.refusalGenerationClosed(tracking.context)) throw new Error("remediation marker refusal generation closed");
+          await this.pinOwedUnderLock(tracking.context, executionTip!, "P6");
           if (!await this.hasOwedAnchorUnderLock(barePath, expected.runId, executionTip!))
             throw new Error("remediation marker anchor unavailable");
         }
@@ -12295,7 +14905,8 @@ export class GitCache {
    * shape stage (Node bytes, before anything is charged) and again by the object-store topology (Git's own parse)
    * before the worktree stage starts, and every file of it is re-checked at its end.
    */
-  private async automaticContentPreserved(epoch: EpochDiscardProofState): Promise<boolean> {
+  private async automaticContentPreserved(epoch: EpochDiscardProofState,
+    out?: { head?: string; trackedPaths?: Set<string> }): Promise<boolean> {
     const automatic: AutomaticPreservation = { roots: [], checkLive: () => this.checkEpochDiscardLive(epoch) };
     const read = <T>(action: () => Promise<T>) => this.automaticPreservationRead(automatic, action);
     const cwd = epoch.paths[0]!;
@@ -12369,10 +14980,75 @@ export class GitCache {
         await read(() => fs.realpath(cwd)) === cwd;
       if (stillReal) await ownGitDir();
       await automatic.finalStoreCheck?.();
+      // Read-only callers (proveEpochWorktreeContent) ask for what the proof established: the HEAD it verified
+      // and the index paths it hashed. Written only on success, so a refusal leaves `out` empty.
+      if (stillReal && out && automatic.shape) {
+        out.head = head;
+        out.trackedPaths = new Set(automatic.shape.index.entries.map(entry => entry.path.toString("latin1")));
+      }
       return stillReal;
     } catch (error) {
       if (error instanceof AutomaticCompletenessUnknown) throw error;
       return false;
+    }
+  }
+
+  /**
+   * Read-only exposure of {@link automaticContentPreserved} for the hibernation census (PRD #4208): the very same
+   * proof, run under the very same epoch limits and native read scope, that never trusts the index stat cache and
+   * refuses assume-valid, skip-worktree and every other index flag. It mutates nothing and mints no discard
+   * authority; the caller owns the exclusive reclaim scope it passes in.
+   *
+   * `proven` is the proof's verdict. When it is true and the clone is present, `head` is the HEAD that the proof
+   * verified and `trackedPaths` the raw index paths it hashed (each decoded as latin1, one character per byte, so a
+   * caller keying a lstat walk the same way compares exactly). A refusal, an exceeded bound or an unaccounted-for
+   * indirection input is `proven: false` with a fixed `reason`; an aborted signal, an exhausted deadline or a
+   * lost exclusion is thrown, never reported as a verdict.
+   */
+  async proveEpochWorktreeContent(input: {
+    scope: PodEpochReclaimScope;
+    barePath: string;
+    selector: RetainedSourceSelector;
+    clonePath: string;
+    signal: AbortSignal;
+    deadline: number;
+    checkLive?: () => void;
+  }): Promise<{ proven: boolean; trackedPaths: Set<string> | null; head: string | null;
+    reason?: "invalid_input" | "content_unproven" | "completeness_unknown" }> {
+    const unproven = (reason: "invalid_input" | "content_unproven" | "completeness_unknown") =>
+      ({ proven: false, trackedPaths: null, head: null, reason });
+    const scope = input.scope;
+    if (!scope || ["assertExclusive", "beginMutation", "inheritStdio", "stop", "stopped", "assertSettled", "finish"]
+      .some(name => typeof scope[name as keyof PodEpochReclaimScope] !== "function")) return unproven("invalid_input");
+    if (typeof input.selector?.runId !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(input.selector.runId) ||
+        typeof input.barePath !== "string" || !path.isAbsolute(input.barePath) || path.resolve(input.barePath) !== input.barePath ||
+        typeof input.clonePath !== "string" || !path.isAbsolute(input.clonePath) || path.resolve(input.clonePath) !== input.clonePath ||
+        !(input.signal instanceof AbortSignal) || !Number.isFinite(input.deadline) || input.deadline <= Date.now())
+      return unproven("invalid_input");
+    const state: EpochDiscardProofState = Object.freeze({
+      selector: Object.freeze({ runId: input.selector.runId, generation: input.selector.generation, attempt: input.selector.attempt }),
+      barePath: input.barePath, paths: Object.freeze([input.clonePath]), confirm: "0".repeat(64),
+      expectedRawJournal: Object.freeze([""]), scope, checkLive: input.checkLive ?? (() => {}),
+      beforeEffect: async () => { throw new Error("read-only worktree proof has no effect"); },
+      signal: input.signal, deadline: input.deadline,
+    });
+    this.checkEpochDiscardLive(state);
+    const proof = Object.freeze({}) as EpochDiscardProof;
+    this.epochDiscardProofs.set(proof, state);
+    const out: { head?: string; trackedPaths?: Set<string> } = {};
+    try {
+      const verdict = await this.epochRetained.run(this.epochLimits(), () =>
+        this.withEpochNativeReads(proof, () => this.automaticContentPreserved(state, out)));
+      // The proof turns every failure, an abort or the deadline included, into false: a lost exclusion or an
+      // expired deadline is an error for the caller, not a verdict about the clone.
+      this.checkEpochDiscardLive(state);
+      if (!verdict) return unproven("content_unproven");
+      return { proven: true, trackedPaths: out.trackedPaths ?? null, head: out.head ?? null };
+    } catch (error) {
+      if (error instanceof AutomaticCompletenessUnknown) return unproven("completeness_unknown");
+      throw error;
+    } finally {
+      this.epochDiscardProofs.delete(proof);
     }
   }
 
@@ -12521,6 +15197,33 @@ export class GitCache {
       };
       const managed = (root: string) => path.dirname(path.dirname(root)) === path.resolve(this.reposRoot) && path.basename(root) === "objects";
 
+      // ---- Group-writable managed stores (issue #4486). The allowance needs a value the runner-group probe issued
+      // (a cast literal is refused), whose group is this process's own and the entry's own. Every use re-reads the
+      // process group, so a changed identity ends the allowance at the next call.
+      const groupWriteStores = new Set<string>();
+      const groupTrusted = (gid: bigint): boolean => {
+        const trust = this.managedBareGroupTrustValue;
+        return isIssuedManagedBareGroupTrust(trust) && trust.state === "trusted" &&
+          process.getgid?.() === trust.gid && gid === BigInt(trust.gid);
+      };
+      const workerUid = BigInt(process.getuid!());
+      // S3 (lstat only): every directory from the repos root up to the data directory must be a real directory that
+      // only this worker (or root) owns, that nobody else can write, and that a group can write only if it is the
+      // trusted group. A sticky bit is no mitigation for world write.
+      let ancestorPaths: string[] | undefined;
+      const groupWriteAncestors = async (): Promise<string[]> => {
+        if (ancestorPaths) return ancestorPaths;
+        const chain = this.managedBareAncestors();
+        if (!chain) return unknown("unowned alternate store: data directory layout");
+        for (const dir of chain) {
+          const st = await stat(dir);
+          if (!st!.isDirectory() || st!.isSymbolicLink() || st!.uid !== workerUid && st!.uid !== 0n ||
+              (st!.mode & 0o002n) !== 0n || (st!.mode & 0o020n) !== 0n && !groupTrusted(st!.gid))
+            unknown("unowned alternate store: unsafe ancestor");
+        }
+        return ancestorPaths = chain;
+      };
+
       // ---- Stage one: topology. Nothing here charges object content. ----
       const topologyInfo = async (root: string, store: Store) => {
         const p = path.join(root, "info");
@@ -12586,7 +15289,7 @@ export class GitCache {
         }
       };
       /** One store's config as Git lists it (`git config --file -`, the bytes on stdin, no file of the store opened). */
-      const configListing = async (configBytes: Buffer) => {
+      const configListing = async (configBytes: Buffer, groupWrite: boolean) => {
         let listing: string;
         try {
           const parsed = await read(() => this.execScoped("git",
@@ -12607,6 +15310,9 @@ export class GitCache {
               key === "extensions.refstorage" || key === "extensions.worktreeconfig" || key === "extensions.partialclone" ||
               key === "core.worktree" || key !== undefined && PROMISOR_KEY_RE.test(key) || key?.startsWith("include.") || key?.startsWith("includeif."))
             unknown("object format or config indirection unsupported");
+          // S4 (issue #4486): Git lowercases the section and variable names it lists. A group-writable store with
+          // core.sharedRepository set has its file modes rewritten by Git itself: not provable.
+          if (groupWrite && key?.toLowerCase() === "core.sharedrepository") unknown("unowned alternate store: shared repository config");
         }
       };
       /** The loose fan-out directories of one store: every leaf name is classified, and its TYPE read (a symlink or any
@@ -12632,9 +15338,19 @@ export class GitCache {
         for (const parent of [path.dirname(path.dirname(root)), path.dirname(root)]) {
           if (!(await stat(parent))?.isDirectory()) unknown("object ancestor type");
         }
+        // S1 (issue #4486), per managed store. A store not owned by this worker, or writable by anyone, is not ours. A
+        // group-writable store is ours only under an issued, trusted runner-group probe whose group is this process's
+        // own group AND the store's group (re-read at every call), and only once its ancestors (S3) pass.
+        let groupWrite = false;
         if (managedBare) {
           const owner = await stat(path.dirname(root));
-          if (owner!.uid !== BigInt(process.getuid!()) || (owner!.mode & 0o022n) !== 0n) unknown("unowned alternate store");
+          if (owner!.uid !== BigInt(process.getuid!()) || (owner!.mode & 0o002n) !== 0n) unknown("unowned alternate store");
+          if ((owner!.mode & 0o020n) !== 0n) {
+            if (!groupTrusted(owner!.gid)) unknown("unowned alternate store");
+            groupWrite = true;
+            groupWriteStores.add(root);
+            await groupWriteAncestors();
+          }
         }
         const config = path.join(path.dirname(root), "config");
         const configBytes = await small(config);
@@ -12645,7 +15361,9 @@ export class GitCache {
           // afterwards; an include in any other store's config is judged here.
           if (cloneConfigIndirection(configBytes) !== undefined || /\[\s*include/i.test(configBytes.toString("latin1")))
             unknown("object format or config indirection unsupported");
-        } else await configListing(configBytes);
+          // S4: any spelling of the variable, however the file cases or splits it.
+          if (groupWrite && /sharedrepository/i.test(configBytes.toString("latin1"))) unknown("unowned alternate store: shared repository config");
+        } else await configListing(configBytes, groupWrite);
         for (const name of ["commondir", "shallow", "info/grafts", "refs/replace"]) {
           if (await stat(path.join(path.dirname(root), name), true)) unknown("unsupported object topology");
         }
@@ -12906,10 +15624,46 @@ export class GitCache {
           }
         }
       };
+      // S2 (issue #4486), full passes only, never cached: a group-writable managed store is proven private to this
+      // worker's group by looking at EVERY path of its bare (the config, HEAD, refs, hooks, logs and every object
+      // alike), not at its object directories alone. Each entry is charged and fingerprinted like any other topology
+      // read (a loose fan-out leaf as a leaf, everything else as a directory entry), so an overflow is UNKNOWN.
+      const groupWriteTree = async (root: string) => {
+        const top = path.dirname(root), objects = path.join(top, "objects");
+        const ancestors = await groupWriteAncestors();
+        const walked: string[] = [];
+        const visit = (p: string, st: import("node:fs").BigIntStats) => {
+          if (!st.isFile() && !st.isDirectory()) unknown("unowned alternate store: unsupported entry type");
+          if (st.uid !== workerUid || (st.mode & 0o002n) !== 0n ||
+              (st.mode & 0o020n) !== 0n && !groupTrusted(st.gid)) unknown("unowned alternate store");
+          walked.push(p);
+        };
+        visit(top, (await stat(top))!);
+        for (const dir = [top]; dir.length;) {
+          const current = dir.pop()!;
+          const leaves = path.dirname(current) === objects && /^[0-9a-f]{2}$/.test(path.basename(current));
+          for (const name of (await directory(current, undefined, leaves)).names) {
+            const child = path.join(current, name);
+            const st = (await stat(child))!;
+            visit(child, st);
+            if (st.isDirectory()) dir.push(child);
+          }
+        }
+        for (const target of [top, ...ancestors]) {
+          const type = await read(() => (this.managedBareStatfsSeam ?? ((p: string) => fs.statfs(p)))(target)).then(r => r.type);
+          // f_type is a signed long on some architectures: compare the low 32 bits.
+          if (!MANAGED_BARE_FS_TYPES.has(Number(BigInt.asUintN(32, BigInt(type))))) unknown("unowned alternate store: filesystem type");
+        }
+        for (let at = 0; at < walked.length; at += GETFACL_CHUNK_PATHS) {
+          tick();
+          await this.observeManagedBareAcl([...ancestors, ...walked.slice(at, at + GETFACL_CHUNK_PATHS)], automatic);
+        }
+      };
       await topology(source); await topology(bare);
       for (const root of stores.keys()) await topologyLoose(root);
       // The classification pass has no result of its own: its only product is the UNKNOWN it raises.
       if (topologyOnly) return undefined as never;
+      for (const root of groupWriteStores) await groupWriteTree(root);
       await afterTopology?.();
       topologyStage = false;
       for (const root of stores.keys()) await content(root);
@@ -14055,6 +16809,18 @@ export class GitCache {
    * descriptors. Pure reads. Unreadable evidence is reported as `problems`, never skipped.
    */
   private async gatherRetainedUnderLock(barePath: string): Promise<GatheredBare> {
+    const sink = this.retainedWorkScope.getStore();
+    if (!sink) return this.gatherRetainedUnderLockUncounted(barePath);
+    const started = performance.now();
+    sink.gathers += 1;
+    try {
+      return await this.gatherRetainedUnderLockUncounted(barePath);
+    } finally {
+      sink.gather_ms += Math.round(performance.now() - started);
+    }
+  }
+
+  private async gatherRetainedUnderLockUncounted(barePath: string): Promise<GatheredBare> {
     await this.assertRecoveryBare(barePath);
     const list = (await this.runGit(barePath, ["config", "--local", "--null", "--list"])).split("\0");
     const runnerRoot = path.resolve(this.runnerRoot);
@@ -14406,18 +17172,35 @@ export class GitCache {
   /** At most the path depth plus two leaves, charged to the epoch read budget; no retry.
    * Missing ancestors and symlinks cannot prove an absent footprint. */
   private async epochMissingFootprint(rec: GatheredRecord): Promise<boolean> {
-    const clone = rec.parts[0]!.clonePath;
+    return (await this.epochFootprintState(rec.parts[0]!.clonePath)) === "missing";
+  }
+
+  /** The footprint rule of {@link epochMissingFootprint} for one clone path (read by the retire-scratch phase): the
+   *  `missing` outcome of {@link epochFootprintState}. An unsafe clone path still reads the `.uzi-skills-` sibling
+   *  (within the same depth-plus-two-leaves bound); the answer is `false` either way. */
+  private async missingFootprintOf(clone: string): Promise<boolean> {
+    return (await this.epochFootprintState(clone)) === "missing";
+  }
+
+  /** The same walk as {@link epochMissingFootprint} with its three outcomes kept apart (also read by
+   *  {@link classifyEpochScratchRunRetention}): `missing` only when every ancestor is a real directory and both the
+   *  clone and its `.uzi-skills-` sibling are positively absent; `present` when either exists as a real directory;
+   *  `unknown` for a missing ancestor, a symlink, a non-directory or an unreadable path. */
+  private async epochFootprintState(clone: string): Promise<"missing" | "present" | "unknown"> {
     const parent = path.dirname(clone);
     const root = path.parse(parent).root;
     let current = root;
     for (const component of parent.slice(root.length).split(path.sep).filter(Boolean)) {
       current = path.join(current, component);
-      if ((await this.clonePresence(current)).presence !== "present") return false;
+      if ((await this.clonePresence(current)).presence !== "present") return "unknown";
     }
+    let state: "missing" | "present" | "unknown" = "missing";
     for (const target of [clone, path.join(parent, `.uzi-skills-${path.basename(clone)}`)]) {
-      if ((await this.clonePresence(target)).presence !== "missing") return false;
+      const presence = (await this.clonePresence(target)).presence;
+      if (presence === "present") return "present";
+      if (presence === "unsafe") state = "unknown";
     }
-    return true;
+    return state;
   }
 
   /** Narrow metadata-only retry evidence, from the complete ordered raw snapshot under B.
@@ -14455,7 +17238,8 @@ export class GitCache {
    */
   private async evaluateRetained(
     g: GatheredBare, rec: GatheredRecord,
-    ctx: { holds: RetainedHoldsSnapshot | undefined; lifecycle?: RetainedLifecycleSnapshot; isLivePath: (p: string) => boolean },
+    ctx: { holds: RetainedHoldsSnapshot | undefined; lifecycle?: RetainedLifecycleSnapshot; isLivePath: (p: string) => boolean;
+      freshTransferNegative?: ReadonlySet<string> },
   ): Promise<{
     blockers: string[]; consumers: string[]; localRecords: RetainedLocalRecord[]; live: Map<string, boolean>;
     holdsView: RetainedSourceEvidence["holds"]; disposition: RetainedDisposition | undefined;
@@ -14497,6 +17281,11 @@ export class GitCache {
       const p = rec.parts[0]!;
       consumers.push(`ledger:${p.ledgerState}`);
       if (p.ledgerState === "live") { blockers.push("ledger_live"); ownLedgerLive = "ledger_live"; }
+      // issue #4628: a fresh-resume attempt is discarded only through the guarded fresh discard. `fresh_unbound` is already proven
+      // negative (the server took the transfer back or refused it before any seed); `fresh_pending` is retired only when the caller
+      // names its attempt in `freshTransferNegative`. Anything else keeps the blocker.
+      if (isFreshLedgerState(p.ledgerState) && p.ledgerState !== "fresh_unbound" &&
+          !(p.attemptId !== undefined && ctx.freshTransferNegative?.has(p.attemptId) === true)) blockers.push("ledger_fresh");
       if (p.ledgerState === "none") blockers.push("attribution_unknown");
       try {
         if (rec.key === "" || (await this.classifyOwnerClonePath(g.barePath, rec.branch, rec.key, rec.runId, p.clonePath)) !== "attempt") {
@@ -14628,6 +17417,23 @@ export class GitCache {
    *  `partialOnIoError` (default off): a directory read or close error carrying a string `code` returns
    *  the partial total with `complete: false` instead of throwing; an interruption still propagates. */
   private async measureAllocated(
+    root: string, now: () => number, deadline: number, caps: RetainedMeasureCaps = {}, causes: PartialCauses = {},
+    skip?: (rel: string) => boolean, partialOnIoError = false,
+  ): Promise<{ bytes: number; entries: number; complete: boolean; local?: MeasurementShortfall }> {
+    const sink = this.retainedWorkScope.getStore();
+    if (!sink) return this.measureAllocatedWalk(root, now, deadline, caps, causes, skip, partialOnIoError);
+    const started = performance.now();
+    sink.tree_walks += 1;
+    try {
+      const measured = await this.measureAllocatedWalk(root, now, deadline, caps, causes, skip, partialOnIoError);
+      sink.tree_entries += measured.entries;
+      return measured;
+    } finally {
+      sink.tree_ms += Math.round(performance.now() - started);
+    }
+  }
+
+  private async measureAllocatedWalk(
     root: string, now: () => number, deadline: number, caps: RetainedMeasureCaps = {}, causes: PartialCauses = {},
     skip?: (rel: string) => boolean, partialOnIoError = false,
   ): Promise<{ bytes: number; entries: number; complete: boolean; local?: MeasurementShortfall }> {
@@ -14771,34 +17577,74 @@ export class GitCache {
    * to get a disposition.
    */
   async inspectRetainedSources(opts: RetainedInspectOptions): Promise<RetainedInspectResult> {
-    const run = () => this.inspectRetainedSourcesScoped(opts);
-    return this.retainedCauseScope.run({ prefix: "inspection", errors: new WeakMap(), counted: new Set() },
-      () => opts.epoch ? this.epochRetained.run(this.epochLimits(opts.epochLimits), run) : run());
+    const run = async () => (await this.inspectRetainedBatchScoped({
+      epoch: opts.epoch === true, barePath: opts.barePath, maxDescriptors: opts.maxDescriptors, signal: opts.signal,
+      deadline: opts.deadline, budgetMs: opts.budgetMs, now: opts.now, isLivePath: opts.isLivePath,
+    }, [{
+      selector: opts.selector, holds: opts.holds, lifecycle: opts.lifecycle, maxPhysicalPaths: opts.maxPhysicalPaths,
+      beforeTree: opts.beforeTree, measureCaps: opts.measureCaps,
+    }]))[0]!;
+    return this.retainedWorkScope.run(opts.work, () => this.retainedCauseScope.run({ prefix: "inspection", errors: new WeakMap(), counted: new Set() },
+      () => opts.epoch ? this.epochRetained.run(this.epochLimits(opts.epochLimits), run) : run()));
   }
 
-  private async inspectRetainedSourcesScoped(opts: RetainedInspectOptions): Promise<RetainedInspectResult> {
-    const maxDescriptors = opts.epoch ? this.retainedCap(opts.maxDescriptors, 200) : RETAINED_MAX_DESCRIPTORS;
-    const maxPhysicalPaths = opts.epoch ? this.retainedCap(opts.maxPhysicalPaths, 200) : Infinity;
-    const physicalPaths = new Set<string>();
-    const clock = opts.now ?? Date.now;
+  /**
+   * issue #4265 — epoch-only multi-request inspection of ONE bare: one bare-lock section and ONE gather
+   * serve every request, and each request is then filtered, evaluated and measured against that same
+   * snapshot with its own selector, holds, lifecycle, caps, `beforeTree` and measurement cache (a tree
+   * named by two requests is walked once per request). Results come back in request order. A bare-level
+   * stop or failure marks every request and is recorded once in each request's own `partialCauses`; a
+   * `beforeTree` binding failure in any request strips dispositions and epoch settlements from every
+   * request's sources and makes every request partial. Always runs inside the epoch limit store.
+   */
+  async inspectEpochRetainedGroups(opts: EpochInspectGroupsOptions): Promise<RetainedInspectResult[]> {
+    if (opts.requests.length === 0) return [];
+    return this.retainedWorkScope.run(opts.work, () => this.retainedCauseScope.run({ prefix: "inspection", errors: new WeakMap(), counted: new Set() },
+      () => this.epochRetained.run(this.epochLimits(opts.epochLimits), () => this.inspectRetainedBatchScoped({
+        epoch: true, barePath: opts.barePath, maxDescriptors: opts.maxDescriptors, signal: opts.signal,
+        deadline: opts.deadline, budgetMs: opts.budgetMs, now: opts.now, isLivePath: opts.isLivePath,
+      }, opts.requests.map(r => ({
+        selector: r.selector, holds: r.holds, lifecycle: r.lifecycle, maxPhysicalPaths: r.maxPhysicalPaths,
+        beforeTree: r.beforeTree, measureCaps: r.measureCaps,
+      }))))));
+  }
+
+  private async inspectRetainedBatchScoped(common: InspectBatchCommon, inputs: InspectBatchRequest[]): Promise<RetainedInspectResult[]> {
+    const epoch = common.epoch;
+    const maxDescriptors = epoch ? this.retainedCap(common.maxDescriptors, 200) : RETAINED_MAX_DESCRIPTORS;
+    const clock = common.now ?? Date.now;
     let observedNow = -Infinity;
     const now = () => (observedNow = clock());
-    const budgetMs = opts.budgetMs ?? RETAINED_INSPECT_BUDGET_MS;
+    const budgetMs = common.budgetMs ?? RETAINED_INSPECT_BUDGET_MS;
     const deadline = now() + budgetMs;
-    const operationDeadline = Math.min(opts.deadline ?? Infinity, Date.now() +
-      (opts.now === undefined ? budgetMs : Math.max(budgetMs, RETAINED_INSPECT_BUDGET_MS)));
-    const partialCauses: PartialCauses = {};
-    let partial = false;
-    let unreadable = 0;
+    const operationDeadline = Math.min(common.deadline ?? Infinity, Date.now() +
+      (common.now === undefined ? budgetMs : Math.max(budgetMs, RETAINED_INSPECT_BUDGET_MS)));
     type Evaluated = Awaited<ReturnType<GitCache["evaluateRetained"]>>;
-    const found: Array<{ g: GatheredBare; rec: GatheredRecord; ev: Evaluated }> = [];
+    type Shortfall = MeasurementShortfall;
+    const outerErrors = this.retainedCauseScope.getStore()?.errors ?? new WeakMap<object, PartialCauses>();
+    // Each request owns its cause dedup (`counted`), so one bare-level error is recorded once in EACH request,
+    // exactly as separate calls would; the detail map is shared because it is keyed by the error object.
+    const reqs = inputs.map((input) => ({
+      ...input,
+      maxPhysicalPaths: epoch ? this.retainedCap(input.maxPhysicalPaths, 200) : Infinity,
+      physicalPaths: new Set<string>(),
+      found: [] as Array<{ g: GatheredBare; rec: GatheredRecord; ev: Evaluated }>,
+      partialCauses: {} as PartialCauses,
+      partial: false,
+      unreadable: 0,
+      sources: [] as RetainedSourceEvidence[],
+      bindingCounted: false,
+      scope: { prefix: "inspection" as const, errors: outerErrors, counted: new Set<unknown>() },
+    }));
     const exhausted = (err: unknown): boolean =>
-      opts.signal?.aborted === true || now() >= deadline || Date.now() >= (opts.deadline ?? Infinity) || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError" || /deadline exhausted/.test(err.message)));
+      common.signal?.aborted === true || now() >= deadline || Date.now() >= (common.deadline ?? Infinity) || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError" || /deadline exhausted/.test(err.message)));
     // Reuse the predicate's observations: diagnostic clock reads must not consume a test clock.
-    const interruption = (): PartialCause => opts.signal?.aborted ? "inspection_interrupted" :
-      observedNow >= deadline ? "inspection_budget" : Date.now() >= (opts.deadline ?? Infinity) ? "inspection_deadline" : "inspection_interrupted";
-    const failure = (error: unknown, stopped: boolean) => this.collectRetainedCause(error, partialCauses,
-      stopped ? interruption() : "inspection_unreadable_bare");
+    const interruption = (): PartialCause => common.signal?.aborted ? "inspection_interrupted" :
+      observedNow >= deadline ? "inspection_budget" : Date.now() >= (common.deadline ?? Infinity) ? "inspection_deadline" : "inspection_interrupted";
+    const failureAll = (error: unknown, stopped: boolean) => {
+      const fallback: PartialCause = stopped ? interruption() : "inspection_unreadable_bare";
+      for (const r of reqs) this.retainedCauseScope.run(r.scope, () => this.collectRetainedCause(error, r.partialCauses, fallback));
+    };
     const byIdentity = (x: { rec: GatheredRecord }, y: { rec: GatheredRecord }): number =>
       (x.rec.runId < y.rec.runId ? -1 : x.rec.runId > y.rec.runId ? 1 : 0) ||
       (x.rec.parts[0]!.clonePath < y.rec.parts[0]!.clonePath ? -1 : x.rec.parts[0]!.clonePath > y.rec.parts[0]!.clonePath ? 1 : 0);
@@ -14806,157 +17652,177 @@ export class GitCache {
       // One recovery clock covers the bare locks (queued waits included), the gather and the
       // evaluation; exhausting it is `partial`, never a silently shorter list.
       // (An injected clock governs the budget in tests; the real-time guard then stays at the default.)
-      await this.withRecoveryOperation(opts.signal ?? new AbortController().signal, operationDeadline, async () => {
-        for (const bare of await this.retainedBares(opts.barePath)) {
+      await this.withRecoveryOperation(common.signal ?? new AbortController().signal, operationDeadline, async () => {
+        for (const bare of await this.retainedBares(common.barePath)) {
           if (now() >= deadline) {
-            countPartialCause(partialCauses, "inspection_budget");
-            partial = true;
+            for (const r of reqs) {
+              countPartialCause(r.partialCauses, "inspection_budget");
+              r.partial = true;
+            }
             break;
           }
           try {
             // Gather AND evaluate in the same critical section: the disposition is computed from the
-            // same lock-held snapshot as the descriptor it is reported with.
+            // same lock-held snapshot as the descriptor it is reported with. Every request shares the
+            // one gather.
             await this.withLock(bare, async () => {
               const g = await this.gatherRetainedUnderLock(bare);
-              const matching = g.records
-                .filter((rec) => opts.selector === undefined
-                  // The aggregate view omits an attempt a running flight is still using.
-                  ? !(rec.kind === "attempt" && rec.parts[0]!.ledgerState === "live" && opts.isLivePath(rec.parts[0]!.clonePath))
-                  : this.matchesRetainedSelector(rec, opts.selector))
-                .map((rec) => ({ g, rec }))
-                .sort(byIdentity)
-                .slice(0, maxDescriptors + 1);
-              for (const { rec } of matching) {
-                this.checkRecoveryInterruption();
-                if (opts.epoch) {
-                  const fresh = [...new Set(rec.parts.map(p => p.clonePath))].filter(p => !physicalPaths.has(p));
-                  if (found.length >= maxDescriptors || physicalPaths.size + fresh.length > maxPhysicalPaths) {
-                    countPartialCause(partialCauses, found.length >= maxDescriptors ? "inspection_descriptor_cap" : "inspection_physical_path_cap");
-                    partial = true;
-                    continue;
+              for (const r of reqs) {
+                const matching = g.records
+                  .filter((rec) => r.selector === undefined
+                    // The aggregate view omits an attempt a running flight is still using.
+                    ? !(rec.kind === "attempt" && rec.parts[0]!.ledgerState === "live" && common.isLivePath(rec.parts[0]!.clonePath))
+                    : this.matchesRetainedSelector(rec, r.selector))
+                  .map((rec) => ({ g, rec }))
+                  .sort(byIdentity)
+                  .slice(0, maxDescriptors + 1);
+                for (const { rec } of matching) {
+                  this.checkRecoveryInterruption();
+                  if (epoch) {
+                    const fresh = [...new Set(rec.parts.map(p => p.clonePath))].filter(p => !r.physicalPaths.has(p));
+                    if (r.found.length >= maxDescriptors || r.physicalPaths.size + fresh.length > r.maxPhysicalPaths) {
+                      countPartialCause(r.partialCauses, r.found.length >= maxDescriptors ? "inspection_descriptor_cap" : "inspection_physical_path_cap");
+                      r.partial = true;
+                      continue;
+                    }
+                    for (const p of fresh) r.physicalPaths.add(p);
                   }
-                  for (const p of fresh) physicalPaths.add(p);
+                  const ev = await this.evaluateRetained(g, rec, {
+                    holds: r.selector === undefined ? undefined : r.holds,
+                    ...(r.selector === undefined || r.lifecycle === undefined ? {} : { lifecycle: r.lifecycle }),
+                    isLivePath: common.isLivePath,
+                  });
+                  r.found.push({ g, rec, ev });
                 }
-                const ev = await this.evaluateRetained(g, rec, {
-                  holds: opts.selector === undefined ? undefined : opts.holds,
-                  ...(opts.selector === undefined || opts.lifecycle === undefined ? {} : { lifecycle: opts.lifecycle }),
-                  isLivePath: opts.isLivePath,
-                });
-                found.push({ g, rec, ev });
               }
             });
           } catch (err) {
             const stopped = exhausted(err);
-            failure(err, stopped);
+            failureAll(err, stopped);
             if (stopped) {
-              partial = true;
+              for (const r of reqs) r.partial = true;
               break;
             }
-            unreadable++;
+            for (const r of reqs) r.unreadable++;
             this.log.warn("retained source inspection could not read a bare", { error: gitErrorMessage(err) });
           }
         }
       });
     } catch (err) {
       const stopped = exhausted(err);
-      failure(err, stopped);
-      if (stopped) partial = true;
+      failureAll(err, stopped);
+      if (stopped) for (const r of reqs) r.partial = true;
       else {
-        unreadable++;
+        for (const r of reqs) r.unreadable++;
         this.log.warn("retained source inspection could not enumerate the bares", { error: gitErrorMessage(err) });
       }
     }
-    found.sort(byIdentity);
-    if (found.length > maxDescriptors) {
-      countPartialCause(partialCauses, "inspection_descriptor_cap");
-      partial = true;
-      found.length = maxDescriptors;
-    }
-    const sources: RetainedSourceEvidence[] = [];
-    type Shortfall = MeasurementShortfall;
-    const measurements = new Map<string, { bytes: number; complete: boolean; local?: Shortfall }>();
+    // A beforeTree binding failure in ANY request poisons the whole batch.
     let bindingFailed = false;
-    for (const { g, rec, ev } of found) {
-      const parts: RetainedSourcePart[] = [];
-      let measured = 0;
-      let unmeasured = 0;
-      let total = 0;
-      for (const p of rec.parts) {
-        let bytes: number | null = null;
-        let shortfall: Shortfall | undefined;
-        if (p.presence === "missing") bytes = 0;
-        else if (p.presence === "present") {
-          let m: { bytes: number; complete: boolean; local?: Shortfall } = { bytes: 0, complete: false };
-          try {
-            if (bindingFailed) throw new Error("retained tree binding check failed");
-            m = (opts.epoch ? measurements.get(p.clonePath) : undefined) ??
-              await this.withRecoveryOperation(opts.signal ?? new AbortController().signal, operationDeadline,
-                async () => {
-                  this.checkRecoveryInterruption();
-                  try { opts.beforeTree?.(p.clonePath); }
-                  catch (error) { bindingFailed = true; countPartialCause(partialCauses, "tree_binding_failed"); throw error; }
-                  this.checkRecoveryInterruption();
-                  const detail: PartialCauses = {};
-                  try { return await this.measureAllocated(p.clonePath, now, deadline, opts.measureCaps, detail); }
-                  finally {
-                    // Only executed walks arrive here; cache hits bypass this callback.
-                    mergePartialCauses(partialCauses, detail);
-                  }
-                });
-            if (opts.epoch) measurements.set(p.clonePath, m);
-          } catch (error) {
-            const stopped = exhausted(error);
-            if (stopped) this.collectRetainedCause(error, partialCauses, interruption());
-            if (!stopped) unreadable++;
-          }
-          bytes = m.complete ? m.bytes : null;
-          // An epoch inspection keeps a tree-local shortfall (permission denied at the root or below, or a
-          // measurement cap) out of the pass-wide `partial`: the part stays unmeasured and the source is
-          // not byte-complete, so nothing is granted for it. Only a live signal, absolute deadline and
-          // inspection budget qualify. The budget is re-read here, and only on this local-stop path,
-          // because the walk's own check precedes its directory close and a cache hit reuses an earlier
-          // decision: a budget spent since then makes the stop pass-wide.
-          if (!m.complete) {
-            if (opts.epoch && m.local !== undefined && opts.signal?.aborted !== true && Date.now() < (opts.deadline ?? Infinity)) {
-              if (now() < deadline) shortfall = m.local;
-              else { countPartialCause(partialCauses, "inspection_budget"); partial = true; }
-            } else partial = true;
-          }
+    for (const r of reqs) {
+      await this.retainedCauseScope.run(r.scope, async () => {
+        r.found.sort(byIdentity);
+        if (r.found.length > maxDescriptors) {
+          countPartialCause(r.partialCauses, "inspection_descriptor_cap");
+          r.partial = true;
+          r.found.length = maxDescriptors;
         }
-        if (bytes === null) unmeasured++;
-        else {
-          measured++;
-          total += bytes;
+        // Per-request cache: no measurement is reused across requests.
+        const measurements = new Map<string, { bytes: number; complete: boolean; local?: Shortfall }>();
+        for (const { g, rec, ev } of r.found) {
+          const parts: RetainedSourcePart[] = [];
+          let measured = 0;
+          let unmeasured = 0;
+          let total = 0;
+          for (const p of rec.parts) {
+            let bytes: number | null = null;
+            let shortfall: Shortfall | undefined;
+            if (p.presence === "missing") bytes = 0;
+            else if (p.presence === "present") {
+              let m: { bytes: number; complete: boolean; local?: Shortfall } = { bytes: 0, complete: false };
+              try {
+                if (bindingFailed) throw new Error("retained tree binding check failed");
+                m = (epoch ? measurements.get(p.clonePath) : undefined) ??
+                  await this.withRecoveryOperation(common.signal ?? new AbortController().signal, operationDeadline,
+                    async () => {
+                      this.checkRecoveryInterruption();
+                      try { r.beforeTree?.(p.clonePath); }
+                      catch (error) {
+                        bindingFailed = true;
+                        r.bindingCounted = true;
+                        countPartialCause(r.partialCauses, "tree_binding_failed");
+                        throw error;
+                      }
+                      this.checkRecoveryInterruption();
+                      const detail: PartialCauses = {};
+                      try { return await this.measureAllocated(p.clonePath, now, deadline, r.measureCaps, detail); }
+                      finally {
+                        // Only executed walks arrive here; cache hits bypass this callback.
+                        mergePartialCauses(r.partialCauses, detail);
+                      }
+                    });
+                if (epoch) measurements.set(p.clonePath, m);
+              } catch (error) {
+                const stopped = exhausted(error);
+                if (stopped) this.collectRetainedCause(error, r.partialCauses, interruption());
+                if (!stopped) r.unreadable++;
+              }
+              bytes = m.complete ? m.bytes : null;
+              // An epoch inspection keeps a tree-local shortfall (permission denied at the root or below, or a
+              // measurement cap) out of the pass-wide `partial`: the part stays unmeasured and the source is
+              // not byte-complete, so nothing is granted for it. Only a live signal, absolute deadline and
+              // inspection budget qualify. The budget is re-read here, and only on this local-stop path,
+              // because the walk's own check precedes its directory close and a cache hit reuses an earlier
+              // decision: a budget spent since then makes the stop pass-wide.
+              if (!m.complete) {
+                if (epoch && m.local !== undefined && common.signal?.aborted !== true && Date.now() < (common.deadline ?? Infinity)) {
+                  if (now() < deadline) shortfall = m.local;
+                  else { countPartialCause(r.partialCauses, "inspection_budget"); r.partial = true; }
+                } else r.partial = true;
+              }
+            }
+            if (bytes === null) unmeasured++;
+            else {
+              measured++;
+              total += bytes;
+            }
+            parts.push({
+              clonePath: p.clonePath, attempt: p.attemptId ?? "canonical", generation: p.generation ?? "none",
+              presence: p.presence, ledgerState: p.ledgerState, live: ev.live.get(p.clonePath) ?? false, allocatedBytes: bytes,
+              ...(shortfall ? { measurementShortfall: shortfall } : {}),
+            });
+          }
+          const head = rec.parts[0]!;
+          r.sources.push({
+            barePath: g.barePath, runId: rec.runId, branch: rec.branch, key: rec.key, kind: rec.kind,
+            generation: head.generation ?? "none", attempt: head.attemptId ?? "canonical", ledgerState: head.ledgerState,
+            journalState: rec.journalState, markerState: rec.markerState,
+            presence: rec.parts.some((p) => p.presence === "unsafe") ? "unsafe"
+              : rec.parts.every((p) => p.presence === "missing") ? "missing" : "present",
+            descriptor: rec.digest, allocatedBytes: unmeasured === 0 ? total : measured === 0 ? null : total,
+            bytesState: unmeasured === 0 ? "measured" : measured === 0 ? "unknown" : "partial",
+            sources: parts, consumers: [...ev.consumers, ...ev.blockers.map((b) => `blocker:${b}`)], localRecords: ev.localRecords,
+            holds: ev.holdsView, disposition: ev.disposition,
+            ...(ev.epochSettlement ? { epochSettlement: ev.epochSettlement } : {}),
+            ...(rec.epochJournalExtraFields ? { epochJournalExtraFields: true as const } : {}),
+          });
         }
-        parts.push({
-          clonePath: p.clonePath, attempt: p.attemptId ?? "canonical", generation: p.generation ?? "none",
-          presence: p.presence, ledgerState: p.ledgerState, live: ev.live.get(p.clonePath) ?? false, allocatedBytes: bytes,
-          ...(shortfall ? { measurementShortfall: shortfall } : {}),
-        });
-      }
-      const head = rec.parts[0]!;
-      sources.push({
-        barePath: g.barePath, runId: rec.runId, branch: rec.branch, key: rec.key, kind: rec.kind,
-        generation: head.generation ?? "none", attempt: head.attemptId ?? "canonical", ledgerState: head.ledgerState,
-        journalState: rec.journalState, markerState: rec.markerState,
-        presence: rec.parts.some((p) => p.presence === "unsafe") ? "unsafe"
-          : rec.parts.every((p) => p.presence === "missing") ? "missing" : "present",
-        descriptor: rec.digest, allocatedBytes: unmeasured === 0 ? total : measured === 0 ? null : total,
-        bytesState: unmeasured === 0 ? "measured" : measured === 0 ? "unknown" : "partial",
-        sources: parts, consumers: [...ev.consumers, ...ev.blockers.map((b) => `blocker:${b}`)], localRecords: ev.localRecords,
-        holds: ev.holdsView, disposition: ev.disposition,
-        ...(ev.epochSettlement ? { epochSettlement: ev.epochSettlement } : {}),
-        ...(rec.epochJournalExtraFields ? { epochJournalExtraFields: true as const } : {}),
       });
     }
     if (bindingFailed) {
-      partial = true;
-      for (const source of sources) {
-        source.disposition = undefined;
-        delete source.epochSettlement;
+      for (const r of reqs) {
+        r.partial = true;
+        if (!r.bindingCounted) countPartialCause(r.partialCauses, "tree_binding_failed");
+        for (const source of r.sources) {
+          source.disposition = undefined;
+          delete source.epochSettlement;
+        }
       }
     }
-    return { partialCauses, sources, partial, unreadable, sampledAt: new Date(now()).toISOString() };
+    return reqs.map((r) => ({
+      partialCauses: r.partialCauses, sources: r.sources, partial: r.partial, unreadable: r.unreadable,
+      sampledAt: new Date(now()).toISOString(),
+    }));
   }
 
   /**
@@ -15125,6 +17991,7 @@ export class GitCache {
               } else {
                 const ev = await this.evaluateRetained(g, rec, {
                   holds: opts.holds, ...(opts.lifecycle ? { lifecycle: opts.lifecycle } : {}), isLivePath: opts.isLivePath,
+                  ...(opts.freshTransferNegative ? { freshTransferNegative: opts.freshTransferNegative } : {}),
                 });
                 const want = mode === "protected" ? "local_protected_discard" : "local_discard";
                 const disposition = epoch ? ev.epochSettlement?.disposition : ev.disposition;
@@ -15313,6 +18180,10 @@ export class GitCache {
                   await this.appendAttemptLedger(bare, g.ledger.get(p.attemptId)?.branch ?? rec.branch,
                     { attemptId: p.attemptId, runId: rec.runId, clonePath: p.clonePath, state: "retired" });
                 }
+              }
+              if (!restoreExit && rec.kind === "attempt") {
+                const only = rec.parts[0]!;
+                if (only.attemptId !== undefined && isFreshLedgerState(only.ledgerState)) await this.retireFreshTransfer(bare, rec.branch, only.attemptId);
               }
               if (rec.kind === "canonical" && rec.markerState !== "none") {
                 const target = rec.parts[0]!.clonePath;
@@ -15842,6 +18713,139 @@ export class GitCache {
     }
   }
 
+  /** issue #4007 M3 (read-only): the worker's bares, strictly enumerated. Any failure propagates; a caller treats it as unproved. */
+  listRunBares(): Promise<string[]> {
+    return this.retainedBares(undefined, { strict: true });
+  }
+
+  /**
+   * issue #4007 M3 (read-only): the attribution of ONE bare for ONE run, read under the bare lock inside the caller's
+   * report-proof budget. It reuses the strict parsers of {@link readInventoryCloneHeadsUnderLock}: a malformed ledger value,
+   * journal, stopped marker or protected record is `unknown` (FINAL cannot skip malformed evidence). The attempt ledger
+   * carries no generation; the generation is only what the attempt id embeds ({@link attemptGeneration}).
+   * Nothing is written, retired or repaired.
+   */
+  async readTerminalAttribution(barePath: string, runId: string, budget: { signal: AbortSignal; deadline: number }): Promise<TerminalAttribution> {
+    try {
+      return await this.withReportProofBudget(budget, async (): Promise<TerminalAttribution> => {
+        if (typeof runId !== "string" || !OWED_RUN_ID.test(runId)) return { kind: "unknown", cause: "invalid_run" };
+        await this.assertOwedBare(barePath);
+        return await this.withLock(barePath, async (): Promise<TerminalAttribution> => {
+          this.checkReportProof();
+          const entries = await this.configEntries(barePath);
+          const bad = (cause: string): TerminalAttribution => ({ kind: "unknown", cause });
+          const ledger = new Map<string, AttemptLedgerEntry & { branch: string }>();
+          for (const [branch, raw] of await this.readAllAttemptLedgerRaw(barePath, entries)) {
+            const parsed = parseAttemptLedgerEntry(raw);
+            // Only the canonical serialization is accepted, so a hand-written or reordered value is malformed evidence.
+            if (!parsed || raw !== attemptLedgerValue(parsed)) return bad("malformed_ledger");
+            // A state change re-appends the same attempt: the last value wins (config order) while run, clone and
+            // branch stay identical; any other repeat of an attempt id is a conflict.
+            const previous = ledger.get(parsed.attemptId);
+            if (previous && (previous.runId !== parsed.runId || previous.clonePath !== parsed.clonePath || previous.branch !== branch)) {
+              return bad("duplicate_attempt");
+            }
+            ledger.set(parsed.attemptId, { ...parsed, branch });
+          }
+          const attempts = [...ledger.values()].filter(e => e.runId === runId)
+            .map(e => ({ attemptId: e.attemptId, clonePath: e.clonePath, branch: e.branch, state: e.state }))
+            .sort((a, b) => (a.attemptId < b.attemptId ? -1 : a.attemptId > b.attemptId ? 1 : 0));
+          const journal: Array<{ branch: string; clonePath: string; attemptId?: string }> = [];
+          for (const item of entries) {
+            const nl = item.indexOf("\n");
+            const key = nl < 0 ? item : item.slice(0, nl);
+            const match = /^uzi-recovery\.(.+)\.clone$/.exec(key);
+            if (!match) continue;
+            if (nl < 0) return bad("valueless_journal");
+            if (item.slice(nl + 1) === "") continue; // retirement clears the key; the latest value is authoritative
+            let entry: RecoveryJournalEntry | undefined;
+            try { entry = await this.readRecoveryCapture(barePath, match[1]!, entries); } catch { return bad("malformed_journal"); }
+            if (!entry) return bad("malformed_journal");
+            if (entry.runId !== runId) continue;
+            for (const source of this.recoverySources(entry)) {
+              const row = { branch: match[1]!, clonePath: source.clonePath, ...(source.attemptId === undefined ? {} : { attemptId: source.attemptId }) };
+              if (!journal.some(j => j.branch === row.branch && j.clonePath === row.clonePath)) journal.push(row);
+            }
+          }
+          const markers = await this.readStoppedMarkers(barePath, entries);
+          if (markers.malformed.length > 0 || markers.overflow.size > 0) return bad("malformed_marker");
+          const stoppedMarkers = markers.valid.filter(v => v.marker.runId === runId)
+            .map(v => ({ branch: v.marker.branch, clonePath: v.marker.clonePath }));
+          const protectedRows = (await this.protectedRecoveries(barePath)).filter(r => r.journal.runId === runId)
+            .map(r => ({ branch: r.branch, key: r.key, clonePaths: this.recoverySources(r.journal).map(s => s.clonePath) }));
+          const owedRoots = (await this.enumerateOwedUnderLock(barePath, runId)).map(c => c.sha);
+          return { kind: "verified", attempts, journal, stoppedMarkers, protected: protectedRows, owedRoots };
+        });
+      });
+    } catch (error) {
+      return { kind: "unknown", cause: budget.signal.aborted || Date.now() >= budget.deadline ? "deadline" : gitErrorMessage(error).slice(0, 200) };
+    }
+  }
+
+  /**
+   * issue #4007 M3 (read-only): is every local ref of the clone, `refs/remotes/origin/*` included, an ancestor of `head`, with
+   * no stash and no linked worktree? Unlike {@link localRefsReachableFrom}, reachability from the bare's refs or from tracking
+   * state is NEVER evidence: only `head` counts. An annotated tag object is not a commit and is refused as `not_ancestor`
+   * (conservative). Refs are read as the runner uid in the clone and the ancestry question is chunked `rev-list` in the clone.
+   */
+  async readTerminalCloneLocalRefs(clonePath: string, head: string): Promise<{ ok: true } | { ok: false; reason: TerminalLocalRefReason }> {
+    const refuse = (reason: TerminalLocalRefReason): { ok: false; reason: TerminalLocalRefReason } => ({ ok: false, reason });
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head) || typeof clonePath !== "string" || !path.isAbsolute(clonePath)) return refuse("unreadable");
+    let stderr = "";
+    let oversized = false;
+    try {
+      this.checkReportProof();
+      const dotGit = await fs.lstat(path.join(clonePath, ".git"));
+      if (!dotGit.isDirectory() || dotGit.isSymbolicLink()) return refuse("unreadable");
+      try {
+        const wt = await fs.lstat(path.join(clonePath, ".git", "worktrees"));
+        if (!wt.isDirectory() || wt.isSymbolicLink()) return refuse("linked_worktree");
+        if ((await fs.readdir(path.join(clonePath, ".git", "worktrees"))).length > 0) return refuse("linked_worktree");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return refuse("unreadable");
+      }
+      const env = { ...NO_REPLACE_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL };
+      const worktrees = await this.runGitAsRunner(clonePath, ["worktree", "list", "--porcelain"], { env });
+      const listed = worktrees.split("\n").filter(line => line.startsWith("worktree ")).length;
+      if (listed !== 1) return refuse(listed > 1 ? "linked_worktree" : "unreadable");
+      const out = await this.runGitAsRunner(clonePath, ["for-each-ref", "--format=%(objectname) %(refname)"], {
+        env,
+        onStderr: (text) => {
+          if (oversized || text === "") return;
+          if (stderr.length + text.length > 4096) { stderr = ""; oversized = true; } else stderr += text;
+        },
+      });
+      if (stderr !== "" || oversized) return refuse("stderr");
+      const shas = new Set<string>();
+      for (const line of out.split("\n")) {
+        if (line === "") continue;
+        const sp = line.indexOf(" ");
+        const sha = line.slice(0, sp), ref = line.slice(sp + 1);
+        if (sp < 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) return refuse("unreadable");
+        if (ref === "refs/stash") return refuse("stash");
+        shas.add(sha);
+        if (shas.size > MAX_LOCAL_REF_SHAS) return refuse("cap");
+      }
+      const all = [...shas];
+      for (let i = 0; i < all.length; i += LOCAL_REF_REVLIST_CHUNK) {
+        this.checkReportProof();
+        // The clone is agent-writable: ancestry is read in the hardened proof view (no grafts, no replace objects, no
+        // commit-graph or multi-pack-index) so a forged `info/grafts` or commit-graph cannot fake reachability.
+        let revStderr = "";
+        const extra = await this.runGitAsRunner(clonePath,
+          ["-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "advice.graftFileDeprecated=false",
+            "rev-list", "--objects", "-n", "1", ...all.slice(i, i + LOCAL_REF_REVLIST_CHUNK), "--not", head],
+          { env: { ...PROOF_READ_ENV, GIT_ALLOW_PROTOCOL: RUNNER_GIT_NO_PROTOCOL },
+            onStderr: (text) => { if (text !== "") revStderr = "x"; } });
+        if (revStderr !== "") return refuse("stderr");
+        if (extra.trim() !== "") return refuse("not_ancestor");
+      }
+      return { ok: true };
+    } catch {
+      return refuse("unreadable");
+    }
+  }
+
   /** Metadata-only ACK observer. One bounded snapshot drives every parser and
    * relationship; at most 256 paths are probed once, and any ambiguity refuses all. */
   async readAcknowledgedReportSourcesUnderLock(barePath: string, runId: string): Promise<
@@ -16088,6 +19092,190 @@ export class GitCache {
 
   private async configEntries(barePath: string): Promise<string[]> {
     return (await this.runGit(barePath, ["config", "--local", "--no-includes", "--null", "--list"])).split("\0");
+  }
+
+  /**
+   * issue #4263: every `uzi-retire-scratch.*` key of the bare, decoded strictly, under the caller's bare lock (it takes
+   * none). Bounded: more than {@link RETIRE_BINDING_MAX_PER_BARE} such keys is `unknown`. A valueless, undecodable or
+   * duplicated key is returned as an entry with no `parsed`, never thrown. A git failure propagates to the caller.
+   */
+  private async readRetireBindingsUnderLock(barePath: string, snapshot?: readonly string[]): Promise<RetireBindingsRead> {
+    const items = (snapshot ?? await this.configEntries(barePath)).filter(item => item.startsWith(RETIRE_BINDING_PREFIX));
+    if (items.length > RETIRE_BINDING_MAX_PER_BARE) return { state: "unknown" };
+    const rows = items.map(item => {
+      const nl = item.indexOf("\n");
+      const key = nl < 0 ? item : item.slice(0, nl);
+      return { key, raw: nl < 0 ? "" : item.slice(nl + 1) };
+    });
+    const seen = new Map<string, number>();
+    for (const r of rows) seen.set(r.key, (seen.get(r.key) ?? 0) + 1);
+    const bindings = rows.map((r): RetireBindingRead => {
+      const uuid = parseRetireBindingKey(r.key);
+      const base = uuid === undefined ? { key: r.key, raw: r.raw } : { key: r.key, uuid, raw: r.raw };
+      if (uuid === undefined || seen.get(r.key) !== 1) return base;
+      const decoded = parseRetireBinding(uuid, r.raw);
+      return decoded.ok ? { ...base, parsed: decoded.binding } : base;
+    });
+    return { state: "read", bindings };
+  }
+
+  /** {@link readRetireBindingsUnderLock} under the bare lock. */
+  readRetireBindings(barePath: string): Promise<RetireBindingsRead> {
+    return this.withLock(barePath, () => this.readRetireBindingsUnderLock(barePath));
+  }
+
+  /**
+   * issue #4263 M4: one bare's evidence from its config listing, under the caller's bare lock. A valueless `uzi-*` key
+   * outside the attempt ledger and the binding family, an undecodable record family value or a path overflow throws (the
+   * caller maps that to `unknown`); the bindings family and the ledger never throw on a bad value (they are returned raw).
+   */
+  private async retireEvidenceOf(barePath: string, entries: readonly string[]): Promise<RetireScratchBareEvidence> {
+    const sink = newPathSink();
+    const ledger: RetireScratchBareEvidence["ledger"] = [], recovery: RetireScratchBareEvidence["recovery"] = [];
+    const restoreBranches = new Set<string>(), stoppedRuns = new Set<string>();
+    for (const item of entries) {
+      const nl = item.indexOf("\n");
+      const key = nl < 0 ? item : item.slice(0, nl);
+      if (!key.startsWith("uzi-")) continue;
+      const value = nl < 0 ? "" : item.slice(nl + 1);
+      const attempts = /^uzi-attempts\.(.+)\.entry$/.exec(key);
+      if (attempts) { ledger.push({ branch: attempts[1]!, raw: value }); continue; }
+      if (key.startsWith(RETIRE_BINDING_PREFIX)) continue;
+      if (nl < 0) throw new Error("valueless uzi key");
+      const restore = restoreKeyBranch(key);
+      if (restore !== undefined && value !== "") restoreBranches.add(restore);
+      const rec = /^uzi-recovery\.(.+)\.clone$/.exec(key);
+      if (rec && value !== "") recovery.push({ branch: rec[1]!, raw: value });
+      const stopped = /^uzi-stopped\.(.+)\.entry$/.exec(key);
+      if (stopped) stoppedRuns.add(stopped[1]!);
+      if (absorbBareConfigValue(key, value, sink) !== "ok") throw new Error("uzi value unparseable");
+    }
+    const read = await this.readRetireBindingsUnderLock(barePath, entries);
+    if (read.state !== "read") throw new Error("retire bindings over the cap");
+    return { barePath, bindings: read.bindings, ledger, protectedPaths: [...sink.paths].sort(), restoreBranches: [...restoreBranches].sort(),
+      recovery, stoppedRuns: [...stoppedRuns].sort() };
+  }
+
+  /**
+   * issue #4263 M4: every bare's evidence in ONE all-or-nothing pass, each bare read under its own lock inside one
+   * recovery operation (bounded by `deadline`, cancellable by `signal`). Any bare that cannot be read, any record cap and
+   * any undecodable protected value makes the whole read `unknown` with a fixed reason; nothing is partial.
+   */
+  async readRetireScratchEvidence(opts: { signal: AbortSignal; deadline: number }): Promise<RetireScratchEvidenceRead> {
+    const limits = this.epochLimits();
+    const bares: RetireScratchBareEvidence[] = [];
+    try {
+      let bytes = 0, records = 0;
+      await this.epochRetained.run(limits, () => this.withRecoveryOperation(opts.signal, opts.deadline, async (combined) => {
+        for (const bare of await this.retainedBares(undefined, { strict: true })) {
+          this.checkRecoveryInterruption();
+          await this.withLock(bare, async () => {
+            await this.assertRecoveryBare(bare);
+            const entries = await this.configEntries(bare);
+            for (const item of entries) bytes += Buffer.byteLength(item) + 1;
+            records += entries.length;
+            if (bytes > limits.maxMetadataBytes || records > limits.maxMetadataRecords) throw new Error("retire evidence limit");
+            bares.push(await this.retireEvidenceOf(bare, entries));
+          }, combined);
+        }
+      }));
+      return { state: "read", bares };
+    } catch {
+      return { state: "unknown", reason: opts.signal.aborted ? "aborted" : "unreadable" };
+    }
+  }
+
+  /**
+   * issue #4263 M4: run `fn` holding `barePath`'s lock inside one bounded recovery operation. The locked context is the
+   * ONLY way the retire-scratch reclaim reads or writes a binding after nomination: every decision it returns was made
+   * under the lock, and its two writes (`markRemoving`, `unset`) require the binding to still read exactly the value the
+   * caller last saw.
+   */
+  withRetireScratchBare<T>(barePath: string, opts: { signal: AbortSignal; deadline: number },
+    fn: (locked: RetireScratchLocked) => Promise<T>): Promise<T> {
+    const limits = this.epochLimits();
+    const runnerRoot = path.resolve(this.runnerRoot);
+    const locked: RetireScratchLocked = {
+      evidence: async () => this.retireEvidenceOf(barePath, await this.configEntries(barePath)),
+      examine: async (uuid, expectRaw, acrossBares, otherBares) => {
+        const evidence = await locked.evidence();
+        const pure = evaluateRetireBinding({ evidence, uuid, runnerRoot, expectRaw, ...(acrossBares === undefined ? {} : { acrossBares }),
+          ...(otherBares === undefined ? {} : { otherBares }) });
+        if (pure.kind !== "ready") return pure;
+        const b = pure.binding;
+        const stores = await readProtectedStores(
+          [this.recoveryRoot, this.recoveryMaintenanceRoot, this.recoverySettlementRoot, this.recoveryArchiveRoot],
+          { interrupt: () => this.checkRecoveryInterruption() });
+        if (stores.state !== "read" || storesNameRetireParent(stores.paths, runnerRoot, uuid, b.clonePath)) return { kind: "keep", reason: "protected_by_retained_source" };
+        if (residueQuarantine() !== undefined || await this.custodyHeld(b.runId) || (await this.listLocalRecords(b.runId)).length > 0)
+          return { kind: "keep", reason: "custody" };
+        if (!await this.missingFootprintOf(b.clonePath)) return { kind: "keep", reason: "canonical_present" };
+        return pure;
+      },
+      markRemoving: async (uuid, settledRaw) => {
+        const read = await this.readRetireBindingsUnderLock(barePath);
+        const entry = read.state === "read" ? read.bindings.filter(b => b.key === retireBindingKey(uuid)) : [];
+        const parsed = entry.length === 1 && entry[0]!.raw === settledRaw ? entry[0]!.parsed : undefined;
+        if (!parsed || parsed.phase !== "settled") throw new Error("retire binding changed");
+        const bound: RetireBound = { uuid, parent: path.join(runnerRoot, `.retire-${uuid}`), binding: parsed, raw: settledRaw,
+          pin: undefined, cloneDev: 0n, moveVerified: true, durable: true };
+        await this.advanceRetireBindingUnderLock(barePath, bound, "removing", async () => {
+          const raws = await this.retireBindingRaws(barePath, retireBindingKey(uuid));
+          if (raws.length !== 1 || raws[0] !== settledRaw) throw new Error("retire binding changed");
+        });
+        return bound.raw;
+      },
+      unset: (uuid, expectRaw) => this.unsetRetireBindingUnderLock(barePath, uuid, expectRaw),
+      recoverGone: async (uuid, expectRaw, otherBares) => {
+        try {
+          const evidence = await locked.evidence();
+          const entry = evidence.bindings.find(b => b.key === retireBindingKey(uuid));
+          const b = entry?.parsed;
+          if (!b || entry?.raw !== expectRaw) return "metadata_unresolved";
+          const parentGone = await fs.lstat(path.join(runnerRoot, `.retire-${uuid}`)).then(() => false,
+            (err: NodeJS.ErrnoException) => err.code === "ENOENT");
+          if (!parentGone) return "metadata_unresolved";
+          const st = await fs.lstat(b.clonePath, { bigint: true }).catch((err: NodeJS.ErrnoException) => err.code === "ENOENT" ? null : undefined);
+          if (st === undefined || (st !== null && (st.isSymbolicLink() || !st.isDirectory()))) return "metadata_unresolved";
+          const canonical = st === null ? { present: false } : { present: true, ino: st.ino.toString() };
+          if (st === null && !await this.missingFootprintOf(b.clonePath)) return "metadata_unresolved";
+          const verdict = evaluateRetireRecovery({ evidence, uuid, runnerRoot, expectRaw, canonical, ...(otherBares === undefined ? {} : { otherBares }) });
+          if (verdict === "unresolved") return "metadata_unresolved";
+          if (verdict === "case2") { await this.retireStep("recover-clone-dir-sync"); await syncDirectory(path.dirname(b.clonePath)); }
+          await this.retireStep("recover-root-sync");
+          await syncDirectory(runnerRoot);
+          await this.unsetRetireBindingUnderLock(barePath, uuid, expectRaw);
+          return "recovered";
+        } catch (err) {
+          this.checkRecoveryInterruption();
+          this.log.warn("retire scratch binding recovery left the binding", { bare: barePath, error: gitErrorMessage(err) });
+          return "metadata_unresolved";
+        }
+      },
+    };
+    return this.epochRetained.run(limits, () => this.withRecoveryOperation(opts.signal, opts.deadline,
+      (combined) => this.withLock(barePath, () => fn(locked), combined)));
+  }
+
+  /**
+   * issue #4263 M4: read-only allocated-bytes walk of one scratch parent as the worker uid, the inspector's own walk. Best
+   * effort: any failure is `unknown`. `entries` is what the walk listed, for the caller's entry budget.
+   */
+  async measureRetireScratchParent(name: string, opts: { signal: AbortSignal; deadline: number }):
+      Promise<{ bytes: number; bytesState: "measured" | "partial" | "unknown"; entries: number }> {
+    const unknown = { bytes: 0, bytesState: "unknown" as const, entries: 0 };
+    let rootHandle: FileHandle | undefined;
+    try {
+      const root = path.resolve(this.runnerRoot);
+      rootHandle = await fs.open(root, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      const rootDev = (await rootHandle.stat({ bigint: true })).dev;
+      const ctx: RetireScratchWalkCtx = { now: Date.now, deadline: opts.deadline, signal: opts.signal, entries: 0,
+        maxEntries: RETIRE_SCRATCH_WALK_MAX_ENTRIES, seen: new Set() };
+      const r = await retireWalkParent(ctx, rootHandle.fd, rootDev, root, { name, recent: false, kind: "dir" });
+      const bytes = r.bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(r.bytes);
+      return { bytes, bytesState: r.bytesState, entries: ctx.entries };
+    } catch { return unknown; }
+    finally { await rootHandle?.close().catch(() => undefined); }
   }
 
   /** {@link resolveBranchJournalUnderLock} under the bare lock, for callers that do not already hold it. */
@@ -16593,6 +19781,9 @@ export class GitCache {
       }
       const opaque = this.restoreBasisPaths(entries);
       opaque.add(p.clonePath);
+      const protectedMarkers = [`${runId}:${p.attemptId}`];
+      // issue #4632: admit-only (the entry stays), so P's retained clone is never lstat'd and never swept.
+      await this.refuseExcludedKey(barePath, branch, canonical, input.isLive, "restore", opaque, protectedMarkers);
       if (await this.pathPresent(sPath)) return refuse("successor_path_exists");
       const unchanged = await input.predecessorUnchanged().catch((err: unknown) => refuse("predecessor_check_failed", err));
       if (!unchanged) return refuse("predecessor_classification_changed");
@@ -16637,7 +19828,7 @@ export class GitCache {
 
       step = "before_seed";
       const targets = await this.restoreSeedSweepPaths(canonical, ledger, input.isLive, opaque);
-      await input.beforeSeed(targets, canonical, [`${runId}:${p.attemptId}`]).catch((err: unknown) => refuse("before_seed_refused", err));
+      await input.beforeSeed(targets, canonical, protectedMarkers).catch((err: unknown) => refuse("before_seed_refused", err));
 
       // The census and beforeSeed callbacks ran with the pin only checked before them (plan 3.7): re-verify it now that the
       // `seeding` entry is durable, so a pin deleted from inside a callback refuses here instead of seeding a `ready` entry.
@@ -16663,12 +19854,237 @@ export class GitCache {
         ? this.withRecoveryOperation(input.signal ?? new AbortController().signal, Date.now() + (input.deadlineMs ?? Infinity), locked)
         : locked());
     } catch (err) {
-      if (err instanceof RestoreSeedError) throw err;
+      if (err instanceof RestoreSeedError || err instanceof InventorySourceExclusionRefusal) throw err;
       const message = err instanceof Error ? err.message : "";
       const reason = err instanceof RestoreCompositeError ? "restore_composite" : err instanceof AuthorityRefusedError ? "authority_refused"
         : /deadline/i.test(message) ? "git_deadline" : err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError") ? "aborted" : "seed_failed";
       throw new RestoreSeedError(reason, window, step, err);
     }
+  }
+
+  /** issue #4628: one fresh-resume config write (`git config --local`, one atomic config replacement). A write that meets an existing
+   *  `config.lock` is a {@link FreshConfigLockedError}: the lock is never removed and the write is never retried. */
+  private async freshConfigWrite(barePath: string, args: string[]): Promise<void> {
+    try {
+      await this.runGit(barePath, ["config", "--local", ...args]);
+    } catch (err) {
+      if (/could not lock config file|config\.lock/i.test(gitErrorMessage(err))) throw new FreshConfigLockedError({ cause: err });
+      throw err;
+    }
+  }
+
+  /** issue #4628: the bare's local state for `branch` that a fresh resume must not seed on top of ({@link freshLocalState}), read
+   *  under the bare lock. Config only: it opens no path under the runner root and writes nothing. */
+  readFreshLocalState(barePath: string, branch: string, runId: string): Promise<string[]> {
+    return this.withLock(barePath, async () => freshLocalState(await this.configEntries(barePath), branch, runId));
+  }
+
+  /** issue #4628: the branch's fresh-resume journal (L0/L4), or undefined when none. A malformed value throws. Under the bare lock. */
+  readFreshJournal(barePath: string, branch: string): Promise<FreshJournal | undefined> {
+    return this.withLock(barePath, async () => this.readFreshJournalUnderLock(await this.configEntries(barePath), branch));
+  }
+
+  private readFreshJournalUnderLock(entries: readonly string[], branch: string): FreshJournal | undefined {
+    const prefix = `${freshJournalKey(branch)}\n`;
+    const values = entries.filter(item => item.startsWith(prefix) || item === freshJournalKey(branch));
+    if (values.length === 0) return undefined;
+    if (values.length > 1 || !values[0]!.startsWith(prefix)) throw new Error("fresh journal is ambiguous or valueless");
+    const raw = values[0]!.slice(prefix.length);
+    return raw === "" ? undefined : parseFreshJournal(raw);
+  }
+
+  /**
+   * issue #4628: stream a capture bundle to a file inside the bare, verify it and fetch it into `refs/uzi-fresh/<frid>`. `download`
+   * writes the bytes (at most {@link RECOVERY_MAX_BUNDLE_BYTES}); the bundle must then pass `git bundle verify` against this bare
+   * (its prerequisites must already be here), carry exactly one ref naming `sha`, and the fetched ref must equal `sha`. Any failure
+   * removes the ref and the file and throws. Returns the ref.
+   */
+  async fetchFreshBundle(barePath: string, input: { frid: string; sha: string },
+    download: (sink: Writable) => Promise<void>): Promise<string> {
+    if (!SHA40_RE.test(input.sha) || !/^[0-9a-f-]{36}$/.test(input.frid)) throw new Error("malformed fresh bundle identity");
+    const ref = `refs/uzi-fresh/${input.frid}`;
+    const file = path.join(barePath, `.uzi-fresh-${input.frid}.bundle.tmp`);
+    return this.withLock(barePath, async () => {
+      // A crash can leave this transfer's tmp behind, and the "wx" open below would then fail every retry. Under the lock nothing else
+      // writes it, so clear any leftover of the same prefix first (as rewriteConfigAtomically clears its own).
+      const tmpPrefix = `.uzi-fresh-${input.frid}.bundle.tmp`;
+      for (const name of await fs.readdir(barePath)) if (name.startsWith(tmpPrefix)) await fs.rm(path.join(barePath, name), { force: true });
+      try {
+        await this.assertBareClear(barePath, "fresh-bundle");
+        let seen = 0;
+        const cap = new Transform({ transform(chunk: Buffer, _enc, cb) {
+          seen += chunk.length;
+          if (seen > RECOVERY_MAX_BUNDLE_BYTES) cb(new RecoveryBundleTooLargeError(seen, RECOVERY_MAX_BUNDLE_BYTES));
+          else cb(null, chunk);
+        } });
+        const out = createWriteStream(file, { flags: "wx", mode: 0o600 });
+        const written = finished(out);
+        cap.pipe(out);
+        cap.on("error", err => out.destroy(err));
+        await download(cap);
+        cap.end();
+        await written;
+        await readRecoveryBundleHeader(file, input.sha);
+        await this.runGit(barePath, ["bundle", "verify", file]);
+        await this.runGit(barePath, ["fetch", "--no-tags", "--quiet", file, `+${RECOVERY_BUNDLE_REF}:${ref}`]);
+        const got = (await this.tryGitStdout(barePath, ["rev-parse", "--verify", `${ref}^{commit}`])).trim();
+        if (got !== input.sha) throw new Error("fresh bundle tip does not equal the server sha");
+        return ref;
+      } catch (err) {
+        await this.runGit(barePath, ["update-ref", "-d", ref]).catch(() => undefined);
+        throw err;
+      } finally {
+        await fs.rm(file, { force: true });
+      }
+    });
+  }
+
+  /**
+   * issue #4628: seed the destination attempt A of a fresh resume. One bare lock; the steps, each leaving a durable fail-closed trace:
+   *   checks  no local state of this run or branch (no recovery journal, ledger entry, restore entry, fresh journal, stopped marker
+   *           or retained descriptor), A's id carries G', A's own leaf is absent, the artifact ref equals the server sha.   [none]
+   *   L0      the fresh journal `{frid, A, G', sha, stage: seeding}`, one `git config --local` write.                       [journal]
+   *   L1      A's ledger entry `fresh_pending`, one write.                                                                  [ledger]
+   *   L2      refusal checks again (the bare now holds exactly L0 and L1 for this branch), then `assertBareClear` and
+   *           admission of A's path, the seed-time sweep, and `seedRunnerClone` with the fresh normalization.
+   * It never compacts the ledger, never runs the attribution census (the fresh seed sees no predecessor) and never writes the
+   * recovery journal key: that is the receipt commit ({@link commitFreshReceipt}). A failure after L1 leaves A `fresh_pending` and keeps L0 (the caller marks it
+   * `fresh_unbound` only after the server closed the transfer); every failure is a {@link FreshSeedError} naming the step (a {@link FreshConfigLockedError} passes through).
+   */
+  async seedFreshAttempt(input: FreshSeedInput): Promise<RunnerClone> {
+    let step = "checks";
+    const refuse = (reason: string, cause?: unknown): never => { throw new FreshSeedError(reason, step, cause); };
+    const locked = (): Promise<RunnerClone> => this.withLock(input.barePath, async () => {
+      const { barePath, branch, key, runId, attemptId: aId, artifact } = input;
+      if (key === "" || key.startsWith(".") || key.includes(path.sep) || isRetainedArtifactName(key)) return refuse("unsafe_key");
+      if (!ATTEMPT_ID_RE.test(aId) || attemptGeneration(aId) !== input.generation) return refuse("attempt_id");
+      if (!SHA40_RE.test(artifact.artifactSha) || !/^[0-9a-f-]{36}$/.test(input.frid)) return refuse("malformed");
+      const canonical = this.runnerClonePath(barePath, key);
+      const aPath = attemptClonePath(canonical, aId);
+      let entries = await this.configEntries(barePath);
+      this.assertRecoveryConfigKeys(entries.map(item => { const nl = item.indexOf("\n"); return nl < 0 ? item : item.slice(0, nl); }));
+      const present = freshLocalState(entries, branch, runId);
+      if (present.length > 0) return refuse("local_state_present", present.join("+"));
+      if (await this.pathPresent(aPath)) return refuse("attempt_path_exists");
+      const refSha = (await this.tryGitStdout(barePath, ["rev-parse", "--verify", `${artifact.artifactRef}^{commit}`])).trim();
+      if (refSha !== artifact.artifactSha) return refuse("artifact_ref_mismatch");
+
+      step = "exclusion";
+      // issue #4643: a retained inventory proof's work may still be in scope of this key; refuse before any write (L0/L1).
+      await this.refuseExcludedKey(barePath, branch, canonical, input.isLive, "full");
+      // Read-only, for both artifact kinds: nothing is written while a deletion on this bare is still unresolved.
+      step = "bare_clear";
+      await this.assertBareClear(barePath, "seed-attempt").catch((err: unknown) => refuse("bare_not_clear", err));
+      step = "L0";
+      const journal: FreshJournal = { frid: input.frid, attemptId: aId, generation: input.generation, sha: artifact.artifactSha, stage: "seeding" };
+      await this.freshConfigWrite(barePath, [freshJournalKey(branch), freshJournalJson(journal)]);
+      step = "L1";
+      await this.freshConfigWrite(barePath, ["--add", attemptLedgerKey(branch), attemptLedgerValue({ attemptId: aId, runId, clonePath: aPath, state: "fresh_pending" })]);
+
+      step = "L2_checks";
+      entries = await this.configEntries(barePath);
+      const own = freshLocalState(entries, branch, runId).filter(t => t !== "fresh_journal" && t !== "attempt_ledger");
+      const ledger = await this.readAttemptLedger(barePath, branch, entries);
+      if (own.length > 0 || ledger.size !== 1 || ledger.get(aId)?.state !== "fresh_pending") return refuse("local_state_present");
+      if (this.readFreshJournalUnderLock(entries, branch)?.attemptId !== aId) return refuse("journal_changed");
+      step = "admit";
+      await this.assertBareClear(barePath, "seed-attempt").catch((err: unknown) => refuse("authority_refused", err));
+      await this.admitSource(aPath, "seed-attempt").catch((err: unknown) => refuse("authority_refused", err));
+      step = "before_seed";
+      await input.beforeSeed(await this.nonLiveKeyPaths(canonical, ledger, input.isLive), canonical);
+      step = "seed";
+      const seeded = await this.seedRunnerClone(barePath, branch, aPath, runId, true, undefined, {
+        ...(input.selfContained === undefined ? {} : { selfContained: input.selfContained }), freshResume: artifact,
+      });
+      input.onSeeded?.(aPath);
+      this.log.info("fresh resume: seeded the destination attempt", { branch, attempt: aId, generation: input.generation, sha: artifact.artifactSha });
+      return { ...seeded, attemptId: aId };
+    });
+    const operation = input.signal !== undefined || input.deadlineMs !== undefined;
+    try {
+      return await (operation
+        ? this.withRecoveryOperation(input.signal ?? new AbortController().signal, Date.now() + (input.deadlineMs ?? Infinity), locked)
+        : locked());
+    } catch (err) {
+      // A stays `fresh_pending` here: it becomes `fresh_unbound` only once the server has answered the caller's abandon as closed
+      // (see seedFresh), or discovery reads a refused or cancelled transfer that was never seeded.
+      if (err instanceof FreshSeedError || err instanceof FreshConfigLockedError || err instanceof InventorySourceExclusionRefusal) throw err;
+      const message = err instanceof Error ? err.message : "";
+      throw new FreshSeedError(/deadline/i.test(message) ? "git_deadline" : "seed_failed", step, err);
+    }
+  }
+
+  /** issue #4628: A's own ledger entry (the last value for the attempt), or undefined. Under the bare lock; writes nothing. */
+  readFreshAttemptEntry(barePath: string, branch: string, attemptId: string): Promise<AttemptLedgerEntry | undefined> {
+    return this.withLock(barePath, async () => (await this.readAttemptLedger(barePath, branch)).get(attemptId));
+  }
+
+  /** issue #4628: the last step of the guarded fresh discard, under the caller's bare lock: when the branch's fresh journal still
+   *  names `attemptId`, delete its `refs/uzi-fresh/<frid>` ref and clear the journal, so the branch is free for a later transfer. A
+   *  journal that names another attempt is left alone. A ref that cannot be deleted keeps the journal (fail closed). */
+  private async retireFreshTransfer(barePath: string, branch: string, attemptId: string): Promise<void> {
+    const journal = this.readFreshJournalUnderLock(await this.configEntries(barePath), branch);
+    if (journal === undefined || journal.attemptId !== attemptId) return;
+    await this.runGit(barePath, ["update-ref", "-d", `refs/uzi-fresh/${journal.frid}`]);
+    await this.freshConfigWrite(barePath, [freshJournalKey(branch), ""]);
+  }
+
+  /** issue #4628: A's ledger entry `fresh_pending` to `fresh_unbound`: its seed did not reach the receipt commit. Only a pending
+   *  entry of this run moves; anything else (including an already live attempt) is left as it is. One write under the bare lock. */
+  markFreshUnbound(input: { barePath: string; branch: string; key: string; runId: string; attemptId: string; expectedJournal?: FreshJournal }): Promise<boolean> {
+    return this.withLock(input.barePath, async () => {
+      // The journal must still name this attempt (and be exactly `expectedJournal` when the caller read one), checked in this section.
+      const journal = this.readFreshJournalUnderLock(await this.configEntries(input.barePath), input.branch);
+      if (journal?.attemptId !== input.attemptId) return false;
+      if (input.expectedJournal !== undefined && freshJournalJson(journal) !== freshJournalJson(input.expectedJournal)) return false;
+      const entry = (await this.readAttemptLedger(input.barePath, input.branch)).get(input.attemptId);
+      if (entry?.state !== "fresh_pending" || entry.runId !== input.runId) return false;
+      await this.freshConfigWrite(input.barePath, ["--add", attemptLedgerKey(input.branch), attemptLedgerValue({ ...entry, state: "fresh_unbound" })]);
+      return true;
+    });
+  }
+
+  /**
+   * issue #4628 (L4): the receipt commit. ONE rename of the bare's config under the bare lock ({@link rewriteConfigAtomically}):
+   * the recovery journal `uzi-recovery.<branch>.clone` names A (exactly what markRecoveryCapture writes), A's ledger entry goes
+   * `fresh_pending` to `live`, and the fresh journal goes `seeding` to `ready`. Preconditions, all under the lock: the fresh journal
+   * is exactly `{frid, A, G', sha, seeding}`, A's last ledger value is this run's `fresh_pending` at this path, no restore entry, and
+   * the branch's recovery journal is absent. Idempotent when the commit already landed. A `config.lock` that already exists is a
+   * {@link FreshConfigLockedError}: never removed, never retried. Returns whether this call wrote.
+   */
+  commitFreshReceipt(input: FreshCommitInput): Promise<"committed" | "already"> {
+    return this.withLock(input.barePath, async () => {
+      const { barePath, branch, runId, clonePath, attemptId, frid } = input;
+      if (input.peeledMarker !== undefined && !SHA40_RE.test(input.peeledMarker)) throw new Error("invalid peeled marker");
+      await this.assertRecoveryBare(barePath);
+      const entries = await this.configEntries(barePath);
+      if (this.restoreValueIn(entries, branch) !== undefined) throw new FreshSeedError("restore_entry_exists", "L4");
+      const journal = this.readFreshJournalUnderLock(entries, branch);
+      if (journal === undefined || journal.frid !== frid || journal.attemptId !== attemptId || journal.generation !== input.generation ||
+          journal.sha !== input.sha) throw new FreshSeedError("journal_mismatch", "L4");
+      const source = recoverySource({ runId, clonePath, attemptId });
+      const ledger = await this.readAttemptLedger(barePath, branch, entries);
+      const last = ledger.get(attemptId);
+      if (last === undefined || last.runId !== runId || last.clonePath !== clonePath) throw new FreshSeedError("ledger_mismatch", "L4");
+      const pending = await this.readRecoveryCapture(barePath, branch, entries);
+      if (journal.stage === "ready" && last.state === "live" && pending !== undefined && sameRecoverySource(pending, source)) return "already" as const;
+      if (journal.stage !== "seeding" || last.state !== "fresh_pending") throw new FreshSeedError("not_pending", "L4");
+      if (pending !== undefined) throw new FreshSeedError("recovery_journal_present", "L4");
+      const value = recoveryJournalJson({ ...source, ...(input.peeledMarker === undefined ? {} : { peeledMarkers: [input.peeledMarker] }) });
+      parseRecoveryJournal(value);
+      try {
+        await this.rewriteConfigAtomically(barePath, "the fresh receipt commit", async tmp => {
+          await this.runGit(barePath, ["config", "--file", tmp, "--replace-all", recoveryCaptureKey(branch), value]);
+          await this.runGit(barePath, ["config", "--file", tmp, "--add", attemptLedgerKey(branch),
+            attemptLedgerValue({ attemptId, runId, clonePath, state: "live" })]);
+          await this.runGit(barePath, ["config", "--file", tmp, "--replace-all", freshJournalKey(branch), freshJournalJson({ ...journal, stage: "ready" })]);
+        });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new FreshConfigLockedError({ cause: err });
+        throw err;
+      }
+      return "committed" as const;
+    });
   }
 
   /** The stored spelling of `journal` in the key that `found` was read from. */
@@ -16753,6 +20169,42 @@ export class GitCache {
    *  every caller already holds the bare lock. The field order is the documented contract. */
   private async appendAttemptLedger(barePath: string, branch: string, entry: AttemptLedgerEntry): Promise<void> {
     await this.runGit(barePath, ["config", "--local", "--add", attemptLedgerKey(branch), attemptLedgerValue(entry)]);
+    // issue #4628: an attempt that leaves `live` ends the transfer its ready fresh journal records.
+    if (entry.state === "retired" || entry.state === "reclaimed") await this.clearReadyFreshJournal(barePath, branch, entry.attemptId);
+  }
+
+  /** issue #4628: under the caller's bare lock, clear the branch's fresh journal and its `refs/uzi-fresh/<frid>` ref when it is
+   *  `ready` and `shouldClear` accepts it. Best effort: a failure is logged and leaves the journal (it is cleared by a later call). */
+  private async clearReadyFreshJournalIf(barePath: string, branch: string, shouldClear: (journal: FreshJournal) => boolean): Promise<void> {
+    try {
+      const journal = this.readFreshJournalUnderLock(await this.configEntries(barePath), branch);
+      if (journal === undefined || journal.stage !== "ready" || !shouldClear(journal)) return;
+      await this.runGit(barePath, ["update-ref", "-d", `refs/uzi-fresh/${journal.frid}`]);
+      await this.freshConfigWrite(barePath, [freshJournalKey(branch), ""]);
+    } catch (err) {
+      this.log.warn("a ready fresh journal could not be cleared; it stays", { branch, error: gitErrorMessage(err) });
+    }
+  }
+
+  private clearReadyFreshJournal(barePath: string, branch: string, attemptId: string): Promise<void> {
+    return this.clearReadyFreshJournalIf(barePath, branch, journal => journal.attemptId === attemptId);
+  }
+
+  private clearGoneReadyFreshJournal(barePath: string, branch: string, keptLedgerValues: readonly string[]): Promise<void> {
+    return this.clearReadyFreshJournalIf(barePath, branch, journal => !keptLedgerValues.some(v => v.includes(journal.attemptId)));
+  }
+
+  /** issue #4628: clear the branch's fresh journal and its artifact ref under one bare lock, only while the journal is still exactly
+   *  `expected` (compared by its canonical JSON). Returns whether it cleared. Used when the server proved a never-seeded transfer
+   *  that left no ledger entry (a crash between L0 and L1). */
+  clearFreshJournal(barePath: string, branch: string, expected: FreshJournal): Promise<boolean> {
+    return this.withLock(barePath, async () => {
+      const journal = this.readFreshJournalUnderLock(await this.configEntries(barePath), branch);
+      if (journal === undefined || freshJournalJson(journal) !== freshJournalJson(expected)) return false;
+      await this.runGit(barePath, ["update-ref", "-d", `refs/uzi-fresh/${journal.frid}`]);
+      await this.freshConfigWrite(barePath, [freshJournalKey(branch), ""]);
+      return true;
+    });
   }
 
   /**
@@ -16762,11 +20214,46 @@ export class GitCache {
    * gone (lstat ENOENT), whatever its state: a gone path has nothing left for any reader to
    * find. (Before issue #3153 `<runnerRoot>` was an emptyDir that vanished with the pod; it now
    * persists on the data volume, so an entry whose path is gone was removed by something else, and
-   * there is still nothing at that path for a reader to find. A surviving clone is NOT compacted.) Two exceptions are always kept:
+   * there is still nothing at that path for a reader to find. A surviving clone is NOT compacted.) Three exceptions are always kept:
    *   - an entry any branch's recovery journal still names (the journal is what (d′) and a capture
    *     resolve through the ledger);
    *   - a gone `reclaimed` entry while its run's journal or custody record (`recovery/<runId>`,
    *     `recovery-settlement/<runId>`) exists; with both gone it is dropped.
+   *   - an entry whose (attemptId, runId, clonePath) a decoded retirement binding names (issue #4263); an unreadable binding set
+   *     keeps every entry.
+   * A TAINTED value (issue #4263) is neither dropped nor compacted: a non-canonical value (unparseable, or not byte-identical
+   * to its canonical re-serialization) that names an attempt id a decoded binding references, or ANY non-canonical value while
+   * the bindings are undecodable or unreadable. It is preserved verbatim AT ITS ORIGINAL POSITION
+   * (each compacted entry stays at the position of its attempt's last value, so the relative order of everything kept is
+   * the input order and no reader's last-value-per-attemptId answer changes), and takes no part in last-value selection. This keeps the taint
+   * the reclaim evaluation's ledger read relies on (a non-canonical value naming the attempt blocks an earlier `retired`).
+   * A CONFLICTED attempt id (issue #4263) is likewise preserved verbatim at its position, every canonical value of it, never
+   * collapsed to a last value nor dropped: the ledger of ALL branches is read, and an id is conflicted when its canonical
+   * values carry more than one (branch, runId, clonePath), or a decoded binding names it with an identity that some canonical
+   * value does not share. retireLedgerLast reads exactly this history and answers "tainted" for it.
+   * A FOREIGN attempt id (issue #4263) is one that ANOTHER bare of this worker names, by a decoded retirement binding or by a
+   * ledger value (canonical, or non-canonical but identified as an object with a well-formed string `attemptId`). It joins the
+   * conflicted ids, whether or not this bare binds it, so this branch's values of it are kept verbatim at their position; a
+   * non-canonical value here naming one is tainted likewise. GUARANTEE: compaction preserves every cross-bare conflict
+   * observed in the foreign snapshot it read (each other bare's config is read once, before any rewrite decision, WITHOUT that
+   * bare's lock). A mention written into another bare after that read is outside the guarantee; legitimate writers only write
+   * fresh-minted ({@link mintAttemptId}: timestamp, claim generation, 64 random bits) or same-bare attempt ids into their own
+   * bare under its lock, so a later foreign mention of an id this bare holds is not a legitimate event.
+   * While ANY other bare holds a decoded binding, a non-canonical value here that retireIdentifiedAttempt cannot attribute to an
+   * attempt (unparseable, `{}`, a non-string `attemptId`, an empty value) is tainted too: retireCrossBareConflict refuses that
+   * bare's reclaim on exactly such a value. With no foreign binding such values are dropped as usual, and a value identified as
+   * a different attempt is exempt there, so it may be dropped. (A first foreign binding written after the scan read none may
+   * let such a value be dropped; by the legitimate-writer argument above it is not about the binding's own attempt, so only an
+   * earlier reclaim follows.)
+   * Such a kept value is self-sustaining: the refused reclaim leaves its binding in place, and every other bare's compaction
+   * skips on the same value (`ledger_unidentified`). Only an operator removing that value (an unsupported, worker-stopped
+   * step) clears it; nothing heals it.
+   * The foreign scan is BOUNDED ({@link COMPACT_FOREIGN_SCAN_LIMITS}: bares, config bytes, records, and a 5 s budget checked
+   * before each bare and after each read; a git read is bounded by the git command timeout, a filesystem call is not bounded) and
+   * strict (an unlistable, symlinked or non-directory `.git` candidate, an unreadable config, an undecodable or unknown binding
+   * set, or a ledger value that cannot be attributed to an attempt all fail it). When it fails, compaction is SKIPPED before any
+   * rewrite (the ledger is byte-identical) and a warning with a fixed reason token is logged. One unreadable or unidentifiable
+   * foreign bare therefore skips compaction worker-wide until it is fixed, the same strictness as the epoch evidence reader.
    * Nothing is rewritten when nothing would change.
    *
    * The rewrite is ATOMIC ({@link rewriteLedgerAtomically}): the full compacted value set lands in
@@ -16779,29 +20266,157 @@ export class GitCache {
     try {
       const key = attemptLedgerKey(branch);
       // issue #3644: compaction lstats every ledger path, a restored predecessor's included; it waits while THIS branch has a restore entry.
-      if (this.restoreValueIn(await this.configEntries(barePath), branch) !== undefined) return;
-      const raw = (await this.readAllAttemptLedgerRaw(barePath)).filter(([b]) => b === branch).map(([, v]) => v);
-      const last = new Map<string, AttemptLedgerEntry>();
+      const snapshot = await this.configEntries(barePath);
+      if (this.restoreValueIn(snapshot, branch) !== undefined) return;
+      // issue #4263: a retirement binding names (attemptId, runId, clonePath) of a kept scratch parent; its
+      // ledger entry is kept whatever its state. An unreadable binding set (over the cap) or any undecodable entry (a
+      // duplicated key, a non-canonical or future-version value) keeps every entry (no drop), like `unknown`.
+      const bindingRead = await this.readRetireBindingsUnderLock(barePath, snapshot);
+      const bindingsUndecodable = bindingRead.state === "unknown" || bindingRead.bindings.some(b => b.parsed === undefined);
+      const namedByBinding = (e: AttemptLedgerEntry): boolean => bindingsUndecodable || bindingRead.state === "read" && bindingRead.bindings.some(b =>
+        b.parsed !== undefined && b.parsed.attemptId === e.attemptId && b.parsed.runId === e.runId && b.parsed.clonePath === e.clonePath);
+      const allRaw = await this.readAllAttemptLedgerRaw(barePath);
+      const raw = allRaw.filter(([b]) => b === branch).map(([, v]) => v);
+      // issue #4263: every attempt id ANOTHER bare names (a decoded binding, or a ledger value) is cross-bare evidence that
+      // epoch reclaim (retireCrossBareConflict) refuses on, so this bare's values of it are kept verbatim. The scan is bounded
+      // and reads each other bare once without its lock; when it cannot complete, nothing is compacted.
+      const foreign = await this.scanForeignAttemptIds(barePath);
+      await this.retireStep("compact-foreign-scanned");
+      if ("reason" in foreign) {
+        this.log.warn("attempt ledger compaction skipped: foreign retire evidence unavailable", { branch, reason: foreign.reason });
+        return;
+      }
+      const foreignIds = foreign.ids;
+      // A CONFLICTED attempt id (issue #4263): its canonical values, over ALL branches, carry more than one (branch, runId,
+      // clonePath), or a decoded binding names it with an identity some canonical value does not share. Those values are
+      // preserved verbatim (never collapsed to a last value, dropped or re-serialized), since retireLedgerLast reads them.
+      const identities = new Map<string, Set<string>>();
+      for (const [b, v] of allRaw) {
+        const e = parseAttemptLedgerEntry(v);
+        if (!e || v !== attemptLedgerValue(e)) continue;
+        const set = identities.get(e.attemptId) ?? new Set<string>();
+        set.add(JSON.stringify([b, e.runId, e.clonePath]));
+        identities.set(e.attemptId, set);
+      }
+      const conflictedIds = new Set<string>(foreignIds);
+      for (const [id, set] of identities) if (set.size > 1) conflictedIds.add(id);
+      if (bindingRead.state === "read") {
+        for (const bd of bindingRead.bindings) {
+          const p = bd.parsed;
+          if (p === undefined) continue;
+          const set = identities.get(p.attemptId);
+          if (set !== undefined && [...set].some(i => i !== JSON.stringify([p.branch, p.runId, p.clonePath]))) conflictedIds.add(p.attemptId);
+        }
+      }
+      // A NON-canonical value (unparseable, or parseable but not byte-identical to its canonical form) naming a bound attempt is
+      // TAINTED: retireLedgerLast treats it as a possibly-later state it cannot interpret, so compaction must neither drop nor
+      // re-serialize it. With an undecodable binding set every non-canonical value is tainted (the binding may name it).
+      const boundAttemptIds = bindingRead.state === "read"
+        ? bindingRead.bindings.flatMap(b => b.parsed === undefined ? [] : [b.parsed.attemptId]) : [];
+      const tainted = (v: string): boolean => {
+        const e = parseAttemptLedgerEntry(v);
+        if (e !== undefined && v === attemptLedgerValue(e)) return false;
+        if (foreign.hasBinding && retireIdentifiedAttempt(v) === undefined) return true;
+        return bindingsUndecodable || boundAttemptIds.some(id => v.includes(id) || retireParsedNamesAttempt(v, id)) ||
+          [...foreignIds].some(id => v.includes(id) || retireParsedNamesAttempt(v, id));
+      };
+      // One ordered pass: a tainted value stays at its own position; the last (untainted, parseable) value per attemptId stays
+      // at ITS position, re-serialized; everything else is dropped. With no taint this is the previous last-write order.
+      const slots: Array<{ tainted: string } | { entry: AttemptLedgerEntry }> = [];
+      const lastIndex = new Map<string, number>();
       for (const v of raw) {
+        if (tainted(v)) { slots.push({ tainted: v }); continue; }
         const e = parseAttemptLedgerEntry(v);
         if (!e) continue;
-        last.delete(e.attemptId);
-        last.set(e.attemptId, e);
+        if (conflictedIds.has(e.attemptId)) { slots.push({ tainted: v }); continue; }
+        lastIndex.set(e.attemptId, slots.length);
+        slots.push({ entry: e });
       }
       const journaled = [...(await this.journaledClonePaths(barePath))];
       const namedByJournal = (p: string): boolean => journaled.some((j) => isWithinPath(j, p) || isWithinPath(p, j));
       const kept: string[] = [];
-      for (const e of last.values()) {
+      for (const [i, slot] of slots.entries()) {
+        if ("tainted" in slot) { kept.push(slot.tainted); continue; }
+        const e = slot.entry;
+        if (lastIndex.get(e.attemptId) !== i) continue;
         const gone = path.isAbsolute(e.clonePath) && !(await this.pathPresent(e.clonePath));
-        const droppable = gone && !namedByJournal(e.clonePath) && !(await this.hasPhysicalTerminalProtection(e.runId)) &&
-          (e.state !== "reclaimed" || !(await this.custodyHeld(e.runId)));
+        const droppable = gone && !namedByJournal(e.clonePath) && !namedByBinding(e) && !(await this.hasPhysicalTerminalProtection(e.runId)) &&
+          (e.state !== "reclaimed" || !(await this.custodyHeld(e.runId))) && !isFreshLedgerState(e.state);
         if (!droppable) kept.push(attemptLedgerValue(e));
       }
-      if (kept.length === raw.length && kept.every((v, i) => v === raw[i])) return;
-      await this.rewriteLedgerAtomically(barePath, key, kept);
+      if (!(kept.length === raw.length && kept.every((v, i) => v === raw[i]))) await this.rewriteLedgerAtomically(barePath, key, kept);
+      // issue #4628: a ready fresh journal whose attempt is no longer in the ledger names nothing: clear it with its artifact ref.
+      await this.clearGoneReadyFreshJournal(barePath, branch, kept);
     } catch (err) {
       this.checkRecoveryInterruption();
       this.log.warn("attempt ledger compaction failed; the ledger is left as it was", { branch, error: gitErrorMessage(err) });
+    }
+  }
+
+  /**
+   * issue #4263: every attempt id a bare OTHER than `barePath` names (a decoded retirement binding, or an identified ledger
+   * value), from one read of each other bare's config. No other bare's lock is taken. Strict and bounded
+   * ({@link COMPACT_FOREIGN_SCAN_LIMITS}, possibly lowered by the test seam): it returns the fixed reason it could not
+   * complete instead of a partial answer. Only a recovery interruption is rethrown.
+   */
+  private async scanForeignAttemptIds(barePath: string): Promise<{ ids: Set<string>; hasBinding: boolean } | { reason: CompactForeignSkipReason }> {
+    const limits = this.compactForeignLimits;
+    const started = this.compactForeignNow();
+    const expired = (): boolean => this.compactForeignNow() - started > limits.deadlineMs;
+    const ids = new Set<string>();
+    // True when any other bare holds a decoded binding: retireCrossBareConflict then refuses reclaim on such a bare for any
+    // value in THIS bare that retireIdentifiedAttempt cannot attribute, so those values must survive compaction.
+    let hasBinding = false;
+    try {
+      let names: string[];
+      try {
+        names = await this.retainedNames(this.reposRoot);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        names = [];
+      }
+      const own = path.resolve(barePath);
+      const candidates = names.filter(n => n.endsWith(".git")).sort().map(n => path.join(this.reposRoot, n))
+        .filter(p => path.resolve(p) !== own);
+      if (candidates.length > limits.maxBares) return { reason: "bare_cap" };
+      let bytes = 0;
+      let records = 0;
+      for (const bare of candidates) {
+        this.checkRecoveryInterruption();
+        if (expired()) return { reason: "deadline" };
+        const st = await this.retainedIO(() => fs.lstat(bare));
+        if (!st.isDirectory() || st.isSymbolicLink()) return { reason: "unreadable" };
+        // Bound the read before git does it: the config file's size is the most `config --list` can return.
+        const config = await this.retainedIO(() => fs.stat(path.join(bare, "config")));
+        if (config.size > limits.maxConfigBytes - bytes) return { reason: "bytes_cap" };
+        const snapshot = await this.configEntries(bare);
+        this.checkRecoveryInterruption();
+        for (const entry of snapshot) bytes += Buffer.byteLength(entry) + 1;
+        if (bytes > limits.maxConfigBytes) return { reason: "bytes_cap" };
+        // Every config entry counts toward the record cap, as in the epoch metadata accounting, not only uzi records.
+        records += snapshot.length;
+        if (records > limits.maxRecords) return { reason: "records_cap" };
+        if (expired()) return { reason: "deadline" };
+        const bindings = await this.readRetireBindingsUnderLock(bare, snapshot);
+        if (bindings.state !== "read") return { reason: "binding_unknown" };
+        const ledger = await this.readAllAttemptLedgerRaw(bare, snapshot);
+        this.checkRecoveryInterruption();
+        if (expired()) return { reason: "deadline" };
+        for (const b of bindings.bindings) {
+          if (b.parsed === undefined) return { reason: "binding_undecodable" };
+          ids.add(b.parsed.attemptId);
+          hasBinding = true;
+        }
+        for (const [, raw] of ledger) {
+          const id = retireIdentifiedAttempt(raw);
+          if (id === undefined) return { reason: "ledger_unidentified" };
+          ids.add(id);
+        }
+      }
+      return { ids, hasBinding };
+    } catch {
+      this.checkRecoveryInterruption();
+      return { reason: "unreadable" };
     }
   }
 
@@ -17036,7 +20651,8 @@ export class GitCache {
    * STREAMS, never buffers: a pack can exceed the 64 MiB `maxBuffer` cap runGit uses, so
    * this spawns `git pack-objects` and hands back its stdout as a Readable. It uses a
    * bounded explicit object list when a server-named default tracking commit was captured:
-   * every legacy commit and tree remains, and only default-reachable blobs are omitted.
+   * every legacy commit and tree remains, and only blobs reachable from the default or an
+   * eligible confirmed checkpoint tip (#4439) are omitted.
    * Without that captured authority (or on preparation cap exhaustion), the legacy revision
    * input is used. Both producers are non-thin. The stdout is returned
    * for the client to upload directly. Credential-free: this is a LOCAL read of the
@@ -17162,7 +20778,7 @@ export class GitCache {
     replay: (registerOwner: Parameters<GitCache["checkpointPackCaptured"]>[0]) => Promise<{ pack: Readable; exited: Promise<number>; cancel: () => void; settled: () => Promise<void> }>;
   } | null> {
     // Replay closes over literal OIDs and the original guard; it never rebuilds an overlay.
-    const openProducer = async (registerOwner: Parameters<GitCache["checkpointPackCaptured"]>[0], source: string, candidate: string, floor: string, defaultBlobSha?: string, packExcludes?: readonly string[]) => {
+    const openProducer = async (registerOwner: Parameters<GitCache["checkpointPackCaptured"]>[0], source: string, candidate: string, floor: string, defaultBlobSha?: string, packExcludes?: readonly string[], blobFloor?: string) => {
       this.checkCheckpointCooperation();
       onStep?.("scratch_preflight");
       await this.scratchPublicationPreflight(barePath, branch, source);
@@ -17171,6 +20787,10 @@ export class GitCache {
       if (defaultBlobSha && (!SHA40_RE.test(defaultBlobSha) ||
           await this.revParse(barePath, `${defaultBlobSha}^{commit}`) !== defaultBlobSha)) {
         throw new ScratchPublicationError("captured checkpoint default is unavailable");
+      }
+      if (blobFloor && (!SHA40_RE.test(blobFloor) ||
+          await this.revParse(barePath, `${blobFloor}^{commit}`) !== blobFloor)) {
+        throw new ScratchPublicationError("captured checkpoint confirmed tip is unavailable");
       }
       const excludes = Object.freeze([...(candidate === floor && packExcludes !== undefined ? packExcludes : [floor])]);
       const context = (restrictionFacts?: CheckpointPublicationContext["restrictionFacts"]): CheckpointPublicationContext => Object.freeze({
@@ -17181,7 +20801,7 @@ export class GitCache {
       if (!options.restrictionIdentity) await beforePack?.(candidate, context());
       this.checkCheckpointCooperation();
       const selected = defaultBlobSha && !(candidate === floor && packExcludes !== undefined)
-        ? await this.prepareCheckpointObjects(barePath, candidate, floor, defaultBlobSha) : undefined;
+        ? await this.prepareCheckpointObjects(barePath, candidate, floor, defaultBlobSha, blobFloor) : undefined;
       this.checkCheckpointCooperation();
       onStep?.("checkpoint_pack");
       // Preserve #3242's zero-range transport envelope. It is deliberately packed by
@@ -17210,12 +20830,29 @@ export class GitCache {
       // Release B after starting the producer, before handing out its stream.
       return options.restrictionIdentity ? this.withLock(barePath, start) : start();
     };
+    // Decided once per logical publish on the final candidate; replay reuses the literal result.
+    // Any non-abort failure means "not eligible", which is today's exact behaviour.
+    const confirmedBlobFloor = async (confirmed: string | undefined, candidate: string, floor: string): Promise<string | undefined> => {
+      this.checkCheckpointCooperation();
+      if (!confirmed || confirmed === candidate || confirmed === floor || !SHA40_RE.test(confirmed)) return undefined;
+      try {
+        if (await this.revParse(barePath, `${confirmed}^{commit}`) !== confirmed) return undefined;
+        if (!(await this.isAncestorRef(barePath, confirmed, candidate))) return undefined;
+      } catch (e) {
+        const abort = this.boundaryAbortError(e);
+        if (abort) throw abort;
+        return undefined;
+      }
+      this.checkCheckpointCooperation();
+      return confirmed;
+    };
     // A pinned range uses literal commit OIDs for the pack floor and candidate.
     // If an overlay is requested, its wrapper becomes the wanted OID while the
     // excluded floor remains pinned.
     if (pinned) {
-      const { tipSha, excludeSha, defaultBlobSha, packExcludeShas } = pinned;
+      const { tipSha, excludeSha, defaultBlobSha, packExcludeShas, confirmedBlobSha } = pinned;
       if (!SHA40_RE.test(tipSha) || !SHA40_RE.test(excludeSha) ||
+          (confirmedBlobSha !== undefined && !SHA40_RE.test(confirmedBlobSha)) ||
           (packExcludeShas !== undefined && (tipSha !== excludeSha || !packExcludeShas.every((x) => SHA40_RE.test(x)))) ||
           (sourceSha !== undefined && sourceSha !== tipSha)) {
         throw new ScratchPublicationError("pinned checkpoint range must be two 40-hex commit SHAs", undefined, {
@@ -17240,7 +20877,10 @@ export class GitCache {
         }
       }
       const candidate = wanted;
-      const replay = (currentRegisterOwner: typeof registerOwner) => openProducer(currentRegisterOwner, tipSha, candidate, excludeSha, defaultBlobSha, packExcludeShas);
+      // C is consulted only when the selective producer will run (same condition as openProducer).
+      const blobFloor = defaultBlobSha && !(candidate === excludeSha && packExcludeShas !== undefined)
+        ? await confirmedBlobFloor(confirmedBlobSha, candidate, excludeSha) : undefined;
+      const replay = (currentRegisterOwner: typeof registerOwner) => openProducer(currentRegisterOwner, tipSha, candidate, excludeSha, defaultBlobSha, packExcludeShas, blobFloor);
       return { tipOid: wanted, ...await replay(registerOwner), replay };
     }
     const defaultBlobSha = await this.captureCheckpointDefault(barePath, options.defaultBranch);
@@ -17310,7 +20950,10 @@ export class GitCache {
         kind: "checkpoint_range", step: "checkpoint_floor", ...execDetail(classifyExecFailure(e)),
       });
     }
-    const replay = (currentRegisterOwner: typeof registerOwner) => openProducer(currentRegisterOwner, realTip, wanted, floor, defaultBlobSha, packExcludes);
+    // C is consulted only when the selective producer will run (same condition as openProducer).
+    const blobFloor = defaultBlobSha && !(wanted === floor && packExcludes !== undefined)
+      ? await confirmedBlobFloor(options.confirmedBlobTip, wanted, floor) : undefined;
+    const replay = (currentRegisterOwner: typeof registerOwner) => openProducer(currentRegisterOwner, realTip, wanted, floor, defaultBlobSha, packExcludes, blobFloor);
     return { tipOid: wanted, ...await replay(registerOwner), replay };
   }
 
@@ -17340,7 +20983,7 @@ export class GitCache {
   /** Four sequential owned children; only the classifier has concurrent bounded input/output.
    * One failed child stops the pass. All cancellation and exit promises settle before fallback.
    * Rows retain Git's path spelling; classification never requests object contents. */
-  private async prepareCheckpointObjects(barePath: string, candidate: string, floor: string, defaultSha: string): Promise<Buffer | undefined> {
+  private async prepareCheckpointObjects(barePath: string, candidate: string, floor: string, defaultSha: string, blobFloor?: string): Promise<Buffer | undefined> {
     const limits = this.checkpointPackBounds;
     const maxRecords = Math.max(0, Math.min(65536, limits.records ?? 65536));
     const maxBytes = Math.max(0, Math.min(16 * 1024 * 1024, limits.bytes ?? 16 * 1024 * 1024));
@@ -17449,7 +21092,11 @@ export class GitCache {
         };
         await child(["rev-list", candidate, `^${floor}`], retain("commit"));
         await child(["rev-list", "--objects", candidate, `^${floor}`], retain("all"));
-        await child(["rev-list", "--objects", candidate, `^${floor}`, `^${defaultSha}`], retain("blob"));
+        // blobFloor (the confirmed checkpoint tip) only trims blobs: commits and trees are retained
+        // from the first two children. Unset: exactly the legacy arguments.
+        await child(["rev-list", "--objects", candidate, `^${floor}`,
+          ...(blobFloor ? [`^${blobFloor}`] : []), `^${defaultSha}`,
+          ...(blobFloor ? [`^${defaultSha}^{tree}`] : [])], retain("blob"));
         const iterator = rows.entries();
         const selected: Buffer[] = [];
         await child(["cat-file", "--batch-check=%(objectname) %(objecttype)"], line => {
@@ -17530,7 +21177,9 @@ export class GitCache {
   async resolveCheckpointRange(
     barePath: string,
     branch: string,
-    opts: { confirmedTip?: string; extraFloors?: string[]; tipSha?: string; defaultBranch?: string } = {},
+    opts: { confirmedTip?: string; extraFloors?: string[]; tipSha?: string; defaultBranch?: string;
+      /** Also capture `confirmedTip` as {@link CheckpointRange.confirmedBlobSha} (blob-only omission). */
+      captureConfirmedBlob?: true } = {},
   ): Promise<CheckpointRange | null> {
     try {
       // Issue #2545: a held publication names its tip explicitly (the frozen record's aggregate
@@ -17581,8 +21230,18 @@ export class GitCache {
       const defaultBlobSha = await this.captureCheckpointDefault(barePath, opts.defaultBranch);
       this.checkCheckpointCooperation();
       const packExcludeShas = await this.zeroRangePackExcludes(barePath, branch, tipSha, excludeSha);
+      // No ancestry check against the raw tip: a chain/overlay candidate may descend from the
+      // confirmed tip while the raw tip does not. Eligibility is judged on the final candidate.
+      let confirmedBlobSha: string | undefined;
+      if (opts.captureConfirmedBlob === true && confirmed && SHA40_RE.test(confirmed) &&
+          confirmed !== excludeSha &&
+          (await this.revParse(barePath, `${confirmed}^{commit}`)) === confirmed) {
+        confirmedBlobSha = confirmed;
+      }
+      this.checkCheckpointCooperation();
       return { tipSha, excludeSha, scanFloorShas,
         ...(defaultBlobSha === undefined ? {} : { defaultBlobSha }),
+        ...(confirmedBlobSha === undefined ? {} : { confirmedBlobSha }),
         ...(packExcludeShas === undefined ? {} : { packExcludeShas }) };
     } catch (err) {
       this.checkCheckpointCooperation();
@@ -17645,7 +21304,14 @@ export class GitCache {
   async secretScanCheckpointRange(
     barePath: string,
     range: CheckpointRange,
-    opts: { deadlineMs?: number } = {},
+    /** `literals` is REQUIRED: the encoded forms of the run's bound provider key, `[]` for a vendor run
+     *  (no extra git work). A caller that has no claim passes `[]` only under a policy that fails closed. */
+    opts: {
+      deadlineMs?: number; literals: readonly string[];
+      /** PRD 4416 M2: the registered forms of the run's secret variables, one entry per variable name. A hit is a
+       *  trusted `uzi-run-env` finding; any failure is untrusted. Omitted or empty: no extra git work. */
+      needles?: ReadonlyArray<{ name: string; forms: readonly string[] }>; maxBytes?: number;
+    },
   ): Promise<CheckpointScanResult> {
     const label = "checkpoint secret scan";
     const untrusted = (reason: CheckpointScanUntrustedReason, fields: Record<string, unknown> = {}): CheckpointScanResult => {
@@ -17663,6 +21329,29 @@ export class GitCache {
     const deadlineAt = Date.now() + (opts.deadlineMs ?? CHECKPOINT_SCAN_TIMEOUT_MS);
     const remaining = (): number => deadlineAt - Date.now();
     const revs = [range.tipSha, `^${range.excludeSha}`, ...floors.map((f) => `^${f}`)];
+
+    // 0. The exact-key scan, over the same revisions and BEFORE the size pre-check and the
+    // zero-textual-commit early return below: an empty commit's message, a filename, a binary
+    // blob or a merge result carries the key without a gitleaks-countable hunk. The scan excludes
+    // only the pack's own exclusions, not the scan floors: `packExcludeShas` for a zero range (the
+    // tip's parents, see zeroRangePackExcludes), else `excludeSha`, so the scanned objects stay a
+    // superset of what the pinned pack (checkpointPack) carries.
+    if (opts.literals.length > 0) {
+      const key = await this.scanObjectsForLiterals(
+        barePath, { tip: range.tipSha, excludes: range.packExcludeShas ?? [range.excludeSha] }, opts.literals, { deadlineMs: remaining() },
+      );
+      if (!key.trusted) return untrusted("provider_key_scan_untrusted", { why: key.reason });
+      if (key.findings.length > 0) return { trusted: true, findings: key.findings };
+    }
+    // 0b. The same listing for the run's secret variables (PRD 4416 M2), fail closed like the key scan.
+    if (opts.needles && opts.needles.length > 0) {
+      const vars = await this.scanObjectsForRunEnv(
+        barePath, { tip: range.tipSha, excludes: range.packExcludeShas ?? [range.excludeSha] }, opts.needles,
+        { deadlineMs: remaining(), ...(opts.maxBytes === undefined ? {} : { maxBytes: opts.maxBytes }) },
+      );
+      if (!vars.trusted) return untrusted("variable_scan_untrusted", { why: vars.reason });
+      if (vars.findings.length > 0) return { trusted: true, findings: vars.findings };
+    }
 
     // 1. Size pre-check (bounded buffers; any failure is untrusted).
     const size = await this.checkpointRangeSize(barePath, revs, remaining).catch((err: unknown) => ({
@@ -17705,7 +21394,7 @@ export class GitCache {
         if (run.kind === "deadline") return untrusted("deadline", { mode: "git" });
         if (run.kind === "unreadable") return untrusted("scan_untrusted", { mode: "git", why: run.why });
         const scannedCommits = commitsScannedFromStderr(run.stderr);
-        findings.push(...run.findings);
+        for (const finding of run.findings) findings.push(finding);
         if (!scanIsTrustworthy({ stderr: run.stderr, scannedCommits, expectedCommits, execOk: run.execOk }) || /\bskipp/i.test(run.stderr)) {
           if (findings.length > 0) return { trusted: false, findings, reason: "scan_untrusted" };
           return untrusted("scan_untrusted", { mode: "git", expectedCommits, scannedCommits, execOk: run.execOk });
@@ -17718,7 +21407,7 @@ export class GitCache {
           if (findings.length > 0) return { trusted: false, findings, reason: res.reason };
           return untrusted(res.reason, { merge });
         }
-        findings.push(...res.findings);
+        for (const finding of res.findings) findings.push(finding);
       }
       this.log.debug(`${label} complete`, { barePath, expectedCommits, merges: merges.length, findings: findings.length });
       return { trusted: true, findings };
@@ -17726,6 +21415,417 @@ export class GitCache {
       return untrusted("scan_untrusted", { error: gitErrorMessage(err) });
     } finally {
       await this.removeBestEffort(scratch, "scan-scratch");
+    }
+  }
+
+  /**
+   * Exact-literal scan of every object a publication of `range.tip` would carry: the objects of
+   * `rev-list --objects tip --not excludes` (plus, with `excludeRemoteTracking`, everything reachable
+   * from `refs/remotes/origin/*`), read whole (commits, trees and blobs, so messages, single path
+   * components, binary files and merge results are covered) and searched for any of `literals` (the
+   * encoded forms of the run's bound provider key; gitleaks cannot detect a prefixless key). A tree
+   * object stores one path component, so a value containing "/" is not in any single object: a second,
+   * path pass searches the FULL path of every entry each outgoing commit adds (see scanObjectsGrouped).
+   *
+   * Empty `literals` is clean and spawns NO git child. Otherwise: the listing (capped at
+   * CHECKPOINT_SCAN_MAX_OBJECTS), a `cat-file --batch-check` size total (capped at
+   * CHECKPOINT_SCAN_MAX_TOTAL_BYTES) and a streamed `cat-file --batch` read, all under one deadline.
+   * Any failure, cap or deadline is `trusted: false` (the caller must not publish); only a boundary
+   * abort propagates, as everywhere on the checkpoint path. A finding carries the commit that
+   * introduced the object (the commit itself for a commit hit; `log --find-object` for a blob or
+   * tree, else the tip) and a path with no key form in it; no matched byte is ever returned or logged.
+   * Takes NO bare lock (the publication guards call it while holding it).
+   */
+  async scanObjectsForLiterals(
+    barePath: string,
+    range: { tip: string; excludes: readonly string[]; excludeRemoteTracking?: boolean },
+    literals: readonly string[],
+    opts: { deadlineMs?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } } = {},
+  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+    return this.scanObjectsGrouped(barePath, range, [{ forms: literals }], opts, PROVIDER_KEY_RULE_ID, "provider key scan");
+  }
+
+  /**
+   * PRD 4416 M2: the exact-value scan of a run's secret variables over the same object listing as
+   * {@link scanObjectsForLiterals}. `needles` carries one entry per variable name with every registered
+   * form of its values; a finding names the variable (never the value) under `uzi-run-env`. Fails closed:
+   * a deadline, a git error, an unresolved revision, a cap or `maxBytes` (counted over the streamed bytes)
+   * is `trusted: false`. `tips` lets one scan walk several heads (a bundle's refs). The scan also
+   * searches the full path of every entry each outgoing commit adds (a value containing "/" can be
+   * published as a path, which no single tree object holds); a path hit is a finding whose file is
+   * "[path withheld]", and an incomplete path pass is `trusted: false, reason: "path_scan_incomplete"`.
+   */
+  async scanObjectsForRunEnv(
+    barePath: string,
+    range: { tip: string; tips?: readonly string[]; excludes: readonly string[]; excludeRemoteTracking?: boolean },
+    needles: ReadonlyArray<{ name: string; forms: readonly string[] }>,
+    opts: { deadlineMs?: number; maxBytes?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } } = {},
+  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+    return this.scanObjectsGrouped(barePath, range,
+      needles.map((n) => ({ label: n.name, forms: n.forms })), opts, RUN_ENV_RULE_ID, "run variable scan");
+  }
+
+  /**
+   * PRD 4416 M2: the exact-value scan of a recovery bundle FILE's objects (the bytes that will be uploaded).
+   * The bundle is unpacked into a scratch bare repo whose alternates are the worker's bare caches, so a thin
+   * pack resolves its public prerequisites; its objects (`sourceSha` not the header's prerequisites) are then
+   * scanned like {@link scanObjectsForRunEnv}. A bundle that does not unpack, a header that does not match
+   * `sourceSha`, a prerequisite no cache holds, or any scan failure is `trusted: false`. No needles: clean,
+   * with no git work. The caller binds the verdict to the bundle's journaled checksum.
+   */
+  async scanBundleForRunEnv(
+    bundlePath: string,
+    sourceSha: string,
+    needles: ReadonlyArray<{ name: string; forms: readonly string[] }>,
+    opts: { deadlineMs?: number; maxBytes?: number } = {},
+  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+    if (!needles.some((n) => n.forms.some((f) => f.length > 0))) return { trusted: true, findings: [] };
+    const deadlineAt = Date.now() + (opts.deadlineMs ?? CHECKPOINT_SCAN_TIMEOUT_MS);
+    const bad = (reason: string): { trusted: false; reason: string } => {
+      this.log.warn("run variable scan of a bundle: untrusted, not uploading", { reason });
+      return { trusted: false, reason };
+    };
+    if (!SHA40_RE.test(sourceSha)) return bad("range_invalid");
+    let scratch: string | undefined;
+    try {
+      const header = await readRecoveryBundleHeader(bundlePath, sourceSha);
+      scratch = await fs.mkdtemp(path.join(os.tmpdir(), "uzi-bundle-scan-"));
+      const repo = path.join(scratch, "r.git");
+      await this.execScoped("git", ["init", "--bare", "-q", repo], { env: gitEnv(), timeout: Math.max(1, deadlineAt - Date.now()) });
+      const alternates: string[] = [];
+      for (const entry of (await fs.readdir(this.reposRoot).catch(() => [] as string[])).slice(0, 256)) {
+        const objects = path.join(this.reposRoot, entry, "objects");
+        if (await fs.stat(objects).then((s) => s.isDirectory(), () => false)) alternates.push(objects);
+      }
+      await fs.mkdir(path.join(repo, "objects", "info"), { recursive: true });
+      await fs.writeFile(path.join(repo, "objects", "info", "alternates"), alternates.join("\n") + "\n", "utf8");
+      await this.execScoped("git", withDir(repo, ["bundle", "unbundle", bundlePath]), {
+        env: gitEnv(), timeout: Math.max(1, deadlineAt - Date.now()), maxBuffer: 1024 * 1024,
+      });
+      return await this.scanObjectsForRunEnv(repo, { tip: sourceSha, excludes: header.prerequisiteShas }, needles,
+        { deadlineMs: Math.max(1, deadlineAt - Date.now()), ...(opts.maxBytes === undefined ? {} : { maxBytes: opts.maxBytes }) });
+    } catch (err) {
+      const abort = this.boundaryAbortError(err);
+      if (abort) throw abort;
+      if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
+      return bad("bundle_unreadable");
+    } finally {
+      if (scratch) await this.removeBestEffort(scratch, "scan-scratch");
+    }
+  }
+
+  private async scanObjectsGrouped(
+    barePath: string,
+    range: { tip: string; tips?: readonly string[]; excludes: readonly string[]; excludeRemoteTracking?: boolean },
+    groups: ReadonlyArray<{ label?: string; forms: readonly string[] }>,
+    opts: { deadlineMs?: number; maxBytes?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } },
+    ruleId: string,
+    what: string,
+  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+    const active = groups
+      .map((g) => ({ label: g.label, forms: [...new Set(g.forms)].filter((l) => l.length > 0) }))
+      .filter((g) => g.forms.length > 0);
+    if (active.length === 0) return { trusted: true, findings: [] };
+    const untrusted = (reason: string): { trusted: false; reason: string } => {
+      this.log.warn(`${what}: untrusted, not publishing`, { barePath, reason });
+      return { trusted: false, reason };
+    };
+    const tips = range.tips ?? [range.tip];
+    if (tips.length === 0 || tips.some((t) => !SHA40_RE.test(t)) || !SHA40_RE.test(range.tip) ||
+        range.excludes.some((x) => !SHA40_RE.test(x))) return untrusted("range_invalid");
+    const maxObjects = opts.caps?.maxObjects ?? CHECKPOINT_SCAN_MAX_OBJECTS;
+    const maxTotal = opts.caps?.maxTotalBytes ?? opts.maxBytes ?? CHECKPOINT_SCAN_MAX_TOTAL_BYTES;
+    const seam = this.objectScanClock;
+    const now = seam?.now ?? Date.now;
+    const deadlineAt = now() + (opts.deadlineMs ?? CHECKPOINT_SCAN_TIMEOUT_MS);
+    const remaining = (): number => deadlineAt - now();
+    const hasKeyForm = (s: string): boolean => active.some((g) => g.forms.some((l) => s.includes(l)));
+    let producer: { stdout: Readable; exited: Promise<number>; cancel: () => void } | undefined;
+    try {
+      this.checkCheckpointCooperation();
+      const revs = [...tips, "--not", ...range.excludes, ...(range.excludeRemoteTracking ? ["--remotes=origin"] : []), "--"];
+      // PATH PASS (runs first, over exactly the revisions of the object pass below). A tree object stores one
+      // path COMPONENT, so a secret containing "/" published as a path ("dirA/dirB/file") is in no single
+      // object the object pass reads. Completeness: every full path in an outgoing commit C is either present
+      // in a parent of C (an excluded parent is already public; an in-range parent is itself scanned) or is
+      // listed by C's own diff. A root commit diffs against the empty tree; `-t` lists tree entries (empty
+      // trees and gitlinks included); for a merge `-c` lists every path that differs from EVERY parent, a
+      // superset of the paths absent from all parents. Each such path is searched whole.
+      // A deadline spent before the path pass is "deadline", inside it "path_scan_incomplete", before the object pass "deadline".
+      seam?.atStage?.("before_path_pass");
+      if (remaining() <= 0) return untrusted("deadline");
+      seam?.atStage?.("path_pass");
+      const pathPass = await this.scanPathsForGroups(barePath, revs, active, {
+        maxPaths: opts.caps?.maxPaths ?? CHECKPOINT_SCAN_MAX_PATHS,
+        maxPathBytes: opts.caps?.maxPathBytes ?? CHECKPOINT_SCAN_MAX_PATH_BYTES,
+        maxCommits: maxObjects,
+      }, remaining);
+      if (!pathPass.complete) return untrusted("path_scan_incomplete");
+      const pathFindings: SecretFinding[] = pathPass.hits.map((h) => ({
+        file: PATH_WITHHELD, startLine: 0, commit: h.commit, ruleId, ...(h.label === undefined ? {} : { variable: h.label }),
+      }));
+      this.checkCheckpointCooperation();
+      seam?.atStage?.("object_pass");
+      if (remaining() <= 0) return untrusted("deadline");
+      const listing = await this.execScoped("git", withDir(barePath, ["--no-replace-objects", "rev-list", "--objects", ...revs]), {
+        env: gitEnv(), timeout: Math.max(1, remaining()), maxBuffer: (maxObjects + 1) * 4096,
+      });
+      const oids: string[] = [];
+      const paths = new Map<string, string>();
+      for (const line of listing.stdout.split("\n")) {
+        const m = /^([0-9a-f]{40})(?: (.*))?$/.exec(line);
+        if (!m) continue; // a path containing a newline leaves a non-oid tail: never an object id
+        oids.push(m[1]!);
+        if (m[2]) paths.set(m[1]!, m[2]);
+      }
+      if (oids.length > maxObjects) return untrusted("too_many_objects");
+      if (oids.length === 0) return { trusted: true, findings: pathFindings };
+      const input = oids.join("\n") + "\n";
+
+      this.checkCheckpointCooperation();
+      const sizes = await this.execScoped("git", withDir(barePath, ["--no-replace-objects", "cat-file", "--batch-check"]), {
+        env: gitEnv(), timeout: Math.max(1, remaining()), maxBuffer: oids.length * 128 + 4096, input,
+      });
+      const rows = sizes.stdout.split("\n");
+      if (rows.pop() !== "" || rows.length !== oids.length) return untrusted("size_check_failed");
+      let total = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const m = /^([0-9a-f]{40}) (blob|tree|commit|tag) (0|[1-9][0-9]*)$/.exec(rows[i]!);
+        if (!m || m[1] !== oids[i]) return untrusted("size_check_failed");
+        total += Number(m[3]);
+        if (total > maxTotal) return untrusted("scan_too_large");
+      }
+
+      this.checkCheckpointCooperation();
+      const spawned = await this.spawnGit(barePath, ["--no-replace-objects", "cat-file", "--batch"], input, {
+        timeoutMs: Math.max(1, remaining()), stdoutCategory: "artifactBytes", stderrMaxBytes: 4096, cancelOnAbandon: true,
+      });
+      producer = spawned;
+      const matchers = active.map((g) => ({ label: g.label, matcher: literalMatcher(g.forms) }));
+      const hits: Array<{ oid: string; type: string; labels: Array<string | undefined> }> = [];
+      // Frame parser for `cat-file --batch`: "<oid> <type> <size>\n" + <size> bytes + "\n", per object.
+      let mode: "header" | "body" | "lf" = "header";
+      let header = Buffer.alloc(0);
+      let pending: { oid: string; type: string; left: number; hit: Array<string | undefined> } | undefined;
+      let sawObjects = 0;
+      let garbled = false;
+      let streamed = 0;
+      scan: for await (const raw of spawned.stdout) {
+        this.checkCheckpointCooperation();
+        if (remaining() <= 0) { producer.cancel(); producer.stdout.destroy(); await producer.exited; return untrusted("deadline"); }
+        let chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
+        // The streamed bytes are counted too: the sizes read above can lie about what the child actually sends.
+        streamed += chunk.length;
+        if (streamed > maxTotal + oids.length * 256) {
+          producer.cancel(); producer.stdout.destroy(); await producer.exited;
+          return untrusted("scan_too_large");
+        }
+        while (chunk.length > 0) {
+          if (mode === "header") {
+            const nl = chunk.indexOf(0x0a);
+            if (nl < 0) {
+              header = Buffer.concat([header, chunk]);
+              if (header.length > 256) { garbled = true; break scan; }
+              break;
+            }
+            header = Buffer.concat([header, chunk.subarray(0, nl)]);
+            chunk = chunk.subarray(nl + 1);
+            const m = /^([0-9a-f]{40}) (blob|tree|commit|tag) (0|[1-9][0-9]*)$/.exec(header.toString("latin1"));
+            header = Buffer.alloc(0);
+            if (!m || m[1] !== oids[sawObjects]) { garbled = true; break scan; }
+            pending = { oid: m[1]!, type: m[2]!, left: Number(m[3]), hit: [] };
+            for (const g of matchers) g.matcher.reset();
+            sawObjects++;
+            mode = pending.left > 0 ? "body" : "lf";
+          } else if (mode === "body") {
+            const body = chunk.subarray(0, Math.min(pending!.left, chunk.length));
+            for (const g of matchers) {
+              if (pending!.hit.includes(g.label)) continue;
+              if (g.matcher.push(body)) pending!.hit.push(g.label);
+            }
+            pending!.left -= body.length;
+            chunk = chunk.subarray(body.length);
+            if (pending!.left === 0) mode = "lf";
+          } else {
+            if (chunk[0] !== 0x0a) { garbled = true; break scan; }
+            chunk = chunk.subarray(1);
+            if (pending!.hit.length > 0) hits.push({ oid: pending!.oid, type: pending!.type, labels: pending!.hit });
+            pending = undefined;
+            mode = "header";
+          }
+        }
+        if (hits.length >= 16) break;
+      }
+      if (hits.length >= 16) {
+        producer.cancel(); producer.stdout.destroy(); await producer.exited;
+      } else {
+        const code = await producer.exited;
+        if (garbled || code !== 0 || mode !== "header" || header.length > 0 || sawObjects !== oids.length) {
+          return untrusted("read_failed");
+        }
+      }
+      if (hits.length === 0) return { trusted: true, findings: pathFindings };
+
+      const findings: SecretFinding[] = [];
+      for (const hit of hits) {
+        let commit = hit.type === "commit" ? hit.oid : range.tip;
+        // Attribution is best effort and bounded by the scan deadline: once it is spent the finding names the tip.
+        const attributionLeftMs = remaining();
+        if (hit.type !== "commit" && attributionLeftMs > 0) {
+          try {
+            const log = await this.execScoped("git", withDir(barePath, [
+              "--no-replace-objects", "log", "-m", "--reverse", "--format=%H", `--find-object=${hit.oid}`, ...revs,
+            ]), { env: gitEnv(), timeout: attributionLeftMs, maxBuffer: 1024 * 1024 });
+            const first = log.stdout.split("\n").find((l) => SHA40_RE.test(l.trim()));
+            if (first) commit = first.trim();
+          } catch (err) {
+            const abort = this.boundaryAbortError(err);
+            if (abort) throw abort;
+          }
+        }
+        const path = paths.get(hit.oid) ?? "";
+        // Padded as the path pass is: a form with a leading or trailing "/" (rev-list paths never start with one) still withholds.
+        const file = hasKeyForm(`/${path}/`) ? "[path withheld]" : path;
+        // One finding per hit object, or per variable it carries when the scan is labelled.
+        const labels = hit.labels.filter((l): l is string => l !== undefined);
+        if (labels.length === 0) findings.push({ file, startLine: 0, commit, ruleId });
+        else for (const variable of labels) findings.push({ file, startLine: 0, commit, ruleId, variable });
+      }
+      return { trusted: true, findings: [...findings, ...pathFindings] };
+    } catch (err) {
+      if (producer) { producer.cancel(); producer.stdout.destroy(); await producer.exited.catch(() => -1); }
+      const abort = this.boundaryAbortError(err);
+      if (abort) throw abort;
+      if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
+      return untrusted(`scan_failed`);
+    }
+  }
+
+  /**
+   * The path pass of {@link scanObjectsGrouped}: the full path of every entry each commit of `revs` adds
+   * (see the completeness argument there), searched for the groups' forms. Two git children at most, no
+   * child per commit: `rev-list --parents` (commit ids; a commit with two or more parents is a merge),
+   * then `diff-tree --stdin --root -r -t --no-renames --name-only -z` over the non-merges and
+   * `diff-tree --stdin -c -r -t --name-only -z` over the merges, each with `--ignore-submodules=none`
+   * (defence in depth: diff-tree plumbing lists gitlinks regardless of a repository's diff.ignoreSubmodules) and `--no-replace-objects`.
+   *
+   * Framing of the `-z` output: "<commit id>\0" then "<path>\0" per entry, the next commit's id following
+   * directly; a commit with no diff prints nothing in the plain pass, while a merge whose combined diff is
+   * empty prints its id with no paths in the -c pass. Paths are raw bytes (-z, so core.quotePath is moot).
+   * A token that is a listed commit id starts that commit's paths; every token, such an id included, is
+   * searched as a path, so the attribution can never hide a path. The stream is parsed incrementally and
+   * never buffered whole. A path is searched as "/" + path + "/", which contains the path, "/" + path and
+   * path + "/" and so matches a form with a leading or trailing "/" against a root directory or tree entry.
+   *
+   * Incomplete (a path or byte cap, the deadline, a git error, garbled framing) is `complete: false`: the
+   * caller fails closed. Only a boundary abort propagates. At most 16 hits are collected.
+   */
+  private async scanPathsForGroups(
+    barePath: string,
+    revs: readonly string[],
+    active: ReadonlyArray<{ label: string | undefined; forms: readonly string[] }>,
+    caps: { maxPaths: number; maxPathBytes: number; maxCommits: number },
+    remaining: () => number,
+  ): Promise<{ complete: true; hits: Array<{ label: string | undefined; commit: string }> } | { complete: false }> {
+    const incomplete = { complete: false } as const;
+    // A deadline already spent on entry is incomplete before any git work (a zero-commit range never checks the deadline otherwise).
+    if (remaining() <= 0) return incomplete;
+    const matchers = active.map((g) => ({ label: g.label, matcher: literalMatcher(g.forms) }));
+    const hits: Array<{ label: string | undefined; commit: string }> = [];
+    const seen = new Set<string>();
+    let paths = 0;
+    let pathBytes = 0;
+    let producer: { stdout: Readable; exited: Promise<number>; cancel: () => void } | undefined;
+    try {
+      this.checkCheckpointCooperation();
+      const listing = await this.execScoped("git", withDir(barePath, ["--no-replace-objects", "rev-list", "--parents", ...revs]), {
+        env: gitEnv(), timeout: Math.max(1, remaining()), maxBuffer: (caps.maxCommits + 1) * 4096,
+      });
+      const plain: string[] = [];
+      const merges: string[] = [];
+      for (const line of listing.stdout.split("\n")) {
+        if (line === "") continue;
+        const ids = line.split(" ");
+        if (ids.some((id) => !SHA40_RE.test(id))) return incomplete;
+        (ids.length > 2 ? merges : plain).push(ids[0]!);
+      }
+      if (plain.length + merges.length > caps.maxCommits) return incomplete;
+      const passes: Array<{ ids: string[]; args: string[] }> = [
+        { ids: plain, args: ["--root", "-r", "-t", "--no-renames"] },
+        { ids: merges, args: ["-c", "-r", "-t"] },
+      ];
+      for (const pass of passes) {
+        if (pass.ids.length === 0) continue;
+        this.checkCheckpointCooperation();
+        const known = new Set(pass.ids);
+        const spawned = await this.spawnGit(barePath, [
+          "--no-replace-objects", "diff-tree", "--stdin", ...pass.args, "--ignore-submodules=none", "--name-only", "-z",
+        ], pass.ids.join("\n") + "\n", {
+          timeoutMs: Math.max(1, remaining()), stdoutCategory: "artifactBytes", stderrMaxBytes: 4096, cancelOnAbandon: true,
+        });
+        producer = spawned;
+        let carry: Buffer = Buffer.alloc(0);
+        let current: string | undefined;
+        let garbled = false;
+        const take = (token: Buffer): boolean => {
+          paths++;
+          pathBytes += token.length;
+          if (paths > caps.maxPaths || pathBytes > caps.maxPathBytes) return false;
+          if (token.length === 40) {
+            const id = token.toString("latin1");
+            if (known.has(id)) current = id;
+          }
+          if (current === undefined) { garbled = true; return false; }
+          const padded = Buffer.concat([Buffer.from("/"), token, Buffer.from("/")]);
+          for (const g of matchers) {
+            g.matcher.reset();
+            if (!g.matcher.push(padded)) continue;
+            const key = `${current}\0${g.label ?? ""}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            hits.push({ label: g.label, commit: current });
+          }
+          return true;
+        };
+        let stop = false;
+        for await (const raw of spawned.stdout) {
+          this.checkCheckpointCooperation();
+          this.objectScanClock?.atStage?.("path_stream");
+          if (remaining() <= 0) { stop = true; break; }
+          let chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
+          while (chunk.length > 0) {
+            const nul = chunk.indexOf(0);
+            if (nul < 0) {
+              carry = Buffer.concat([carry, chunk]);
+              if (carry.length > CHECKPOINT_SCAN_MAX_PATH_TOKEN_BYTES) stop = true;
+              break;
+            }
+            const token = carry.length > 0 ? Buffer.concat([carry, chunk.subarray(0, nul)]) : chunk.subarray(0, nul);
+            carry = Buffer.alloc(0);
+            chunk = chunk.subarray(nul + 1);
+            if (!take(token)) { stop = true; break; }
+          }
+          if (stop || hits.length >= 16) break;
+        }
+        if (stop || garbled) {
+          producer.cancel(); producer.stdout.destroy(); await producer.exited;
+          return incomplete;
+        }
+        if (hits.length >= 16) {
+          producer.cancel(); producer.stdout.destroy(); await producer.exited;
+          return { complete: true, hits };
+        }
+        const code = await producer.exited;
+        producer = undefined;
+        if (code !== 0 || carry.length > 0) return incomplete;
+      }
+      return { complete: true, hits };
+    } catch (err) {
+      if (producer) { producer.cancel(); producer.stdout.destroy(); await producer.exited.catch(() => -1); }
+      const abort = this.boundaryAbortError(err);
+      if (abort) throw abort;
+      if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
+      return incomplete;
     }
   }
 
@@ -18580,6 +22680,9 @@ export class GitCache {
     branch: string,
     ownerRunId: string,
     opts: { discard: boolean; attemptId?: string; orphanDiagnostics?: OrphanDiagnostics;
+      /** issue #4263: the caller's disposition class. With `attemptId`, it binds the retirement scratch parent
+       *  durably on the EXDEV branch; absent, the retire is unbound exactly as before. */
+      dispositionClass?: RetireDispositionClass;
       /** Synchronous deny-only proof; never grants retirement authority. */
       processProof?: () => boolean;
       onRetirementUnproven?: () => void;
@@ -18609,6 +22712,7 @@ export class GitCache {
     branch: string,
     ownerRunId: string,
     opts: { discard: boolean; attemptId?: string; orphanDiagnostics?: OrphanDiagnostics;
+      dispositionClass?: RetireDispositionClass;
       /** Synchronous deny-only proof; never grants retirement authority. */
       processProof?: () => boolean;
       onRetirementUnproven?: () => void;
@@ -18641,6 +22745,19 @@ export class GitCache {
     checkProcessProof();
     let stage: OrphanRetireStage = "journal_read";
     let dispatched: Promise<void> | undefined;
+    // issue #4263: the retirement scratch binding of this call (EXDEV branch only), shared with the completion disposal below.
+    const rb: { bound?: RetireBound } = {};
+    // The identity of the clone directory, pinned (O_PATH|O_NOFOLLOW|O_DIRECTORY) at the start of retire() under the bare
+    // lock, right after the journal pair is validated. Every later binding check (bind time, the move) is against this pin,
+    // never against a late lstat. A substitution of clonePath before retire() starts is runner-controlled content in the
+    // runner-writable repo dir and is a recorded residual: it gains no privilege and the deletion scope equals today's.
+    const early: { pin?: FileHandle; id?: { dev: bigint; ino: bigint } } = {};
+    const bindParent = async (scratchParent: string): Promise<void> => {
+      if (opts.attemptId === undefined || opts.dispositionClass === undefined) return;
+      rb.bound = await this.prepareRetireBinding(barePath, branch, clonePath, ownerRunId, opts.attemptId,
+        opts.dispositionClass, scratchParent, early.id);
+    };
+    const split = this.retentionDeleteSeam?.split ?? uidSplitActive();
     const retire = async (): Promise<{ holding?: string; scratch?: string; renamed: boolean; disposition: RunnerCloneRetireResult }> => {
       // 1. Pre-rename pair validation. Require the EXACT (ownerRunId, clonePath) pair
       //    to STILL be journaled before moving anything. A missing/malformed journal, or
@@ -18661,6 +22778,13 @@ export class GitCache {
       stage = "journal_validation";
       if (pending?.runId !== ownerRunId || pending.clonePath !== clonePath) {
         throw new CapturePathMismatchError(pending?.clonePath ?? "", clonePath, branch, ownerRunId);
+      }
+      if (opts.attemptId !== undefined && opts.dispositionClass !== undefined) {
+        try {
+          early.pin = await fs.open(clonePath, RETIRE_PIN_FLAGS);
+          const st = await early.pin.stat({ bigint: true });
+          if (st.isDirectory()) early.id = { dev: st.dev, ino: st.ino };
+        } catch { /* no pin: the parent stays unbound and the retire proceeds as before bindings existed */ }
       }
       // issue #3404 M2: only a certified completion retirement (checked against its expectedFence below)
       // may clear a fenced journal; any other retirement (orphan reclaim included) refuses before effects.
@@ -18834,6 +22958,13 @@ export class GitCache {
               checkProcessProof();
               const scratchParent = await this.createRetireScratchParent();
               if (opts.completionSource && !opts.completionSource.canDelete()) throw new Error("completion cleanup exclusion changed");
+              await bindParent(scratchParent);
+              if (opts.completionSource && !opts.completionSource.canDelete()) {
+                // Nothing moved: drop the intent just written and the empty parent, as an intent-write failure does.
+                if (rb.bound) { await this.dropUnmovedRetireBinding(barePath, rb.bound); rb.bound = undefined; }
+                await this.removeBestEffort(scratchParent, "retire-binding-parent", "emptyDir");
+                throw new Error("completion cleanup exclusion changed");
+              }
               renamed = await this.renameIntoScratchUnlessLatched(clonePath, scratchParent, undefined,
                 anchored ? () => checkSuccessor(anchored!) : undefined, checkProcessProof);
               scratch = scratchParent;
@@ -18875,6 +23006,7 @@ export class GitCache {
               stage = "intra_device_rename";
               checkProcessProof();
               const scratchParent = await this.createRetireScratchParent();
+              await bindParent(scratchParent);
               renamed = await this.renameIntoScratchUnlessLatched(clonePath, scratchParent, holdingDest, undefined, checkProcessProof);
               holding = holdingDest; // retained; step 6 no-ops since discard === false
               scratch = scratchParent;
@@ -18904,6 +23036,15 @@ export class GitCache {
           // Non-EXDEV path (rename success OR a confirmed source-already-free): unchanged
           // behavior — holdingDest is the retired residue iff we renamed it, no scratch.
           holding = renamed ? holdingDest : undefined;
+        } else if (rb.bound) {
+          if (renamed) {
+            await this.retireStep("renamed");
+            await this.verifyRetireMove(rb.bound);
+          } else {
+            // The clone was already free: nothing moved into the parent, which is disposed of as it always was.
+            await this.dropUnmovedRetireBinding(barePath, rb.bound);
+            rb.bound = undefined;
+          }
         }
         // 5. Journal clear — ONLY after a confirmed rename or a confirmed source-already-
         //    free. Re-read and clear only if it STILL matches (ownerRunId, clonePath); a
@@ -18951,6 +23092,7 @@ export class GitCache {
           cleared = true;
           await this.runGit(barePath, ["config", "--local", recoveryCaptureKey(branch), ""]);
         }
+        if (rb.bound && !opts.completionSource) await this.retireStep("journal-cleared");
         // Completion keeps its existing journal until physical disposal succeeds, so a caught
         // disposal failure can restore the exact canonical source under the held bare lock.
         // issue #1783 M2: an attempt clone the owner's terminal retire disposed of is `retired` in
@@ -18960,7 +23102,8 @@ export class GitCache {
         if (opts.attemptId !== undefined && !opts.completionSource) {
           checkProcessProof();
           appended = true;
-          await this.appendAttemptLedger(barePath, branch, { attemptId: opts.attemptId, runId: ownerRunId, clonePath, state: "retired" }).catch(
+          await this.appendAttemptLedger(barePath, branch, { attemptId: opts.attemptId, runId: ownerRunId, clonePath, state: "retired" }).then(
+            undefined,
             (err: unknown) => {
               unproven();
               this.log.warn("retireRunnerClone: could not record the attempt as retired; the gone path is compacted later", {
@@ -18970,6 +23113,19 @@ export class GitCache {
               });
             },
           );
+          if (rb.bound) await this.retireStep("ledger-appended");
+        }
+        if (rb.bound && !opts.completionSource) {
+          // Make the journal clear and the retired append durable before any later removing transition.
+          try {
+            await this.retireStep("config-sync");
+            await this.syncConfigAndVerify(barePath, async () => {});
+            rb.bound.durable = true;
+          } catch (err) {
+            this.log.warn("retire scratch binding stays intent: the journal clear and ledger append were not synced", {
+              clone: clonePath, error: gitErrorMessage(err),
+            });
+          }
         }
         const result = { holding, scratch, renamed,
           disposition: holding ? "quarantined" as const : "source-already-absent" as const };
@@ -18997,20 +23153,58 @@ export class GitCache {
               if (residueQuarantine() !== undefined) throw new CloneRetainedByQuarantineError();
               this.checkRecoveryInterruption();
             };
-            // The guard and fs.rm dispatch run synchronously before this callback returns.
-            // Own the promise outside withLock, whose post-callback interruption may reject.
-            beforeDestroy();
-            dispatched = this.removeBestEffort(target, scratch ? "retire-scratch" : "retire-holding-dispose",
-              "tree").then(ok => {
-                if (!ok) {
+            const bound = rb.bound;
+            if (bound && split) {
+              // issue #4263 [7] (C-prime): a bound split parent is never settled. A settle write could race a process-proof
+              // revocation (residual R), so no retire writes `settled`: on a uid-split pod the binding stays `intent`, and the
+              // epoch keeps every bound parent (a pre-existing `settled` reads `settled_kept`).
+              beforeDestroy();
+              // The parent is left in place exactly as a failed in-process scratch removal leaves it today.
+              unproven();
+              this.log.info("retire scratch parent kept in place (split pod, binding stays intent)", { path: scratch });
+            } else {
+              let removingWritten = bound === undefined;
+              if (bound) {
+                // issue #4263: `removing` is durable before the first byte of the parent is deleted.
+                beforeDestroy();
+                try {
+                  await this.advanceRetireBindingUnderLock(barePath, bound, "removing");
+                  removingWritten = true;
+                } catch (err) {
                   unproven();
-                  if (holding && !scratch) this.log.warn("retireRunnerClone: holding dispose failed", { path: holding });
+                  this.log.warn("retire scratch parent kept: its removing binding was not confirmed durable", {
+                    path: scratch, error: gitErrorMessage(err),
+                    binding_phase: await this.currentRetireBindingPhase(barePath, bound.uuid),
+                  });
                 }
-              });
+              }
+              if (removingWritten) {
+                // The guard and fs.rm dispatch run synchronously before this callback returns.
+                // Own the promise outside withLock, whose post-callback interruption may reject.
+                beforeDestroy();
+                dispatched = this.removeBestEffort(target, scratch ? "retire-scratch" : "retire-holding-dispose",
+                  "tree").then(async ok => {
+                    if (!ok) {
+                      unproven();
+                      if (holding && !scratch) this.log.warn("retireRunnerClone: holding dispose failed", { path: holding });
+                      return;
+                    }
+                    if (!bound) return;
+                    try {
+                      await this.confirmRetireParentGone(bound);
+                    } catch (err) {
+                      this.log.warn("retire scratch binding kept in removing", { path: bound.parent, error: gitErrorMessage(err) });
+                      return;
+                    }
+                    await this.unsetRemovedRetireBinding(barePath, bound, true);
+                  });
+              }
+            }
           }
         }
         return result;
       } catch (error) {
+        if (rb.bound) await this.closeRetirePin(rb.bound);
         if (!opts.completionSource && !dispatched && opts.processProof) {
           // Preserve an already observed denial even if a later callback returns true.
           try { checkProcessProof(); } catch { /* rollback below */ }
@@ -19104,6 +23298,8 @@ export class GitCache {
         emitOrphanDiagnostic(opts.orphanDiagnostics, clonePath, "orphan_retirement_failed", stage, "canonical_retirement_failure", error, undefined, subreason);
       }
       throw error;
+    } finally {
+      await early.pin?.close().catch(() => undefined);
     }
     if (!opts.completionSource) {
       if (dispatched) await dispatched;
@@ -19124,10 +23320,14 @@ export class GitCache {
         protectedNow = await this.hasPhysicalTerminalProtection(ownerRunId) || !opts.completionSource.canDelete();
         if (!result.renamed || !opts.discard) throw new Error("completion disposal was not established");
         open();
+        // issue #4263: a bound parent is marked `removing` durably before the first byte of it is deleted. Any failure from
+        // here on (a partial delete, a failed rename-back) leaves `removing` in place; completion never settles.
+        if (rb.bound) await this.advanceRetireBindingUnderLock(barePath, rb.bound, "removing");
         if (holding && opts.discard) await fs.rm(holding, { recursive: true, force: true });
         open();
         if (scratch) await fs.rm(scratch, { recursive: true, force: true });
         open();
+        if (rb.bound) await this.confirmRetireParentGone(rb.bound);
         // Full disposal succeeded in this held lock. Retry only a metadata write, once;
         // every attempt rechecks exact ownership and exclusion. Failure keeps the receipt.
         const finishMetadata = async (): Promise<void> => {
@@ -19173,6 +23373,8 @@ export class GitCache {
           await finishMetadata();
         };
         await finishMetadata();
+        // Only now that the metadata is final and the removal is durable does the binding go; the bare lock is still held.
+        if (rb.bound) await this.unsetRemovedRetireBinding(barePath, rb.bound, false);
       } catch (error) {
         // One rollback attempt, still under adoption exclusion. Partial deletion or a failed
         // proof/rename retains the journal and remaining residue; no new crash discovery.
@@ -19210,7 +23412,8 @@ export class GitCache {
    *  rename targets of {@link createRetireScratchParent}). `<runnerRoot>` persists across pod
    *  replacements now, so a crash between the rename and the disposal leaves one behind that no
    *  retire context remembers. It runs ONCE at worker startup, strictly before the claim loop and
-   *  before any retire or recovery path is reachable, and REMOVES NOTHING: reclaim needs the
+   *  before any retire or recovery path is reachable, and REMOVES NOTHING (issue #4263: the verified pod-epoch pass, which runs just before it, deletes no
+   *  bound parent (C-prime) and only clears the binding of a gone one; this inspection runs after it, still before the claim loop): reclaim needs the
    *  retirement/custody/writer-exclusion proofs, and a surviving daemon container can still bind-mount
    *  or hold its cwd in even an EMPTY parent, so emptiness is no evidence it is unused.
    *    - a parent whose mtime is at or after `processStartMs` is skipped (this process made it);
@@ -19224,13 +23427,16 @@ export class GitCache {
    *  issue #4143 — with `opts.outcomes` (the default in main.ts; `UZI_RETIRE_SCRATCH_OUTCOMES=0`
    *  turns it off and leaves exactly the warning above, with no journal read and no walk), the
    *  warning is followed by OBSERVATION records only: at most RETIRE_SCRATCH_REPORTED_PATHS
-   *  `runner retire scratch outcome` rows (every one `kept`, only for parents) and exactly one
+   *  `runner retire scratch outcome` rows (`kept`, or since issue #4263 `reclaimed` from the pass's own report
+   *  `opts.reclaim.report`; a kept bound parent carries a binding-aware reason: `bound_intent`, `interrupted_removal`,
+   *  `malformed_binding`, `settled_kept` or the pass's own, while an unbound one keeps
+   *  `protected_by_retained_source` / `no_disposition_evidence`) and exactly one
    *  `runner retire scratch total` per startup whenever outcomes are on and the runner root was
    *  listed (it exists and is a real directory), including with zero parents. A missing,
    *  non-directory or symlink runner root emits no lines; if the step throws,
    *  `runner retire scratch outcomes failed` replaces the total. With zero parents no journal
-   *  read or walk happens and `retained_source_read` is `not_attempted`. They never remove,
-   *  change the owner of or reclaim anything.
+   *  read or walk happens and `retained_source_read` is `not_attempted`. The inspection itself never removes,
+   *  changes the owner of or reclaims anything; the binding phases it reads come from the same journal read.
    *    - No ordinary durable disposition binding proves this moved footprint: rollback repair can
    *      persist a protected moved-clone pointer, but the rename precedes the journal clear and the
    *      retired-ledger write, so a parent can exist with nothing naming it. A retired ledger,
@@ -19256,6 +23462,8 @@ export class GitCache {
   async inspectRetireScratchAtStartup(processStartMs: number, opts: {
     outcomes?: boolean;
     signal?: AbortSignal;
+    /** Issue #4263: the reclaim switch and the verified pass's report (undefined when no pass ran); outcome rows only. */
+    reclaim?: { enabled: boolean; report?: RetireScratchPassReport };
     /** Test hooks, never passed by main.ts. */
     now?: () => number;
     limits?: EpochRetainedLimits;
@@ -19348,6 +23556,8 @@ export class GitCache {
     try {
       const limits = this.epochLimits(limitsOverride);
       const paths = new Set<string>();
+      const bindings = new Map<string, RetireScratchBindingPhase>();
+      let bindingsUnknown = false;
       let configBytes = 0;
       let records = 0;
       await this.epochRetained.run(limits, () => this.withRecoveryOperation(signal, deadline, async (combined) => {
@@ -19360,6 +23570,14 @@ export class GitCache {
             if (configBytes > limits.maxMetadataBytes) throw new Error("retire scratch metadata byte limit");
             records += entries.length;
             if (records > limits.maxMetadataRecords) throw new Error("retire scratch metadata record limit");
+            const bindingRead = await this.readRetireBindingsUnderLock(bare, entries);
+            if (bindingRead.state !== "read") bindingsUnknown = true;
+            else for (const b of bindingRead.bindings) {
+              if (b.uuid === undefined) continue;
+              const phase: RetireScratchBindingPhase = b.parsed?.phase ?? "malformed";
+              // A uuid seen twice (two bares or a duplicated key) is never a clean phase.
+              bindings.set(b.uuid, bindings.has(b.uuid) ? "malformed" : phase);
+            }
             const branches = new Set<string>();
             // Last recovery raw value per branch, one pass, for the closure pre-charge below.
             const lastRecoveryRaw = new Map<string, string>();
@@ -19408,7 +23626,7 @@ export class GitCache {
           }, combined);
         }
       }));
-      return { state: "read", paths: [...paths].sort() };
+      return { state: "read", paths: [...paths].sort(), bindings: bindingsUnknown ? "unknown" : bindings };
     } catch {
       return { state: "unknown" };
     }
@@ -19417,7 +23635,7 @@ export class GitCache {
   /** issue #4143 — the observation records. Every parent is `kept`; nothing here can change disk. */
   private async emitRetireScratchOutcomes(root: string, parents: Array<{ name: string; recent: boolean; kind: "dir" | "symlink" | "other" }>,
     incomplete: boolean, deadline: number, opts: {
-      outcomes?: boolean; signal?: AbortSignal; now?: () => number; limits?: EpochRetainedLimits; walkLimits?: { maxEntries?: number };
+      outcomes?: boolean; signal?: AbortSignal; reclaim?: { enabled: boolean; report?: RetireScratchPassReport }; now?: () => number; limits?: EpochRetainedLimits; walkLimits?: { maxEntries?: number };
       readRetainedSources?: () => Promise<RetireScratchSources>; beforeEntry?: (dirPath: string, name: string) => Promise<void>;
       beforeOpen?: (dirPath: string) => Promise<void>;
     }): Promise<void> {
@@ -19471,30 +23689,56 @@ export class GitCache {
     } finally {
       await rootHandle?.close().catch(() => undefined);
     }
-    const row = (r: RetireScratchParentResult): {
-      retained_source: "named" | "not_named" | "unknown"; reason: "protected_by_retained_source" | "no_disposition_evidence";
-    } => {
-      if (sources.state !== "read") return { retained_source: "unknown", reason: "no_disposition_evidence" };
-      return namedParents.has(r.name) ? { retained_source: "named", reason: "protected_by_retained_source" }
-        : { retained_source: "not_named", reason: "no_disposition_evidence" };
+    const report = opts.reclaim?.report;
+    const reported = new Map((report?.parents ?? []).map(p => [p.name, p]));
+    const bindingOf = (name: string): "unbound" | RetireScratchBindingPhase | "unknown" => {
+      if (sources.state !== "read" || sources.bindings === undefined || sources.bindings === "unknown") return "unknown";
+      return sources.bindings.get(name.startsWith(".retire-") ? name.slice(".retire-".length) : name) ?? "unbound";
     };
-    for (const r of results.slice(0, RETIRE_SCRATCH_REPORTED_PATHS)) {
-      this.log.info("runner retire scratch outcome", {
+    // The first-listed reason is the row's `reason`: the pass's own for a parent it examined, else the binding-aware one.
+    const row = (r: RetireScratchParentResult): {
+      retained_source: "named" | "not_named" | "unknown"; binding: string; reason: string;
+    } => {
+      const retained_source = sources.state !== "read" ? "unknown" : namedParents.has(r.name) ? "named" : "not_named";
+      const binding = bindingOf(r.name);
+      const legacy = retained_source === "named" ? "protected_by_retained_source" : "no_disposition_evidence";
+      const examined = reported.get(r.name);
+      if (examined && examined.outcome === "kept") return { retained_source, binding, reason: examined.reason };
+      if (binding === "intent") return { retained_source, binding, reason: "bound_intent" };
+      if (binding === "removing") return { retained_source, binding, reason: "interrupted_removal" };
+      if (binding === "malformed") return { retained_source, binding, reason: "malformed_binding" };
+      if (binding === "settled") return { retained_source, binding, reason: "settled_kept" };
+      return { retained_source, binding, reason: legacy };
+    };
+    // Parents the pass reclaimed are gone from the listing, so their rows come from its report.
+    const reclaimed = (report?.parents ?? []).filter(p => p.outcome === "reclaimed");
+    type Entry = { name: string; line: Record<string, unknown> };
+    const entries: Entry[] = [
+      ...results.map((r): Entry => ({ name: r.name, line: {
         name: sanitizeForLog(r.name, 157), kind: r.kind, outcome: "kept", ...row(r),
-        empty: r.empty, recent: r.recent, bytes: Number(r.bytes), bytes_state: r.bytesState, partial_reasons: r.reasons,
-      });
-    }
+        empty: r.empty, recent: r.recent, bytes: Number(r.bytes), bytes_state: r.bytesState, partial_reasons: r.reasons } })),
+      ...reclaimed.map((p): Entry => ({ name: p.name, line: {
+        name: sanitizeForLog(p.name, 157), kind: "dir", outcome: "reclaimed", reason: "reclaimed", binding: "settled",
+        retained_source: "not_named", empty: false, recent: false, bytes: p.bytes, bytes_state: p.bytesState, partial_reasons: [] } })),
+    ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries.slice(0, RETIRE_SCRATCH_REPORTED_PATHS)) this.log.info("runner retire scratch outcome", e.line);
     const totalReasons = new Set<RetireScratchWalkReason>();
     for (const r of results) for (const reason of r.reasons) totalReasons.add(reason);
-    const protectedCount = results.filter((r) => row(r).reason === "protected_by_retained_source").length;
+    const rows = results.map(row);
+    const protectedCount = rows.filter(r => r.reason === "protected_by_retained_source").length;
+    const keptByReason: Record<string, number> = {};
+    for (const r of rows) keptByReason[r.reason] = (keptByReason[r.reason] ?? 0) + 1;
     const allMeasured = results.every((r) => r.bytesState === "measured");
     this.log.info("runner retire scratch total", {
-      parents_enumerated: results.length,
-      outcomes_omitted: results.length - Math.min(results.length, RETIRE_SCRATCH_REPORTED_PATHS),
+      parents_enumerated: entries.length,
+      outcomes_omitted: entries.length - Math.min(entries.length, RETIRE_SCRATCH_REPORTED_PATHS),
       kept: results.length,
-      reclaimed: 0,
+      reclaimed: reclaimed.length,
+      reclaimed_bytes: reclaimed.reduce((n, p) => n + p.bytes, 0),
       protected_by_retained_source: protectedCount,
-      no_disposition_evidence: results.length - protectedCount,
+      no_disposition_evidence: rows.filter(r => r.reason === "no_disposition_evidence").length,
+      kept_by_reason: keptByReason,
+      removing_bindings: rows.filter(r => r.binding === "removing").length,
       bytes: Number(results.reduce((n, r) => n + r.bytes, 0n)),
       bytes_state: allMeasured && !incomplete ? "measured" : results.every((r) => r.bytesState === "unknown") ? "unknown" : "partial",
       partial_reasons: [...totalReasons].sort(),
@@ -19528,17 +23772,237 @@ export class GitCache {
     }
   }
 
+  private async retireStep(step: RetireBindingStep): Promise<void> {
+    await this.retireBindingStepSeam?.(step);
+  }
+
+  /** Every raw value the bare config holds for exactly `key` (a valueless key reads as ""). */
+  private async retireBindingRaws(barePath: string, key: string): Promise<string[]> {
+    return (await this.configEntries(barePath)).flatMap(item =>
+      item === key ? [""] : item.startsWith(`${key}\n`) ? [item.slice(key.length + 1)] : []);
+  }
+
+  /**
+   * issue #4263: write one binding value under the caller's bare lock, then make it durable (fsync the config file and
+   * the bare directory) and require it to read back byte-identical. Returns the raw value written. `steps` names the
+   * {@link GitCacheOptions.retireBindingStep} points before the write and before the sync. `guard` runs after the write
+   * step and immediately before `git config`; a throw from it means nothing was written.
+   */
+  private async writeRetireBindingUnderLock(barePath: string, uuid: string, binding: RetireBinding,
+    steps?: { write: RetireBindingStep; sync: RetireBindingStep }, guard?: () => Promise<void>): Promise<string> {
+    const key = retireBindingKey(uuid), raw = retireBindingValue(binding);
+    if (steps) await this.retireStep(steps.write);
+    if (guard) await guard();
+    await this.runGit(barePath, ["config", "--local", key, raw]);
+    if (steps) await this.retireStep(steps.sync);
+    await this.syncConfigAndVerify(barePath, async () => {
+      const back = await this.retireBindingRaws(barePath, key);
+      if (back.length !== 1 || back[0] !== raw) throw new Error("retire binding read-back differs");
+    });
+    return raw;
+  }
+
+  /**
+   * issue #4263: remove one binding under the caller's bare lock, only if its current value is exactly `expectRaw`, then
+   * make the removal durable and require the key to be gone.
+   */
+  private async unsetRetireBindingUnderLock(barePath: string, uuid: string, expectRaw: string,
+    steps: { unset: RetireBindingStep; sync: RetireBindingStep; done: RetireBindingStep } =
+      { unset: "unset", sync: "unset-sync", done: "unset-done" }): Promise<void> {
+    const key = retireBindingKey(uuid);
+    const current = await this.retireBindingRaws(barePath, key);
+    if (current.length !== 1 || current[0] !== expectRaw) throw new Error("retire binding changed");
+    await this.retireStep(steps.unset);
+    await this.runGit(barePath, ["config", "--local", "--unset", key]);
+    await this.retireStep(steps.sync);
+    await this.syncConfigAndVerify(barePath, async () => {
+      if ((await this.retireBindingRaws(barePath, key)).length !== 0) throw new Error("retire binding unset read-back differs");
+    });
+    await this.retireStep(steps.done);
+  }
+
+  /** The phase the bare's binding for `uuid` reads as right now, for logs: its decoded phase, "absent", or "uncertain". */
+  private async currentRetireBindingPhase(barePath: string, uuid: string): Promise<string> {
+    try {
+      const raws = await this.retireBindingRaws(barePath, retireBindingKey(uuid));
+      if (raws.length === 0) return "absent";
+      const parsed = raws.length === 1 ? parseRetireBinding(uuid, raws[0]!) : undefined;
+      return parsed?.ok ? parsed.binding.phase : "uncertain";
+    } catch { return "uncertain"; }
+  }
+
+  /**
+   * issue #4263: bind the freshly created scratch parent `scratchParent` for one retirement, under the bare lock the caller
+   * holds, before the clone is moved into it. Pins the parent, syncs the runner root, records the clone's inode and writes
+   * the durable `intent`. Returns undefined, with nothing written, when the bare already carries
+   * {@link RETIRE_BINDING_MAX_PER_BARE} entries (or they cannot be read) or the identities are not representable, so the
+   * retire proceeds exactly as it did before bindings existed. Any other failure removes the empty parent and throws before
+   * anything is moved: the clone stays canonical and the journal and ledger are untouched. A binding already written when a
+   * later step fails stays `intent`, which is harmless metadata (the clone is canonical and the parent is gone).
+   */
+  private async prepareRetireBinding(barePath: string, branch: string, clonePath: string, ownerRunId: string,
+    attemptId: string, cls: RetireDispositionClass, scratchParent: string,
+    cloneId: { dev: bigint; ino: bigint } | undefined): Promise<RetireBound | undefined> {
+    const uuid = path.basename(scratchParent).slice(".retire-".length);
+    if (cloneId === undefined) {
+      this.log.warn("retire scratch binding needs the clone identity pinned at the start of the retire; the parent stays unbound",
+        { bare: barePath, run_id: ownerRunId });
+      return undefined;
+    }
+    const draft: RetireBinding = { v: 1, class: cls, attemptId, runId: ownerRunId, branch, clonePath, phase: "intent",
+      parentIno: "1", cloneIno: "1", pod: "" };
+    if (!parseRetireBinding(uuid, retireBindingValue(draft)).ok) {
+      this.log.warn("retire scratch binding not representable; the parent stays unbound", { bare: barePath, run_id: ownerRunId });
+      return undefined;
+    }
+    let pin: FileHandle | undefined;
+    try {
+      await this.retireStep("parent-created");
+      pin = await fs.open(scratchParent, RETIRE_PIN_FLAGS);
+      const parentStat = await pin.stat({ bigint: true });
+      if (!parentStat.isDirectory()) throw new Error("retire scratch parent is not a directory");
+      await this.retireStep("parent-pinned");
+      await syncDirectory(this.runnerRoot);
+      await this.retireStep("root-synced");
+      const cloneStat = await fs.lstat(clonePath, { bigint: true });
+      // The path must still be the directory pinned when the retire began; a substitution since then is not bound.
+      if (!cloneStat.isDirectory() || cloneStat.dev !== cloneId.dev || cloneStat.ino !== cloneId.ino)
+        throw new Error("retire source is not the directory pinned at the start of the retire");
+      let count: number | undefined;
+      try {
+        const read = await this.readRetireBindingsUnderLock(barePath);
+        if (read.state === "read") count = read.bindings.length;
+      } catch { count = undefined; }
+      await this.retireStep("cap-checked");
+      if (count === undefined || count >= RETIRE_BINDING_MAX_PER_BARE) {
+        this.log.warn("retire scratch binding cap reached", { bare: barePath, count: count ?? "unknown" });
+        await pin.close();
+        return undefined;
+      }
+      const binding: RetireBinding = { ...draft, parentIno: parentStat.ino.toString(), cloneIno: cloneId.ino.toString() };
+      if (!parseRetireBinding(uuid, retireBindingValue(binding)).ok) throw new Error("retire binding inode not representable");
+      const raw = await this.writeRetireBindingUnderLock(barePath, uuid, binding, { write: "intent-write", sync: "intent-sync" });
+      await this.retireStep("intent-written");
+      return { uuid, parent: scratchParent, binding, raw, pin, cloneDev: cloneId.dev, moveVerified: false, durable: false };
+    } catch (err) {
+      await pin?.close().catch(() => undefined);
+      await this.removeBestEffort(scratchParent, "retire-binding-parent", "emptyDir");
+      throw err;
+    }
+  }
+
+  private async closeRetirePin(bound: RetireBound): Promise<void> {
+    const pin = bound.pin;
+    bound.pin = undefined;
+    await pin?.close().catch(() => undefined);
+  }
+
+  /**
+   * issue #4263: after the real rename into `<parent>/clone`, re-open that path through the parent pin, require the same
+   * inode as before the move on the parent's device, then sync the directory the clone left and the parent it entered.
+   * A mismatch or sync failure only leaves `moveVerified` false (the binding stays `intent`); it never throws.
+   */
+  private async verifyRetireMove(bound: RetireBound): Promise<void> {
+    try {
+      const pin = bound.pin;
+      if (!pin) throw new Error("retire scratch parent pin is gone");
+      const child = await fs.open(process.platform === "linux" ? `/proc/self/fd/${pin.fd}/clone` : path.join(bound.parent, "clone"),
+        RETIRE_PIN_FLAGS);
+      let childStat: BigIntStats;
+      try { childStat = await child.stat({ bigint: true }); } finally { await child.close().catch(() => undefined); }
+      const parentStat = await pin.stat({ bigint: true });
+      const atPath = await fs.lstat(bound.parent, { bigint: true });
+      if (!childStat.isDirectory() || childStat.ino.toString() !== bound.binding.cloneIno ||
+          childStat.dev !== parentStat.dev || childStat.dev !== bound.cloneDev || parentStat.ino.toString() !== bound.binding.parentIno ||
+          atPath.ino !== parentStat.ino || atPath.dev !== parentStat.dev) throw new Error("retire scratch move not verified");
+      await this.retireStep("rename-dir-sync");
+      await syncDirectory(path.dirname(bound.binding.clonePath));
+      await syncDirectory(bound.parent);
+      bound.moveVerified = true;
+    } catch (err) {
+      this.log.warn("retire scratch move could not be verified; the binding stays intent", {
+        clone: bound.binding.clonePath, error: gitErrorMessage(err),
+      });
+    } finally {
+      await this.closeRetirePin(bound);
+    }
+    if (bound.moveVerified) await this.retireStep("move-verified");
+  }
+
+  /** The clone was already free, so nothing moved into the parent: best-effort drop of the intent just written. */
+  private async dropUnmovedRetireBinding(barePath: string, bound: RetireBound): Promise<void> {
+    await this.closeRetirePin(bound);
+    try {
+      await this.unsetRetireBindingUnderLock(barePath, bound.uuid, bound.raw,
+        { unset: "unmoved-unset", sync: "unmoved-unset-sync", done: "unmoved-unset-done" });
+    } catch (err) {
+      this.log.warn("retire scratch binding for an unmoved clone could not be removed", { bare: barePath, error: gitErrorMessage(err) });
+    }
+  }
+
+  /** Write the `removing` phase of a bound scratch parent and remember the value. No writer produces `settled` (C-prime). */
+  private async advanceRetireBindingUnderLock(barePath: string, bound: RetireBound, phase: "removing",
+    guard?: () => Promise<void>): Promise<void> {
+    const next: RetireBinding = { ...bound.binding, phase };
+    bound.raw = await this.writeRetireBindingUnderLock(barePath, bound.uuid, next,
+      { write: "removing-write", sync: "removing-sync" }, guard);
+    bound.binding = next;
+    await this.retireStep("removing-written");
+  }
+
+  /** issue #4263: require the removed scratch parent to read ENOENT, then sync the runner root so the removal is durable. */
+  private async confirmRetireParentGone(bound: RetireBound): Promise<void> {
+    await this.retireStep("removed");
+    const gone = await fs.lstat(bound.parent).then(() => false, (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return true;
+      throw err;
+    });
+    if (!gone) throw new Error("retire scratch parent still present");
+    await syncDirectory(this.runnerRoot);
+    await this.retireStep("root-synced-after-rm");
+  }
+
+  /**
+   * issue #4263: the scratch parent of a bound retire is confirmed gone: unset the `removing` binding, only if it still
+   * reads exactly as last written. `lock` takes the bare lock for it (the removal of a single-uid retire is awaited outside
+   * the lock; a completion still holds it). Any failure leaves the `removing` binding in place, permanently; it never throws.
+   */
+  private async unsetRemovedRetireBinding(barePath: string, bound: RetireBound, lock: boolean): Promise<void> {
+    try {
+      const unset = () => this.unsetRetireBindingUnderLock(barePath, bound.uuid, bound.raw);
+      await (lock ? this.withLock(barePath, unset) : unset());
+    } catch (err) {
+      this.log.warn("retire scratch binding kept in removing", { bare: barePath, parent: bound.parent, error: gitErrorMessage(err) });
+    }
+  }
+
   /** issue #1354 — create an intra-device scratch parent directly under runnerRoot (the
    *  SAME device as the canonical clone, so a rename into it is never EXDEV and survives a
    *  daemon file-hold where a recursive rm races). The mkdir is NON-recursive, so it throws
    *  EEXIST if a runner pre-planted the path — fail closed, rather than using a recursive
    *  0700 mkdir under the runner-writable tree as an ownership assertion; the lstat then
-   *  rejects a symlink or other type surprise. Returns the created scratch parent path. */
+   *  rejects a symlink or other type surprise. Returns the created scratch parent path.
+   *
+   *  The production runner root is setgid (mode 3775), so Linux gives the new directory S_ISGID and
+   *  the mkdir mode 0700 comes out as 02700. The pod-epoch discard refuses any parent whose mode is
+   *  not exactly 0700, so the parent is pinned and fchmod'ed to 0700 here (the owner may clear
+   *  S_ISGID without CAP_FSETID; access never widens), then re-read and required to be exactly 0700. */
   private async createRetireScratchParent(): Promise<string> {
     const scratchParent = path.join(this.runnerRoot, `.retire-${randomUUID()}`);
     await fs.mkdir(scratchParent, { mode: 0o700 }); // non-recursive ⇒ throws on EEXIST — fail closed
     const st = await fs.lstat(scratchParent);
     if (!st.isDirectory()) throw new Error("retire scratch parent is not a directory");
+    // Plain read-only directory open (not O_PATH): fchmod needs a real descriptor.
+    const handle = await fs.open(scratchParent, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+    try {
+      const pinned = await handle.stat();
+      if (!pinned.isDirectory() || pinned.uid !== process.getuid?.()) throw new Error("retire scratch parent is not a directory owned by this uid");
+      await handle.chmod(0o700);
+      const after = await handle.stat();
+      if ((after.mode & 0o7777) !== 0o700) throw new Error("retire scratch parent mode is not 0700");
+    } finally {
+      await handle.close();
+    }
     return scratchParent;
   }
 
@@ -20426,6 +24890,719 @@ try {
   }
 
   /**
+   * Terminal-preservation snapshot of a runner clone's working tree, production-dark. Every git child
+   * runs as the runner uid on {@link TERMINAL_GIT_PINS} / {@link TERMINAL_GIT_ENV}; the clone's real
+   * `.git/index`, HEAD, branch and every other ref (the `refs/uzi-terminal-local/` namespace aside)
+   * are proven unchanged before and after. Phases, in order:
+   *  1. bounded enumeration of changed paths BEFORE any staging (refusals touch no index);
+   *  2. bounded ignored-file extents (counted, never captured);
+   *  3. a clean tree returns the HEAD commit with no index or ref write;
+   *  4. staging on a PRIVATE index (`GIT_INDEX_FILE` under the runner tmp, removed in `finally`);
+   *  5. staged validation against the enumeration (set, modes, sizes), then `write-tree` and a
+   *     deterministic `commit-tree` on HEAD, proven by a tree-diff backstop;
+   *  6. parent-in-bare precondition (HEAD reachable from the bare's `refs/uzi-runner/<branch>`), then
+   *     record-first transfer: `onPhase("capturing")`, create-only clone ref, worker-uid file://
+   *     fetch (negotiating against that ref) into a unique bare staging ref (no `+`), validation incl. a
+   *     reachable-object check against the staged diff, CAS-create of the bare's same-named ref
+   *     from it, staging-ref delete, CAS-delete of the clone ref, `onPhase("captured")`.
+   * A failure after the clone ref exists returns `refused` and leaves refs as they are; the bare ref is
+   * never deleted here. `deadlineMs` is a duration budget for the whole call.
+   */
+  async captureTerminalSnapshot(clonePath: string, opts: TerminalSnapshotOptions): Promise<TerminalSnapshotResult> {
+    const refused = (reason: string): TerminalSnapshotResult => ({ kind: "refused", reason });
+    const fail = (reason: string): never => { throw new TerminalSnapshotRefusal(reason); };
+    if (!path.isAbsolute(clonePath) || path.resolve(clonePath) !== clonePath || Buffer.byteLength(clonePath, "utf8") > 4096 ||
+        !opts || typeof opts.runId !== "string" || !TERMINAL_RUN_ID_RE.test(opts.runId) ||
+        !Number.isSafeInteger(opts.generation) || opts.generation < 1 ||
+        !Number.isFinite(opts.deadlineMs) || opts.deadlineMs <= 0 ||
+        typeof opts.barePath !== "string" || !path.isAbsolute(opts.barePath)) return refused("invalid_input");
+    // Same containment fetchAgentBranch applies: only a worker-selected runner clone reaches the transport.
+    if (!isWithinPath(clonePath, path.resolve(this.runnerRoot))) return refused("clone_outside_runner_root");
+    const deadlineAt = Date.now() + opts.deadlineMs;
+    const left = (): number => {
+      if (opts.signal?.aborted) fail("aborted");
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) fail("deadline");
+      return remaining;
+    };
+    const cloneRef = `refs/uzi-terminal-local/${opts.runId}/g${opts.generation}`;
+    const bareRef = cloneRef;
+    let transferBudgeted = false;
+    // `strictStderr` fails closed on ANY stderr from an enumeration or staging read (git reports a directory or file
+    // it could not read as a warning on a zero exit, so the walk would silently omit work); there is no allowlist.
+    const git = async (args: string[], extra: { env?: NodeJS.ProcessEnv; input?: string; overflow?: string; strictStderr?: boolean } = {}): Promise<string> => {
+      const timeoutMs = left();
+      let stderr = "";
+      let out: string;
+      try {
+        out = await this.runGitAsRunner(clonePath, [...TERMINAL_GIT_PINS, "-c", `core.worktree=${clonePath}`, ...args], {
+          timeoutMs, env: { ...TERMINAL_GIT_ENV, ...extra.env },
+          ...(extra.input === undefined ? {} : { input: extra.input }),
+          ...(extra.strictStderr ? { onStderr: (text: string) => { stderr += text; } } : {}),
+        });
+      } catch (err) {
+        if (err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || err instanceof TerminalSnapshotRefusal || isUnsafeCleanup(err)) throw err;
+        if (extra.overflow && isBoundOverflow(err)) return fail(extra.overflow);
+        return fail("git_failed");
+      }
+      if (stderr !== "") return fail("enumeration_warning");
+      return out;
+    };
+    const runnerNode = async (script: string, arg: string, fixedTimeoutMs?: number): Promise<string> => {
+      const timeoutMs = fixedTimeoutMs ?? Math.min(left(), 30_000);
+      const env = unmarkedSpawnEnv({ ...gitEnv(), PATH: runnerPath() });
+      const tmp = runnerTmpdir();
+      if (tmp) env.TMPDIR = tmp;
+      const wrapped = this.boundaryProcesses.getStore()
+        ? { command: process.execPath, args: ["-e", script, arg] }
+        : runnerCommand(process.execPath, ["-e", script, arg]);
+      try {
+        const result = await this.execScoped(wrapped.command, wrapped.args, { cwd: "/", env, timeout: timeoutMs, maxBuffer: 4096 }, "command");
+        if (result.stderr) return fail("helper_failed");
+        return result.stdout;
+      } catch (err) {
+        if (err instanceof TerminalSnapshotRefusal || err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || isUnsafeCleanup(err)) throw err;
+        return fail("helper_failed");
+      }
+    };
+    const indexHash = async (): Promise<string> => {
+      const out = await runnerNode(TERMINAL_INDEX_HASH_SCRIPT, path.join(clonePath, ".git", "index"));
+      if (!/^([0-9a-f]{64}|absent)$/.test(out)) return fail("index_unreadable");
+      return out;
+    };
+    const rows = (raw: string, cap: number, reason: string): string[] => {
+      const list = raw === "" ? [] : raw.endsWith("\0") ? raw.slice(0, -1).split("\0") : fail("unparseable");
+      if (list.length > cap) fail(reason);
+      if (raw.includes("�")) fail("unparseable");
+      return list;
+    };
+    const invariants = async () => {
+      const head = (await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+      const symbolic = (await git(["rev-parse", "--symbolic-full-name", "HEAD"])).trim();
+      const refs = (await git(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"]))
+        .split("\n").filter((l) => l !== "" && !l.startsWith("refs/uzi-terminal-local/")).join("\n");
+      if (!SHA40_RE.test(head)) fail("head_unreadable");
+      return { head, symbolic, refs, index: await indexHash() };
+    };
+    const sameInvariants = (a: Awaited<ReturnType<typeof invariants>>, b: Awaited<ReturnType<typeof invariants>>): boolean =>
+      a.head === b.head && a.symbolic === b.symbolic && a.refs === b.refs && a.index === b.index;
+
+    // The worker-uid fetch has upload-pack read the agent-controlled clone, which could serve objects from a
+    // foreign store the worker can read. Two controls bound that. (a) Alternates: `clone --shared` runner
+    // clones legitimately carry `objects/info/alternates` naming the bare's own objects directory, so that
+    // single line (resolved against the clone's objects directory) and an empty file are the only accepted
+    // shapes; `http-alternates` must be absent or empty; anything else, or an unreadable entry, refuses.
+    // (b) The snapshot's only parent (the clone HEAD) must already be reachable in the bare from
+    // `refs/uzi-runner/<branch>`, the fetched-back agent branch, so negotiation can bound the transfer to
+    // snapshot-new objects, and the reachable-object check below accepts nothing but the snapshot commit,
+    // its trees and the blobs of the validated staged diff before the final ref exists.
+    // Residual: the clone is agent-writable, so an alternates file or a symlinked foreign pack or loose object
+    // planted after the checks can still make upload-pack import unreferenced objects into the bare object
+    // store; none is reachable from any ref this code creates (the staging ref is dropped on refusal). That
+    // shared fetch-back class pre-exists in fetchAgentBranch and is tracked separately.
+    const alternatesClean = async (): Promise<boolean> => {
+      const info = path.join(clonePath, ".git", "objects", "info");
+      // Git resolves a relative alternates line against the REAL objects directory: refuse a
+      // symlinked objects or info directory so the path we resolve is the path git resolves.
+      for (const dir of [path.join(clonePath, ".git", "objects"), info]) {
+        const st = await fs.lstat(dir).catch(() => undefined);
+        if (st && (!st.isDirectory() || st.isSymbolicLink())) return false;
+        if (!st && dir !== info) return false;
+      }
+      try {
+        const http = await fs.lstat(path.join(info, "http-alternates"));
+        if (!http.isFile() || http.size !== 0) return false;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      }
+      try {
+        const file = path.join(info, "alternates");
+        const st = await fs.lstat(file);
+        if (!st.isFile() || st.size > 4096) return false;
+        if (st.size === 0) return true;
+        const line = (await fs.readFile(file, "utf8")).trim();
+        if (line === "") return true;
+        if (/[\r\n\0]/.test(line)) return false;
+        const allowed = new Set([path.resolve(opts.barePath, "objects")]);
+        const real = await fs.realpath(path.join(opts.barePath, "objects")).catch(() => undefined);
+        if (real) allowed.add(real);
+        return allowed.has(path.resolve(path.dirname(info), line));
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    };
+    const bareEnv = { ...gitEnv(), ...PROOF_READ_ENV };
+    // Bare-side read on the original-object view (no replace refs, grafts, commit-graph or multi-pack-index).
+    const bareRead = async (args: string[], maxBuffer = 1 << 20, input?: string): Promise<string> => {
+      const result = await this.execScoped("git", withDir(opts.barePath, [
+        "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "--no-replace-objects", ...args,
+      ]), { env: bareEnv, timeout: left(), maxBuffer, ...(input === undefined ? {} : { input }) });
+      return result.stdout;
+    };
+
+    let privateIndex: string | undefined;
+    // Cleanup state. One allowance (see TerminalSnapshotOptions.cleanupBound) serves the staging-ref delete and the
+    // private-index removal; it starts at the first cleanup step, so a capture that needs none never opens one.
+    let allowance: { deadline: number; signal: AbortSignal } | undefined;
+    const cleanupAllowance = (): { deadline: number; signal: AbortSignal } => {
+      if (allowance) return allowance;
+      const boundary = this.boundaryProcesses.getStore();
+      const bound = opts.cleanupBound;
+      const signals = [bound?.signal, boundary?.signal].filter((sig): sig is AbortSignal => sig !== undefined);
+      // A non-finite caller deadline fails closed (already lapsed). Neither opts.signal nor the capture's own
+      // deadline applies: both have usually lapsed by the time cleanup runs.
+      const deadline = Math.min(Date.now() + (opts.caps?.cleanupMs ?? TERMINAL_CAPTURE_CLEANUP_MS),
+        bound?.deadlineAt === undefined ? Infinity : (Number.isFinite(bound.deadlineAt) ? bound.deadlineAt : 0),
+        boundary?.softDeadlineAt ?? Infinity);
+      allowance = { deadline, signal: signals.length ? AbortSignal.any(signals) : new AbortController().signal };
+      return allowance;
+    };
+    const underCleanup = <T>(action: () => Promise<T>): Promise<T> => {
+      const a = cleanupAllowance();
+      return this.withReportProofBudget({ signal: a.signal, deadline: a.deadline }, action);
+    };
+    let stagingRemnant: TerminalSnapshotRemnant | undefined;
+    let stagingUnsafe: unknown;
+    let indexRemnant: string | undefined;
+    let indexUnsafe: unknown;
+    const attempt = async (): Promise<TerminalSnapshotResult> => {
+      try {
+        // Clone shape and configuration that would redirect or extend the staging.
+        const dotGit = await fs.lstat(path.join(clonePath, ".git")).catch(() => undefined);
+        if (!dotGit?.isDirectory()) return refused("clone_shape");
+        // A commondir file redirects every object and ref read to another store.
+        if (await fs.lstat(path.join(clonePath, ".git", "commondir")).then(() => true, () => false)) return refused("clone_shape");
+        // A per-worktree config file (core.worktree, sparse and index keys) is read by git but not by `config --local`.
+        if (await fs.lstat(path.join(clonePath, ".git", "config.worktree")).then(() => true, () => false)) return refused("config_refused");
+        if (!(await alternatesClean())) return refused("alternates_present");
+        // `.git/info/attributes` is read whatever --attr-source says, so any entry there (or any type of node) could
+        // select a filter driver: refuse it outright.
+        if (await fs.lstat(path.join(clonePath, ".git", "info", "attributes")).then(() => true, (err: NodeJS.ErrnoException) => err.code !== "ENOENT")) return refused("config_refused");
+        for (const row of rows(await git(["config", "--local", "--null", "--list"]), 100_000, "config_cap")) {
+          // A valueless boolean key (`key\0` with no newline) is the whole row, never "".
+          const nl = row.indexOf("\n");
+          const key = (nl < 0 ? row : row.slice(0, nl)).toLowerCase();
+          if (key === "core.worktree" || key === "extensions.worktreeconfig" || key.startsWith("include.") || key.startsWith("includeif.") ||
+              key.startsWith("filter.") || key === "core.sparsecheckout" || key === "core.splitindex" || key === "index.sparse" ||
+              (key === "core.bare" && row.slice(key.length + 1) !== "false")) return refused("config_refused");
+        }
+        if ((await git(["rev-parse", "--shared-index-path"])).trim() !== "") return refused("config_refused");
+        const before = await invariants();
+        const head = before.head;
+        const headTree = (await git(["rev-parse", "--verify", `${head}^{tree}`])).trim();
+
+        // An assume-unchanged or skip-worktree entry hides edits from status: refuse (same rule as worktreeCleanHardened).
+        for (const entry of (await git(["ls-files", "-v", "-z"], { overflow: "entry_cap", strictStderr: true })).split("\0")) {
+          if (entry.length > 0 && !/^[HMRCK?U] /.test(entry)) return refused("index_flags");
+        }
+
+        // 1. Enumeration before any staging.
+        const status = rows(await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"],
+          { overflow: "entry_cap", strictStderr: true }), opts.caps?.maxEntries ?? WIP_CAPTURE_MAX_ENTRIES, "entry_cap");
+        type Entry = { kind: "file" | "exec" | "symlink" | "absent"; size: number; untracked: boolean };
+        const entries = new Map<string, Entry>();
+        let totalBytes = 0;
+        for (const row of status) {
+          const m = /^(.)(.) ([\s\S]+)$/.exec(row);
+          if (!m) return refused("unparseable");
+          const [, x, y, rel] = m as unknown as [string, string, string, string];
+          if (x === "U" || y === "U" || (x === "A" && y === "A") || (x === "D" && y === "D") || "RC!".includes(x) || "RC!".includes(y)) return refused("unsupported_status");
+          if (!wipPathValid(rel) || rel.endsWith("/") || entries.has(rel)) return refused("unsafe_path");
+          if (rel === ".uzi/scratch" || rel.startsWith(".uzi/scratch/")) return refused("scratch_not_ignored");
+          let st: Stats | undefined;
+          try { st = await fs.lstat(path.join(clonePath, rel)); }
+          catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") return refused("unsized"); }
+          if (entries.size % 1024 === 0) left();
+          if (!st) {
+            if (x !== "D" && y !== "D") return refused("vanished");
+            entries.set(rel, { kind: "absent", size: 0, untracked: false });
+            continue;
+          }
+          if (x === "?" && y === "?" && st.isDirectory()) return refused("nested_repository");
+          let kind: Entry["kind"];
+          if (st.isSymbolicLink()) kind = "symlink";
+          else if (st.isFile()) kind = (st.mode & 0o100) !== 0 ? "exec" : "file";
+          else return refused("unsafe_type");
+          if (WIP_CORE_FILE_RE.test(path.posix.basename(rel))) return refused("core_file");
+          if (kind !== "symlink" && st.size > WIP_CAPTURE_MAX_FILE_BYTES) return refused("oversized");
+          if (terminalCredentialPath(rel, opts.workerTokenFile, clonePath)) return refused("credential_path");
+          totalBytes += st.size;
+          if (totalBytes > (opts.caps?.maxTotalBytes ?? CHECKPOINT_SCAN_MAX_TOTAL_BYTES)) return refused("total_bytes");
+          entries.set(rel, { kind, size: st.size, untracked: x === "?" && y === "?" });
+        }
+        if (entries.size > 0) {
+          const attrs = (await git(["check-attr", "-z", "--stdin", "filter"], { input: [...entries.keys()].join("\0") + "\0", strictStderr: true })).split("\0");
+          if (attrs[attrs.length - 1] === "") attrs.pop();
+          if (attrs.length !== entries.size * 3) return refused("attr_unreadable");
+          for (let i = 0; i < attrs.length; i += 3) {
+            if (!entries.has(attrs[i]!) || attrs[i + 1] !== "filter") return refused("attr_unreadable");
+            // Under the pins (empty attribute tree, `.git/info/attributes` refused above, `filter.*` config refused) this is
+          // reachable only through a `.git/info/attributes` created after that earlier lstat (a TOCTOU window) or a future
+          // pin regression: kept as a fail-closed backstop, not as the primary control.
+          if (attrs[i + 2] !== "unspecified" && attrs[i + 2] !== "unset") return refused("filter_attribute");
+          }
+        }
+
+        // 2. Ignored extents: counted with their own caps, never captured.
+        const ignoredPaths = rows(await git(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], { overflow: "ignored_cap", strictStderr: true }),
+          TERMINAL_IGNORED_MAX_ENTRIES, "ignored_cap");
+        let ignoredBytes = 0;
+        for (let i = 0; i < ignoredPaths.length; i++) {
+          if (i % 1024 === 0) left();
+          const st = await fs.lstat(path.join(clonePath, ignoredPaths[i]!)).catch(() => undefined);
+          if (st?.isFile()) ignoredBytes += st.size;
+        }
+        const ignored = { files: ignoredPaths.length, bytes: ignoredBytes };
+
+        // 3. Index-independent preflight. The agent-writable real index (stat cache and entry oids) can hide an edit from
+        // the enumeration above, and `add -A` on it would write the hidden content into the object store before any
+        // check could refuse it. So a private index is built from HEAD (read-tree writes no object), `status` runs on it
+        // with the same pins (no attribute, filter, or autocrlf/eol conversion applies: attributes are pinned to the
+        // empty tree, autocrlf/safecrlf/eol are pinned off, and filter config and info/attributes were refused above),
+        // and its changed-path set must equal the real enumeration's before anything is staged. A clean verdict is an
+        // empty set on both, reached with no `add` and no `write-tree`. No ref or real-index write.
+        privateIndex = path.join(runnerTmpdir() || os.tmpdir(), `uzi-term-idx-${randomUUID()}`);
+        const indexEnv = { GIT_INDEX_FILE: privateIndex };
+        await git(["read-tree", head], { env: indexEnv, strictStderr: true });
+        const privateStatus = rows(await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"],
+          { env: indexEnv, overflow: "entry_cap", strictStderr: true }), opts.caps?.maxEntries ?? WIP_CAPTURE_MAX_ENTRIES, "entry_cap");
+        const privatePaths = new Set<string>();
+        for (const row of privateStatus) {
+          const m = /^(.)(.) ([\s\S]+)$/.exec(row);
+          if (!m) return refused("unparseable");
+          privatePaths.add(m[3]!);
+        }
+        if (privatePaths.size !== entries.size || ![...privatePaths].every((rel) => entries.has(rel))) return refused("index_mismatch");
+        if (entries.size === 0) {
+          if (!sameInvariants(before, await invariants())) return refused("invariant_changed");
+          return { kind: "clean", root: head, tree: headTree, ignored };
+        }
+
+        // 4. Private-index staging (the preflight's index, still exactly HEAD's tree). Residual: a file can still change
+        // between its lstat above, the preflight status and this `add`; the staged validation and the tree-diff backstop
+        // below bound the set, modes and sizes, and the secret scan over the published range is the content control.
+        await opts.seam?.beforeStaging?.();
+        left();
+        await git(["add", "-A"], { env: indexEnv, strictStderr: true });
+
+        // 5. Staged validation against the enumeration, then the commit.
+        const rawStaged = await git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", head], { env: indexEnv, strictStderr: true });
+        const staged = terminalParseRaw(rawStaged);
+        if (!staged || staged.length > WIP_CAPTURE_MAX_ENTRIES) return refused("staged_unparseable");
+        const stagedPaths = new Set<string>();
+        for (const row of staged) {
+          const info = entries.get(row.path);
+          if (!info || stagedPaths.has(row.path)) return refused("staged_set_mismatch");
+          stagedPaths.add(row.path);
+          if (row.status === "D") { if (row.mode !== "000000" || info.kind !== "absent") return refused("staged_set_mismatch"); continue; }
+          const expectedMode = info.kind === "file" ? "100644" : info.kind === "exec" ? "100755" : info.kind === "symlink" ? "120000" : "";
+          if (row.mode !== "100644" && row.mode !== "100755" && row.mode !== "120000") return refused("staged_mode");
+          if (row.mode !== expectedMode) return refused("staged_mode");
+        }
+        // Backstop: every enumerated entry (tracked, untracked or deleted) must stage to a change, so a conversion that
+        // makes a status-visible edit stage to HEAD's bytes fails closed instead of capturing HEAD's content.
+        for (const rel of entries.keys()) if (!stagedPaths.has(rel)) return refused("staged_set_mismatch");
+        const live = staged.filter((r) => r.status !== "D");
+        const sizes = await this.wipBlobSizes(clonePath, live.map((r) => r.oid), left()).catch((err: unknown) => {
+          if (isUnsafeCleanup(err)) throw err;
+          return fail("staged_unsized");
+        });
+        let stagedTotal = 0;
+        for (const row of live) {
+          const size = sizes.get(row.oid)!;
+          if (size > WIP_CAPTURE_MAX_FILE_BYTES) return refused("staged_oversized");
+          if (size !== entries.get(row.path)!.size) return refused("staged_size_changed");
+          stagedTotal += size;
+        }
+        if (stagedTotal > CHECKPOINT_SCAN_MAX_TOTAL_BYTES) return refused("staged_total_bytes");
+        if (staged.length === 0) return refused("staged_empty");
+        if (opts.reprove && !(await opts.reprove())) return refused("reprove_failed");
+
+        const tree = (await git(["write-tree"], { env: indexEnv })).trim();
+        if (!SHA40_RE.test(tree)) return refused("tree_unreadable");
+        if (tree === headTree) return refused("staged_empty");
+        const when = "2000-01-01T00:00:00Z";
+        const subject = `uzi terminal snapshot ${opts.runId} g${opts.generation}`;
+        const commit = (await git(["commit-tree", tree, "-p", head, "-m", subject], { env: {
+          GIT_AUTHOR_NAME: AGENT_GIT_IDENTITY.name, GIT_AUTHOR_EMAIL: AGENT_GIT_IDENTITY.email,
+          GIT_COMMITTER_NAME: AGENT_GIT_IDENTITY.name, GIT_COMMITTER_EMAIL: AGENT_GIT_IDENTITY.email,
+          GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when,
+        } })).trim();
+        if (!SHA40_RE.test(commit)) return refused("commit_unreadable");
+        const identity = `${AGENT_GIT_IDENTITY.name} <${AGENT_GIT_IDENTITY.email}> 946684800 +0000`;
+        if (await git(["cat-file", "-p", commit]) !== `tree ${tree}\nparent ${head}\nauthor ${identity}\ncommitter ${identity}\n\n${subject}\n`)
+          return refused("commit_mismatch");
+        // Backstop: the commit's own tree-diff against HEAD is exactly the validated staged diff.
+        if (await git(["diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", head, commit]) !== rawStaged)
+          return refused("backstop_mismatch");
+        if (opts.reprove && !(await opts.reprove())) return refused("reprove_failed");
+        if (!sameInvariants(before, await invariants())) return refused("invariant_changed");
+
+        // The parent must already be reachable in the bare from the fetched-back agent branch (no fetch yet).
+        const branchMatch = /^refs\/heads\/(.+)$/.exec(before.symbolic);
+        if (!branchMatch) return refused("parent_not_in_bare");
+        const runnerRef = `refs/uzi-runner/${branchMatch[1]}`;
+        try {
+          await bareRead(["cat-file", "-e", `${head}^{commit}`]);
+          await bareRead(["merge-base", "--is-ancestor", head, runnerRef]);
+        } catch (err) {
+          if (err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || isCheckpointBoundaryFailure(err)) throw err;
+          if (err instanceof TerminalSnapshotRefusal) throw err;
+          return refused("parent_not_in_bare");
+        }
+        const newBlobs = new Set(live.map((r) => r.oid));
+        const maxTrees = wipDirectoryCount(staged.map((r) => r.path));
+
+        // 6. Record-first transfer. From the clone ref's creation on, a failure leaves refs as they are.
+        try { await opts.onPhase?.("capturing", { cloneRef, bareRef, commit }); }
+        catch (err) { if (isUnsafeCleanup(err)) throw err; return refused("phase_callback_failed"); }
+        left();
+        try { await git(["update-ref", cloneRef, commit, ""]); }
+        catch (err) {
+          if (err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || isUnsafeCleanup(err)) throw err;
+          // A retry of the same capture finds its own deterministic commit already pinned.
+          const current = (await git(["for-each-ref", "--format=%(objectname)", cloneRef]).catch((readErr: unknown) => {
+            if (isUnsafeCleanup(readErr)) throw readErr;
+            return "";
+          })).trim();
+          if (current !== commit) return refused("clone_ref_exists");
+        }
+        await opts.seam?.afterCloneRef?.();
+        // The lock wait and every bare child git call run under the capture's own budget: an abort or the deadline
+        // forfeits a queued wait without running, and clamps, kills and awaits a running child.
+        transferBudgeted = true;
+        await this.withReportProofBudget({ signal: opts.signal ?? new AbortController().signal, deadline: deadlineAt }, () => {
+          const locked = this.withLock(opts.barePath, async () => {
+          const present = (await this.runGit(opts.barePath, ["for-each-ref", "--format=%(objectname)", bareRef])).trim();
+          if (present !== "" && present !== commit) fail("bare_ref_conflict");
+          if (!(await alternatesClean())) fail("alternates_present");
+          left();
+          // Fetch into a unique staging ref (ours by uuid), validate it, and only then create the final ref by CAS,
+          // so a clone ref swapped after validation never lands an unvalidated commit in the final ref.
+          const stage = `refs/uzi-incoming/${randomUUID()}`;
+          let transferFailure: { error: unknown } | undefined;
+          try {
+            await opts.seam?.beforeFetch?.();
+            left();
+            await this.runGit(opts.barePath, [
+              "-c", "protocol.file.allow=user", "fetch", "--refmap=", "--no-tags", "--no-write-fetch-head",
+              `--negotiation-tip=${runnerRef}`, `file://${clonePath}`, `${cloneRef}:${stage}`,
+            ]);
+            await opts.seam?.inTransfer?.();
+            const landed = (await this.runGit(opts.barePath, ["for-each-ref", "--format=%(objectname)", stage])).trim();
+            if (landed !== commit) fail("bare_transfer_mismatch");
+            if ((await this.runGit(opts.barePath, ["--no-replace-objects", "cat-file", "-t", commit])).trim() !== "commit") fail("bare_transfer_mismatch");
+            if (!(await alternatesClean())) fail("alternates_present");
+            // Everything the snapshot reaches beyond the fetched-back branch: the commit, trees (at most one
+            // per touched directory) and blobs of the validated staged diff; any other object refuses.
+            const cap = 1 + newBlobs.size + maxTrees;
+            let listed: string;
+            try {
+              listed = await bareRead(["rev-list", "--objects", "--no-object-names", commit, "--not", runnerRef], (cap + 1) * 41 + 4096);
+            } catch (err) {
+              if (err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || isCheckpointBoundaryFailure(err)) throw err;
+              return fail(isBoundOverflow(err) ? "foreign_object" : "object_verify_failed");
+            }
+            const oids = listed.split("\n").filter((l) => l !== "");
+            if (oids.length > cap || oids.some((o) => !SHA40_RE.test(o))) fail("foreign_object");
+            const kinds = (await bareRead(["cat-file", "--batch-check=%(objecttype) %(objectname)"], 1 << 20, oids.join("\n") + "\n"))
+              .split("\n").filter((l) => l !== "");
+            if (kinds.length !== oids.length) fail("foreign_object");
+            let commits = 0, trees = 0;
+            for (const line of kinds) {
+              const [type, oid] = line.split(" ") as [string, string];
+              if (type === "commit" && oid === commit) commits++;
+              else if (type === "tree") trees++;
+              else if (type !== "blob" || !newBlobs.has(oid)) fail("foreign_object");
+            }
+            if (commits !== 1 || trees > maxTrees) fail("foreign_object");
+            left();
+            if (present !== commit) await this.runGit(opts.barePath, ["update-ref", bareRef, commit, ""]);
+            if ((await this.runGit(opts.barePath, ["for-each-ref", "--format=%(objectname)", bareRef])).trim() !== commit) fail("bare_transfer_mismatch");
+          } catch (transferError) {
+            transferFailure = { error: transferError };
+          }
+          // Only the staging ref is dropped, never the final ref. Cleanup runs outside the capture's budget (still under
+          // the lock) on its own bounded allowance, so an expired capture budget neither leaves our staging ref behind
+          // nor lets the cleanup run unbounded. A ref that is not confirmed gone is reported (stagingRemnant); nothing
+          // is retried after this call returns.
+          const unknown: TerminalSnapshotRemnant = { ref: stage, expectedOid: commit, state: "unknown" };
+          await this.reportProofs.exit(() => underCleanup(async () => {
+            const allowanceNow = cleanupAllowance();
+            const readStage = async (): Promise<string> => (await this.runGit(opts.barePath, ["for-each-ref", "--format=%(objectname)", stage])).trim();
+            // A failed or cancelled step leaves the ref unconfirmed; an unsafe-cleanup error also stops further launches.
+            const unconfirmed = (err: unknown): void => {
+              stagingRemnant = unknown;
+              if (isUnsafeCleanup(err)) stagingUnsafe ??= err;
+              else this.log.warn("terminal snapshot staging ref cleanup failed", { error: gitErrorMessage(err) });
+            };
+            let present: string;
+            try { present = await readStage(); } catch (err) { unconfirmed(err); return; }
+            if (present === "") return;
+            try { await opts.seam?.afterStagingRead?.(); } catch (err) { unconfirmed(err); return; }
+            // Confirmed present but the allowance is spent: no delete is launched, the ref is known to be retained.
+            if (allowanceNow.signal.aborted || Date.now() >= allowanceNow.deadline) {
+              // Only a ref still at our commit is known retained; a different oid is reported with both.
+              stagingRemnant = present === commit
+                ? { ref: stage, oid: present, state: "retained" }
+                : { ref: stage, oid: present, expectedOid: commit, state: "unknown" };
+              return;
+            }
+            try { await this.runGit(opts.barePath, ["update-ref", "-d", stage, present]); }
+            catch (err) {
+              if (isUnsafeCleanup(err)) { unconfirmed(err); return; }
+              this.log.warn("terminal snapshot staging ref cleanup failed", { error: gitErrorMessage(err) });
+            }
+            // A delete was launched: only a confirming read showing the ref gone clears it.
+            try { if (await readStage() !== "") stagingRemnant = unknown; } catch (err) { unconfirmed(err); }
+          }));
+          // Unsafe cleanup outranks the transfer's own failure.
+          if (stagingUnsafe !== undefined) throw stagingUnsafe;
+          if (transferFailure) throw transferFailure.error;
+          });
+          opts.seam?.lockQueued?.();
+          return locked;
+        });
+        await git(["update-ref", "-d", cloneRef, commit]);
+        if (!sameInvariants(before, await invariants())) return refused("invariant_changed");
+        try { await opts.onPhase?.("captured", { cloneRef, bareRef, commit }); }
+        catch (err) { if (isUnsafeCleanup(err)) throw err; return refused("phase_callback_failed"); }
+        return { kind: "captured", root: commit, parent: head, tree, ignored };
+      } catch (err) {
+        if (err instanceof TerminalSnapshotRefusal) return refused(err.reason);
+        // An unsafe cleanup is never a refusal, whatever the capture's own budget did.
+        if (isUnsafeCleanup(err)) throw err;
+        // A lapse of this capture's own budget alone is a refusal; the outer boundary's abort is rethrown below.
+        if (transferBudgeted && !this.boundaryProcesses.getStore()?.signal.aborted && (opts.signal?.aborted || Date.now() >= deadlineAt)) {
+          return refused(opts.signal?.aborted ? "aborted" : "deadline");
+        }
+        if (err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || isCheckpointBoundaryFailure(err)) throw err;
+        this.log.warn("terminal snapshot failed (refused)", { cwd: clonePath, error: gitErrorMessage(err) });
+        return refused("error");
+      }
+    };
+    let outcome: TerminalSnapshotResult | undefined;
+    let thrown: { error: unknown } | undefined;
+    try { outcome = await attempt(); } catch (error) { thrown = { error }; }
+    if (privateIndex) {
+      // The private index (and any lock a killed git left) is runner-owned: remove it as the runner, on the cleanup
+      // allowance shared with the staging-ref delete. A removal that did not run or is unconfirmed is reported.
+      const index = privateIndex;
+      await underCleanup(async () => {
+        for (const leftover of [index, `${index}.lock`]) {
+          const isLock = leftover !== index;
+          try {
+            if (opts.seam?.indexCleanupError !== undefined) throw opts.seam.indexCleanupError;
+            if (isLock && opts.seam?.indexLockCleanupError !== undefined) throw opts.seam.indexLockCleanupError;
+            const remaining = cleanupAllowance().deadline - Date.now();
+            if (remaining <= 0) throw new Error("cleanup allowance exhausted");
+            await runnerNode(`try{require("fs").rmSync(process.argv[1],{force:true})}catch{process.exitCode=1}`, leftover,
+              Math.max(1, Math.min(15_000, Math.floor(remaining))));
+          } catch (cleanup) {
+            // The index itself is the remnant; a lock-only failure is logged, not reported.
+            if (!isLock) indexRemnant = index;
+            if (isUnsafeCleanup(cleanup)) indexUnsafe ??= cleanup;
+            else this.log.warn("terminal snapshot private index cleanup failed", { error: gitErrorMessage(cleanup) });
+          }
+        }
+      });
+    }
+    // Unsafe cleanup outranks every other outcome, but only after every cleanup step above ran.
+    if (thrown && isUnsafeCleanup(thrown.error)) throw thrown.error;
+    if (indexUnsafe !== undefined) throw indexUnsafe;
+    if (thrown) throw thrown.error;
+    const remnant: TerminalSnapshotRemnant = { ...stagingRemnant, ...(indexRemnant === undefined ? {} : { index: indexRemnant }) };
+    return Object.keys(remnant).length === 0 ? outcome! : { ...outcome!, remnant };
+  }
+
+  /**
+   * Chain `extraRoots` under `base` as two-parent "ours" merges built bare-side: every link carries
+   * base's tree, takes the previous link as first parent and one extra root as second parent, with a
+   * deterministic identity. Refuses when a root is missing from the bare, when `existingMerges` plus
+   * the roots exceed the checkpoint merge budget (32) or the roots exceed 63. No extra roots returns
+   * `base` with no write. Otherwise the result is pinned at `refs/uzi-terminal-local/<runId>/g<gen>`
+   * by compare-and-swap: created when absent, or moved from `base` (the captured snapshot commit).
+   */
+  async buildTerminalAggregate(barePath: string, input: {
+    base: string; extraRoots: string[]; runId: string; generation: number; existingMerges?: number;
+    /** Absolute `Date.now()` deadline and abort signal: child timeouts are clamped and killed, a queued lock wait forfeits
+     *  without running, and a lapse between links or before the pin refuses with `deadline` (a lapse while the pin runs can still leave the ref moved; that result is kept, never adopted). */
+    budget?: { signal: AbortSignal; deadline: number };
+    /** Test-only: runs after each link commit (still under the lock), before the next budget check. */
+    seam?: { afterLink?: (i: number) => Promise<void> };
+  }): Promise<{ tip: string } | { refused: string }> {
+    const budget = input.budget;
+    const existing = input.existingMerges ?? 0;
+    if (!SHA40_RE.test(input.base) || !Array.isArray(input.extraRoots) || !input.extraRoots.every((r) => SHA40_RE.test(r)) ||
+        !TERMINAL_RUN_ID_RE.test(input.runId) || !Number.isSafeInteger(input.generation) || input.generation < 1 ||
+        !Number.isSafeInteger(existing) || existing < 0) return { refused: "invalid_input" };
+    const roots = [...new Set(input.extraRoots)].filter((r) => r !== input.base);
+    if (roots.length === 0) return { tip: input.base };
+    if (roots.length > TERMINAL_AGGREGATE_MAX_ROOTS || existing + roots.length > TERMINAL_AGGREGATE_MAX_MERGES) return { refused: "merge_budget" };
+    const ref = `refs/uzi-terminal-local/${input.runId}/g${input.generation}`;
+    const body = (): Promise<{ tip: string } | { refused: string }> => this.withLock(barePath, async () => {
+        const kind = async (sha: string): Promise<string> => {
+          const out = (await this.runGit(barePath, ["--no-replace-objects", "cat-file", "-t", sha]).catch((err: unknown) => {
+            if (isUnsafeCleanup(err)) throw err;
+            return "";
+          })).trim();
+          // A budget abort or lapse that the catch swallowed must surface, not read as a missing root.
+          if (out === "" && budget) this.checkReportProof();
+          return out;
+        };
+        for (const sha of [input.base, ...roots]) if (await kind(sha) !== "commit") return { refused: "root_missing" };
+        const tree = (await this.runGit(barePath, ["--no-replace-objects", "rev-parse", `${input.base}^{tree}`])).trim();
+        if (!SHA40_RE.test(tree)) return { refused: "tree_unreadable" };
+        let tip = input.base;
+        for (let i = 0; i < roots.length; i++) {
+          if (budget) this.checkReportProof();
+          tip = (await this.runSynthesisGit(barePath, [
+            "--no-replace-objects", "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", tip, "-p", roots[i]!,
+            "-m", `uzi terminal aggregate ${input.runId} g${input.generation} link ${i}`,
+          ], {
+            GIT_AUTHOR_NAME: AGENT_GIT_IDENTITY.name, GIT_AUTHOR_EMAIL: AGENT_GIT_IDENTITY.email,
+            GIT_COMMITTER_NAME: AGENT_GIT_IDENTITY.name, GIT_COMMITTER_EMAIL: AGENT_GIT_IDENTITY.email,
+            GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+          })).trim();
+          if (!SHA40_RE.test(tip)) return { refused: "commit_unreadable" };
+          await input.seam?.afterLink?.(i);
+          if (budget) this.checkReportProof();
+        }
+        if (budget) this.checkReportProof();
+        const current = (await this.runGit(barePath, ["for-each-ref", "--format=%(objectname)", ref])).trim();
+        if (current === tip) return { tip };
+        if (current !== "" && current !== input.base) return { refused: "ref_conflict" };
+        await this.runGit(barePath, ["update-ref", ref, tip, current === "" ? "" : current]);
+        if ((await this.runGit(barePath, ["for-each-ref", "--format=%(objectname)", ref])).trim() !== tip) return { refused: "pin_mismatch" };
+        return { tip };
+    });
+    try {
+      return budget ? await this.withReportProofBudget(budget, body) : await body();
+    } catch (err) {
+      // An unsafe cleanup is never a refusal, whatever the budget did.
+      if (isUnsafeCleanup(err)) throw err;
+      // The outer boundary's own abort is rethrown below; a lapse of this call's budget alone is a refusal.
+      if (budget && !this.boundaryProcesses.getStore()?.signal.aborted && (budget.signal.aborted || Date.now() >= budget.deadline)) {
+        return { refused: "deadline" };
+      }
+      if (err instanceof GitBoundaryAbortError || err instanceof CheckpointSoftDeadlineError || isCheckpointBoundaryFailure(err)) throw err;
+      this.log.warn("terminal aggregate failed (refused)", { barePath, error: gitErrorMessage(err) });
+      return { refused: "error" };
+    }
+  }
+
+  /** sha256 hex over the sorted unique OIDs `rev-list --objects <tip> ^<exclude> ^<each scan floor>` reaches, on the
+   *  proof-read view (no replace refs, grafts, commit-graph or multi-pack-index). Null past the checkpoint scan
+   *  object cap, the deadline, or on any failure. */
+  async terminalScanDigest(barePath: string, range: CheckpointRange, opts: { deadlineMs: number }): Promise<string | null> {
+    const revs = this.terminalRangeRevs(range);
+    if (!revs || !Number.isFinite(opts?.deadlineMs) || opts.deadlineMs <= 0) return null;
+    try {
+      const out = await this.execScoped("git", withDir(barePath, [
+        "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false",
+        "rev-list", "--objects", "--no-object-names", ...revs,
+      ]), { env: { ...gitEnv(), ...PROOF_READ_ENV, GIT_SHALLOW_FILE: "/dev/null" }, timeout: Math.max(1, Math.floor(opts.deadlineMs)),
+        maxBuffer: (CHECKPOINT_SCAN_MAX_OBJECTS + 1) * 41 + 4096 });
+      const oids = new Set<string>();
+      for (const line of out.stdout.split("\n")) {
+        if (line === "") continue;
+        if (!SHA40_RE.test(line)) return null;
+        oids.add(line);
+        if (oids.size > CHECKPOINT_SCAN_MAX_OBJECTS) return null;
+      }
+      return createHash("sha256").update([...oids].sort().join("\n")).digest("hex");
+    } catch (err) {
+      if (err instanceof GitBoundaryAbortError || isCheckpointBoundaryFailure(err)) throw err;
+      return null;
+    }
+  }
+
+  /** sha256 hex over the sorted OIDs a pack carries, read in a fresh scratch directory outside any repository
+   *  (`index-pack <file>` then `show-index`). Touches no repo; null on any failure or the deadline. */
+  async terminalTransportDigest(pack: Buffer, opts: { deadlineMs: number }): Promise<string | null> {
+    if (!Buffer.isBuffer(pack) || !Number.isFinite(opts?.deadlineMs) || opts.deadlineMs <= 0) return null;
+    const deadlineAt = Date.now() + opts.deadlineMs;
+    let dir: string | undefined;
+    try {
+      const parent = process.env.TMPDIR || os.tmpdir();
+      dir = await fs.mkdtemp(path.join(parent, "uzi-term-pack-"));
+      const env = { ...gitEnv(), GIT_CEILING_DIRECTORIES: parent };
+      const packFile = path.join(dir, "in.pack"), idxFile = path.join(dir, "in.idx");
+      await fs.writeFile(packFile, pack, { mode: 0o600 });
+      const remaining = (): number => Math.max(1, deadlineAt - Date.now());
+      await this.execScoped("git", ["index-pack", "-o", idxFile, packFile], { env, cwd: dir, timeout: remaining(), maxBuffer: 1 << 20 });
+      const idx = await fs.readFile(idxFile);
+      const shown = await this.execScoped("git", ["show-index"], {
+        env, cwd: dir, timeout: remaining(), maxBuffer: (CHECKPOINT_SCAN_MAX_OBJECTS * 4 + 1) * 90, input: idx,
+      });
+      const oids: string[] = [];
+      for (const line of shown.stdout.split("\n")) {
+        if (line === "") continue;
+        const m = /^\d+ ([0-9a-f]{40})(?: |$)/.exec(line);
+        if (!m) return null;
+        oids.push(m[1]!);
+      }
+      if (oids.length === 0) return null;
+      return createHash("sha256").update([...new Set(oids)].sort().join("\n")).digest("hex");
+    } catch (err) {
+      if (err instanceof GitBoundaryAbortError || isCheckpointBoundaryFailure(err)) throw err;
+      return null;
+    } finally {
+      if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /** For every commit of `<tip> ^<exclude> ^<scan floors>` (merges included, at most 1000), the paths that differ
+   *  between `targetSha` and that commit (`diff --no-renames --name-only`), so an intermediate commit a later one
+   *  reverts is still reported. Null on any failure, the deadline, more commits than the cap, or more retained
+   *  path bytes (16 MiB) or paths (100k) in total than the budget. With `flag`, the first commit whose paths it
+   *  accepts ends the walk and is returned alone. `caps` is test-only. */
+  async changedCiPathsPerCommit(barePath: string, range: CheckpointRange, targetSha: string,
+    opts: { deadlineMs: number; flag?: (paths: string[]) => boolean; caps?: { totalBytes?: number; totalPaths?: number } },
+  ): Promise<Array<{ commit: string; paths: string[] }> | null> {
+    const revs = this.terminalRangeRevs(range);
+    if (!revs || !SHA40_RE.test(targetSha) || !Number.isFinite(opts?.deadlineMs) || opts.deadlineMs <= 0) return null;
+    const deadlineAt = Date.now() + opts.deadlineMs;
+    const remaining = (): number => deadlineAt - Date.now();
+    const env = { ...gitEnv(), ...PROOF_READ_ENV, GIT_SHALLOW_FILE: "/dev/null" };
+    const pins = ["-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false"];
+    try {
+      const listed = await this.execScoped("git", withDir(barePath, [...pins, "rev-list", ...revs]),
+        { env, timeout: Math.max(1, remaining()), maxBuffer: (TERMINAL_CI_MAX_COMMITS + 1) * 41 + 4096 });
+      const commits = listed.stdout.split("\n").filter((l) => l !== "");
+      if (commits.length > TERMINAL_CI_MAX_COMMITS || commits.some((c) => !SHA40_RE.test(c))) return null;
+      const result: Array<{ commit: string; paths: string[] }> = [];
+      const byteCap = opts.caps?.totalBytes ?? TERMINAL_CI_MAX_TOTAL_BYTES;
+      const pathCap = opts.caps?.totalPaths ?? TERMINAL_CI_MAX_TOTAL_PATHS;
+      let totalBytes = 0, totalPaths = 0;
+      for (const commit of commits) {
+        if (remaining() <= 0) return null;
+        const diff = await this.execScoped("git", withDir(barePath, [...pins, "diff", "--no-renames", "--name-only", "-z", targetSha, commit]),
+          { env, timeout: Math.max(1, remaining()), maxBuffer: 16 * 1024 * 1024 });
+        const out = diff.stdout;
+        if (out !== "" && !out.endsWith("\0")) return null;
+        const paths = out === "" ? [] : out.slice(0, -1).split("\0");
+        if (opts.flag?.(paths)) return [{ commit, paths }];
+        totalBytes += Buffer.byteLength(out, "utf8");
+        totalPaths += paths.length;
+        if (totalBytes > byteCap || totalPaths > pathCap) return null;
+        result.push({ commit, paths });
+      }
+      return result;
+    } catch (err) {
+      if (err instanceof GitBoundaryAbortError || isCheckpointBoundaryFailure(err)) throw err;
+      return null;
+    }
+  }
+
+  /** `<tip> ^<exclude> ^<floors>` for a fully valid range, else undefined. */
+  private terminalRangeRevs(range: CheckpointRange): string[] | undefined {
+    const floors = range?.scanFloorShas ?? [];
+    if (!range || !SHA40_RE.test(range.tipSha) || !SHA40_RE.test(range.excludeSha) || floors.some((f) => !SHA40_RE.test(f))) return undefined;
+    return [range.tipSha, `^${range.excludeSha}`, ...floors.map((f) => `^${f}`)];
+  }
+
+  /**
    * Issue #281 / CodeRabbit #655: the porcelain read for the no-progress detector's
    * worktree fingerprint. Identical git invocation and runner-uid rationale as
    * planChangedFiles, but returns `null` on a failed read instead of `[]`, so an
@@ -20436,11 +25613,13 @@ try {
    * could trip the detector without the tree ever having been verified. The caller
    * treats `null` as "cannot assert unchanged" (no trip).
    */
-  async worktreeStatus(cwd: string): Promise<string[] | null> {
+  async worktreeStatus(cwd: string, opts?: { timeoutMs?: number }): Promise<string[] | null> {
     try {
       // GIT_OPTIONAL_LOCKS=0: the inventory boundary reads a kept clone, and a plain status would
       // refresh (rewrite) its .git/index stat cache.
-      const out = await this.runGitAsRunner(cwd, ["status", "--porcelain"], { env: { GIT_OPTIONAL_LOCKS: "0" } });
+      const out = await this.runGitAsRunner(cwd, ["status", "--porcelain"], {
+        env: { GIT_OPTIONAL_LOCKS: "0" }, ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      });
       return out.split("\n").filter((l) => l.length > 0);
     } catch (err) {
       this.log.debug("fingerprint git status failed (→ null, cannot assert unchanged)", {
@@ -20595,7 +25774,7 @@ try {
     const endsAt = Math.min(Date.now() + INVENTORY_PROOF_TOTAL_BUDGET_MS, bounds.deadlineAt ?? Infinity);
     const call = async (args: string[], input?: Buffer) => {
       const remaining = endsAt - Date.now();
-      if (remaining <= 0) return undefined;
+      if (remaining <= 0 || bounds.stopped?.()) return undefined;
       // GIT_NO_REPLACE_OBJECTS: a replace ref must not make the proof read a different blob than the index names.
       const pins = [`--git-dir=${gitDir}`, `--work-tree=${cwd}`,
         "-c", "core.fileMode=true", "-c", "core.ignoreCase=false", "-c", "core.excludesFile=/dev/null"];
@@ -20916,14 +26095,14 @@ try {
   }
 
   /** Sizes of `oids` (blobs) from ONE `cat-file --batch-check`; a missing or non-blob object throws. */
-  private async wipBlobSizes(clonePath: string, oids: string[]): Promise<Map<string, number>> {
+  private async wipBlobSizes(clonePath: string, oids: string[], timeoutMs?: number): Promise<Map<string, number>> {
     const uniq = [...new Set(oids)];
     const sizes = new Map<string, number>();
     if (uniq.length === 0) return sizes;
     const out = await this.runGitAsRunner(
       clonePath,
       ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-      { input: `${uniq.join("\n")}\n`, env: NO_REPLACE_ENV },
+      { input: `${uniq.join("\n")}\n`, env: NO_REPLACE_ENV, ...(timeoutMs === undefined ? {} : { timeoutMs }) },
     );
     const lines = out.split("\n");
     if (lines[lines.length - 1] === "") lines.pop();
@@ -21098,12 +26277,7 @@ try {
     const baseRef = (await this.refExists(barePath, remoteBaseRef)) ? remoteBaseRef : base;
     const branchRef = `refs/remotes/origin/${branch}`;
     const out = await this.runGit(barePath, ["diff", "--no-color", "--no-ext-diff", `${baseRef}...${branchRef}`]);
-    const buf = Buffer.from(out, "utf8");
-    if (buf.byteLength <= REVIEW_DIFF_MAX_BYTES) return out;
-    const marker = `\n… diff truncated at ${REVIEW_DIFF_MAX_BYTES} bytes (${buf.byteLength} total) …\n`;
-    // Slice on a byte boundary so a giant diff cannot balloon the string we keep. A cut
-    // through a multi-byte rune yields at most one U+FFFD; harmless for review text.
-    return buf.subarray(0, REVIEW_DIFF_MAX_BYTES).toString("utf8") + marker;
+    return capReviewDiff(out);
   }
 
   /**
@@ -21295,25 +26469,21 @@ try {
    * disable it explicitly. `changedFiles` sidesteps it via `--name-only`. `--no-color` keeps
    * the text plain.
    *
-   * The result is CAPPED at REVIEW_DIFF_MAX_BYTES with a truncation marker, sliced on a byte
-   * boundary (a cut through a multi-byte rune yields at most one U+FFFD). It is secret-scrubbed
-   * by the CALLER (redactText) before it leaves the worker — this method does not scrub. Returns
-   * `null` on ANY failure (try/catch), so the caller can still report the failed outcome without
-   * a patch rather than turning a diff-computation error into a second failure.
+   * The result is NOT capped: the caller secret-scrubs it (redactText) and then caps it
+   * ({@link capReviewDiff}) before it leaves the worker.
+   * This method does not scrub. Returns `null` on ANY failure (try/catch), so the caller can still
+   * report the failed outcome without a patch rather than turning a diff-computation error into a
+   * second failure.
    */
   async workflowScopeDiff(barePath: string, trackingRef: string): Promise<string | null> {
     try {
       const baseRef = await this.defaultBranchRef(barePath);
-      const out = await this.runGit(barePath, [
+      return await this.runGit(barePath, [
         "diff",
         "--no-color",
         "--no-ext-diff",
         `${baseRef}...${trackingRef}`,
       ]);
-      const buf = Buffer.from(out, "utf8");
-      if (buf.byteLength <= REVIEW_DIFF_MAX_BYTES) return out;
-      const marker = `\n… diff truncated at ${REVIEW_DIFF_MAX_BYTES} bytes (${buf.byteLength} total) …\n`;
-      return buf.subarray(0, REVIEW_DIFF_MAX_BYTES).toString("utf8") + marker;
     } catch {
       return null;
     }
@@ -25384,7 +30554,10 @@ try {
     opts: { input?: Buffer; timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer; exceeded?: true }> {
     const { env, wrapped } = this.runnerGitInvocation(cwd, args, opts.env);
-    this.log.debug("git (runner uid, bytes)", { cwd, args });
+    const escapeBidi = (value: string) => value.replace(/\p{Bidi_Control}/gu,
+      char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+    const loggedArgs = args.map(escapeBidi);
+    this.log.debug("git (runner uid, bytes)", { cwd: escapeBidi(cwd), args: loggedArgs });
     try {
       const result = await this.execScoped(wrapped.command, wrapped.args, {
         env,
@@ -25402,7 +30575,9 @@ try {
         return { code: -1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exceeded: true };
       if (typeof e.code === "number" && e.code !== 0)
         return { code: e.code, stdout: Buffer.alloc(0), stderr: Buffer.isBuffer(e.stderr) ? e.stderr : Buffer.from(typeof e.stderr === "string" ? e.stderr : "") };
-      throw this.runnerGitFailure(err, args);
+      const failure = this.runnerGitFailure(err, loggedArgs);
+      failure.message = escapeBidi(failure.message);
+      throw failure;
     }
   }
 
@@ -25738,19 +30913,21 @@ try {
     }
   }
 
+  private async assertWorkerBareDirectory(dir: string, automatic?: AutomaticPreservation): Promise<void> {
+    const st = await this.automaticPreservationRead(automatic, () => this.retainedIO(() => fs.lstat(dir)));
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
+        (st.mode & 0o002) !== 0 ||
+        ((st.mode & 0o020) !== 0 && (st.gid !== process.getgid?.() ||
+          (uidSplitActive() && st.gid === RUNNER_UID)))) throw new Error("unsafe worker bare directory");
+  }
+
   /** Worker-only directories are the ownership root; runner-provided Git config is not. */
   private async assertOwedBare(barePath: string, readOptions?: BoundedReadOptions, automatic?: AutomaticPreservation): Promise<void> {
     const root = path.resolve(this.reposRoot);
     if (typeof barePath !== "string" || path.dirname(barePath) !== root || path.resolve(barePath) !== barePath) {
       throw new Error("owed candidates require a known worker bare path");
     }
-    for (const dir of [root, barePath]) {
-      const st = await this.automaticPreservationRead(automatic, () => this.retainedIO(() => fs.lstat(dir)));
-      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() ||
-          (st.mode & 0o002) !== 0 ||
-          ((st.mode & 0o020) !== 0 && (st.gid !== process.getgid?.() ||
-            (uidSplitActive() && st.gid === RUNNER_UID)))) throw new Error("unsafe worker bare directory");
-    }
+    for (const dir of [root, barePath]) await this.assertWorkerBareDirectory(dir, automatic);
     await this.assertCanonicalAlternatesAbsent(barePath, automatic);
     const args = ["rev-parse", "--is-bare-repository"];
     const read = readOptions ? await this.readBare(barePath, args, readOptions) : undefined;
@@ -26012,7 +31189,8 @@ try {
     const dir = this.owedDirectory(barePath, directoryName);
     try {
       await fs.mkdir(dir, { mode: 0o700 });
-      const parent = await fs.open(barePath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      // A nested name (info/uzi-refusals) never creates its parent: a missing info/ fails closed here.
+      const parent = await fs.open(path.dirname(dir), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
       try { await parent.sync(); } finally { await parent.close(); }
     } catch (cause) {
       if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
@@ -26083,9 +31261,16 @@ try {
   }
 
   /** Temp is exclusive/no-follow, synced before rename; rename and directory sync precede readback. */
-  private async writeOwedFile(barePath: string, name: string, value: unknown, directoryName: LocalMetadataDirectory = "uzi-owed"): Promise<void> {
+  private async writeOwedFile(barePath: string, name: string, value: unknown, directoryName: LocalMetadataDirectory = "uzi-owed",
+    runId?: string): Promise<void> {
+    if (directoryName === REFUSAL_DIRECTORY && (typeof runId !== "string" || !OWED_RUN_ID.test(runId))) {
+      throw new Error("refusal metadata writes need a valid run id");
+    }
     const dir = await this.ensureOwedDirectory(barePath, directoryName);
-    const temp = path.join(dir, `.tmp-${randomUUID()}`);
+    // issue #4481: a refusal-directory temp carries its run, so a stranded temp of one run never blocks another;
+    // the uzi-owed validator accepts only `.tmp-<uuid>`, so that directory keeps the untagged name.
+    const temp = path.join(dir, directoryName === REFUSAL_DIRECTORY
+      ? `.tmp-${runId}-${randomUUID()}` : `.tmp-${randomUUID()}`);
     const file = await fs.open(temp, fsConstants.O_WRONLY | fsConstants.O_CREAT |
       fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
     try {
@@ -26122,13 +31307,17 @@ try {
     return `context-${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}.json`;
   }
 
-  private async persistOwedContext(c: StoredOwedContext): Promise<void> {
-    const name = this.contextName(c);
-    const record = { version: 1, runId: c.runId, branch: c.branch, barePath: c.barePath,
+  private owedContextRecord(c: StoredOwedContext): Record<string, unknown> {
+    return { version: 1, runId: c.runId, branch: c.branch, barePath: c.barePath,
       generation: c.generation, kind: c.kind, defaultIdentity: c.defaultIdentity
         ? { ref: c.defaultIdentity.ref, sha: c.defaultIdentity.sha } : null,
       ...("origin" in c ? { origin: c.origin, producer: c.producer }
         : c.generation === null ? { legacy: true } : {}) };
+  }
+
+  private async persistOwedContext(c: StoredOwedContext): Promise<void> {
+    const name = this.contextName(c);
+    const record = this.owedContextRecord(c);
     const existing = await this.readOwedFile(c.barePath, name);
     if (existing !== undefined) {
       if (JSON.stringify(existing) !== JSON.stringify(record)) throw new Error("owed context identity changed");
@@ -26156,15 +31345,34 @@ try {
 
   /** Caller MUST hold the bare lock: the count-then-pin below is only atomic under it. Every
    *  pin-producing path (fetchAgentBranch, promoteTrackingUnderLock, clearConflictingAncestorTrackingRefs,
-   *  retainCurrentOwedCandidate) funnels through here. The check precedes every write, so a refusal
-   *  leaves the existing pins, metadata and refs untouched. */
-  private async pinOwedUnderLock(c: StoredOwedContext, sha: string): Promise<void> {
+   *  retainCurrentOwedCandidate) funnels through here. At the cap a NEW pin is refused with
+   *  OwedCandidateLimitError after the refusal evidence is recorded (recordRefusalUnderLock); no pin, candidate
+   *  record or context is written, and the existing pins and refs are left untouched. */
+  private async pinOwedUnderLock(c: StoredOwedContext, sha: string, refusalPath: RefusalPath): Promise<void> {
     await this.assertBareClear(c.barePath, "owed-pin");
     await this.requireOwedCommit(c.barePath, sha);
     const ref = `refs/uzi-owed/${c.runId}/${sha}`;
+    // issue #4627: a wrong-target ref refuses here, before the cap, marker, context or candidate writes.
+    const refState = await this.classifyRetentionRefUnderLock(c.barePath, ref, sha);
     const held = (await this.runGit(c.barePath, ["for-each-ref", "--format=%(refname) %(objectname)", `refs/uzi-owed/${c.runId}/`]))
       .split("\n").filter(Boolean).map((line) => line.split(" ")[0]!);
-    if (!held.includes(ref) && held.length >= this.maxOwedCandidates) throw new OwedCandidateLimitError();
+    if (!held.includes(ref) && held.length >= this.maxOwedCandidates) {
+      // issue #4481: the refusal is recorded (or deliberately not, once sealed) before it is thrown; a
+      // recording failure never changes what is thrown and claims nothing.
+      const outcome = await this.recordRefusalUnderLock(c, sha, refusalPath);
+      throw new OwedCandidateLimitError(sha, outcome.sealed, outcome.alreadyLedgered);
+    }
+    // issue #4481: the pin that fills the cap is preceded by the durable owed-path marker, so a restarted
+    // process can tell that this generation once stood at the cap even when every other record is lost. A
+    // failed write refuses the pin as a generic preservation failure, never as the cap.
+    if (!held.includes(ref) && held.length + 1 >= this.maxOwedCandidates) {
+      try { await this.ensureOwedPathMarker(c); }
+      catch (cause) {
+        const abort = this.boundaryAbortError(cause);
+        if (abort) throw abort;
+        throw new Error("owed path marker write failed", { cause });
+      }
+    }
     await this.persistOwedContext(c); // Durable discovery precedes the first pin.
     const context = this.contextName(c);
     const name = `candidate-${c.runId}-${sha}-${context.slice(8, -5)}.json`;
@@ -26172,19 +31380,594 @@ try {
     const old = await this.readOwedFile(c.barePath, name);
     if (old !== undefined && JSON.stringify(old) !== JSON.stringify(record)) throw new Error("invalid owed candidate record");
     if (old === undefined) await this.writeOwedFile(c.barePath, name, record);
-    await this.runGit(c.barePath, ["update-ref", ref, sha]);
+    if (refState === "absent") await this.createRetentionRefUnderLock(c.barePath, ref, sha);
     if (await this.checkedRefSha(c.barePath, ref) !== sha) throw new Error("owed pin readback mismatch");
+  }
+
+  // ---- issue #4481: refusal ledger, release gate, seal and cleanup -------------------------------------
+
+  private refusalGenerationClosed(c: { runId: string; generation: number | null }): boolean {
+    const closed = this.closedRefusalGenerations.get(c.runId);
+    return closed !== undefined && (c.generation ?? 0) <= closed;
+  }
+
+  /** In-process fence: after this, imports and tracking updates of `runId` at `generation` or below
+   *  refuse before any stage, pin or ref write. retainCurrentOwedCandidate is fenced by the seal of the generation
+   *  it would pin (a FINAL file), not by this fence. */
+  closeRefusalGeneration(runId: string, generation: number): void {
+    if (!refusalRun(runId) || !refusalGeneration(generation, 1)) throw new Error("invalid refusal generation");
+    this.closedRefusalGenerations.set(runId, Math.max(this.closedRefusalGenerations.get(runId) ?? 0, generation));
+  }
+
+  private noteRefusal(opts: object, cause: unknown): void {
+    if (!(cause instanceof OwedCandidateLimitError) || cause.sha === undefined) return;
+    let notes = this.refusalNotes.get(opts);
+    if (!notes) this.refusalNotes.set(opts, notes = new Map());
+    notes.set(cause.sha, { sealed: cause.sealed, alreadyLedgered: cause.alreadyLedgered });
+  }
+
+  /** Sorted names in `info/uzi-refusals`; an absent directory is empty, an unsafe or oversized one throws. */
+  private async refusalNames(barePath: string): Promise<string[]> {
+    const dir = this.owedDirectory(barePath, REFUSAL_DIRECTORY);
+    let names: string[];
+    try {
+      const st = await fs.lstat(dir);
+      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
+        throw new Error("unsafe refusal metadata directory");
+      }
+      names = await fs.readdir(dir);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw cause;
+    }
+    // Admission records are read by exact name (generations 1..G), never enumerated, so their number
+    // must not bound the listing every ordinary gate depends on.
+    names = names.filter((n) => !n.startsWith("admission-"));
+    if (names.length > 4096) throw new Error("refusal metadata entry budget");
+    return names.sort();
+  }
+
+  /** Every ref under `refs/uzi-incoming/<run>/`; a ref of any other shape is unattributable and throws. The
+   *  listing is only trusted when git says nothing on stderr, the ref backend is the files backend, and every
+   *  loose ref file under the run's directory is a plain 40-hex ref that the listing shows with the same oid
+   *  (so a broken, symbolic, symlinked or unlisted loose ref that git declined to list cannot hide evidence).
+   *  Callers map a throw to fail-closed (gate: ineligible, cleanup plan: retain). */
+  private async refusalStages(barePath: string, runId: string): Promise<RefusalStage[]> {
+    const { stdout, stderr } = await this.execScoped("git", withDir(barePath, ["for-each-ref",
+      "--format=%(refname) %(objectname)", `refs/uzi-incoming/${runId}/`]), { env: gitEnv(), timeout: GIT_TIMEOUT_MS });
+    if (String(stderr ?? "") !== "") throw new Error("refusal stage listing wrote to stderr");
+    const pattern = new RegExp(`^(refs/uzi-incoming/${runId}/(0|[1-9][0-9]*)/[A-Za-z0-9._-]+) ([0-9a-f]{40})$`);
+    const stages = stdout.split("\n").filter(Boolean).map((line) => {
+      const m = pattern.exec(line);
+      if (!m) throw new Error("unattributed refusal stage ref");
+      return { ref: m[1]!, generation: Number(m[2]), sha: m[3]! };
+    });
+    await this.assertRefusalLooseRefs(barePath, runId, new Map(stages.map((s) => [s.ref, s.sha])));
+    return stages;
+  }
+
+  /** The files-backend check and a bounded, no-follow walk of `<bare>/refs/uzi-incoming/<run>/`. */
+  private async assertRefusalLooseRefs(barePath: string, runId: string, listed: Map<string, string>): Promise<void> {
+    const config = await this.runGit(barePath, ["config", "--local", "--null", "--list"]);
+    for (const item of config.split("\0")) {
+      const nl = item.indexOf("\n");
+      // Only an explicit `files`, compared exactly, is the files backend; an empty, valueless or other value is not.
+      if ((nl < 0 ? item : item.slice(0, nl)).toLowerCase() === "extensions.refstorage" &&
+          (nl < 0 ? undefined : item.slice(nl + 1)) !== "files") throw new Error("refusal stages: non-files ref backend");
+    }
+    try {
+      await fs.lstat(path.join(barePath, "reftable"));
+      throw new Error("refusal stages: non-files ref backend");
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+    }
+    const isDirectory = async (p: string): Promise<boolean> => {
+      try {
+        const st = await fs.lstat(p);
+        if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("refusal stages: unsafe ref directory");
+        return true;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw cause;
+      }
+    };
+    const rootRef = `refs/uzi-incoming/${runId}`;
+    for (const ancestor of ["refs", "refs/uzi-incoming", rootRef]) {
+      if (!await isDirectory(path.join(barePath, ancestor))) return;
+    }
+    let entries = 0;
+    const walk = async (rel: string, depth: number): Promise<void> => {
+      if (depth > 3) throw new Error("refusal stages: loose ref tree too deep");
+      for (const name of await fs.readdir(path.join(barePath, rel))) {
+        if (++entries > 4096) throw new Error("refusal stages: loose ref entry budget");
+        const child = `${rel}/${name}`;
+        const full = path.join(barePath, child);
+        const st = await fs.lstat(full);
+        if (st.isSymbolicLink()) throw new Error("refusal stages: symlinked loose ref");
+        if (st.isDirectory()) { await walk(child, depth + 1); continue; }
+        if (!st.isFile() || st.size !== 41) throw new Error("refusal stages: unreadable loose ref");
+        const handle = await fs.open(full, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+        let text: string;
+        try {
+          const opened = await handle.stat();
+          if (!opened.isFile() || opened.size !== 41) throw new Error("refusal stages: unreadable loose ref");
+          text = (await handle.readFile()).toString("latin1");
+        } finally { await handle.close(); }
+        if (!/^[0-9a-f]{40}\n$/.test(text)) throw new Error("refusal stages: malformed loose ref");
+        if (listed.get(child) !== text.slice(0, 40)) throw new Error("refusal stages: loose ref differs from the listing");
+      }
+    };
+    await walk(rootRef, 0);
+  }
+
+  /** Splits a run's stages (generation <= G) into import stages that are anchored and the evidence set. An import stage
+   *  is anchored by a `refused-<its tip>` ref at its own generation plus a ledger row for that (generation, tip): the
+   *  refused ref and row carry the evidence, so the stage is excluded. Owed pins never anchor. An unanchored import
+   *  stage, and any stage that is neither an import nor a refused ref, stays evidence (fail closed). */
+  private splitImportStages(stages: RefusalStage[], entries: Array<{ generation: number; sha: string }>):
+    { evidence: RefusalStage[]; anchored: RefusalStage[] } {
+    const refused = new Set(stages.filter((s) => refusalLeaf(s.ref) === `refused-${s.sha}`).map((s) => `${s.generation}:${s.sha}`));
+    const ledgered = new Set(entries.map((e) => `${e.generation}:${e.sha}`));
+    const evidence: RefusalStage[] = [], anchored: RefusalStage[] = [];
+    for (const s of stages) {
+      const key = `${s.generation}:${s.sha}`;
+      (isRefusalImportRef(s.ref) && refused.has(key) && ledgered.has(key) ? anchored : evidence).push(s);
+    }
+    return { evidence, anchored };
+  }
+
+  /** Ends the producer's liveness for an attributed stage and records it as finished, evicting the oldest record
+   *  beyond the bound. A flat (unattributed) stage is never recorded. */
+  private finishImportStage(stage: string, attributed: boolean): void {
+    this.liveImportStages.delete(stage);
+    if (!attributed) return;
+    this.finishedImportStages.delete(stage);
+    this.finishedImportStages.add(stage);
+    while (this.finishedImportStages.size > FINISHED_IMPORT_STAGE_LIMIT) {
+      const oldest = this.finishedImportStages.values().next().value;
+      if (oldest === undefined) break;
+      this.finishedImportStages.delete(oldest);
+    }
+  }
+
+  /** An import stage's producer is proven finished only when it was created by this process, its import returned,
+   *  and it is not live now. A foreign nonce, an evicted record or an injected stage is unproven (fail closed). */
+  private importProducerProven(ref: string): boolean {
+    // The !liveImportStages clause is defence in depth: the gate's hasLiveImport check runs first.
+    return isRefusalImportRef(ref) && importLeafNonce(ref) === this.processNonce &&
+      this.finishedImportStages.has(ref) && !this.liveImportStages.has(ref);
+  }
+
+  /** The branch whose tracking ref may anchor an import stage: it must be the caller's hint, equal the ledger's
+   *  branch, and be owned by this run at a positive generation <= G whose producing context parses. Caller holds the
+   *  bare lock. Any failure means no tracking anchor; only a boundary abort propagates. */
+  private async trackingAnchorSha(barePath: string, runId: string, G: number, ledgerBranch: string | undefined,
+    branch: string | undefined): Promise<string | undefined> {
+    try {
+      if (!refusalText(branch) || (ledgerBranch !== undefined && ledgerBranch !== branch)) return undefined;
+      const observed = await this.observeTrackingUnderLock(barePath, branch);
+      const owner = observed?.owner;
+      if (!observed?.sha || !owner || owner.runId !== runId || !refusalGeneration(owner.generation, 1) || owner.generation > G) return undefined;
+      await this.producingContext(barePath, branch, owner);
+      return observed.sha;
+    } catch (cause) {
+      const abort = this.boundaryAbortError(cause);
+      if (abort) throw abort;
+      return undefined;
+    }
+  }
+
+  /** issue #4481: removes attributed import stages whose producer is proven finished, whose exact tip has an
+   *  independent anchor (owed pin, recovery pin at a generation <= G, or the branch-hinted tracking ref) and whose tip
+   *  is covered. Object existence, ledger rows and the head alone never anchor. Each removal is the authority-registered
+   *  CAS delete; a refused or failed delete keeps the stage (the gate then holds). Caller holds the bare lock. */
+  private async reconcileFinishedImportStagesUnderLock(barePath: string, runId: string, G: number, headSha: string,
+    stages: RefusalStage[], ledgerBranch: string | undefined, branch: string | undefined): Promise<RefusalStage[]> {
+    const candidates = stages.filter((s) => s.generation >= 1 && this.importProducerProven(s.ref));
+    if (!candidates.length) return stages;
+    const removed = new Set<string>();
+    let recoveryPins: Map<string, string> | undefined;
+    let trackingSha: string | undefined | null = null;
+    for (const s of candidates) {
+      const tip = s.sha;
+      let anchored = await this.checkedRefSha(barePath, `refs/uzi-owed/${runId}/${tip}`) === tip;
+      const pinned = anchored;
+      if (!anchored) {
+        if (!recoveryPins) {
+          recoveryPins = new Map();
+          const prefix = recoveryPinRef(runId, 1).slice(0, -1);
+          const out = await this.runGit(barePath, ["for-each-ref", "--format=%(refname)", prefix]);
+          for (const ref of out.split("\n").filter(Boolean)) {
+            const g = Number(ref.slice(ref.lastIndexOf("/") + 1));
+            if (!refusalGeneration(g, 1) || g > G || ref !== recoveryPinRef(runId, g)) continue;
+            // Same verification as the owed pin: exact ref, commit required, ambiguity refused. A failure
+            // means this pin does not anchor; only a boundary abort propagates.
+            try {
+              const oid = await this.checkedRefSha(barePath, ref);
+              if (oid !== undefined) recoveryPins.set(ref, oid);
+            } catch (cause) {
+              const abort = this.boundaryAbortError(cause);
+              if (abort) throw abort;
+            }
+          }
+        }
+        for (const [ref, oid] of recoveryPins) {
+          const g = Number(ref.slice(ref.lastIndexOf("/") + 1));
+          if (oid === tip && refusalGeneration(g, 1) && g <= G && ref === recoveryPinRef(runId, g)) { anchored = true; break; }
+        }
+      }
+      if (!anchored) {
+        if (trackingSha === null) trackingSha = await this.trackingAnchorSha(barePath, runId, G, ledgerBranch, branch);
+        anchored = trackingSha === tip;
+      }
+      if (!anchored) continue;
+      if (!pinned && await this.ancestry(barePath, tip, headSha) !== "ancestor") continue;
+      try {
+        await this.deleteRefusalStageRefs(barePath, [{ ref: s.ref, tip }], () => {});
+        this.finishedImportStages.delete(s.ref);
+        removed.add(s.ref);
+      } catch (cause) {
+        const abort = this.boundaryAbortError(cause);
+        if (abort) throw abort;
+      }
+    }
+    return stages.filter((s) => !removed.has(s.ref));
+  }
+
+  /** Whether an import of this run at a generation <= G is in flight in this process. */
+  private hasLiveImport(runId: string, G: number): boolean {
+    const prefix = `refs/uzi-incoming/${runId}/`;
+    for (const ref of this.liveImportStages) {
+      if (!ref.startsWith(prefix)) continue;
+      const generation = Number(ref.slice(prefix.length).split("/")[0]);
+      if (!Number.isSafeInteger(generation) || generation <= G) return true;
+    }
+    return false;
+  }
+
+  private async readRefusalRecord<T>(barePath: string, name: string, parse: (v: unknown) => T | undefined):
+    Promise<{ state: "absent" } | { state: "invalid" } | { state: "valid"; value: T }> {
+    const raw = await this.readOwedFile(barePath, name, REFUSAL_DIRECTORY);
+    if (raw === undefined) return { state: "absent" };
+    const value = parse(raw);
+    return value === undefined ? { state: "invalid" } : { state: "valid", value };
+  }
+
+  /** The chokepoint's recording step. Caller holds the bare lock. Never throws except a boundary abort. */
+  private async recordRefusalUnderLock(c: StoredOwedContext, sha: string, refusalPath: RefusalPath):
+    Promise<{ sealed: boolean; alreadyLedgered: boolean }> {
+    const outcome = { sealed: false, alreadyLedgered: false };
+    const generation = c.generation ?? 0;
+    let abort: Error | undefined;
+    const attempt = async (step: () => Promise<boolean>): Promise<boolean> => {
+      try { return await step(); }
+      catch (cause) { abort ??= this.boundaryAbortError(cause); return false; }
+    };
+    // The seal check is the only step that ends recording without a failure: a sealed generation takes no evidence.
+    if (!await attempt(async () => {
+      const sealedGenerations = refusalFileGenerations(await this.refusalNames(c.barePath), "final", c.runId);
+      if (sealedGenerations.some((g) => g >= generation)) outcome.sealed = true;
+      return true;
+    })) { this.refusalRecordingFailed.add(c.runId); await this.markRefusalIncomplete(c); if (abort) throw abort; return outcome; }
+    if (outcome.sealed) return outcome;
+    // The refused ref and the ledger entry are independent: either alone still makes the gate demand coverage,
+    // and a failure of either latches this run ineligible for the process lifetime.
+    const refWritten = await attempt(async () => {
+      const ref = `refs/uzi-incoming/${c.runId}/${generation}/refused-${sha}`;
+      // issue #4627: created only when absent; a wrong target throws here (ref untouched) and latches below.
+      if (await this.classifyRetentionRefUnderLock(c.barePath, ref, sha) === "absent") {
+        await this.createRetentionRefUnderLock(c.barePath, ref, sha);
+      }
+      return await this.checkedRefSha(c.barePath, ref) === sha;
+    });
+    const ledgerWritten = await attempt(async () => {
+      const name = `refusals-${c.runId}.json`;
+      const read = await this.readRefusalRecord(c.barePath, name, parseRefusalLedger);
+      if (read.state === "invalid") return false;
+      const ledger: RefusalLedger = read.state === "valid" ? read.value
+        : { runId: c.runId, branch: c.branch, barePath: c.barePath, entries: [] };
+      if (ledger.runId !== c.runId || ledger.branch !== c.branch || ledger.barePath !== c.barePath) return false;
+      // Keyed by (generation, sha): another generation's row of the same head never stands in for this one.
+      if (ledger.entries.some((e) => e.generation === generation && e.sha === sha)) { outcome.alreadyLedgered = true; return true; }
+      if (ledger.entries.length >= MAX_OWED_CANDIDATES_PER_RUN) return false;
+      await this.writeOwedFile(c.barePath, name, { version: 1, runId: ledger.runId, branch: ledger.branch,
+        barePath: ledger.barePath, entries: [...ledger.entries, { generation, sha, path: refusalPath }] }, REFUSAL_DIRECTORY, c.runId);
+      return true;
+    });
+    // The refusal branch also leaves the owed-path marker when the cap-filling pin did not (old-worker pins, direct pins).
+    const markerWritten = await attempt(async () => { await this.ensureOwedPathMarker(c); return true; });
+    if (!refWritten || !ledgerWritten || !markerWritten) { this.refusalRecordingFailed.add(c.runId); await this.markRefusalIncomplete(c); }
+    if (abort) throw abort;
+    return outcome;
+  }
+
+  /** Write-once `owedpath-<run>-<generation>.json`: this positive generation reached (or was about to fill) the owed
+   *  cap. An existing marker is left alone. A null or non-positive generation never writes one. Throws on failure. */
+  private async ensureOwedPathMarker(c: StoredOwedContext): Promise<void> {
+    const generation = c.generation;
+    if (generation === null || !refusalGeneration(generation, 1)) return;
+    const name = `owedpath-${c.runId}-${generation}.json`;
+    if (await this.readOwedFile(c.barePath, name, REFUSAL_DIRECTORY) !== undefined) return;
+    await this.writeOwedFile(c.barePath, name,
+      { version: 1, runId: c.runId, generation, branch: c.branch, barePath: c.barePath }, REFUSAL_DIRECTORY, c.runId);
+  }
+
+  /** Durable, irreversible companion of the in-process latch: it survives a restart, so a successor process
+   *  never trusts the run's refusal history. Cleanup never deletes it; only the bare's removal does. Best effort and independent of the other recording steps; never throws. */
+  private async markRefusalIncomplete(c: StoredOwedContext): Promise<void> {
+    try {
+      await this.writeOwedFile(c.barePath, `incomplete-${c.runId}.json`,
+        { version: 1, runId: c.runId, branch: c.branch, barePath: c.barePath }, REFUSAL_DIRECTORY, c.runId);
+    } catch { /* the in-process latch still holds */ }
+  }
+
+  /** Writes one admission record per run and generation, never over an existing one. */
+  async admitRefusalProvenance(context: PositiveOwedCandidateContext): Promise<"written" | "existing" | "failed"> {
+    try {
+      if (!context || !refusalRun(context.runId) || !refusalGeneration(context.generation, 1) ||
+          !refusalText(context.branch) || !refusalText(context.barePath)) return "failed";
+      const { runId, generation, branch, barePath } = context;
+      const name = `admission-${runId}-${generation}.json`;
+      return await this.withLock(barePath, async () => {
+        if (await this.readOwedFile(barePath, name, REFUSAL_DIRECTORY) !== undefined) return "existing" as const;
+        await this.writeOwedFile(barePath, name, { version: 1, runId, generation, branch, barePath, protocol: 1,
+          process: this.processNonce }, REFUSAL_DIRECTORY, runId);
+        return "written" as const;
+      });
+    } catch { return "failed"; }
+  }
+
+  /** Whether the run's refused heads, as of `generation`, are all provably covered by `headSha`. */
+  async refusalReleaseGate(barePath: string, runId: string, generation: number, headSha: string, branch?: string): Promise<RefusalReleaseGate> {
+    try {
+      if (typeof barePath !== "string" || !refusalRun(runId) || !refusalGeneration(generation, 1) || !refusalOid(headSha)) {
+        return { kind: "ineligible", reason: "invalid gate arguments" };
+      }
+      return await this.withLock(barePath, () => this.refusalGateUnderLock(barePath, runId, generation, headSha, branch));
+    } catch (cause) {
+      return { kind: "ineligible", reason: `gate unreadable: ${cause instanceof Error ? cause.message : "error"}` };
+    }
+  }
+
+  private async refusalGateUnderLock(barePath: string, runId: string, G: number, headSha: string, branchHint?: string): Promise<RefusalReleaseGate> {
+    const ineligible = (reason: string): RefusalReleaseGate => ({ kind: "ineligible", reason });
+    if (this.refusalRecordingFailed.has(runId)) return ineligible("refusal recording failed in this process");
+    const names = await this.refusalNames(barePath);
+    // Valid or not, an incomplete marker is final: the history cannot be proven complete, whatever else is found.
+    if (names.includes(`incomplete-${runId}.json`)) return ineligible("refusal history incomplete");
+    if (names.some((n) => refusalTempBlocks(n, runId))) return ineligible("temporary refusal metadata present");
+    const ledgerRead = await this.readRefusalRecord(barePath, `refusals-${runId}.json`, parseRefusalLedger);
+    if (ledgerRead.state === "invalid") return ineligible("refusal ledger malformed");
+    const ledger = ledgerRead.state === "valid" ? ledgerRead.value : undefined;
+    if (ledger && (ledger.runId !== runId || ledger.barePath !== barePath)) return ineligible("refusal ledger unbound");
+    const entries = ledger?.entries.filter((e) => e.generation <= G) ?? [];
+    const allStages = await this.refusalStages(barePath, runId);
+    let stages = allStages.filter((s) => s.generation <= G);
+    const pinned = new Set((await this.runGit(barePath, ["for-each-ref", "--format=%(refname)", `refs/uzi-owed/${runId}/`]))
+      .split("\n").filter(Boolean).map((r) => r.slice(r.lastIndexOf("/") + 1)));
+    // An owed-path marker at or below G says the generation once stood at the cap, so an empty-looking run is
+    // proven only by an admission of this process, never by the absence of evidence.
+    const atCapBefore = refusalFileGenerations(names, "owedpath", runId).some((g) => g <= G);
+    const noEvidence = (): boolean => !entries.length && !stages.length && pinned.size < this.maxOwedCandidates && !atCapBefore;
+    if (noEvidence()) return { kind: "none" };
+    if (allStages.length !== stages.length) return ineligible("refusal stage of a later generation");
+    if (this.hasLiveImport(runId, G)) return ineligible("refusal import in progress");
+    // A proven-finished, independently anchored and covered import stage is leftover staging, not evidence.
+    stages = await this.reconcileFinishedImportStagesUnderLock(barePath, runId, G, headSha, stages, ledger?.branch, branchHint);
+    if (noEvidence()) return { kind: "none" };
+    if (stages.some((s) => isRefusalImportRef(s.ref) && !this.importProducerProven(s.ref))) {
+      return ineligible("refusal import stage producer unproven");
+    }
+    const evidenceStages = this.splitImportStages(stages, entries).evidence;
+    if (G > REFUSAL_MAX_GENERATIONS) return ineligible("too many generations to prove");
+    let branch = ledger?.branch;
+    for (let g = 1; g <= G; g++) {
+      const admission = await this.readRefusalRecord(barePath, `admission-${runId}-${g}.json`, parseRefusalAdmission);
+      if (admission.state !== "valid") return ineligible(`admission for generation ${g} ${admission.state}`);
+      const a = admission.value;
+      if (a.runId !== runId || a.generation !== g || a.barePath !== barePath) return ineligible(`admission for generation ${g} unbound`);
+      if (a.process !== this.processNonce) return ineligible(`admission for generation ${g} is from another process`);
+      branch ??= a.branch;
+      if (a.branch !== branch) return ineligible(`admission for generation ${g} names another branch`);
+    }
+    for (const e of entries) if (e.generation < 1) return ineligible("ledger entry has no admitted generation");
+    const ledgered = new Set(entries.map((e) => e.sha));
+    for (const s of evidenceStages) {
+      if (s.generation < 1) return ineligible("refusal stage has no admitted generation");
+      if (!ledgered.has(s.sha)) return ineligible("refusal stage is not in the ledger");
+    }
+    if (evidenceStages.some((s) => isRefusalImportRef(s.ref))) return ineligible("refusal import stage is unanchored");
+    const covered = async (sha: string): Promise<boolean> =>
+      pinned.has(sha) || await this.ancestry(barePath, sha, headSha) === "ancestor";
+    for (const sha of new Set([...ledgered, ...evidenceStages.map((s) => s.sha)])) {
+      if (!await covered(sha)) return ineligible(`refused head ${sha} is not covered`);
+    }
+    const observed = await this.observeTrackingUnderLock(barePath, branch!);
+    if (!observed) return ineligible("tracking ownership unreadable");
+    if (observed.sha && observed.owner?.runId === runId &&
+        (observed.owner.generation == null || observed.owner.generation <= G) && !await covered(observed.sha)) {
+      return ineligible("tracking head is not covered");
+    }
+    return { kind: "eligible", evidenceDigest: refusalEvidenceDigest(entries, evidenceStages) };
+  }
+
+  /** The release seal: one lock section runs the gate, then writes (once) or compares the final record. */
+  async sealRefusalRelease(barePath: string, runId: string, generation: number, sourceSha: string, branch?: string): Promise<RefusalSealResult> {
+    try {
+      if (typeof barePath !== "string" || !refusalRun(runId) || !refusalGeneration(generation, 1) || !refusalOid(sourceSha)) return "ineligible";
+      return await this.withLock(barePath, async () => {
+        const gate = await this.refusalGateUnderLock(barePath, runId, generation, sourceSha, branch);
+        if (gate.kind === "ineligible") return "ineligible" as const;
+        const name = `final-${runId}-${generation}.json`;
+        const existing = await this.readRefusalRecord(barePath, name, parseRefusalFinal);
+        if (existing.state === "absent") {
+          if (gate.kind === "none") return "none" as const;
+          await this.writeOwedFile(barePath, name, { version: 1, runId, generation, sourceSha,
+            evidenceDigest: gate.evidenceDigest, process: this.processNonce }, REFUSAL_DIRECTORY, runId);
+          return "sealed" as const;
+        }
+        if (existing.state === "invalid") return "mismatch" as const;
+        // An existing seal is always compared, even when the evidence it sealed has since vanished (gate none).
+        const f = existing.value;
+        const digest = gate.kind === "eligible" ? gate.evidenceDigest : refusalEvidenceDigest([], []);
+        return f.runId === runId && f.generation === generation && f.sourceSha === sourceSha &&
+          f.evidenceDigest === digest && f.process === this.processNonce ? "matches" as const : "mismatch" as const;
+      });
+    } catch { return "ineligible"; }
+  }
+
+  /** Read-only decision for cleanupRecoveryGeneration: ordinary cleanup, retain, or the sealed protocol. */
+  private async refusalCleanupPlan(barePath: string, context: PositiveOwedCandidateContext, coveringSha: string):
+    Promise<{ kind: "none"; markers: string[] } | { kind: "retain"; markers?: undefined } |
+      { kind: "run"; cleanup: RefusalCleanup; write: boolean; markers: string[] }> {
+    const retain = { kind: "retain" } as const;
+    const R = context.runId, G = context.generation;
+    let names: string[], ledgerRead, allStages: RefusalStage[];
+    try {
+      names = await this.refusalNames(barePath);
+      ledgerRead = await this.readRefusalRecord(barePath, `refusals-${R}.json`, parseRefusalLedger);
+      allStages = await this.refusalStages(barePath, R);
+    } catch (cause) {
+      const abort = this.boundaryAbortError(cause);
+      if (abort) throw abort;
+      return retain;
+    }
+    if (ledgerRead.state === "invalid") return retain;
+    const ledger = ledgerRead.state === "valid" ? ledgerRead.value : undefined;
+    if (ledger && (ledger.runId !== R || ledger.barePath !== barePath || ledger.branch !== context.branch)) return retain;
+    const entries = ledger?.entries.filter((e) => e.generation <= G) ?? [];
+    const stages = allStages.filter((s) => s.generation <= G);
+    const finals = refusalFileGenerations(names, "final", R).filter((g) => g <= G);
+    const cleanups = refusalFileGenerations(names, "cleanup", R).filter((g) => g <= G);
+    // Owed-path markers are not evidence a seal must cover: they are removed with the generation, last.
+    const markers = refusalFileGenerations(names, "owedpath", R).filter((g) => g <= G).sort((a, b) => a - b)
+      .map((g) => `owedpath-${R}-${g}.json`);
+    if (!entries.length && !stages.length && !finals.length && !cleanups.length) return { kind: "none", markers };
+    try {
+      if (names.some((n) => refusalTempBlocks(n, R)) || cleanups.some((g) => g !== G) || stages.length > 256) return retain;
+      // An import of this run still in flight in this process: its stage is not settled evidence yet.
+      if (this.hasLiveImport(R, G)) return retain;
+      const finalRead = finals.includes(G)
+        ? await this.readRefusalRecord(barePath, `final-${R}-${G}.json`, parseRefusalFinal) : undefined;
+      const final = finalRead?.state === "valid" ? finalRead.value : undefined;
+      if (finalRead && (!final || final.runId !== R || final.generation !== G || final.sourceSha !== coveringSha)) return retain;
+      if (cleanups.includes(G)) {
+        const read = await this.readRefusalRecord(barePath, `cleanup-${R}-${G}.json`, parseRefusalCleanup);
+        if (read.state !== "valid") return retain;
+        const cleanup = read.value;
+        if (cleanup.runId !== R || cleanup.generation !== G || cleanup.branch !== context.branch ||
+            cleanup.barePath !== barePath || (final && final.evidenceDigest !== cleanup.finalDigest)) return retain;
+        // The ledger is keyed by (generation, sha): a row of the same head at another generation is a different row,
+        // never touched by this intent (deletions are exact pairs and listed stages are <= G, tip-checked).
+        // The intent must still prove itself: its own lists hash to the sealed digest, and every listed stage
+        // is a ref of this run at a generation <= G whose tip the intent's ledger entries cover.
+        const stageRef = new RegExp(`^refs/uzi-incoming/${R}/(0|[1-9][0-9]*)/[A-Za-z0-9._-]+$`);
+        if (refusalEvidenceDigest(cleanup.ledgerEntries, cleanup.stages.map((x) => ({ ref: x.ref, sha: x.tip }))) !== cleanup.finalDigest) return retain;
+        for (const x of cleanup.stages) {
+          const m = stageRef.exec(x.ref);
+          if (!m || Number(m[1]) !== x.generation || x.generation > G || !cleanup.ledgerEntries.some((e) => e.sha === x.tip)) return retain;
+        }
+        // An import stage the intent lists must be an import-shaped ref of this run, at its own generation, whose
+        // (generation, tip) the intent's ledger entries name.
+        for (const x of cleanup.importStages) {
+          const m = stageRef.exec(x.ref);
+          if (!m || !isRefusalImportRef(x.ref) || Number(m[1]) !== x.generation || x.generation > G ||
+              !cleanup.ledgerEntries.some((e) => e.generation === x.generation && e.sha === x.tip)) return retain;
+        }
+        if (cleanup.ledgerEntries.some((e) => e.generation > G)) return retain;
+        // Current evidence must be an exact-pair subset of the lists; anything else is a rebound generation. An import
+        // stage is matched exactly against the intent's import list instead of by anchor: the refused ref that anchored
+        // it may already be deleted by a crashed pass.
+        const exact = (list: Array<{ ref: string; generation: number; tip: string }>, s: RefusalStage): boolean =>
+          list.some((x) => x.ref === s.ref && x.tip === s.sha && x.generation === s.generation);
+        if (!stages.every((s) => isRefusalImportRef(s.ref) ? exact(cleanup.importStages, s) : exact(cleanup.stages, s)) ||
+            !entries.every((e) => cleanup.ledgerEntries.some((x) => x.sha === e.sha && x.generation === e.generation))) return retain;
+        return { kind: "run", cleanup, write: false, markers };
+      }
+      if (!final) return retain;
+      // Anchored import stages are excluded from the evidence set; an unanchored one stays evidence and blocks cleanup.
+      const split = this.splitImportStages(stages, entries);
+      if (split.evidence.some((s) => isRefusalImportRef(s.ref))) return retain;
+      if (refusalEvidenceDigest(entries, split.evidence) !== final.evidenceDigest) return retain;
+      for (const sha of new Set([...entries.map((e) => e.sha), ...split.evidence.map((s) => s.sha)])) {
+        if (await this.ancestry(barePath, sha, coveringSha) !== "ancestor") return retain;
+      }
+      for (const s of split.evidence) if (!entries.some((e) => e.sha === s.sha && e.generation <= s.generation)) return retain;
+      const listed = (list: RefusalStage[]) =>
+        list.map((s) => ({ ref: s.ref, generation: s.generation, tip: s.sha })).sort((a, b) => a.ref.localeCompare(b.ref));
+      return { kind: "run", write: true, markers, cleanup: { version: 1, runId: R, generation: G, branch: context.branch, barePath,
+        finalDigest: final.evidenceDigest,
+        stages: listed(split.evidence), importStages: listed(split.anchored),
+        ledgerEntries: entries.map((e) => ({ generation: e.generation, sha: e.sha })) } as RefusalCleanup };
+    } catch (cause) {
+      const abort = this.boundaryAbortError(cause);
+      if (abort) throw abort;
+      return retain;
+    }
+  }
+
+  /** The sealed cleanup's refusal-side deletions, idempotent so a crashed pass resumes: listed stages by CAS,
+   *  then the ledger without exactly the listed entries. */
+  private async applyRefusalCleanup(barePath: string, cleanup: RefusalCleanup, open: () => void): Promise<void> {
+    await this.deleteRefusalStageRefs(barePath, cleanup.stages, open);
+    const name = `refusals-${cleanup.runId}.json`;
+    const read = await this.readRefusalRecord(barePath, name, parseRefusalLedger);
+    if (read.state === "absent") return;
+    if (read.state === "invalid") throw new Error("refusal ledger malformed during cleanup");
+    const kept = read.value.entries.filter((e) => !cleanup.ledgerEntries.some((x) => x.sha === e.sha && x.generation === e.generation));
+    if (kept.length === read.value.entries.length) return;
+    open();
+    if (kept.length === 0) await this.removeOwedFile(barePath, name, true, REFUSAL_DIRECTORY);
+    else await this.writeOwedFile(barePath, name, { version: 1, runId: read.value.runId, branch: read.value.branch,
+      barePath: read.value.barePath, entries: kept }, REFUSAL_DIRECTORY, read.value.runId);
+  }
+
+  /** CAS-deletes each listed stage ref at its listed tip through the authority; an already absent ref is skipped. */
+  private async deleteRefusalStageRefs(barePath: string, list: Array<{ ref: string; tip: string }>, open: () => void): Promise<void> {
+    for (const s of list) {
+      const current = await this.checkedRefSha(barePath, s.ref);
+      if (current === undefined) continue;
+      if (current !== s.tip) throw new Error("refusal stage changed during cleanup");
+      open();
+      // The authority registers the shared-bare deletion before the child runs and settles it after a read-back.
+      const settlement = await this.beginBare(barePath, "refusal-cleanup-delete-ref", [s.ref]);
+      await this.deleteRefSettled(barePath, s.ref, s.tip, settlement, "refusal stage deletion mismatch");
+    }
   }
 
   /** Checked enumeration distinguishes a genuinely absent exact ref from a failed read. */
   private async checkedRefSha(barePath: string, ref: string): Promise<string | undefined> {
+    const sha = await this.rawRefSha(barePath, ref);
+    if (sha === undefined) return undefined;
+    await this.requireOwedCommit(barePath, sha);
+    return sha;
+  }
+
+  /** The exact ref's object id without requiring a commit; undefined only when the ref is genuinely absent. */
+  private async rawRefSha(barePath: string, ref: string): Promise<string | undefined> {
     const out = await this.runGit(barePath, ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
     const matches = out.trim().split("\n").filter((line) => line.startsWith(ref + " "));
     if (matches.length === 0) return undefined;
     if (matches.length !== 1) throw new Error("ambiguous tracking ref");
-    const sha = matches[0]!.slice(ref.length + 1);
-    await this.requireOwedCommit(barePath, sha);
-    return sha;
+    return matches[0]!.slice(ref.length + 1);
+  }
+
+  /** issue #4627, read-only, caller holds the bare lock. A retention ref is only ever created, never moved:
+   *  absent and same-OID are accepted, any other target throws {@link RetentionRefTargetMismatchError} (after
+   *  one warning naming the ref and its current OID) before the caller writes anything. */
+  private async classifyRetentionRefUnderLock(barePath: string, ref: string, sha: string): Promise<"absent" | "same"> {
+    const current = await this.rawRefSha(barePath, ref);
+    if (current === undefined) return "absent";
+    if (current === sha) return "same";
+    this.log.warn("retention ref target mismatch; ref left untouched", { ref, current });
+    throw new RetentionRefTargetMismatchError(ref);
+  }
+
+  /** Create-only: the zero expected-old value makes git refuse when the ref appeared meanwhile; `--no-deref`
+   *  stops a symbolic ref at the destination from redirecting the write. Reads the ref back. */
+  private async createRetentionRefUnderLock(barePath: string, ref: string, sha: string): Promise<void> {
+    await this.runGit(barePath, ["update-ref", "--no-deref", ref, sha, "0".repeat(sha.length)]);
+    if (await this.checkedRefSha(barePath, ref) !== sha) throw new Error("retention ref readback mismatch");
   }
   private checkedTrackingSha(barePath: string, branch: string): Promise<string | undefined> {
     return this.checkedRefSha(barePath, runnerTrackingRef(branch));
@@ -26367,17 +32150,18 @@ try {
       try {
         if (displacedContext && observed.sha) {
           // Only this run's confirmation can discharge its own debt.
-          await this.pinOwedUnderLock(displacedContext, observed.sha);
+          await this.pinOwedUnderLock(displacedContext, observed.sha, "P3");
           if (observed.owner?.runId === c.runId) retainedShas.push(observed.sha);
         }
         await this.persistOwedContext(c);
         if (!incomingCovered) {
-          await this.pinOwedUnderLock(c, incoming);
+          await this.pinOwedUnderLock(c, incoming, "P2");
           retainedShas.push(incoming);
         }
       } catch (cause) {
         const abort = this.boundaryAbortError(cause);
         if (abort) throw abort;
+        this.noteRefusal(opts, cause);
         return { kind: "not_updated", reason: preservationReason(cause) };
       }
       try {
@@ -26398,6 +32182,7 @@ try {
       } catch (cause) {
         const abort = this.boundaryAbortError(cause);
         if (abort) throw abort;
+        this.noteRefusal(opts, cause);
         return { kind: "not_updated", reason: preservationReason(cause) };
       }
       let remediation: { journal: RecoveryJournalEntry; raw: string } | undefined;
@@ -26554,7 +32339,10 @@ try {
         const after = await read(() => fs.lstat(dir));
         if (st.dev !== after.dev || st.ino !== after.ino || st.mtimeMs !== after.mtimeMs ||
             st.ctimeMs !== after.ctimeMs) throw new Error("owed directory changed");
-      } else names.push(...await fs.readdir(dir));
+      } else {
+        const entries = await fs.readdir(dir);
+        for (const entry of entries) names.push(entry);
+      }
       for (const name of names) {
         if (!/^(?:context-[0-9a-f]{64}|candidate-[A-Za-z0-9_-]+-[0-9a-f]{40}-[0-9a-f]{64}|(?:governed|receipt)-[0-9a-f]{64})\.json$/.test(name) &&
             !/^\.tmp-[0-9a-f-]{36}$/.test(name)) throw new Error("unknown owed metadata entry");
@@ -26818,13 +32606,76 @@ try {
         return { kind: "not_updated", reason: "ownership_unknown" };
       }
       try {
+        const producing = await this.producingContext(barePath, opts.context.branch, observed.owner);
+        // issue #4481: P7 is fenced by the seal (FINAL) of the generation it would pin or of the caller's
+        // generation, not by the in-process fence, so it stays open before the freeze.
+        const sealed = refusalFileGenerations(await this.refusalNames(barePath), "final", opts.context.runId);
+        const pinned = producing.generation !== null && producing.generation > 0 ? producing.generation : opts.context.generation;
+        const callerGeneration = opts.context.generation ?? 0;
+        if (sealed.some((g) => g > 0 && ((pinned !== null && pinned > 0 && g >= pinned) || (callerGeneration > 0 && g >= callerGeneration)))) {
+          return { kind: "not_updated", reason: "ownership_unknown" };
+        }
         const retainedShas: string[] = [];
         if (!(await this.remotelyCovers(barePath, observed.sha, opts.remotelyConfirmedSha))) {
-          await this.pinOwedUnderLock(await this.producingContext(barePath, opts.context.branch, observed.owner), observed.sha);
+          await this.pinOwedUnderLock(producing, observed.sha, "P7");
           retainedShas.push(observed.sha);
         }
         return { kind: "updated", trackingRef: runnerTrackingRef(opts.context.branch),
           candidateSha: observed.sha, retainedShas, divergence: "none" };
+      } catch (cause) {
+        const abort = this.boundaryAbortError(cause);
+        if (abort) throw abort;
+        return { kind: "not_updated", reason: preservationReason(cause) };
+      }
+    });
+  }
+
+  /**
+   * issue #4627: the strictly write-free twin of {@link retainCurrentOwedCandidate}, for a claim exit that must
+   * not touch the predecessor's bare (a held bare-identity change). It mirrors that method exactly up to the
+   * pin step and answers the same `updated` / `not_updated` kinds, but only counts the tip as retained when
+   * the exact owed pin (`refs/uzi-owed/<run>/<sha>` resolving to the sha), its candidate record and its owed
+   * context file already exist with identical content. In every other case it returns `{ kind: "unretained" }`
+   * having written nothing; the caller then runs {@link retainCurrentOwedCandidate} unchanged (exception E1).
+   * Episode refs and recovery pins never count as retention. A runner tells "unretained" apart by
+   * `result.kind === "unretained"`; any other result is final.
+   */
+  async owedTipRetained(barePath: string, opts: FetchAgentBranchOptions): Promise<OwedTipRetainedResult> {
+    opts = this.snapshotOwedOptions(opts);
+    await this.validateOwedContext(barePath, opts.context.branch, opts.context);
+    this.validateConfirmedSha(opts.remotelyConfirmedSha);
+    return this.withLock(barePath, async () => {
+      const observed = await this.observeTrackingUnderLock(barePath, opts.context.branch);
+      if (!observed?.sha || observed.owner?.runId !== opts.context.runId) {
+        return { kind: "not_updated", reason: "ownership_unknown" };
+      }
+      try {
+        const producing = await this.producingContext(barePath, opts.context.branch, observed.owner);
+        const sealed = refusalFileGenerations(await this.refusalNames(barePath), "final", opts.context.runId);
+        const pinned = producing.generation !== null && producing.generation > 0 ? producing.generation : opts.context.generation;
+        const callerGeneration = opts.context.generation ?? 0;
+        if (sealed.some((g) => g > 0 && ((pinned !== null && pinned > 0 && g >= pinned) || (callerGeneration > 0 && g >= callerGeneration)))) {
+          return { kind: "not_updated", reason: "ownership_unknown" };
+        }
+        const done: OwedTipRetainedResult = { kind: "updated", trackingRef: runnerTrackingRef(opts.context.branch),
+          candidateSha: observed.sha, retainedShas: [], divergence: "none" };
+        if (await this.remotelyCovers(barePath, observed.sha, opts.remotelyConfirmedSha)) return done;
+        const sha = observed.sha;
+        try {
+          await this.assertBareClear(barePath, "owed-pin");
+          if (await this.rawRefSha(barePath, `refs/uzi-owed/${producing.runId}/${sha}`) !== sha) return { kind: "unretained" };
+          const context = this.contextName(producing);
+          const record = { version: 1, runId: producing.runId, context, sha };
+          const candidate = await this.readOwedFile(barePath, `candidate-${producing.runId}-${sha}-${context.slice(8, -5)}.json`);
+          if (candidate === undefined || JSON.stringify(candidate) !== JSON.stringify(record)) return { kind: "unretained" };
+          const stored = await this.readOwedFile(barePath, context);
+          if (stored === undefined || JSON.stringify(stored) !== JSON.stringify(this.owedContextRecord(producing))) return { kind: "unretained" };
+        } catch (cause) {
+          const abort = this.boundaryAbortError(cause);
+          if (abort) throw abort;
+          return { kind: "unretained" };
+        }
+        return { ...done, retainedShas: [sha] };
       } catch (cause) {
         const abort = this.boundaryAbortError(cause);
         if (abort) throw abort;
@@ -26909,6 +32760,9 @@ try {
           if (!OWED_OID.test(head) || (authority === "archive" && await this.ancestry(barePath, head, coveringSha) !== "ancestor")) return "retained";
         }
       }
+      // issue #4481: refusal evidence for this generation needs its seal; without it nothing is deleted.
+      const refusal = await this.refusalCleanupPlan(barePath, context, coveringSha);
+      if (refusal.kind === "retain") return "retained";
       const open = (): void => {
         assertResidueQuarantineOpen("git");
         if (!canDelete()) throw new Error("recovery cleanup source protection changed");
@@ -26929,6 +32783,16 @@ try {
         await this.deleteRefSettled(barePath, ref, sha, settlement, "recovery cleanup ref deletion mismatch");
       };
       if (authority === "completion-check") { open(); return "verified"; }
+      if (refusal.kind === "run") {
+        open();
+        boundary();
+        if (refusal.write) {
+          await this.writeOwedFile(barePath, `cleanup-${context.runId}-${context.generation}.json`, refusal.cleanup, REFUSAL_DIRECTORY, context.runId);
+        }
+        // The anchored import stages go first: once the refused refs are deleted nothing would anchor them.
+        await this.deleteRefusalStageRefs(barePath, refusal.cleanup.importStages, open);
+        await this.applyRefusalCleanup(barePath, refusal.cleanup, open);
+      }
       for (const pin of ownedPins) await deleteRef(pin.ref, pin.sha);
       for (const sha of new Set(exact.map(r => r.sha))) {
         const ref = `refs/uzi-owed/${context.runId}/${sha}`;
@@ -26957,6 +32821,20 @@ try {
         boundary();
         await this.removeOwedFile(barePath, name, true);
       }
+      if (refusal.kind === "run") {
+        open();
+        await this.removeOwedFile(barePath, `final-${context.runId}-${context.generation}.json`, true, REFUSAL_DIRECTORY);
+        await this.removeOwedFile(barePath, `cleanup-${context.runId}-${context.generation}.json`, true, REFUSAL_DIRECTORY);
+      }
+      // The owed-path markers of generations <= G go last: they are the weakest evidence, and every caller reaches
+      // here only for a released or completed generation (the completion-check preflight returned above).
+      for (const marker of refusal.markers ?? []) {
+        open();
+        boundary();
+        await this.removeOwedFile(barePath, marker, true, REFUSAL_DIRECTORY);
+      }
+      // issue #4481: admissions are kept (the seal's process-binding evidence); only the bare's removal
+      // deletes them.
       return "removed";
     });
   }
@@ -27227,7 +33105,7 @@ try {
           if (commit.tree !== tree) return undefined;
           aggregates.push({ round: Number(m[1]), batch: Number(m[2]), body: commit.body });
           if (aggregates.length > MAX_AGGREGATES) return undefined;
-          queue.push(...commit.parents);
+          for (const parent of commit.parents) queue.push(parent);
         }
         if (!aggregates.length || [...leaves].sort().join(",") !== heads.join(",")) return undefined;
         const current = await readCommit(currentSha);
@@ -27274,8 +33152,13 @@ try {
    * A permit-scoped caller waiting behind another run observes its hard or soft abort
    * promptly and forfeits its slot without running `fn`. The stored chain still
    * waits for the prior holder before it settles, so a cancelled waiter can never
-   * let a later mutation overtake the holder and violate serialization. */
+   * let a later mutation overtake the holder and violate serialization.
+   *
+   * `key` is a bare filesystem path (never a URL): a waiter that aborts before acquisition logs it
+   * as `bare`, with how long it waited, how long the current holder had held the lock and which
+   * signal fired. The rejection itself is unchanged. */
   private withLock<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal, restrictionProgress?: RemediationRestrictionProgress): Promise<T> {
+    const enqueuedAt = performance.now();
     const prev = this.locks.get(key) ?? Promise.resolve();
     const boundary = this.boundaryProcesses.getStore();
     let recovery: ReturnType<typeof this.recoveryOperation>;
@@ -27311,6 +33194,15 @@ try {
       settled = true;
       if (restrictionProgress) restrictionProgress.cause = "pre_read_unavailable";
       removeAbortListener();
+      // Same precedence as the rejection below: caller signal, then the scope members in the order of
+      // `signals`, then the soft deadline. This names the signal that fired, not the root cause: a
+      // caller signal aborted with the soft deadline's reason (e.g. the gate checkpoint) logs "caller".
+      this.logLockWaitAbort(key, enqueuedAt, signal?.aborted ? "caller"
+        : boundary?.signal.aborted ? "boundary"
+        : recovery?.signal.aborted ? "recovery"
+        : report?.signal.aborted ? "report"
+        : scope?.signal.aborted ? "maintenance_budget"
+        : "soft_deadline");
       rejectResult(signal?.aborted ? new Error(GIT_LOCK_WAIT_ABORT_MESSAGE) : scope?.signal.aborted
         ? new GitBoundaryAbortError(GIT_LOCK_WAIT_ABORT_MESSAGE, undefined, boundary?.capture?.signal)
         : new CheckpointSoftDeadlineError());
@@ -27335,47 +33227,72 @@ try {
         return;
       }
       started = true;
-      if (restrictionProgress) restrictionProgress.acquired = true;
-      removeAbortListener();
-      let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+      const holder = { since: performance.now() };
+      this.lockHolders.set(key, holder);
       try {
-        // The bare lock is already held here (started = true above), so a failure is post-acquisition
-        // and must stay sticky (#4191): it is never classified as pre-read unavailability.
+        if (restrictionProgress) restrictionProgress.acquired = true;
+        removeAbortListener();
+        let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+        try {
+          // The bare lock is already held here (started = true above), so a failure is post-acquisition
+          // and must stay sticky (#4191): it is never classified as pre-read unavailability.
+          try { this.checkRecoveryInterruption(); }
+          catch (error) {
+            if (restrictionProgress) restrictionProgress.cause = "unknown";
+            throw error;
+          }
+          const value = await this.heldLocks.run(new Set([...(this.heldLocks.getStore() ?? []), key]), fn);
+          try { this.checkRecoveryInterruption(); }
+          catch (error) {
+            if (restrictionProgress) restrictionProgress.cause = "post_read_expiry";
+            throw error;
+          }
+          outcome = { ok: true, value };
+        } catch (error) {
+          outcome = { ok: false, error };
+        }
+        // issue #1597 M2: a scope's pre-release hook runs while this lock is STILL held (the chain
+        // below does not advance until `run` returns), so a cancelled tick can settle its children and
+        // reconcile lock files before any other bare mutation starts. It never fails the op.
+        if (boundary?.beforeLockRelease) {
+          await boundary.beforeLockRelease(key).catch(() => undefined);
+        }
         try { this.checkRecoveryInterruption(); }
         catch (error) {
-          if (restrictionProgress) restrictionProgress.cause = "unknown";
-          throw error;
+          if (restrictionProgress?.started) restrictionProgress.cause = "post_read_expiry";
+          outcome = { ok: false, error };
         }
-        const value = await fn();
-        try { this.checkRecoveryInterruption(); }
-        catch (error) {
-          if (restrictionProgress) restrictionProgress.cause = "post_read_expiry";
-          throw error;
-        }
-        outcome = { ok: true, value };
-      } catch (error) {
-        outcome = { ok: false, error };
+        settled = true;
+        if (outcome.ok) resolveResult(outcome.value);
+        else rejectResult(outcome.error);
+      } finally {
+        // Diagnostic holder entry: cleared after beforeLockRelease (the lock is held through it), in the same
+        // tick the result is published, and even if the post-acquisition body throws.
+        if (this.lockHolders.get(key) === holder) this.lockHolders.delete(key);
       }
-      // issue #1597 M2: a scope's pre-release hook runs while this lock is STILL held (the chain
-      // below does not advance until `run` returns), so a cancelled tick can settle its children and
-      // reconcile lock files before any other bare mutation starts. It never fails the op.
-      if (boundary?.beforeLockRelease) {
-        await boundary.beforeLockRelease(key).catch(() => undefined);
-      }
-      try { this.checkRecoveryInterruption(); }
-      catch (error) {
-        if (restrictionProgress?.started) restrictionProgress.cause = "post_read_expiry";
-        outcome = { ok: false, error };
-      }
-      settled = true;
-      if (outcome.ok) resolveResult(outcome.value);
-      else rejectResult(outcome.error);
     };
     const next = prev.then(run, run);
     // Keep the serialization chain alive but swallow its stored result so one
     // failed mutation does not poison every later op on the same repo.
     this.locks.set(key, next.catch(() => undefined));
     return result;
+  }
+
+  /** The one diagnostic for a withLock waiter that aborted before acquiring `key`. Contended (a holder
+   *  held the lock) logs at warn; an uncontended abort (e.g. a call under an already-aborted scope)
+   *  logs at debug so a burst after a deadline does not flood warnings. Never changes the rejection. */
+  private logLockWaitAbort(key: string, enqueuedAt: number, abortedBy: string): void {
+    // The caller rejects the waiter right after this returns, so a throwing logger must never
+    // strand it or replace its abort error: the diagnostic is best effort.
+    try {
+      const now = performance.now();
+      const holder = this.lockHolders.get(key);
+      const fields: Record<string, unknown> = { bare: key, waited_ms: Math.round(now - enqueuedAt), aborted_by: abortedBy };
+      if (holder) fields.holder_held_ms = Math.round(now - holder.since);
+      else fields.holder = "none";
+      if (holder) this.log.warn("bare repo lock wait aborted before acquisition", fields);
+      else this.log.debug("bare repo lock wait aborted before acquisition", fields);
+    } catch { /* diagnostic only */ }
   }
 }
 
@@ -27405,6 +33322,162 @@ function wipPathValid(value: string): boolean {
     }
   }
   return true;
+}
+
+// ---- Terminal-preservation snapshot (captureTerminalSnapshot and its siblings) ----
+
+/** Options of {@link GitCache.captureTerminalSnapshot}. */
+export interface TerminalSnapshotOptions {
+  runId: string;
+  generation: number;
+  /** Duration budget (ms) for the whole call. */
+  deadlineMs: number;
+  signal?: AbortSignal;
+  /** Basename (and exact path, when inside the clone) of the worker token file; never captured. */
+  workerTokenFile?: string;
+  /** Bare repository the snapshot is transferred into. */
+  barePath: string;
+  /** Record-first hook: "capturing" runs before the clone ref exists, "captured" after the transfer settled. */
+  onPhase?: (phase: "capturing" | "captured", info: { cloneRef: string; bareRef: string; commit?: string }) => Promise<void>;
+  /** Post-runner-git re-proof supplied by the caller's flight context; false refuses. */
+  reprove?: () => Promise<boolean>;
+  /**
+   * Bound the caller's own lane imposes on the post-capture cleanup (staging-ref delete, private-index removal):
+   * the cleanup allowance ends at the earlier of `deadlineAt` (absolute `Date.now()` ms), the cleanup cap
+   * ({@link TERMINAL_CAPTURE_CLEANUP_MS}) and the boundary scope's soft deadline, and is cancelled by `signal`.
+   * An absent `deadlineAt` means no caller deadline (the cap and soft deadline still apply); a present non-finite
+   * one fails closed. Cleanup is never bound to {@link TerminalSnapshotOptions.signal} or the capture's own deadline, which have
+   * usually lapsed by then.
+   */
+  cleanupBound?: { deadlineAt?: number; signal?: AbortSignal };
+  /**
+   * Test-only seams; production never passes them. `lockQueued` runs synchronously right after the bare-lock
+   * wait is queued (not awaited); `beforeFetch` runs under the lock before the fetch; `inTransfer` after the
+   * fetch landed the staging ref; `afterStagingRead` after the cleanup's confirming read of the staging ref;
+   * `indexCleanupError` makes each private-index removal reject with that value; `indexLockCleanupError` does so
+   * for the `.lock` removal only.
+   */
+  seam?: {
+    beforeStaging?: () => Promise<void>; afterCloneRef?: () => Promise<void>;
+    lockQueued?: () => void; beforeFetch?: () => Promise<void>; inTransfer?: () => Promise<void>;
+    afterStagingRead?: () => Promise<void>; indexCleanupError?: unknown; indexLockCleanupError?: unknown;
+  };
+  /** Test-only lowered caps; production never passes them. */
+  caps?: { maxEntries?: number; maxTotalBytes?: number; cleanupMs?: number };
+}
+/**
+ * What a capture could not prove it removed. Absent when the staging ref was confirmed absent or deleted and the
+ * private index was removed. `ref` names the bare's staging ref: `state: "retained"` (with `oid`) only when a
+ * confirming read inside the cleanup allowance showed it at the snapshot commit and no delete was launched;
+ * `state: "unknown"` (with the commit it may hold as `expectedOid`, and the `oid` a confirming read observed when
+ * that differs from it) for every other unconfirmed case (no read was possible, the read failed or was cancelled,
+ * the ref was seen at a different oid, or a launched delete was cancelled or failed unconfirmed).
+ * `index` is the private index path when the index file's own removal did not run or could not be confirmed (a
+ * failed `.lock` removal alone is only logged). Nothing retries
+ * after the call returns.
+ */
+export interface TerminalSnapshotRemnant {
+  ref?: string;
+  oid?: string;
+  expectedOid?: string;
+  state?: "retained" | "unknown";
+  index?: string;
+}
+export type TerminalSnapshotResult =
+  | { kind: "clean"; root: string; tree: string; ignored: { files: number; bytes: number }; remnant?: TerminalSnapshotRemnant }
+  | { kind: "captured"; root: string; parent: string; tree: string; ignored: { files: number; bytes: number }; remnant?: TerminalSnapshotRemnant }
+  | { kind: "refused"; reason: string; remnant?: TerminalSnapshotRemnant };
+
+/** Cap on the staging-ref and private-index cleanup that follows a capture (one shared allowance per call). */
+const TERMINAL_CAPTURE_CLEANUP_MS = 2000;
+/** An error the boundary marked as cancellation without verified disposal: never downgraded to a refusal. */
+const isUnsafeCleanup = (err: unknown): boolean =>
+  err instanceof CheckpointUnsafeCleanupError || (err as { checkpointBoundary?: unknown } | null)?.checkpointBoundary === "unsafe_cleanup";
+
+/** A refusal carrying a stable, path-free reason. Never thrown past the public methods below. */
+class TerminalSnapshotRefusal extends Error {
+  constructor(readonly reason: string) { super(`terminal snapshot refused: ${reason}`); }
+}
+/** Run and generation naming: the ref `refs/uzi-terminal-local/<runId>/g<generation>` must be a plain ref. */
+const TERMINAL_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+/** Bound on ignored-file listings, separate from the changed-path cap. */
+const TERMINAL_IGNORED_MAX_ENTRIES = 200_000;
+/** Aggregate budget (see buildTerminalAggregate): merges per chain, and extra roots per call. */
+const TERMINAL_AGGREGATE_MAX_MERGES = CHECKPOINT_SCAN_MAX_MERGES;
+const TERMINAL_AGGREGATE_MAX_ROOTS = 63;
+/** Commits one changedCiPathsPerCommit call will examine. */
+const TERMINAL_CI_MAX_COMMITS = 1000;
+/** Cumulative retained path bytes and path count across one changedCiPathsPerCommit call. */
+const TERMINAL_CI_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const TERMINAL_CI_MAX_TOTAL_PATHS = 100_000;
+// The credential denylist is defence in depth: the secret scan over the published range is the control.
+const TERMINAL_CREDENTIAL_BASENAMES = new Set([
+  "auth.json", ".credentials.json", ".claude.json", ".netrc", ".git-credentials",
+  "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+  ".npmrc", ".pypirc", ".env",
+]);
+const TERMINAL_CREDENTIAL_SUFFIXES = [".pem", ".key", ".p12", ".pfx"];
+const TERMINAL_CREDENTIAL_DIRS = new Set([".ssh", ".aws", ".gnupg"]);
+/** Credential files named by their last two (or three) path segments. */
+const TERMINAL_CREDENTIAL_TAILS = [".docker/config.json", ".kube/config", ".config/gh/hosts.yml"];
+/** Pins every terminal-snapshot git carries (the captureMaintenanceWip set plus the proof-read walk pins). */
+const TERMINAL_GIT_PINS: readonly string[] = [
+  "--no-replace-objects", "--no-optional-locks",
+  // Attributes come from the empty tree only (not the work-tree .gitattributes, no global or system file), so no
+  // attribute-selected filter, eol or ident conversion is selected for the verdict or the staging. `.git/info/attributes`
+  // is read regardless of these pins; captureTerminalSnapshot refuses a clone that has one, and any `filter.*` key.
+  // The core.autocrlf/safecrlf/eol pins disable the config-driven conversion that applies without any attribute.
+  `--attr-source=${EPOCH_EMPTY_TREE_OID}`, "-c", "core.attributesFile=/dev/null",
+  "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.eol=lf",
+  // GIT_GRAFT_FILE=/dev/null (TERMINAL_GIT_ENV) makes newer Git print a deprecation hint on stderr; the strict stderr check
+  // would otherwise refuse every capture, so silence only that advice (same pin as the ancestry proof reads).
+  "-c", "advice.graftFileDeprecated=false",
+  "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+  "-c", "core.ignoreStat=false", "-c", "core.checkStat=default",
+  "-c", "core.trustctime=true", "-c", "core.fileMode=true", "-c", "core.ignoreCase=false",
+  // A symlink replaced by a regular file with the same bytes must read as a type change, never as unchanged.
+  "-c", "core.symlinks=true",
+  "-c", "commit.gpgsign=false", "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false",
+  "-c", `core.hooksPath=${EMPTY_GIT_HOOKS_DIR}`,
+  // The global excludes file (core.excludesFile, else $XDG_CONFIG_HOME/git/ignore or $HOME/.config/git/ignore) would
+  // hide untracked work from the enumeration and the staging; no ignore source outside the repository applies.
+  "-c", "core.excludesFile=/dev/null",
+];
+/** Env for every terminal-snapshot git: no replace refs, no grafts, no shallow file, no optional locks. */
+const TERMINAL_GIT_ENV: NodeJS.ProcessEnv = {
+  ...PROOF_READ_ENV, GIT_OPTIONAL_LOCKS: "0", GIT_SHALLOW_FILE: "/dev/null", GIT_ATTR_NOSYSTEM: "1",
+};
+
+/** Whether a changed path names a credential a snapshot must never carry. */
+function terminalCredentialPath(rel: string, workerTokenFile: string | undefined, clonePath: string): boolean {
+  const parts = rel.split("/");
+  const base = parts[parts.length - 1]!.toLowerCase();
+  if (TERMINAL_CREDENTIAL_BASENAMES.has(base)) return true;
+  // Backup copies of denylisted names (auth.json.bak, .env.bak).
+  if (base.endsWith(".bak") && TERMINAL_CREDENTIAL_BASENAMES.has(base.slice(0, -4))) return true;
+  const lowered = parts.map((p) => p.toLowerCase()).join("/");
+  if (TERMINAL_CREDENTIAL_TAILS.some((tail) => lowered === tail || lowered.endsWith(`/${tail}`))) return true;
+  if (TERMINAL_CREDENTIAL_SUFFIXES.some((s) => base.endsWith(s))) return true;
+  if (parts.slice(0, -1).some((p) => TERMINAL_CREDENTIAL_DIRS.has(p.toLowerCase()))) return true;
+  if (workerTokenFile) {
+    if (base === path.posix.basename(workerTokenFile).toLowerCase()) return true;
+    if (path.join(clonePath, rel) === path.resolve(workerTokenFile)) return true;
+  }
+  return false;
+}
+
+/** Parse `diff --raw -z --no-abbrev --no-renames` into rows; undefined on any deviation. */
+function terminalParseRaw(out: string): Array<{ path: string; status: string; mode: string; oid: string }> | undefined {
+  const toks = out.split("\0");
+  if (toks[toks.length - 1] === "") toks.pop();
+  if (toks.length % 2 !== 0) return undefined;
+  const res: Array<{ path: string; status: string; mode: string; oid: string }> = [];
+  for (let i = 0; i < toks.length; i += 2) {
+    const m = /^:\d{6} (\d{6}) [0-9a-f]{40} ([0-9a-f]{40}) ([AMDT])$/.exec(toks[i]!);
+    if (!m) return undefined;
+    res.push({ path: toks[i + 1]!, status: m[3]!, mode: m[1]!, oid: m[2]! });
+  }
+  return res;
 }
 
 /** Distinct directories (the root included) touched by resolving every path's ancestors. */

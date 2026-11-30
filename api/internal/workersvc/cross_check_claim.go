@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -38,6 +39,9 @@ type ClaimPlanCrossCheck struct {
 	Round                   int32           `json:"round"`
 	CandidateDigest         string          `json:"candidate_digest"`
 	DeadlineAt              time.Time       `json:"deadline_at"`
+	// PlanRepoInstructionsEnabled is plan-only consent to deliver the repo's root CLAUDE.md; it
+	// sits on this outer struct so PlanCrossCheckCandidate.Digest is unaffected. Never set for code.
+	PlanRepoInstructionsEnabled *bool `json:"plan_repo_instructions_enabled,omitempty"`
 	PlanCrossCheckCandidate
 }
 
@@ -107,16 +111,22 @@ func crossCheckCandidateInput(cc store.CrossCheck, semantic ...*apitypes.Semanti
 }
 
 // singleFamilyCheckerCustody is the checker's credential custody rule (PRD #2149 D3,
-// PRD #2460): a child holds only its OWN family's credential. A codex child carries Codex
-// credentials and no Anthropic token; a claude child carries the Anthropic token and no
-// Codex credentials. Any other harness, or a child holding both or neither, is refused,
-// so a checker can never act as the lead's family.
+// PRD #2460): a child holds only its OWN family's credential. A codex child carries no
+// Anthropic token and EXACTLY ONE Codex credential source: the vendor Codex block, or (PRD
+// #4574 M2) a provider binding whose engine is codex. A claude child carries the Anthropic
+// token and no Codex credentials. Any other harness, or a child holding both or neither,
+// is refused, so a checker can never act as the lead's family.
 func singleFamilyCheckerCustody(harness string, payload *ClaimPayload) bool {
 	switch harness {
 	case string(HarnessCodex):
-		return payload.Secrets.Codex != nil && payload.Secrets.AnthropicOAuthToken == ""
+		if payload.Secrets.AnthropicOAuthToken != "" || (payload.Secrets.Provider != nil && payload.Secrets.Provider.Engine != harnessCodex) {
+			return false
+		}
+		return (payload.Secrets.Codex != nil) != (payload.Secrets.Provider != nil)
 	case string(HarnessClaude):
-		return payload.Secrets.AnthropicOAuthToken != "" && payload.Secrets.Codex == nil
+		// PRD #4320 module 5: a checker child never holds a provider binding (cross-check has no
+		// provider support until PRD #4322); assembleClaim refuses a provider-bound child first.
+		return payload.Secrets.AnthropicOAuthToken != "" && payload.Secrets.Codex == nil && payload.Secrets.Provider == nil
 	}
 	return false
 }
@@ -139,11 +149,12 @@ func (s *Service) assemblePlanCrossCheckInput(ctx context.Context, worker store.
 	if err != nil {
 		return ErrCrossCheckRefused
 	}
+	var lead store.Run
 	if persisted.Stage == "code" {
-		_, err = q.LockCodeCrossCheckLeadForVerdict(ctx, store.LockCodeCrossCheckLeadForVerdictParams{
+		lead, err = q.LockCodeCrossCheckLeadForVerdict(ctx, store.LockCodeCrossCheckLeadForVerdictParams{
 			ChildID: run.ID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: run.ClaimGeneration})
 	} else {
-		_, err = q.LockPlanCrossCheckLeadForVerdict(ctx, store.LockPlanCrossCheckLeadForVerdictParams{
+		lead, err = q.LockPlanCrossCheckLeadForVerdict(ctx, store.LockPlanCrossCheckLeadForVerdictParams{
 			ChildID: run.ID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: run.ClaimGeneration})
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -166,6 +177,16 @@ func (s *Service) assemblePlanCrossCheckInput(ctx context.Context, worker store.
 	var modelSource, effortSource *string
 	if len(resolutions) > 0 && resolutions[0] != nil {
 		modelSource, effortSource = &resolutions[0].ModelSource, &resolutions[0].EffortSource
+	}
+	// PRD #4574 M2: the same-model guard runs under the lead verdict lock, after the checker's
+	// config and provider binding are assembled and before the claim is recorded. A refusal rolls
+	// this transaction back and settles through finishRunClaimTx's errCheckerPinUnavailable arm.
+	var resolution *agenttmpl.CrossCheckResolution
+	if len(resolutions) > 0 {
+		resolution = resolutions[0]
+	}
+	if err := checkSameModel(ctx, q, lead, run, persisted, payload, resolution); err != nil {
+		return err
 	}
 	var cc store.CrossCheck
 	if persisted.Stage == "code" {
@@ -198,6 +219,20 @@ func (s *Service) assemblePlanCrossCheckInput(ctx context.Context, worker store.
 	}
 	var steering *ClaimOwnerSteering
 	if cc.Stage == "plan" {
+		// Plan-only consent for the repo's root CLAUDE.md, read when the child is claimed (code
+		// checks freeze theirs at creation). A missing repo row means no consent, not a refusal.
+		consent := false
+		if locked.RepoID.Valid {
+			consent, err = q.GetPlanCrossCheckRepoInstructionsConsent(ctx, store.GetPlanCrossCheckRepoInstructionsConsentParams{
+				RepoID: uuid.UUID(locked.RepoID.Bytes), UserID: locked.UserID})
+			if errors.Is(err, pgx.ErrNoRows) {
+				consent, err = false, nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		input.PlanRepoInstructionsEnabled = &consent
 		// Issue #3841: a round frozen with owner steering delivers those exact bytes. No row is a
 		// legacy round and carries no field; a row that fails its size, UTF-8 or digest check
 		// refuses the claim rather than deliver corrupted steering. The digest is an integrity

@@ -57,10 +57,11 @@ Below, `RUN` is a run id, `PR` a PR number, `S` this skill's `scripts/` director
   Skip that wait only when the PR must merge ASAP or the user asks. For a longer or
   unknown reset, switch: a large or trust-boundary PR goes to Greptile (the buddy
   reviews too); a small PR to the buddy alone (step 3).
-- **Claim what you land.** `takeover.sh` records this session as the PR's lander in the
-  repo's shared state (`claims.sh`), so other landers, Claude or Codex, see who holds what
-  and message you instead of double-driving it. A PR another live session holds stops you
-  at `NEXT=claimed_by_other`: talk to them (SendMessage), do not take it.
+- **Claim what you land.** `takeover.sh` records this session as the PR's lander
+  (`claims.sh`), so other landers see who holds what and message you instead of
+  double-driving it. A PR another live session holds stops you at `NEXT=claimed_by_other`:
+  talk to them (SendMessage), do not take it. Each pass over parked claims, run
+  `S/owned-gates.sh OWNER/REPO` (1: runs gated on them; 3: error).
 - **Never in the `main` worktree.** Every local edit happens in a sibling worktree
   (`land-prep.sh` makes one); auto-clean worktrees you created once the PR merges.
 - **Run the scripts from your own fresh `origin/main` worktree**, not the long-lived
@@ -190,22 +191,21 @@ For `unknown`/exit 9 caused by `uzi run list` reporting "cannot reach", "no such
 ## CI-fix branch ownership
 
 `takeover.sh` and `watch-pr.sh` print `CI_FIX_ACTIVE` and `CI_FIX_RECENT` for the exact
-repo/branch. Recent is the newest terminal run finished within 24 hours, including failed
-and cancelled runs; `unknown` blocks branch work.
-The lookup uses the owner's latest 200 runs; older active runs and other owners' runs
-are outside its visibility, so `none` is not a global exclusion guarantee.
+repo/branch. Recent is the newest terminal run finished within 24 hours (failed and
+cancelled count); `unknown` blocks branch work.
+`VISIBILITY=owner_only` means `none` is not factory-wide; watch a held PR with `--writers-only`: references/merge-mechanics.md.
 
-Before any local fix, push or rebase, refresh the snapshot. With an active ci_fix, decide
+Before any local fix, push, rebase or merge, refresh the snapshot. With an active ci_fix, decide
 with the buddy: stay off the branch until it finishes, or `uzi run cancel ID -m 'REASON'`
 and wait for authoritative terminal state before fixing locally. Never both. Record
 `ci_fix waiting ID` or `ci_fix cancelled ID` with `S/trail.sh '#PR' 'STATE'`, then re-snapshot.
-For ci_fix triggered solely by a main-side breakage now fixed on main, agree with the buddy to cancel; confirm terminal state, unchanged branch head and no `preserved_patch`, then rebase. Preserve and review any delta instead.
+Before rebasing or merging after cancellation, confirm terminal state and inspect branch changes, `preserved_patch`, recovery captures and held publications. Preserve unresolved work even without a patch. Never bypass an active helper.
 
 `CI_FIX_RECENT` triggers review of the pushed delta against the last reviewed SHA before
 merge, even with green CI. Require the same exact-head buddy review as a small local fix;
 record `ci_fix reviewed ID SHA`. The 24-hour advisory never waives review of older changes.
 After recording that review, handle `RESULT=ci_fix_recent` as exit 1: fix the red CI
-locally in step 4. The advisory still prints until the window expires.
+locally in step 4.
 
 ## The loop
 
@@ -237,7 +237,7 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    owner acceptance outside the milestones and not ask); `awaiting_approval` past `SEQ` → the run re-planned
    (usually a lost worker resumed from the default branch): before steering the new gate with
    `uzi-watcher`, check `uzi run recovery RUN` for committed work worth landing instead; `limit_wait` / `pool_wait` / `recovery_wait` → one trail line,
-   keep polling (`limit_wait` and `pool_wait` resume on their own; a `recovery_wait` may need an owner action, so read its cause; a `data_volume_full` park is counted and exits the poller 4), except `recovery_wait` with cause
+   keep polling (`limit_wait` and `pool_wait` resume on their own, except a provider gateway `limit_wait` with a null `retry_not_before`, which waits for the owner and stops the poller (`STOP=limit_wait:provider_gateway_limit`); a `recovery_wait` may need an owner action, so read its cause; a `data_volume_full` park is counted and exits the poller 4), except `recovery_wait` with cause
    `worker_requeue_exhausted`, `retained_recovery_adoption_failed` and `retained_continuation_unwitnessed` (each regardless of retry timing),
    `worker_memory_pressure` (regardless of remaining interventions),
    `anthropic_spend_limit` (owner Resume after raising the limit, `uzi run set-token` (switchable kinds only; not chat, judge, self_improve or job), or Cancel),
@@ -277,6 +277,15 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    | 8 | PR conflicts with its base (`mergeable=CONFLICTING`): GitHub runs no CI on it | step 5 |
    | 9 | a lookup stayed unreadable for `--max-unknown` polls (default 5; no checks yet on a mergeable head is pending for `--ci-grace`, 15 min); `RESULT` names it | inspect that lookup; never merge on it |
    | 10 | active ci_fix, even with green CI, or recent terminal ci_fix while CI is red | follow *CI-fix branch ownership*; plain red without either remains exit 1 |
+   | 12 | `RESULT=gh_rate_limited`: GitHub core or GraphQL allowance exhausted | re-arm after `GH_RETRY_AT`; never treat this as ready, findings, or CodeRabbit quota |
+   | 13 | `--since` observed an author-attention signal | inspect the push, human activity or CI approval request; never merge on this exit |
+
+   When waiting for a contributor, run `S/watch-pr.sh OWNER/REPO PR --since FULL_REVIEWED_SHA 60 60`.
+   It watches head changes, the PR author's comments/reviews/thread replies after startup,
+   and head CI requiring approval. Pass `--after ISO8601` to use an explicit discussion cutoff,
+   such as your review time. Ignore other humans, bots and edits to older comments; the mode
+   neither requests reviews nor approves CI. Read [review-signals.md](references/review-signals.md)
+   for the watermark and exit contract. Re-arm readiness separately after reviewing the response.
 
    Let an auto-review that is already running finish; never re-trigger it. Greptile skips a
    conflicting PR and a head pushed after its trigger: trigger on the final head. `--reviewer` also
@@ -362,7 +371,7 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
      succeed on this branch, so never send it back to uzi: fix locally. Then `uzi run rework RUN -m
      'GUIDANCE'` (single-quoted), `SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)` captured first,
      `S/wait-mrrework.sh OWNER/REPO PR 45 60 "$SINCE"`, review its commit, trail `fix rework`.
-     Exit 3 means the rework is still running: re-run the waiter with the same `$SINCE`.
+     Exit 3: still running, re-run with the same `$SINCE`; exit 6: parked for the owner, steer it.
      GUIDANCE asks only for steps the agent can do in-run. It has no network git, so never
      require fetching or merging live `main` (or any worker-, forge- or lander-only step):
      an impossible precondition spins the run into its iteration budget. Integrate `main`
@@ -375,9 +384,8 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
      push its tip onto the PR branch with a lease once it fast-forwards from the PR head.
      **A rework already running** (uzi starts one on new bot comments; a second `uzi run
      rework` then fails "already working this branch"): steer it with `uzi run follow-up
-     REWORK_RUN -m 'GUIDANCE'` instead, and wait on that run itself
-      (`.agents/skills/uzi-watcher/scripts/watch-run.sh REWORK_RUN completed,failed,cancelled 60`):
-      it predates any `$SINCE` you capture now, so `wait-mrrework.sh` would not see it.
+     REWORK_RUN -m 'GUIDANCE'` instead and wait on that run itself with `watch-run.sh`, step
+      1's stop set: it predates any `$SINCE` you capture now, so `wait-mrrework.sh` misses it.
       Its exit 3 / `RESULT=elapsed` ends coverage, not rework: re-snapshot and re-arm.
      A finding an earlier cycle declined that resurfaces
      with no new evidence: ask for a reasoned reply on the thread and no code change.
@@ -427,7 +435,7 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    `--fresh`. After a merge or renumber, regenerate sqlc (a renumber reorders generated
    columns) and run the full gate on CI: a clean merge can still break a signature one side changed. Resolve a conflicted generated `*.sql.go` by regenerating it
    after its `queries/*.sql`, never by hand. When either side adds a migration, require the
-   `test-codex-refresh-lostreply-e2e` job's `LiveDB: N passed, 0 skipped` line (`test-api-store-it` only mirrors that job's result) on the exact head, since a test
+   `LiveDB: N passed, 0 skipped` line from both `test-livedb-workersvc` and `test-codex-refresh-lostreply-e2e` (`test-api-store-it` only mirrors their results) on the exact head, since a test
    pinned to an older schema can break on the other side's new columns.
    Ordinary PRs add their own lowercase UUID-v4 fragment before a PR exists, initially citing
    the relevant issue; see [fragment guidance](../../../changelog.d/README.md). Do not union
@@ -483,8 +491,10 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
 
    For `vtmocanu/uzi` main, exit 12 means main changed changelog-policy files since the PR's merge-base: rebase or merge main, wait for fresh exact-head CI, re-run `merge.sh`; merges outside it bypass this guard.
    That check uses the helper's own checkout and an exact GitHub origin URL allowlist for `vtmocanu/uzi`.
-   Exit 13 (`MIGRATION_COLLISION`) means an added, renamed or copied migration destination is at or below the live base head: run `land-prep.sh` to renumber, then require fresh exact-head CI and review. Unreadable PR files or base migrations refuse with exit 2. The final check shares takeover's parser; a base move outside the lander lock after the snapshot remains a race.
-   It refuses on a moved head, an active rework, red, pending or no passing required checks, a
+   Exit 13 (`MIGRATION_COLLISION`): an added/renamed/copied migration is at or below the live base head: renumber with `land-prep.sh`, then get fresh exact-head CI and review. Unreadable PR files or base migrations: exit 2. The check shares takeover's parser; a base move outside the lander lock after the snapshot remains a race.
+   Exit 14 (`ACTIVE_HELPER`): wait or cancel with terminal/custody verification. Exit 4: ownership unreadable. Neither permits out-of-band merge.
+   Exit 15 (`CHANGELOG_FRAGMENTS_UNCITED`): 2+ added fragments, no headline cites the PR or a same-repo issue this merge closes; add `#PR` to one.
+   It refuses on a moved head, an active helper, red, pending or no passing required checks, a
    git conflict, or (exit 5) any unresolved thread, open code-scanning alert or
    unacknowledged comment, or (exit 10) a `chore(release):` commit's CI that a merge would still supersede on
    `main`: a pending run, or a running one in a workflow that still cancels (a running `ci.yml`/`kind-smoke.yml` run finishes since #4107 and is allowed when the PR leaves that file alone; also allowed when its tag is already on origin and `release-ci-coverage.py` reports it covered without that run: the line names the rule), takes the repo-wide merge lock (exit 7 = another lander is merging; wait
@@ -496,18 +506,19 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    post-merge CI watch — exit 9 if it is not merged yet). Do this
    BEFORE `reap`/`release`, or the trail is purged before it was ever written (#1510).
 7. **Post-merge CI.** `S/watch-run-ci.sh --sha MERGE_SHA --follow --interval 60 --max-ticks 200` in the background
-   (main runs finish, so a followed head can wait a whole run before starting; exit 2 is not red: re-arm).
-   Pass the exact SHA from `merge.sh`; never hand-complete a prefix. The poller resolves it
-   through GitHub and exits 3 before polling when it is invalid or unknown.
-   Exit 0 green (a partial dispatch counts; confirm a gate fix another way), 1 red (use the
-   per-job live-log commands it prints, then fix on a branch, never `main`; flake → file, and
-   rerun only while that SHA is still the `main` head), 2 budget exhausted, 3 no run appeared
+   (main runs finish, so a followed head can wait a whole run; exit 2 is not red: re-arm, except a limit-reached one: merge-mechanics).
+   Pass the exact SHA from `merge.sh`, never a prefix; an invalid or unknown SHA exits 3 before polling.
+   Exit 0 gating runs green (schedule/dispatch: ADVISORY; a partial workflow set counts; confirm a gate fix another way), 1 red (use its
+   per-job live-log commands, then follow the repair-ownership check below before fixing on a branch, never `main`; flake → file, and
+   rerun only while that SHA is still the `main` head), 2 budget exhausted, 3 no gating run
    or lookup failed. `--follow` prints each
    `FOLLOW sha=OLD -> NEW` switch to the current branch head without resetting `--max-ticks`;
    the final verdict covers the last watched SHA. Without it, 4 superseded → re-watch the current `main` head
    (references/merge-mechanics.md). Append the terminal result to the preserved trail
    (`main ci green`, `main ci red`, or `main ci superseded`) and print the whole line. Read
    the poller's own `EXIT=` line before reporting any of them (*Waiting, uniformly*).
+
+   **Main-CI repair ownership.** Before local default-branch repair, follow references/ci-red.md: inspect scheduled repairs and agree one fixer. A snapshot is not a lease.
    A post-merge publish step (a workflow dispatch, tag push, or tap publish) follows
    references/merge-mechanics.md, *Post-merge publish steps*.
 8. **Finish.** Remove the worktrees and branches you or your local reviewer created
@@ -682,6 +693,17 @@ session-peers registry, so a Codex thread with a shim is a peer like any Claude 
   purge leaves a claimless trail; its 6-hour stale TTL starts when terminal claim cleanup
   preserves it, so `reap` never removes it during the same pass or a healthy post-merge watch.
   Nothing here is a lock on the PR itself, only on the merge step.
+
+GitHub quota exhaustion is separate from a review bot's quota. On failed or unknown reads,
+`watch-pr.sh`, `watch-prs-ci.sh`, `watch-run-ci.sh` and `cr-rate-limit.sh` consult the
+shared `lib/gh-ratelimit.sh`. Confirmed primary exhaustion exits 12 immediately with
+`GH_RATE_LIMITED=1`, `GH_RATE_LIMIT_RESOURCE`, `GH_RATE_LIMIT_RESET` (epoch),
+`GH_RATE_LIMIT_RESET_AT` (UTC) and `GH_RETRY_AT` (latest reset plus five seconds).
+Do not keep polling or spend the unknown-lookup budget. Arrange an owned continuation
+after that time, then re-arm against the current head and gates. This exit does not
+extend an observer's deadline or schedule a callback. Missing/unreadable quota data,
+secondary limits and zero allocations retain the existing error/unknown behavior.
+The uzi-watcher `watch-run.sh` and `watch-issue.sh` call only `uzi`, so need no GitHub quota path.
 
 ## Waiting, uniformly
 

@@ -35,7 +35,7 @@ Settings: see [Anthropic token](./anthropic-token.md). Prefer Codex
 instead? Connect a [Codex credential](./codex-credentials.md) rather than
 an Anthropic token; uzi picks the harness for your runs from whichever
 credential(s) you hold. Hold both, and you choose the default harness
-yourself from **Settings → Run defaults** (or leave it automatic, so uzi
+yourself from **Settings → Models** (or leave it automatic, so uzi
 chooses by weekly limits for eligible new issue runs: manual, autopilot or
 schedule, with no explicit harness or issue harness label, model pin,
 Anthropic credential override or Plan/Code cross-check; other runs keep the
@@ -53,8 +53,11 @@ Register a worker and start a run from a board card: see
 - [Glossary](./glossary.md): the words uzi uses, such as forge, run,
   worker and plan gate.
 - **The command menu** (Cmd K on macOS, Ctrl K elsewhere, or Search on the
-  Overview preview) jumps to a page, a repo's board, or one of your pending
-  decisions. It only navigates; it never approves or answers for you.
+  Overview) jumps to a page, a repo's board, or one of your pending
+  decisions. Type to also find a Settings tab, an Admin tab or Admin
+  Settings section (admins only), an agent, schedule, worker or skill by
+  name, a recent run by issue number or title, and a doc or one of its
+  headings. It only navigates; it never approves or answers for you.
 - **The browser tab icon** carries a small status dot for the most urgent
   thing across your runs, so a backgrounded tab still tells you: rose once
   one of your runs has freshly failed, amber once one is awaiting your

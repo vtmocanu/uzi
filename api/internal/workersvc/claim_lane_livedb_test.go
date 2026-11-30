@@ -208,7 +208,7 @@ func TestCodexProfileBoundRunRefusedLiveDB(t *testing.T) {
 	f := newIsoFix(t)
 	run := f.queuedRun(t, 420, true)
 	lane := f.seedWorker(t, laneWorkerSpec{hosted: true, ephemeral: true, boundRun: run, isolated: true,
-		protoCaps: []string{capability.IsolatedFetchV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexCustomModelV1,
+		protoCaps: []string{capability.IsolatedFetchV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexCustomModelV1,
 			capability.CodexCompletionInterlockV1, capability.CompletionInterlockV1}})
 	withDroppedConstraint(t, f.env, "runs_egress_profile_not_codex", func(tx pgx.Tx) {
 		if _, err := tx.Exec(f.env.ctx, `UPDATE runs SET harness = 'codex' WHERE id = $1`, run); err != nil {
@@ -374,10 +374,17 @@ func TestProfileBoundFailedAssemblySettlesLiveDB(t *testing.T) {
 type fakeEphemeralSettings struct {
 	on  bool
 	err error
+	// lease is what EphemeralLease answers (PRD #4212: the lease is a live setting, not a Service
+	// field). Zero disables the lease. err applies to the kill-switch read only.
+	lease time.Duration
 }
 
 func (f fakeEphemeralSettings) EphemeralWorkersEnabled(context.Context) (bool, error) {
 	return f.on, f.err
+}
+
+func (f fakeEphemeralSettings) EphemeralLease(context.Context) (time.Duration, error) {
+	return f.lease, nil
 }
 
 // TestIsolatedLaneQueuedReasonLiveDB: the queued reason of a profile-bound run is truthful. A

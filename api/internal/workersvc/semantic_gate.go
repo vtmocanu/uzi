@@ -409,7 +409,7 @@ func (s *Service) submitSemanticApproval(ctx context.Context, tx pgx.Tx, run sto
 	}
 	clean, _ := stripNUL(body)
 	row, err := s.q.CreateApprovePlanInput(ctx, store.CreateApprovePlanInputParams{
-		RunID: run.ID, Body: pgconv.TextOrNull(clean), AgentSource: source, AgentExclusions: exclusions, CompletionContract: contract, ContractSource: run.MilestonesCandidate, ExpectedGateRevision: pgconv.Int8Ptr(opts.ExpectedGateRevision),
+		RunID: run.ID, Body: pgconv.TextOrNull(clean), AgentSource: source, AgentExclusions: exclusions, CompletionContract: contract, ContractSource: run.MilestonesCandidate, ExpectedGateRevision: pgconv.Int8Ptr(opts.ExpectedGateRevision), ClientRef: opts.clientRefParam(),
 		RunMaxIterations: int32(iterations), RunTimeoutSeconds: int32(s.p.RunTimeout.Seconds()), MilestoneBudgetCap: milestoneBudgetCap, SizeBudgetFactorL: sizeBudgetFactorL, BudgetWallCeilingSeconds: budgetDurationSeconds(s.p.RunWallCeiling),
 	})
 	if err != nil {

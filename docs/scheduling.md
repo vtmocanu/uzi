@@ -388,10 +388,18 @@ The Anthropic token's default option reads `Default · worker's token (worker
 binding)`, and the auto-rework inherit option reads `Default · on (your
 setting)` or `Default · off (your setting)`.
 
+A model a schedule pins also applies while a Claude run plans: it wins over
+your [planning model](./worker-model.md#planning-model-and-effort) in both the
+planning and implementation phases, so a pinned schedule never switches models
+at plan approval. A schedule left on **Default** uses your planning setting
+for the plan phase and your worker model afterwards.
+
 Schedule rows and job catalog cards show a model chip: `model: default`, or
 `model: <value> · pinned` when the schedule pins a model. Rows add `+ agents`
-when the subagent toggle is on. Catalog cards never show a value specific to
-the viewer.
+when the subagent toggle is on. Your own schedule rows with no model pin also
+append the server's prediction (see [Settings preview](#in-the-web-ui)).
+Catalog cards keep their plain chip, with no prediction, and never show a
+value specific to the viewer.
 
 For **automatic issue starts**, exact forge labels `harness::codex` and
 `harness::claude` select the harness from the fresh issue-input capture,
@@ -510,8 +518,8 @@ Refusals are closed tokens, with an optional `refusal_detail`:
 
 | Step | Tokens |
 |---|---|
-| Save | `invalid_model`, `credential_not_found`, `credential_disabled`, `credential_override_lane_not_switchable`, `credential_override_harness_unsupported`, `credential_override_invalid` |
-| Fire | `no_credential_for_harness`, `no_usable_credential`, `credential_disabled`, `codex_pool_unavailable`, `codex_override_conflict` |
+| Save | `invalid_model`, `credential_not_found`, `credential_disabled`, `credential_override_lane_not_switchable`, `credential_override_harness_unsupported`, `credential_override_provider_source`, `credential_override_invalid` |
+| Fire | `no_credential_for_harness`, `no_usable_credential`, `credential_disabled`, `codex_pool_unavailable`, `codex_override_conflict`, `provider_source_unusable`, `provider_lane_unsupported`, `provider_model_unmapped`, `provider_binding_stale`, `provider_destination_not_allowed`, `credential_override_provider_source` |
 
 The fire tokens other than `no_credential_for_harness` are the schedule
 [skip reasons](#fire-outcomes) a real fire would record. For an override that a fire threads, the checks run in this
@@ -556,7 +564,13 @@ refusal is recorded as a `no_usable_credential` skip.
 | `self_improve` | As above, and a Claude run spends the credential of your Judge binding, not a worker's and not a per-schedule override. The credential source is `token_override` for a pinned Judge token, `auto_selection` for an automatic Judge binding (an empty pool falls back to your default, shown as `owner_default`), and `owner_default` for the default binding. The notes carry `token_fixed` unless the binding is automatic. No token id or label is shown. |
 
 `worker_model`, `worker_effort`, `credential` and `subagents` are those of
-the chosen harness. A Codex run accepts only the curated model pins, so a
+the chosen harness. On a Claude fire where your
+[planning settings](./worker-model.md#planning-model-and-effort) apply, the
+preview also carries `plan_phase` (`model`, `effort`, `model_source`,
+`effort_source`, each omitted when absent), per alternative when the harness is
+chosen at creation; see [Effective
+settings](./configuration.md#where-each-value-comes-from). A schedule's model
+pin is frozen into both phases, so the planning model then yields to it. A Codex run accepts only the curated model pins, so a
 model pin it cannot run is not used: the cell shows the default model, the
 pin appears as `ignored` (with source `schedule_pin`) and the notes carry
 `schedule_pin_ignored`.
@@ -594,6 +608,58 @@ its own reason; one branch's reason is never promoted to stand for both.
 Any stored or supplied override, or a model pin, makes the harness exact, so
 `alternatives` appear only for an **unpinned, override-free** issue or sweep
 schedule.
+
+#### In the web UI
+
+The schedule modal shows the preview at the end of the "Where it runs:
+harness, model & token" fieldset, under the heading **If fired and claimed
+now**. It calls the endpoint above for the draft after a short pause in
+typing, and a newer draft's result always replaces an older one. It shows
+the server's answer and applies no precedence of its own.
+
+- **Rows.** Harness, Model, Effort, Credential and Subagents. Harness,
+  Model, Effort and Credential show the server's source and a timing label:
+  `pinned · fixed when it fires`,
+  `predicted · fixed when it fires` or `predicted · read when a worker picks
+  the run up`. Credential shows the kind, source and timing, never which
+  credential. Effort is read-only ("schedules can't change it") and links to
+  **Models (opens in new tab)** (`/settings/models`), where effort is set. The
+  link opens in a new tab so the draft is kept. Subagents shows the
+  mode, the lead's model and any subagent pins, without a timing label.
+- **Harness chosen at fire.** When the harness is chosen when the schedule
+  fires, the Harness row says so and the preview shows one row group per
+  harness alternative, each with its own values or refusal.
+- **Ignored model pin.** A model pin that does not apply to the resolved
+  harness shows a warning naming the fallback the server returned. Pin the
+  harness to the other harness when both are usable, otherwise pick a model
+  for that harness. It is a warning only: the fallback is kept and Save is
+  not blocked.
+- **Refusal.** A top-level refusal shows as a **Refused** row with "Save
+  will validate your choices."
+- **States.** "Resolving…" while loading, and "Preview unavailable; Save will
+  validate your choices." on failure. The preview never blocks Save, which
+  validates again.
+
+A footer explains the timings: pinned values are fixed when the schedule
+fires; predicted values marked "fixed when it fires" (such as the harness)
+are decided then, from your settings and credentials at that moment; values
+marked "read when a worker picks the run up" can still change after the
+schedule fires, until a worker claims the run; and the preview is advisory.
+
+**Limitation.** A draft request carries no timing: the preview uses the
+saved schedule's timing. A new one-time schedule, or a recurring one being
+changed to one-time, previews without the one-time pre-fire hold, and a
+one-time schedule being changed to recurring still previews with it (see the
+timing note above).
+
+On the **Schedules** tab, a schedule with no model pin adds the prediction to
+its chip, for example `model: default · now <model> (Claude, predicted)`, or
+`now <model> (Claude) or <model> (Codex), predicted` when the harness is
+chosen at fire. Each such row asks the server when shown and again when its
+saved harness, token, model or subagent setting changes. The suffix is absent
+while loading, if the request fails, or when the server refuses or names no
+model. A schedule that pins a model sends no request. Job catalog cards keep
+their plain chip.
 
 ### Running a schedule on several repos
 
@@ -710,6 +776,19 @@ exceed `max_issues` once backfill walks past a skip), which ones
   stays active and due, and it fires once that run releases the branch.
 - `description_too_large` — the composed run instruction (issue body
   plus any [guidance](#guidance)) exceeds the size limit.
+- `consumer_gate_busy`: a sweep had already started work before a candidate's
+  repository gate was busy. A **recurring** sweep records the skip, stops and
+  advances; the issue is considered again at the next fire. A **one-time**
+  sweep fired by the scheduler is not advanced: it stays active and due and the
+  next tick resumes the same fire. Each run the fire starts is recorded in a
+  durable per-fire ledger, so the retry never re-starts an issue the fire
+  already started (even if that run finished, was deleted, or the issue left the
+  selector) and never exceeds the fire's original cap; it only fills the
+  remaining slots. `last_fire` shows the progress while it waits.
+  `run-now` is a distinct manual fire: it records no progress and
+  never advances. If nothing had started, the schedule stays armed and retries
+  as before. See [ADR-4007](../adr/4007-terminal-preservation.md)
+  (T3a, [#4512](https://github.com/vtmocanu/uzi/issues/4512)).
 - `fetch_failed` — a transient forge or database error while checking
   a sweep candidate. The same underlying error is handled differently
   by target: on a **pinned issue**, it's transient and the fire retries
@@ -753,8 +832,12 @@ exceed `max_issues` once backfill walks past a skip), which ones
   Recurring schedules advance and re-fire next cadence. A one-time schedule
   with a disabled stored pin/override is **held** before any start: due,
   un-advanced, with the skip recorded as its last fire, until re-enable or
-  a changed stored choice. A disable after a partial one-time sweep start
-  stops the scan and advances instead. A one-time single issue whose label
+  a changed stored choice. A disable seen before a tick starts anything,
+  including on a resumed partial one-time sweep, holds the fire the same way;
+  once re-enabled it resumes only its remaining slots from the per-fire
+  ledger. A disable that lands after the current tick has already started a
+  run stops the scan, records the skip and advances, dropping the remaining
+  slots. A one-time single issue whose label
   selects a disabled harness holds like a pin. On an unpinned label-selected
   sweep, harness disable is a per-candidate skip and scanning continues
   within the caps; stored-pin/override rules still apply. Missing credentials
@@ -772,6 +855,27 @@ exceed `max_issues` once backfill walks past a skip), which ones
   last fire, until the pool is fixed. On an unpinned label-selected sweep it
   is a per-candidate skip and scanning continues. An unpinned schedule whose
   harness resolves implicitly starts on Claude instead and records nothing.
+- `provider_source_unusable`, `provider_lane_unsupported`,
+  `provider_model_unmapped`, `provider_binding_stale`,
+  `provider_destination_not_allowed` and `credential_override_provider_source`
+  — your Claude or Codex source is a model provider and the fire was refused at run
+  creation. The fire starts nothing and never falls back to a vendor credential
+  or to the other engine. A recurring schedule advances and re-fires next cadence. A
+  one-time schedule is **held** on `provider_source_unusable` (due, un-advanced,
+  with the skip recorded as its last fire) until you repair the provider, like a
+  disabled pin; on the other five reasons a one-time schedule is consumed like
+  any benign skip.
+  `provider_source_unusable`: the provider is retired, its URL is off the
+  operator allowlist, or its key is missing or disabled.
+  `provider_lane_unsupported`: cross-check, isolated and site-list job runs do not
+  support a provider yet (the run judge does, for Claude since PRD #4322 M1a and for
+  Codex since #4574 M1; an ordinary job does since M1b). `provider_model_unmapped`: a model the run would use
+  is not in the provider's model map (for a Codex provider, a model pinned on the
+  schedule needs its own key; models uzi picks fall back to `default`). `provider_binding_stale`: an inherited
+  provider key was rotated, disabled or deleted since the source run.
+  `provider_destination_not_allowed`: an inherited provider URL is no longer
+  allowlisted. `credential_override_provider_source`: a stored credential
+  override cannot be used while your Claude source is a provider.
 - `config_not_supported` — a removal-enabled schedule's effective target,
   timing or selector no longer supports removal (for example, a catalog
   selector changed to multiple labels). The fire starts nothing; an invalid
@@ -859,7 +963,14 @@ last fire without advancing, so it can show a `last_fire` while still due. A
 `run-now` fire reports its own outcome in the response without
 touching `last_fire` at all, since a manual fire must not disturb the
 cadence. A schedule that has never fired and was never held that way
-reads `last_fire: null`.
+reads `last_fire: null`. A scheduled one-time sweep held partway (a busy
+repository gate, a capacity or credential hold) also writes `last_fire` as a
+progress summary while it stays due; after a crash, a failed advance or a
+shutdown outside the repository-gate wait nothing is written until the next
+tick's write (a shutdown during that wait counts as a busy gate and writes the
+summary). The summary names
+the runs the fire has started so far, and a named run may have since been
+deleted (the ledger keeps its run id, title and URL).
 
 ### Recent fires
 
@@ -877,6 +988,16 @@ panel note), not an examined-0 one. The parked and transient paths write nothing
 either field, and `run-now` records nothing in either. A one-time schedule
 held on a disabled credential appends its hold once, not once per tick,
 because the hold only writes when the stored summary differs.
+
+A partially completed one-time sweep fire does not append to `recent_fires`
+while it waits to resume; the entry is appended once, when the fire completes.
+Changing the configuration of a pending one-time schedule (a change requires
+a future `run_at`) starts a new occurrence with the full cap; that is the
+owner's explicit re-fire. Pausing and resuming it keeps the same occurrence
+and its progress. Rollback limitation: an older scheduler binary ignores the per-fire
+ledger, so while it runs it can exceed the cap when resuming a partial one-time
+fire and advance normally. There is no end-to-end (compose) coverage of the
+scheduled one-time retry; it is covered by LiveDB and unit tests.
 
 Skips count, so a schedule-wide skip also takes a slot: the `schedules_paused`
 skip recorded on every tick while all schedules are paused, or a persistent
@@ -1566,7 +1687,7 @@ provisions when every capable worker stays busy (the saturation trigger),
 after the saturation debounce.
 
 **Turning it on** takes two switches, both off by default: an admin enables
-the feature instance-wide from **Admin → Instance**, then you opt in from
+the feature instance-wide from **Admin → Workers**, then you opt in from
 your own **Workers page** (Settings → Workers), in the hosted-worker
 section — that per-user toggle only appears there once the admin switch is
 on. A per-user cap also bounds how many throwaway workers you can have

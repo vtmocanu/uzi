@@ -135,6 +135,8 @@ SELECT w.*,
        rh.upgrading_since    AS roll_upgrading_since,
        rh.pacing             AS roll_pacing,
        rh.pacing_observed_at AS roll_pacing_observed_at,
+       rh.roll_marker        AS roll_marker,
+       rh.roll_marker_observed_at AS roll_marker_observed_at,
        rh.worker_image_tag   AS roll_worker_image_tag
 FROM workers w
 LEFT JOIN user_secrets s ON s.id = w.anthropic_secret_id AND s.user_id = w.user_id
@@ -192,6 +194,8 @@ SELECT w.*,
        rh.upgrading_since    AS roll_upgrading_since,
        rh.pacing             AS roll_pacing,
        rh.pacing_observed_at AS roll_pacing_observed_at,
+       rh.roll_marker        AS roll_marker,
+       rh.roll_marker_observed_at AS roll_marker_observed_at,
        rh.worker_image_tag   AS roll_worker_image_tag
 FROM workers w
 LEFT JOIN user_secrets s ON s.id = w.anthropic_secret_id AND s.user_id = w.user_id
@@ -331,6 +335,10 @@ WITH prev AS (
         registered_pod_uid = sqlc.narg('registered_pod_uid')::uuid,
         roll_heartbeat_at = NULL,
         draining_reason = NULL,
+        -- Issue #4395: a fresh registration starts with no persisted memory-authority loss; the
+        -- next run-lane claim of THIS registration re-establishes it if it is still lost.
+        memory_authority_lost_at = NULL,
+        memory_authority_held_at = NULL,
         snapshot_register_nonce = @snapshot_register_nonce,
         snapshot_epoch      = 0,
         last_heartbeat_at   = now(),
@@ -535,7 +543,10 @@ RETURNING *;
 SELECT * FROM workers WHERE id = @id FOR UPDATE;
 
 -- name: DeleteWorkerForUser :execrows
-DELETE FROM workers WHERE id = @id AND user_id = @user_id;
+-- A worker whose hibernation cache prune attempt is unsettled (PRD #4206) is not deleted: its
+-- claim fence is the only thing that proves the prune cannot race new work.
+DELETE FROM workers WHERE id = @id AND user_id = @user_id
+  AND cleanup_phase NOT IN ('requested', 'started', 'unknown');
 
 -- name: CountWorkerNonTerminalRuns :one
 -- Deletion guard: a worker holding a non-terminal run may not be deleted. The FK
@@ -565,7 +576,7 @@ LIMIT 10;
 -- badge is a strict subset of what /runs lists.
 SELECT count(*) FROM runs
 WHERE user_id = @user_id
-  AND kind NOT IN ('chat', 'judge', 'cross_check')
+  AND kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
   AND status NOT IN ('completed', 'failed', 'cancelled');
 
 -- name: MarkStaleWorkersOffline :execrows
@@ -655,6 +666,11 @@ WHERE status = 'online'
 -- so stamping only at approval would make the D2 hard claim clause vacuous for the
 -- plan-phase worker. The contract CONTENT (completion_contract/contract_revision) is still
 -- absent here — it is frozen with milestones_frozen at approval / the first running report.
+-- 🔴 effort, model_source and effort_source (PRD #3250 M1) are named here for the SAME reason:
+-- silently-omittable nullable params (sqlc.narg). createRun passes model_source 'run_override'
+-- or 'schedule_pin' ONLY with a model, and effort + effort_source 'run_override' ONLY with an
+-- effort; an omitted Go struct field compiles green and silently ships NULL (the feature inert).
+-- Guarded by the handler create test, not the compiler.
 -- 🔴 harness (PRD #1429 M1, was #1332 M5A / D2) is now the @harness PARAMETER supplied by
 -- the M5B create seam (workersvc.createRunAtomic), not the SQL literal 'claude': the atomic
 -- create transaction resolves D11 and passes the resolved harness here so a Codex row and
@@ -668,14 +684,15 @@ WHERE status = 'online'
 -- query's own "name every column" convention so an unstamped path is visible in a diff
 -- of THIS file, and guarded by a per-path test rather than the compiler (the narg trap
 -- above applies identically).
-INSERT INTO runs (user_id, repo_id, issue_iid, issue_title, issue_description, issue_saved_body, issue_raw_digest, issue_input_reason, auto_approve_blocked_reasons, origin_column, move_pending_since, auto_approve, wait_on_limit, mr_rework_enabled, plan_md, plan_source, agent_source, agent_exclusions, planned_base_commit, require_base_match, model, override_subagent_model, issue_comments, review_comments, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, completion_contract_version, harness, credential_override_mode, credential_override_secret_id, plan_cross_check_required, plan_cross_check_gated, code_cross_check_required, repo_agent_source_required, agent_source_requested, agent_source_requested_basis)
-VALUES (@user_id, @repo_id::uuid, @issue_iid, @issue_title, @issue_description, sqlc.narg('issue_saved_body'), sqlc.narg('issue_raw_digest'), sqlc.narg('issue_input_reason'), COALESCE(sqlc.narg('auto_approve_blocked_reasons')::text[], '{}'), sqlc.narg('origin_column'), now(), @auto_approve, @wait_on_limit, sqlc.narg('mr_rework_enabled'), sqlc.narg('plan_md'), @plan_source, sqlc.narg('agent_source'), sqlc.narg('agent_exclusions')::jsonb, sqlc.narg('planned_base_commit'), @require_base_match, sqlc.narg('model'), @override_subagent_model, sqlc.narg('issue_comments')::jsonb, sqlc.narg('review_comments')::jsonb, COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.ignored_inferred_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), @trigger_source, sqlc.narg('completion_contract_version'), @harness, sqlc.narg('credential_override_mode'), sqlc.narg('credential_override_secret_id'),
+-- model_provider_* (PRD #4320 M4), class FRESH-RESOLVE: the five binding columns are the owner's Claude provider source frozen by workersvc.createRunAtomic (NULL = vendor run). An unstamped param is NULL = a vendor run, so createRunAtomic asserts the inserted row against its resolution.
+INSERT INTO runs (user_id, repo_id, issue_iid, issue_title, issue_description, issue_saved_body, issue_raw_digest, issue_input_reason, auto_approve_blocked_reasons, origin_column, move_pending_since, auto_approve, wait_on_limit, mr_rework_enabled, plan_md, plan_source, agent_source, agent_exclusions, planned_base_commit, require_base_match, model, effort, model_source, effort_source, override_subagent_model, issue_comments, review_comments, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, completion_contract_version, harness, credential_override_mode, credential_override_secret_id, plan_cross_check_required, plan_cross_check_gated, code_cross_check_required, repo_agent_source_required, agent_source_requested, agent_source_requested_basis, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+VALUES (@user_id, @repo_id::uuid, @issue_iid, @issue_title, @issue_description, sqlc.narg('issue_saved_body'), sqlc.narg('issue_raw_digest'), sqlc.narg('issue_input_reason'), COALESCE(sqlc.narg('auto_approve_blocked_reasons')::text[], '{}'), sqlc.narg('origin_column'), now(), @auto_approve, @wait_on_limit, sqlc.narg('mr_rework_enabled'), sqlc.narg('plan_md'), @plan_source, sqlc.narg('agent_source'), sqlc.narg('agent_exclusions')::jsonb, sqlc.narg('planned_base_commit'), @require_base_match, sqlc.narg('model'), sqlc.narg('effort'), sqlc.narg('model_source'), sqlc.narg('effort_source'), @override_subagent_model, sqlc.narg('issue_comments')::jsonb, sqlc.narg('review_comments')::jsonb, COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.required_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), COALESCE((SELECT rp.ignored_inferred_capabilities FROM repos rp WHERE rp.id = @repo_id::uuid), '{}'), @trigger_source, sqlc.narg('completion_contract_version'), @harness, sqlc.narg('credential_override_mode'), sqlc.narg('credential_override_secret_id'),
     (@auto_approve AND @plan_source <> 'seeded' AND COALESCE(sqlc.narg('captured_plan_cross_check')::boolean, (SELECT u.plan_cross_check_enabled FROM users u WHERE u.id = @user_id))),
     (NOT @auto_approve AND @plan_source <> 'seeded' AND COALESCE(sqlc.narg('captured_plan_cross_check')::boolean, (SELECT u.plan_cross_check_enabled FROM users u WHERE u.id = @user_id))), COALESCE(sqlc.narg('captured_code_cross_check')::boolean, (SELECT u.code_cross_check_enabled FROM users u WHERE u.id = @user_id)), true,
     COALESCE(sqlc.narg('agent_source_requested')::text, (SELECT rp.agent_source_default FROM repos rp WHERE rp.id = @repo_id::uuid)),
     CASE WHEN sqlc.narg('agent_source_requested')::text IS NOT NULL THEN 'explicit'
          WHEN (SELECT rp.agent_source_default FROM repos rp WHERE rp.id = @repo_id::uuid) IS NOT NULL THEN 'repo_default'
-    END)
+    END, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint)
 RETURNING *;
 
 -- name: GetRunByIDForUser :one
@@ -757,6 +774,9 @@ WHERE r.id = @repo_id;
 SELECT sqlc.embed(r), rp.path_with_namespace AS repo_path, w.name AS worker_name,
        c.forge_type,
        i.web_url                 AS issue_web_url,   -- PRD #411: the forge issue's web URL for the run's clickable #<iid> link
+       -- PRD #4173 M6: the issue tracker project short name of a LINKED repo (empty for an unlinked or repo-less run),
+       -- so the handler derives the run's issue_key without a per-row repo read.
+       COALESCE(CASE WHEN rp.issue_tracker_connection_id IS NOT NULL AND rp.issue_tracker_project_short <> '' THEN rp.issue_tracker_project_short END, '')::text AS issue_tracker_project_short,
        -- PRD #320 D8: the DISPLAY priority class from the ONE SQL function, so the
        -- Runs-list pill and ClaimRun's ORDER BY are the same decision. @background_grace_cutoff
        -- (now − RUN_BACKGROUND_GRACE) is the D4 fail-open flag: a demoted run created
@@ -821,7 +841,7 @@ LEFT JOIN run_reviews rv
 WHERE r.user_id = @user_id
   -- Chat and judge are repo-less meta-runs; cross-check children surface through their lead.
   -- Self-improve and job remain listed (runkind.Listed mirrors this filter).
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
   AND (sqlc.narg('repo_id')::uuid IS NULL OR r.repo_id = sqlc.narg('repo_id'))
   AND (sqlc.narg('issue_iid')::bigint IS NULL OR r.issue_iid = sqlc.narg('issue_iid'))
 ORDER BY r.created_at DESC
@@ -939,6 +959,9 @@ WHERE run_id = @run_id::uuid
 SELECT sqlc.embed(r), rp.path_with_namespace AS repo_path, w.name AS worker_name, u.email AS owner_email,
        c.forge_type,
        i.web_url                 AS issue_web_url,   -- PRD #411: the forge issue's web URL for the run's clickable #<iid> link
+       -- PRD #4173 M6: the issue tracker project short name of a LINKED repo (empty for an unlinked or repo-less run),
+       -- so the handler derives the run's issue_key without a per-row repo read.
+       COALESCE(CASE WHEN rp.issue_tracker_connection_id IS NOT NULL AND rp.issue_tracker_project_short <> '' THEN rp.issue_tracker_project_short END, '')::text AS issue_tracker_project_short,
        -- PRD #320 D8: the DISPLAY priority class from the ONE SQL function (same as
        -- ListRunsForUser), so the admin overview pill and the claim order agree.
        -- @background_grace_cutoff (now − RUN_BACKGROUND_GRACE) is the D4 fail-open flag.
@@ -985,9 +1008,77 @@ LEFT JOIN workers w ON w.id = r.worker_id
 JOIN users u ON u.id = r.user_id
 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
   -- Omit chat and judge meta-runs and cross-check children, as in ListRunsForUser.
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
 ORDER BY r.created_at DESC
 LIMIT 500;
+
+-- name: ListRunsAdminDebug :many
+-- Issue #4198: the admin run debug listing. Runs in EVERY status (terminal included),
+-- newest first (created_at, then id as the tiebreak), across all users or one @user_id,
+-- optionally created at or after @since, excluding chat, judge, and cross-check runs.
+-- @statuses (NULL = every status) narrows to runs whose status is in the array; the filter
+-- applies before LIMIT so a rare status is not crowded out by newer rows of other statuses.
+-- The caller asks for one row more than it serves so it can report truncation.
+-- Keep in step with ListActiveRunsAll (select list, joins, cross-check flags) and
+-- ListRunsForUser (has_available_capture).
+SELECT sqlc.embed(r), rp.path_with_namespace AS repo_path, w.name AS worker_name, u.email AS owner_email,
+       c.forge_type,
+       i.web_url                 AS issue_web_url,   -- PRD #411: the forge issue's web URL for the run's clickable #<iid> link
+       -- PRD #4173 M6: the issue tracker project short name of a LINKED repo (empty for an unlinked or repo-less run),
+       -- so the handler derives the run's issue_key without a per-row repo read.
+       COALESCE(CASE WHEN rp.issue_tracker_connection_id IS NOT NULL AND rp.issue_tracker_project_short <> '' THEN rp.issue_tracker_project_short END, '')::text AS issue_tracker_project_short,
+       -- PRD #320 D8: the DISPLAY priority class from the ONE SQL function (same as
+       -- ListRunsForUser), so the admin overview pill and the claim order agree.
+       -- @background_grace_cutoff (now − RUN_BACKGROUND_GRACE) is the D4 fail-open flag.
+       fn_run_priority_class(r.kind, r.priority, r.created_at < @background_grace_cutoff) AS priority_class,
+       -- issue #1418: the capture half of the read-path landing_state; the same expression as ListRunsForUser.
+       (EXISTS (SELECT 1 FROM recovery_captures c WHERE c.run_id = r.id AND c.user_id = r.user_id AND c.state = 'available'))::boolean AS has_available_capture,
+       -- issue #4082: live plan / code cross-check presence; the same two correlated EXISTS
+       -- as ListRunsForUser (see its comment for the source queries they must stay in step with).
+       (EXISTS (
+           SELECT 1 FROM cross_checks cc
+           JOIN runs lead ON lead.id = cc.lead_run_id
+           WHERE lead.id = r.id AND (lead.plan_cross_check_required OR lead.plan_cross_check_gated)
+             -- mirrors runkind.PlanCrossCheckable, which health.go applies in Go
+             AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework')
+             AND cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending'
+             AND cc.lead_claim_generation = lead.claim_generation
+             AND lead.status IN ('claimed', 'running') AND lead.claim_released_at IS NULL
+             AND cc.deadline_at > now()
+       ))::boolean AS has_live_plan_cross_check,
+       (EXISTS (
+           SELECT 1
+           FROM runs lead
+           JOIN cross_checks cc ON cc.lead_run_id = lead.id
+           JOIN runs child ON child.id = cc.checker_run_id
+           WHERE lead.id = r.id AND lead.status = 'running'
+            AND lead.code_cross_check_required AND NOT lead.report_only
+            AND lead.fix_verdict IS DISTINCT FROM 'not_code'
+            AND lead.claim_released_at IS NULL AND cc.lead_claim_generation = lead.claim_generation
+            AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework','task')
+            AND lead.harness IN ('claude','codex')
+            AND cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL
+            AND cc.deadline_at > now()
+            AND child.target_run_id = lead.id AND child.kind = 'cross_check'
+            AND child.user_id = lead.user_id AND child.worker_id = lead.worker_id
+            AND child.harness IN ('claude','codex') AND child.harness <> lead.harness
+            AND child.harness = cc.checker_harness
+            AND child.status IN ('queued','claimed','running')
+       ))::boolean AS has_live_code_cross_check
+FROM runs r
+-- PRD #1908: LEFT JOINs so a repo-less JOB run (repo_id NULL) is listed with NULL repo_path and
+-- forge_type (see ListRunsForUser).
+LEFT JOIN repos rp ON rp.id = r.repo_id
+LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the per-run MR/PR noun (PRD #65 D2)
+LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
+LEFT JOIN workers w ON w.id = r.worker_id
+JOIN users u ON u.id = r.user_id
+WHERE r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND (sqlc.narg(user_id)::uuid IS NULL OR r.user_id = sqlc.narg(user_id)::uuid)
+  AND (sqlc.narg(since)::timestamptz IS NULL OR r.created_at >= sqlc.narg(since)::timestamptz)
+  AND (sqlc.narg(statuses)::text[] IS NULL OR r.status = ANY(sqlc.narg(statuses)::text[]))
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT @max_rows;
 
 -- name: ListAllWorkers :many
 -- Admin Agents-status: every worker with owner email plus the same two derived
@@ -1040,6 +1131,8 @@ SELECT sqlc.embed(w),
        rh.upgrading_since    AS roll_upgrading_since,
        rh.pacing             AS roll_pacing,
        rh.pacing_observed_at AS roll_pacing_observed_at,
+       rh.roll_marker        AS roll_marker,
+       rh.roll_marker_observed_at AS roll_marker_observed_at,
        rh.worker_image_tag   AS roll_worker_image_tag
 FROM workers w
 JOIN users u ON u.id = w.user_id
@@ -1080,6 +1173,19 @@ WHERE runs.id = @id AND runs.worker_id = @worker_id
 -- derive the owner's ci_fix clone branch exactly.
 SELECT status, repo_id, kind, issue_iid, branch, pipeline_ref, pipeline_id
 FROM runs WHERE id = @id AND user_id = @user_id AND repo_id = @repo_id;
+
+-- name: HasQueuedRunForUser :one
+-- Issue #4602: the cheap idle precheck claimCheckpointRun runs before ClaimRun. Each
+-- predicate is an exact top-level conjunct of ClaimRun's target CTE (user_id, the
+-- chat/cross_check_lane exclusion, status = 'queued'), so false here means ClaimRun would
+-- select no target row and write nothing at the precheck's statement snapshot. True never
+-- admits anything: ClaimRun stays the authoritative claim. Its predicates lead with
+-- idx_runs_claimable's (user_id, status) columns.
+SELECT EXISTS (
+    SELECT 1 FROM runs
+    WHERE user_id = @user_id AND status = 'queued'
+      AND kind <> 'chat' AND NOT cross_check_lane
+)::boolean AS has_queued;
 
 -- name: ClaimRun :one
 -- The RUN claim lane (Decision 4): atomic claim of the oldest claimable queued run
@@ -1126,7 +1232,7 @@ FROM runs WHERE id = @id AND user_id = @user_id AND repo_id = @repo_id;
 -- inflating health/placement plan cost into an earlier JIT threshold.
 WITH checker_template_pins AS MATERIALIZED (
     SELECT owners.user_id,
-           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol') THEN t.codex_model END
+           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra') THEN t.codex_model END
             FROM agent_templates t
             LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = owners.user_id
             LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
@@ -1171,6 +1277,8 @@ WITH checker_template_pins AS MATERIALIZED (
       -- NULL is unrestricted; the deadline includes the account's recovery spread.
       AND COALESCE(codex_admission_run_eligible_at(r.id) <= now(), true)
       AND EXISTS (SELECT 1 FROM claimant c WHERE NOT c.maintenance_fenced
+        -- Hibernation (PRD #4205) fences every claim, resume-pinned runs included.
+        AND c.hibernation_state = 'none'
         AND (fn_worker_accepts_new_intake(c)
              OR r.worker_id = c.id))
       AND r.kind <> 'chat' AND NOT r.cross_check_lane
@@ -1185,6 +1293,14 @@ WITH checker_template_pins AS MATERIALIZED (
       -- unaffected (dispatched_at is only ever set on a task run).
       AND (r.kind <> 'task' OR r.dispatched_at IS NOT NULL)
       AND r.status = 'queued'
+      -- #4628 fresh resume: the fresh claim targets exactly one pending transfer's run (NULL: ordinary claim),
+      AND (sqlc.narg(only_run_id)::uuid IS NULL OR r.id = sqlc.narg(only_run_id)::uuid)
+      -- and after a seeded transfer the predecessor and holders of an older hold never take the run again
+      -- (a0_guard_fresh_resume rule 2 would otherwise raise out of this statement).
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes t WHERE t.run_id = r.id AND t.state IN ('seeded', 'superseded')
+            AND (t.predecessor_worker_id = @worker_id
+                 OR EXISTS (SELECT 1 FROM recovery_custody_holds h WHERE h.run_id = t.run_id AND h.state = 'open'
+                            AND h.generation < t.seeded_generation AND @worker_id IN (h.live_worker_id, h.original_worker_id))))
       -- PRD #3454 D2/D4: during an instance intake pause only admitted runs (claimed at
       -- least once, or cross_check children) may claim; a new root stays queued.
       AND (NOT (SELECT fn_instance_intake_paused()) OR fn_run_admitted_during_intake_pause(r))
@@ -1316,15 +1432,23 @@ WITH checker_template_pins AS MATERIALIZED (
                AND ((r.claim_generation >= 1
                      AND EXISTS (SELECT 1 FROM recovery_custody_holds oh
                                    WHERE oh.user_id = r.user_id AND oh.run_id = r.id AND oh.state = 'open'))
-                    OR (SELECT fn_custody_admission_count(@user_id::uuid, @heartbeat_cutoff::timestamptz)) < @custody_hold_limit::int)))
+                    OR (SELECT fn_custody_admission_count(@user_id::uuid, @heartbeat_cutoff::timestamptz)) < @custody_hold_limit::int
+                    -- #4628: the fresh-resume claim of the targeted run. Its own pending reservation is
+                    -- already one unit of the owner count (a pending row on a nonterminal run always is),
+                    -- so the claim is charged that unit once: count <= limit rather than count < limit.
+                    -- Every other unit still counts, and the hard per-run bound above still applies.
+                    OR (sqlc.narg(only_run_id)::uuid IS NOT NULL AND r.id = sqlc.narg(only_run_id)::uuid
+                        AND EXISTS (SELECT 1 FROM run_fresh_resumes ft WHERE ft.run_id = r.id AND ft.state = 'pending')
+                        AND (SELECT fn_custody_admission_count(@user_id::uuid, @heartbeat_cutoff::timestamptz)) <= @custody_hold_limit::int))))
       -- PRD #3522 M3: the weekly usage reserve admission gate. @reserve_on is true only when the run
       -- owner has a threshold set (users.weekly_reserve_pct); every other @reserve_* param is then
       -- precomputed in Go (workersvc/usage_reserve.go, reserveSnapshot) from the owner's fresh
       -- readings. A held run matches no row and stays queued. The exemption arms mirror Go's
       -- reserveEnforced (chat is already excluded above): an active manual-resume override
       -- (@reserve_override_ended lists run ids whose override ended early; empty until the reset
-      -- observation lands) and a previously started run while the pause toggle is off
-      -- (@reserve_pause_on). The credential arm mirrors Go's reserveHeld, in claimSecretID order:
+      -- observation lands), a previously started run while the pause toggle is off
+      -- (@reserve_pause_on), and a run frozen to a custom model provider (model_provider_key_mode IS NOT
+      -- NULL: it spends its own gateway key, never a vendor credential). The credential arm mirrors Go's reserveHeld, in claimSecretID order:
       --   Codex run        -> its frozen alias is blocked (api_key aliases are never in the list);
       --   judge/self_improve -> the owner's judge-lane binding;
       --   per-run override -> pinned id / default / auto pool (a pinned override with a NULL id
@@ -1339,6 +1463,7 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (NOT @reserve_on::boolean
            OR (COALESCE(r.reserve_exempt_until > @reserve_now::timestamptz, false) AND NOT (r.id = ANY(@reserve_override_ended::uuid[])))
            OR (r.first_started_at IS NOT NULL AND NOT @reserve_pause_on::boolean)
+           OR r.model_provider_key_mode IS NOT NULL
            OR NOT (
                CASE
                    WHEN r.harness = 'codex'
@@ -1396,6 +1521,15 @@ WITH checker_template_pins AS MATERIALIZED (
       -- fn_worker_can_claim, required_capabilities and @capability_aware). A GUARDED run
       -- (ci_config_guard) is claimable only by a worker reporting 'ci_config_guard_v1'.
       AND (NOT r.ci_config_guard OR 'ci_config_guard_v1' = ANY(@worker_protocol_caps::text[]))
+      -- PRD #4173: a run on a LINKED repo (repos.issue_tracker_connection_id) is claimable only by a
+      -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
+      -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
+      AND ('issue_key_v1' = ANY(@worker_protocol_caps::text[]) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
+      -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+      -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+      -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+      -- Standalone, outside fn_worker_can_claim and @capability_aware.
+      AND ('run_env_v2' = ANY(@worker_protocol_caps::text[]) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(@worker_protocol_caps::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
       AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(@worker_protocol_caps::text[]))
       AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(@worker_protocol_caps::text[]))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(@worker_protocol_caps::text[]))
@@ -1416,11 +1550,22 @@ WITH checker_template_pins AS MATERIALIZED (
       -- @worker_protocol_caps param the completion clause reads (the claimant's stored
       -- workers.protocol_capabilities, passed by the Go caller).
       AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-           OR ('codex_harness_v1' = ANY(@worker_protocol_caps::text[]) AND 'codex_runtime_v2' = ANY(@worker_protocol_caps::text[])))
+           OR ('codex_harness_v1' = ANY(@worker_protocol_caps::text[]) AND 'codex_runtime_v2' = ANY(@worker_protocol_caps::text[]) AND 'codex_runtime_v3' = ANY(@worker_protocol_caps::text[])))
+      -- Issue #4476: Codex claim provenance. A Codex-indicating run that has been claimed before (generation >= 1)
+      -- is claimable only by its last successful Codex claimant for the CURRENT generation. Standalone,
+      -- like the clauses above; never bypassed by capability or affinity overrides.
+      AND fn_codex_claim_provenance_admits(r, @worker_id::uuid)
       -- Interlocked Codex turns require the newer completion loop, independently of overrides.
       AND (r.completion_contract_version IS NULL
            OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
            OR 'codex_completion_interlock_v1' = ANY(@worker_protocol_caps::text[]))
+      -- PRD #4320 module 5: the NON-BYPASSABLE provider claim clause (standalone, outside fn_worker_can_claim,
+      -- required_capabilities and @capability_aware). A provider-bound run (model_provider_key_mode set)
+      -- requires its engine's provider protocol capability: an older worker would ignore the
+      -- unknown claim key and start the run with no model credential. Same @worker_protocol_caps.
+      AND (r.model_provider_key_mode IS NULL
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(@worker_protocol_caps::text[])))
+           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(@worker_protocol_caps::text[]))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(@worker_protocol_caps::text[]))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -1466,15 +1611,43 @@ WITH checker_template_pins AS MATERIALIZED (
               r.harness = 'codex'
               AND r.kind NOT IN ('judge', 'chat')
               AND r.review_target_run_id IS NULL
-              AND COALESCE(
+              AND (COALESCE(
                   NOT ((CASE WHEN r.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id),
                       (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = r.user_id)) WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
                              ELSE (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id) END)
                        = ANY(@codex_curated_models::text[])),
                   false)
+                  OR (r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                      AND r.egress_profile_id IS NULL
+                      AND NOT COALESCE(r.model = ANY(@codex_curated_models::text[]), false)
+                      AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id
+                          AND pu.planning_codex_model IS NOT NULL
+                          AND NOT (pu.planning_codex_model = ANY(@codex_curated_models::text[])))))
           )
           OR 'codex_custom_model_v1' = ANY(@worker_protocol_caps::text[])
       )
+      -- PRD #3252: the NON-BYPASSABLE planning-phase clause, mirrored at every claim site: a
+      -- lead-lane run whose owner has a planning value set is claimable only by a worker reporting
+      -- its harness phase-models capability. The kind list is pinned to leadcfg.LeadLane by a test; no trim here (the
+      -- PUT stores trimmed values or NULL), so this is a superset of the Go check.
+      AND (
+          NOT (
+                r.harness IN ('claude', 'codex')
+                AND r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                AND r.review_target_run_id IS NULL
+                AND r.egress_profile_id IS NULL
+                AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id AND (CASE r.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END))
+          )
+          OR CASE r.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(@worker_protocol_caps::text[])
+      )
+      -- Eval trials require a worker that implements forge-silent delivery.
+      -- This protocol fence is independent of the ordinary capability override.
+      AND (r.kind <> 'eval_trial' OR (r.claim_generation = 0 AND 'eval_trial_v1' = ANY(@worker_protocol_caps::text[])))
+      AND (r.kind <> 'eval_grade' OR (
+          r.claim_generation = 0 AND fn_eval_grade_run_protocol_admits(@worker_protocol_caps::text[], r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+          AND EXISTS (SELECT 1 FROM eval_gradings eg WHERE eg.run_id = r.id
+                      AND eg.finished_at IS NULL AND eg.deadline_at > clock_timestamp())
+      ))
       -- PRD #1908 (D-A): the NON-BYPASSABLE job-runner claim clause, a standalone sibling of the
       -- Codex clauses above. A repo-less 'job' run may be claimed ONLY by a NON-docker worker whose
       -- SELF-REPORTED protocol_capabilities contain 'job_runner_v1'. Every other kind is unaffected.
@@ -1488,6 +1661,10 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (r.kind <> 'job'
            OR (NOT @is_docker_worker::boolean AND 'job_runner_v1' = ANY(@worker_protocol_caps::text[])
                AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(@worker_protocol_caps::text[]))
+               -- PRD #4322 M1b (the claude_provider_job_v1 ROLLOUT GATE): a provider-bound job (every one
+               -- stamps model_provider_key_mode) additionally needs 'claude_provider_job_v1'; the generic
+               -- provider clause above already requires 'claude_provider_v1'. Vendor jobs are unchanged.
+               AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(@worker_protocol_caps::text[]))
                -- PRD #1976 M1 (the isolated_job_v1 ROLLOUT GATE): a profile-bound job (runs.egress_profile_id)
                -- additionally needs 'isolated_job_v1', so a lane worker released before profile-bound jobs
                -- (isolated_fetch_v1 + job_runner_v1 only) never claims one. Same OUTSIDE-the-bypasses rule;
@@ -1639,6 +1816,11 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- run to it — it would never pick the run up.
                 AND fn_worker_accepts_new_intake(p)
                 AND fn_forge_origin_eligible(p, r, now())
+                -- #4628: a peer excluded after a seeded fresh resume never claims the run, so never defer to it.
+                AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes t WHERE t.run_id = r.id AND t.state IN ('seeded', 'superseded')
+            AND (t.predecessor_worker_id = p.id
+                 OR EXISTS (SELECT 1 FROM recovery_custody_holds h WHERE h.run_id = t.run_id AND h.state = 'open'
+                            AND h.generation < t.seeded_generation AND p.id IN (h.live_worker_id, h.original_worker_id))))
                 -- PRD #529 Decision 4: an ephemeral peer claims ONLY its own bound run
                 -- (ClaimRun's claimant clause above), so it would never pick up a
                 -- FOREIGN run — same failure mode as the draining-peer guard. Deferring
@@ -1678,6 +1860,15 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- fn_worker_can_claim, required_capabilities and @capability_aware). A GUARDED run
                 -- (ci_config_guard) is claimable only by a worker reporting 'ci_config_guard_v1'.
                 AND (NOT r.ci_config_guard OR 'ci_config_guard_v1' = ANY(p.protocol_capabilities))
+                -- PRD #4173: a run on a LINKED repo (repos.issue_tracker_connection_id) is claimable only by a
+                -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
+                -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
+                AND ('issue_key_v1' = ANY(p.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
+                -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+                -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+                -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+                -- Standalone, outside fn_worker_can_claim and @capability_aware.
+                AND ('run_env_v2' = ANY(p.protocol_capabilities) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(p.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
                 AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(p.protocol_capabilities))
                 AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(p.protocol_capabilities))
@@ -1689,14 +1880,24 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- the peer's OWN workers.protocol_capabilities column directly (no Go param, unlike the
                 -- claimant's @worker_protocol_caps).
                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-                     OR ('codex_harness_v1' = ANY(p.protocol_capabilities) AND 'codex_runtime_v2' = ANY(p.protocol_capabilities)))
+                     OR ('codex_harness_v1' = ANY(p.protocol_capabilities) AND 'codex_runtime_v2' = ANY(p.protocol_capabilities) AND 'codex_runtime_v3' = ANY(p.protocol_capabilities)))
+                -- Issue #4476: MIRROR the Codex claim-provenance clause for the peer, so a recorded worker never
+                -- defers to a peer that provenance would stop from claiming the run.
+                AND fn_codex_claim_provenance_admits(r, p.id)
                 AND (r.completion_contract_version IS NULL
                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
                      OR 'codex_completion_interlock_v1' = ANY(p.protocol_capabilities))
+                -- PRD #4320 module 5: MIRROR the provider claim clause for the peer, or fleet-spread could DEFER a
+                -- provider-bound run to a peer that lacks its engine's provider capability and could never claim it.
+                AND (r.model_provider_key_mode IS NULL
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(p.protocol_capabilities)))
+           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(p.protocol_capabilities))))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(p.protocol_capabilities))
+      AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(p.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -1727,14 +1928,34 @@ WITH checker_template_pins AS MATERIALIZED (
                         r.harness = 'codex'
                         AND r.kind NOT IN ('judge', 'chat')
                         AND r.review_target_run_id IS NULL
-                        AND COALESCE(
+                        AND (COALESCE(
                             NOT ((CASE WHEN r.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id),
                                 (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = r.user_id)) WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
                                        ELSE (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id) END)
                                  = ANY(@codex_curated_models::text[])),
                             false)
+                  OR (r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                      AND r.egress_profile_id IS NULL
+                      AND NOT COALESCE(r.model = ANY(@codex_curated_models::text[]), false)
+                      AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id
+                          AND pu.planning_codex_model IS NOT NULL
+                          AND NOT (pu.planning_codex_model = ANY(@codex_curated_models::text[])))))
                     )
                     OR 'codex_custom_model_v1' = ANY(p.protocol_capabilities)
+                )
+                -- PRD #3252: the NON-BYPASSABLE planning-phase clause, mirrored at every claim site: a
+                -- lead-lane run whose owner has a planning value set is claimable only by a worker reporting
+                -- its harness phase-models capability. The kind list is pinned to leadcfg.LeadLane by a test; no trim here (the
+                -- PUT stores trimmed values or NULL), so this is a superset of the Go check.
+                AND (
+                    NOT (
+                          r.harness IN ('claude', 'codex')
+                          AND r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                          AND r.review_target_run_id IS NULL
+                          AND r.egress_profile_id IS NULL
+                          AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id AND (CASE r.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END))
+                    )
+                    OR CASE r.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(p.protocol_capabilities)
                 )
                 -- PRD #1908 (D-A): MIRROR the job-runner claim clause for the peer, or fleet-spread could
                 -- DEFER a job to a docker or old-image peer that could never claim it. Reads the peer's
@@ -1743,6 +1964,8 @@ WITH checker_template_pins AS MATERIALIZED (
                 AND (r.kind <> 'job'
                      OR (NOT COALESCE(p.docker_enabled, false) AND 'job_runner_v1' = ANY(p.protocol_capabilities)
                          AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(p.protocol_capabilities))
+                         -- PRD #4322 M1b: and the claude_provider_job_v1 arm for a provider-bound job.
+                         AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(p.protocol_capabilities))
                          -- PRD #1976 M1: and the isolated_job_v1 arm for a profile-bound job.
                          AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(p.protocol_capabilities))))
                 AND COALESCE(codex_admission_run_eligible_at(r.id) <= now(), true)
@@ -1787,8 +2010,8 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- mode resolves to a blocked token or an all-blocked auto pool): that peer's
                 -- ClaimRun would hold the run, and deferring to it would leave the run unclaimed
                 -- until @spread_cutoff. Only a run whose credential is chosen by the claiming
-                -- WORKER is affected: Codex, judge/self_improve and per-run override runs resolve
-                -- their credential independently of the peer, and an exempt run is not gated. The
+                -- WORKER is affected: Codex, judge/self_improve, per-run override and provider-bound
+                -- runs resolve their credential independently of the peer, and an exempt run is not gated. The
                 -- list is computed without the run's dead-credential exclusion; the spread is advisory
                 -- and fails open at @spread_cutoff, so that approximation can delay a deferral but
                 -- never strand a run.
@@ -1797,6 +2020,7 @@ WITH checker_template_pins AS MATERIALIZED (
                     AND NOT (COALESCE(r.reserve_exempt_until > @reserve_now::timestamptz, false) AND NOT (r.id = ANY(@reserve_override_ended::uuid[])))
                     AND NOT (r.first_started_at IS NOT NULL AND NOT @reserve_pause_on::boolean)
                     AND r.harness IS DISTINCT FROM 'codex'
+                    AND r.model_provider_key_mode IS NULL
                     AND r.kind NOT IN ('judge', 'self_improve')
                     AND NOT (r.credential_override_mode = 'pinned' AND r.credential_override_secret_id IS NOT NULL)
                     AND COALESCE(r.credential_override_mode, '') NOT IN ('default', 'auto')
@@ -1923,6 +2147,20 @@ forge_ok AS MATERIALIZED (
               WHERE l.origin = t.forge_api_origin AND l.incarnation = t.forge_api_incarnation
                 AND l.observation_version = t.forge_api_observation_version
                 AND l.cooled_until <= now() AND l.reservation_run_id IS NULL))
+), forge_ready AS MATERIALIZED (
+    -- Read the clock from the post-lock origin-admission row, not before waiting.
+    SELECT t.*, clock_timestamp() AS grade_gate_at
+    FROM target t JOIN forge_ok ok ON ok.id = t.id
+), grade_claim AS (
+    UPDATE eval_gradings g SET claiming_registration_nonce = w.snapshot_register_nonce
+    FROM forge_ready t, workers w
+    WHERE t.kind = 'eval_grade' AND g.run_id = t.id AND w.id = @worker_id::uuid
+      AND w.snapshot_register_nonce IS NOT NULL AND g.claiming_registration_nonce IS NULL
+      AND g.finished_at IS NULL AND g.deadline_at > t.grade_gate_at
+    RETURNING g.run_id
+), deadline_admitted AS MATERIALIZED (
+    SELECT t.* FROM forge_ready t
+    WHERE t.kind <> 'eval_grade' OR t.id IN (SELECT run_id FROM grade_claim)
 ),
 forge_reservation AS (
     -- One conditional write, no retry. The existing row is locked only after
@@ -1935,7 +2173,7 @@ forge_reservation AS (
         reservation_incarnation = c.incarnation,
         reservation_version = c.observation_version,
         reservation_observation_version = c.observation_version
-    FROM target t
+    FROM deadline_admitted t
     WHERE c.user_id = t.user_id AND c.worker_id = @worker_id AND c.origin = t.forge_origin
       AND c.incarnation = t.forge_incarnation
       AND c.observation_version = t.forge_observation_version
@@ -1951,7 +2189,7 @@ forge_api_reservation AS (
         reservation_incarnation = c.incarnation,
         reservation_version = c.observation_version,
         reservation_observation_version = c.observation_version
-    FROM target t
+    FROM deadline_admitted t
     WHERE c.user_id = t.user_id AND c.worker_id = @worker_id AND c.origin = t.forge_api_origin
       AND t.forge_api_incarnation IS NOT NULL
       AND c.incarnation = t.forge_api_incarnation
@@ -1961,7 +2199,7 @@ forge_api_reservation AS (
     RETURNING c.reservation_run_id AS run_id
 ),
 forge_admitted AS MATERIALIZED (
-    SELECT t.* FROM target t
+    SELECT t.* FROM deadline_admitted t
     WHERE (t.forge_incarnation IS NULL
            OR EXISTS (SELECT 1 FROM forge_reservation fr WHERE fr.run_id = t.id))
       AND (t.forge_api_incarnation IS NULL
@@ -2001,6 +2239,7 @@ hold AS (
     FROM forge_admitted t
     WHERE t.policy_pending_fresh
     RETURNING 1
+
 )
 UPDATE runs SET
     forge_admission = jsonb_build_object('generation', runs.claim_generation + 1, 'worker_id', @worker_id::uuid,
@@ -2015,6 +2254,10 @@ UPDATE runs SET
     -- PRD #1296 M1 (D2): the general claim-lane counter, incremented once per successful
     -- claim. Returned in the claim payload; the hold above binds the identical value.
     claim_generation = runs.claim_generation + 1,
+    -- Issue #4476: Codex claim provenance, the (worker, generation) pair of this claim. Written only here,
+    -- for Codex-indicating rows; trg_runs_claim_provenance_guard rejects any write that is not an admitted +1 claim.
+    claim_provenance_worker_id = CASE WHEN (runs.harness = 'codex' OR runs.codex_material_revision IS NOT NULL OR runs.codex_secret_id IS NOT NULL) THEN @worker_id::uuid ELSE runs.claim_provenance_worker_id END,
+    claim_provenance_generation = CASE WHEN (runs.harness = 'codex' OR runs.codex_material_revision IS NOT NULL OR runs.codex_secret_id IS NOT NULL) THEN runs.claim_generation + 1 ELSE runs.claim_provenance_generation END,
     -- Compatible-lane one-claim Fresh (#3607 Mf): a pending authorization is consumed by exactly this
     -- claim, which records the generation it spent it on; RETURNING projects it for this claim only.
     -- Every right-hand side reads the PRE-update row.
@@ -2065,10 +2308,14 @@ RETURNING runs.*;
 -- Raw open holds bound the discounted admission count from above. This is only
 -- a health-pass prefilter, never claim or reconciliation authority. Owners at the
 -- bound still need the exact per-run admission and continuation-exemption read.
-SELECT h.user_id
-FROM recovery_custody_holds h
-WHERE h.user_id = ANY(@owner_ids::uuid[]) AND h.state = 'open'
-GROUP BY h.user_id
+-- Outstanding fresh-resume transfer rows each reserve at most one unit (00535), so they bound the count too.
+SELECT x.user_id
+FROM (SELECT h.user_id FROM recovery_custody_holds h
+      WHERE h.user_id = ANY(@owner_ids::uuid[]) AND h.state = 'open'
+      UNION ALL
+      SELECT t.user_id FROM run_fresh_resumes t
+      WHERE t.user_id = ANY(@owner_ids::uuid[]) AND t.state IN ('pending', 'claimed', 'seeded', 'superseded')) x
+GROUP BY x.user_id
 HAVING count(*) >= @custody_hold_limit::int AND @custody_hold_limit::int > 0;
 
 -- name: GetCustodyAdmissionForRun :one
@@ -2171,6 +2418,9 @@ SELECT r.checkpoint_tip,
        -- the shared evaluator downgrades the waivable "bot is too strong" findings —
        -- never protection_unreadable, which still refuses even an overridden repo.
        rp.guardrail_override_reason,
+       -- PRD #4173 D11 wiring: the repo's issue tracker project short name, NULL for an
+       -- unlinked repo. A linked run's claim derives issue_key from it and the run's iid.
+       rp.issue_tracker_project_short,
        c.forge_type,
        c.base_url,
        c.bot_username,
@@ -2290,12 +2540,23 @@ SET secret_id     = EXCLUDED.secret_id,
     select_reason = EXCLUDED.select_reason,
     applied_at    = EXCLUDED.applied_at;
 
+-- name: GetCodexClaimBaseline :one
+-- Bounded attribution validation under the current run lock, not a history scan.
+SELECT e.* FROM run_credential_epochs e JOIN runs r ON r.id = e.run_id
+WHERE e.run_id = @run_id AND e.claim_generation = @claim_generation AND r.user_id = @user_id;
+
+-- name: GetLatestCodexClaimSwitchEpoch :one
+SELECT e.* FROM run_credential_switch_epochs e JOIN runs r ON r.id = e.run_id
+WHERE e.run_id = @run_id AND e.claim_generation = @claim_generation AND r.user_id = @user_id
+ORDER BY e.ordinal DESC LIMIT 1;
+
 -- name: ListRunCredentialEpochs :many
 -- The applied-switch history for one run (PRD #1247 M1, D7): every claim's credential
 -- epoch, oldest generation first, for the run-detail DTO's credential_epochs and for the
 -- M1 live-DB attribution test. Owner-scoped through the run join so a caller cannot read
 -- another user's journal.
-SELECT e.run_id, e.claim_generation, e.secret_id, e.label, e.select_reason, e.applied_at
+SELECT e.run_id, e.claim_generation, e.secret_id, e.label, e.select_reason, e.applied_at,
+       e.codex_auth_mode, e.codex_material_revision, e.codex_account_key, e.codex_account_id, e.codex_claim_epoch
 FROM run_credential_epochs e
 JOIN runs r ON r.id = e.run_id
 WHERE e.run_id = @run_id AND r.user_id = @user_id
@@ -2309,11 +2570,134 @@ ORDER BY e.claim_generation ASC;
 -- 'credential_switch' run message. pgx.ErrNoRows means there is NO prior epoch (a first claim), so
 -- no switch. NOT owner-scoped: the caller is inside the claim transaction with the run row locked,
 -- and this reads the run's OWN journal by run_id — the owner-scoped read is ListRunCredentialEpochs.
-SELECT run_id, claim_generation, secret_id, label, select_reason, applied_at
-FROM run_credential_epochs
-WHERE run_id = @run_id AND claim_generation < @claim_generation
-ORDER BY claim_generation DESC
+--
+-- Issue #4201: in-place applies journal child epochs in run_credential_switch_epochs, so the
+-- candidates are the union of both tables and the winner is the highest (generation, ordinal);
+-- a base epoch has ordinal 0. The output shape is unchanged.
+SELECT run_id, claim_generation, secret_id, label, select_reason, applied_at FROM (
+    SELECT b.run_id, b.claim_generation, 0 AS ordinal, b.secret_id, b.label, b.select_reason, b.applied_at
+    FROM run_credential_epochs b
+    WHERE b.run_id = @run_id AND b.claim_generation < @claim_generation
+    UNION ALL
+    SELECT c.run_id, c.claim_generation, c.ordinal, c.secret_id, c.label, c.select_reason, c.applied_at
+    FROM run_credential_switch_epochs c
+    WHERE c.run_id = @run_id AND c.claim_generation < @claim_generation
+) e
+ORDER BY claim_generation DESC, ordinal DESC
 LIMIT 1;
+
+-- name: RecordCodexCredentialEpoch :exec
+-- Called under the exact-mint run lock, before the claim payload is released.
+-- Reuse the base epoch (ordinal 0); never touch the Anthropic switch stamp.
+INSERT INTO run_credential_epochs (
+    run_id, claim_generation, secret_id, label, select_reason, applied_at,
+    codex_auth_mode, codex_material_revision, codex_account_key, codex_account_id, codex_claim_epoch)
+SELECT @run_id, @claim_generation, sqlc.narg('secret_id'), sqlc.narg('label'),
+       sqlc.narg('select_reason'), now(), r.codex_auth_mode, r.codex_material_revision,
+       r.codex_account_key,
+       CASE WHEN r.codex_auth_mode = 'subscription'
+            THEN r.codex_account_key::jsonb ->> 1 END,
+       r.codex_claim_epoch
+FROM runs r WHERE r.id = @run_id AND r.harness = 'codex'
+ON CONFLICT (run_id, claim_generation) DO NOTHING;
+
+-- name: InsertRunCredentialSwitchEpoch :one
+-- Issue #4201: journal one in-place applied switch. The ordinal is the next free one for the
+-- (run, generation); op_id is UNIQUE, so a retry of the same operation hits the unique violation
+-- (the caller reads it back with GetRunCredentialSwitchEpochByOp first). The caller holds the run
+-- row lock, which serializes concurrent ordinal computation.
+INSERT INTO run_credential_switch_epochs (
+    run_id, claim_generation, ordinal, op_id, worker_id, secret_id, secret_enablement_rev,
+    label, select_reason, message_seq, old_cumulative)
+SELECT @run_id, @claim_generation::bigint,
+       (SELECT COALESCE(max(ordinal), 0) + 1 FROM run_credential_switch_epochs
+         WHERE run_id = @run_id AND claim_generation = @claim_generation::bigint),
+       @op_id, sqlc.narg('worker_id'), sqlc.narg('secret_id'), @secret_enablement_rev,
+       sqlc.narg('label'), sqlc.narg('select_reason'), @message_seq, sqlc.narg('old_cumulative')
+RETURNING run_id, claim_generation, ordinal, op_id, worker_id, secret_id, secret_enablement_rev,
+          label, select_reason, message_seq, old_cumulative, applied_at,
+          codex_auth_mode, codex_material_revision, codex_account_key, codex_account_id, codex_claim_epoch;
+
+-- name: InsertCodexRunCredentialSwitchEpoch :one
+-- Snapshot the exact post-mint binding, never plaintext or capability hash.
+INSERT INTO run_credential_switch_epochs (
+ run_id, claim_generation, ordinal, op_id, worker_id, secret_id, secret_enablement_rev,
+ label, select_reason, message_seq, old_cumulative, codex_auth_mode,
+ codex_material_revision, codex_account_key, codex_account_id, codex_claim_epoch)
+SELECT r.id, r.claim_generation,
+ (SELECT COALESCE(max(e.ordinal), 0) + 1 FROM run_credential_switch_epochs e
+  WHERE e.run_id = r.id AND e.claim_generation = r.claim_generation),
+ @op_id::uuid, r.worker_id, r.codex_secret_id, s.enablement_rev,
+ r.codex_secret_label, 'pinned', @message_seq, sqlc.narg('old_cumulative')::jsonb,
+ r.codex_auth_mode, r.codex_material_revision, r.codex_account_key,
+ CASE WHEN r.codex_auth_mode = 'subscription' THEN (r.codex_account_key::jsonb ->> 1) END,
+ r.codex_claim_epoch
+FROM runs r JOIN user_secrets s ON s.id = r.codex_secret_id AND s.user_id = r.user_id
+WHERE r.id = @run_id AND r.user_id = @user_id AND r.worker_id = @worker_id::uuid
+ AND r.claim_generation = @claim_generation::bigint
+ AND r.codex_claim_epoch = @capability_epoch::bigint AND r.codex_cap_hash IS NOT NULL
+ AND r.harness = 'codex' AND r.claim_released_at IS NULL
+ AND r.status IN ('running','awaiting_approval','awaiting_input','awaiting_followup')
+ AND r.credential_switch_op_id = @op_id::uuid
+ AND r.credential_switch_requested_at IS NOT NULL
+RETURNING *;
+
+-- name: GetRunCredentialSwitchEpochByOp :one
+SELECT run_id, claim_generation, ordinal, op_id, worker_id, secret_id, secret_enablement_rev,
+       label, select_reason, message_seq, old_cumulative, applied_at,
+       codex_auth_mode, codex_material_revision, codex_account_key, codex_account_id, codex_claim_epoch
+FROM run_credential_switch_epochs
+WHERE op_id = @op_id AND run_id = @run_id;
+
+-- name: MaxCommittedCredentialEpochOrdinal :one
+-- Highest applied child-epoch ordinal for the claim, 0 when none.
+SELECT COALESCE(max(ordinal), 0)::int FROM run_credential_switch_epochs
+WHERE run_id = @run_id AND claim_generation = @claim_generation;
+
+-- name: ClearCredentialSwitchStampByOp :execrows
+-- Issue #4201: withdraw the pending switch stamp, but only if it is still the operation named.
+UPDATE runs
+SET credential_switch_requested_at = NULL,
+    credential_switch_generation = NULL,
+    updated_at = now()
+WHERE id = @id AND credential_switch_op_id = @op_id;
+
+-- name: LockAnthropicSecretForApply :one
+-- Issue #4201: share-lock the Anthropic token an in-place apply is about to use, so a concurrent
+-- disable, rotate or delete (which take FOR UPDATE) waits for the apply transaction. NOWAIT: the
+-- apply already holds the worker and run rows, and a delete holds the secret row and then needs
+-- those rows for its ON DELETE SET NULL cascade, so waiting here would deadlock; a held row returns
+-- 55P03 and the caller rolls back and retries (the claim side's rule, see
+-- LockSecretEnablementForShareNowait).
+SELECT id, user_id, kind, label, ciphertext, sealed_with, disabled_at, anthropic_rejected_at, enablement_rev
+FROM user_secrets
+WHERE id = @id AND user_id = @user_id AND kind = 'anthropic_token'
+FOR SHARE NOWAIT;
+
+-- name: StampWorkerCredentialSwitchApplyNonce :exec
+UPDATE workers SET credential_switch_apply_nonce = @nonce WHERE id = @id;
+
+-- name: ListRunCredentialSwitchEpochs :many
+-- Owner-scoped child epochs for one run, oldest first (the sibling of ListRunCredentialEpochs).
+SELECT e.run_id, e.claim_generation, e.ordinal, e.op_id, e.worker_id, e.secret_id,
+       e.secret_enablement_rev, e.label, e.select_reason, e.message_seq, e.old_cumulative, e.applied_at,
+       e.codex_auth_mode, e.codex_material_revision, e.codex_account_key, e.codex_account_id, e.codex_claim_epoch
+FROM run_credential_switch_epochs e
+JOIN runs r ON r.id = e.run_id
+WHERE e.run_id = @run_id AND r.user_id = @user_id
+ORDER BY e.claim_generation ASC, e.ordinal ASC;
+
+-- name: ListRunUsageByCredentialEpoch :many
+-- Issue #4201: the raw run_usage legs of one run with their epoch attribution, for Go-side
+-- telescoping per (claim_generation, credential_epoch_ordinal). Same columns the run_usage_totals
+-- view (00244) folds over: model, lineage_epoch, lineage_index, usage_basis, tokens and cost.
+SELECT run_id, session_id, model, lineage_epoch, lineage_index, usage_basis, claim_generation,
+       credential_epoch_ordinal, input_tokens, cache_read_tokens, cache_creation_tokens,
+       output_tokens, cost_usd, cost_status
+FROM run_usage
+WHERE run_id = @run_id
+ORDER BY claim_generation ASC NULLS FIRST, credential_epoch_ordinal ASC NULLS FIRST,
+         model ASC, lineage_index ASC, lineage_epoch ASC;
 
 -- name: SetRunCredentialOverride :execrows
 -- Write the per-run credential override columns for `uzi run set-token` (PRD #1247 M4,
@@ -3132,7 +3516,11 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- stale/re-delivered gate report must not un-pause it into awaiting_approval under a worker
   -- that has already exited. A pause is only ever requested on a running run, so no legitimate
   -- awaiting_approval report is expected from a paused row.
-  AND status <> 'paused';
+  AND status <> 'paused'
+  -- PRD #3252 m4: nor may a late report move a run held at phase_switch_unavailable to the gate. The hold
+  -- keeps its claim and ResumePausedRun leaves it queued on the same worker and generation, which the
+  -- paused-only exclusion above does not cover.
+  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE));
 
 -- PRD #1795 M1: gate revision allocation. Every statement below runs inside SetState's
 -- awaiting_approval transaction, AFTER GetRunOwnedByWorkerForUpdate locked the run row and the
@@ -3373,6 +3761,12 @@ UPDATE runs SET
     rate_limit_type      = sqlc.narg('rate_limit_type'),
     retry_not_before     = @retry_not_before,
     limit_wait_count     = limit_wait_count + 1,
+    -- PRD #4320 M6: a provider-bound run counts its gateway parks since the owner last resumed it.
+    -- The increment is in this statement so the count and the transition are one write; the caller
+    -- selected retry_not_before from the value BEFORE this increment (workersvc providerLimitSchedule).
+    -- A vendor run (model_provider_key_mode NULL) keeps 0.
+    model_provider_limit_streak = CASE WHEN model_provider_key_mode IS NOT NULL
+        THEN model_provider_limit_streak + 1 ELSE model_provider_limit_streak END,
     -- Boundary reconcile precedes park; revoke this Codex flight atomically.
     codex_cap_hash       = CASE WHEN harness = 'codex' THEN NULL ELSE codex_cap_hash END,
     codex_claim_epoch    = CASE WHEN harness = 'codex' THEN codex_claim_epoch + 1 ELSE codex_claim_epoch END,
@@ -3441,7 +3835,9 @@ WHERE id = @id AND worker_id = @worker_id
 -- a requeue.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.status = 'limit_wait' AND runs.retry_not_before <= @now
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.status = 'limit_wait' AND runs.retry_not_before <= @now
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -3493,7 +3889,8 @@ UPDATE runs SET
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
-WHERE runs.status = 'limit_wait' AND runs.retry_not_before <= @now
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.status = 'limit_wait' AND runs.retry_not_before <= @now
   AND runs.id IN (SELECT run_id FROM eligible_candidates)
   AND (runs.kind <> 'cross_check' OR EXISTS (
       SELECT 1 FROM locked_checks cc
@@ -3533,7 +3930,8 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- as a 409 (raced), and a foreign run can never be promoted.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = @id AND runs.user_id = @user_id AND runs.status = 'limit_wait'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND runs.id = @id AND runs.user_id = @user_id AND runs.status = 'limit_wait'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
 ), parent_mapping AS MATERIALIZED (
@@ -3592,6 +3990,32 @@ WHERE runs.id = @id AND runs.user_id = @user_id AND runs.status = 'limit_wait'
       WHERE cc.checker_run_id = runs.id AND runs.id = ANY(checks.ids)
         AND cc.lead_run_id = runs.target_run_id AND lead.user_id = runs.user_id
   ));
+
+-- name: ResumeProviderGatewayLimitWait :execrows
+-- PRD #4320 M6: the OWNER's Resume of a provider gateway-limit park. A provider-bound run parked as
+-- limit_wait with rate_limit_type 'provider_gateway_limit' after the third gateway park waits for
+-- the owner (retry_not_before NULL), and may be resumed earlier from any of the first three rows.
+-- The mutation set is PromoteLimitWaitRunNow's (fresh wall, cleared pause bank, revoked codex cap,
+-- reset health) PLUS the two columns that make this an owner reset: model_provider_limit_streak back
+-- to 0 and retry_not_before cleared, so the next gateway park starts the schedule over.
+--
+-- Vendor limit_wait is NOT resumable here: the predicate requires a provider binding AND the gateway
+-- limit type, so a vendor park (which auto-resumes at its window) stays a 409 at the handler.
+-- Owner- and status-scoped; 0 rows is a race or an ineligible run, which the handler maps to 409.
+UPDATE runs SET
+    status     = 'queued',
+    status_since = now(),
+    started_at = NULL,
+    budget_paused_seconds = 0,
+    codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
+    model_provider_limit_streak = 0,
+    retry_not_before = NULL,
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    updated_at = now()
+WHERE runs.id = @id AND runs.user_id = @user_id AND runs.status = 'limit_wait'
+  AND runs.model_provider_key_mode IS NOT NULL
+  AND runs.rate_limit_type = 'provider_gateway_limit'
+  AND runs.kind NOT IN ('judge', 'job', 'cross_check');
 
 -- name: ListLimitWaitReeval :many
 -- The duration-time auto-failover worklist (PRD #1247 M3, D8): every run STILL parked
@@ -3670,9 +4094,10 @@ UPDATE runs SET
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
-WHERE id = @id AND worker_id = @worker_id
-  AND status = 'running'
-  AND kind NOT IN ('judge', 'job', 'cross_check')
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.worker_id = @worker_id
+  AND runs.status = 'running'
+  AND runs.kind NOT IN ('judge', 'job', 'cross_check')
   -- PRD #1247 M5a-1 rework (reviewer NB1): the per-query generation fence, identical to
   -- SetRunLimitWait's and the SAME nil-guarded shape as InsertRunMessage. A stale report from an
   -- OLD flight — reclaimed to a NEW generation under same-worker affinity, or against a released
@@ -3681,9 +4106,9 @@ WHERE id = @id AND worker_id = @worker_id
   -- multibyte comment blocks break the @name parser).
   -- PRD #1497 M1 (D16): claim_released_at IS NULL is a STANDALONE conjunct, so a released claim is
   -- rejected even for a generation-less (legacy) report; a live claim still honours a NULL generation.
-  AND claim_released_at IS NULL
+  AND runs.claim_released_at IS NULL
   AND (sqlc.narg('claim_generation')::bigint IS NULL
-       OR claim_generation = sqlc.narg('claim_generation')::bigint);
+       OR runs.claim_generation = sqlc.narg('claim_generation')::bigint);
 
 -- name: ParkRunningCodexAccountUnavailable :execrows
 -- The running checkpoint park retains worker affinity, custody, counters and pause requests.
@@ -3734,10 +4159,73 @@ UPDATE runs SET
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
-WHERE id = @id AND worker_id = @worker_id
-  AND status = 'running'
-  AND kind NOT IN ('judge', 'job', 'cross_check')
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.worker_id = @worker_id
+  AND runs.status = 'running'
+  AND runs.kind NOT IN ('judge', 'job', 'cross_check')
 RETURNING *;
+
+-- Issue #4689: the claim finisher's forge park for a STARTED run whose claim-time guardrail read
+-- failed transiently (finishRunClaimTx, guardrailForgeTransientError). The claim payload was never
+-- delivered, so no flight ran: worker_id, started_at and session_id are kept as resume affinity, the
+-- run's published handoff (if any) stays valid, and claim_released_at is deliberately NOT set, which
+-- matches the worker-path forge parks (ParkRunForgeUnreachable). The Codex claim capability is revoked
+-- (codex_cap_hash NULL, epoch + 1); other reports at this generation are not fenced by this park, the
+-- same accepted boundary as the worker-path park.
+--
+-- It is ParkCredentialDisabledRun's twin for the undelivered-claim shape: the same exact-claim fence
+-- (status 'claimed' at this worker and generation, claim unreleased) and the same one-claim Fresh
+-- restore (#3607 Mf), because the payload was never delivered. Differences: the park is
+-- recovery_wait / forge_unreachable, a pending completion_blocked annotation is cleared (the owner's
+-- decision is already recorded; the forge is now the actionable reason), and a run with a claimed
+-- or pending fresh transfer, a stamped stop, or no first start never matches. The caller sends a
+-- stamped stop, a missing first start and a fresh claim to their own arms before this statement;
+-- an active transfer on a non-fresh claim, which the caller does not check, matches 0 rows and
+-- the caller returns errClaimRecoveryStale, rolling back.
+--
+-- @count_park is true for an ordinary pre-clone continuation (the cap counter advances) and false
+-- for the cap hold and for a publication-enrolled run, which never counts against the pre-clone
+-- forge cap. @publication must equal whether the run has an active publication intent: a mismatch
+-- (the intent appeared or vanished since the caller read it) matches 0 rows and the caller rolls back.
+-- A NULL retry_not_before is the owner hold. sqlc.arg/sqlc.narg only: the multibyte comment above
+-- breaks the @name parser.
+-- name: ParkClaimForgeUnreachable :execrows
+WITH fresh_restored AS (
+    INSERT INTO run_user_inputs (run_id, kind, body)
+    SELECT r.id, 'resume', '{"policy_fresh":"restored","generation":' || r.claim_generation::text || '}'
+    FROM runs r
+    WHERE r.id = sqlc.arg('id') AND r.worker_id = sqlc.arg('worker_id') AND r.claim_generation = sqlc.arg('claim_generation')
+      AND r.claim_released_at IS NULL AND r.status = 'claimed'
+      AND r.policy_fresh_consumed_generation = sqlc.arg('claim_generation')::bigint
+      AND r.policy_fresh_confirmed_generation IS NULL AND r.policy_preserve_required
+    RETURNING 1
+)
+UPDATE runs SET
+    policy_pending_fresh = CASE WHEN runs.policy_fresh_consumed_generation = sqlc.arg('claim_generation')::bigint AND runs.policy_fresh_confirmed_generation IS NULL AND runs.policy_preserve_required
+        THEN true ELSE runs.policy_pending_fresh END,
+    policy_fresh_consumed_generation = CASE WHEN runs.policy_fresh_consumed_generation = sqlc.arg('claim_generation')::bigint AND runs.policy_fresh_confirmed_generation IS NULL AND runs.policy_preserve_required
+        THEN NULL ELSE runs.policy_fresh_consumed_generation END,
+    status                    = 'recovery_wait',
+    status_since              = now(),
+    recovery_wait_count       = recovery_wait_count + 1,
+    recovery_wait_cause       = 'forge_unreachable',
+    recovery_wait_phase       = CASE WHEN sqlc.arg('publication')::boolean THEN 'publication' END,
+    forge_park_count          = forge_park_count + CASE WHEN sqlc.arg('count_park')::boolean THEN 1 ELSE 0 END,
+    recovery_retry_not_before = sqlc.narg('retry_not_before')::timestamptz,
+    hold_reason               = CASE WHEN runs.hold_reason = 'completion_blocked' THEN NULL ELSE runs.hold_reason END,
+    codex_cap_hash            = NULL,
+    codex_claim_epoch         = codex_claim_epoch + 1,
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    updated_at                = now()
+WHERE runs.id = sqlc.arg('id') AND runs.worker_id = sqlc.arg('worker_id')
+  AND runs.claim_generation = sqlc.arg('claim_generation')
+  AND runs.status = 'claimed'
+  AND runs.claim_released_at IS NULL
+  AND COALESCE(runs.stop_kind, '') = ''
+  AND runs.first_started_at IS NOT NULL
+  AND runs.kind NOT IN ('judge', 'job', 'cross_check')
+  AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND sqlc.arg('publication')::boolean = EXISTS (SELECT 1 FROM run_publication_resume p WHERE p.run_id = runs.id AND p.state = 'active');
 
 -- name: HoldRunForgeUnreachable :one
 -- The exhausted finite forge allowance holds for an explicit owner Resume.
@@ -3889,12 +4377,13 @@ UPDATE runs SET
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
-WHERE id = @id AND worker_id = @worker_id
-  AND status = 'running'
-  AND kind NOT IN ('judge', 'job', 'cross_check')
-  AND claim_released_at IS NULL
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.worker_id = @worker_id
+  AND runs.status = 'running'
+  AND runs.kind NOT IN ('judge', 'job', 'cross_check')
+  AND runs.claim_released_at IS NULL
   AND (sqlc.narg('claim_generation')::bigint IS NULL
-       OR claim_generation = sqlc.narg('claim_generation')::bigint)
+       OR runs.claim_generation = sqlc.narg('claim_generation')::bigint)
 RETURNING *;
 
 -- name: LockOpenCustodyHoldsForRunWorkerGeneration :many
@@ -4032,7 +4521,8 @@ WHERE id = @id AND user_id = @user_id AND status = @status::text;
 -- cannot re-fire this statement because the status predicate has already moved.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_requeue_exhausted'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_memory_pressure'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'retained_recovery_adoption_failed'
@@ -4087,7 +4577,8 @@ UPDATE runs SET
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
-WHERE runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS DISTINCT FROM 'codex_account_unavailable'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_requeue_exhausted'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'worker_memory_pressure'
   AND runs.recovery_wait_cause IS DISTINCT FROM 'retained_recovery_adoption_failed'
@@ -4118,8 +4609,9 @@ UPDATE runs SET
     codex_cap_hash = NULL, codex_claim_epoch = codex_claim_epoch + 1,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
-WHERE user_id = @user_id AND status = 'recovery_wait'
-  AND recovery_wait_cause = 'vault_locked'
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.user_id = @user_id AND runs.status = 'recovery_wait'
+  AND runs.recovery_wait_cause = 'vault_locked'
 RETURNING id, user_id, status;
 
 -- name: PromoteRecoveryWaitRunNow :execrows
@@ -4441,10 +4933,24 @@ WITH candidates AS MATERIALIZED (
   AND runs.hold_reason IS DISTINCT FROM 'credential_disabled'
   -- PRD #3989: a credentials_reset hold is released only by the credential promoter.
   AND runs.hold_reason IS DISTINCT FROM 'credentials_reset'
+  -- PRD #4320 module 5: the provider refusals are released only by the promoter (the destination hold,
+  -- once the URL is allowlisted again and the binding is intact) or never (provider_binding_stale: a new
+  -- run picks up the current key). An owner Resume must not re-queue a run the next claim would refuse.
+  AND runs.hold_reason IS DISTINCT FROM 'provider_destination_not_allowed'
+  AND runs.hold_reason IS DISTINCT FROM 'provider_binding_stale'
   -- #3607 M2a: refuse ONLY an unresolved policy episode (its own owner resume is ResumePolicyHold).
   -- A resolved preserving run still resumes ordinary holds and keeps its constraint: this writer
   -- touches no policy column.
-  AND NOT (runs.hold_reason IS NOT DISTINCT FROM 'codex_policy_hold' OR runs.policy_pending_fresh
+  -- PRD #3250: a pending Fresh grant blocks the ordinary resume EXCEPT on a run_override_unavailable
+  -- hold whose episode is resolved: that park (ParkRunOverrideUnavailableRun) restored a grant its
+  -- undelivered claim consumed, so the owner's resume may requeue it and the next claim consumes it.
+  -- PRD #4416: the same holds for a run_env_history_unavailable hold (ParkRunEnvHistoryUnavailableRun
+  -- restores the same undelivered-claim grant); an unresolved episode stays refused by the last clause.
+  AND NOT (runs.hold_reason IS NOT DISTINCT FROM 'codex_policy_hold'
+           OR (runs.policy_pending_fresh
+               AND NOT ((runs.hold_reason IS NOT DISTINCT FROM 'run_override_unavailable'
+                         AND (runs.policy_outcome_id IS NOT NULL AND runs.policy_resolved_at IS NOT NULL))
+                        OR runs.hold_reason IS NOT DISTINCT FROM 'run_env_history_unavailable'))
            OR (runs.policy_outcome_id IS NOT NULL AND runs.policy_resolved_at IS NULL))
   -- issue #3194: a base-attestation hold is owner-resolved by recovery, never resumed.
   AND runs.hold_reason IS DISTINCT FROM 'base_attestation_missing'
@@ -4537,10 +5043,24 @@ WHERE runs.id = @id AND runs.user_id = @user_id
   AND runs.hold_reason IS DISTINCT FROM 'credential_disabled'
   -- PRD #3989: a credentials_reset hold is released only by the credential promoter.
   AND runs.hold_reason IS DISTINCT FROM 'credentials_reset'
+  -- PRD #4320 module 5: the provider refusals are released only by the promoter (the destination hold,
+  -- once the URL is allowlisted again and the binding is intact) or never (provider_binding_stale: a new
+  -- run picks up the current key). An owner Resume must not re-queue a run the next claim would refuse.
+  AND runs.hold_reason IS DISTINCT FROM 'provider_destination_not_allowed'
+  AND runs.hold_reason IS DISTINCT FROM 'provider_binding_stale'
   -- #3607 M2a: refuse ONLY an unresolved policy episode (its own owner resume is ResumePolicyHold).
   -- A resolved preserving run still resumes ordinary holds and keeps its constraint: this writer
   -- touches no policy column.
-  AND NOT (runs.hold_reason IS NOT DISTINCT FROM 'codex_policy_hold' OR runs.policy_pending_fresh
+  -- PRD #3250: a pending Fresh grant blocks the ordinary resume EXCEPT on a run_override_unavailable
+  -- hold whose episode is resolved: that park (ParkRunOverrideUnavailableRun) restored a grant its
+  -- undelivered claim consumed, so the owner's resume may requeue it and the next claim consumes it.
+  -- PRD #4416: the same holds for a run_env_history_unavailable hold (ParkRunEnvHistoryUnavailableRun
+  -- restores the same undelivered-claim grant); an unresolved episode stays refused by the last clause.
+  AND NOT (runs.hold_reason IS NOT DISTINCT FROM 'codex_policy_hold'
+           OR (runs.policy_pending_fresh
+               AND NOT ((runs.hold_reason IS NOT DISTINCT FROM 'run_override_unavailable'
+                         AND (runs.policy_outcome_id IS NOT NULL AND runs.policy_resolved_at IS NOT NULL))
+                        OR runs.hold_reason IS NOT DISTINCT FROM 'run_env_history_unavailable'))
            OR (runs.policy_outcome_id IS NOT NULL AND runs.policy_resolved_at IS NULL))
   -- issue #3194: a base-attestation hold is owner-resolved by recovery, never resumed.
   AND runs.hold_reason IS DISTINCT FROM 'base_attestation_missing'
@@ -4709,7 +5229,8 @@ UPDATE runs SET
     updated_at         = now()
 -- Outer refs are qualified `runs.` because the leading consumed_wall CTE puts run_user_inputs in the
 -- analyzer's outer name scope (bare `id`/`status` would read ambiguous — RecordCompletionAttempt).
-WHERE runs.id = @id AND runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.worker_id = @worker_id
   AND runs.status = 'running'
   -- Jobs fail at their wall; cross-checks use their own deadline and never wall-park.
   AND runs.kind NOT IN ('job', 'cross_check')
@@ -4873,17 +5394,30 @@ UPDATE runs SET
     -- beginClaimMutation's worker lock, so status_since orders with the lock.
     status_since                   = clock_timestamp(),
     hold_reason                    = 'credential_switch_settling',
+    -- Issue #4201: hold identity. SET-list column refs read the OLD row, so this captures the op id
+    -- of the stamp being consumed here (the trigger nulls runs.credential_switch_op_id with the stamp).
+    -- The identity columns are nulled by trigger when hold_reason leaves the two switch holds.
+    credential_switch_hold_op_id          = runs.credential_switch_op_id,
+    credential_switch_hold_generation     = @generation::bigint,
+    credential_switch_hold_worker_id      = @worker_id,
+    credential_switch_hold_register_nonce = @register_nonce::text,
     credential_switch_requested_at = NULL,
     credential_switch_generation   = NULL,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                     = now()
-WHERE runs.id = @id AND runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.worker_id = @worker_id
   AND runs.claim_generation = @generation
   AND runs.claim_released_at IS NULL
-  AND runs.status = 'running'
+  -- Issue #4201: an op-fenced hold (in-place apply) may also park a run in an awaiting_* state; the
+  -- legacy un-fenced caller stays running-only.
+  AND (runs.status = 'running'
+       OR (sqlc.narg('op_id')::uuid IS NOT NULL
+           AND runs.status IN ('awaiting_approval', 'awaiting_input', 'awaiting_followup')))
   AND runs.kind NOT IN ('job', 'cross_check')
   AND runs.credential_switch_requested_at IS NOT NULL
   AND runs.credential_switch_generation = @generation
+  AND (sqlc.narg('op_id')::uuid IS NULL OR runs.credential_switch_op_id = sqlc.narg('op_id')::uuid)
   -- Incarnation: the reporting process must be the CURRENT registration. An old incarnation's
   -- delayed hold, queued on the worker lock behind a re-registration that kept this run at the
   -- same claim_generation, carries the superseded nonce and is refused here.
@@ -4947,7 +5481,11 @@ WHERE r.id = sqlc.arg('run_id')::uuid AND r.status = 'paused'
 UPDATE runs SET
     credential_override_mode       = @mode,
     credential_override_secret_id  = @secret_id,
-    credential_switch_requested_at = now(),
+    -- Strictly increasing per run (issue #4201): the credential_switch_op_id trigger mints a new op id
+    -- whenever this value changes, so a restamp inside one transaction (now() would repeat) must
+    -- still differ from the previous stamp. Production does not read the minted id here; the worker
+    -- learns it from the stamp via the run's own row (GetRunCredentialSwitchOpID is a test read).
+    credential_switch_requested_at = GREATEST(clock_timestamp(), COALESCE(credential_switch_requested_at, '-infinity'::timestamptz) + interval '1 microsecond'),
     credential_switch_generation   = @generation,
     updated_at                     = now()
 WHERE id = @id
@@ -4956,6 +5494,43 @@ WHERE id = @id
   AND claim_generation = @generation
   AND claim_released_at IS NULL
   AND status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup');
+
+-- name: SetRunCredentialSwitchUncertainHold :execrows
+-- Issue #4201: the worker's credential_switch_uncertain report. An in-place apply whose outcome the
+-- worker cannot prove (the response was lost, or the swap failed after the server committed) parks the
+-- run PAUSED so the owner decides, rather than letting the session keep spending a token the server
+-- may or may not have recorded. running / awaiting_* -> paused, NON-TERMINAL. hold_reason stays NULL
+-- (an ordinary owner-style pause: Resume works), the worker_id, session_id, open_question_id and gate
+-- state are kept, pause_requested_at / pause_mode are NOT touched (a pending owner pause survives), and
+-- nothing is banked (ResumePausedRun banks the paused gap once, from the status_since written here).
+-- A pending wall or reserve pause is excluded: that park belongs to the worker's own park path and the
+-- caller answers it with a distinct refusal. The switch stamp is NOT cleared: a still-pending stamp
+-- is the evidence that the operation never committed.
+--
+-- THE WHERE IS THE FENCE: reporting worker, reported generation, an UNRELEASED claim, a live status,
+-- a kind that can pause, no existing hold, the operation named by op_id (a stamp pending for it at this
+-- generation, or a committed child epoch for it in this run and generation) and the current
+-- registration incarnation.
+UPDATE runs SET
+    status       = 'paused',
+    -- clock_timestamp() for the same register-floor ordering reason as HoldCredentialSwitchUnsettled.
+    status_since = clock_timestamp(),
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    updated_at   = now()
+WHERE runs.id = @id AND runs.worker_id = @worker_id
+  AND runs.claim_generation = @generation::bigint
+  AND runs.claim_released_at IS NULL
+  AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
+  AND runs.kind NOT IN ('job', 'cross_check')
+  AND runs.hold_reason IS NULL
+  AND NOT (runs.pause_requested_at IS NOT NULL AND runs.pause_mode IN ('wall', 'reserve'))
+  AND ((runs.credential_switch_requested_at IS NOT NULL
+        AND runs.credential_switch_generation = @generation::bigint
+        AND runs.credential_switch_op_id = @op_id::uuid)
+       OR EXISTS (SELECT 1 FROM run_credential_switch_epochs e
+                  WHERE e.run_id = runs.id AND e.claim_generation = @generation::bigint AND e.op_id = @op_id::uuid))
+  AND EXISTS (SELECT 1 FROM workers w
+              WHERE w.id = runs.worker_id AND w.snapshot_register_nonce = @register_nonce::text);
 
 -- name: ClearCredentialSwitchByWorker :execrows
 -- PRD #1247 M5 (D3/D14): a bounded capture-failure give-up (a credential_switch_failed worker
@@ -4967,11 +5542,25 @@ UPDATE runs
 SET credential_switch_requested_at = NULL,
     credential_switch_generation = NULL,
     updated_at = now()
-WHERE id = @id
-  AND worker_id = @worker_id
-  AND claim_generation = @generation
-  AND claim_released_at IS NULL
-  AND credential_switch_requested_at IS NOT NULL;
+WHERE runs.id = @id
+  AND runs.worker_id = @worker_id
+  AND runs.claim_generation = @generation
+  AND runs.claim_released_at IS NULL
+  AND runs.credential_switch_requested_at IS NOT NULL
+  -- Issue #4201: optional op fence. NULL keeps the pre-existing "any pending stamp" behaviour.
+  AND (sqlc.narg('op_id')::uuid IS NULL OR runs.credential_switch_op_id = sqlc.narg('op_id')::uuid)
+  -- Issue #4201: the op-carrying form is also fenced to the CURRENT registration incarnation, like
+  -- SetRunCredentialSwitchUncertainHold: a delayed give-up from a superseded incarnation clears nothing.
+  -- The op-less v1 form (op_id NULL) carries no nonce and is not fenced here.
+  AND (sqlc.narg('op_id')::uuid IS NULL
+       OR EXISTS (SELECT 1 FROM workers w
+                  WHERE w.id = runs.worker_id AND w.snapshot_register_nonce = sqlc.narg('register_nonce')::text));
+
+-- name: GetRunCredentialSwitchOpID :one
+-- Issue #4201: the operation id the credential_switch_op_id trigger minted for the run's pending
+-- switch stamp (NULL when no stamp is pending). StampHeldCredentialSwitch stays :execrows; the
+-- caller reads the id back in the same transaction.
+SELECT credential_switch_op_id FROM runs WHERE id = @id;
 
 -- name: ClearPauseRequest :execrows
 -- Clear a pending pause request WITHOUT parking (PRD #1190 M1), for the worker's
@@ -5052,6 +5641,8 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- retained marker and old generation. ClaimRun increments the generation before fresh reports.
   -- A provider-unavailable hold retains its claim; the specialized holds below do too.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
+  -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
+  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -5175,6 +5766,99 @@ SELECT EXISTS (
             AND i.disposition IS DISTINCT FROM 'superseded')
 )::boolean;
 
+-- name: AdmitRunFollowupFinalize :execrows
+-- Issue #4479: the followup_finalize admission. An interactive task run parked at awaiting_followup
+-- whose worker is finalizing (idle timeout or owner stop) must be 'running' on the server before it
+-- can enroll a publication intent (RegisterPublicationIntent refuses any other status). This moves
+-- awaiting_followup -> running for exactly the park the worker observed (followup_park_seq echoed
+-- from the park ACK) and stamps followup_finalize_generation = claim_generation, which the
+-- runs_followup_park_identity_trg and run_user_inputs_followup_finalize_trg triggers (migration
+-- 00495) read to refuse a re-park and a later owner follow-up for this claim.
+--
+-- Modelled on SettleRunClarificationToGate: one fenced statement, SetRunRunning is NOT relaxed (its
+-- Decision-7 wake guard keeps requiring a follow-up newer than the watermark). Deliberately
+-- untouched: iteration_count, budgets, started_at, session_id, open_followup_id, milestones,
+-- stop_kind and budget_paused_seconds. No awaiting_followup gap is banked, matching SetRunRunning's
+-- CASE, which banks only the awaiting_approval and awaiting_input parks.
+--
+-- Refusals (0 rows), classified by the service under the same transaction: a pending follow-up
+-- (queued, consumed-unapplied, or applied above the park watermark) refuses unless the run carries
+-- the server-stamped stop_kind='stopped' (stop wins over an idle follow-up); a deliverable cancel
+-- always refuses, keyed on the cancel INPUT rows and not on stop_kind because a later stop
+-- overwrites 'cancelled'. The cancel predicate is the one GetRunOwnershipByWorker uses.
+UPDATE runs SET
+    status                       = 'running',
+    status_since                 = now(),
+    updated_at                   = now(),
+    health                       = 'ok',
+    health_reason                = NULL,
+    health_since                 = NULL,
+    followup_finalize_generation = claim_generation
+WHERE runs.id = @id
+  AND runs.worker_id = @worker_id
+  AND runs.claim_generation = @claim_generation
+  AND runs.claim_released_at IS NULL
+  AND runs.kind = 'task'
+  AND runs.interactive
+  AND runs.status = 'awaiting_followup'
+  AND runs.followup_park_seq = sqlc.arg('park_seq')::bigint
+  AND sqlc.arg('park_seq')::bigint > 0
+  AND runs.hold_reason IS NULL
+  AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
+  AND NOT EXISTS (
+          SELECT 1 FROM run_user_inputs i
+          WHERE i.run_id = runs.id AND i.kind = 'cancel'
+            AND i.applied_at IS NULL AND i.disposition IS DISTINCT FROM 'superseded'
+            AND NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations a
+                            WHERE a.run_id = i.run_id AND i.id <= a.stop_cutoff))
+  AND (runs.stop_kind = 'stopped' OR NOT EXISTS (
+      SELECT 1 FROM run_user_inputs i
+      WHERE i.run_id = runs.id AND i.kind = 'follow_up' AND i.disposition IS NULL
+        AND (i.applied_at IS NULL OR i.id > COALESCE(runs.open_followup_id, 0))));
+
+-- name: GetFollowupFinalizeReplay :one
+-- Issue #4479: read-only idempotent replay for AdmitRunFollowupFinalize after a lost ACK. True only
+-- when the run is already 'running' on the SAME claim, admitted for the same park sequence and
+-- generation, and no cancel is deliverable (a cancel inserted after the admission turns the replay
+-- into a refusal, so the worker does not finalize over it). It writes nothing.
+SELECT EXISTS (
+    SELECT 1 FROM runs
+    WHERE runs.id = @id
+      AND runs.worker_id = @worker_id
+      AND runs.claim_generation = @claim_generation
+      AND runs.claim_released_at IS NULL
+      AND runs.status = 'running'
+      AND runs.followup_park_seq = sqlc.arg('park_seq')::bigint
+      AND runs.followup_finalize_generation = runs.claim_generation
+      AND NOT EXISTS (
+          SELECT 1 FROM run_user_inputs i
+          WHERE i.run_id = runs.id AND i.kind = 'cancel'
+            AND i.applied_at IS NULL AND i.disposition IS DISTINCT FROM 'superseded'
+            AND NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations a
+                            WHERE a.run_id = i.run_id AND i.id <= a.stop_cutoff))
+)::boolean;
+
+-- name: GetFollowupFinalizeBlockers :one
+-- Issue #4479: read-only classification of a refused followup_finalize, run under the report's
+-- transaction after AdmitRunFollowupFinalize matched 0 rows. cancel_deliverable is the
+-- GetRunOwnershipByWorker deliverability triple; followup_pending is the admission's pending
+-- follow-up predicate. Nothing is written.
+SELECT
+    EXISTS (
+        SELECT 1 FROM run_user_inputs i
+        WHERE i.run_id = runs.id AND i.kind = 'cancel'
+          AND i.applied_at IS NULL AND i.disposition IS DISTINCT FROM 'superseded'
+          AND NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations a
+                          WHERE a.run_id = i.run_id AND i.id <= a.stop_cutoff)
+    )::boolean AS cancel_deliverable,
+    EXISTS (
+        SELECT 1 FROM run_user_inputs i
+        WHERE i.run_id = runs.id AND i.kind = 'follow_up' AND i.disposition IS NULL
+          AND (i.applied_at IS NULL OR i.id > COALESCE(runs.open_followup_id, 0))
+    )::boolean AS followup_pending
+FROM runs
+WHERE runs.id = @id;
+
 -- name: ClearRunMilestonesCompleted :execrows
 -- PRD #628 M4: the ONLY non-union writer of milestones_completed. milestones_completed
 -- is otherwise a monotone union (SetRunRunning ~:926-930, SetRunCompleted ~:1470-1473 —
@@ -5292,6 +5976,8 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- retained marker and old generation. ClaimRun increments the generation before fresh reports.
   -- A provider-unavailable hold retains its claim; the specialized holds below do too.
   AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
+  -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
+  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
   -- Issue #3181: a credential-switch hold (settling or unsettled) leaves paused only by the owner's
   -- resume/cancel, and a late park report must not rewrite its status_since (the incarnation fence).
   AND NOT (status = 'paused' AND COALESCE(hold_reason IN ('credential_switch_settling', 'credential_switch_unsettled'), FALSE))
@@ -5421,6 +6107,10 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- non-released row (the interlocked path is completeRunWithPermitLease, fenced on its own locked row),
   -- so this never blocks a legitimate completion.
   AND status <> 'paused' AND claim_released_at IS NULL
+  -- PRD #3252 m4: nor may a late report complete a run held at phase_switch_unavailable. The hold keeps its
+  -- claim (claim_released_at stays NULL) and ResumePausedRun leaves it queued with the same worker and
+  -- generation, so only this predicate stops the old flight's report reviving it.
+  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
   -- PRD #1908: a job is completed only from a live (claimed or running) status. In particular the
   -- issue #329 supersede arm below must never flip a job the wall backstop failed with
   -- fail_origin 'run_timeout' to completed: the runner's result POST is refused as terminal, so
@@ -5499,18 +6189,21 @@ UPDATE runs SET
     -- #3607 M2a: a terminal run carries no required-recovery identity.
     policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
     updated_at         = now()
-WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM 'data_volume_full' AND recovery_retry_not_before IS NULL)
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND NOT (runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS NOT DISTINCT FROM 'data_volume_full' AND runs.recovery_retry_not_before IS NULL)
   -- Owner-held Anthropic spend-limit hold (always NULL retry): the same late-report refusal.
-  AND NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM 'anthropic_spend_limit')
-  AND hold_reason IS DISTINCT FROM 'codex_policy_hold'
-  AND (policy_outcome_id IS NULL OR policy_resolved_at IS NOT NULL)
-  AND id = @id AND worker_id = @worker_id AND (kind <> 'cross_check' OR claim_generation > 0)
-  AND NOT (status = 'paused' AND COALESCE(hold_reason = 'iteration_budget_exhausted', FALSE))
-  AND status NOT IN ('completed', 'failed', 'cancelled')
-  AND status <> 'paused'
+  AND NOT (runs.status = 'recovery_wait' AND runs.recovery_wait_cause IS NOT DISTINCT FROM 'anthropic_spend_limit')
+  AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
+  AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
+  AND runs.id = @id AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
+  AND NOT (runs.status = 'paused' AND COALESCE(runs.hold_reason = 'iteration_budget_exhausted', FALSE))
+  AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+  AND runs.status <> 'paused'
   -- All paused runs are protected above. Retain provider protection through
   -- ResumePausedRun's queued interval; after ClaimRun, the service generation fence applies.
-  AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
+  AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
+  -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
+  AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
   -- PRD #1247 M5a-1 rework (m6): the per-query generation fence, the SAME nil-guarded shape as
   -- UpdateRunLastSeq/InsertRunMessage. limit_wait (non-park + forge-park DEGRADED) callers skip
   -- the outer FOR UPDATE fence, so when a generation is supplied the fail applies ONLY to the
@@ -5519,9 +6212,9 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- cannot clobber the reclaiming flight. nil = legacy/outer-lock-fenced callers, unchanged.
   -- PRD #1497 M1 (D16): claim_released_at IS NULL is a STANDALONE conjunct, so a released claim is
   -- rejected even for a generation-less (legacy) report; a live claim still honours a NULL generation.
-  AND claim_released_at IS NULL
+  AND runs.claim_released_at IS NULL
   AND (sqlc.narg('claim_generation')::bigint IS NULL
-       OR claim_generation = sqlc.narg('claim_generation')::bigint);
+       OR runs.claim_generation = sqlc.narg('claim_generation')::bigint);
 
 -- name: SetRunFailedPlanRejected :one
 -- Issue #1604: the worker's plan_rejected `failed` report. It fails the run exactly as
@@ -5571,6 +6264,8 @@ WITH failed AS (
       -- All paused runs are protected above. Retain provider protection through
       -- ResumePausedRun's queued interval; after ClaimRun, the service generation fence applies.
       AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason IN ('provider_unavailable','codex_policy_hold'), FALSE))
+      -- PRD #3252 m4: nor may one leave the phase-switch hold, which keeps this claim through ResumePausedRun's queued interval.
+      AND NOT (status IN ('paused', 'queued') AND COALESCE(hold_reason = 'phase_switch_unavailable', FALSE))
       -- PRD #1247 M5a-1 rework (m6): the per-query generation fence, the SAME nil-guarded shape as
       -- UpdateRunLastSeq/InsertRunMessage. limit_wait (non-park + forge-park DEGRADED) callers skip
       -- the outer FOR UPDATE fence, so when a generation is supplied the fail applies ONLY to the
@@ -5944,6 +6639,7 @@ WITH candidates AS MATERIALIZED (
   -- Protect ResumePausedRun's retained-marker queued interval; after ClaimRun, the
   -- service fence rejects reports carrying the old generation. Other holds stay paused-only.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'provider_unavailable', FALSE))
+  AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -5994,6 +6690,7 @@ WHERE runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   -- Protect ResumePausedRun's retained-marker queued interval; after ClaimRun, the
   -- service fence rejects reports carrying the old generation. Other holds stay paused-only.
   AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'provider_unavailable', FALSE))
+  AND NOT (runs.status IN ('paused', 'queued') AND COALESCE(runs.hold_reason = 'phase_switch_unavailable', FALSE))
   AND runs.id IN (SELECT run_id FROM eligible_candidates);
 
 -- name: FailRunAutoStop :execrows
@@ -6200,7 +6897,9 @@ WHERE id = @id
 -- fan-out (PRD #25 M3: sweeper-driven transitions were previously silent).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.status = 'claimed' AND runs.claimed_at < @cutoff
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.status = 'claimed' AND runs.claimed_at < @cutoff
   AND (runs.kind = 'chat'
        OR (NOT EXISTS (SELECT 1 FROM worker_active_runs a
                        WHERE a.run_id = runs.id AND a.worker_id = runs.worker_id AND a.terminal_pending
@@ -6301,7 +7000,8 @@ UPDATE runs SET status = 'queued', status_since = now(),
     -- Queued suspends credential use; re-adoption may restore the same flight,
     -- while a successful ClaimRun atomically supersedes it before claim assembly.
     updated_at = now()
-WHERE runs.status = 'claimed' AND runs.claimed_at < @cutoff
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.status = 'claimed' AND runs.claimed_at < @cutoff
   -- PRD #1390 D11: a `claimed` run whose initial `running` report never landed while its worker
   -- journaled a terminal outcome and leased it (or whose owner is pending_overflow) must not be
   -- reset to `queued` — that would invite a re-claim that overtakes the pending replay. Chat is
@@ -6357,7 +7057,9 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- reviewed PRD #32 M3 behavior — it is a rare lock-race requeue, not a sweep).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = @id AND runs.status = 'claimed'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id = @id AND runs.status = 'claimed'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
 ), parent_mapping AS MATERIALIZED (
@@ -6408,7 +7110,8 @@ UPDATE runs SET status = 'queued', status_since = now(),
     -- non-codex run, whose codex_cap_hash is already NULL.
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
-WHERE runs.id = @id AND runs.status = 'claimed'
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.status = 'claimed'
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.id IN (SELECT run_id FROM eligible_candidates)
@@ -6486,13 +7189,15 @@ RETURNING *;
 -- uuid on an empty page) and the parked ids.
 WITH page AS MATERIALIZED (
     SELECT runs.id FROM runs
-    WHERE runs.status = 'queued' AND runs.harness = 'codex' AND runs.codex_auth_mode = 'subscription'
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.status = 'queued' AND runs.harness = 'codex' AND runs.codex_auth_mode = 'subscription'
       AND runs.id > @after_id::uuid
     ORDER BY runs.id
     LIMIT @page_cap::int
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id IN (SELECT page.id FROM page) AND runs.status = 'queued'
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id IN (SELECT page.id FROM page) AND runs.status = 'queued'
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -6532,7 +7237,8 @@ WITH page AS MATERIALIZED (
 ),
 locked AS (
     SELECT runs.id FROM runs
-    WHERE runs.id IN (SELECT run_id FROM eligible_candidates) AND runs.status = 'queued'
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id IN (SELECT run_id FROM eligible_candidates) AND runs.status = 'queued'
     ORDER BY runs.id
     FOR UPDATE SKIP LOCKED
 ),
@@ -6544,7 +7250,8 @@ parked AS (
         codex_cap_hash = NULL, codex_claim_epoch = r.codex_claim_epoch + 1,
         health = 'ok', health_reason = NULL, health_since = NULL,
         updated_at = now()
-    WHERE r.id IN (SELECT locked.id FROM locked)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+      AND r.id IN (SELECT locked.id FROM locked)
       AND (r.kind <> 'cross_check' OR EXISTS (
           SELECT 1 FROM locked_checks cc
           JOIN locked_parents lead ON lead.id = cc.lead_run_id
@@ -6978,7 +7685,8 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
     credential_switch_requested_at = NULL, credential_switch_generation = NULL,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
-WHERE kind = 'task' AND status = 'queued' AND dispatched_at IS NULL AND created_at < @cutoff
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.kind = 'task' AND runs.status = 'queued' AND runs.dispatched_at IS NULL AND runs.created_at < @cutoff
 RETURNING id, user_id, status;
 
 -- PRD #1497 M1: the wall-clock sweep no longer FAILS a run at its deadline — it PARKS it. The old
@@ -7025,9 +7733,10 @@ WITH requested AS (
         pause_mode         = 'wall',
         pause_after_count  = NULL,
         updated_at         = now()
-    WHERE status = 'running'
-      AND started_at < (sqlc.arg('now')::timestamptz
-            - make_interval(secs => COALESCE(budget_wall_seconds, sqlc.arg('global_timeout_seconds')::int)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND status = 'running'
+      AND runs.started_at < (sqlc.arg('now')::timestamptz
+            - make_interval(secs => COALESCE(runs.budget_wall_seconds, sqlc.arg('global_timeout_seconds')::int)
                                   + budget_paused_seconds
                                   + budget_extension_seconds
                                   + budget_finalize_seconds
@@ -7035,13 +7744,13 @@ WITH requested AS (
                                       (LEAST(sqlc.arg('now')::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                       FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                         AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > sqlc.arg('now')::timestamptz)
-      AND interactive = false
+      AND runs.interactive = false
       -- idempotent across ticks: a row already carrying a 'wall' request is not re-requested.
-      AND pause_mode IS DISTINCT FROM 'wall'
+      AND runs.pause_mode IS DISTINCT FROM 'wall'
       -- worker ALIVE and speaks the wall-park protocol.
-      AND worker_id IN (
+      AND runs.worker_id IN (
           SELECT w.id FROM workers w
           WHERE w.last_heartbeat_at IS NOT NULL
             AND w.last_heartbeat_at >= sqlc.arg('worker_stale_cutoff')::timestamptz
@@ -7050,8 +7759,8 @@ WITH requested AS (
       -- PRD #1226 M3 (D3): completion-interlock carve-out (KEPT). A post-attempt run with a LIVE
       -- worker is spared here and steered by StampCompletionBudgetExhausted instead.
       AND NOT (
-          completion_attempts > 0
-          AND worker_id IN (
+          runs.completion_attempts > 0
+          AND runs.worker_id IN (
               SELECT w.id FROM workers w
               WHERE w.last_heartbeat_at IS NOT NULL
                 AND w.last_heartbeat_at >= sqlc.arg('worker_stale_cutoff')::timestamptz
@@ -7100,9 +7809,10 @@ WITH locked AS (
     FROM workers w
     WHERE EXISTS (
         SELECT 1 FROM runs r
-        WHERE r.worker_id = w.id
+        WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+          AND r.worker_id = w.id
           AND r.status = 'running'
-          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+          AND r.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
           AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = r.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
           AND r.interactive = false
           AND r.started_at < (sqlc.arg('now')::timestamptz
@@ -7135,9 +7845,10 @@ parked AS (
         released_worker_nonce = l.snapshot_register_nonce,
         updated_at            = now()
     FROM locked l
-    WHERE runs.worker_id = l.id
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = l.id
       AND runs.status = 'running'
-      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND runs.kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
       AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
       AND runs.interactive = false
       AND runs.started_at < (sqlc.arg('now')::timestamptz
@@ -7231,7 +7942,7 @@ WHERE status = 'running'
                                   (LEAST(sqlc.arg('now')::timestamptz, cc.deadline_at) - cc.created_at)))::int))::int
                                   FROM cross_checks cc WHERE cc.lead_run_id = runs.id
                                     AND ((cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending') OR (cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL)) AND NOT cc.wait_credited), 0)))
-  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+  AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
   AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan' AND cc.verdict = 'pending' AND cc.deadline_at > now())
   AND interactive = false
   AND completion_attempts > 0
@@ -7265,7 +7976,9 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
   AND runs.worker_id IN (SELECT id FROM locked)
   -- PRD #1390 D11: terminal-pending lease + pending_overflow closure, chat-exempt (D10).
@@ -7295,7 +8008,8 @@ SELECT runs.id FROM runs
 JOIN parent_mapping mapping ON mapping.run_id = runs.id
 CROSS JOIN parent_lock_set locks
 
-WHERE runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
   AND runs.worker_id IN (SELECT id FROM locked)
   -- PRD #1390 D11: terminal-pending lease + pending_overflow closure, chat-exempt (D10).
@@ -7339,7 +8053,9 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
       AND runs.worker_id IN (SELECT id FROM locked)
       AND (runs.kind = 'chat'
@@ -7370,7 +8086,8 @@ WITH locked AS (
     SELECT runs.* FROM runs
     JOIN parent_mapping mapping ON mapping.run_id = runs.id
     CROSS JOIN parent_lock_set locks
-    WHERE runs.id IN (SELECT id FROM candidates)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id IN (SELECT id FROM candidates)
       AND (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
@@ -7447,7 +8164,8 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
 FROM eligible_candidates candidate
-WHERE runs.claim_released_at IS NULL AND runs.id = candidate.run_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.claim_released_at IS NULL AND runs.id = candidate.run_id
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
   AND runs.worker_id IN (SELECT id FROM locked)
@@ -7477,7 +8195,9 @@ WITH locked AS (
     FOR UPDATE
 ), candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) < @max_requeues
       AND runs.worker_id IN (SELECT id FROM locked)
       AND (runs.kind = 'chat'
@@ -7566,7 +8286,8 @@ UPDATE runs SET status = 'queued', status_since = now(), requeue_count = runs.re
     -- capability atomically even when the same worker claims again.
     updated_at = now()
 FROM eligible_candidates candidate
-WHERE runs.id = candidate.run_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = candidate.run_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -7595,7 +8316,9 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- Lock parent leads before checker targets; the separate writer reads a fresh custody snapshot.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.worker_id = @worker_id
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
   -- PRD #1390 D11: register's orphan fail honours the terminal-pending lease + pending_overflow
@@ -7627,7 +8350,8 @@ SELECT runs.id FROM runs
 JOIN parent_mapping mapping ON mapping.run_id = runs.id
 CROSS JOIN parent_lock_set locks
 
-WHERE runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
   -- PRD #1390 D11: register's orphan fail honours the terminal-pending lease + pending_overflow
@@ -7655,7 +8379,9 @@ FOR UPDATE OF runs;
 -- as the sweeper's FailRunsOfStaleWorkersOverCap does.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.worker_id = @worker_id
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = @worker_id
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
       AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
       AND (runs.kind = 'chat'
@@ -7686,7 +8412,8 @@ WITH candidates AS MATERIALIZED (
     SELECT runs.* FROM runs
     JOIN parent_mapping mapping ON mapping.run_id = runs.id
     CROSS JOIN parent_lock_set locks
-    WHERE runs.id IN (SELECT id FROM candidates)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id IN (SELECT id FROM candidates)
       AND (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
       AND runs.worker_id = @worker_id
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -7767,7 +8494,8 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
 FROM eligible_candidates candidate
-WHERE runs.claim_released_at IS NULL AND runs.id = candidate.run_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.claim_released_at IS NULL AND runs.id = candidate.run_id
   AND runs.worker_id = @worker_id
   AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND (runs.requeue_count - runs.requeue_episode_baseline) >= @max_requeues
@@ -7808,7 +8536,9 @@ RETURNING runs.id, runs.status;
 -- run held when re-queued; claim_generation is unchanged until the next ClaimRun).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.worker_id = @worker_id
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.claim_released_at IS NULL
@@ -7894,7 +8624,8 @@ UPDATE runs SET status = 'queued', status_since = now(), requeue_count = runs.re
     health = 'ok', health_reason = NULL, health_since = NULL,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
-WHERE runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.claim_released_at IS NULL
@@ -7924,7 +8655,9 @@ RETURNING runs.id, (runs.worker_recovery_episode = 0 AND @max_requeues > 0 AND (
 -- Lock parent leads before checker targets; the separate writer reads a fresh custody snapshot.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-WHERE runs.worker_id = @worker_id
+WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
   AND runs.kind <> 'chat'
@@ -7957,7 +8690,8 @@ SELECT runs.id FROM runs
 JOIN parent_mapping mapping ON mapping.run_id = runs.id
 CROSS JOIN parent_lock_set locks
 
-WHERE runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
   AND runs.kind <> 'chat'
@@ -7982,7 +8716,9 @@ FOR UPDATE OF runs;
 -- as FailWorkerRunsOverCap fails it.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.worker_id = @worker_id
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
   AND runs.kind <> 'chat'
@@ -8015,7 +8751,8 @@ WITH candidates AS MATERIALIZED (
     SELECT runs.* FROM runs
     JOIN parent_mapping mapping ON mapping.run_id = runs.id
     CROSS JOIN parent_lock_set locks
-    WHERE runs.id IN (SELECT id FROM candidates)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id IN (SELECT id FROM candidates)
       AND (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
       AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
@@ -8095,7 +8832,8 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
         ELSE runs.released_worker_nonce END,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
-WHERE runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.claim_released_at IS NULL
   AND runs.status = 'running'
   AND runs.kind <> 'chat'
@@ -8122,7 +8860,9 @@ RETURNING runs.id, runs.status;
 -- closing the gap where a register-time requeue reached no live channel.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.worker_id = @worker_id
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = @worker_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
       AND runs.status IN ('claimed', 'running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
@@ -8207,7 +8947,8 @@ UPDATE runs SET status = 'queued', status_since = now(), requeue_count = runs.re
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
 FROM eligible_candidates candidate
-WHERE runs.id = candidate.run_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = candidate.run_id
   AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.worker_id = @worker_id
@@ -8313,7 +9054,19 @@ ON CONFLICT (worker_id, run_id) DO UPDATE SET
 -- pending_overflow_until = now() + the lease (the worker-level stand-in for the row-level
 -- leases it could not express, D11); an unflagged one clears both, which is what a valid
 -- unflagged snapshot uses to reopen claiming before expiry.
+-- Issue #4395: a snapshot-carrying run-lane claim also passes the held receipt time and the
+-- snapshot's register nonce; memory_authority_held_at is set only when the receipt is given and
+-- the nonce equals the row's current snapshot_register_nonce (the registration fence) and no
+-- memory-authority loss is recorded for this registration (issue #4492: a loss is sticky until
+-- Register, so a receipt never coexists with it), otherwise it is left unchanged. Every other
+-- caller passes NULL receipt and leaves the column alone.
 UPDATE workers SET
+    memory_authority_held_at = CASE
+        WHEN sqlc.narg(memory_authority_held_at)::timestamptz IS NOT NULL
+         AND snapshot_register_nonce = sqlc.narg(held_register_nonce)::text
+         AND memory_authority_lost_at IS NULL
+        THEN sqlc.narg(memory_authority_held_at)::timestamptz
+        ELSE memory_authority_held_at END,
     snapshot_epoch         = @snapshot_epoch,
     pending_overflow       = @pending_overflow,
     pending_overflow_until = CASE WHEN @pending_overflow::boolean
@@ -8350,7 +9103,8 @@ ORDER BY worker_id, run_id;
 -- reconciliation writes. Rows returned are ignored; the statement exists for its FOR UPDATE.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = ANY(@run_ids::uuid[]) AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id = ANY(@run_ids::uuid[]) AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -8375,7 +9129,8 @@ WITH candidates AS MATERIALIZED (
 )
 SELECT runs.id FROM runs
 JOIN owned_candidates candidate ON candidate.run_id = runs.id
-WHERE runs.id = ANY(@run_ids::uuid[]) AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = ANY(@run_ids::uuid[]) AND runs.worker_id = @worker_id AND (runs.kind <> 'cross_check' OR runs.claim_generation > 0)
 ORDER BY runs.id
 FOR UPDATE OF runs;
 
@@ -8390,10 +9145,17 @@ FOR UPDATE OF runs;
 -- (D2: the stale requeue charged THIS exact generation); a NULL/mismatched provenance never refunds.
 -- stale_requeue_generation is cleared after. claim_released_at IS NULL is #1247's fence (a run the
 -- credential switch released must not be revived). Held-state content columns are UNTOUCHED here.
+-- Issue #4479: an awaiting_followup snapshot can predate a committed finalize admission (lost ACK).
+-- Restore running for that already-admitted generation; do not recreate a park or change its seq.
 WITH candidates AS MATERIALIZED (
     SELECT r.id, r.kind FROM runs r, worker_active_runs a
-    WHERE a.worker_id = @worker_id AND a.run_id = r.id AND a.terminal_pending = false
+    WHERE r.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+      AND a.worker_id = @worker_id AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
+  -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
+  -- snapshot listing the run live at the held generation must not revive it to running.
+  AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -8448,7 +9210,11 @@ WITH candidates AS MATERIALIZED (
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
 )
 UPDATE runs r SET
-    status = a.phase,
+    -- A lost finalize ACK leaves the snapshot parked although this claim was
+    -- already admitted. Recover its running state without creating a new park.
+    status = CASE WHEN a.phase = 'awaiting_followup'
+                       AND r.followup_finalize_generation = r.claim_generation
+                  THEN 'running' ELSE a.phase END,
     status_since = now(),
     health = 'ok', health_reason = NULL, health_since = NULL,
     budget_paused_seconds = r.budget_paused_seconds
@@ -8460,8 +9226,12 @@ UPDATE runs r SET
     stale_requeue_generation = NULL,
     updated_at = now()
 FROM worker_active_runs a
-WHERE a.worker_id = @worker_id AND a.run_id = r.id AND a.terminal_pending = false
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AND frt.state IN ('pending', 'claimed'))
+  AND a.worker_id = @worker_id AND a.run_id = r.id AND a.terminal_pending = false
   AND r.hold_reason IS DISTINCT FROM 'codex_policy_hold'
+  -- PRD #3252 m4: the phase-switch hold keeps its claim through ResumePausedRun's queued interval; a heartbeat
+  -- snapshot listing the run live at the held generation must not revive it to running.
+  AND r.hold_reason IS DISTINCT FROM 'phase_switch_unavailable'
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -8496,7 +9266,8 @@ RETURNING r.id, r.user_id, r.status;
 -- name: LockFailRunsMissingFromSnapshot :many
 -- Lock parent leads before checker targets; the separate writer reads a fresh custody snapshot.
 WITH candidates AS MATERIALIZED (
-    SELECT runs.id, runs.kind FROM runs    WHERE runs.worker_id = @worker_id
+    SELECT runs.id, runs.kind FROM runs    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND runs.claim_released_at IS NULL
@@ -8541,7 +9312,8 @@ WITH candidates AS MATERIALIZED (
 SELECT runs.id FROM runs
 JOIN parent_mapping mapping ON mapping.run_id = runs.id
 CROSS JOIN parent_lock_set locks
-    WHERE runs.worker_id = @worker_id
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND runs.claim_released_at IS NULL
@@ -8584,7 +9356,9 @@ FOR UPDATE OF runs;
 -- window plus one heartbeat interval (D4); @max_requeues is RUN_MAX_REQUEUES.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.worker_id = @worker_id
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND runs.claim_released_at IS NULL
@@ -8632,7 +9406,8 @@ WITH candidates AS MATERIALIZED (
     SELECT runs.* FROM runs
     JOIN parent_mapping mapping ON mapping.run_id = runs.id
     CROSS JOIN parent_lock_set locks
-    WHERE runs.id IN (SELECT id FROM candidates)
+    WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.id IN (SELECT id FROM candidates)
       AND (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
       AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
@@ -8738,7 +9513,8 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
     released_worker_nonce = CASE WHEN COALESCE((@exhaustion_evidence::jsonb->runs.id::text->>'park')::boolean, true) THEN (SELECT snapshot_register_nonce FROM workers WHERE id = runs.worker_id) ELSE runs.released_worker_nonce END,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
-WHERE runs.worker_id = @worker_id
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'                                   -- D10 (run-lane only; chat has its own sweeps)
   AND runs.status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
   AND runs.claim_released_at IS NULL                        -- #1247 fence
@@ -8778,7 +9554,9 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- never refunded (D2). Chat is a target restriction (kind <> 'chat', D10).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
+    WHERE runs.kind NOT IN ('eval_trial', 'eval_grade')
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+      AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'
@@ -8895,7 +9673,8 @@ UPDATE runs SET status = 'queued', status_since = now(), requeue_count = runs.re
                ELSE 0 END,
     codex_cap_hash = NULL, codex_claim_epoch = runs.codex_claim_epoch + 1,
     updated_at = now()
-WHERE runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (runs.policy_outcome_id IS NULL OR runs.policy_resolved_at IS NOT NULL)
   AND runs.worker_id = @worker_id
   AND runs.kind <> 'chat'                                   -- D10 (run-lane only; chat has its own sweeps)
@@ -8966,8 +9745,8 @@ RETURNING runs.id, runs.user_id, runs.status;
 -- run_messages.claim_generation -> run_credential_epochs). A legacy caller (NULL narg) stores NULL,
 -- byte-identical to before, and the fence behaviour is unchanged (the WHERE still reads the narg).
 WITH ins AS (
-    INSERT INTO run_messages (run_id, seq, kind, agent, agent_instance, agent_label, payload, claim_generation)
-    SELECT @run_id, @seq, @kind, @agent, @agent_instance, @agent_label, @payload, sqlc.narg('claim_generation')::bigint
+    INSERT INTO run_messages (run_id, seq, kind, agent, agent_instance, agent_label, payload, claim_generation, credential_epoch_ordinal)
+    SELECT @run_id, @seq, @kind, @agent, @agent_instance, @agent_label, @payload, sqlc.narg('claim_generation')::bigint, sqlc.narg('credential_epoch_ordinal')::int
     -- PRD #1497 M1 (D16): claim_released_at IS NULL is REQUIRED even for a generation-less (legacy)
     -- report, so a released OLD flight persists nothing whether or not it stamps a generation; a live
     -- claim still honours a NULL generation (the compatibility contract). ClaimRun clears the flag,
@@ -9141,7 +9920,7 @@ ORDER BY s.seq DESC NULLS LAST;
 -- ListRunMessagesForWorkerPage's, in the same order the ALTER TABLE adds them.
 -- Diverge and sqlc mints per-query Row types for BOTH, breaking workersvc.Store's
 -- []store.RunMessage contract (a compile error at cmd/server/main.go).
-SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation
+SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation, credential_epoch_ordinal
 FROM run_messages
 WHERE run_id = @run_id AND seq > @after_seq
 ORDER BY seq ASC;
@@ -9153,7 +9932,7 @@ ORDER BY seq ASC;
 -- Column order is IDENTICAL to ListRunMessagesAfter so the row stays
 -- store.RunMessage. New columns must be APPENDED here AND in ListRunMessagesAfter,
 -- in the same order the ALTER TABLE adds them — see that query's note.
-SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation
+SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation, credential_epoch_ordinal
 FROM run_messages
 WHERE run_id = @run_id AND seq > @after_seq
 ORDER BY seq ASC
@@ -9168,7 +9947,7 @@ LIMIT @lim;
 -- the row stays store.RunMessage. New columns must be APPENDED to ALL THREE of these
 -- queries in the same order the ALTER TABLE adds them — see ListRunMessagesAfter's
 -- note. Diverge and sqlc mints a per-query Row type, breaking that []store.RunMessage.
-SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation
+SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation, credential_epoch_ordinal
 FROM run_messages
 WHERE run_id = @run_id AND seq < @before_seq
 ORDER BY seq DESC
@@ -9225,13 +10004,23 @@ LIMIT @lim;
 -- different generation), while a first frame whose existing value is NULL adopts the incoming one.
 -- Legacy NULL frames leave the column NULL. run_usage.claim_generation is DERIVED OUTPUT of the fold,
 -- never its evidence — the frame stamp on run_messages is the evidence.
+--
+-- Issue #4700 (fold freshness): the lk CTE calls fn_run_usage_fold_lock (migration 00549)
+-- BEFORE the insert can run. It takes FOR KEY SHARE on the runs row (for a missing run it
+-- raises SQLSTATE 23503, the same code as the FK violation the insert would raise, but with
+-- no constraint name) and marks the run's
+-- run_usage_fold_state row stale, holding that row's lock until this transaction ends so a
+-- concurrent materializer can never mark a fold that predates this write fresh. The INSERT
+-- reads FROM lk WHERE lk.ok so the CTE is evaluated and ordered first.
+WITH lk AS (SELECT fn_run_usage_fold_lock(@run_id) AS ok)
 INSERT INTO run_usage (
     run_id, session_id, model, lineage_epoch,
-    input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, cost_usd, harness, cost_status, usage_basis, lineage_index, claim_generation, updated_at
-) VALUES (
-    @run_id, @session_id, @model, @lineage_epoch,
-    @input_tokens, @cache_read_tokens, @cache_creation_tokens, @output_tokens, @cost_usd, @harness, @cost_status, @usage_basis, @lineage_index, sqlc.narg('claim_generation')::bigint, now()
+    input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, cost_usd, harness, cost_status, usage_basis, lineage_index, claim_generation, credential_epoch_ordinal, updated_at
 )
+SELECT
+    @run_id, @session_id, @model, @lineage_epoch,
+    @input_tokens, @cache_read_tokens, @cache_creation_tokens, @output_tokens, @cost_usd, @harness, @cost_status, @usage_basis, @lineage_index, sqlc.narg('claim_generation')::bigint, sqlc.narg('credential_epoch_ordinal')::int, now()
+FROM lk WHERE lk.ok
 ON CONFLICT (run_id, session_id, model, lineage_epoch) DO UPDATE SET
     input_tokens          = GREATEST(run_usage.input_tokens,          EXCLUDED.input_tokens),
     cache_read_tokens     = GREATEST(run_usage.cache_read_tokens,     EXCLUDED.cache_read_tokens),
@@ -9253,6 +10042,8 @@ ON CONFLICT (run_id, session_id, model, lineage_epoch) DO UPDATE SET
     -- Provenance is set-once: keep an established non-null generation, never clobber it with a
     -- later same-leg frame's EXCLUDED (M9, D7). A NULL existing value adopts EXCLUDED.
     claim_generation      = COALESCE(run_usage.claim_generation, EXCLUDED.claim_generation),
+    -- Issue #4201: the epoch ordinal is provenance too, set-once like claim_generation.
+    credential_epoch_ordinal = COALESCE(run_usage.credential_epoch_ordinal, EXCLUDED.credential_epoch_ordinal),
     cost_status           = CASE
                                 WHEN run_usage.cost_status = EXCLUDED.cost_status THEN run_usage.cost_status
                                 ELSE 'unreported'
@@ -9337,9 +10128,12 @@ WHERE run_id = ANY(@run_ids::uuid[]);
 
 -- name: SelfUsage :one
 -- The requesting user's own usage (PRD #40 M3, GET /api/usage): lifetime totals,
--- last-7-days totals, and the count of their runs that carry usage. Windowed on the
+-- last-7-days totals, and run_count: the count of their PRIMARY work runs (issue, task,
+-- prompt, job, self_improve; fn_usage_primary_kind, issue #4209) that carry usage. Tokens,
+-- cost and the subscription/unreported counts still sum every non-chat run's usage, helper
+-- runs included: they measure billed work. Windowed on the
 -- run's created_at (laptop scale ≈ when it spent). COALESCE(...,0) so a user with no
--- usage gets zeros + run_count 0 (the client reads run_count==0 as "nothing yet").
+-- usage gets zeros + run_count 0.
 -- Chat runs are excluded (belt-and-suspenders: the fold never writes chat rows).
 -- PRD #1332 M5A (D2): each dollar sum now travels with subscription/unreported RUN COUNTS
 -- for the SAME window, so no partial dollar total can read as complete — a run is counted by
@@ -9352,12 +10146,12 @@ WHERE run_id = ANY(@run_ids::uuid[]);
 -- a generic plan nested-loop the full fold per run row; the lateral makes run_id a per-row
 -- qual that pushes down to run_usage_pkey, so only this user's legs are folded. CROSS (not
 -- LEFT) keeps the inner-join semantics: a run with no usage contributes no row, so run_count
--- still counts only runs that carry usage. The LIMIT 1 is a semantic no-op (the view's
+-- still counts only runs that carry usage (primary kinds only). The LIMIT 1 is a semantic no-op (the view's
 -- outermost GROUP BY run_id yields at most one row per run) kept as a FENCE: without it the
 -- planner may pull the lateral subquery back up into a plain join and lose the per-row
 -- pushdown this rewrite exists for.
 WITH scoped AS (
-    SELECT r.created_at, t.cost_status,
+    SELECT r.created_at, r.kind, t.cost_status,
            t.input_tokens, t.cache_read_tokens, t.cache_creation_tokens, t.output_tokens, t.cost_usd
     FROM runs r
     CROSS JOIN LATERAL (
@@ -9384,19 +10178,20 @@ SELECT
     COALESCE(SUM(cost_usd)               FILTER (WHERE created_at >= now() - interval '7 days'), 0)::numeric AS last7_cost_usd,
     count(*) FILTER (WHERE cost_status = 'subscription' AND created_at >= now() - interval '7 days')::bigint AS last7_subscription_run_count,
     count(*) FILTER (WHERE cost_status = 'unreported'   AND created_at >= now() - interval '7 days')::bigint AS last7_unreported_run_count,
-    count(*)::bigint AS run_count
+    count(*) FILTER (WHERE fn_usage_primary_kind(kind))::bigint AS run_count
 FROM scoped;
 
 -- name: AdminUsageTotals :one
 -- Factory-wide totals across ALL users' runs (PRD #40 M3, GET /api/admin/usage).
 -- Same shape as SelfUsage without the user filter; at the same snapshot and cutoff
 -- this equals the SUM of AdminUsagePerUser rows (both read run_usage_totals joined
--- to non-chat runs). Separate handler reads may observe concurrent changes.
+-- to non-chat runs). run_count counts primary work runs only (fn_usage_primary_kind,
+-- issue #4209); sums include helper spend. Separate handler reads may observe concurrent changes.
 -- PRD #1332 M5A (D2): the factory-wide dollar sums carry subscription/unreported RUN COUNTS
 -- for both windows, mirroring SelfUsage, so a partial dollar total can never read as
 -- complete. M5A adds no public DTO field for the counts; M5B consumes them.
 WITH scoped AS (
-    SELECT r.created_at, t.cost_status,
+    SELECT r.created_at, r.kind, t.cost_status,
            t.input_tokens, t.cache_read_tokens, t.cache_creation_tokens, t.output_tokens, t.cost_usd
     FROM run_usage_totals t
     JOIN runs r ON r.id = t.run_id
@@ -9417,16 +10212,19 @@ SELECT
     COALESCE(SUM(cost_usd)               FILTER (WHERE created_at >= now() - interval '7 days'), 0)::numeric AS last7_cost_usd,
     count(*) FILTER (WHERE cost_status = 'subscription' AND created_at >= now() - interval '7 days')::bigint AS last7_subscription_run_count,
     count(*) FILTER (WHERE cost_status = 'unreported'   AND created_at >= now() - interval '7 days')::bigint AS last7_unreported_run_count,
-    count(*)::bigint AS run_count,
-    -- The earliest usage-bearing run's creation time, for the factory card's "since
-    -- <date>" (PRD #40 M6). NULL when the factory has no usage yet.
+    count(*) FILTER (WHERE fn_usage_primary_kind(kind))::bigint AS run_count,
+    -- The earliest usage-bearing non-chat run's creation time (helper runs included: it
+    -- dates the spend), for the factory card's "since <date>" (PRD #40 M6). NULL when the
+    -- factory has no usage yet.
     MIN(created_at)::timestamptz AS earliest_run
 FROM scoped;
 
 -- name: AdminUsagePerUser :many
--- Both windows over usage-bearing non-chat runs. Lifetime groups remain present
--- even when their seven-day totals are zero; at the same snapshot and cutoff,
--- each window sums to the factory.
+-- Both windows over usage-bearing non-chat runs. Token, cost and disclosure sums include
+-- helper runs; run_count, last7_run_count and the harness run counts count primary work
+-- runs only (fn_usage_primary_kind, issue #4209), so a helper-only user keeps a row with
+-- run_count 0. Lifetime groups remain present even when their seven-day totals are zero;
+-- at the same snapshot and cutoff, each window sums to the factory.
 SELECT u.id AS user_id, u.email,
     COALESCE(SUM(t.input_tokens), 0)::bigint          AS input_tokens,
     COALESCE(SUM(t.cache_read_tokens), 0)::bigint      AS cache_read_tokens,
@@ -9435,8 +10233,8 @@ SELECT u.id AS user_id, u.email,
     COALESCE(SUM(t.cost_usd), 0)::numeric              AS cost_usd,
     count(*) FILTER (WHERE t.cost_status = 'subscription')::bigint AS subscription_run_count,
     count(*) FILTER (WHERE t.cost_status = 'unreported')::bigint   AS unreported_run_count,
-    count(t.run_id)::bigint AS run_count,
-    count(t.run_id) FILTER (WHERE r.created_at >= now() - interval '7 days')::bigint AS last7_run_count,
+    count(t.run_id) FILTER (WHERE fn_usage_primary_kind(r.kind))::bigint AS run_count,
+    count(t.run_id) FILTER (WHERE fn_usage_primary_kind(r.kind) AND r.created_at >= now() - interval '7 days')::bigint AS last7_run_count,
     COALESCE(SUM(t.input_tokens) FILTER (WHERE r.created_at >= now() - interval '7 days'), 0)::bigint AS last7_input_tokens,
     COALESCE(SUM(t.cache_read_tokens) FILTER (WHERE r.created_at >= now() - interval '7 days'), 0)::bigint AS last7_cache_read_tokens,
     COALESCE(SUM(t.cache_creation_tokens) FILTER (WHERE r.created_at >= now() - interval '7 days'), 0)::bigint AS last7_cache_creation_tokens,
@@ -9444,13 +10242,13 @@ SELECT u.id AS user_id, u.email,
     COALESCE(SUM(t.cost_usd) FILTER (WHERE r.created_at >= now() - interval '7 days'), 0)::numeric AS last7_cost_usd,
     count(*) FILTER (WHERE t.cost_status = 'subscription' AND r.created_at >= now() - interval '7 days')::bigint AS last7_subscription_run_count,
     count(*) FILTER (WHERE t.cost_status = 'unreported' AND r.created_at >= now() - interval '7 days')::bigint AS last7_unreported_run_count,
-    -- Runs by harness (issue #3876), the same population as run_count / last7_run_count.
+    -- Runs by harness (issue #3876), the same primary-work population as run_count / last7_run_count.
     -- runs.harness is NOT NULL with CHECK (harness IN ('claude','codex')) (migrations
     -- 00226/00227), so per window claude + codex == run_count.
-    count(t.run_id) FILTER (WHERE r.harness = 'claude')::bigint AS claude_run_count,
-    count(t.run_id) FILTER (WHERE r.harness = 'codex')::bigint AS codex_run_count,
-    count(t.run_id) FILTER (WHERE r.harness = 'claude' AND r.created_at >= now() - interval '7 days')::bigint AS last7_claude_run_count,
-    count(t.run_id) FILTER (WHERE r.harness = 'codex' AND r.created_at >= now() - interval '7 days')::bigint AS last7_codex_run_count
+    count(t.run_id) FILTER (WHERE fn_usage_primary_kind(r.kind) AND r.harness = 'claude')::bigint AS claude_run_count,
+    count(t.run_id) FILTER (WHERE fn_usage_primary_kind(r.kind) AND r.harness = 'codex')::bigint AS codex_run_count,
+    count(t.run_id) FILTER (WHERE fn_usage_primary_kind(r.kind) AND r.harness = 'claude' AND r.created_at >= now() - interval '7 days')::bigint AS last7_claude_run_count,
+    count(t.run_id) FILTER (WHERE fn_usage_primary_kind(r.kind) AND r.harness = 'codex' AND r.created_at >= now() - interval '7 days')::bigint AS last7_codex_run_count
 FROM run_usage_totals t
 JOIN runs r ON r.id = t.run_id
 JOIN users u ON u.id = r.user_id
@@ -9529,9 +10327,14 @@ ORDER BY u.id;
 -- These count over `runs` DIRECTLY, NOT run_usage_totals (D1): a run that fails at
 -- provisioning / credential lookup / guardrail has no usage row, so a rate computed
 -- over the usage join would systematically hide the infra failures this number exists
--- to surface. The predicate matches what the Runs page lists: terminal runs only
--- (status IN ('completed','failed','cancelled')) and the ListRunsForUser kind filter
--- (D2: chat/judge failures and cross-check child outcomes are not factory run outcomes). Windowed on created_at (D3), the same
+-- to surface. Issue #4577 (revising #4209 for outcomes): outcomes count every terminal run
+-- kind except chat (fn_outcome_kind: issue, task, prompt, job, self_improve, mr_rework,
+-- ci_fix, cross_check, judge), over terminal runs only (status IN ('completed','failed',
+-- 'cancelled')). Numerator and denominator are the same population; membership is by
+-- runs.status only (cross-check metadata never moves a run between buckets); one row per
+-- run, no dedup against a parent run. The usage run_count stays primary-only
+-- (fn_usage_primary_kind).
+-- Windowed on created_at (D3), the same
 -- axis as the usage 7-day figures, so the two 7-day numbers on one card describe the
 -- same set of runs. plan_rejected is split out of failed (D4): rejecting a plan is the
 -- owner's decision, kept in the denominator and its own bar segment but out of the
@@ -9557,7 +10360,7 @@ WITH last_failure AS MATERIALIZED (
            COALESCE(fail_origin, 'unknown') AS origin
     FROM runs
     WHERE user_id = @user_id AND status = 'failed' AND fail_origin IS DISTINCT FROM 'plan_rejected' AND fail_origin IS DISTINCT FROM 'base_diverged'
-      AND kind NOT IN ('chat', 'judge', 'cross_check')
+      AND fn_outcome_kind(kind)
     ORDER BY COALESCE(finished_at, status_since) DESC, id DESC LIMIT 1
 )
 SELECT
@@ -9566,7 +10369,7 @@ SELECT
     COALESCE((SELECT f.origin FROM last_failure f), '')::text AS last_failed_origin,
     COALESCE((SELECT count(*)::bigint
        FROM last_failure f JOIN runs r3 ON COALESCE(r3.finished_at, r3.status_since) > f.ended_at
-       WHERE r3.user_id = @user_id AND r3.status = 'completed' AND r3.kind NOT IN ('chat', 'judge', 'cross_check')
+       WHERE r3.user_id = @user_id AND r3.status = 'completed' AND fn_outcome_kind(r3.kind)
        GROUP BY f.id), 0)::bigint AS completed_since_last_failure,
     count(*)::bigint                                                                       AS lifetime_finished,
     count(*) FILTER (WHERE status = 'completed')::bigint                                   AS lifetime_completed,
@@ -9611,20 +10414,20 @@ SELECT
               FROM runs r2
               WHERE r2.user_id = @user_id
               AND r2.status = 'failed' AND r2.fail_origin IS DISTINCT FROM 'plan_rejected' AND r2.fail_origin IS DISTINCT FROM 'base_diverged'
-              AND r2.kind NOT IN ('chat', 'judge', 'cross_check')
+              AND fn_outcome_kind(r2.kind)
               GROUP BY 1) o) AS lifetime_fail_origins,
     (SELECT COALESCE(jsonb_object_agg(o.origin, o.cnt), '{}')::jsonb
         FROM (SELECT COALESCE(r2.fail_origin, 'unknown') AS origin, count(*) AS cnt
               FROM runs r2
               WHERE r2.user_id = @user_id
               AND r2.status = 'failed' AND r2.fail_origin IS DISTINCT FROM 'plan_rejected' AND r2.fail_origin IS DISTINCT FROM 'base_diverged'
-              AND r2.kind NOT IN ('chat', 'judge', 'cross_check')
+              AND fn_outcome_kind(r2.kind)
               AND r2.created_at >= now() - interval '7 days'
               GROUP BY 1) o) AS last7_fail_origins
 FROM runs
 WHERE runs.user_id = @user_id
   AND status IN ('completed', 'failed', 'cancelled')
-  AND kind NOT IN ('chat', 'judge', 'cross_check');
+  AND fn_outcome_kind(kind);
 
 -- name: AdminRunOutcomes :one
 -- Factory-wide run outcome counts for BOTH windows (PRD #1293 M1); same shape as
@@ -9636,7 +10439,7 @@ WITH last_failure AS MATERIALIZED (
            COALESCE(fail_origin, 'unknown') AS origin
     FROM runs
     WHERE status = 'failed' AND fail_origin IS DISTINCT FROM 'plan_rejected' AND fail_origin IS DISTINCT FROM 'base_diverged'
-      AND kind NOT IN ('chat', 'judge', 'cross_check')
+      AND fn_outcome_kind(kind)
     ORDER BY COALESCE(finished_at, status_since) DESC, id DESC LIMIT 1
 )
 SELECT
@@ -9646,7 +10449,7 @@ SELECT
     COALESCE((SELECT f.user_id FROM last_failure f), '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS last_failed_user_id,
     COALESCE((SELECT count(*)::bigint
        FROM last_failure f JOIN runs r3 ON COALESCE(r3.finished_at, r3.status_since) > f.ended_at
-       WHERE r3.status = 'completed' AND r3.kind NOT IN ('chat', 'judge', 'cross_check')
+       WHERE r3.status = 'completed' AND fn_outcome_kind(r3.kind)
        GROUP BY f.id), 0)::bigint AS completed_since_last_failure,
     count(*)::bigint                                                                       AS lifetime_finished,
     count(*) FILTER (WHERE status = 'completed')::bigint                                   AS lifetime_completed,
@@ -9683,18 +10486,18 @@ SELECT
         FROM (SELECT COALESCE(r2.fail_origin, 'unknown') AS origin, count(*) AS cnt
               FROM runs r2
               WHERE r2.status = 'failed' AND r2.fail_origin IS DISTINCT FROM 'plan_rejected' AND r2.fail_origin IS DISTINCT FROM 'base_diverged'
-              AND r2.kind NOT IN ('chat', 'judge', 'cross_check')
+              AND fn_outcome_kind(r2.kind)
               GROUP BY 1) o) AS lifetime_fail_origins,
     (SELECT COALESCE(jsonb_object_agg(o.origin, o.cnt), '{}')::jsonb
         FROM (SELECT COALESCE(r2.fail_origin, 'unknown') AS origin, count(*) AS cnt
               FROM runs r2
               WHERE r2.status = 'failed' AND r2.fail_origin IS DISTINCT FROM 'plan_rejected' AND r2.fail_origin IS DISTINCT FROM 'base_diverged'
-              AND r2.kind NOT IN ('chat', 'judge', 'cross_check')
+              AND fn_outcome_kind(r2.kind)
               AND r2.created_at >= now() - interval '7 days'
               GROUP BY 1) o) AS last7_fail_origins
 FROM runs
 WHERE status IN ('completed', 'failed', 'cancelled')
-  AND kind NOT IN ('chat', 'judge', 'cross_check');
+  AND fn_outcome_kind(kind);
 
 -- name: AdminRunOutcomesPerUser :many
 -- Per-user lifetime and seven-day outcome counts for the admin factory breakdown (PRD #1293 M1, D5).
@@ -9706,7 +10509,7 @@ WITH last_failure AS MATERIALIZED (
            COALESCE(fail_origin, 'unknown') AS origin
     FROM runs
     WHERE status = 'failed' AND fail_origin IS DISTINCT FROM 'plan_rejected' AND fail_origin IS DISTINCT FROM 'base_diverged'
-      AND kind NOT IN ('chat', 'judge', 'cross_check')
+      AND fn_outcome_kind(kind)
     ORDER BY user_id, COALESCE(finished_at, status_since) DESC, id DESC
 )
 SELECT u.id AS user_id, u.email,
@@ -9715,7 +10518,7 @@ SELECT u.id AS user_id, u.email,
     COALESCE((SELECT f.origin FROM last_failure f WHERE f.user_id = u.id), '')::text AS last_failed_origin,
     COALESCE((SELECT count(*)::bigint
        FROM last_failure f JOIN runs r3 ON COALESCE(r3.finished_at, r3.status_since) > f.ended_at
-       WHERE r3.user_id = u.id AND r3.status = 'completed' AND r3.kind NOT IN ('chat', 'judge', 'cross_check') AND f.user_id = u.id
+       WHERE r3.user_id = u.id AND r3.status = 'completed' AND fn_outcome_kind(r3.kind) AND f.user_id = u.id
        GROUP BY f.id), 0)::bigint AS completed_since_last_failure,
     count(*)::bigint                                                                       AS finished,
     count(*) FILTER (WHERE r.status = 'completed')::bigint                                 AS completed,
@@ -9755,19 +10558,19 @@ SELECT u.id AS user_id, u.email,
               FROM runs r2
               WHERE r2.user_id = u.id
               AND r2.status = 'failed' AND r2.fail_origin IS DISTINCT FROM 'plan_rejected' AND r2.fail_origin IS DISTINCT FROM 'base_diverged'
-              AND r2.kind NOT IN ('chat', 'judge', 'cross_check')
+              AND fn_outcome_kind(r2.kind)
               GROUP BY 1) o) AS fail_origins,
     (SELECT COALESCE(jsonb_object_agg(o.origin, o.cnt), '{}')::jsonb
         FROM (SELECT COALESCE(r2.fail_origin, 'unknown') AS origin, count(*) AS cnt
               FROM runs r2
               WHERE r2.user_id = u.id AND r2.created_at >= now() - interval '7 days'
               AND r2.status = 'failed' AND r2.fail_origin IS DISTINCT FROM 'plan_rejected' AND r2.fail_origin IS DISTINCT FROM 'base_diverged'
-              AND r2.kind NOT IN ('chat', 'judge', 'cross_check')
+              AND fn_outcome_kind(r2.kind)
               GROUP BY 1) o) AS last7_fail_origins
 FROM runs r
 JOIN users u ON u.id = r.user_id
 WHERE r.status IN ('completed', 'failed', 'cancelled')
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check')
+  AND fn_outcome_kind(r.kind)
 GROUP BY u.id, u.email
 ORDER BY u.id;
 
@@ -9788,7 +10591,7 @@ ORDER BY u.id;
 -- ListRunMessagesAfter so sqlc keeps returning store.RunMessage. status carries both
 -- the `init` markers CountRunInitFramesBefore counts and the success result frames;
 -- error carries a failed turn's result frame. This is a few dozen rows per run.
-SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation
+SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation, credential_epoch_ordinal
 FROM run_messages
 WHERE run_id = @run_id AND kind IN ('status', 'error', 'progress_note', 'summary_usage')
 ORDER BY seq ASC;
@@ -9834,7 +10637,16 @@ UPDATE runs SET usage_refolded = true WHERE id = @id;
 -- Clears a run's run_usage rows so RefoldRunUsage can re-fold from the frame history
 -- without the old collapsed rows lingering. Runs in the same transaction as the fold;
 -- a refold of a run with no result frames simply leaves zero rows behind.
-DELETE FROM run_usage WHERE run_id = @run_id;
+-- Issue #4700: the lk CTE marks the run's fold state stale (fn_run_usage_fold_lock,
+-- migration 00549) in the same statement. The lock function returns true or raises (it never
+-- returns false): a missing run now raises SQLSTATE 23503. Its only caller, RefoldRunUsage,
+-- pre-locks the run row first, so that cannot happen there. Visibility of concurrent writers'
+-- committed rows comes from that pre-lock (RefoldRunUsage's runs FOR UPDATE waits out every
+-- in-flight writer before this statement's snapshot is taken); the snapshot is taken before the
+-- CTE runs, so the lock function itself does not refresh it. The EXISTS (... FROM lk) conjunct
+-- only forces the lock function to be evaluated (a constant InitPlan) before the delete runs.
+WITH lk AS (SELECT fn_run_usage_fold_lock(@run_id) AS ok)
+DELETE FROM run_usage WHERE run_id = @run_id AND EXISTS (SELECT 1 FROM lk WHERE lk.ok);
 
 -- Worker chat read surface (PRD #39 M3, Decision 7) --------------------------
 -- The chat agent investigates its OWNER'S runs (both kinds) via the worker. These
@@ -9859,7 +10671,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid,
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check')
+WHERE r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
 ORDER BY r.created_at DESC
 LIMIT @lim;
 
@@ -9873,7 +10685,7 @@ SELECT r.id, r.kind, r.status, r.issue_iid, r.issue_title, r.branch, r.mr_iid, r
        rp.path_with_namespace AS repo_path, rp.web_url AS repo_web_url
 FROM runs r
 LEFT JOIN repos rp ON rp.id = r.repo_id
-WHERE r.id = @id AND r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check');
+WHERE r.id = @id AND r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cross_check', 'eval_trial', 'eval_grade');
 
 -- name: ListRunMessagesForWorkerPage :many
 -- A bounded page of a run's messages after a seq (the worker read tool's paging).
@@ -9882,7 +10694,7 @@ WHERE r.id = @id AND r.user_id = @user_id AND r.kind NOT IN ('judge', 'job', 'cr
 -- Column order matches the table (see ListRunMessagesAfter) so the row stays
 -- store.RunMessage. New columns must be APPENDED here AND in ListRunMessagesAfter,
 -- in the same order the ALTER TABLE adds them — see that query's note.
-SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation
+SELECT id, run_id, seq, kind, agent, payload, created_at, agent_instance, agent_label, claim_generation, credential_epoch_ordinal
 FROM run_messages
 WHERE run_id = @run_id AND seq > @after_seq
 ORDER BY seq ASC
@@ -9930,14 +10742,17 @@ WITH locked AS (
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     FOR UPDATE
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT locked.id, 'approve_plan', @body,
        CASE WHEN locked.kind IN ('chat', 'judge') THEN NULL
             WHEN locked.status = 'awaiting_approval' AND locked.gate_revision > 0 THEN 'bound'
             WHEN locked.status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN locked.kind NOT IN ('chat', 'judge') AND locked.status = 'awaiting_approval' AND locked.gate_revision > 0
-            THEN locked.gate_revision END
+            THEN locked.gate_revision END,
+       -- PRD #4847 m4: the Slack gate claim id correlating this verdict with its anchor claim
+       -- (NULL for web/CLI; never set on a replay path).
+       sqlc.narg('client_ref')::uuid
 FROM locked
 RETURNING *;
 
@@ -10058,14 +10873,15 @@ WITH bumped AS (
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT bumped.run_id, 'revise_plan', @body,
        CASE WHEN bumped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0 THEN 'bound'
             WHEN bumped.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN bumped.run_kind NOT IN ('chat', 'judge') AND bumped.run_status = 'awaiting_approval' AND bumped.run_gate_revision > 0
-            THEN bumped.run_gate_revision END
+            THEN bumped.run_gate_revision END,
+       sqlc.narg('client_ref')::uuid
 FROM bumped
 RETURNING *;
 
@@ -10178,14 +10994,15 @@ WITH selected AS (
 -- PRD #1795 M2: INSERT ... SELECT FROM the update CTE (not VALUES), so the row is stamped with
 -- the binding of the row the UPDATE locked and exists only when the UPDATE matched. Binding
 -- rules: see CreateGateVerdictInput.
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT selected.run_id, 'approve_plan', @body,
        CASE WHEN selected.run_kind IN ('chat', 'judge') THEN NULL
             WHEN selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0 THEN 'bound'
             WHEN selected.run_status = 'awaiting_approval' THEN NULL
             ELSE 'unbound' END,
        CASE WHEN selected.run_kind NOT IN ('chat', 'judge') AND selected.run_status = 'awaiting_approval' AND selected.run_gate_revision > 0
-            THEN selected.run_gate_revision END
+            THEN selected.run_gate_revision END,
+       sqlc.narg('client_ref')::uuid
 FROM selected
 RETURNING *;
 
@@ -10244,7 +11061,7 @@ WITH stamped AS (
            OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
     RETURNING runs.id AS run_id, runs.status AS run_status, runs.gate_revision AS run_gate_revision, runs.kind AS run_kind
 )
-INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision)
+INSERT INTO run_user_inputs (run_id, kind, body, gate_binding, gate_revision, client_ref)
 SELECT stamped.run_id, @kind, @body,
        CASE WHEN @kind::text <> 'reject_plan' OR stamped.run_kind IN ('chat', 'judge') THEN NULL
             WHEN stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0 THEN 'bound'
@@ -10252,7 +11069,8 @@ SELECT stamped.run_id, @kind, @body,
             ELSE 'unbound' END,
        CASE WHEN @kind::text = 'reject_plan' AND stamped.run_kind NOT IN ('chat', 'judge')
                  AND stamped.run_status = 'awaiting_approval' AND stamped.run_gate_revision > 0
-            THEN stamped.run_gate_revision END
+            THEN stamped.run_gate_revision END,
+       sqlc.narg('client_ref')::uuid
 FROM stamped
 RETURNING *;
 
@@ -10410,7 +11228,7 @@ WITH extended AS (
                     updated_at = now()
     WHERE id = sqlc.arg('id')
       AND status NOT IN ('completed', 'failed', 'cancelled')
-      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check')
+      AND kind NOT IN ('chat', 'judge', 'job', 'cross_check', 'eval_trial', 'eval_grade')
       AND interactive = false
       AND sqlc.arg('secs')::int <= sqlc.arg('cap')::int
       AND GREATEST(COALESCE(budget_wall_seconds, 0), sqlc.arg('base_wall_upper_seconds')::int)::bigint
@@ -10707,7 +11525,7 @@ WITH candidates AS MATERIALIZED (
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
 )
 SELECT runs.id, runs.kind, runs.status, runs.worker_id, runs.claim_generation, runs.claim_released_at, runs.credential_switch_requested_at,
-       runs.credential_switch_generation, runs.egress_profile_id
+       runs.credential_switch_generation, runs.egress_profile_id, runs.harness
 FROM runs WHERE runs.id = @run_id
   AND runs.id IN (SELECT run_id FROM eligible_candidates)
 FOR UPDATE OF runs;
@@ -10795,7 +11613,7 @@ ORDER BY id ASC;
 -- model instead of minting a query-specific row type. Dropping a column here is not a
 -- local edit: it re-types this query and breaks the workersvc.Store interface, the
 -- service signature, the handler and its fake.
-SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM run_user_inputs
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = @run_id AND kind IN ('follow_up', 'scope')
 ORDER BY id DESC;
 
@@ -10814,10 +11632,18 @@ ORDER BY id DESC;
 -- comment, and rp.web_url builds that merge-request link. Both lifecycle observers
 -- (the inline notify and the reconcile loop) already load this row, so the terminal
 -- comment rides along without a second query.
+--
+-- superseded is true when a strictly later-created run exists on the same repo and
+-- issue. A NULL issue_iid or a created_at tie gives false. It is served by
+-- idx_runs_issue_history. It is used by the lifecycle fence (#4704).
 SELECT r.status, r.issue_iid, r.repo_id, r.origin_column, r.board_column, r.move_pending_since,
        r.auto_approve, r.mr_iid,
        rp.forge_project_id, rp.web_url AS repo_web_url,
-       c.forge_type, c.base_url, c.token_ciphertext
+       rp.issue_tracker_connection_id, rp.awaiting_first_enable,
+       rp.eligibility_tag_name, -- PRD #4173 M5: the lifecycle's uncached-issue probe
+       c.forge_type, c.base_url, c.token_ciphertext,
+       r.user_id,
+       EXISTS (SELECT 1 FROM runs n WHERE n.repo_id = r.repo_id AND n.issue_iid = r.issue_iid AND n.created_at > r.created_at) AS superseded
 FROM runs r
 JOIN repos rp ON rp.id = r.repo_id
 JOIN forge_connections c ON c.id = rp.connection_id AND c.user_id = r.user_id -- #1688: owner-scoped token
@@ -10832,8 +11658,11 @@ WHERE r.id = @run_id;
 -- not currently hold return no row, so a cross-tenant read is a 404, not a leak. A
 -- repo-less run has no repos row and returns no row too; the service checks repo_id
 -- off the owned run FIRST so it can tell that apart and answer 409.
-SELECT rp.forge_project_id,
-       c.forge_type, c.base_url, c.token_ciphertext, c.bot_forge_user_id
+-- PRD #4173 M4 adds repo_id, the connection owner's user_id and the repo's issue
+-- tracker link, so the worker proxy can resolve the issue source per repo and owner.
+SELECT rp.id AS repo_id, rp.forge_project_id,
+       rp.issue_tracker_connection_id,
+       c.user_id, c.forge_type, c.base_url, c.token_ciphertext, c.bot_forge_user_id
 FROM runs r
 JOIN repos rp ON rp.id = r.repo_id
 JOIN forge_connections c ON c.id = rp.connection_id AND c.user_id = r.user_id -- #1688: owner-scoped token
@@ -10857,9 +11686,10 @@ WHERE id = @id AND auto_approve = true AND autopilot_commented_at IS NULL;
 -- #1482), so a judge/chat/ci_fix/prompt/task run never enters this loop or the
 -- give-up warning below, whose "manual heal" cannot exist for a card-less run.
 -- Reconcile-loop candidates: runs with a pending column move that is older than a
--- short grace (so the inline move is not raced) and still inside the 30-minute
--- retry window (older markers have been given up on and are deliberately left
--- set). Only the id is returned — the loop re-reads each run's full context
+-- short grace (so the inline move is not raced) and younger than the given
+-- giveup_cutoff. The reconcile loop calls it twice: the fast lane (grace, 30m
+-- window) every tick and the slow lane (30m..24h) at most every 10 minutes;
+-- markers older than 24h are given up and deliberately left set. Only the id is returned — the loop re-reads each run's full context
 -- (GetRunMoveContext) immediately before the write to narrow the clobber window
 -- against a concurrent manual drag.
 SELECT id FROM runs
@@ -10870,8 +11700,9 @@ ORDER BY move_pending_since ASC
 LIMIT @max_batch;
 
 -- name: ListGaveUpColumnMoves :many
--- Runs whose pending marker crossed the 30-minute give-up boundary during the
--- last reconcile interval, for a one-shot warn log. The marker is deliberately
+-- Runs whose pending marker crossed a threshold (30m pending, 24h give-up) within
+-- the caller's cursor window, for a one-shot warn log; healthsvc's board.drift
+-- also reads it with band cutoffs. The marker is deliberately
 -- NOT cleared (a silent clear would hide the drift behind a correct-looking
 -- badge); the next transition or manual drag clears it.
 SELECT r.id, r.repo_id, r.issue_iid, r.status, r.move_pending_since
@@ -10902,7 +11733,7 @@ WHERE repo_id = @repo_id::uuid AND issue_iid = @issue_iid AND move_pending_since
 
 -- MR-close watcher (PRD #24) --------------------------------------------------
 
--- name: SetRunMRState :execrows
+-- name: SetRunMRState :one
 -- Record the merge-request state the watcher just observed for this run. This is
 -- the ONLY SQL statement that writes runs.mr_state (the watcher-owned invariant,
 -- review finding 11): no run-status path writes it. It now has TWO Go callers over
@@ -10913,8 +11744,85 @@ WHERE repo_id = @repo_id::uuid AND issue_iid = @issue_iid AND move_pending_since
 -- prompt/self_improve are excluded by its CTE (see recordMRState). The run itself
 -- stays terminal — closing an MR is review feedback, not a run-status event — so
 -- this touches mr_state (and updated_at) only.
-UPDATE runs SET mr_state = @mr_state, updated_at = now()
-WHERE id = @id;
+--
+-- PRD #4691: the same statement also records PR history, atomically, with
+-- data-modifying CTEs. CTE order: prev (lock the run row, read its previous state and
+-- whether the run's owner owns the repo's forge connection) -> upd (write mr_state) ->
+-- head (upsert pr_history_heads) -> ev (append the transition event). PG16 has no
+-- RETURNING OLD, so the head upsert carries the latest transition through the head's
+-- transport-only last_* columns and RETURNING; ev reads them from that.
+--   * Unknown state: the prev CTE yields no row, so NOTHING is written (not even mr_state).
+--   * Owner filter: history is recorded only when the run's user owns the repo's forge
+--     connection; mr_state is still written for any owner.
+--   * Watermark: a head advances only when the observation is strictly newer than
+--     head.observed_at (WHERE on the DO UPDATE). An older or tied observation updates
+--     runs.mr_state only, and writes no head change and no event.
+--   * Bootstrap: the first head insert for a run that already carried a pre-tracking
+--     mr_state records that state as from_state (provenance), with bootstrap = true.
+--   * First merge: first_merged_* is set once, on the first change to merged; the unique
+--     partial index pr_history_events_first_merge_uq backs it.
+--   * provider_at is dropped (NULL) when it is after observed_at or older than the newest
+--     provider time already on the head (never moves backwards): the event is then an
+--     observation_fallback. Every SET right-hand side reads only h or EXCLUDED, never a
+--     stored transport column of h.
+-- Returns the number of runs updated (0 or 1).
+WITH prev AS (
+  SELECT r.id, r.repo_id, r.mr_iid,
+         CASE WHEN r.mr_state IN ('opened','closed','merged','locked') THEN r.mr_state END AS prev_state,
+         (r.user_id = fc.user_id) AS owner_match
+  FROM runs r
+  JOIN repos rp ON rp.id = r.repo_id
+  JOIN forge_connections fc ON fc.id = rp.connection_id
+  WHERE r.id = @id AND @mr_state::text IN ('opened','closed','merged','locked')
+  FOR NO KEY UPDATE OF r
+), upd AS (
+  UPDATE runs SET mr_state = @mr_state::text, updated_at = now()
+  FROM prev
+  WHERE runs.id = prev.id
+  RETURNING runs.id, runs.repo_id, runs.mr_iid, prev.prev_state, prev.owner_match
+), head AS (
+  INSERT INTO pr_history_heads AS h (repo_id, mr_iid, state, observed_at, last_provider_at, first_merged_at, first_merged_source,
+      last_changed, last_from_state, last_to_state, last_event_provider_at, last_time_source, last_bootstrap, last_first_merge)
+  SELECT u.repo_id, u.mr_iid, @mr_state::text, @observed_at::timestamptz, n.p,
+      CASE WHEN @mr_state::text = 'merged' THEN COALESCE(n.p, @observed_at::timestamptz) END,
+      CASE WHEN @mr_state::text = 'merged' THEN CASE WHEN n.p IS NULL THEN 'observation_fallback' ELSE 'provider' END END,
+      true, u.prev_state, @mr_state::text, n.p,
+      CASE WHEN n.p IS NULL THEN 'observation_fallback' ELSE 'provider' END,
+      true, @mr_state::text = 'merged'
+  FROM upd u
+  CROSS JOIN LATERAL (SELECT CASE WHEN sqlc.narg('provider_at')::timestamptz <= @observed_at::timestamptz
+                                  THEN sqlc.narg('provider_at')::timestamptz END AS p) n
+  WHERE u.owner_match AND u.mr_iid IS NOT NULL
+  ON CONFLICT (repo_id, mr_iid) DO UPDATE SET
+    state = EXCLUDED.state,
+    last_to_state = EXCLUDED.state,
+    last_from_state = h.state,
+    last_changed = (h.state IS DISTINCT FROM EXCLUDED.state),
+    observed_at = EXCLUDED.observed_at,
+    last_bootstrap = false,
+    last_event_provider_at = CASE WHEN EXCLUDED.last_provider_at < h.last_provider_at THEN NULL ELSE EXCLUDED.last_provider_at END,
+    last_time_source = CASE WHEN (CASE WHEN EXCLUDED.last_provider_at < h.last_provider_at THEN NULL ELSE EXCLUDED.last_provider_at END) IS NULL
+                            THEN 'observation_fallback' ELSE 'provider' END,
+    last_provider_at = GREATEST(h.last_provider_at, EXCLUDED.last_provider_at),
+    last_first_merge = (h.state IS DISTINCT FROM EXCLUDED.state) AND EXCLUDED.state = 'merged' AND h.first_merged_at IS NULL,
+    first_merged_at = CASE WHEN (h.state IS DISTINCT FROM EXCLUDED.state) AND EXCLUDED.state = 'merged' AND h.first_merged_at IS NULL
+                           THEN COALESCE(CASE WHEN EXCLUDED.last_provider_at < h.last_provider_at THEN NULL ELSE EXCLUDED.last_provider_at END, EXCLUDED.observed_at)
+                           ELSE h.first_merged_at END,
+    first_merged_source = CASE WHEN (h.state IS DISTINCT FROM EXCLUDED.state) AND EXCLUDED.state = 'merged' AND h.first_merged_at IS NULL
+                               THEN CASE WHEN (CASE WHEN EXCLUDED.last_provider_at < h.last_provider_at THEN NULL ELSE EXCLUDED.last_provider_at END) IS NULL
+                                         THEN 'observation_fallback' ELSE 'provider' END
+                               ELSE h.first_merged_source END,
+    updated_at = now()
+  WHERE EXCLUDED.observed_at > h.observed_at
+  RETURNING h.repo_id, h.mr_iid, h.last_changed, h.last_from_state, h.last_to_state, h.last_event_provider_at,
+            h.last_time_source, h.observed_at, h.last_bootstrap, h.last_first_merge
+), ev AS (
+  INSERT INTO pr_history_events (repo_id, mr_iid, from_state, to_state, provider_at, time_source, observed_at, bootstrap, first_merge)
+  SELECT repo_id, mr_iid, last_from_state, last_to_state, last_event_provider_at, last_time_source, observed_at, last_bootstrap, last_first_merge
+  FROM head WHERE last_changed
+  RETURNING 1
+)
+SELECT count(*)::bigint AS updated FROM upd;
 
 -- name: SetRunCheckpointTip :execrows
 -- Record the branch tip the worker last checkpoint-published for this run. Unlike
@@ -10929,7 +11837,12 @@ WHERE id = @id;
 --
 -- Issue #3194: checkpoint_attested_source is set-only, inside this same write and only from the
 -- publish's own frozen non-NULL value; a NULL (legacy or unattested publish) leaves it unchanged.
-UPDATE runs SET checkpoint_tip = @checkpoint_tip, checkpoint_tip_at = now(),
+UPDATE runs SET checkpoint_tip = sqlc.narg('checkpoint_tip')::text, checkpoint_tip_at = now(),
+    -- #4628: stamp the tip's own generation (NULL when the publish was unfenced; an existing binding of the
+    -- same tip is kept) and the tip it binds to, in the same statement.
+    checkpoint_tip_generation = COALESCE(sqlc.narg(tip_generation)::bigint,
+        CASE WHEN checkpoint_tip_generation_tip = sqlc.narg('checkpoint_tip')::text THEN checkpoint_tip_generation END),
+    checkpoint_tip_generation_tip = sqlc.narg('checkpoint_tip')::text,
     checkpoint_attested_source = COALESCE(sqlc.narg(attested_source)::text, checkpoint_attested_source)
 WHERE id = @id;
 
@@ -10962,6 +11875,9 @@ WHERE id = @id;
 -- PRD #1226 M1: completion_contract_version rides this read so the queued arm can surface a
 -- completion-capability reason for an INTERLOCKED run (version non-null) that no online worker
 -- implements the completion protocol — the non-bypassable claim clause can never be satisfied.
+-- PRD #4320 module 5: model_provider_key_mode rides this read so the queued arm can surface a
+-- provider-capability reason for a PROVIDER-BOUND run that no online worker advertises
+-- its engine's provider capability for: the non-bypassable provider claim clause cannot be satisfied.
 -- PRD #1332 M5A (D3): harness, codex_material_revision and codex_secret_id ride this read so the
 -- queued arm can surface a Codex-capability reason for a CODEX-INDICATING run (any of the three set)
 -- that no online worker advertises 'codex_harness_v1' — the non-bypassable Codex claim clause can
@@ -11002,9 +11918,13 @@ WHERE id = @id;
 -- owner row is gone (COALESCE keeps the scan target a plain string).
 -- #3000: owner_hold_pinnable projects ClaimRun's independent draining/maintenance
 -- hold; Go applies the inclusive updated_at + affinity ceiling and reuses the owner name.
+-- Issue #4257: publication_withheld_since is the worker-reported checkpoint-publication-withheld
+-- since, projected only while the fact is still fenced to this run's current owner, claim generation,
+-- register nonce and running episode (status_since); NULL otherwise. Pure column compares plus one
+-- workers primary-key probe, and only for a run that carries a fact.
 WITH checker_template_pins AS MATERIALIZED (
     SELECT owners.user_id,
-           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol') THEN t.codex_model END
+           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra') THEN t.codex_model END
             FROM agent_templates t
             LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = owners.user_id
             LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
@@ -11024,11 +11944,18 @@ SELECT id, runs.user_id, status, auto_approve,
        cooldown.account_cooldown_class, cooldown.account_cooldown_eligible_at,
        started_at, last_activity_at, updated_at, status_since,
        health, health_reason, health_since, health_notified_at,
+       -- Issue #4507: true only while the owner-hold marker names the CURRENT episode (marker = health_since).
+       COALESCE(runs.health_owner_hold_since IS NOT NULL AND runs.health_since IS NOT NULL
+                AND runs.health_owner_hold_since = runs.health_since, false)::boolean AS health_owner_hold_active,
        budget_wall_seconds, budget_paused_seconds, budget_extension_seconds, budget_finalize_seconds, interactive,
        repo_id, kind, dispatched_at, required_capabilities, completion_contract_version,
        harness, codex_material_revision, codex_secret_id, worker_id, claim_generation, released_worker_id,
        egress_profile_id, job_protocol, ci_config_guard, repo_agent_source_commit, repo_agent_source_required, agent_source_requested,
+       model_provider_key_mode,
+       EXISTS (SELECT 1 FROM eval_gradings eg WHERE runs.kind = 'eval_grade' AND eg.run_id = runs.id AND eg.mode = 'pairwise')::boolean AS eval_grade_pairwise,
        EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = runs.id AND af.direction = 'input' AND af.state = 'attached')::boolean AS ci_artifacts_attached,
+       -- PRD #4173: true when the run's repo is linked to an external issue tracker; gates the queued-reason issue_key rung so an unlinked run makes no extra query.
+       EXISTS (SELECT 1 FROM repos lr WHERE lr.id = runs.repo_id AND lr.issue_tracker_connection_id IS NOT NULL)::boolean AS repo_linked,
        COALESCE(runs.status = 'queued' AND runs.kind <> 'cross_check'
                 AND runs.worker_id IS NOT NULL
                 AND runs.stale_requeue_generation = runs.claim_generation
@@ -11038,6 +11965,21 @@ SELECT id, runs.user_id, status, auto_approve,
                 AND EXISTS (SELECT 1 FROM workers ow WHERE ow.id = runs.worker_id AND fn_forge_origin_owner_pins(ow, runs, now())
                             AND (ow.draining_since IS NOT NULL OR ow.maintenance_phase IN ('requested','ready','stopping','recycling') OR ow.maintenance_fenced)), false)::boolean AS owner_hold_pinnable,
        COALESCE((SELECT ow.name FROM workers ow WHERE ow.id = runs.worker_id AND fn_forge_origin_owner_pins(ow, runs, now())), '')::text AS stale_requeue_worker_name,
+       -- issue #4476: a Codex-indicating run with a generation whose provenance does not admit any
+       -- claimant is held. The worker name comes ONLY from the recorded provenance (never runs.worker_id),
+       -- and only while the provenance generation is the current one.
+       (NOT fn_codex_claim_provenance_admits(runs, NULL::uuid))::boolean AS codex_provenance_held,
+       (CASE WHEN runs.claim_provenance_worker_id IS NOT NULL
+                  AND runs.claim_provenance_generation = runs.claim_generation
+             THEN COALESCE((SELECT pw.name FROM workers pw WHERE pw.id = runs.claim_provenance_worker_id), runs.claim_provenance_worker_id::text)
+             ELSE '' END)::text AS codex_provenance_worker_name,
+       -- Mirror ClaimRun's released-incarnation fence for the recorded claimant, not
+       -- the mutable worker_id affinity hint. NULL nonces match via IS NOT DISTINCT FROM.
+       EXISTS (SELECT 1 FROM workers pw
+               WHERE pw.id = runs.claim_provenance_worker_id
+                 AND runs.claim_provenance_generation = runs.claim_generation
+                 AND runs.released_worker_id = pw.id
+                 AND runs.released_worker_nonce IS NOT DISTINCT FROM pw.snapshot_register_nonce)::boolean AS codex_provenance_restart_required,
        (runs.kind = 'cross_check' AND EXISTS (SELECT 1 FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = runs.id WHERE pin.user_id = runs.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness AND (pin.model IS NOT NULL OR pin.effort IS NOT NULL)))::boolean AS cross_check_pin_required,
        (SELECT MIN(evidence.since) FROM (
            SELECT a.terminal_pending_since AS since FROM worker_active_runs a
@@ -11052,12 +11994,26 @@ SELECT id, runs.user_id, status, auto_approve,
        (runs.harness = 'codex'
         AND runs.kind NOT IN ('judge', 'chat')
         AND runs.review_target_run_id IS NULL
-        AND COALESCE(
+        AND (COALESCE(
             NOT ((CASE WHEN runs.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = runs.id WHERE pin.user_id = runs.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = runs.user_id),
                 (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = runs.user_id)) WHEN runs.model = ANY(@codex_curated_models::text[]) THEN runs.model
                        ELSE (SELECT u.default_codex_model FROM users u WHERE u.id = runs.user_id) END)
                  = ANY(@codex_curated_models::text[])),
-            false))::boolean AS codex_custom_root,
+            false)
+                  OR (runs.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                      AND runs.egress_profile_id IS NULL
+                      AND NOT COALESCE(runs.model = ANY(@codex_curated_models::text[]), false)
+                      AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = runs.user_id
+                          AND pu.planning_codex_model IS NOT NULL
+                          AND NOT (pu.planning_codex_model = ANY(@codex_curated_models::text[]))))))::boolean AS codex_custom_root,
+       -- PRD #3252: phase_models_required is the SQL-computed predicate every claim mirror carries (a
+       -- lead-lane run whose owner has a planning value set needs its harness phase capability), so the health
+       -- queued-reason rung and the capable-worker filter agree with ClaimRun.
+       (runs.harness IN ('claude', 'codex')
+        AND runs.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+        AND runs.review_target_run_id IS NULL
+        AND runs.egress_profile_id IS NULL
+        AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = runs.user_id AND (CASE runs.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END)))::boolean AS phase_models_required,
        (EXISTS (
            SELECT 1 FROM runs r
            WHERE r.id = runs.id
@@ -11105,7 +12061,14 @@ SELECT id, runs.user_id, status, auto_approve,
            WHERE rel.run_id = runs.id AND rel.claim_generation = runs.claim_generation
              AND rel.worker_id = runs.released_worker_id
              AND rel.register_nonce = runs.released_worker_nonce
-             AND rel.released_at = runs.claim_released_at))::boolean AS released_by_memory_park
+             AND rel.released_at = runs.claim_released_at))::boolean AS released_by_memory_park,
+       (CASE WHEN runs.status = 'running' AND runs.checkpoint_withheld_since IS NOT NULL
+                  AND runs.checkpoint_withheld_worker_id = runs.worker_id
+                  AND runs.checkpoint_withheld_generation = runs.claim_generation
+                  AND runs.claim_released_at IS NULL
+                  AND runs.checkpoint_withheld_status_since = runs.status_since
+                  AND EXISTS (SELECT 1 FROM workers pw WHERE pw.id = runs.worker_id AND pw.snapshot_register_nonce = runs.checkpoint_withheld_nonce)
+             THEN runs.checkpoint_withheld_since END)::timestamptz AS publication_withheld_since
 FROM runs
 LEFT JOIN codex_active_run_cooldown cooldown ON cooldown.run_id = runs.id
 LEFT JOIN codex_queued_run_admission admission
@@ -11161,12 +12124,27 @@ LIMIT @lim;
 -- COALESCE advances it then and preserves it otherwise. It is never cleared here
 -- (nor by the exit contract), so it damps DM flapping across episodes and API
 -- restarts. The detector remains the single writer of every health column.
+--
+-- Issue #4507: health_owner_hold_since is the episode-keyed owner-hold marker. When
+-- @mark_owner_hold is true it is set to the health_since being written (this episode);
+-- otherwise it is left as is. It is never cleared: it is valid only while it equals the
+-- row's current health_since, so a new episode invalidates it.
 UPDATE runs SET
     health             = @health,
     health_reason      = sqlc.narg('health_reason'),
     health_since       = sqlc.narg('health_since'),
-    health_notified_at = COALESCE(sqlc.narg('health_notified_at'), health_notified_at)
+    health_notified_at = COALESCE(sqlc.narg('health_notified_at'), health_notified_at),
+    health_owner_hold_since = CASE WHEN @mark_owner_hold::boolean THEN sqlc.narg('health_since') ELSE health_owner_hold_since END
 WHERE id = @id AND status = @status;
+
+-- name: MarkRunHealthOwnerHold :execrows
+-- Issue #4507: stamp the owner-hold marker on an EXISTING health episode without rewriting
+-- any other health column (the detector's unchanged-skip branch uses it when the owner hold
+-- begins mid-episode). Guarded by the exact episode the detector read (status, health,
+-- reason, health_since), so it matches zero rows if the episode changed since the read.
+UPDATE runs SET health_owner_hold_since = health_since
+WHERE id = @id AND status = @status AND health = @health AND health_reason = @health_reason
+  AND health_since IS NOT NULL AND health_since = @health_since;
 
 -- name: CountOnlineWorkersForUser :one
 -- How many of a user's workers are online — the queued-run reason resolver uses it
@@ -11246,7 +12224,7 @@ WHERE w.user_id = @user_id
 -- would turn "weekly reserve" into a bogus "no worker can claim" reading.
 WITH checker_template_pins AS MATERIALIZED (
     SELECT owners.user_id,
-           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol') THEN t.codex_model END
+           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra') THEN t.codex_model END
             FROM agent_templates t
             LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = owners.user_id
             LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
@@ -11268,7 +12246,8 @@ SELECT w.id,
        COALESCE(codex_admission_run_eligible_at(run.id) <= now(), true)::boolean AS admission_eligible,
        (run.kind <> 'cross_check' OR fn_cross_check_child_eligible(w, run, false, 'any', (SELECT stage FROM cross_checks WHERE checker_run_id = run.id), @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz))::boolean AS strict_candidate,
        fn_worker_accepts_new_intake(w)::boolean AS accepts_intake,
-       w.maintenance_fenced AS hard_fenced,
+       -- Hibernation (PRD #4205) fences every claim like ClaimRun does, own-worker pins included.
+       (w.maintenance_fenced OR w.hibernation_state <> 'none') AS hard_fenced,
        (w.draining_since IS NOT NULL OR w.maintenance_fenced OR w.maintenance_phase IN ('requested','ready','stopping','recycling')) AS automatic_hold,
        w.manual_cordoned_at, w.manual_cordoned_by, w.manual_cordoned_by_label, w.manual_cordon_reason,
        rh.pacing, rh.pacing_observed_at, rh.blocking_reason, rh.phase,
@@ -11358,25 +12337,47 @@ WHERE run.id = @run_id
       AND (NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = run.id AND pr.state = 'active') OR 'publication_resume_v1' = ANY(w.protocol_capabilities))
       -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, the side row's worker_id (not runs.worker_id, which resume writers clear); a NULL side worker_id is held. No affinity-ceiling release.
       AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = run.id AND pc.state = 'active' AND pc.handoff IS NULL AND pc.worker_id IS DISTINCT FROM w.id)
+      -- #4628: a worker excluded after a seeded fresh resume (ClaimRun's post-seed literal) cannot claim the run.
+      AND NOT EXISTS (SELECT 1 FROM run_fresh_resumes ft WHERE ft.run_id = run.id AND ft.state IN ('seeded', 'superseded')
+            AND (ft.predecessor_worker_id = w.id
+                 OR EXISTS (SELECT 1 FROM recovery_custody_holds fh WHERE fh.run_id = ft.run_id AND fh.state = 'open'
+                            AND fh.generation < ft.seeded_generation AND w.id IN (fh.live_worker_id, fh.original_worker_id))))
   AND (run.completion_contract_version IS NULL
        OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
   -- PRD #2865: the NON-BYPASSABLE CI-config-guard claim clause (standalone, outside
   -- fn_worker_can_claim, required_capabilities and @capability_aware). A GUARDED run
   -- (ci_config_guard) is claimable only by a worker reporting 'ci_config_guard_v1'.
   AND (NOT run.ci_config_guard OR 'ci_config_guard_v1' = ANY(w.protocol_capabilities))
+  -- PRD #4173: a run on a LINKED repo (repos.issue_tracker_connection_id) is claimable only by a
+  -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
+  -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
+  AND ('issue_key_v1' = ANY(w.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = run.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
+  -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+  -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+  -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+  -- Standalone, outside fn_worker_can_claim and @capability_aware.
+  AND ('run_env_v2' = ANY(w.protocol_capabilities) OR NOT fn_run_env_lane(run.kind, run.review_target_run_id, run.egress_profile_id) OR fn_run_env_capability_ok(w.protocol_capabilities, run.kind, run.review_target_run_id, run.egress_profile_id, run.user_id, run.repo_id, run.id))
   AND ((NOT run.repo_agent_source_required AND run.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
   AND (run.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.policy_preserve_required OR run.policy_pending_fresh OR (run.policy_outcome_id IS NOT NULL AND run.policy_resolved_at IS NULL) OR run.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
   AND (NOT (run.kind = 'prompt' AND run.ci_config_guard AND EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = run.id AND af.direction = 'input' AND af.state = 'attached')) OR 'ci_artifacts_v1' = ANY(w.protocol_capabilities))
   AND (NOT (run.harness = 'codex' OR run.codex_material_revision IS NOT NULL OR run.codex_secret_id IS NOT NULL)
-       OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)))
+       OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)))
   AND (run.completion_contract_version IS NULL
        OR NOT (run.harness = 'codex' OR run.codex_material_revision IS NOT NULL OR run.codex_secret_id IS NOT NULL)
        OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
+  -- Issue #4476: Codex claim provenance, mirrored (see ClaimRun).
+  AND fn_codex_claim_provenance_admits(run, w.id)
+  -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
+  AND (run.model_provider_key_mode IS NULL
+           OR (run.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+      AND (run.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, run.harness, run.model_provider_key_mode IS NOT NULL, run.id))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = run.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
            OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -11406,14 +12407,34 @@ WHERE run.id = @run_id
           run.harness = 'codex'
           AND run.kind NOT IN ('judge', 'chat')
           AND run.review_target_run_id IS NULL
-          AND COALESCE(
+          AND (COALESCE(
               NOT ((CASE WHEN run.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = run.id WHERE pin.user_id = run.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = run.user_id),
                   (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = run.user_id)) WHEN run.model = ANY(@codex_curated_models::text[]) THEN run.model
                          ELSE (SELECT u.default_codex_model FROM users u WHERE u.id = run.user_id) END)
                    = ANY(@codex_curated_models::text[])),
               false)
+                  OR (run.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                      AND run.egress_profile_id IS NULL
+                      AND NOT COALESCE(run.model = ANY(@codex_curated_models::text[]), false)
+                      AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = run.user_id
+                          AND pu.planning_codex_model IS NOT NULL
+                          AND NOT (pu.planning_codex_model = ANY(@codex_curated_models::text[])))))
       )
       OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
+  )
+  -- PRD #3252: the NON-BYPASSABLE planning-phase clause, mirrored at every claim site: a
+  -- lead-lane run whose owner has a planning value set is claimable only by a worker reporting
+  -- its harness phase-models capability. The kind list is pinned to leadcfg.LeadLane by a test; no trim here (the
+  -- PUT stores trimmed values or NULL), so this is a superset of the Go check.
+  AND (
+      NOT (
+            run.harness IN ('claude', 'codex')
+            AND run.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+            AND run.review_target_run_id IS NULL
+            AND run.egress_profile_id IS NULL
+            AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = run.user_id AND (CASE run.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END))
+      )
+      OR CASE run.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(w.protocol_capabilities)
   )
   -- PRD #1906 M5: MIRROR ClaimRun's isolated-lane clause (both ways, the protocol capability,
   -- and no Codex-indicating profile-bound run), reading the candidate's OWN columns.
@@ -11425,6 +12446,8 @@ WHERE run.id = @run_id
   AND (run.kind <> 'job'
        OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
            AND (run.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
+           -- PRD #4322 M1b: and the claude_provider_job_v1 arm for a provider-bound job.
+           AND (run.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
            -- PRD #1976 M1: and the isolated_job_v1 arm for a profile-bound job.
            AND (run.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))))
   AND (run.released_worker_id IS NULL
@@ -11600,6 +12623,48 @@ WHERE w.user_id = @user_id
   AND NOT w.isolated_lane
   AND 'ci_config_guard_v1' = ANY(w.protocol_capabilities);
 
+-- name: IssueKeyWorkerMissingForRepo :one
+-- PRD #4173: true when the repo is LINKED to an external issue tracker and none of the user's
+-- ONLINE, intake-accepting, non-ephemeral, non-lane workers self-reports 'issue_key_v1'. It
+-- drives the queued-reason resolver's issue_key rung: ClaimRun's standalone issue_key clause can
+-- never be satisfied for such a repo. Mirrors CountOnlineWorkersSatisfyingCIConfigGuard's filters.
+SELECT COALESCE((EXISTS (
+  SELECT 1 FROM repos lr
+  WHERE lr.id = @repo_id AND lr.issue_tracker_connection_id IS NOT NULL
+) AND NOT EXISTS (
+  SELECT 1 FROM workers w
+  WHERE w.user_id = @user_id
+    AND w.status = 'online'
+    AND fn_worker_accepts_new_intake(w)
+    AND NOT w.ephemeral
+    AND NOT w.isolated_lane
+    AND 'issue_key_v1' = ANY(w.protocol_capabilities)
+)), false)::boolean AS missing;
+
+-- name: RunEnvWorkerMissingForRun :one
+-- PRD #4416 M2/M4: true when the run receives repo or user variables (a lead-lane run with an effective
+-- variable of its repo or its owner, or that holds a secret delivery receipt) and none of the user's ONLINE,
+-- intake-accepting, non-ephemeral, non-lane workers satisfies ClaimRun's standalone run_env clause:
+-- 'run_env_v2', or fn_run_env_capability_ok for its capabilities (run_env_v1 suffices unless a user-scope
+-- variable is effective). Drives the queued-reason resolver's run_env rung.
+-- Mirrors IssueKeyWorkerMissingForRepo's worker filters.
+SELECT COALESCE(EXISTS (
+  SELECT 1 FROM runs r
+  WHERE r.id = @run_id
+    AND fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id)
+    AND NOT fn_run_env_capability_ok(ARRAY[]::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id)
+    AND NOT EXISTS (
+      SELECT 1 FROM workers w
+      WHERE w.user_id = @user_id
+        AND w.status = 'online'
+        AND fn_worker_accepts_new_intake(w)
+        AND NOT w.ephemeral
+        AND NOT w.isolated_lane
+        AND ('run_env_v2' = ANY(w.protocol_capabilities)
+             OR fn_run_env_capability_ok(w.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
+    )
+), false)::boolean AS missing;
+
 -- name: CountOnlineWorkersSatisfyingRepoAgentSource :one
 SELECT count(*) FROM workers w
 WHERE w.user_id = @user_id
@@ -11660,6 +12725,29 @@ WHERE w.user_id = @user_id
   AND NOT w.isolated_lane
   AND 'codex_harness_v1' = ANY(w.protocol_capabilities);
 
+-- name: CountOnlineWorkersSatisfyingProvider :one
+-- Provider-bound queued health uses the frozen engine. Codex needs its provider,
+-- harness and current runtime on the same worker; Claude retains its legacy rule.
+-- Unknown engines fail closed. Keep the Codex-harness count's intake/lane filters.
+SELECT count(*) FROM workers w
+WHERE w.user_id = @user_id
+  AND w.status = 'online'
+  AND fn_worker_accepts_new_intake(w)
+  AND NOT w.ephemeral
+  -- The lane half of ClaimRun's isolated-lane clause: these rungs only run for an UNBOUND run, and a
+  -- lane worker never claims an unbound run, so it is never a satisfier here.
+  AND NOT w.isolated_lane
+  AND (
+    (@engine::text = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (@kind::text <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'job' OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
+    OR (@engine::text = 'codex'
+        AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
+        AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+        AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
+        AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
+        AND (@kind::text <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (@kind::text <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)))
+  )
+  AND (@kind::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, @engine::text, true, sqlc.narg(eval_grade_run_id)::uuid));
+
 -- name: CountOnlineWorkersSatisfyingCodexRuntime :one
 -- Current Codex baseline for the worker-roll queued reason.
 SELECT count(*) FROM workers w
@@ -11672,7 +12760,7 @@ WHERE w.user_id = @user_id
   -- claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
   AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
-  AND 'codex_runtime_v2' = ANY(w.protocol_capabilities);
+  AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities);
 
 -- name: CountOnlineWorkersSatisfyingCodexCompletion :one
 -- Static protocol intersection for an interlocked Codex run. Ignore free slots and the
@@ -11688,7 +12776,7 @@ WHERE w.user_id = @user_id
   AND NOT w.isolated_lane
   AND 'completion_interlock_v1' = ANY(w.protocol_capabilities)
   AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
-  AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
+  AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
   AND 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities)
   AND (NOT @custom_root::boolean OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities));
 
@@ -11721,8 +12809,29 @@ WHERE w.user_id = @user_id
   -- claims an unbound run, so it is never a satisfier here.
   AND NOT w.isolated_lane
   AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
-  AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
-  AND 'codex_custom_model_v1' = ANY(w.protocol_capabilities);
+  AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
+  AND 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
+  AND (NOT @phase_models_required::boolean OR 'codex_phase_models_v1' = ANY(w.protocol_capabilities));
+
+-- name: CountOnlineWorkersSatisfyingPhaseModels :one
+-- PRD #3252: how many of a user's ONLINE, non-draining, non-ephemeral workers self-report the
+-- harness-specific phase-models PROTOCOL capability. The planning-phase analogue of
+-- CountOnlineWorkersSatisfyingCustomCodex: it answers "does the fleet have ANY worker that can
+-- execute this harness planning phase?", not "can THIS run be claimed right now?". It drives the
+-- queued-reason resolver's phase-models rung (reasonNoPhaseModelsCapableWorker): a 0 here for a
+-- phase_models_required queued run means every online worker predates the planning-phase protocol,
+-- so ClaimRun's NON-BYPASSABLE clause can never be satisfied. Reads workers.protocol_capabilities
+-- DIRECTLY, like its siblings. Only called for a phase_models_required queued run already past its
+-- health threshold, so it is off the hot path.
+SELECT count(*) FROM workers w
+WHERE w.user_id = @user_id
+  AND w.status = 'online'
+  AND fn_worker_accepts_new_intake(w)
+  AND NOT w.ephemeral
+  -- The lane half of ClaimRun's isolated-lane clause: a lane worker never claims an unbound run.
+  AND NOT w.isolated_lane
+  AND CASE @harness::text WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(w.protocol_capabilities)
+  AND (@harness::text <> 'codex' OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)));
 
 -- name: CountOnlineWorkersSatisfyingJobRunner :one
 -- PRD #1908 (D-A): how many of a user's ONLINE, non-draining, non-ephemeral, NON-docker workers
@@ -11740,7 +12849,11 @@ WHERE w.user_id = @user_id
   AND 'job_runner_v1' = ANY(w.protocol_capabilities)
   -- PRD #1909 M1: a job stamped with runs.job_protocol (@requires_job_files) also needs the
   -- 'job_files_v1' protocol capability; the caller passes runs.job_protocol IS NOT NULL.
-  AND (NOT @requires_job_files::boolean OR 'job_files_v1' = ANY(w.protocol_capabilities));
+  AND (NOT @requires_job_files::boolean OR 'job_files_v1' = ANY(w.protocol_capabilities))
+  -- PRD #4322 M1b: a provider-bound job (@requires_provider_job: runs.model_provider_key_mode IS NOT
+  -- NULL) also needs 'claude_provider_v1' AND 'claude_provider_job_v1' (the claim clauses' conjunction).
+  AND (NOT @requires_provider_job::boolean
+       OR ('claude_provider_v1' = ANY(w.protocol_capabilities) AND 'claude_provider_job_v1' = ANY(w.protocol_capabilities)));
 
 -- name: ListUnplaceableQueuedRunsForEphemeral :many
 -- The trigger query for the ephemeral auto-provisioner (PRD #529 M2). It returns the
@@ -11755,7 +12868,8 @@ WHERE w.user_id = @user_id
 --   * r.status = 'queued' AND r.kind <> 'chat' — the pre-claim trigger (Path 1): a run
 --     nothing has claimed yet, excluding the chat lane (which never carries capability
 --     requirements and is served by ClaimChatRun).
---   * Non-job runs need a capability requirement or an effective Docker preference.
+--   * Non-job runs need a placement requirement or an effective Docker preference.
+--     An eval trial always needs the eval_trial_v1 protocol, even with no explicit capabilities.
 --     A kind='job' run always has required_capabilities = '{}' yet CAN be
 --     unplaceable: it needs an online, non-docker worker advertising 'job_runner_v1'. That
 --     kind is decided by the job arm of the OR below (PRD #1908 D-A), not by this conjunct.
@@ -11788,7 +12902,7 @@ WHERE w.user_id = @user_id
 -- @max_rows bounds the work per tick.
 WITH checker_template_pins AS MATERIALIZED (
     SELECT owners.user_id,
-           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol') THEN t.codex_model END
+           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra') THEN t.codex_model END
             FROM agent_templates t
             LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = owners.user_id
             LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
@@ -11806,6 +12920,7 @@ WITH checker_template_pins AS MATERIALIZED (
 SELECT r.id, r.user_id, r.required_capabilities, r.repo_id, r.kind, u.ephemeral_docker_enabled
 FROM runs r
 JOIN users u ON u.id = r.user_id AND u.ephemeral_workers_enabled
+LEFT JOIN checker_template_pins ctp ON ctp.user_id = r.user_id
 WHERE r.status = 'queued'
   -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, so a new
   -- ephemeral worker could never serve it (ClaimRun bars it and the reaper removes the worker).
@@ -11848,6 +12963,10 @@ WHERE r.status = 'queued'
     AND r.updated_at >= @affinity_cutoff::timestamptz
     AND EXISTS (SELECT 1 FROM workers ow WHERE ow.id = r.worker_id
                 AND fn_forge_origin_owner_pins(ow, r, now())), false)
+  -- Issue #4476: a run held by Codex claim provenance (its last Codex claimant is the only worker
+  -- that may claim it) is never ephemeral demand: a new ephemeral worker is always a fresh id, so
+  -- the gate can never admit it. NULL claimant models that fresh worker.
+  AND fn_codex_claim_provenance_admits(r, NULL::uuid)
   -- PRD #1908 (D-A): the non-job placement predicate stays separate from jobs.
   -- The OR lets a repo-less 'job' (whose required_capabilities is
   -- always '{}', so the first conjunct is false for it) is decided by the job arm instead. AND
@@ -11855,92 +12974,56 @@ WHERE r.status = 'queued'
   -- original leading AND something to attach to.
   AND (
       TRUE
+  -- PRD #4322 M1b: the generic arm never decides a job. A provider-bound job would satisfy this
+  -- arm's model_provider_key_mode demand disjunct, so the job arm below (which carries the
+  -- job-runner and provider-job capabilities) is the only decider for kind 'job'. The conjunct
+  -- sits INSIDE this first AND chain, before the OR, so it cannot gate the job arm.
+  AND r.kind <> 'job'
   -- Orphan PLAN children retain the legacy capability-gap provisioning path;
   -- the CODE exclusion above keeps known CODE children on their own worker.
   -- PRD #2865: a GUARDED run (ci_config_guard) is demand too: with no worker reporting
   -- ci_config_guard_v1 online, only a freshly provisioned worker can claim it.
-  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.plan_cross_check_required OR r.kind = 'cross_check' OR r.ci_config_guard OR r.repo_agent_source_required OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, @worker_docker_enabled::boolean, r.repo_id, r.kind, r.egress_profile_id, @docker_repo_allowlist::uuid[]))
+  -- PRD #4173: a run on a LINKED repo is demand too: with no worker reporting issue_key_v1 online,
+  -- only a freshly provisioned worker can claim it.
+  -- PRD #4416 M2/M4: a lead-lane run with an effective repo or user variable or a secret receipt is demand too: with
+  -- no run_env-capable worker online (user variables need run_env_v2), only a freshly provisioned worker can
+  -- claim it. The empty capability array makes fn_run_env_capability_ok true only when nothing is delivered.
+  -- PRD #4320 / #4505: a provider-bound run (model_provider_key_mode set) is demand too. Provider
+  -- execution is activated, so a fresh ephemeral worker can claim it; fn_placement_admitting_workers'
+  -- provider clause (migration 00486) lets an online capable idle worker suppress it below.
+  AND (r.checkpoint_coordinates IS NOT NULL OR cardinality(r.required_capabilities) > 0 OR r.model_provider_key_mode IS NOT NULL OR r.plan_cross_check_required OR r.kind IN ('cross_check', 'eval_trial', 'eval_grade') OR r.ci_config_guard OR r.repo_agent_source_required OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL) OR (fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) AND NOT fn_run_env_capability_ok(ARRAY[]::text[], r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id)) OR fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, @worker_docker_enabled::boolean, r.repo_id, r.kind, r.egress_profile_id, @docker_repo_allowlist::uuid[])
+      -- PRD #3252: a lead-lane run whose owner has a planning value set is demand too: with no
+      -- worker reporting its harness phase capability online, only a freshly provisioned worker can claim it
+      -- (required_capabilities stays '{}' for it). The same predicate text as every claim site.
+      OR (
+            r.harness IN ('claude', 'codex')
+            AND r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+            AND r.review_target_run_id IS NULL
+            AND r.egress_profile_id IS NULL
+            AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id AND (CASE r.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END))
+      ))
 
+  -- PRD #4205 M5: the per-worker placement block (capabilities, protocol, lane, lease and
+  -- cross-check predicates) lives in fn_placement_admitting_workers so the hibernation wake-demand
+  -- query evaluates the SAME predicates. This caller keeps the availability conjuncts the function
+  -- deliberately omits: online, not maintenance-fenced, awake, accepting intake (or the cross-check
+  -- own-worker arm).
   AND NOT EXISTS (
-      SELECT 1 FROM workers w
-      WHERE w.user_id = r.user_id
-        AND w.status = 'online'
+      SELECT 1
+      FROM fn_placement_admitting_workers(
+              r, ctp.codex_model,
+              @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz,
+              @ephemeral_lease::interval,
+              fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, @worker_docker_enabled::boolean, r.repo_id, r.kind, r.egress_profile_id, @docker_repo_allowlist::uuid[]),
+              @codex_curated_models::text[]) adm
+      JOIN workers w ON w.id = adm.worker_id
+      WHERE w.status = 'online'
         AND NOT w.maintenance_fenced
+        AND w.hibernation_state = 'none'
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
-        AND (r.kind <> 'cross_check' OR fn_cross_check_child_eligible(w, r, false, 'any', (SELECT stage FROM cross_checks WHERE checker_run_id = r.id), @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz))
-        AND (r.kind = 'cross_check' OR NOT w.ephemeral
-             -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
-             -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
-             -- provisioned for.
-             OR (fn_ephemeral_lease_admits(
-                    w.lease_since, w.lease_repo_id, w.lease_branch, NOT fn_worker_accepts_new_intake(w),
-                    @ephemeral_lease::interval, now(),
-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
-                   AND (NOT fn_ephemeral_docker_preference_applies(u.ephemeral_docker_enabled, @worker_docker_enabled::boolean, r.repo_id, r.kind, r.egress_profile_id, @docker_repo_allowlist::uuid[]) OR COALESCE(w.docker_enabled, false))
-                 -- The lease admits only runs outside the isolated lane.
-                 AND NOT w.isolated_lane))
-        -- Protocol requirements apply to persistent and leased workers alike.
-        AND (NOT EXISTS (SELECT 1 FROM run_milestone_reconciliations audit WHERE audit.run_id = r.id)
-                      OR 'milestone_reconciliation_claim_v1' = ANY(w.protocol_capabilities))
-      AND (r.checkpoint_coordinates IS NULL OR 'task_checkpoint_coordinates_v1' = ANY(w.protocol_capabilities))
-      AND (NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = r.id AND pr.state = 'active') OR 'publication_resume_v1' = ANY(w.protocol_capabilities))
-      -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, the side row's worker_id (not runs.worker_id, which resume writers clear); a NULL side worker_id is held. No affinity-ceiling release.
-      AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = r.id AND pc.state = 'active' AND pc.handoff IS NULL AND pc.worker_id IS DISTINCT FROM w.id)
-        AND (r.completion_contract_version IS NULL
-                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
-        -- PRD #2865: the NON-BYPASSABLE CI-config-guard claim clause (standalone, outside
-        -- fn_worker_can_claim, required_capabilities and @capability_aware). A GUARDED run
-        -- (ci_config_guard) is claimable only by a worker reporting 'ci_config_guard_v1'.
-        AND (NOT r.ci_config_guard OR 'ci_config_guard_v1' = ANY(w.protocol_capabilities))
-        AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
-        AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
-      AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
-        AND (NOT (r.kind = 'prompt' AND r.ci_config_guard AND EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = r.id AND af.direction = 'input' AND af.state = 'attached')) OR 'ci_artifacts_v1' = ANY(w.protocol_capabilities))
-                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)))
-                 AND (r.completion_contract_version IS NULL
-                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
-                 AND (
-                     NOT (
-                         r.harness = 'codex'
-                         AND r.kind NOT IN ('judge', 'chat')
-                         AND r.review_target_run_id IS NULL
-                         AND COALESCE(
-                             NOT ((CASE WHEN r.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id),
-                                 (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = r.user_id)) WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
-                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
-                                  = ANY(@codex_curated_models::text[])),
-                             false)
-                     )
-                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
-                 )
-        AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
-             OR 'cross_check_v1' = ANY(w.protocol_capabilities))
-        AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
-             OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
-        AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
-             OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
-        AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
-             OR 'cross_check_owner_steering_v1' = ANY(w.protocol_capabilities))
-        AND (r.kind = 'cross_check' OR NOT EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.id)
-             OR 'completion_semantic_publication_v1' = ANY(w.protocol_capabilities))
-      AND (r.kind <> 'cross_check' OR EXISTS (
-          SELECT 1 FROM cross_checks protocol_check JOIN runs protocol_lead ON protocol_lead.id = protocol_check.lead_run_id
-          WHERE protocol_check.checker_run_id = r.id
-            AND protocol_check.lead_run_id = r.target_run_id AND protocol_lead.user_id = r.user_id
-            AND protocol_lead.kind <> 'cross_check' AND protocol_check.stage IN ('plan','code')
-            AND protocol_check.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = protocol_check.lead_run_id AND latest.stage = protocol_check.stage)
-            AND ((protocol_check.stage = 'plan' AND protocol_check.verdict = 'pending') OR (protocol_check.stage = 'code' AND protocol_check.outcome = 'pending' AND protocol_check.interrupted_at IS NULL AND 'cross_check_code_v1' = ANY(w.protocol_capabilities) AND 'cross_check_lane_v1' = ANY(w.protocol_capabilities))) AND protocol_check.deadline_at > now()
-            AND (protocol_lead.status IN ('claimed','running') OR (protocol_check.stage = 'code' AND protocol_lead.status = 'awaiting_followup' AND protocol_lead.kind = 'task' AND protocol_lead.interactive)) AND protocol_lead.claim_released_at IS NULL
-            AND protocol_lead.claim_generation = protocol_check.lead_claim_generation
-            AND (protocol_check.round = 1 OR (protocol_check.automatic_rounds_enabled
-                AND protocol_check.round <= protocol_check.automatic_revision_limit + 1
-                AND 'cross_check_rounds_v1' = ANY(w.protocol_capabilities)))
-      ))
-      AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness AND (pin.model IS NOT NULL OR pin.effort IS NOT NULL))) OR 'cross_check_pins_v1' = ANY(w.protocol_capabilities))
-        AND r.required_capabilities <@ (COALESCE(w.capabilities, '{}') || CASE WHEN COALESCE(w.docker_enabled, false) THEN ARRAY['docker'] ELSE ARRAY[]::text[] END)
   )
   -- The job arm: a job is placeable ONLY on an online, non-draining, non-ephemeral, NON-docker
   -- worker advertising 'job_runner_v1' (ClaimRun's non-bypassable job-runner clause). Only a job
@@ -11955,6 +13038,9 @@ WHERE r.status = 'queued'
         AND 'job_runner_v1' = ANY(wj.protocol_capabilities)
         -- PRD #1909 M1: and 'job_files_v1' for a stamped job (runs.job_protocol).
         AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(wj.protocol_capabilities))
+        -- PRD #4322 M1b: and both provider capabilities for a provider-bound job.
+        AND (r.model_provider_key_mode IS NULL
+             OR ('claude_provider_v1' = ANY(wj.protocol_capabilities) AND 'claude_provider_job_v1' = ANY(wj.protocol_capabilities)))
         -- PRD #1976 M1: and 'isolated_job_v1' for a profile-bound job (runs.egress_profile_id).
         AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(wj.protocol_capabilities))
   ))
@@ -12048,7 +13134,7 @@ LIMIT @max_rows;
 -- equal-rank ties by longest queue wait. LIMIT @max_rows bounds the work per tick.
 WITH checker_template_pins AS MATERIALIZED (
     SELECT owners.user_id,
-           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol') THEN t.codex_model END
+           (SELECT CASE WHEN t.codex_model IN ('gpt-6-astra', 'gpt-5.6-sol', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra') THEN t.codex_model END
             FROM agent_templates t
             LEFT JOIN agent_template_allocations uo ON uo.template_id = t.id AND uo.user_id = owners.user_id
             LEFT JOIN agent_template_allocations g ON g.template_id = t.id AND g.user_id IS NULL
@@ -12108,12 +13194,17 @@ WHERE r.status = 'queued'
     AND r.updated_at >= @affinity_cutoff::timestamptz
     AND EXISTS (SELECT 1 FROM workers ow WHERE ow.id = r.worker_id
                 AND fn_forge_origin_owner_pins(ow, r, now())), false)
+  -- Issue #4476: a run held by Codex claim provenance (its last Codex claimant is the only worker
+  -- that may claim it) is never ephemeral demand: a new ephemeral worker is always a fresh id, so
+  -- the gate can never admit it. NULL claimant models that fresh worker.
+  AND fn_codex_claim_provenance_admits(r, NULL::uuid)
   AND now() - r.status_since > @saturation_delay::interval
   AND EXISTS (
       SELECT 1 FROM workers w
       WHERE w.user_id = r.user_id
         AND w.status = 'online'
         AND NOT w.maintenance_fenced
+        AND w.hibernation_state = 'none'
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
         AND (r.kind <> 'cross_check' OR fn_cross_check_child_eligible(w, r, false, 'any', (SELECT stage FROM cross_checks WHERE checker_run_id = r.id), @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz))
@@ -12141,33 +13232,68 @@ WHERE r.status = 'queued'
         -- fn_worker_can_claim, required_capabilities and @capability_aware). A GUARDED run
         -- (ci_config_guard) is claimable only by a worker reporting 'ci_config_guard_v1'.
         AND (NOT r.ci_config_guard OR 'ci_config_guard_v1' = ANY(w.protocol_capabilities))
+        -- PRD #4173: a run on a LINKED repo (repos.issue_tracker_connection_id) is claimable only by a
+        -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
+        -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
+        AND ('issue_key_v1' = ANY(w.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
+        -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+        -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+        -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+        -- Standalone, outside fn_worker_can_claim and @capability_aware.
+        AND ('run_env_v2' = ANY(w.protocol_capabilities) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(w.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
         AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
         AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'prompt' AND r.ci_config_guard AND EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = r.id AND af.direction = 'input' AND af.state = 'attached')) OR 'ci_artifacts_v1' = ANY(w.protocol_capabilities))
                  AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)))
+                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)))
                  AND (r.completion_contract_version IS NULL
                       OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
+  -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
+  AND (r.model_provider_key_mode IS NULL
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                  AND (
                      NOT (
                          r.harness = 'codex'
                          AND r.kind NOT IN ('judge', 'chat')
                          AND r.review_target_run_id IS NULL
-                         AND COALESCE(
+                         AND (COALESCE(
                              NOT ((CASE WHEN r.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id),
                                  (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = r.user_id)) WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
                                         ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
                                   = ANY(@codex_curated_models::text[])),
                              false)
+                  OR (r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                      AND r.egress_profile_id IS NULL
+                      AND NOT COALESCE(r.model = ANY(@codex_curated_models::text[]), false)
+                      AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id
+                          AND pu.planning_codex_model IS NOT NULL
+                          AND NOT (pu.planning_codex_model = ANY(@codex_curated_models::text[])))))
                      )
                      OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
+                 )
+                 -- PRD #3252: the NON-BYPASSABLE planning-phase clause, mirrored at every claim site: a
+                 -- lead-lane run whose owner has a planning value set is claimable only by a worker reporting
+                 -- its harness phase-models capability. The kind list is pinned to leadcfg.LeadLane by a test; no trim here (the
+                 -- PUT stores trimmed values or NULL), so this is a superset of the Go check.
+                 AND (
+                     NOT (
+                           r.harness IN ('claude', 'codex')
+                           AND r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                           AND r.review_target_run_id IS NULL
+                           AND r.egress_profile_id IS NULL
+                           AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id AND (CASE r.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END))
+                     )
+                     OR CASE r.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(w.protocol_capabilities)
                  )
         AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -12193,6 +13319,7 @@ WHERE r.status = 'queued'
         -- 'job_runner_v1'), ClaimRun's non-bypassable clause; the same arm sits in the free-slot test.
         AND (r.kind <> 'job' OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
                                  AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
+                                 AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
                                  AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))))
   )
   AND NOT EXISTS (
@@ -12200,6 +13327,7 @@ WHERE r.status = 'queued'
       WHERE w.user_id = r.user_id
         AND w.status = 'online'
         AND NOT w.maintenance_fenced
+        AND w.hibernation_state = 'none'
         AND ((fn_worker_accepts_new_intake(w))
              OR (r.kind = 'cross_check' AND r.worker_id = w.id))
         AND (r.kind <> 'cross_check' OR fn_cross_check_child_eligible(w, r, true, 'any', (SELECT stage FROM cross_checks WHERE checker_run_id = r.id), @cross_check_evaluated_at::timestamptz, @cross_check_affinity_cutoff::timestamptz))
@@ -12228,33 +13356,68 @@ WHERE r.status = 'queued'
         -- fn_worker_can_claim, required_capabilities and @capability_aware). A GUARDED run
         -- (ci_config_guard) is claimable only by a worker reporting 'ci_config_guard_v1'.
         AND (NOT r.ci_config_guard OR 'ci_config_guard_v1' = ANY(w.protocol_capabilities))
+        -- PRD #4173: a run on a LINKED repo (repos.issue_tracker_connection_id) is claimable only by a
+        -- worker reporting 'issue_key_v1' (it renders the run's references by issue_key and never
+        -- writes Closes #<iid>). Standalone, outside fn_worker_can_claim and @capability_aware.
+        AND ('issue_key_v1' = ANY(w.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = r.repo_id AND lr.issue_tracker_connection_id IS NOT NULL))
+        -- PRD #4416 M2/M4: a lead-lane run (fn_run_env_lane) that has an effective variable of its repo or its owner
+        -- (fn_run_env_effective_versions), or that holds a secret delivery receipt, is claimable by a worker reporting
+        -- 'run_env_v1' only when none of the effective variables is user-scoped; 'run_env_v2' admits all of them.
+        -- Standalone, outside fn_worker_can_claim and @capability_aware.
+        AND ('run_env_v2' = ANY(w.protocol_capabilities) OR NOT fn_run_env_lane(r.kind, r.review_target_run_id, r.egress_profile_id) OR fn_run_env_capability_ok(w.protocol_capabilities, r.kind, r.review_target_run_id, r.egress_profile_id, r.user_id, r.repo_id, r.id))
         AND ((NOT r.repo_agent_source_required AND r.repo_agent_source_commit IS NULL) OR 'repo_agent_source_v1' = ANY(w.protocol_capabilities))
         AND (r.agent_source_requested IS NULL OR 'agent_source_request_v1' = ANY(w.protocol_capabilities))
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'prompt' AND r.ci_config_guard AND EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = r.id AND af.direction = 'input' AND af.state = 'attached')) OR 'ci_artifacts_v1' = ANY(w.protocol_capabilities))
                  AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)))
+                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)))
                  AND (r.completion_contract_version IS NULL
                       OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
+  -- PRD #4320 module 5: the provider claim clause, mirrored (see ClaimRun).
+  AND (r.model_provider_key_mode IS NULL
+           OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
                  AND (
                      NOT (
                          r.harness = 'codex'
                          AND r.kind NOT IN ('judge', 'chat')
                          AND r.review_target_run_id IS NULL
-                         AND COALESCE(
+                         AND (COALESCE(
                              NOT ((CASE WHEN r.kind = 'cross_check' THEN COALESCE((SELECT pin.model FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness), (SELECT u.default_codex_model FROM users u WHERE u.id = r.user_id),
                                  (SELECT template.codex_model FROM checker_template_pins template WHERE template.user_id = r.user_id)) WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
                                         ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
                                   = ANY(@codex_curated_models::text[])),
                              false)
+                  OR (r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                      AND r.egress_profile_id IS NULL
+                      AND NOT COALESCE(r.model = ANY(@codex_curated_models::text[]), false)
+                      AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id
+                          AND pu.planning_codex_model IS NOT NULL
+                          AND NOT (pu.planning_codex_model = ANY(@codex_curated_models::text[])))))
                      )
                      OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
+                 )
+                 -- PRD #3252: the NON-BYPASSABLE planning-phase clause, mirrored at every claim site: a
+                 -- lead-lane run whose owner has a planning value set is claimable only by a worker reporting
+                 -- its harness phase-models capability. The kind list is pinned to leadcfg.LeadLane by a test; no trim here (the
+                 -- PUT stores trimmed values or NULL), so this is a superset of the Go check.
+                 AND (
+                     NOT (
+                           r.harness IN ('claude', 'codex')
+                           AND r.kind IN ('issue', 'ci_fix', 'self_improve', 'prompt', 'mr_rework', 'task')
+                           AND r.review_target_run_id IS NULL
+                           AND r.egress_profile_id IS NULL
+                           AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = r.user_id AND (CASE r.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END))
+                     )
+                     OR CASE r.harness WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(w.protocol_capabilities)
                  )
         AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
              OR 'cross_check_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_codex_lead_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_trial' OR 'eval_trial_v1' = ANY(w.protocol_capabilities))
+        AND (r.kind <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM semantic_planning sp WHERE sp.run_id = r.target_run_id) AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
              OR 'cross_check_semantic_plan_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc JOIN cross_check_owner_steering s ON s.cross_check_id = pc.id WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -12278,6 +13441,7 @@ WHERE r.status = 'queued'
         AND r.required_capabilities <@ fn_effective_worker_caps(w.capabilities, COALESCE(w.docker_enabled, false))
         AND (r.kind <> 'job' OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
                                  AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
+                                 AND (r.model_provider_key_mode IS NULL OR 'claude_provider_job_v1' = ANY(w.protocol_capabilities))
                                  AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))))
         AND (r.kind = 'cross_check' OR w.max_concurrent_runs IS NULL
              OR (SELECT count(*) FROM runs r2
@@ -12536,6 +13700,16 @@ WHERE id = @id AND user_id = @user_id
 -- either: the write is inert once the MR is no longer open, because ListMRReworkCandidates
 -- already excludes any run whose MR has left the opened state.
 UPDATE runs SET mr_rework_enabled = @mr_rework_enabled, updated_at = now()
+WHERE id = @id AND user_id = @user_id;
+
+-- name: SetRunCiAutofixEnabled :execrows
+-- Flip ONE run's CI-autofix override after the fact (issue #4617). Owner-scoped exactly
+-- like SetRunMrReworkEnabled: a foreign run returns 0 rows (the handler maps it to 404).
+-- @ci_autofix_enabled is a NULLABLE bool: NULL clears the override back to inherit the
+-- owner default, false/true set an explicit override. No status guard: the override
+-- matters after the run completes, while its MR pipeline can still fail. Preserve updated_at:
+-- touching it would restart queued-run claim affinity and spread timers.
+UPDATE runs SET ci_autofix_enabled = sqlc.narg('ci_autofix_enabled')
 WHERE id = @id AND user_id = @user_id;
 
 -- name: SetRunPriority :execrows
@@ -12891,6 +14065,17 @@ WHERE r.health = 'waiting_worker'
   -- genuine-wait flag after both holds end. A NULL health_reason must stay included,
   -- hence the COALESCE.
   AND NOT COALESCE(r.health_reason LIKE 'waiting until %', false)
+  -- PRD #4205 M6: a run whose recorded wake names a worker that is still waking, inside
+  -- @wake_timeout of the FIRST wake, is a transient wait for a worker coming back, not a capacity
+  -- gap. Past the timeout (or once the worker's wake failed) it counts again.
+  AND NOT EXISTS (
+      SELECT 1 FROM hibernation_wakes hw
+      JOIN workers hww ON hww.id = hw.worker_id
+      WHERE hw.run_id = r.id
+        AND hww.hibernation_state = 'waking'
+        AND hww.wake_error IS NULL
+        AND hw.first_woken_at > now() - @wake_timeout::interval
+  )
   AND NOT EXISTS (
       SELECT 1 FROM workers w
       WHERE w.user_id = r.user_id
@@ -12950,12 +14135,13 @@ SELECT * FROM cross_checks WHERE lead_run_id = @lead_run_id AND stage = 'plan' O
 
 -- name: CreatePlanCrossCheckChild :one
 -- Preserve the lead's frozen inference policy; declared requirements keep their repo-hint source.
+-- The five model_provider_* columns (PRD #4574 M2) are stamped from sqlc.narg parameters: all NULL is a vendor checker, all set is a provider-bound checker. createRunAtomic decides the lane under the shared secret-mutation lock (checkerLaneDecision) and verifyRunBinding asserts the inserted row equals the resolution, so an unstamped provider decision fails closed (errProviderBindingMismatch).
 INSERT INTO runs (id, user_id, repo_id, kind, target_run_id, harness, priority,
                   report_only, budget_wall_seconds, dispatched_at, auto_approve,
-                  issue_title, issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, worker_id)
+                  issue_title, issue_description, required_capabilities, hinted_capabilities, ignored_inferred_capabilities, trigger_source, worker_id, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
 SELECT @child_id, lead.user_id, lead.repo_id, 'cross_check', lead.id, @child_harness::text, 2,
        true, @budget_wall_seconds::int, now(), true, lead.issue_title, lead.issue_description,
-       COALESCE(repo.required_capabilities, '{}'), COALESCE(repo.required_capabilities, '{}'), lead.ignored_inferred_capabilities, 'cross_check', lead.worker_id
+       COALESCE(repo.required_capabilities, '{}'), COALESCE(repo.required_capabilities, '{}'), lead.ignored_inferred_capabilities, 'cross_check', lead.worker_id, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint
 FROM runs lead JOIN repos repo ON repo.id = lead.repo_id
 WHERE lead.id = @lead_run_id AND lead.user_id = @user_id
   AND lead.worker_id = @worker_id AND lead.claim_generation = @claim_generation
@@ -13061,7 +14247,7 @@ WITH expired AS (
     UPDATE runs child SET plan_cross_check_gate_reason = NULL,
     status = 'cancelled', status_since = now(), finished_at = now(), updated_at = now(),
         claim_released_at = now()
-    FROM expired e WHERE child.id = e.checker_run_id AND child.status NOT IN ('completed', 'failed', 'cancelled')
+    FROM expired e WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = child.id AND frt.state IN ('pending', 'claimed')) AND child.id = e.checker_run_id AND child.status NOT IN ('completed', 'failed', 'cancelled')
 ), banked AS (
     UPDATE runs lead SET budget_paused_seconds = lead.budget_paused_seconds +
         GREATEST(0, CEIL(EXTRACT(EPOCH FROM (e.decided_at - e.created_at)))::int)
@@ -13096,7 +14282,7 @@ WITH leads AS MATERIALIZED (
     UPDATE runs child SET plan_cross_check_gate_reason = NULL,
     status = 'cancelled', status_since = now(), finished_at = now(), updated_at = now(),
         claim_released_at = now()
-    FROM superseded cc WHERE child.id = cc.checker_run_id
+    FROM superseded cc WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = child.id AND frt.state IN ('pending', 'claimed')) AND child.id = cc.checker_run_id
       AND child.status NOT IN ('completed', 'failed', 'cancelled')
     RETURNING child.id
 ), banked AS (
@@ -13142,13 +14328,32 @@ WHERE lead.id = @lead_run_id AND cc.stage = 'plan'
   AND child.status = 'queued';
 
 -- name: ResumeWorkerRecoveryEpisode :one
--- Explicit owner release of an exhaustion hold is the only episode-renewal writer.
+-- Explicit owner release of an exhaustion hold is an episode-renewal writer; the other is
+-- PrepareFreshResumeClaim (fresh_resume.sql), which applies this statement's paused credit and clears
+-- for a fresh resume claim (issue #4628, ADR-1197 amendment). The grant itself is unchanged.
 -- Keep the wall budget, custody and released incarnation; bank the hold only after execution started.
-WITH candidates AS MATERIALIZED (
-    SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = @id AND runs.user_id = @user_id
+WITH locked_source_workers AS MATERIALIZED (
+    -- Consume this lock before any run/parent lock, including a hold changing after the
+    -- handler's initial read. A source hold absent from this snapshot fails closed below.
+    SELECT w.* FROM workers w
+    WHERE w.id IN (SELECT r.worker_id FROM runs r WHERE r.id = @id AND r.user_id = @user_id
+        AND r.recovery_wait_detail = 'source_end_declined')
+    ORDER BY w.id
+    FOR UPDATE OF w
+), source_worker_lock_set AS MATERIALIZED (
+    SELECT count(*) AS locked_count FROM locked_source_workers
+), candidates AS MATERIALIZED (
+    SELECT runs.id, runs.kind FROM runs CROSS JOIN source_worker_lock_set
+    WHERE source_worker_lock_set.locked_count >= 0 AND runs.id = @id AND runs.user_id = @user_id
   AND runs.status = 'recovery_wait' AND runs.recovery_wait_cause IN ('worker_requeue_exhausted', 'retained_recovery_exhausted', 'retained_recovery_adoption_failed', 'retained_continuation_unwitnessed')
   AND NOT (runs.recovery_wait_cause = 'retained_recovery_adoption_failed' AND runs.recovery_wait_detail IS NOT DISTINCT FROM 'secret_remediation_active')
+  AND (runs.recovery_wait_cause IS DISTINCT FROM 'retained_recovery_adoption_failed'
+      OR runs.recovery_wait_detail IS DISTINCT FROM 'source_end_declined' OR (
+      runs.claim_released_at IS NOT NULL AND runs.released_worker_id = runs.worker_id
+      AND NULLIF(runs.released_worker_nonce, '') IS NOT NULL
+      AND EXISTS (SELECT 1 FROM locked_source_workers w WHERE w.id = runs.worker_id AND w.user_id = runs.user_id
+          AND NULLIF(w.snapshot_register_nonce, '') IS NOT NULL
+          AND w.snapshot_register_nonce <> runs.released_worker_nonce)))
   AND (runs.kind IN ('chat', 'judge') OR runs.interactive OR runs.started_at IS NULL
        OR (COALESCE(runs.budget_wall_seconds, @global_timeout_seconds::int) + runs.budget_extension_seconds + runs.budget_finalize_seconds)
           - (GREATEST(0, EXTRACT(EPOCH FROM (runs.status_since - runs.started_at))::int) - runs.budget_paused_seconds) > 0)
@@ -13212,6 +14417,13 @@ UPDATE runs SET
 WHERE runs.id = @id AND runs.user_id = @user_id
   AND runs.status = 'recovery_wait' AND runs.recovery_wait_cause IN ('worker_requeue_exhausted', 'retained_recovery_exhausted', 'retained_recovery_adoption_failed', 'retained_continuation_unwitnessed')
   AND NOT (runs.recovery_wait_cause = 'retained_recovery_adoption_failed' AND runs.recovery_wait_detail IS NOT DISTINCT FROM 'secret_remediation_active')
+  AND (runs.recovery_wait_cause IS DISTINCT FROM 'retained_recovery_adoption_failed'
+      OR runs.recovery_wait_detail IS DISTINCT FROM 'source_end_declined' OR (
+      runs.claim_released_at IS NOT NULL AND runs.released_worker_id = runs.worker_id
+      AND NULLIF(runs.released_worker_nonce, '') IS NOT NULL
+      AND EXISTS (SELECT 1 FROM locked_source_workers w WHERE w.id = runs.worker_id AND w.user_id = runs.user_id
+          AND NULLIF(w.snapshot_register_nonce, '') IS NOT NULL
+          AND w.snapshot_register_nonce <> runs.released_worker_nonce)))
   -- Honor the wall sweep's chat/judge/interactive exemptions; timed runs still need remaining budget.
   -- Extending does not itself release this hold; checker parent/deadline guards below still apply.
   AND (runs.kind IN ('chat', 'judge') OR runs.interactive OR runs.started_at IS NULL
@@ -13310,12 +14522,16 @@ UPDATE runs SET status='recovery_wait', status_since=now(), updated_at=now(),
  session_id=COALESCE(sqlc.narg('session_id')::text, session_id),
  checkpoint_contains_latest=sqlc.narg('checkpoint_contains_latest')::boolean,
  claim_released_at=now(),
+ released_worker_id=CASE WHEN sqlc.narg('recovery_detail')::text = 'source_end_declined' THEN worker_id ELSE released_worker_id END,
+ released_worker_nonce=CASE WHEN sqlc.narg('recovery_detail')::text = 'source_end_declined'
+     THEN (SELECT workers.snapshot_register_nonce FROM workers WHERE workers.id = runs.worker_id) ELSE released_worker_nonce END,
  health='ok', health_reason=NULL, health_since=NULL
-WHERE id = @id AND worker_id = @worker_id AND status='running'
+WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
+  AND runs.id = @id AND runs.worker_id = @worker_id AND (status='running' OR (status='claimed' AND sqlc.narg('recovery_detail')::text = 'source_end_declined'))
  AND claim_generation = @claim_generation::bigint AND @claim_generation::bigint > 0
  AND claim_released_at IS NULL AND COALESCE(stop_kind, '')=''
  AND kind IN ('issue','ci_fix','self_improve','prompt','task','mr_rework')
-RETURNING *;
+RETURNING runs.*;
 
 -- name: ResumeCodexIdleStall :one
 UPDATE runs SET
@@ -13327,3 +14543,132 @@ UPDATE runs SET
 WHERE id = @id AND user_id = @user_id AND status = 'recovery_wait'
   AND recovery_wait_cause = 'codex_idle_stall'
 RETURNING *;
+
+-- name: StampHeldCodexCredentialSwitch :execrows
+-- Pending-only: no credential_override or codex binding columns are written.
+UPDATE runs SET
+    credential_switch_requested_at = GREATEST(clock_timestamp(),
+        COALESCE(credential_switch_requested_at, '-infinity'::timestamptz) + interval '1 microsecond'),
+    credential_switch_generation = sqlc.narg('generation')::bigint
+WHERE id = @id AND user_id = @user_id AND worker_id = sqlc.narg('worker_id')::uuid
+  AND harness = 'codex' AND kind NOT IN ('job', 'cross_check')
+  AND status IN ('running', 'awaiting_approval', 'awaiting_input', 'awaiting_followup')
+  AND claim_generation = sqlc.narg('generation')::bigint AND claim_released_at IS NULL;
+
+-- name: SetPendingCodexSwitchTarget :execrows
+UPDATE runs SET codex_switch_target_secret_id = sqlc.narg('secret_id')::uuid,
+    codex_switch_target_generation = credential_switch_generation,
+    codex_switch_target_op_id = credential_switch_op_id,
+    codex_switch_target_auth_mode = @auth_mode::text,
+    codex_switch_target_material_revision = @material_revision::bigint,
+    codex_switch_target_account_key = sqlc.narg('account_key')::text,
+    codex_switch_target_account_revision = sqlc.narg('account_revision')::bigint
+WHERE id = @id AND user_id = @user_id AND credential_switch_requested_at IS NOT NULL
+  AND credential_switch_generation = sqlc.narg('generation')::bigint AND harness = 'codex';
+
+-- name: StampTerminalTargetStop :execrows
+-- Issue #4616 publication-context backstop: a server-owned stop stamp for an active
+-- ci_fix / mr_rework run whose target MR is terminal. It inserts NO cancel input; the
+-- run's own publication path reads stop_kind and ends the run as cancelled. stop_kind IS
+-- NULL preserves any operator or earlier verdict (stop, cancel, auto_stopped) untouched.
+-- The worker/generation fence and the unreleased-claim check bind it to the live claim.
+UPDATE runs SET stop_kind = 'cancelled', stop_reason = @stop_reason::text,
+    failure_reason = NULL, fail_origin = NULL, updated_at = now()
+WHERE id = @id
+  AND worker_id = @worker_id
+  AND claim_generation = @claim_generation
+  AND claim_released_at IS NULL
+  AND kind IN ('ci_fix', 'mr_rework')
+  AND status IN ('claimed', 'running')
+  AND stop_kind IS NULL;
+
+-- name: StampTerminalTargetCancelInput :one
+-- Issue #4616 live-worker early cancel: stamp stop_kind AND enqueue the kind='cancel'
+-- steering input in ONE statement (the CreateStopVerdictInput atomicity pattern), so the
+-- stamp and the input the live worker drains can never diverge. A guard miss stamps
+-- nothing and inserts nothing, which surfaces as pgx.ErrNoRows: the caller treats that as
+-- a no-op. Parked/queued statuses are excluded (no live poller to drain the input);
+-- stop_kind IS NULL means a second call is a no-op, so no duplicate input is written.
+-- The input body reuses @stop_reason (same value as the stamped reason).
+WITH stamped AS (
+    UPDATE runs SET stop_kind = 'cancelled', stop_reason = @stop_reason::text,
+        failure_reason = NULL, fail_origin = NULL, updated_at = now()
+    WHERE runs.id = @id
+      AND runs.worker_id = @worker_id
+      AND runs.claim_generation = @claim_generation
+      AND runs.claim_released_at IS NULL
+      AND runs.kind IN ('ci_fix', 'mr_rework')
+      AND runs.status NOT IN ('completed', 'failed', 'cancelled', 'queued', 'limit_wait',
+                              'pool_wait', 'recovery_wait', 'paused')
+      AND runs.stop_kind IS NULL
+    RETURNING runs.id
+)
+INSERT INTO run_user_inputs (run_id, kind, body)
+SELECT stamped.id, 'cancel', @stop_reason::text FROM stamped
+RETURNING *;
+
+-- name: CancelRunServerSideForTerminalTarget :execrows
+-- Issue #4616 fenced non-live cancel: server-side cancel of an active ci_fix / mr_rework
+-- run (no live poller) whose verified target MR is terminal. Same lock-ordered CTE shape
+-- and terminal-run cleanup as CancelRunServerSide, but server-owned (no user_id) and
+-- fenced on the observed status and claim_generation (equality admits 0 for a
+-- never-claimed queued run) plus the target MR iid, so a run that moved since it was
+-- listed is left alone. stop_kind IS NULL: an existing stop_kind (operator cancel
+-- included) is never overwritten. failure_reason / fail_origin are cleared: a cancel is
+-- not a failure.
+WITH candidates AS MATERIALIZED (
+    SELECT runs.id, runs.kind FROM runs
+    WHERE runs.id = @id
+      AND runs.status = @observed_status::text
+      AND runs.claim_generation = @observed_generation
+      AND runs.stop_kind IS NULL
+      AND runs.kind IN ('ci_fix', 'mr_rework')
+      AND ((runs.kind = 'ci_fix' AND runs.ci_fix_mr_iid = @mr_iid::bigint)
+           OR (runs.kind = 'mr_rework' AND runs.mr_iid = @mr_iid::bigint))
+      AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+), parent_mapping AS MATERIALIZED (
+    SELECT candidates.id AS run_id, parent.id AS parent_id
+    FROM candidates
+    LEFT JOIN cross_checks cc ON candidates.kind = 'cross_check'
+        AND cc.checker_run_id = candidates.id
+    LEFT JOIN runs parent ON parent.id = CASE WHEN candidates.kind = 'cross_check'
+        THEN cc.lead_run_id ELSE candidates.id END
+        AND parent.kind <> 'cross_check'
+), locked_parents AS MATERIALIZED (
+    SELECT lead.* FROM runs lead
+    WHERE lead.id IN (SELECT parent_id FROM parent_mapping)
+      AND lead.kind <> 'cross_check'
+    ORDER BY lead.id
+    FOR UPDATE OF lead
+), parent_lock_set AS MATERIALIZED (
+    -- Consume every selected parent lock before taking a checker lock.
+    SELECT array_agg(id) AS ids FROM locked_parents
+), eligible_candidates AS MATERIALIZED (
+    SELECT DISTINCT mapping.run_id
+    FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
+    WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
+)
+UPDATE runs SET plan_cross_check_gate_reason = NULL,
+    status = 'cancelled', status_since = now(), stop_kind = 'cancelled', move_pending_since = CASE WHEN runs.issue_iid IS NOT NULL THEN now() END, finished_at = now(),
+    stop_reason = @stop_reason::text,
+    failure_reason = NULL, fail_origin = NULL,
+    -- PRD #265 D4: "in progress" is meaningless on a terminal run; clear the snapshot.
+    milestones_in_progress = NULL,
+    milestones_agents = NULL,
+    -- PRD #1190 M1: a terminal run carries no pending pause (root-cause clear; see SetRunCompleted).
+    pause_requested_at = NULL, pause_mode = NULL, pause_after_count = NULL,
+    credential_switch_requested_at = NULL, credential_switch_generation = NULL, -- PRD #1247 D11 fix round: a terminal run settles a pending held switch (PRD #1190 pause-clear pattern) so the DTO never sticks at credential_switch:"requested" and PendingCredentialSwitchSignal (status-agnostic) can never signal a dead run
+    -- Exit contract (PRD #47 Decision 3): a terminal run carries no health flag.
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    -- #3607 M2a: a terminal run carries no required-recovery identity.
+    policy_required_head = NULL, policy_recovery_verified_generation = NULL, policy_recovery_verified_head = NULL,
+    updated_at = now()
+WHERE runs.id = @id
+  AND runs.status = @observed_status::text
+  AND runs.claim_generation = @observed_generation
+  AND runs.stop_kind IS NULL
+  AND runs.kind IN ('ci_fix', 'mr_rework')
+  AND ((runs.kind = 'ci_fix' AND runs.ci_fix_mr_iid = @mr_iid::bigint)
+       OR (runs.kind = 'mr_rework' AND runs.mr_iid = @mr_iid::bigint))
+  AND runs.status NOT IN ('completed', 'failed', 'cancelled')
+  AND runs.id IN (SELECT run_id FROM eligible_candidates);

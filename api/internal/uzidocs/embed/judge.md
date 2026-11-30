@@ -17,7 +17,11 @@ on Claude uses **your own Anthropic token** — your default one, a token you
 name for the judge lane specifically, or auto-selected from your token pool —
 and a judge that runs on Codex uses **your usable Codex credential at the
 time the judge is queued**, freshly resolved and frozen onto the judge run —
-not necessarily the same credential the reviewed run itself used. If you have
+not necessarily the same credential the reviewed run itself used. If your
+Claude source is a [model provider](./providers.md), a judge that runs on
+Claude runs on that provider instead, unless you pinned a specific Anthropic
+token for the judge (see [A judge on a model provider](#a-judge-on-a-model-provider)).
+If you have
 no usable credential for the judge's harness when the judge would be queued,
 the judge is skipped for that run, with no fallback to the other harness. The
 run page shows the skip with its reason (see [A skipped judge](#a-skipped-judge)).
@@ -28,8 +32,9 @@ Your admin enables the feature globally under **Admin → Instance →
 Run judge**. Once that's on, open **Settings → Run defaults → Run judge** and check
 **Judge my finished runs**. Admins can also force-enable or force-disable the
 judge for any individual user from **Admin → Users**. See
-[Admin settings](./admin-settings.md#run-judge) for the full set of
-instance-wide judge controls.
+[Admin settings](./admin-settings.md#run-judge) for the instance-wide judge
+controls, and [Instance model defaults](./admin-settings.md#instance-model-defaults)
+for the instance judge models.
 
 Opting in also means your instance admin can see your recommendations: they
 get an attribution-hidden aggregate across every user's — your name, your
@@ -71,7 +76,7 @@ toggle; see the sections below.
 
 ## Judge runs on
 
-**Settings → Run defaults → Run judge → Judge runs on** chooses the harness
+**Settings → Models → Helper runs → Judge runs on** chooses the harness
 the judge runs on, for both the automatic judge and the **Run judge** button:
 
 - **Same as the run** (the default): the judge runs on the harness of the run
@@ -96,6 +101,12 @@ judge runs on. The card dims the other harness's model field with a "Not used:
 the judge runs on X" note, and the token picker is dimmed when the judge runs
 on Codex. The [effective settings](./configuration.md#effective-settings)
 view reports the choice as `judge_harness`.
+
+From the CLI, `uzi settings set judge-runs-on same-as-run|claude|codex` writes
+this choice and `uzi settings reset judge-runs-on` returns it to **Same as the
+run**. It only redirects where an already enabled judge runs; turning the judge
+on stays a web action. See [Changing model and effort
+settings](./cli.md#changing-model-and-effort-settings).
 
 ## Which token the judge spends
 
@@ -139,6 +150,101 @@ token to be pooled, but the judge lane never holds a retrospective — with an
 empty pool it spends your default token instead, so finished runs never pile
 up waiting on a judge that can't run.
 
+## A judge on a model provider
+
+When your **Claude source** is a [model provider](./providers.md#use-a-provider-as-your-claude-source)
+(your own, or an [admin-shared definition](./providers.md#admin-shared-providers) with your own enabled
+key), a judge that runs on Claude runs on that provider, with your provider key and no Anthropic token. The
+decision is made when the judge is created and frozen onto it: later edits to your source, the provider's
+model map or the judge settings never rebind a judge that already exists, and it never falls back to an
+Anthropic token.
+
+- **The pinned-token exception.** If **Token the judge spends** is pinned to a specific token, the judge is a
+  vendor judge and spends that token even when a provider is your Claude source. A judge set to your
+  default token, or to auto-select, follows your provider; if you have no provider source it behaves as
+  described above. A judge pinned to a token sends the provider run's trace to Anthropic (see
+  [Where the judged trace goes](#where-the-judged-trace-goes)).
+- **The model must be mapped.** The judge runs on the model it resolves to
+  ([Which model it runs on](#which-model-it-runs-on)), and the built-in default is `opus`. A provider whose
+  model map has no `opus` entry (a map with only the required `haiku`, for example) cannot serve a
+  default-model judge: set a judge model the map does include, or add `opus` to the map.
+- **No wait on rate limits.** A gateway 429 or overloaded answer ends the judge as failed with the fixed reason
+  "Provider gateway rate limit reached; a provider judge does not wait on rate limits". The Claude CLI may
+  retry the request itself before it reports the limit; once it does, uzi never parks, requeues or automatically re-runs
+  the judge, never falls back to a vendor credential, and records no vendor reset time or cooldown for it.
+- **A revoked provider fails the judge.** If the provider's key or revision was revoked or went stale before the
+  judge was delivered, or the judge model was changed to one the frozen map does not map while the judge was
+  queued, the judge ends failed with a typed reason (`fail_origin` `credential_unavailable`). It is never
+  paused for you to resume.
+- **Cost is unknown.** Usage shows as unknown, as for any [provider run](./providers.md#usage-and-cost).
+- **The provider key is redacted** from the judge's output, review, usage and failure text.
+- **Codex.** A Codex judge for an owner who has only a Claude source runs on its usual Codex credential
+  and ignores the Claude source. Neither harness ever falls back to the other. A Codex judge for an owner
+  whose **Codex source** is a model provider (their own, or an admin-shared Codex definition with their own
+  key) runs on that provider the same way, see [A Codex judge on a model provider](#a-codex-judge-on-a-model-provider).
+
+When the judge cannot be created on your provider, the automatic judge is [skipped](#a-skipped-judge) and
+**Run judge** is refused, with the same reasons (see [A skipped judge](#a-skipped-judge)); nothing falls
+back to an Anthropic token.
+
+### A Codex judge on a model provider
+
+A Codex judge for an owner whose **Codex source** is a model provider runs on that provider, with your
+provider key and no vendor Codex credential. The provider and its revision are frozen onto the judge when it
+is created; a later change to your source affects new judges only. If your source changes between the
+decision and the freeze (both inside creation), nothing is created: a source that was cleared or became
+unusable fails with `provider_source_unusable`, and a source switched to another usable provider fails
+with `judge_policy_changed` (retry-safe). It never falls back to a vendor Codex credential.
+
+- **No pin keeps it a vendor judge.** Unlike Claude, there is no judge pin that keeps a Codex judge on the
+  vendor: a selected Codex source always wins. The Anthropic token pin does not apply to the Codex lane. An
+  owner with no Codex source keeps the vendor Codex judge.
+- **The model resolves through the provider's map.** The judge model is resolved as for any Codex judge
+  ([Which model it runs on](#which-model-it-runs-on)); the worker then looks it up in the provider's model
+  map: an exact key, else the map's required `default` slot. So a map with only `default` serves any
+  curated Codex judge model. A Codex map without `default`, or one that is otherwise invalid, is an unusable
+  source: the automatic judge is skipped as `provider_source_unusable` and **Run judge** is refused with a
+  409 of the same type. It is never `provider_model_unmapped`, and never a vendor fallback.
+- **Gateway limits fail the judge.** A gateway 429 or overloaded (529) answer ends the judge as failed with
+  `rate_limit_type` `provider_gateway_limit`, no review and no vendor cooldown. It never parks.
+- **A revoked binding fails the judge.** If the key was revoked, rotated or disabled by the time the judge is
+  claimed, it ends failed with `credential_unavailable`, never parked.
+- **Other failures.** A timeout, an abort, a failure while the advice harness shuts down its session
+  (closing the app-server transport or its auth admission), or an error the worker cannot classify fails
+  the judge with no review. A failed disposal of the judge's temporary home is only logged and does not
+  change the outcome. Any other classified model error (a bad request, an unauthorized answer, a
+  server error that carries a status) produces the deterministic fallback review, scrubbed of the key,
+  as do a prompt that cannot be built (the model is never called) and model output that cannot be parsed.
+- **The provider key is redacted** in its raw, escaped and invisible-separated forms from the review, model
+  name, usage, failure reasons, logs and the terminal journal. A worker may later re-send an already
+  journaled terminal log through its own logger; that body is key-free.
+- **Capability and rollout.** The judge needs a worker advertising `codex_provider_judge_v1` (advertised
+  by workers that run the Codex harness). Without one, the judge stays queued and health shows "no worker that
+  supports Codex provider judges (codex_provider_judge_v1) is online". The shipped chart runs the API as a
+  single replica with a `Recreate` rollout, so during an upgrade a Codex provider judge waits for an upgraded,
+  capable worker rather than failing. Only a deployment that runs old and new API replicas side by side (outside
+  the shipped topology) can have a new replica create a Codex provider judge that an old replica selects and
+  refuses terminally (`credential_unavailable`, no review, no automatic retry); a manual **Run judge** after
+  that rollout succeeds.
+- **Trace destination.** The judged trace goes to your Codex gateway and any redirect it issues, including
+  the trace of a run that itself used a vendor credential, under the risk accepted for custom providers
+  ([Where the judged trace goes](#where-the-judged-trace-goes)).
+
+### Where the judged trace goes
+
+A judge reads the reviewed run's trace, so the trace reaches whichever evaluator the judge is bound to:
+
+- **A provider judge sends the trace to your gateway**, including the trace of a run that itself used an
+  Anthropic token (the judge follows your Claude source by default or auto-select).
+- **A Codex provider judge sends the trace to your Codex gateway**, including the trace of a run that used
+  a vendor credential, and to any redirect the gateway issues.
+- **A pinned vendor judge sends a provider run's trace to Anthropic.**
+- **Redirects.** The Claude CLI follows gateway redirects (see the
+  [providers redirect warning](./providers.md)), so judged trace bodies can reach a redirect
+  destination under either auth style. Your key can reach other paths on the same host, and other hosts too
+  with `x_api_key` auth. Bearer is recommended. The operator allowlist is the only control on where provider
+  traffic starts.
+
 ## Which model it runs on
 
 The judge has **two model settings, one per harness**: the Claude lane
@@ -148,11 +254,20 @@ judge itself runs on** ([Judge runs on](#judge-runs-on)), resolving in this orde
 
 1. your own value for that lane,
 2. the instance value for that lane,
-3. the built-in default: **`opus`** for Claude, **`gpt-6.1-sol`** for Codex.
+3. the built-in default: **`opus`** for Claude, **`gpt-6.2-sol`** for Codex.
 
 A value that is not valid for the run's harness is skipped (one
 `harness_model_fallback` note on the run) and resolution falls through to the
 next step. Your Codex worker-model default does **not** reach a Codex judge.
+
+**On a model provider, the resolved Claude model must be in the provider's model
+map.** The result of the order above (your value, the instance value, else
+`opus`) is checked against the frozen map when the judge is created and again
+when it is claimed. An unmapped model skips the automatic judge
+(`provider_model_unmapped`) and refuses **Run judge** with a 409 of that reason; a
+model setting changed to an unmapped one while the judge is queued fails it at
+claim. uzi never swaps in another model. See
+[A judge on a model provider](#a-judge-on-a-model-provider).
 
 **Codex judge models are curated.** `codex_judge_model` accepts only
 the curated Codex models (the ones the Codex worker model picker offers);
@@ -174,26 +289,34 @@ The Claude built-in is **opus** — the strongest model, since the judge's
 recommendations feed the [self-improvement job](./scheduling.md#default-jobs)
 and a shallow retrospective produces shallow self-improvement work. Your
 admin can pin a cheaper instance-wide Claude default (`haiku` or `sonnet`)
-from **Admin → Instance → Run judge**; your own value only changes your runs,
+from **Admin → Instance → Instance model defaults**; your own value only changes your runs,
 while the admin's is the fallback for everyone who hasn't set one.
 
 Where to set each lane:
 
-- **Your Claude judge model:** **Settings → Run defaults → Run judge → Claude
-  judge model**; leave it on its **Default** option to use the instance value.
-  The field is hidden only when you can run Codex but not Claude.
-- **Your Codex judge model:** **Settings → Run defaults → Run judge → Codex
-  judge model**, shown only if you can run Codex. **Save judge models** saves
-  the lanes you changed. Under each field, **In effect: <model> · <source>** names what a
-  judge run would resolve to and where that came from.
-- **Instance Claude and Codex judge models:** **Admin → Instance → Run judge**
-  (the same two fields; their Default option reads **Default · <model>
+- **Your Claude judge model:** **Settings → Models → Helper runs → Judge
+  model**, the Claude column; leave it on its **Default** option to use the
+  instance value.
+- **Your Codex judge model:** the same row's Codex column. It is always shown;
+  without a usable Codex credential it notes that you can still save the choice.
+  A judge model for a harness the judge never runs on (because of
+  **Judge runs on**) is dimmed with a **Not used** reason. The page's one
+  **Save changes** bar saves every lane you changed along with the rest of the page.
+  Each field's Default option, or a line under it where the option does not
+  say so, shows the saved effective value: what a judge run would resolve to
+  and where that came from (**Unavailable** if the server could not read it).
+- **Instance Claude and Codex judge models:** **Admin → Instance → Instance
+  model defaults** (the Judge model row, with the same two fields; their Default option reads **Default · <model>
   (built-in)**). The Claude field shows a **Not a Claude model** warning when
   its stored value is a Codex id.
 
 `uzi settings get` prints a **Model settings** table showing, per lane, what
 is stored, the default, what a judge run would resolve to, and where that came
-from; see [CLI](./cli.md#plan-cross-check-settings).
+from; see [CLI](./cli.md#plan-cross-check-settings). To change a lane from the
+CLI, use `uzi settings set judge-model --harness claude|codex <model-id>` and
+`uzi settings reset judge-model --harness claude|codex` (the value goes to the
+server's validation; a reset inherits the instance value again). See [Changing
+model and effort settings](./cli.md#changing-model-and-effort-settings).
 
 **Migration.** A curated Codex id previously stored in `judge_model` (yours or
 the instance's) is copied into the Codex lane; the Claude key is left unchanged
@@ -407,7 +530,17 @@ active — populated alongside a non-null `review` in that re-judge case.
 A third sibling, `skip`, is `{"harness": "claude"|"codex", "reason": …, "at": …}`
 or `null`. It is non-null only when the run has no review and no pending judge,
 so it never appears next to either of them; `reason` is one of
-`no_usable_credential`, `credential_disabled` or `codex_pool_unavailable`. Without
+`no_usable_credential`, `credential_disabled`, `codex_pool_unavailable`,
+`provider_lane_unsupported`, `provider_source_unusable` or
+`provider_model_unmapped`. `provider_lane_unsupported` is no longer recorded for a judge;
+rows with that reason are historical: a `"harness": "claude"` row predates a
+Claude source binding a judge, and a `"harness": "codex"` row predates a Codex
+source binding one. Both are shown in the past tense (for Codex, "the selected
+Codex source is a model provider, which the Codex judge did not support at the
+time"); **Run judge** on such a row now creates the judge. `provider_source_unusable` means your Claude or Codex source could not serve
+the judge (retired, off the operator allowlist, or without your enabled
+key), and `provider_model_unmapped` means the provider's model map does not map the
+judge's model. Without
 `--json`, a skipped run prints a line such as `run <id>: Judge skipped
 2026-11-12: Codex had no usable credential.` in place of "not judged".
 
@@ -461,8 +594,9 @@ stays live and reads **Run judge** (or **Re-run judge**).
 When the automatic judge is skipped because the judge's harness has no usable
 credential, the run page says so instead of showing an empty panel: it names
 the reason (no usable credential for the harness, the credential is disabled,
-or no pooled Codex account was available), links to **Run defaults**, where
-[Judge runs on](#judge-runs-on) and the Claude judge token are chosen (Codex
+no pooled Codex account was available, your Claude or Codex source could not serve the judge, or the
+provider did not map the judge's model), links to **Models**, where
+[Judge runs on](#judge-runs-on) is chosen (the Claude judge token is chosen in Run defaults; Codex
 accounts are linked and pooled in Settings), and offers **Run judge**. The skip is recorded only after every other check has passed, so
 a run the judge would never review (see [Which runs are judged](#which-runs-are-judged))
 shows nothing.
@@ -473,6 +607,9 @@ It shows only while the run has no review and no judge in flight. Clicking
 **Run judge** while the credential is still missing is refused with a message
 naming what is missing (an Anthropic token, a usable credential for the judge's
 harness, or a pooled Codex account), shown inline in the panel, and the skip stays.
+A provider refusal is a typed 409 instead: `provider_source_unusable` or
+`provider_model_unmapped`. A third, `judge_policy_changed`, means your judge settings changed while the judge was
+being created; nothing was created and nothing fell back to an Anthropic token, so try again.
 
 ## Filing an issue from a recommendation
 

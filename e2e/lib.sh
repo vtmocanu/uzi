@@ -453,6 +453,8 @@ enable_restore_fixture_repo() {
   # Record ownership before the enable RPC: an unknown response must still be restored on exit.
   RESTORE_FIXTURE_REPOS+=("$id")
   apiput "/api/repos/$id" '{"enabled":true}' | jq -e '.repo.enabled==true' >/dev/null || return 1
+  # The enable returns before the first import; the callers create an issue next, which an in-flight import would evict.
+  wait_initial_import "$id" || return 1
   # shellcheck disable=SC2034  # result consumed by the phase caller after this function returns
   RESTORE_FIXTURE_REPO_ID="$id"
   pass "independent restore fixture: group/$name (repo $id), isolated bare"
@@ -478,7 +480,8 @@ _docker_wire_service_running() {
 }
 # #4165 sidecar startup diagnostics. _docker_wire_diag_limiter names the timeout command that bounds every
 # diagnostic Docker read (the storage_diagnostic_snapshot convention); empty when neither is installed, and
-# then no Docker read is issued at all (never an unbounded daemon query).
+# then no Docker read is issued at all (never an unbounded daemon query). resolve_fixture_source_hold's
+# receipt-timeout agent log tail (#4606) uses it too.
 _docker_wire_diag_limiter() { command -v timeout || command -v gtimeout || true; }
 _dw_diag_missing() {
   echo "MISSING-EVIDENCE: docker wiring diagnostics: $1" >&2
@@ -731,7 +734,8 @@ restore_check_p_shape() {
 # restore_assert_canonical_refusal RUN GEN [TIMEOUT] — a canonical-shaped predecessor killed and re-claimed at
 # generation GEN is refused, not restored: exactly one successor claim, no `independent restore seeded`, the
 # frozen refusal line (unsupported canonical) and the held-or-unconfirmed line in the agent log, the
-# frozen feed text, and the run at recovery_wait / retained_recovery_adoption_failed with no retry stamp.
+# frozen feed text, and recovery_wait / retained_recovery_adoption_failed with no detail or retry stamp.
+# A source_end_declined hold must not satisfy this unsupported-predecessor control.
 restore_assert_canonical_refusal() {
   local run="$1" gen="$2" timeout="${3:-90}" deadline=$((SECONDS + ${3:-90}))
   local log_file="$RUNROOT/.restore-3644-canonical.log" counts claims seeded refused held unconfirmed missing row feed
@@ -755,8 +759,8 @@ restore_assert_canonical_refusal() {
     [ $((${held:-0} + ${unconfirmed:-0})) -ge 1 ] || missing="$missing held-log"
     feed="$(apiget "/api/runs/$run/messages" | jq -r --arg s 'this release does not support this predecessor' '[.messages[] | tojson | contains($s)] | any')" || feed=unreadable
     [ "$feed" = true ] || missing="$missing feed-text"
-    row="$(db_psql "SELECT status||'|'||COALESCE(recovery_wait_cause,'')||'|'||COALESCE(recovery_retry_not_before::text,'')||'|'||claim_generation FROM runs WHERE id = '$run'")" || row=unreadable
-    [ "$row" = "recovery_wait|retained_recovery_adoption_failed||$gen" ] || missing="$missing run-state([$row])"
+    row="$(db_psql "SELECT status||'|'||COALESCE(recovery_wait_cause,'')||'|'||COALESCE(recovery_wait_detail,'')||'|'||COALESCE(recovery_retry_not_before::text,'')||'|'||claim_generation FROM runs WHERE id = '$run'")" || row=unreadable
+    [ "$row" = "recovery_wait|retained_recovery_adoption_failed|||$gen" ] || missing="$missing run-state([$row])"
     if [ -z "$missing" ]; then
       pass "run $run: canonical predecessor refused at generation $gen (one successor claim, refusal $refused, held $held, unconfirmed $unconfirmed, feed text, recovery_wait/retained_recovery_adoption_failed, no retry stamp)"
       return 0
@@ -967,7 +971,7 @@ cleanup() {
   # A red run KEEPS its scratch dir so the per-phase artifacts/ the driver captured
   # survive for post-mortem (and #967's upload). "Red" = a non-zero exit $code OR the
   # driver's `$RUNROOT/.keep-rundir` sentinel, which the driver `touch`es on ANY
-  # FAIL/LEAK — so a non-strict LEAK, which exits 0, still keeps the dir per D5. The
+  # FAIL (a failed end-of-phase boundary is a FAIL), per D5. The
   # existing KEEP (KEEP_RUNDIR) path keeps it unconditionally and is handled first.
   if [ -n "$KEEP" ]; then
     exit $code
@@ -1046,6 +1050,22 @@ login() {
     -d "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASS\"}" >/dev/null
 }
 apiget()  { retry_read curl -fsS -b "$JAR" "$BASE$1"; }
+# apiget_before DEADLINE PATH: apiget bounded by an absolute $SECONDS deadline. Each
+# attempt (at most 3, like retry_read) gets curl --max-time of the time remaining, and
+# none starts once the deadline has passed, so a blocked read cannot outlive its caller.
+apiget_before() {
+  local deadline="$1" path="$2" n=1 rem rc
+  [[ "$deadline" =~ ^[0-9]+$ ]] || return 2
+  while :; do
+    rem=$((deadline - SECONDS))
+    [ "$rem" -gt 0 ] || return 28
+    curl -fsS --max-time "$rem" -b "$JAR" "$BASE$path" && return 0
+    rc=$?
+    [ "$n" -ge 3 ] && return "$rc"
+    n=$((n + 1))
+    sleep 0.5
+  done
+}
 apipost() { curl -fsS -b "$JAR" -X POST "$BASE$1" -H 'Content-Type: application/json' \
   -H "X-CSRF-Token: $(csrf)" -d "$2"; }
 apiput()  { curl -fsS -b "$JAR" -X PUT "$BASE$1" -H 'Content-Type: application/json' \
@@ -1092,15 +1112,32 @@ db_psql() {
 }
 # db_psql_rows SQL — like db_psql but PRESERVES row boundaries (one row per line).
 # db_psql collapses newlines (tr -d '\r\n') for scalar reads; use THIS for any
-# query whose result is enumerated row-by-row (the quarantine id sweep, the
+# query whose result is enumerated row-by-row (the driver boundary's samples, the
 # multi-row artifact dumps) so 2+ rows don't fuse into one garbage token. It strips
 # only `\r`, keeping `\n` row separators, and drops any DML command-completion tag LINE
-# (see db_psql) so a stray `INSERT 0 1` can never masquerade as an enumerated row. PGPW
-# is the memoized module var db_psql uses.
-db_psql_rows() {
-  [ -n "$PGPW" ] || PGPW="$(grep '^POSTGRES_PASSWORD=' "$ENVFILE" | cut -d= -f2-)"
-  "${COMPOSE[@]}" exec -T -e PGPASSWORD="$PGPW" db psql -U uzi -d uzi -tAc "$1" | _psql_strip_tags
-}
+# (see db_psql) so a stray `INSERT 0 1` can never masquerade as an enumerated row. The
+# password comes from PGPW when set, else is read from ENVFILE on every call (this function
+# never writes PGPW: its body is a subshell).
+#
+# Optional SECS (a positive integer, else return 1) bounds the whole read: the compose exec runs
+# under `timeout --signal=KILL SECS` (or `gtimeout`); with neither installed it prints
+# 'db_psql_rows: no timeout limiter' to stderr and returns non-zero rather than run unbounded.
+# The body is a ( ... ) subshell with its own `set -o pipefail`, so a psql/compose failure or a
+# limiter kill is the function's exit status instead of being masked by the strip filter, and the
+# option never leaks into the caller. (PGPW is therefore re-read per call; the grep is cheap.)
+db_psql_rows() (
+  set -o pipefail
+  local pw="$PGPW" secs="${2:-}" lim=()
+  [ -n "$pw" ] || pw="$(grep '^POSTGRES_PASSWORD=' "$ENVFILE" | cut -d= -f2-)"
+  if [ -n "$secs" ]; then
+    case "$secs" in *[!0-9]*) return 1 ;; esac
+    [ "$((10#$secs))" -gt 0 ] || return 1
+    if command -v timeout >/dev/null 2>&1; then lim=(timeout --signal=KILL "$secs")
+    elif command -v gtimeout >/dev/null 2>&1; then lim=(gtimeout --signal=KILL "$secs")
+    else echo 'db_psql_rows: no timeout limiter' >&2; return 1; fi
+  fi
+  ${lim[@]+"${lim[@]}"} "${COMPOSE[@]}" exec -T -e PGPASSWORD="$pw" db psql -U uzi -d uzi -tAc "$1" | _psql_strip_tags
+)
 # create_run REPO_ID ISSUE_IID — POST a run, tolerating ONLY the transient
 # `404 "issue not found on this repo's board"`. That 404 is a create-then-immediately-use
 # race against the fast (2s) poller the PRD #24 MR-close phase leaves running: a board
@@ -1147,6 +1184,21 @@ apiput_code() { curl -sS -o /dev/null -w '%{http_code}' -b "$JAR" -X PUT "$BASE$
 # asserting a 422 (the uzi run-eligibility gate refusing a non-uzi issue).
 apipost_code() { curl -sS -o /dev/null -w '%{http_code}' -b "$JAR" -X POST "$BASE$1" \
   -H 'Content-Type: application/json' -H "X-CSRF-Token: $(csrf)" -d "$2"; }
+# boundary_cancel PATH SECS EVIDENCE_PREFIX — the end-of-phase boundary's one-shot run cancel
+# (e2e/driver.sh). Bounded by curl --max-time SECS, and every outcome is kept as evidence files:
+# PREFIX.body (response), PREFIX.http (status), PREFIX.stderr, PREFIX.exit (curl's exit status).
+# Returns 0 iff curl exited 0 AND the status is 2xx; a timeout (curl 28), a transport failure and a
+# 4xx/5xx all return 1, and the caller reads PREFIX.exit/.http to tell them apart.
+boundary_cancel() {
+  local rc=0 code
+  curl -sS --max-time "$2" -o "$3.body" -w '%{http_code}' -b "$JAR" -X POST "$BASE$1" \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $(csrf)" \
+    -d '{"kind":"cancel","body":""}' > "$3.http" 2> "$3.stderr" || rc=$?
+  printf '%s\n' "$rc" > "$3.exit"
+  [ "$rc" -eq 0 ] || return 1
+  code="$(cat "$3.http")"
+  case "$code" in 2??) return 0 ;; *) return 1 ;; esac
+}
 
 # wait_http — poll /api/health until the stack answers. Instrumented (PRD #97 M9b)
 # even though it is defined ABOVE record_margin: bash resolves function names at call
@@ -1379,17 +1431,49 @@ remove_fixture_ephemeral_worker() {
 # FINAL; only capture-less holds use owner discard. Available archives are preserved.
 resolve_fixture_source_hold() {
   local run="$1" generation="$2" view hold id state before after reply
-  local timeout="${3:-120}" restored_at="${4:-}" start=$SECONDS snapshot
+  local timeout="${3:-120}" restored_at="${4:-}" start=$SECONDS snapshot attention
+  local rem rc last_snapshot=none diag_limiter diag_rc
+  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || fail "invalid fixture receipt timeout: $timeout"
+  # One deadline for the whole call: the capture wait and the archive receipt share it,
+  # and every read (run, holds, archive listings, receipt SQL) is bounded by what
+  # remains (apiget_before / db_psql_rows SECS), never reset.
+  local deadline=$((start + timeout))
   [[ "$run" =~ ^[0-9a-fA-F-]{36}$ && "$generation" =~ ^[1-9][0-9]*$ ]] \
     || fail "invalid fixture hold identity: run=$run generation=$generation"
-  apiget "/api/runs/$run" | jq -e --arg run "$run" '.run.id==$run and (.run.status|IN("completed","failed","cancelled"))' >/dev/null \
+  view="$(apiget_before "$deadline" "/api/runs/$run")" \
+    || fail "fixture hold run read failed or exceeded the ${timeout}s deadline: run=$run"
+  printf '%s' "$view" | jq -e --arg run "$run" '.run.id==$run and (.run.status|IN("completed","failed","cancelled"))' >/dev/null \
     || fail "fixture hold run is not terminal: $run"
-  view="$(apiget /api/recovery/holds)"
+  view="$(apiget_before "$deadline" /api/recovery/holds)" \
+    || fail "fixture hold read failed or exceeded the ${timeout}s deadline: run=$run generation=$generation"
   hold="$(printf '%s' "$view" | jq -c --arg run "$run" --argjson generation "$generation" \
     '[.holds[] | select(.run_id==$run and .generation==$generation)]')"
   [ "$(printf '%s' "$hold" | jq -r 'length')" = 1 ] || fail "fixture hold missing/ambiguous: run=$run generation=$generation $hold"
   id="$(printf '%s' "$hold" | jq -r '.[0].id')"
   [[ "$id" =~ ^[0-9a-fA-F-]{36}$ ]] || fail "invalid fixture hold id: $hold"
+  # A capture still being prepared/uploaded settles on its own; wait it out on the
+  # shared deadline, then branch on whatever it became (available, source_only, released).
+  while [ "$(printf '%s' "$hold" | jq -r '.[0].attention // ""')" = capturing ]; do
+    if [ $((SECONDS - start)) -ge "$timeout" ]; then
+      fail "fixture hold still capturing after ${timeout}s: run=$run generation=$generation hold=$id"
+    fi
+    sleep 1
+    # The pause itself may spend the budget: report the capture, not a refused read.
+    [ "$SECONDS" -lt "$deadline" ] \
+      || fail "fixture hold still capturing after ${timeout}s: run=$run generation=$generation hold=$id"
+    view="$(apiget_before "$deadline" /api/recovery/holds)" \
+      || fail "fixture hold read failed or exceeded the ${timeout}s deadline: run=$run generation=$generation hold=$id"
+    hold="$(printf '%s' "$view" | jq -c --arg run "$run" --argjson generation "$generation" \
+      '[.holds[] | select(.run_id==$run and .generation==$generation)]')"
+    [ "$(printf '%s' "$hold" | jq -r 'length')" = 1 ] || fail "fixture hold missing/ambiguous: run=$run generation=$generation $hold"
+    [ "$(printf '%s' "$hold" | jq -r '.[0].id')" = "$id" ] || fail "fixture hold identity changed: run=$run generation=$generation $hold"
+    # A transition first observed at or past the deadline is never acted on; a hold
+    # still capturing falls through to the loop's own timeout diagnostic.
+    attention="$(printf '%s' "$hold" | jq -r '.[0].attention // ""')"
+    if [ "$SECONDS" -ge "$deadline" ] && [ "$attention" != capturing ]; then
+      fail "fixture hold changed after the ${timeout}s deadline: run=$run generation=$generation hold=$id $hold"
+    fi
+  done
   state="$(printf '%s' "$hold" | jq -r '.[0].state')"
   case "$state" in
     released|discarded) pass "fixture hold already resolved: run=$run generation=$generation hold=$id"; return ;;
@@ -1397,48 +1481,74 @@ resolve_fixture_source_hold() {
     *) fail "unexpected fixture hold state: $hold" ;;
   esac
   if printf '%s' "$hold" | jq -e '.[0] | .has_available_capture==true and .capture_state=="available"' >/dev/null; then
-    before="$(apiget "/api/runs/$run/archives" | jq -ce '.archives|select(type=="array")|[.[]|select(.state=="available")|{id,checksum,byte_size}]')" \
+    before="$(apiget_before "$deadline" "/api/runs/$run/archives")" \
+      || fail "fixture archive listing failed or exceeded the ${timeout}s deadline: run=$run hold=$id"
+    before="$(printf '%s' "$before" | jq -ce '.archives|select(type=="array")|[.[]|select(.state=="available")|{id,checksum,byte_size}]')" \
       || fail "fixture archive listing malformed: run=$run hold=$id"
-    [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || fail "invalid fixture receipt timeout: $timeout"
     while :; do
-      snapshot="$(db_psql "SELECT json_build_object('run_id',r.id,'run_status',r.status,
-        'holds',COALESCE((SELECT json_agg(json_build_object('id',h.id,'run_id',h.run_id,'generation',h.generation,
-          'state',h.state,'inventory_guarded',h.inventory_guarded,'created_at',h.created_at,'updated_at',h.updated_at,
-          'final_disposition',h.final_disposition,'release_evidence',h.release_evidence,
-          'final_capture_id',h.final_capture_id,'final_source_sha',h.final_source_sha,'final_coverage_digest',h.final_coverage_digest,
-          'archive_matches',EXISTS(SELECT 1 FROM recovery_captures c WHERE c.id=h.final_capture_id
-            AND c.hold_id=h.id AND c.run_id=h.run_id AND c.user_id=h.user_id AND c.original_worker_id=h.original_worker_id
-            AND c.manifest_bound AND c.state='available' AND c.expires_at>clock_timestamp()
-            AND c.source_sha=h.final_source_sha AND c.coverage_digest=h.final_coverage_digest),
-          'captures',COALESCE((SELECT json_agg(json_build_object('id',c.id,'state',c.state,'manifest_bound',c.manifest_bound,
-            'source_sha',c.source_sha,'coverage_digest',c.coverage_digest,'expires_at',c.expires_at))
-            FROM recovery_captures c WHERE c.hold_id=h.id),'[]'::json),
-          'worker',(SELECT json_build_object('id',w.id,'status',w.status,'last_heartbeat_at',w.last_heartbeat_at,
-            'updated_at',w.updated_at,'online_since',w.online_since)
-            FROM workers w WHERE w.id=h.original_worker_id))) FROM recovery_custody_holds h
-          WHERE h.run_id=r.id AND h.user_id=r.user_id AND h.generation=$generation),'[]'::json))::text
-        FROM runs r WHERE r.id='$run' AND r.user_id=(SELECT id FROM users WHERE email='$ADMIN_EMAIL')")"
-      printf '%s' "$snapshot" | jq -e --arg run "$run" --arg id "$id" --argjson gen "$generation" '
-        .run_id==$run and (.run_status|IN("completed","failed","cancelled")) and
-        (.holds|type=="array" and length==1) and (.holds[0] | .id==$id and .run_id==$run and .generation==$gen and .inventory_guarded==true)' >/dev/null \
-        || fail "fixture receipt changed identity or outcome: $snapshot"
-      if printf '%s' "$snapshot" | jq -e '.holds[0].state=="released"' >/dev/null; then
-        printf '%s' "$snapshot" | jq -e '.holds[0] | .final_disposition=="archive" and .release_evidence=="archive" and .archive_matches==true' >/dev/null \
-          || fail "fixture receipt lacks archive proof: $snapshot"
-        after="$(apiget "/api/runs/$run/archives")"
-        printf '%s' "$after" | jq -e --argjson before "$before" \
-          '[.archives[]|select(.state=="available")|{id,checksum,byte_size}] as $after | all($before[]; . as $archive | any($after[]; .==$archive))' >/dev/null \
-          || fail "fixture receipt changed an available archive: run=$run hold=$id"
-        pass "fixture archive custody receipt: run=$run generation=$generation hold=$id; archives preserved"
-        return
+      # The receipt SQL is bounded by what remains of the shared deadline (db_psql_rows
+      # SECS kills the compose exec); past the deadline no read starts at all.
+      rc=0; rem=$((deadline - SECONDS))
+      if [ "$rem" -gt 0 ]; then
+        snapshot="$(db_psql_rows "SELECT json_build_object('run_id',r.id,'run_status',r.status,
+          'holds',COALESCE((SELECT json_agg(json_build_object('id',h.id,'run_id',h.run_id,'generation',h.generation,
+            'state',h.state,'inventory_guarded',h.inventory_guarded,'created_at',h.created_at,'updated_at',h.updated_at,
+            'final_disposition',h.final_disposition,'release_evidence',h.release_evidence,
+            'final_capture_id',h.final_capture_id,'final_source_sha',h.final_source_sha,'final_coverage_digest',h.final_coverage_digest,
+            'archive_matches',EXISTS(SELECT 1 FROM recovery_captures c WHERE c.id=h.final_capture_id
+              AND c.hold_id=h.id AND c.run_id=h.run_id AND c.user_id=h.user_id AND c.original_worker_id=h.original_worker_id
+              AND c.manifest_bound AND c.state='available' AND c.expires_at>clock_timestamp()
+              AND c.source_sha=h.final_source_sha AND c.coverage_digest=h.final_coverage_digest),
+            'captures',COALESCE((SELECT json_agg(json_build_object('id',c.id,'state',c.state,'manifest_bound',c.manifest_bound,
+              'source_sha',c.source_sha,'coverage_digest',c.coverage_digest,'expires_at',c.expires_at))
+              FROM recovery_captures c WHERE c.hold_id=h.id),'[]'::json),
+            'worker',(SELECT json_build_object('id',w.id,'status',w.status,'last_heartbeat_at',w.last_heartbeat_at,
+              'updated_at',w.updated_at,'online_since',w.online_since)
+              FROM workers w WHERE w.id=h.original_worker_id))) FROM recovery_custody_holds h
+            WHERE h.run_id=r.id AND h.user_id=r.user_id AND h.generation=$generation),'[]'::json))::text
+          FROM runs r WHERE r.id='$run' AND r.user_id=(SELECT id FROM users WHERE email='$ADMIN_EMAIL')" "$rem")" || rc=$?
+      else
+        rc=28
       fi
-      printf '%s' "$snapshot" | jq -e '.holds[0] | .state=="open" and .final_disposition==null and .release_evidence==null
-        and (.captures|type=="array" and any(.[]; .state=="available"))' >/dev/null \
-        || fail "fixture receipt has unexpected disposition or capture state: $snapshot"
-      if [ $((SECONDS - start)) -ge "$timeout" ]; then
-        printf 'fixture receipt timeout evidence: restore_at=%s snapshot=%s\n' "${restored_at:-unknown}" "$snapshot"
+      if [ "$rc" = 0 ]; then
+        snapshot="${snapshot//$'\n'/}"
+        last_snapshot="$snapshot"
+        printf '%s' "$snapshot" | jq -e --arg run "$run" --arg id "$id" --argjson gen "$generation" '
+          .run_id==$run and (.run_status|IN("completed","failed","cancelled")) and
+          (.holds|type=="array" and length==1) and (.holds[0] | .id==$id and .run_id==$run and .generation==$gen and .inventory_guarded==true)' >/dev/null \
+          || fail "fixture receipt changed identity or outcome: $snapshot"
+        if printf '%s' "$snapshot" | jq -e '.holds[0].state=="released"' >/dev/null; then
+          printf '%s' "$snapshot" | jq -e '.holds[0] | .final_disposition=="archive" and .release_evidence=="archive" and .archive_matches==true' >/dev/null \
+            || fail "fixture receipt lacks archive proof: $snapshot"
+          after="$(apiget_before "$deadline" "/api/runs/$run/archives")" \
+            || fail "fixture archive listing failed or exceeded the ${timeout}s deadline: run=$run hold=$id"
+          printf '%s' "$after" | jq -e --argjson before "$before" \
+            '[.archives[]|select(.state=="available")|{id,checksum,byte_size}] as $after | all($before[]; . as $archive | any($after[]; .==$archive))' >/dev/null \
+            || fail "fixture receipt changed an available archive: run=$run hold=$id"
+          pass "fixture archive custody receipt: run=$run generation=$generation hold=$id; archives preserved"
+          return
+        fi
+        printf '%s' "$snapshot" | jq -e '.holds[0] | .state=="open" and .final_disposition==null and .release_evidence==null
+          and (.captures|type=="array" and any(.[]; .state=="available"))' >/dev/null \
+          || fail "fixture receipt has unexpected disposition or capture state: $snapshot"
+      elif [ "$SECONDS" -lt "$deadline" ]; then
+        fail "fixture receipt read failed (rc=$rc) before the ${timeout}s deadline: run=$run hold=$id"
+      fi
+      # One evidence block for a receipt that never released and for a read the deadline
+      # cut short; the last good snapshot is kept, never blanked.
+      if [ "$rc" != 0 ] || [ "$SECONDS" -ge "$deadline" ]; then
+        printf 'fixture receipt timeout evidence: restore_at=%s snapshot=%s read_rc=%s\n' "${restored_at:-unknown}" "$last_snapshot" "$rc"
         if [ -n "$restored_at" ]; then
-          "${COMPOSE[@]}" logs --no-color --since "$restored_at" --tail 80 agent || true
+          # Evidence only, after the deadline decided the failure: its own 5s allowance plus a
+          # 2s kill grace (never the expired receipt budget), never retried, never unbounded.
+          diag_limiter="$(_docker_wire_diag_limiter)"
+          if [ -n "$diag_limiter" ]; then
+            diag_rc=0
+            "$diag_limiter" -k 2 5 "${COMPOSE[@]}" logs --no-color --since "$restored_at" --tail 80 agent || diag_rc=$?
+            [ "$diag_rc" = 0 ] || echo "fixture receipt diagnostic: agent log tail unavailable or timed out (rc=$diag_rc)"
+          else
+            echo 'fixture receipt diagnostic: agent log tail skipped (no timeout command)'
+          fi
         fi
         fail "fixture archive custody receipt timeout after ${timeout}s; evidence preserved"
       fi
@@ -1447,17 +1557,23 @@ resolve_fixture_source_hold() {
   fi
   printf '%s' "$hold" | jq -e '.[0] | .attention=="source_only" and .has_available_capture==false and (.capture_state // "")==""' >/dev/null \
     || fail "fixture hold is not a capture-less owner decision: $hold"
-  before="$(apiget "/api/runs/$run/archives")"
+  before="$(apiget_before "$deadline" "/api/runs/$run/archives")" \
+    || fail "fixture archive listing failed or exceeded the ${timeout}s deadline: run=$run hold=$id"
   printf '%s' "$before" | jq -e --arg id "$id" '.archives|type=="array" and all(.[]; .hold_id!=$id)' >/dev/null \
     || fail "fixture hold has capture evidence: $id"
   before="$(printf '%s' "$before" | jq -c '[.archives[]|select(.state=="available")|{id,checksum,byte_size}]')"
+  # Immediately before the owner disposition: past the deadline nothing is discarded.
+  [ "$SECONDS" -lt "$deadline" ] \
+    || fail "fixture hold deadline of ${timeout}s passed before the owner disposition: run=$run generation=$generation hold=$id"
   reply="$(uzi_cli run discard "$run" --hold "$id" --yes --json)" || fail "fixture owner disposition failed: run=$run hold=$id"
   printf '%s' "$reply" | jq -e '.discarded==true' >/dev/null || fail "fixture owner disposition not acknowledged: $reply"
-  view="$(apiget /api/recovery/holds)"
+  view="$(apiget_before "$deadline" /api/recovery/holds)" \
+    || fail "fixture owner disposition re-read failed or exceeded the ${timeout}s deadline (discard was acknowledged): run=$run hold=$id"
   printf '%s' "$view" | jq -e --arg run "$run" --arg id "$id" --argjson generation "$generation" \
     '[.holds[] | select(.id==$id and .run_id==$run and .generation==$generation)] | length==1 and .[0].state=="discarded"' >/dev/null \
     || fail "fixture owner disposition has no exact discarded row: run=$run hold=$id"
-  after="$(apiget "/api/runs/$run/archives")"
+  after="$(apiget_before "$deadline" "/api/runs/$run/archives")" \
+    || fail "fixture archive listing failed or exceeded the ${timeout}s deadline (discard was acknowledged): run=$run hold=$id"
   printf '%s' "$after" | jq -e --argjson before "$before" \
     '[.archives[]|select(.state=="available")|{id,checksum,byte_size}] as $after | all($before[]; . as $archive | any($after[]; .==$archive))' >/dev/null \
     || fail "fixture owner disposition changed an available archive: run=$run hold=$id"
@@ -1730,6 +1846,24 @@ wait_status() {
   fail "timeout: run $run never reached '$want' (last: ${s:-none})"
 }
 
+# wait_initial_import REPO_ID [TIMEOUT_S] — wait for the repo's first issue import to finish. Enabling a repo
+# through the API returns once the enable commits; the poller then runs the first FullSync (board
+# initial_import: waiting -> running -> succeeded). A full sync evicts issues absent from its forge listing,
+# so an issue created through the API while it is still in flight can be deleted again. A `failed` import is
+# retried by the poller, so it is not terminal here: keep polling and name the last state on timeout. Needs
+# the session (JAR) of the repo's owner. Returns 1 with a message on stderr on timeout; callers `|| fail`.
+wait_initial_import() {
+  local id="$1" timeout="${2:-60}" s=none
+  local start=$SECONDS deadline=$((SECONDS + timeout))
+  while [ $SECONDS -lt $deadline ]; do
+    s="$(apiget "/api/repos/$id/board" | jq -r '.board.initial_import.state // "none"' 2>/dev/null)" || s=unreadable
+    if [ "$s" = succeeded ]; then record_margin "repo $id initial import succeeded" "$((SECONDS - start))" "$timeout"; return 0; fi
+    sleep 1
+  done
+  echo "timeout: repo $id first issue import did not succeed within ${timeout}s (last state: $s)" >&2
+  return 1
+}
+
 # run_claimed_at RUN — the run's claimed_at (empty while unclaimed). Capture it BEFORE a
 # disruption and hand it to wait_regated.
 run_claimed_at() { apiget "/api/runs/$1" | jq -r '.run.claimed_at // empty'; }
@@ -1737,7 +1871,8 @@ run_claimed_at() { apiget "/api/runs/$1" | jq -r '.run.claimed_at // empty'; }
 # settle_runs_terminal TIMEOUT RUN... — best-effort wait for each run a phase cancelled to
 # become terminal (completed/failed/cancelled) before the phase exits. A cancel to a run with a
 # live worker is only ENQUEUED; the worker applies it at its next poll, so a phase that exits
-# right after its cleanup cancels hands the driver's quarantine a still-live run and logs a LEAK.
+# right after its cleanup cancels hands the driver's end-of-phase boundary a still-live run, which
+# it cancels again and (if it does not settle in time) FAILs the phase.
 # Never fails a phase: it returns 0 whatever happens, and empty ids are skipped. Each status
 # read is a single curl capped at 5s (run_status_quick, no retry), so a hung api cannot stretch
 # the wait much past TIMEOUT.
@@ -1882,6 +2017,24 @@ close_issue() { fake_post "/_e2e/issues/$1/state" '{"state":"closed"}' >/dev/nul
 # GET, wrapped in retry_read (like apiget) so a transient blip on a point-in-time read
 # does not abort the run; the /_e2e mutators (fake_post) stay unwrapped (writes).
 fake_state() { retry_read curl -fsSk "$FAKE_BASE/_e2e/state"; }
+
+# fake_write_lines — from forge-fake log text on stdin, print the lines that record a forge
+# WRITE: the GitLab-dialect handled-write log lines (issue labels/state/note/create, MR create/
+# update/state/discussion note, the label-catalog create, the /_e2e mutators, pipeline set), the
+# fj/gh issue labels/note/create twins (not their PR, description or actions lines: the only
+# consumer, phase 78, is gitlab-lane) and any unserved NON-GET request (HEAD and OPTIONS included, so a
+# HEAD probe of forge-fake inside phase 78's window would fail it) (`unhandled <method>
+# <path>`, `unhandled /api/v3 <method> <path>`). `unhandled GET` lines (including the window
+# markers of the eval zero-forge-writes phase) are reads and never print. Prints nothing and
+# exits 0 when there is no write line, so the caller tests for non-empty output.
+fake_write_lines() {
+  awk '
+    /\[forge-fake\] (fj |gh )?(issue [0-9]+ labels ->|issue [0-9]+ state ->|note on issue|issue created)/ { print; next }
+    /\[forge-fake\] (MR updated|MR created|MR [0-9]+ state ->|MR discussion note)/ { print; next }
+    /\[forge-fake\] (_e2e issue created|_e2e comment on issue|_e2e label event|pipeline set|label created)/ { print; next }
+    /\[forge-fake\] unhandled (\/api\/v3 )?[A-Z]+( |$)/ && !/\[forge-fake\] unhandled (\/api\/v3 )?GET( |$)/ { print }
+  '
+}
 
 # fake_has_label IID LABEL — "yes" if the fake forge currently shows LABEL on issue
 # IID, else "no". Use with wait_eq to POLL rather than read once: a label toggle is
@@ -2194,9 +2347,13 @@ EOF
 # child sees ONLY that env — it needs a global config FILE.
 #
 # The origin is a REAL git-over-https URL to forge-fake's host-published git smart-HTTP
-# endpoint (https://uzi-bot:<pat>@127.0.0.1:<port>/group/repo.git), NOT an insteadOf
-# rewrite to the local bare. insteadOf is fundamentally incompatible with handoff here:
-# `git remote get-url origin` EXPANDS insteadOf, so resolveHandoffRepo (handoff.go) would
+# endpoint (https://uzi-bot:<pat>@forge-fake.e2e:<port>/group/repo.git), NOT an insteadOf
+# rewrite to the local bare. Handoff only accepts an origin whose HOST equals the host of
+# the connected repo's forge web URL (forge-fake.e2e), and forge-fake.e2e does not resolve
+# on the host, so `http.curloptResolve` below maps forge-fake.e2e:<port> to 127.0.0.1 (the
+# published port): the URL names the forge host, the TCP connection still lands locally.
+# insteadOf is fundamentally incompatible with handoff here:
+# `git remote get-url --push --all origin` (the push destination) EXPANDS insteadOf (and pushInsteadOf, pushurl), so resolveHandoffRepo (handoff.go) would
 # read the rewritten LOCAL PATH instead of the https URL and parseRepoPath could never
 # derive `group/repo` from it (a bare filesystem path has no url.Parse Host, so it yields
 # the whole path) — handoff would error before dispatch with "could not match origin".
@@ -2206,8 +2363,9 @@ EOF
 #
 # safe.directory=* is retained for the same #366 dubious-ownership reason the worker's
 # gitconfig documents, and http.sslVerify=false because forge-fake's cert is self-signed
-# for forge-fake.e2e while we connect to 127.0.0.1 (no name match), so the host CLI's git
-# over https must not verify. env -i cannot pass an inline `-c`, hence the file.
+# for forge-fake.e2e; the origin host now matches that name, but the cert is not chained to
+# a trusted CA, so the host CLI's git over https must still not verify. env -i cannot pass
+# an inline `-c`, hence the file.
 #
 # This file is NOT sufficient on its own: GIT_CONFIG_GLOBAL only replaces the GLOBAL scope,
 # so the runner's SYSTEM /etc/gitconfig is still read and its URL-scoped keys outrank this
@@ -2220,6 +2378,7 @@ cat > "$RUNROOT/host-gitconfig" <<EOF
 	directory = *
 [http]
 	sslVerify = false
+	curloptResolve = forge-fake.e2e:${FAKE_PORT}:127.0.0.1
 EOF
 
 # Per-run env-file: strong generated secrets for the base stack + the scratch dir

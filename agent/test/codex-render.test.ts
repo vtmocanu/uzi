@@ -74,6 +74,15 @@ describe("Codex runtime discovery uses effective grants", () => {
   });
 });
 
+describe("renderCodexRun carries the run's text redactor onto the lead grants", () => {
+  it("puts the request's redactText on leadGrants (the broker's signal parse reads it there)", () => {
+    const redactText = (s: string): string => s.replaceAll("SECRET", "X");
+    const run = renderCodexRun(runRequest({ redactText }));
+    assert.equal(run.leadGrants.redactText, redactText);
+    assert.equal(renderCodexRun(runRequest()).leadGrants.redactText, undefined);
+  });
+});
+
 /** A HarnessAgent with sane defaults, overridable per test. */
 function agent(overrides: Partial<HarnessAgent> = {}): HarnessAgent {
   return {
@@ -424,7 +433,44 @@ describe("renderCodexRun — per-role resolution and root-ness", () => {
     }
   });
 
-  it("an agent model overrides the request model; absent inherits it; effort is request-scoped", () => {
+  it("a role's effort pin wins over the request effort; an unpinned role inherits it (issue #3258)", () => {
+    const run = renderCodexRun(runRequest({
+      model: "gpt-6-astra",
+      effort: "medium",
+      agents: {
+        deep: agent({ effort: "high" }),
+        quick: agent({ effort: "low" }),
+        plain: agent(),
+      },
+    }));
+    assert.equal(run.perRoleModels.get("deep")?.modelReasoningEffort, "high");
+    assert.equal(run.perRoleModels.get("quick")?.modelReasoningEffort, "low");
+    assert.equal(run.perRoleModels.get("plain")?.modelReasoningEffort, "medium");
+    assert.equal(run.lead.modelReasoningEffort, "medium", "a role pin never changes the lead");
+    assert.deepEqual(run.diagnostics, []);
+  });
+
+  it("a pinned role under the Runtime default carries its pin; an unpinned one carries none", () => {
+    const run = renderCodexRun(runRequest({
+      model: "gpt-6-astra",
+      agents: { deep: agent({ effort: "xhigh" }), plain: agent() },
+    }));
+    assert.equal(run.lead.modelReasoningEffort, undefined);
+    assert.equal(run.perRoleModels.get("deep")?.modelReasoningEffort, "xhigh");
+    assert.equal(run.perRoleModels.get("plain")?.modelReasoningEffort, undefined);
+  });
+
+  it("an out-of-contract role pin is reported under the role and the role inherits the request effort", () => {
+    const run = renderCodexRun(runRequest({
+      model: "gpt-6-astra",
+      effort: "medium",
+      agents: { bad: agent({ effort: "ultra" as unknown as HarnessEffort }) },
+    }));
+    assert.equal(run.perRoleModels.get("bad")?.modelReasoningEffort, "medium");
+    assert.equal(hasDiagnostic(run.diagnostics, "unknown_effort", "bad", "ultra"), true);
+  });
+
+  it("an agent model overrides the request model; absent inherits it; effort is request-scoped when unpinned", () => {
     const run = renderCodexRun(
       runRequest({
         model: "gpt-6-astra",
@@ -548,6 +594,32 @@ describe("renderCodexRun — prompts", () => {
       assert.ok(prompt.includes("does not permit\na detached checkout"), "forbids a detached checkout");
       assert.ok(prompt.includes("export can find the parent checkout; never run Git there."), "never run Git in an export");
       assert.ok(prompt.includes("cannot run in the export"), "report what an export cannot run");
+    }
+  });
+
+  it("issue #4346: every Codex subagent prompt forbids `go clean`", () => {
+    const rule = "Never run `go clean` in any form; report Go build cache or disk pressure to the lead, who decides on cleanup.";
+    const rendered = renderCodexRun(runRequest({ agents: { a: agent(), b: agent({ prompt: "BODY" }) } }));
+    assert.equal(rendered.perRolePrompts.size, 2);
+    for (const prompt of rendered.perRolePrompts.values()) {
+      const flatPrompt = prompt.replace(/\s+/g, " ");
+      assert.ok(flatPrompt.includes(rule), "carries the go clean prohibition");
+      // The lead-only cleanup permission must never reach a subagent.
+      for (const leadOnly of ["completed validation-wave boundary", "Run `go clean -cache` only", "kept (filesystem episode not re-armed)"]) {
+        assert.ok(!flatPrompt.includes(leadOnly), `subagent prompt carries lead-only ${JSON.stringify(leadOnly)}`);
+      }
+    }
+  });
+
+  it("cold Go module cache: every Codex subagent prompt carries the module fetch rule", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    const rendered = renderCodexRun(runRequest({ agents: { a: agent(), b: agent({ prompt: "BODY" }) } }));
+    assert.equal(rendered.perRolePrompts.size, 2);
+    for (const prompt of rendered.perRolePrompts.values()) {
+      const flatPrompt = prompt.replace(/\s+/g, " ");
+      assert.ok(flatPrompt.includes(rule), "carries the module fetch rule");
+      assert.ok(!flatPrompt.includes("go mod download"), "no prefetch step");
     }
   });
 
@@ -748,7 +820,7 @@ describe("renderCodexRun — diagnostic name sanitization", () => {
   const REPLACEMENT = "�"; // U+FFFD, the visible replacement char sanitizeName emits.
 
   /** A code-point scan asserting no control/DEL/C1/bidi/zero-width byte survives —
-   *  the reader-side mirror of render.ts's isUnsafeNameChar (NOT a control-char regex;
+   *  the reader-side mirror of diagnostic-name.ts's isUnsafeNameChar (NOT a control-char regex;
    *  oxlint no-control-regex is denied). */
   function assertNoUnsafeChars(s: string): void {
     for (const ch of s) {

@@ -1,5 +1,6 @@
 import type {
   AdminBlockedRepos,
+  AdminRepoActivity,
   AgentSource,
   AdminDockerAllowlistRepos,
   GuardrailOverrideRequest,
@@ -7,6 +8,10 @@ import type {
   PrivilegeReport,
   ProjectSyncOwnerKind,
   ProjectSyncStatus,
+  RunEnvDeleteResult,
+  RunEnvList,
+  RunEnvVar,
+  RunEnvWriteInput,
   ToolAllowlistEntry,
   ToolAllowlistWriteInput,
 } from "../../lib/api";
@@ -19,11 +24,21 @@ import {
   mockBlockedRepoMeta,
   mockConnection,
   mockForgeConfig,
+  forgeTokenScenario,
+  issueTrackerScenario,
+  mockLinkableRepo,
+  mockForgeBoard,
+  mockLinkedBoard,
+  mockLinkedRepo,
   mockRepoToolProfiles,
+  seedsLinkedRepo,
   mockRepos,
   mockToolAllowlist,
 } from "../data";
-import { delay, requireAdmin, requireSession } from "./shared";
+import { isListedRunKind } from "../../lib/runKind";
+import { isTerminalRun } from "../../lib/runStatus";
+import { state } from "../store";
+import { delay, mockScenario, requireAdmin, requireSession } from "./shared";
 // settings → workers → secrets has no runtime edge back to forge. Read settings
 // only inside the method, after module initialization, to use the current value.
 import { settingsApi } from "./settings";
@@ -46,6 +61,20 @@ function classifyGuardrailFindings(messages: string[]): {
   return { findings, waivable: messages.length > 0 && !messages.some(unreadable) };
 }
 
+// normalizeForgeBaseUrl mirrors config.NormalizeForgeBaseURL: https + lowercased
+// host, any path/query/fragment dropped. The mock compares connection targets in
+// this form so a trailing slash or a capital letter still collides, exactly as the
+// server's create-only insert does. An unparseable value is returned trimmed, which
+// is what the server's validation rejects with a 400 rather than a 409.
+function normalizeForgeBaseUrl(raw: string): string {
+  try {
+    const u = new URL(raw.trim());
+    return `https://${u.host.toLowerCase()}`;
+  } catch {
+    return raw.trim();
+  }
+}
+
 let connections = [{ ...mockConnection }];
 export let repos = mockRepos.map((r) => ({ ...r }));
 // PRD #534: a GitHub connection plus two GitHub repos so the Repos "Project
@@ -64,6 +93,16 @@ connections = [
     bot_username: "uzi-bot-gh",
   },
 ];
+// #4817: a forge-token-* scenario seeds an expired / expiring / unverified token on the
+// GitHub connection (conn-1 stays healthy) so the owner banner is reachable in the demo.
+const tokenScenarioReport = forgeTokenScenario(mockScenario(), Date.now());
+if (tokenScenarioReport) {
+  connections = connections.map((c) =>
+    c.id === "conn-gh"
+      ? { ...c, privilege_report: tokenScenarioReport, privilege_status: tokenScenarioReport.status }
+      : c,
+  );
+}
 repos = [
   ...repos,
   {
@@ -87,6 +126,29 @@ repos = [
     guardrail_blocked: false,
   },
 ];
+// PRD #4173 M6: one never-enabled repo on the default connection, so "Link to an issue
+// tracker" shows on the Repos page (mockApi/issueTrackers.ts serves the link). The
+// issue-tracker-linked, issue-tracker-unmapped and issue-tracker-state-machine scenarios (M8) add an enabled linked repo.
+repos = [...repos, { ...mockLinkableRepo }];
+if (seedsLinkedRepo(issueTrackerScenario(mockScenario()))) repos = [...repos, structuredClone(mockLinkedRepo)];
+// The repos awaiting their first enable (the server's awaiting_first_enable): the board
+// refuses them until then, as GET board's refuseNeverEnabled does, and the first enable
+// opens a linked repo's board.
+export const awaitingFirstEnable = new Set<string>([mockLinkableRepo.id]);
+// Whether the issue tracker link control is offered to this user at all (the server's
+// issueTrackerLinkOffered: a non-empty allowlist or at least one issue tracker connection).
+// mockApi/issueTrackers.ts owns both facts and registers the predicate; until it does, the
+// control is not offered (fail closed, as the server does).
+let issueTrackerLinkOffered: () => boolean = () => false;
+export function setIssueTrackerLinkOffered(fn: () => boolean) {
+  issueTrackerLinkOffered = fn;
+}
+// A repo as listed: issue_tracker_linkable is derived on every read, with the server's rule
+// (never enabled AND not linked AND the link control is offered), never read from a stored flag.
+function listed(r: (typeof repos)[number]) {
+  const linkable = awaitingFirstEnable.has(r.id) && !r.issue_tracker_link && issueTrackerLinkOffered();
+  return { ...r, issue_tracker_linkable: linkable };
+}
 // Cross-user admin-only fixtures leave the existing owner-list demo intact.
 // UUID IDs can round-trip through the settings validator.
 
@@ -121,6 +183,97 @@ const repoToolProfiles = new Map<string, string[]>(
   Object.entries(mockRepoToolProfiles).map(([k, v]) => [k, [...v]]),
 );
 let toolEntryCounter = 0;
+
+// Per-repo run environment variables (PRD #4416 M1). Rows carry no value; plain
+// values live beside them, as the real store keeps them sealed.
+// The user-level set (PRD #4416 M4) shares the store under a key no repo id can take.
+const USER_ENV = "@user";
+const ENV_LIMIT = 50;
+const envStore = new Map<string, RunEnvVar[]>();
+const envValues = new Map<string, string>();
+{
+  const at = "2026-07-01T10:00:00Z";
+  const seed = (name: string, secret: boolean, description: string): RunEnvVar => ({
+    var_id: crypto.randomUUID(), name, secret, description, value: null, value_withheld: false, state: "enabled", rev: 1, disabled_at: null, created_at: at, updated_at: at,
+  });
+  envStore.set(USER_ENV, [seed("NPM_REGISTRY_URL", false, "Private registry mirror"), seed("PRIVATE_REGISTRY_TOKEN", true, "Registry token")]);
+  envValues.set(`${USER_ENV}/NPM_REGISTRY_URL`, "https://registry.example.com");
+}
+
+function requireRepo(repoId: string) {
+  if (repoId !== USER_ENV && !repos.some((r) => r.id === repoId)) throw new ApiError(404, "repo not found");
+}
+function envRuleError(field: string, rule: string) {
+  return new ApiError(422, `${field}: ${rule}`, { error: `${field}: ${rule}`, field, rule });
+}
+function envView(repoId: string, v: RunEnvVar): RunEnvVar {
+  return { ...v, value: v.secret ? null : (envValues.get(`${repoId}/${v.name}`) ?? ""), value_withheld: false };
+}
+function envListFor(repoId: string): RunEnvList {
+  const rows = envStore.get(repoId) ?? [];
+  return {
+    variables: rows.map((v) => envView(repoId, v)),
+    counts: { total: rows.length, disabled: rows.filter((v) => v.state === "disabled").length, pending_deletion: 0, limit: ENV_LIMIT },
+    vault_locked: false,
+  };
+}
+function syncEnvCount(repoId: string) {
+  if (repoId === USER_ENV) return;
+  const n = (envStore.get(repoId) ?? []).length;
+  repos = repos.map((r) => (r.id === repoId ? { ...r, env_var_count: n } : r));
+}
+async function setEnvDisabled(repoId: string, name: string, disabled: boolean) {
+  requireRepo(repoId);
+  const rows = envStore.get(repoId) ?? [];
+  const cur = rows.find((v) => v.name === name);
+  if (!cur) throw new ApiError(404, "variable not found");
+  const now = new Date().toISOString();
+  const next: RunEnvVar = { ...cur, state: disabled ? "disabled" : "enabled", disabled_at: disabled ? now : null, updated_at: now };
+  envStore.set(repoId, rows.map((v) => (v.name === name ? next : v)));
+  return delay({ variable: envView(repoId, next) });
+}
+
+async function putEnv(repoId: string, name: string, input: RunEnvWriteInput) {
+  requireRepo(repoId);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw envRuleError("name", "must start with a letter or underscore and use only letters, digits and underscores");
+  }
+  const rows = envStore.get(repoId) ?? [];
+  const cur = rows.find((v) => v.name === name);
+  const secret = input.secret ?? cur?.secret ?? true;
+  const now = new Date().toISOString();
+  const needsValue = !cur || input.value !== undefined || (cur.secret && !secret);
+  if (needsValue && input.value === undefined) {
+    throw envRuleError("value", cur ? "changing a secret to a plain value needs a new value in the same save" : "a value is required to create a variable");
+  }
+  if (input.value !== undefined && secret && input.value.length < 8) {
+    throw envRuleError("value", "a secret must be at least 8 characters");
+  }
+  if (!cur && rows.length >= ENV_LIMIT) {
+    throw new ApiError(409, "this repo is at its variable limit", { error: "this repo is at its variable limit", code: "env_limit_reached" });
+  }
+  const next: RunEnvVar = cur
+    ? { ...cur, secret, description: input.description ?? cur.description, updated_at: now }
+    : { var_id: crypto.randomUUID(), name, secret, description: input.description ?? "", value: null, value_withheld: false, state: "enabled", rev: 1, disabled_at: null, created_at: now, updated_at: now };
+  if (input.value !== undefined) {
+    envValues.set(`${repoId}/${name}`, input.value);
+    next.rev = cur ? cur.rev + 1 : 1;
+  } else if (cur && secret !== cur.secret) {
+    next.rev = cur.rev + 1;
+  }
+  envStore.set(repoId, cur ? rows.map((v) => (v.name === name ? next : v)) : [...rows, next].sort((a, b) => a.name.localeCompare(b.name)));
+  syncEnvCount(repoId);
+  return delay({ variable: envView(repoId, next) });
+}
+async function deleteEnv(repoId: string, name: string): Promise<RunEnvDeleteResult> {
+  requireRepo(repoId);
+  const rows = envStore.get(repoId) ?? [];
+  if (!rows.some((v) => v.name === name)) throw new ApiError(404, "variable not found");
+  envStore.set(repoId, rows.filter((v) => v.name !== name));
+  envValues.delete(`${repoId}/${name}`);
+  syncEnvCount(repoId);
+  return delay({ state: "deleted" as const });
+}
 
 // issue #1432: the pending member override-request queue, mutated by the member
 // requestGuardrailOverride and the admin approve/reject below, and surfaced by
@@ -157,20 +310,44 @@ export const forgeApi = {
   // ── Forge ───────────────────────────────────────────────────────────────────
   forgeConfig: async () => delay({ ...mockForgeConfig, allowed_base_urls: [...mockForgeConfig.allowed_base_urls] }),
   listConnections: async () => delay({ connections: connections.map((c) => ({ ...c })) }),
-  createConnection: async (baseUrl: string, _token: string, forgeType = "gitlab", _authMode?: "github_app") => {
+  listConnectionsBackground: async () => delay({ connections: connections.map((c) => ({ ...c })) }),
+  // Mirrors the real create path: a create that targets an already-connected
+  // (forge type, base URL) is refused with 409 forge_connection_exists unless the
+  // caller passes replace=true, which rotates that connection's credential in
+  // place. The target is compared NORMALIZED (https + lowercased host, path
+  // dropped), because that is the form the server stores and looks up — a mock
+  // comparing the raw string would let a trailing slash or a capital letter
+  // through and hide the very duplicate the guard exists to catch.
+  //
+  // The `authMode` argument is accepted and ignored here: the App connection route
+  // differs on the server, but this mock keeps one connection list for both.
+  createConnection: async (baseUrl: string, _token: string, forgeType = "gitlab", replace = false, _authMode?: "github_app") => {
+    const target = normalizeForgeBaseUrl(baseUrl);
+    const existing = connections.find(
+      (c) => c.forge_type === forgeType && normalizeForgeBaseUrl(c.base_url) === target,
+    );
+    if (existing && !replace) {
+      throw new ApiError(
+        409,
+        "a connection to this forge already exists; enable a repository on it, or resend with replace=true to rotate its credential",
+        { code: "forge_connection_exists", connection_id: existing.id },
+      );
+    }
     const conn = {
       ...mockConnection,
-      id: `conn-${Date.now()}`,
-      base_url: baseUrl,
+      id: existing?.id ?? `conn-${Date.now()}`,
+      base_url: target,
       forge_type: forgeType,
-      created_at: new Date().toISOString(),
+      created_at: existing?.created_at ?? new Date().toISOString(),
       last_verified_at: new Date().toISOString(),
       // A freshly connected bot is unchecked until the first privilege check.
       privilege_status: null,
       privilege_checked_at: null,
       privilege_report: null,
     };
-    connections = [conn];
+    connections = existing
+      ? connections.map((c) => (c.id === existing.id ? conn : c))
+      : [...connections, conn];
     return delay({ connection: { ...conn } }, 600);
   },
   verifyConnection: async (id: string) => {
@@ -229,9 +406,9 @@ export const forgeApi = {
     connections = connections.filter((x) => x.id !== id);
     return delay(null);
   },
-  listProjects: async (_connectionId: string) => delay({ repos: repos.map((r) => ({ ...r })) }, 350),
+  listProjects: async (_connectionId: string) => delay({ repos: repos.map(listed) }, 350),
 
-  listRepos: async () => delay({ repos: repos.filter((r) => r.enabled).map((r) => ({ ...r })) }),
+  listRepos: async () => delay({ repos: repos.filter((r) => r.enabled).map(listed) }),
   adminListDockerAllowlistRepos: async (): Promise<AdminDockerAllowlistRepos> => {
     requireAdmin();
     const { settings } = await settingsApi.getSettings();
@@ -281,7 +458,14 @@ export const forgeApi = {
       });
     }
     r.enabled = enabled;
-    return delay({ repo: { ...r } });
+    // The first enable ends the window in which a repo can be linked (PRD #4173 D13) and
+    // opens the board: a linked repo's board gets its three columns, an unlinked one a
+    // plain forge board.
+    if (enabled) {
+      awaitingFirstEnable.delete(r.id);
+      if (!state.boards.has(r.id)) state.boards.set(r.id, r.issue_tracker_link ? mockLinkedBoard(r) : mockForgeBoard(r));
+    }
+    return delay({ repo: listed(r) });
   },
   // Explicit per-repo remove (PRD #357). Mirrors deleteConnection: drops the repo
   // from the in-memory list so demo/browser mode reflects the deletion. Enforces
@@ -298,13 +482,13 @@ export const forgeApi = {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     r.repo_skills_enabled = enabled;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   setRepoClaudemdEnabled: async (id: string, enabled: boolean) => {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     r.repo_claudemd_enabled = enabled;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   // Trusted-repo master control (PRD #246): sets whichever of the two trust flags
   // are present in one call, mirroring the server's atomic both-flags path.
@@ -316,7 +500,7 @@ export const forgeApi = {
     if (!r) throw new ApiError(404, "repo not found");
     if (flags.repo_skills_enabled !== undefined) r.repo_skills_enabled = flags.repo_skills_enabled;
     if (flags.repo_claudemd_enabled !== undefined) r.repo_claudemd_enabled = flags.repo_claudemd_enabled;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   // PRD #2170 M3: the code cross-check owner inputs, its own exclusive PATCH group.
   // Mirrors PatchRepo: a key from another group is a 400, an empty request is a 400,
@@ -349,13 +533,13 @@ export const forgeApi = {
     if (inputs.cross_check_repo_instructions_enabled !== undefined) {
       r.cross_check_repo_instructions_enabled = inputs.cross_check_repo_instructions_enabled;
     }
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   setRepoDevboxOptIn: async (id: string, enabled: boolean) => {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     r.repo_devbox_opt_in = enabled;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   // PRD #686: per-repo self-improve dogfooding capability. Owner-or-admin on the
   // server; the mock just flips the flag and echoes the repo.
@@ -363,13 +547,13 @@ export const forgeApi = {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     r.repo_fold_improve_uzi_backlog = enabled;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   setRepoAgentSourceDefault: async (id: string, value: AgentSource | null) => {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     r.agent_source_default = value;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   // PRD #84 M2: static per-repo capability hint. Mirrors the server's
   // capability.Filter to the {docker, jvm} vocabulary so only valid names persist.
@@ -377,14 +561,14 @@ export const forgeApi = {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     r.ignored_inferred_capabilities = CAPABILITY_VOCABULARY.filter((cap) => caps.includes(cap));
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   setRepoRequiredCapabilities: async (id: string, caps: string[]) => {
     const r = repos.find((x) => x.id === id);
     if (!r) throw new ApiError(404, "repo not found");
     const vocab = new Set<string>(CAPABILITY_VOCABULARY);
     r.required_capabilities = caps.filter((c) => vocab.has(c));
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   // PRD #66 M9 (D8): admin per-repo guardrail override. Requires a non-empty reason
   // (mirrors the server 400). Setting it clears guardrail_blocked in the demo (the
@@ -395,7 +579,7 @@ export const forgeApi = {
     if (reason.trim() === "") throw new ApiError(400, "a non-empty reason is required to override the guardrail");
     r.guardrail_override = { reason: reason.trim(), by: "you@example.com", at: new Date().toISOString() };
     r.guardrail_blocked = false;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
   clearRepoGuardrailOverride: async (id: string) => {
     const r = repos.find((x) => x.id === id);
@@ -405,7 +589,7 @@ export const forgeApi = {
     // underlying findings are still waivable blocks (mock stand-in: seeded block
     // messages). This is what makes Revoke round-trip back to "runs blocked".
     r.guardrail_blocked = (mockBlockedRepoMeta[id]?.block_messages.length ?? 0) > 0;
-    return delay({ repo: { ...r } });
+    return delay({ repo: listed(r) });
   },
 
   // ── GitHub Projects v2 sync (PRD #534) ───────────────────────────────────────
@@ -551,6 +735,52 @@ export const forgeApi = {
     const cleaned = [...new Set(packages)].sort();
     repoToolProfiles.set(repoId, cleaned);
     return delay({ packages: cleaned });
+  },
+  // Per-repo run environment variables (PRD #4416 M1). Same contract as the real API
+  // (a secret's value is never returned; 422 names the field and rule; 409 at the
+  // limit) except that a delete always drops the row: the mock has no run receipts,
+  // so the 202 pending-deletion path never occurs.
+  listRepoEnv: async (repoId: string): Promise<RunEnvList> => {
+    requireRepo(repoId);
+    return delay(envListFor(repoId));
+  },
+  putRepoEnv: async (repoId: string, name: string, input: RunEnvWriteInput) => putEnv(repoId, name, input),
+  disableRepoEnv: async (repoId: string, name: string) => setEnvDisabled(repoId, name, true),
+  enableRepoEnv: async (repoId: string, name: string) => setEnvDisabled(repoId, name, false),
+  deleteRepoEnv: async (repoId: string, name: string) => deleteEnv(repoId, name),
+  listMyEnv: async (): Promise<RunEnvList> => delay(envListFor(USER_ENV)),
+  putMyEnv: async (name: string, input: RunEnvWriteInput) => putEnv(USER_ENV, name, input),
+  disableMyEnv: async (name: string) => setEnvDisabled(USER_ENV, name, true),
+  enableMyEnv: async (name: string) => setEnvDisabled(USER_ENV, name, false),
+  deleteMyEnv: async (name: string) => deleteEnv(USER_ENV, name),
+  // Issue #4334: the admin repo-activity read, DERIVED from the shared repos state and the
+  // mock runs like the real endpoint: every enabled repo plus every disabled repo with a
+  // listed non-terminal run, each with the newest
+  // created_at of ANY run kind, null when it never ran. Always an array, never null.
+  adminRepoActivity: async (): Promise<AdminRepoActivity> => {
+    requireAdmin();
+    const all = [...state.runs.values()];
+    const listedActive = new Set(
+      all
+        .filter((r) => isListedRunKind(r.kind) && !isTerminalRun(r.status))
+        .map((r) => r.repo_id),
+    );
+    const lastRun = new Map<string, string>();
+    for (const r of all) {
+      if (r.repo_id == null) continue;
+      const prev = lastRun.get(r.repo_id);
+      if (prev === undefined || r.created_at > prev) lastRun.set(r.repo_id, r.created_at);
+    }
+    return delay({
+      repos: repos
+        .filter((r) => r.enabled || listedActive.has(r.id))
+        .map((r) => ({
+          id: r.id,
+          path_with_namespace: r.path_with_namespace,
+          enabled: r.enabled,
+          last_run_at: lastRun.get(r.id) ?? null,
+        })),
+    });
   },
   // PRD #66 M9 (D8): the admin cross-user blocked-repos list. DERIVED from the shared,
   // mutable repos state (not a static deep-copy) joined with mockBlockedRepoMeta for the

@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
+	"github.com/vtmocanu/uzi/api/internal/leadcfg"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -53,7 +54,6 @@ const (
 const (
 	maxPredictedPinnedSubagents = 32
 	predictLeadSourceBuiltin    = agenttmpl.WorkerDefaultSourceBuiltin
-	predictReviewEffortSource   = "builtin"
 	predictIssueKind            = "issue"
 )
 
@@ -150,7 +150,9 @@ func (s *Service) PredictHarness(ctx context.Context, userID uuid.UUID, explicit
 		switch {
 		case automaticHarnessEligible(res, explicit, origin, policy):
 			out.Harness, out.ChosenAtCreate, out.Policy = "", true, PredictPolicyAutomaticWeeklyReset
-		case res.DefaultUnset || !policy.HarnessOverflowEnabled || !origin.eligible(policy):
+		case res.ClaudeSourceSet || res.CodexSourceSet || res.DefaultUnset || !policy.HarnessOverflowEnabled || !origin.eligible(policy):
+			// A set provider source is excluded from automatic choice and overflow (PRD #4320
+			// D13), exactly as evaluateCreationOverflow does.
 			// The pure D11 answer stands: no policy can move the harness.
 		default:
 			applies, aerr := s.overflowApplies(ctx, q, userID, res)
@@ -184,6 +186,9 @@ func predictRule(r harnessRule) string {
 // creation excludes overflow when the default Codex subscription is structurally unavailable (the
 // Claude run must not fail on an unavailable destination). It reads no limit evidence.
 func (s *Service) overflowApplies(ctx context.Context, q predictStore, userID uuid.UUID, res resolvedHarness) (bool, error) {
+	if res.ClaudeSourceSet || res.CodexSourceSet {
+		return false, nil // mirrors evaluateCreationOverflow's exclusion for a set provider source
+	}
 	otherHarness := HarnessClaude
 	if res.Harness == HarnessClaude {
 		otherHarness = HarnessCodex
@@ -215,6 +220,11 @@ func (s *Service) overflowApplies(ctx context.Context, q predictStore, userID uu
 // chosen when a worker claims it; a Codex run binds its credential at creation (the default
 // credential, or, in account mode auto with a configured pool, an account picked by headroom).
 func predictCredential(res resolvedHarness) *CredentialPrediction {
+	if res.ProviderSource != nil {
+		// A provider-sourced run spends the provider's frozen key, which is neither an
+		// Anthropic token nor a Codex credential: no vendor credential is predicted.
+		return nil
+	}
 	if res.Harness != HarnessCodex || res.Codex == nil {
 		return &CredentialPrediction{Kind: CredentialKindAnthropic, Source: CredentialSourceClaimSelection, FixedAt: FixedAtClaim}
 	}
@@ -276,7 +286,8 @@ type SubagentPrediction struct {
 }
 
 // LeadPrediction is the lead worker model and effort a run on Harness would use, with where each
-// value comes from. For a task review it is the reviewer's built-in.
+// value comes from. For a task review it is the owner's review model, else the reviewer's built-in,
+// and the review effort (the owner's, else their worker effort).
 type LeadPrediction struct {
 	Harness Harness
 	Review  bool
@@ -296,11 +307,28 @@ type LeadPrediction struct {
 	DefaultModelSource string
 	// DroppedRunModel is a frozen model the harness cannot run, ignored in favour of the lane.
 	DroppedRunModel *string
-	// Effort is the claim's default_effort (nil: nothing is sent); EffortSource its provenance.
+	// Effort is the claim's default_effort (nil: nothing is sent); EffortSource its provenance. For
+	// a review it is the task_review_effort the review claim ships (nil: Runtime default), with
+	// UserEffort the stored review preference.
 	Effort       *string
 	EffortSource string
+	// ReviewEffort, ReviewEffortInherited and ReviewWorkerEffort are set on a review only (PRD
+	// #1570): the final review resolution, whether it came from the owner's worker effort, and that
+	// worker effort's own resolution (what a reset of the review effort selects).
+	ReviewEffort          agenttmpl.EffortResolution
+	ReviewEffortInherited bool
+	ReviewWorkerEffort    agenttmpl.EffortResolution
+	// TemplateEffort is the lead template's valid effort for the harness (nil: none), what an unset
+	// preference resolves to.
+	TemplateEffort *string
+	// Plan is the claim's plan_phase pair (PRDs #3252/#3253), nil unless the owner's planning lane for Harness
+	// contributes a value; it is exactly what resolveLeadSettings ships on the claim.
+	Plan *ClaimPhaseSettings
 	// Subagents is nil for a review.
 	Subagents *SubagentPrediction
+	// Unhonorable is set when a start-time run_override model or effort cannot run on Harness; every
+	// other field is then unset (the claim would park the run, never substitute).
+	Unhonorable *RunOverrideUnhonorable
 }
 
 // leadPredictStore is the read surface PredictLead needs beyond the Store interface.
@@ -310,20 +338,59 @@ type leadPredictStore interface {
 }
 
 // PredictLead predicts the lead model and effort of a run on harness, and its subagents. A
-// task-review run never reaches the lead path, so the review branch is decided first: Codex runs
-// the built-in review model, Claude sends no model, and neither sends an effort. Otherwise the
+// task-review run never reaches the lead path, so the review branch is decided first: it runs the
+// owner's review model and effort for the harness (ResolveTaskReview), else the built-in model
+// (Codex: the curated review model, Claude: no model, the SDK decides) and the inherited worker
+// effort. Otherwise the
 // claim's own rule (resolveLeadSettings, over the lanes and efforts ListUserCrossCheckPins reads
 // with the lead template's pins) decides, and an empty claim model falls to the worker default
 // (agenttmpl.ResolveWorkerDefaultModel). frozenModel is a schedule's frozen run model.
 func (s *Service) PredictLead(ctx context.Context, userID uuid.UUID, harness Harness, frozenModel *string, overrideSubagent bool, review bool) (LeadPrediction, error) {
+	return s.predictLead(ctx, userID, harness, leadRunChoice{model: frozenModel}, overrideSubagent, review)
+}
+
+// PredictRunOverrideLead is PredictLead for a manual start that carries a start-time model and/or
+// effort (PRD #3250): both are frozen onto the run with source run_override, so resolveLeadSettings
+// decides them exactly as a claim of that run would. A model the harness cannot run is not replaced:
+// the result carries Unhonorable. A nil argument is simply absent.
+func (s *Service) PredictRunOverrideLead(ctx context.Context, userID uuid.UUID, harness Harness, model, effort *string) (LeadPrediction, error) {
+	return s.predictLead(ctx, userID, harness, leadRunChoice{model: model, effort: effort, runOverride: true}, false, false)
+}
+
+// leadRunChoice is the run-frozen model and effort a lead prediction starts from. runOverride marks
+// them as a start-time choice (source run_override); otherwise a model is a schedule pin.
+type leadRunChoice struct {
+	model, effort *string
+	runOverride   bool
+}
+
+func (c leadRunChoice) apply(in *LeadSettingsInput) {
+	in.RunModel = pgconv.TextOrNull(derefString(c.model))
+	if !c.runOverride {
+		return
+	}
+	if in.RunModel.Valid {
+		in.RunModelSource = pgtype.Text{String: string(leadcfg.ModelSourceRunOverride), Valid: true}
+	}
+	if c.effort != nil {
+		in.RunEffort = pgtype.Text{String: *c.effort, Valid: true}
+		in.RunEffortSource = pgtype.Text{String: string(leadcfg.EffortSourceRunOverride), Valid: true}
+	}
+}
+
+func (s *Service) predictLead(ctx context.Context, userID uuid.UUID, harness Harness, choice leadRunChoice, overrideSubagent bool, review bool) (LeadPrediction, error) {
 	if review {
-		model := agenttmpl.ClaudeTaskReviewModel
-		if harness == HarnessCodex {
-			model = agenttmpl.CodexTaskReviewModel
+		// The review path never reaches the lead resolver: it uses ResolveTaskReview, the rule the
+		// review claim applies (PRD #1570), over the owner's stored review model for the harness.
+		tr, err := s.resolveUserTaskReview(ctx, userID, harness)
+		if err != nil {
+			return LeadPrediction{}, fmt.Errorf("lead predict: %w", err)
 		}
 		return LeadPrediction{
-			Harness: harness, Review: true, Model: model, ModelSource: predictLeadSourceBuiltin,
-			DefaultModel: model, DefaultModelSource: predictLeadSourceBuiltin, EffortSource: predictReviewEffortSource,
+			Harness: harness, Review: true, LaneModel: tr.StoredModel, Model: tr.Model, ModelSource: tr.ModelSource,
+			DefaultModel: tr.BuiltinModel, DefaultModelSource: predictLeadSourceBuiltin,
+			UserEffort: tr.StoredEffort, Effort: tr.EffortLevelPtr(), EffortSource: tr.Effort.Source,
+			ReviewEffort: tr.Effort, ReviewEffortInherited: tr.EffortInherited, ReviewWorkerEffort: tr.WorkerEffort,
 		}, nil
 	}
 	q, ok := s.q.(leadPredictStore)
@@ -344,13 +411,30 @@ func (s *Service) PredictLead(ctx context.Context, userID uuid.UUID, harness Har
 	}
 	tClaude, tCodex := textPtr(row.TemplateModel), textPtr(row.TemplateCodexModel)
 
-	settings := resolveLeadSettings(LeadSettingsInput{
-		Harness: harness, RunModel: pgconv.TextOrNull(derefString(frozenModel)), LaneModel: lane, UserEffort: effort,
-	})
+	// Issue #3258 N3: the lead template's effort for this harness's family, the tier below the
+	// owner's default (the same value a claim derives from agenttmpl.SelectLead over its templates).
+	var templateEffort pgtype.Text
+	if e := agenttmpl.EffortForHarness(string(harness), derefString(textPtr(row.TemplateEffort)), derefString(textPtr(row.TemplateCodexEffort))); e != "" {
+		templateEffort = pgtype.Text{String: e, Valid: true}
+	}
+	in := LeadSettingsInput{Harness: harness, LaneModel: lane, UserEffort: effort, TemplateEffort: templateEffort}
+	// Read the same harness-specific planning columns as claim assembly.
+	planningModel, planningEffort, perr := s.readPlanningDefaults(ctx, userID, harness)
+	if perr != nil {
+		return LeadPrediction{}, fmt.Errorf("lead predict: read planning defaults: %w", perr)
+	}
+	in.PlanningModel, in.PlanningEffort = planningModel, planningEffort
+	choice.apply(&in)
+	settings := resolveLeadSettings(in)
+	if settings.Unhonorable != nil {
+		return LeadPrediction{Harness: harness, Unhonorable: settings.Unhonorable}, nil
+	}
 	out := LeadPrediction{
 		Harness: harness, LaneModel: textPtr(lane), UserEffort: textPtr(effort),
 		Effort: settings.Effort, EffortSource: string(settings.EffortSource),
 		DroppedRunModel: textPtr(settings.DroppedRunModel),
+		TemplateEffort:  textPtr(templateEffort),
+		Plan:            settings.Plan,
 	}
 	out.DefaultModel, out.DefaultModelSource = agenttmpl.ResolveWorkerDefaultModel(string(harness), nil, tClaude, tCodex)
 	if settings.Model.Valid {
@@ -414,4 +498,16 @@ func (s *Service) predictSubagents(ctx context.Context, q leadPredictStore, user
 	}
 	out.Pinned = pins
 	return out, nil
+}
+
+func (s *Service) readPlanningDefaults(ctx context.Context, userID uuid.UUID, harness Harness) (pgtype.Text, pgtype.Text, error) {
+	if harness == HarnessCodex {
+		row, err := s.q.GetUserPlanningCodex(ctx, userID)
+		return row.PlanningCodexModel, row.PlanningCodexEffort, err
+	}
+	if harness == HarnessClaude {
+		row, err := s.q.GetUserPlanningClaude(ctx, userID)
+		return row.PlanningClaudeModel, row.PlanningClaudeEffort, err
+	}
+	return pgtype.Text{}, pgtype.Text{}, nil
 }

@@ -86,13 +86,13 @@ assert = lambda do |actual, expected, label|
   raise "#{label}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
   checks += 1
 end
-components = %w[validate-api lint-api test-api test-api-store-it test-codex-refresh-lostreply-e2e validate-controller lint-controller test-controller validate-web test-web test-web-browser validate-agent test-agent-shard]
+components = %w[validate-api lint-api test-api test-api-store-it test-livedb-workersvc test-codex-refresh-lostreply-e2e validate-controller lint-controller test-controller validate-web test-web test-web-browser validate-agent test-agent-shard]
 context = {
   'github.event_name' => 'pull_request', 'github.ref' => 'refs/pull/1/merge', 'needs.changes.result' => 'success',
   'needs.changes.outputs.skip_components' => '1',
   'needs.changes.outputs.worker_uid' => 'false', 'needs.validate-agent.result' => 'success',
   'needs.test-agent-shard.result' => 'skipped', 'needs.test-agent-worker-uid.result' => 'skipped',
-  'needs.test-codex-refresh-lostreply-e2e.result' => 'skipped'
+  'needs.test-livedb-workersvc.result' => 'skipped', 'needs.test-codex-refresh-lostreply-e2e.result' => 'skipped'
 }
 run_job = lambda do |job, overrides = {}|
   source = jobs.fetch(job)['if']
@@ -139,6 +139,28 @@ end
 assert.call(Expression.new(reporter.fetch('if'), report_ctx.merge('github.ref' => 'refs/heads/ci/x')).value, false, 'no issue off main')
 assert.call(jobs.fetch('lint-repo').key?('needs'), false, 'repo gate remains independent')
 assert.call(jobs.fetch('lint-repo').key?('if'), false, 'repo gate remains unconditional')
+repo_steps = jobs.fetch('lint-repo').fetch('steps')
+docs_step = repo_steps.find { |step| step['run'] == 'task check-docs:web' }
+assert.call(!docs_step.nil?, true, 'repo gate runs the docs link checker')
+assert.call(docs_step.key?('if'), false, 'docs link checker is unconditional')
+repo_node = repo_steps.find { |step| step['uses'].to_s.start_with?('actions/setup-node@') }
+web_node = jobs.fetch('validate-web').fetch('steps').find { |step| step['uses'].to_s.start_with?('actions/setup-node@') }
+assert.call(repo_node&.fetch('uses'), web_node.fetch('uses'), 'repo docs checker uses the web Node action pin')
+assert.call(repo_node&.dig('with', 'node-version'), web_node.dig('with', 'node-version'), 'repo docs checker uses the web Node version')
+assert.call(repo_steps.index(repo_node) < repo_steps.index(docs_step), true, 'Node setup precedes docs validation')
+# Exercise the real dependency-free checker in a minimal full-checkout fixture.
+# A positive control rules out failures caused by missing npm modules or fixture setup.
+Dir.mktmpdir('ci-prd-docs') do |dir|
+  %w[.git docs web/scripts prds/done].each { |path| FileUtils.mkdir_p(File.join(dir, path)) }
+  FileUtils.cp(File.join(root, 'web/scripts/check-docs.mjs'), File.join(dir, 'web/scripts/check-docs.mjs'))
+  File.write(File.join(dir, 'prds/done/4521-check.md'), "See `prds/4521-missing.md`.\n")
+  _, err, status = Open3.capture3('node', File.join(dir, 'web/scripts/check-docs.mjs'))
+  assert.call(status.exitstatus, 1, 'broken archived PRD artifact link fails the repo docs checker')
+  assert.call(err.include?('stale backticked artifact path `prds/4521-missing.md`'), true, 'failure names the broken PRD path')
+  File.write(File.join(dir, 'prds/4521-missing.md'), "# Present\n")
+  _, err, status = Open3.capture3('node', File.join(dir, 'web/scripts/check-docs.mjs'))
+  assert.call(status.success?, true, "repaired PRD fixture passes without npm ci: #{err}")
+end
 assert.call(workflow.fetch('on').keys.sort, %w[pull_request push], 'triggers unchanged')
 assert.call(workflow.fetch('concurrency').fetch('cancel-in-progress'), "${{ github.ref != 'refs/heads/main' }}", 'PR supersession retained; main runs finish')
 assert.call(run_job.call('test-agent-worker-uid'), false, 'safe PR skips worker lane')
@@ -165,15 +187,15 @@ safe_step = jobs.fetch('changes').fetch('steps').find { |step| step['id'] == 'sa
 raise 'missing safe classification step' unless safe_step
 assert.call(jobs.fetch('changes').fetch('outputs').fetch('skip_components'), '${{ steps.safe.outputs.skip_components }}', 'classification output wiring')
 safe_env = safe_step.fetch('env')
-assert.call(safe_env.reject { |key, _| key == 'SAFE_ROOTS' }, {'ALL_COUNT' => '${{ steps.filter.outputs.all_count }}', 'SAFE_COUNT' => '${{ steps.filter.outputs.component_safe_count }}', 'EXPECTED_COUNT' => '${{ github.event.pull_request.changed_files }}'}, 'count source wiring')
+assert.call(safe_env.reject { |key, _| key == 'SAFE_ROOTS' }, {'ALL_COUNT' => '${{ steps.filter.outputs.all_count }}', 'SAFE_COUNT' => '${{ steps.filter.outputs.component_safe_count }}', 'CONSUMED_COUNT' => '${{ steps.filter.outputs.component_consumed_count }}', 'EXPECTED_COUNT' => '${{ github.event.pull_request.changed_files }}'}, 'count source wiring')
 # A pin-veto fixture repo: a tracked file under each safe root, optionally holding text.
-pin_repo = lambda do |text|
+pin_repo = lambda do |text, pin_root = nil|
   dir = Dir.mktmpdir('ci-safe-pins')
   git_env = {'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_CONFIG_SYSTEM' => '/dev/null'}
   Open3.capture3(git_env, 'git', 'init', '-q', dir)
   safe_env.fetch('SAFE_ROOTS').split.each do |root_path|
     FileUtils.mkdir_p(File.join(dir, root_path))
-    File.write(File.join(dir, root_path, 'SKILL.md'), "# skill\n#{text}\n")
+    File.write(File.join(dir, root_path, 'SKILL.md'), "# skill\n#{pin_root.nil? || pin_root == root_path ? text : 'no pins here'}\n")
   end
   File.write(File.join(dir, 'outside.md'), 'codex-cli ' + "0.0.1\n")
   _, err, status = Open3.capture3(git_env, 'git', '-C', dir, 'add', '-A')
@@ -181,25 +203,34 @@ pin_repo = lambda do |text|
   dir
 end
 clean_repo = pin_repo.call('no pins here')
-classify = lambda do |all, safe, expected, dir = clean_repo|
+classify = lambda do |all, safe, expected, dir = clean_repo, consumed = '0'|
   Tempfile.create('ci-safe-output') do |file|
-    env = {'ALL_COUNT' => all, 'SAFE_COUNT' => safe, 'EXPECTED_COUNT' => expected, 'SAFE_ROOTS' => safe_env.fetch('SAFE_ROOTS'), 'GITHUB_OUTPUT' => file.path, 'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_CONFIG_SYSTEM' => '/dev/null'}
+    env = {'ALL_COUNT' => all, 'SAFE_COUNT' => safe, 'CONSUMED_COUNT' => consumed, 'EXPECTED_COUNT' => expected, 'SAFE_ROOTS' => safe_env.fetch('SAFE_ROOTS'), 'GITHUB_OUTPUT' => file.path, 'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_CONFIG_SYSTEM' => '/dev/null'}
     _, err, status = Open3.capture3(env, 'bash', '-e', '-c', safe_step.fetch('run'), chdir: dir)
     raise err unless status.success?
     File.read(file.path).strip
   end
 end
 assert.call(classify.call('2', '2', '2'), 'skip_components=1', 'nonempty complete safe list')
-# The Codex pin scan in test-agent greps every tracked file, safe roots included; a pin
-# prefix under a safe root must run full CI, a pin outside them is not this veto's concern.
+%w[1 2 junk 00].push('').each do |consumed|
+  assert.call(classify.call('2', '2', '2', clean_repo, consumed), 'skip_components=0', "consumed or unreadable PRD count #{consumed.inspect} runs full CI")
+end
+# Only safe roots covered by the Codex scan need the veto. Check each root independently,
+# and derive the expected verdict from the scan's exclusions so exclusion drift fails.
+pin_source = File.read(File.join(root, 'agent/test/codex-pins.ts'))
+scan_excludes = pin_source.scan(/":\(exclude\)([^"]+)"/).flatten
 pin_prefixes = ['/opt/uzi-codex/', 'codex-cli ', 'Codex worker uses runtime ']
 pin_prefixes.each do |prefix|
-  assert.call(classify.call('2', '2', '2', pin_repo.call("#{prefix}9.9.9")), 'skip_components=0', "pin prefix #{prefix.inspect} vetoes the skip")
+  safe_env.fetch('SAFE_ROOTS').split.each do |safe_root|
+    excluded = scan_excludes.include?("#{safe_root}/**")
+    expected = excluded ? 'skip_components=1' : 'skip_components=0'
+    assert.call(classify.call('2', '2', '2', pin_repo.call("#{prefix}9.9.9", safe_root)), expected,
+                "pin prefix #{prefix.inspect} under #{safe_root} follows the agent scan")
+  end
 end
 not_a_repo = Dir.mktmpdir('ci-safe-norepo')
 assert.call(classify.call('2', '2', '2', not_a_repo), 'skip_components=0', 'git grep error runs full CI')
 assert.call(safe_step.fetch('run').scan(/-e '([^']+)'/).flatten, pin_prefixes, 'veto greps exactly the pin prefixes')
-pin_source = File.read(File.join(root, 'agent/test/codex-pins.ts'))
 scan_pattern = pin_source[/PIN_SCAN_PATTERN = `\(([^)]*)\)/, 1] or raise 'PIN_SCAN_PATTERN not found'
 assert.call(scan_pattern.split('|'), pin_prefixes, 'veto prefixes match the agent pin scan')
 [['2', '1', '2'], ['0', '0', '0'], ['', '', ''], ['x', 'x', 'x'], ['01', '01', '01'], ['2', '2', '3'], ['2', '2', ''], ['3000', '3000', '3001']].each do |counts|
@@ -208,7 +239,24 @@ end
 filter_step = jobs.fetch('changes').fetch('steps').find { |step| step['id'] == 'filter' }
 rules = YAML.safe_load(filter_step.fetch('with').fetch('filters'))
 assert.call(rules.fetch('all'), ['**'], 'all changed paths counted')
-assert.call(rules.fetch('component_safe'), [{'added|modified' => '.agents/skills/uzi-lander/**'}, {'added|modified' => 'changelog.d/**'}], 'only audited additions/modifications allowed')
+# Conservatively collect literal PRD paths in Go/TS tests that exist in THIS checkout.
+# Most PRD path strings describe temp clones or DTOs. Only these three exact pairs
+# are known value-only fixtures; no whole-file or directory exclusions are allowed.
+# Any new existing literal must be vetoed until a reader audit proves it isolated.
+value_only_prds = {
+  'agent/test/sdk-executor.test.ts' => ['prds/done/72-prd-lifecycle-in-run.md'],
+  'api/internal/prdpath/prdpath_test.go' => ['prds/done/72-prd-lifecycle-in-run.md'],
+  'api/internal/workersvc/prd_done_path_test.go' => ['prds/done/72-prd-lifecycle-in-run.md']
+}
+test_paths, test_err, test_status = Open3.capture3('git', '-C', root, '-c', 'core.fsmonitor=false', 'ls-files', '--', 'api', 'controller', 'web', 'agent')
+assert.call(test_status.success?, true, "component test inventory is readable: #{test_err}")
+consumed_prds = test_paths.lines.map(&:strip).select { |path| path.match?(/(?:_test\.go|(?:\.test|\.integration)\.(?:ts|tsx))$/) }.flat_map do |path|
+  literals = File.read(File.join(root, path)).scan(/["'`](?:\.\.\/)*(prds\/[A-Za-z0-9_\/.\-]+\.md)["'`]/).flatten.uniq
+  existing = literals.select { |prd| File.file?(File.join(root, prd)) }
+  existing - value_only_prds.fetch(path, [])
+end.uniq.sort
+assert.call(rules.fetch('component_consumed').sort, consumed_prds, 'every existing literal PRD consumer retains full component CI')
+assert.call(rules.fetch('component_safe'), [{'added|modified' => '.agents/skills/uzi-lander/**'}, {'added|modified' => 'changelog.d/**'}, {'added|modified' => 'prds/**'}], 'only audited additions/modifications allowed')
 assert.call(safe_env.fetch('SAFE_ROOTS').split, rules.fetch('component_safe').map { |rule| rule.values.first.delete_suffix('/**') }, 'veto roots are exactly the component_safe roots')
 flags = File::FNM_PATHNAME | File::FNM_DOTMATCH
 # A file counts as safe when any component_safe rule matches it (dorny counts it once).
@@ -220,6 +268,18 @@ safe_file = lambda do |status, path|
   end
 end
 fixtures = [
+  [true, [['added', 'prds/4521-feature.md']]],
+  [true, [['modified', 'prds/done/4521-feature.md']]],
+  [true, [['added', 'prds/mockups/4521-example.html']]],
+  [true, [['modified', 'prds/4521-feature.md'], ['added', 'changelog.d/0b8e1c2a-1d3f-4c5e-9a7b-6f2d4e8c1a3b.md']]],
+  [true, [['modified', 'prds/4521-feature.md'], ['modified', '.agents/skills/uzi-lander/SKILL.md']]],
+  [false, [['modified', 'prds/4521-feature.md'], ['modified', 'web/src/App.tsx']]],
+  [false, [['deleted', 'prds/4521-feature.md']]],
+  [false, [['deleted', 'prds/4521-feature.md'], ['added', 'prds/done/4521-feature.md']]],
+  [false, [['deleted', 'prds/mockups/old.html'], ['added', 'prds/mockups/new.html']]],
+  [false, [['modified', 'prds/done/1230-semantic-completion-contract.md']]],
+  [false, [['added', 'prds/done/1230-semantic-completion-contract.md'], ['added', 'prds/mockups/example.html']]],
+  [false, [['modified', 'prds/done/1230-semantic-completion-contract.md'], ['modified', '.agents/skills/uzi-lander/SKILL.md']]],
   [true, [['modified', '.agents/skills/uzi-lander/SKILL.md']]],
   [true, [['added', '.agents/skills/uzi-lander/references/new.md']]],
   [true, [['added', 'changelog.d/0b8e1c2a-1d3f-4c5e-9a7b-6f2d4e8c1a3b.md']]],
@@ -235,7 +295,8 @@ fixtures = [
 ]
 fixtures.each_with_index do |(skips, files), index|
   safe = files.count { |status, path| safe_file.call(status, path) }
-  assert.call(classify.call(files.length.to_s, safe.to_s, files.length.to_s), skips ? 'skip_components=1' : 'skip_components=0', "path/status fixture #{index}")
+  consumed = files.count { |_, path| rules.fetch('component_consumed').include?(path) }
+  assert.call(classify.call(files.length.to_s, safe.to_s, files.length.to_s, clean_repo, consumed.to_s), skips ? 'skip_components=1' : 'skip_components=0', "path/status fixture #{index}")
 end
 # changelog.d is safe only while no component reads it. Direct readers: the agent Codex pin
 # scan must keep excluding it, and no component or e2e tree may name it. Dynamic readers
@@ -246,37 +307,251 @@ end
 assert.call(File.read(File.join(root, 'agent/test/codex-pins.ts')).include?('":(exclude)changelog.d/**"'), true, 'agent pin scan excludes changelog.d')
 component_refs, _, refs_status = Open3.capture3('git', '-C', root, 'grep', '-l', '-F', 'changelog.d', '--', 'api', 'web', 'controller', 'agent', 'docs', 'deploy/chart', 'e2e', ':!agent/test/codex-pins.ts')
 assert.call([refs_status.exitstatus, component_refs], [1, ''], 'no direct component reference to changelog.d')
-# One LiveDB execution backs both required contexts: the producer carries the canonical
-# recipe (the sweep with its livedb-skip-guard, then the combined proofs); test-api-store-it
-# only aggregates the producer's result.
+# Unlike changelog.d, prds/ already appears in runtime prompt/path strings, comments,
+# isolated fixture data and documentation. Exact audited files only, never directory
+# wildcards: a newly referencing file requires a reader audit before widening this list.
+# This inventory detects new files, not a new read hidden in an existing file or a
+# computed path. Review must still check those. Direct checkout readers include the
+# docs checker and workersvc's semantic_transport_doc_test.go; runtime PRD readers
+# otherwise operate on a run's clone. The consumed semantic PRD must retain its gate.
+# Dynamic reader: rollupbench loadTextPool consumes sorted tracked text up to 24 MiB,
+# filled by agent/api before prds. No test pins its corpus digest. Re-audit on a larger
+# cap or a digest assertion, as for changelog.d above.
+audited_prd_refs = %w[
+  agent/src/chat-executor.ts
+  agent/src/executor.ts
+  agent/src/prd-link.ts
+  agent/src/prompt.ts
+  agent/src/sdk-messages.ts
+  agent/src/signals.ts
+  agent/src/uzi-tools.ts
+  agent/templates/base/Dockerfile.dockerignore
+  agent/templates/jvm/Dockerfile.dockerignore
+  agent/test/chat-executor.test.ts
+  agent/test/codex-pins.ts
+  agent/test/credential-switch-validation.md
+  agent/test/executor.test.ts
+  agent/test/fixtures/repoagents/.claude/agents/researcher.md
+  agent/test/git-read-bare.test.ts
+  agent/test/m3-g1-prompts.json
+  agent/test/prd-link.test.ts
+  agent/test/prompt.test.ts
+  agent/test/provider-context-window.integration.test.ts
+  agent/test/runner-completion-attempt.test.ts
+  agent/test/runner-plan-gate.test.ts
+  agent/test/runner-provider-completion-redaction.test.ts
+  agent/test/runner-semantic-drift.test.ts
+  agent/test/sdk-executor.test.ts
+  agent/test/secret-finding-render.test.ts
+  agent/test/semantic-plan.test.ts
+  agent/test/signals.test.ts
+  agent/test/uzi-tools.test.ts
+  api/Dockerfile
+  api/cmd/server/main.go
+  api/cmd/uzi/render_test.go
+  api/cmd/uzi/semantic_gate_test.go
+  api/cmd/uzi/tui_codex_meters.go
+  api/internal/apitypes/buildinfo.go
+  api/internal/apitypes/run.go
+  api/internal/forge/forgejo_test.go
+  api/internal/forge/gitlab_test.go
+  api/internal/forgesvc/prd_link_patch.go
+  api/internal/forgesvc/prd_link_patch_test.go
+  api/internal/forgesvc/service.go
+  api/internal/forgesvc/service_test.go
+  api/internal/forgesvc/testdata/recorded_calls_forgesvc_prdlinkpatches.golden
+  api/internal/handler/issue_detail_test.go
+  api/internal/handler/run_prd_link_dto_test.go
+  api/internal/handler/runs_dto.go
+  api/internal/handler/semantic_drift_livedb_test.go
+  api/internal/handler/sweep_uzi_gate_livedb_test.go
+  api/internal/poller/autopilot_test.go
+  api/internal/poller/linked_comments_livedb_test.go
+  api/internal/poller/linked_repo_livedb_test.go
+  api/internal/poller/poller.go
+  api/internal/poller/recorded_calls_livedb_test.go
+  api/internal/poller/testdata/recorded_calls_poller_tick.golden
+  api/internal/prdpath/links_test.go
+  api/internal/prdpath/prdpath.go
+  api/internal/prdpath/prdpath_test.go
+  api/internal/skilltmpl/builtins/prd-lifecycle/SKILL.md
+  api/internal/skilltmpl/prd_lifecycle_test.go
+  api/internal/slacksvc/chatactions_test.go
+  api/internal/store/prd_link_patch_integration_test.go
+  api/internal/store/queries/schedules.sql
+  api/internal/store/query_inventory_test.go
+  api/internal/store/schedules.sql.go
+  api/internal/uzicli/skill/SKILL.md
+  api/internal/uzidocs/embed/admin-health.md
+  api/internal/uzidocs/embed/admin-settings.md
+  api/internal/uzidocs/embed/agent-templates.md
+  api/internal/uzidocs/embed/auth-design.md
+  api/internal/uzidocs/embed/autopilot.md
+  api/internal/uzidocs/embed/board.md
+  api/internal/uzidocs/embed/cli.md
+  api/internal/uzidocs/embed/code-cross-check-replay.md
+  api/internal/uzidocs/embed/configuration.md
+  api/internal/uzidocs/embed/cross-check.md
+  api/internal/uzidocs/embed/egress-profiles.md
+  api/internal/uzidocs/embed/hosted-worker-roll-verification.md
+  api/internal/uzidocs/embed/hosted-workers.md
+  api/internal/uzidocs/embed/instance-maintenance.md
+  api/internal/uzidocs/embed/isolated-research-lane.md
+  api/internal/uzidocs/embed/memory.md
+  api/internal/uzidocs/embed/pr-history.md
+  api/internal/uzidocs/embed/quality-analytics.md
+  api/internal/uzidocs/embed/run-recovery.md
+  api/internal/uzidocs/embed/scheduling.md
+  api/internal/uzidocs/embed/seeded-plans.md
+  api/internal/uzidocs/embed/skills.md
+  api/internal/uzidocs/embed/slack.md
+  api/internal/uzidocs/embed/usage-analytics.md
+  api/internal/uzidocs/embed/vault-threat-model.md
+  api/internal/uzidocs/embed/web-modules-dev.md
+  api/internal/uzidocs/embed/web-modules.md
+  api/internal/uzidocs/embed/worker-docker.md
+  api/internal/workersvc/credential_override_livedb_test.go
+  api/internal/workersvc/prd_done_path.go
+  api/internal/workersvc/prd_done_path_test.go
+  api/internal/workersvc/run_usage_contract_test.go
+  api/internal/workersvc/semantic_drift_livedb_test.go
+  api/internal/workersvc/semantic_drift_test.go
+  api/internal/workersvc/semantic_prd_links.go
+  api/internal/workersvc/semantic_transport_doc_test.go
+  api/internal/workersvc/service.go
+  api/internal/workersvc/service_test.go
+  api/internal/workersvc/uzi_label_gate_test.go
+  docs/admin-health.md
+  docs/admin-settings.md
+  docs/agent-templates.md
+  docs/auth-design.md
+  docs/autopilot.md
+  docs/board.md
+  docs/cli.md
+  docs/code-cross-check-replay.md
+  docs/configuration.md
+  docs/cross-check.md
+  docs/egress-profiles.md
+  docs/hosted-worker-roll-verification.md
+  docs/hosted-workers.md
+  docs/instance-maintenance.md
+  docs/isolated-research-lane.md
+  docs/memory.md
+  docs/pr-history.md
+  docs/quality-analytics.md
+  docs/run-recovery.md
+  docs/scheduling.md
+  docs/seeded-plans.md
+  docs/skills.md
+  docs/slack.md
+  docs/usage-analytics.md
+  docs/vault-threat-model.md
+  docs/web-modules-dev.md
+  docs/web-modules.md
+  docs/worker-docker.md
+  e2e/codex-m0/README.md
+  e2e/codex-m4/MAINTAINER-HANDOFF.md
+  e2e/codex-m4/README.md
+  e2e/codex-m4/receipts.test.ts
+  e2e/codex-m4/receipts.ts
+  e2e/phases/05-lane-forgejo.sh
+  e2e/phases/06-lane-github.sh
+  e2e/phases/12-cancel-queued.sh
+  e2e/phases/15-happy-path-restart.sh
+  e2e/phases/16-usage-limit-park.sh
+  e2e/phases/17-live-ws-cookie.sh
+  e2e/phases/18-cli-smoke.sh
+  e2e/phases/19-live-ws-bearer.sh
+  e2e/phases/20-git-push-basic-auth.sh
+  e2e/phases/22-steer-queue-delivery.sh
+  e2e/phases/26-plan-reject-verbatim.sh
+  e2e/phases/28-skills-templates-tools.sh
+  e2e/phases/29-autopilot-lifecycle.sh
+  e2e/phases/32-agent-mr-fix-crosskind.sh
+  e2e/phases/33-uzi-eligibility-gate.sh
+  e2e/phases/34-vault.sh
+  e2e/phases/35-judge-funnel.sh
+  e2e/phases/40-chat-agent.sh
+  e2e/phases/41-interleave-stream.sh
+  e2e/phases/42-api-outage-readoption.sh
+  e2e/phases/43-plan-revision-loop.sh
+  e2e/phases/44-ask-user-clarification.sh
+  e2e/phases/45-bounded-concurrency.sh
+  e2e/phases/46-run-health.sh
+  e2e/phases/48-auto-selection.sh
+  e2e/phases/50-worker-token-binding.sh
+  e2e/phases/51-auto-stop-poison.sh
+  e2e/phases/52-api-outage-outbox.sh
+  e2e/phases/72-custody-lifecycle.sh
+  e2e/phases/73-forge-unreachable-park.sh
+  e2e/phases/74-codex-activation.sh
+  web/scripts/check-docs.mjs
+  web/src/components/AgentPicker.tsx
+  web/src/components/BuildInfoPopover.test.tsx
+  web/src/components/BuildInfoPopover.tsx
+  web/src/components/NeedsDecisionCard.tsx
+  web/src/components/RunRequestCard.test.tsx
+  web/src/lib/apiTypes.ts
+  web/src/lib/runStream.test.ts
+  web/src/lib/runStream.ts
+  web/src/lib/runUsageContract.test.ts
+  web/src/mocks/data/agents.ts
+  web/src/mocks/data/runHistories.ts
+  web/src/mocks/data/runs.ts
+  web/src/mocks/data/runsDemo.ts
+  web/src/mocks/engine.ts
+  web/src/mocks/mockApi/boards.ts
+  web/src/pages/Board.test.tsx
+  web/src/pages/IssueView.test.tsx
+  web/src/pages/IssueView.tsx
+  web/src/pages/RunView.semantic.test.tsx
+  web/src/pages/RunView.test.tsx
+  web/src/pages/board/CreateIssueForm.tsx
+  web/src/pages/board/IssueCard.tsx
+]
+prd_refs, prd_err, prd_status = Open3.capture3('git', '-C', root, '-c', 'core.fsmonitor=false', 'grep', '-l', '-F', 'prds/', '--', 'api', 'web', 'controller', 'agent', 'docs', 'deploy/chart', 'e2e')
+assert.call(prd_status.exitstatus, 0, "PRD reader inventory is readable: #{prd_err}")
+assert.call(prd_refs.lines.map(&:strip).sort, audited_prd_refs.sort, 'PRD references require an explicit reader audit')
+# One LiveDB sweep per CI run, split across two producers (#4232): test-livedb-workersvc
+# runs `task test:livedb-workersvc`; test-codex-refresh-lostreply-e2e runs the canonical
+# recipe on the rest group (the sweep with its livedb-skip-guard, then the combined
+# proofs). test-api-store-it only aggregates both results.
 producer = jobs.fetch('test-codex-refresh-lostreply-e2e')
-assert.call(producer.fetch('steps').any? { |step| step['run'] == 'task test:codex-refresh-lostreply-e2e' }, true, 'single LiveDB execution runs the canonical recipe')
+workersvc_producer = jobs.fetch('test-livedb-workersvc')
+assert.call(producer.fetch('steps').select { |step| step['run'] == 'task test:codex-refresh-lostreply-e2e' }.map { |step| step.dig('env', 'UZI_STORE_IT_GROUP') }, ['rest'], 'rest producer runs the canonical recipe on the rest group')
+assert.call(workersvc_producer.fetch('steps').count { |step| step['run'] == 'task test:livedb-workersvc' }, 1, 'workersvc producer runs its recipe once')
+assert.call(workersvc_producer.fetch('steps').any? { |step| step.fetch('env', {}).key?('UZI_STORE_IT_GROUP') }, false, 'workersvc group comes from the Taskfile recipe')
 assert.call(File.read(File.join(root, 'e2e/run-store-it.sh')).include?('"$ROOT/scripts/livedb-skip-guard.sh" "$LOG"'), true, 'LiveDB proof retained in the recipe')
-assert.call(jobs.values.flat_map { |j| j.fetch('steps', []).map { |s| s['run'].to_s } }.grep(/livedb-skip-guard|-run 'LiveDB\$'|run-store-it/), [], 'no workflow step carries a second LiveDB sweep')
+assert.call(jobs.values.flat_map { |j| j.fetch('steps', []).map { |s| s['run'].to_s } }.grep(/livedb-skip-guard|-run 'LiveDB\$'|run-store-it/), [], 'no workflow step carries a third LiveDB sweep')
 aggregator = jobs.fetch('test-api-store-it')
-assert.call(Array(aggregator['needs']).sort, %w[changes test-codex-refresh-lostreply-e2e], 'store-it context waits for the single execution')
-assert.call(producer.fetch('timeout-minutes'), 75, 'producer headroom for one full sweep')
+assert.call(Array(aggregator['needs']).sort, %w[changes test-codex-refresh-lostreply-e2e test-livedb-workersvc], 'store-it context waits for both producers')
+assert.call(producer.fetch('timeout-minutes'), 90, 'rest producer headroom')
+assert.call(workersvc_producer.fetch('timeout-minutes'), 60, 'workersvc producer headroom')
 agg_run = aggregator.fetch('steps').first.fetch('run')
-assert.call(aggregator.fetch('steps').first.fetch('env'), {'PRODUCER_RESULT' => "${{ needs['test-codex-refresh-lostreply-e2e'].result }}"}, 'aggregator reads the producer result')
-{'success' => true, 'failure' => false, 'cancelled' => false, 'skipped' => false, '' => false}.each do |result, ok|
-  _, _, status = Open3.capture3({'PRODUCER_RESULT' => result}, 'bash', '-e', '-c', agg_run)
-  assert.call(status.success?, ok, "store-it context for producer result #{result.inspect}")
+assert.call(aggregator.fetch('steps').first.fetch('env'), {'WORKERSVC_RESULT' => "${{ needs['test-livedb-workersvc'].result }}", 'REST_RESULT' => "${{ needs['test-codex-refresh-lostreply-e2e'].result }}"}, 'aggregator reads both producer results')
+results = ['success', 'failure', 'cancelled', 'skipped', '']
+results.product(results).each do |workersvc, rest|
+  _, _, status = Open3.capture3({'WORKERSVC_RESULT' => workersvc, 'REST_RESULT' => rest}, 'bash', '-e', '-c', agg_run)
+  assert.call(status.success?, workersvc == 'success' && rest == 'success', "store-it context for producer results #{[workersvc, rest].inspect}")
 end
-# Activation fails closed: only the audited component-safe case with a skipped producer
-# may skip the aggregator. Cancellation (evaluator `cancelled` true), a failed, cancelled
-# or missing producer, and unknown classification all run it (and the check above is red).
+# Activation fails closed: only the audited component-safe case with BOTH producers
+# skipped may skip the aggregator. Cancellation (evaluator `cancelled` true), a failed,
+# cancelled or missing producer, and unknown classification all run it (and the check
+# above is red).
 store_it = 'test-api-store-it'
-producer_result = 'needs.test-codex-refresh-lostreply-e2e.result'
-assert.call(run_job.call(store_it), false, 'safe PR with skipped producer skips both contexts together')
-%w[failure cancelled success].each do |result|
-  assert.call(run_job.call(store_it, producer_result => result), true, "safe PR still runs aggregator after producer #{result}")
-  assert.call(run_job.call(store_it, producer_result => result, 'needs.changes.outputs.skip_components' => '0'), true, "aggregator runs after producer #{result}")
+producer_results = %w[needs.test-livedb-workersvc.result needs.test-codex-refresh-lostreply-e2e.result]
+assert.call(run_job.call(store_it), false, 'safe PR with both producers skipped skips the context')
+producer_results.each do |producer_result|
+  %w[failure cancelled success].each do |result|
+    assert.call(run_job.call(store_it, producer_result => result), true, "safe PR still runs aggregator after #{producer_result} #{result}")
+    assert.call(run_job.call(store_it, producer_result => result, 'needs.changes.outputs.skip_components' => '0'), true, "aggregator runs after #{producer_result} #{result}")
+  end
+  [['cancelled', true, 'failure'], ['cancelled', true, 'cancelled'], ['cancelled', true, '']].each do |_, cancelled, result|
+    assert.call(run_job.call(store_it, 'cancelled' => cancelled, producer_result => result, 'needs.changes.outputs.skip_components' => '0'), true, "workflow cancellation still runs aggregator (#{producer_result} #{result.inspect})")
+  end
 end
-assert.call(run_job.call(store_it, producer_result => 'skipped', 'needs.changes.outputs.skip_components' => '0'), true, 'non-safe PR runs aggregator (red) even if producer skipped')
-assert.call(run_job.call(store_it, 'cancelled' => true), false, 'cancelled workflow with a skipped safe producer: nothing to report')
-[['cancelled', true, 'failure'], ['cancelled', true, 'cancelled'], ['cancelled', true, '']].each do |_, cancelled, result|
-  assert.call(run_job.call(store_it, 'cancelled' => cancelled, producer_result => result, 'needs.changes.outputs.skip_components' => '0'), true, "workflow cancellation still runs aggregator (producer #{result.inspect})")
-end
+assert.call(run_job.call(store_it, 'needs.changes.outputs.skip_components' => '0'), true, 'non-safe PR runs aggregator (red) even if both producers skipped')
+assert.call(run_job.call(store_it, 'cancelled' => true), false, 'cancelled workflow with skipped safe producers: nothing to report')
 assert.call(jobs.fetch(store_it)['if'].include?('always()'), true, 'aggregator uses always()')
 assert.call(jobs.fetch(store_it)['if'].include?('cancelled()'), false, 'aggregator never keys skipping on cancelled()')
 brew_workflow = YAML.safe_load(File.read(File.join(root, '.github/workflows/brew.yml')))
@@ -293,11 +568,11 @@ assert.call(guard['environment'], nil, 'release proof has no credential environm
 assert.call(guard.fetch('permissions'), {'contents' => 'read', 'actions' => 'read'}, 'release proof is read-only')
 assert.call(guard.to_s.include?('HOMEBREW_TAP_TOKEN'), false, 'tap credential absent from proof job')
 assert.call(publisher.fetch('environment'), 'release', 'tap environment stays tag-restricted')
-proof_command = 'python3 -I scripts/release-ci-coverage.py published HEAD --tag "$INPUT_TAG" --wait 3600 --interval 15'
+proof_command = 'python3 -I scripts/release-ci-coverage.py published HEAD --tag "$INPUT_TAG" --wait 18000 --interval 15'
 assert.call(guard.fetch('steps').any? { |step| step['run'] == proof_command }, true, 'exact publication proof command must run')
 assert.call(guard['continue-on-error'], nil, 'proof job cannot suppress failure')
 guard.fetch('steps').each { |step| assert.call(step['continue-on-error'], nil, 'proof steps cannot suppress failure') }
-assert.call(3600 < guard.fetch('timeout-minutes') * 60, true, 'proof finishes within job timeout')
+assert.call(18000 < guard.fetch('timeout-minutes') * 60, true, 'proof finishes within job timeout')
 validation = guard.fetch('steps').find { |step| step['id'] == 'tag' }.fetch('run')
 [['v0.2.0', 'v0.2.0', 'tag', true], ['v0.2.0-rc.1', 'v0.2.0-rc.1', 'tag', true],
  ['v0.2.0', 'v0.1.0', 'tag', false], ['v0.2.0', 'v0.2.0', 'branch', false],
@@ -475,7 +750,7 @@ assert.call(auto_jobs.fetch('watch').fetch('if'), "${{ !cancelled() && needs.pus
 assert.call(auto_jobs.fetch('watch').fetch('steps').find { |step| step['id'] == 'admit' }.fetch('run'),
             'python3 -I scripts/release-auto.py watch-check', 'recovery checks actor and tag before actions writes')
 mint = auto_push.fetch('steps').find { |step| step['id'] == 'app' }
-assert.call(mint.fetch('uses'), 'actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510', 'reviewed token action')
+assert.call(mint.fetch('uses'), 'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc', 'reviewed token action')
 assert.call(mint['if'], nil, 'mint keeps default success gating after validation')
 assert.call(mint.fetch('with'), {'client-id' => '${{ vars.RELEASE_APP_ID }}', 'private-key' => '${{ secrets.RELEASE_APP_KEY }}',
                                'owner' => 'vtmocanu', 'repositories' => 'uzi', 'permission-contents' => 'write'}, 'installation token scope')
@@ -524,7 +799,7 @@ assert.call(auto_push.fetch('steps').index(bundle_step) < auto_push.fetch('steps
 assert.call(auto_push.fetch('steps').index(mint) < auto_push.fetch('steps').index(publish_step), true, 'only final publisher receives installation token')
 assert.call(auto_push.fetch('steps').map { |step| step['uses'] }.compact, [
   'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
-  'actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510'
+  'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
 ], 'credential job runs only reviewed infrastructure actions')
 push_runs = auto_push.fetch('steps').map { |step| step.fetch('run', '') }.join("\n")
 assert.call(push_runs.match?(/\b(?:python3?|node|npm|npx|pip|curl|wget|eval|source|bash)\b|(?:^|[;|&]|\$\()\s*sh(?:\s|$)/), false, 'credential job does not execute repository runtimes or installers')

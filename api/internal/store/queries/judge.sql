@@ -17,8 +17,9 @@
 -- create seam (workersvc.createRunAtomic), not the SQL literal 'claude'. The caller passes the
 -- judge's resolved harness (#3257): the owner's explicit "Judge runs on" choice when set,
 -- otherwise the target run's harness as an explicit selection (PRD #1429 D4).
-INSERT INTO runs (user_id, kind, target_run_id, issue_title, issue_description, status, trigger_source, harness)
-VALUES (@user_id, 'judge', @target_run_id, @issue_title, @issue_description, 'queued', @trigger_source, @harness)
+-- model_provider_* (PRD #4320 M4 / #4322 M1a), class FRESH-RESOLVE: a provider-bound judge is frozen by workersvc's judge policy (PRD #4322 M1a) inside the create transaction; the five columns are NULL for a vendor judge.
+INSERT INTO runs (user_id, kind, target_run_id, issue_title, issue_description, status, trigger_source, harness, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
+VALUES (@user_id, 'judge', @target_run_id, @issue_title, @issue_description, 'queued', @trigger_source, @harness, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int, sqlc.narg('model_provider_key_mode')::text, sqlc.narg('model_provider_key_secret_id')::uuid, sqlc.narg('model_provider_key_rev')::bigint)
 RETURNING *;
 
 -- name: LastJudgeEnqueuedAt :one
@@ -119,7 +120,7 @@ LIMIT @lim;
 -- what keeps sqlc returning the shared RunUserInput model rather than minting a
 -- query-specific row type — dropping one re-types this query and breaks the
 -- workersvc.Store interface and its fakes.
-SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported FROM run_user_inputs
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = @run_id
 ORDER BY id ASC
 LIMIT @lim;

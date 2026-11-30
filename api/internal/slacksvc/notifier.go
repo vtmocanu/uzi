@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/notifysvc"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -20,6 +21,7 @@ import (
 // *store.Queries satisfies it.
 type NotifierStore interface {
 	IsCodexEarlyResetCurrent(context.Context, store.IsCodexEarlyResetCurrentParams) (bool, error)
+	IsCodexWeeklyWarningCurrent(context.Context, store.IsCodexWeeklyWarningCurrentParams) (bool, error)
 	PruneNotificationsForUser(ctx context.Context, arg store.PruneNotificationsForUserParams) (int64, error)
 	GetSlackRunContext(ctx context.Context, runID uuid.UUID) (store.GetSlackRunContextRow, error)
 	GetRunByID(ctx context.Context, runID uuid.UUID) (store.Run, error)
@@ -41,15 +43,21 @@ type NotifierStore interface {
 	// (issue #1675): called once the DM is posted, or when the owner has no Slack link.
 	MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// GetAnswerSubmissionReceipt backs PublishQuestionCard's receipt read (PRD #4847).
+	GetAnswerSubmissionReceipt(ctx context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error)
 	UpsertSlackRunMessage(ctx context.Context, arg store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error)
-	// SetSlackRunGate records/clears the open-gate anchor (PRD #25 M4): the notifier
-	// sets it when a run enters awaiting_approval and clears it when the run is
-	// resolved from EITHER surface (cross-surface idempotency).
-	SetSlackRunGate(ctx context.Context, arg store.SetSlackRunGateParams) (store.SlackRunMessage, error)
-	// SetSlackRunGateGen records a FRESH gate anchor together with its plan generation
-	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer
-	// gate. No row = the write was refused (a newer generation already posted).
-	SetSlackRunGateGen(ctx context.Context, arg store.SetSlackRunGateGenParams) (store.SlackRunMessage, error)
+	// ClearSlackRunGateUnclaimed clears the open-gate anchor when the run is resolved from EITHER
+	// surface (PRD #25 M4, cross-surface idempotency). It is refused (no row) while a claim holds
+	// the anchor (PRD #4847): a claimed decision is reconciled first, never overwritten.
+	ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// ClearSlackRunGateObserved is ClearSlackRunGateUnclaimed fenced on the observed gate_ts and
+	// gate_state: no row = the anchor moved (re-carded, re-claimed, state changed) and nothing
+	// was cleared. Never touches gate_decided_revision.
+	ClearSlackRunGateObserved(ctx context.Context, arg store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error)
+	// SetSlackRunGateGenUnclaimed records a FRESH gate anchor together with its plan generation
+	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer gate, and
+	// refused while a claim holds the anchor. No row = the write was refused.
+	SetSlackRunGateGenUnclaimed(ctx context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error)
 	// CountRunPlanMessages returns the number of kind='plan' run_messages for a run —
 	// the monotonic plan generation the notifier uses to tell a new plan version from a
 	// redundant awaiting_approval re-broadcast (PRD #41 Decision 10a/e).
@@ -156,6 +164,13 @@ type Notifier struct {
 	// and their consumer is a parallel path (chatpost.go) that never touches the
 	// repo-ful renderer.
 	msgCh chan chatMsgEvent
+	// qcardCh carries PublishQuestionCard requests (PRD #4847): a run's open question was
+	// just answered by a surface that is not the question card itself.
+	qcardCh chan uuid.UUID
+	// qcards remembers what each run's question card was last edited to, so a redundant state
+	// event edits nothing. Owned by the serial drain like rootRenders; entries are dropped on a
+	// terminal event, so it tracks only live runs. A miss (restart) re-renders the card's current state once.
+	qcards map[uuid.UUID]qcardMemo
 	// chatConvos holds per-chat-run turn-coalescing state, OWNED BY the drain goroutine
 	// (single-threaded, no lock). A present-but-nil value is the "known non-chat / no
 	// anchor — skip" marker, set once so later frames for that run drop in O(1).
@@ -182,7 +197,18 @@ type Notifier struct {
 	// Zero until wired via WithRunWallCeiling; zero falls back to runTimeout in the room math.
 	runWallCeiling      time.Duration
 	notificationUserCap int32
+	// weeklyLimit returns the weekly-limit block of a run (PRD #4123), nil when it has none. nil
+	// until wired via WithWeeklyLimit; unwired parks render exactly as before.
+	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
+
+	// claimer reconciles a stuck Slack gate claim before the notifier re-cards or closes the
+	// gate (PRD #4847). Nil (tests, or a deployment that never wires it) skips reconciliation.
+	claimer GateClaimer
 }
+
+// SetGateClaimer wires the claim seam the notifier reconciles a 'submitting' gate through. Call
+// once at startup.
+func (n *Notifier) SetGateClaimer(c GateClaimer) { n.claimer = c }
 
 // NotifierOption configures retention and optional near-timeout health DM
 // collaborators at construction without changing existing NewNotifier calls.
@@ -216,6 +242,13 @@ func WithRunWallCeiling(d time.Duration) NotifierOption {
 // suggests a duration within the maximum.
 func WithExtensionCap(fn func(context.Context) (int, error)) NotifierOption {
 	return func(n *Notifier) { n.extensionCap = fn }
+}
+
+// WithWeeklyLimit wires the weekly-limit source: the seven_day limit_wait park and the weekly-reserve
+// pause lines append the block's reason and fix command. The function is the same one the run DTO
+// uses (weeklylimit.Loader.ForRunID), so Slack and the web show one computation.
+func WithWeeklyLimit(fn func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO) NotifierOption {
+	return func(n *Notifier) { n.weeklyLimit = fn }
 }
 
 type stateEvent struct {
@@ -275,6 +308,7 @@ func NewNotifier(s NotifierStore, poster Poster, baseURL func(context.Context) (
 		notifyCh:            make(chan notifyEvent, notifierQueue),
 		healthCh:            make(chan healthEvent, notifierQueue),
 		msgCh:               make(chan chatMsgEvent, notifierMsgQueue),
+		qcardCh:             make(chan uuid.UUID, notifierQueue),
 		chatConvos:          make(map[uuid.UUID]*chatConvo),
 	}
 	for _, o := range opts {
@@ -312,6 +346,17 @@ func (n *Notifier) PublishState(runID uuid.UUID, status string) {
 	case n.ch <- stateEvent{runID: runID, status: status}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping transition", "run", runID.String(), "status", status)
+	}
+}
+
+// PublishQuestionCard asks the notifier to refresh the run's question card after an answer
+// was accepted from another surface (PRD #4847). It MUST NOT block: it enqueues and
+// returns, dropping the request if the queue is full (the card is best-effort).
+func (n *Notifier) PublishQuestionCard(runID uuid.UUID) {
+	select {
+	case n.qcardCh <- runID:
+	default:
+		n.logger.Warn("slack: notifier queue full, dropping question card refresh", "run", runID.String())
 	}
 }
 
@@ -371,6 +416,8 @@ func (n *Notifier) Run(ctx context.Context) {
 			n.handleHealth(ctx, hev)
 		case mev := <-n.msgCh:
 			n.handleChatMsg(ctx, mev)
+		case runID := <-n.qcardCh:
+			n.handleQuestionCardUpdate(ctx, runID)
 		}
 	}
 }

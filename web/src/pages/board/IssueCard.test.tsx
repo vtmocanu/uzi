@@ -1,11 +1,23 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { IssueCard } from "./IssueCard";
-import type { Card } from "../../lib/api";
+import { api, type Card } from "../../lib/api";
+import { RECORDED_EFFECTIVE_SCENARIOS } from "../../mocks/data/effectiveSettings";
+import { StartPreviewProvider } from "../../lib/startPreviewStore";
 
-afterEach(cleanup);
+vi.mock("../../lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/api")>();
+  return { ...actual, api: { getEffectiveSettings: vi.fn(), previewStartSettings: vi.fn() } };
+});
+// The preview store reads the signed-in user; only the preview describe renders a provider.
+vi.mock("../../auth/AuthContext", () => ({ useOptionalAuth: () => ({ user: { id: "u1" } }) }));
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
 
 const FAILED_PIPELINE: NonNullable<Card["pipeline"]> = {
   status: "failed",
@@ -35,7 +47,10 @@ function aCard(over: Partial<Card> = {}): Card {
   };
 }
 
-function renderCard(over: Partial<Card> = {}) {
+function renderCard(
+  over: Partial<Card> = {},
+  props: Partial<Pick<Parameters<typeof IssueCard>[0], "gate" | "starting" | "onStart" | "onOptions">> = {},
+) {
   return render(
     <MemoryRouter>
       <IssueCard
@@ -48,9 +63,10 @@ function renderCard(over: Partial<Card> = {}) {
         onMoveUp={vi.fn()}
         onMoveDown={vi.fn()}
         insertionEdge={null}
-        gate={{ enabled: true, reason: "" }}
-        starting={false}
-        onStart={vi.fn()}
+        gate={props.gate ?? { enabled: true, reason: "" }}
+        starting={props.starting ?? false}
+        onStart={props.onStart ?? vi.fn()}
+        onOptions={props.onOptions}
         fixCiBusy={false}
         onFixCi={vi.fn()}
         uziLabel="uzi"
@@ -162,4 +178,269 @@ it.each([true, false])("active account wait card respects owner metadata (mine=%
   expect(container.textContent).not.toMatch(/⚠|stuck|provider reported/);
   if (!is_mine) expect(container.textContent).not.toContain("waiting for account cooldown");
   expect(r.id).toBe("same-run");
+});
+
+// PRD #3250 M2 (user decision P1): the card keeps one-click Start run and adds a secondary
+// Options button that opens the board's ONE Run options dialog. The card itself renders
+// no pickers and no dialog (D9: never inside the draggable card).
+describe("IssueCard — Start run and Options (PRD #3250 M2)", () => {
+  it("renders Options with the accessible name Run options for #<iid> beside Start run", () => {
+    const onOptions = vi.fn();
+    const onStart = vi.fn();
+    renderCard({}, { onOptions, onStart });
+    const options = screen.getByRole("button", { name: "Run options for #7" });
+    expect(options.textContent).toBe("Options");
+    options.click();
+    expect(onOptions).toHaveBeenCalledTimes(1);
+    expect(onStart).not.toHaveBeenCalled();
+    screen.getByRole("button", { name: "Start run" }).click();
+    expect(onStart).toHaveBeenCalledTimes(1);
+    expect(onOptions).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders no inline harness or token picker and no dialog", () => {
+    renderCard({}, { onOptions: vi.fn() });
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("puts Options under the same gate as Start run", () => {
+    renderCard({}, { onOptions: vi.fn(), gate: { enabled: false, reason: "Connect a worker first (Settings → Workers)." } });
+    const options = screen.getByRole("button", { name: "Run options for #7" }) as HTMLButtonElement;
+    expect(options.disabled).toBe(true);
+    expect(options.title).toBe("Connect a worker first (Settings → Workers).");
+    expect((screen.getByRole("button", { name: "Start run (gated)" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("disables Options while this card's one-click start is in flight", () => {
+    renderCard({}, { onOptions: vi.fn(), starting: true });
+    expect((screen.getByRole("button", { name: "Run options for #7" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("renders no Options button when the board does not wire it", () => {
+    renderCard();
+    expect(screen.queryByRole("button", { name: /Run options/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start run" })).toBeTruthy();
+  });
+});
+
+it("shows the issue key instead of #iid when the card carries one", () => {
+  const { container } = renderCard({ issue_key: "ABC-12" });
+  expect(container.textContent).toContain("ABC-12");
+  expect(container.textContent).not.toContain("#7");
+});
+
+it("shows #iid when the card has no issue key", () => {
+  const { container } = renderCard();
+  expect(container.textContent).toContain("#7");
+});
+
+// Issue #3261: the quiet "if started now" line under the start row, and the gate reason as text.
+describe("IssueCard — run-start preview", () => {
+  const SCENARIO = RECORDED_EFFECTIVE_SCENARIOS[0];
+  const mockApi = vi.mocked(api);
+
+  function renderWithPreview(
+    over: Partial<Card> = {},
+    props: { gate?: { enabled: boolean; reason: string }; isEligible?: boolean; canPromote?: boolean } = {},
+  ) {
+    return render(
+      <MemoryRouter>
+        <StartPreviewProvider generation={1}>
+          <IssueCard
+            card={aCard(over)}
+            repoId="repo-1"
+            chips={[]}
+            laneLabel="Review"
+            canMoveUp={false}
+            canMoveDown={false}
+            onMoveUp={vi.fn()}
+            onMoveDown={vi.fn()}
+            insertionEdge={null}
+            gate={props.gate ?? { enabled: true, reason: "" }}
+            starting={false}
+            onStart={vi.fn()}
+            onOptions={vi.fn()}
+            fixCiBusy={false}
+            onFixCi={vi.fn()}
+            uziLabel="uzi"
+            isEligible={props.isEligible ?? true}
+            canPromote={props.canPromote ?? false}
+            promoting={false}
+            onPromote={vi.fn()}
+            onDragStart={vi.fn()}
+            onDragEnd={vi.fn()}
+            dimmed={false}
+          />
+        </StartPreviewProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  beforeEach(() => {
+    mockApi.getEffectiveSettings.mockResolvedValue(structuredClone(SCENARIO.get));
+    mockApi.previewStartSettings.mockResolvedValue(
+      structuredClone(SCENARIO.start_previews.find((p) => p.name === "claude")!.response),
+    );
+  });
+
+  it("shows a closed disclosure with the server prediction on an eligible open card", async () => {
+    renderWithPreview();
+    const button = await screen.findByRole("button", { name: /If started now: Claude · opus · medium/ });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("a gated card shows its reason as visible full-contrast text and still shows the preview", async () => {
+    renderWithPreview({}, { gate: { enabled: false, reason: "Add a worker first." } });
+    const reason = screen.getByText("Add a worker first.");
+    expect(reason.tagName).toBe("P");
+    expect(reason.className).toContain("text-xs");
+    expect(reason.className).not.toMatch(/text-(faint|muted)/);
+    expect(await screen.findByRole("button", { name: /If started now/ })).toBeTruthy();
+  });
+
+  it("an enabled card shows no gate line", async () => {
+    renderWithPreview();
+    await screen.findByRole("button", { name: /If started now/ });
+    expect(screen.queryByText("Add a worker first.")).toBeNull();
+  });
+
+  it("a promotable card, a closed card and an ineligible card show no preview", async () => {
+    renderWithPreview({}, { canPromote: true, isEligible: false });
+    renderWithPreview({ closed: true });
+    renderWithPreview({}, { isEligible: false });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/If started now|Resolving/)).toBeNull();
+    expect(mockApi.previewStartSettings).not.toHaveBeenCalled();
+  });
+
+  it("a failed preview shows the error text and leaves Start enabled", async () => {
+    mockApi.previewStartSettings.mockRejectedValue(new Error("boom"));
+    renderWithPreview();
+    expect(await screen.findByText("Preview unavailable; Start will validate your choices.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+// PRD 4173 M6: on a repo linked to an issue tracker the card's screen-reader labels and
+// its forge link name the issue key, never "#iid" or a forge.
+describe("IssueCard — a card carrying an issue key (PRD 4173 M6)", () => {
+  // renderCard hands the card no neighbours, so its move buttons do not render.
+  function renderMovable(over: Partial<Card>) {
+    return render(
+      <MemoryRouter>
+        <IssueCard
+          card={aCard(over)}
+          repoId="repo-1"
+          chips={[]}
+          laneLabel="Review"
+          canMoveUp
+          canMoveDown
+          onMoveUp={vi.fn()}
+          onMoveDown={vi.fn()}
+          insertionEdge={null}
+          gate={{ enabled: true, reason: "" }}
+          starting={false}
+          onStart={vi.fn()}
+          fixCiBusy={false}
+          onFixCi={vi.fn()}
+          uziLabel="uzi"
+          isEligible
+          canPromote={false}
+          promoting={false}
+          onPromote={vi.fn()}
+          onDragStart={vi.fn()}
+          onDragEnd={vi.fn()}
+          dimmed={false}
+        />
+      </MemoryRouter>,
+    );
+  }
+
+  it("names the key in the move buttons' aria-label and title", () => {
+    renderMovable({ issue_key: "ABC-12" });
+    for (const dir of ["up", "down"]) {
+      const btn = screen.getByLabelText(`Move issue ABC-12 ${dir} in Review`);
+      expect(btn.getAttribute("title")).toBe(`Move issue ABC-12 ${dir} in Review`);
+    }
+    expect(screen.queryByLabelText(/Move issue #7/)).toBeNull();
+  });
+
+  it("keeps #iid in the move labels when the card has no key", () => {
+    renderMovable({});
+    expect(screen.getByLabelText("Move issue #7 up in Review")).toBeTruthy();
+  });
+
+  it("names the key in the Options button", () => {
+    renderCard({ issue_key: "ABC-12" }, { onOptions: vi.fn() });
+    expect(screen.getByRole("button", { name: "Run options for ABC-12" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Run options for #7" })).toBeNull();
+  });
+
+  it("reads the forge link as Open in issue tracker, not Open on a forge", () => {
+    renderCard({ issue_key: "ABC-12" });
+    const link = screen.getByRole("link", { name: "Open in issue tracker" });
+    expect(link.getAttribute("title")).toBe("Open in issue tracker");
+    expect(screen.queryByRole("link", { name: "Open on GitLab" })).toBeNull();
+  });
+
+  it("keeps Open on GitLab on an unlinked card", () => {
+    renderCard();
+    expect(screen.getByRole("link", { name: "Open on GitLab" })).toBeTruthy();
+  });
+
+  it("strips format characters out of the key it renders and names", () => {
+    renderCard({ issue_key: "AB‮C-12" }, { onOptions: vi.fn() });
+    expect(screen.getByText("ABC-12")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Run options for ABC-12" })).toBeTruthy();
+  });
+});
+
+describe("IssueCard — Promote title names a tag on a card of a linked repo (PRD 4173 M6)", () => {
+  function renderPromotable(over: Partial<Card> = {}) {
+    return render(
+      <MemoryRouter>
+        <IssueCard
+          card={aCard({ labels: [], ...over })}
+          repoId="repo-1"
+          chips={[]}
+          laneLabel="Review"
+          canMoveUp={false}
+          canMoveDown={false}
+          onMoveUp={vi.fn()}
+          onMoveDown={vi.fn()}
+          insertionEdge={null}
+          gate={{ enabled: true, reason: "" }}
+          starting={false}
+          onStart={vi.fn()}
+          fixCiBusy={false}
+          onFixCi={vi.fn()}
+          uziLabel="send-to-uzi"
+          isEligible={false}
+          canPromote
+          promoting={false}
+          onPromote={vi.fn()}
+          onDragStart={vi.fn()}
+          onDragEnd={vi.fn()}
+          dimmed={false}
+        />
+      </MemoryRouter>,
+    );
+  }
+
+  it("says tag on a keyed card", () => {
+    renderPromotable({ issue_key: "ABC-12" });
+    expect(screen.getByRole("button", { name: /Promote to send-to-uzi/ }).getAttribute("title")).toBe(
+      "Add the send-to-uzi tag so uzi can work this issue",
+    );
+  });
+
+  it("keeps label on an unkeyed card", () => {
+    renderPromotable();
+    expect(screen.getByRole("button", { name: /Promote to send-to-uzi/ }).getAttribute("title")).toBe(
+      "Add the send-to-uzi label so uzi can work this issue",
+    );
+  });
 });

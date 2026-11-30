@@ -145,6 +145,9 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	rows = append(rows, completionPendingRows(r)...)
 	rows = append(rows, semanticDriftRows(r)...)
 	rows = append(rows, planCrossCheckRows(r)...)
+	if label := crossCheckActiveLabel(r.CrossCheckActive); label != "" {
+		rows = append(rows, []string{"CROSS_CHECK", label})
+	}
 	rows = append(rows, codeCrossCheckRows(r)...)
 	rows = append(rows, workerExhaustionRows(r)...)
 	for _, line := range forgeRunLines(r) {
@@ -198,6 +201,9 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	if reason := runHealthReasonAt(r, now); reason != "" {
 		rows = append(rows, []string{"HEALTH_REASON", sanitizeTTY(reason)})
 	}
+	if hint := runHealthHint(r); hint != "" {
+		rows = append(rows, []string{"HEALTH_HINT", hint})
+	}
 	if reason := runQueueReason(r); reason != "" {
 		rows = append(rows, []string{"QUEUE_REASON", reason})
 	}
@@ -209,6 +215,12 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	// text is server-built from numbers, but it rides a persisted column, so it is sanitized.
 	if r.ReserveHoldReason != nil && *r.ReserveHoldReason != "" {
 		rows = append(rows, []string{"RESERVE", sanitizeTTY(*r.ReserveHoldReason)})
+	}
+	// WEEKLY_LIMIT / FIX (PRD #4123): the server-built weekly-limit block, emit-only-when-set. The
+	// labels are owner-authored and bounded; the FIX command is sanitized but never truncated.
+	if cell := weeklyLimitCell(r); cell != "" {
+		rows = append(rows, []string{"WEEKLY_LIMIT", cell})
+		rows = append(rows, weeklyLimitFixRows(r.WeeklyLimit)...)
 	}
 	if r.FailureReason != nil && *r.FailureReason != "" {
 		rows = append(rows, []string{"FAILURE_REASON", sanitizeTTY(*r.FailureReason)})
@@ -262,6 +274,9 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	}
 	if len(r.RequiredTools) > 0 {
 		rows = append(rows, []string{"REQUIRED_TOOLS", sanitizeTTY(strings.Join(r.RequiredTools, ","))})
+	}
+	if len(r.InjectedEnv) > 0 {
+		rows = append(rows, []string{"INJECTED_ENV", injectedEnvCell(r.InjectedEnv)})
 	}
 	if r.SizeClass != "" {
 		rows = append(rows, []string{"SIZE_CLASS", sanitizeTTY(r.SizeClass)})
@@ -392,7 +407,7 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	// carries a usage bundle at all (pre-#40 / unclaimed runs have none), like the budget
 	// rows above.
 	if r.Usage != nil {
-		rows = append(rows, []string{"COST", costDetailCell(*r.Usage)})
+		rows = append(rows, []string{"COST", runCostDetailCell(r)})
 	}
 	// EST. TAIL (issue #2014, ADR-2014): the ESTIMATED usage of an interrupted Claude
 	// session, a separate row beside COST and never folded into it. Absent for the all-zero
@@ -435,6 +450,11 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	if r.AnthropicSecretLabel != nil && *r.AnthropicSecretLabel != "" {
 		rows = append(rows, []string{"ANTHROPIC_TOKEN", credentialCell(r)})
 	}
+	// The custom model provider the run was bound to (PRD #4320), in place of an Anthropic token
+	// (a provider run has none). The name is user-authored: providerCell runs it through cellText.
+	if isProviderRun(r) {
+		rows = append(rows, []string{"PROVIDER", providerCell(r)})
+	}
 	if r.Harness == "codex" && r.CodexSecretLabel != nil && *r.CodexSecretLabel != "" {
 		rows = append(rows, []string{"CODEX_ALIAS", codexAliasCell(r)})
 	}
@@ -455,6 +475,8 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	// "inherit" (nil → follow the owner's account default), "on" or "off". An always-present
 	// row keeps "inherit" distinguishable from an old CLI that does not know the field.
 	rows = append(rows, []string{"MR_REWORK", triStateStr(r.MrReworkEnabled)})
+	// CI_AUTOFIX is the same tri-state for automatic CI fixes on this run's branch.
+	rows = append(rows, []string{"CI_AUTOFIX", triStateStr(r.CiAutofixEnabled)})
 	// MR_REWORK_CYCLES is the OWNER-ONLY automatic-rework ledger view (PRD #1202): cycles
 	// spent / the live admin cap, with " (stopped)" once the cap is reached (on-demand
 	// rework is how the owner reworks past it). Rendered ONLY when BOTH fields are present,
@@ -590,7 +612,10 @@ func holdRow(r apitypes.RunDTO, now time.Time) []string {
 	// Resume retains this marker through queued/claimed until the running report.
 	// Only the paused state is still an owner hold.
 	if (*r.HoldReason == holdProviderUnavailable && !isProviderUnavailableHold(r)) ||
-		(*r.HoldReason == holdIterationExhausted && !isIterationHold(r)) {
+		(*r.HoldReason == holdIterationExhausted && !isIterationHold(r)) ||
+		(*r.HoldReason == holdRunOverrideUnavailable && !isRunOverrideHold(r)) ||
+		(*r.HoldReason == holdPhaseSwitchUnavailable && !isPhaseSwitchHold(r)) ||
+		(*r.HoldReason == holdRunEnvHistoryUnavailable && !isRunEnvHistoryHold(r)) {
 		return nil
 	}
 	if *r.HoldReason == holdCodexPolicy && !isCodexPolicyHold(r) {
@@ -620,7 +645,13 @@ func holdRow(r apitypes.RunDTO, now time.Time) []string {
 	case holdBaseAttestation:
 		clauses = append(clauses, baseAttestationAction(r))
 	case holdRepoAgentSource:
-		clauses = append(clauses, "resume once the repository can be fetched: uzi run resume "+cellText(r.ID))
+		clauses = append(clauses, repoAgentSourceAction(r))
+	case holdRunOverrideUnavailable:
+		clauses = append(clauses, runOverrideAction(r))
+	case holdRunEnvHistoryUnavailable:
+		clauses = append(clauses, runEnvHistoryAction(r))
+	case holdPhaseSwitchUnavailable:
+		clauses = append(clauses, phaseSwitchAction(r))
 	case holdWeeklyReserve:
 		clauses = append(clauses, weeklyReserveAction(r))
 	}
@@ -653,11 +684,80 @@ func holdReasonLabel(reason string) string {
 		return "base not attested"
 	case holdRepoAgentSource:
 		return "repo agents unreadable"
+	case holdRunOverrideUnavailable:
+		return "model choice unavailable"
+	case holdRunEnvHistoryUnavailable:
+		return "variable history unavailable"
+	case holdPhaseSwitchUnavailable:
+		return "planning switch unavailable"
 	case holdWeeklyReserve:
 		return "weekly usage reserve"
+	case holdProviderDestinationNotAllowed:
+		return "provider URL not allowed"
+	case holdProviderBindingStale:
+		return "provider binding changed"
 	default:
 		return cellText(reason)
 	}
+}
+
+// repoAgentSourceAction is the owner's next step for a repo_agent_source_unavailable hold.
+func repoAgentSourceAction(r apitypes.RunDTO) string {
+	return "resume once the repository can be fetched: uzi run resume " + cellText(r.ID)
+}
+
+// isRunOverrideHold reports whether r is paused on a run_override_unavailable hold. Resume keeps
+// the marker through queued/claimed until the run starts, so only paused is an owner hold.
+func isRunOverrideHold(r apitypes.RunDTO) bool {
+	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdRunOverrideUnavailable
+}
+
+// runOverrideAction is the owner's next step for a run_override_unavailable hold (issue #3250).
+func runOverrideAction(r apitypes.RunDTO) string {
+	id := cellText(r.ID)
+	return "the run's chosen model or effort cannot run on its harness; Resume retries only if the choice has become available on that harness, otherwise Cancel and start a new run with a different choice; Resume: uzi run resume " +
+		id + "; Cancel: uzi run cancel " + id
+}
+
+// injectedEnvCell renders the INJECTED_ENV row of `uzi run get` (PRD #4416 M2): "NAME (scope[, secret])"
+// per variable, comma-joined. Names only; the DTO carries no value. Names and scopes come from the
+// server, so each goes through cellText.
+func injectedEnvCell(vars []apitypes.InjectedEnvVarDTO) string {
+	parts := make([]string, 0, len(vars))
+	for _, v := range vars {
+		detail := cellText(v.Scope)
+		if v.Secret {
+			detail += ", secret"
+		}
+		parts = append(parts, cellText(v.Name)+" ("+detail+")")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// isRunEnvHistoryHold reports whether r is paused on a run_env_history_unavailable hold. Resume
+// keeps the marker through queued/claimed until the claim succeeds, so only paused is an owner hold.
+func isRunEnvHistoryHold(r apitypes.RunDTO) bool {
+	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdRunEnvHistoryUnavailable
+}
+
+// runEnvHistoryAction is the owner's next step for a run_env_history_unavailable hold (PRD #4416 M2).
+func runEnvHistoryAction(r apitypes.RunDTO) string {
+	id := cellText(r.ID)
+	return "a secret variable version the run was given can no longer be read, so its output cannot be masked; Resume retries once the variable history is restored, otherwise Cancel the run; Resume: uzi run resume " +
+		id + "; Cancel: uzi run cancel " + id
+}
+
+// isPhaseSwitchHold reports whether r is paused on a phase_switch_unavailable hold. Resume keeps the
+// marker through queued/claimed until the run starts, so only paused is an owner hold.
+func isPhaseSwitchHold(r apitypes.RunDTO) bool {
+	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdPhaseSwitchUnavailable
+}
+
+// phaseSwitchAction is the owner's next step for a phase_switch_unavailable hold (issue #3252).
+func phaseSwitchAction(r apitypes.RunDTO) string {
+	id := cellText(r.ID)
+	return "the runtime did not switch between the planning and implementation model or effort; Resume retries on a new claim, otherwise Cancel to end the run; Resume: uzi run resume " +
+		id + "; Cancel: uzi run cancel " + id
 }
 
 // weeklyReserveAction is the owner's next step for a weekly_reserve hold (PRD #3522): the run resumes
@@ -665,12 +765,6 @@ func holdReasonLabel(reason string) string {
 // next weekly reset.
 func weeklyReserveAction(r apitypes.RunDTO) string {
 	return "resumes when usage drops below the threshold; override: uzi run resume " + cellText(r.ID)
-}
-
-// isBaseAttestationHold reports whether r is held because its kept work carries no
-// `--require-base` attestation (issue #3194: status paused, hold_reason base_attestation_missing).
-func isBaseAttestationHold(r apitypes.RunDTO) bool {
-	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdBaseAttestation
 }
 
 // baseAttestationAction is the owner's next step for a base_attestation_missing hold (issue
@@ -691,6 +785,16 @@ func isCredentialDisabledHold(r apitypes.RunDTO) bool {
 // and deleted every model credential (PRD #3989: status paused, hold_reason credentials_reset).
 func isCredentialsResetHold(r apitypes.RunDTO) bool {
 	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdCredentialsReset
+}
+
+// isProviderDestinationHold and isProviderBindingStaleHold report the two parks of a provider-bound run
+// whose next claim was refused (PRD #4320 module 5). Neither is owner-resumable (Resume is refused, 409).
+func isProviderDestinationHold(r apitypes.RunDTO) bool {
+	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdProviderDestinationNotAllowed
+}
+
+func isProviderBindingStaleHold(r apitypes.RunDTO) bool {
+	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdProviderBindingStale
 }
 
 // credentialsResetAction is the owner's next step for a credentials_reset hold (PRD #3989). The
@@ -763,8 +867,18 @@ func pausedHoldNotice(r apitypes.RunDTO, origin ...string) string {
 		return "held, credential switch unsettled; " + credentialSwitchAction(r)
 	case holdBaseAttestation:
 		return "held, its kept work is not attested against the planned base (--require-base); " + baseAttestationAction(r)
+	case holdRunOverrideUnavailable:
+		return "held, " + holdReasonLabel(reason) + "; " + runOverrideAction(r)
+	case holdRunEnvHistoryUnavailable:
+		return "held, " + holdReasonLabel(reason) + "; " + runEnvHistoryAction(r)
+	case holdPhaseSwitchUnavailable:
+		return "held, " + holdReasonLabel(reason) + "; " + phaseSwitchAction(r)
 	case holdWeeklyReserve:
 		return "held by the weekly usage reserve; " + weeklyReserveAction(r)
+	case holdProviderDestinationNotAllowed:
+		return "held, the provider's URL is not allowed by the operator; the run resumes by itself once it is allowed again, or cancel: uzi run cancel " + id
+	case holdProviderBindingStale:
+		return "held, its provider or key changed after the run was created, so it cannot continue; start a new run, which uses the current key, and cancel this one: uzi run cancel " + id
 	default:
 		return "paused (" + holdReasonLabel(reason) + ")"
 	}
@@ -1816,6 +1930,11 @@ func selectReasonText(reason autoselect.Reason, headroom *int) string {
 		// to the default (rendered "default").
 		return "run-default"
 	}
+	// A Codex claim's binding epoch (issue #4201). Not in autoselect's vocabulary: only the
+	// epoch journal records it, so it is matched on the wire string here.
+	if string(reason) == "codex_binding" {
+		return "Codex binding"
+	}
 	return string(reason)
 }
 
@@ -1905,10 +2024,30 @@ func credentialEpochRows(r apitypes.RunDTO) [][]string {
 	if !credentialHistoryHasSwitch(r.CredentialEpochs) {
 		return nil
 	}
-	rows := make([][]string, 0, len(r.CredentialEpochs)+1)
-	rows = append(rows, []string{"TOKEN_HISTORY", itoa(len(r.CredentialEpochs)) + " claims"})
+	// In-place switch epochs (ordinal >= 1) share their claim's generation, so "claims" counts
+	// distinct generations and the switches are tallied apart (issue #4201).
+	gens := make(map[int64]bool, len(r.CredentialEpochs))
+	switches := 0
 	for _, e := range r.CredentialEpochs {
-		rows = append(rows, []string{"  gen " + strconv.FormatInt(e.ClaimGeneration, 10), credentialEpochCell(e)})
+		gens[e.ClaimGeneration] = true
+		if e.Ordinal >= 1 {
+			switches++
+		}
+	}
+	summary := itoa(len(gens)) + " claims"
+	if switches == 1 {
+		summary += ", 1 in-place switch"
+	} else if switches > 1 {
+		summary += ", " + itoa(switches) + " in-place switches"
+	}
+	rows := make([][]string, 0, len(r.CredentialEpochs)+1)
+	rows = append(rows, []string{"TOKEN_HISTORY", summary})
+	for _, e := range r.CredentialEpochs {
+		gen := "  gen " + strconv.FormatInt(e.ClaimGeneration, 10)
+		if e.Ordinal >= 1 {
+			gen += "." + strconv.FormatInt(int64(e.Ordinal), 10)
+		}
+		rows = append(rows, []string{gen, credentialEpochCell(e)})
 	}
 	return rows
 }
@@ -1951,7 +2090,11 @@ func credentialEpochCell(e apitypes.CredentialEpochDTO) string {
 	if e.SelectReason != nil && *e.SelectReason != "" {
 		cell += " — " + selectReasonText(autoselect.Reason(*e.SelectReason), nil)
 	}
-	return cell + " · " + e.AppliedAt.UTC().Format(time.RFC3339)
+	cell += " · " + e.AppliedAt.UTC().Format(time.RFC3339)
+	if e.Usage != nil {
+		cell += " · $" + strconv.FormatFloat(e.Usage.CostUSD, 'f', 2, 64)
+	}
+	return cell
 }
 
 // renderMessage prints one run message, hiding accounting evidence in human mode.
@@ -1982,6 +2125,8 @@ func renderMessage(p *uzicli.Printer, m apitypes.MessageDTO) error {
 	// Diagnostics use that sanitizer too; other payloads keep the generic row.
 	if line, ok := activityMessageLine(m.Kind, m.Payload); ok {
 		payload = capCell(cellText(line), 200)
+	} else if line, ok := credentialSwitchMessageLine(m.Kind, m.Payload); ok {
+		payload = line
 	} else if m.Kind == "status" {
 		var diagnostic struct {
 			Event string  `json:"event"`
@@ -1995,6 +2140,33 @@ func renderMessage(p *uzicli.Printer, m apitypes.MessageDTO) error {
 	}
 	p.Printf("#%-4d %-16s %-*s %s\n", m.Seq, m.Kind, actorCellWidth, actorCell(m), payload)
 	return nil
+}
+
+// credentialSwitchMessageLine renders the two in-place credential-switch feed messages (issue #4201).
+// A `credential_switch` message carrying an ordinal is an applied in-place switch ("switched in place
+// to <label>"); one without it is the claim path's message and keeps the generic payload row. A
+// `credential_switch_uncertain` message is the owner pause for an outcome the worker could not prove.
+// The label is USER-AUTHORED, so it goes through the same capCell(cellText(...)) composition as every
+// other worker-bound cell; the uncertain text is fixed and reads nothing from the payload.
+func credentialSwitchMessageLine(kind string, raw json.RawMessage) (string, bool) {
+	switch kind {
+	case "credential_switch":
+		var p struct {
+			Label   *string `json:"label"`
+			Ordinal int32   `json:"ordinal"`
+		}
+		if json.Unmarshal(raw, &p) != nil || p.Ordinal <= 0 {
+			return "", false
+		}
+		label := "another token"
+		if p.Label != nil && cellText(*p.Label) != "" {
+			label = cellText(*p.Label)
+		}
+		return capCell("switched in place to "+label, 200), true
+	case "credential_switch_uncertain":
+		return "token switch outcome unknown; run paused; resume to retry", true
+	}
+	return "", false
 }
 
 // actorCellWidth bounds the human table's actor column. The payload column beside
@@ -2629,6 +2801,26 @@ func runHealthReasonAt(r apitypes.RunDTO, now time.Time) string {
 	return reason
 }
 
+// healthPublicationWithheld is the run health enum value for a running run whose checkpoint
+// publication is withheld by a secret-scan restriction (issue #4257).
+const healthPublicationWithheld = "publication_withheld"
+
+// isPublicationWithheld reports the withheld state from the closed health enum, or the fixed
+// server reason when a surface only carries that.
+func isPublicationWithheld(r apitypes.RunDTO) bool {
+	return r.Health == healthPublicationWithheld || strOr(r.HealthReason, "") == apitypes.ReasonCheckpointPublicationWithheld
+}
+
+// runHealthHint is the fixed, content-free owner hint for a withheld run. The hint is not on
+// the wire; it is this binary's own copy of apitypes.HintCheckpointPublicationWithheld, so no
+// server text reaches the row.
+func runHealthHint(r apitypes.RunDTO) string {
+	if isPublicationWithheld(r) {
+		return apitypes.HintCheckpointPublicationWithheld
+	}
+	return ""
+}
+
 func runQueueReason(r apitypes.RunDTO) string {
 	reason := strOr(r.QueueReason, "")
 	switch reason {
@@ -2751,6 +2943,9 @@ func limitWaitLine(r apitypes.RunDTO, now time.Time) string {
 	// PRD #1190 D13: the leading word is "waiting:", NOT "paused:". Once an owner pause
 	// exists, "paused:" on the rate-limit line would read as a user pause; "waiting:" says
 	// plainly that the run is held on a usage limit, not parked by its owner.
+	if strOr(r.RateLimitType, "") == providerGatewayLimitType {
+		return providerGatewayLimitLine(r, now)
+	}
 	line := "waiting: usage limit"
 	switch r.Harness {
 	case "claude":
@@ -2767,6 +2962,30 @@ func limitWaitLine(r apitypes.RunDTO, now time.Time) string {
 	// that ships on its own release cadence. 0 is a run that has not parked, which this
 	// function has already excluded — but the guard stays, because a server that
 	// reports a park without a count should print no number rather than "attempt 0".
+	if r.LimitWaitCount > 0 {
+		line += " · attempt " + itoa(int(r.LimitWaitCount))
+	}
+	return line
+}
+
+// providerGatewayLimitType is the server's rate_limit_type literal for a provider-bound run parked
+// on a persistent gateway 429/529 (PRD #4320 module 5): workersvc.RateLimitTypeProviderGatewayLimit.
+const providerGatewayLimitType = "provider_gateway_limit"
+
+// providerGatewayLimitLine is limitWaitLine's reading of a provider gateway-limit park. It names the
+// gateway, not a subscription window, and never claims a reset time: the run retries on a fixed
+// capped backoff (1, 5, then 15 minutes) and then waits for its owner, which is the NULL
+// RetryNotBefore case. The run DTO does not carry the provider's name yet, so it says "your provider".
+func providerGatewayLimitLine(r apitypes.RunDTO, now time.Time) string {
+	line := "waiting: your provider's gateway rate limit"
+	switch {
+	case r.RetryNotBefore == nil:
+		line += " · waiting for you to resume (uzi run resume " + r.ID + ")"
+	case !r.RetryNotBefore.After(now):
+		line += " · retrying shortly"
+	default:
+		line += " · retrying at " + r.RetryNotBefore.Local().Format("15:04") + " (in " + fmtUntil(r.RetryNotBefore.Sub(now)) + ")"
+	}
 	if r.LimitWaitCount > 0 {
 		line += " · attempt " + itoa(int(r.LimitWaitCount))
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"sync/atomic"
@@ -13,11 +12,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pgerror"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -287,8 +286,7 @@ func crossRunDeleteRace(t *testing.T, kind string, deleteFirst, low bool) {
 			t.Fatal(err)
 		}
 		got := awaitReconcileOperation(t, dc)
-		var pgerr *pgconn.PgError
-		if got.value != 0 || !errors.As(got.err, &pgerr) || pgerr.Code != "23503" {
+		if got.value != 0 || !pgerror.IsRestrictViolation(got.err, "recovery_custody_holds_live_run_id_fkey") {
 			t.Fatalf("OPEN custody deletion must FK-refuse: n=%d err=%v", got.value, got.err)
 		}
 		crossRunWantDiscard(t, pc, 1)

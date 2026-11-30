@@ -11,12 +11,14 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
@@ -35,6 +37,31 @@ type projectReverseSyncer interface {
 type RepoStore interface {
 	ListEnabledReposWithConnections(context.Context) ([]store.ListEnabledReposWithConnectionsRow, error)
 }
+
+// ImportStateStore is the poller's write seam for a repo's durable first-import
+// status (issue #4399). Enabling a repo records a 'waiting' import; the poller
+// claims it at the generation it read, runs a FullSync, and finishes it. Both
+// statements are generation-guarded in SQL, so a claim or finish from a stale
+// generation (the repo was disabled and re-enabled meanwhile) writes zero rows.
+// *store.Queries satisfies it. Kept apart from RepoStore so that seam stays
+// read-only and its fakes unchanged.
+type ImportStateStore interface {
+	ClaimRepoInitialImport(ctx context.Context, arg store.ClaimRepoInitialImportParams) (int64, error)
+	FinishRepoInitialImport(ctx context.Context, arg store.FinishRepoInitialImportParams) (int64, error)
+}
+
+// Initial-import states, mirroring the repos_initial_import_state_check constraint.
+const (
+	importWaiting   = "waiting"
+	importRunning   = "running"
+	importSucceeded = "succeeded"
+	importFailed    = "failed"
+)
+
+// importWriteTimeout bounds each claim/finish write. The writes use a context
+// detached from the tick so a tick deadline that already fired (the very failure
+// being recorded) cannot stop the row from leaving 'running'.
+const importWriteTimeout = 5 * time.Second
 
 // defaultMaxConcurrency bounds how many repos are synced in parallel per tick.
 const defaultMaxConcurrency = 4
@@ -115,6 +142,21 @@ type Engine struct {
 	// must NOT import healthsvc (the registry is a leaf; the loop only receives a callback).
 	beat        func()
 	syncAttempt func(uuid.UUID) func(bool, forge.ErrorClass)
+
+	// Initial-import seam (issue #4399). RequestImport (any goroutine) adds a repo to
+	// importReq under importMu and pokes importWake (capacity 1, non-blocking send,
+	// so requests coalesce). Only the Run goroutine drains it (importRequested), so
+	// the import runs serialized with ticks and states still needs no lock; never
+	// call PollOnce from elsewhere to get this effect. importStore nil disables all
+	// state writes (set via SetImportStateStore before Run).
+	importWake  chan struct{}
+	importMu    sync.Mutex
+	importReq   map[uuid.UUID]struct{}
+	importStore ImportStateStore
+
+	// itSyncAttempt observes a linked repo's issue sync result (the issue_tracker.sync
+	// health check); the forge.sync observation of a linked repo is a code-host probe.
+	itSyncAttempt func(uuid.UUID) func(bool, forge.ErrorClass)
 }
 
 // repoState is one repo's in-memory sync state. marks holds a SEPARATE
@@ -127,6 +169,8 @@ type Engine struct {
 type repoState struct {
 	marks     forgesvc.Marks
 	pollCount int
+	// autopilotSkipLogged: the linked-repo autopilot skip is logged once per repo.
+	autopilotSkipLogged bool
 }
 
 // New constructs an Engine. reconcileEvery < 1 is clamped to 1 (every poll is a
@@ -147,6 +191,8 @@ func New(svc *forgesvc.Service, q RepoStore, interval time.Duration, reconcileEv
 		maxConcurrency: defaultMaxConcurrency,
 		states:         make(map[uuid.UUID]*repoState),
 		forceReconcile: make(chan struct{}, 1),
+		importWake:     make(chan struct{}, 1),
+		importReq:      make(map[uuid.UUID]struct{}),
 	}
 }
 
@@ -200,6 +246,33 @@ func (e *Engine) SetBeat(beat func()) { e.beat = beat }
 // SetSyncAttempt wires issue-sync observations before Run or PollOnce.
 func (e *Engine) SetSyncAttempt(begin func(uuid.UUID) func(bool, forge.ErrorClass)) {
 	e.syncAttempt = begin
+}
+
+// SetImportStateStore wires the durable first-import status writes (issue #4399).
+// Call once at startup, before Run. A nil store (the default) disables them: the
+// poller then never claims or finishes an import and syncs exactly as before.
+func (e *Engine) SetImportStateStore(s ImportStateStore) { e.importStore = s }
+
+// RequestImport asks the Run loop to run repoID's owed first import now instead of
+// waiting for the next tick. It is non-blocking and coalescing: repeated requests
+// for the same repo collapse to one entry, and a pending wake absorbs the rest, so a
+// request handler never waits on the poller. It is only a hint: the repo is synced
+// only if its row still says an import is owed, and the regular ticks pick up any
+// owed import whose hint was lost (or when Run is not running).
+func (e *Engine) RequestImport(repoID uuid.UUID) {
+	e.importMu.Lock()
+	e.importReq[repoID] = struct{}{}
+	e.importMu.Unlock()
+	select {
+	case e.importWake <- struct{}{}:
+	default:
+	}
+}
+
+// SetIssueTrackerSyncAttempt wires linked-repo issue sync observations before Run or
+// PollOnce. A linked repo's forge sync observation is a code-host probe instead.
+func (e *Engine) SetIssueTrackerSyncAttempt(begin func(uuid.UUID) func(bool, forge.ErrorClass)) {
+	e.itSyncAttempt = begin
 }
 
 // Interval reports the poll cadence the loop actually ticks at (after New's clamp), so
@@ -286,6 +359,8 @@ func (e *Engine) Run(ctx context.Context) {
 			// itself does the forge work.
 			slog.Info("poller: force reconcile requested")
 			e.resetReconcileState()
+		case <-e.importWake:
+			e.importRequested(ctx)
 		case <-ticker.C:
 			if e.beat != nil {
 				e.beat() // admin-health loop-beat: this loop ticked (PRD #1484 M2)
@@ -328,13 +403,32 @@ func (e *Engine) PollOnce(ctx context.Context) {
 		return
 	}
 
-	// Pre-create every repo's state entry in this goroutine so the workers below
-	// only ever touch their own (distinct) *repoState — no map writes race, no
-	// per-state lock needed. Ticks never overlap (the ticker loop calls tick
-	// synchronously and we wait for all workers before returning).
+	e.pollRepos(tickCtx, repos)
+
+	// Pruning is driven by the COMPLETE enabled set, never by a subset run through
+	// pollRepos (see importRequested).
 	seen := make(map[uuid.UUID]struct{}, len(repos))
 	for _, r := range repos {
 		seen[r.ID] = struct{}{}
+	}
+	e.pruneStates(seen)
+	if e.svc != nil {
+		repoIDs := make([]uuid.UUID, 0, len(repos))
+		for _, r := range repos {
+			repoIDs = append(repoIDs, r.ID)
+		}
+		e.svc.ReconcileMergedPredecessors(ctx, repoIDs)
+	}
+}
+
+// pollRepos syncs the given repos once with bounded concurrency under ctx (the tick
+// context). It pre-creates every repo's state entry in this goroutine so the workers
+// only ever touch their own (distinct) *repoState: no map writes race, no per-state
+// lock needed. Only the Run goroutine (or a serial PollOnce) calls it, and it waits
+// for all workers before returning, so syncs never overlap. It never prunes: the
+// caller may pass a subset of the enabled repos.
+func (e *Engine) pollRepos(ctx context.Context, repos []store.ListEnabledReposWithConnectionsRow) {
+	for _, r := range repos {
 		if e.states[r.ID] == nil {
 			e.states[r.ID] = &repoState{}
 		}
@@ -348,18 +442,103 @@ func (e *Engine) PollOnce(ctx context.Context) {
 		go func(r store.ListEnabledReposWithConnectionsRow, st *repoState) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			guardPanic(r.PathWithNamespace, func() { e.syncRepo(tickCtx, r, st) })
+			guardPanic(r.PathWithNamespace, func() { e.syncRepo(ctx, r, st) })
 		}(r, e.states[r.ID])
 	}
 	wg.Wait()
+}
 
-	e.pruneStates(seen)
-	if e.svc != nil {
-		repoIDs := make([]uuid.UUID, 0, len(repos))
-		for _, r := range repos {
-			repoIDs = append(repoIDs, r.ID)
+// importRequested runs the first import for the repos RequestImport named, inside
+// the Run goroutine (so it is serialized with ticks and the states map needs no
+// lock). It drains the request set, lists the enabled repos under a tick-budget
+// deadline, keeps those that were requested AND still owe an import (waiting or
+// running; a failed one is retried by the regular ticks, a succeeded or legacy NULL
+// one is skipped), and syncs just those. It does not prune and does not run the
+// per-tick ReconcileMergedPredecessors: other repos' state is left intact.
+func (e *Engine) importRequested(ctx context.Context) {
+	e.importMu.Lock()
+	req := e.importReq
+	e.importReq = make(map[uuid.UUID]struct{})
+	e.importMu.Unlock()
+	if len(req) == 0 {
+		return
+	}
+
+	tickCtx, cancel := context.WithTimeout(ctx, tickBudget(e.interval, e.forgeTimeout))
+	defer cancel()
+	repos, err := e.q.ListEnabledReposWithConnections(tickCtx)
+	if err != nil {
+		slog.Error("poller: list enabled repos for requested import", "error", err)
+		return
+	}
+	owed := make([]store.ListEnabledReposWithConnectionsRow, 0, len(req))
+	for _, r := range repos {
+		if _, ok := req[r.ID]; !ok {
+			continue
 		}
-		e.svc.ReconcileMergedPredecessors(ctx, repoIDs)
+		if s := r.InitialImportState; s.Valid && (s.String == importWaiting || s.String == importRunning) {
+			owed = append(owed, r)
+		}
+	}
+	e.pollRepos(tickCtx, owed)
+}
+
+// importOwed reports whether the row owes a first import the poller should run.
+// A NULL state is a legacy repo and is never owed.
+func importOwed(r store.ListEnabledReposWithConnectionsRow) bool {
+	if !r.InitialImportState.Valid {
+		return false
+	}
+	switch r.InitialImportState.String {
+	case importWaiting, importRunning, importFailed:
+		return true
+	}
+	return false
+}
+
+// importErrorClass classifies an import failure for the persisted error class: a
+// deadline (the error's own or the tick context's) is a timeout, otherwise the
+// forge's classification, which is other for anything unclassified.
+func importErrorClass(ctx context.Context, err error) forge.ErrorClass {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return forge.ErrorClassTimeout
+	}
+	return forge.Class(err)
+}
+
+// claimImport claims the row's owed import at the generation it read. A write error
+// is logged and treated as not claimed (the row stays as it was and a later tick
+// retries); zero rows means the generation moved, so another enable owns the import.
+func (e *Engine) claimImport(ctx context.Context, r store.ListEnabledReposWithConnectionsRow) bool {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importWriteTimeout)
+	defer cancel()
+	n, err := e.importStore.ClaimRepoInitialImport(wctx, store.ClaimRepoInitialImportParams{ID: r.ID, InitialImportGeneration: r.InitialImportGeneration})
+	if err != nil {
+		slog.Error("poller: claim initial import", "repo", r.PathWithNamespace, "error", err)
+		return false
+	}
+	return n == 1
+}
+
+// finishImport settles a claimed import at its generation. The class is mapped into
+// the closed set the column's CHECK accepts, so a future forge.ErrorClass value can
+// never fail the write and leave the row 'running'. A stale generation writes zero
+// rows, which is the intended no-op.
+func (e *Engine) finishImport(ctx context.Context, r store.ListEnabledReposWithConnectionsRow, ok bool, class forge.ErrorClass) {
+	arg := store.FinishRepoInitialImportParams{ID: r.ID, Generation: r.InitialImportGeneration, State: importSucceeded}
+	if !ok {
+		arg.State = importFailed
+		switch class {
+		case forge.ErrorClassTimeout, forge.ErrorClassAuth, forge.ErrorClassServerError, forge.ErrorClassRateLimited, forge.ErrorClassOther:
+		default:
+			class = forge.ErrorClassOther
+		}
+		arg.ErrorClass = pgtype.Text{String: string(class), Valid: true}
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importWriteTimeout)
+	defer cancel()
+	if _, err := e.importStore.FinishRepoInitialImport(wctx, arg); err != nil {
+		slog.Error("poller: finish initial import", "repo", r.PathWithNamespace, "error", err)
 	}
 }
 
@@ -384,6 +563,7 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	if e.syncAttempt != nil {
 		complete = e.syncAttempt(r.ID)
 	}
+	var itComplete func(bool, forge.ErrorClass)
 	finished := false
 	report := func(ok bool, class forge.ErrorClass) {
 		if !finished {
@@ -393,51 +573,149 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 			}
 		}
 	}
+	// itReport is the issue tracker attempt of a linked repo, begun only once the linked
+	// issue sync is about to run; itBegun/itFinished make it complete exactly once.
+	itBegun, itFinished := false, false
+	itReport := func(ok bool, class forge.ErrorClass) {
+		if itBegun && !itFinished {
+			itFinished = true
+			if itComplete != nil {
+				itComplete(ok, class)
+			}
+		}
+	}
 	// A panic before issue-sync succeeds reports Other; guardPanic still owns recovery.
 	defer func() {
 		if !finished {
 			report(false, forge.ErrorClassOther)
 		}
+		itReport(false, forge.ErrorClassOther)
 	}()
+
+	// Owed first import (issue #4399): claim BEFORE anything can fail, so the row
+	// reads 'running' for the whole attempt, then force a full sync below. The
+	// deferred finisher guarantees a claimed row never stays 'running': any exit not
+	// explicitly settled (including a panic guardPanic recovers above) writes
+	// failed/other. A lost claim (the generation moved) just syncs normally.
+	claimed := e.importStore != nil && importOwed(r) && e.claimImport(ctx, r)
+	importSettled := false
+	settleImport := func(ok bool, class forge.ErrorClass) {
+		if claimed && !importSettled {
+			importSettled = true
+			e.finishImport(ctx, r, ok, class)
+		}
+	}
+	defer func() { settleImport(false, forge.ErrorClassOther) }()
+
 	f, err := e.svc.ForgeForConnection(r.ForgeType, r.BaseUrl, r.TokenCiphertext)
 	if err != nil {
 		slog.Error("poller: build forge client", "repo", r.PathWithNamespace, "error", err)
+		settleImport(false, importErrorClass(ctx, err))
 		report(false, forge.Class(err))
 		return
 	}
 
-	st.pollCount++
-
-	if reconcileDue(st.pollCount, e.reconcileEvery) {
-		observed, err := e.svc.FullSync(ctx, r.ID, r.ForgeProjectID, f)
-		if err != nil {
-			slog.Error("poller: full sync", "repo", r.PathWithNamespace, "error", err)
-			report(false, forge.Class(err))
-			return
+	// The issue side. An unlinked repo's issue side IS the forge driver (the same value
+	// as the code-host side, so every forge call stays byte-identical). A linked repo
+	// (PRD #4173 M4) goes through the resolver, which binds repo, owner and connection
+	// and wraps the driver in the write guard.
+	linked := r.IssueTrackerConnectionID.Valid
+	var tr forge.IssueTracker = f
+	var trErr error
+	if linked {
+		tr, trErr = e.svc.IssueTrackerForRepo(ctx, r.UserID, r.ID)
+		if trErr != nil {
+			// Never hand a nil tracker to the issue-side steps below: they read through
+			// it per candidate and would panic, and guardPanic would then skip every
+			// remaining code-host step on every tick.
+			tr = forgesvc.UnavailableIssueTracker(trErr)
 		}
-		// FullSync is unbounded and reports what it observed, not an advance; the
-		// clamp is the caller's. Field-wise, so a fetch that legitimately came back
-		// empty leaves its own mark alone rather than dragging the other's down.
-		st.marks = st.marks.Advance(observed)
-	} else {
-		next, err := e.svc.IncrementalSync(ctx, r.ID, r.ForgeProjectID, f, st.marks)
-		if err != nil {
-			slog.Error("poller: incremental sync", "repo", r.PathWithNamespace, "error", err)
-			report(false, forge.Class(err))
-			return
-		}
-		// Already clamped inside, and held at the caller's pair on any fetch error.
-		st.marks = next
 	}
 
-	report(true, forge.ErrorClassOther)
+	st.pollCount++
+
+	// Target verification reads the bound MR directly and does not need a fresh
+	// issue cache. Run it even when unlinked issue sync fails.
+	syncActiveMRTargets := func() {
+		if err := e.svc.SyncActiveMRTargets(ctx, r.ID, r.ForgeProjectID, f); err != nil {
+			slog.Error("poller: sync active MR targets", "repo", r.PathWithNamespace, "error", err)
+		}
+	}
+
+	if linked {
+		// A linked repo's issue sync failing (issue tracker unreachable or its link
+		// unresolvable) must never skip the code-host steps below: its MRs, pipelines
+		// and CI do not depend on the issue tracker. The linked sync result feeds the
+		// issue_tracker.sync attempt (class from forge.Class: its health action names the
+		// issue tracker connection, so an auth class is right there), and the forge.sync
+		// attempt is a code-host probe instead, so a revoked forge token turns forge.sync
+		// red and an issue tracker outage does not. Unlike the unlinked branch this
+		// carries on whatever either result. Cost: one extra GetProject per linked repo
+		// per tick.
+		if e.itSyncAttempt != nil {
+			itComplete = e.itSyncAttempt(r.ID)
+		}
+		// Boundary: when the forge client cannot be built (the early return above) this
+		// attempt is never started for the tick, and forge.sync is red then.
+		itBegun = true
+		//
+		// An owed first import (issue #4399) forces the full form here as it does on an
+		// unlinked repo, and settles on the linked sync's result alone: the import is
+		// the issue cache's first fill, which the code-host probe below does not touch.
+		if trErr != nil {
+			slog.Error("poller: build linked issue tracker", "repo", r.PathWithNamespace, "error", trErr)
+			settleImport(false, importErrorClass(ctx, trErr))
+			itReport(false, forge.Class(trErr))
+		} else if err := e.syncLinkedIssues(ctx, r, tr, st, claimed); err != nil {
+			slog.Error("poller: linked issue sync", "repo", r.PathWithNamespace, "error", err)
+			settleImport(false, importErrorClass(ctx, err))
+			itReport(false, forge.Class(err))
+		} else {
+			settleImport(true, forge.ErrorClassOther)
+			itReport(true, forge.ErrorClassOther)
+		}
+		_, perr := f.GetProject(ctx, r.ForgeProjectID)
+		if perr != nil {
+			slog.Error("poller: code host probe", "repo", r.PathWithNamespace, "error", perr)
+		}
+		report(perr == nil, forge.Class(perr))
+	} else {
+		if claimed || reconcileDue(st.pollCount, e.reconcileEvery) {
+			observed, err := e.svc.FullSync(ctx, r.ID, r.ForgeProjectID, f)
+			if err != nil {
+				slog.Error("poller: full sync", "repo", r.PathWithNamespace, "error", err)
+				settleImport(false, importErrorClass(ctx, err))
+				report(false, forge.Class(err))
+				syncActiveMRTargets()
+				return
+			}
+			settleImport(true, forge.ErrorClassOther)
+			// FullSync is unbounded and reports what it observed, not an advance; the
+			// clamp is the caller's. Field-wise, so a fetch that legitimately came back
+			// empty leaves its own mark alone rather than dragging the other's down.
+			st.marks = st.marks.Advance(observed)
+		} else {
+			next, err := e.svc.IncrementalSync(ctx, r.ID, r.ForgeProjectID, f, st.marks)
+			if err != nil {
+				slog.Error("poller: incremental sync", "repo", r.PathWithNamespace, "error", err)
+				report(false, forge.Class(err))
+				syncActiveMRTargets()
+				return
+			}
+			// Already clamped inside, and held at the caller's pair on any fetch error.
+			st.marks = next
+		}
+
+		report(true, forge.ErrorClassOther)
+	}
 
 	// MR-close watcher (PRD #24): after the issue cache is fresh, check each
 	// watched card's MR for an opened↔closed edge and move the card accordingly.
-	// Runs only after a successful issue sync (an early return above skips it when
-	// the forge is unreachable). Per-candidate errors are log-and-skipped inside;
+	// Runs after the issue sync: on an unlinked repo only after a successful one (an early
+	// return above skips it when the forge is unreachable); on a linked repo regardless,
+	// since an issue-side failure says nothing about the code host. Per-candidate errors are log-and-skipped inside;
 	// only a candidate-enumeration failure surfaces here.
-	if err := e.svc.SyncMRStates(ctx, r.ID, r.ForgeProjectID, f, f); err != nil {
+	if err := e.svc.SyncMRStates(ctx, r.ID, r.ForgeProjectID, f, tr); err != nil {
 		slog.Error("poller: sync MR states", "repo", r.PathWithNamespace, "error", err)
 	}
 
@@ -445,21 +723,27 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// SyncMRStates for every issue-less MR-bearing run (prompt/self_improve plus issue-less
 	// helper runs like mr_rework/ci_fix/chat/task), so their runs.mr_state is fresh for the
 	// mr_rework detector reading candidates later this same tick. Reads live forge state
-	// (needs the forge reachable, guaranteed by the early returns above); records mr_state
-	// and cancels an in-flight rework on close/merge, but moves NO board card. Per-candidate
+	// (needs the forge reachable: guaranteed by the early returns above on an unlinked repo,
+	// and by the forge client having been built on a linked one); records mr_state
+	// and cancels an in-flight rework on close/merge. It moves NO board card, except that on
+	// a linked repo an issue-lane run's MR close/reopen moves the card through the issue
+	// tracker (PRD #4173 M5), which is why it takes the issue side. Per-candidate
 	// errors are log-and-skipped inside; only a candidate-enumeration failure surfaces here.
-	if err := e.svc.SyncBoardFreeMRStates(ctx, r.ID, r.ForgeProjectID, f); err != nil {
+	if err := e.svc.SyncBoardFreeMRStatesWithIssueSide(ctx, r.ID, r.ForgeProjectID, f, tr); err != nil {
 		slog.Error("poller: sync board-free MR states", "repo", r.PathWithNamespace, "error", err)
 	}
+
+	syncActiveMRTargets()
 
 	// PRD-link patch (PRD #72 M5): once a run's MR has merged, rewrite the issue's
 	// own `prds/*.md` link to the path the run moved the file to. Placed HERE — after
 	// SyncMRStates, before the filed→close sync — because it needs a live forge
 	// client and must not run when the forge is unreachable, which the early returns
-	// above already guarantee. It makes NO use of the issue cache (it reads the
+	// above guarantee for an unlinked repo (a linked repo runs it regardless of its
+	// issue side). It makes NO use of the issue cache (it reads the
 	// description live via GetIssue, since the cache has no description column), so
 	// unlike SyncFiledIssueCloses it does not depend on the sync ordering.
-	if err := e.svc.SyncPRDLinkPatches(ctx, r.ID, r.ForgeProjectID, f, f); err != nil {
+	if err := e.svc.SyncPRDLinkPatches(ctx, r.ID, r.ForgeProjectID, f, tr); err != nil {
 		slog.Error("poller: sync PRD link patches", "repo", r.PathWithNamespace, "error", err)
 	}
 
@@ -468,7 +752,8 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// once, on the open→closed edge, never overwriting a human's own verdict. Reads the
 	// cache the sync above just wrote and makes NO forge call, so it costs nothing on the
 	// wire and, like the MR watcher, is skipped entirely by the early returns when the
-	// forge is unreachable (a stale cache must not manufacture edges).
+	// forge is unreachable on an unlinked repo (a stale cache must not manufacture edges;
+	// a linked repo's cache holds only the eligibility tag's issues, which the linked sync wrote).
 	if err := e.svc.SyncFiledIssueCloses(ctx, r.ID); err != nil {
 		slog.Error("poller: sync filed-issue closes", "repo", r.PathWithNamespace, "error", err)
 	}
@@ -477,7 +762,7 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// on the SAME fresh issue cache and with no forge call of its own. A filed incidental finding
 	// whose issue was just observed CLOSED moves to Done, once, on the open→closed edge, and reopens
 	// if the bug reappears. Placed immediately after the judge sync so both consume the same tick's
-	// cache; skipped by the same early returns when the forge is unreachable.
+	// cache; skipped by the same early returns when the forge is unreachable (unlinked repos).
 	if err := e.svc.SyncFindingIssueCloses(ctx, r.ID); err != nil {
 		slog.Error("poller: sync finding-issue closes", "repo", r.PathWithNamespace, "error", err)
 	}
@@ -506,8 +791,16 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// application on a PRD issue into an auto_approve run for the mapped consenting
 	// user (or one explanatory issue comment). All per-issue errors are handled
 	// inside; nothing surfaces here.
+	// Skipped on a linked repo (PRD #4173 D12): the autopilot label is a forge label.
 	if e.autopilot != nil {
-		e.autopilot.detect(ctx, r, f, f)
+		if linked {
+			if !st.autopilotSkipLogged {
+				st.autopilotSkipLogged = true
+				slog.Info("poller: autopilot detection skipped for a repo linked to an issue tracker", "repo", r.PathWithNamespace)
+			}
+		} else {
+			e.autopilot.detect(ctx, r, f, f)
+		}
 	}
 
 	// CI-autofix detection (PRD #71 M6): also post-sync, a sibling of the autopilot
@@ -518,7 +811,7 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// MR branch into an automatic ci_fix run (or one halt comment). All per-candidate
 	// errors are handled inside; nothing surfaces here.
 	if e.pipelineMaxRefs > 0 && e.ciAutoFix != nil {
-		e.ciAutoFix.detect(ctx, r, f, f)
+		e.ciAutoFix.detect(ctx, r, f, tr)
 	}
 
 	// MR-review-rework detection (PRD #700 M3): also post-sync, a sibling of the
@@ -530,7 +823,7 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// being wired (the instance kill-switch); the admin kill-switch + per-user opt-in +
 	// per-MR cap gate activation inside it. All per-candidate errors are handled inside.
 	if e.pipelineMaxRefs > 0 && e.mrReviewWatch != nil {
-		e.mrReviewWatch.detect(ctx, r, f, f)
+		e.mrReviewWatch.detect(ctx, r, f, tr)
 	}
 
 	// Reverse Status→label sync (PRD #364 M6): a genuine per-tick sibling (NOT gated
@@ -541,11 +834,32 @@ func (e *Engine) syncRepo(ctx context.Context, r store.ListEnabledReposWithConne
 	// overlap (tick does wg.Wait()), but the forward path in the HTTP handler CAN
 	// interleave with this read — the stored-marker no-op tolerates it (worst case a
 	// redundant same-value label write).
-	if e.reverseSyncEligible(r.ForgeType) {
+	// Skipped on a linked repo: a project's items are forge issue numbers (PRD #4173 M4).
+	if e.reverseSyncEligible(r.ForgeType) && !linked {
 		if err := e.projectReverse.ReverseSync(ctx, r.ID); err != nil {
 			slog.Error("poller: reverse project sync", "repo", r.PathWithNamespace, "error", err)
 		}
 	}
+}
+
+// syncLinkedIssues runs the linked repo's issue sync through the forgesvc
+// dispatchers on the same full/incremental cadence as an unlinked repo, folding the
+// marks only on success.
+func (e *Engine) syncLinkedIssues(ctx context.Context, r store.ListEnabledReposWithConnectionsRow, tr forge.IssueTracker, st *repoState, forceFull bool) error {
+	if forceFull || reconcileDue(st.pollCount, e.reconcileEvery) {
+		observed, err := e.svc.SyncIssues(ctx, r.UserID, r.ID, r.ForgeProjectID, tr)
+		if err != nil {
+			return err
+		}
+		st.marks = st.marks.Advance(observed)
+		return nil
+	}
+	next, err := e.svc.SyncIssuesIncremental(ctx, r.UserID, r.ID, r.ForgeProjectID, tr, st.marks)
+	if err != nil {
+		return err
+	}
+	st.marks = next
+	return nil
 }
 
 // reverseSyncEligible reports whether the per-tick reverse (Status → label) sibling

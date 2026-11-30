@@ -12,11 +12,203 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimSlackRunGate = `-- name: ClaimSlackRunGate :one
+UPDATE slack_run_messages
+SET gate_state = 'submitting', gate_claim_prior_state = gate_state, gate_claim_kind = $1::text,
+    gate_claim_id = $2::uuid, gate_claimed_at = now(), updated_at = now()
+WHERE run_id = $3::uuid AND gate_ts = $4::text
+  AND COALESCE(gate_revision, 0) = $5::bigint
+  AND gate_state = ANY($6::text[])
+  AND (gate_decided_revision IS NULL OR COALESCE(gate_revision, 0) > gate_decided_revision)
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type ClaimSlackRunGateParams struct {
+	Kind         string    `json:"kind"`
+	ClaimID      uuid.UUID `json:"claim_id"`
+	RunID        uuid.UUID `json:"run_id"`
+	GateTs       string    `json:"gate_ts"`
+	GateRevision int64     `json:"gate_revision"`
+	Allowed      []string  `json:"allowed"`
+}
+
+// PRD #4847 m4: the ONE atomic claim every Slack gate decision (approve, direct reject, the
+// Request-changes and Reject modals, the legacy reply) competes for. A compare-and-set on the
+// anchor: gate_state moves from one of @allowed to 'submitting', fenced on the exact gate_ts and
+// gate revision (a legacy NULL gate_revision reads as 0), and refused while a decision for this
+// revision (or a lower one) is already recorded (gate_decided_revision). It records what was
+// claimed, the state to restore, when, and the fresh @claim_id the winner passes to the service
+// write as the verdict input's client_ref. No row returned = the claim was lost or refused.
+func (q *Queries) ClaimSlackRunGate(ctx context.Context, arg ClaimSlackRunGateParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, claimSlackRunGate,
+		arg.Kind,
+		arg.ClaimID,
+		arg.RunID,
+		arg.GateTs,
+		arg.GateRevision,
+		arg.Allowed,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
+const clearSlackRunGateClaim = `-- name: ClearSlackRunGateClaim :one
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $1::uuid AND gate_state = 'submitting' AND gate_claim_id = $2::uuid
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type ClearSlackRunGateClaimParams struct {
+	RunID   uuid.UUID `json:"run_id"`
+	ClaimID uuid.UUID `json:"claim_id"`
+}
+
+// The gate moved on under the claim (the run left awaiting_approval, or a newer revision exists):
+// clear gate_ts and gate_state and the claim columns WITHOUT recording a decided revision, since
+// no decision of this claim is known to have landed. Fenced on the claim id.
+func (q *Queries) ClearSlackRunGateClaim(ctx context.Context, arg ClearSlackRunGateClaimParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, clearSlackRunGateClaim, arg.RunID, arg.ClaimID)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
+const clearSlackRunGateObserved = `-- name: ClearSlackRunGateObserved :one
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $1
+  AND gate_ts = $2
+  AND gate_state IS NOT DISTINCT FROM $3
+  AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type ClearSlackRunGateObservedParams struct {
+	RunID     uuid.UUID   `json:"run_id"`
+	GateTs    pgtype.Text `json:"gate_ts"`
+	GateState pgtype.Text `json:"gate_state"`
+}
+
+// ClearSlackRunGateUnclaimed fenced on the gate the caller OBSERVED: clears only while the anchor
+// still holds the same gate_ts and the same gate_state (NULL-safe) and no claim holds it, so a
+// close edit on a card that was re-carded or re-claimed meanwhile never clears the newer gate.
+// No row = refused. Nulls the claim columns; gate_decided_revision is never touched.
+func (q *Queries) ClearSlackRunGateObserved(ctx context.Context, arg ClearSlackRunGateObservedParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, clearSlackRunGateObserved, arg.RunID, arg.GateTs, arg.GateState)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
+const clearSlackRunGateUnclaimed = `-- name: ClearSlackRunGateUnclaimed :one
+UPDATE slack_run_messages
+SET gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $1 AND gate_state IS DISTINCT FROM 'submitting'
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+// SetSlackRunGate's clear (NULL gate_ts and gate_state) for the notifier, refused while a claim
+// holds the anchor, and nulling the claim columns. gate_decided_revision is never touched.
+func (q *Queries) ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUID) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, clearSlackRunGateUnclaimed, runID)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
 const clearSlackRunLimitPause = `-- name: ClearSlackRunLimitPause :one
 UPDATE slack_run_messages
 SET limit_paused_at = NULL, updated_at = now()
 WHERE run_id = $1 AND limit_paused_at = $2
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type ClearSlackRunLimitPauseParams struct {
@@ -49,6 +241,11 @@ func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRun
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -101,7 +298,7 @@ func (q *Queries) CountRunPlanMessages(ctx context.Context, runID uuid.UUID) (in
 }
 
 const getConfirmedUserBySlackID = `-- name: GetConfirmedUserBySlackID :one
-SELECT id, email, password_hash, display_name, is_admin, is_active, token_version, created_at, last_login, default_model, autopilot_enabled, theme, slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at, oidc_issuer, oidc_subject, judge_enabled, judge_anthropic_secret_id, wait_on_limit, ci_autofix_enabled, sidebar_token_ids, judge_model, summary_model, ephemeral_workers_enabled, default_effort, mr_rework_enabled, attribution_enabled, notify_early_limit_reset, schedules_paused, schedules_paused_until, judge_anthropic_bind_mode, appearance_mode, light_theme, dark_theme, typeface, default_harness, sidebar_codex_account_ids, default_claude_model, default_codex_model, default_codex_effort, ephemeral_docker_enabled, plan_cross_check_enabled, now_summary_enabled, code_cross_check_enabled, codex_judge_model, weekly_reserve_pct, weekly_reserve_pause_running, vault_mode, vault_epoch, vault_auto_reunlock, vault_slot_generation, codex_account_mode, harness_overflow_enabled, codex_summary_model, credentials_reset_at, judge_runs_on FROM users
+SELECT id, email, password_hash, display_name, is_admin, is_active, token_version, created_at, last_login, default_model, autopilot_enabled, theme, slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at, oidc_issuer, oidc_subject, judge_enabled, judge_anthropic_secret_id, wait_on_limit, ci_autofix_enabled, sidebar_token_ids, judge_model, summary_model, ephemeral_workers_enabled, default_effort, mr_rework_enabled, attribution_enabled, notify_early_limit_reset, schedules_paused, schedules_paused_until, judge_anthropic_bind_mode, appearance_mode, light_theme, dark_theme, typeface, default_harness, sidebar_codex_account_ids, default_claude_model, default_codex_model, default_codex_effort, ephemeral_docker_enabled, plan_cross_check_enabled, now_summary_enabled, code_cross_check_enabled, codex_judge_model, weekly_reserve_pct, weekly_reserve_pause_running, vault_mode, vault_epoch, vault_auto_reunlock, vault_slot_generation, codex_account_mode, harness_overflow_enabled, codex_summary_model, credentials_reset_at, judge_runs_on, claude_provider_id, sidebar_motion, planning_claude_model, planning_claude_effort, planning_codex_model, planning_codex_effort, task_review_model, codex_task_review_model, task_review_effort, codex_task_review_effort, weekly_warning_margin_pts, codex_provider_id, claude_provider_scope_id, codex_provider_scope_id FROM users
 WHERE slack_resolved_id = $1 AND slack_link_confirmed_at IS NOT NULL AND is_active = true
 `
 
@@ -173,6 +370,20 @@ func (q *Queries) GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID
 		&i.CodexSummaryModel,
 		&i.CredentialsResetAt,
 		&i.JudgeRunsOn,
+		&i.ClaudeProviderID,
+		&i.SidebarMotion,
+		&i.PlanningClaudeModel,
+		&i.PlanningClaudeEffort,
+		&i.PlanningCodexModel,
+		&i.PlanningCodexEffort,
+		&i.TaskReviewModel,
+		&i.CodexTaskReviewModel,
+		&i.TaskReviewEffort,
+		&i.CodexTaskReviewEffort,
+		&i.WeeklyWarningMarginPts,
+		&i.CodexProviderID,
+		&i.ClaudeProviderScopeID,
+		&i.CodexProviderScopeID,
 	)
 	return i, err
 }
@@ -227,6 +438,41 @@ func (q *Queries) GetLatestRunQuestion(ctx context.Context, runID uuid.UUID) ([]
 	var payload []byte
 	err := row.Scan(&payload)
 	return payload, err
+}
+
+const getRunUserInputByClientRef = `-- name: GetRunUserInputByClientRef :one
+SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs WHERE run_id = $1 AND client_ref = $2
+`
+
+type GetRunUserInputByClientRefParams struct {
+	RunID     uuid.UUID   `json:"run_id"`
+	ClientRef pgtype.UUID `json:"client_ref"`
+}
+
+// The verdict input a Slack gate claim enqueued (PRD #4847 m4): run_user_inputs.client_ref is
+// the claim id, unique across all runs by run_user_inputs_client_ref_key. Absent = the verdict did not land.
+func (q *Queries) GetRunUserInputByClientRef(ctx context.Context, arg GetRunUserInputByClientRefParams) (RunUserInput, error) {
+	row := q.db.QueryRow(ctx, getRunUserInputByClientRef, arg.RunID, arg.ClientRef)
+	var i RunUserInput
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.Kind,
+		&i.Body,
+		&i.ConsumedAt,
+		&i.CreatedAt,
+		&i.QuestionID,
+		&i.Disposition,
+		&i.ConsumedClaimGeneration,
+		&i.ConsumedWorkerID,
+		&i.AppliedAt,
+		&i.GateBinding,
+		&i.GateRevision,
+		&i.IncludedAt,
+		&i.InclusionReported,
+		&i.ClientRef,
+	)
+	return i, err
 }
 
 const getSlackChatContext = `-- name: GetSlackChatContext :one
@@ -486,7 +732,7 @@ func (q *Queries) GetSlackRunContext(ctx context.Context, id uuid.UUID) (GetSlac
 }
 
 const getSlackRunMessage = `-- name: GetSlackRunMessage :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision FROM slack_run_messages WHERE run_id = $1
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision FROM slack_run_messages WHERE run_id = $1
 `
 
 // The DM anchor for a run (threading + edit target). Absent = not yet notified.
@@ -508,12 +754,17 @@ func (q *Queries) GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (Slac
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
 
 const getSlackRunMessageByRoot = `-- name: GetSlackRunMessageByRoot :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision FROM slack_run_messages WHERE channel_id = $1 AND root_ts = $2
 `
 
 type GetSlackRunMessageByRootParams struct {
@@ -542,6 +793,11 @@ func (q *Queries) GetSlackRunMessageByRoot(ctx context.Context, arg GetSlackRunM
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -579,7 +835,7 @@ func (q *Queries) GetUserSlackLink(ctx context.Context, id uuid.UUID) (GetUserSl
 const insertSlackChatAnchor = `-- name: InsertSlackChatAnchor :one
 INSERT INTO slack_run_messages (run_id, channel_id, root_ts, status_ts, updated_at)
 VALUES ($1, $2, $3, $4, now())
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type InsertSlackChatAnchorParams struct {
@@ -619,6 +875,11 @@ func (q *Queries) InsertSlackChatAnchor(ctx context.Context, arg InsertSlackChat
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -694,11 +955,54 @@ func (q *Queries) ListUsersForSlackLink(ctx context.Context) ([]ListUsersForSlac
 	return items, nil
 }
 
+const restoreSlackRunGateClaim = `-- name: RestoreSlackRunGateClaim :one
+UPDATE slack_run_messages
+SET gate_state = gate_claim_prior_state,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $1::uuid AND gate_state = 'submitting' AND gate_claim_id = $2::uuid
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type RestoreSlackRunGateClaimParams struct {
+	RunID   uuid.UUID `json:"run_id"`
+	ClaimID uuid.UUID `json:"claim_id"`
+}
+
+// The claim's verdict provably did not land: put gate_state back to the state it was claimed
+// from and drop the claim columns. Fenced on the claim id like SettleSlackRunGateClaim.
+func (q *Queries) RestoreSlackRunGateClaim(ctx context.Context, arg RestoreSlackRunGateClaimParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, restoreSlackRunGateClaim, arg.RunID, arg.ClaimID)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
 const setSlackRunGate = `-- name: SetSlackRunGate :one
 UPDATE slack_run_messages
 SET gate_ts = $1, gate_state = $2, updated_at = now()
 WHERE run_id = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type SetSlackRunGateParams struct {
@@ -730,6 +1034,11 @@ func (q *Queries) SetSlackRunGate(ctx context.Context, arg SetSlackRunGateParams
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -740,9 +1049,9 @@ SET gate_ts = $1, gate_state = $2, gate_generation = $3,
     gate_revision = $4::bigint, updated_at = now()
 WHERE run_id = $5
   AND (gate_generation IS NULL OR gate_generation < $3
-       OR (gate_generation = $3 AND gate_revision IS NOT NULL
-           AND $4::bigint > gate_revision))
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+       OR (gate_generation = $3
+           AND COALESCE($4::bigint, 0) > COALESCE(gate_revision, 0)))
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type SetSlackRunGateGenParams struct {
@@ -768,8 +1077,10 @@ type SetSlackRunGateGenParams struct {
 // An EQUAL generation is also admitted when it carries a higher revision than the stamped one
 // (PRD #1795 M5 review): a state event read between the worker saving plan N+1's message and
 // reporting the N+1 gate stamps a plan-N card at generation N+1, and the real N+1 gate re-cards
-// at that same generation. A NULL stamped revision (legacy card) keeps the generation-only guard,
-// and an older or equal revision at an equal generation is still refused.
+// at that same generation. A NULL stamped revision (legacy card) reads as revision 0, and a NULL
+// incoming revision reads as 0 too, so a legacy anchor is re-carded by the first real revision
+// at the same generation, and an older or equal revision at an equal generation is still refused.
+// The Go twin is gateRevisionAdvanced in slacksvc/notifier_state.go; keep them equivalent.
 func (q *Queries) SetSlackRunGateGen(ctx context.Context, arg SetSlackRunGateGenParams) (SlackRunMessage, error) {
 	row := q.db.QueryRow(ctx, setSlackRunGateGen,
 		arg.GateTs,
@@ -794,6 +1105,71 @@ func (q *Queries) SetSlackRunGateGen(ctx context.Context, arg SetSlackRunGateGen
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
+const setSlackRunGateGenUnclaimed = `-- name: SetSlackRunGateGenUnclaimed :one
+UPDATE slack_run_messages
+SET gate_ts = $1, gate_state = $2, gate_generation = $3,
+    gate_revision = $4::bigint,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $5
+  AND gate_state IS DISTINCT FROM 'submitting'
+  AND (gate_generation IS NULL OR gate_generation < $3
+       OR (gate_generation = $3
+           AND COALESCE($4::bigint, 0) > COALESCE(gate_revision, 0)))
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type SetSlackRunGateGenUnclaimedParams struct {
+	GateTs         pgtype.Text `json:"gate_ts"`
+	GateState      pgtype.Text `json:"gate_state"`
+	GateGeneration pgtype.Int4 `json:"gate_generation"`
+	GateRevision   pgtype.Int8 `json:"gate_revision"`
+	RunID          uuid.UUID   `json:"run_id"`
+}
+
+// SetSlackRunGateGen for the notifier once claims exist: the same generation/revision guard
+// (including the equal-generation higher-revision admission) PLUS a refusal while a claim holds
+// the anchor ('submitting'), so a re-card can never overwrite a claim whose verdict may be in
+// flight. Nulls the claim columns and never touches gate_decided_revision. Keep the guard
+// equivalent to SetSlackRunGateGen.
+func (q *Queries) SetSlackRunGateGenUnclaimed(ctx context.Context, arg SetSlackRunGateGenUnclaimedParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, setSlackRunGateGenUnclaimed,
+		arg.GateTs,
+		arg.GateState,
+		arg.GateGeneration,
+		arg.GateRevision,
+		arg.RunID,
+	)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -802,7 +1178,7 @@ const setSlackRunGateIf = `-- name: SetSlackRunGateIf :one
 UPDATE slack_run_messages
 SET gate_ts = $1, gate_state = $2, updated_at = now()
 WHERE run_id = $3 AND gate_ts = $4 AND gate_state = $5
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type SetSlackRunGateIfParams struct {
@@ -843,6 +1219,11 @@ func (q *Queries) SetSlackRunGateIf(ctx context.Context, arg SetSlackRunGateIfPa
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -851,7 +1232,7 @@ const setSlackRunLimitPause = `-- name: SetSlackRunLimitPause :one
 UPDATE slack_run_messages
 SET limit_paused_at = $1, park_kind = $2, updated_at = now()
 WHERE run_id = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type SetSlackRunLimitPauseParams struct {
@@ -891,6 +1272,11 @@ func (q *Queries) SetSlackRunLimitPause(ctx context.Context, arg SetSlackRunLimi
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -899,7 +1285,7 @@ const setSlackRunMilestoneNotified = `-- name: SetSlackRunMilestoneNotified :one
 UPDATE slack_run_messages
 SET milestones_notified_completed = $1, updated_at = now()
 WHERE run_id = $2 AND (milestones_notified_completed IS NULL OR milestones_notified_completed < $1)
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type SetSlackRunMilestoneNotifiedParams struct {
@@ -936,6 +1322,11 @@ func (q *Queries) SetSlackRunMilestoneNotified(ctx context.Context, arg SetSlack
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -944,7 +1335,7 @@ const setSlackRunQuestion = `-- name: SetSlackRunQuestion :one
 UPDATE slack_run_messages
 SET question_id = $1, question_ts = $2, updated_at = now()
 WHERE run_id = $3
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type SetSlackRunQuestionParams struct {
@@ -984,6 +1375,11 @@ func (q *Queries) SetSlackRunQuestion(ctx context.Context, arg SetSlackRunQuesti
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }
@@ -1093,6 +1489,52 @@ func (q *Queries) SetUserSlackResolvedID(ctx context.Context, arg SetUserSlackRe
 	return i, err
 }
 
+const settleSlackRunGateClaim = `-- name: SettleSlackRunGateClaim :one
+UPDATE slack_run_messages
+SET gate_decided_revision = COALESCE(gate_revision, 0),
+    gate_ts = NULL, gate_state = NULL,
+    gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL,
+    updated_at = now()
+WHERE run_id = $1::uuid AND gate_state = 'submitting' AND gate_claim_id = $2::uuid
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
+`
+
+type SettleSlackRunGateClaimParams struct {
+	RunID   uuid.UUID `json:"run_id"`
+	ClaimID uuid.UUID `json:"claim_id"`
+}
+
+// The claim's verdict landed: record the decided revision and clear the gate anchor (gate_ts and
+// gate_state, as a terminal resolve or a revise does) together with the claim columns. Fenced on
+// the claim id, so only the claim's owner (or a reconciler that found its input) can settle;
+// 0 rows (pgx.ErrNoRows) means the claim is no longer held and the caller must not edit Slack.
+func (q *Queries) SettleSlackRunGateClaim(ctx context.Context, arg SettleSlackRunGateClaimParams) (SlackRunMessage, error) {
+	row := q.db.QueryRow(ctx, settleSlackRunGateClaim, arg.RunID, arg.ClaimID)
+	var i SlackRunMessage
+	err := row.Scan(
+		&i.RunID,
+		&i.ChannelID,
+		&i.RootTs,
+		&i.GateTs,
+		&i.GateState,
+		&i.UpdatedAt,
+		&i.GateGeneration,
+		&i.QuestionID,
+		&i.QuestionTs,
+		&i.MilestonesNotifiedCompleted,
+		&i.StatusTs,
+		&i.LimitPausedAt,
+		&i.ParkKind,
+		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
+	)
+	return i, err
+}
+
 const upsertSlackRunMessage = `-- name: UpsertSlackRunMessage :one
 INSERT INTO slack_run_messages (run_id, channel_id, root_ts, updated_at)
 VALUES ($1, $2, $3, now())
@@ -1100,7 +1542,7 @@ ON CONFLICT (run_id) DO UPDATE
     SET channel_id = EXCLUDED.channel_id,
         root_ts    = EXCLUDED.root_ts,
         updated_at = now()
-RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision
+RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision
 `
 
 type UpsertSlackRunMessageParams struct {
@@ -1129,6 +1571,11 @@ func (q *Queries) UpsertSlackRunMessage(ctx context.Context, arg UpsertSlackRunM
 		&i.LimitPausedAt,
 		&i.ParkKind,
 		&i.GateRevision,
+		&i.GateClaimKind,
+		&i.GateClaimPriorState,
+		&i.GateClaimedAt,
+		&i.GateClaimID,
+		&i.GateDecidedRevision,
 	)
 	return i, err
 }

@@ -79,10 +79,11 @@ const (
 	ActionGateApproveOwn     = "slack_gate_approve_own"  // picker → "own"
 	ActionGateReject         = "slack_gate_reject"
 	ActionGateRejectNoReason = "slack_gate_reject_noreason"
-	// ActionGateRequestChanges opens the plan-revision path (PRD #41): it parks the
-	// run in revise_pending, and the presser's threaded reply becomes the revise_plan
-	// feedback the worker runs a fresh plan turn on. Sibling of Reject, but the run
-	// stays awaiting_approval and re-gates with the next plan version.
+	// ActionGateRequestChanges opens the Request-changes modal (PRD #4847 module 3), whose
+	// submission claims the gate and sends the revise_plan feedback the worker runs a fresh plan
+	// turn on. It no longer enters revise_pending (PRD #41); the legacy state and its threaded
+	// reply survive only for anchors already in it. Sibling of Reject, but the run stays
+	// awaiting_approval and re-gates with the next plan version.
 	ActionGateRequestChanges = "slack_gate_request_changes"
 	// ActionGateOpen is the Open-in-uzi URL button. It carries a url (Slack opens
 	// it) and is a no-op for the inbound handler.
@@ -116,6 +117,15 @@ var ErrReviseCapReached = errors.New("slack: plan revision limit reached")
 // free of a workersvc import.
 var ErrGateRevisionMismatch = errors.New("slack: plan gate revision changed")
 
+// ErrFollowUpFinalizing is the replier-facing translation of workersvc's ErrFollowUpFinalizing
+// (issue #4479): the interactive run's worker is finalizing it, so the follow-up was refused and
+// will not be delivered. Surfaced as an ephemeral rather than a silent drop. The adapter in main
+// translates it, keeping slacksvc free of a workersvc import.
+var ErrFollowUpFinalizing = errors.New("slack: run is finishing; follow-up not delivered")
+
+// followUpFinalizingText answers a threaded reply the finalizing run refused.
+const followUpFinalizingText = "That run is finishing; your follow-up was not delivered."
+
 // gateSupersededText answers a click or reply on a gate card that is no longer the live gate:
 // the anchor moved to a newer card, or the server refused the card's revision.
 const gateSupersededText = "This gate was superseded. Scroll down to the latest plan message."
@@ -147,6 +157,45 @@ var (
 	ErrNotAwaitingInput = errors.New("slack: the run is no longer waiting for an answer")
 )
 
+// Answer-submission outcomes beyond stale / not-awaiting (PRD #4847 module 2), translated by
+// the adapter in main from workersvc's sentinels.
+var (
+	// ErrAnswerInvalid is a rejected answer body (workersvc.ErrInvalidAnswer).
+	ErrAnswerInvalid = errors.New("slack: the answer was rejected as invalid")
+	// ErrAnswerAlreadySubmitted: a Required-mode answer found an existing receipt.
+	ErrAnswerAlreadySubmitted = errors.New("slack: this question was already answered")
+	// ErrAnswerUncertain: COMMIT failed, so the answer may or may not have been recorded.
+	ErrAnswerUncertain = errors.New("slack: the answer may not have been recorded")
+	// ErrAnswerCardReplaced: the anchor no longer names the question card the answer came from.
+	ErrAnswerCardReplaced = errors.New("slack: the question card was replaced")
+)
+
+// AnswerMode selects how SubmitAnswers treats an existing receipt.
+type AnswerMode int
+
+const (
+	// AnswerRequired accepts only the first answer for a question.
+	AnswerRequired AnswerMode = iota
+	// AnswerRecordOnly records the receipt but never refuses on one (threaded replies).
+	AnswerRecordOnly
+)
+
+// AnswerOptions carries what SubmitAnswers needs beyond the answer itself: the anchor
+// coordinates the submit must still match once the anchor row is locked, the receipt
+// mode and the receipt label.
+type AnswerOptions struct {
+	ChannelID  string
+	RootTS     string
+	QuestionTS string
+	QuestionID string
+	// QuestionDigest is the digest of the payload the surface was rendered from; the answer
+	// transaction refuses when the newest stored payload differs. Empty skips that check (a
+	// threaded free-text reply resolves no option index).
+	QuestionDigest string
+	Mode           AnswerMode
+	Label          string
+}
+
 // maxGateAgentNames bounds how many repo agent names the gate lists (Slack's
 // section text caps at 3000 chars; the roster caps at 16). Extra names collapse to
 // "+N more" so the message stays scannable.
@@ -156,10 +205,11 @@ const maxGateAgentNames = 10
 const (
 	gateStateOpen          = "open"
 	gateStateRejectPending = "reject_pending"
-	// gateStateRevisePending parks the gate after Request-changes is pressed: the run
-	// stays awaiting_approval and the presser's threaded reply becomes the revise_plan
-	// feedback (PRD #41 Decision 10). The replier's compare-and-swap clears it so
-	// exactly one concurrent reply is accepted as the revision.
+	// gateStateRevisePending and gateStateRejectPending are LEGACY states: a gate carded before
+	// PRD #4847 module 3 parked here after Request changes or Reject was pressed, and the
+	// owner's threaded reply became the feedback or reason. New presses open a modal instead and
+	// never write them; an anchor already in one keeps accepting the reply, through the shared
+	// claim.
 	gateStateRevisePending = "revise_pending"
 )
 
@@ -303,35 +353,6 @@ func gateAgentNamesLine(names []string) string {
 		line += fmt.Sprintf(" +%d more", extra)
 	}
 	return line
-}
-
-// rejectPendingBlocks replaces the gate buttons after Reject is pressed: a prompt
-// to reply in-thread with a reason (the threaded reply is wired in M5) plus a
-// "Reject without reason" escape hatch that submits the rejection immediately.
-// The prompt is fixed text; the button carries the run id.
-func rejectPendingBlocks(runID uuid.UUID) []slack.Block {
-	section := slack.NewSectionBlock(
-		slack.NewTextBlockObject(slack.MarkdownType,
-			"Reply in this thread with the rejection reason — or:", false, false),
-		nil, nil)
-	btn := slack.NewButtonBlockElement(ActionGateRejectNoReason, runID.String(),
-		slack.NewTextBlockObject(slack.PlainTextType, "Reject without reason", false, false))
-	btn.Style = slack.StyleDanger
-	return []slack.Block{section, slack.NewActionBlock("slack_gate_reject_pending", btn)}
-}
-
-// revisePendingBlocks replaces the gate buttons after Request-changes is pressed
-// (PRD #41 Decision 10): a prompt to reply in-thread with what should change. Mirrors
-// rejectPendingBlocks, but there is no escape-hatch button — a revision needs the
-// feedback text, so the only affordance is the threaded reply. The prompt is fixed
-// text; posting it is best-effort (the server-side supersede + CAS are the real
-// guarantees, not this edit).
-func revisePendingBlocks(_ uuid.UUID) []slack.Block {
-	return []slack.Block{slack.NewSectionBlock(
-		slack.NewTextBlockObject(slack.MarkdownType,
-			"Reply in this thread with what should change — the plan will be revised and re-posted for approval.",
-			false, false),
-		nil, nil)}
 }
 
 // truncateForSlackSection bounds text to Slack's 3000-char section-block limit on a

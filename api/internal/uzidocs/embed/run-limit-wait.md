@@ -51,7 +51,7 @@ A final `usageLimitExceeded` failure parks only for subscription authentication 
 
 Limits classified as non-window fail with typed `rate_limited` origin and no reset promise: missing or unaccepted snapshots, API-key or undefined authentication, spend-control flags, or credit, quota, plan and unknown rejection evidence. The last snapshot cannot prove that the terminal error carried it: an earlier exhausted sampling snapshot followed by a quota or plan failure without contrary evidence can still park, bounded by the wait and park budgets. `rateLimitExceeded` remains outside this window-park behavior: it uses bounded provider recovery and the [provider outage owner hold](run-recovery-wait.md#provider-outage-streaks) instead (#1733/#2361). `sessionBudgetExceeded` is unchanged.
 
-Codex resumes on the same frozen account: no Anthropic token switching, pool lowering, or Anthropic gauge updates. The updated API revokes the parked flight’s Codex capability; a resumed claim gets fresh authority. If that account becomes unavailable or quarantined, promotion does not bypass the claim check: Claim refuses it, then Sweep parks it at `recovery_wait` / `codex_account_unavailable`. On a non-Docker worker with a resolvable thread, resume continues that thread. Docker attempt paths retain the existing fresh-thread lineage break, with work restored from the branch, tracking ref, or checkpoint when available.
+Codex resumes on its committed account binding: no Anthropic token switching, pool lowering, or Anthropic gauge updates. The explicit [live owner switch](codex-credentials.md#switching-a-live-run) refuses this park, including when a worker still holds it. The updated API revokes the parked flight’s Codex capability; a resumed claim gets fresh authority. If that account becomes unavailable or quarantined, promotion does not bypass the claim check: Claim refuses it, then Sweep parks it at `recovery_wait` / `codex_account_unavailable`. On a non-Docker worker with a resolvable thread, resume continues that thread. Docker attempt paths retain the existing fresh-thread lineage break, with work restored from the branch, tracking ref, or checkpoint when available.
 
 ## Switching to a different token while parked
 
@@ -79,6 +79,50 @@ waiting out the reset — two ways:
   again — uzi warns about that up front rather than refusing, see
   [Claude rate limits](rate-limits.md#choosing-a-token-near-its-limit). The
   run page's token picker does the same switch.
+
+## Why the run did not move to another token
+
+A run parked on a **7-day** window (`limit_wait` with window `seven_day`), or paused by the [weekly usage reserve](run-pause.md#paused-by-the-weekly-usage-reserve), carries a weekly-limit block that says why it did not move to another token, what you can do about it, and what will happen if you do nothing. It is owner-only and computed by the server, so every surface shows the same answer. 5-hour and per-model parks are unchanged and carry no block, as do runs on a [custom model provider](providers.md) and Codex runs authenticated with an OpenAI API key (they have no subscription window).
+
+**Reason.** One of these, shown as a plain sentence:
+
+| Reason | Meaning |
+|---|---|
+| `pinned` | The run is pinned to this token, so it never switches on its own. |
+| `not_auto` | The run's worker (or the run) is not in auto-select mode, so it never switches on its own. |
+| `can_switch` | The run can move to another token on its next claim. |
+| `selection_unchanged` | Auto-select still prefers this token even though another pooled one is usable. |
+| `headroom_outside_pool` | Another token has weekly headroom but is not in the auto-select pool. |
+| `pool_exhausted` | Every other pooled token is at its weekly limit or held by the reserve. |
+| `no_alternative` | There is no other usable token to switch to, including when this is your only token. |
+| `switch_pending` | A credential switch is already in progress for this run. |
+| `account_bound` | A Codex run, which stays on the account it was created with (see [Codex credentials](codex-credentials.md#when-a-codex-run-hits-its-weekly-limit)). |
+| `unknown` | The server could not tell whether the run can switch. |
+
+**Wait.** What happens if you do nothing, one of:
+
+- `waits`: the run resumes on its own after the reset.
+- `fails`: the run will fail on this limit rather than wait (waiting is off for the run, the wait count is spent, or the park would exceed the maximum park, see [Configuration](configuration.md)).
+- `reserve_pause`: a weekly-reserve pause. It releases itself once a fresh reading is below the reserve (or the reserve or "Also pause running runs" is cleared), or when you resume it; see [Paused by the weekly usage reserve](./run-pause.md#paused-by-the-weekly-usage-reserve).
+- `unknown`: no usable reset time is known.
+
+`fails` and `unknown` never promise a resume.
+
+**Before a park.** The block also appears on a running or queued run whose credential is near or at its weekly limit, before anything parks; the reason and fix rows read the same, and the wait statement is a preview of what would happen at the limit. It is controlled by your warning margin and omitted for stale readings, API keys and custom providers; see [Early warning before the weekly limit](rate-limits.md#early-warning-before-the-weekly-limit). If you have Slack linked, one best-effort DM per weekly period tells you too; the run page banner is the guaranteed surface ([Slack warning](rate-limits.md#slack-warning)).
+
+**Where it shows.** The run page, `uzi run get` (the `WEEKLY_LIMIT` and `FIX` rows, see [CLI](cli.md)), the TUI run detail, and the Slack park message (`⏸️ Paused · usage limit` or the weekly-reserve pause line), which appends the reason and, when there is one, a copyable fix command.
+
+**Fix commands.** Each fix appears only when it would apply to this run. Commands that name a token put every flag before a `--` and the quoted label after it, so a label such as `--auto` is read as a label, not a flag:
+
+```sh
+uzi run set-token <run-id> -- 'prod token'
+uzi token pool --on --kind anthropic -- 'spare token'
+uzi run resume <run-id>
+```
+
+Other fixes are `uzi run set-token <run-id> --auto`, `uzi worker set-token <worker-id> --auto` and `uzi settings codex-mode auto`; a weekly-reserve pause also points at the reserve setting in Settings. Advice that only helps runs created later is listed separately as future runs.
+
+A token label that cannot be copied safely (for example a legacy label that holds a tab, a newline, a control or format character, or a backtick) gets no command. The fix still names the token, with a hint to rename it in Settings to get a copyable command, because sanitizing the label would change which token the command names.
 
 ## If a run isn't waiting out limits
 
@@ -145,6 +189,21 @@ post. Failed notification creation or delivery is not retried, and this alert ha
 no durable redelivery. A crash or dropped DM can therefore lose an alert; API
 replicas observing the same change can send duplicates. This is notification
 only: it does not promote a parked run, switch accounts or change a resume time.
+
+## A custom provider's gateway rate limit
+
+A run that uses a [custom model provider](providers.md) has no subscription window to wait on. If its gateway keeps answering 429 or overloaded, the run parks as `limit_wait` with the reason "provider gateway limit" and retries on a fixed schedule instead of a reset time:
+
+| Gateway parks since you last resumed the run | The run retries |
+|---|---|
+| first | 1 minute later |
+| second | 5 minutes later |
+| third | 15 minutes later |
+| fourth and later | never on its own; it waits for you |
+
+uzi shows the retry time, or "waiting for you to resume" once automatic retries stop. It never shows a subscription reset time, and it does not read or change your Claude token pool. **Resume** (web, `uzi run resume`) re-queues the run from any of these parks and starts the schedule over; **Cancel** ends it. The wait for you has no time limit, and the retry budget and maximum park (`RUN_LIMIT_MAX_WAITS`, `RUN_LIMIT_MAX_PARK`) do not apply to it. A run set not to wait out limits fails instead of parking. Provider chats never park: the gateway error is shown in the chat.
+
+Resume applies only to this kind of park. A subscription `limit_wait` still resumes on its own.
 
 ## Not the same as waiting for a pooled token or an empty model turn
 

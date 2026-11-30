@@ -110,12 +110,24 @@ var d7UntrustedFields = []string{
 	"Target",
 	"IssueTitle",
 	"IssueDescription",
+	// IssueKey / FiledIssueKey are the issue tracker key ("ABC-12") of a linked repo's issue
+	// (PRD #4173 M6): issue-tracker-authored text (S4) drawn on the board row, the detail
+	// crumb and the worker detail run list only through m.renderer.Plain with the
+	// tuiIssueKeyCells cap, then issueRef.
+	"IssueKey",
+	"FiledIssueKey",
 	// IssueWebURL is the forge-authored issue URL drawn as an OSC-8 hyperlink target via
 	// oscLink; it must reach a draw only inside a sanitizeTTY(...) call (issueLink does so).
 	"IssueWebURL",
 	"AgentLabel",
+	// Owner-authored credential labels of the weekly-limit block (PRD #4123), drawn only through
+	// weeklyLimitTUILine and renderer.Plain.
+	"CredentialLabel", "AlternativeLabel", "TargetLabel",
 	"HealthReason",
 	"FailureReason",
+	// Structural completion's unmet milestone ids are model-authored and now render below
+	// the detail header through renderer.Plain (issue #4345).
+	"CompletionUnmet",
 	// Detail and Tool are model-authored fields on apitypes.RunActivity AND apitypes.MilestoneLane.
 	// Detail (a file path, an Agent/Bash description) is surfaced on the crew rail's now line
 	// (railNowLines, via activityLabel's fallback), the board's selected-row second line
@@ -177,6 +189,14 @@ var d7UntrustedFields = []string{
 	// guarded above (shared with Milestone.Title) and is likewise drawn through Plain.
 	"SourceBranch",
 	"TargetBranch",
+	// Worker hibernation text (PRD #4205): the api bounds and sanitizes both, but they are
+	// operator/controller-authored free text. WakeError is drawn in workerAttention (detail
+	// view) through renderer.Plain; HibernationReason is not drawn and stays as a tripwire.
+	"WakeError",
+	"HibernationReason",
+	// HibernationCleanupDTO.CleanupReason (PRD #4206): the bounded cleanup reason code for a
+	// skipped or failed hibernation cache cleanup. Not drawn in the tui; a tripwire only.
+	"CleanupReason",
 	"PathWithNamespace",
 	// WebURL is the PR's forge URL, drawn only as an OSC-8 hyperlink target via oscLink
 	// (pullLink, https-gated). Like IssueWebURL it stays here as a tripwire for any DIRECT

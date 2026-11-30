@@ -65,7 +65,7 @@ version-matched, no server needed — see *Onboarding & concepts* below.
 `uzi worker list --json` and read each worker's `status`, `docker`, `active_runs`,
 `max_concurrent_runs` (a missing or null field is unknown, never "no"). If every online worker has
 `docker: true`, a repo-bearing run on a repo outside the Docker worker repo allowlist cannot be
-claimed: point to **Admin → Instance → Docker worker repo allowlist** (an admin edits it there;
+claimed: point to **Admin → Workers → Docker worker repo allowlist** (an admin edits it there;
 anyone else asks an admin). Then `uzi docs show run-health`.
 
 **On-screen labels**: name a web UI location only by the labels in `uzi docs`, never by a
@@ -187,8 +187,17 @@ uzi whoami
 uzi settings
 uzi settings get
 uzi settings reserve
+uzi settings warning-margin <0..50|off>
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
+uzi settings set <setting> [--harness claude|codex] <value>
+uzi settings reset <setting> [--harness claude|codex]
+uzi settings set cross-check --stage plan|code --harness claude|codex [--model <id>] [--effort <level>]
+uzi settings reset cross-check --stage plan|code --harness claude|codex
+uzi agent-template list
+uzi agent-template show <name|id>
+uzi agent-template set <name|id> --harness claude|codex [<model>] [--effort <level>]
+uzi agent-template reset <name|id> --harness claude|codex [--effort]
 uzi context list
 uzi context current
 uzi context use <name>
@@ -202,7 +211,7 @@ uzi run logs <run-id> [--follow] [--after <seq>] [--tail <n>]
 uzi run plan <run-id> [--version N] [--diff] [--json]
 uzi run wait <run-id> [--until <status,...>] [--interval <dur>] [--timeout <dur>] [--min-plan-seq <n>]
 uzi run review <run-id>
-uzi run create --repo <repo-id> --issue <issue-iid> [--wait-on-limit[=false]] [--mr-rework[=false]] [--plan-file <path>] [--agent-source own|repo] [--exclude-agents <a,b>] [--planned-commit <sha>] [--require-base] [--token <label>|auto|default|inherit] [--harness claude|codex]
+uzi run create --repo <repo-id> --issue <issue-iid> [--wait-on-limit[=false]] [--mr-rework[=false]] [--plan-file <path>] [--agent-source own|repo] [--exclude-agents <a,b>] [--planned-commit <sha>] [--require-base] [--token <label>|auto|default|inherit] [--harness claude|codex] [--model <id>] [--effort low|medium|high|xhigh|max]
 uzi run approve <run-id> [--agent-source own|repo] [--exclude-agents <a,b>] [--token <label>|auto|default|inherit] [--expected-gate-revision <n>]
 uzi run reject <run-id> [--message <text>] [--expected-gate-revision <n>]
 uzi run revise <run-id> [--message <text>] [--expected-gate-revision <n>]
@@ -217,8 +226,10 @@ uzi run inputs <run-id>
 uzi run expedite <run-id> [--clear]
 uzi run resume-now <run-id>
 uzi run resume <run-id>
+uzi run fresh-resume <run-id> [--yes] [--request-id <uuid> [--selection-token <token>]]
 uzi run set-token <run-id> (<label> | --auto | --default | --inherit)
 uzi run mr-rework <run-id> [--enabled[=false]] [--clear]
+uzi run ci-autofix <run-id> [--enabled[=false]] [--clear]
 uzi run rework <run-id> [-m|--message <text>]
 uzi run decide <run-id> --continue [--guidance <text>]
 uzi run export <run-id> --output <path> [--capture <id>]
@@ -271,6 +282,12 @@ uzi worker set-token <worker-id> --auto
 uzi token list
 uzi token pool <label> [--kind anthropic|codex] --on|--off
 uzi token test <label> [--kind anthropic|codex|openai-key]
+uzi provider list
+uzi provider create --name <name> --base-url <url> [--auth-style bearer|x_api_key] --model haiku=<model>[:<window>] [--model <alias>=<model>[:<window>]]
+uzi provider edit <name|id> [--name <name>] [--model <alias>=<model>[:<window>] ...]
+uzi provider test <name|id>
+uzi provider retire <name|id>
+uzi provider use <name|id> | --none
 uzi rate-limits [--provider claude|codex]
 uzi memory list
 uzi memory rm <memory-id>
@@ -279,6 +296,8 @@ uzi docs show <slug>
 uzi docs search <query> [--audience user|operator|design|contributor|all]
 uzi repo list
 uzi repo remove <id> [--force]
+uzi repo issue-tracker-states <repo>
+uzi issue-tracker list
 uzi project-sync status <repo>
 uzi project-sync resync <repo>
 uzi pr list [--repo <repo-id>]
@@ -296,8 +315,17 @@ uzi job cancel <job-id>
 uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
+uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
+uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading
+uzi eval get <eval-id>
+uzi eval list [--cursor <cursor>]
+uzi eval report <eval-id>
+uzi eval patch <eval-id> <trial-id>
+uzi eval cancel <eval-id>
+uzi eval delete <eval-id>
 uzi admin users
-uzi admin runs
+uzi admin runs [--all [--user <uuid|email>] [--since <rfc3339>] [--status <s[,s]>]] [--json]
+uzi admin run-writers --repo <uuid> --branch <ref> [--mr <iid>]   # active ci_fix/mr_rework writers, all owners; needs UZI_ADMIN_RUN_DEBUG + admin_ro token; exits 1 when the answer is incomplete (absence unknown)
 uzi admin workers
 uzi admin health [--all] [--strict]
 uzi admin usage
@@ -317,6 +345,8 @@ uzi admin review backlog [--bucket todo|filed|done|dismissed|all] [--category <l
 uzi admin review stats
 uzi admin egress-profile list
 uzi admin egress-profile show <name>
+uzi admin provider list   # read-only: admin-shared provider definitions with selected-user and key counts
+uzi admin provider get <id|name>
 uzi skill status [--target claude|codex|all]
 uzi skill install [--force] [--target claude|codex|all]
 uzi skill install-hook [--target claude|codex|all]
@@ -389,6 +419,55 @@ uzi version
   Prints the resulting reserve; `--json` returns `weekly_reserve_pct` and
   `weekly_reserve_pause_running`. Usage exit 2 on an out-of-range threshold. A uzc_ token
   can run it.
+- `uzi settings warning-margin <0..50|off>` — set the weekly-limit warning margin: how many
+  percentage points before a credential's effective weekly limit (your reserve when set,
+  else 100%) uzi starts warning on runs. An integer from 0 to 50; `0` or `off` turns early
+  warnings off (a run parked by a weekly limit still explains why). `--json` returns
+  `weekly_warning_margin_pts`; `uzi settings get` shows it as `Weekly warning margin:`. Usage
+  exit 2 on an out-of-range value. A uzc_ token can run it.
+- `uzi settings set <setting> [--harness claude|codex] <value>` and
+  `uzi settings reset <setting> [--harness claude|codex]` — write or clear one model or
+  effort default for new runs (`PUT /api/me/model-settings`). Settings: `worker-model`,
+  `effort` (`low|medium|high|xhigh|max|runtime`), `judge-model` and `summary-model` all
+  need `--harness`; `judge-runs-on` (`same-as-run|claude|codex`) takes none. A model id
+  is passed through and the server validates it; `reset` clears to the inherited value.
+  Prints the changed row with its source, from a fresh effective-settings read; when
+  that read fails the stored value is shown, the write still exits 0 and the read error
+  goes to stderr. `--json` prints the server's `{"settings": ..., "effective": ...}` envelope
+  unchanged (`effective` is null with `effective_error` if the server's own read failed).
+  The route allows 19 fields (the Settings → Models page saves through it); a 400 adds an
+  `errors` array per problem. The writes commit in one transaction; the response reads
+  are separate queries after it, not a snapshot.
+  Usage exit 2 (no request) on an unknown setting, a missing, invalid or unwanted
+  `--harness`, or an invalid value. Exit 6 with "the save may or may not have been
+  applied; check with `uzi settings get`" when the commit outcome is unknown, and with
+  "settings saved; reading them back failed" when the save is durable. A server without
+  the route exits 1 ("upgrade the server").
+- `uzi settings set cross-check --stage plan|code --harness claude|codex [--model <id>]
+  [--effort low|medium|high|xhigh|max]` and `uzi settings reset cross-check --stage
+  plan|code --harness claude|codex` — pin or clear the checker model and effort of one
+  cross-check cell (`PUT /api/me/model-settings`, key `cross_check_pins`). `set` needs
+  `--stage`, `--harness` and at least one of `--model` and `--effort`, and leaves an
+  omitted member unchanged; `runtime` is not a checker effort. `reset` clears both
+  members: the model follows the worker default and the effort the cross-check default (high). Prints that cell with its pin,
+  resolved value and source; `--json` prints the server envelope. Usage exit 2 (no
+  request) on a missing or invalid `--stage`, `--harness`, member or effort, or when
+  those flags are given to another setting.
+- `uzi agent-template list|show <name|id>|set <name|id> --harness claude|codex [<model>] [--effort
+  <level>]|reset <name|id> --harness claude|codex [--effort]` — read and edit the Claude (`model`,
+  `effort`) and Codex (`codex_model`, `codex_effort`) pins of your own agent templates (`GET
+  /api/me/agent-templates`, `PUT /api/me/agent-templates/{id}/model-pins`). Every verb first lists
+  to resolve the argument: an exact id wins, else an exact name; a name matching several templates
+  exits 2 and lists the ids, no match exits 4. Pins are stored per family. `set` needs a model,
+  `--effort` (low, medium, high, xhigh or max; `runtime` is not a template effort), or both. `reset`
+  clears the model pin so it inherits; with `--effort` it clears only the effort pin and keeps the
+  model pin. `list` has `CLAUDE EFFORT` and `CODEX EFFORT` columns and `show` prints both. Output
+  shows stored pins only (value or `inherit`), never a resolved model or effort. `--json` prints the
+  server envelope (`show` prints `{"template": ...}`). Usage exit 2 (no request) on a missing or
+  invalid `--harness`, an invalid effort, a missing or empty model with no `--effort`. Builtin and
+  global templates exit 3 ("edited in the web UI by an admin"). Exit 6 on an unknown commit outcome
+  or a failed readback; a server without the routes, or one that predates the effort pins (400
+  "unknown field effort"), exits 1 ("upgrade the server").
 
 ### Named contexts
 
@@ -474,7 +553,7 @@ uzi version
   or workspace spend limit; no timer, no automatic retry or credential switch, work and custody kept,
   owner Resume, Switch token or Cancel). Resume uses this run's current credential selection. If it still selects the capped token, raise the limit first. To choose another token now, use Switch token or `uzi run set-token`
   (`uzi token list`, then `uzi run set-token <id> <label>`; not for chat, judge, self_improve or job runs) — or
-  because the forge was unreachable at clone — cause `forge_unreachable`, with up to
+  because the forge was unreachable at clone (or, for a started run, the api could not read it at claim) — cause `forge_unreachable`, with up to
   `RUN_FORGE_UNREACHABLE_MAX_PARKS` timed parks (`0` means unlimited), followed by an
   owner Resume/Cancel hold with NULL retry. Resume queues one bounded attempt without
   resetting lifetime counts or bypassing cooldown/custody admission. Heartbeat online
@@ -496,7 +575,9 @@ uzi version
   always works) or `credential_switch_unsettled` (the worker finished its own operations
   but the run's processes were not proven stopped; work and custody stay on that worker;
   Resume requeues on the newly chosen token and the next claim re-proves quiescence fail
-  closed, or Cancel); or the weekly usage reserve, `hold_reason` `weekly_reserve` (the credential the
+  closed, or Cancel); or a run-override hold, `hold_reason` `run_override_unavailable` (the
+  run's chosen model or effort cannot run on its harness; the notice reads `model choice
+  unavailable`; owner Resume retries only if the choice has become available on that harness, otherwise Cancel and start a new run with a different choice); or the weekly usage reserve, `hold_reason` `weekly_reserve` (the credential the
   run spends reached the owner's weekly threshold; it releases by itself once usage drops below it,
   and `uzi run resume <id>` overrides the reserve until the next weekly reset, printing
   `Resumed <id>: queued (overrides the weekly usage reserve until the next weekly reset).`);
@@ -612,7 +693,8 @@ uzi version
   (with the `=`, since a bare bool flag consumes no following word) to force it off
   for this run only. A park holds its issue lock and worker disk, and can hold a
   run-bound hosted worker and PVC for up to `RUN_LIMIT_MAX_PARK` per park (8 days
-  by default). Codex keeps its frozen account; there is no Anthropic token switching.
+  by default). Codex keeps its committed account during the park; the live
+  owner switch does not accept parked runs or use Anthropic selection.
   Missing usable resets use the bounded fallback and can exhaust the wait budget
   before a weekly window reopens.
 
@@ -646,6 +728,16 @@ uzi version
   `--harness claude|codex` picks which harness this run uses, validated client-side
   before any request; omit it to let the server resolve your effective default. A value
   outside `claude`/`codex` is a usage error before any request is sent.
+
+  `--model <id>` and `--effort low|medium|high|xhigh|max` choose this run's model and
+  reasoning effort (PRD #3250). Each is sent only when passed, verbatim, and frozen on
+  the run, beating your Settings default. An empty or whitespace-containing `--model` or
+  an `--effort` outside the set is a usage error before any request. A model the run's
+  harness cannot serve is refused with 422 `model_incompatible_with_harness` (the CLI
+  prints the server's message; no run is created). A `--model` also opts the run out of the
+  automatic harness choice; `--effort` alone does not. If the choice later cannot run at
+  claim, the run parks `paused` on `hold_reason: run_override_unavailable`
+  (see the hold notes above).
 - `uzi run approve <run-id>` — approve the plan gate. Omitting `--agent-source`
   sends no selection at all, and an absent selection resolves to **the agents the
   worker detected in the clone's `.claude/agents/`**, falling back to your own
@@ -782,7 +874,22 @@ uzi version
   and nothing is written to the forge. Prints the updated run; `--json` emits the run
   object.
 - `uzi run set-token <run-id> <label>|--auto|--default|--inherit` — re-point which
-  Anthropic token this run spends (PRD #1247). A positional token **label** pins the run
+  credential this run spends. For Codex, use an explicit enabled owner-owned
+  Codex subscription or OpenAI API-key **label**; `--auto`, `--default` and
+  `--inherit` are refused. An ambiguous eligible label is refused before any
+  write; rename the credential in the web UI (the CLI cannot rename), then retry.
+  It accepts running or worker-held awaiting_approval,
+  awaiting_input and awaiting_followup runs, applying at the next safe boundary.
+  Claimed is 409; queued and every park (including worker-held limit_wait and
+  recovery_wait) are 422. Unresolved policy episodes refuse request and apply;
+  a busy refresh lease/intent refuses with retry guidance. Success keeps worker,
+  generation and worktree with no attempt, custody or reclaim transition.
+  It attempts the saved session; confirmed provider refusal alone permits a fresh
+  thread with lineage notice, subject to preservation holds. Uncertain apply
+  pauses with credential_switch_uncertain; neither credential executes until
+  resolved. Real cross-account provider acceptance remains unproven.
+  The following modes and park promotion rules apply to **Claude** (PRD #1247).
+  A positional token **label** pins the run
   to that token; `--auto` auto-selects from your pool, `--default` uses your default
   token, and `--inherit` clears the override back to the worker's binding. Exactly one of
   {label, `--auto`, `--default`, `--inherit`} is required and they are mutually exclusive
@@ -798,13 +905,16 @@ uzi version
   Cancel ends the run;
   **running, or held at a gate/question/follow-up, on a worker that
   advertises the `credential_switch` capability** — the switch is only **requested**, not
-  yet applied: the server signals it to the worker, which finishes quiescing and
-  **releases** its claim (banking the elapsed time like a pause) before the switch is
+  yet applied: a negotiated in-place worker proves quiescence and switches in
+  the same claim, attempting session resume; a confirmed refusal starts a fresh
+  session with a lineage notice. Unproven teardown holds custody; an uncertain
+  apply pauses for the owner without executing either token. An older Claude
+  worker finishes quiescing and **releases** its claim (banking the elapsed time like a pause) before the switch is
   **applied** at the next reclaim, so a live turn loses at most its in-flight step. It is
   refused (409, exit 5) when no live worker currently holds the run, or the holding worker
   predates the `credential_switch` capability (an old worker fleet) — set-token never
   silently no-ops on either. A foreign/unknown run or an unknown token label is refused
-  (404 / usage); a codex run is 422; the chat/judge/self_improve lanes are 409
+  (404 / usage); the chat/judge/self_improve lanes are 409
   ("lane not switchable") at every state; a review run (a `task` run reviewing another) is 409
   only while it is HELD (running or at a gate) — a queued or parked review run accepts the
   override and honours it on its next claim. It may print a warning (the token has no
@@ -821,6 +931,14 @@ uzi version
   usage error (exit 2); a foreign/unknown run is a 404 (exit 4). The write is inert once
   the MR is merged or closed. Prints the updated run, whose `MR_REWORK` row reads
   inherit/on/off.
+- `uzi run ci-autofix <run-id>` — set the per-run override for AUTOMATIC CI fixes on the
+  run's branch. Tri-state like `mr-rework` (`--enabled`, `--enabled=false`, `--clear` to
+  inherit; `--clear` with `--enabled` is exit 2; a foreign/unknown run is exit 4), editable
+  after completion. The override that counts is the branch's selected run (newest
+  non-cancelled issue/ci_fix/prompt/self_improve run with an MR); the output names the run
+  that governs and any of your in-flight CI fix runs, which keep their own copied value.
+  The admin gate always wins and manual `uzi ci fix` is never blocked. It does not expire.
+  Prints the updated run (`CI_AUTOFIX` row); `--json` emits the full result envelope.
 - `uzi run rework <run-id> [-m|--message <text>]` — start ONE on-demand MR-rework cycle
   on a **completed** run whose MR is open, PAST the automatic cap (PRD #1202) — the way to
   rework an MR after the automatic watcher has stopped. It SKIPS the cap, the quiet-period
@@ -1022,7 +1140,9 @@ uzi version
   (`refs/uzi-held/<run-id>/<generation>`) its committed work was published to before custody was
   released, with each ref's state, the tip it holds and when it is deleted. Fetch one before then
   with `git fetch origin <ref>`. `uzi run recovery <run-id>` shows the same ref as a released
-  hold's held receipt. Owner-only (a foreign run is a 404, exit 4).
+  hold's held receipt. Owner-only (a foreign run is a 404, exit 4), except that a live admin's
+  `uza_` token on a server with `UZI_ADMIN_RUN_DEBUG` on reads another user's run as an audited,
+  read-only admin debug read (stderr notice, no expire hint; `--json` stays the bare array).
 - `uzi run held expire <run-id> [--yes]` — make the run's acknowledged held refs due for deletion
   now; the server's cleanup deletes them shortly after (this command deletes nothing itself).
   **Destructive:** fetch the work first. It prompts for confirmation interactively; `--yes` is
@@ -1147,6 +1267,7 @@ nothing a manual start cannot.
   text from dependencies, tests or outside contributors. `get <id> --episodes-cursor <c>`
   prints the next page (`--json` prints the page incl. `next_cursor`). Enable the
   catalog default with `uzi schedule catalog enable ci-repair --repo <id>`.
+  Before starting a local repair of the same failure, agree one fixer. Inspect the schedule's episode run IDs, including gated prompt runs. For authorized local takeover, pause the exact schedule, wait for or cancel its existing run with custody review, and record who restores the prior schedule state. Pausing a schedule does not stop its run.
   When the schedule has fired at least once it also prints a **Last fire** block: a
   summary line (`fired <time> · examined N · started M · skipped K`), one line per started
   run (`#<iid> → run <run-id>  <title>`, or a `prompt` marker for a prompt schedule), one
@@ -1283,13 +1404,13 @@ nothing a manual start cannot.
 mean this: drive a repo's PRD issue all the way to a merged, green MR, asking the
 user *once* up front how much to automate. It is an orchestration **recipe you run
 in the local session**, composing the `uzi` verbs above with the forge's own CLI,
-and it is session-bound (the merge and the post-merge CI fixing are done by THIS
-session and stop when it ends). **Seed it to uzi** names one narrower mode, the
+and it is session-bound: own merges and CI-repair coordination locally; factory
+runs and schedules have independent lifecycles. **Seed it to uzi** names one narrower mode, the
 pre-written `--plan-file` path in *Authoring a seeded plan* below.
 
 uzi itself never merges and never touches `main` (four guardrail layers enforce
-that), so the merge in step 8 and the CI fixing in step 9 are done **locally, by
-you**, with the forge CLI, not by uzi.
+that). Merge with the forge CLI in step 8; in step 9 coordinate one local or factory
+repair, then review and merge its PR.
 
 **Ask the mode first.** Present one `AskUserQuestion`, "How much should the skill
 handle on its own?", with these options. **Auto is the recommended default:**
@@ -1434,25 +1555,41 @@ never forces past a bad plan, a blocked merge, or an unfixable pipeline.
    legitimate — distinguish it from a genuine block (a failing required check, or a
    live unresolved thread), which still stops you.
 
-   **Before you fix any finding locally OR merge, check whether uzi is already
-   reworking this MR.** uzi's MR review-watcher (`mr_rework`, on by default for
+   **Before local fixes, pushes, rebases or merge, check both branch writers:**
+   `ci_fix` on the exact repo and PR source branch (`pipeline_ref`), and `mr_rework` on
+   the exact repo and MR number. uzi's MR review-watcher (`mr_rework`, on by default for
    opted-in users) reads the review comments on a completed issue run's MR and, on
    its own, pushes a fix commit to the same `agent/*` branch. It never merges (the
    guardrail layers still hold), but if this session also amends the branch the two
    pushes collide. So gate on it, filtering on `repo_id` as well as the MR number
-   (two repos can share an MR number):
+   (two repos can share an MR number). Prefer the complete, all-owner lookup:
 
    ```
-   uzi run list --json | jq -r '.[]|select(.kind=="mr_rework" and .repo_id=="<repo-id>" and .mr_iid==<mr-number>)|{id, status}'
+   uzi admin run-writers --repo <repo-id> --branch <source-branch> --mr <mr-number> --json
    ```
 
-   A non-terminal match means uzi is on it: defer, let it finish, then review the
-   commit it pushed (uzi acting is not uzi being right), and re-check this list
-   right before you merge. The check narrows the collision window, it does not lock
-   the branch, so the re-check just before merging is what actually keeps the two
-   pushes apart.
+   It needs the server flag `UZI_ADMIN_RUN_DEBUG` and an `admin_ro` (`uza_`) token. It
+   matches every owner's connection to the same forge project, and an empty answer with
+   `complete: true` proves no matching writer at that database snapshot only. An
+   incomplete answer (non-zero exit) or any other error is unknown, never absence. Only
+   when it answers 401, 403 or 404 (exit 3 or 4: flag off, wrong token, older server),
+   fall back to your own runs, and say the result is owner-only:
 
-   **When no rework is running and the diff and any automated review are clean,**
+   ```
+   uzi run list --json | jq -r '.[]|select(.repo_id=="<repo-id>" and ((.kind=="mr_rework" and .mr_iid==<mr-number>) or (.kind=="ci_fix" and .pipeline_ref=="<source-branch>")))|{id, kind, status}'
+   ```
+
+   Treat only `completed`, `failed` and `cancelled` as terminal. For any active match,
+   wait, or agree to cancel the exact run and confirm terminal state. Inspect its branch
+   delta, preserved patch, recovery captures and held publications; no patch does not prove
+   no work. Review any changed head before merging. Refresh immediately before push or merge;
+   never bypass an active helper. The owner-only fallback is only the caller's newest 200
+   runs, so its absence does not exclude older or foreign-owner runs. A failed lookup is
+   unknown. Coordinate unresolved ownership. No snapshot locks the branch: a writer may start
+   after either read, so refresh right before merging and merge on the exact head. Disabling mr-rework or cancelling one
+   ci_fix does not disable future automatic CI fixes.
+
+   **When no matching helper is active and the diff and any automated review are clean,**
    merge with the forge's own tool, picked by the repo's remote host: GitLab uses
    `glab mr merge` (on this host GitLab needs `env -u GITLAB_TOKEN glab`), GitHub
    uses `gh pr merge`, Forgejo or Gitea uses `tea pr merge`. uzi has no merge verb;
@@ -1474,9 +1611,12 @@ never forces past a bad plan, a blocked merge, or an unfixable pipeline.
    A blocked merge or a conflict stops here; report it.
 9. **Watch CI, fix failures locally.** Poll the post-merge pipeline with the forge
    CLI (`glab ci status`, `gh run watch`, or the `tea` equivalent) until it
-   settles. On red, read each failed job's log and classify:
-   - **code, merge-conflict, or missing-file**: fix in a local clone, commit, push
-     to the branch, and re-watch.
+   settles. Before a local repair, inspect matching `ci_watch` schedules and episode run IDs;
+   agree one fixer and follow the schedule takeover rule above. These repairs are prompt
+   runs on their own branches, may be auto-approved, and never push directly to `main`.
+   On red, read each failed job's log and classify:
+   - **code, merge-conflict, or missing-file**: fix on a local branch, open a PR,
+     review and merge it, then re-watch. Never push code directly to `main`.
    - **flaky** (passes on an isolated re-run, or a known-unstable test): file an
      issue on the forge describing it, and do not chase it.
    - **can't fix** (infra, external, or unclear): report and stop.
@@ -1863,6 +2003,24 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   before you branch on the value. An un-pooled token reports `not_pooled` there
   rather than the table's `-`.
 - `uzi token test <label> [--kind anthropic|codex|openai-key]` — test one enabled credential on demand. A label shared by kinds requires `--kind`. The response is a bounded, metadata-only outcome (`ok`, `rejected`, `permission_denied`, or `inconclusive`); Anthropic may spend about one token on its Messages check. Saving a credential does not wait for this verdict.
+- `uzi provider list|create|edit|test|retire|use` — your model providers: named
+  Anthropic-compatible gateways Claude can be pointed at (docs: `uzi docs show providers`).
+  `list` shows NAME, URL, AUTH, MODELS, KEY (`yes`/`no`/`disabled`), TEST (`<auth>/<tool>` or `-`),
+  RETIRED and MANAGED BY (`you` for your own, `admin` for a definition your admin shares, whose key is your own;
+  `edit` and `retire` refuse those, and a name shared by an owned and a shared definition needs
+  the id for `use`/`test`); under `--json` it is `{enabled, providers, allowed_base_urls}`, and `enabled:false`
+  means the operator has not configured an allowlist. `create` needs `--name`, `--base-url`
+  (exactly an allowlisted URL) and `--model haiku=<model>[:<window>]` (repeatable for sonnet,
+  opus, fable). `edit` renames and/or replaces the whole model map. `test` prints the auth and
+  tool-call results separately; neither certifies full compatibility. `retire` is permanent.
+  `use <name|id>` selects the provider your Claude runs start on (`use --none` goes back to
+  Anthropic); it refuses a retired, keyless or not-allowlisted provider (`provider_source_unusable`)
+  and a run already started keeps its binding. A run bound to a provider shows `provider_id` and
+  `provider_name` (null for a vendor run; the name is null if the provider was deleted) and its
+  cost reads unknown, never $0.
+  The API key, a base URL or auth-style change, and deleting a provider are web-only (cookie)
+  actions, so there is no CLI verb for them. `<name|id>` matches an id exactly or a name
+  case-insensitively. Refusals carry a `reason` (for example `provider_base_url_not_allowed`).
 - `uzi rate-limits [--provider claude|codex]` — your own rate-limit meters, the
   terminal twin of the web sidebar meters. `--provider claude` (the default) lists your
   Anthropic tokens as `TOKEN`/`STATUS`/`5H%`/`7D%`; `--provider codex` lists your linked
@@ -1882,6 +2040,23 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   repo's board and run history, so it prompts `[y/N]` unless you pass
   `--force`/`-f`. A repo the bot can still see reappears (disabled) on the next
   projects refresh; to keep it out, remove the bot's forge access first.
+  `uzi repo env list <id>` — the repo's run variables (PRD #4416), **read-only**:
+  NAME, KIND (`secret`|`plain`), STATE, VALUE, DESCRIPTION, UPDATED; `--json` dumps the
+  full list with counts and `vault_locked`. A secret's value is never shown
+  (`(secret)`), and a plain value the server withheld reads `(withheld)` (vault
+  locked, no vault configured, or the value cannot be opened). When the list reports
+  `vault_locked` (the vault is locked or its state could not be checked), the table
+  path prints a note to stderr suggesting `uzi vault unlock`, carrying the same
+  `--context`/`--url` flags; `--json` prints no note. Variables are written in the web UI only; the CLI has no write verb.
+  `uzi env list` — your user-level run variables (PRD #4416), the set every repo of
+  yours inherits (a repo variable of the same name wins for that repo's runs).
+  **Read-only**, same columns, `--json` and vault-locked note as `uzi repo env list`.
+- `uzi issue-tracker list` — your issue tracker connections (kind, base URL, account,
+  created, last verified). `uzi repo issue-tracker-states <repo>` — a linked repo's
+  State mapping (open, closed, each column's State) and its project's States with
+  whether each can close or open an issue; `<repo>` is a path or a repo id (a repo is
+  linked before its first enable, so it may not be in `uzi repo list`). Both take
+  `--json`. On a linked repo an issue shows as its key (`ABC-12`), not `#number`.
 - `uzi admin users|runs|workers|health|usage|rate-limits|cli-tokens|guardrail-impact` and
   `uzi admin agent-source get|status` —
   **read-only** factory-wide views. These require an admin-scoped (`uza_`) token; a
@@ -1941,6 +2116,18 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   exit 4; a name that is not a lowercase slug: exit 2, nothing sent. Creating and editing a list is web-only (cookie-only admin writes). Same
   `uza_`-token ceiling as every other `uzi admin` verb.
 
+- **Admin run debug** (read-only, flag-gated). With the server flag `UZI_ADMIN_RUN_DEBUG` on, a
+  live admin's `uza_` token can read another user's run through `uzi run inputs|fetches|recovery|held`
+  and `uzi admin runs --all [--user <uuid|email>] [--since <rfc3339>] [--status s[,s]]` (every
+  status, newest first, at most 500 rows; `--user`, `--since` and `--status` need `--all`, exit 2
+  otherwise; an email matching no user exits 4, several exit 1; an invalid status exits 2).
+  `uzi admin run-writers --repo <uuid> --branch <ref> [--mr <iid>]` is the flag-gated,
+  audited complete active-writer read; an incomplete answer exits 1. Each
+  read writes one audit log line. A `uzc_` token masks admin, so use `uza_`; a refusal prints a
+  hint naming the flag and token. `run get|logs|plan|lead-config` and `review show` are owner-or-admin
+  regardless of the flag. Steers and writes, archive download, `run export`, `run discard` and
+  `run held expire` stay owner-only. Detail: `uzi docs show cli`, "Admin run debug".
+
 ### PR and CI views
 
 Read a repo's forge PR/MR and CI state through the api's stored connection PAT — no
@@ -1970,6 +2157,8 @@ choices.
   cached pipeline is failed. The server re-validates that precondition, so a ref that
   is not failed (or has no cached pipeline) is refused with a 409 (exit 5) and a
   reason. Prints the created run id.
+  Before dispatch, check whether another session or uzi run owns the same repo/ref and
+  failing execution. Agree one fixer; the server cannot detect an unpublished local repair.
 
 ### Handoff — ephemeral branch-scoped task runs
 
@@ -2036,6 +2225,22 @@ choices.
 - `--json` prints the raw job document. All job text (title, label, failure, report,
   findings) is untrusted: the plain view strips control characters, and `requested_by_label`
   is shown as reported by the product.
+
+### Evals — compare two configurations on one issue
+
+- `uzi eval create --repo <repo-id> --issue <n> --candidate a=claude:<model> --candidate
+  b=codex:<model> --trials <n> --lead-reviewer claude:<model>` drafts an eval (two candidates, 1 to 3 trials each) and starts
+  nothing. It prints the draft with its revision and admission summary. `--effort`,
+  `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
+  `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
+  `--idempotency-key` makes a retried create return the same draft.
+- `uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading` starts the trials, one at a time, bound to that
+  draft revision. Trials never write to the forge.
+- `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
+  (per-trial outcome, failure reason, timing and cost, per-candidate pass counts, and pairwise reviewer preferences) and
+  `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
+  `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
+  `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.
 
 ### Onboarding & concepts — `uzi docs`
 

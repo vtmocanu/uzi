@@ -115,6 +115,26 @@ func (c *HTTPClient) RecoveryHolds(ctx context.Context) (apitypes.RecoveryCustod
 	return out.RecoveryCustodyHoldsDTO, nil
 }
 
+// RecoveryHoldsScoped fetches another user's holds (?user=) or one run's holds (?run=) under
+// admin run debug (issue #4198). Exactly one selector is sent, URL-escaped; both or neither is a
+// usage error before any request.
+func (c *HTTPClient) RecoveryHoldsScoped(ctx context.Context, userID, runID string) (apitypes.RecoveryCustodyHoldsDTO, error) {
+	var path string
+	switch {
+	case userID != "" && runID == "":
+		path = "/api/recovery/holds?user=" + url.QueryEscape(userID)
+	case runID != "" && userID == "":
+		path = "/api/recovery/holds?run=" + url.QueryEscape(runID)
+	default:
+		return apitypes.RecoveryCustodyHoldsDTO{}, Exitf(ExitUsage, "exactly one of a user id and a run id is required")
+	}
+	var out recoveryHoldsWire
+	if err := c.get(ctx, path, &out); err != nil {
+		return apitypes.RecoveryCustodyHoldsDTO{}, err
+	}
+	return out.RecoveryCustodyHoldsDTO, nil
+}
+
 // DiscardRecoveryHold discards ONE exact owner-owned open custody hold (PRD #1349 M5, D7/D9).
 // It ALWAYS sends ?confirm=discard — the server's only mutating form — so the human
 // confirmation (`uzi run discard`'s interactive prompt or --yes) is what precedes this call,
@@ -123,4 +143,27 @@ func (c *HTTPClient) RecoveryHolds(ctx context.Context) (apitypes.RecoveryCustod
 func (c *HTTPClient) DiscardRecoveryHold(ctx context.Context, runID, holdID string) error {
 	path := "/api/runs/" + url.PathEscape(runID) + "/recovery-holds/" + url.PathEscape(holdID) + "?confirm=discard"
 	return c.del(ctx, path)
+}
+
+// FreshResumePreview reads GET /api/runs/{id}/fresh-resume (issue #4628): the evidence a fresh
+// resume would seed from and a selection token, or the status that says why it cannot start. The
+// server answers 200 for every status; the status is the answer.
+func (c *HTTPClient) FreshResumePreview(ctx context.Context, runID string) (apitypes.FreshResumePreviewDTO, error) {
+	var out apitypes.FreshResumePreviewDTO
+	if err := c.get(ctx, "/api/runs/"+url.PathEscape(runID)+"/fresh-resume", &out); err != nil {
+		return apitypes.FreshResumePreviewDTO{}, err
+	}
+	return out, nil
+}
+
+// StartFreshResume posts POST /api/runs/{id}/fresh-resume (issue #4628). requestID is the caller's
+// one-per-confirm UUID: a retry of the same confirm must pass the same value. A 409 carries its
+// reason on the returned *ExitError (stale_selection, request_completed, fresh_resume_in_progress,
+// or a preview status).
+func (c *HTTPClient) StartFreshResume(ctx context.Context, runID string, req apitypes.FreshResumeStartRequest) (apitypes.FreshResumeStartDTO, error) {
+	var out apitypes.FreshResumeStartDTO
+	if err := c.postJSON(ctx, "/api/runs/"+url.PathEscape(runID)+"/fresh-resume", req, &out); err != nil {
+		return apitypes.FreshResumeStartDTO{}, err
+	}
+	return out, nil
 }

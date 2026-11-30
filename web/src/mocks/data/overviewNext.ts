@@ -1,12 +1,13 @@
 import type { Run, RunMessage, Worker } from "../../lib/api";
+import { builtinSizeSpec } from "./workerSizes";
 import { minsAgo, minsAhead } from "./time";
 import { mockRuns } from "./runs";
 import { mockWorkers } from "./workers";
 import { mockOtherUserRuns } from "./runHistories";
 
-// ?mock=overview-next (PRD #3878): extra runs for the /overview/next preview, seeded only
+// ?mock=overview-next (PRD #3878, #3877): extra runs for the default Overview, seeded only
 // under that scenario so every other mock test and scenario sees the unchanged fixture set.
-// Open /overview/next?mock=overview-next signed in as the demo admin.
+// Open /dashboard?mock=overview-next signed in as the demo admin.
 //
 //   - Other users' runs (owners below): one awaiting approval, one running, one in a usage-limit
 //     wait. The existing run-mira-embed and run-andrei-queued fixtures add a running and a
@@ -367,6 +368,7 @@ export function overviewNextOwnerWorkers(): Worker[] {
       name: "ephemeral-4b2d9e70",
       kind: "hosted",
       hosted_size: "l-highmem",
+      hosted_size_spec: builtinSizeSpec("l-highmem"),
       ephemeral: true,
       busy: true,
       active_runs: 1,
@@ -387,6 +389,7 @@ export function overviewNextOwnerWorkers(): Worker[] {
       name: "base.l-highmem-b54d",
       kind: "hosted",
       hosted_size: "l-highmem",
+      hosted_size_spec: builtinSizeSpec("l-highmem"),
       busy: true,
       active_runs: 1,
       max_concurrent_runs: 2,
@@ -410,6 +413,7 @@ export function overviewNextOwnerWorkers(): Worker[] {
       name: "ephemeral-9e17a0d3",
       kind: "hosted",
       hosted_size: "l-highmem",
+      hosted_size_spec: builtinSizeSpec("l-highmem"),
       ephemeral: true,
       max_concurrent_runs: 1,
       ephemeral_lease_expires_at: minsAhead(75),

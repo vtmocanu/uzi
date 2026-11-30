@@ -23,6 +23,7 @@ import {
   isDarkTheme,
   DEFAULT_LIGHT_THEME,
   DEFAULT_DARK_THEME,
+  DEFAULT_SIDEBAR_MOTION,
 } from "../lib/theme";
 
 // Compiled-in default for the single run-eligibility label (PRD #764). The SPA
@@ -52,12 +53,20 @@ function fallbackAppearance(
     light_theme: DEFAULT_LIGHT_THEME,
     dark_theme: dark,
     typeface: "system",
-    overrides: { mode: null, light_theme: null, dark_theme: overrideDark, typeface: null },
+    sidebar_motion: DEFAULT_SIDEBAR_MOTION,
+    overrides: {
+      mode: null,
+      light_theme: null,
+      dark_theme: overrideDark,
+      typeface: null,
+      sidebar_motion: null,
+    },
     defaults: {
       mode: "dark",
       light_theme: DEFAULT_LIGHT_THEME,
       dark_theme: defaultDark,
       typeface: "system",
+      sidebar_motion: DEFAULT_SIDEBAR_MOTION,
     },
   };
 }
@@ -160,7 +169,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // (PRD #1167): the server sends the resolved appearance, but a server that
   // predates the field is handled defensively by synthesising a minimal one from
   // the deprecated single-theme trio so the app still paints. applyAppearance
-  // stamps data-theme/data-font and arms the live system-mode listener.
+  // stamps data-theme/data-font/data-motion and arms the live system-mode listener.
   const applySession = useCallback((session: SessionResponse) => {
     currentUserID.current = session.user?.id ?? null;
     setUser(session.user);
@@ -180,6 +189,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       light: nextAppearance.light_theme,
       dark: nextAppearance.dark_theme,
       typeface: nextAppearance.typeface,
+      sidebarMotion: nextAppearance.sidebar_motion ?? DEFAULT_SIDEBAR_MOTION,
     });
     // Absent field (older server) reads as unlocked, so no spurious banner.
     setVaultMetadataPending(false);
@@ -263,7 +273,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // mid-session) clears the user here; a rendered ProtectedRoute then redirects
   // to /login (replace). We only clear state, never navigate imperatively. The
   // session probe's own 401 does not come through here (api.me opts out); refresh
-  // handles it behind the generation check.
+  // handles it behind the generation check. The forge-token banner's background read
+  // (api.listConnectionsBackground) opts out as well, so its 401 cannot sign out a
+  // possibly different, newer session; every other request still catches a real expiry.
   useEffect(() => {
     setUnauthorizedHandler(() => {
       // Another request's 401: the session is gone. Invalidate any pending probe

@@ -72,7 +72,7 @@ describe("teardownDocker removes an attributed container's anonymous volumes (#2
       Mounts: [
         { Type: "bind", Source: "/clone/x", Destination: "/work" },
         d.vol("anon-a", "/cache"),
-        d.vol("pgdata", "/var/lib/postgresql/data"),
+        d.vol("pgdata", "/var/lib/postgresql"),
       ],
     });
     d.containers.set("B", {

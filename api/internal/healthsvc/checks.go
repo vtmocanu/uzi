@@ -32,6 +32,10 @@ import (
 // an admin surface.
 const maxEvidenceBytes = 96
 
+// maxRefusedNamesShown caps the worker names in the "Refused workers" evidence row; the
+// rest are counted as "and K more" (each name is already bounded by maxEvidenceBytes).
+const maxRefusedNamesShown = 5
+
 // checkMeta is the fixed per-id metadata: the scope, group, human title, and docs slug
 // (empty ⇒ no doc link in M1). The registry order in Evaluate is the stable order; this
 // map only supplies the constant fields so each check builder sets just severity + text.
@@ -41,29 +45,34 @@ var checkMeta = map[string]struct {
 	title string
 	doc   string
 }{
-	"fleet.roll":             {"instance", groupWorkers, "Worker image roll", "worker-upgrades"},
-	"fleet.capacity":         {"owner", groupWorkers, "Worker capacity", "hosted-workers"},
-	"fleet.disk":             {"owner", groupWorkers, "Worker disk", "hosted-workers"},
-	"fleet.rundisk":          {"owner", groupWorkers, "Run disk size", "hosted-workers"},
-	"fleet.quarantine":       {"owner", groupWorkers, "Worker residue quarantine", "hosted-workers"},
-	"fleet.memory_authority": {"owner", groupWorkers, "Worker memory authority", "hosted-workers"},
-	"queue.waiting":          {"owner", groupQueue, "Runs waiting for a worker", ""},
-	"queue.undispatched":     {"owner", groupQueue, "Undispatched task runs", ""},
-	"controller.report":      {"instance", groupControl, "Controller reporting", "hosted-workers"},
-	"db":                     {"instance", groupControl, "Database", ""},
-	"db.size":                {"instance", groupControl, "Database size", "admin-health"},
-	"loops":                  {"instance", groupControl, "Background loops", ""},
-	"forge.sync":             {"owner", groupIntegrations, "Forge issue sync", ""},
-	"forge.ciwatch":          {"owner", groupIntegrations, "CI watch capacity", ""},
-	"slack.socket":           {"owner", groupIntegrations, "Slack socket", ""},
-	"schedules.paused":       {"owner", groupHousekeeping, "Paused schedules", ""},
-	"maintenance.active":     {"instance", groupHousekeeping, "Maintenance mode", "instance-maintenance"},
-	"board.drift":            {"owner", groupHousekeeping, "Board drift", ""},
-	"custody.holds":          {"owner", groupHousekeeping, "Recovery custody holds", ""},
-	"recovery.storage":       {"owner", groupHousekeeping, "Recovery storage", ""},
-	"release.check":          {"owner", groupHousekeeping, "Upstream release", ""},
-	"agentsource.update":     {"instance", groupHousekeeping, "Agent source update", "agent-source"},
-	"pricing.codex":          {"instance", groupHousekeeping, "Codex price coverage", "admin-health"},
+	"fleet.roll":                   {"instance", groupWorkers, "Worker image roll", "worker-upgrades"},
+	"fleet.capacity":               {"owner", groupWorkers, "Worker capacity", "hosted-workers"},
+	"fleet.disk":                   {"owner", groupWorkers, "Worker disk", "hosted-workers"},
+	"fleet.rundisk":                {"owner", groupWorkers, "Run disk size", "hosted-workers"},
+	"fleet.quarantine":             {"owner", groupWorkers, "Worker residue quarantine", "hosted-workers"},
+	"fleet.memory_authority":       {"owner", groupWorkers, "Worker memory authority", "hosted-workers"},
+	"fleet.hibernation_wake":       {"instance", groupWorkers, "Hibernation wakes", "hosted-workers"},
+	"fleet.hibernation_cleanup":    {"instance", groupWorkers, "Hibernation cache cleanup", "hosted-workers"},
+	"fleet.hibernation":            {"instance", groupWorkers, "Automatic hibernation", "hosted-workers"},
+	"fleet.hibernation_retirement": {"instance", groupWorkers, "Hibernation volume retirement (dry run)", "hosted-workers"},
+	"queue.waiting":                {"owner", groupQueue, "Runs waiting for a worker", ""},
+	"queue.undispatched":           {"owner", groupQueue, "Undispatched task runs", ""},
+	"controller.report":            {"instance", groupControl, "Controller reporting", "hosted-workers"},
+	"db":                           {"instance", groupControl, "Database", ""},
+	"db.size":                      {"instance", groupControl, "Database size", "admin-health"},
+	"loops":                        {"instance", groupControl, "Background loops", ""},
+	"forge.sync":                   {"owner", groupIntegrations, "Forge issue sync", ""},
+	"issue_tracker.sync":           {"owner", groupIntegrations, "Issue tracker sync", ""},
+	"forge.ciwatch":                {"owner", groupIntegrations, "CI watch capacity", ""},
+	"slack.socket":                 {"owner", groupIntegrations, "Slack socket", ""},
+	"schedules.paused":             {"owner", groupHousekeeping, "Paused schedules", ""},
+	"maintenance.active":           {"instance", groupHousekeeping, "Maintenance mode", "instance-maintenance"},
+	"board.drift":                  {"owner", groupHousekeeping, "Board drift", ""},
+	"custody.holds":                {"owner", groupHousekeeping, "Recovery custody holds", ""},
+	"recovery.storage":             {"owner", groupHousekeeping, "Recovery storage", ""},
+	"release.check":                {"owner", groupHousekeeping, "Upstream release", ""},
+	"agentsource.update":           {"instance", groupHousekeeping, "Agent source update", "agent-source"},
+	"pricing.codex":                {"instance", groupHousekeeping, "Codex price coverage", "admin-health"},
 }
 
 // base returns a check DTO pre-filled with the id's fixed metadata and a non-nil (empty)
@@ -145,6 +154,39 @@ func (s *Service) hostedConfigured(workers []store.ListAllWorkersRow) bool {
 	return false
 }
 
+// rollSignalOfRow rebuilds the persisted roll signal of a fleet row.
+func rollSignalOfRow(w store.ListAllWorkersRow) *workersvc.RollSignal {
+	sig := &workersvc.RollSignal{
+		BlockingKind: w.RollBlockingKind.String, Phase: w.RollPhase.String,
+		PodPhase: w.RollPodPhase.String, BlockingReason: w.RollBlockingReason.String,
+		BlockingContainer: w.RollBlockingContainer.String,
+	}
+	if w.RollRestartCount.Valid {
+		sig.RestartCount = w.RollRestartCount.Int32
+	}
+	if w.RollLastExitCode.Valid {
+		code := w.RollLastExitCode.Int32
+		sig.LastExitCode = &code
+	}
+	return sig
+}
+
+// freshRefusalKind is size_refused or pvc_rejected when the worker's roll signal is fresh,
+// stuck and stored as one of those controller refusals (PRD #4213), else "". It is how a
+// pod-less worker, which has no pod to be stuck, is still reported: the controller refused to
+// create one.
+func freshRefusalKind(now time.Time, w store.ListAllWorkersRow) string {
+	if !w.RollPhase.Valid || w.RollPhase.String != workersvc.PhaseStuck ||
+		!w.RollObservedAt.Valid || now.Sub(w.RollObservedAt.Time) > rollSignalTTL {
+		return ""
+	}
+	switch kind := workersvc.StoredBlockingKind(rollSignalOfRow(w)); kind {
+	case workersvc.BlockingKindSizeRefused, workersvc.BlockingKindPVCRejected:
+		return kind
+	}
+	return ""
+}
+
 // checkFleetRoll counts every fresh hosted stuck signal, including capacity blocks
 // and first-provision failures, independent of history or the upgrading ceiling.
 // warn when some hosted workers are stuck, danger when every one is.
@@ -161,24 +203,39 @@ func (s *Service) checkFleetRoll(now time.Time, workers []store.ListAllWorkersRo
 	c := s.base("fleet.roll")
 
 	hosted := make([]store.ListAllWorkersRow, 0, len(workers))
+	excluded := 0
 	for _, w := range workers {
-		if w.Worker.Kind == "hosted" {
-			hosted = append(hosted, w)
+		if w.Worker.Kind != "hosted" {
+			continue
 		}
+		// A preparing, hibernated or waking worker is outside the roll: it is neither rolling
+		// nor stuck (PRD #4205). A wake that fails is reported by fleet.hibernation_wake.
+		// A controller refusal (size above its ceiling, PVC rejected) is the exception: the
+		// pod-less state is what the refusal produced or left in place, so it is reported.
+		if workersvc.IsPodless(w.Worker.HibernationState) && freshRefusalKind(now, w) == "" {
+			excluded++
+			continue
+		}
+		hosted = append(hosted, w)
+	}
+	excludedNote := ""
+	if excluded > 0 {
+		excludedNote = fmt.Sprintf(" %d hibernated (excluded).", excluded)
 	}
 
-	// "Hosted workers are configured" — HostedWorkerVersion non-empty OR any hosted worker.
-	configured := s.cfg.HostedWorkerVersion != "" || len(hosted) > 0
-	if !configured {
+	if !s.hostedConfigured(workers) {
 		c.Severity = sevNA
 		c.Summary = "No hosted workers are configured on this deployment."
 		return c
 	}
 	if len(hosted) == 0 {
-		// Configured (a pinned tag) but no hosted worker rows: nothing is rolling, nothing
-		// is stuck, and we are not blind about any worker.
+		// Configured but nothing to roll: either no hosted rows (a pinned tag only) or
+		// every hosted worker is hibernated. Nothing is stuck and we are not blind.
 		c.Severity = sevOK
 		c.Summary = "No hosted workers are present."
+		if excluded > 0 {
+			c.Summary = fmt.Sprintf("No hosted workers are running; %d hibernated (excluded).", excluded)
+		}
 		return c
 	}
 
@@ -186,6 +243,9 @@ func (s *Service) checkFleetRoll(now time.Time, workers []store.ListAllWorkersRo
 		failed          int
 		capacityBlocked int
 		provisionFailed int
+		sizeRefused     int
+		pvcRejected     int
+		refusedNames    []string
 		anyFreshSignal  bool
 		stuckSince      time.Time
 		haveStuckSince  bool
@@ -203,21 +263,19 @@ func (s *Service) checkFleetRoll(now time.Time, workers []store.ListAllWorkersRo
 		}
 		if signalFresh && w.RollPhase.String == workersvc.PhaseStuck {
 			failed++
-			sig := &workersvc.RollSignal{
-				BlockingKind: w.RollBlockingKind.String, Phase: w.RollPhase.String,
-				PodPhase: w.RollPodPhase.String, BlockingReason: w.RollBlockingReason.String,
-				BlockingContainer: w.RollBlockingContainer.String,
-			}
-			if w.RollRestartCount.Valid {
-				sig.RestartCount = w.RollRestartCount.Int32
-			}
-			if w.RollLastExitCode.Valid {
-				code := w.RollLastExitCode.Int32
-				sig.LastExitCode = &code
+			sig := rollSignalOfRow(w)
+			refusal := freshRefusalKind(now, w)
+			switch refusal {
+			case workersvc.BlockingKindSizeRefused:
+				sizeRefused++
+				refusedNames = append(refusedNames, safe(w.Worker.Name))
+			case workersvc.BlockingKindPVCRejected:
+				pvcRejected++
+				refusedNames = append(refusedNames, safe(w.Worker.Name))
 			}
 			if workersvc.EffectiveBlockingKind(sig) == workersvc.BlockingKindSchedulerCapacity {
 				capacityBlocked++
-			} else if workersvc.NeverRegistered(w.Worker.Status, w.Worker.LastHeartbeatAt.Valid,
+			} else if refusal == "" && workersvc.NeverRegistered(w.Worker.Status, w.Worker.LastHeartbeatAt.Valid,
 				w.Worker.Version.Valid, w.Worker.SnapshotRegisterNonce.Valid,
 				w.Worker.RegisteredPodUid.Valid, w.Worker.RollHeartbeatAt.Valid) {
 				provisionFailed++
@@ -259,24 +317,47 @@ func (s *Service) checkFleetRoll(now time.Time, workers []store.ListAllWorkersRo
 	if provisionFailed > 0 {
 		failureCounts += fmt.Sprintf("; %d first-provision failures", provisionFailed)
 	}
+	if sizeRefused > 0 {
+		failureCounts += fmt.Sprintf("; %d %s refused: size above ceiling", sizeRefused, workerNoun(sizeRefused))
+	}
+	if pvcRejected > 0 {
+		failureCounts += fmt.Sprintf("; %d %s refused: PVC rejected", pvcRejected, workerNoun(pvcRejected))
+	}
 	addFailures := func(paced bool) {
 		if failed == 0 {
 			return
 		}
 		if paced {
 			c.Summary += " " + failureCounts + ": " + strings.Join(causeCounts, "; ") + "."
-		} else if capacityBlocked > 0 || provisionFailed > 0 {
+		} else if capacityBlocked > 0 || provisionFailed > 0 || sizeRefused > 0 || pvcRejected > 0 {
 			c.Summary += ". " + failureCounts + "."
 		}
 		c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Failure causes", Value: safe(strings.Join(causeCounts, "; "))})
 		if paced {
 			c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Stuck workers", Value: fmt.Sprintf("%d of %d", failed, len(hosted))})
 		}
+		if len(refusedNames) > 0 {
+			shown, more := refusedNames, 0
+			if len(shown) > maxRefusedNamesShown {
+				shown, more = shown[:maxRefusedNamesShown], len(shown)-maxRefusedNamesShown
+			}
+			value := strings.Join(shown, ", ")
+			if more > 0 {
+				value += fmt.Sprintf(" and %d more", more)
+			}
+			c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Refused workers", Value: value})
+		}
 		actions := []string{}
+		if sizeRefused > 0 {
+			actions = append(actions, "Lower the worker size on Admin > Workers or raise the chart ceiling it names.")
+		}
+		if pvcRejected > 0 {
+			actions = append(actions, "The cluster rejected a worker volume claim: check the namespace LimitRange maxPVCStorage, ResourceQuota and StorageClass.")
+		}
 		if capacityBlocked > 0 {
 			actions = append(actions, "Wait for available capacity, choose a smaller worker, or ask an operator to add capacity.")
 		}
-		if failed > capacityBlocked {
+		if failed > capacityBlocked+sizeRefused+pvcRejected {
 			actions = append(actions, "Inspect the blocking diagnostics for failed workers; resolve storage or runtime faults, or publish the image or a chart naming a published tag for image failures.")
 		}
 		c.Action = strPtr(strings.Join(actions, " "))
@@ -383,9 +464,9 @@ func (s *Service) checkFleetRoll(now time.Time, workers []store.ListAllWorkersRo
 
 	if failed == 0 {
 		c.Severity = sevOK
-		c.Summary = fmt.Sprintf("All %d hosted workers are rolling cleanly.", len(hosted))
+		c.Summary = fmt.Sprintf("All %d hosted workers are rolling cleanly.", len(hosted)) + excludedNote
 		if pacing != nil {
-			c.Summary = fmt.Sprintf("Worker roll %s to %s; waiting for replacement evidence.", pacing.State, safe(pacing.TargetImage))
+			c.Summary = fmt.Sprintf("Worker roll %s to %s; waiting for replacement evidence.", pacing.State, safe(pacing.TargetImage)) + excludedNote
 		}
 		return c
 	}
@@ -407,6 +488,9 @@ func (s *Service) checkFleetRoll(now time.Time, workers []store.ListAllWorkersRo
 		{Label: "Stuck workers", Value: fmt.Sprintf("%d of %d", failed, len(hosted))},
 	}
 	addFailures(false)
+	if excluded > 0 {
+		c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Hibernated (excluded)", Value: fmt.Sprintf("%d", excluded)})
+	}
 	if failed == len(hosted) {
 		c.Severity = sevDanger
 	} else {
@@ -430,6 +514,7 @@ func (s *Service) checkFleetCapacityWithWorkers(ctx context.Context, now time.Ti
 	}
 	rows, err := s.cfg.Store.ListOwnersWaitingNoCapacity(ctx, store.ListOwnersWaitingNoCapacityParams{
 		HeartbeatCutoff: pgconv.Time(now.Add(-s.heartbeatStale())), RollReason: workersvc.ReasonWorkersUpgrading,
+		WakeTimeout: pgtype.Interval{Microseconds: workersvc.WorkerWakeTimeout.Microseconds(), Valid: true},
 	})
 	if err != nil {
 		return degradeUnknown(c, "fleet.capacity", err)
@@ -681,6 +766,251 @@ func (s *Service) checkFleetMemoryAuthority(now time.Time, workers []store.ListA
 	return c
 }
 
+// checkFleetHibernationWake (PRD #4205 M6) warns when a hosted worker's wake failed (wake_error is
+// set) or has been waking longer than workersvc.WorkerWakeTimeout since wake_requested_at. It reads
+// the worker list Evaluate already holds, so it adds no query. `na` when no hosted workers are
+// configured. The summary is fixed text; evidence is the full count plus at most
+// maxQuarantineEvidence sanitized worker names.
+func (s *Service) checkFleetHibernationWake(now time.Time, workers []store.ListAllWorkersRow) apitypes.HealthCheckDTO {
+	c := s.base("fleet.hibernation_wake")
+	if !s.hostedConfigured(workers) {
+		c.Severity = sevNA
+		c.Summary = "No hosted workers are configured on this deployment."
+		return c
+	}
+	var names []string
+	var oldest time.Time
+	for _, row := range workers {
+		w := row.Worker
+		if w.Kind != "hosted" {
+			continue
+		}
+		failed := w.WakeError.Valid && w.WakeError.String != ""
+		slow := w.HibernationState == "waking" && w.WakeRequestedAt.Valid &&
+			now.Sub(w.WakeRequestedAt.Time) > workersvc.WorkerWakeTimeout
+		if !failed && !slow {
+			continue
+		}
+		names = append(names, orDash(safe(w.Name)))
+		if w.WakeRequestedAt.Valid && (oldest.IsZero() || w.WakeRequestedAt.Time.Before(oldest)) {
+			oldest = w.WakeRequestedAt.Time
+		}
+	}
+	if len(names) == 0 {
+		c.Severity = sevOK
+		c.Summary = "No hosted worker has a failed or overdue wake."
+		return c
+	}
+	c.Severity = sevWarn
+	c.Summary = "Some hosted workers failed to wake from hibernation or are overdue."
+	c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Workers", Value: fmt.Sprintf("%d", len(names))})
+	for i, n := range names {
+		if i == maxQuarantineEvidence {
+			break
+		}
+		c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Worker", Value: n})
+	}
+	c.Action = strPtr("Runs queued for a hibernated worker are not starting. Check the worker's pod and the controller logs; `uzi admin workers --json` shows wake_error.")
+	if !oldest.IsZero() {
+		c.Since = sincePtr(oldest)
+	}
+	return c
+}
+
+// checkFleetHibernationCleanup (PRD #4206) is danger when a hosted worker's hibernation cache
+// prune settlement is unknown (cleanup_phase "unknown"): the claim fence stays until that
+// attempt's own evidence settles it, and there is no acknowledge route. It reads the worker
+// list Evaluate already holds. `na` when no hosted workers are configured. The summary is fixed
+// text; evidence is the count plus at most maxQuarantineEvidence sanitized worker names. Since
+// is the oldest cleanup_unknown_at.
+func (s *Service) checkFleetHibernationCleanup(workers []store.ListAllWorkersRow) apitypes.HealthCheckDTO {
+	c := s.base("fleet.hibernation_cleanup")
+	if !s.hostedConfigured(workers) {
+		c.Severity = sevNA
+		c.Summary = "No hosted workers are configured on this deployment."
+		return c
+	}
+	var names []string
+	var oldest time.Time
+	for _, row := range workers {
+		w := row.Worker
+		if w.CleanupPhase != workersvc.CleanupPhaseUnknown {
+			continue
+		}
+		names = append(names, orDash(safe(w.Name)))
+		if w.CleanupUnknownAt.Valid && (oldest.IsZero() || w.CleanupUnknownAt.Time.Before(oldest)) {
+			oldest = w.CleanupUnknownAt.Time
+		}
+	}
+	if len(names) == 0 {
+		c.Severity = sevOK
+		c.Summary = "No hosted worker has an unsettled hibernation cache cleanup."
+		return c
+	}
+	c.Severity = sevDanger
+	c.Summary = "Some hosted workers have a hibernation cache cleanup whose outcome is unknown; their claim fence stays in place."
+	c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Workers", Value: fmt.Sprintf("%d", len(names))})
+	for i, n := range names {
+		if i == maxQuarantineEvidence {
+			break
+		}
+		c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Worker", Value: n})
+	}
+	c.Action = strPtr("The claim fence stays until the worker's prune settlement is confirmed by its own evidence: a late result from the same worker process, or the controller observing that attempt's pod terminated. There is no acknowledge route. Deleting the stuck pod only helps if the controller observes it terminated before it disappears.")
+	if !oldest.IsZero() {
+		c.Since = sincePtr(oldest)
+	}
+	return c
+}
+
+// retirementConditionalSentence is the fixed evidence value of a worker whose volumes M1 cannot
+// show to be blocked. It is deliberately not "would retire": the two facts it names are not
+// evidence M1 has. It is a constant, so it is not run through safe and its length is not bounded
+// by maxEvidenceBytes.
+const retirementConditionalSentence = "would retire only after M2 verifies: actual PV reclaim policy; no intervening pod between observations (sampled only in M1)"
+
+// checkFleetHibernationRetirement (PRD #4208 M1) is the dry run of volume retirement: it lists
+// hibernated workers whose volumes would be kept, and says which source keeps them. Nothing is
+// deleted. `na` when no worker is hibernated or waking (or no evaluator is wired), `warn` when an
+// evaluated worker past the retirement period is blocked or more workers exist than one
+// evaluation covers, else `ok`. An evaluator error degrades to `unknown`. Evidence is at most
+// maxQuarantineEvidence rows, blocked workers first; every worker-written fragment goes through safe.
+func (s *Service) checkFleetHibernationRetirement(ctx context.Context) apitypes.HealthCheckDTO {
+	c := s.base("fleet.hibernation_retirement")
+	const dryRun = "Dry run: no volumes are deleted."
+	if s.cfg.HibernationRetirement == nil {
+		c.Severity = sevNA
+		c.Summary = dryRun + " No hibernated worker is waiting for volume retirement."
+		return c
+	}
+	rep, err := s.cfg.HibernationRetirement(ctx)
+	// A service built without a transaction beginner cannot hibernate a worker at all, so there is
+	// nothing to retire: not applicable, not an unreadable signal.
+	if errors.Is(err, workersvc.ErrHibernationUnavailable) {
+		rep, err = workersvc.RetirementReport{}, nil
+	}
+	if err != nil {
+		return degradeUnknown(c, "fleet.hibernation_retirement", err)
+	}
+	if rep.Total == 0 {
+		c.Severity = sevNA
+		c.Summary = dryRun + " No hibernated worker is waiting for volume retirement."
+		return c
+	}
+	blocked, conditional := 0, 0
+	for _, v := range rep.Verdicts {
+		switch v.Outcome {
+		case workersvc.RetirementBlocked:
+			blocked++
+		case workersvc.RetirementConditionalRetire:
+			conditional++
+		}
+	}
+	capped := rep.Total > int64(workersvc.RetirementEvaluationLimit)
+	c.Severity = sevOK
+	if blocked > 0 || capped {
+		c.Severity = sevWarn
+	}
+	c.Summary = fmt.Sprintf("%s %d of %d evaluated worker(s) are blocked past the retirement period; %d would retire only after M2 verifies the PV reclaim policy and pod exclusion.",
+		dryRun, blocked, rep.Evaluated, conditional)
+	if capped {
+		c.Summary += fmt.Sprintf(" This check evaluated %d of %d (oldest first).", rep.Evaluated, rep.Total)
+	}
+	ordered := slices.Clone(rep.Verdicts)
+	slices.SortStableFunc(ordered, func(a, b workersvc.RetirementVerdict) int {
+		return retirementRank(a) - retirementRank(b)
+	})
+	for i, v := range ordered {
+		if i == maxQuarantineEvidence {
+			break
+		}
+		c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: safe(shortWorkerID(v.WorkerID)), Value: retirementEvidenceValue(v)})
+	}
+	if c.Severity == sevWarn {
+		c.Action = strPtr("Nothing is deleted in this release. A blocked worker keeps its volumes until the named source is resolved (for example a failed run's tracking ref with no capture, or Docker state on the data volume); `uzi admin workers --json` shows the worker.")
+	}
+	return c
+}
+
+func retirementRank(v workersvc.RetirementVerdict) int {
+	if v.Outcome == workersvc.RetirementBlocked {
+		return 0
+	}
+	return 1
+}
+
+func shortWorkerID(id uuid.UUID) string { return id.String()[:8] }
+
+// retirementEvidenceValue renders one verdict. Worker-written fragments (blocker codes and sources)
+// are re-bounded through safe.
+func retirementEvidenceValue(v workersvc.RetirementVerdict) string {
+	blocker := ""
+	if b, ok := v.FirstBlocker(); ok {
+		blocker = fmt.Sprintf("blocked by %s (%s)", safe(b.Code), safe(b.Source))
+	}
+	switch v.Outcome {
+	case workersvc.RetirementConditionalRetire:
+		return retirementConditionalSentence + classPolicyText(v)
+	case workersvc.RetirementBlocked:
+		return blocker + unverifiedClassPolicyText(v)
+	case workersvc.RetirementCancelled:
+		return "cancelled: wake requested"
+	case workersvc.RetirementNotYetEligible:
+		out := "not yet eligible: " + retirementRemaining(v.Remaining) + " left"
+		if blocker != "" {
+			out += "; " + blocker
+		}
+		return out + unverifiedClassPolicyText(v)
+	}
+	return safe(v.Outcome)
+}
+
+// classPolicyText is the class reclaim policy proxy: one policy when every claim agrees, else
+// role=policy pairs. Retain and unknown are flagged.
+func classPolicyText(v workersvc.RetirementVerdict) string {
+	if len(v.ClassPolicies) == 0 {
+		return ""
+	}
+	same := true
+	for _, p := range v.ClassPolicies {
+		same = same && p.Policy == v.ClassPolicies[0].Policy
+	}
+	var text string
+	if same {
+		text = safe(v.ClassPolicies[0].Policy)
+	} else {
+		parts := make([]string, 0, len(v.ClassPolicies))
+		for _, p := range v.ClassPolicies {
+			parts = append(parts, safe(p.Role)+"="+safe(p.Policy))
+		}
+		text = strings.Join(parts, ", ")
+	}
+	if v.Retain || v.Unknown {
+		text += " (flagged)"
+	}
+	return "; class policy " + text
+}
+
+// unverifiedClassPolicyText is the class policy proxy for a row that is not conditional_retire,
+// worded so the reader does not take the class policy for the actual PV's reclaim policy.
+func unverifiedClassPolicyText(v workersvc.RetirementVerdict) string {
+	if text := classPolicyText(v); text != "" {
+		return text + ", actual PV unverified"
+	}
+	return ""
+}
+
+func retirementRemaining(d time.Duration) string {
+	if d >= 24*time.Hour {
+		days := int(d / (24 * time.Hour))
+		if h := int((d % (24 * time.Hour)) / time.Hour); h > 0 {
+			return fmt.Sprintf("%dd%dh", days, h)
+		}
+		return fmt.Sprintf("%dd", days)
+	}
+	return humanDur(d)
+}
+
 // checkFleetRunDisk (PRD #1809 M6, D8) warns before one run fills a worker's data volume: any
 // worker with a fresh heartbeat whose largest reported run HOME is at least runDiskWarnFraction of
 // its data volume's total bytes, or whose data volume has less than runDiskInodeFreeWarn of its
@@ -845,9 +1175,10 @@ func (s *Service) checkQueueUndispatched(ctx context.Context, now time.Time) api
 // control group
 // -------------------------------------------------------------------------
 
-// checkDB warns on a slow ping or a saturated pool and is danger on a failed ping or a
-// migration-version mismatch. It reads the injected probe (the live pool in production, a
-// fake in unit tests). A nil probe (no pool wired) is `unknown`.
+// checkDB warns on a slow ping or on requests that waited for a pooled connection (windowed
+// empty-acquire wait time, see poolWaitVerdict; occupancy alone never warns) and is danger on
+// a failed ping or a migration-version mismatch. It reads the injected probe (the live pool
+// in production, a fake in unit tests). A nil probe (no pool wired) is `unknown`.
 func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthCheckDTO {
 	c := s.base("db")
 	// Evaluated before the nil-probe return so a recorded 53100 is never hidden behind
@@ -866,6 +1197,7 @@ func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthChe
 		return c
 	}
 	st := s.probeDB(ctx)
+	pw := s.poolWaitVerdict(now, st)
 	switch {
 	case st.pingErr != nil:
 		c.Severity = sevDanger
@@ -887,25 +1219,82 @@ func (s *Service) checkDB(ctx context.Context, now time.Time) apitypes.HealthChe
 		c.Action = strPtr("Run the pending migrations, or roll back to the release whose embedded head matches.")
 		return c
 	}
-	poolRatio := 0.0
-	if st.maxConns > 0 {
-		poolRatio = float64(st.acquiredConns) / float64(st.maxConns)
-	}
 	if st.pingDur > dbPingWarn {
 		c.Severity = sevWarn
 		c.Summary = fmt.Sprintf("Database ping is slow (%dms).", st.pingDur.Milliseconds())
 		c.Action = strPtr("The database is slow to respond; check its load and the network path.")
 		return c
 	}
-	if poolRatio >= dbPoolWarnRatio {
+	c.Evidence = []apitypes.HealthEvidenceDTO{{Label: "In use", Value: fmt.Sprintf("%d of %d", st.acquiredConns, st.maxConns)}}
+	if pw.hasWindow {
+		c.Evidence = append(c.Evidence,
+			apitypes.HealthEvidenceDTO{Label: "Waits", Value: fmt.Sprintf("%d", pw.waits)},
+			apitypes.HealthEvidenceDTO{Label: "Wait time", Value: fmt.Sprintf("%dms", pw.waitTime.Milliseconds())},
+			apitypes.HealthEvidenceDTO{Label: "Cancelled acquires", Value: fmt.Sprintf("%d", pw.cancels)},
+			apitypes.HealthEvidenceDTO{Label: "Interval", Value: fmt.Sprintf("%ds", int64(pw.elapsed.Seconds()))},
+		)
+	} else {
+		c.Evidence = append(c.Evidence, apitypes.HealthEvidenceDTO{Label: "Wait window", Value: "collecting (first window not complete)"})
+	}
+	if pw.warn {
 		c.Severity = sevWarn
-		c.Summary = fmt.Sprintf("Connection pool is near capacity (%d of %d in use).", st.acquiredConns, st.maxConns)
-		c.Action = strPtr("Connection demand is high; consider raising the pool size or reducing load.")
+		c.Summary = fmt.Sprintf("Requests waited for a database connection (%d waits, %dms total over the last %ds).",
+			pw.waits, pw.waitTime.Milliseconds(), int64(pw.elapsed.Seconds()))
+		c.Action = strPtr("Requests queued for a pooled database connection (waits include opening new connections). Raise DB_MAX_CONNS, budgeting replicas × DB_MAX_CONNS against Postgres max_connections, or reduce load.")
 		return c
 	}
 	c.Severity = sevOK
 	c.Summary = fmt.Sprintf("Database reachable (%dms); schema at head.", st.pingDur.Milliseconds())
 	return c
+}
+
+// poolWait is the db check's connection-acquire wait verdict for one completed window.
+type poolWait struct {
+	hasWindow bool
+	waits     int64
+	cancels   int64
+	waitTime  time.Duration
+	elapsed   time.Duration
+	warn      bool
+}
+
+// poolWaitVerdict turns the pool's cumulative empty-acquire counters into a windowed
+// verdict. The first call records a baseline and reports no window. Calls inside
+// dbPoolWaitWindow of the baseline return the cached verdict without consuming any delta.
+// Once the window has elapsed it computes the deltas against the baseline over the actual
+// elapsed interval, caches the verdict and resets the baseline. It is lazy (no timer) and
+// uses the caller's now. Cancelled acquires are reported but never warn on their own.
+func (s *Service) poolWaitVerdict(now time.Time, st dbStat) poolWait {
+	s.poolWaitMu.Lock()
+	defer s.poolWaitMu.Unlock()
+	reset := func() {
+		s.poolWaitBaselineAt = now
+		s.poolWaitBaseCount = st.emptyAcquireCount
+		s.poolWaitBaseWait = st.emptyAcquireWait
+		s.poolWaitBaseCancels = st.canceledAcquireCount
+	}
+	if !s.poolWaitInitialized {
+		s.poolWaitInitialized = true
+		reset()
+		s.poolWaitCached = poolWait{}
+		return s.poolWaitCached
+	}
+	elapsed := now.Sub(s.poolWaitBaselineAt)
+	if elapsed < dbPoolWaitWindow {
+		return s.poolWaitCached
+	}
+	pw := poolWait{
+		hasWindow: true,
+		waits:     max(st.emptyAcquireCount-s.poolWaitBaseCount, 0),
+		cancels:   max(st.canceledAcquireCount-s.poolWaitBaseCancels, 0),
+		waitTime:  max(st.emptyAcquireWait-s.poolWaitBaseWait, 0),
+		elapsed:   elapsed,
+	}
+	wd := int64(pw.waitTime)
+	pw.warn = wd > math.MaxInt64/dbPoolWaitRatio || wd*dbPoolWaitRatio >= int64(elapsed)
+	s.poolWaitCached = pw
+	reset()
+	return pw
 }
 
 // livePoolProbe is the production db probe: a real ping (timed with wall-clock time, not
@@ -918,6 +1307,11 @@ func (s *Service) livePoolProbe(ctx context.Context) dbStat {
 	stat := s.cfg.Pool.Stat()
 	st.acquiredConns = stat.AcquiredConns()
 	st.maxConns = stat.MaxConns()
+	// The counters are cumulative, so this probe's own acquires (the ping above, the schema
+	// read below) count in a window like any other request.
+	st.emptyAcquireCount = stat.EmptyAcquireCount()
+	st.emptyAcquireWait = stat.EmptyAcquireWaitTime()
+	st.canceledAcquireCount = stat.CanceledAcquireCount()
 	st.schemaApplied, st.schemaHead, st.schemaAtHead, st.schemaErr = store.SchemaVersionStatus(ctx, s.cfg.Pool)
 	return st
 }
@@ -1261,34 +1655,93 @@ func (s *Service) checkMaintenanceActive(ctx context.Context) apitypes.HealthChe
 	return c
 }
 
-// checkBoardDrift warns when at least one column move was given up (pending past the give-up
-// boundary) within the last boardDriftWindow, on a run that HAS an issue (D12: issue_iid IS
-// NOT NULL, filtered in Go so the issue-less false positives of #1482 never count).
+// checkBoardDrift warns when an issue column move has been pending longer than
+// boardDriftAfter. It reads two bands with the same now: moves still retrying (pending
+// between boardDriftAfter and boardRetryWindow) and moves given up (between boardRetryWindow
+// and boardDriftWindow). Only runs that HAVE an issue count (D12: issue_iid IS NOT NULL,
+// filtered in Go so the issue-less false positives of #1482 never count). Each band is a
+// bounded sample (boardDriftSampleCap raw rows), so a capped band reports "at least". One
+// band failing degrades only that band; the check is unknown when nothing actionable was read.
 func (s *Service) checkBoardDrift(ctx context.Context, now time.Time) apitypes.HealthCheckDTO {
 	c := s.base("board.drift")
-	rows, err := s.cfg.Store.ListGaveUpColumnMoves(ctx, store.ListGaveUpColumnMovesParams{
-		GiveupCutoff: pgconv.Time(now.Add(-boardGiveUp)),
-		PriorCutoff:  pgconv.Time(now.Add(-boardDriftWindow)),
-	})
-	if err != nil {
-		return degradeUnknown(c, "board.drift", err)
+
+	type band struct {
+		count  int
+		capped bool
+		err    error
 	}
-	var count int
-	for _, r := range rows {
-		if r.IssueIid.Valid {
-			count++
+	read := func(giveup, prior time.Duration) band {
+		rows, err := s.cfg.Store.ListGaveUpColumnMoves(ctx, store.ListGaveUpColumnMovesParams{
+			GiveupCutoff: pgconv.Time(now.Add(-giveup)),
+			PriorCutoff:  pgconv.Time(now.Add(-prior)),
+		})
+		if err != nil {
+			return band{err: err}
+		}
+		b := band{capped: len(rows) >= boardDriftSampleCap}
+		for _, r := range rows {
+			if r.IssueIid.Valid {
+				b.count++
+			}
+		}
+		return b
+	}
+	retrying := read(boardDriftAfter, boardRetryWindow)
+	gaveUp := read(boardRetryWindow, boardDriftWindow)
+
+	value := func(b band) string {
+		switch {
+		case b.err != nil:
+			return "Unavailable (query failed)"
+		case b.capped:
+			return fmt.Sprintf("%d (sample capped at %d)", b.count, boardDriftSampleCap)
+		default:
+			return fmt.Sprintf("%d", b.count)
 		}
 	}
-	if count == 0 {
-		c.Severity = sevOK
-		c.Summary = "No column move has been given up in the last 24 hours."
+	evidence := []apitypes.HealthEvidenceDTO{
+		{Label: "Still retrying", Value: value(retrying)},
+		{Label: "Given up", Value: value(gaveUp)},
+	}
+	// prefix considers only the bands that were read.
+	prefix := ""
+	if (retrying.err == nil && retrying.capped) || (gaveUp.err == nil && gaveUp.capped) {
+		prefix = "at least "
+	}
+	const action = "An automation could not move an issue's card; move it by hand or investigate the board sync. " +
+		"A move still retrying can heal on a later eligible retry once the forge is reachable (batch limits and the existing guards still apply)."
+	warn := func(summary string) apitypes.HealthCheckDTO {
+		c.Severity = sevWarn
+		c.Summary = summary
+		c.Evidence = evidence
+		c.Action = strPtr(action)
 		return c
 	}
-	c.Severity = sevWarn
-	c.Summary = fmt.Sprintf("%d issue column move(s) were given up in the last 24 hours.", count)
-	c.Evidence = []apitypes.HealthEvidenceDTO{{Label: "Given-up moves", Value: fmt.Sprintf("%d", count)}}
-	c.Action = strPtr("An automation could not move an issue's card; move it by hand or investigate the board sync.")
-	return c
+
+	switch {
+	case retrying.err == nil && gaveUp.err == nil:
+		r, g := retrying.count, gaveUp.count
+		if r+g > 0 {
+			return warn(prefix + fmt.Sprintf("%d issue column move(s) pending for over 30 minutes (%d still retrying, %d given up)", r+g, r, g))
+		}
+		c.Severity = sevOK
+		c.Summary = "No issue column move pending for over 30 minutes was found in the last 48 hours (bounded sample)."
+		if retrying.capped || gaveUp.capped {
+			c.Evidence = evidence
+		}
+		return c
+	case gaveUp.err != nil && retrying.err == nil && retrying.count > 0:
+		slog.Warn("health board.drift: band query failed", "band", "given_up", "error", gaveUp.err)
+		return warn(prefix + fmt.Sprintf("%d issue column move(s) still retrying for over 30 minutes; the given-up band could not be read", retrying.count))
+	case retrying.err != nil && gaveUp.err == nil && gaveUp.count > 0:
+		slog.Warn("health board.drift: band query failed", "band", "retrying", "error", retrying.err)
+		return warn(prefix + fmt.Sprintf("%d issue column move(s) given up after 24 hours; the still-retrying band could not be read", gaveUp.count))
+	}
+	err := retrying.err
+	if err == nil {
+		err = gaveUp.err
+	}
+	return degradeUnknown(c, "board.drift", err)
 }
 
 // checkCustodyHolds warns when at least one owner is at the custody-hold admission limit.
@@ -1466,4 +1919,11 @@ func orDash(v string) string {
 		return "—"
 	}
 	return v
+}
+
+func workerNoun(n int) string {
+	if n == 1 {
+		return "worker"
+	}
+	return "workers"
 }

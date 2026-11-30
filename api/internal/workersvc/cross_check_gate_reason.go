@@ -102,13 +102,33 @@ func (s *Service) validatePlanCrossCheckGateReason(ctx context.Context, q Store,
 		if !ok {
 			return ErrInvalidState
 		}
-		// The checker is the lead's OPPOSITE family, so an unusable credential of that
-		// family (never the lead's own) is what attests the checker unavailable.
-		harness, known := oppositeHarness(lead.Harness)
+		// PRD #4574 M2: the same checkerLaneDecision the creation used, over a fresh read of the lead's
+		// frozen binding and the owner's sources. Refused is the server's own fact (the stage lands on
+		// the human gate; a non-pass never auto-approves). Provider is attested only when its source
+		// is unusable, since no child exists at attestation; a usable source has a checker lane, and
+		// a source that vanished is no fact to attest. Only Vendor runs the vendor-resolution check.
+		harness, known := OppositeHarness(lead.Harness)
 		if !known {
 			return ErrInvalidState
 		}
-		_, err := s.resolveRunHarnessQ(ctx, lead.UserID, &harness, resolver)
+		sources, serr := resolver.GetUserProviderLaneSources(ctx, lead.UserID)
+		if serr != nil {
+			return serr
+		}
+		switch checkerLaneDecision(providerBoundRun(lead), harness, sources) {
+		case checkerLaneRefused:
+			return nil
+		case checkerLaneProvider:
+			src, perr := ResolveProviderSource(ctx, resolver, lead.UserID, string(harness), s.providerAllow)
+			if perr != nil {
+				return perr
+			}
+			if src.State == ProviderSourceUnusable {
+				return nil
+			}
+			return ErrInvalidState
+		}
+		_, err := s.resolveRunHarnessMode(ctx, lead.UserID, &harness, resolver, true)
 		if errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) {
 			return nil
 		}

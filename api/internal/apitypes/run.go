@@ -152,6 +152,29 @@ func IsTerminalRunStatus(status string) bool {
 	}
 }
 
+// RunStatuses is the ordered set of every value the runs.status column accepts (the
+// live runs_status_check constraint, migrations 00206/00207). Parity tests pin it to
+// the migration and to the CLI's copies.
+var RunStatuses = []string{
+	"queued", "claimed", "running", "awaiting_approval", "awaiting_input",
+	"awaiting_followup", "limit_wait", "pool_wait", "paused", "recovery_wait",
+	"completed", "failed", "cancelled",
+}
+
+var runStatusSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(RunStatuses))
+	for _, s := range RunStatuses {
+		m[s] = struct{}{}
+	}
+	return m
+}()
+
+// IsRunStatus reports whether s is a member of RunStatuses.
+func IsRunStatus(s string) bool {
+	_, ok := runStatusSet[s]
+	return ok
+}
+
 // CompletionDeferredDTO is one owner-deferred (out-of-scope) milestone on a revised completion
 // contract (PRD #1227 M1, D2): the milestone id, the owner's reason, and the contract revision the
 // deferral was recorded at. A milestone deferred in an earlier revision keeps its original
@@ -223,9 +246,19 @@ type HarnessDecisionDTO struct {
 // CreatedIssueDTO is a confirmed issue created by this scheduled prompt run.
 // WebURL is empty when the stored repository URL cannot safely form a link.
 type CreatedIssueDTO struct {
-	IID    int64  `json:"iid"`
-	Title  string `json:"title"`
-	WebURL string `json:"web_url"`
+	IID int64 `json:"iid"`
+	// IssueKey is the issue tracker key of IID on a linked repo, omitted otherwise (PRD #4173 M6).
+	IssueKey string `json:"issue_key,omitempty"`
+	Title    string `json:"title"`
+	WebURL   string `json:"web_url"`
+}
+
+// InjectedEnvVarDTO names one run environment variable the run's current claim delivered
+// (PRD #4416 M2): never a value, a hash or a version. Owner-only, detail read only.
+type InjectedEnvVarDTO struct {
+	Name   string `json:"name"`
+	Scope  string `json:"scope"`
+	Secret bool   `json:"secret"`
 }
 
 // RunDTO is the web view of a run; worker-internal session_id and last_seq are omitted.
@@ -244,6 +277,12 @@ type RunDTO struct {
 	MilestoneReconciliationsNextBeforeGateRevision *int64                `json:"milestone_reconciliations_next_before_gate_revision,omitempty"`
 	WorkerRecovery                                 *WorkerRecoveryDTO    `json:"worker_recovery,omitempty"`
 	MemoryHold                                     *MemoryHoldDTO        `json:"memory_hold,omitempty"`
+	// InjectedEnv lists the run environment variables the current claim generation delivered:
+	// names, scope and the secret flag. Detail read, run owner only; never on the worker DTO.
+	InjectedEnv []InjectedEnvVarDTO `json:"injected_env,omitempty"`
+	// WeeklyLimit is the owner-only weekly-limit block (PRD #4123); absent unless the run's vendor
+	// credential is in a weekly-limit park.
+	WeeklyLimit *WeeklyLimitDTO `json:"weekly_limit,omitempty"`
 
 	ID string `json:"id"`
 	// RepoID is null for a chat run (PRD #39): a chat has no repo. Non-null for
@@ -261,8 +300,11 @@ type RunDTO struct {
 	// set for the issue-shaped kinds (issue, self_improve); the ci_fix fields below carry
 	// pipeline context, chat carries Title, and a task (uzi handoff) carries
 	// Branch/BaseBranch/OpenMr set at create.
-	Kind              string `json:"kind"`
-	IssueIID          *int64 `json:"issue_iid"`
+	Kind     string `json:"kind"`
+	IssueIID *int64 `json:"issue_iid"`
+	// IssueKey is the issue tracker key ("ABC-12") of IssueIID on a repo linked to an issue
+	// tracker (PRD #4173 M6): omitted for an unlinked repo and for a run with no issue.
+	IssueKey          string `json:"issue_key,omitempty"`
 	ContinuedIssueIID *int64 `json:"continued_issue_iid"`
 	IssueTitle        string `json:"issue_title"`
 	IssueDescription  string `json:"issue_description"`
@@ -318,6 +360,10 @@ type RunDTO struct {
 	// An older api omits it, and clients then render nothing for it.
 	PlanCrossCheckGated      bool    `json:"plan_cross_check_gated,omitempty"`
 	PlanCrossCheckGateReason *string `json:"plan_cross_check_gate_reason"`
+	// CrossCheckActive reports the currently live plan or advisory code cross-check.
+	// GetRun and the run lists compute it with the same live semantics and closed
+	// vocabulary: "plan", "code", or null. Other RunDTO responses leave it null.
+	CrossCheckActive *string `json:"cross_check_active"`
 	// PlanCrossCheckDiffRefusal is the planning-diff refusal sub-code. It is set only
 	// while PlanCrossCheckGateReason is planning_diff_refused; otherwise nil.
 	PlanCrossCheckDiffRefusal *string `json:"plan_cross_check_diff_refusal"`
@@ -465,6 +511,9 @@ type RunDTO struct {
 	// 'iteration_budget_exhausted' for an iteration park (Resume/Cancel; Extend adds time only),
 	// 'credential_disabled' while a credential the run needs is disabled (PRD #1732 D14),
 	// 'credentials_reset' while a run created before an account reset waits for a new credential (PRD #3989),
+	// 'provider_destination_not_allowed' / 'provider_binding_stale' while a provider-bound run's next claim was
+	// refused (PRD #4320: the operator no longer allows its URL, which re-queues by itself once allowed again;
+	// or its provider or key changed after creation, which is final; Resume is refused for both),
 	// 'credential_switch_settling' while the worker is still finishing its own operations on a run whose
 	// token switch could not be proven settled (Resume is refused until it finishes; Cancel works),
 	// 'credential_switch_unsettled' once it finished them, processes not proven stopped (Resume is open) (issue
@@ -797,6 +846,17 @@ type RunDTO struct {
 	// account, so it must not reach latestRunDTO without that struct's IsMine gate.
 	AnthropicSecretID    *string `json:"anthropic_secret_id"`
 	AnthropicSecretLabel *string `json:"anthropic_secret_label"`
+	// ProviderID / ProviderName name the custom model provider the run is bound to (PRD #4320).
+	// ProviderID is the run's bound provider id (a run carries no foreign key to the provider,
+	// so it outlives a deleted provider); null for a run on the vendor's own API. ProviderName is
+	// the provider's CURRENT name, resolved under the run's owner. A null ProviderName means a
+	// vendor run (ProviderID also null) OR that the name was not resolved for this response
+	// (provider deleted, lookup failed, or a mutation response that does not resolve names), so
+	// a client must not read null-name-with-id as "deleted". The name is USER-AUTHORED text:
+	// render it as plain text (the CLI through cellText/renderer.Plain, the web escaped).
+	// Owner-or-admin scoped like the Anthropic label above; never added to the shared board DTO.
+	ProviderID   *string `json:"provider_id"`
+	ProviderName *string `json:"provider_name"`
 	// AnthropicSelectReason is the MODE that named that credential, and it is why
 	// the label alone was never enough (PRD #111 M5, D20). An auto pick and a default
 	// fallback can name the SAME token, so "which account paid" and "why that account"
@@ -862,6 +922,10 @@ type RunDTO struct {
 	// the wire means "no per-run opinion", which the web renders as the effective
 	// inherited value. It is what the per-run checkbox / `uzi run mr-rework` read back.
 	MrReworkEnabled *bool `json:"mr_rework_enabled"`
+	// CiAutofixEnabled is the run's per-run CI-autofix override (issue #4617), tri-state like
+	// MrReworkEnabled: null = inherit the owner default, true/false = explicit override. It is
+	// read LIVE, so null on the wire means "no per-run opinion".
+	CiAutofixEnabled *bool `json:"ci_autofix_enabled"`
 	// MrReworkAutoCycles and MrReworkAutoCap are the OWNER-ONLY view of the automatic
 	// rework loop guard (PRD #1202 D11), so the owner can see WHY the watcher stopped and
 	// decide whether to rework on demand. MrReworkAutoCycles is the ledger's attempt_count
@@ -913,15 +977,15 @@ type RunDTO struct {
 	// RecoveryWaitCause is the TYPED cause of a 'recovery_wait' park (PRD #1392 M1). Null is
 	// the LEGACY/untyped park — the empty-turn park writes NULL (D9), so a client must render
 	// null as the generic "waiting to retry" wording, NOT as any particular cause. Today the
-	// non-null values are "forge_unreachable" (the forge stayed unreachable at clone),
+	// non-null values are "forge_unreachable" (the forge could not be reached: at clone or fetch, during publication, or, for a started run, by the api's guardrail read at claim, issue #4689),
 	// "codex_account_unavailable" (PRD #1590, held on its Codex account) and "vault_locked"
 	// (issue #1766, the owner's vault is locked; the run resumes at its next retry once the
 	// vault is unlocked) and "data_volume_full" (PRD #1809 M5, the worker's data volume was full
 	// or about to fill; timed retries become owner holds with NULL retry at the cap, see DiskParkCount);
 	// "provider_outage" is active: a typed provider-transient retry park (PRD #1733).
 	// "anthropic_spend_limit" (issue #3767) is an owner-held hold: the Anthropic API refused for a
-	// spend limit. It never retries on a timer; raise the limit and Resume, switch token with
-	// set-token, or Cancel.
+	// spend limit or (issue #4426) an exhausted prepaid credit balance. It never retries on a timer;
+	// raise the limit (or top up credit) and Resume, switch token with set-token, or Cancel.
 	// "worker_requeue_exhausted" and "worker_memory_pressure" require owner action.
 	// "retained_recovery_exhausted" can be timed or owner-held; see RecoveryRetryNotBefore.
 	// "retained_recovery_adoption_failed" is an integrity hold: retained adoption or a
@@ -942,7 +1006,8 @@ type RunDTO struct {
 	RecoveryWaitCause *string `json:"recovery_wait_cause"`
 	// RecoveryWaitDetail is the closed-set sub-cause of a retained_recovery_adoption_failed park
 	// (issue #4177): "secret_remediation_active" (retrying unchanged cannot help; Resume is
-	// refused with a 409) or "remediation_proof_unknown" (a retry may help). The server sets it
+	// refused with a 409), "remediation_proof_unknown" (a retry may help), or
+	// "source_end_declined" (Resume requires a different nonempty worker registration). The server sets it
 	// only when status is recovery_wait, the cause is retained_recovery_adoption_failed and the
 	// stored value is in that set; it is omitted otherwise. Absent means unclassified and only
 	// selects the generic text; it never permits anything new. Clients render only a known value
@@ -1062,10 +1127,19 @@ type RunDTO struct {
 	// SINGLE-RUN READ ONLY, best-effort: set by GET /api/runs/{id} for lead-lane runs (leadcfg.LeadLane)
 	// and absent on every list row and on runs that have no lead agent. Display-only.
 	LeadConfig *RunLeadConfigDTO `json:"lead_config,omitempty"`
-	// Model is the model frozen onto the run at fire time by the schedule that created it
-	// (PRD #300): nil means the run inherited the owner's per-user Worker default. Surfaced
-	// read-only so a scheduled run's model is confirmable.
+	// Model is the model frozen onto the run at create time, either chosen when the run was started
+	// (ModelSource run_override, PRD #3250) or pinned by the schedule that created it (schedule_pin,
+	// PRD #300): nil means the run inherits the owner's per-user Worker default at claim. Surfaced
+	// read-only so the run's model is confirmable.
 	Model *string `json:"model"`
+	// Effort is the reasoning effort chosen when the run was started (PRD #3250), frozen at create:
+	// nil means the claim-time setting applies.
+	Effort *string `json:"effort"`
+	// ModelSource names the writer of Model: run_override or schedule_pin; nil when Model is nil and for
+	// a legacy row an older binary wrote (display treats a model with no source as schedule_pin).
+	ModelSource *string `json:"model_source"`
+	// EffortSource names the writer of Effort: run_override; nil when Effort is nil.
+	EffortSource *string `json:"effort_source"`
 	// OverrideSubagentModel is the "apply model also to agents" flag frozen onto the run
 	// at fire time by the schedule that created it (PRD #305): true means the run's model
 	// was applied to every subagent (overriding pins), false is today's default. Surfaced
@@ -1173,12 +1247,37 @@ type CredentialOverrideDTO struct {
 // Nullable — the FK nulls it when the token is deleted, exactly as RunDTO.AnthropicSecretID
 // does, so a historical epoch legitimately carries a label with no id. Owner-or-admin scoped
 // like the rest of this DTO, so exposing the per-epoch id here is consistent with that field.
+//
+// Issue #4201 adds the in-generation epochs an in-place token switch opens. Ordinal is 0 for the
+// claim's base epoch (one per generation) and n >= 1 for the nth switch applied inside that
+// generation; a consumer orders epochs by (claim_generation, ordinal). MessageSeq is the seq of the
+// run's credential_switch message for an applied switch (null for a base epoch). Usage is the
+// epoch's own spend, computed by telescoping the run's usage legs, and is omitted when the run has
+// recorded none.
 type CredentialEpochDTO struct {
-	ClaimGeneration int64     `json:"claim_generation"`
-	SecretID        *string   `json:"secret_id"`
-	Label           *string   `json:"label"`
-	SelectReason    *string   `json:"select_reason"`
-	AppliedAt       time.Time `json:"applied_at"`
+	CodexAuthMode         *string                  `json:"codex_auth_mode,omitempty"`
+	CodexMaterialRevision *int64                   `json:"codex_material_revision,omitempty"`
+	CodexAccountKey       *string                  `json:"codex_account_key,omitempty"`
+	CodexAccountID        *string                  `json:"codex_account_id,omitempty"`
+	CodexClaimEpoch       *int64                   `json:"codex_claim_epoch,omitempty"`
+	ClaimGeneration       int64                    `json:"claim_generation"`
+	Ordinal               int32                    `json:"ordinal"`
+	SecretID              *string                  `json:"secret_id"`
+	Label                 *string                  `json:"label"`
+	SelectReason          *string                  `json:"select_reason"`
+	AppliedAt             time.Time                `json:"applied_at"`
+	MessageSeq            *int32                   `json:"message_seq,omitempty"`
+	Usage                 *CredentialEpochUsageDTO `json:"usage,omitempty"`
+}
+
+// CredentialEpochUsageDTO is one credential epoch's spend (issue #4201). The fields mean what the
+// run's usage totals mean (tokens by kind, cost in USD), restricted to the legs the epoch opened.
+type CredentialEpochUsageDTO struct {
+	InputTokens         int64   `json:"input_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CostUSD             float64 `json:"cost_usd"`
 }
 
 // RunSummaryItemDTO is the compact run row served by GET /api/runs?view=summary and
@@ -1199,6 +1298,8 @@ type RunSummaryItemDTO struct {
 	MemoryHold     *MemoryHoldDTO     `json:"memory_hold,omitempty"`
 	// Optional advisory cooldown for the assigned worker and current authorized origin.
 	ForgeOriginCooldown *ForgeOriginCooldownDTO `json:"forge_origin_cooldown,omitempty"`
+	// WeeklyLimit is the compact owner-only weekly-limit projection (PRD #4123).
+	WeeklyLimit *WeeklyLimitSummaryDTO `json:"weekly_limit,omitempty"`
 
 	ID string `json:"id"`
 	// RepoID is null for a chat run (PRD #39): a chat has no repo. Non-null for
@@ -1214,8 +1315,11 @@ type RunSummaryItemDTO struct {
 	// set for the issue-shaped kinds (issue, self_improve); the ci_fix fields below carry
 	// pipeline context, chat carries Title, and a task (uzi handoff) carries
 	// Branch/BaseBranch/OpenMr set at create.
-	Kind              string `json:"kind"`
-	IssueIID          *int64 `json:"issue_iid"`
+	Kind     string `json:"kind"`
+	IssueIID *int64 `json:"issue_iid"`
+	// IssueKey is the issue tracker key ("ABC-12") of IssueIID on a repo linked to an issue
+	// tracker (PRD #4173 M6): omitted for an unlinked repo and for a run with no issue.
+	IssueKey          string `json:"issue_key,omitempty"`
 	ContinuedIssueIID *int64 `json:"continued_issue_iid"`
 	IssueTitle        string `json:"issue_title"`
 	// Harness is the run's ACTUAL execution harness (PRD #1429 M1 / D2), the stored
@@ -1411,6 +1515,9 @@ type RunSummaryItemDTO struct {
 	// 'iteration_budget_exhausted' for an iteration park (Resume/Cancel; Extend adds time only),
 	// 'credential_disabled' while a credential the run needs is disabled (PRD #1732 D14),
 	// 'credentials_reset' while a run created before an account reset waits for a new credential (PRD #3989),
+	// 'provider_destination_not_allowed' / 'provider_binding_stale' while a provider-bound run's next claim was
+	// refused (PRD #4320: the operator no longer allows its URL, which re-queues by itself once allowed again;
+	// or its provider or key changed after creation, which is final; Resume is refused for both),
 	// 'credential_switch_settling' while the worker is still finishing its own operations on a run whose
 	// token switch could not be proven settled (Resume is refused until it finishes; Cancel works),
 	// 'credential_switch_unsettled' once it finished them, processes not proven stopped (Resume is open) (issue
@@ -1717,6 +1824,17 @@ type RunSummaryItemDTO struct {
 	// account, so it must not reach latestRunDTO without that struct's IsMine gate.
 	AnthropicSecretID    *string `json:"anthropic_secret_id"`
 	AnthropicSecretLabel *string `json:"anthropic_secret_label"`
+	// ProviderID / ProviderName name the custom model provider the run is bound to (PRD #4320).
+	// ProviderID is the run's bound provider id (a run carries no foreign key to the provider,
+	// so it outlives a deleted provider); null for a run on the vendor's own API. ProviderName is
+	// the provider's CURRENT name, resolved under the run's owner. A null ProviderName means a
+	// vendor run (ProviderID also null) OR that the name was not resolved for this response
+	// (provider deleted, lookup failed, or a mutation response that does not resolve names), so
+	// a client must not read null-name-with-id as "deleted". The name is USER-AUTHORED text:
+	// render it as plain text (the CLI through cellText/renderer.Plain, the web escaped).
+	// Owner-or-admin scoped like the Anthropic label above; never added to the shared board DTO.
+	ProviderID   *string `json:"provider_id"`
+	ProviderName *string `json:"provider_name"`
 	// AnthropicSelectReason is the MODE that named that credential, and it is why
 	// the label alone was never enough (PRD #111 M5, D20). An auto pick and a default
 	// fallback can name the SAME token, so "which account paid" and "why that account"
@@ -1782,6 +1900,10 @@ type RunSummaryItemDTO struct {
 	// the wire means "no per-run opinion", which the web renders as the effective
 	// inherited value. It is what the per-run checkbox / `uzi run mr-rework` read back.
 	MrReworkEnabled *bool `json:"mr_rework_enabled"`
+	// CiAutofixEnabled is the run's per-run CI-autofix override (issue #4617), tri-state like
+	// MrReworkEnabled: null = inherit the owner default, true/false = explicit override. It is
+	// read LIVE, so null on the wire means "no per-run opinion".
+	CiAutofixEnabled *bool `json:"ci_autofix_enabled"`
 	// MrReworkAutoCycles and MrReworkAutoCap are the OWNER-ONLY view of the automatic
 	// rework loop guard (PRD #1202 D11), so the owner can see WHY the watcher stopped and
 	// decide whether to rework on demand. MrReworkAutoCycles is the ledger's attempt_count
@@ -1833,15 +1955,15 @@ type RunSummaryItemDTO struct {
 	// RecoveryWaitCause is the TYPED cause of a 'recovery_wait' park (PRD #1392 M1). Null is
 	// the LEGACY/untyped park — the empty-turn park writes NULL (D9), so a client must render
 	// null as the generic "waiting to retry" wording, NOT as any particular cause. Today the
-	// non-null values are "forge_unreachable" (the forge stayed unreachable at clone),
+	// non-null values are "forge_unreachable" (the forge could not be reached: at clone or fetch, during publication, or, for a started run, by the api's guardrail read at claim, issue #4689),
 	// "codex_account_unavailable" (PRD #1590, held on its Codex account) and "vault_locked"
 	// (issue #1766, the owner's vault is locked; the run resumes at its next retry once the
 	// vault is unlocked) and "data_volume_full" (PRD #1809 M5, the worker's data volume was full
 	// or about to fill; timed retries become owner holds with NULL retry at the cap, see DiskParkCount);
 	// "provider_outage" is active: a typed provider-transient retry park (PRD #1733).
 	// "anthropic_spend_limit" (issue #3767) is an owner-held hold: the Anthropic API refused for a
-	// spend limit. It never retries on a timer; raise the limit and Resume, switch token with
-	// set-token, or Cancel.
+	// spend limit or (issue #4426) an exhausted prepaid credit balance. It never retries on a timer;
+	// raise the limit (or top up credit) and Resume, switch token with set-token, or Cancel.
 	// "worker_requeue_exhausted" and "worker_memory_pressure" require owner action.
 	// "retained_recovery_exhausted" can be timed or owner-held; see RecoveryRetryNotBefore.
 	// "retained_recovery_adoption_failed" is an integrity hold: retained adoption or a
@@ -1862,7 +1984,8 @@ type RunSummaryItemDTO struct {
 	RecoveryWaitCause *string `json:"recovery_wait_cause"`
 	// RecoveryWaitDetail is the closed-set sub-cause of a retained_recovery_adoption_failed park
 	// (issue #4177): "secret_remediation_active" (retrying unchanged cannot help; Resume is
-	// refused with a 409) or "remediation_proof_unknown" (a retry may help). The server sets it
+	// refused with a 409), "remediation_proof_unknown" (a retry may help), or
+	// "source_end_declined" (Resume requires a different nonempty worker registration). The server sets it
 	// only when status is recovery_wait, the cause is retained_recovery_adoption_failed and the
 	// stored value is in that set; it is omitted otherwise. Absent means unclassified and only
 	// selects the generic text; it never permits anything new. Clients render only a known value
@@ -1978,9 +2101,10 @@ type RunSummaryItemDTO struct {
 	HomeBytes     *int64 `json:"home_bytes,omitempty"`
 	CacheBytes    *int64 `json:"cache_bytes,omitempty"`
 	DiskTruncated bool   `json:"disk_truncated,omitempty"`
-	// Model is the model frozen onto the run at fire time by the schedule that created it
-	// (PRD #300): nil means the run inherited the owner's per-user Worker default. Surfaced
-	// read-only so a scheduled run's model is confirmable.
+	// Model is the model frozen onto the run at create time, either chosen when the run was started
+	// (ModelSource run_override, PRD #3250) or pinned by the schedule that created it (schedule_pin,
+	// PRD #300): nil means the run inherits the owner's per-user Worker default at claim. Surfaced
+	// read-only so the run's model is confirmable.
 	Model *string `json:"model"`
 	// OverrideSubagentModel is the "apply model also to agents" flag frozen onto the run
 	// at fire time by the schedule that created it (PRD #305): true means the run's model
@@ -2076,11 +2200,13 @@ func RunSummaryOf(item RunListItemDTO) RunSummaryItemDTO {
 		PolicyHold:                    item.PolicyHold,
 		WorkerRecovery:                item.WorkerRecovery,
 		MemoryHold:                    item.MemoryHold,
+		WeeklyLimit:                   item.WeeklyLimit.Summary(),
 		ID:                            item.ID,
 		RepoID:                        item.RepoID,
 		ForgeType:                     item.ForgeType,
 		Kind:                          item.Kind,
 		IssueIID:                      item.IssueIID,
+		IssueKey:                      item.IssueKey,
 		ContinuedIssueIID:             item.ContinuedIssueIID,
 		IssueTitle:                    item.IssueTitle,
 		Harness:                       item.Harness,
@@ -2195,12 +2321,15 @@ func RunSummaryOf(item RunListItemDTO) RunSummaryItemDTO {
 		OwnAgents:                     item.OwnAgents,
 		AnthropicSecretID:             item.AnthropicSecretID,
 		AnthropicSecretLabel:          item.AnthropicSecretLabel,
+		ProviderID:                    item.ProviderID,
+		ProviderName:                  item.ProviderName,
 		AnthropicSelectReason:         item.AnthropicSelectReason,
 		AnthropicHeadroomPct:          item.AnthropicHeadroomPct,
 		Usage:                         item.Usage,
 		UsageEstimatedTail:            item.UsageEstimatedTail,
 		WaitOnLimit:                   item.WaitOnLimit,
 		MrReworkEnabled:               item.MrReworkEnabled,
+		CiAutofixEnabled:              item.CiAutofixEnabled,
 		MrReworkAutoCycles:            item.MrReworkAutoCycles,
 		MrReworkAutoCap:               item.MrReworkAutoCap,
 		LimitResetsAt:                 item.LimitResetsAt,
@@ -2270,11 +2399,13 @@ func (s RunSummaryItemDTO) ListItem() RunListItemDTO {
 			PolicyHold:                    s.PolicyHold,
 			WorkerRecovery:                s.WorkerRecovery,
 			MemoryHold:                    s.MemoryHold,
+			WeeklyLimit:                   weeklyLimitFromSummary(s.WeeklyLimit),
 			ID:                            s.ID,
 			RepoID:                        s.RepoID,
 			ForgeType:                     s.ForgeType,
 			Kind:                          s.Kind,
 			IssueIID:                      s.IssueIID,
+			IssueKey:                      s.IssueKey,
 			ContinuedIssueIID:             s.ContinuedIssueIID,
 			IssueTitle:                    s.IssueTitle,
 			Harness:                       s.Harness,
@@ -2389,12 +2520,15 @@ func (s RunSummaryItemDTO) ListItem() RunListItemDTO {
 			OwnAgents:                     s.OwnAgents,
 			AnthropicSecretID:             s.AnthropicSecretID,
 			AnthropicSecretLabel:          s.AnthropicSecretLabel,
+			ProviderID:                    s.ProviderID,
+			ProviderName:                  s.ProviderName,
 			AnthropicSelectReason:         s.AnthropicSelectReason,
 			AnthropicHeadroomPct:          s.AnthropicHeadroomPct,
 			Usage:                         s.Usage,
 			UsageEstimatedTail:            s.UsageEstimatedTail,
 			WaitOnLimit:                   s.WaitOnLimit,
 			MrReworkEnabled:               s.MrReworkEnabled,
+			CiAutofixEnabled:              s.CiAutofixEnabled,
 			MrReworkAutoCycles:            s.MrReworkAutoCycles,
 			MrReworkAutoCap:               s.MrReworkAutoCap,
 			LimitResetsAt:                 s.LimitResetsAt,
@@ -2443,16 +2577,16 @@ func (s RunSummaryItemDTO) ListItem() RunListItemDTO {
 			IsRevising:                    s.IsRevising,
 			CodeCrossCheckRequired:        s.CodeCrossCheckRequired,
 			CodeCrossCheckSummary:         s.CodeCrossCheckSummary,
+			CrossCheckActive:              s.CrossCheckActive,
 			AccountCooldownClass:          s.AccountCooldownClass,
 			AccountCooldownEligibleAt:     s.AccountCooldownEligibleAt,
 		},
-		RepoPath:         s.RepoPath,
-		WorkerName:       s.WorkerName,
-		OwnerEmail:       s.OwnerEmail,
-		JudgeVerdict:     s.JudgeVerdict,
-		JudgeTodoCount:   s.JudgeTodoCount,
-		PendingQuestion:  s.PendingQuestion,
-		CrossCheckActive: s.CrossCheckActive,
+		RepoPath:        s.RepoPath,
+		WorkerName:      s.WorkerName,
+		OwnerEmail:      s.OwnerEmail,
+		JudgeVerdict:    s.JudgeVerdict,
+		JudgeTodoCount:  s.JudgeTodoCount,
+		PendingQuestion: s.PendingQuestion,
 	}
 }
 
@@ -2488,10 +2622,7 @@ type RunListItemDTO struct {
 	// #4040), runquestion.Excerpt of the question message. Owner-only: ListRuns sets it for
 	// awaiting_input rows; the admin list never carries it. Omitted when absent.
 	PendingQuestion string `json:"pending_question,omitempty"`
-	// CrossCheckActive is "plan" while a plan cross-check is live for the run, "code" while a
-	// code cross-check is live, and null otherwise (issue #4082). List-only presence flag: it
-	// carries no findings, verdict, model or deadline. Always sent (null when none).
-	CrossCheckActive *string `json:"cross_check_active"`
+	// CrossCheckActive is embedded from RunDTO; the list overlays it from its live SQL flags.
 }
 
 // MessageDTO is one persisted run message (the replay source a reconnecting
@@ -2605,6 +2736,15 @@ type SteerInputDTO struct {
 	AppliedAt         *time.Time `json:"applied_at"`
 	IncludedAt        *time.Time `json:"included_at"`
 	InclusionReported bool       `json:"inclusion_reported"`
+}
+
+// RunInputsEnvelopeDTO is the GET /api/runs/{id}/inputs response: the steer queue under
+// "inputs" (always a JSON array, never null on the real wire) and, only on an admin run debug
+// read of another user's run (issue #4198), admin_debug_read=true so a client can mark the
+// view read-only. The marker is omitted otherwise, so an owner's response is unchanged.
+type RunInputsEnvelopeDTO struct {
+	Inputs         []SteerInputDTO `json:"inputs"`
+	AdminDebugRead bool            `json:"admin_debug_read,omitempty"`
 }
 
 // RunEventDTO is one /api/ws frame: the live-channel counterpart to the REST
@@ -2729,20 +2869,19 @@ func (r *RunListItemDTO) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var context struct {
-		RepoPath         string  `json:"repo_path"`
-		WorkerName       *string `json:"worker_name"`
-		OwnerEmail       *string `json:"owner_email"`
-		JudgeVerdict     *string `json:"judge_verdict"`
-		JudgeTodoCount   int     `json:"judge_todo_count"`
-		PendingQuestion  string  `json:"pending_question"`
-		CrossCheckActive *string `json:"cross_check_active"`
+		RepoPath        string  `json:"repo_path"`
+		WorkerName      *string `json:"worker_name"`
+		OwnerEmail      *string `json:"owner_email"`
+		JudgeVerdict    *string `json:"judge_verdict"`
+		JudgeTodoCount  int     `json:"judge_todo_count"`
+		PendingQuestion string  `json:"pending_question"`
 	}
 	if err := json.Unmarshal(data, &context); err != nil {
 		return err
 	}
 	*r = RunListItemDTO{RunDTO: run, RepoPath: context.RepoPath, WorkerName: context.WorkerName,
 		OwnerEmail: context.OwnerEmail, JudgeVerdict: context.JudgeVerdict, JudgeTodoCount: context.JudgeTodoCount,
-		PendingQuestion: context.PendingQuestion, CrossCheckActive: context.CrossCheckActive}
+		PendingQuestion: context.PendingQuestion}
 	return nil
 }
 
@@ -2762,4 +2901,36 @@ func (r *RunSummaryItemDTO) UnmarshalJSON(data []byte) error {
 	wire.RecoveryRetryNotBeforePresent = len(timing.Retry) > 0
 	*r = RunSummaryItemDTO(wire)
 	return nil
+}
+
+// AdminRunsDebugDTO is the GET /api/admin/runs?state=all response (issue #4198 admin run
+// debug listing): the summary rows of every status, newest first, and whether more matching
+// runs existed than the server's row cap. Runs is always a JSON array, never null.
+type AdminRunsDebugDTO struct {
+	Runs      []RunSummaryItemDTO `json:"runs"`
+	Truncated bool                `json:"truncated"`
+	// StatusFilter echoes the applied status filter so a client can detect an older
+	// server that ignored it (the key is then absent). Omitted when no filter was sent.
+	StatusFilter []string `json:"status_filter,omitempty"`
+}
+
+// RunWriterDTO is one active ci_fix / mr_rework run in the GET /api/admin/run-writers
+// response (issue #4618). Metadata only: no plan, report, log or patch text.
+type RunWriterDTO struct {
+	RunID       string    `json:"run_id"`
+	Kind        string    `json:"kind"`
+	Status      string    `json:"status"`
+	OwnerID     string    `json:"owner_id"`
+	RepoID      string    `json:"repo_id"`
+	PipelineRef *string   `json:"pipeline_ref"`
+	MRIID       *int64    `json:"mr_iid"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// RunWritersDTO is the GET /api/admin/run-writers response. Writers is always a JSON array,
+// never null. Complete is false when more matching writers existed than the server serves,
+// in which case the absence of a writer from the list proves nothing.
+type RunWritersDTO struct {
+	Writers  []RunWriterDTO `json:"writers"`
+	Complete bool           `json:"complete"`
 }

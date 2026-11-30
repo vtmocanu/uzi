@@ -1,3 +1,4 @@
+import { NO_SCAN_NEEDLES } from "./run-env-test-support.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -450,37 +451,53 @@ it("a non-enrolled run keeps the existing typed failure for the same outage", as
   assert.match(String(failed(claim.run_id)[0]?.failure_reason), /publication_forge_unreachable: push/);
 });
 
-// #3929: GitHub's bare ` ! [remote rejected] <sha> -> <branch> (failed)` is classified transient (cause unproven).
-const BARE_FAILED_STDERR =
-  "To https://github.com/org/repo.git\n ! [remote rejected] 0123456789abcdef0123456789abcdef01234567 -> agent/issue-5113 (failed)\n" +
+// #3929, #4438: GitHub's bare ` ! [remote rejected] <sha> -> <branch> (failed)` and its `(missing necessary objects)`
+// sibling are classified transient (cause unproven); #4716 adds `(Internal Server Error)`, transient only with
+// GitHub's three-line `remote:` banner, printed before `To <url>` as observed. Distinct iids per case.
+const bareRejectedStderr = (iid: number, reason: string) =>
+  `To https://github.com/org/repo.git\n ! [remote rejected] 0123456789abcdef0123456789abcdef01234567 -> agent/issue-${iid} (${reason})\n` +
   "error: failed to push some refs to 'https://github.com/org/repo.git'\n";
+const GITHUB_ISE_BANNER =
+  "remote: Internal Server Error        \n" +
+  "remote: Request ID 0000:1111:2222222:3333333:44444444        \n" +
+  "remote: Time 2026-11-25T16:15:24Z\n";
+const RETRYABLE_CASES: ReadonlyArray<{ reason: string; stderr: (iid: number) => string }> = [
+  { reason: "failed", stderr: iid => bareRejectedStderr(iid, "failed") },
+  { reason: "missing necessary objects", stderr: iid => bareRejectedStderr(iid, "missing necessary objects") },
+  { reason: "Internal Server Error", stderr: iid => GITHUB_ISE_BANNER + bareRejectedStderr(iid, "Internal Server Error") },
+];
 
-it("a sustained bare remote-rejected (failed) push on an enrolled run parks on the git surface", async () => {
-  client.protocolFeatures = FEATURES;
-  const outbox = await mkOutbox();
-  ackIntents([]);
-  let pushes = 0;
-  failGit("push", BARE_FAILED_STDERR, () => { pushes++; });
-  const claim = claimFor(5113);
-  const r = build(new StubExecutor(nullLogger()), { gitlab: fakeGitlab().gitlab }, outbox);
-  await r.execute(claim);
-  assert.equal(pushes, ATTEMPTS);
-  const park = parks(claim.run_id);
-  assert.equal(park.length, 1);
-  assert.deepEqual([park[0]!.recovery_phase, park[0]!.publication_surface, park[0]!.publication_step], ["publication", "git", "push"]);
-  assert.equal(failed(claim.run_id).length, 0);
-});
+RETRYABLE_CASES.forEach(({ reason, stderr }, idx) => {
+  const enrolledIid = 5113 + idx * 100;
+  const plainIid = 5114 + idx * 100;
 
-it("a sustained bare remote-rejected (failed) push on a non-enrolled run fails typed publication_forge_unreachable: push", async () => {
-  client.protocolFeatures = ["recovery_park_cause"];
-  let pushes = 0;
-  failGit("push", BARE_FAILED_STDERR, () => { pushes++; });
-  const claim = claimFor(5114);
-  const r = build(new StubExecutor(nullLogger()), { gitlab: fakeGitlab().gitlab }, await mkOutbox());
-  await r.execute(claim);
-  assert.equal(pushes, ATTEMPTS);
-  assert.equal(parks(claim.run_id).length, 0);
-  assert.match(String(failed(claim.run_id)[0]?.failure_reason), /publication_forge_unreachable: push/);
+  it(`a sustained remote-rejected (${reason}) push on an enrolled run parks on the git surface`, async () => {
+    client.protocolFeatures = FEATURES;
+    const outbox = await mkOutbox();
+    ackIntents([]);
+    let pushes = 0;
+    failGit("push", stderr(enrolledIid), () => { pushes++; });
+    const claim = claimFor(enrolledIid);
+    const r = build(new StubExecutor(nullLogger()), { gitlab: fakeGitlab().gitlab }, outbox);
+    await r.execute(claim);
+    assert.equal(pushes, ATTEMPTS);
+    const park = parks(claim.run_id);
+    assert.equal(park.length, 1);
+    assert.deepEqual([park[0]!.recovery_phase, park[0]!.publication_surface, park[0]!.publication_step], ["publication", "git", "push"]);
+    assert.equal(failed(claim.run_id).length, 0);
+  });
+
+  it(`a sustained remote-rejected (${reason}) push on a non-enrolled run fails typed publication_forge_unreachable: push`, async () => {
+    client.protocolFeatures = ["recovery_park_cause"];
+    let pushes = 0;
+    failGit("push", stderr(plainIid), () => { pushes++; });
+    const claim = claimFor(plainIid);
+    const r = build(new StubExecutor(nullLogger()), { gitlab: fakeGitlab().gitlab }, await mkOutbox());
+    await r.execute(claim);
+    assert.equal(pushes, ATTEMPTS);
+    assert.equal(parks(claim.run_id).length, 0);
+    assert.match(String(failed(claim.run_id)[0]?.failure_reason), /publication_forge_unreachable: push/);
+  });
 });
 
 it("a lost park ACK is reconciled through the ownership probe: parked once, record kept, no failure", async () => {
@@ -729,7 +746,7 @@ it("records no closing reference for an owner-partial delivery or a scope-capped
 /** A runner whose recovery coordinator is ENABLED (a worker token), as on a real worker. */
 const recoveryRunner = (executor: Executor, outbox: Outbox): RunRunner =>
   build(executor, { github: fakeGitHub().github }, outbox, nullLogger(), {
-    recovery: new RecoveryCoordinator({ client: new FakeRecoveryClient(), git, log: nullLogger(), recoveryRoot: git.recoveryRoot, workerToken: "publication-intent-worker-fixture" }),
+    recovery: new RecoveryCoordinator({ ...NO_SCAN_NEEDLES, client: new FakeRecoveryClient(), git, log: nullLogger(), recoveryRoot: git.recoveryRoot, workerToken: "publication-intent-worker-fixture" }),
   });
 
 type PinSpy = { calls: Array<{ attemptedHeadSha?: string }>; results: Array<{ attemptedHeadShas?: string[]; attemptedHeadSha?: string } | undefined> };
@@ -1060,6 +1077,7 @@ function reconciliationFlight(runId: string) {
     steering: {
       isCancelled: () => control.cancelled, claimFence: () => control.fence,
       lifecycleSignal: () => lifecycle.signal, terminalLifecycleSignal: () => lifecycle.signal,
+      isSettledSwitchSignal: () => false,
     },
   };
 }

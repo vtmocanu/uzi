@@ -21,6 +21,14 @@ The child uses ordinary run slots, with expedite priority 2. The lead retains it
 
 `api/internal/workersvc/cross_check.go` normalizes and stores the candidate and computes its digest over plan, milestones, capabilities, tools, size class, base commit and planning diff. In the original #2149 round-1 scope, same-generation retries recovered the immutable attempt, including a decided attempt; a mismatched candidate or generation could not create a second round. The dated #2150 extension below replaces that round-1 restriction while preserving exact-identity retry checks.
 
+Amendment 2026-11-20 (#4555): milestones belong to issue runs only. When a non-issue lead (any `runs.kind` other than `issue`, read from the worker-owned run row) submits a new candidate, the server drops its milestone field and uses the canonical `[]` before validation, digest and checker review. Within the existing request bounds (valid JSON, the 256 KiB field cap), a stray valid, blank or schema-invalid value is not a reason to refuse. Issue leads keep #4554's reject-only validation and their digests are unchanged.
+
+- Stored attempts are never stripped or re-digested. A same-round retry also accepts the digest the received milestones would have had before this rule, at the same claim generation only, so a valid pre-change attempt is recovered rather than interrupted.
+- Malformed received milestones have no such legacy identity. If the stored attempt does not match, the retry keeps HTTP 400 `candidate_invalid` and the worker's invalid-candidate disposition, rather than `interrupted` or a generic checker failure.
+- The handler resolves the lead kind only when the milestones fail normalization; a lookup fault answers 409 `cross-check refused`.
+- The approved-plan write keeps exact binding, because workers report the server's canonical candidate. Non-issue implement prompts and code cross-checks therefore see `[]`.
+- During a mixed api roll, an older replica replaying a new `[]` attempt answers `interrupted`, or 400 `candidate_invalid` for milestones it rejects, so the run goes to a refusal or the human gate. The legacy retry identity is not computed when a semantic identity is bound.
+
 `SetRunAutopilotPlan` in `api/internal/store/queries/runtime.sql` binds the latest plan-stage APPROVE to an opposite-harness `cross_check` child, current lead claim generation, server digest and matching approval-bearing fields. It freezes those fields in the guarded write. `SetRunRunning`, completion and progress guards prevent bypass through adjacent state reports. These are server storage/lifecycle guarantees; they cannot prevent arbitrary execution by a worker that ignores a refusal. Capability claim gates exclude unaware workers, and the worker treats a refused handoff as fatal.
 
 ### Bounded fallback, terminal delivery exceptions
@@ -177,13 +185,15 @@ The checker is always the opposite family of its lead (`claude` lead, `codex` ch
 
 A child holds only its own family's credential. Claim assembly refuses a Codex child that carries an Anthropic token or lacks Codex credentials, and a Claude child that carries Codex credentials or lacks the Anthropic token, mirroring #2149's Codex-only rule so a checker can never act as the lead's family.
 
+**Amended by PRD #4574 M2 (2026-11-27).** A Codex child may also hold its Codex authority as a model provider binding instead of the vendor credential (see [ADR-4320 D9](4320-custom-model-providers.md#codex-engine-prd-4323-2026-11-23)). Claim assembly now requires exactly one Codex credential source on a Codex child: either the vendor Codex credentials or one Codex provider binding (`secrets.provider`), never both and never neither, and still no Anthropic token. The Claude child rule is unchanged.
+
 ### Checker confinement layers
 
 The Claude checker stacks: SDK `tools` of `Read`, `Grep` and `Glob` only (not `allowedTools`, which does not restrict under `bypassPermissions`); every other tool disallowed; `settingSources` empty with plugins, skills, MCP servers and agents off; a fully isolated environment holding only the Anthropic token; execution as the runner uid via `spawnDetached`; a single path guard that allows reads only inside the checkout plus the session's own SDK spill files under its home; and an init confinement latch that fails the check with `confinement_failed` when confinement cannot be confirmed. The Glob/Grep pattern guard, which denies absolute, home-relative and `..`-segment patterns in every brace expansion (and patterns with a backslash, unbalanced braces, more than 32 brace groups, more than 1024 characters or more than 256 expansions; a guard error denies), is defense in depth: the path guard screens only path fields and cannot see a Glob `pattern` or Grep `glob`, and the guard does not catch a pattern that walks an in-checkout symlink. The runner uid is the boundary, not the pattern guard.
 
 ### Claim finalization lock order and empty-pool disposition
 
-Every Claude `cross_check` claim takes the lead lock before the child lock, including a successful assembly, matching the verdict path. A Claude child whose credential is unavailable or disabled, or whose automatic pool is empty, settles the check `checker_unavailable` (child failure `plan cross-check: checker unavailable`): the lead's pending wait is banked once, the lead takes the human gate, and no credential is delivered. This deliberately differs from other lanes, where an empty automatic pool is a transient `pool_wait`; the non-pooled default credential is never spent on a checker. A locked vault stays transient. A pinned Claude model the account cannot use (SDK `model_not_found`, only when the model came from a pin) is likewise checker unavailable.
+Every Claude or provider-bound `cross_check` claim takes the lead lock before the child lock, including a successful assembly, matching the verdict path (amended by PRD #4574 M2: a provider-bound Codex checker joins the Claude checker here). A provider checker whose claim is refused, including a key revoked or rotated between assembly and finish, settles the check `checker_unavailable` lead-first and is never parked. A Claude child whose credential is unavailable or disabled, or whose automatic pool is empty, settles the check `checker_unavailable` (child failure `plan cross-check: checker unavailable`): the lead's pending wait is banked once, the lead takes the human gate, and no credential is delivered. This deliberately differs from other lanes, where an empty automatic pool is a transient `pool_wait`; the non-pooled default credential is never spent on a checker. A locked vault stays transient. A pinned Claude model the account cannot use (SDK `model_not_found`, only when the model came from a pin) is likewise checker unavailable.
 
 ### Rollout boundary
 
@@ -403,6 +413,20 @@ tests are judged from the committed code. Motive: findings that only reported
 invisible run evidence cost a repair turn without a code change. Supplying gate
 records stays parked (PRD #3167 "Gate evidence parked"). Only the revised brief
 hashes are repinned; frozen replay inputs and baseline hashes are unchanged.
+
+#### Caveat-only findings skip the repair turn (2026-11-19, self-improvement)
+
+The brief above still files a minor `Coverage uncertainty:` finding for a
+criterion that needs a run result, and every finding opened the one repair turn,
+so a caveat-only report kept costing a lead iteration that could only record
+declines. The worker's code gate now skips the repair when every finding is minor and its raw
+title starts exactly with `Coverage uncertainty:` (the same match the merge
+request section uses to group caveats) and finalizes through the existing empty
+dispositions call, recording each caveat as not reported, as it already does
+when no implementation iteration is left. Any graded finding, `Requirement gap:`
+included, keeps the one repair turn for the whole report. The brief, wire,
+schema, stored findings and server finalization are unchanged; gate evidence
+stays parked.
 
 ## Amendment 2026-10-31 (#3708)
 
@@ -776,7 +800,7 @@ silently. Decisions:
 - If the SDK exhausts its retries the check fails `malformed` with log subreason `structured_output_retries` and a fixed message.
 - The Codex checker was unchanged by #4038; [#4103 below](#amendment-2026-11-09--4103-codex-plan-output-schema) subsequently adds a Plan-only output schema.
 
-**Evidence.** `agent/test/fixtures/claude-structured-output-0.3.316.json` was recaptured on 2026-11-10 from SDK 0.3.316 / CLI 2.1.316 with scripted model turns. Replay tests in `agent/test/claude-structured-output-replay.test.ts` and `agent/test/claude-structured-output.test.ts` exercise it.
+**Evidence.** `agent/test/fixtures/claude-structured-output-0.3.319.json` was recaptured on 2026-11-14 from SDK 0.3.319 / CLI 2.1.319 with scripted model turns and the vendor builtin cc-plugin-privacy@builtin explicitly disabled through settings.enabledPlugins. The isolated init check remains unchanged and rejects that builtin when enabled. Replay tests in `agent/test/claude-structured-output-replay.test.ts` and `agent/test/claude-structured-output.test.ts` exercise it.
 
 **Rejected alternative.** A manual follow-up turn asking the model to re-emit only the JSON would add a resume path and separate usage accounting; the SDK retry stays inside one session.
 
@@ -796,3 +820,11 @@ silently. Decisions:
 - **Production wiring.** [Checker tests](../agent/test/codex-cross-check.test.ts) cover the Plan `turn/start` schema without the capture adapter and its omission for Code. The production wiring landed in PR #4112; the M1 capture remains unchanged.
 - **Owner-reported direct live probes.** The owner reports that Codex 0.164.0 with `gpt-6.1-sol`, outside the checker, accepted the exact schema including its length and item constraints, returned bare JSON despite a request for fenced prose, and returned a long summary of exactly 4096 ASCII bytes. These are owner-reported observations, not probes repeated for this documentation change or evidence of the confined checker path.
 - **Owner acceptance pending.** A hosted live Plan check through the confined checker on the final candidate remains pending and not verified. The owner must run that check and inspect its result; neither the scripted capture nor the direct live probes satisfy it. Delivery for #4103 is non-closing while this owner acceptance remains outstanding.
+
+**Amended by issue #4842 (2026-11-29).** A Codex checker's usage was lost when its claim was expired, superseded or cancelled before the final result. The seam other code must respect:
+
+- **Server fold.** The `codex_usage_checkpoint` event is folded server-side only for Codex `cross_check` runs, from the persisted (newly inserted) frames, into the same claim-leg `run_usage` row as the final result (GREATEST merge, conservative cost). For Codex cross-check runs the final result also folds only from newly inserted frames, so on the legacy non-transactional path (no transaction beginner) a crash between insert and fold leaves that result unfolded; the production server wires the transaction. A checkpoint-only batch is quiet activity. The run page usage panel does not fold it.
+- **Worker `optional` frames.** The shared `MessageBatcher` treats a checkpoint as an `optional` frame, a worker-internal rule: failures are classified by the batch actually posted; an optional-only POST never trips the breaker, spills to the outbox or starts the required clock; at most one optional item is outstanding and it is at most 4 KiB; a companion rule pairs an optional head with the next required frame; on a mixed-batch 413 or permanent rejection the optional item is replaced by a same-sequence marker so the required frames still deliver.
+- **Residual R1 (compatibility).** If the API also permanently rejects the replacement marker, the breaker trips and the check fails even if the required frame alone would have been accepted.
+- **Residual R2.** A superseded checker may retry a held checkpoint at backoff until it closes; every such write is refused by the claim fence.
+- **Limits.** Recorded usage of an expired or cancelled check is a lower bound. Checkpoint delivery never changes the verdict. An older API ignores checkpoints; deploy the API before workers.

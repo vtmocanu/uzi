@@ -6,6 +6,7 @@ import {
   GROUP_BUTTON,
   GROUP_PREVIEW,
   groupTitle,
+  limitCredentialNoun,
   mergeOverviewRows,
   planDetail,
   openPrs,
@@ -14,7 +15,7 @@ import {
   parkDisposition,
   ownRecoveryWaitCount,
   setupComplete,
-  statusSentence,
+  runTotalsLine,
   workerJoined,
 } from "./overview";
 
@@ -98,78 +99,24 @@ describe("ownRecoveryWaitCount", () => {
   });
 });
 
-describe("statusSentence", () => {
+describe("runTotalsLine", () => {
   const none = { executing: 0, queued: 0, parked: 0 };
-  const base = { decisions: 0, prs: 0, counts: none, acrossFactory: false, adminUnavailable: false };
-
-  it("reads calm when nothing needs the owner", () => {
-    expect(statusSentence({ ...base, counts: { executing: 1, queued: 0, parked: 0 } })).toBe(
-      "Nothing needs you right now. 1 run is executing.",
-    );
+  it("omits an all-zero line", () => {
+    expect(runTotalsLine({ counts: none, acrossFactory: false })).toBeNull();
   });
 
-  it("uses a singular verb for one decision and one pull request, a plural for the others", () => {
-    expect(statusSentence({ ...base, decisions: 1 })).toMatch(/^1 decision is waiting on you\./);
-    expect(statusSentence({ ...base, prs: 2 })).toMatch(/^2 pull requests are waiting on you\./);
-    expect(statusSentence({ ...base, prs: 1 })).toMatch(/^1 pull request is waiting on you\./);
-    expect(statusSentence({ ...base, decisions: 1, prs: 1 })).toMatch(
-      /^1 decision and 1 pull request are waiting on you\./,
+  it("lists each nonzero all-kind bucket in order", () => {
+    expect(runTotalsLine({ counts: { executing: 3, queued: 1, parked: 2 }, acrossFactory: false })).toBe(
+      "3 executing · 1 queued · 2 parked",
     );
-    expect(statusSentence({ ...base, decisions: 3, prs: 1 })).toMatch(
-      /^3 decisions and 1 pull request are waiting on you\./,
-    );
+    expect(runTotalsLine({ counts: { executing: 0, queued: 1, parked: 0 }, acrossFactory: false })).toBe("1 queued");
   });
 
-  it("lists queued and parked counts, dropping a zero one", () => {
-    expect(statusSentence({ ...base, counts: { executing: 3, queued: 1, parked: 2 } })).toBe(
-      "Nothing needs you right now. 3 runs are executing, 1 queued and 2 parked.",
-    );
-    expect(statusSentence({ ...base, counts: { executing: 3, queued: 0, parked: 2 } })).toBe(
-      "Nothing needs you right now. 3 runs are executing and 2 parked.",
-    );
-    expect(statusSentence({ ...base, counts: { executing: 2, queued: 4, parked: 0 } })).toBe(
-      "Nothing needs you right now. 2 runs are executing and 4 queued.",
-    );
-  });
-
-  it("says across the factory for an admin's factory scope", () => {
-    expect(statusSentence({ ...base, acrossFactory: true, counts: { executing: 3, queued: 1, parked: 2 } })).toBe(
-      "Nothing needs you right now. 3 runs are executing across the factory, 1 queued and 2 parked.",
-    );
-  });
-
-  it("adds how many people are executing to the factory-wide sentence", () => {
-    const f = { ...base, acrossFactory: true, counts: { executing: 6, queued: 1, parked: 2 } };
-    expect(statusSentence({ ...f, executingPeople: 3 })).toBe(
-      "Nothing needs you right now. 6 runs are executing across the factory for 3 people, 1 queued and 2 parked.",
-    );
-    expect(statusSentence({ ...f, counts: { executing: 1, queued: 0, parked: 0 }, executingPeople: 1 })).toBe(
-      "Nothing needs you right now. 1 run is executing across the factory for 1 person.",
-    );
-  });
-
-  it("leaves the people clause out when nothing executes, the scope is not the factory, or the field is absent", () => {
-    const f = { ...base, acrossFactory: true, counts: { executing: 3, queued: 0, parked: 0 } };
-    expect(statusSentence({ ...f, counts: { executing: 0, queued: 1, parked: 0 }, executingPeople: 2 })).not.toContain(
-      "for 2 people",
-    );
-    expect(statusSentence({ ...f, acrossFactory: false, executingPeople: 2 })).toBe(
-      "Nothing needs you right now. 3 runs are executing.",
-    );
-    expect(statusSentence({ ...f, adminUnavailable: true, executingPeople: 2 })).not.toContain("people");
-    expect(statusSentence({ ...f, executingPeople: 0 })).toBe(statusSentence(f));
-    expect(statusSentence(f)).toBe("Nothing needs you right now. 3 runs are executing across the factory.");
-  });
-
-  it("counts only the viewer's runs, says so and never claims the factory when the admin list is unavailable", () => {
-    const sentence = statusSentence({
-      ...base,
-      acrossFactory: true,
-      adminUnavailable: true,
-      counts: { executing: 1, queued: 0, parked: 0 },
-    });
-    expect(sentence).toBe("Nothing needs you right now. 1 run is executing. Counting only your runs.");
-    expect(sentence).not.toContain("across the factory");
+  it("adds people only to factory executing runs", () => {
+    const counts = { executing: 6, queued: 1, parked: 0 };
+    expect(runTotalsLine({ counts, acrossFactory: true, executingPeople: 3 })).toBe("6 executing for 3 people · 1 queued");
+    expect(runTotalsLine({ counts, acrossFactory: false, executingPeople: 3 })).toBe("6 executing · 1 queued");
+    expect(runTotalsLine({ counts: { ...counts, executing: 0 }, acrossFactory: true, executingPeople: 3 })).toBe("1 queued");
   });
 });
 
@@ -389,38 +336,26 @@ describe("overviewDecisions", () => {
   });
 });
 
-describe("statusSentence from decisions", () => {
-  const sentenceFor = (runs: RunSummaryItem[], holds?: RecoveryCustodyHolds) => {
-    const items = overviewDecisions(runs, holds);
-    return statusSentence({
-      decisions: decisionCount(items),
-      prs: items.filter((d) => d.kind === "pr").length,
-      counts: { executing: 0, queued: 0, parked: 0 },
-      acrossFactory: false,
-      adminUnavailable: false,
-    });
-  };
+describe("decisionCount from Overview decisions", () => {
+  const countFor = (runs: RunSummaryItem[], holds?: RecoveryCustodyHolds) => decisionCount(overviewDecisions(runs, holds));
   const plan = run({ id: "p", status: "awaiting_approval" });
   const pr = (id: string) =>
     run({ id, status: "completed", kind: "issue", mr_iid: 9, mr_state: "opened", repo_id: "r", created_at: "2026-07-01T00:00:00Z" });
 
-  it("reads the four documented sentences", () => {
-    expect(sentenceFor([plan, pr("a")])).toMatch(/^1 decision and 1 pull request are waiting on you\./);
-    expect(sentenceFor([plan])).toMatch(/^1 decision is waiting on you\./);
-    expect(sentenceFor([pr("a"), run({ id: "b", status: "completed", kind: "issue", mr_iid: 10, mr_state: "opened", repo_id: "r", created_at: "2026-07-01T00:00:00Z" })])).toMatch(
-      /^2 pull requests are waiting on you\./,
-    );
-    expect(sentenceFor([])).toMatch(/^Nothing needs you right now\./);
+  it("counts owner decisions but excludes PRs", () => {
+    expect(countFor([plan, pr("a")])).toBe(1);
+    expect(countFor([plan])).toBe(1);
+    expect(countFor([])).toBe(0);
   });
 
   it("counts two runs sharing one PR once", () => {
-    expect(sentenceFor([pr("a"), pr("b")])).toMatch(/^1 pull request is waiting on you\./);
+    expect(overviewDecisions([pr("a"), pr("b")]).filter((d) => d.kind === "pr")).toHaveLength(1);
   });
 
   it("counts the aggregate's held-work decisions", () => {
     const holds = heldHolds({ decision_needed: 2, open_holds: 2 }, [decisionHold("h1", "2026-07-05T10:01:00Z"), decisionHold("h2", "2026-07-05T10:02:00Z")]);
-    expect(sentenceFor([], holds)).toMatch(/^2 decisions are waiting on you\./);
-    expect(sentenceFor([plan], holds)).toMatch(/^3 decisions are waiting on you\./);
+    expect(countFor([], holds)).toBe(2);
+    expect(countFor([plan], holds)).toBe(3);
   });
 });
 
@@ -609,12 +544,14 @@ describe("groupTitle and GROUP_BUTTON", () => {
     expect(groupTitle("question", 2)).toBe("2 runs need your input");
     expect(groupTitle("park", 1)).toBe("1 run waits on you");
     expect(groupTitle("park", 4)).toBe("4 runs wait on you");
+    expect(groupTitle("limit", 1)).toBe("1 run on it has a fix you can apply");
+    expect(groupTitle("limit", 2)).toBe("2 runs on it have a fix you can apply");
     expect(groupTitle("pr", 1)).toBe("1 pull request is open for your review");
     expect(groupTitle("pr", 5)).toBe("5 pull requests are open for your review");
   });
 
   it("names the group buttons and the preview size", () => {
-    expect(GROUP_BUTTON).toEqual({ plan: "Review plans", question: "Open runs", park: "Resume runs", pr: "Review PRs" });
+    expect(GROUP_BUTTON).toEqual({ plan: "Review plans", question: "Open runs", park: "Resume runs", limit: "Show runs", pr: "Review PRs" });
     expect(GROUP_PREVIEW).toBe(3);
   });
 });
@@ -655,5 +592,107 @@ describe("decisionCount", () => {
     );
     expect(decisionCount(items)).toBe(4);
     expect(decisionCount([])).toBe(0);
+  });
+});
+
+// PRD #4123: the `limit` decision kind, from the summary row's compact weekly_limit.
+describe("overviewDecisions limit kind (PRD #4123)", () => {
+  const at = (m: number) => `2026-07-05T12:${String(m).padStart(2, "0")}:00Z`;
+  const wl = (key: string, label: string, tier: "warning" | "notice" = "warning") => ({
+    tier,
+    credential_key: key,
+    credential_label: label,
+  });
+  const limits = (runs: RunSummaryItem[]) =>
+    overviewDecisions(runs).flatMap((d) => (d.kind === "limit" ? [d.run.id] : []));
+
+  it("lists warning-tier runs with the Review fix verb, oldest first, before open PRs", () => {
+    const got = overviewDecisions([
+      run({ id: "pr", status: "completed", kind: "issue", mr_iid: 1, mr_state: "opened", created_at: at(1), finished_at: at(2) }),
+      run({ id: "late", status: "running", status_since: at(9), weekly_limit: wl("anthropic:a", "A") }),
+      run({ id: "early", status: "running", status_since: at(3), weekly_limit: wl("anthropic:a", "A") }),
+    ]);
+    expect(got.map((d) => (d.kind === "held" ? "held" : [d.run.id, d.kind, d.verb]))).toEqual([
+      ["early", "limit", "Review fix"],
+      ["late", "limit", "Review fix"],
+      ["pr", "pr", "Review PR"],
+    ]);
+  });
+
+  it("gives notice-tier runs and runs without a block no row", () => {
+    expect(
+      limits([
+        run({ id: "notice", status: "running", weekly_limit: wl("anthropic:a", "A", "notice") }),
+        run({ id: "none", status: "running" }),
+      ]),
+    ).toEqual([]);
+  });
+
+  it("gives a timed limit_wait and a weekly-reserve pause (both automatic) their limit row", () => {
+    expect(
+      limits([
+        run({ id: "timed", status: "limit_wait", rate_limit_type: "seven_day", weekly_limit: wl("anthropic:a", "A") }),
+        run({ id: "reserve", status: "paused", hold_reason: "weekly_reserve", weekly_limit: wl("codex:c1", "C1") }),
+      ]),
+    ).toEqual(["timed", "reserve"]);
+  });
+
+  it("never lists a run twice: an owner park, plan or question keeps its own row", () => {
+    const got = overviewDecisions([
+      run({ id: "owner-park", status: "paused", weekly_limit: wl("anthropic:a", "A") }),
+      run({ id: "plan", status: "awaiting_approval", weekly_limit: wl("anthropic:a", "A") }),
+      run({ id: "ask", status: "awaiting_input", weekly_limit: wl("anthropic:a", "A") }),
+      run({ id: "running", status: "running", weekly_limit: wl("anthropic:a", "A") }),
+    ]);
+    const ids = got.flatMap((d) => (d.kind === "held" ? [] : [d.run.id]));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(got.find((d) => d.kind !== "held" && d.run.id === "owner-park")?.kind).toBe("park");
+    expect(got.filter((d) => d.kind === "limit").map((d) => (d.kind === "held" ? "" : d.run.id))).toEqual(["running"]);
+  });
+
+  it("ignores a block on a terminal run", () => {
+    expect(limits([run({ id: "done", status: "failed", weekly_limit: wl("anthropic:a", "A") })])).toEqual([]);
+  });
+
+  it("counts each limit run as a decision", () => {
+    expect(
+      decisionCount(
+        overviewDecisions([
+          run({ id: "a", status: "running", weekly_limit: wl("anthropic:a", "A") }),
+          run({ id: "b", status: "running", weekly_limit: wl("anthropic:a", "A") }),
+        ]),
+      ),
+    ).toBe(2);
+  });
+});
+
+describe("decisionRows limit grouping (PRD #4123)", () => {
+  const wl = (key: string, label: string) => ({ tier: "warning" as const, credential_key: key, credential_label: label });
+  const rowsOf = (runs: RunSummaryItem[]) => decisionRows(overviewDecisions(runs));
+
+  it("groups by credential_key, one row even for a single run", () => {
+    const rows = rowsOf([
+      run({ id: "r1", status: "running", status_since: "2026-07-05T12:01:00Z", weekly_limit: wl("anthropic:a", "A") }),
+      run({ id: "r2", status: "running", status_since: "2026-07-05T12:02:00Z", weekly_limit: wl("codex:c1", "C1") }),
+      run({ id: "r3", status: "running", status_since: "2026-07-05T12:03:00Z", weekly_limit: wl("anthropic:a", "A") }),
+    ]);
+    expect(rows.map((r) => (r.type === "limit" ? [r.credentialKey, r.credentialLabel, r.items.map((i) => i.run.id)] : r.type))).toEqual([
+      ["anthropic:a", "A", ["r1", "r3"]],
+      ["codex:c1", "C1", ["r2"]],
+    ]);
+  });
+
+  it("keeps two credentials that share a label as separate rows", () => {
+    const rows = rowsOf([
+      run({ id: "r1", status: "running", weekly_limit: wl("anthropic:a", "work") }),
+      run({ id: "r2", status: "running", weekly_limit: wl("anthropic:b", "work") }),
+    ]);
+    expect(rows.map((r) => (r.type === "limit" ? r.credentialKey : r.type))).toEqual(["anthropic:a", "anthropic:b"]);
+  });
+
+  it("names the credential's vendor from the key prefix only", () => {
+    expect(limitCredentialNoun("anthropic:sec-1")).toBe("Token");
+    expect(limitCredentialNoun("codex:acct-1")).toBe("Codex account");
+    expect(limitCredentialNoun("future:x")).toBe("Credential");
   });
 });

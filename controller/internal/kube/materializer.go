@@ -109,9 +109,13 @@ type Materializer struct {
 	// resolves their state. This process-local record is not a write fence.
 	migrationPending map[string]rollCoverage
 	pacing           map[string]*protocol.Pacing
-	client           kubernetes.Interface
-	cfg              RenderConfig
-	resolver         preset.Resolver
+	// rollMarkers is the display-only per-worker roll evidence (issue #4385), replaced
+	// with pacing on every synchronous reconcile and read under the same single-goroutine
+	// reconcile/report discipline as pacing (no mutex).
+	rollMarkers map[string]*protocol.RollMarker
+	client      kubernetes.Interface
+	cfg         RenderConfig
+	resolver    preset.Resolver
 	// cordoner is the api cordon-write channel (PRD #422 M4). Nil disables cordoning;
 	// see Cordoner. Injected the same way as resolver, so tests can drive it.
 	cordoner Cordoner
@@ -125,11 +129,24 @@ type Materializer struct {
 	// claimEvent. Process-local and best-effort: a restart merely re-logs once.
 	claimLogMu sync.Mutex
 	claimLog   map[string]string
+	// cleanupReported dedups cleanup_stopped reports per worker (PRD #4206); process-local,
+	// so a restart may resend once.
+	cleanupMu       sync.Mutex
+	cleanupReported map[string]cleanupReportKey
 	// now is the clock seam for roll-health's age arm (PRD #113 M3). A bare
 	// time.Now() at the comparison site would make stuckAge testable only by
 	// sleeping for ten minutes. Defaulted in New; overridden directly by tests,
 	// which live in this package.
 	now func() time.Time
+	// refusals is this tick's per-worker size refusals / PVC rejections (PRD #4213),
+	// reset at the start of every Reconcile and read by the fleet report. See
+	// recordRefusal.
+	refusalMu sync.Mutex
+	refusals  map[string]reconcile.Refusal
+	// codexCACarry is the process-local half of the Codex CA evidence (codex_ca.go),
+	// lazily initialised so a zero Materializer works.
+	codexCAMu    sync.Mutex
+	codexCACarry map[codexCAKey]struct{}
 }
 
 // New builds a Materializer. cordoner may be nil, which disables cordoning (a busy
@@ -138,6 +155,44 @@ type Materializer struct {
 // recycle carries the M4 disk self-heal toggle + cooldown (see RecyclePolicy).
 func New(client kubernetes.Interface, cfg RenderConfig, resolver preset.Resolver, cordoner Cordoner, drain DrainPolicy, recycle RecyclePolicy, log *slog.Logger) *Materializer {
 	return &Materializer{client: client, cfg: cfg, resolver: resolver, cordoner: cordoner, drain: drain, recycle: recycle, log: log, now: time.Now}
+}
+
+// resolveWorker is the ONE place a desired worker becomes a preset.Spec (PRD #4213):
+// it uses the integers the api sent on DesiredWorker.Resources when present, else the
+// compiled-in builtin for the size name. Every render, hash and PVC-size path goes
+// through it, so a size edit reaches the pod template, the spec-hash and the claims
+// identically; resolve_guard_test.go fails the build on any other resolver.Resolve call.
+func (m *Materializer) resolveWorker(w protocol.DesiredWorker) (preset.Spec, error) {
+	var res *preset.Resources
+	if r := w.Resources; r != nil {
+		res = &preset.Resources{
+			CPURequestMillicores: r.CPURequestMillicores,
+			CPULimitMillicores:   r.CPULimitMillicores,
+			MemoryRequestMiB:     r.MemoryRequestMiB,
+			MemoryLimitMiB:       r.MemoryLimitMiB,
+			DataGiB:              r.DataGiB,
+			DinDDataGiB:          r.DinDDataGiB,
+		}
+	}
+	spec, err := m.resolver.ResolveDesired(w.Template, w.Size, res)
+	if err != nil {
+		var invalid *preset.InvalidResourcesError
+		if errors.As(err, &invalid) {
+			err = &RefusedError{Reason: fmt.Sprintf("size refused: invalid %s %d", invalid.Field, invalid.Value)}
+		}
+	} else {
+		err = m.checkSizeCeilings(w, spec)
+	}
+	if err != nil {
+		var refused *RefusedError
+		if errors.As(err, &refused) {
+			// Recorded here, at the one resolve seam, so every call site (render, roll
+			// planning, drain, migration, claim expansion) reports the same refusal.
+			m.recordRefusal(w.ID, protocol.BlockingKindSizeRefused, refused.Reason)
+		}
+		return preset.Spec{}, err
+	}
+	return spec, nil
 }
 
 // Observe lists the worker namespace and partitions it by PROVENANCE.
@@ -175,6 +230,10 @@ func (m *Materializer) Observe(ctx context.Context) ([]reconcile.ObservedWorker,
 		pods:                map[string][]corev1.Pod{},
 		blocked:             map[string]bool{},
 		deploymentNamespace: map[string]string{},
+		deployments:         map[string]*appsv1.Deployment{},
+		dataClaims:          map[string]*corev1.PersistentVolumeClaim{},
+		claimMounts:         map[string]bool{},
+		incomplete:          map[string]bool{},
 	}
 	for _, ns := range namespaces {
 		if err := m.observeNamespace(ctx, ns, byID, deploymentCounts, &capacityEvidence); err != nil {
@@ -182,8 +241,10 @@ func (m *Materializer) Observe(ctx context.Context) ([]reconcile.ObservedWorker,
 		}
 	}
 
+	classCache := map[string]bool{}
 	out := make([]reconcile.ObservedWorker, 0, len(byID))
 	for _, o := range byID {
+		o.TimeoutDeferredClaims = m.timeoutDeferredClaims(ctx, o, &capacityEvidence, deploymentCounts[o.ID], classCache)
 		// Capacity uniqueness is proved only after every configured namespace fold.
 		recordSchedulerCapacity(o, capacityEvidence.pods[o.ID], capacityEvidence.deploymentNamespace[o.ID], capacityEvidence.podListFailed || capacityEvidence.blocked[o.ID] || deploymentCounts[o.ID] != 1)
 		out = append(out, *o)
@@ -217,11 +278,21 @@ func (m *Materializer) flagStrandedPVCs(workers []reconcile.ObservedWorker) {
 		}
 		var timedOut []target
 		for _, t := range targets {
+			// A direct-field claim whose bind-timeout is deferred (paused restore) falls
+			// through to the namespace-qualified scan below, which skips deferred keys.
+			if t.phase == string(corev1.ClaimPending) && t.created != nil && len(w.TimeoutDeferredClaims) > 0 {
+				for _, claim := range w.SchedulerPendingClaims {
+					if claim.Name == t.name && claim.CreatedAt.Equal(*t.created) && w.TimeoutDeferredClaims[claim.Namespace+"/"+claim.Name] {
+						t.phase, t.created = "", nil
+						break
+					}
+				}
+			}
 			// A later namespace fold may hide an older Pending claim of the same
 			// name. Retain legacy volume priority while checking every observed claim.
 			if t.phase != string(corev1.ClaimPending) || t.created == nil || m.now().Sub(*t.created) < pvcBindTimeout {
 				for _, claim := range w.SchedulerPendingClaims {
-					if claim.Name == t.name && m.now().Sub(claim.CreatedAt) >= pvcBindTimeout {
+					if claim.Name == t.name && m.now().Sub(claim.CreatedAt) >= pvcBindTimeout && !w.TimeoutDeferredClaims[claim.Namespace+"/"+claim.Name] {
 						t.phase, t.created = string(corev1.ClaimPending), &claim.CreatedAt
 						break
 					}
@@ -242,7 +313,7 @@ func (m *Materializer) flagStrandedPVCs(workers []reconcile.ObservedWorker) {
 		}
 		capacity := w.SchedulerCapacityReason != ""
 		for _, claim := range w.SchedulerPendingClaims {
-			if m.now().Sub(claim.CreatedAt) < pvcBindTimeout {
+			if m.now().Sub(claim.CreatedAt) < pvcBindTimeout || w.TimeoutDeferredClaims[claim.Namespace+"/"+claim.Name] {
 				continue
 			}
 			if !w.SchedulerMountedClaims[claim.Namespace+"/"+claim.Name] {
@@ -298,6 +369,9 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 	if err != nil {
 		return fmt.Errorf("list deployments in %s: %w", ns, err)
 	}
+	if deployments.Continue != "" {
+		capacityEvidence.incomplete[ns] = true
+	}
 	for i := range deployments.Items {
 		d := &deployments.Items[i]
 		id, ours := IsOurs(d.Labels)
@@ -308,10 +382,18 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 		o := get(id)
 		deploymentCounts[id]++
 		capacityEvidence.deploymentNamespace[id] = ns
+		capacityEvidence.deployments[id] = d
 		o.HasDeployment = true
 		o.DeploymentUID = string(d.UID)
 		o.DeploymentResourceVersion = d.ResourceVersion
 		o.DeploymentTerminating = d.DeletionTimestamp != nil
+		if codexExtraCARecord(d) {
+			if o.DeploymentCodexExtraCA == nil {
+				o.DeploymentCodexExtraCA = map[string]bool{}
+			}
+			o.DeploymentCodexExtraCA[ns] = true
+		}
+		applyDeploymentHibernationEvidence(o, d)
 		for _, c := range d.Status.Conditions {
 			if c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
 				capacityEvidence.blocked[id] = true
@@ -347,6 +429,9 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 	if err != nil {
 		return fmt.Errorf("list persistentvolumeclaims in %s: %w", ns, err)
 	}
+	if pvcs.Continue != "" {
+		capacityEvidence.incomplete[ns] = true
+	}
 	for i := range pvcs.Items {
 		p := &pvcs.Items[i]
 		id, ours := IsOurs(p.Labels)
@@ -360,15 +445,30 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 		// flight would otherwise read the doomed volume's size as live. Compute the flag
 		// once and let each case decide what it means for that claim.
 		terminating := p.DeletionTimestamp != nil
+		if terminating && (p.Name == dataPVCName(id) || p.Name == nixPVCName(id) || p.Name == dindDataPVCName(id)) {
+			if o.TerminatingClaims == nil {
+				o.TerminatingClaims = map[string]bool{}
+			}
+			o.TerminatingClaims[ns+"/"+p.Name] = true
+		}
 		if !terminating && p.Status.Phase == corev1.ClaimPending && (p.Name == nixPVCName(id) || p.Name == dataPVCName(id) || p.Name == dindDataPVCName(id)) {
-			o.SchedulerPendingClaims = append(o.SchedulerPendingClaims, reconcile.SchedulerPendingClaim{Namespace: ns, Name: p.Name, CreatedAt: p.CreationTimestamp.Time})
+			class := ""
+			if p.Spec.StorageClassName != nil {
+				class = *p.Spec.StorageClassName
+			}
+			o.SchedulerPendingClaims = append(o.SchedulerPendingClaims, reconcile.SchedulerPendingClaim{Namespace: ns, Name: p.Name, CreatedAt: p.CreationTimestamp.Time, StorageClassName: class})
 		}
 		switch p.Name {
 		case dataPVCName(id):
+			capacityEvidence.dataClaims[ns+"/"+p.Name] = p
 			o.HasDataPVC = true // exists-in-ANY-state (gates the create, UNCHANGED)
 			dataClaim := claimObservationOf(ns, id, p)
 			o.DataClaim = &dataClaim // any state, Terminating included (issue #3890)
-			if !terminating {        // a LIVE data PVC: liveness proxy + mint time for the M4 recycle
+			if o.DataClaimsByNamespace == nil {
+				o.DataClaimsByNamespace = map[string]reconcile.ClaimObservation{}
+			}
+			o.DataClaimsByNamespace[ns] = dataClaim // namespace-keyed: DataClaim above is last-scanned-wins
+			if !terminating {                       // a LIVE data PVC: liveness proxy + mint time for the M4 recycle
 				o.DataPVCLive = true
 				t := p.CreationTimestamp.Time
 				o.DataPVCCreatedAt = &t
@@ -376,7 +476,9 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 			}
 		case nixPVCName(id):
 			o.HasNixPVC = true // exists-in-ANY-state (UNCHANGED)
-			if !terminating {  // never source size or mint time from a Terminating PVC
+			nixClaim := claimObservationOf(ns, id, p)
+			o.NixClaim = &nixClaim // any state, Terminating included
+			if !terminating {      // never source size or mint time from a Terminating PVC
 				sz := p.Spec.Resources.Requests[corev1.ResourceStorage]
 				o.NixPVCSize = &sz // live nix size; nil while absent OR Terminating
 				t := p.CreationTimestamp.Time
@@ -409,7 +511,8 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 	// Unselected, for the same reason as the two lists above: a label selector would
 	// make the unmanaged-pod check below structurally blind to exactly what it looks
 	// for. Pods inherit the pod template's labels, so IsOurs works on them unchanged.
-	// Pod-list failure preserves legacy provisioning and reporting behaviour.
+	// Pod-list failure preserves legacy provisioning and reporting behaviour, except that
+	// a hibernation wake is held (hibernateWake) until a list succeeds.
 	// PodsKnown stays false. Fenced DinD maintenance rechecks pods through
 	// maintenanceObservation and waits on any read failure.
 	pods, err := m.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
@@ -420,7 +523,16 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 			"namespace", ns, "error", err)
 		return nil
 	}
+	if pods.Continue != "" {
+		// An incomplete pod list cannot prove the absence of a consumer.
+		capacityEvidence.incomplete[ns] = true
+	}
+	recordClaimMounts(capacityEvidence, ns, pods.Items)
 	byWorker := map[string][]corev1.Pod{}
+	// claimUsers maps a PVC claim name to the uids of every pod in the namespace, labelled
+	// or not, that mounts it: a writer the worker's own label never shows (hibernation
+	// volume inventory, PRD #4208).
+	claimUsers := claimUsersOf(pods.Items)
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		id, ours := IsOurs(p.Labels)
@@ -430,19 +542,15 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 		}
 		byWorker[id] = append(byWorker[id], *p)
 		capacityEvidence.pods[id] = append(capacityEvidence.pods[id], *p)
-		o := get(id)
-		o.WorkerPodCount++
-		if p.DeletionTimestamp == nil && p.UID != "" && p.Annotations[AnnotationSpecHash] == o.SpecHash {
-			for _, c := range p.Status.Conditions {
-				if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
-					o.ReadyPodUID = string(p.UID)
-				}
-			}
-		}
+		get(id) // a pod-only worker still enters the observed set
+	}
+	for id, ps := range byWorker {
+		applyPodEvidence(get(id), ps)
 	}
 	for _, o := range byID {
 		if o.Namespace == ns {
 			o.PodsKnown = true
+			o.PVCUserPodUIDs = pvcUserPodUIDs(claimUsers, o.ID)
 			// Terminating pods are in byWorker too: they still hold the workdir.
 			o.RunnerLayout = observeRunnerLayout(o.ID, byWorker[o.ID])
 		}
@@ -485,6 +593,45 @@ func (m *Materializer) observeNamespace(ctx context.Context, ns string, byID map
 		o.Roll.TargetImage = targetImages[id]
 	}
 	return nil
+}
+
+// claimUsersOf maps a PVC claim name to the uids of every pod in the list that mounts it.
+// The roll snapshot derives the PVC-user set with it from the same list that supplies
+// WorkerPodUIDs, so one report's pod set and PVC-user set never come from two reads.
+func claimUsersOf(pods []corev1.Pod) map[string][]string {
+	users := map[string][]string{}
+	for i := range pods {
+		p := &pods[i]
+		if p.UID == "" {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, v := range p.Spec.Volumes {
+			if v.PersistentVolumeClaim == nil || seen[v.PersistentVolumeClaim.ClaimName] {
+				continue
+			}
+			seen[v.PersistentVolumeClaim.ClaimName] = true
+			users[v.PersistentVolumeClaim.ClaimName] = append(users[v.PersistentVolumeClaim.ClaimName], string(p.UID))
+		}
+	}
+	return users
+}
+
+// pvcUserPodUIDs returns the sorted, de-duplicated uids of the pods that mount any of the
+// worker's data, nix or DinD data claims. Never nil: an empty result is a known-empty set.
+func pvcUserPodUIDs(claimUsers map[string][]string, id string) []string {
+	set := map[string]bool{}
+	for _, name := range []string{dataPVCName(id), nixPVCName(id), dindDataPVCName(id)} {
+		for _, u := range claimUsers[name] {
+			set[u] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for u := range set {
+		out = append(out, u)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // replicaFailureReason returns the reason on a worker Deployment's ReplicaFailure
@@ -614,6 +761,7 @@ func (m *Materializer) flagOrphan(kind, name, ns string) {
 // FULL desired list, before anything is resolved or rendered, so no later failure
 // can silently shrink it.
 func (m *Materializer) Reconcile(ctx context.Context, desired []protocol.DesiredWorker, observed []reconcile.ObservedWorker) error {
+	m.resetRefusals()
 	// Pass 1: the desired set. EVERY id, unconditionally — no resolve, no render, no
 	// error can remove one from here.
 	desiredIDs := make(map[string]bool, len(desired))
@@ -638,6 +786,13 @@ func (m *Materializer) Reconcile(ctx context.Context, desired []protocol.Desired
 		observedByID[o.ID] = o
 	}
 
+	// Freeze each worker's placement decision from THIS tick's observation, before any
+	// PVC is created or deleted below, so every render in the tick agrees.
+	ctx = context.WithValue(ctx, placementTickKey{}, m.placementDecisions(desired, observedByID))
+	// Likewise freeze whether each worker's Secret is known to carry the Codex CA key.
+	m.pruneCodexCACarry(desiredIDs)
+	ctx = context.WithValue(ctx, codexCATickKey{}, m.codexCADecisions(desired, observedByID))
+
 	var errs []error
 	tick, order := m.planRoll(ctx, desired, observedByID)
 	errs = append(errs, tick.errors...)
@@ -651,17 +806,42 @@ func (m *Materializer) Reconcile(ctx context.Context, desired []protocol.Desired
 	for _, w := range order {
 		obs := observedByID[w.ID]
 		e := tick.entries[w.ID]
+		if e != nil && e.hibernation {
+			// A hibernating worker is outside every roll pool, so the coverage
+			// uncertainty and admission gates below say nothing about it: its own
+			// conditioned writes carry the safety. It still reads its snapshot evidence
+			// through rollFrom.
+			if err := m.reconcileWorker(ctx, w, e.o); err != nil {
+				errs = append(errs, fmt.Errorf("worker %s: %w", w.ID, err))
+			}
+			continue
+		}
 		if e != nil {
 			key := coverageKey(e.coverage)
 			if uncertain[key] || migrationLaneFenced(tick, e.coverage) {
 				continue // Unknown mutations require a new observation before sibling work.
 			}
 			if !e.admitted {
-				// Independent fenced maintenance is allowed even while image admission waits.
+				// Independent fenced maintenance, wake settlement and its
+				// annotation-only op binding are allowed even while image admission
+				// waits; no replica or template mutation is.
 				if ns, err := m.cfg.Placement(w); err == nil {
-					if spec, err := m.resolver.Resolve(w.Template, w.Size); err == nil {
-						if e.blocked == "" {
-							if _, err := m.reconcileDinD(ctx, w, obs, ns, spec); err != nil {
+					if spec, err := m.resolveWorker(w); err == nil {
+						waking := w.Hibernation != nil && w.Hibernation.State == protocol.HibernationWaking
+						// duplicateWakeSettle lets only the op binding and ready report
+						// through a duplicate-canary hold; reconcileDinD still needs no block.
+						if e.blocked == "" || (waking && e.duplicateWakeSettle) {
+							var err error
+							if waking {
+								// Template and replica mutations of the wake still require
+								// e.admitted. The one unadmitted write is the annotation-only
+								// op binding (patchWakeOpAnnotation); a bound participant
+								// then reports settlement.
+								err = m.hibernateWake(ctx, w, e.o, ns, spec)
+							} else {
+								_, err = m.reconcileDinD(ctx, w, obs, ns, spec)
+							}
+							if err != nil {
 								uncertain[key] = true
 								errs = append(errs, err)
 							}
@@ -817,7 +997,7 @@ func (m *Materializer) recycleWorkerVolumes(ctx context.Context, w protocol.Desi
 			return fmt.Errorf("recycle reservation deployment unavailable")
 		}
 		if e.dep.Spec.Replicas == nil || *e.dep.Spec.Replicas != 0 {
-			body, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": e.dep.UID, "resourceVersion": e.dep.ResourceVersion}, "spec": map[string]any{"replicas": 0}})
+			body, err := json.Marshal(map[string]any{"metadata": m.withOperatorMetadata(map[string]any{"uid": e.dep.UID, "resourceVersion": e.dep.ResourceVersion}), "spec": map[string]any{"replicas": 0}})
 			if err != nil {
 				return err
 			}
@@ -829,6 +1009,16 @@ func (m *Materializer) recycleWorkerVolumes(ctx context.Context, w protocol.Desi
 		}
 		if len(e.pods) != 0 {
 			return nil
+		}
+		// A retained /data recycle needs the own claim's UID and liveness. Once the
+		// scale-down has completed and the pods are gone, refuse before any delete (/nix
+		// included) when the own claim exists but is Terminating or has no UID.
+		if vols.Data {
+			if has, live := ownDataPresence(w, obs, ns); has {
+				if c := ownDataClaim(w, obs, ns); !live || (c != nil && c.UID == "") {
+					return fmt.Errorf("recycle data claim evidence unavailable; re-poll required")
+				}
+			}
 		}
 	}
 	// Phase 1: optimistic deletion fences a delayed recycle after a pin change.
@@ -855,8 +1045,10 @@ func (m *Materializer) recycleWorkerVolumes(ctx context.Context, w protocol.Desi
 	// one is already being reaped, so re-deleting it is a redundant call (matching the nix
 	// arm's NixPVCSize != nil liveness gate above; /data has no size, so DataPVCLive is its
 	// proxy).
-	if vols.Data && obs.HasDataPVC && obs.DataPVCLive {
-		names = append(names, dataPVCName(w.ID))
+	if vols.Data {
+		if _, live := ownDataPresence(w, obs, ns); live {
+			names = append(names, dataPVCName(w.ID))
+		}
 	}
 	// rollSnapshot scans every namespace pod, including terminating and unmanaged
 	// pods. Unknown snapshot evidence or any selected mount defers this tick.
@@ -870,14 +1062,146 @@ func (m *Materializer) recycleWorkerVolumes(ctx context.Context, w protocol.Desi
 			}
 		}
 	}
+	// Retained /data recycle: record the claim's Codex CA stamp on the retained Deployment
+	// BEFORE the claim goes, so a controller restart between the delete and the
+	// replacement create does not lose the evidence (the carry is in-process only). The
+	// record mirrors the claim exactly: set when stamped, cleared when not, so a stale
+	// record can never promote an unstamped replacement. Nothing is deleted unless the
+	// sync is confirmed or already matches.
+	var dataUID *types.UID
+	if retained && slices.Contains(names, dataPVCName(w.ID)) {
+		claim := ownDataClaim(w, obs, ns)
+		if claim == nil || claim.Terminating || claim.UID == "" {
+			return fmt.Errorf("recycle data claim evidence unavailable; re-poll required")
+		}
+		uid := types.UID(claim.UID)
+		dataUID = &uid
+		if err := m.syncRetainedCodexCARecord(ctx, ns, rollFrom(ctx, w.ID), claim.CodexExtraCA); err != nil {
+			return err
+		}
+	}
 	for _, name := range names {
-		if err := m.client.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		// A stamped /data claim is the only durable proof the Secret has the Codex CA
+		// key; carry it across the delete so the replacement claim is stamped too. The
+		// carry is set BEFORE the delete, whatever its outcome: an apiserver that commits
+		// the delete but loses the response must not drop the evidence. If the delete
+		// really failed and the claim stays live, the next tick's observation of a live
+		// own-namespace claim clears the carry.
+		if name == dataPVCName(w.ID) {
+			if c := ownDataClaim(w, obs, ns); c != nil && c.CodexExtraCA {
+				m.setCodexCACarry(w.ID, ns)
+			}
+		}
+		opts := metav1.DeleteOptions{}
+		if name == dataPVCName(w.ID) && dataUID != nil {
+			// Fence a delayed delete: it must never hit a replacement claim that already
+			// carries a new UID. A Conflict means the claim we meant to delete is gone.
+			opts.Preconditions = &metav1.Preconditions{UID: dataUID}
+		}
+		err := m.client.CoreV1().PersistentVolumeClaims(ns).Delete(ctx, name, opts)
+		gone := apierrors.IsNotFound(err) || (opts.Preconditions != nil && apierrors.IsConflict(err))
+		if err != nil && !gone {
 			errs = append(errs, fmt.Errorf("delete pvc %s for recycle: %w", name, err))
+		} else if err != nil {
+			m.log.Info("recycling hosted worker volumes: pvc already gone or replaced (uid precondition)", "worker_id", w.ID, "pvc", name, "namespace", ns)
 		} else {
 			m.log.Info("recycling hosted worker volumes: deleted pvc", "worker_id", w.ID, "pvc", name, "namespace", ns)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// ensurePVCs creates each of the worker's claims the observation says is missing,
+// treating AlreadyExists as success unless newPlacement is set, where it reports deferred
+// (see below). It never deletes or resizes anything.
+//
+// With newPlacement set, new claims are stamped uzi.dev/placement=new only when the
+// worker's tick decision says stamped (no claim exists, or every existing one is
+// stamped). A Terminating claim holds back every create: during a staggered deletion the
+// decision counts the Terminating claim, so a create made now could be UNSTAMPED, and
+// that unstamped replacement would pin the worker to the legacy placement for good.
+// Inconsistent presence evidence also defers: never mint claims using a placement
+// decision that counted a claim now marked absent. A fresh tick must decide from
+// the current claim set.
+//
+// stampCodexCA stamps the /data claim this call creates with AnnotationCodexExtraCA.
+// codexStamped reports that THAT create returned success with the stamp, name and
+// namespace intact (a failed or unconfirmed create is not evidence; the carry survives
+// it). A confirmed stamp retires the carry.
+func (m *Materializer) ensurePVCs(ctx context.Context, w protocol.DesiredWorker, obs reconcile.ObservedWorker, ns string, spec preset.Spec, stampCodexCA bool) (deferred, codexStamped bool, err error) {
+	placementSet := m.cfg.NewPlacementSet()
+	ownHas, _ := ownDataPresence(w, obs, ns)
+	stamp := false
+	if placementSet {
+		for _, c := range []struct {
+			has   bool
+			claim *reconcile.ClaimObservation
+		}{
+			{ownHas, ownDataClaim(w, obs, ns)},
+			{obs.HasNixPVC, obs.NixClaim},
+			{obs.HasDinDDataPVC, obs.DinDClaim},
+		} {
+			if !c.has && c.claim != nil {
+				return true, false, nil
+			}
+			if c.has && c.claim != nil && c.claim.Terminating {
+				return false, false, nil
+			}
+		}
+		stamp = m.placementStampedFor(ctx, w, obs)
+	}
+	for _, pvc := range RenderPVCs(m.cfg, w, spec) {
+		isData := false
+		switch pvc.Name {
+		case dataPVCName(w.ID):
+			if ownHas {
+				continue
+			}
+			isData = true
+		case nixPVCName(w.ID):
+			if obs.HasNixPVC {
+				continue
+			}
+		case dindDataPVCName(w.ID):
+			if obs.HasDinDDataPVC {
+				continue
+			}
+		}
+		if stamp {
+			if pvc.Annotations == nil {
+				pvc.Annotations = map[string]string{}
+			}
+			pvc.Annotations[AnnotationPlacement] = placementNew
+		}
+		if isData && stampCodexCA {
+			if pvc.Annotations == nil {
+				pvc.Annotations = map[string]string{}
+			}
+			pvc.Annotations[AnnotationCodexExtraCA] = codexExtraCAWritten
+		}
+		created, err := m.client.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			m.recordPVCRejection(w.ID, pvc.Name, err)
+			return false, codexStamped, fmt.Errorf("create pvc %s: %w", pvc.Name, err)
+		}
+		if err != nil && placementSet {
+			// AlreadyExists does not prove the existing claim carries the stamp we
+			// attempted, and this tick's decision was made without it. Defer further
+			// provisioning (no more claims or Deployment render) until the next
+			// observation decides placement.
+			m.log.Info("pvc already exists but is not attributed to the worker; deferring", "worker_id", w.ID, "pvc", pvc.Name)
+			return true, codexStamped, nil
+		}
+		if err == nil && isData && stampCodexCA && created != nil && created.Name == pvc.Name &&
+			created.Namespace == ns && created.Annotations[AnnotationCodexExtraCA] == codexExtraCAWritten {
+			codexStamped = true
+			m.clearCodexCACarry(w.ID, ns)
+		}
+		if err == nil && pvc.Name == dindDataPVCName(w.ID) {
+			m.recordEpochMint(ctx, w.ID, created)
+		}
+	}
+	return false, codexStamped, nil
 }
 
 // withinRecycleCooldown reports whether the worker's disk volumes were minted too
@@ -886,9 +1210,9 @@ func (m *Materializer) recycleWorkerVolumes(ctx context.Context, w protocol.Desi
 // older would let a genuinely-old sibling volume defeat the cooldown and thrash. A nil
 // timestamp everywhere (no live PVC observed) allows the recycle — there is nothing to
 // prove a recent one.
-func (m *Materializer) withinRecycleCooldown(obs reconcile.ObservedWorker) bool {
+func (m *Materializer) withinRecycleCooldown(w protocol.DesiredWorker, obs reconcile.ObservedWorker, ns string) bool {
 	var youngest *time.Time
-	for _, t := range []*time.Time{obs.NixPVCCreatedAt, obs.DataPVCCreatedAt} {
+	for _, t := range []*time.Time{obs.NixPVCCreatedAt, ownDataCreatedAt(w, obs, ns)} {
 		if t != nil && (youngest == nil || t.After(*youngest)) {
 			youngest = t
 		}
@@ -925,8 +1249,15 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 		return nil
 	}
 
-	spec, err := m.resolver.Resolve(w.Template, w.Size)
+	spec, err := m.resolveWorker(w)
 	if err != nil {
+		if IsRefused(err) {
+			// Same posture as an unknown preset: render nothing, touch nothing, keep the
+			// worker desired. The reason reaches the fleet report via recordRefusal.
+			m.log.Warn("desired worker's size is refused; skipping its RENDER only (its existing objects are deliberately left alone)",
+				"worker_id", w.ID, "reason", err.Error())
+			return nil
+		}
 		if preset.IsUnknown(err) {
 			// Log and skip RENDERING. The worker stays desired (see Reconcile's contract),
 			// so its existing objects are untouched and it is picked up the moment this
@@ -947,16 +1278,77 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 	// would strand a working worker), or the api's buffer expired unread and recovery
 	// is a rotation. Never invent one, never clear the existing Secret on account of
 	// it, and never log the field.
+	secretWritten := false
 	if w.JoinToken != nil {
 		// There is no get on Secrets, so "create if absent" is not available to us — and
 		// does not need to be. Issue the create and treat AlreadyExists as success. That
 		// is the WHOLE of Secret idempotence, and it needs no read.
-		_, err := m.client.CoreV1().Secrets(ns).Create(ctx, RenderSecret(m.cfg, w, *w.JoinToken), metav1.CreateOptions{})
+		secret := RenderSecret(m.cfg, w, *w.JoinToken)
+		// Kubernetes limits the sum of Data values, including duplicate CA copies.
+		// Budget the rendered object and actual token, without exposing either.
+		remaining := corev1.MaxSecretSize
+		for _, value := range secret.Data {
+			if len(value) > remaining {
+				return fmt.Errorf("worker secret data exceeds Kubernetes %d-byte limit", corev1.MaxSecretSize)
+			}
+			remaining -= len(value)
+		}
+		created, err := m.client.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{})
 		if err != nil && !apierrors.IsAlreadyExists(err) {
 			// The error is from the apiserver about an object it rejected; it does not carry
 			// the Secret's data. Still, nothing here interpolates the token.
 			return fmt.Errorf("create token secret: %w", err)
 		}
+		// Only the apiserver's own response to THIS create proves the Codex CA key was
+		// written (AlreadyExists proves nothing about the existing Secret's contents).
+		// Carry that fact until the /data claim is created with the durable stamp.
+		if err == nil && created != nil && created.Name == secretName(w.ID) && created.Namespace == ns &&
+			len(created.Data[codexExtraCACertKey]) > 0 {
+			m.setCodexCACarry(w.ID, ns)
+			secretWritten = true
+		}
+	}
+	if secretWritten {
+		// A claim that already exists unstamped (the token arrived after the PVCs were
+		// created) gets the stamp by a confirmed patch now, or the next tick retires the
+		// carry and the env is never rendered. An unconfirmed stamp stops the pass here,
+		// before hibernation, DinD, the recycle arms and ensurePVCs.
+		obs, err = m.stampCodexCAClaim(ctx, w, obs, ns)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Hibernation (PRD #4205) owns the worker entirely while its desired state is set:
+	// it must run before DinD maintenance and both recycle arms below, none of which
+	// may scale a parked worker or delete its volumes. The claims are still created if
+	// missing, and the Secret above is never touched.
+	if w.Hibernation != nil {
+		deferred, codexStamped, err := m.ensurePVCs(ctx, w, obs, ns, spec, m.codexCANoClaimEvidence(w, obs, ns))
+		if err != nil {
+			return err
+		}
+		if m.codexCAWriteDeferred(ctx, w, obs, secretWritten, codexStamped) {
+			// The Codex CA evidence was written this pass; the Deployment (create or wake)
+			// waits for the next observation to see it, so it renders the env once.
+			return nil
+		}
+		if deferred {
+			// Claim attribution blocks provisioning and wake, not the guarded stop
+			// of a Deployment we already own. Never create or retarget one here.
+			if obs.HasDeployment && w.Hibernation.State == protocol.HibernationPreparing {
+				return m.reconcileHibernation(ctx, w, obs, ns, spec)
+			}
+			return nil
+		}
+		// A worker with no Deployment is placed only over claims live at the render
+		// size (deploymentPlacementBlocked), so an undersized retained claim must be
+		// grown in place first. Size-only and upward: no claim is ever deleted or
+		// recycled on a hibernation path.
+		if legacy && !obs.HasDeployment {
+			m.expandClaimsFor(ctx, w, obs, ns, spec, true)
+		}
+		return m.reconcileHibernation(ctx, w, obs, ns, spec)
 	}
 
 	// Deferring durable data recycling does not defer DinD maintenance.
@@ -988,17 +1380,18 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 	// discard it. It falls through to normal reconcile (like the cooldown case) with a fixed
 	// deferral token, rather than recycling. recycleWorkerVolumes itself also refuses to drop
 	// a held /data volume, so this arm is doubly guarded.
-	if legacy && m.recycle.Enabled && w.DiskPressure && !w.Ephemeral && obs.HasNixPVC && obs.HasDataPVC {
+	ownHasData, _ := ownDataPresence(w, obs, ns)
+	if legacy && m.recycle.Enabled && w.DiskPressure && !w.Ephemeral && obs.HasNixPVC && ownHasData {
 		switch {
 		case w.CustodyHeld:
 			m.log.Info(fmt.Sprintf("disk-recycle-skipped-custody worker=%s", w.ID))
 			// custody protects unpublished work: fall through to normal reconcile; do NOT recycle.
 		case dockerDataPressure:
 			// The durable-data deferral was already logged before DinD handling.
-		case m.withinRecycleCooldown(obs):
+		case m.withinRecycleCooldown(w, obs, ns):
 			m.log.Info(fmt.Sprintf("disk-recycle-skipped-cooldown worker=%s", w.ID))
 			// display-only capacity-warn: fall through to normal reconcile; do NOT return.
-		case m.pressureRecycleEligible(w, obs):
+		case m.pressureRecycleEligible(w, obs, ns):
 			return m.recycleWorkerVolumes(ctx, w, obs, ns, recycleVolumes{Nix: true, Data: !w.Docker, Pressure: true})
 		}
 	}
@@ -1025,28 +1418,14 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 	// The dind data root (issue #224 M-a) is a THIRD claim, and only for a docker worker:
 	// RenderPVCs emits it only when w.Docker, so this loop never sees it for a plain one
 	// and its gate cannot mis-fire there.
-	for _, pvc := range RenderPVCs(m.cfg, w, spec) {
-		switch pvc.Name {
-		case dataPVCName(w.ID):
-			if obs.HasDataPVC {
-				continue
-			}
-		case nixPVCName(w.ID):
-			if obs.HasNixPVC {
-				continue
-			}
-		case dindDataPVCName(w.ID):
-			if obs.HasDinDDataPVC {
-				continue
-			}
-		}
-		created, err := m.client.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
-		if err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create pvc %s: %w", pvc.Name, err)
-		}
-		if err == nil && pvc.Name == dindDataPVCName(w.ID) {
-			m.recordEpochMint(ctx, w.ID, created)
-		}
+	deferred, codexStamped, err := m.ensurePVCs(ctx, w, obs, ns, spec, m.codexCANoClaimEvidence(w, obs, ns))
+	if deferred || err != nil {
+		return err
+	}
+	if m.codexCAWriteDeferred(ctx, w, obs, secretWritten, codexStamped) {
+		// See the hibernation branch: no Deployment create or patch until the next tick
+		// observes the Codex CA stamp.
+		return nil
 	}
 
 	// Size-only PVC expansion (issue #3890): never touches the Deployment, the pod
@@ -1057,7 +1436,7 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 	}
 
 	// The Deployment.
-	dep := RenderDeployment(m.cfg, w, spec)
+	dep := RenderDeployment(m.renderCfgFor(ctx, w, obs), w, spec)
 	if e := rollFrom(ctx, w.ID); e != nil {
 		dep = e.target.DeepCopy()
 	}
@@ -1075,16 +1454,16 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 		// Suppress the (re)create while a nix PVC EXISTS but is not LIVE-at-desired-size
 		// (Terminating, or mid-recycle). Never place the Deployment over a doomed/undersized
 		// volume. When the nix PVC is ABSENT (HasNixPVC==false: first-create or post-reap
-		// re-mint tick) this is false, so first-provision and re-mint still create in one tick.
+		// re-mint tick) this is false, so first-provision and re-mint still create in one
+		// tick, except that a pass which writes the Codex CA evidence (a Secret with the
+		// key, or the stamped /data claim) stops after ensurePVCs (codexCAWriteDeferred),
+		// so the Deployment is created on the following tick.
 		//
 		// M4: a Terminating /data PVC (present but not live) mid disk-pressure recycle also
 		// suppresses the recreate — /data has no size, so its liveness is the gate. dataBlocking
 		// is false when /data is ABSENT (first-provision) or LIVE (steady state), so neither is
 		// affected; it fires only for a present-but-Terminating /data volume.
-		nixLiveAtSize := obs.NixPVCSize != nil && obs.NixPVCSize.Cmp(spec.NixSize) >= 0
-		dataBlocking := obs.HasDataPVC && !obs.DataPVCLive // present but Terminating
-		dindBlocking := w.Docker && obs.HasDinDDataPVC && !obs.DinDPVCLive
-		if (obs.HasNixPVC && !nixLiveAtSize) || dataBlocking || dindBlocking {
+		if deploymentPlacementBlocked(w, obs, spec, ns) {
 			return nil
 		}
 		_, err := m.client.AppsV1().Deployments(ns).Create(ctx, dep, metav1.CreateOptions{})
@@ -1099,7 +1478,8 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 	paused := false
 	if e := rollFrom(ctx, w.ID); e != nil && e.dep != nil && e.dep.Spec.Replicas != nil && *e.dep.Spec.Replicas == 0 {
 		paused = true
-		if len(e.pods) != 0 || !obs.HasNixPVC || obs.NixPVCSize == nil || obs.NixPVCSize.Cmp(spec.NixSize) < 0 || !obs.HasDataPVC || !obs.DataPVCLive || (w.Docker && (!obs.HasDinDDataPVC || !obs.DinDPVCLive)) {
+		pausedOwnHas, pausedOwnLive := ownDataPresence(w, obs, ns)
+		if len(e.pods) != 0 || !obs.HasNixPVC || obs.NixPVCSize == nil || obs.NixPVCSize.Cmp(spec.NixSize) < 0 || !pausedOwnHas || !pausedOwnLive || (w.Docker && (!obs.HasDinDDataPVC || !obs.DinDPVCLive)) {
 			return nil
 		}
 	}
@@ -1169,6 +1549,30 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 	return nil
 }
 
+// withOperatorMetadata adds the operator's Deployment labels and annotations to a merge
+// patch's metadata, so every update the controller sends carries them: an admission
+// policy that also validates updates would otherwise refuse a reservation or scale-down
+// on a worker created before they were configured, and that worker could never roll. A
+// key the patch already sets (the roll marker) keeps its value.
+func (m *Materializer) withOperatorMetadata(meta map[string]any) map[string]any {
+	if len(m.cfg.DeploymentLabels) > 0 {
+		meta["labels"] = m.cfg.DeploymentLabels
+	}
+	if len(m.cfg.DeploymentAnnotations) > 0 {
+		ann, _ := meta["annotations"].(map[string]any)
+		if ann == nil {
+			ann = map[string]any{}
+		}
+		for k, v := range m.cfg.DeploymentAnnotations {
+			if _, set := ann[k]; !set {
+				ann[k] = v
+			}
+		}
+		meta["annotations"] = ann
+	}
+	return meta
+}
+
 // patchFor builds the merge patch that re-renders a drifted Deployment's pod
 // template. The selector is deliberately absent: it is immutable, and sending it
 // would be a rejected request at best.
@@ -1191,12 +1595,34 @@ func (m *Materializer) reconcileWorkerWithLegacy(ctx context.Context, w protocol
 // workers.tolerations); see templateForMergePatch. liveSelector is the observed
 // template's selector.
 func patchFor(dep *appsv1.Deployment, liveSelector map[string]string) ([]byte, error) {
+	return patchForWithAnnotations(dep, liveSelector, nil)
+}
+
+// patchForWithAnnotations is patchFor that also sets Deployment-object annotations
+// (metadata, not the pod template) in the same conditioned write.
+func patchForWithAnnotations(dep *appsv1.Deployment, liveSelector map[string]string, annotations map[string]string) ([]byte, error) {
 	tmpl, err := templateForMergePatch(dep.Spec.Template, liveSelector)
 	if err != nil {
 		return nil, err
 	}
+	meta := map[string]any{"uid": dep.UID, "resourceVersion": dep.ResourceVersion}
+	// The operator's Deployment metadata reaches an existing worker on its next drift
+	// roll. A merge patch adds and updates keys; one dropped from the values stays until
+	// the worker is reprovisioned. The caller's annotations (the hibernation op) are
+	// written in the same conditioned patch and win over a same-named operator key.
+	meta["labels"] = dep.Labels
+	merged := make(map[string]string, len(dep.Annotations)+len(annotations))
+	for k, v := range dep.Annotations {
+		merged[k] = v
+	}
+	for k, v := range annotations {
+		merged[k] = v
+	}
+	if len(merged) > 0 {
+		meta["annotations"] = merged
+	}
 	patch := map[string]any{
-		"metadata": map[string]any{"uid": dep.UID, "resourceVersion": dep.ResourceVersion},
+		"metadata": meta,
 		"spec": map[string]any{
 			"replicas": 1,
 			"template": tmpl,
@@ -1287,6 +1713,7 @@ func templateForMergePatch(tmpl corev1.PodTemplateSpec, live map[string]string) 
 // one, and the delete NotFounds — which this loop already tolerates.
 func (m *Materializer) teardown(ctx context.Context, id, ns string) error {
 	m.log.Info("tearing down a hosted worker the api no longer wants", "worker_id", id, "namespace", ns)
+	m.clearCodexCACarryFor(id)
 	var errs []error
 
 	if err := m.client.AppsV1().Deployments(ns).Delete(ctx, deploymentName(id), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {

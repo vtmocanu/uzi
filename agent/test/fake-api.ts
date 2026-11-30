@@ -82,10 +82,27 @@ export class FakeApi {
   private readonly switchAfterAck = new Set<string>();
   /** Runs with a pending switch: GET drains nothing (the server fence) and APPLIED is refused. */
   private readonly switchPendingRuns = new Set<string>();
+  /** Issue #4201: the in-place-negotiated server DRAINS inputs (with receipts and the switch signal) while a switch
+   *  is pending, and its ACK is accepted; APPLIED for non-revise rows is
+   *  still refused 409 switch_pending until the stamp clears. Off: the v1 contract (GET drains nothing). */
+  inPlaceInputDrain = false;
   private readonly delayedReceipts = new Map<ReceiptKind, number>();
   /** Issue #1604: a pending switch whose `credential_switch {generation}` signal rides every GET
    *  (the real server's transport). Absent keeps the #1673 shape: no signal on the GET. */
   private readonly switchSignalGeneration = new Map<string, number>();
+  /** Issue #4201: the op id of a pending switch, riding the GET /inputs `credential_switch` signal. */
+  private readonly switchOpIds = new Map<string, string>();
+  /** Issue #4201: scripted outcomes of POST /runs/{id}/credential-switch/apply, consumed in order. */
+  private readonly applyScripts = new Map<string, ApplyScript[]>();
+  /** Issue #4201: ops the fake already applied (the real server is idempotent per op: a retry replays). */
+  private readonly appliedOps = new Map<string, { token: string; ordinal: number; messageSeq: number }>();
+  private readonly appliedOrdinal = new Map<string, number>();
+  /** Issue #4201: every apply request, with the wire fields the server fences on. */
+  readonly applyRequests: Array<{ runId: string; body: Record<string, unknown> }> = [];
+  /** Issue #4201: every `credential_switch_uncertain` report. */
+  readonly uncertainRequests: Array<{ runId: string; body: Record<string, unknown> }> = [];
+  private readonly uncertainReplyDrops = new Map<string, number>();
+  private readonly uncertainRefusals = new Set<string>();
   /** Issue #1604: the claim generation that ACKed each input id, per run, so the server's
    *  own-revise APPLIED exemption under switch_pending (D6) can be mirrored. */
   private readonly ackGenerationByRun = new Map<string, Map<number, number>>();
@@ -309,6 +326,11 @@ export class FakeApi {
   // fake trusts the test for the claimant/authz; the runner's predicate logic is what's under
   // test). No override for an owner => 404 (fail closed), matching the server's not-found.
   private readonly orphanByRun = new Map<string, { httpStatus: number; identity?: RunOrphanClassificationResponse }>();
+  /** issue #4628: scripted answers of the fresh resume routes, and every call made to them. */
+  freshResume: { authority?: boolean; seededRefusal?: string; abandonStatus?: number; bundle?: Buffer;
+    /** The state route's answer; absent is the 404 of an unknown transfer. */
+    state?: (frid: string, query: Record<string, string>) => { status: number; body: unknown } } = {};
+  readonly freshResumeCalls: Array<{ route: string; runId: string; frid: string; body: Record<string, unknown>; query: Record<string, string> }> = [];
   private codexDelayMs = 0;
   private codexResponseOverride: unknown | undefined;
 
@@ -327,6 +349,10 @@ export class FakeApi {
   /** Focused receipt fixture: hold a message response until its request is aborted. */
   holdMessagesUntilAbort?: (runId: string, body: Record<string, unknown>) => boolean;
   abortedHeldMessages = 0;
+  /** Focused latency fixture: wall-clock delay (ms) applied by the HTTP route before a messages batch is recorded.
+   *  It is HTTP-only: acceptMessages never traverses it. */
+  delayMessagesMs?: (runId: string, body: Record<string, unknown>) => number;
+  delayedMessages = 0;
   readonly usageRequests: Record<string, unknown>[] = [];
   checkedTransport = false;
   private readonly checkedFencedRuns = new Set<string>();
@@ -812,7 +838,7 @@ export class FakeApi {
   // an owner Resume is refused until the settled acknowledgement moves it to credential_switch_unsettled.
   private readonly switchHolds = new Map<string, { state: "settling" | "unsettled"; generation: number }>();
   /** Every hold / hold-settled report received, with the wire fields the server fences on. */
-  readonly holdRequests: Array<{ runId: string; status: string; claim_generation?: number; register_nonce?: string }> = [];
+  readonly holdRequests: Array<{ runId: string; status: string; claim_generation?: number; register_nonce?: string; op_id?: string }> = [];
   private readonly holdReplyDrops = new Map<string, number>();
   private holdRefusals = new Set<string>();
 
@@ -841,6 +867,22 @@ export class FakeApi {
     return "resumed";
   }
 
+  /** Reports the fake refused with 409 credential_switch_release_retired (a negotiated registration's v1 release or op-less hold). */
+  readonly retiredSwitchRefusals: Array<{ runId: string; status: string }> = [];
+
+  private forcedApplyNegotiated = false;
+
+  /** For a test whose client negotiates in-place apply without registering: the fake then behaves as the api does for it. */
+  negotiateApply(): void {
+    this.forcedApplyNegotiated = true;
+  }
+
+  /** The newest registration advertised credential_switch_in_place_v1, which the api stamps as negotiated. */
+  private currentRegistrationNegotiatedApply(): boolean {
+    return this.forcedApplyNegotiated ||
+      (this.registers[this.registers.length - 1]?.protocol_capabilities?.includes("credential_switch_in_place_v1") ?? false);
+  }
+
   private credentialSwitchHoldState(runId: string, body: StateRequest, res: http.ServerResponse): void {
     const send = (status: number, payload: unknown): void => {
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -850,6 +892,7 @@ export class FakeApi {
       runId, status: body.status,
       ...(body.claim_generation !== undefined ? { claim_generation: body.claim_generation } : {}),
       ...(body.register_nonce !== undefined ? { register_nonce: body.register_nonce } : {}),
+      ...((body as { op_id?: string }).op_id !== undefined ? { op_id: (body as { op_id?: string }).op_id } : {}),
     });
     if (!body.register_nonce) return send(400, { error: "register_nonce is required" });
     const generation = body.claim_generation as number;
@@ -996,9 +1039,98 @@ export class FakeApi {
    *  and carries `credential_switch {generation}` (the server's transport), and APPLIED is refused
    *  switch_pending except for the claim's own ACKed revise_plan rows (D6). The worker's
    *  credential_switch (or credential_switch_failed) report clears it, as the server's release does. */
-  requestCredentialSwitch(runId: string, generation: number): void {
+  requestCredentialSwitch(runId: string, generation: number, opId?: string): void {
     this.switchPendingRuns.add(runId);
     this.switchSignalGeneration.set(runId, generation);
+    if (opId !== undefined) this.switchOpIds.set(runId, opId);
+  }
+
+  /** Issue #4201: script the next apply outcomes for this run (consumed in order). An empty queue
+   *  answers like an api without the route (chi's text/plain 404). */
+  scriptApply(runId: string, ...steps: ApplyScript[]): void {
+    this.applyScripts.set(runId, [...(this.applyScripts.get(runId) ?? []), ...steps]);
+  }
+
+  /** Issue #4201: apply the next `count` uncertain reports server-side, then drop the connection (a lost ACK). */
+  dropUncertainReplies(runId: string, count: number): void {
+    this.uncertainReplyDrops.set(runId, count);
+  }
+
+  /** Issue #4201: refuse (409, not applied) every uncertain report for this run until cleared. */
+  refuseUncertain(runId: string, refuse = true): void {
+    if (refuse) this.uncertainRefusals.add(runId); else this.uncertainRefusals.delete(runId);
+  }
+
+  /** Issue #4201: the server's apply of one op: appends the `credential_switch` feed frame at
+   *  max(seq)+1 and clears the pending switch; a repeat of the same op replays the same answer. */
+  private applySwitch(runId: string, opId: string, token: string): { token: string; ordinal: number; messageSeq: number; replay: boolean } {
+    const prior = this.appliedOps.get(opId);
+    if (prior) return { ...prior, replay: true };
+    const list = this.messagesByRun.get(runId) ?? [];
+    const seen = this.seenSeqByRun.get(runId) ?? new Set<number>();
+    const messageSeq = Math.max(0, ...list.map((m) => m.seq)) + 1;
+    seen.add(messageSeq);
+    list.push({ seq: messageSeq, kind: "credential_switch", payload: { op_id: opId } } as unknown as OutgoingMessage);
+    this.messagesByRun.set(runId, list);
+    this.seenSeqByRun.set(runId, seen);
+    const ordinal = (this.appliedOrdinal.get(runId) ?? 0) + 1;
+    this.appliedOrdinal.set(runId, ordinal);
+    const applied = { token, ordinal, messageSeq };
+    this.appliedOps.set(opId, applied);
+    this.switchPendingRuns.delete(runId);
+    this.switchSignalGeneration.delete(runId);
+    this.switchOpIds.delete(runId);
+    return { ...applied, replay: false };
+  }
+
+  private handleApply(res: http.ServerResponse, runId: string, json: Record<string, unknown>): void {
+    this.applyRequests.push({ runId, body: structuredClone(json) });
+    this.requestLog.push("apply");
+    const opId = String(json.op_id ?? "");
+    const step = this.appliedOps.has(opId) ? undefined : this.applyScripts.get(runId)?.shift();
+    const replyJson = (status: number, body: unknown): void => send(res, status, body);
+    if (this.appliedOps.has(opId) && !step) {
+      const a = this.applySwitch(runId, opId, "");
+      return replyJson(200, { outcome: "applied", token: a.token, ordinal: a.ordinal, message_seq: a.messageSeq, replay: true });
+    }
+    if (!step || step.outcome === "route_absent") {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404 page not found\n");
+      return;
+    }
+    switch (step.outcome) {
+      case "applied": {
+        const a = this.applySwitch(runId, opId, step.token);
+        if (step.replyLost) { res.destroy(); return; }
+        return replyJson(200, { outcome: "applied", token: a.token, ordinal: a.ordinal, message_seq: a.messageSeq, replay: a.replay });
+      }
+      case "superseded":
+        if (step.newOpId !== undefined) this.switchOpIds.set(runId, step.newOpId);
+        return replyJson(200, { outcome: "superseded" });
+      case "not_applied": return replyJson(200, { outcome: "not_applied", reason: step.reason ?? "no_pending_switch" });
+      case "refused_committed": return replyJson(200, { outcome: "refused_committed", reason: step.reason ?? "already_committed" });
+      case "fenced": return replyJson(404, { error: "run not found for this worker" });
+      case "garbage": return replyJson(500, { error: "boom" });
+    }
+  }
+
+  private credentialSwitchUncertainState(runId: string, body: StateRequest, res: http.ServerResponse): void {
+    const raw = structuredClone(body) as unknown as Record<string, unknown>;
+    this.uncertainRequests.push({ runId, body: raw });
+    if (typeof raw.op_id !== "string" || raw.op_id === "") return send(res, 400, { error: "invalid request body" });
+    // As the api: a missing registration nonce on an op-carrying report changes nothing and is a not-applied 409.
+    if (!body.register_nonce) return send(res, 409, { applied: false, run: { id: runId, status: "running", hold_reason: null } });
+    if (this.uncertainRefusals.has(runId)) return send(res, 409, { applied: false, run: { id: runId, status: "running", hold_reason: null } });
+    this.states.push({ runId, body });
+    this.requestLog.push("state:credential_switch_uncertain");
+    this.setOwnershipStatus(runId, "paused", body.claim_generation as number);
+    const drops = this.uncertainReplyDrops.get(runId) ?? 0;
+    if (drops > 0) {
+      this.uncertainReplyDrops.set(runId, drops - 1);
+      res.destroy();
+      return;
+    }
+    send(res, 200, { run: { id: runId, status: "paused", hold_reason: null }, disposition: "uncertain" });
   }
 
   /** Issue #1604: drop every /state report for this run matching `matches` (the connection is
@@ -1585,6 +1717,8 @@ export class FakeApi {
       const ownReviseOnly =
         active && Array.isArray(ids) && ids.length > 0 &&
         ids.every((id) => rows.some((row) => row.id === id && row.kind === "revise_plan") && ackGens?.get(id) === generation);
+      // The in-place-negotiated server (inPlaceInputDrain) accepts the ACK of what it drained, but still refuses APPLIED
+      // while the stamp is pending: an applied row leaves replay, so it waits until the switch has settled in place.
       if (kind === "applied" && this.switchPendingRuns.has(runId) && !ownReviseOnly)
         return sendReceipt(409, { error: "input receipt conflicts with claim", reason: "switch_pending" });
       const delay = this.delayedReceipts.get(kind) ?? 0;
@@ -1703,6 +1837,9 @@ export class FakeApi {
       return reply(answer.status, answer.body, answer.drop);
     }
 
+    const applyMatch = /^\/api\/worker\/runs\/([^/]+)\/credential-switch\/apply$/.exec(p);
+    if (req.method === "POST" && applyMatch) return this.handleApply(res, applyMatch[1] as string, json);
+
     const runMatch =
       /^\/api\/worker\/runs\/([^/]+)\/(messages|state|inputs)$/.exec(p);
     if (runMatch) {
@@ -1713,6 +1850,11 @@ export class FakeApi {
           await new Promise<void>((resolve) => res.once("close", resolve));
           this.abortedHeldMessages++;
           return;
+        }
+        const delayMs = this.delayMessagesMs?.(runId, json) ?? 0;
+        if (delayMs > 0) {
+          this.delayedMessages++;
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
         }
         return this.handleMessages(res, runId, json);
       }
@@ -1749,7 +1891,7 @@ export class FakeApi {
         const rows = this.inputsByRun.get(runId) ?? [];
         const applied = this.appliedByRun.get(runId) ?? new Set<number>();
         const switchPending = this.switchPendingRuns.has(runId);
-        const pending = (switchPending
+        const pending = (switchPending && !this.inPlaceInputDrain
           ? []
           : rows.filter((row) => !applied.has(row.id)).sort((a, b) => a.id - b.id)
         ).slice(0, this.inputPageSize ?? Infinity);
@@ -1763,7 +1905,7 @@ export class FakeApi {
         return sendInputs(200, {
           inputs: pending,
           receipts: true,
-          ...(signal !== undefined ? { credential_switch: { generation: signal } } : {}),
+          ...(signal !== undefined ? { credential_switch: { generation: signal, ...(switchPending && this.switchOpIds.has(runId) ? { op_id: this.switchOpIds.get(runId) } : {}) } } : {}),
           ...(this.nowSummary.has(runId) ? { now_summary: this.nowSummary.get(runId) } : {}),
         });
       }
@@ -1805,6 +1947,8 @@ export class FakeApi {
     // issue #559 M3: the read-only ownership probe. Not part of the runMatch
     // alternation above (it is a GET-only read of a distinct segment), so it is
     // routed here. No override ⇒ 200 {status:"running"} (still ours, keep going).
+    // PRD 4416 M2: the run-env redact maintenance read; a run holding no secret variables answers protected:false.
+    if (req.method === "GET" && /^\/api\/worker\/runs\/[^/]+\/run-env-redact$/.test(p)) return send(res, 200, { protected: false });
     const ownMatch = /^\/api\/worker\/runs\/([^/]+)\/ownership$/.exec(p);
     if (req.method === "GET" && ownMatch) {
       const runId = ownMatch[1] as string;
@@ -1851,6 +1995,30 @@ export class FakeApi {
       if (!o || o.httpStatus === 404) return send(res, 404, { error: "run not found for this worker" });
       if (o.httpStatus !== 200 || !o.identity) return send(res, o.httpStatus, { error: "injected orphan failure" });
       return send(res, 200, o.identity);
+    }
+
+    // issue #4628: the destination worker's fresh resume routes. Every call is recorded; `freshResume` scripts the answers.
+    const freshMatch = /^\/api\/worker\/runs\/([^/]+)\/fresh-resume\/([^/]+)\/(bundle|abandon|seeded|state)$/.exec(p);
+    if (freshMatch) {
+      const route = freshMatch[3] as "bundle" | "abandon" | "seeded" | "state";
+      const record = { route, runId: freshMatch[1]!, frid: freshMatch[2]!, body: json, query: Object.fromEntries(url.searchParams) };
+      this.freshResumeCalls.push(record);
+      const scripted = this.freshResume;
+      if (route === "abandon") return send(res, scripted.abandonStatus ?? 200, scripted.abandonStatus && scripted.abandonStatus >= 400
+        ? { error: "refused", reason: "fresh_resume_not_claimed" } : { id: record.frid, state: "refused" });
+      if (route === "seeded") {
+        if (scripted.seededRefusal) return send(res, 409, { error: "refused", reason: scripted.seededRefusal });
+        return send(res, 200, { state: "seeded", seeded_at: "2026-01-01T00:00:00Z", destination_attempt_id: record.body.attempt_id ?? null,
+          seeded_generation: record.body.claim_generation ?? null, current_authority: scripted.authority !== false });
+      }
+      if (route === "state") {
+        const answer = scripted.state?.(record.frid, record.query);
+        if (answer) return send(res, answer.status, answer.body);
+        return send(res, 404, { error: "fresh resume transfer not found", reason: "fresh_resume_not_found" });
+      }
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(scripted.bundle ?? Buffer.alloc(0));
+      return;
     }
 
     const publicationIntentMatch = /^\/api\/worker\/runs\/([^/]+)\/publication-intent$/.exec(p);
@@ -2049,14 +2217,33 @@ export class FakeApi {
     return send(res, 404, { error: "not found", path: p });
   }
 
+  /**
+   * In-process acceptance of a messages batch: the same recording (failure injection, seq dedupe,
+   * generation bookkeeping) the HTTP route applies, without a loopback request. A rejected batch throws,
+   * as a non-2xx response would. The caller supplies the real messages; nothing is manufactured here.
+   */
+  acceptMessages(runId: string, body: { messages: OutgoingMessage[]; claim_generation?: number }): number {
+    const result = this.recordMessages(runId, body as unknown as Record<string, unknown>);
+    if (result.status !== 200) throw new Error(`fake api rejected messages: HTTP ${result.status}`);
+    return (result.body as { accepted: number }).accepted;
+  }
+
   private handleMessages(
     res: http.ServerResponse,
     runId: string,
     json: Record<string, unknown>,
   ): void {
+    const result = this.recordMessages(runId, json);
+    send(res, result.status, result.body);
+  }
+
+  private recordMessages(
+    runId: string,
+    json: Record<string, unknown>,
+  ): { status: number; body: unknown } {
     if (this.msgFailRemaining > 0) {
       this.msgFailRemaining--;
-      return send(res, this.msgFailStatus, { error: "injected failure" });
+      return { status: this.msgFailStatus, body: { error: "injected failure" } };
     }
     const incoming = (json.messages ?? []) as OutgoingMessage[];
     // PRD #1247 M5b: record the wrapper as it arrived, so a test can assert claim_generation was
@@ -2084,7 +2271,7 @@ export class FakeApi {
     }
     this.messagesByRun.set(runId, list);
     this.seenSeqByRun.set(runId, seen);
-    send(res, 200, { accepted: incoming.length });
+    return { status: 200, body: { accepted: incoming.length } };
   }
 
   /** Classify on a copy: source-fenced reports must pass their checks before allocation,
@@ -2152,6 +2339,16 @@ export class FakeApi {
     // Mirror worker state decoding: PostgreSQL plans persist without NUL bytes.
     // worker_messages_poison_livedb_test.go exercises this server contract.
     if (body.plan_md !== undefined) body.plan_md = body.plan_md.replaceAll("\u0000", "");
+    if ((body.status as string) === "credential_switch_uncertain")
+      return this.credentialSwitchUncertainState(runId, body, res);
+    // Mirrors the api (issue #4201 m3a): a registration that negotiated in-place apply never releases a
+    // claim for a switch, and an op-less credential_switch_held is refused too. Nothing is recorded.
+    if (this.currentRegistrationNegotiatedApply() &&
+        (body.status === "credential_switch" ||
+         (body.status === "credential_switch_held" && (body as { op_id?: string }).op_id === undefined))) {
+      this.retiredSwitchRefusals.push({ runId, status: body.status });
+      return send(res, 409, { error: "credential switch release is retired for an in-place apply worker", reason: "credential_switch_release_retired" });
+    }
     if (body.status === "credential_switch_held" || body.status === "credential_switch_hold_settled")
       return this.credentialSwitchHoldState(runId, body, res);
     const typedRefusal = this.typedParkRefusal.get(runId);
@@ -2314,6 +2511,10 @@ export class FakeApi {
     }
     if (body.plan_agent_source !== undefined && this.planAgentSourceAckHold) await this.planAgentSourceAckHold;
     if (this.checkedTransport && body.status === "awaiting_approval") this.checkedFencedRuns.add(runId);
+    // Issue #4201: an op-carrying credential_switch_failed report without the registration nonce changes nothing and gets
+    // the ordinary not-applied 409.
+    if (body.status === "credential_switch_failed" && (body as { op_id?: unknown }).op_id !== undefined && !(body as { register_nonce?: unknown }).register_nonce)
+      return send(res, 409, { applied: false, run: { id: runId, status: "running", hold_reason: null } });
     this.states.push({ runId, body });
     this.requestLog.push(`state:${body.status}`);
     this.lastRecordedStatus.set(runId, body.status);
@@ -2443,6 +2644,17 @@ export class FakeApi {
     return { credential_switch: { generation: armed.generation } };
   }
 }
+
+/** Issue #4201: one scripted answer of POST /runs/{id}/credential-switch/apply. `replyLost` applies the
+ *  op server-side and then drops the connection (the worker cannot tell it from a failure). */
+export type ApplyScript =
+  | { outcome: "applied"; token: string; replyLost?: boolean }
+  | { outcome: "superseded"; newOpId?: string }
+  | { outcome: "not_applied"; reason?: string }
+  | { outcome: "refused_committed"; reason?: string }
+  | { outcome: "fenced" }
+  | { outcome: "route_absent" }
+  | { outcome: "garbage" };
 
 /** Row statuses the api's SetRunRunning moves to `running` (runtime.sql). */
 const RUNNING_REPORT_SOURCES = new Set(["claimed", "awaiting_approval", "awaiting_input", "awaiting_followup"]);

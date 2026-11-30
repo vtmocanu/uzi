@@ -44,6 +44,8 @@ func (f *fakeStore) LatestRunMilestoneReconciliationSession(context.Context, uui
 }
 
 type fakeStore struct {
+	// runEnv stages the run environment reads and records the finish-time writes (PRD #4416).
+	runEnv fakeRunEnv
 	// pendingRemovals records the pending-only ledger removals (no run created).
 	pendingRemovals    []store.RemoveMRReworkPendingKeysParams
 	pendingRemovalErr  error
@@ -52,6 +54,11 @@ type fakeStore struct {
 	reviseErr error
 	// ciFixCandidatesFn overrides ListCIFixBindingCandidates (issue #4079).
 	ciFixCandidatesFn func() ([]int64, error)
+	// selectedRun / selectedRunErr override GetCIAutofixSelectedRun (issue #4617). Unset, the
+	// fake reports a selected run owned by the user GetRepoForUser last saw, with NULL bools.
+	selectedRun    *store.GetCIAutofixSelectedRunRow
+	selectedRunErr error
+	repoUserID     uuid.UUID // captured from GetRepoForUser params
 	Store
 
 	// Claim path.
@@ -156,6 +163,20 @@ type fakeStore struct {
 	defaultEffort      pgtype.Text
 	defaultCodexEffort pgtype.Text
 	defaultEffortErr   error
+	// planningModel/planningEffort feed GetUserPlanningClaude (PRD #3252); planningErr forces the
+	// strict planning read to fail.
+	planningModel  pgtype.Text
+	planningEffort pgtype.Text
+	planningErr    error
+	// taskReviewModel/codexTaskReviewModel feed GetUserTaskReviewSettings (PRD #1570);
+	// taskReviewErr forces the strict review-settings read to fail.
+	taskReviewModel      pgtype.Text
+	codexTaskReviewModel pgtype.Text
+	// taskReviewEffort/codexTaskReviewEffort are the stored review efforts; the worker efforts the
+	// same read returns come from defaultEffort/defaultCodexEffort.
+	taskReviewEffort      pgtype.Text
+	codexTaskReviewEffort pgtype.Text
+	taskReviewErr         error
 	// attributionEnabled is the run owner's AI-attribution opt-out (issue #916), read
 	// live at standard-claim assembly. The zero value is false; scheduleModelStore sets
 	// it to true so existing fixtures mirror a fresh user's default-on state, and a test
@@ -204,10 +225,12 @@ type fakeStore struct {
 	// PRD #1732 D14: claimSecretDisabled is what the finisher's enablement re-check reads for
 	// the resolved credential; claimSecretLockErrs is consumed one per re-check (55P03
 	// staging); claimCredParked records the COMMITTED credential_disabled park.
-	claimSecretDisabled bool
-	claimSecretLockErrs []error
-	claimSecretChecks   int
-	claimCredParked     *store.ParkCredentialDisabledRunParams
+	claimSecretDisabled   bool
+	claimSecretLockErrs   []error
+	claimSecretChecks     int
+	claimCredParked       *store.ParkCredentialDisabledRunParams
+	claimOverrideParked   *store.ParkRunOverrideUnavailableRunParams
+	claimOverrideMessages []store.InsertRunOverrideUnavailableMessageParams
 	// hasActiveRunForIssue is what the CreateRun dedup pre-check returns (PRD #754 M4);
 	// hasActiveRunForIssueErr forces its error path.
 	hasActiveRunForIssue    bool
@@ -617,6 +640,9 @@ type fakeStore struct {
 	listActiveErr      error
 	deleteWorkerRows   int64
 	deleteWorkerParams *store.DeleteWorkerForUserParams
+	// deleteWorkerRow is the row GetWorkerByIDForUser serves after a 0-row delete (PRD #4206: the
+	// guard that tells "not found" from "hibernation cleanup unsettled"); nil reads as no row.
+	deleteWorkerRow *store.Worker
 	// PRD #529 M4 ephemeral teardown: delEphemeralRuns is the rows-affected the fake
 	// reports (defaults to 0); delEphemeralArg captures the run id passed, nil until the
 	// teardown query is reached — so a test can assert the SetState hook fired (or did
@@ -1056,6 +1082,17 @@ func (f *fakeStore) GetUserHarnessModelDefaults(context.Context, uuid.UUID) (sto
 		DefaultCodexModel:  f.defaultCodexModel,
 	}, f.defaultModelErr
 }
+func (f *fakeStore) GetUserPlanningClaude(context.Context, uuid.UUID) (store.GetUserPlanningClaudeRow, error) {
+	return store.GetUserPlanningClaudeRow{PlanningClaudeModel: f.planningModel, PlanningClaudeEffort: f.planningEffort}, f.planningErr
+}
+
+func (f *fakeStore) GetUserPlanningCodex(context.Context, uuid.UUID) (store.GetUserPlanningCodexRow, error) {
+	return store.GetUserPlanningCodexRow{}, nil
+}
+
+func (f *fakeStore) CountOnlineWorkersSatisfyingPhaseModels(context.Context, store.CountOnlineWorkersSatisfyingPhaseModelsParams) (int64, error) {
+	return 1, nil
+}
 func (f *fakeStore) GetUserDefaultEffort(context.Context, uuid.UUID) (pgtype.Text, error) {
 	return f.defaultEffort, f.defaultEffortErr
 }
@@ -1067,6 +1104,13 @@ func (f *fakeStore) GetUserAttributionEnabled(context.Context, uuid.UUID) (bool,
 }
 func (f *fakeStore) GetUserJudgeModels(context.Context, uuid.UUID) (store.GetUserJudgeModelsRow, error) {
 	return store.GetUserJudgeModelsRow{JudgeModel: f.judgeModel, CodexJudgeModel: f.codexJudgeModel}, f.judgeModelErr
+}
+func (f *fakeStore) GetUserTaskReviewSettings(context.Context, uuid.UUID) (store.GetUserTaskReviewSettingsRow, error) {
+	return store.GetUserTaskReviewSettingsRow{
+		TaskReviewModel: f.taskReviewModel, CodexTaskReviewModel: f.codexTaskReviewModel,
+		TaskReviewEffort: f.taskReviewEffort, CodexTaskReviewEffort: f.codexTaskReviewEffort,
+		DefaultEffort: f.defaultEffort, DefaultCodexEffort: f.defaultCodexEffort,
+	}, f.taskReviewErr
 }
 func (f *fakeStore) GetUserSummaryModels(context.Context, uuid.UUID) (store.GetUserSummaryModelsRow, error) {
 	return store.GetUserSummaryModelsRow{SummaryModel: f.summaryModel, CodexSummaryModel: f.codexSummaryModel}, f.summaryModelErr
@@ -1771,8 +1815,19 @@ func (f *fakeStore) RejectRunServerSide(_ context.Context, arg store.RejectRunSe
 	}
 	return 1, nil
 }
-func (f *fakeStore) GetRepoForUser(context.Context, store.GetRepoForUserParams) (store.GetRepoForUserRow, error) {
+func (f *fakeStore) GetRepoForUser(_ context.Context, a store.GetRepoForUserParams) (store.GetRepoForUserRow, error) {
+	f.repoUserID = a.UserID
 	return f.repoRow, f.repoErr
+}
+
+func (f *fakeStore) GetCIAutofixSelectedRun(context.Context, store.GetCIAutofixSelectedRunParams) (store.GetCIAutofixSelectedRunRow, error) {
+	if f.selectedRunErr != nil {
+		return store.GetCIAutofixSelectedRunRow{}, f.selectedRunErr
+	}
+	if f.selectedRun != nil {
+		return *f.selectedRun, nil
+	}
+	return store.GetCIAutofixSelectedRunRow{ID: uuid.New(), UserID: f.repoUserID}, nil
 }
 func (f *fakeStore) RevertProposalToPending(_ context.Context, id uuid.UUID) (int64, error) {
 	f.revertedProposals = append(f.revertedProposals, id)
@@ -1909,6 +1964,12 @@ func (f *fakeStore) ListWorkerNonTerminalRuns(_ context.Context, arg store.ListW
 func (f *fakeStore) DeleteWorkerForUser(_ context.Context, arg store.DeleteWorkerForUserParams) (int64, error) {
 	f.deleteWorkerParams = &arg
 	return f.deleteWorkerRows, nil
+}
+func (f *fakeStore) GetWorkerByIDForUser(context.Context, store.GetWorkerByIDForUserParams) (store.Worker, error) {
+	if f.deleteWorkerRow == nil {
+		return store.Worker{}, pgx.ErrNoRows
+	}
+	return *f.deleteWorkerRow, nil
 }
 func (f *fakeStore) DeleteEphemeralWorkerForRun(_ context.Context, arg store.DeleteEphemeralWorkerForRunParams) (int64, error) {
 	f.delEphemeralArg = &arg.RunID
@@ -5081,7 +5142,7 @@ func TestCreateRunSnapshotsTitleAndRunsWithoutPRDLink(t *testing.T) {
 		createRunResult: store.Run{ID: uuid.New()},
 	}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "the description", nil, nil, false, nil, nil, nil, nil); err != nil {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "the description", nil, nil, false, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
 	if fs.createRunParams == nil {
@@ -5113,7 +5174,7 @@ func TestCreateRunOpenMRGuard(t *testing.T) {
 			createRunResult:   store.Run{ID: uuid.New()},
 		}
 		svc := New(fs, newBox(t), testParams())
-		_, err := svc.CreateRun(context.Background(), user, repo, 4, "the description", nil, nil, false /*force*/, nil, nil, nil, nil)
+		_, err := svc.CreateRun(context.Background(), user, repo, 4, "the description", nil, nil, false /*force*/, nil, nil, nil, nil, nil, nil)
 		if !errors.Is(err, ErrOpenMRExists) {
 			t.Fatalf("CreateRun err = %v, want ErrOpenMRExists", err)
 		}
@@ -5138,7 +5199,7 @@ func TestCreateRunOpenMRGuard(t *testing.T) {
 			createRunResult:   store.Run{ID: uuid.New()},
 		}
 		svc := New(fs, newBox(t), testParams())
-		_, err := svc.CreateRun(context.Background(), user, repo, 4, "the description", nil, nil, true /*force*/, nil, nil, nil, nil)
+		_, err := svc.CreateRun(context.Background(), user, repo, 4, "the description", nil, nil, true /*force*/, nil, nil, nil, nil, nil, nil)
 		if errors.Is(err, ErrOpenMRExists) {
 			t.Fatalf("CreateRun with force=true err = %v, must NOT be ErrOpenMRExists (guard bypassed)", err)
 		}
@@ -5188,7 +5249,7 @@ func TestCreateAutopilotRunSetsAutoApproveAndSharesGates(t *testing.T) {
 		createRunResult: store.Run{ID: uuid.New()},
 	}
 	svc = New(fsManual, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil); err != nil {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
 	if fsManual.createRunParams.AutoApprove {
@@ -5255,7 +5316,7 @@ func TestCreateRunRejectsOversizeDescription(t *testing.T) {
 
 	// Manual and autopilot both reject at the one shared cap, before any run is made.
 	fs := &fakeStore{issueByID: store.Issue{Title: "T", Labels: uziLabels(), HasPrdLink: true}}
-	if _, err := New(fs, newBox(t), testParams()).CreateRun(context.Background(), user, repo, 4, big, nil, nil, false, nil, nil, nil, nil); err != ErrDescriptionTooLarge {
+	if _, err := New(fs, newBox(t), testParams()).CreateRun(context.Background(), user, repo, 4, big, nil, nil, false, nil, nil, nil, nil, nil, nil); err != ErrDescriptionTooLarge {
 		t.Fatalf("CreateRun err = %v, want ErrDescriptionTooLarge", err)
 	}
 	if fs.createRunParams != nil {
@@ -5270,7 +5331,7 @@ func TestCreateRunRejectsOversizeDescription(t *testing.T) {
 	// Exactly at the cap is accepted (boundary).
 	ok := strings.Repeat("x", MaxIssueDescriptionBytes)
 	fsOK := &fakeStore{issueByID: store.Issue{Title: "T", Labels: uziLabels(), HasPrdLink: true}, createRunResult: store.Run{ID: uuid.New()}}
-	if _, err := New(fsOK, newBox(t), testParams()).CreateRun(context.Background(), user, repo, 4, ok, nil, nil, false, nil, nil, nil, nil); err != nil {
+	if _, err := New(fsOK, newBox(t), testParams()).CreateRun(context.Background(), user, repo, 4, ok, nil, nil, false, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("a description exactly at the cap must be accepted, got %v", err)
 	}
 }
@@ -5282,7 +5343,7 @@ func TestCreateRunMapsDuplicateToActiveRunExists(t *testing.T) {
 		createRunErr: &pgconn.PgError{Code: "23505"},
 	}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil); err != ErrActiveRunExists {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil, nil, nil); err != ErrActiveRunExists {
 		t.Fatalf("err = %v, want ErrActiveRunExists", err)
 	}
 }
@@ -5301,7 +5362,7 @@ func TestCreateRunPreCheckBlocksDuplicateOnHeldIssue(t *testing.T) {
 		createRunResult:      store.Run{ID: uuid.New()},
 	}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil); err != ErrActiveRunExists {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil, nil, nil); err != ErrActiveRunExists {
 		t.Fatalf("err = %v, want ErrActiveRunExists — the pre-check must refuse a second run on a held issue", err)
 	}
 }
@@ -5317,7 +5378,7 @@ func TestCreateRunPreCheckErrorPropagates(t *testing.T) {
 		createRunResult:         store.Run{ID: uuid.New()},
 	}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil); !errors.Is(err, sentinel) {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "d", nil, nil, false, nil, nil, nil, nil, nil, nil); !errors.Is(err, sentinel) {
 		t.Fatalf("err = %v, want the pre-check error to propagate", err)
 	}
 }
@@ -5325,7 +5386,7 @@ func TestCreateRunPreCheckErrorPropagates(t *testing.T) {
 func TestCreateRunRepoNotOwned(t *testing.T) {
 	fs := &fakeStore{repoErr: pgx.ErrNoRows}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateRun(context.Background(), uuid.New(), uuid.New(), 4, "d", nil, nil, false, nil, nil, nil, nil); err != ErrRepoNotFound {
+	if _, err := svc.CreateRun(context.Background(), uuid.New(), uuid.New(), 4, "d", nil, nil, false, nil, nil, nil, nil, nil, nil); err != ErrRepoNotFound {
 		t.Fatalf("err = %v, want ErrRepoNotFound", err)
 	}
 }
@@ -5416,6 +5477,30 @@ func TestDeleteWorkerNotFoundWhenNoRowDeleted(t *testing.T) {
 	svc := New(fs, newBox(t), testParams())
 	if err := svc.DeleteWorker(context.Background(), uuid.New(), uuid.New()); err != ErrWorkerNotFound {
 		t.Fatalf("err = %v, want ErrWorkerNotFound", err)
+	}
+}
+
+// PRD #4206: a delete that matched no row because the worker's hibernation cache prune is
+// unsettled is a 409-class error, not a not-found. #4389: a PRESENT worker whose attempt is not
+// unsettled is retried once; when both attempts match no row (this static fake) the result is
+// the retryable ErrWorkerDeleteRaced, never a not-found. An absent worker stays not-found
+// (TestDeleteWorkerNotFoundWhenNoRowDeleted).
+func TestDeleteWorkerRefusedWhileCleanupUnsettled(t *testing.T) {
+	for _, tc := range []struct {
+		phase string
+		want  error
+	}{
+		{CleanupPhaseRequested, ErrWorkerHibernationCleanupUnsettled},
+		{CleanupPhaseStarted, ErrWorkerHibernationCleanupUnsettled},
+		{CleanupPhaseUnknown, ErrWorkerHibernationCleanupUnsettled},
+		{CleanupPhaseSettled, ErrWorkerDeleteRaced},
+		{CleanupPhaseNone, ErrWorkerDeleteRaced},
+	} {
+		fs := &fakeStore{deleteWorkerRows: 0, deleteWorkerRow: &store.Worker{CleanupPhase: tc.phase}}
+		err := New(fs, newBox(t), testParams()).DeleteWorker(context.Background(), uuid.New(), uuid.New())
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("phase %s: err = %v, want %v", tc.phase, err, tc.want)
+		}
 	}
 }
 
@@ -5758,7 +5843,7 @@ func TestCreateRunNotifiesQueuedWithOriginSnapshot(t *testing.T) {
 	lc := &fakeLifecycle{}
 	svc.SetLifecycle(lc)
 
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "desc", nil, nil, false, nil, nil, nil, nil); err != nil {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "desc", nil, nil, false, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
 	// origin_column snapshots the issue's current column ("Later"), always a valid
@@ -5785,7 +5870,7 @@ func TestCreateRunOriginNullWhenColumnsUnavailable(t *testing.T) {
 	}
 	svc := New(fs, newBox(t), testParams())
 
-	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "desc", nil, nil, false, nil, nil, nil, nil); err != nil {
+	if _, err := svc.CreateRun(context.Background(), user, repo, 4, "desc", nil, nil, false, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("CreateRun should not be blocked by a column-list error: %v", err)
 	}
 	if fs.createRunParams == nil {
@@ -6408,7 +6493,7 @@ func TestAgentsFromTemplatesHarnessPins(t *testing.T) {
 		{"codex", []string{"", "", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"}},
 	} {
 		t.Run(tc.harness, func(t *testing.T) {
-			agents := agentsFromTemplates(rows, nil, tc.harness)
+			agents := agentsFromTemplates(rows, nil, tc.harness, false)
 			if len(agents) != len(rows) {
 				t.Fatalf("agents=%d", len(agents))
 			}
@@ -6423,6 +6508,80 @@ func TestAgentsFromTemplatesHarnessPins(t *testing.T) {
 				if tc.want[i] == "" && agent.Model != nil {
 					t.Errorf("%s must omit model", agent.Name)
 				}
+			}
+		})
+	}
+}
+
+func (f *fakeStore) GetUserProviderSource(context.Context, store.GetUserProviderSourceParams) (store.GetUserProviderSourceRow, error) {
+	return store.GetUserProviderSourceRow{}, nil
+}
+
+// GetUserProviderLaneSources preserves the fixture's unselected-source policy.
+func (f *fakeStore) GetUserProviderLaneSources(context.Context, uuid.UUID) (store.GetUserProviderLaneSourcesRow, error) {
+	return store.GetUserProviderLaneSourcesRow{}, nil
+}
+
+// GetUserJudgeLanePolicy preserves the fixture's vendor judge policy: default pin policy, no source.
+func (f *fakeStore) GetUserJudgeLanePolicy(context.Context, uuid.UUID) (store.GetUserJudgeLanePolicyRow, error) {
+	return store.GetUserJudgeLanePolicyRow{JudgeAnthropicBindMode: BindModeDefault}, nil
+}
+
+func TestAgentsFromTemplatesEffortProjection(t *testing.T) {
+	rows := []store.AgentTemplate{
+		{Name: "claude-only", Effort: pgconv.TextOrNull("high")},
+		{Name: "codex-only", CodexEffort: pgconv.TextOrNull("low")},
+		{Name: "dual", Effort: pgconv.TextOrNull("max"), CodexEffort: pgconv.TextOrNull("xhigh")},
+		{Name: "hostile", Effort: pgconv.TextOrNull("High"), CodexEffort: pgconv.TextOrNull("runtime")},
+		{Name: "unpinned"},
+		{Name: "lead", Effort: pgconv.TextOrNull("max"), CodexEffort: pgconv.TextOrNull("xhigh")},
+	}
+	for _, tc := range []struct {
+		name    string
+		harness string
+		flag    bool
+		want    []string
+	}{
+		{"claude with capability", "claude", true, []string{"high", "", "max", "", "", ""}},
+		{"codex with capability", "codex", true, []string{"", "low", "xhigh", "", "", ""}},
+		{"claude without capability", "claude", false, []string{"", "", "", "", "", ""}},
+		{"codex without capability", "codex", false, []string{"", "", "", "", "", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agents := agentsFromTemplates(rows, nil, tc.harness, tc.flag)
+			for i, a := range agents {
+				got := ""
+				if a.Effort != nil {
+					got = *a.Effort
+				}
+				if got != tc.want[i] {
+					t.Errorf("%s effort=%q, want %q", a.Name, got, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestHasWithheldTemplateEffort(t *testing.T) {
+	pinned := func(name string) store.AgentTemplate {
+		return store.AgentTemplate{Name: name, Effort: pgconv.TextOrNull("high"), CodexEffort: pgconv.TextOrNull("low")}
+	}
+	for _, tc := range []struct {
+		name    string
+		rows    []store.AgentTemplate
+		harness string
+		want    bool
+	}{
+		{"subagent pin", []store.AgentTemplate{pinned("coder")}, "claude", true},
+		{"lead pin is not a subagent pin", []store.AgentTemplate{pinned("lead")}, "claude", false},
+		{"orchestrator is lead-shaped", []store.AgentTemplate{pinned("orchestrator")}, "codex", false},
+		{"other family only", []store.AgentTemplate{{Name: "coder", CodexEffort: pgconv.TextOrNull("low")}}, "claude", false},
+		{"hostile value", []store.AgentTemplate{{Name: "coder", Effort: pgconv.TextOrNull("ultra")}}, "claude", false},
+		{"none", []store.AgentTemplate{{Name: "coder"}}, "claude", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasWithheldTemplateEffort(tc.rows, tc.harness); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
 	}

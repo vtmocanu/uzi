@@ -1,0 +1,145 @@
+{
+  "type": "modal",
+  "title": {
+    "type": "plain_text",
+    "text": "Answer uzi",
+    "emoji": false
+  },
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "Pick one",
+        "emoji": false
+      }
+    },
+    {
+      "type": "input",
+      "block_id": "q0_choice",
+      "label": {
+        "type": "plain_text",
+        "text": "Pick one",
+        "emoji": false
+      },
+      "element": {
+        "type": "radio_buttons",
+        "action_id": "answer_choice",
+        "options": [
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Option 0",
+              "emoji": false
+            },
+            "value": "0",
+            "description": {
+              "type": "plain_text",
+              "text": "About 0",
+              "emoji": false
+            }
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Option 1",
+              "emoji": false
+            },
+            "value": "1",
+            "description": {
+              "type": "plain_text",
+              "text": "About 1",
+              "emoji": false
+            }
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Option 2",
+              "emoji": false
+            },
+            "value": "2",
+            "description": {
+              "type": "plain_text",
+              "text": "About 2",
+              "emoji": false
+            }
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Option 3",
+              "emoji": false
+            },
+            "value": "3",
+            "description": {
+              "type": "plain_text",
+              "text": "About 3",
+              "emoji": false
+            }
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Option 4",
+              "emoji": false
+            },
+            "value": "4",
+            "description": {
+              "type": "plain_text",
+              "text": "About 4",
+              "emoji": false
+            }
+          },
+          {
+            "text": {
+              "type": "plain_text",
+              "text": "Option 5",
+              "emoji": false
+            },
+            "value": "5",
+            "description": {
+              "type": "plain_text",
+              "text": "About 5",
+              "emoji": false
+            }
+          }
+        ]
+      },
+      "optional": true
+    },
+    {
+      "type": "input",
+      "block_id": "q0_text",
+      "label": {
+        "type": "plain_text",
+        "text": "Details (optional)",
+        "emoji": false
+      },
+      "element": {
+        "type": "plain_text_input",
+        "action_id": "answer_text",
+        "multiline": true,
+        "max_length": 2000
+      },
+      "hint": {
+        "type": "plain_text",
+        "text": "Sent to the run as your answer. Max 2000 characters.",
+        "emoji": false
+      },
+      "optional": true
+    }
+  ],
+  "close": {
+    "type": "plain_text",
+    "text": "Cancel",
+    "emoji": false
+  },
+  "submit": {
+    "type": "plain_text",
+    "text": "Send answer",
+    "emoji": false
+  },
+  "private_metadata": "{\"v\":1}",
+  "callback_id": "uzi_answer"
+}

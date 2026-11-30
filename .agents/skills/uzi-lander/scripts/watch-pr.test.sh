@@ -20,7 +20,12 @@ cat > "$WORK/bin/uzi" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 if [ "${1:-}" = repo ] && [ "${2:-}" = list ]; then [ "${UZI_REPO_FAIL:-}" = 1 ] && exit 1; echo "${UZI_REPO_JSON:-[]}"; exit 0; fi
-if [ "${1:-}" = run ] && [ "${2:-}" = list ]; then [ "${UZI_RUN_LIST_FAIL:-}" = 1 ] && exit 1; echo "${UZI_RUNS_JSON:-[]}"; exit 0; fi
+if [ "${1:-}" = run ] && [ "${2:-}" = list ]; then [ "${UZI_RUN_LIST_FAIL:-}" = 1 ] && exit 1
+  if [ -n "${UZI_RUN_LIST_FAIL_ONCE:-}" ] && [ ! -e "$UZI_RUN_LIST_FAIL_ONCE" ]; then : > "$UZI_RUN_LIST_FAIL_ONCE"; exit 1; fi
+  echo "${UZI_RUNS_JSON:-[]}"; exit 0; fi
+# cobra prints the parent help (rc 0) for any admin subcommand; the verb line exists only on a new CLI.
+if [ "${1:-}" = admin ] && [ "${2:-}" = --help ]; then printf 'Available Commands:\n  review       x\n'; [ -z "${UZI_ADMIN_RW:-}" ] || printf '  run-writers  y\n'; exit 0; fi
+if [ "${1:-}" = admin ] && [ "${2:-}" = run-writers ]; then [ "${UZI_WRITERS_RC:-0}" -eq 0 ] || exit "$UZI_WRITERS_RC"; printf '%s\n' "$UZI_WRITERS_OUT"; exit 0; fi
 echo "unexpected uzi call: $*" >&2
 exit 1
 STUB
@@ -36,7 +41,13 @@ if [ "${1:-}" = pr ] && [ "${2:-}" = view ]; then
         n=$(( $(cat "$MERGEABLE_N" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$MERGEABLE_N"
         read -r -a seq <<< "$MERGEABLE_SEQ"; mg=${seq[$(( n <= ${#seq[@]} ? n - 1 : ${#seq[@]} - 1 ))]}
       fi
-      printf '{"headRefOid":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","headRefName":"agent/issue-1","state":"OPEN","baseRefName":"main","mergeable":"%s","mergeStateStatus":"%s"}\n' "$mg" "$([ "$mg" = CONFLICTING ] && echo DIRTY || echo CLEAN)" ;;
+      # HEAD_SEQ="A B": the n-th view's head SHA (the last repeats); default deadbeef….
+      hd=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+      if [ -n "${HEAD_SEQ:-}" ]; then
+        hn=$(( $(cat "$HEAD_N" 2>/dev/null || echo 0) + 1 )); echo "$hn" > "$HEAD_N"
+        read -r -a hseq <<< "$HEAD_SEQ"; hd=${hseq[$(( hn <= ${#hseq[@]} ? hn - 1 : ${#hseq[@]} - 1 ))]}
+      fi
+      printf '{"headRefOid":"%s","headRefName":"agent/issue-1","state":"OPEN","baseRefName":"main","mergeable":"%s","mergeStateStatus":"%s"}\n' "$hd" "$mg" "$([ "$mg" = CONFLICTING ] && echo DIRTY || echo CLEAN)" ;;
     *'-q .headRefOid'*) echo deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ;;
     *'-q .baseRefName'*) echo main ;;
     *) echo "unexpected pr view: $*" >&2; exit 1 ;;
@@ -179,6 +190,23 @@ export COMMENTS="$WORK/comments.json"
 export UZI_LANDER_STATE_DIR="$WORK/state"
 export RACE_FIXTURE="$HERE/lib/greptile-race.fixture.sh"
 MODE="full"; export MODE
+
+# The owner read is later than the complete snapshot. It may reveal a newly
+# admitted writer that must not be erased by the earlier complete empty result.
+export MODE=greptile_clean CHECKS_JSON='[{"name":"ci","bucket":"pass"}]'
+export UZI_REPO_JSON='[{"id":"r1","path_with_namespace":"test/repo"}]'
+export UZI_ADMIN_RW=1 UZI_WRITERS_OUT='{"writers":[],"complete":true}'
+export UZI_RUNS_JSON='[{"id":"owner-later","kind":"ci_fix","repo_id":"r1","pipeline_ref":"agent/issue-1","status":"running"}]'
+printf '[]\n' > "$COMMENTS"
+set +e
+bash "$SCRIPT" test/repo 42 0 1 --reviewer none --max-unknown 1 > "$WORK/owner-later.out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 10 ] || fail "complete empty lookup hid owner ci_fix, rc=$rc: $(cat "$WORK/owner-later.out")"
+grep -qxF 'CI_FIX_ACTIVE=owner-later running' "$WORK/owner-later.out" || fail 'owner writer observation lost'
+grep -qxF 'RESULT=ci_fix_active' "$WORK/owner-later.out" || fail 'owner writer did not block readiness'
+unset UZI_REPO_JSON UZI_ADMIN_RW UZI_WRITERS_OUT UZI_RUNS_JSON CHECKS_JSON
+MODE=full; export MODE
 
 jq -n '[
   {user:{login:"tester"},body:"@coderabbitai review",created_at:"2026-09-18T11:12:00Z"},
@@ -868,7 +896,8 @@ jq -n '[
   {id:3,user:{login:"vtmocanu"},created_at:"2026-09-27T16:02:00Z",body:"@greptileai review"},
   {id:4,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\n<!-- CodeRabbit review command invocation: v2:ab -->\n<details>\n<summary>✅ Action performed</summary>\n\nReview finished.\n</details>"},
   {id:7,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:30Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 57 minutes."},
-  {id:10,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:40Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."}
+  {id:10,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:40Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."},
+  {id:11,user:{login:"coderabbitai[bot]"},created_at:"2026-11-18T01:29:25Z",body:"<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."}
 ]' > "$COMMENTS"
 wb cr_walkthrough
 [ "$rc" -eq 0 ] || fail "CodeRabbit status output or a bare trigger needed an ack, rc=$rc: $(cat "$WORK/wb.cr_walkthrough")"
@@ -989,6 +1018,203 @@ for failure in repo runs malformed; do
   grep -qxF 'CI_FIX_RECENT=unknown' "$WORK/ci-unknown-$failure.out" || fail 'unknown recent list became none'
   unset UZI_REPO_FAIL UZI_RUN_LIST_FAIL
 done
+# Authorized all-owners read (uzi admin run-writers).
+export UZI_ADMIN_RW=1 CHECKS_JSON='[{"name":"ci","bucket":"pass"}]'
+at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+UZI_RUNS_JSON=$(jq -nc --arg at "$at" '[{id:"fix-recent",kind:"ci_fix",repo_id:"r1",pipeline_ref:"agent/issue-1",status:"failed",finished_at:$at}]'); export UZI_RUNS_JSON
+export UZI_WRITERS_OUT='{"writers":[{"run_id":"foreign-fix","kind":"ci_fix","status":"running","owner_id":"o2","repo_id":"r1","pipeline_ref":"agent/issue-1","mr_iid":null,"created_at":"t"}],"complete":true}'
+ci_watch wr-active 10
+grep -qxF 'CI_FIX_ACTIVE=foreign-fix running' "$WORK/ci-wr-active.out" || fail 'foreign ci_fix missing from watch output'
+grep -qxF 'RESULT=ci_fix_active' "$WORK/ci-wr-active.out" || fail 'foreign ci_fix did not stop readiness'
+grep -qxF 'VISIBILITY=all_owners' "$WORK/ci-wr-active.out" || fail 'visibility line missing'
+grep -qxF "CI_FIX_RECENT=fix-recent failed $at" "$WORK/ci-wr-active.out" || fail 'owner-scoped recent advisory lost'
+export UZI_WRITERS_OUT='{"writers":[{"run_id":"foreign-rw","kind":"mr_rework","status":"running","owner_id":"o2","repo_id":"r1","pipeline_ref":null,"mr_iid":42,"created_at":"t"}],"complete":true}'
+ci_watch wr-rw 4
+grep -qxF 'RESULT=mr_rework_active' "$WORK/ci-wr-rw.out" || fail 'authorized mr_rework did not defer'
+export UZI_WRITERS_OUT='{"writers":[],"complete":true}'
+ci_watch wr-empty 0
+grep -qxF 'VISIBILITY=all_owners' "$WORK/ci-wr-empty.out" && grep -qxF 'CI_FIX_ACTIVE=none' "$WORK/ci-wr-empty.out" || fail 'complete empty read not reported'
+for bad in 'junk' '{"writers":[],"complete":false}' '{"writers":[{"run_id":"a","kind":"mr_rework","status":"running","mr_iid":9}],"complete":true}'; do
+  UZI_WRITERS_OUT=$bad ci_watch wr-bad 9
+  grep -qxF 'CI_FIX_ACTIVE=unknown' "$WORK/ci-wr-bad.out" || fail 'bad authorized result became none'
+done
+for rc_ in 1 2 6; do UZI_WRITERS_RC=$rc_ ci_watch wr-rc 9; done
+export UZI_RUNS_JSON='[{"id":"own-fix","kind":"ci_fix","repo_id":"r1","pipeline_ref":"agent/issue-1","status":"running"}]'
+for rc_ in 3 3 4; do
+  UZI_WRITERS_RC=$rc_ ci_watch wr-fb 10
+  grep -qxF 'VISIBILITY=owner_only' "$WORK/ci-wr-fb.out" || fail 'owner_only visibility missing'
+  grep -qxF 'note: owner-only visibility; foreign or older writers are not excluded' "$WORK/ci-wr-fb.out" || fail 'owner-only note missing'
+done
+UZI_RUNS_JSON='[]'; export UZI_RUNS_JSON
+UZI_WRITERS_RC=3 ci_watch wr-fb-empty 0
+grep -qxF 'VISIBILITY=owner_only' "$WORK/ci-wr-fb-empty.out" || fail 'owner_only visibility missing on empty fallback'
+UZI_WRITERS_RC=3 UZI_RUN_LIST_FAIL=1 ci_watch wr-fb-fail 9
+# Authorized read succeeded (complete, empty) but the owner run list failed: unknown path, never ready.
+UZI_WRITERS_OUT='{"writers":[],"complete":true}' UZI_RUN_LIST_FAIL=1 ci_watch wr-ok-listfail 9
+grep -qxF 'CI_FIX_RECENT=unknown' "$WORK/ci-wr-ok-listfail.out" || fail 'run-list failure after an authorized read did not leave CI_FIX_RECENT unknown'
+unset UZI_ADMIN_RW UZI_WRITERS_OUT UZI_WRITERS_RC
+
+# --writers-only: a held PR (red head, waiting for a slot) keeps watching for branch writers.
+wo_watch() { # label want_rc [extra args...]
+  local rc=0 label=$1 want=$2; shift 2
+  bash "$SCRIPT" test/repo 42 --writers-only 0 2 --max-unknown 1 "$@" > "$WORK/wo-$label.out" 2>&1 || rc=$?
+  [ "$rc" -eq "$want" ] || fail "wo-$label rc=$rc want=$want: $(cat "$WORK/wo-$label.out")"
+}
+export CHECKS_JSON='[{"name":"ci","bucket":"fail"}]' UZI_RUNS_JSON='[]'
+wo_watch red-quiet 2
+[ "$(grep -c '^try [0-9]*: held head=deadbeef writers=none$' "$WORK/wo-red-quiet.out")" -eq 2 ] || fail 'red held head did not keep polling'
+grep -qxF 'RESULT=timeout' "$WORK/wo-red-quiet.out" || fail 'held watch did not end as a timeout'
+export UZI_RUNS_JSON='[{"id":"fix-new","kind":"ci_fix","repo_id":"r1","pipeline_ref":"agent/issue-1","status":"awaiting_approval"}]'
+wo_watch red-cifix 10
+grep -qxF 'RESULT=ci_fix_active' "$WORK/wo-red-cifix.out" || fail 'held watch missed an awaiting_approval ci_fix'
+export UZI_RUNS_JSON='[]' UZI_ADMIN_RW=1
+UZI_WRITERS_OUT='{"writers":[{"run_id":"rw","kind":"mr_rework","status":"running","owner_id":"o2","repo_id":"r1","pipeline_ref":null,"mr_iid":42,"created_at":"t"}],"complete":true}' wo_watch rework 4
+grep -qxF 'RESULT=mr_rework_active' "$WORK/wo-rework.out" || fail 'held watch missed an mr_rework'
+unset UZI_ADMIN_RW
+export HEAD_N="$WORK/head-n" HEAD_SEQ='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+rm -f "$HEAD_N"; wo_watch moved 14
+grep -qxF 'RESULT=head_changed from=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa to=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$WORK/wo-moved.out" || fail 'held watch missed a head move'
+# A head seen while uzi is unreadable is still the baseline: A (lookup fails), then B.
+rm -f "$HEAD_N"
+rc=0; UZI_RUN_LIST_FAIL_ONCE="$WORK/fail-once" bash "$SCRIPT" test/repo 42 --writers-only 0 3 --max-unknown 3 > "$WORK/wo-moved-unknown.out" 2>&1 || rc=$?
+[ "$rc" -eq 14 ] || fail "head move after an unreadable lookup rc=$rc: $(cat "$WORK/wo-moved-unknown.out")"
+grep -qxF 'RESULT=head_changed from=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa to=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$WORK/wo-moved-unknown.out" || fail 'unreadable first poll moved the held baseline'
+unset HEAD_SEQ HEAD_N
+UZI_RUN_LIST_FAIL=1 wo_watch unknown 9
+grep -qxF 'CI_FIX_ACTIVE=unknown' "$WORK/wo-unknown.out" || fail 'held watch read an unreadable run list as none'
+wo_watch with-since 2 --since deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+grep -qF 'exclusive' "$WORK/wo-with-since.out" || fail '--writers-only accepted --since'
 unset UZI_REPO_JSON UZI_RUNS_JSON CHECKS_JSON
 
-echo "PASS watch-pr: settled reviews, unregistered required checks, resolved-thread scope, earlier-verdict Greptile scope, change_assessment head marker, reviewer override, Greptile run on an older commit, conflicting PR, persistent unknown, CI registration grace, every-author threads, code-scanning alerts, acknowledged comments, sanitized output"
+# Author mode is isolated from readiness fixtures. Unexpected gate or write calls fail.
+mkdir -p "$WORK/author-bin" "$WORK/activity"
+cp "$WORK/bin/sleep" "$WORK/author-bin/sleep"
+cat > "$WORK/author-bin/date" <<'STUB'
+#!/usr/bin/env bash
+if [ "$*" = '+%s' ]; then echo "$AUTHOR_NOW"; else /bin/date "$@"; fi
+STUB
+cat > "$WORK/author-bin/uzi" <<'STUB'
+#!/usr/bin/env bash
+echo 'author mode must not query uzi' >&2
+exit 1
+STUB
+cat > "$WORK/author-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$ACTIVITY/calls"
+if [ "$1 $2" = 'pr view' ]; then
+  if [ "${AUTHOR_VIEW_FAIL:-0}" = 1 ]; then echo 'HTTP 403: rate limit exceeded' >&2; exit 1; fi
+  printf '{"headRefOid":"%s","state":"OPEN","author":{"login":"%s"}}\n' "${AUTHOR_HEAD:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}" "${AUTHOR_LOGIN-pr-contributor}"
+  exit 0
+fi
+[ "$1" = api ] || exit 1
+case "$*" in
+  *rate_limit*) cat "$ACTIVITY/quota" ;;
+  *'/issues/42/comments?'*) cat "$ACTIVITY/comment" ;;
+  *'/pulls/42/reviews?'*) cat "$ACTIVITY/review" ;;
+  *'/pulls/42/comments?'*) cat "$ACTIVITY/reply" ;;
+  *'/actions/runs?'*) cat "$ACTIVITY/runs" ;;
+  *) echo "unexpected author lookup: $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/author-bin/gh" "$WORK/author-bin/uzi" "$WORK/author-bin/date"
+export PATH="$WORK/author-bin:$PATH" ACTIVITY="$WORK/activity"
+export AUTHOR_NOW
+AUTHOR_NOW=$(jq -nr '"2026-11-19T09:00:00Z" | fromdateiso8601')
+since=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+reset_activity() {
+  printf '[]\n' > "$ACTIVITY/comment"
+  printf '[]\n' > "$ACTIVITY/review"
+  printf '[]\n' > "$ACTIVITY/reply"
+  printf '{"workflow_runs":[]}\n' > "$ACTIVITY/runs"
+  printf '{"resources":{"core":{"limit":5000,"remaining":10,"reset":1800000000}}}\n' > "$ACTIVITY/quota"
+  : > "$ACTIVITY/calls"
+  unset AUTHOR_HEAD AUTHOR_VIEW_FAIL AUTHOR_LOGIN
+}
+author_watch() {
+  local name=$1 want=$2 got=0
+  shift 2
+  bash "$SCRIPT" test/repo 42 --since "$since" 0 2 --max-unknown 1 "$@" > "$WORK/author-$name.out" 2>&1 || got=$?
+  [ "$got" -eq "$want" ] || fail "author $name rc=$got: $(cat "$WORK/author-$name.out")"
+}
+reset_activity
+export AUTHOR_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+author_watch push 13 --after 2100-01-01T00:00:00Z
+grep -q '^RESULT=author_attention reason=head_changed head=aaaa' "$WORK/author-push.out" || fail 'push not named'
+[ "$(wc -l < "$ACTIVITY/calls" | tr -d ' ')" -eq 1 ] || fail 'push queried unrelated gates'
+
+# Include an empty author review body and a resolved thread's author reply.
+# Only fixed metadata is printed, never comment text.
+for kind in comment review reply; do
+  reset_activity
+  jq -n --arg kind "$kind" '[{id:123,user:{type:"User",login:"pr-contributor"},created_at:"2026-11-19T09:00:01Z",submitted_at:"2026-11-19T09:00:01Z",body:(if $kind == "review" then "" else "UNTRUSTED_BODY" end)}]' > "$ACTIVITY/$kind"
+  author_watch "$kind" 13
+  grep -qxF "RESULT=author_attention reason=author_activity kind=$kind id=123 head=$since" "$WORK/author-$kind.out" || fail "missed $kind"
+  if grep -q 'UNTRUSTED_BODY' "$WORK/author-$kind.out"; then fail 'printed activity body'; fi
+done
+reset_activity
+printf '[]\n[{"id":124,"user":{"type":"User","login":"pr-contributor"},"created_at":"2026-11-19T09:00:01Z"}]\n' > "$ACTIVITY/comment"
+author_watch pagination 13
+
+reset_activity
+jq -n --arg sha "$since" '{workflow_runs:[{id:456,head_sha:$sha,status:"completed",conclusion:"action_required"}]}' > "$ACTIVITY/runs"
+author_watch approval 13 --after 2100-01-01T00:00:00Z
+grep -qxF "RESULT=author_attention reason=ci_approval_required run=456 head=$since" "$WORK/author-approval.out" || fail 'approval not named'
+
+reset_activity
+jq -n '[{id:1,user:{type:"Bot",login:"pr-contributor"},created_at:"2026-11-19T10:00:00Z"},
+  {id:2,user:{type:"User",login:"pr-contributor"},created_at:"2026-11-19T09:00:00Z",updated_at:"2026-11-19T10:00:00Z"},
+  {id:3,user:{type:"User",login:"pr-contributor"},created_at:"2026-11-19T08:59:59Z"},
+  {id:6,user:{type:"User",login:"maintainer"},created_at:"2026-11-19T10:00:00Z"}]' > "$ACTIVITY/comment"
+jq -n '[{id:4,user:{type:"User",login:"pr-contributor"},state:"PENDING",submitted_at:null},
+  {id:7,user:{type:"User",login:"reviewer"},submitted_at:"2026-11-19T10:00:00Z"}]' > "$ACTIVITY/review"
+jq -n '[{id:8,user:{type:"User",login:"someone-else"},created_at:"2026-11-19T10:00:00Z"}]' > "$ACTIVITY/reply"
+printf '{"workflow_runs":[{"id":5,"head_sha":"old","conclusion":"action_required"}]}\n' > "$ACTIVITY/runs"
+author_watch no-change 2
+grep -qxF RESULT=timeout "$WORK/author-no-change.out" || fail 'no-change did not time out'
+if grep -q '/commits/' "$ACTIVITY/calls"; then fail 'discussion used the reviewed commit time'; fi
+[ "$(grep -c '^pr view' "$ACTIVITY/calls")" -eq 2 ] || fail 'did not use the existing poll budget'
+
+reset_activity
+jq -n '[{id:9,user:{type:"User",login:"pr-contributor"},created_at:"2026-11-19T08:59:59Z"}]' > "$ACTIVITY/comment"
+author_watch existing-author 2
+author_watch after-override 13 --after 2026-11-19T08:59:58Z
+author_watch after-offset 13 --after 2026-11-19T10:59:58+02:00
+author_watch after-fraction 13 --after 2026-11-19T06:59:58.5-02:00
+author_watch after-newer-fraction 2 --after 2026-11-19T08:59:59.5Z
+
+for broken in comment review reply runs; do
+  reset_activity
+  printf '{}\n' > "$ACTIVITY/$broken"
+  author_watch "bad-$broken" 9
+done
+reset_activity
+printf '[]\n{"truncated":true}\n' > "$ACTIVITY/comment"
+author_watch partial-page 9
+reset_activity
+printf '[{"id":1,"user":{"type":"User","login":"pr-contributor"},"created_at":"bad-date"}]\n' > "$ACTIVITY/comment"
+author_watch bad-date 9
+reset_activity
+export AUTHOR_LOGIN=''
+author_watch missing-author 9
+reset_activity
+export AUTHOR_VIEW_FAIL=1
+printf '{"resources":{"core":{"limit":5000,"remaining":0,"reset":1800000000}}}\n' > "$ACTIVITY/quota"
+author_watch quota 12
+grep -q '^RESULT=gh_rate_limited ' "$WORK/author-quota.out" || fail 'author mode lost quota handback'
+grep -q '^GH_RETRY_AT=' "$WORK/author-quota.out" || fail 'author mode lost retry time'
+for invalid in '' abc abcdefg; do
+  rc=0
+  bash "$SCRIPT" test/repo 42 --since "$invalid" 0 1 > "$WORK/author-invalid.out" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail 'invalid baseline accepted'
+done
+for invalid in '' yesterday 2026-02-30T09:00:00Z 2026-11-19T09:00:00+25:00; do
+  rc=0
+  bash "$SCRIPT" test/repo 42 --since "$since" --after "$invalid" 0 1 > "$WORK/author-invalid-after.out" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail 'invalid activity cutoff accepted'
+done
+rc=0
+bash "$SCRIPT" test/repo 42 --after 2026-11-19T09:00:00Z 0 1 > "$WORK/author-after-without-since.out" 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail '--after changed readiness mode'
+
+echo "PASS watch-pr: readiness regressions and waiting-on-author push, author-only discussion, startup/explicit cutoff, CI approval, timeout, malformed reads and quota handback"

@@ -109,6 +109,10 @@ func samplePollResponse() PollResponse {
 			// No token to write: a pod already proved it holds one (its plaintext
 			// lives only in the cluster Secret now), or the buffer expired unread.
 			JoinToken: nil,
+			// A preparing worker carries the hibernation object with its inventory gate (PRD
+			// #4205, #4208); the first and third workers are awake or waking (no gate), so a
+			// drop on either side reddens.
+			Hibernation: &Hibernation{State: "preparing", OpID: "55555555-5555-5555-5555-555555555555", InventoryGate: InventoryGateAwait},
 		},
 		{
 			ID:       "33333333-3333-3333-3333-333333333333",
@@ -119,6 +123,30 @@ func samplePollResponse() PollResponse {
 				Phase: "requested", DeploymentUID: "deployment-uid", PVCUID: "pvc-uid",
 				RegisterNonce: "registration-nonce",
 			},
+			Hibernation: &Hibernation{State: "waking", OpID: "66666666-6666-6666-6666-666666666666"},
+		},
+		{
+			// An unsettled hibernation cache prune attempt (PRD #4206): state cleaning with the
+			// cleanup block; the stop-proof pod uid rides the wire only while settlement is unknown.
+			ID:       "99999999-9999-9999-9999-999999999999",
+			Template: "base", Size: "m", Generation: 1, Docker: true,
+			DiskPressureVolumes: []string{},
+			Hibernation: &Hibernation{State: HibernationCleaning, OpID: "66666666-6666-6666-6666-666666666666", Cleanup: &HibernationCleanup{
+				OpID: "88888888-8888-8888-8888-888888888888", StopProofPodUID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", ReconcileSeq: 2,
+			}},
+		},
+		{
+			// A worker carrying resolved size integers (PRD #4213): the `l` builtin values. The
+			// other workers carry none, so both shapes (new api, and the pre-#4213 api) ride one
+			// wire and a drop or a pointer/value collapse of Resources reddens on either side.
+			ID:       "77777777-7777-7777-7777-777777777777",
+			Template: "base", Size: "l", Generation: 1,
+			Resources: &SizeResources{
+				CPURequestMillicores: 1000, CPULimitMillicores: 4000,
+				MemoryRequestMiB: 14336, MemoryLimitMiB: 20480,
+				DataGiB: 50, DinDDataGiB: 50,
+			},
+			DiskPressureVolumes: []string{},
 		},
 	}}
 }
@@ -216,3 +244,30 @@ func TestPollLivenessIndependentOfPromotionProof(t *testing.T) {
 // There is deliberately no request-side contract to pin: the poll is a GET with no
 // body. The ack that used to travel in one is gone — delivery is proved by the
 // worker's own registration, not asserted by the controller.
+
+// The api decodes both desired-worker shapes of the golden (PRD #4213): the pre-#4213
+// shape without resources (nil) and the new shape with the exact `l` integers.
+func TestPollWireGoldenDecodesBothResourceShapes(t *testing.T) {
+	raw, err := os.ReadFile(wireContractFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp PollResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatal(err)
+	}
+	var withResources int
+	for _, w := range resp.Workers {
+		if w.Resources == nil {
+			continue
+		}
+		withResources++
+		want := SizeResources{CPURequestMillicores: 1000, CPULimitMillicores: 4000, MemoryRequestMiB: 14336, MemoryLimitMiB: 20480, DataGiB: 50, DinDDataGiB: 50}
+		if *w.Resources != want {
+			t.Fatalf("resources = %+v, want %+v", *w.Resources, want)
+		}
+	}
+	if withResources != 1 || len(resp.Workers) < 2 {
+		t.Fatalf("%d workers carry resources of %d, want exactly 1 (the rest are the old shape)", withResources, len(resp.Workers))
+	}
+}

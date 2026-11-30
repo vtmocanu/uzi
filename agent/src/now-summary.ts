@@ -44,11 +44,15 @@ import type { EmittedMessage, RunContext } from "./executor.js";
 import type { AdviceUsageSnapshot, HarnessEffort } from "./harness.js";
 import type { Logger } from "./log.js";
 import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js";
-import { selectCodexBinding } from "./codex/select.js"; // the pure, fail-closed claim-shape discriminator, NOT a Codex class construction
+import type { CodexSwitchBundle } from "./codex-switch-coordinator.js";
+import { ownedSummaryFactories } from "./codex/summary-ownership.js";
+import { selectCodexBinding, selectCodexExecutionAuthority, createCodexProviderExecutionAuthority } from "./codex/select.js"; // the pure, fail-closed claim-shape discriminator, NOT a Codex class construction
 import type { ReadOnlyModelPassOpts } from "./model-pass.js";
 import type { Milestone, MilestoneProgress } from "./protocol.js";
 import { fenceNonce } from "./prompt.js";
+import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import { errMessage } from "./util.js";
+import { CredentialSwitchSignal } from "./steering.js";
 
 /** At most one call per this window. */
 export const NOW_MIN_INTERVAL_MS = 5 * 60_000;
@@ -180,10 +184,11 @@ export function nowSummaryCodexClaim(
   codexBlock: unknown,
   buildHarness: CodexAdviceHarnessFactory | undefined,
   claimGeneration?: number,
+  secrets?: Parameters<typeof selectCodexExecutionAuthority>[0],
 ): { codex?: NonNullable<ReadOnlyModelPassOpts["codex"]> } {
-  if (codexBlock === undefined || buildHarness === undefined) return {};
+  if (buildHarness === undefined) return {};
   try {
-    const selection = selectCodexBinding({ codex: codexBlock });
+    const selection = selectCodexExecutionAuthority(secrets ?? { codex: codexBlock });
     return selection.kind === "codex" ? { codex: { runId, claimGeneration, binding: selection.binding, buildHarness } } : {};
   } catch {
     return {};
@@ -207,13 +212,45 @@ export interface NowSummaryDeps {
   /** The model pass. Production passes runReadOnlyModelPass. */
   runPass(opts: ReadOnlyModelPassOpts): Promise<string>;
   /** The pass options the controller does not own: token, homeRoot, queryFn, log. */
-  pass: Pick<ReadOnlyModelPassOpts, "token" | "homeRoot" | "queryFn">;
+  pass: Pick<ReadOnlyModelPassOpts, "token" | "provider" | "homeRoot" | "queryFn">;
+  /** Issue #4201: the run's live credential (token + epoch ordinal). Read ONCE at each call's start: the call
+   *  uses that token and every frame it emits carries that ordinal, even when an in-place switch lands
+   *  while the call is in flight. Absent (a stub, a test) keeps `pass.token` and the base epoch. */
+  credential?: () => Readonly<{ token: string; ordinal: number }>;
   /** The run's claim-secret redactor (RunContext.redactText), applied before any cap. Absent ⇒ identity. */
   redact?: (s: string) => string;
   now(): number;
   setTimer(fn: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
   log: Logger;
+}
+
+export type NowCodexDrainResult = { readonly kind: "drained" | "timeout" | "cancelled" | "stopped" };
+export interface NowCodexSwitchLease {
+  readonly drained: Promise<NowCodexDrainResult>;
+  reopenA(): boolean;
+  publishB(bundle: Readonly<CodexSwitchBundle>): boolean;
+  finishB(): boolean;
+}
+
+type NowCodexAuthority = Readonly<NonNullable<ReadOnlyModelPassOpts["codex"]> & {
+  ordinal: number;
+  capabilityEpoch?: number;
+  messageSeq?: number;
+}>;
+
+function validateNowBinding(binding: CodexSwitchBundle["binding"]): CodexSwitchBundle["binding"] {
+  const selected = selectCodexBinding({ codex: {
+    auth_mode: binding.authMode, access_token: binding.accessToken, capability: binding.capability,
+    generation: binding.generation, chatgpt_account_id: binding.chatgptAccountId, chatgpt_plan_type: binding.chatgptPlanType,
+  } });
+  if (selected.kind !== "codex") throw new Error("Invalid Now Codex binding");
+  return selected.binding;
+}
+
+function snapshotCodex(codex: NonNullable<ReadOnlyModelPassOpts["codex"]>, ordinal: number): NowCodexAuthority {
+  return Object.freeze({ ...codex, binding: codex.binding.authMode === "provider"
+    ? createCodexProviderExecutionAuthority(codex.binding.providerBinding) : Object.freeze({ ...codex.binding }), ordinal });
 }
 
 interface InFlight {
@@ -225,9 +262,15 @@ interface InFlight {
   milestoneId: string;
   /** The newest usage the pass delivered, for stop()'s abandon branch. */
   usage: AdviceUsageSnapshot | undefined;
+  /** Issue #4201: the credential epoch ordinal snapshotted at the call's start (0 = base epoch). */
+  epoch: number;
 }
 
 export class NowSummaryController {
+  private readonly initialValidatedCodex: NowCodexAuthority | undefined;
+  private authority: NowCodexAuthority | undefined;
+  private switchGate = false;
+  private stopDrain: (() => void) | undefined;
   private started = false;
   private stopped = false;
   private holdDepth = 0;
@@ -251,7 +294,100 @@ export class NowSummaryController {
   private readonly redact: (s: string) => string;
 
   constructor(private readonly deps: NowSummaryDeps) {
-    this.redact = deps.redact ?? ((s) => s);
+    const binding = deps.claim.codex?.binding;
+    const key = binding?.authMode === "provider" ? binding.providerBinding.credential : deps.pass.provider?.credential;
+    const scrub = makeTextRedactor(key ? providerKeyForms(key) : []);
+    this.redact = s => scrub(deps.redact ? deps.redact(scrub(s)) : s);
+    this.authority = deps.claim.codex ? snapshotCodex(deps.claim.codex, 0) : undefined;
+    try {
+      if (this.authority && this.authority.binding.authMode !== "provider" && !deps.claim.claude && this.authority.runId.length > 0 &&
+          Number.isSafeInteger(this.authority.claimGeneration) && (this.authority.claimGeneration ?? 0) > 0) {
+        this.initialValidatedCodex = snapshotCodex({ ...this.authority, binding: validateNowBinding(this.authority.binding) }, 0);
+        this.authority = this.initialValidatedCodex;
+      }
+    } catch {
+      // Legacy advisory calls remain unchanged; a switch needs validated authority.
+    }
+  }
+
+  /**
+   * Only executor-owned factory composition makes model-pass completion join raw work.
+   * Close admission synchronously, then bound one wait for that captured call.
+   * Failure leaves the gate closed permanently; only a verified drain can authorize
+   * A again or publish B. Publication performs no provider work.
+   */
+  suspendCodexSwitch({ signal, remainingMs }: { signal: AbortSignal; remainingMs: number }): NowCodexSwitchLease {
+    if (this.stopped || this.switchGate || !this.initialValidatedCodex || !this.authority ||
+        typeof this.authority.buildHarness !== "function" || !ownedSummaryFactories.has(this.authority.buildHarness)) throw new Error("Now Codex switch unavailable");
+    if (!Number.isFinite(remainingMs) || remainingMs < 0) throw new Error("Invalid Now drain duration");
+    this.switchGate = true;
+    if (this.timer !== undefined) {
+      this.deps.clearTimer(this.timer);
+      this.timer = undefined;
+    }
+    const old = this.authority;
+    const call = this.inflight;
+    let state: "waiting" | "drained" | "failed" | "published" | "finished" = "waiting";
+    let timer: unknown;
+    let complete!: (result: NowCodexDrainResult) => void;
+    const drained = new Promise<NowCodexDrainResult>((resolve) => { complete = resolve; });
+    const finish = (kind: NowCodexDrainResult["kind"]): void => {
+      if (state !== "waiting") return;
+      state = kind === "drained" ? "drained" : "failed";
+      signal.removeEventListener("abort", onAbort);
+      if (timer !== undefined) this.deps.clearTimer(timer);
+      this.stopDrain = undefined;
+      complete(Object.freeze({ kind }));
+    };
+    const onAbort = (): void => finish("cancelled");
+    this.stopDrain = () => finish("stopped");
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) finish("cancelled");
+    else if (remainingMs === 0) finish("timeout");
+    else {
+      timer = this.deps.setTimer(() => finish("timeout"), remainingMs);
+      // No abandonment marker participates in this proof.
+      void (call?.done ?? Promise.resolve()).then(() => finish(this.stopped ? "stopped" : signal.aborted ? "cancelled" : "drained"));
+    }
+    call?.ctrl.abort();
+    const usable = (): boolean => {
+      const lifecycle = this.deps.steering.lifecycleSignal();
+      return !this.stopped && !signal.aborted && (!lifecycle.aborted || lifecycle.reason instanceof CredentialSwitchSignal) &&
+        this.deps.steering.claimFence() === undefined;
+    };
+    const open = (): void => {
+      state = "finished";
+      this.switchGate = false;
+      this.guard(() => { this.syncEnabled(); this.schedule(); });
+    };
+    return Object.freeze({
+      drained,
+      reopenA: (): boolean => {
+        if (state !== "drained" || !usable() || this.authority !== old) return false;
+        open();
+        return true;
+      },
+      publishB: (bundle: Readonly<CodexSwitchBundle>): boolean => {
+        if (state !== "drained" || !usable() || this.authority !== old) return false;
+        if (!Number.isSafeInteger(bundle.ordinal) || bundle.ordinal !== old.ordinal + 1 ||
+            !Number.isSafeInteger(bundle.capabilityEpoch) || bundle.capabilityEpoch <= 0 ||
+            !Number.isSafeInteger(bundle.messageSeq) || bundle.messageSeq <= 0) return false;
+        try {
+          const binding = validateNowBinding(bundle.binding);
+          this.authority = Object.freeze({ ...old, binding: Object.freeze({ ...binding }),
+            ordinal: bundle.ordinal, capabilityEpoch: bundle.capabilityEpoch, messageSeq: bundle.messageSeq });
+          state = "published";
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      finishB: (): boolean => {
+        if (state !== "published" || !usable()) return false;
+        open();
+        return true;
+      },
+    });
   }
 
   /** Begin scheduling. Idempotent. The first call still needs an active milestone. */
@@ -327,6 +463,7 @@ export class NowSummaryController {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.stopDrain?.();
     if (this.timer !== undefined) {
       this.deps.clearTimer(this.timer);
       this.timer = undefined;
@@ -343,7 +480,7 @@ export class NowSummaryController {
     if (!finished) {
       call.abandoned = true;
       // Spend counts: the usage the pass delivered before it hung is posted unless the claim is lost.
-      if (call.usage && this.deps.steering.claimFence() === undefined) this.emitUsageOnly(call.milestoneId, call.usage);
+      if (call.usage && this.deps.steering.claimFence() === undefined) this.emitUsageOnly(call.milestoneId, call.usage, call.epoch);
       this.deps.log.warn("now summary: the aborted call did not settle within the stop bound; its late result is dropped");
     }
   }
@@ -354,7 +491,7 @@ export class NowSummaryController {
     try {
       fn();
     } catch (e) {
-      this.deps.log.warn("now summary: observer failed", { error: errMessage(e) });
+      this.deps.log.warn("now summary: observer failed", { error: this.redact(errMessage(e)) });
     }
   }
 
@@ -365,6 +502,7 @@ export class NowSummaryController {
       isRunSummaryKind(d.claim.kind) &&
       (d.claim.claude || d.claim.codex !== undefined) &&
       !this.stopped &&
+      !this.switchGate &&
       this.holdDepth === 0 &&
       !d.steering.lifecycleSignal().aborted &&
       d.steering.claimFence() === undefined &&
@@ -407,7 +545,7 @@ export class NowSummaryController {
       this.toolSinceCall = 0;
       await this.begin().done;
     } catch (e) {
-      this.deps.log.warn("now summary: scheduling failed", { error: errMessage(e) });
+      this.deps.log.warn("now summary: scheduling failed", { error: this.redact(errMessage(e)) });
     }
   }
 
@@ -416,6 +554,10 @@ export class NowSummaryController {
     const milestoneId = this.activeId as string;
     const title = this.frozen.find((m) => m.id === milestoneId)?.title ?? "";
     const frames = this.frames.slice();
+    // Issue #4201: one snapshot of the credential per call, at the call's start. Read BEFORE the
+    // lifecycle listener is registered: a dep that throws must not leak the listener.
+    const authority = this.authority;
+    const cred = authority ? undefined : this.deps.credential?.();
     const ctrl = new AbortController();
     const lifecycle = this.deps.steering.lifecycleSignal();
     const onLifecycle = (): void => ctrl.abort();
@@ -424,17 +566,18 @@ export class NowSummaryController {
 
     let usage: AdviceUsageSnapshot | undefined;
     let text = "";
-    const call: InFlight = { ctrl, abandoned: false, done: Promise.resolve(), milestoneId, usage: undefined };
+    const call: InFlight = { ctrl, abandoned: false, done: Promise.resolve(), milestoneId, usage: undefined, epoch: authority?.ordinal ?? cred?.ordinal ?? 0 };
     // Registered BEFORE the async body runs: a pass that throws synchronously settles inside the
     // first synchronous stretch of the body, and settle() must find the registration to clear.
     this.inflight = call;
     call.done = (async () => {
       try {
-        const codex = this.deps.claim.codex;
+        const codex = authority;
         text = await this.deps.runPass({
           ...this.deps.pass,
+          ...(cred ? { token: cred.token } : {}),
           // The Codex harness ignores the token, so a Codex call never carries the Anthropic one.
-          ...(codex ? { token: undefined, model: NOW_MODEL_CODEX, effort: NOW_EFFORT_CODEX, codex: { ...codex, refresh: "deny" as const } } : { model: NOW_MODEL }),
+          ...(codex ? { provider: codex.binding.authMode === "provider" ? codex.binding.providerBinding : undefined, token: undefined, model: NOW_MODEL_CODEX, effort: NOW_EFFORT_CODEX, codex: { ...codex, refresh: "deny" as const } } : { model: NOW_MODEL }),
           systemPrompt: SYSTEM_PROMPT,
           prompt: buildPrompt(this.redact(title), frames),
           homePrefix: "uzi-now-",
@@ -446,21 +589,22 @@ export class NowSummaryController {
           denyReason: "the Now summary runner is read-only and runs no tools",
           log: this.deps.log,
           onUsage: (u) => {
-            usage = u;
-            call.usage = u;
+            if (authority !== this.authority || call.abandoned) return;
+            usage = redactStrings(u, this.redact) as AdviceUsageSnapshot;
+            call.usage = usage;
           },
         });
       } catch (e) {
         // Every failure is swallowed: a rate limit, a refusal, a timeout, an abort.
-        this.deps.log.warn("now summary: call failed", { error: errMessage(e) });
+        this.deps.log.warn("now summary: call failed", { error: this.redact(errMessage(e)) });
       } finally {
         lifecycle.removeEventListener("abort", onLifecycle);
       }
-      if (call.abandoned) return;
+      if (call.abandoned || authority !== this.authority) return;
       try {
         this.settle(call, milestoneId, text, usage);
       } catch (e) {
-        this.deps.log.warn("now summary: could not post the result", { error: errMessage(e) });
+        this.deps.log.warn("now summary: could not post the result", { error: this.redact(errMessage(e)) });
       }
     })();
     return call;
@@ -478,17 +622,18 @@ export class NowSummaryController {
         kind: "progress_note",
         agent: "worker",
         payload: { text, milestone_id: milestoneId, ...(usage ? { model_usage: usage } : {}) },
+        ...epochStamp(call.epoch),
       });
       this.postedMilestone = milestoneId;
     } else if (usage && this.deps.steering.claimFence() === undefined) {
-      this.emitUsageOnly(milestoneId, usage);
+      this.emitUsageOnly(milestoneId, usage, call.epoch);
     }
     this.syncEnabled();
     this.schedule();
   }
 
-  private emitUsageOnly(milestoneId: string, usage: AdviceUsageSnapshot): void {
-    this.deps.emit({ kind: "progress_note", agent: "worker", payload: { text: "", milestone_id: milestoneId, model_usage: usage } });
+  private emitUsageOnly(milestoneId: string, usage: AdviceUsageSnapshot, epoch: number): void {
+    this.deps.emit({ kind: "progress_note", agent: "worker", payload: { text: "", milestone_id: milestoneId, model_usage: usage }, ...epochStamp(epoch) });
   }
 
   /** The steering channel saw a new poll value for the setting: re-sync now. */
@@ -510,6 +655,11 @@ export class NowSummaryController {
     }
     this.wasEnabled = enabled;
   }
+}
+
+/** Issue #4201: stamp a frame with its call's credential epoch only above the base epoch. */
+function epochStamp(epoch: number): { credentialEpochOrdinal?: number } {
+  return epoch > 0 ? { credentialEpochOrdinal: epoch } : {};
 }
 
 function buildPrompt(title: string, frames: readonly NowFrame[]): string {

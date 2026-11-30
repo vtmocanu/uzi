@@ -7,7 +7,8 @@ audience: user
 # Appearance
 
 **Settings → Appearance** controls how uzi looks for you: a light/dark
-mode, a theme for each polarity, and a typeface. Every choice is
+mode, a theme for each polarity, a typeface, and optional sidebar icon
+animations. Every choice is
 server-side: it persists to your account and follows you across browsers
 and devices, the same as your Anthropic tokens. A pick applies immediately;
 if the save fails, it reverts and shows why.
@@ -46,10 +47,20 @@ palette and differing only in where the dark "factory" still shows through:
 **IBM Plex** is bundled with uzi, so switching to it fetches no external
 font either; the files ship with the app.
 
+## Sidebar icon animations
+
+**Sidebar icon animations** is on by default for new users and anyone who
+has not chosen a setting. Turn it off in Appearance if you prefer static
+icons; an existing explicit on or off choice stays saved. Each animated sidebar
+icon plays a small one-shot animation when you click it (or press Enter on
+it); hovering or focusing it alone plays nothing. Nothing moves on its own,
+and the animation never plays when your OS asks for reduced motion. Like
+theme and typeface, the choice follows you across browsers and devices.
+
 ## Use instance defaults
 
 **Use instance defaults** clears every personal choice above, so you go
 back to tracking whatever your admin has set instance-wide for mode, both
-theme slots, and typeface. See
+theme slots, and typeface. Sidebar icon animations go back to on. See
 [Admin settings](./admin-settings.md#default-appearance) for what an admin
 controls there.

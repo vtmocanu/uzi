@@ -45,7 +45,14 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			r.Get("/workers", h.AdminListWorkers)
 			// gzip: the all-users active run list is large, key-repetitive JSON (same
 			// reasoning as the owner /runs list in handler.go); transparent to clients.
+			// Issue #4198: ?state=all[&user=][&since=] switches this handler to the all-states debug
+			// listing; it additionally needs UZI_ADMIN_RUN_DEBUG and an admin_ro Bearer token
+			// (checked in the handler, 403 otherwise). Without those keys the response is unchanged.
 			r.With(chimw.Compress(5)).Get("/runs", h.AdminListRuns)
+			// Issue #4618: the active ci_fix / mr_rework writers of one branch across ALL owners.
+			// Same gate as the debug listing above: UZI_ADMIN_RUN_DEBUG plus an admin_ro Bearer
+			// token, checked in the handler (403 otherwise).
+			r.Get("/run-writers", h.AdminRunWriters)
 			// Admin "All users" judge aggregate reads (PRD #1184 M1): every user's judge
 			// recommendations deduped by (category, target) with attribution hidden, plus the
 			// cross-user triage strip and filter-chip counts. Separate handlers calling distinct
@@ -67,6 +74,8 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			// STORED privilege_report across all users (no forge call), so it carries no
 			// per-user limiter — same shape as /runs and /workers.
 			r.Get("/blocked-repos", h.AdminListBlockedRepos)
+			// Issue #4334: the admin cross-user repo-activity list (enabled or active repos); a DB read, no limiter.
+			r.Get("/repo-activity", h.AdminRepoActivity)
 			// PRD #66 M3: the live, non-persisting guardrail pre-flight impact count.
 			// It fans out a 1 + 2×repos forge scan across every user's connections,
 			// so it wears the per-user forge budget — forgeLimiter is a Routes
@@ -75,6 +84,16 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			r.With(forgeLimiter.PerUserMiddleware).Get("/guardrail-impact", h.AdminGuardrailImpact)
 			// Factory-wide token/cost usage + per-user breakdown (PRD #40).
 			r.Get("/usage", h.AdminUsage)
+			// Scoped usage analytics (issue #4684): filter options and Spend; Reliability (#4685),
+			// Capacity (#4731) and Quality (#4730). The admin read group only; reveal-repos comes
+			// from this mount, never from the query.
+			r.Get("/analytics/options", h.AdminAnalyticsOptions)
+			r.Get("/analytics/spend", h.AdminAnalyticsSpend)
+			r.Get("/analytics/reliability", h.AdminAnalyticsReliability)
+			r.Get("/analytics/capacity", h.AdminAnalyticsCapacity)
+			r.Get("/analytics/quality", h.AdminAnalyticsQuality)
+			// Scoped run Flow (issue #4729), same admin read group and reveal rules.
+			r.Get("/analytics/flow", h.AdminAnalyticsFlow)
 			// Every user's Claude rate-limit meters + staleness (PRD #53). Mirrors
 			// /usage: admin-only via this group, per-user rows incl. no_token.
 			r.Get("/rate-limits", h.AdminRateLimits)
@@ -147,6 +166,20 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			// cookie-only writes in the group below. No limiter: a local read.
 			r.Get("/egress-profiles", h.AdminListEgressProfiles)
 			r.Get("/egress-profiles/{name}", h.AdminGetEgressProfile)
+			// Admin-shared provider definitions (PRD #4324): list and show, with the selected-user and
+			// attached-key counts and never a key or a per-user result. A uza_ token may read them
+			// (`uzi admin provider list|get`); every write is cookie-only, in the group below. A
+			// personal provider id is a 404.
+			r.Get("/providers", h.AdminListSharedProviders)
+			r.Get("/providers/{id}", h.AdminGetSharedProvider)
+		})
+		// Hosted worker sizes (PRD #4213 M2): the editor's read. Browser-session only (PRD: no
+		// new CLI-readable route), so any Bearer, uza_ included, 401s before the handler.
+		// Cookie-only so no CLI token can read it; any admin browser session may read.
+		r.Group(func(r chi.Router) {
+			r.Use(h.requireAuth())
+			r.Use(mw.RequireAdmin)
+			r.Get("/worker-sizes", h.AdminListWorkerSizes)
 		})
 		// WRITES: cookie-only (RequireAuth + RequireAdmin), unchanged.
 		r.Group(func(r chi.Router) {
@@ -164,6 +197,18 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			// RequireAdmin, target from the path, never the body.
 			r.Put("/users/{id}/ci-autofix", h.SetUserCIAutofixEnabled)
 			r.Put("/settings", h.UpdateSettings)
+			// Hosted worker sizes (PRD #4213 M2): edit and reset an existing size. Cookie-only
+			// (a uza_ Bearer 401s before the handler, CSRF applies); the actor is the session
+			// user. Refused 409 until a fresh controller report advertises admin-size support.
+			r.Put("/worker-sizes/{name}", h.AdminPutWorkerSize)
+			r.Post("/worker-sizes/{name}/reset", h.AdminResetWorkerSize)
+			// PRD #4213 M3: PUT also creates an absent size (If-None-Match: * makes it create-only, 412 when present); DELETE removes an unused admin size.
+			r.Delete("/worker-sizes/{name}", h.AdminDeleteWorkerSize)
+			// Worker hibernation (PRD #4205): admin-only sleep and wake of a persistent hosted
+			// worker. Cookie-only so a uza_ Bearer 401s and CSRF applies; the actor is the
+			// session user and the target comes from the path.
+			r.Post("/workers/{id}/hibernate", h.AdminHibernateWorker)
+			r.Post("/workers/{id}/wake", h.AdminWakeWorker)
 			// Instance maintenance (PRD #3454): cookie-only like settings, so an admin read
 			// token is refused and CSRF applies; the actor is the session user.
 			r.Put("/maintenance", h.AdminPutMaintenance)
@@ -272,6 +317,23 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			r.Post("/egress-profiles", h.AdminCreateEgressProfile)
 			r.Put("/egress-profiles/{name}", h.AdminUpdateEgressProfile)
 			r.Delete("/egress-profiles/{name}", h.AdminDeleteEgressProfile)
+			// Admin-shared provider writes (PRD #4324): create, name/model-map edit, retire, guarded
+			// delete. Cookie-only admin writes, so a uza_ Bearer 401s before the handler and the CLI
+			// stays read-only. Base URL and auth style are fixed at creation. No limiter, no
+			// per-user lock: a local write (create takes the advisory catalogue lock; edit, retire and
+			// delete take the definition row lock first).
+			r.Post("/providers", h.AdminCreateSharedProvider)
+			r.Patch("/providers/{id}", h.AdminPatchSharedProvider)
+			r.Post("/providers/{id}/retire", h.AdminRetireSharedProvider)
+			r.Delete("/providers/{id}", h.AdminDeleteSharedProvider)
+			// Organization key of an operator_key definition (PRD #4540): set or replace, enable or
+			// disable, delete, and the admin Test that dials the gateway with it. Cookie + CSRF admin
+			// writes like the rest of this group (a uza_ Bearer 401s before the handler). The Test is
+			// limited per definition in the handler, not by a route limiter.
+			r.Put("/providers/{id}/key", h.AdminPutOperatorKey)
+			r.Patch("/providers/{id}/key/enabled", h.AdminPatchOperatorKeyEnabled)
+			r.Delete("/providers/{id}/key", h.AdminDeleteOperatorKey)
+			r.Post("/providers/{id}/test", h.AdminTestSharedProvider)
 		})
 	})
 }

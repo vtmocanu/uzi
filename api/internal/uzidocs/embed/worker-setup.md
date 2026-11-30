@@ -66,7 +66,7 @@ docker run -d -e UZI_API_URL=https://uzi.example.com \
 
 The five capabilities support the root startup window; the entrypoint then drops to the unprivileged worker with only SETUID/SETGID, so it can launch agents under a separate runner UID. Keep the token bind mount writable: startup re-owns the mounted file to UID/GID 10001 and sets its mode to 0400. This changes the backing host file's permissions and, on Linux, its ownership; desktop container runtimes may map ownership differently. A generic read-only bind mount refuses to start because the entrypoint cannot enforce that token posture. File delivery keeps the join token out of the worker's environment.
 
-To cap Go build and runtime parallelism for the commands a worker runs, add `-e WORKER_GO_BUILD_PARALLELISM=2 -e WORKER_GO_MAXPROCS=2` to the `docker run` above, or set the same two variables in the compose `.env`. Both are optional and unset by default; see [Worker Go concurrency defaults](./configuration.md#worker-go-concurrency-defaults) for accepted values and limits.
+To cap Go build and runtime parallelism, and optionally set a soft Go memory target, for the commands a worker runs, add `-e WORKER_GO_BUILD_PARALLELISM=2 -e WORKER_GO_MAXPROCS=2 -e WORKER_GO_MEMLIMIT=6GiB` to the `docker run` above, or set the same variables in the compose `.env`. All are optional and unset by default; see [Worker Go concurrency defaults](./configuration.md#worker-go-concurrency-defaults) for accepted values and limits.
 
 Put a TLS-terminating proxy in front of a worker reached over an untrusted network: `api` itself listens plain HTTP.
 
@@ -117,8 +117,8 @@ Both persist across Compose restarts. To refresh the nix store, first run `docke
 
 ## Resource stats and sizing
 
-Once a worker is running, **Settings → Workers** and the Dashboard's "Worker load"
-card show live CPU, memory, and disk gauges, self-reported by the worker from its
+Once a worker is running, the **Workers** page, and the Overview's Capacity rail
+show live CPU, memory, and disk gauges, self-reported by the worker from its
 own cgroup and filesystem on every heartbeat. A worker under real load (running
 the e2e suite) reported `cpu 1%` / `mem 0.1/4 GiB` / `disk 7.1/20 GiB` — a small,
 honest number, since the SDK subprocess and git were mostly idle between tool
@@ -148,7 +148,7 @@ resources:
     cpu: "2"
 ```
 
-**A [docker sidecar](#docker-sidecar) costs more** on top of either number above: budget roughly an extra **1-2 GiB memory / 1 CPU** for the `dind` daemon itself, plus its own storage for pulled images and build cache — a compose `dinddata` volume, or its k8s equivalent. Under compose, `dinddata` only grows: once you don't need what's cached, first run `docker compose -p <project> rm -s -f agent dind`, then `docker volume rm <project>_dinddata`, replacing `<project>` with your actual Compose project name. Recreate the services using `docker compose -p <project> up` with your existing [Docker-sidecar setup](#docker-sidecar), including its Compose profiles and configuration. These steps keep the database (`pgdata`) and the repositories (`agentdata`). On a hosted k8s worker the equivalent is a persistent per-worker PVC (`dind-data`), and a `dind-meter` sidecar samples its fill level and supports automatic cache pruning and, under a stricter terminal-run maintenance gate, DinD PVC recycling under sustained pressure — see [Docker inside a worker](./worker-docker.md#dind-data-metering-and-automatic-pruning) for what that covers and what it doesn't. Expect a real workload — uzi's own e2e suite pulls `postgres:17` and builds `api`/`web`/`agent` through the sidecar — to land in the **5-20 GiB** range.
+**A [docker sidecar](#docker-sidecar) costs more** on top of either number above: budget roughly an extra **1-2 GiB memory / 1 CPU** for the `dind` daemon itself, plus its own storage for pulled images and build cache — a compose `dinddata` volume, or its k8s equivalent. Under compose, `dinddata` only grows: once you don't need what's cached, first run `docker compose -p <project> rm -s -f agent dind`, then `docker volume rm <project>_dinddata`, replacing `<project>` with your actual Compose project name. Recreate the services using `docker compose -p <project> up` with your existing [Docker-sidecar setup](#docker-sidecar), including its Compose profiles and configuration. These steps keep the database (`pgdata`) and the repositories (`agentdata`). On a hosted k8s worker the equivalent is a persistent per-worker PVC (`dind-data`), and a `dind-meter` sidecar samples its fill level and supports automatic cache pruning and, under a stricter terminal-run maintenance gate, DinD PVC recycling under sustained pressure — see [Docker inside a worker](./worker-docker.md#dind-data-metering-and-automatic-pruning) for what that covers and what it doesn't. Expect a real workload — uzi's own e2e suite pulls `postgres:18.7` and builds `api`/`web`/`agent` through the sidecar — to land in the **5-20 GiB** range.
 
 **On a hosted k8s worker, a per-pod Codex command cache draws on the pod's ephemeral storage, separately from the dind budget above**: it exists only under the uid split. A worker-only emptyDir (`codex-cmd-cache`) holds one directory per run with that run's Codex command build cache (`GOMODCACHE`/`GOCACHE`/npm). It is removed at the end of a run only when its command roots have all drained, its cache reservations have settled and no measurement is still running, and via `--remove-cache` after a cache-holder loss under the same conditions; otherwise it is kept on disk until the startup orphan reaper sweeps it. While a run is live, its cache is measured after commands and rotated to a fresh generation when a complete measurement reaches or exceeds the per-run budget, or when the measurement is unknown (incomplete, failed or timed out) (`UZI_CODEX_COMMAND_CACHE_RUN_BYTES`, default 4 GiB, `0` turns it off; see [Configuration](./configuration.md)). Rotation is best-effort with no hard size bound, and a command is never refused for cache size. It counts toward `workers.ephemeralRequest`/`workers.docker.ephemeralRequest`, the docker tier's 5Gi default adds provisional headroom for it (issue #1757), unmeasured; the plain tier's 512Mi does not yet, pending a hosted measurement of a Go-heavy Codex run's peak usage.
 
@@ -212,7 +212,8 @@ and switches are unchanged. Five mechanisms:
 2. **In-run cache cap, two layers** (D4). A *soft* layer trims a running
    run's own caches (least-recently-used entries first) at a proven quiet
    point between turns — no live process, never judged from file mtimes —
-   whenever they exceed the run's share of the volume; a run that stays over
+   whenever they exceed the run's share of the volume (by default also
+   capped at an absolute 15 GiB per run, `UZI_RUN_CACHE_CAP_MAX_BYTES`); a run that stays over
    the cap parks preventively (uncounted, so this cannot by itself fail a
    run). A *hard* layer watches the data volume itself on every stats tick,
    independent of turn boundaries, and — only once the volume nears the
@@ -353,7 +354,10 @@ object then reports `state` and `reason` (fixed tokens), `layout`, the counts
 `examined`, `kept` by reason, `eligible` (admitted at census time; a leaf
 demoted before its delete is also counted under `kept`), `deleted`, `residue`
 and `helper_failed`, and the flags `estimate_partial`, `list_overflow` and
-`not_idle_after`. The byte figures `eligible_allocated_bytes_estimate`,
+`not_idle_after`. Per-run `run-<uuid>` leaves (#4420) add the kept reasons `run_active`,
+`run_retained`, `run_unknown`, `run_unreadable`, `run_local_active` and `run_local_unknown`,
+and `run_local_sources` (counts by fixed source token); see
+[per-run TMPDIR leaves](run-recovery.md#per-run-tmpdir-leaves-4420). The byte figures `eligible_allocated_bytes_estimate`,
 `deleted_allocated_bytes_estimate` and `shared_bytes` (hard-linked files) come
 from allocated blocks, and `statfs_free_delta_unattributed` is the change in
 available bytes across the delete loop from all writers, so none of them proves
@@ -432,7 +436,8 @@ command or claim fails with "this worker is quarantined (...)". Some checks do n
 stop the run when they block (a milestone checkpoint, a pause, a limit or wall park,
 a completion hold, a shutdown requeue, the terminal retire). A run that continues
 fails at a later step in one of the two ways above; a park or requeue stands and the
-run resumes on another worker, or here after the restart; at the terminal retire the
+run resumes on another worker (never a Codex run at generation 1 or later, which only
+its recorded worker may resume; see [Codex runs held for their last worker](./run-recovery.md#codex-runs-held-for-their-last-worker)), or here after the restart; at the terminal retire the
 run has already reported. The failed run's clone, its generation
 hold, its recovery pins and its journal are kept. Nothing is uploaded and no
 custody is released while the worker is quarantined, so the run's held work is
@@ -507,6 +512,13 @@ did), so an api restart shows the worker as not
 quarantined until its next heartbeat. Any run can cause a quarantine by leaving
 such a process behind, so on a shared worker a restart is the cost of that.
 Credentials a process could read before it was detected are not revoked.
+
+## Hibernation cache prune capability
+
+A Docker-capable worker with the pressure prune enabled also advertises
+`hibernation_cache_prune_v1`, which lets the api run the
+[cache prune before hibernation](hosted-workers.md#cache-cleanup-before-sleep) on it.
+Without it the worker is not pruned and hibernates as before.
 
 ## Lost memory authority
 
@@ -809,6 +821,17 @@ disables native `Bash` and `Monitor`. What changes for those runs
 - Inline output is capped at 30000 characters (start and end preview). A
   best-effort spill file under `.uzi/scratch/uzi-cmd/` is capped at 64 MiB and
   truncated beyond that; it is bounded, not a promise of full output.
+- A command that exits on its own returns a result starting with
+  `Exit code: N`, the exit status of the supervised shell invocation. For a
+  simple sequence that ran to completion that is normally the last command's
+  status, so a trailing `grep` with no match marks the result an error even
+  when earlier output shows success. A code above 128 can also mean the shell
+  or its last command was stopped by a signal, which the number alone does not
+  establish. Every non-zero `Exit code` result carries a note saying so.
+  Timeout, cancellation and supervision-failure results have their own
+  `Command ...` headlines. The call the memory guard selects receives a
+  `worker_memory_pressure` JSON result instead, while a command stopped when
+  no such result takes precedence can still report an ordinary `Exit code`.
 - `Monitor` is unavailable, native `TaskStop` is unchanged, and a role whose
   shell grants are all scoped `Bash(...)` entries is unavailable on that run.
   Inherit-all roles are unchanged. With the guard disabled nothing changes.
@@ -873,8 +896,10 @@ guarantee drain completion or unblock an image roll. Existing drain/shutdown
 policy is unchanged. See [owner recovery steps](./run-recovery.md#when-plan-revision-retries-expire).
 
 Reclaim does not restore the allowance, expired wait or predecessor chain.
-Claude retains existing FIFO replay of unapplied inputs; Codex shows a fresh
-plan and asks the owner to re-send feedback. A new flight may get a fresh
+Claude and Codex replay a still-pending revise against the persisted plan on a
+subsequent admitted claim. Codex rebuilds the planning context without a saved
+conversation; the input becomes APPLIED only after the revised plan persists,
+and applied feedback is not replayed again. A new flight may get a fresh
 allowance. Initial claims and existing episode, credential and transient
 redispatch paths prevent an unconditional lifetime bound. Custody protections
 and missing-snapshot reconciliation retain their existing boundaries.

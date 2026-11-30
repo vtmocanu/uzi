@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -147,28 +148,100 @@ func decodeLatestUnmet(raw []byte) []string {
 // label and select_reason are all null-tolerant so a deleted token's history stays readable;
 // secret_id is mapped INDEPENDENTLY of label (the FK nulls the id on a delete while the
 // snapshotted label stays), exactly as runToDTO maps the run-level id/label pair.
-func credentialEpochsToDTO(rows []store.RunCredentialEpoch) []apitypes.CredentialEpochDTO {
-	out := make([]apitypes.CredentialEpochDTO, 0, len(rows))
+func credentialEpochsToDTO(rows []store.RunCredentialEpoch, switches []store.RunCredentialSwitchEpoch, usage []store.ListRunUsageByCredentialEpochRow) []apitypes.CredentialEpochDTO {
+	out := make([]apitypes.CredentialEpochDTO, 0, len(rows)+len(switches))
+	keys := make([]epochKey, 0, cap(out))
 	for _, e := range rows {
 		dto := apitypes.CredentialEpochDTO{
 			ClaimGeneration: e.ClaimGeneration,
 			AppliedAt:       e.AppliedAt.Time,
 		}
-		if e.SecretID.Valid {
-			s := uuid.UUID(e.SecretID.Bytes).String()
-			dto.SecretID = &s
-		}
-		if e.Label.Valid {
-			l := e.Label.String
-			dto.Label = &l
-		}
-		if e.SelectReason.Valid {
-			sr := e.SelectReason.String
-			dto.SelectReason = &sr
-		}
+		setEpochSecret(&dto, e.SecretID, e.Label, e.SelectReason)
+		setEpochCodex(&dto, e.CodexAuthMode, e.CodexMaterialRevision, e.CodexAccountKey, e.CodexAccountID, e.CodexClaimEpoch)
 		out = append(out, dto)
+		keys = append(keys, epochKey{generation: e.ClaimGeneration})
 	}
-	return out
+	// Issue #4201: the in-generation epochs in-place switches opened, interleaved after their
+	// generation's base epoch (oldest first by (generation, ordinal)).
+	for _, e := range switches {
+		dto := apitypes.CredentialEpochDTO{
+			ClaimGeneration: e.ClaimGeneration,
+			Ordinal:         e.Ordinal,
+			AppliedAt:       e.AppliedAt.Time,
+		}
+		setEpochSecret(&dto, e.SecretID, e.Label, e.SelectReason)
+		setEpochCodex(&dto, e.CodexAuthMode, e.CodexMaterialRevision, e.CodexAccountKey, e.CodexAccountID, e.CodexClaimEpoch)
+		seq := e.MessageSeq
+		dto.MessageSeq = &seq
+		out = append(out, dto)
+		keys = append(keys, epochKey{generation: e.ClaimGeneration, ordinal: e.Ordinal})
+	}
+	order := make([]int, len(out))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		switch {
+		case keys[a].less(keys[b]):
+			return -1
+		case keys[b].less(keys[a]):
+			return 1
+		}
+		return 0
+	})
+	sorted := make([]apitypes.CredentialEpochDTO, 0, len(out))
+	known := make(map[epochKey]bool, len(out))
+	for _, i := range order {
+		sorted = append(sorted, out[i])
+		known[keys[i]] = true
+	}
+	if len(usage) > 0 {
+		perEpoch, _ := telescopeCredentialEpochUsage(usage, known)
+		for i := range sorted {
+			u := perEpoch[epochKey{generation: sorted[i].ClaimGeneration, ordinal: sorted[i].Ordinal}]
+			sorted[i].Usage = &apitypes.CredentialEpochUsageDTO{
+				InputTokens: u.input, OutputTokens: u.output, CacheReadTokens: u.cacheRead,
+				CacheCreationTokens: u.cacheCreation, CostUSD: float64(u.costMicros) / 1e6,
+			}
+		}
+	}
+	return sorted
+}
+
+// setEpochCodex preserves nullable historical snapshots without inventing authority.
+func setEpochCodex(dto *apitypes.CredentialEpochDTO, mode pgtype.Text, revision pgtype.Int8, key, account pgtype.Text, epoch pgtype.Int8) {
+	if mode.Valid {
+		dto.CodexAuthMode = &mode.String
+	}
+	if revision.Valid {
+		dto.CodexMaterialRevision = &revision.Int64
+	}
+	if key.Valid {
+		dto.CodexAccountKey = &key.String
+	}
+	if account.Valid {
+		dto.CodexAccountID = &account.String
+	}
+	if epoch.Valid {
+		dto.CodexClaimEpoch = &epoch.Int64
+	}
+}
+
+// setEpochSecret maps an epoch's secret id, label and select reason, each null-tolerant and mapped
+// INDEPENDENTLY of the others.
+func setEpochSecret(dto *apitypes.CredentialEpochDTO, secretID pgtype.UUID, label, selectReason pgtype.Text) {
+	if secretID.Valid {
+		s := uuid.UUID(secretID.Bytes).String()
+		dto.SecretID = &s
+	}
+	if label.Valid {
+		l := label.String
+		dto.Label = &l
+	}
+	if selectReason.Valid {
+		sr := selectReason.String
+		dto.SelectReason = &sr
+	}
 }
 
 // credentialSwitchState derives RunDTO.credential_switch from the run row (PRD #1247
@@ -309,10 +382,12 @@ func runToDTO(r store.Run, priorityClass string, globalTimeout time.Duration, ex
 		// nullable column to *bool so null (inherit) survives to the wire distinct from
 		// an explicit true/false.
 		MrReworkEnabled: boolPtrValue(r.MrReworkEnabled),
-		LimitResetsAt:   timePtr(r.LimitResetsAt.Valid, r.LimitResetsAt.Time),
-		RetryNotBefore:  timePtr(r.RetryNotBefore.Valid, r.RetryNotBefore.Time),
-		LimitWaitCount:  r.LimitWaitCount,
-		RateLimitType:   textPtrValue(r.RateLimitType.Valid, r.RateLimitType.String),
+		// Issue #4617: the per-run CI-autofix override, same tri-state mapping.
+		CiAutofixEnabled: boolPtrValue(r.CiAutofixEnabled),
+		LimitResetsAt:    timePtr(r.LimitResetsAt.Valid, r.LimitResetsAt.Time),
+		RetryNotBefore:   timePtr(r.RetryNotBefore.Valid, r.RetryNotBefore.Time),
+		LimitWaitCount:   r.LimitWaitCount,
+		RateLimitType:    textPtrValue(r.RateLimitType.Valid, r.RateLimitType.String),
 		// PRD #1392 M1: the forge pre-clone park surface. RecoveryWaitCause is the typed cause
 		// (null = untyped/legacy park); RecoveryRetryNotBefore is the recovery-park promotion
 		// stamp (the recovery-park analog of RetryNotBefore, a distinct column); ForgeParkCount
@@ -335,6 +410,10 @@ func runToDTO(r store.Run, priorityClass string, globalTimeout time.Duration, ex
 		// PRD #300: the per-schedule model a schedule froze onto this run at fire time.
 		// nil (NULL column) for every run that inherited the owner's per-user default.
 		Model: textPtrValue(r.Model.Valid, r.Model.String),
+		// PRD #3250: the start-time effort and the writers of the frozen model and effort.
+		Effort:       textPtrValue(r.Effort.Valid, r.Effort.String),
+		ModelSource:  textPtrValue(r.ModelSource.Valid, r.ModelSource.String),
+		EffortSource: textPtrValue(r.EffortSource.Valid, r.EffortSource.String),
 		// PRD #305: the frozen "apply model also to agents" flag; false for every run
 		// that did not opt in (the default).
 		OverrideSubagentModel: r.OverrideSubagentModel,
@@ -386,6 +465,9 @@ func runToDTO(r store.Run, priorityClass string, globalTimeout time.Duration, ex
 		dto.AnthropicSecretID = &s
 	}
 	dto.AnthropicSecretLabel = textPtrValue(r.AnthropicSecretLabel.Valid, r.AnthropicSecretLabel.String)
+	// PRD #4320: the bound model provider's id. The name is a read-time overlay
+	// (overlayProviderNames); runToDTO stays pure.
+	dto.ProviderID = uuidPtrValue(r.ModelProviderID)
 	if r.CodexSecretID.Valid {
 		s := uuid.UUID(r.CodexSecretID.Bytes).String()
 		dto.CodexSecretID = &s
@@ -743,6 +825,44 @@ func (h *Handler) overlayCodexAccountActions(ctx context.Context, dtos ...*apity
 	}
 }
 
+// overlayProviderNames sets provider_name on runs bound to a custom model provider (PRD #4320).
+// runToDTO maps provider_id independently. One batched read covers every bound run in the call and
+// matches each provider under visibility to the run's own owner (their own or an admin-shared
+// definition; the name is user- or admin-authored text), so a name never crosses users; only the
+// owner and admin run reads call it, never the shared board. A deleted or invisible provider (or a
+// failed lookup, which is logged) leaves the name null while the id stays.
+func (h *Handler) overlayProviderNames(ctx context.Context, dtos ...*apitypes.RunDTO) {
+	var ids []uuid.UUID
+	byID := make(map[uuid.UUID][]*apitypes.RunDTO)
+	for _, d := range dtos {
+		if d == nil || d.ProviderID == nil {
+			continue
+		}
+		id, err := uuid.Parse(d.ID)
+		if err != nil {
+			continue
+		}
+		if _, seen := byID[id]; !seen {
+			ids = append(ids, id)
+		}
+		byID[id] = append(byID[id], d)
+	}
+	if len(ids) == 0 || h.wsvc == nil {
+		return
+	}
+	names, err := h.wsvc.ProviderNamesForRuns(ctx, ids)
+	if err != nil {
+		slog.Error("run provider names", "runs", len(ids), "error", err)
+		return
+	}
+	for id, name := range names {
+		for _, d := range byID[id] {
+			n := name
+			d.ProviderName = &n
+		}
+	}
+}
+
 // reserveHoldReasonPtr is the DTO's reserve_hold_reason: the persisted marker, only while the run
 // is queued, nil otherwise.
 func reserveHoldReasonPtr(r store.Run) *string {
@@ -969,7 +1089,7 @@ func recoveryWaitDetailDTO(r store.Run) *string {
 		return nil
 	}
 	switch r.RecoveryWaitDetail.String {
-	case workersvc.RecoveryDetailSecretRemediationActive, workersvc.RecoveryDetailRemediationProofUnknown:
+	case workersvc.RecoveryDetailSecretRemediationActive, workersvc.RecoveryDetailRemediationProofUnknown, workersvc.RecoveryDetailSourceEndDeclined:
 		d := r.RecoveryWaitDetail.String
 		return &d
 	}

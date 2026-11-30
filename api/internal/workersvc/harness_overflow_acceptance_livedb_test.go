@@ -12,7 +12,7 @@ import (
 func TestHarnessOverflowScheduledCreationLiveDB(t *testing.T) {
 	fx := newOverflowFix(t)
 	run, err := fx.svc.CreateScheduledRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(),
-		"scheduled overflow", nil, nil, nil, false, nil, nil, nil)
+		"scheduled overflow", nil, nil, nil, false, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,11 +36,11 @@ func TestHarnessOverflowPublicCreationExclusionsLiveDB(t *testing.T) {
 			switch scenario {
 			case "manual explicit":
 				run, err = fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(),
-					"explicit", nil, nil, false, nil, nil, &claude, nil)
+					"explicit", nil, nil, false, nil, nil, &claude, nil, nil, nil)
 			case "manual credential":
 				run, err = fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(),
 					"credential", nil, nil, false, nil, nil, nil,
-					&RawCredentialOverride{Mode: CredentialOverrideModePinned, SecretID: &fx.token})
+					&RawCredentialOverride{Mode: CredentialOverrideModePinned, SecretID: &fx.token}, nil, nil)
 			default:
 				var explicit *Harness
 				var pinnedModel *string
@@ -54,7 +54,7 @@ func TestHarnessOverflowPublicCreationExclusionsLiveDB(t *testing.T) {
 					override = &CredentialOverride{Mode: CredentialOverrideModePinned, SecretID: &fx.token}
 				}
 				run, err = fx.svc.CreateScheduledRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(),
-					"excluded schedule", nil, nil, pinnedModel, false, nil, override, explicit)
+					"excluded schedule", nil, nil, pinnedModel, false, nil, override, explicit, nil)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -156,7 +156,7 @@ func TestHarnessOverflowCodexInvalidReadingLiveDB(t *testing.T) {
 					if scenario == "credential write fence" {
 						generation, revision = 0, -1
 					}
-					n, err := fx.env.q.UpsertCodexAccountRateLimits(fx.env.ctx, store.UpsertCodexAccountRateLimitsParams{
+					n, err := upsertCodexRows(fx.env.ctx, fx.env.q, store.UpsertCodexAccountRateLimitsParams{
 						UserID: fx.userID, ProviderAccountID: fx.codex.account,
 						Buckets:            []byte(poolBuckets(true, false, poolWindow(fiveHourSecs, 10, 100000), poolWindow(weekSecs, 10, 100000))),
 						ObservedGeneration: generation, ObservedCredentialRevision: revision,

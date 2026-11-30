@@ -1,8 +1,13 @@
 import { describe, it } from "node:test";
+import { PassThrough } from "node:stream";
+import { createCodexTransport, CodexTransportError } from "../src/codex/transport.js";
 import assert from "node:assert/strict";
 
 import {
+  CODEX_PROVIDER_FIRST_RESPONSE_MS,
   CODEX_REFRESH_BRIDGE_BUDGET_MS,
+  codexConnectionBudget,
+  codexInitialResponseWait,
   CodexAppServerAuthError,
   createCodexAppServerAuth,
   type CodexSubscriptionRefreshBridge,
@@ -17,6 +22,74 @@ function deferred<T>() {
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
+
+it("provider first response has its own allowance, not the spent setup budget", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal(CODEX_PROVIDER_FIRST_RESPONSE_MS, 120_000);
+  const wait = codexInitialResponseWait(CODEX_PROVIDER_FIRST_RESPONSE_MS, "thread-1", "turn-1");
+  t.mock.timers.tick(11_000);
+  wait.assertOpen();
+  wait.observe({ kind: "activity", method: "item/agentMessage/delta",
+    params: { threadId: "thread-1", turnId: "turn-1", delta: "late" } } as CodexNotification);
+  t.mock.timers.tick(CODEX_PROVIDER_FIRST_RESPONSE_MS);
+  wait.assertOpen();
+});
+
+it("a provider first response that never arrives raises the typed initial-response timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const wait = codexInitialResponseWait(CODEX_PROVIDER_FIRST_RESPONSE_MS, "thread-1", "turn-1");
+  t.mock.timers.tick(CODEX_PROVIDER_FIRST_RESPONSE_MS - 1);
+  wait.assertOpen();
+  t.mock.timers.tick(1);
+  await wait.ready;
+  assert.throws(() => wait.assertOpen(), error =>
+    error instanceof CodexTransportError && error.failure.category === "timeout" &&
+    error.failure.message === "codex provider initial response deadline exceeded");
+});
+
+it("non-provider and later turns carry no first-response bound", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const wait = codexInitialResponseWait(undefined, "thread-1", "turn-1");
+  t.mock.timers.tick(10 * CODEX_PROVIDER_FIRST_RESPONSE_MS);
+  wait.assertOpen();
+});
+
+it("expired provider setup budget refuses before any RPC or credential send", async (t) => {
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
+  const budget = codexConnectionBudget("provider");
+  assert.ok(budget);
+  now += 10_000;
+  const transport = new FakeTransport();
+  const auth = createCodexAppServerAuth({ mode: "provider", apiKey: "fixture-key" });
+  await assert.rejects(auth.authenticate(transport, undefined, budget), error =>
+    error instanceof CodexTransportError && error.failure.category === "timeout");
+  assert.deepEqual(transport.calls, []);
+  for (const mode of [undefined, "api_key", "subscription"] as const) {
+    assert.equal(codexConnectionBudget(mode), undefined);
+  }
+});
+
+it("provider pending initialize keeps the typed connection deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const inbound = new PassThrough();
+  const outbound = new PassThrough();
+  const transport = createCodexTransport({ inbound, outbound });
+  const auth = createCodexAppServerAuth({ mode: "provider", apiKey: "fixture-key" });
+  const pending = auth.authenticate(transport, undefined, () => 10);
+  let failure: unknown;
+  const settled = pending.catch(error => { failure = error; });
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    assert.ok(failure instanceof CodexTransportError);
+    assert.equal(failure.failure.category, "timeout");
+    assert.equal(failure.message, "codex transport request deadline exceeded");
+  } finally {
+    await transport.close();
+    await settled;
+  }
+});
 
 const INITIAL = { accessToken: "initial-access-token", accountId: "server-account-1" };
 const REFRESHED = { accessToken: "refreshed-access-token", accountId: "server-account-1" };
@@ -137,6 +210,222 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
     if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+describe("Codex auth reversible suspension", () => {
+  it("settles reaped auth without cancelling shared refresh or releasing queued exchanges", async () => {
+    const entered = deferred<void>();
+    const raw = deferred<ServerVerifiedCodexAuthTokens>();
+    let sends = 0;
+    let signal: AbortSignal | undefined;
+    const auth = subscription({ refresh: request => {
+      sends++;
+      signal = request.signal;
+      entered.resolve();
+      return raw.promise;
+    } });
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    transport.emitServerRequest(refreshRequest(1));
+    await entered.promise;
+    const lease = auth.suspendRefreshAdmission();
+    transport.emitServerRequest(refreshRequest(2));
+    let settled = false;
+    const settlement = auth.settleReapedAuth().then(() => { settled = true; });
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(signal?.aborted, false);
+    assert.equal(sends, 1);
+    raw.resolve(REFRESHED);
+    await settlement;
+    lease.resume();
+    lease.resume();
+    await assert.rejects(auth.handleServerRequest(transport, refreshRequest(3)), /admission is closed/);
+    assert.equal(sends, 1);
+  });
+
+  it("reports poison after draining a failed in-flight bridge without changing stale resume", async () => {
+    const entered = deferred<void>();
+    const result = deferred<ServerVerifiedCodexAuthTokens>();
+    const auth = subscription({ refresh: () => { entered.resolve(); return result.promise; } });
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    const request = auth.handleServerRequest(transport, refreshRequest(1));
+    const rejected = assert.rejects(request);
+    await entered.promise;
+    const lease = auth.suspendRefreshAdmission();
+    result.resolve({ accessToken: "", accountId: "" });
+    await lease.drain();
+    await rejected;
+    assert.throws(() => lease.assertHealthy(), /admission is closed/);
+    assert.doesNotThrow(() => { lease.resume(); lease.resume(); });
+    await assert.rejects(auth.authenticate(transport), /session is poisoned/);
+  });
+
+  it("reports poison acquired after a healthy drain", async () => {
+    const auth = subscription({ refresh: async () => REFRESHED });
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    const lease = auth.suspendRefreshAdmission();
+    await lease.drain();
+    lease.assertHealthy();
+    await assert.rejects(auth.handleServerRequest(transport, {
+      ...refreshRequest(1), params: { unexpected: true },
+    }));
+    assert.throws(() => lease.assertHealthy(), /admission is closed/);
+    assert.doesNotThrow(() => lease.resume());
+  });
+
+  it("drains started work separately from queued callbacks and resumes the same session", async () => {
+    const started = deferred<void>();
+    const result = deferred<ServerVerifiedCodexAuthTokens>();
+    let sends = 0;
+    let refreshSignal: AbortSignal | undefined;
+    const auth = subscription({ refresh: ({ signal }) => {
+      sends += 1;
+      refreshSignal = signal;
+      started.resolve();
+      return sends === 1 ? result.promise : Promise.resolve(REFRESHED);
+    } });
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    const first = auth.handleServerRequest(transport, refreshRequest(1));
+    await started.promise;
+    const lease = auth.suspendRefreshAdmission();
+    assert.throws(() => auth.suspendRefreshAdmission(), /already suspended/);
+    const queued = auth.handleServerRequest(transport, refreshRequest(2));
+    assert.equal(sends, 1);
+    assert.equal(refreshSignal?.aborted, false);
+    result.resolve(REFRESHED);
+    await lease.drain();
+    await first;
+    assert.equal(responses(transport).length, 1);
+    assert.equal(sends, 1);
+    lease.resume();
+    lease.resume();
+    await queued;
+    await auth.authenticate(transport);
+    await auth.handleServerRequest(transport, refreshRequest(3));
+    assert.equal(sends, 3);
+    assert.equal(transport.closes, 0);
+    await auth.drainInterceptedRequests();
+  });
+
+  it("owns pumped queued callbacks through close and stale resume cannot reopen", async () => {
+    let sends = 0;
+    const auth = subscription({ refresh: async () => { sends += 1; return REFRESHED; } });
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    const lease = auth.suspendRefreshAdmission();
+    assert.equal(transport.emitServerRequest(refreshRequest(1)), true);
+    await lease.drain();
+    assert.equal(sends, 0);
+    auth.closeAdmissionAndCancel();
+    lease.resume();
+    await auth.drainInterceptedRequests();
+    assert.equal(sends, 0);
+    assert.ok("error" in (responses(transport)[0]!.response as object));
+    await assert.rejects(auth.authenticate(transport), /admission is closed/);
+    await assert.rejects(auth.handleServerRequest(transport, refreshRequest(2)), /admission is closed/);
+    assert.equal(sends, 0);
+  });
+
+  for (const pendingStartup of [false, true]) {
+    it(`rejects a pumped pre-suspension callback after close (pending startup: ${pendingStartup})`, async () => {
+      let sends = 0;
+      const login = deferred<unknown>();
+      const loginEntered = deferred<void>();
+      const auth = subscription({ refresh: async () => { sends += 1; return REFRESHED; } });
+      const transport = new FakeTransport((method, params) => {
+        if (method === "account/login/start" && pendingStartup) {
+          loginEntered.resolve();
+          return login.promise;
+        }
+        return defaultResponder(method, params);
+      });
+      const startup = auth.authenticate(transport);
+      if (pendingStartup) await loginEntered.promise;
+      else await startup;
+      // No suspension at admission: even a resolved startup yields in the pump.
+      assert.equal(transport.emitServerRequest(refreshRequest(1)), true);
+      const lease = auth.suspendRefreshAdmission();
+      auth.closeAdmissionAndCancel();
+      lease.resume();
+      lease.resume();
+      login.resolve({ type: "chatgptAuthTokens" });
+      await startup;
+      await auth.drainInterceptedRequests();
+      await lease.drain();
+      assert.equal(sends, 0);
+      assert.ok("error" in (responses(transport)[0]!.response as object));
+      await assert.rejects(auth.authenticate(transport), /admission is closed/);
+      await assert.rejects(auth.handleServerRequest(transport, refreshRequest(2)), /admission is closed/);
+      assert.equal(sends, 0, "stale resume cannot reopen terminal admission");
+    });
+  }
+
+  it("holds a startup-pumped callback through suspension until resume", async () => {
+    const login = deferred<unknown>();
+    const loginEntered = deferred<void>();
+    const entered = deferred<void>();
+    let sends = 0;
+    const auth = subscription({ refresh: async () => { sends += 1; entered.resolve(); return REFRESHED; } });
+    const transport = new FakeTransport((method, params) => {
+      if (method === "account/login/start") { loginEntered.resolve(); return login.promise; }
+      return defaultResponder(method, params);
+    });
+    const startup = auth.authenticate(transport);
+    await loginEntered.promise;
+    assert.equal(transport.emitServerRequest(refreshRequest(1)), true);
+    const lease = auth.suspendRefreshAdmission();
+    login.resolve({ type: "chatgptAuthTokens" });
+    await startup;
+    await lease.drain();
+    assert.equal(sends, 0);
+    assert.equal(responses(transport).length, 0);
+    lease.resume();
+    await entered.promise;
+    await auth.drainInterceptedRequests();
+    assert.equal(sends, 1);
+    assert.ok("result" in (responses(transport)[0]!.response as object));
+  });
+
+  it("interrupts a queued callback on cancellation without poisoning", async () => {
+    let sends = 0;
+    const auth = subscription({ refresh: async () => { sends += 1; return REFRESHED; } });
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    const lease = auth.suspendRefreshAdmission();
+    const controller = new AbortController();
+    const queued = auth.handleServerRequest(transport, refreshRequest(1), controller.signal);
+    controller.abort();
+    await queued;
+    await lease.drain();
+    assert.equal(sends, 0);
+    assert.ok("error" in (responses(transport)[0]!.response as object));
+    lease.resume();
+    await auth.handleServerRequest(transport, refreshRequest(2));
+    assert.equal(sends, 1);
+    assert.equal(transport.closes, 0);
+  });
+
+  it("validates malformed and api-key requests before queuing", async () => {
+    for (const apiKey of [false, true]) {
+      let sends = 0;
+      const auth = apiKey
+        ? createCodexAppServerAuth({ mode: "api_key", apiKey: "test-key" })
+        : subscription({ refresh: async () => { sends += 1; return REFRESHED; } });
+      const transport = new FakeTransport();
+      await auth.authenticate(transport);
+      const lease = auth.suspendRefreshAdmission();
+      const request = apiKey ? refreshRequest(1) : { ...refreshRequest(1), params: { reason: "invalid" } };
+      assert.equal(transport.emitServerRequest(request), true);
+      await assert.rejects(auth.drainInterceptedRequests(), CodexAppServerAuthError);
+      lease.resume();
+      assert.equal(sends, 0);
+      assert.equal(transport.closes, 1);
+    }
+  });
+});
 
 describe("Codex app-server auth: pinned startup ordering and modes", () => {
   it("checks delivery admission synchronously and retains the operation after refusal", async () => {
@@ -511,6 +800,9 @@ describe("Codex app-server auth: intercepted request ownership", () => {
     const poisoned = deferred<void>();
     const close = transport.close.bind(transport);
     transport.close = () => { poisoned.resolve(); return close(); };
+    const lease = auth.suspendRefreshAdmission();
+    let leaseDrained = false;
+    const leaseDrain = lease.drain().then(() => { leaseDrained = true; });
     auth.closeAdmissionAndCancel();
     const drain = auth.drainInterceptedRequests();
     let drained = false;
@@ -527,23 +819,35 @@ describe("Codex app-server auth: intercepted request ownership", () => {
     // The intercepted handler closes transport after observing the sticky poison.
     // That event is independent of the still-owned raw bridge promise.
     await poisoned.promise;
+    let reapedSettled = false;
+    const reapedSettlement = auth.settleReapedAuth().then(() => { reapedSettled = true; });
+    await Promise.resolve();
+    assert.equal(reapedSettled, false, "reaped auth still owns the raw bridge after wrapper cancellation");
     assert.equal(drained, false, "raw bridge still owns drain after cancellation grace");
+    assert.equal(leaseDrained, false, "lease drain retains raw ownership after handler cancellation grace");
     raw.resolve(REFRESHED);
     await checked;
+    await leaseDrain;
+    await reapedSettlement;
+    assert.equal(reapedSettled, true);
+    assert.equal(leaseDrained, true, "lease drain resolves only after raw settlement");
     await assert.rejects(auth.drainInterceptedRequests(), /did not settle after cancellation/);
   });
 
   it("retains malformed-response poison accepted immediately before close", async () => {
+    const entered = deferred<void>();
+    const raw = deferred<ServerVerifiedCodexAuthTokens>();
     const auth = subscription({
-      refresh: async () => ({ accessToken: "", accountId: "" }),
+      refresh: () => { entered.resolve(); return raw.promise; },
     });
     const transport = new FakeTransport();
     await auth.authenticate(transport);
     assert.equal(transport.emitServerRequest(refreshRequest(1)), true);
 
-    // Close in the same synchronous turn, before the intercepted task resumes after its
-    // startup await. The later invalid response is still a protocol poison, not an
-    // expected transport/startup cancellation.
+    await entered.promise;
+    // The raw exchange has started. Settle its response before cancellation, then close
+    // before the response continuation validates it: the late validation must poison.
+    raw.resolve({ accessToken: "", accountId: "" });
     auth.closeAdmissionAndCancel();
     await transport.close();
     await assert.rejects(auth.drainInterceptedRequests(), (error: unknown) => {
@@ -553,4 +857,43 @@ describe("Codex app-server auth: intercepted request ownership", () => {
       return true;
     });
   });
+});
+
+describe("immutable provider managed authentication", () => {
+  it("snapshots provider apiKey login and refuses refresh without vendor calls", async () => {
+    const config = { mode: "provider" as const, apiKey: "provider-fixture-credential" };
+    const auth = createCodexAppServerAuth(config);
+    config.apiKey = "changed-after-construction";
+    const transport = new FakeTransport();
+    await auth.authenticate(transport);
+    assert.equal(auth.mode, "provider");
+    assert.deepEqual(transport.calls.find(call => call.method === "account/login/start")?.params,
+      { type: "apiKey", apiKey: "provider-fixture-credential" });
+    await assert.rejects(auth.handleServerRequest(transport, refreshRequest(900)), CodexAppServerAuthError);
+    assert.equal(transport.calls.filter(call => call.kind === "request").length, 2);
+    assert.equal(responses(transport).length, 1);
+  });
+
+  it("refuses provider subscription, endpoint and environment authority", () => {
+    for (const extra of [
+      { initial: INITIAL }, { bridge: { refresh: () => { throw new Error("must not call vendor"); } } },
+      { baseUrl: "https://evil.example" }, { env: { OPENAI_API_KEY: "evil" } },
+      { headers: {} }, { accountId: "other" },
+    ]) {
+      assert.throws(() => createCodexAppServerAuth({
+        mode: "provider", apiKey: "provider-fixture-credential", ...extra,
+      }), CodexAppServerAuthError);
+    }
+    assert.throws(() => createCodexAppServerAuth({ mode: "provider", apiKey: "" }), CodexAppServerAuthError);
+  });
+});
+
+it("provider interceptor refuses refresh and never invokes vendor authority", async () => {
+  const auth = createCodexAppServerAuth({ mode: "provider", apiKey: "provider-fixture-credential" });
+  const transport = new FakeTransport();
+  await auth.authenticate(transport);
+  assert.equal(transport.emitServerRequest(refreshRequest(901)), true);
+  await assert.rejects(auth.drainInterceptedRequests(), CodexAppServerAuthError);
+  assert.equal(responses(transport).length, 1);
+  assert.equal(transport.calls.filter(call => call.kind === "request").length, 2);
 });

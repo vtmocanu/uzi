@@ -55,7 +55,7 @@ func TestKindPropertyHelpersForJob(t *testing.T) {
 		t.Error("a job must not be JudgeEligible")
 	}
 	for _, k := range All() {
-		if k == Chat || k == Judge || k == Job || k == CrossCheck {
+		if k == Chat || k == Judge || k == Job || k == CrossCheck || k == EvalTrial || k == EvalGrade {
 			continue
 		}
 		if !Listed(k) || !PlanningCapable(k) || !WallTimed(k) {
@@ -147,4 +147,23 @@ func namedQueryBlocks(src string) map[string]string {
 		blocks[strings.TrimSpace(name)] = src[start:end]
 	}
 	return blocks
+}
+
+func TestKindPropertyHelpersForEvalTrial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  bool
+		want bool
+	}{
+		{"listed", Listed(EvalTrial), false},
+		{"planning-capable", PlanningCapable(EvalTrial), true},
+		{"wall-timed", WallTimed(EvalTrial), false},
+		{"judge-eligible", JudgeEligible(EvalTrial), false},
+		{"plan-cross-checkable", PlanCrossCheckable(EvalTrial), false},
+		{"code-cross-checkable", CodeCrossCheckable(EvalTrial), false},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("eval trial %s = %t, want %t", tc.name, tc.got, tc.want)
+		}
+	}
 }

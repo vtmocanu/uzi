@@ -65,6 +65,10 @@ For operators investigating checkpoint acknowledgement failures, see
 HTTP evidence boundary and a deployment comparison procedure. An unknown
 acknowledgement does not prove that origin rejected the update.
 
+For a definitive declined source end, follow the
+[source-end declined hold instructions](./run-recovery-wait.md#source-end-declined-hold).
+This is distinct from an uncertain source end or a settled memory park.
+
 ## Memory-pressure holds
 
 With the [proactive memory guard](./worker-setup.md#proactive-memory-guard)
@@ -135,14 +139,18 @@ leaves the slot ineligible, so the run continues normally on Resume). The
 record may be missing because of an unknown authority incarnation or source
 epoch, a stopped or protected source, a write failure, or a timeout whose write
 did not land (a write already holding the bare lock may still land, and Resume
-then re-parks). Without a record, on a different worker process (for example
-after a restart, when the slot is foreign-active), or when the successor lacks
-the memory guard, the existing flow runs and the run fails as
-`preservation_failed`, as before. Without a record on the same worker process
+then re-parks). Without a record, a different worker process now takes the
+eligible #3644 verified-pin restore route; otherwise that route refuses
+nonterminally or holds an unsupported predecessor. Outside that route,
+including a successor lacking the required memory support, the terminal
+`preservation_failed` fallback remains. Restore preserves the predecessor and
+may omit edits after the verified pin. Without a record on the same worker process
 (the earlier flight's source end unconfirmed), the claim stops without failing
 ("held by an earlier flight's unended source use") and retries until the requeue
 cap, then ends in `worker_requeue_exhausted` or `failed` per the existing
-exhaustion rule; this is new with #3638, not as before.
+exhaustion rule; this is new with #3638, not as before. A positive definitive
+source-end decline now takes the separate owner-held `source_end_declined`
+path linked above; sink retirement or an uncertain end alone does not qualify.
 
 At the two retained-predecessor refusals inside retained recovery (before capture
 or model execution), a worker can observe an already accepted owner **Cancel**
@@ -170,8 +178,9 @@ the fresh worker logs `predecessor cooperative settlement verified` or
 issue on that worker, meeting another flight's unconfirmed source end, now stops
 without failing until the requeue cap, then ends in `worker_requeue_exhausted`
 (or `failed` per the existing exhaustion rule). A crash after the park was
-accepted but before the worker finished tearing down leaves no record and
-follows the existing terminal path.
+accepted but before the worker finished tearing down can leave no record;
+the eligible #3644 restore route now applies instead of an unconditional
+terminal outcome.
 
 A successor that meets a terminal owner whose completed source is not yet retired
 (#3645) takes the same kind of stop. The owner's journal carries a
@@ -338,13 +347,26 @@ completion projection cannot be confirmed. The feed names up to five
 offending SHAs and a remaining count, or reports unreadable messages without
 a SHA. Unknown projection uses fixed copy without commit content.
 
-1. For unpublished commits on a declared or owner-partial run without Stop,
-   use `uzi run decide <id> --continue --guidance "<text>"`. Name the SHAs
-   and ask the lead to reword its own unpublished commits. The worker does
-   not rewrite history or force-push.
-2. For published history or a Stop directive, cancel and manually deliver
-   the preserved work through the recovery paths on this page. Stop resumes
-   into finalization without another lead turn. Partial and accept decisions
+1. When no offending commit is reachable from published history, on a
+   declared or owner-partial run without Stop, use
+   `uzi run decide <id> --continue --guidance "<text>"`. Name the SHAs and
+   ask the lead to reword its own unpublished commits. The worker does not
+   rewrite history or force-push. Published history is the run branch as it
+   exists on the forge and any [published checkpoint ref](#published-checkpoint-refs),
+   not the local candidate; mid-run checkpoints count. Check each offending
+   SHA with `git merge-base --is-ancestor <sha> <published tip>` in a full
+   (non-shallow) clone holding both commits: exit 0 means published; exit 1
+   means unpublished only when the history is complete; an error or
+   unavailable history means unknown, so treat it as published. When the
+   feed shows a remaining count, the listed SHAs alone cannot settle this:
+   check every commit in the default-branch..candidate range or cancel.
+2. For an offending commit reachable from published history, a Stop
+   directive, or a hold that returns after a reword, cancel and manually
+   deliver the preserved work with corrected messages through the recovery
+   paths on this page. Continue cannot clear such a hold, because finalize
+   re-parents published checkpoint floors into the push candidate and the
+   push-time rescan refuses the same commit again. Stop resumes into
+   finalization without another lead turn. Partial and accept decisions
    cannot repair commit history.
 3. Check the available recovery evidence before replacing the worker.
    Pre-push holds skip remote checkpoint publication. If bounded capture
@@ -360,10 +382,12 @@ decisions, plain-resume refusal and version limits.
 
 ## Credential-switch holds
 
-This flow applies to Claude. Codex per-run credential overrides remain unsupported
-(D9); its direct and retained switch entries retain/refuse before capture or
-credential work. Only Claude invokes the switch callback; see
-[ADR-1247](../adr/1247-per-run-token-selection.md).
+The Claude flow below retains its legacy compatibility rules; see
+[ADR-1247](../adr/1247-per-run-token-selection.md). Codex has a separate
+[live owner switch](codex-credentials.md#switching-a-live-run), with no
+release/reclaim fallback. Unproven teardown keeps settling/unsettled custody;
+an uncertain apply uses the plain owner pause described below. Parked Codex
+runs cannot use set-token to select a replacement.
 
 When you switch the token of a Claude run that still carries retained recovery work
 ([Anthropic tokens](anthropic-token.md#where-you-can-pick-it)), the worker
@@ -407,7 +431,10 @@ without requesting a hold when the API lacks the `credential_switch_hold` protoc
 feature or the retained flight's ownership reads `awaiting_*`. A refused hold report
 also stops the flight without a hold.
 
-If a hold report stays unconfirmed after one retry and an ownership read, the hold
+If a hold report stays unconfirmed (for a v1 report, after one retry and an
+ownership read; an in-place report retries transient failures on a capped backoff
+until it is confirmed, refused, the claim goes stale or a lifecycle stop arrives,
+and any other failure ends it unconfirmed at once), the hold
 may already exist on the server. After its own operations join, the worker still
 sends the fenced settlement acknowledgement, with bounded heartbeat retries if
 delivery is uncertain. If the hold never applied, that acknowledgement changes
@@ -440,10 +467,13 @@ pending, with no saved revised plan answering it.
 Use [the existing CLI verdict commands](./cli.md#commands).
 The expired wait keeps its live poller, worker snapshot entry and busy slot,
 so it can defer a worker image roll. Existing drain/shutdown policy still
-applies. Reclaim loses the in-memory allowance, expiry and predecessor chain:
-Claude keeps existing pending-input replay; Codex shows a fresh plan and asks
-you to re-send feedback. A new flight may get a fresh allowance; there is no
-lifetime retry bound or exactly-once/ordering guarantee. Custody safeguards remain.
+applies. Reclaim loses the in-memory allowance, expiry and predecessor chain.
+On a subsequent admitted claim, Claude and Codex replay a still-pending revise
+against the persisted plan. Without a saved conversation, Codex rebuilds the
+planning context; the input becomes APPLIED only after the revised plan persists.
+Applied feedback is not replayed again. A new flight may get a fresh allowance;
+there is no lifetime retry bound or exactly-once provider execution/ordering
+guarantee. Custody and worker-admission safeguards remain.
 
 ## Inspecting an interrupted attempt
 
@@ -1181,6 +1211,36 @@ Recovery archives and [job files](./jobs.md#job-files) live in the same database
 
 The owner and instance recovery quotas in the table above still apply on top of the shared budget. If you raise the budget or either store's quota, size the database volume for the budget plus your ordinary data ([Configuration](./configuration.md#job-files-and-product-skill-sets-prd-1909)). The design is recorded in [ADR-1909](../adr/1909-stored-file-budget.md).
 
+## Codex runs held for their last worker
+
+A Codex run that has been claimed at least once is claimed again only by the
+worker recorded as having claimed it in its current generation (issue #4476,
+[ADR-4476](../adr/4476-codex-claim-provenance.md)). The stale-requeue grace,
+the affinity ceiling, a deleted owner row, immediate affinity escape on a
+complete guarded history and the cross-check exemption do not release it to
+another worker, including a new ephemeral one. Claude runs and Codex runs that
+were never claimed are unchanged. The run shows `waiting_worker` with a reason
+naming the worker, or saying the predecessor provenance is unavailable; see
+[Run health](./admin-health.md) and
+[Codex credentials](./codex-credentials.md#a-codex-run-held-for-its-last-worker).
+Owner action: wait for the named worker, restart that worker if the health reason
+requests it (the previous process is still fenced), or `uzi run cancel <id>`.
+
+Upgrade and rollback:
+
+- **Upgrade.** There is no backfill. Every Codex run at generation 1 or later
+  when the change deploys has no recorded claimant, so it is held at its next
+  fresh claim, even on its own worker. A run that its worker is still running in
+  its current flight keeps going through readoption; otherwise cancel it.
+- **Rollback.** There is no in-database rollback fence. While an api from
+  before this change serves claims, nothing gates Codex claims, so any worker
+  can take such a run and that interval is unprotected. After you upgrade again,
+  a Codex run claimed by the older api has a stale record, is held, and cannot be
+  re-recorded; cancel it. Rolling the migration back drops the records.
+- **Not covered.** A held run does not prove that its previous flight has
+  ended; Claude runs and the forge token have the same gap, and a restarted
+  worker is admitted for its own earlier run ([ADR-4476](../adr/4476-codex-claim-provenance.md)).
+
 ## Custody: why a worker won't disappear
 
 While a run's committed work is unpublished and not yet durably captured
@@ -1232,6 +1292,139 @@ retained heads with `uzi run recovery` or `uzi run export`. The feed lists a
 retained head once: a later checkpoint or a resume on the same worker
 announces only heads it has not announced, and archive notices are tracked
 separately from head notices.
+
+**A failed run stopped at the cap can still release its hold.** For a failed
+inventory-guarded code-publishing run on an inventory-capable worker, the refused head is
+not discarded. The worker keeps it under run-attributed refs
+(`refs/uzi-incoming/<run-id>/<generation>/...`) and records it in a durable
+ledger under `info/uzi-refusals/` in the worker's bare repository (older
+workers ignore `info/`). At the terminal transfer, if a durable gate proves the
+ledger complete (admissions for every generation from the current worker
+process, every refused head covered by the release source, no temp
+file of this run's own or an unattributed one), the freeze proceeds with the refused head as the current source and the
+ordinary held publication and final custody transfer release the hold. The
+gate is checked again before capture, before the held publish and before every
+final disposition, and a write-once seal fixes the evidence before the first
+final disposition is sent. A sealed final is checked again even when the
+current evidence has since disappeared; empty evidence is a mismatch and
+custody is kept. After the terminal import on the cap path, and after a
+successful terminal import of an inventory-guarded run that has refusal evidence or is at the cap,
+no later fetch for that generation can add a refused head; ordinary below-cap
+runs are unchanged. Deleting a generation's local state removes
+its refusal refs and records only after the acknowledged final source covers
+them and the cleanup intent proves itself (its digest equals the seal's, every
+listed stage belongs to the run at a matching generation no later than the
+released one, and no listed ledger entry is at a later generation; cleanup
+removes only exact generation and head pairs); any change in the evidence keeps everything locally. Admissions
+are kept by cleanup.
+
+**These runs keep the hold and stay with the owner** (`uzi run recovery`,
+`uzi run export` or `uzi run discard`):
+
+- a run claimed before this behaviour shipped, a run that crossed an old or
+  another worker, a run whose history spans a worker-process restart (while durable refusal
+  evidence exists or its pins stay at the cap), or a generation whose admission
+  write failed;
+- a run for which recording a refusal failed (seal-directory read, refused-head
+  ref write, ledger write or owed-path marker write): a durable, never-cleaned
+  `incomplete-<run>.json` marker keeps the gate ineligible across restarts, and
+  the census counts it as `refusal_records`;
+- a run that filled the owed cap even if every refusal write failed: a
+  write-once `owedpath-<run>-<generation>.json` marker in `info/uzi-refusals` is
+  written before the pin that fills a positive-generation context's cap (a
+  marker failure refuses that pin as `preservation_failed`) and on the refusal
+  branch if absent. While a marker at or below the releasing generation exists,
+  the gate never answers none: it requires admissions from the current worker
+  process, so after a worker-process change, or with an absent admission, the
+  hold stays with the owner even if the pins later drop below the cap. Runs that
+  never filled the cap are unchanged. Generation cleanup removes the markers
+  last, and the census counts them as `refusal_records`. A generation an older
+  worker filled to the cap gets a marker only if a refusal happens later on the
+  new worker;
+- a refusal under a legacy or no-generation context, whose hold and cleanup stay
+  closed permanently;
+- a bare with a stranded temp file (`.tmp-<run-id>-<uuid>`) in
+  `info/uzi-refusals`: the run's own temp keeps it ineligible and its cleanup
+  retained, another run's temp is ignored, and an unattributed temp fails closed
+  for every run;
+- a bare whose refusal stage inventory cannot be verified: listing stderr, a
+  non-files ref backend (a reftable directory or `extensions.refstorage` other
+  than exactly `files`), or a loose ref under `refs/uzi-incoming/<run-id>/` that
+  is a symlink, non-regular, malformed (including a symbolic `ref:`) or
+  disagrees with the listing keeps the gate ineligible and cleanup retained;
+- a run with an unanchored import stage
+  (`refs/uzi-incoming/<run-id>/<generation>/import-<nonce>-<uuid>`, one without
+  both a refused ref at the same generation and a ledger row for that head), or
+  a live import in this process. An import refused at an already-sealed
+  generation leaves such a stage, which then blocks later gates until the owner
+  acts (accepted). An import stage that is anchored is excluded from the
+  evidence and the seal digest, and cleanup deletes it first. The gate also
+  holds (`refusal import stage producer unproven`) on any import stage whose
+  producer this process cannot prove finished: a stage left by another or a
+  crashed process, or one whose process-local finished record was evicted;
+- a bare whose refusal-cleanup deletion was cut short by a SIGKILL. The dead
+  owner's `running` bare record blocks later same-bare writes (seeds, pins,
+  coverage ref writes) until operator intervention, because no in-product path
+  resolves it ([ADR-1783](../adr/1783-run-quiescence-and-attempt-clone-paths.md);
+  #4066, recovery-design follow-up #4550). Only that bare is affected, and the
+  remaining refusal refs, ledger and seal are kept, so no head loses coverage.
+  This is a known residual: the record is not force-cleared;
+- a leftover import stage from an interrupted import followed by a successful
+  retry. The gate removes it only when its producer is proven finished (this
+  process's nonce, import returned, not live), an independent anchor sits at its
+  exact tip (the owed pin, a recovery pin at a generation at or below the
+  releasing one, or the branch's tracking ref when the caller names the branch
+  and this run owns it at a positive generation at or below it; that branch
+  must also equal the ledger's branch when a ledger exists) and the tip is
+  covered (pinned, or an ancestor of the gate head). The removal runs under the
+  authority transaction and the registered `refusal-cleanup-delete-ref`
+  deletion; if the authority is unavailable or refuses, the stage stays. The
+  gate then holds unless the stage is otherwise anchored by a refused ref plus
+  a ledger row and proven, in which case the ordinary evidence rules apply.
+  This assumes process crash only: it makes no storage or
+  power-loss claim, and a crash between registration and settlement leaves a
+  `running` bare record that fences later writers on that bare (accepted);
+- a bare left with an unresolved bare-mutation record by a worker killed while
+  deleting a refusal ref (op `refusal-cleanup-delete-ref`, read-back settled).
+  That record fences later writers on the bare, and no in-product path resolves a
+  dead owner's running record (the same contract as `recovery-cleanup-delete-ref`),
+  so it needs operator intervention (accepted).
+
+Ledger rows are keyed by generation and head, so cleaning an older generation
+removes only its exact pairs and a later generation's refusal of the same head
+keeps its own row. A failed fetch acquisition deletes its own attributed stage
+(compare-and-delete at the fetched SHA), keeping it if it moved, if it is the
+sole anchor of a ledgered head, or on a boundary stop. The incoming head's
+refusal is recorded before the checkpoint soft-deadline return. After a mid-turn
+owed-cap stop, the terminal fetch that releases the refused head waits for
+source authority on shutdown, the maintenance budget, a recorded cancel or claim
+fence (re-checked at each acquisition) and the terminal lifecycle if still live,
+not on the flight signals the stop aborted; a cancel or fence that arrives only
+after the transfer began is not observed by that wait, and later steps still
+catch it. On recovery, when the refusal gate is ineligible, a saved final the API
+already accepted is acknowledged without sending a release (an archive through an accepted-only
+reconcile answer with an exact receipt; a settled or held release through an
+observed released hold whose receipt equals the saved request, with source proof
+and inactivity); new releases and mismatches stay gated, and the residue
+quarantine is rechecked right after the refusal seal, immediately before the
+release request. All of these orderings are for a process crash; no storage or
+power-loss durability is claimed.
+
+`uzi run discard` does not remove refusal refs, records, incomplete or owed-path markers or
+admissions; they stay reachable in the worker's bare (no worker-side discard
+removes them). In a mixed fleet an older worker may treat a bare holding
+these records as disposable and leak the nested refs and records. The gate
+is consulted on every inventory-guarded release, but it is a no-op when the
+run has no refusal evidence, is below the cap and has no owed-path marker at or below that generation, so releases with no refusal evidence below the cap and no marker
+are not held up by these records. A run with earlier recorded
+refusals, or exactly at the cap, needs complete admissions even if its
+terminal fetch succeeded. An old worker's refused head that old code deleted
+leaves no trace, and the ordinary release proceeds as before. Unguarded runs: a
+cap-filling pin is refused on a bare lacking `info/` (default bares have it), and
+the owed-path marker keeps the bare a refusal-records bare for the census until
+generation cleanup removes it; for a run that never reaches recovery generation
+cleanup (for example an unguarded run) it stays until the bare is removed. Design:
+[ADR-2545](../adr/2545-failed-run-held-publication.md), amendment 2026-11-19.
 
 ### When a run is stopped by a stale or fenced claim
 
@@ -1304,6 +1497,40 @@ still gates release (terminal exits, below); on parks it is diagnostic:
 
 The coverage proof and the inventory's status reads on a kept clone take no
 optional index locks, so they do not rewrite the clone's index.
+
+Each clone's inventory source proof runs under the repository's bare lock: the
+before-scan, the runner's git (the status read, or the content proof) and the
+after-scan. Scans go through the out-of-process helper with a deadline. The
+whole section has 12 s, and waiting for the lock has 30 s. Before it spawns
+anything, the proof installs an in-memory exclusion keyed by bare repository and
+clone key. Once runner git has started, the exclusion clears only when every
+operation it started has settled and a fresh observe-only probe over the full
+same-key seed scope reads clear. The probe ignores marked processes of other
+attempts; unmarked residue in scope keeps the exclusion. So does an unreadable process
+owned by the runner user, unless the worker can tie it (by process id and start
+time) to another live attempt or a worker-launched process; a persistent untied
+one can strand same-key seeds until requeues run out. A failed process-table
+read or the deadline also keeps it. The helper scans in the section enforce the
+section deadline themselves, and no stage starts after it.
+
+While a key is excluded, a same-key seed or orphan reclaim refuses
+nonterminally: it waits once (up to 30 s), retries once, then stops for retry
+with custody kept, logging `retained inventory proof still settling on this
+clone key; stopping claim for retry`. A restore seed is admitted on its narrower
+restore scope without clearing the exclusion, and a full clear is deferred while
+a restore entry holds the branch. A restore seed that is still refused after its
+one wait and retry is refused with `inventory_source_exclusion`.
+
+The proof adds two checks, `source_lock_unavailable` (the bare lock was not
+acquired in time, or a reclaim admission on the key is active) and
+`source_settlement_unproven` (the section hit its deadline, was stopped, or a
+leftover exclusion could not be cleared). Both refuse as
+`inventory_source_not_quiescent:<check>` and keep custody.
+
+The exclusion lives in worker memory for the life of the process. That is safe
+where the worker's PID namespace ends with it (tini as PID 1, as shipped). Other
+postures are logged once as not namespace-scoped, and after a restart the seed
+sweep behaves as before.
 
 A later claim of the issue (a newer generation of the same run, or a different
 run) starts on a fresh path on every worker and leaves the retained clone
@@ -1568,6 +1795,9 @@ reachability. Immediate escape from ordinary worker affinity requires
 complete immutable guarded positive FINAL/source dispositions for
 generations 1..G and no open hold in any generation; missing, nonguarded,
 multiple/conflicting-source or local-only evidence remains protected.
+That escape does not apply to a Codex run that has been claimed at least once:
+it stays with the worker that last ran it (see
+[Codex runs held for their last worker](#codex-runs-held-for-their-last-worker)).
 An available archive alone does not establish that complete history.
 Resume preserves custody and cooldown and does not promise execution.
 Export an archive when one is available; a forge park does not promise one.
@@ -2036,11 +2266,11 @@ A run that was interrupted and requeued while it has 1 to limit-1 of its own ope
 holds keeps resuming; once that one run alone holds the limit, it is not started at all
 (a per-run bound that applies even when you are below the owner limit; discard or settle
 that run's own holds to free it).
-When the owner limit is reached, or when any of your queued runs has reached its own
-hold limit while you are still below the owner limit, the dashboard shows a full-width alert beneath the page
-heading with your custody admission unit use, how many held sources need a decision, how
-many runs are blocked, and, when at least one hold needs a decision, a
-**Review held work** button; if you connected Slack, then when the owner limit is
+The Overview's **Held work** card always shows your custody admission unit
+use, how many held sources need a decision, and how many runs are blocked. When
+the owner limit is reached, or when a queued run reaches its own hold limit,
+the card shows the corresponding warning tone. When at least one hold needs a
+decision, it also shows a **Review held work** link. If you connected Slack, then when the owner limit is
 reached you also get one coalesced direct message per blocked episode (not one
 per run) carrying your open-hold and blocked-run counts, a link to the surface,
 and the exact discard command. A queued run that reaches its own bound instead gets
@@ -2698,7 +2928,13 @@ source at a time, and keeps everything else:
   exclusive lock and refuses run admission. An unreadable store, an alternate
   outside the clone's own or managed bare object stores, a promisor remote, a
   config include, or a redirected `.git` stops the epoch scope as unknown instead. The managed
-  bare alternate used by a shared clone is admitted.
+  bare alternate used by a shared clone is admitted when it is worker-owned and neither
+  group- nor world-writable; a world-writable store is always unknown. A group-writable managed bare (`2775` on a setgid data volume under the uid
+  split) is admitted only when the worker's startup runner-group trust probe passed and the
+  per-store ownership, ancestor, `core.sharedRepository`, filesystem and ACL checks all hold;
+  otherwise it is unknown, as before. The ACL check runs `getfacl`, which the worker images
+  ship (`acl`); a worker on an older image has none, so group-writable bares stay unknown.
+  See ADR-1783, amendment #4486.
 - The `pod_epoch_reclaim` verdict adds `deleted`, `deleted_bytes`, `settled`,
   `kept_after_refusal`, `kept_residue`, `kept_protected`,
   `kept_unrecoverable_shape`, `source_use_not_ended` and `reclaim_bytes_state`,
@@ -2775,6 +3011,128 @@ Neither of the first two proves the third. Hosted before/after-byte acceptance
 and the owner's keep-default decision remain pending on #4043; the PRD stays
 open pending hosted acceptance. Existing mechanism protections and residuals
 are recorded in [ADR-3153](../adr/3153-runner-shared-pvc-subpath.md).
+
+#### Per-run TMPDIR leaves (#4420)
+
+A Claude run flight in the main run lane (issue, task, prompt, CI-fix, self-improve
+and MR-rework runs) launches with its own `TMPDIR`, `<scratch root>/run-<runId>`
+(`agent/src/run-tmpdir.ts`), under the split root `/data/runner/.tmp/uzi-runner` or the
+single-UID root `/data/runner/.tmp`. The leaf is created by a runner-uid helper in split
+mode and by the worker in single-UID mode. The leaf
+is mode exactly `0700`; an existing leaf is reused only when it is exactly `0700` and
+has the right owner. Any failure falls back to the shared `TMPDIR` and logs a warning
+with a fixed reason token. The Claude SDK env, the pre-plan JS dependency install,
+self-improve checks and devbox provisioning use it; Codex, chat, job, isolated,
+advice, judge, review and cross-check lanes are unchanged.
+
+The startup scratch phase above stays the only deleter. Non-run leaves take the 512
+admission slots first and are processed first, in name order, so run leaves cannot
+starve them. A `run-<uuid>` leaf is additionally deleted only when all of these hold:
+
+- the server lifecycle is terminal (`completed`, `failed` or `cancelled`);
+- the run has zero open recovery holds (the deletion-side zero-hold rule);
+- every local retention source for the run has ended: bare-repository config
+  records, retained-source groups, authority slots, custody, run data-dir records
+  and the outbox (`classifyEpochScratchRunRetention` in `agent/src/git.ts`,
+  `agent/src/pod-epoch-run-retention.ts`, and the outbox check in
+  `agent/src/pod-epoch-reclaim.ts`).
+
+Each server read is bounded at 30 s; a failed read keeps the leaf. Owner decisions
+(#4420): the `uzi-trackowner.<branch>.owner` stamp is seed provenance for
+`refs/uzi-runner/<branch>`, not retention of the leaf, so it neither keeps nor
+releases it; an authority slot in state `ineligible` or `retired` with no pending,
+retiring or publication record counts as ended only together with the verified
+missing footprint, and any other slot keeps. The worker-wide slot inventory is
+checked against the authenticated heads (a head-recorded slot whose file or `slots`
+directory is gone refuses the inventory, which keeps the leaf), and an inventory slot
+with no publication record keeps the leaf as unknown unless the run's own ledger
+entry attributed it and judged it ended and the inventory copy is itself still an
+ended tombstone. An outbox manifest or finalize record that the outbox could not
+load at startup (unreadable, malformed, unauthenticated, cross-run or a non-canonical
+name, including a finalize temp file a crash left behind), or a run directory it could
+not list, keeps the leaf as unknown for the life of that process. Undrained outbox
+messages kept under a case alias of the run id keep the leaf.
+
+Further cases that keep a leaf as unknown (`run_local_unknown`):
+
+- **The run's refs** (`run_refs`): the listing is read with stderr, so any git warning
+  or failure is unknown. After a clean empty listing, the loose ref storage under the
+  run's ref prefixes (`refs/uzi-owed/`, `refs/uzi-recovery-episode/`,
+  `refs/uzi-recovery-pin/`, `refs/uzi-coverage/`, `refs/uzi-settle/`, `refs/uzi-archive/`
+  and `refs/uzi-cross-check/<runId>`) and
+  `packed-refs` are checked directly. Any non-directory entry under them (a broken or
+  dangling ref, symlink, FIFO or stale lock file), a symlinked or non-directory
+  ancestor, any `packed-refs` line naming the run, or a ref storage extension
+  (`extensions.refstorage`, or a `reftable` directory) keeps the
+  leaf as unknown. A stale `*.lock` left under a run's ref directory therefore keeps
+  that leaf until it is removed.
+- **A retired ledger row** (`attempt_ledger`) whose clone path is not this bare's
+  canonical attempt clone for its attempt id (the census's identity contract), or whose
+  generation is unreadable, gives unknown.
+- **Conflicting ledger rows** (`attempt_ledger`): if a bare's attempt ledger holds two
+  rows for one attempt id whose branch, run id or clone path differ, the bare's ledger is
+  unknown for every run classified against it. Successive rows of one identical identity
+  are state changes, and the last one wins.
+- **Interrupted reads:** the authority slot reads and the authenticated
+  recovery-maintenance inspection each stop starting new reads once the pass's abort
+  signal fires or its read deadline passes; a read already started is awaited, except
+  that when the pass cannot settle within its settlement bound (about 5 s after an
+  abort), the pass fails fatally. A read that detects expiry before the pass aborts leaves the classification
+  unknown: the leaf is kept and counted as `run_local_unknown` with source `classifier`.
+  A pass abort, or the pass deadline stopping the phase while a read is in flight, makes
+  the scratch phase report `stopped` (reason `pass_deadline` on the deadline); the leaf is
+  untouched and is not counted under `classifier` (no kept count).
+
+New `scratch.kept` reasons for run leaves:
+
+| Reason | Meaning |
+|---|---|
+| `run_active` | the run is not terminal on the server |
+| `run_retained` | the run still has open recovery holds |
+| `run_unknown` | the server reports the run as not this worker's (ownership 404), e.g. a run reassigned to another worker |
+| `run_unreadable` | a server read failed, timed out or was malformed |
+| `run_local_active` | a local retention source is still active |
+| `run_local_unknown` | a local retention source could not be read or classified |
+
+For the two `run_local_*` reasons, `scratch.run_local_sources` counts leaves by the
+fixed source token that kept them (never a path or run id).
+
+Known consequences and not shipped:
+
+- The hibernation census reports `run-<uuid>` leaves as protected (`run_scratch`),
+  so the hibernation retirement dry-run records a `protected_source` blocker for such
+  a worker until a later pod start's scratch phase reclaims them, if it does (reclaim
+  needs the scratch phase to run, deletion requested, an eligible and attested epoch,
+  and an ended run).
+- Deletion at run end is deferred: after the listing there is no fence against
+  sibling runner-uid writers or Docker-created mounts (the #4043 deferral).
+- Startup throughput, run-procs and cache-cap attribution of the leaf are deferred.
+- When retained discovery overflows, all run leaves are kept for that pass.
+- A run reassigned to another worker is kept (`run_unknown`) on the old worker.
+- Authority slots are never removed, and the inventory spans the whole worker. The keep
+  rule covers every unattributed publication-null slot, not only retired tombstones.
+  That includes a settled bare-mutation slot: after a successful bare mutation the
+  slot's pending is cleared and its publication stays null, and a completed mutation
+  alone does not establish source settlement or a missing footprint. One such slot
+  therefore keeps any candidate run leaf whose ledger cannot attribute it, as
+  `run_local_unknown` (`authority_inventory`); since other runs' ledgers do not
+  attribute it, in practice reclaim stops once another run has retired a source or
+  settled a bare mutation there.
+- A retire-scratch binding (`uzi-retire-scratch.<uuid>.binding`, issue #4263) names its
+  run, so the leaf classifier reads it as bare-config retention and keeps that run's
+  leaf (`run_local_active`, `bare_config`) for as long as the binding exists. On a
+  uid-split pod a non-completion retire's binding stays `intent` and the epoch never
+  clears it, so that run's leaf is kept with it. A completion retire that succeeds unsets
+  its binding in-process; a failed one, or one whose unset fails, leaves its binding
+  (`intent` if it failed before disposal began, `removing` after), and the leaf is kept
+  with it; a binding of an already-gone parent is cleared by the retire phase, which
+  runs after the scratch phase, so the leaf is reclaimed at the earliest on a later
+  start. This fails closed; an exemption backed by settled-binding evidence is open on
+  #4453.
+- The retire phase gets no reserved share of the pass: it runs last and is deferred
+  (`budget_deferred`) when less than 30 s of the pass budget remains after its 5 s reserve. Many run leaves, each costing up to
+  two 30 s server reads plus the local classifier, can use the pass budget before the
+  attempt and retire phases run; everything not reached is kept.
 
 #### One-worker deletion canary checklist
 
@@ -3053,7 +3411,8 @@ unlink. The proof keeps the execution tail and reservation, the live-attempt pat
 quiescence before and after, and the clone identity (path, branch, HEAD, `dev:ino`) equal
 to what describe printed. It skips only the worktree cleanliness check, because the tree
 is left in place. A writer the proof cannot rule out refuses
-`inventory_source_not_quiescent:<check>` and nothing is touched.
+`inventory_source_not_quiescent:<check>` and nothing is touched (the checks
+are listed in [ADR-2507](../adr/2507-inventory-source-diagnostics.md)).
 
 **Deletion.** Canonical bundles first, then records without a hold binding, then other
 binding-carrying records, then the anchor record last, then the run directory if empty.
@@ -3399,6 +3758,124 @@ for the body). The block lifts once each ref is deleted or settled. An
 acknowledged ref clears at its retention expiry, or sooner with
 `uzi run held expire`.
 
+## Terminal preservation refs (slice A, inactive)
+
+A **terminal preservation ref** is a forge ref, `refs/uzi-terminal/<run-id>`,
+meant to keep a finished run's final work for as long as the run's issue or
+merge request is open. It is separate from held-work refs and checkpoint refs,
+and neither touches it.
+
+**Nothing creates one yet.** This release adds only the API groundwork. No
+worker asks the API to publish a terminal ref, so no such ref exists on your
+forge and the background sweep for them finds nothing to do. Capturing and
+publishing the work, and turning the feature on, are still to come.
+
+When refs do exist, they are **retained**: automatic retirement is built but
+switched off, so uzi does not delete a terminal ref on its own.
+
+### Removing a repo or forge connection
+
+While a terminal ref of one of its runs may still be on the forge, removing the
+repo or the forge connection is refused with a 409. It reads like this:
+
+```text
+this repo has 2 terminal-preservation ref(s) of finished runs still on the forge (refs/uzi-terminal/<run-id> (live); refs/uzi-terminal/<run-id> (live)); a ref clears when its retirement completes against the forge, so remove the repo after the block lifts
+```
+
+For a connection it says `this connection`. The body also carries
+`terminal_refs` (up to five refs) and `terminal_count` (the total). Because
+retirement is switched off, a live ref's block does not lift on its own, and an owner
+escape for it is not built yet. Nothing creates these refs in this release, so
+you should not see this 409 from them.
+
+### Two new completion refusal reasons
+
+A completion-publication release for a run can now be refused with one of two
+reasons, only when that run's completing generation has a terminal preservation
+record:
+
+- `terminal_preservation_pending`: the terminal push for that generation has
+  not finished or its outcome is not known yet.
+- `terminal_preservation_refused`: the terminal push for that generation was
+  refused.
+
+With no such record, completion behaves as before, and your own discard is
+never blocked. Since nothing creates a record yet, you should not see either
+reason today.
+
+### Retirement waits for run starts in the same repo
+
+Starting a run that could depend on a finished run's terminal ref (an issue,
+self-improve, continued task, review, fix, MR rework, CI fix or judge run) now
+coordinates with terminal-ref retirement in the same repo, so the two can never
+both act on stale facts. Retirement is still switched off, so in this release
+none of this is visible.
+
+Once retirement is on, you may see:
+
+- **A short 503.** If a retirement is deciding for the repo at that moment, a
+  start may wait up to about 6 seconds and, in the rare case it still cannot
+  proceed, answers `503` with `Retry-After: 1`. Nothing was created; retry. The
+  pollers and issue schedules treat it the same way: the trigger is not used up
+  and is tried again on the next pass. A sweep schedule that has started no run
+  in that fire is retried the same way. A recurring sweep that already started
+  runs stops, records the busy issue with the visible `consumer_gate_busy`
+  reason ("repository busy") and advances; it considers that issue at its next
+  fire. A scheduled one-time sweep that already started runs is not advanced:
+  it stays due and the next tick resumes the same fire from a durable per-fire
+  ledger, so it never re-starts an issue it already started and never exceeds
+  its original cap. The same holds after a crash or a failed advance. Later
+  candidates were not attempted in the interrupted tick. Run-now is a separate
+  manual fire that records no progress. See
+  [ADR-4007](../adr/4007-terminal-preservation.md) (T3a, #4512).
+- **`retire kept: consumer_gate_busy`** on a terminal-preservation record: a
+  run start was in progress, so retirement kept the ref and tries again later.
+- **A potentially longer worker report.** Each shared-gate acquisition has a
+  six-second lock-wait timeout (at most two acquisitions per report). This does
+  not bound the report: after acquiring the gate, MR row-lock and follow-up
+  advisory-lock waits have no added deadline. They continue after the worker
+  disconnects so the reported MR and follow-ups are not dropped, but can retain
+  the handler and a database connection until the lock holder ends. A held
+  shared gate makes retirement keep the ref; other shared admissions remain
+  compatible with it.
+  If a step's gate wait ends busy, that step is skipped: MR metadata may remain
+  unwritten, or a follow-up hook may create no child. The run's status is already
+  committed and later steps can still run. Failed steps have no durable retry.
+
+### The worker side is built but switched off
+
+The worker code that captures a finished run's work and calls the terminal
+route is built, but it is behind a compile-time switch that is off. No shipped
+worker runs it or advertises the capability, so nothing changes for you today.
+Workers do already understand the two refusal reasons above, so a later
+activation needs no matching worker upgrade for that part.
+
+Once it is enabled in a later release, you may see the following on the worker.
+It applies to branch-based runs only (issue, rework and self-improve runs
+without an egress profile); other kinds are kept unchanged.
+
+- **Operation records.** A small record per run under a `terminal-preservation`
+  directory next to the recovery root in the worker's data directory. Each
+  records what was captured, prepared and sent. They are not deleted
+  automatically.
+- **Retained private refs.** A `refs/uzi-terminal-local/<run-id>/g<generation>`
+  ref in the run's bare repository, and sometimes a short-lived
+  `refs/uzi-incoming/<id>` staging ref. If a worker restarts mid-capture, the
+  record is marked incomplete and its refs are kept. Nothing removes them yet;
+  that is a later slice. A capture never deletes the staging ref past a short
+  fixed cleanup bound (2 seconds, or the caller's earlier bound); a staging ref
+  or private index file it could not confirm removed is reported on the
+  capture's result as a remnant and is not retried.
+- **The clean verdict does not trust the clone's own index.** The capture
+  rebuilds a private index from HEAD and compares it with the work tree; an
+  edit hidden by a forged real index is refused (`index_mismatch`) before any
+  content is written to the object store, and a clean tree writes nothing.
+- **The work is kept, not published, when proof is missing.** A run whose
+  local sources cannot be fully accounted for (for example an extra attempt
+  clone, a stash, or an unreachable local ref) is kept as it is.
+
+Failed, cancelled and rate-limited terminal sends are not covered by this work.
+
 ## Resuming an approved run in a fresh attempt
 
 When a run whose plan was already approved loses its session (for example a worker is replaced during a usage-limit wait) and continues in a fresh attempt, uzi can skip the plan gate for a plan that was already approved at the gate (by you, or automatically on an autopilot run). The new session is told what happened, so it does not mistake the plan for its own:
@@ -3417,6 +3894,99 @@ Notes:
 - A run that started from a supplied plan (seeded) resumes as before: no history, no forced approval.
 - If a resume with earlier follow-ups cannot deliver its pending input, the run fails when the failure is definitive and parks when it is transient.
 - A Codex run whose resume attempt is rejected mid-claim and falls back to a fresh thread is not covered by this carry-over.
+
+## Fresh resume on a separate hosted worker
+
+A run held at a worker-exhaustion `recovery_wait` normally waits for the worker that held its source. **Fresh resume** (issue #4628) lets you, the owner, Resume that run on a *different* persistent hosted worker, seeded from durable evidence uzi already holds: a recovery capture or the run's published checkpoint ref. It is owner-initiated only. Nothing starts one automatically, and the original worker's source and custody are never deleted by it. Design record: [ADR-4628](../adr/4628-fresh-resume-durable-evidence.md). CLI: [`uzi run fresh-resume`](cli.md#fresh-resume-uzi-run-fresh-resume). The web run page shows the same preview and confirmation in the worker decision panel of an eligible held run.
+
+The feature is off by default. An operator turns it on with `UZI_FRESH_RESUME` (see [Configuration](configuration.md)); while it is off the preview reports `disabled` and a start is refused.
+
+### When it applies
+
+A fresh resume can start only when all of these hold:
+
+- The run is at `recovery_wait` with cause `worker_requeue_exhausted`, `retained_recovery_exhausted`, `retained_recovery_adoption_failed` or `retained_continuation_unwitnessed`, and no automatic retry is stamped (the hold is waiting for you).
+- The park is not a secret remediation (`secret_remediation_active`) or a declined source end (`source_end_declined`).
+- The run kind is `issue`, `mr_rework` or `self_improve`.
+- The run is not a Codex run that has already been claimed once (a Codex run stays with the worker that last ran it, [ADR-4476](../adr/4476-codex-claim-provenance.md)).
+- It has no active publication resume, no pending policy change, no `codex_policy_hold` and no pending weekly-reserve pause, and its wall budget is not already spent.
+- No other fresh resume of the run is pending or claimed.
+- A destination exists: an online, persistent (not run-bound) hosted worker of yours that advertises `fresh_resume_v1` and `recovery_inventory_v1`, is accepting new work (not draining or maintenance-fenced), is not the worker the run is or was bound to, and holds no open custody hold on the run.
+- You have custody headroom for the extra hold ([Custody and admission](#custody-and-admission-the-extra-unit)).
+
+The preview names the first failing condition as its status (`disabled`, `in_progress`, `ineligible`, `no_destination`, `custody_limit`, then the evidence statuses below). It never writes.
+
+### How the evidence is chosen
+
+Each claim of the run has a **generation**, and each generation keeps its own custody hold. The **evidence generation** `Ge` is the highest generation, up to the run's latest, that saved anything: a recovery capture under that generation's hold, or a checkpoint tip stamped with that generation. A generation that saved nothing is **uncovered**; a later uncovered generation never falls back to older evidence silently, and the preview lists the uncovered generations (up to 64) so you can see which edits are not included.
+
+At `Ge` the candidates are:
+
+- **A capture** that is available, bound to its manifest, not expired and with more than 30 minutes of retention left at the start, under that generation's hold and the run's repo. Each commit it depends on must be proven by the forge to be an ancestor of the default branch head (or be the run's stamped checkpoint tip).
+- **The checkpoint ref**, only when the run's tip is stamped with `Ge`, the run still has an open hold, and the ref on the forge still points at that tip.
+
+A candidate is chosen only if it **dominates** every other: it is the same commit as, or contains (by its prerequisites and forge ancestry), each of the others, so nothing another candidate saved is lost. If several dominate, a checkpoint ref beats a capture, then the lowest capture id wins. If none dominates, the selection is `ambiguous`.
+
+When nothing can be chosen, the status says why:
+
+| Status | Meaning |
+| --- | --- |
+| `no_evidence` | No generation saved a capture or a stamped checkpoint tip. |
+| `expired` | The only candidates have expired, are about to, or the checkpoint ref moved or is gone. |
+| `unbound` | The run's checkpoint tip is not tied to a generation, so it might hold newer work than any candidate, and the chosen candidate cannot be proven to contain it. |
+| `prereq_unproven` | The forge could not prove a capture's base commits (unreachable, over the bounded number of forge calls or 20 second budget, or not an ancestor). Unproven is never assumed. |
+| `ambiguous` | Several candidates exist and none contains the others. |
+
+The preview returns a **selection token** that binds your confirmation to the exact run state, claim generation, hold version, `Ge` and chosen evidence. If any of them changes before you confirm, the start is refused as `stale_selection` and you review a new preview.
+
+### What you see before confirming
+
+The CLI and the web panel show the evidence (generation, kind, commit, ref or capture) and this cutoff text before every confirmation:
+
+- Edits made after the saved evidence may be missing from the resumed run.
+- The original worker's source and custody are kept; starting a fresh resume does not delete them.
+- Unsaved edits may be lost if the original worker's volume is gone.
+- Each attempt keeps its own custody hold, and a healthy seeded run counts one extra admission unit until its new hold is released or the run ends.
+- While the original worker and the new worker both hold custody, only a third eligible hosted worker can take a repeat fresh resume. After seeding, the original worker never takes this run again, so an owner with only two workers whose new worker is lost must add a worker or cancel the run.
+- If generations saved no evidence: "No saved evidence exists for generation N; any edits made in it are not included."
+
+### What happens after you confirm
+
+1. **Start.** uzi records a *pending* transfer. The run itself is untouched and stays at `recovery_wait`. Each confirm uses one request id; a retry with the same id returns the same transfer instead of creating another. A pending transfer that is not claimed within 24 hours is refused.
+2. **Claim.** An eligible destination, on its next claim poll, takes the transfer. The run is queued for that worker and the transfer is *claimed*. The destination has 2 hours to seed.
+3. **Seed.** The destination fetches the evidence, verifies it (a capture's bundle is verified by git; the checkpoint ref must equal the commit uzi named), refuses if its repository already holds any local state for that branch, seeds a new attempt, and reports a *seeded* receipt. The run continues on the new worker only when the receipt confirms that worker still holds the run's live claim.
+4. **Refusal.** If anything fails before the receipt (the destination gives the transfer back, loses contact, has no room, the credential is disabled, or the deadline passes), the transfer is closed and the run returns to its held `recovery_wait` exactly as it was. The destination never reports the run `failed` from this window.
+
+While a transfer is pending or claimed, owner writes such as pause, extend and set-token are refused with `fresh_resume_in_progress`, and so is a Resume of a *claimed* transfer. Cancel always works. An owner Resume of a run with a *pending* transfer refuses that transfer first and then takes the ordinary Resume path. Turning the feature off drains pending transfers on the next sweep tick; a claimed transfer still finishes or is refused on loss evidence (stale or re-registered destination, missing from its worker's snapshot, or past its deadline).
+
+After seeding, the original worker and any worker holding an older open hold of the run are excluded from taking the run again. This holds even if the new worker is later lost.
+
+### Custody and admission: the extra unit
+
+A fresh resume reserves one admission unit for you while its transfer is pending, claimed, seeded or superseded and its new hold is not already counted. A healthy seeded run therefore counts one **extra** unit against `custody_hold_limit` until the new hold is released or the run ends. The preview refuses with `custody_limit` when the reservation or the extra hold would take you past the limit. The recovery admission summary reports how many counted units are fresh reservations as `fresh_reserved_units`, and the per-hold membership list shows each as a counted `fresh_reservation` member. See [Admin settings](admin-settings.md#custody-hold-limit).
+
+### Backups
+
+Fresh resume does not move or delete the original worker's source. `.agents/skills/uzi-watcher/scripts/backup-runs.sh` (the watcher skill's backup procedure) still snapshots the original worker's PVC: it searches every running hosted worker pod for the run's attributed sources by journal and ledger identity, so it reaches the original worker's source and the new worker's. It has no fresh-resume-specific handling; read its output as usual.
+
+### Recovering from a stale `config.lock`
+
+The destination changes the worker's repository configuration under git's own `config.lock`. The agent never removes or retries past an existing lock; what happens next depends on whether the receipt was already seeded.
+
+- **Before the seeded receipt** (while the destination is still seeding the branch): the destination stops without touching the lock, abandons the transfer (the run returns to its hold) and does not retry.
+- **After the seeded receipt** (the final step that commits the receipt into the configuration finds the lock): the transfer is not abandoned. The first flight stops nonterminally and keeps the seeded work and its custody on the new worker. After a worker restart, the reconciler repeats that step; if the lock is still there it requests an owner hold (`recovery_wait`, cause `retained_recovery_adoption_failed`) on the new worker, with the work and custody preserved.
+
+**The agent never removes a stale `config.lock`.** An operator removes it only after confirming no git process is running against that repository (a live git owns the lock); then Resume again.
+
+### Failure model
+
+The design survives a **process or container crash**. It claims no power-loss durability: the configuration rewrite is not fsynced beyond what the existing rewrite already does.
+
+### Not covered
+
+- No automatic fresh resume: no record proves a lossless cutoff, so a human decides ([ADR-4628](../adr/4628-fresh-resume-durable-evidence.md)).
+- Compose and non-hosted workers are never destinations, and a Codex hand-off is not provided (follow-up #4651).
+- Rolling the API back needs a precondition; see [Configuration](configuration.md#fresh-resume-rollback).
 
 ## Salvage copies
 

@@ -1,4 +1,4 @@
-import { acquireCodexOperationScope } from "../codex-operation-scope.js";
+import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "../codex-operation-scope.js";
 import type { CodexAdmissionReporter } from "./admission-signal.js";
 import { checkCheckpointStop, cleanCheckpointAdmission, CheckpointSoftDeadlineError } from "../checkpoint-stop.js";
 import { ExecutorLifetime, type ExecutorSealResult, type ExecutorTerminalSeal } from "./executor-lifetime.js";
@@ -70,8 +70,10 @@ import path from "node:path";
 import { ATTEMPT_ID_RE, cloneKeyOf } from "../attempt-path.js";
 import { BROWSER_DISCOVERY_ENV } from "../browser-env.js";
 import type { SdkAttemptEnv } from "../sdk-env.js";
-import { goConcurrencyEnv } from "../go-concurrency.js";
-import { randomUUID } from "node:crypto";
+import { applyGoMemLimitDefault, goConcurrencyEnv } from "../go-concurrency.js";
+import { foldRunEnv, runEnvDropText, runEnvInjectedSet, type RunEnvInjectedSet, type RunEnvInjection } from "../run-env-inject.js";
+import { buildRunEnvBlock } from "../run-env-prompt.js";
+import { createHash, randomUUID } from "node:crypto";
 import { boundedCommandWait, enrollMemoryCommand } from "./memory-command.js";
 import { scopeCapAtBoundary, scopeCapAtDone, scopeSteerAckPayload } from "../scope-cap.js";
 import fs from "node:fs/promises";
@@ -86,9 +88,9 @@ import { TransientRecoveryError } from "../sdk-executor.js";
 import { classifyLimitEvidence, LimitReachedError } from "../limit.js";
 import { type CodexErrorClassification, CodexTurnFailedError, formatCodexClassification, isCodexTransientClassification } from "./terminal-normalize.js";
 import type { DockerWiring } from "../docker-wiring.js";
-import { PlanRejectedError, PlanRevisionReplacedError, stampPrSummaryHead, type EmittedMessage, type Executor, type ExecutorResult, type RunContext, type PlanRevisionOwnerWaitObserver, type WallParkOutcome, type WallParkRefresh } from "../executor.js";
+import { PlanRejectedError, PlanRevisionReplacedError, SecretRemediationStoppedError, stampPrSummaryHead, type EmittedMessage, type Executor, type ExecutorResult, type UsableSavedRollout, type CodexSuspendedEpoch, type RunContext, type PlanRevisionOwnerWaitObserver, type WallParkOutcome, type WallParkRefresh } from "../executor.js";
 import type { PrSummaryClaim } from "../signals.js";
-import { PauseNowSignal, MAX_FOLLOW_UP_BATCH_RUNES, followUpRunes } from "../steering.js";
+import { CredentialSwitchSignal, PauseNowSignal, MAX_FOLLOW_UP_BATCH_RUNES, followUpRunes } from "../steering.js";
 import { isRunSummaryKind, resolveRunKind } from "../run-kind.js";
 import {
   STALL_LIMIT,
@@ -126,6 +128,7 @@ import {
   type BoundaryProcessRequest,
   type CodexExecutionSafety,
   type HarnessAgent,
+  type HarnessEffort,
   type HarnessContextHook,
   type HarnessError,
   type CredentialFreeCaptureContext,
@@ -140,12 +143,12 @@ import { environmentFactsSummary, ProbeCleanupError, runEnvProbe, type EnvFacts,
 import { makeProgressObserver } from "../milestone-progress-observer.js";
 import { RUNNER_UID, WORKER_UID, uidSplitActive } from "../runner-uid.js";
 import { errMessage } from "../util.js";
-import { SummaryRunner, type PlanSummaryResult, type SummarySkipReason } from "../summary-runner.js";
+import { redactPlanSummary, SummaryRunner, type PlanSummaryResult, type SummarySkipReason } from "../summary-runner.js";
 import { summarySkipPayload } from "./summary-skip.js";
 import { resolvePrdInput } from "../prd-link.js";
 import { appendLeadTextTail, emitPlanMissingNotice, isProseOnlyPlanTurn, PLAN_MISSING_NUDGE, REASON_PLAN_MISSING, resolvePlanMissing } from "../plan-missing.js";
-import { makeTextRedactor } from "../redact.js";
-import { gateVerdictSelection, planAgentSource, resolveAgentSelection, seedAgentSelection, type AgentSelection, type AgentTemplate, type AskUserQuestion, type ClaimSkill, type IterationBudget, type Milestone, type MilestoneProgress } from "../protocol.js";
+import { makeTextRedactor, redactStrings } from "../redact.js";
+import { gateVerdictSelection, planAgentSource, resolveAgentSelection, seedAgentSelection, type AgentSelection, type AgentTemplate, type AskUserQuestion, type ClaimCodexProviderBinding, type ClaimCodexSecrets, type ClaimRunEnvVar, type ClaimSkill, type IterationBudget, type Milestone, type MilestoneProgress } from "../protocol.js";
 import { ownSubagentTemplates, selectLeadTemplate, selectSubagentTemplates } from "../agents.js";
 import { REPO_AGENT_DENIED_TOOLS } from "../repoagents.js";
 import type { CommandSandboxMode } from "../config.js";
@@ -163,9 +166,11 @@ import {
 } from "./safety.js";
 import { bindCaptureLaunch, isCaptureRequest } from "../git.js";
 import { PolicyContinuationRejected } from "../provider-policy-refusal.js";
+import { PhaseSwitchUnverifiedError } from "../phase-switch-unverified.js";
 import {
   CodexHarness,
   CodexResumeError,
+  type CodexPhaseTransitionCell,
   type CodexCatalogEntry,
   type CodexChildSink,
   type CodexLaunchRootResult,
@@ -194,7 +199,7 @@ import {
 import { CODE_DISPOSITIONS_TOOL, reportCodeDispositions, type CodeCrossCheckToolAccess } from "../code-cross-check-tools.js";
 import { buildCodexRunPlan } from "./run-builder.js";
 import { resolveChildTurnDeadlineMs } from "./child-budget.js";
-import { codexSubagentWriteCapabilities, sanitizeName } from "./render.js";
+import { codexSubagentWriteCapabilities, renderCodexRun, sanitizeName, type CodexRenderDiagnostic } from "./render.js";
 import { CodexUsageAccountant } from "./token-accounting.js";
 import { CodexSessionStore } from "./session-state.js";
 import { wireFileopHelper, type FileopHelperHandle } from "./fileop-client.js";
@@ -227,7 +232,8 @@ import {
 } from "./launcher.js";
 import { createCodexTransport } from "./transport.js";
 import type { CodexNotification } from "./transport.js";
-import type { CodexBinding } from "./select.js";
+import { createCodexProviderExecutionAuthority, type CodexBinding, type CodexExecutionAuthority } from "./select.js";
+import { resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { CODEX_M3B_LOOPBACK_PROVIDER_NAME } from "./config.js";
 import { buildCodexDynamicTools } from "./dynamic-tools.js";
 import { assertResidueQuarantineOpen } from "../residue-quarantine.js";
@@ -244,12 +250,13 @@ import {
 
 // ─── Part G: the FIXED production vendor targets ────────────────────────────────
 /**
- * The FIXED production Codex provider ENDPOINT targets. The name/baseUrl/envKey NEVER come from
+ * The FIXED production Codex vendor arm. A separate validated provider execution authority
+ * carries its frozen destination, model map and key; it never overrides this vendor config. The name/baseUrl/envKey NEVER come from
  * a claim, model, repo, saved label or callback — they are immutable vendor endpoints wired only
  * here. The `wireApi` is pinned to `"responses"` downstream in `launcher.ts`
  * (buildCodexConfigToml), and the binary/supervisor/PATH are already fixed there too.
  *
- * `model:"gpt-6.1-sol"` is the FALLBACK DEFAULT model, used only when a claim carries no
+ * `model:"gpt-6.2-sol"` is the FALLBACK DEFAULT model, used only when a claim carries no
  * server-resolved `default_model`. The effective per-run model is the api-resolved,
  * harness-validated `ctx.config.default_model` (owner default or PRD #300 schedule freeze) when
  * present — see `buildRunRequest`. The fake localhost provider stays ONLY in the non-exported
@@ -259,13 +266,13 @@ export const CODEX_PRODUCTION_PROVIDER: CodexProviderConfig = {
   name: "openai",
   baseUrl: "https://api.openai.com/v1",
   envKey: "OPENAI_API_KEY",
-  model: "gpt-6.1-sol",
+  model: "gpt-6.2-sol",
 };
 
 // PRD #1551 (M2, D5): the built-in Codex task-review model, re-exported here beside the
 // production provider for locality. It lives in the leaf module `task-review-model.ts` so
 // `review-runner.ts` reads it without a runtime import of this heavy module (it references
-// this module type-only). The shared provider default above stays `gpt-6.1-sol`; only
+// this module type-only). The shared provider default above stays `gpt-6.2-sol`; only
 // Codex task review uses `CODEX_TASK_REVIEW_MODEL`.
 export { CODEX_TASK_REVIEW_MODEL } from "./task-review-model.js";
 
@@ -288,13 +295,14 @@ const COMMAND_ENV_PATH = "/opt/uzi-toolchain/bin:/usr/local/sbin:/usr/local/bin:
 /** Keys a provisioned `toolEnv` entry may NEVER set in the credential-free command env.
  *  UNIONS the command boundary literals (PATH/TMPDIR/LANG/HOME — the scrubbed command
  *  identity pins these, and sdk-env.ts's PROTECTED_ENV_KEYS deliberately OMITS
- *  PATH/TMPDIR/LANG, so relying on it alone would leave those open) with a MIRROR of that
- *  module-private PROTECTED_ENV_KEYS set (the OAuth credential + the two ANTHROPIC_* keys +
- *  the browser flag and the two browser discovery paths), plus Docker endpoint/configuration keys owned by trusted startup wiring.
+ *  PATH/TMPDIR/LANG, so relying on it alone would leave those open) with a MIRROR (a copy,
+ *  not an import) of that exported PROTECTED_ENV_KEYS set (the OAuth credential + the two ANTHROPIC_* keys +
+ *  the Node CA key NODE_EXTRA_CA_CERTS + the browser flag and the two browser discovery paths;
+ *  the mirror is pinned by agent/test/run-env-names.test.ts), plus Docker endpoint/configuration keys owned by trusted startup wiring.
  *  So a hostile/malformed `toolEnv` can neither breach the command
  *  boundary NOR reintroduce a credential-adjacent key. PATH is additionally handled
  *  specially in {@link buildCommandEnv} (fixed prefix, provisioned value appended). */
-const COMMAND_ENV_PROTECTED_KEYS: ReadonlySet<string> = new Set([
+export const COMMAND_ENV_PROTECTED_KEYS: ReadonlySet<string> = new Set([
   // Command boundary literals.
   "PATH",
   "TMPDIR",
@@ -312,11 +320,26 @@ const COMMAND_ENV_PROTECTED_KEYS: ReadonlySet<string> = new Set([
   "GOCACHE",
   "npm_config_cache",
   "NPM_CONFIG_CACHE",
-  // Mirror of sdk-env.ts PROTECTED_ENV_KEYS (module-private there; cannot be imported).
+  // Mirror of sdk-env.ts PROTECTED_ENV_KEYS (exported there; copied here, not imported).
   "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CONFIG_DIR",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
+  // PRD #4320 module 6: the provider-mode routing, model and context-window keys.
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+  "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
   "AGENT_BROWSER_ARGS",
+  // Defence in depth: a provisioned toolEnv can never point a command's Node TLS trust at a
+  // file of its choosing. Nothing on the Codex path sets it.
+  "NODE_EXTRA_CA_CERTS",
   // Issue #3907: the browser discovery keys (sdk-env.ts protects them too; set only by
   // buildCommandEnv's browserDiscovery flag, never by a provisioned toolEnv).
   ...Object.keys(BROWSER_DISCOVERY_ENV),
@@ -380,9 +403,11 @@ const TRANSIENT_RETRY_MAX = 2;
 const TRANSIENT_BACKOFF_BASE_MS = 2_000;
 const TRANSIENT_BACKOFF_SLICE_MS = 250;
 
-/** The trip reason an aborted run signal maps to: a PauseNowSignal is a pause, anything else a cancel. */
+const REASON_SWITCH = "codex credential switch";
+
+/** Steering switches and pauses are distinct from terminal cancellation. */
 function reasonForSignal(signal: AbortSignal | undefined): string {
-  return signal?.reason instanceof PauseNowSignal ? REASON_PAUSE : REASON_CANCEL;
+  return signal?.reason instanceof CredentialSwitchSignal ? REASON_SWITCH : signal?.reason instanceof PauseNowSignal ? REASON_PAUSE : REASON_CANCEL;
 }
 
 /** Issue #1764: one handling path's snapshot of the pause-now state, taken before its first await. */
@@ -440,7 +465,17 @@ class CodexVaultLockState {
  * captured; one that arrived during its awaits stays pending and trips the next turn at its start.
  */
 class CodexPauseNowState {
-  /** Bumped by every ctx.onPauseNow interrupt (steering fires it for `now` and `wall`). */
+  /** Switch generations are consumed only after a confirmed coordinator continuation. */
+  switchSeq = 0;
+  handledSwitchSeq = 0;
+  readonly handledSwitchSignals = new WeakSet<AbortSignal>();
+  switchToken?: { seq: number; signal?: AbortSignal; error: CredentialSwitchSignal };
+  continueSwitch?: (site: import("../executor.js").InPlaceSwitchSite) => Promise<ProviderEpoch>;
+  interruptSwitch(): void {
+    this.switchSeq++;
+    this.activeTurnTrip?.(REASON_SWITCH);
+  }
+  /** Bumped by every ctx.onPauseNow interrupt. */
   private seq = 0;
   /** The newest generation a handling path consumed without parking. */
   private handledSeq = 0;
@@ -568,6 +603,13 @@ const NOOP_CONTEXT_HOOK: HarnessContextHook = {
   get: async (): Promise<undefined> => undefined,
 };
 
+// A restored gate can still owe a plan-to-implementation handoff even though this claim
+// ran no planning turn and owns no prior claim's accounting cut. Its saved thread is mandatory.
+function restoredPlanPhaseRequiresResume(ctx: RunContext): boolean {
+  return ctx.planApproved !== true && ctx.resumePhase === "awaiting_approval" &&
+    !!ctx.sessionId && !!ctx.approvedPlan?.trim() && ctx.config?.plan_phase !== undefined;
+}
+
 /** Derive a positive integer budget from a claim-config value, mirroring sdk-executor's
  *  `positive`: a finite value > 0 is floored, anything else (absent/zero/negative/garbage)
  *  falls back to the default. */
@@ -607,11 +649,39 @@ function toHarnessAgent(t: AgentTemplate, repoSkills?: readonly string[]): Harne
     description: t.description,
     prompt: t.prompt_body,
     model: t.model ?? undefined,
+    // A string is passed through unvalidated on purpose: renderCodexRun's resolveEffort drops an
+    // out-of-contract value with an `unknown_effort` diagnostic the executor reports. A non-string
+    // (never sent by the api) is no pin, so it cannot reach the renderer's string sanitizer.
+    ...(typeof t.effort === "string" ? { effort: t.effort as HarnessEffort } : {}),
     tools: t.tools == null ? { kind: "inherit" } : { kind: "allow", names: t.tools },
     deniedTools: repoSkills ? [...REPO_AGENT_DENIED_TOOLS] : [],
     toolServers: [],
     skills: repoSkills ? [...repoSkills] : (t.skills ?? []),
   };
+}
+
+/** Roles already told about an out-of-contract effort pin, per run. buildPhaseBroker runs per
+ *  turn and is rebuilt per epoch, so the notice dedupes here, keyed by the run's context. */
+const unknownEffortNoticed = new WeakMap<RunContext, Set<string>>();
+
+/** Emit one `status` run message per subagent role whose template effort was dropped by the
+ *  renderer (an `unknown_effort` diagnostic on a non-lead role). The text carries the sanitized
+ *  role name only, never the raw effort value. Lead diagnostics are out of scope here: the lead's
+ *  effort arrives already closed-set from the claim guard. */
+function emitUnknownEffortNotices(ctx: RunContext, diagnostics: readonly CodexRenderDiagnostic[]): void {
+  for (const d of diagnostics) {
+    if (d.kind !== "unknown_effort" || d.role === "lead") continue;
+    let seen = unknownEffortNoticed.get(ctx);
+    if (!seen) {
+      seen = new Set<string>();
+      unknownEffortNoticed.set(ctx, seen);
+    }
+    if (seen.has(d.role)) continue;
+    seen.add(d.role);
+    ctx.emit({ kind: "status", agent: "worker", payload: {
+      text: `Subagent ${sanitizeName(d.role)} declares a reasoning effort outside low, medium, high, xhigh and max. uzi ignores it and the subagent follows the run's effort.`,
+    } });
+  }
 }
 
 // ─── A single-consumer child-frame queue (part C consumer side) ─────────────────
@@ -684,7 +754,7 @@ class ChildFrameQueue implements CodexChildSink {
 export class CodexAdviceCredentialBridge {
   private readonly runId: string;
   private readonly client: Pick<WorkerClient, "releaseCodex" | "refreshCodex">;
-  private readonly binding: CodexBinding;
+  private readonly binding: CodexExecutionAuthority;
   // ONE operation id per logical refresh, retained across retries (part F). Reset via
   // {@link beginRefreshOperation} when a genuinely NEW logical refresh starts.
   private refreshOperationId: string | undefined;
@@ -693,17 +763,18 @@ export class CodexAdviceCredentialBridge {
   constructor(
     runId: string,
     client: Pick<WorkerClient, "releaseCodex" | "refreshCodex">,
-    binding: CodexBinding,
+    binding: CodexExecutionAuthority,
+    private readonly releasedEvalGrade = false,
   ) {
     this.runId = runId;
     this.client = client;
     this.binding = binding;
-    this.observedGeneration = binding.generation; // subscription initial; undefined for api_key
+    this.observedGeneration = binding.authMode === "subscription" ? binding.generation : undefined; // subscription initial; undefined for api_key
   }
 
   /** The immutable auth mode of the bound credential. Exposed so the advice composition can
    *  pick the app-server auth mode (subscription vs api_key) without reaching into the binding. */
-  get authMode(): CodexBinding["authMode"] {
+  get authMode(): CodexExecutionAuthority["authMode"] {
     return this.binding.authMode;
   }
 
@@ -716,6 +787,14 @@ export class CodexAdviceCredentialBridge {
   /** Release the run's currently-committed access token (both auth modes). Fails CLOSED
    *  (throws) on any release error — capability/ownership loss must not fall back. */
   async release(signal?: AbortSignal): Promise<string> {
+    if (this.binding.authMode === "provider") {
+      signal?.throwIfAborted();
+      return this.binding.providerBinding.credential;
+    }
+    if (this.releasedEvalGrade) {
+      signal?.throwIfAborted();
+      return this.binding.accessToken;
+    }
     const expected = this.binding.authMode === "subscription"
       ? {
           authMode: "subscription" as const,
@@ -743,8 +822,9 @@ export class CodexAdviceCredentialBridge {
    *  SUBSCRIPTION ONLY — an api_key credential fails CLOSED. The operation id is minted
    *  lazily on the first call and RETAINED across retries. */
   async refresh(signal?: AbortSignal): Promise<string> {
+    if (this.releasedEvalGrade) throw new Error("eval grade Codex refresh disabled");
     if (this.binding.authMode !== "subscription") {
-      throw new Error("codex advice refresh is not permitted for an api_key credential");
+      throw new Error(`codex advice refresh is not permitted for an ${this.binding.authMode} credential`);
     }
     if (this.observedGeneration === undefined) {
       throw new Error("codex advice refresh has no observed generation");
@@ -782,6 +862,7 @@ export class CodexAdviceCredentialBridge {
    * like the run lane).
    */
   buildSubscriptionRefreshBridge(registerToken: (token: string) => void): CodexSubscriptionRefreshBridge {
+    if (this.binding.authMode === "provider") throw new Error("codex provider subscription refresh is not permitted");
     return buildAppServerRefreshBridge(
       this.runId,
       this.client,
@@ -925,19 +1006,16 @@ export function createRunLaneInstallerReconcile(
   credentials: {
     runId: string;
     client: Pick<WorkerClient, "releaseCodex" | "refreshCodex">;
-    binding: CodexBinding;
+    binding: CodexExecutionAuthority;
     registerToken: (token: string) => void;
     committed?: CodexCommittedGenerationCell;
     isVaultLocked?: () => boolean;
+    assertCurrent?: () => void;
   },
   timeoutNow?: () => number,
   abort = new AbortController(),
   verifyOwnedInstallerProof: () => boolean = () => true,
 ) {
-  const credentialReconcile = buildRunLaneReconcile(
-    credentials.runId, credentials.client, credentials.binding, credentials.registerToken,
-    credentials.committed, credentials.isVaultLocked, lifecycleSignal,
-  );
   const state: {
     abort: AbortController;
     cancellation: AbortSignal;
@@ -969,37 +1047,51 @@ export function createRunLaneInstallerReconcile(
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   };
-  const reconcile: ReconcileBeforeBoundary = async (request, signal) => {
-    const now = request.checkpointStop?.now ?? Date.now;
-    const cause = request.gracefulShutdownCheckpoint;
-    const deadlineAt = Math.min(now() + Math.max(0, request.deadlineMs), cause?.deadlineAt ?? Infinity);
-    const authoritySignal = cause?.stopSignal ?? lifecycleSignal;
-    const cancellation = AbortSignal.any([signal, authoritySignal,
-      ...[request.checkpointStop?.signal].filter((s): s is AbortSignal => s !== undefined),
-      ...[cause ? MaintenanceBudget.signal() : undefined].filter((s): s is AbortSignal => s !== undefined)]);
-    const refused = (): ReconcileOutcome => ({ kind: "blocked", errors: [{
-      category: cause ? (authoritySignal.aborted ? "authorization" : "timeout") : "protocol",
-      message: cause && authoritySignal.aborted ? "codex dependency install reconcile refused: lifecycle cancelled"
-        : "codex dependency install did not settle before reconcile",
-    }] });
-    const remaining = () => Math.max(0, Math.min(deadlineAt - now(),
-      cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity));
-    if (cause && cancellation.aborted) return refused();
-    if (!await settle(deadlineAt, cancellation, remaining)) {
-      if (request.checkpointStop?.signal.aborted && !signal.aborted && remaining() > 0) {
-        // Cleanup ignores cooperative/lifecycle cancellation only; it grants no
-        // credential authority. The original hard deadline still bounds the join.
-        const cleanupSignal = AbortSignal.any([signal,
-          ...[cause?.stopSignal, cause ? MaintenanceBudget.signal() : undefined]
-            .filter((s): s is AbortSignal => s !== undefined)]);
-        if (!await settle(deadlineAt, cleanupSignal, remaining)) return refused();
-        return credentialReconcile({ ...request, deadlineMs: remaining() }, signal);
+  const forCredentials = (input: typeof credentials): ReconcileBeforeBoundary => {
+    const captured = Object.freeze({ ...input });
+    const capturedReconcile = buildRunLaneReconcile(
+      captured.runId, captured.client, captured.binding, captured.registerToken,
+      captured.committed, captured.isVaultLocked, lifecycleSignal, captured.assertCurrent,
+    );
+    const credentialReconcile: ReconcileBeforeBoundary = async (request, signal) => {
+      captured.assertCurrent?.();
+      const result = await capturedReconcile(request, signal);
+      captured.assertCurrent?.();
+      return result;
+    };
+    const reconcile: ReconcileBeforeBoundary = async (request, signal) => {
+      const now = request.checkpointStop?.now ?? Date.now;
+      const cause = request.gracefulShutdownCheckpoint;
+      const deadlineAt = Math.min(now() + Math.max(0, request.deadlineMs), cause?.deadlineAt ?? Infinity);
+      const authoritySignal = cause?.stopSignal ?? lifecycleSignal;
+      const cancellation = AbortSignal.any([signal, authoritySignal,
+        ...[request.checkpointStop?.signal].filter((s): s is AbortSignal => s !== undefined),
+        ...[cause ? MaintenanceBudget.signal() : undefined].filter((s): s is AbortSignal => s !== undefined)]);
+      const refused = (): ReconcileOutcome => ({ kind: "blocked", errors: [{
+        category: cause ? (authoritySignal.aborted ? "authorization" : "timeout") : "protocol",
+        message: cause && authoritySignal.aborted ? "codex dependency install reconcile refused: lifecycle cancelled"
+          : "codex dependency install did not settle before reconcile",
+      }] });
+      const remaining = () => Math.max(0, Math.min(deadlineAt - now(),
+        cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity));
+      if (cause && cancellation.aborted) return refused();
+      if (!await settle(deadlineAt, cancellation, remaining)) {
+        if (request.checkpointStop?.signal.aborted && !signal.aborted && remaining() > 0) {
+          // Cleanup ignores cooperative/lifecycle cancellation only; it grants no
+          // credential authority. The original hard deadline still bounds the join.
+          const cleanupSignal = AbortSignal.any([signal,
+            ...[cause?.stopSignal, cause ? MaintenanceBudget.signal() : undefined]
+              .filter((s): s is AbortSignal => s !== undefined)]);
+          if (!await settle(deadlineAt, cleanupSignal, remaining)) return refused();
+          return credentialReconcile({ ...request, deadlineMs: remaining() }, signal);
+        }
+        return refused();
       }
-      return refused();
-    }
-    return credentialReconcile({ ...request, deadlineMs: Math.max(0, deadlineAt - now()) }, signal);
+      return credentialReconcile({ ...request, deadlineMs: Math.max(0, deadlineAt - now()) }, signal);
+    };
+    return reconcile;
   };
-  return Object.assign(state, { settle, reconcile });
+  return Object.assign(state, { settle, reconcile: forCredentials(credentials), forCredentials });
 }
 
 /**
@@ -1032,15 +1124,17 @@ export function createRunLaneInstallerReconcile(
 export function buildRunLaneReconcile(
   runId: string,
   client: Pick<WorkerClient, "releaseCodex" | "refreshCodex">,
-  binding: CodexBinding,
+  binding: CodexExecutionAuthority,
   registerToken: (token: string) => void,
   committed: CodexCommittedGenerationCell = { value: binding.authMode === "subscription" ? binding.generation : undefined },
   isVaultLocked?: () => boolean,
   lifecycleSignal?: AbortSignal,
+  assertCurrent?: () => void,
 ): ReconcileBeforeBoundary {
   let operation: { capability: string; operation_id: string; observed_generation: number } | undefined;
   let operationUncertain = false;
   return async (request: BoundaryRequest, boundarySignal: AbortSignal): Promise<ReconcileOutcome> => {
+    assertCurrent?.();
     const now = request.checkpointStop?.now ?? Date.now;
     const cause = request.gracefulShutdownCheckpoint;
     const deadlineAt = Math.min(now() + request.deadlineMs, cause?.deadlineAt ?? Infinity);
@@ -1063,6 +1157,18 @@ export function buildRunLaneReconcile(
         : `codex ${binding.authMode} boundary reconcile failed` }],
       ...(deferral ? { deferral } : {}),
     });
+    // Provider keys are claim-delivered authority, independent of vendor vault/meter admission.
+    // Each fresh boundary registers the same frozen key; no credential exchange or retry occurs.
+    if (binding.authMode === "provider") {
+      if (!cause && !boundarySignal.aborted && now() < deadlineAt &&
+          cleanCheckpointAdmission(request.checkpointStop, lifecycleSignal)) {
+        throw new CheckpointSoftDeadlineError();
+      }
+      if (authoritySignal?.aborted || expired()) return blocked();
+      assertCurrent?.();
+      registerToken(binding.providerBinding.credential);
+      return { kind: "ready" };
+    }
     // Only a pre-exchange stop can be clean. A shutdown proof explains lifecycle
     // cancellation for admission, never authorizes ordinary credential work.
     const cleanStop = () => !cause && !operationUncertain && !boundarySignal.aborted &&
@@ -1100,6 +1206,7 @@ export function buildRunLaneReconcile(
         // At most two HTTP attempts, immediate reconciliation in this same flight. A refusal
         // ends the loop; ambiguity/contended alone admits the second attempt.
         for (let attempt = 0; attempt < 2; attempt++) {
+          assertCurrent?.();
           if (authoritySignal?.aborted) return blocked();
           if (expired()) return blocked(uncertain ? "refresh_unknown" : undefined);
           try {
@@ -1107,6 +1214,9 @@ export function buildRunLaneReconcile(
               runId, { ...frozenOperation },
               { authMode: "subscription", chatgptAccountId: binding.chatgptAccountId }, signal,
             );
+            // Retirement cannot settle the retained operation or publish its late result.
+            try { assertCurrent?.(); }
+            catch (error) { operationUncertain = true; throw error; }
             // Cancellation can arrive with the response; it still precedes any new authority.
             if (authoritySignal?.aborted) return blocked();
             if (expired()) {
@@ -1120,6 +1230,8 @@ export function buildRunLaneReconcile(
             operationUncertain = false;
             return { kind: "ready" };
           } catch (err) {
+            try { assertCurrent?.(); }
+            catch (error) { operationUncertain = true; throw error; }
             if (authoritySignal?.aborted) return blocked();
             if (codexDeferralReason(err) === "vault_locked") {
               return { kind: "blocked", errors: [{ category: "authorization",
@@ -1147,17 +1259,20 @@ export function buildRunLaneReconcile(
         return blocked("refresh_unknown");
       }
       // api_key: ZERO refresh; a fresh release re-authorizes only (no subscription fallback).
+      assertCurrent?.();
       const res = await client.releaseCodex(
         runId,
         { capability: binding.capability },
         { authMode: "api_key" },
         signal,
       );
+      assertCurrent?.();
       if (authoritySignal?.aborted) return blocked();
       if (expired()) return blocked();
       registerToken(res.access_token);
       return { kind: "ready" };
     } catch (err) {
+      assertCurrent?.();
       if (authoritySignal?.aborted) return blocked();
       // Fail CLOSED with a bounded, secret-free reason (authMode is safe to name). The op id and
       // observed generation are DELIBERATELY left intact so a retried boundary reuses them.
@@ -1201,6 +1316,8 @@ export async function makeCodexAdviceHarness(
   admissionReporter?: CodexAdmissionReporter,
   operationScope?: CodexAdviceHarnessOptions["operationScope"],
   onRefreshDenied?: () => void,
+  providerBinding?: import("../protocol.js").ClaimCodexProviderBinding,
+  codexExtraCa?: import("./extra-ca.js").ValidatedExtraCa,
 ): Promise<CodexAdviceHarness> {
   // Register EVERY advice token — the initial release AND any subscription refresh — with the
   // harness redactor so neither can ride a log line verbatim. The advice lane has no separate
@@ -1216,7 +1333,7 @@ export async function makeCodexAdviceHarness(
   ownership?.guard();
   registerToken(initial);
   const appServerAuth = createCodexAppServerAuth(buildAdviceAuthConfig(bridge, initial, registerToken, refresh === "deny", onRefreshDenied));
-  return new CodexAdviceHarness({ launchRoot, provider, appServerAuth, authMode: bridge.authMode, log, admissionReporter, operationScope });
+  return new CodexAdviceHarness({ launchRoot, provider, appServerAuth, authMode: bridge.authMode, providerBinding, ...(providerBinding && codexExtraCa ? { codexExtraCa } : {}), log, admissionReporter, operationScope });
 }
 
 /** One evaluator pass on a caller-provided key. Register CLI signal cleanup before run;
@@ -1276,7 +1393,7 @@ function buildAdviceAuthConfig(
   onRefreshDenied?: () => void,
 ): CodexAppServerAuthConfig {
   if (bridge.authMode !== "subscription") {
-    return { mode: "api_key", apiKey: initial };
+    return { mode: bridge.authMode, apiKey: initial };
   }
   const accountId = bridge.chatgptAccountId;
   if (accountId === undefined) {
@@ -1295,6 +1412,14 @@ function buildAdviceAuthConfig(
 }
 
 // ─── Part H: the production Codex advice-harness FACTORY (PRD #1429 M3) ─────────
+/** Test-only seams for {@link makeProductionLaunchAdviceRoot}; production passes none. They replace
+ *  only the OS-bound primitives (the supervised launcher and the uid/gid a shared directory must
+ *  carry), so the spec-to-launch mapping, transport and disposal stay the production code. */
+export interface ProductionAdviceRootTestSeams {
+  readonly launchCodexRootForTest?: typeof launchCodexRoot;
+  readonly sharedDirOwner?: { readonly uid: number; readonly gid: number };
+}
+
 /**
  * Build a fresh, disposable Codex advice-launch root for ONE call (PRD #1429 M3). Adapts the
  * SAME `launchCodexRoot` primitive {@link defaultLaunchProviderRoot} uses for the run lane —
@@ -1317,7 +1442,11 @@ function buildAdviceAuthConfig(
  * pre-existing worker:worker parent left by pre-rc.2 code is renamed OUT and recreated fresh
  * as worker:runner (never adopted), so a rolled worker starts clean instead of throwing.
  */
-export function makeProductionLaunchAdviceRoot(homeRoot: string, authMode: CodexAppServerAuthMode, log: Logger, ownership?: SummaryOwnership): LaunchAdviceRootSeam {
+export function makeProductionLaunchAdviceRoot(
+  homeRoot: string, authMode: CodexAppServerAuthMode, log: Logger, ownership?: SummaryOwnership,
+  testSeams: ProductionAdviceRootTestSeams = {},
+): LaunchAdviceRootSeam {
+  const launchRootPrimitive = testSeams.launchCodexRootForTest ?? launchCodexRoot;
   return async (spec) => {
     const id = randomUUID();
     const dataParent = path.join(homeRoot, "codex-advice-data");
@@ -1328,8 +1457,8 @@ export function makeProductionLaunchAdviceRoot(homeRoot: string, authMode: Codex
     // they opt in to the narrowly-scoped destructive recovery: a pre-existing worker-group
     // parent is atomically renamed OUT of the live path and recreated FRESH (worker:runner
     // 3770) — NEVER chgrp'd/adopted. The per-call UUID leaves below stay plain strict calls.
-    await ensureCodexSharedDirectory(dataParent, undefined, { recreateDisposableWorkerGroupDir: true });
-    await ensureCodexSharedDirectory(cwdParent, undefined, { recreateDisposableWorkerGroupDir: true });
+    await ensureCodexSharedDirectory(dataParent, testSeams.sharedDirOwner, { recreateDisposableWorkerGroupDir: true });
+    await ensureCodexSharedDirectory(cwdParent, testSeams.sharedDirOwner, { recreateDisposableWorkerGroupDir: true });
     const ownedDataRoot = path.join(dataParent, id);
     const cwd = path.join(cwdParent, id);
     // The launcher's own deriveOwnedTrees creates ownedDataRoot itself (runner-owned, fresh
@@ -1338,14 +1467,14 @@ export function makeProductionLaunchAdviceRoot(homeRoot: string, authMode: Codex
     // shared-directory way as the run lane's HOME (worker-owned, group runner, setgid). It is
     // a fresh per-call UUID leaf (never pre-existing), so it stays a plain strict call — no
     // opt-in recovery.
-    await ensureCodexSharedDirectory(cwd);
+    await ensureCodexSharedDirectory(cwd, testSeams.sharedDirOwner);
 
-    const start = (startupCleanup?: StartupCleanupAuthorization) => launchCodexRoot({
+    const start = (startupCleanup?: StartupCleanupAuthorization) => launchRootPrimitive({
       ownedDataRoot,
       // No credentialValue: the token flows over account/login/start, never the launcher env
       // (mirrors defaultLaunchProviderRoot).
-      provider: { name: spec.provider.name, baseUrl: spec.provider.baseUrl, envKey: spec.provider.envKey },
-      model: spec.model,
+      ...(spec.providerBinding ? { providerBinding: spec.providerBinding, ...(spec.codexExtraCa ? { codexExtraCa: spec.codexExtraCa } : {}) } : { provider: { name: spec.provider.name, baseUrl: spec.provider.baseUrl, envKey: spec.provider.envKey } }),
+      model: spec.providerSlot ?? spec.model,
       codexBin: CODEX_BIN,
       supervisorBin: SUPERVISOR_BIN,
       kind: "provider",
@@ -1438,13 +1567,16 @@ export function makeProductionLaunchAdviceRoot(homeRoot: string, authMode: Codex
  *  release/refresh calls; `binding` is the claim's validated `secrets.codex` block
  *  ({@link import("./select.js").selectCodexBinding}'s output). */
 export interface CodexAdviceHarnessBuildParams {
+  readonly log?: Logger;
   readonly runId: string;
   readonly claimGeneration?: number;
-  readonly binding: CodexBinding;
+  readonly binding: CodexExecutionAuthority;
   readonly signal?: AbortSignal;
   /** PRD #2603: "deny" makes the call's app-server refresh bridge fail instead of calling
    *  refreshCodex, for callers sharing the run's credential (Now, intent and plan summaries). */
   readonly refresh?: "deny";
+  /** The grade release was fenced immediately before this one tool-free call. */
+  readonly releasedEvalGrade?: true;
   /** Issue #3248 M3: called when the deny bridge refuses a refresh the app-server requested
    *  during this call (only with `refresh: "deny"`). The model pass reads it as a typed flag. */
   readonly onRefreshDenied?: () => void;
@@ -1467,28 +1599,34 @@ export type CodexAdviceHarnessFactory = (params: CodexAdviceHarnessBuildParams) 
  */
 export function makeProductionCodexAdviceHarnessFactory(
   client: WorkerClient,
-  log: Logger,
+  baseLog: Logger,
   homeRoot: string,
-  deps: { launchRoot?: LaunchAdviceRootSeam } = {},
+  deps: { launchRoot?: LaunchAdviceRootSeam; codexExtraCa?: import("./extra-ca.js").ValidatedExtraCa;
+    /** Test-only; forwarded to {@link makeProductionLaunchAdviceRoot}. main.ts never passes it. */
+    adviceRootTestSeams?: ProductionAdviceRootTestSeams } = {},
 ): CodexAdviceHarnessFactory {
   return async (params: CodexAdviceHarnessBuildParams): Promise<CodexAdviceHarness> => {
-    const { runId, binding, signal, refresh, onRefreshDenied } = params;
+    const { runId, binding, signal, refresh, releasedEvalGrade, onRefreshDenied } = params;
+    if (releasedEvalGrade && (refresh !== "deny" || binding.authMode === "provider")) {
+      throw new Error("invalid native eval grade advice authority");
+    }
+    const log = params.log ?? baseLog;
     const ownership = summaryOwnership.get(params);
     ownership?.guard();
     // Retain the owner's scope before credential release can yield. A delayed advice
     // launch must still observe root closure, rather than create a fresh unbound scope.
-    const scope = binding.authMode === "subscription"
-      ? acquireCodexOperationScope(client, runId, params.claimGeneration ?? 0, {}, undefined, undefined, log) : undefined;
+    const scope = binding.authMode === "subscription" && !releasedEvalGrade
+      ? acquireCodexOperationScope(client, runId, params.claimGeneration ?? 0, {}, undefined, undefined, log, codexOperationAuthorityIdentity(binding.capability)) : undefined;
     const close = (): void => { signal?.removeEventListener("abort", close); scope?.close(); };
     signal?.addEventListener("abort", close, { once: true });
     if (signal?.aborted) close();
     try {
-      const bridge = new CodexAdviceCredentialBridge(runId, client, binding);
-      const launchRoot = deps.launchRoot ?? makeProductionLaunchAdviceRoot(homeRoot, binding.authMode, log, ownership);
+      const bridge = new CodexAdviceCredentialBridge(runId, client, binding, releasedEvalGrade);
+      const launchRoot = deps.launchRoot ?? makeProductionLaunchAdviceRoot(homeRoot, binding.authMode, log, ownership, deps.adviceRootTestSeams);
       return await makeCodexAdviceHarness(bridge, CODEX_PRODUCTION_PROVIDER, launchRoot, log, signal, refresh, ownership,
-        binding.authMode === "subscription" ? client.codexAdmissionReporter?.(runId, params.claimGeneration) : undefined,
+        binding.authMode === "subscription" && !releasedEvalGrade ? client.codexAdmissionReporter?.(runId, params.claimGeneration) : undefined,
         scope ? () => ({ prepare: (signal, check) => scope.prepare("advice", signal, () => { ownership?.guard(); check(); }), close }) : undefined,
-        onRefreshDenied);
+        onRefreshDenied, binding.authMode === "provider" ? binding.providerBinding : undefined, deps.codexExtraCa);
     } catch (error) { close(); throw error; }
   };
 }
@@ -1524,6 +1662,8 @@ export interface CodexToolHandlerDeps {
   readonly log: Logger;
   /** The run's live-stream emit (the findings tool emits a `finding` card through it). */
   readonly emit: (msg: EmittedMessage) => void;
+  /** The run's text redactor (ctx.redactText); absent means identity. */
+  readonly redactText?: (s: string) => string;
   /** The run's GRANTED skills (ctx.skills). The Skill handler returns the sanitized
    *  body/description of the requested granted skill; the broker has ALREADY gated the
    *  call on `allowedSkills` before the handler is reached. */
@@ -1551,7 +1691,7 @@ export interface CodexToolHandlerDeps {
  *     mismatch a latent inconsistency — it is deliberately NOT registered.
  */
 export function buildCodexToolHandlers(deps: CodexToolHandlerDeps): ReadonlyMap<string, ToolHandler> {
-  const { client, runId, log, emit, skills } = deps;
+  const { client, runId, log, emit, skills, redactText } = deps;
   const map = new Map<string, ToolHandler>();
   if (deps.ciEvidence) map.set(CI_EVIDENCE_READ, async args => {
     const reply = await readCIEvidence(deps.ciEvidence!, args);
@@ -1566,14 +1706,14 @@ export function buildCodexToolHandlers(deps: CodexToolHandlerDeps): ReadonlyMap<
 
   // memory (one tool; ROOT-only — render never grants it to a subagent, and the broker's
   // allowedTools gate stops a subagent reaching this handler regardless).
-  const memHandlers: MemoryToolHandlers = makeMemoryToolHandlers({ client, runId, log, claimGeneration: deps.claimGeneration });
+  const memHandlers: MemoryToolHandlers = makeMemoryToolHandlers({ client, runId, log, claimGeneration: deps.claimGeneration, redactText });
   map.set(
     memoryToolNames()[0]!,
     (args) => memHandlers.saveMemory(args as Parameters<MemoryToolHandlers["saveMemory"]>[0]),
   );
 
   // findings (granted to the lead AND every subagent — stays in the subagent base).
-  const findingsHandlers: FindingsToolHandlers = makeFindingsToolHandlers({ client, runId, emit, log });
+  const findingsHandlers: FindingsToolHandlers = makeFindingsToolHandlers({ client, runId, emit, log, redactText });
   map.set(
     reportIncidentalIssueToolName(),
     (args) => findingsHandlers.reportIncidentalIssue(args as Parameters<FindingsToolHandlers["reportIncidentalIssue"]>[0]),
@@ -1582,7 +1722,7 @@ export function buildCodexToolHandlers(deps: CodexToolHandlerDeps): ReadonlyMap<
   // forge (8 tools; the 6 reads + 2 writes share the ONE per-run budget in makeForgeToolHandlers).
   // An explicit [suffix, handler] table so a rename cannot silently misalign the map; the
   // qualified keys equal forgeToolNames() by construction (same FORGE_SERVER_NAME + suffixes).
-  const forgeHandlers: ForgeToolHandlers = makeForgeToolHandlers({ client, runId, log });
+  const forgeHandlers: ForgeToolHandlers = makeForgeToolHandlers({ client, runId, log, redactText });
   const forgeEntries: ReadonlyArray<readonly [suffix: string, handler: ToolHandler]> = [
     ["get_issue", (a) => forgeHandlers.getIssue(a as Parameters<ForgeToolHandlers["getIssue"]>[0])],
     ["list_issues", (a) => forgeHandlers.listIssues(a as Parameters<ForgeToolHandlers["listIssues"]>[0])],
@@ -1921,7 +2061,7 @@ export interface CodexExecutorDeps {
    *  `persist` is used before every provider-root reap and at terminal to capture the
    *  live session subset; `remove` is NO LONGER called by the executor (the runner's
    *  runHome lifecycle owns store removal — preserve on park, remove on terminal). */
-  readonly sessionStore?: Pick<typeof CodexSessionStore, "adopt" | "inspect" | "remove" | "persist">;
+  readonly sessionStore?: Pick<typeof CodexSessionStore, "adopt" | "inspect" | "remove" | "persist"> & Partial<Pick<typeof CodexSessionStore, "inspectSession">>;
   /** The shared tool-provisioning step (PRD #18). Production uses the real
    *  {@link provisionRunTools}; a unit test injects a stub so no real devbox/nix install
    *  runs. The resolved `toolEnv` is folded into the credential-free command env
@@ -1974,6 +2114,9 @@ export interface CodexExecutorDeps {
    *  (production: UZI_CODEX_COMMAND_CACHE_RUN_BYTES). Absent or 0 disables measurement and
    *  rotation; no command is ever refused for cache size. */
   readonly commandCacheRunBytes?: number;
+  /** Provider first-response allowance per owned root (default 120 s). Internal test seam:
+   *  no env, claim or provider configuration reaches it. */
+  readonly providerFirstResponseMs?: number;
   /** Issue #3675: measure one run's cache (production: {@link measureCommandCache}). */
   readonly measureCommandCache?: (token: string, signal: AbortSignal) => Promise<CacheMeasureResult>;
   /** Issue #3675: the minimum spacing between two measurements of one cache (default 30 s). */
@@ -1981,15 +2124,16 @@ export interface CodexExecutorDeps {
 }
 
 export interface CodexExecutorOptions {
+  readonly codexExtraCa?: import("./extra-ca.js").ValidatedExtraCa;
   readonly capturedMemory?: CapturedMemoryContext;
   /** Advisory seams; the default runner uses the shared provisioning HOME and advice factory. */
   readonly summaryRunner?: Pick<SummaryRunner, "generateIntentSummary" | "generatePlanSummary">;
   /** Abort join bound, default 3000 ms; capture additionally caps it to its remaining deadline. */
   readonly summarySettleMs?: number;
   readonly codexAdviceHarnessFactory?: CodexAdviceHarnessFactory;
-  /** Original summary claim block, validated by SummaryRunner; undefined uses the standalone binding. */
+  /** Legacy construction input; credentials are always derived from the captured binding. */
   readonly summaryClaimCodex?: unknown;
-  readonly binding: CodexBinding;
+  readonly binding: CodexExecutionAuthority;
   readonly client: WorkerClient;
   readonly provider: CodexProviderConfig;
   /** Startup-resolved Docker capability shared with the worker. */
@@ -2036,6 +2180,34 @@ export interface CodexExecutorOptions {
 }
 
 // ─── The per-epoch provider bundle + shared executor-claim context (m4) ─────────
+/** Credential identity is fixed across provider-root recreations, never rebound in place. */
+export function createCodexEpochAuthority<T extends CodexExecutionAuthority>(input: T, metadata: { capabilityEpoch?: number; ordinal: number } = { ordinal: 0 }) {
+  const binding: CodexExecutionAuthority = input.authMode === "provider"
+    ? createCodexProviderExecutionAuthority(input.providerBinding) : Object.freeze({ ...input } as CodexBinding);
+  const providerClaim = binding.authMode === "provider" ? binding.providerBinding : undefined;
+  const claim: Readonly<ClaimCodexSecrets> | undefined = binding.authMode === "provider" ? undefined : Object.freeze({
+    auth_mode: binding.authMode, access_token: binding.accessToken, capability: binding.capability,
+    ...(binding.authMode === "subscription" ? {
+      generation: binding.generation, chatgpt_account_id: binding.chatgptAccountId,
+      chatgpt_plan_type: null,
+    } : {}),
+  } as ClaimCodexSecrets);
+  const committedGeneration: CodexCommittedGenerationCell = {
+    value: binding.authMode === "subscription" ? binding.generation : undefined,
+  };
+  let retired = false;
+  return Object.freeze({
+    binding: binding as T, claim, providerClaim, committedGeneration, capabilityEpoch: metadata.capabilityEpoch, ordinal: metadata.ordinal,
+    isCurrent: (): boolean => !retired,
+    assertCurrent: (): void => {
+      if (retired) throw new TrustedExecutionRefusal("codex credential authority retired");
+    },
+    retire: (): void => { retired = true; },
+  });
+}
+
+type CodexEpochAuthority = ReturnType<typeof createCodexEpochAuthority>;
+
 /**
  * PRD #1171 m4: state shared by every provider epoch inside ONE executor claim leg. Closed over
  * once in `run()` and passed to every {@link CodexExecutor.startProviderEpoch} so a recreated epoch reuses
@@ -2045,9 +2217,9 @@ export interface CodexExecutorOptions {
  * an owned HOME are minted anew per epoch.
  */
 interface EpochSharedContext {
+  readonly authority: CodexEpochAuthority;
   readonly repoInstructions?: string;
   readonly provider: CodexProviderConfig;
-  readonly binding: CodexBinding;
   readonly worktreePath: string;
   readonly storeDir: string;
   readonly homeRoot: string;
@@ -2065,7 +2237,6 @@ interface EpochSharedContext {
    *  redactor never sees these) AND of the claim secrets (`ctx.redactText`), so neither can leave
    *  an unredacted prefix straddling the bound's cut. */
   readonly scrubProjected: (s: string) => string;
-  readonly committedGeneration: CodexCommittedGenerationCell;
   /** Issue #1789: the run-scoped vault-lock latch the run-lane refresh bridge reports into. */
   readonly vaultLock: CodexVaultLockState;
   readonly launchEffectRoot: (spec: CodexEffectLaunchSpec, deadlineMs?: number) => Promise<CodexRootHandle>;
@@ -2084,6 +2255,7 @@ interface EpochSharedContext {
    *  emits a new init lineage, so its resumed-thread delta is summed rather than GREATEST-folded into
    *  this leg. */
   readonly accountant: CodexUsageAccountant;
+  readonly phaseTransition: CodexPhaseTransitionCell;
   /** Issue #1764: the run's lifecycle signal for epoch startup (the fresh credential release).
    *  It follows ctx.signal for a genuine cancel/shutdown only: a PauseNowSignal abort spends the
    *  shared signal permanently; after proven cleanup, a declined/refused pause can need a fresh epoch. */
@@ -2116,6 +2288,8 @@ interface ProviderEpoch {
   readonly buildPhaseBroker: (phase: "plan" | "implement", signal?: AbortSignal) => CodexCallbackBroker;
   /** Persist THIS epoch's credential-free session subset into the shared store (best-effort). */
   persistSession(): Promise<void>;
+  /** Strict copy errors propagate; an unlaunched epoch leaves the saved generation untouched. */
+  persistUsableSession(): Promise<void>;
   /** Full teardown of an ABANDONED epoch on recreation (quiesce + reap + disposeTools the
    *  registry, WITHOUT the token-eviction hook, then close the harness/fileop). */
   dispose(): Promise<void>;
@@ -2176,6 +2350,7 @@ function childInterruptDeadlineMs(boundaryDeadlineMs: number): number {
 }
 
 export class CodexExecutor implements Executor {
+  readonly resumesAtGate = true;
   private readonly lifetime = new ExecutorLifetime();
 
   /** The lifetime's incarnation; a source-use admission binds it (see Executor.executorIncarnation). */
@@ -2426,6 +2601,29 @@ export class CodexExecutor implements Executor {
   }
   private readonly epochSafeties = new Map<ExecutionRegistry, CodexExecutionSafetyImpl>();
   private readonly completedCaptures = new WeakMap<ExecutionRegistry, CompletedCredentialFreeCapture>();
+  private liveRolloutSave?: () => Promise<UsableSavedRollout>;
+
+  saveUsableRollout(): Promise<UsableSavedRollout> {
+    return this.liveRolloutSave?.() ?? Promise.resolve({ kind: "failed", reason: "inactive_leg" });
+  }
+
+  private switchAdmissionClosed = false;
+  private currentCodexAuthority?: CodexEpochAuthority;
+  private switchBuildAuthority?: CodexEpochAuthority;
+  private lastRootRequest?: RunTurnRequest;
+  private phaseTransition: CodexPhaseTransitionCell = {};
+  private liveEpochSuspension?: (bounds: import("../codex-switch-coordinator.js").SwitchBounds) => Promise<CodexSuspendedEpoch>;
+
+  suspendCodexEpoch(bounds: import("../codex-switch-coordinator.js").SwitchBounds): Promise<CodexSuspendedEpoch> {
+    bounds.guard();
+    if (!this.liveEpochSuspension) return Promise.reject(new TrustedExecutionRefusal("inactive Codex switch boundary"));
+    return this.liveEpochSuspension(bounds);
+  }
+
+  private assertSwitchAdmission(construction?: CodexEpochAuthority): void {
+    if (this.switchAdmissionClosed && (!construction || construction !== this.switchBuildAuthority)) throw new TrustedExecutionRefusal("Codex switch admission closed");
+  }
+
   private beforeCaptureDrain?: () => Promise<void>;
   private captureMayHaveDrained?: () => boolean;
   private epochAdmission?: () => void;
@@ -2558,12 +2756,12 @@ export class CodexExecutor implements Executor {
         try {
           if (!sibling) {
             const settled = await registry.settleForCapture(remaining(), undefined, true);
-            if (settled.kind === "incomplete") drainErrors.push(...settled.errors);
+            if (settled.kind === "incomplete") for (const err of settled.errors) drainErrors.push(err);
             drainErrors.push({ category: "protocol", message: "codex capture: half-built epoch lacks clean teardown" });
           } else if (sibling !== safety) {
             this.completedCaptures.delete(registry);
             const settled = await sibling.withCredentialFreeCapture(remaining(), async () => undefined, signal);
-            if (settled.kind === "incomplete") drainErrors.push(...settled.errors);
+            if (settled.kind === "incomplete") { for (const err of settled.errors) drainErrors.push(err); }
             else this.completedCaptures.set(registry, settled.proof);
           }
         } catch {
@@ -2816,7 +3014,7 @@ export class CodexExecutor implements Executor {
   private readonly provisionRoot: string;
   private readonly opts: CodexExecutorOptions;
   private readonly deps: CodexExecutorDeps;
-  private readonly sessionStore: Pick<typeof CodexSessionStore, "adopt" | "inspect" | "remove" | "persist">;
+  private readonly sessionStore: Pick<typeof CodexSessionStore, "adopt" | "inspect" | "remove" | "persist" | "inspectSession">;
   /** issue #1783 (R0): the supervisor pids of the provider roots this executor launched and has
    *  not yet cleanly reaped/disposed (see {@link recordedRootPids}). */
   private readonly providerRootPids = new Map<number, RecordedRoot>();
@@ -2843,14 +3041,49 @@ export class CodexExecutor implements Executor {
       inspect: (...args) => this.lifetime.admit(() => sessions.inspect(...args)),
       remove: (...args) => this.lifetime.admit(() => sessions.remove(...args)),
       persist: (...args) => this.lifetime.admit(() => sessions.persist(...args)),
+      inspectSession: (...args) => this.lifetime.admit(() => sessions.inspectSession?.(...args) ?? Promise.resolve("unknown" as const)),
     };
   }
 
-  /** Bind only the default intent/plan runner; other advice callers retain their policy. */
+  /** Runner Now calls share the same authority and cleanup ownership as internal summaries. */
+  bindCodexSummaryFactory(build: CodexAdviceHarnessFactory): CodexAdviceHarnessFactory {
+    return this.ownSummaryFactory(build);
+  }
+
+  /** Bind internal and external summaries; other advice callers retain their policy. */
   private ownSummaryFactory(build: CodexAdviceHarnessFactory): CodexAdviceHarnessFactory {
     const factory: CodexAdviceHarnessFactory = params => this.lifetime.admit(async () => {
       this.assertCaptureAdmission();
       const revision = this.captureRevision;
+      // Capture once at call admission: an A closure must never acquire B's authority.
+      // A public summary can precede run(); both entry points share the initial authority.
+      const authority = this.currentCodexAuthority ?? createCodexEpochAuthority(this.opts.binding);
+      this.currentCodexAuthority = authority;
+      const assertAuthority = () => {
+        if (!authority || this.currentCodexAuthority !== authority)
+          throw new TrustedExecutionRefusal("summary credential authority changed");
+        authority.assertCurrent();
+        if (authority.binding.authMode === "provider" || params.binding.authMode === "provider") {
+          if (authority.binding.authMode !== "provider" || params.binding.authMode !== "provider" ||
+              !Object.isFrozen(params.binding) || !Object.isFrozen(params.binding.providerBinding) ||
+              !Object.isFrozen(params.binding.providerBinding.model_map) ||
+              !Object.values(params.binding.providerBinding.model_map).every(Object.isFrozen) ||
+              JSON.stringify(createCodexProviderExecutionAuthority(params.binding.providerBinding).providerBinding) !==
+                JSON.stringify(authority.binding.providerBinding))
+            throw new TrustedExecutionRefusal("summary credential authority mismatch");
+        } else {
+          if (params.binding.capability !== authority.binding.capability ||
+              params.binding.authMode !== authority.binding.authMode ||
+              params.binding.accessToken !== authority.binding.accessToken ||
+                (params.binding.authMode === "subscription" && authority.binding.authMode === "subscription" &&
+                (params.binding.generation !== authority.binding.generation ||
+                 params.binding.chatgptAccountId !== authority.binding.chatgptAccountId ||
+                 params.binding.chatgptPlanType !== authority.binding.chatgptPlanType)))
+            throw new TrustedExecutionRefusal("summary credential authority mismatch");
+        }
+        this.assertSwitchAdmission();
+      };
+      assertAuthority();
       const deadlineAt = summaryCallDeadlines.get(params);
       if (deadlineAt === undefined) throw new TrustedExecutionRefusal("summary call deadline missing");
       const remaining = () => Math.max(0, Math.min(deadlineAt - Date.now(),
@@ -2869,6 +3102,7 @@ export class CodexExecutor implements Executor {
       const guard = () => {
         try {
           this.assertCaptureAdmission(revision);
+          assertAuthority();
           if (this.summaryLifecycleClosed) throw new TrustedExecutionRefusal("summary admission closed");
           params.signal?.throwIfAborted();
           if (remaining() <= 0) throw new TrustedExecutionRefusal("summary deadline expired");
@@ -2908,6 +3142,7 @@ export class CodexExecutor implements Executor {
             await finish();
             throw new TrustedExecutionRefusal("summary root admission rejected");
           }
+          guard();
           return ownedHandle;
         },
       };
@@ -2934,11 +3169,16 @@ export class CodexExecutor implements Executor {
       try {
         guard();
         const harness = await build(params);
+        guard();
         ownedSummaryHarnesses.set(harness, () => registry.markLaunchCleanupUnconfirmed());
         const run = harness.run.bind(harness);
         harness.run = (request, policy) => this.lifetime.admit(async () => {
-          try { return await run(request, policy); }
-          finally { await finish(); }
+          try {
+            guard();
+            const result = await run(request, policy);
+            guard();
+            return result;
+          } finally { await finish(); }
         });
         return harness;
       } catch (error) {
@@ -2989,20 +3229,34 @@ export class CodexExecutor implements Executor {
     this.assertCaptureAdmission();
     if (this.runActive) throw new TrustedExecutionRefusal("codex run already active");
     this.runActive = true;
-    const operation = this.opts.binding.authMode === "subscription" && !ctx.prepareCodexRootDispatch
-      ? acquireCodexOperationScope(this.opts.client, ctx.runId, ctx.claimGeneration ?? 0, {}, undefined, undefined, this.log) : undefined;
+    const authority = this.currentCodexAuthority ?? createCodexEpochAuthority(this.opts.binding);
+    this.currentCodexAuthority = authority;
+    this.lastRootRequest = undefined;
+    this.phaseTransition = {};
+    const operation = authority.binding.authMode === "subscription" && !ctx.prepareCodexRootDispatch
+      ? acquireCodexOperationScope(this.opts.client, ctx.runId, ctx.claimGeneration ?? 0, {}, undefined, undefined, this.log, codexOperationAuthorityIdentity(authority.binding.capability)) : undefined;
     operation?.own();
     if (operation) ctx = { ...ctx,
       codexRootAdmissionActive: () => operation.controller.active(),
       prepareCodexRootDispatch: (signal, check, kind = "root") => operation.prepare(kind,
         AbortSignal.any([signal, ...[ctx.terminalLifecycleSignal].filter((s): s is AbortSignal => !!s)]), check),
     };
-    try { return await this.runLeg(ctx); }
-    finally { operation?.close(); this.runActive = false; }
+    try { return await this.runLeg(ctx, authority); }
+    finally {
+      try { operation?.close(); }
+      finally {
+        this.lastRootRequest = undefined;
+        // Drop this executor\'s pointer without erasing a retired harness\'s cleanup facts.
+        this.phaseTransition = {};
+        this.runActive = false;
+      }
+    }
   }
 
-  private async runLeg(ctx: RunContext): Promise<ExecutorResult> {
+  private async runLeg(ctx: RunContext, authority: CodexEpochAuthority): Promise<ExecutorResult> {
+    let currentAuthority = authority;
     this.assertCaptureAdmission();
+    this.assertSwitchAdmission();
     this.executionStarted = true;
     const setupRevision = this.captureRevision;
     this.intentFlight = undefined;
@@ -3020,12 +3274,16 @@ export class CodexExecutor implements Executor {
     this.deferredFinal = undefined;
     // Everything that needs the worktree is built at the TOP of run() (the executor is
     // constructed before the claim's worktree exists).
-    const binding = this.opts.binding;
+    const { binding, committedGeneration } = authority;
     // The packaged-only loopback seam must override both halves of the app-server
     // provider selection. config.toml names the custom HTTP provider in launcher.ts,
     // while thread/start carries this object and would otherwise override it back to
     // the production `openai` provider, silently bypassing the in-container fake.
-    const provider = this.deps.appServerAuthOpenAIBaseUrlForTest === undefined
+    const provider = binding.authMode === "provider" ? {
+      name: "uzi-provider-" + createHash("sha256").update(JSON.stringify([binding.providerBinding.provider_id, binding.providerBinding.revision])).digest("hex"),
+      baseUrl: binding.providerBinding.base_url, envKey: this.opts.provider.envKey,
+      model: binding.providerBinding.model_map.default.model,
+    } : this.deps.appServerAuthOpenAIBaseUrlForTest === undefined
       ? this.opts.provider
       : {
           ...this.opts.provider,
@@ -3094,13 +3352,6 @@ export class CodexExecutor implements Executor {
       this.log.addSecret(token);
       releasedTokens.add(token);
     };
-    // (m1) The run's ONE shared committed observed-generation cell, SHARED across every epoch: the
-    // app-server refresh bridge (during a turn) and the boundary reconcile (at a sink) of EVERY
-    // epoch read/write it, so a generation advanced under epoch N carries into epoch N+1. Neither
-    // keeps a private copy. Subscription seeds it from the binding; api_key never refreshes.
-    const committedGeneration: CodexCommittedGenerationCell = {
-      value: binding.authMode === "subscription" ? binding.generation : undefined,
-    };
 
     // A SINGLE terminal try/finally spanning ALL provider epochs. `epoch` holds the CURRENT
     // provider epoch — undefined until the first startProviderEpoch succeeds, so a setup failure
@@ -3168,12 +3419,13 @@ export class CodexExecutor implements Executor {
     // onPauseNow is last-wins and fires on every `now`/`wall` pause). Each turn installs its own trip.
     const pauseNow = new CodexPauseNowState(ctx.signal);
     ctx.onPauseNow?.(() => pauseNow.interrupt());
+    ctx.onCredentialSwitch?.(() => pauseNow.interruptSwitch());
     // Issue #1764: the lifecycle signal for epoch startup. It forwards only a genuine (non-pause)
     // abort of ctx.signal; deferred safety retains the listener until terminal disposal,
     // otherwise the finally below removes it.
     const lifecycleAbort = new AbortController();
     const forwardLifecycleAbort = (): void => {
-      if (!(ctx.signal?.reason instanceof PauseNowSignal)) lifecycleAbort.abort(ctx.signal?.reason);
+      if (!(ctx.signal?.reason instanceof PauseNowSignal) && !(ctx.signal?.reason instanceof CredentialSwitchSignal)) lifecycleAbort.abort(ctx.signal?.reason);
     };
     if (ctx.signal?.aborted) forwardLifecycleAbort();
     else ctx.signal?.addEventListener("abort", forwardLifecycleAbort, { once: true });
@@ -3185,27 +3437,24 @@ export class CodexExecutor implements Executor {
       for (const flight of this.planFlights) { flight.closed = true; flight.ctrl.abort(lifecycleSignal.reason); }
     };
     lifecycleSignal.addEventListener("abort", intentAbort, { once: true });
-    const summaryResultAllowed = (): boolean => !lifecycleSignal.aborted
+    const summaryResultAllowed = (): boolean => currentAuthority.isCurrent() && !lifecycleSignal.aborted
       && !ctx.cancelRequested?.() && !ctx.claimFenced?.();
     const summaryAllowed = (): boolean => this.lifetime.isOpen() && !this.captureOwners && !summaryState.closed && !this.summaryLifecycleClosed
-      && summaryResultAllowed();
-    const summaryBinding = {
-      auth_mode: binding.authMode, access_token: binding.accessToken, capability: binding.capability,
-      ...(binding.authMode === "subscription" ? {
-        generation: binding.generation, chatgpt_account_id: binding.chatgptAccountId,
-        chatgpt_plan_type: null,
-      } : {}),
-    };
+      && !this.switchAdmissionClosed && summaryResultAllowed();
     const summariesOn = isRunSummaryKind(ctx.kind);
     const prdInputP = summariesOn
       ? resolvePrdInput(ctx.issueDescription, ctx.worktreePath, ctx.issueIid, this.log) : undefined;
-    const summaryInputs = async () => ({
-      claim: { run_id: ctx.runId, claim_generation: ctx.claimGeneration, secrets: {
-        codex: this.opts.summaryClaimCodex !== undefined ? this.opts.summaryClaimCodex : summaryBinding,
-      } },
-      token: "", model: ctx.summaryModel ?? "", issueTitle: ctx.issueTitle,
-      issueBody: ctx.issueDescription, prdText: (await prdInputP)?.prdText,
-    });
+    const summaryInputs = async () => {
+      const admitted = currentAuthority;
+      admitted.assertCurrent();
+      const prdText = (await prdInputP)?.prdText;
+      admitted.assertCurrent();
+      return {
+        claim: { run_id: ctx.runId, claim_generation: ctx.claimGeneration, secrets: admitted.binding.authMode === "provider" ? { provider: admitted.providerClaim } : { codex: admitted.claim } },
+        token: "", model: ctx.summaryModel ?? "", issueTitle: ctx.issueTitle,
+        issueBody: ctx.issueDescription, prdText,
+      };
+    };
     // Invalidate the current plan-summary flight and latched result. Does not reopen
     // summaryLifecycleClosed; returns the new generation.
     const supersedePlanSummary = (): number => {
@@ -3218,16 +3467,20 @@ export class CodexExecutor implements Executor {
       const generation = supersedePlanSummary();
       // A later accepted candidate may start fresh after a refused capture/switch.
       this.summaryLifecycleClosed = false;
+      // The callback belongs to the credential authority current when it was created: after a switch
+      // replaces it, this retired callback must not start work (summaryInputs reads the live authority).
+      const admittedAuthority = currentAuthority;
+      const authorityCurrent = (): boolean => currentAuthority === admittedAuthority;
       let flight: CodexExecutor["planFlight"];
       return planMd => {
         if (flight) return flight.done;
-        if (!summariesOn || !summaryAllowed() || generation !== planGeneration) return Promise.resolve();
+        if (!summariesOn || !authorityCurrent() || !summaryAllowed() || generation !== planGeneration) return Promise.resolve();
         flight = { ctrl: new AbortController(), done: Promise.resolve(), delivered: false,
           abandoned: false, closed: false, generation };
         const owned = flight;
         this.planFlight = owned;
         this.planFlights.add(owned);
-        const allowed = (): boolean => summaryAllowed() && generation === planGeneration
+        const allowed = (): boolean => authorityCurrent() && summaryAllowed() && generation === planGeneration
           && this.planFlight === owned && !owned.closed && !owned.abandoned && !owned.ctrl.signal.aborted;
         owned.done = (async () => {
           try {
@@ -3253,10 +3506,13 @@ export class CodexExecutor implements Executor {
               return;
             }
             if (!allowed()) return;
+            // PRD #4416 M2: the generated summary and the plan text leave the worker redacted, like every
+            // other agent-derived payload; the redacted value is also what the terminal report carries.
+            const safe = redactPlanSummary(result, ctx.redactText);
             await this.opts.client.postPlanSummary(ctx.runId, {
-              ...result, plan_md: planMd.replaceAll("\u0000", ""),
+              ...safe, plan_md: (ctx.redactText?.(planMd) ?? planMd).replaceAll("\u0000", ""),
             });
-            if (allowed()) latestPlanSummary = result;
+            if (allowed()) latestPlanSummary = safe;
           } catch (error) {
             this.log.warn("plan summary hook failed", { run_id: ctx.runId, error: errMessage(error) });
           } finally { this.planFlights.delete(owned); }
@@ -3271,7 +3527,8 @@ export class CodexExecutor implements Executor {
     const installState = createRunLaneInstallerReconcile(
       lifecycleSignal,
       {
-        runId: ctx.runId, client: this.opts.client, binding: this.opts.binding, registerToken,
+        runId: ctx.runId, client: this.opts.client, binding, registerToken,
+        assertCurrent: authority.assertCurrent,
         committed: committedGeneration, isVaultLocked: () => pauseNow.vaultLock.latched,
       },
       this.deps.timeoutNow,
@@ -3617,6 +3874,12 @@ export class CodexExecutor implements Executor {
       // run's canonical checkout, via worker-set command-line-scope config (see
       // withCommandGitTrust). Composed HERE, never in commandEffectSpec: the post-run
       // boundary sink shares that function and must keep its own gitEnv() untouched.
+      // PRD #4416 M2: the set of variables the builder injects, computed once per executor run after provisioning:
+      // each prompt site reads ctx.injectedRunEnv, and the builder folds exactly this set (RunEnvInjection.set).
+      const runEnvSet = ctx.runEnv && ctx.runEnv.length > 0
+        ? commandRunEnvInjected(ctx.runEnv, this.deps.commandTmpdir ?? "/tmp", provisioned.toolEnv)
+        : undefined;
+      if (runEnvSet) ctx.injectedRunEnv = runEnvSet.injected;
       const commandEnv: NodeJS.ProcessEnv = withCommandGitTrust(
         buildCommandEnv(
           this.deps.commandTmpdir ?? "/tmp",
@@ -3625,6 +3888,9 @@ export class CodexExecutor implements Executor {
           // Issue #3907: every model command runs under `commandSandbox` (makeDefaultSpawnCommand);
           // only the fileop root is forced to "required" for cross_check, and it runs no browser.
           commandSandbox === "off",
+          ctx.runEnv && runEnvSet
+            ? { vars: ctx.runEnv, set: runEnvSet, onDrop: (name, rule) => ctx.emit({ kind: "status", agent: "worker", payload: { text: runEnvDropText(name, rule) } }) }
+            : undefined,
         ),
         await canonicalCheckoutPath(worktreePath),
       );
@@ -3675,6 +3941,7 @@ export class CodexExecutor implements Executor {
         claimGeneration: ctx.claimGeneration,
         log: this.log,
         emit: (msg) => ctx.emit(msg),
+        redactText: ctx.redactText,
         skills: ctx.skills ?? [],
         ciEvidence: ctx.ciEvidence,
         codeCrossCheck: codeCrossCheckAccess(ctx),
@@ -3693,11 +3960,19 @@ export class CodexExecutor implements Executor {
         ((): Promise<RegisteredRoot> =>
           Promise.reject(new Error("codex boundary-action spawn seam is not wired (the runner drives spawnBoundaryProcess)")));
       const boundaryProcessSpawner = makeBoundaryProcessSpawner(launchEffectRoot, commandSandbox, this.log, runCache);
-      const reconcile: ReconcileBeforeBoundary = async (request, signal) => {
-        this.lifetime.assertOpen();
-        const deadlineAt = Date.now() + Math.max(0, request.deadlineMs);
-        await this.settleOwnedSummariesBeforeCredentials(request.deadlineMs);
-        return installState.reconcile({ ...request, deadlineMs: Math.max(0, deadlineAt - Date.now()) }, signal);
+      const reconcileFor = (owned: CodexEpochAuthority): ReconcileBeforeBoundary => {
+        const credentials = installState.forCredentials({
+          runId: ctx.runId, client: this.opts.client, binding: owned.binding, registerToken,
+          committed: owned.committedGeneration, assertCurrent: owned.assertCurrent,
+          isVaultLocked: () => pauseNow.vaultLock.latched,
+        });
+        return async (request, signal) => {
+          owned.assertCurrent(); this.lifetime.assertOpen();
+          const deadlineAt = Date.now() + Math.max(0, request.deadlineMs);
+          await this.settleOwnedSummariesBeforeCredentials(request.deadlineMs);
+          owned.assertCurrent();
+          return credentials({ ...request, deadlineMs: Math.max(0, deadlineAt - Date.now()) }, signal);
+        };
       };
       // (C, F1) Terminal eviction of tokens released by the POST-RUN sink reconciles. The runner
       // calls safety.dispose after the last durability sink — by which point run()'s finally has
@@ -3720,10 +3995,14 @@ export class CodexExecutor implements Executor {
         if (!await installState.settle(deadlineAt)) {
           throw new TrustedExecutionRefusal("installer cleanup proof unavailable");
         }
-        // A healthy final epoch cannot certify a prior epoch whose cleanup was
-        // unproven. Clean intentional-capture epochs leave this set at teardown.
+        // Only the exact deferred final pair whose non-registry cleanup succeeded may
+        // remain here. Facade identity alone cannot excuse a failed helper cleanup on a
+        // predecessor that still owns this.safety. The safety wrapper separately verifies
+        // the registry disposal witness after this hook returns.
         for (const registry of this.unverifiedEpochRegistries) {
-          if (this.epochSafeties.get(registry) !== this.safety) {
+          const final = this.deferredFinal;
+          if (final?.registry !== registry || final.safety !== this.safety ||
+              this.epochSafeties.get(registry) !== final.safety) {
             throw new TrustedExecutionRefusal("prior Codex epoch cleanup unproven");
           }
         }
@@ -3733,10 +4012,10 @@ export class CodexExecutor implements Executor {
       // ONCE; startProviderEpoch mints only the per-epoch registry/safety/harness/effect roots +
       // its own fresh credential + owned HOME on top of it.
       const claimRedact = ctx.redactText ?? ((s: string): string => s);
-      const shared: EpochSharedContext = {
+      let shared: EpochSharedContext = {
         repoInstructions,
         provider,
-        binding,
+        authority,
         vaultLock: pauseNow.vaultLock,
         settleDepsInstall: settleInstall,
         worktreePath,
@@ -3767,16 +4046,16 @@ export class CodexExecutor implements Executor {
         // Issue #1583: BOTH secret sets are scrubbed before a projection is bounded — the claim
         // secrets (ctx.redactText, the batcher's set) and the runtime-released Codex tokens.
         scrubProjected: (s: string): string => claimRedact(makeTextRedactor([...releasedTokens])(s)),
-        committedGeneration,
         launchEffectRoot,
         spawnBoundaryRoot,
         boundaryProcessSpawner,
-        reconcile,
+        reconcile: reconcileFor(authority),
         onTerminalDispose,
         commandCache: runCache,
         // One accountant for this executor claim leg. Internal provider epochs share its cumulative;
         // a later worker claim gets a new accountant and a new explicit init lineage.
         accountant: new CodexUsageAccountant(),
+        phaseTransition: this.phaseTransition,
         lifecycleSignal,
         selection: { current: undefined },
       };
@@ -3789,6 +4068,69 @@ export class CodexExecutor implements Executor {
       // cross-worker resume) or starts a fresh session. `lastSessionId` tracks the most recent
       // turn's session id so a recreated epoch resumes the RIGHT thread.
       let lastSessionId = ctx.sessionId ?? undefined;
+      let resolvedImplementationSelection: ReturnType<typeof resolveAgentSelection> | undefined;
+      // Rebuild from current claim/selection/lifecycle, never a stale planning dispatch.
+      const currentImplementationRequest = (): RunTurnRequest | undefined => {
+        const intent = shared.phaseTransition.current;
+        const implementation = !!intent || resolvedImplementationSelection !== undefined ||
+          ctx.planApproved === true || this.lastRootRequest?.phase === "implement";
+        const sessionId = intent?.pending ? intent.threadId : epoch?.harness.rootThreadId ?? lastSessionId;
+        if (!implementation || !sessionId) return undefined;
+        return this.buildRunRequest(ctx, "implement", "", sessionId, lifecycleSignal,
+          shared.selection.current, shared.repoInstructions);
+      };
+      const preparePendingImplementation = async (): Promise<void> => {
+        const request = currentImplementationRequest();
+        if (request) {
+          try {
+            lastSessionId = await epoch!.harness.prepareRootAndThread(request, { verifyPhaseModel: true });
+          } catch (error) {
+            if (error instanceof CodexResumeError) throw new PhaseSwitchUnverifiedError("malformed", {}, {});
+            throw error;
+          }
+        }
+      };
+      const saveRollout = (): Promise<UsableSavedRollout> => {
+        const admitted = currentAuthority;
+        const captured = epoch;
+        const sessionId = captured?.harness.rootThreadId ?? lastSessionId;
+        const revision = this.captureRevision;
+        const guard = (): void => {
+          admitted.assertCurrent();
+          this.assertCaptureAdmission(revision);
+          if (this.liveRolloutSave !== saveRollout || epoch !== captured
+            || (captured?.harness.rootThreadId ?? lastSessionId) !== sessionId || lifecycleSignal.aborted
+            || ctx.claimFenced?.() || ctx.cancelRequested?.()) throw new Error("retired rollout save");
+        };
+        return this.withCaptureOwnership(async (): Promise<UsableSavedRollout> => {
+          try {
+            guard();
+            if (!captured || !sessionId) return { kind: "failed", reason: "missing_session" };
+            // Read the sink's current copy only after acquiring ownership. The ordinary
+            // sink can start independently of captureTail, including during our own copy.
+            if (!beforeReapPersist && !reapedSinceLastPersist) await captured.persistUsableSession();
+            guard();
+            const pending = beforeReapPersist;
+            const saved = reapedSinceLastPersist;
+            if (pending) await pending;
+            const guardCopy = (): void => {
+              guard();
+              // One join is bounded; a changed copy/flag fails closed rather than retrying
+              // indefinitely or inspecting a generation whose copy is still outstanding.
+              if (beforeReapPersist !== pending || reapedSinceLastPersist !== saved
+                || (saved && !pending)) throw new Error("rollout copy changed");
+            };
+            guardCopy();
+            const presence = await this.sessionStore.inspectSession(storeDir, sessionId);
+            guardCopy();
+            return presence === "present" ? { kind: "usable", sessionId }
+              : { kind: "failed", reason: "session_unavailable" };
+          } catch {
+            return { kind: "failed", reason: "save_unproven" };
+          }
+        });
+      };
+      this.liveRolloutSave = saveRollout;
       const wallMs = this.deps.wallMs ?? (ctx.config?.run_timeout_seconds ? ctx.config.run_timeout_seconds * 1000 : DEFAULT_WALL_MS);
       const wall: RunWall = { remainingMs: wallMs, maxServedMs: wallMs, claimMs: wallMs };
       let silentRevision: { cause: TransientRecoveryError; needsRebuild: boolean; checkedAt: number; ownerWaiting?: boolean } | undefined;
@@ -3811,6 +4153,8 @@ export class CodexExecutor implements Executor {
       let completionAttempted = false;
       const completion = { history: new CompletionHistory(), attempted: () => completionAttempted };
       this.epochAdmission = () => {
+        currentAuthority.assertCurrent();
+        this.assertSwitchAdmission(currentAuthority);
         this.assertCaptureAdmission();
         // Capture continuation adds this fence. Ordinary epoch startup retains its
         // established approval/installer interruption routing.
@@ -3841,6 +4185,266 @@ export class CodexExecutor implements Executor {
         this.safety = epoch.safety;
         return epoch;
       });
+
+      const suspendEpoch = async (bounds: import("../codex-switch-coordinator.js").SwitchBounds): Promise<CodexSuspendedEpoch> => {
+        bounds.guard();
+        const ownedAuthority = currentAuthority;
+        if (ownedAuthority.binding.authMode === "provider") throw new TrustedExecutionRefusal("provider_lane_unsupported");
+        const capturedReconcile = shared.reconcile;
+        ownedAuthority.assertCurrent();
+        this.assertCaptureAdmission();
+        if (this.switchAdmissionClosed || pauseNow.activeTurnTrip || !epoch)
+          throw new TrustedExecutionRefusal("Codex switch requires a settled live boundary");
+        const captured = epoch;
+        const revision = this.captureRevision;
+        let retired = false;
+        let reopened = false;
+        let saved: string | undefined;
+        let reaped = false;
+        let replacement: CodexEpochAuthority | undefined;
+        let prepared = false;
+        let preparationStarted = false;
+        let replacementRefresh: import("./appserver-auth.js").CodexAuthSuspensionLease | undefined;
+        let freshStarted = false;
+        let resumeRefused = false;
+        const current = (): void => {
+          bounds.guard();
+          ownedAuthority.assertCurrent();
+          this.assertCaptureAdmission(revision);
+          if (this.liveEpochSuspension !== suspendEpoch || epoch !== captured ||
+              lifecycleSignal.aborted || ctx.claimFenced?.() || ctx.cancelRequested?.() ||
+              retired || reopened)
+            throw new TrustedExecutionRefusal("retired Codex switch boundary");
+        };
+        current();
+        const summaryWasClosed = this.summaryLifecycleClosed;
+        // This gate is independent of captureRevision and leaves A's root and scope intact.
+        this.switchAdmissionClosed = true;
+        // Ordinary checkpoint reap has already saved A and closed its transport. Only
+        // that closed epoch with every root reaped may bypass live auth health checks.
+        const alreadyReaped = reapedSinceLastPersist;
+        const assertReaped = (): void => {
+          if (!reapedSinceLastPersist || !["closed", "disposed"].includes(captured.registry.state()) ||
+              captured.registry.isPoisoned() || !captured.registry.allRegisteredRootsReaped() ||
+              captured.registry.pendingLaunchCount() !== 0 || captured.registry.inFlightCallbackCount() !== 0)
+            throw new TrustedExecutionRefusal("Codex reaped boundary cleanup unproven");
+        };
+        let refresh: import("./appserver-auth.js").CodexAuthSuspensionLease | undefined;
+        const assertAuthHealthy = (): void => {
+          try {
+            if (alreadyReaped) assertReaped();
+            else refresh!.assertHealthy();
+          } catch {
+            throw new TrustedExecutionRefusal("Codex live authentication is unavailable");
+          }
+        };
+        try {
+          if (alreadyReaped) assertReaped();
+          else refresh = captured.harness.suspendRefreshAdmission();
+        } catch {
+          throw new TrustedExecutionRefusal("Codex authentication suspension refused");
+        }
+        const intentFlights = [...this.retiredIntentFlights, ...(this.intentFlight ? [this.intentFlight] : [])];
+        const planFlights = [...this.planFlights];
+        this.summaryLifecycleClosed = true;
+        for (const flight of intentFlights) flight.ctrl.abort();
+        for (const flight of planFlights) { flight.closed = true; flight.ctrl.abort(); }
+        // Each admitted producer retains ownership until it settles. An error does
+        // not detach siblings; bounds are rechecked after their complete join.
+        const drained = await Promise.allSettled([
+          alreadyReaped ? captured.harness.settleReapedAuth() : refresh?.drain(), settleInstall(),
+          ...[...intentFlights, ...planFlights].map(flight => flight.done),
+        ]);
+        current();
+        assertAuthHealthy();
+        const failure = drained.find(result => result.status === "rejected");
+        if (failure?.status === "rejected") throw failure.reason;
+        if ([...this.unverifiedEpochRegistries].some(registry => this.ownedSummaryRegistries.has(registry)))
+          throw new TrustedExecutionRefusal("summary cleanup unproven");
+        return Object.freeze<CodexSuspendedEpoch>({
+          reconcileA: async (nextBounds: import("../codex-switch-coordinator.js").SwitchBounds, remainingMs: number): Promise<ReconcileOutcome> => {
+            nextBounds.guard(); current();
+            if (!Number.isFinite(remainingMs) || remainingMs <= 0)
+              throw new TrustedExecutionRefusal("Codex reconcile requires positive remaining duration");
+            // Summary producers have joined above. Use the existing installer's
+            // immutable A credential closure; SwitchBounds.deadline is not epoch time.
+            const result = await capturedReconcile(
+              { boundary: "checkpoint", deadlineMs: remainingMs }, nextBounds.signal);
+            nextBounds.guard(); current();
+            assertAuthHealthy();
+            return result;
+          },
+          persistRollout: async (nextBounds: import("../codex-switch-coordinator.js").SwitchBounds): Promise<UsableSavedRollout> => {
+            nextBounds.guard(); current();
+            const result = await saveRollout();
+            nextBounds.guard(); current();
+            if (result.kind === "usable") saved = result.sessionId;
+            return result;
+          },
+          reopenA: async (nextBounds: import("../codex-switch-coordinator.js").SwitchBounds): Promise<void> => {
+            nextBounds.guard(); current();
+            refresh?.resume();
+            nextBounds.guard(); current();
+            assertAuthHealthy();
+            reopened = true;
+            this.summaryLifecycleClosed = summaryWasClosed;
+            this.switchAdmissionClosed = false;
+          },
+          teardown: async (nextBounds: import("../codex-switch-coordinator.js").SwitchBounds): Promise<boolean> => {
+            nextBounds.guard(); current();
+            if (!saved || (captured.harness.rootThreadId ?? lastSessionId) !== saved)
+              throw new TrustedExecutionRefusal("Codex teardown requires exact saved rollout");
+            retired = true;
+            ownedAuthority.retire();
+            // Preserve the strict copy through ordinary finally/reap handling.
+            reapedSinceLastPersist = true;
+            beforeReapPersist = Promise.resolve();
+            await captured.dispose();
+            nextBounds.guard(); bounds.guard();
+            this.lifetime.assertOpen();
+            if (lifecycleSignal.aborted || ctx.claimFenced?.() || ctx.cancelRequested?.() ||
+                epoch !== captured || this.captureRevision !== revision)
+              throw new TrustedExecutionRefusal("Codex teardown ownership changed");
+            reaped = !this.unverifiedEpochRegistries.has(captured.registry) &&
+              this.unverifiedEpochRegistries.size === 0;
+            return reaped;
+          },
+          publishB: async (bundle, nextBounds): Promise<void> => {
+            nextBounds.guard(); bounds.guard(); this.lifetime.assertOpen();
+            if (!retired || !reaped || replacement || reopened || epoch !== captured ||
+                this.liveEpochSuspension !== suspendEpoch || lifecycleSignal.aborted ||
+                ctx.claimFenced?.() || ctx.cancelRequested?.() || this.captureRevision !== revision)
+              throw new TrustedExecutionRefusal("Codex replacement publication refused");
+            if (!Number.isSafeInteger(bundle.capabilityEpoch) || bundle.capabilityEpoch <= 0 ||
+                bundle.ordinal !== ownedAuthority.ordinal + 1)
+              throw new TrustedExecutionRefusal("Codex replacement metadata invalid");
+            const next = createCodexEpochAuthority(bundle.binding, bundle);
+            registerToken(next.binding.accessToken); registerToken(next.binding.capability);
+            const nextShared = Object.freeze({ ...shared, authority: next, reconcile: reconcileFor(next) });
+            // Consumers remain gated throughout this synchronous, complete authority publication.
+            currentAuthority = next; shared = nextShared; this.currentCodexAuthority = next;
+            replacement = next;
+          },
+          restartAndResume: async (sessionId, nextBounds) => {
+            nextBounds.guard(); bounds.guard();
+            const next = replacement;
+            if (!next || !retired || !reaped || preparationStarted || sessionId !== saved)
+              throw new TrustedExecutionRefusal("Codex replacement preparation refused");
+            preparationStarted = true;
+            next.assertCurrent();
+            const intent = shared.phaseTransition.current;
+            if (intent?.pending && sessionId !== intent.threadId)
+              throw new PhaseSwitchUnverifiedError("malformed", {}, {});
+            const base = currentImplementationRequest() ?? this.lastRootRequest ?? this.buildRunRequest(ctx,
+              ctx.planApproved ? "implement" : "plan", "", sessionId, nextBounds.signal,
+              shared.selection.current, shared.repoInstructions);
+            this.switchBuildAuthority = next;
+            try {
+              const fresh = await this.startProviderEpoch(ctx, shared, sessionId, epochNamespace, ++epochIndex,
+                { persistAfterLaunchOnly: true });
+              // Transfer cleanup ownership before any post-construction guard can throw.
+              epoch = fresh; this.safety = fresh.safety;
+              // Login initializes B, but ordinary refresh stays gated until the
+              // complete authority bundle opens. Teardown refuses queued refreshes
+              // if preparation or publication fails before finishB.
+              replacementRefresh = fresh.harness.suspendRefreshAdmission();
+              nextBounds.guard(); bounds.guard(); next.assertCurrent();
+              const request = { ...base, signal: nextBounds.signal, resumeSessionId: sessionId,
+                rootDispatch: undefined, onRuntimeConfig: undefined };
+              try {
+                lastSessionId = await fresh.harness.prepareRootAndThread(request);
+                nextBounds.guard(); bounds.guard(); next.assertCurrent(); prepared = true;
+                reapedSinceLastPersist = false; beforeReapPersist = undefined;
+                return { kind: "resumed" } as const;
+              } catch (error) {
+                nextBounds.guard(); bounds.guard(); next.assertCurrent();
+                if (error instanceof CodexResumeError) { resumeRefused = true; return { kind: "confirmed_resume_refusal" } as const; }
+                throw error;
+              }
+            } finally { this.switchBuildAuthority = undefined; }
+          },
+          startFreshLineage: async (nextBounds): Promise<void> => {
+            nextBounds.guard(); bounds.guard();
+            if (shared.phaseTransition.current?.pending)
+              throw new PhaseSwitchUnverifiedError("malformed", {}, {});
+            const next = replacement;
+            if (!next || !resumeRefused || freshStarted || prepared || !epoch || epoch === captured)
+              throw new TrustedExecutionRefusal("Codex fresh lineage preparation refused");
+            freshStarted = true;
+            if (ctx.preserveConversation) throw new PolicyContinuationRejected("provider_resume_rejected");
+            next.assertCurrent();
+            const base = currentImplementationRequest() ?? this.lastRootRequest ?? this.buildRunRequest(ctx, ctx.planApproved ? "implement" : "plan",
+              "", undefined, nextBounds.signal, shared.selection.current, shared.repoInstructions);
+            this.switchBuildAuthority = next;
+            try {
+              lastSessionId = await epoch.harness.prepareRootAndThread({ ...base, signal: nextBounds.signal,
+                resumeSessionId: undefined, rootDispatch: undefined, onRuntimeConfig: undefined }, { allowFresh: true });
+              nextBounds.guard(); bounds.guard(); next.assertCurrent();
+              ctx.emit({ kind: "status", agent: "worker", payload: {
+                event: "resume_lineage_break", text: "the earlier Codex session was rejected by the provider — continuing WITHOUT its earlier context, so some work may be repeated",
+              } });
+              prepared = true; reapedSinceLastPersist = false; beforeReapPersist = undefined;
+            } finally { this.switchBuildAuthority = undefined; }
+          },
+          finishB: async (nextBounds): Promise<void> => {
+            nextBounds.guard(); bounds.guard();
+            if (!replacement || !prepared || currentAuthority !== replacement || !epoch || epoch === captured || reopened)
+              throw new TrustedExecutionRefusal("Codex replacement admission refused");
+            replacement.assertCurrent(); this.lifetime.assertOpen();
+            if (lifecycleSignal.aborted || ctx.claimFenced?.() || ctx.cancelRequested?.())
+              throw new TrustedExecutionRefusal("Codex replacement ownership lost");
+            this.summaryLifecycleClosed = summaryWasClosed;
+            reopened = true; this.switchAdmissionClosed = false;
+            replacementRefresh?.resume();
+          },
+        });
+      };
+      this.liveEpochSuspension = suspendEpoch;
+      pauseNow.continueSwitch = async site => {
+        const token = pauseNow.switchToken ?? this.captureSwitch(ctx, pauseNow);
+        const guard = (): void => {
+          if (ctx.cancelRequested?.() || lifecycleSignal.aborted || ctx.claimFenced?.() ||
+              (ctx.signal?.aborted && reasonForSignal(ctx.signal) === REASON_CANCEL))
+            throw new Error(REASON_CANCEL);
+        };
+        guard();
+        if (!ctx.attemptCodexCredentialSwitch) throw token.error;
+        const outcome = await ctx.attemptCodexCredentialSwitch({ site, laneSettled: true });
+        guard();
+        if (outcome !== "continued_A" && outcome !== "resumed_B" && outcome !== "fresh_B") throw token.error;
+        // The coordinator owns credential outcome/ledger commit. Verify only AFTER it returns,
+        // so a model hold cannot turn a committed B into a generic coordinator failure.
+        const implementationRequest = currentImplementationRequest();
+        // A continued initial fresh root has no resume observation yet. Prepared B roots,
+        // including a legitimate fresh lineage, must verify the actual implementation pair.
+        if (implementationRequest) {
+          if (epoch!.harness.rootThreadId) epoch!.harness.verifyPreparedPhaseModel(implementationRequest);
+          else lastSessionId = await epoch!.harness.prepareRootAndThread(implementationRequest, { verifyPhaseModel: true });
+        }
+        pauseNow.handledSwitchSeq = Math.max(pauseNow.handledSwitchSeq, token.seq);
+        if (token.signal) pauseNow.handledSwitchSignals.add(token.signal);
+        if (pauseNow.switchToken === token) pauseNow.switchToken = undefined;
+        return epoch!;
+      };
+      // Each successful continuation retries only this held callback. Cancellation or any
+      // noncontinuation stops the loop; newer switch generations remain pending.
+      const retryHeldSwitch = async <T>(site: import("../executor.js").InPlaceSwitchSite, callback: () => Promise<T>): Promise<T> => {
+        for (;;) {
+          try {
+            const pending = this.pendingInterruption(ctx, pauseNow, wall);
+            if (pending === REASON_CANCEL) throw new Error(REASON_CANCEL);
+            if (pending === REASON_SWITCH) throw new CredentialSwitchSignal();
+            const result = await callback();
+            if (ctx.cancelRequested?.() || ctx.claimFenced?.() || lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
+            return result;
+          }
+          catch (error) {
+            if (!(error instanceof CredentialSwitchSignal)) throw error;
+            this.captureSwitch(ctx, pauseNow, error);
+            await pauseNow.continueSwitch!(site);
+          }
+        }
+      };
 
       // Issue #1782: a refused in-turn wall park may already have reaped the provider root (the
       // runner's capture runs the Codex boundary before the owner's extension is known), which
@@ -3873,6 +4477,7 @@ export class CodexExecutor implements Executor {
         this.safety = epoch.safety;
         reapedSinceLastPersist = false;
         beforeReapPersist = undefined;
+        if (shared.phaseTransition.current?.pending) await preparePendingImplementation();
         return epoch;
       });
 
@@ -3914,7 +4519,8 @@ export class CodexExecutor implements Executor {
             });
             if ((summary || skip.reason) && !flight.abandoned && !flight.ctrl.signal.aborted && summaryAllowed() && this.intentFlight === flight) {
               // Issue #3248 M3: a skipped summary posts nothing and leaves one visible note instead.
-              if (summary) await this.opts.client.postIntentSummary(ctx.runId, summary);
+              // PRD #4416 M2: redacted like the plan summary, since the intent text derives from the issue and PRD.
+              if (summary) await this.opts.client.postIntentSummary(ctx.runId, ctx.redactText?.(summary) ?? summary);
               else if (skip.reason) ctx.emit({ kind: "status", agent: "worker", payload: summarySkipPayload("intent", skip.reason) });
             }
           } catch (error) {
@@ -3923,6 +4529,9 @@ export class CodexExecutor implements Executor {
         })();
       }
       const preApproved = ctx.planApproved === true && !!ctx.approvedPlan?.trim();
+      const resumeAtGate = !preApproved && ctx.resumePhase === "awaiting_approval" &&
+        !!ctx.approvedPlan?.trim() && !!ctx.sessionId;
+      let planningTurnRan = false;
       // #1586: the exact plan version the in-process gate approved (the LAST planMd handed to
       // ctx.gatePlan before an approve verdict). ctx.approvedPlan is only the claim-time
       // plan_md, so without this every implement turn fell back to the queue-time issue text.
@@ -3955,10 +4564,10 @@ export class CodexExecutor implements Executor {
         if (ctx.autoApprove) {
           // The runner emits its existing auto-approval notice and returns a sentinel.
           // Do not echo that sentinel as a human answer.
-          await ctx.askUser(questions);
+          await retryHeldSwitch("ask_user", () => ctx.askUser!(questions));
           return unansweredPrompt(questions);
         }
-        let verdict = await ctx.askUser(questions);
+        let verdict = await retryHeldSwitch("ask_user", () => ctx.askUser!(questions));
         questionBudget.asked++;
         // The worker callback owns explicit owner retries and the shared parked-time budget.
         if (parkAt && parkRunEligible(ctx, "implement") && isParkAnswer(verdict) && requestPark) {
@@ -4065,6 +4674,7 @@ export class CodexExecutor implements Executor {
                 for (const f of ownerRides) ctx.followUpIncluded?.(f.id);
               }
             } : undefined;
+            planningTurnRan = true;
             turn = await this.driveTurnWithWallPark(ctx, epoch!.harness, epoch!.registry, reducer, "plan", planningPrompt, epoch!.resumeSessionId, idleMs, wall, epoch!.buildPhaseBroker, shared.selection.current, shared.repoInstructions, { completedCount: 0 }, shared.scrubProjected, beforeReapingSink, pauseNow, recreateEpochAfterReap, completion, undefined, onPolicyPlanFirstEvent, undefined, undefined, false, !humanRevision, humanRevision);
           } catch (error) {
             if (silentRevision?.needsRebuild && error instanceof CodexTurnTripError && error.message === REASON_WALL) {
@@ -4168,10 +4778,23 @@ export class CodexExecutor implements Executor {
         // timer's REASON_WALL, or a `wall` PauseNowSignal) parks the run instead of failing it, even
         // during planning. The current flight has not attempted completion yet, but a refusal
         // can report prior server completion attempts and must then route to the completion hold.
-        const planTurn = await drivePlan(this.planPrompt(ctx, environmentFacts));
-        if (planTurn.kind === "walled") return { branch: ctx.branch, walled: { reason: REASON_WALL } };
-        if (planTurn.kind === "held") return { branch: ctx.branch, completionHeld: { reason: planTurn.reason } };
-        let planResult = planTurn.result;
+        // Read pending controls before presenting or replanning. Approve stays buffered in
+        // the runner for the actual gate; a revise goes through the existing revision loop.
+        const pending = ctx.planApproved !== true && ctx.approvedPlan?.trim() && ctx.takeResumedGateEvent
+          ? await retryHeldSwitch("gate_resumed", () => ctx.takeResumedGateEvent!(ctx.signal))
+          : undefined;
+        if (pending?.kind === "cancel") throw new Error(REASON_CANCEL);
+        if (pending?.kind === "reject") throw new PlanRejectedError(pending.reason, pending.sourceGateRevision);
+        let planResult: ReducedTurnResult;
+        if (resumeAtGate || pending?.kind === "revise") {
+          planResult = { done: false, plan: ctx.approvedPlan!, sessionId: ctx.sessionId ?? undefined,
+            milestones: ctx.frozenMilestones ?? undefined };
+        } else {
+          const planTurn = await drivePlan(this.planPrompt(ctx, environmentFacts));
+          if (planTurn.kind === "walled") return { branch: ctx.branch, walled: { reason: REASON_WALL } };
+          if (planTurn.kind === "held") return { branch: ctx.branch, completionHeld: { reason: planTurn.reason } };
+          planResult = planTurn.result;
+        }
         let planMd = planResult.plan;
         if (planMd === undefined || planMd.trim().length === 0) {
           throw new TrustedExecutionRefusal("codex plan turn produced no plan");
@@ -4182,7 +4805,7 @@ export class CodexExecutor implements Executor {
         // Issue #1789: from the first gate submission until approval the server row is
         // awaiting_approval and can never park, so a vault-lock latch must not change a turn's outcome.
         pauseNow.vaultLock.gateOpen = true;
-        let verdict = await ctx.gatePlan(planMd, planResult.rejectedMilestones ?? planResult.milestones, beginPlanSummary(), undefined, planResult.semanticSubmission);
+        let verdict = pending?.kind === "revise" ? pending : await retryHeldSwitch("plan_gate", () => ctx.gatePlan!(planMd!, planResult.rejectedMilestones ?? planResult.milestones, beginPlanSummary(), undefined, planResult.semanticSubmission));
         const maxRevisions = planMaxRevisionsOf(ctx.config);
         // Human revises only: an automatic (cross-check) round never spends this budget, so a later
         // human revise keeps its full plan_max_revisions (sdk-executor parity, PRD #2150/#2460).
@@ -4221,7 +4844,9 @@ export class CodexExecutor implements Executor {
             if (reapedSinceLastPersist && !silentRevision?.needsRebuild) await recreateEpochAfterReap();
             reviseTurn = await drivePlan(verdict.automatic === true
               ? buildAutomaticRevisionPrompt("plan", { summary: feedback, items: verdict.items ?? [] }, undefined)
-              : buildRevisePlanPrompt(feedback), !automatic);
+              : (!ctx.sessionId && !planningTurnRan
+                ? `${this.planPrompt(ctx, environmentFacts)}\n\nSubmitted plan:\n${planMd}\n\n${buildRevisePlanPrompt(feedback)}`
+                : buildRevisePlanPrompt(feedback)), !automatic);
           } catch (error) {
             if (!(error instanceof PlanRevisionReplacedError)) throw error;
             verdict = error.verdict;
@@ -4235,7 +4860,7 @@ export class CodexExecutor implements Executor {
           if (planMd === undefined || planMd.trim().length === 0) {
             throw new TrustedExecutionRefusal("codex plan turn produced no plan on revision");
           }
-          verdict = await ctx.gatePlan(planMd, planResult.rejectedMilestones ?? planResult.milestones, beginPlanSummary(), settles, planResult.semanticSubmission);
+          verdict = await retryHeldSwitch("plan_gate_revision", () => ctx.gatePlan!(planMd!, planResult.rejectedMilestones ?? planResult.milestones, beginPlanSummary(), settles, planResult.semanticSubmission));
           silentRevision = undefined;
         }
         if (verdict.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
@@ -4257,14 +4882,16 @@ export class CodexExecutor implements Executor {
           approvedMilestones = planResult.milestones;
         }
         approvedSelection = gateVerdictSelection(verdict.selection, ctx.approvedSelection, ctx.requestedAgentSource);
+        resolvedImplementationSelection = resolveAgentSelection(approvedSelection, (ctx.repoAgents?.length ?? 0) > 0, ctx.requestedAgentSource);
 
         // NEW-ROOT RESUME at plan approval. The plan turn's provider root holds a live credential
         // it does not need during the approval wait, so: persist the credential-free session,
         // recreate a fresh epoch (fresh credential + new local-execution epoch + adopted session)
-        // that resumes the plan thread, hot-swap `this.safety` to it, then fully dispose the old
-        // epoch. Implement now runs on a fresh credential/root — the plan root's credential was
+        // that will resume the plan thread after old-epoch teardown is proved, then publish
+        // its safety and verify the no-turn resume. Implement runs on a fresh credential/root — the plan root's credential was
         // released for the duration of the (possibly long) approval.
         if (planResult.sessionId) lastSessionId = planResult.sessionId;
+        const savedPlanThreadId = lastSessionId;
         await this.awaitApprovalDepsInstall(ctx, pauseNow, wall);
         // Issue #1766 (B1): this recreation runs BEFORE the first reportIteration, i.e. before
         // the awaiting_approval -> running transition is reported. A vault-locked release here
@@ -4272,7 +4899,10 @@ export class CodexExecutor implements Executor {
         // propagates out of run() unchanged (startProviderEpoch rethrows it unwrapped and
         // `this.safety` is still the OLD live epoch, since it is swapped only after a
         // successful start), and the runner does the fenced positive running report itself.
-        await this.withCaptureOwnership(async () => {
+        // A restored gate normally keeps its unlaunched epoch. A credential replacement may
+        // already have prepared that epoch on the planning model, so cold-resume implementation
+        // just as after a planning turn rather than changing a latched provider model in place.
+        if (planningTurnRan || (resumeAtGate && epoch!.harness.rootThreadId !== undefined)) await this.withCaptureOwnership(async () => {
           const old = epoch!;
           // Ordinary approval keeps plan advice alive during implementation. A
           // changed-milestone capture already saved and drained this HOME.
@@ -4281,15 +4911,34 @@ export class CodexExecutor implements Executor {
           if (!captured) await old.persistSession();
           else {
             await old.dispose();
-            if (this.unverifiedEpochRegistries.has(old.registry)) {
+            if (this.unverifiedEpochRegistries.size !== 0) {
               throw new TrustedExecutionRefusal("prior Codex epoch cleanup unproven");
             }
           }
-          epoch = await this.startProviderEpoch(ctx, shared, lastSessionId, epochNamespace, ++epochIndex, { persistAfterLaunchOnly: true });
-          this.safety = epoch.safety;
+          // Construct locally: credential/fileop setup is permitted, provider launch is not.
+          const fresh = await this.startProviderEpoch(ctx, shared, savedPlanThreadId, epochNamespace, ++epochIndex, { persistAfterLaunchOnly: true });
+          try {
+            if (!captured) await old.dispose();
+            if ([...this.unverifiedEpochRegistries].some(registry => registry !== fresh.registry))
+              throw new EpochCleanupUnprovenError(old.safety);
+          } catch (error) {
+            // Keep old safety and the primary failure; dispose tracks any unproved candidate.
+            await fresh.dispose().catch(() => undefined);
+            throw error;
+          }
+          epoch = fresh; this.safety = fresh.safety;
           reapedSinceLastPersist = false;
           beforeReapPersist = undefined;
-          if (!captured) await old.dispose();
+          shared.selection.current = resolvedImplementationSelection!.selection;
+          if (!savedPlanThreadId) throw new PhaseSwitchUnverifiedError("malformed", {}, {});
+          const intended = this.buildRunRequest(ctx, "implement", "", savedPlanThreadId, lifecycleSignal,
+            shared.selection.current, shared.repoInstructions);
+          const rendered = renderCodexRun(intended);
+          shared.phaseTransition.current = {
+            threadId: savedPlanThreadId, model: rendered.lead.model ?? shared.provider.model,
+            effort: intended.effort, modelSource: intended.modelSource, pending: true,
+          };
+          await preparePendingImplementation();
         });
       }
 
@@ -4314,12 +4963,31 @@ export class CodexExecutor implements Executor {
       // gate), before any implement turn. An invalid selection forces `own` and a repo selection
       // with no detected roster degrades to `own` (resolveAgentSelection owns both rules), so a
       // malformed verdict can never activate attacker-authored repo agents.
-      const resolvedSelection = resolveAgentSelection(approvedSelection, (ctx.repoAgents?.length ?? 0) > 0, ctx.requestedAgentSource);
+      const resolvedSelection = resolvedImplementationSelection ?? resolveAgentSelection(approvedSelection, (ctx.repoAgents?.length ?? 0) > 0, ctx.requestedAgentSource);
       if (resolvedSelection.note) {
         ctx.emit({ kind: "status", agent: "worker", payload: { text: resolvedSelection.note } });
       }
       const selection = resolvedSelection.selection;
       shared.selection.current = selection;
+      // Verify before the first normal iteration report, independently of the accounting cut.
+      // A seeded stop owns the existing loop boundary first; it must not launch a provider
+      // merely to park it. If that stop is declined, driveCodexTurn still verifies before dispatch.
+      if (lastSessionId && this.pendingInterruption(ctx, pauseNow, wall) === undefined &&
+          !pauseNow.vaultLock.latched && ctx.pauseModeRequested?.() == null) {
+        const request = this.buildRunRequest(ctx, "implement", "", lastSessionId, lifecycleSignal,
+          selection, shared.repoInstructions);
+        try {
+          lastSessionId = await epoch!.harness.prepareRootAndThread(request, { verifyPhaseModel: true });
+        } catch (error) {
+          if (!(error instanceof CodexResumeError)) throw error;
+          if (shared.phaseTransition.current?.pending || restoredPlanPhaseRequiresResume(ctx)) throw new PhaseSwitchUnverifiedError("malformed", {}, {});
+          if (ctx.preserveConversation) throw new PolicyContinuationRejected("provider_resume_rejected");
+          lastSessionId = undefined;
+          ctx.emit({ kind: "status", agent: "worker", payload: {
+            event: "resume_lineage_break", text: "the earlier Codex session was rejected by the provider — continuing WITHOUT its earlier context, so some work may be repeated",
+          } });
+        }
+      }
       const selectedNames = implementTemplates(ctx, selection).map((t) => t.name);
       const agentSelection = { source: selection.source, agents: selectedNames };
       ctx.emit({
@@ -4559,10 +5227,36 @@ export class CodexExecutor implements Executor {
         // requiring a surviving thread. The ordinary turn wrapper retains control
         // precedence for interruptions that arrive during this advisory await.
         if (resumeSecretPreflightPending && this.pendingInterruption(ctx, pauseNow, wall) === undefined) {
-          const decision = await ctx.secretRemediationGate?.({ unpublishedOnly: true });
+          let decision: Awaited<ReturnType<NonNullable<typeof ctx.secretRemediationGate>>> | undefined;
+          try {
+            decision = await ctx.secretRemediationGate?.({ unpublishedOnly: true });
+          } catch (e) {
+            // Issue #4313: only a stopped gate is routed. It is a cancel whether or not a control
+            // explains it (cancel, claim fence and terminal lifecycle signal, which a worker shutdown
+            // also aborts); an unexplained stop fails closed to the same cancel and never finalizes.
+            if (e instanceof SecretRemediationStoppedError) throw new Error(REASON_CANCEL);
+            throw e;
+          }
           resumeSecretPreflightPending = false;
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
           if (decision?.action === "remediate") completionFollowUp = decision.followUp;
+        }
+        // Issue #4258: the advisory mid-run secret remediation seam. Only at a boundary no
+        // interruption owns and no system text owns (a clarification answer, completion rework or
+        // code repair, which also covers a resume-preflight remediate just above); otherwise the
+        // trigger stays pending. A sticky cancel, terminal fence or terminal lifecycle signal
+        // (which a real worker shutdown also aborts) arriving during the await is stopped by the
+        // explicit post-await check below. Pause, wall and switch are routed by the turn's own
+        // interruption checks (driveCodexTurn's start-of-turn pendingInterruption check) before any
+        // model event. Remediate replaces this turn's prompt and adds no turn. The
+        // completion-contract guidance append below fires only when completionAnswered, so it
+        // does not apply here.
+        if (!ctx.interactive && clarificationPrompt === undefined && completionFollowUp === undefined &&
+            ctx.midRunSecretRemediation &&
+            this.pendingInterruption(ctx, pauseNow, wall) === undefined) {
+          const decision = await ctx.midRunSecretRemediation();
+          if (ctx.cancelRequested?.() || ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted) throw new Error(REASON_CANCEL);
+          if (decision.action === "remediate") completionFollowUp = decision.followUp;
         }
         let systemFollowUp = clarificationPrompt ?? completionFollowUp;
         if (repeatingContract && completionAnswered) approvedContractSuperseded = true;
@@ -4654,10 +5348,10 @@ export class CodexExecutor implements Executor {
         for (let round = 0; ; round++) {
           // Issue #1674 (PRD #1064 parity): each report_progress observation pushes at once and emits
           // its started / reported-complete frames exactly once, diffed from the last known progress.
-          const onProgress = makeProgressObserver(this.ownedProgressContext(ctx), latestProgress, milestones);
+          const onProgress = makeProgressObserver(this.ownedProgressContext(ctx), latestProgress, milestones, lastServedScope?.completedIds);
           // Issue #1764: an in-turn owner park reports the server's cumulative count when it served one.
           const turnAt = { completedCount: served?.completedCount ?? latestProgress?.completed?.length ?? 0, total: milestones?.length };
-          const implTurn = await this.driveTurnWithWallPark(ctx, epoch.harness, epoch.registry, reducer, "implement", nextPrompt, epoch.resumeSessionId, idleMs, wall, epoch.buildPhaseBroker, shared.selection.current, shared.repoInstructions, turnAt, shared.scrubProjected, beforeReapingSink, pauseNow, recreateEpochAfterReap, completion, onProgress, round === 0 ? firstEventHandler : undefined, undefined,
+          const implTurn = await this.driveTurnWithWallPark(ctx, epoch.harness, epoch.registry, reducer, "implement", nextPrompt, epoch.resumeSessionId ? lastSessionId : undefined, idleMs, wall, epoch.buildPhaseBroker, shared.selection.current, shared.repoInstructions, turnAt, shared.scrubProjected, beforeReapingSink, pauseNow, recreateEpochAfterReap, completion, onProgress, round === 0 ? firstEventHandler : undefined, undefined,
             systemFollowUp === undefined && round === 0 ? (prompt) => {
               if (interruptedOwnerDispatched) return prompt;
               const calls = interruptedCallsNote(ctx.getInterruptedCalls?.());
@@ -4712,11 +5406,11 @@ export class CodexExecutor implements Executor {
           const requestPark: NonNullable<RunContext["requestParkRun"]> = async (at) => {
             let disposition: Awaited<ReturnType<NonNullable<RunContext["requestParkRun"]>>> | undefined;
             const outcome = await this.driveTurnWithWallPark(ctx, epoch!.harness, epoch!.registry, reducer,
-              "implement", nextPrompt, epoch!.resumeSessionId, idleMs, wall, epoch!.buildPhaseBroker,
+              "implement", nextPrompt, epoch!.resumeSessionId ? lastSessionId : undefined, idleMs, wall, epoch!.buildPhaseBroker,
               shared.selection.current, shared.repoInstructions, at, shared.scrubProjected, beforeReapingSink, pauseNow,
               recreateEpochAfterReap, completion, onProgress, undefined, async () => {
                 await beforeReapingSink();
-                disposition = await ctx.requestParkRun!(at);
+                disposition = await retryHeldSwitch("ask_user", () => ctx.requestParkRun!(at));
                 return { done: false };
               });
             if (outcome.kind === "turn") return disposition!;
@@ -4805,7 +5499,14 @@ export class CodexExecutor implements Executor {
           // publishes the branch. `remediate` re-prompts the SAME live epoch (no persist, no
           // recreate); `fail` stops (the runner already recorded the blocked state).
           if (!ctx.interactive) {
-            const secretDecision = await ctx.secretRemediationGate?.();
+            let secretDecision: Awaited<ReturnType<NonNullable<typeof ctx.secretRemediationGate>>> | undefined;
+            try {
+              secretDecision = await ctx.secretRemediationGate?.();
+            } catch (e) {
+              // Issue #4313: same routing as the resume preflight; no persist, no completion attempt.
+              if (e instanceof SecretRemediationStoppedError) throw new Error(REASON_CANCEL);
+              throw e;
+            }
             if (secretDecision?.action === "remediate") {
               completionFollowUp = secretDecision.followUp;
               continue;
@@ -4841,6 +5542,7 @@ export class CodexExecutor implements Executor {
             }
             break;
           }
+          const completionEpoch = epoch;
           const { unmet, head, worktreeFingerprint } = await recordAttempt(
             result.milestonesCompleted ?? [], declaredNonClosing);
           if (unmet.length === 0) {
@@ -4912,8 +5614,8 @@ export class CodexExecutor implements Executor {
           }
           if (leadRequest || completionStallStreak >= STALL_LIMIT) {
             const holdReason = leadRequest ? REASON_COMPLETION_LEAD_REQUESTED : REASON_COMPLETION_NO_PROGRESS;
-            const decision = await ctx.askCompletionQuestion?.(unmet, leadRequest
-              ? { kind: "lead_request", reason: leadRequest.reason } : { kind: "no_progress" });
+            const decision = await retryHeldSwitch("ask_user", async () => ctx.askCompletionQuestion?.(unmet, leadRequest
+              ? { kind: "lead_request", reason: leadRequest.reason } : { kind: "no_progress" }));
             if (ctx.cancelRequested?.() || lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
             // A timeout keeps the question open; do not report running to resolve it.
             if (await checkRequestBoundary(decision?.outcome === "continue")) {
@@ -4937,8 +5639,8 @@ export class CodexExecutor implements Executor {
             ctx.completionInterlock === true && isIssueRun && !ctx.interactive);
           completionAnswered = answer !== undefined;
           if (iteration >= maxIterations) pendingIterationExhaustion = true;
-          // Re-check the fresh ACK's cap before exhaustion or any new provider epoch.
-          epochNeedsRecreate = true;
+          // Recreate only the epoch reaped for this attempt; a held switch may have prepared B.
+          epochNeedsRecreate = epoch === completionEpoch;
           continue;
         }
         // Issue #3139: a worker-initiated no-progress stall. An eligible run (interlocked issue run,
@@ -4978,9 +5680,10 @@ export class CodexExecutor implements Executor {
             });
             // completionStallStreak and lastCompletionFingerprint stay untouched: this attempt is not
             // a lead completion attempt.
+            const completionEpoch = epoch;
             const { unmet } = await recordAttempt([]);
-            epochNeedsRecreate = true;
-            const decision = await ctx.askCompletionQuestion?.(unmet, { kind: "no_progress_stall" });
+            const decision = await retryHeldSwitch("ask_user", async () => ctx.askCompletionQuestion?.(unmet, { kind: "no_progress_stall" }));
+            epochNeedsRecreate = epoch === completionEpoch;
             if (ctx.cancelRequested?.() || lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
             if (decision?.outcome === "continue") {
               completionFollowUp = buildCompletionReworkFollowUp(unmet, milestones,
@@ -5037,6 +5740,14 @@ export class CodexExecutor implements Executor {
       if (codeSummary) completed.codeCrossCheckSummary = codeSummary;
       return completed;
     } catch (error) {
+      if (error instanceof PhaseSwitchUnverifiedError) {
+        return (summaryResult = {
+          ...(latestPlanSummary && summaryResultAllowed() ? { summaryPlan: latestPlanSummary.summary, summaryDeltas: latestPlanSummary.deltas } : {}),
+          branch: ctx.branch,
+          phaseSwitchHeld: { phase: "implement", cause: error.cause,
+            requested: error.requested, observed: error.observed },
+        });
+      }
       bodyFailed = true;
       throw error;
     } finally {
@@ -5047,6 +5758,8 @@ export class CodexExecutor implements Executor {
       this.provisionAbort?.abort();
       this.intentFlight?.ctrl.abort();
       for (const flight of this.planFlights) { flight.closed = true; flight.ctrl.abort(); }
+      this.liveRolloutSave = undefined;
+      this.liveEpochSuspension = undefined;
       await this.withCaptureOwnership(async () => {
         this.beforeCaptureDrain = undefined;
         this.captureMayHaveDrained = undefined;
@@ -5171,17 +5884,21 @@ export class CodexExecutor implements Executor {
 
   /** PRD #3247 M2 policy: when the catalog lists the model but not the claim's level, emit one
    *  `effort_not_in_catalog` status. Never changes, retries or downgrades the level. */
-  private catalogProbeFor(ctx: RunContext, level: string) {
+  private catalogProbeFor(ctx: RunContext, level: string, scrubProjected: (s: string) => string) {
     return {
       timeoutMs: this.deps.catalogProbeTimeoutMs ?? CODEX_CATALOG_PROBE_TIMEOUT_MS,
       onEntry: (entry: CodexCatalogEntry | undefined, model: string): void => {
         // Issue #3251: feed the catalog default report first; it never throws and must not
         // be skipped by the early return below.
-        try { ctx.codexCatalogReport?.report(entry, model); } catch { /* best-effort */ }
+        try {
+          // Scrub before reporter retention/validation, using credentials released by callback time.
+          const report = redactStrings({ entry, model }, scrubProjected);
+          ctx.codexCatalogReport?.report(report.entry, report.model);
+        } catch { /* best-effort */ }
         if (entry === undefined || entry.supportedEfforts.includes(level)) return;
         ctx.emit({ kind: "status", agent: "worker", payload: {
           event: "effort_not_in_catalog",
-          text: `Codex does not list reasoning effort ${level} for ${sanitizeName(model)}. uzi sends it unchanged; the provider may reject it. Choose a listed level or Runtime default.`,
+          text: `Codex does not list reasoning effort ${sanitizeName(scrubProjected(level))} for ${sanitizeName(scrubProjected(model))}. uzi sends it unchanged; the provider may reject it. Choose a listed level or Runtime default.`,
         } });
       },
     };
@@ -5189,12 +5906,15 @@ export class CodexExecutor implements Executor {
 
   /** Issue #3251: Runtime default claims with a catalog reporter. Report only (no note), and the
    *  first turn/start does not wait for the reply. */
-  private catalogReportProbeFor(ctx: RunContext) {
+  private catalogReportProbeFor(ctx: RunContext, scrubProjected: (s: string) => string) {
     return {
       timeoutMs: this.deps.catalogProbeTimeoutMs ?? CODEX_CATALOG_PROBE_TIMEOUT_MS,
       blocking: false,
       onEntry: (entry: CodexCatalogEntry | undefined, model: string): void => {
-        try { ctx.codexCatalogReport?.report(entry, model); } catch { /* best-effort */ }
+        try {
+          const report = redactStrings({ entry, model }, scrubProjected);
+          ctx.codexCatalogReport?.report(report.entry, report.model);
+        } catch { /* best-effort */ }
       },
     };
   }
@@ -5209,8 +5929,6 @@ export class CodexExecutor implements Executor {
     revision: number,
     setupRegistries: Set<ExecutionRegistry>,
   ): Promise<ProviderEpoch> {
-    // The claim's effort, as resolveLeadRequest reads it for the turn (PRD #3244); absent for Runtime default.
-    const level = ctx.config?.default_effort;
     // Snapshot the runner contract once for all effect surfaces in this epoch.
     // Legacy direct callers may still bind through the static executor option.
     const captureMemory = ctx.capturedMemory;
@@ -5224,11 +5942,14 @@ export class CodexExecutor implements Executor {
       throw new TrustedExecutionRefusal("captured memory run identity mismatch");
     }
     const {
-      provider, binding, worktreePath, storeDir, homeRoot, boundaryDeadlineMs, childTurnDeadlineMs,
-      commandEnv, commandSandbox, screenPolicy, toolHandlers, registerToken, committedGeneration, launchEffectRoot,
+      provider, authority, worktreePath, storeDir, homeRoot, boundaryDeadlineMs, childTurnDeadlineMs,
+      commandEnv, commandSandbox, screenPolicy, toolHandlers, registerToken, launchEffectRoot,
       spawnBoundaryRoot, boundaryProcessSpawner, reconcile, onTerminalDispose, accountant, scrubProjected,
       commandCache, lifecycleSignal, selection, vaultLock, settleDepsInstall, repoInstructions,
     } = shared;
+    const { binding, committedGeneration } = authority;
+    authority.assertCurrent();
+    const providerSlot = binding.authMode === "provider" ? this.providerSlotFor(ctx, "plan") : undefined;
 
     // Per-epoch trust-boundary REVALIDATION: re-verify the run HOME + codex-data parent's
     // owner/group/mode/directory-type immediately before each credentialed provider root. The
@@ -5281,7 +6002,10 @@ export class CodexExecutor implements Executor {
       // login (the token flows over `account/login/start`, NEVER the launcher env).
       this.assertCaptureAdmission(revision);
       this.epochAdmission?.();
-      const initialToken = await this.releaseInitialCredential(ctx, registerToken, committedGeneration, lifecycleSignal, revision);
+      const initialToken = binding.authMode === "provider"
+        ? binding.providerBinding.credential
+        : await this.releaseInitialCredential(ctx, binding, registerToken, committedGeneration, lifecycleSignal, revision, authority.assertCurrent);
+      registerToken(initialToken);
       this.assertCaptureAdmission(revision);
       this.epochAdmission?.();
 
@@ -5292,18 +6016,25 @@ export class CodexExecutor implements Executor {
         ? {
             mode: "subscription",
             initial: { accessToken: initialToken, accountId: binding.chatgptAccountId },
-            assertRefreshAdmission: () => this.assertCaptureAdmission(revision),
+            assertRefreshAdmission: () => { authority.assertCurrent(); this.assertCaptureAdmission(revision); },
             bridge: this.lifetimeBoundRefreshBridge(buildAppServerRefreshBridge(ctx.runId, {
               refreshCodex: async (...args) => {
+                // Ordinary refresh cannot borrow B's preparation authority while
+                // the complete replacement bundle remains closed to consumers.
+                this.assertSwitchAdmission();
                 await this.settleOwnedSummariesBeforeCredentials();
+                this.assertSwitchAdmission();
                 this.assertCaptureAdmission(revision);
+                authority.assertCurrent();
                 const result = await this.lifetime.admit(() => this.opts.client.refreshCodex(...args));
+                this.assertSwitchAdmission();
                 this.assertCaptureAdmission(revision);
+                authority.assertCurrent();
                 return result;
               },
             }, binding, committedGeneration, registerToken, () => vaultLock.onVaultLocked())),
           }
-        : { mode: "api_key", apiKey: initialToken };
+        : { mode: binding.authMode, apiKey: initialToken };
       const appServerAuth = createCodexAppServerAuth(authConfig);
 
       // (4) The command + fileop effect surfaces, registered in THIS epoch's registry. Route the
@@ -5320,6 +6051,9 @@ export class CodexExecutor implements Executor {
         DEFAULT_COMMAND_WALL_MS,
         LONG_COMMAND_WALL_MS,
         capturedMemory,
+        // Issue #4416: the run home's `.docker` is granted to model commands so a Docker login
+        // persists across them. Never to a cross-check run, the fileop root or a boundary process.
+        runDockerConfigDir(ctx.kind as string | undefined, this.homeRoot),
       );
       const spawnCommand: SpawnCommandSeam = (argv, spawnOpts) => this.lifetime.admit(() => baseSpawnCommand(argv, { ...spawnOpts, env: commandEnv }));
       // Issue #1598: least privilege: the fileop helper never runs Go or npm, so it gets no
@@ -5397,6 +6131,7 @@ export class CodexExecutor implements Executor {
         const runPlan = buildCodexRunPlan(
           this.buildRunRequest(ctx, phase, this.phasePrompt(ctx, phase), undefined, new AbortController().signal, selection.current, repoInstructions),
         );
+        emitUnknownEffortNotices(ctx, runPlan.diagnostics);
         const scrubToolResult = (result: NonNullable<SpawnCommandResult["memoryPressure"]>) => ({
           ...result, command: scrubProjected(result.command),
           tool_id: scrubProjected(result.tool_id), attempt_id: scrubProjected(result.attempt_id),
@@ -5405,9 +6140,11 @@ export class CodexExecutor implements Executor {
           capturedMemory,
           scrubToolResult,
           registry,
-          roles: runPlan.roles,
+          roles: new Map([...runPlan.roles].map(([name, role]) => [name,
+            { ...role, grants: { ...role.grants, redactText: scrubProjected } },
+          ])),
           startChildTurn: (spec: StartChildTurnSpec) =>
-            this.startChildTurn(harness!, provider, worktreePath, spec, childInterruptDeadlineMs(boundaryDeadlineMs), ctx),
+            this.startChildTurn(harness!, provider, binding, worktreePath, spec, childInterruptDeadlineMs(boundaryDeadlineMs), ctx),
           spawnCommand,
           fileop,
           worktreePath,
@@ -5426,7 +6163,7 @@ export class CodexExecutor implements Executor {
           spawnCommand,
           fileop,
           worktreePath,
-          grants: runPlan.lead.grants,
+          grants: { ...runPlan.lead.grants, redactText: scrubProjected },
           codeCrossCheck: codeCrossCheckAccess(ctx),
           delegate: delegationRunner.toDelegateSeam(),
           toolHandlers,
@@ -5494,9 +6231,17 @@ export class CodexExecutor implements Executor {
       };
 
       harness = new CodexHarness({
-        admissionReporter: this.opts.client.codexAdmissionReporter?.(ctx.runId, ctx.claimGeneration),
+        admissionReporter: binding.authMode !== "provider" ? this.opts.client.codexAdmissionReporter?.(ctx.runId, ctx.claimGeneration) : undefined,
         registry,
         launchRoot: async (spec) => {
+          if (binding.authMode === "provider") {
+            const modelMap = binding.providerBinding.model_map;
+            const slot = modelMap[providerSlot!]?.model === spec.model
+              ? providerSlot!
+              : Object.entries(modelMap).find(([, entry]) => entry?.model === spec.model)?.[0] ?? providerSlot!;
+            spec = { ...spec, providerBinding: binding.providerBinding, model: slot,
+              ...(this.opts.codexExtraCa ? { codexExtraCa: this.opts.codexExtraCa } : {}) };
+          }
           this.assertCaptureAdmission(revision);
           this.epochAdmission?.();
           const root = this.trackProviderRoot(await providerLaunchSeam(spec));
@@ -5513,10 +6258,12 @@ export class CodexExecutor implements Executor {
         // Preserve the run's immutable credential mode. Both modes enable API-equivalent
         // estimates in the token accountant when usage evidence fully reconciles.
         authMode: binding.authMode,
+        ...(this.deps.providerFirstResponseMs === undefined ? {} : { providerFirstResponseMs: this.deps.providerFirstResponseMs }),
         // Share usage across internal provider epochs, but emit the server lineage marker only for
         // epoch 0. Every new CodexExecutor.run invocation starts again at epoch 0, so a re-claim gets
         // a fresh lineage even when thread/resume emits no thread/started notification.
         accountant,
+        phaseTransition: shared.phaseTransition,
         onTokenUsageIncomplete: (text) => {
           ctx.emit({ kind: "status", agent: "worker", payload: {
             event: "codex_token_usage_incomplete",
@@ -5526,13 +6273,13 @@ export class CodexExecutor implements Executor {
         emitClaimInit: epochIndex === 0,
         // Issue #1583: projected tool frames are scrubbed of runtime-released Codex tokens.
         scrubProjected,
-        // Advisory catalog probe, only on the claim's first root epoch. PRD #3247 M2: an explicit
-        // level gets the awaiting probe; its note is emitted from onEntry, which the harness calls
-        // before the first turn/start, and the level itself is always sent unchanged. Issue #3251:
-        // a Runtime default claim (no level) with a catalog reporter gets the report-only probe,
-        // which does not delay turn/start.
-        ...(epochIndex === 0 && level !== undefined ? { catalogProbe: this.catalogProbeFor(ctx, level) }
-          : epochIndex === 0 && ctx.codexCatalogReport !== undefined ? { catalogProbe: this.catalogReportProbeFor(ctx) } : {}),
+        // Advisory probe only on the claim's first root epoch, selected when its first turn
+        // actually dispatches. A restored gate can revise on the planning pair or proceed on
+        // the implementation pair; explicit effort waits, Runtime default reports without waiting.
+        // Provider-bound runs never probe: the catalog-default report is a redaction sink.
+        ...(binding.authMode !== "provider" && epochIndex === 0 ? { catalogProbe: (request: RunTurnRequest) => request.effort !== undefined
+          ? this.catalogProbeFor(ctx, request.effort, scrubProjected)
+          : ctx.codexCatalogReport !== undefined ? this.catalogReportProbeFor(ctx, scrubProjected) : undefined } : {}),
       });
 
       const epochHarness = harness;
@@ -5555,6 +6302,16 @@ export class CodexExecutor implements Executor {
         // Issue #1782: an epoch recreated after a refused wall park persists nothing until its
         // provider has launched and adopted the session, so an unpopulated home never replaces the
         // generation persisted before the park.
+        persistUsableSession: async (): Promise<void> => {
+          await settleDepsInstall();
+          authority.assertCurrent();
+          this.assertCaptureAdmission(revision);
+          // An unlaunched replacement may only inspect the prior saved generation.
+          if (!launched) return;
+          await this.sessionStore.persist(codexHome, storeDir);
+          authority.assertCurrent();
+          this.assertCaptureAdmission(revision);
+        },
         persistSession: async (): Promise<void> => {
           await settleDepsInstall();
           if (opts.persistAfterLaunchOnly && !launched) return;
@@ -5745,6 +6502,7 @@ export class CodexExecutor implements Executor {
       if (tripReason === undefined) {
         tripReason = reason;
         tripToken = pauseNow.capture();
+        if (reason === REASON_SWITCH) this.captureSwitch(ctx, pauseNow);
         if (reason === REASON_IDLE) tripRetryClassification = harness.retryClassification;
         turnAbort.abort();
       }
@@ -5756,7 +6514,15 @@ export class CodexExecutor implements Executor {
     // pause) trips REASON_PAUSE, not REASON_CANCEL, so the run-lane can route a `wall` pause to the
     // capture-first wall park instead of cancelling the run at its time limit (D2). Every other abort
     // (a steering cancel, a shutdown) has the default reason and stays REASON_CANCEL, unchanged.
-    const onCancel = (): void => trip(reasonForSignal(ctx.signal));
+    const onCancel = (): void => {
+      const reason = reasonForSignal(ctx.signal);
+      // Steering aborts its shared signal before invoking the same request's
+      // re-armable callback. Let that synchronous callback assign the generation
+      // before capturing the first trip. Signal-only callers still trip in this
+      // microtask; a later notification during settlement remains a new request.
+      if (reason === REASON_SWITCH) queueMicrotask(() => trip(reason));
+      else trip(reason);
+    };
     // Issue #2099: the prelude's three checks live in pendingInterruption (shared with the transient
     // retry gate); evaluated first, they have no side effects.
     const pendingAtStart = this.pendingInterruption(ctx, pauseNow, wall);
@@ -5822,6 +6588,7 @@ export class CodexExecutor implements Executor {
       if (tripReason) throw this.tripError(tripReason, tripToken!, processedEvents, tripRetryClassification);
       if (beforeDispatch) prompt = beforeDispatch(prompt);
       const captureRevision = this.captureRevision;
+      const turnAuthority = this.currentCodexAuthority;
       let sourceGuard: (() => boolean | void) | undefined;
       const checkDispatch = (): void => {
         if (tripReason) throw this.tripError(tripReason, tripToken!, processedEvents, tripRetryClassification);
@@ -5829,6 +6596,8 @@ export class CodexExecutor implements Executor {
         if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
         if (accountAdmissionActive() && (ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted))
           throw new CodexRequestFailure("parent_abort");
+        turnAuthority?.assertCurrent();
+        this.assertSwitchAdmission();
         this.assertCaptureAdmission(captureRevision);
         if (registry.state() !== "open") throw new CodexRequestFailure("parent_abort");
         assertResidueQuarantineOpen("provider_turn");
@@ -5867,10 +6636,12 @@ export class CodexExecutor implements Executor {
       let onRuntimeConfig: RunTurnRequest["onRuntimeConfig"];
       if (ctx.leadConfig?.enabled) {
         const reporter = ctx.leadConfig;
-        const entry = await reporter.enterPhase(phase, this.leadRequestFor(ctx, phase));
+        // Scrub reporting copies before validation or reporter retention; execution keeps
+        // the original request. scrubLeadText combines claim and runtime-released secrets.
+        const entry = await reporter.enterPhase(phase, redactStrings(this.reportedLeadRequestFor(ctx, phase), scrubLeadText));
         onRuntimeConfig = (obs) => {
           try {
-            reporter.observe(entry, toLeadObservation(obs));
+            reporter.observe(entry, toLeadObservation(redactStrings(obs, scrubLeadText)));
           } catch {
             /* an observation is best-effort and never reaches the turn */
           }
@@ -5880,15 +6651,25 @@ export class CodexExecutor implements Executor {
       const request = this.buildRunRequest(ctx, phase, prompt, resumeId, turnAbort.signal, selection, repoInstructions, ownerCompletionRecheck);
       request.rootDispatch = dispatch;
       if (onRuntimeConfig) request.onRuntimeConfig = onRuntimeConfig;
-      let turn = harness.startTurn(request);
-      let events = turn.events[Symbol.asyncIterator]();
+      this.lastRootRequest = request;
+      let turn!: ReturnType<CodexHarness["startTurn"]>;
+      let events!: ReturnType<ReturnType<CodexHarness["startTurn"]>["events"][typeof Symbol.asyncIterator]>;
       let first = await (async () => {
         try {
+          if (phase === "implement" && resumeId) {
+            checkDispatch();
+            if (harness.rootThreadId !== undefined) harness.verifyPreparedPhaseModel(request);
+            else await harness.prepareRootAndThread(request, { verifyPhaseModel: true });
+            checkDispatch();
+          }
+          turn = harness.startTurn(request);
+          events = turn.events[Symbol.asyncIterator]();
           return await events.next();
         } catch (error) {
           // A rejected thread/resume has started no model turn. The persisted rollout may
           // have disappeared or the provider may refuse it despite a successful preflight.
           if (!resumeId || !(error instanceof CodexResumeError)) throw error;
+          if (this.phaseTransition.current?.pending || restoredPlanPhaseRequiresResume(ctx)) throw new PhaseSwitchUnverifiedError("malformed", {}, {});
           // A policy-held conversation never falls back: no lineage-break notice (no fresh admission
           // happened) and no thread/start. The runner re-holds the run for its owner.
           if (ctx.preserveConversation === true) throw new PolicyContinuationRejected("provider_resume_rejected");
@@ -6012,13 +6793,24 @@ export class CodexExecutor implements Executor {
    * PauseNowSignal) always trips, and a NEWER owner/wall pause arrives as a fresh generation, never
    * through this spent signal.
    */
+  private captureSwitch(ctx: RunContext, state: CodexPauseNowState, error?: CredentialSwitchSignal) {
+    return state.switchToken ??= {
+      seq: state.switchSeq,
+      signal: ctx.signal?.reason instanceof CredentialSwitchSignal ? ctx.signal : undefined,
+      error: ctx.signal?.reason instanceof CredentialSwitchSignal ? ctx.signal.reason : error ?? new CredentialSwitchSignal(),
+    };
+  }
+
   private pendingInterruption(ctx: RunContext, pauseNow: CodexPauseNowState, wall: RunWall): string | undefined {
-    if (ctx.signal?.aborted) {
+    if (ctx.cancelRequested?.() || ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted) return REASON_CANCEL;
+    if (ctx.signal?.aborted && !(ctx.signal.reason instanceof CredentialSwitchSignal &&
+        pauseNow.handledSwitchSignals.has(ctx.signal))) {
       const mode = ctx.pauseModeRequested?.();
       const stalePause = ctx.signal.reason instanceof PauseNowSignal &&
         (mode == null || (pauseNow.sharedAbortHandled && mode !== "wall"));
       if (!stalePause) return reasonForSignal(ctx.signal);
     }
+    if (pauseNow.switchSeq > pauseNow.handledSwitchSeq) return REASON_SWITCH;
     if (pauseNow.pending) return REASON_PAUSE;
     if (wall.remainingMs <= 0) return REASON_WALL;
     return undefined;
@@ -6058,6 +6850,7 @@ export class CodexExecutor implements Executor {
   }
 
   private tripError(reason: string, pauseToken: PauseNowToken, processedEvents: number, retryClassification?: Readonly<CodexErrorClassification>): Error {
+    if (reason === REASON_SWITCH) return new CredentialSwitchSignal();
     return new CodexTurnTripError(reason, pauseToken, processedEvents, retryClassification);
   }
 
@@ -6124,14 +6917,26 @@ export class CodexExecutor implements Executor {
       const fresh = await recreateEpoch();
       harness = fresh.harness;
       registry = fresh.registry;
-      resumeId = fresh.resumeSessionId;
+      resumeId = fresh.harness.rootThreadId ?? fresh.resumeSessionId;
       buildPhaseBroker = fresh.buildPhaseBroker;
+    };
+    const continueSwitch = async (error: unknown): Promise<void> => {
+      const token = this.captureSwitch(ctx, pauseNow, error instanceof CredentialSwitchSignal ? error : undefined);
+      if (ctx.cancelRequested?.() || ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted ||
+          (ctx.signal?.aborted && reasonForSignal(ctx.signal) === REASON_CANCEL)) throw new Error(REASON_CANCEL);
+      if (!pauseNow.continueSwitch) throw token.error;
+      const current = await pauseNow.continueSwitch(phase === "plan" ? "plan_turn" : "implement_turn");
+      harness = current.harness;
+      registry = current.registry;
+      resumeId = current.harness.rootThreadId ?? current.resumeSessionId;
+      buildPhaseBroker = current.buildPhaseBroker;
     };
     turnLoop: for (;;) {
       try {
         // Use consumable lifecycle state, not the sticky pause mode, before releasing again.
         const pending = this.pendingInterruption(ctx, pauseNow, wall);
         if (ctx.cancelRequested?.() || pending === REASON_CANCEL) throw new Error(REASON_CANCEL);
+        if (pending === REASON_SWITCH) { this.captureSwitch(ctx, pauseNow); throw new CredentialSwitchSignal(); }
         if (this.captureMayHaveDrained?.()) {
           if (pending !== undefined) throw new CodexTurnTripError(pending, pauseNow.capture());
           if (pauseNow.vaultLock.latched) throw new CodexCredentialDeferredError();
@@ -6152,6 +6957,10 @@ export class CodexExecutor implements Executor {
         // the next turn trips at its start and every boundary reconcile defers on the latch.
         return { kind: "turn", result };
       } catch (caught) {
+        if (caught instanceof CredentialSwitchSignal || (caught instanceof CodexTurnTripError && caught.message === REASON_SWITCH)) {
+          await continueSwitch(caught);
+          continue turnLoop;
+        }
         let err: unknown = caught instanceof PauseNowSignal
           ? new CodexTurnTripError(REASON_PAUSE, pauseNow.capture()) : caught;
         // Issue #1789: a vault-lock latch in force turns the turn's failure into a deferral. Cancel
@@ -6169,6 +6978,11 @@ export class CodexExecutor implements Executor {
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
           const reason = this.pendingInterruption(ctx, pauseNow, wall);
           if (reason !== undefined) err = new CodexTurnTripError(reason, pauseNow.capture());
+          else if (ctx.waitForEvalLimit && !idleOperation) {
+            await ctx.waitForEvalLimit(caught);
+            resumeId = harness.rootThreadId ?? resumeId;
+            continue turnLoop;
+          }
         }
         // Issue #2099: a transient PROVIDER failure (closed classification, never message text) is
         // retried in the same thread, a bounded number of times, then escalates as
@@ -6225,6 +7039,10 @@ export class CodexExecutor implements Executor {
         // At most one idle capture and one declined hold; each new interruption leaves
         // the idle arm and follows the existing pause/wall route with its own snapshot.
         routeTrip: for (;;) {
+          if (err instanceof CodexTurnTripError && err.message === REASON_SWITCH) {
+            await continueSwitch(err);
+            continue turnLoop;
+          }
           const msg = err instanceof Error ? err.message : "";
           // Issue #1764: the interrupt generation this path handles, captured before any await; a
           // newer `now`/`wall` that lands during an await below stays pending for the re-drive.
@@ -6417,12 +7235,13 @@ export class CodexExecutor implements Executor {
    */
   private async releaseInitialCredential(
     ctx: RunContext,
+    binding: CodexBinding,
     registerToken: (token: string) => void,
     committed: CodexCommittedGenerationCell,
     signal: AbortSignal,
     revision: number,
+    assertCurrent: () => void,
   ): Promise<string> {
-    const binding = this.opts.binding;
     const expected = binding.authMode === "subscription"
       ? {
           authMode: "subscription" as const,
@@ -6433,6 +7252,7 @@ export class CodexExecutor implements Executor {
     const attempts = Math.max(1, Math.floor(this.deps.initialCredentialAttempts ?? 6));
     const baseDelay = Math.max(0, this.deps.initialCredentialBaseDelayMs ?? 2000);
     const checkAbort = (): void => {
+      assertCurrent();
       this.assertCaptureAdmission(revision);
       this.epochAdmission?.();
       if (signal.aborted) throw new CodexRequestFailure("parent_abort");
@@ -6483,25 +7303,38 @@ export class CodexExecutor implements Executor {
   private startChildTurn(
     harness: CodexHarness,
     provider: CodexProviderConfig,
+    binding: CodexExecutionAuthority,
     workspace: string,
     spec: StartChildTurnSpec,
     interruptDeadlineMs: number,
     ctx: RunContext,
   ): Promise<ChildThreadController> {
     return (async (): Promise<ChildThreadController> => {
+      // Preparation may construct B's broker before ordinary work is admitted.
+      this.assertSwitchAdmission();
+      // Resolve internal role selections against THIS epoch's immutable authority, never
+      // the owner's current provider source. Internal models without a slot use default.
+      const entry = binding.authMode === "provider"
+        ? binding.providerBinding.model_map[resolveCodexProviderModelSlot(spec.model, binding.providerBinding.model_map)]
+        : undefined;
+      const childModel = entry?.model ?? spec.model ?? provider.model;
       // Start a CHILD thread on the SAME app-server transport as the root (same untrusted
       // project / doc-max-0 config, never a hook-trust bypass).
       const threadRes = await harness.requestOnTransport<{ thread?: { id?: string } }>(
         "thread/start",
         {
-          model: spec.model ?? provider.model,
+          model: childModel,
           modelProvider: provider.name,
           cwd: workspace,
           approvalPolicy: "never",
           ephemeral: true,
           environments: [],
           dynamicTools: buildCodexDynamicTools(spec.grants),
-          config: { project_doc_max_bytes: 0, projects: { [workspace]: { trust_level: "untrusted" } } },
+          config: {
+            project_doc_max_bytes: 0,
+            projects: { [workspace]: { trust_level: "untrusted" } },
+            ...(entry?.context_window !== undefined ? { model_context_window: entry.context_window } : {}),
+          },
           developerInstructions: spec.systemPrompt,
         },
         { signal: spec.signal },
@@ -6510,11 +7343,8 @@ export class CodexExecutor implements Executor {
       if (typeof childThreadId !== "string" || childThreadId.length === 0) {
         throw new Error("codex child thread/start returned no thread id");
       }
-      // PRD #1332 C4a: capture the CHILD thread->model mapping the moment the child thread id
-      // is known, with the SAME model selected for its thread/start (`spec.model ?? provider.
-      // model`). Without this the child's token-usage notes would be an unknown thread and its
-      // usage would be dropped rather than charged to its actual model.
-      harness.recordChildThreadModel(childThreadId, spec.model ?? provider.model);
+      // Charge child usage to the same mapped model sent to thread/start and turn/start.
+      harness.recordChildThreadModel(childThreadId, childModel);
       // Register the sink BEFORE turn/start so no child turn frame is missed by the demux.
       const sink = new ChildFrameQueue();
       harness.registerChildSink(childThreadId, sink);
@@ -6523,15 +7353,17 @@ export class CodexExecutor implements Executor {
       try {
         const turnParams: Record<string, unknown> = {
           threadId: childThreadId,
+          environments: [],
           input: [{ type: "text", text: spec.taskInput }],
         };
-        if (spec.model !== undefined) turnParams.model = spec.model;
+        if (binding.authMode === "provider" || spec.model !== undefined) turnParams.model = childModel;
         if (spec.effort !== undefined) turnParams.effort = spec.effort;
         const revision = this.captureRevision;
         const check = (): void => {
           spec.signal?.throwIfAborted();
           if (ctx.cancelRequested?.() || ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted)
             throw new CodexRequestFailure("parent_abort");
+          this.assertSwitchAdmission();
           this.assertCaptureAdmission(revision);
           assertResidueQuarantineOpen("provider_turn");
         };
@@ -6609,6 +7441,27 @@ export class CodexExecutor implements Executor {
     });
   }
 
+  /** The provider map slot a phase's lead model resolves to on a provider-bound run (undefined for a vendor
+   *  run). Only a model whose source is `run_override` or `schedule_pin` is an explicit owner choice and
+   *  must have its own map key; every uzi-selected model (the owner's planning default, user default,
+   *  template, built-in) uses its own key when the map has one and the `default` slot otherwise. The source
+   *  is the one the phase's request carries, so a planning model is judged by its own source. */
+  private providerSlotFor(ctx: RunContext, phase: "plan" | "implement", request = this.leadRequestFor(ctx, phase)): keyof ClaimCodexProviderBinding["model_map"] | undefined {
+    const binding = this.opts.binding;
+    if (binding.authMode !== "provider") return undefined;
+    return resolveCodexProviderModelSlot(request.model, binding.providerBinding.model_map,
+      request.modelSource === "run_override" || request.modelSource === "schedule_pin");
+  }
+
+  /** The lead request as reported to the lead-config row. A provider run reports the mapped gateway
+   *  model it actually sends and observes, never the logical vendor name; effort and sources pass through. */
+  private reportedLeadRequestFor(ctx: RunContext, phase: "plan" | "implement"): LeadRequest {
+    const request = this.leadRequestFor(ctx, phase);
+    const binding = this.opts.binding;
+    if (binding.authMode !== "provider") return request;
+    return { ...request, model: binding.providerBinding.model_map[this.providerSlotFor(ctx, phase, request)!]!.model };
+  }
+
   private buildRunRequest(
     ctx: RunContext,
     phase: "plan" | "implement",
@@ -6682,17 +7535,22 @@ export class CodexExecutor implements Executor {
     // PRD #3244: the model and effort sent below are the same LeadRequest the lead-config row reports.
     const leadRequest = this.leadRequestFor(ctx, phase);
     const effort = leadRequest.effort;
+    const shippedModel = phase === "plan" && ctx.config?.plan_phase?.model
+      ? ctx.config.plan_phase.model : ctx.config?.default_model;
     if (parkRunEnabled(ctx, phase)) prompt += "\n\n" + PARK_RUN_CONTINUATION;
     // Lead wiring must carry this worker-owned access into root-thread registration and the broker.
     // Presence is consent: runner only supplies the gate/hooks for strictly opted-in publishing runs.
+    const runEnvAppend = buildRunEnvBlock(ctx.injectedRunEnv);
     const request: RunTurnRequest = {
       semanticPlanning: ctx.semanticPlanning,
       ciEvidencePrepared: !!ctx.ciEvidence,
       prompt: prompt + ciEvidencePrompt(ctx.ciEvidence),
       systemPrompt,
       childTurnBudgetMs: this.childTurnDeadlineMs(),
+      ...(runEnvAppend ? { runEnvAppend } : {}),
       phase,
       ownerDecisionRequested: ctx.completionInterlock === true && resolveRunKind(ctx.kind) === "issue" && !ctx.interactive,
+      redactText: ctx.redactText,
       parkRunSupported: ctx.parkRunSupported,
       // Phase-independent: the root vocabulary is registered once at thread/start and survives
       // the approval thread/resume; the broker gates the phase.
@@ -6706,14 +7564,16 @@ export class CodexExecutor implements Executor {
       // the claim; otherwise use the selected valid owner pin, then the provider default. render.ts's
       // resolveModel re-validates request.model downstream and codex-harness.ts's
       // `rendered.lead.model ?? this.provider.model` supplies the same default for an out-of-set value.
-      model: leadRequest.model!,
+      model: this.opts.binding.authMode === "provider"
+        ? this.opts.binding.providerBinding.model_map[this.providerSlotFor(ctx, phase, leadRequest)!]!.model
+        : leadRequest.model!,
       // PRD #1551 (D4/D5): mark the ROOT model's provenance ONLY when it came from the
-      // server worker default (a present, non-empty `default_model`). This is the sole
+      // server-shipped phase/default model (present and non-empty). This is the sole
       // source render.ts's resolveModel lets carry a validated CUSTOM (non-curated) ID
       // through unchanged; a malformed worker default then fails the run loudly rather
       // than silently substituting gpt-6-astra. The provider fallback above carries no
       // provenance, so it stays closed to the curated set exactly as before.
-      ...(typeof ctx.config?.default_model === "string" && ctx.config.default_model.length > 0
+      ...(this.opts.binding.authMode === "provider" || (typeof shippedModel === "string" && shippedModel.length > 0)
         ? { modelSource: "worker_default" as const }
         : {}),
       ...(resumeId !== undefined ? { resumeSessionId: resumeId } : {}),
@@ -6737,12 +7597,14 @@ export class CodexExecutor implements Executor {
   /** Issue #1866 M2: `facts` appends the run-start environment facts block (empty ⇒ unchanged). */
   private planPrompt(ctx: RunContext, facts?: EnvFacts): string {
     const head = ctx.issueIid != null
-      ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
+      ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid, ctx.issueKey), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
       : `${ctx.issueTitle}\n\n${ctx.issueDescription}`;
     const review = buildReviewCommentsContext(ctx.reviewComments);
     const withReview = review ? `${head}\n\n${review}` : head;
     const block = buildEnvironmentFactsBlock(facts);
-    const body = `${withReview}\n\nProduce a plan for this work and submit it for approval.\n\n${depsProvisionPlanNote()}${block ? `\n\n${block}` : ""}`;
+    // PRD #4416 M2: the run's user variables (lead lane; absent otherwise), after the facts block.
+    const runEnvBlock = buildRunEnvBlock(ctx.injectedRunEnv);
+    const body = `${withReview}\n\nProduce a plan for this work and submit it for approval.\n\n${depsProvisionPlanNote()}${block ? `\n\n${block}` : ""}${runEnvBlock ? `\n\n${runEnvBlock}` : ""}`;
     // PRD #1416 M1: these Codex builders bypass the shared buildPlanPrompt/buildImplementPrompt,
     // so prepend the published-floor paragraph here. Empty ⇒ unchanged (a fresh branch).
     // #1416 (MR-rework): thread autoApprove so an autopilot Codex run gets the autopilot-safe
@@ -6816,7 +7678,7 @@ export class CodexExecutor implements Executor {
           "</approved_plan>",
         ].join("\n")
       : approved ? approved : ctx.issueIid != null
-        ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
+        ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid, ctx.issueKey), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
         : `${ctx.issueTitle}\n\n${ctx.issueDescription}`;
     // PRD #1416 M1: prepend the published-floor paragraph whether or not a plan is approved.
     // Empty ⇒ unchanged (a fresh branch).
@@ -6834,7 +7696,10 @@ export class CodexExecutor implements Executor {
     // Codex framing. Empty (no approved breakdown) leaves the prompt byte-identical.
     const prompt = withMilestoneNote(note ? `${note}\n\n${withClaims}` : withClaims, milestoneNote);
     const block = buildEnvironmentFactsBlock(facts);
-    const withFacts = block ? `${prompt}\n\n${block}` : prompt;
+    const withFactsOnly = block ? `${prompt}\n\n${block}` : prompt;
+    // PRD #4416 M2: the run's user variables ride every implement prompt this builder returns, like the facts.
+    const runEnvBlock = buildRunEnvBlock(ctx.injectedRunEnv);
+    const withFacts = runEnvBlock ? `${withFactsOnly}\n\n${runEnvBlock}` : withFactsOnly;
     const dockerResume = dockerScratchResumeNote(ctx.dockerScratchResume);
     return dockerResume ? `${withFacts}\n\n${dockerResume}` : withFacts;
   }
@@ -7624,6 +8489,12 @@ async function launchRegisteredEffectRoot(
   return { handle, root };
 }
 
+/** Issue #4416: the Docker client config directory granted to a run's model commands: the run
+ *  home's `.docker`, except for a cross-check run, which is never granted one. */
+export function runDockerConfigDir(kind: string | undefined, homeRoot: string): string | undefined {
+  return kind === "cross_check" ? undefined : path.join(homeRoot, ".docker");
+}
+
 /** Build the fixed argv for the root-owned Landlock wrapper used by uid 10003.
  * Landlock allowlists only this run's worktree, its random private tmp and
  * read-only system/toolchain paths, so sibling `/data`, `/run`, `/proc` and `/tmp`
@@ -7638,10 +8509,21 @@ async function launchRegisteredEffectRoot(
  * lands AFTER `--` and the Go sandbox reads it as part of the child, never as the
  * mode.
  *
+ * `dockerConfigDir` (issue #4416) emits `--docker-config <dir>` after the cache flag and before
+ * `--mode`. It must be an absolute, clean path whose last element is `.docker` (the run home's
+ * Docker config directory); the sandbox creates and Landlock-grants exactly it, or degrades
+ * without it. Only model commands of a non-cross-check run pass it.
+ *
  * `nullStdin` emits `--stdin null` after `--mode` (also before `--`), giving the command an
  * empty stdin. Only model-authorized commands set it: their inherited stdin is a pipe nobody
  * writes or closes, so `rg PATTERN` or `cat` would block until the wall deadline. The fileop
  * root and boundary processes (git `index-pack --stdin`) leave it unset and keep their stdin. */
+export interface CommandSandboxOptions {
+  cacheDir?: string;
+  nullStdin?: boolean;
+  dockerConfigDir?: string;
+}
+
 export function commandSandboxArgv(
   worktreePath: string,
   cwd: string,
@@ -7649,8 +8531,7 @@ export function commandSandboxArgv(
   args: readonly string[],
   privateTmp: string,
   mode: CommandSandboxMode,
-  cacheDir?: string,
-  nullStdin?: boolean,
+  { cacheDir, nullStdin, dockerConfigDir }: CommandSandboxOptions = {},
 ): string[] {
   const worktree = path.resolve(worktreePath);
   const workCwd = path.resolve(cwd);
@@ -7664,11 +8545,16 @@ export function commandSandboxArgv(
   if (cacheDir !== undefined && (path.dirname(cacheDir) !== CODEX_COMMAND_CACHE_ROOT || path.resolve(cacheDir) !== cacheDir)) {
     throw new TrustedExecutionRefusal("command cache must be a clean child of the command cache root");
   }
+  if (dockerConfigDir !== undefined
+    && (!path.isAbsolute(dockerConfigDir) || path.resolve(dockerConfigDir) !== dockerConfigDir || path.basename(dockerConfigDir) !== ".docker")) {
+    throw new TrustedExecutionRefusal("command docker config must be a clean absolute path named .docker");
+  }
   return [
     "--root", worktree,
     "--tmp", privateTmp,
     "--cwd", workCwd,
     ...(cacheDir === undefined ? [] : ["--cache", cacheDir]),
+    ...(dockerConfigDir === undefined ? [] : ["--docker-config", dockerConfigDir]),
     "--mode", mode,
     ...(nullStdin === true ? ["--stdin", "null"] : []),
     "--", command, ...args,
@@ -7686,7 +8572,8 @@ export function commandSandboxArgv(
  *     displace or drop the boundary dirs (the fixed prefix always wins on a collision).
  *   - the OTHER allowlisted vars (NIX_SSL_CERT_FILE / LOCALE_ARCHIVE) are folded in.
  *   - an optional startup-resolved Docker host is set after the toolEnv fold.
- *   - the worker's optional Go concurrency defaults (GOFLAGS=-p=N, GOMAXPROCS=N; issue #3382)
+ *   - the worker's optional Go concurrency defaults (GOFLAGS=-p=N, GOMAXPROCS=N; issue #3382) and
+ *     GOMEMLIMIT (WORKER_GO_MEMLIMIT; an injected run variable named GOMEMLIMIT wins over it)
  *     are set after the fold; absent settings add no key.
  *   - a `toolEnv` entry can NEVER overwrite a boundary literal (PATH/TMPDIR/LANG/HOME) or a
  *     PROTECTED_ENV_KEYS member — {@link COMMAND_ENV_PROTECTED_KEYS} unions both, because
@@ -7699,11 +8586,53 @@ export function commandSandboxArgv(
  *     (/proc and /sys are not granted). Under `best-effort` it is not advertised either, by
  *     design, even on a Landlock-less (degraded, unconfined) kernel where Chromium might run:
  *     discovery is advertised only for the mode whose launch the worker-uid proof covers.
+ *   - PRD #4416 M2: `runEnv` (lead lane only) adds the run's user variables after the toolEnv
+ *     fold, lowest precedence (see foldRunEnv): never a protected key, git config carrier, denied
+ *     name or key already set; the worker keys below overwrite it.
  *   - issue #1716: a `toolEnv` entry can NEVER inject git config (GIT_CONFIG_COUNT,
  *     GIT_CONFIG_KEY_n/VALUE_n, GIT_CONFIG_PARAMETERS); run() adds the worker's own
  *     trust afterwards ({@link withCommandGitTrust}).
  */
-export function buildCommandEnv(tmpdir: string, toolEnv: Record<string, string>, dockerHost?: string, browserDiscovery = false): NodeJS.ProcessEnv {
+export function buildCommandEnv(
+  tmpdir: string,
+  toolEnv: Record<string, string>,
+  dockerHost?: string,
+  browserDiscovery = false,
+  runEnv?: RunEnvInjection,
+): NodeJS.ProcessEnv {
+  const env = commandPreFoldEnv(tmpdir, toolEnv);
+  // PRD #4416 M2: the run's user variables, lowest precedence: after the tool profile, before every
+  // worker-set key below, and never a protected key or git config carrier.
+  const injectedRunEnv = foldRunEnv(env, runEnv, isCommandRunEnvProtected);
+  // PRD #4416 M2: the worker-set keys below overwrite a user variable of the same name silently (no
+  // drop event); every such key is also denied by name (RUN_ENV_DENIED_NAMES / prefixes), so a user
+  // variable never reaches this point under it. The one exception is GOMEMLIMIT: it is not denied, and
+  // the worker default yields to an injected run variable of that name.
+  // Issue #3382: the worker's optional Go build concurrency defaults, applied after the fold.
+  Object.assign(env, goConcurrencyEnv());
+  applyGoMemLimitDefault(env, injectedRunEnv);
+  if (dockerHost !== undefined) env.DOCKER_HOST = dockerHost;
+  if (browserDiscovery) Object.assign(env, BROWSER_DISCOVERY_ENV);
+  return env;
+}
+
+/** The keys {@link buildCommandEnv} refuses to let a user variable take. */
+const isCommandRunEnvProtected = (k: string): boolean => COMMAND_ENV_PROTECTED_KEYS.has(k) || isGitConfigEnvKey(k);
+
+/** PRD #4416 M2: which of `vars` {@link buildCommandEnv} injects and which it drops for these inputs, computed over
+ *  the same pre-fold env the builder folds into and with the same predicate, so the executor can name them
+ *  once per run (before any prompt) and pass it to the builder as `RunEnvInjection.set`, which folds exactly it. */
+export function commandRunEnvInjected(
+  vars: readonly ClaimRunEnvVar[],
+  tmpdir: string,
+  toolEnv: Record<string, string>,
+): RunEnvInjectedSet {
+  return runEnvInjectedSet(vars, Object.keys(commandPreFoldEnv(tmpdir, toolEnv)), isCommandRunEnvProtected);
+}
+
+/** The command env before the run's variables fold in: the fixed boundary keys, UZI_SQLC_DIR and the
+ *  provisioned tool env minus the protected keys and git config carriers. */
+function commandPreFoldEnv(tmpdir: string, toolEnv: Record<string, string>): NodeJS.ProcessEnv {
   const provisionedPath = toolEnv.PATH;
   const env: NodeJS.ProcessEnv = {
     // The fixed boundary dirs come first; a provisioned PATH is appended (never prepended,
@@ -7721,10 +8650,6 @@ export function buildCommandEnv(tmpdir: string, toolEnv: Record<string, string>,
     if (isGitConfigEnvKey(k)) continue;
     env[k] = v;
   }
-  // Issue #3382: the worker's optional Go build concurrency defaults, applied after the fold.
-  Object.assign(env, goConcurrencyEnv());
-  if (dockerHost !== undefined) env.DOCKER_HOST = dockerHost;
-  if (browserDiscovery) Object.assign(env, BROWSER_DISCOVERY_ENV);
   return env;
 }
 
@@ -7806,8 +8731,7 @@ function commandEffectSpec(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   mode: CommandSandboxMode,
-  cacheDir?: string,
-  nullStdin?: boolean,
+  { cacheDir, nullStdin, dockerConfigDir }: CommandSandboxOptions = {},
 ): CodexEffectLaunchSpec {
   const cleanupToken = randomUUID();
   const privateTmp = `/tmp/uzi-codex-command-${cleanupToken}`;
@@ -7816,6 +8740,10 @@ function commandEffectSpec(
   // one they are removed, so a command never names a cache the sandbox did not grant.
   const commandEnv: NodeJS.ProcessEnv = { ...env };
   for (const key of Object.keys(commandEnv)) if (isCommandCacheEnvKey(key)) delete commandEnv[key];
+  // Issue #4416: DOCKER_CONFIG is likewise owned here: always stripped from the copied
+  // variables, then set to the run's granted `.docker` only when one is passed.
+  delete commandEnv.DOCKER_CONFIG;
+  if (dockerConfigDir !== undefined) commandEnv.DOCKER_CONFIG = dockerConfigDir;
   if (cacheDir !== undefined) {
     commandEnv.GOMODCACHE = `${cacheDir}/gomod`;
     commandEnv.GOCACHE = `${cacheDir}/gocache`;
@@ -7824,7 +8752,7 @@ function commandEffectSpec(
   return {
     identity: "command",
     command: COMMAND_SANDBOX_BIN,
-    args: commandSandboxArgv(worktreePath, cwd, command, args, privateTmp, mode, cacheDir, nullStdin),
+    args: commandSandboxArgv(worktreePath, cwd, command, args, privateTmp, mode, { cacheDir, nullStdin, dockerConfigDir }),
     cwd: worktreePath,
     env: { ...commandEnv, HOME: privateTmp, TMPDIR: privateTmp },
     supervisorBin: SUPERVISOR_BIN,
@@ -7854,6 +8782,7 @@ export function makeDefaultSpawnCommand(
   wallMs: number = DEFAULT_COMMAND_WALL_MS,
   longWallMs: number = LONG_COMMAND_WALL_MS,
   capturedMemory?: CapturedMemoryContext,
+  dockerConfigDir?: string,
 ): SpawnCommandSeam {
   return async (argv, opts): Promise<SpawnCommandResult> => {
       const effectiveWallMs = opts.long_running === true ? longWallMs : wallMs;
@@ -7889,7 +8818,7 @@ export function makeDefaultSpawnCommand(
       const launched = await launchRegisteredEffectRoot(
         registry,
         boundedLaunch,
-        commandEffectSpec(worktreePath, opts.cwd ?? worktreePath, cmd ?? "/bin/sh", rest, opts.env ?? commandEnv, mode, withCache.dir, true),
+        commandEffectSpec(worktreePath, opts.cwd ?? worktreePath, cmd ?? "/bin/sh", rest, opts.env ?? commandEnv, mode, { cacheDir: withCache.dir, nullStdin: true, dockerConfigDir }),
         reapDeadlineMs,
         "command",
         log,
@@ -8063,7 +8992,7 @@ function makeBoundaryProcessSpawner(
     let handle: CodexRootHandle;
     try {
       const spec: CodexEffectLaunchSpec = request.identity === "command"
-        ? commandEffectSpec(request.cwd, request.cwd, command, args, request.env, mode, withCache.dir)
+        ? commandEffectSpec(request.cwd, request.cwd, command, args, request.env, mode, { cacheDir: withCache.dir })
         : {
             identity: "worker_pat",
             command,
@@ -8110,11 +9039,11 @@ async function defaultLaunchProviderRoot(
   const handle = await launch({
     ownedDataRoot: spec.ownedDataRoot,
     // No credentialValue: the token flows over `account/login/start`, never the launcher env.
-    provider: {
+    ...(spec.providerBinding ? { providerBinding: spec.providerBinding, ...(spec.codexExtraCa ? { codexExtraCa: spec.codexExtraCa } : {}) } : { provider: {
       name: spec.provider.name,
       baseUrl: spec.provider.baseUrl,
       envKey: spec.provider.envKey,
-    },
+    } }),
     model: spec.model,
     codexBin: CODEX_BIN,
     supervisorBin: SUPERVISOR_BIN,

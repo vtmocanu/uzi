@@ -1,21 +1,22 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import type { ReactElement } from "react";
 import { AppShell } from "./components/AppShell";
 import { AdminRoute, GuestRoute, ProtectedRoute } from "./components/RouteGuards";
 import { Landing } from "./pages/Landing";
 import { Login } from "./pages/Login";
 import { Register } from "./pages/Register";
-import { Dashboard } from "./pages/Dashboard";
 import { OverviewNext } from "./pages/OverviewNext";
 import { AdminUsers } from "./pages/AdminUsers";
 import { AdminRateLimits } from "./pages/AdminRateLimits";
 import { AdminSettings } from "./pages/AdminSettings";
+import { AdminWorkers } from "./pages/AdminWorkers";
 import { AdminBranding } from "./pages/AdminBranding";
 import { AdminHealth } from "./pages/AdminHealth";
 import { AdminProducts } from "./pages/AdminProducts";
 import { Settings } from "./pages/Settings";
 import { AppearanceSettings } from "./pages/AppearanceSettings";
 import { RunDefaults } from "./pages/RunDefaults";
+import { ModelsSettings } from "./pages/ModelsSettings";
 import { AccessSettings } from "./pages/AccessSettings";
 import { MemorySettings } from "./pages/MemorySettings";
 import { CliAuth } from "./pages/CliAuth";
@@ -28,7 +29,9 @@ import { Skills } from "./pages/Skills";
 import { ToolAllowlist } from "./pages/ToolAllowlist";
 import { AdminBlockedRepos } from "./pages/AdminBlockedRepos";
 import { AdminEgressProfiles } from "./pages/AdminEgressProfiles";
+import { AdminSharedProviders } from "./pages/AdminSharedProviders";
 import { ForgeSettings } from "./pages/ForgeSettings";
+import { IssueTrackerSettings } from "./pages/IssueTrackerSettings";
 import { Repos } from "./pages/Repos";
 import { Board } from "./pages/Board";
 import { IssueView } from "./pages/IssueView";
@@ -41,6 +44,7 @@ import { ChatList, ChatConversation } from "./pages/Chat";
 import { WorkersSettings } from "./pages/WorkersSettings";
 import { Docs } from "./pages/Docs";
 import { DocPage } from "./pages/DocPage";
+import { ModulePage } from "./modules/ModulePage";
 
 // The guard wrapping a route's page. "public" means the page renders with NO
 // guard (still inside AppShell) — the docs pages, the CLI-auth and Connect consent pages,
@@ -65,6 +69,13 @@ export interface AppRoute {
   // Renders as a CHILD of the shared RunsLayout parent rather than as its own
   // top-level guarded route, so the shared layout survives tab switches.
   layout?: "runs";
+}
+
+// The legacy Overview URLs (/overview/next, the preview bookmark, and /overview/classic, the
+// retired old page) both land on the default Overview, keeping a demo scenario and fragment.
+function OverviewRedirect() {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: "/dashboard", search, hash }} replace />;
 }
 
 // Every route the app serves. React Router v6 ranks matches by specificity, not
@@ -100,15 +111,20 @@ export const APP_ROUTES: AppRoute[] = [
   // The sidebar's single Admin entry lands on the first AdminShell tab.
   { path: "/admin", element: <Navigate to="/admin/users" replace />, guard: "public" },
   // Authenticated app.
-  { path: "/dashboard", element: <Dashboard />, guard: "protected" },
-  // The Overview preview (PRD #3878): linked from /dashboard and back; #3877 promotes or drops it.
-  { path: "/overview/next", element: <OverviewNext />, guard: "protected" },
+  { path: "/dashboard", element: <OverviewNext />, guard: "protected" },
+  // PRD #3877 M2: the old page is retired; its URL keeps working as a redirect.
+  { path: "/overview/classic", element: <OverviewRedirect />, guard: "protected" },
+  { path: "/overview/next", element: <OverviewRedirect />, guard: "protected" },
   { path: "/settings", element: <Settings />, guard: "protected" },
   // Appearance (theme/mode/typeface) + demo mode, split out of the Account tab.
   { path: "/settings/appearance", element: <AppearanceSettings />, guard: "protected" },
+  // PRD #3263: every model and effort default in one grid, saved together.
+  { path: "/settings/models", element: <ModelsSettings />, guard: "protected" },
   // Run-behavior defaults, split out of the overloaded Account tab.
   { path: "/settings/run-defaults", element: <RunDefaults />, guard: "protected" },
   { path: "/settings/forge", element: <ForgeSettings />, guard: "protected" },
+  // External issue tracker connections (PRD #4173 M6).
+  { path: "/settings/issue-trackers", element: <IssueTrackerSettings />, guard: "protected" },
   { path: "/workers", element: <WorkersSettings />, guard: "protected" },
   { path: "/settings/access", element: <AccessSettings />, guard: "protected" },
   { path: "/settings/memory", element: <MemorySettings />, guard: "protected" },
@@ -141,10 +157,15 @@ export const APP_ROUTES: AppRoute[] = [
     guard: "protected",
     sample: "/repos/repo-uzi/issues/31",
   },
+  // PRD #4686: runtime web modules. One generic route; ModulePage resolves the id against
+  // /modules.json and adds AdminRoute for an adminOnly module. No `sample`: there is no
+  // fixture module, so the route smoke test mounts the bare pattern (the unknown-module view).
+  { path: "/m/:id/*", element: <ModulePage />, guard: "protected" },
   // Admin.
   { path: "/admin/users", element: <AdminUsers />, guard: "admin" },
   { path: "/admin/rate-limits", element: <AdminRateLimits />, guard: "admin" },
   { path: "/admin/settings", element: <AdminSettings />, guard: "admin" },
+  { path: "/admin/workers", element: <AdminWorkers />, guard: "admin" },
   { path: "/admin/branding", element: <AdminBranding />, guard: "admin" },
   { path: "/admin/tool-allowlist", element: <ToolAllowlist />, guard: "admin" },
   { path: "/admin/blocked-repos", element: <AdminBlockedRepos />, guard: "admin" },
@@ -152,6 +173,8 @@ export const APP_ROUTES: AppRoute[] = [
   { path: "/admin/products", element: <AdminProducts />, guard: "admin" },
   // PRD #1906 M1w: egress profiles ("site lists"), the only write surface for them.
   { path: "/admin/egress-profiles", element: <AdminEgressProfiles />, guard: "admin" },
+  // PRD #4324: admin-shared Claude provider definitions (users attach their own keys).
+  { path: "/admin/shared-providers", element: <AdminSharedProviders />, guard: "admin" },
   // PRD #1484 M4: the Admin → Health tab. LAST row (D1), guarded admin like its siblings.
   { path: "/admin/health", element: <AdminHealth />, guard: "admin" },
 ];

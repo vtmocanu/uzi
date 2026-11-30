@@ -8,7 +8,7 @@
 # provides: -
 # handoff:  -
 # mutates:  admin secrets (adds then deletes a codex openai_api_key default; temporarily deletes+recreates the default anthropic_token for the codex-only sub-scenario, which cascades its anthropic_rate_limits gauge row); creates a fire-once prompt schedule pinned harness=codex (deleted before this phase ends); creates several issues+runs on REPO_ID
-# restores: admin secrets end exactly as found (one default anthropic_token = $DUMMY_ANTHROPIC, zero codex-kind secrets); the anthropic_rate_limits gauge is reseeded 55/12 (phase 47's values) under the recreated token id; an EXIT-trap fail-safe recreates the default anthropic_token if a mid-scenario assertion fails, mirroring 34-vault.sh, so a fail-soft driver never strands the admin Codex-only; every run this phase creates ends completed or cancelled (no handoff, nothing for the quarantine sweep)
+# restores: admin secrets end exactly as found (one default anthropic_token = $DUMMY_ANTHROPIC, zero codex-kind secrets); the anthropic_rate_limits gauge is reseeded 55/12 (phase 47's values) under the recreated token id; an EXIT-trap fail-safe recreates the default anthropic_token if a mid-scenario assertion fails, mirroring 34-vault.sh, so a fail-soft driver never strands the admin Codex-only; every run this phase creates ends completed or cancelled (no handoff); the cancelled codex-only run's capture-less generation hold is resolved explicitly with resolve_fixture_source_hold before the phase ends
 # =============================================================================
 # PRD #1429 M6 — the last milestone of the atomic Codex public-activation PRD: prove
 # the WHOLE joined change (M1-M5) end to end, offline, through the fake forge + the
@@ -150,17 +150,22 @@ echo "$CX_RUN_JSON" | jq -e '.run.usage.cost_status == "unreported" and .run.usa
 pass "codex run cost_status=unreported, cost_usd=0, tokens folded honestly (21400 in / 6100 out) -- never a metered \$0"
 
 # D4: a Codex claim never opens/records an Anthropic credential. codex_secret_id/auth
-# mode ARE bound; anthropic_secret_id stays NULL; no run_credential_epochs row (that
-# journal is Anthropic-only, PRD #1247).
+# mode ARE bound; anthropic_secret_id stays NULL. Since #4201 a Codex claim journals
+# its own run_credential_epochs row (recordCodexEpoch): it must name the frozen Codex
+# secret with select_reason codex_binding, never an Anthropic credential.
 [ "$(db_psql "SELECT (codex_secret_id IS NOT NULL) FROM runs WHERE id='$CX_RUN'")" = t ] \
   || fail "codex run $CX_RUN has no frozen codex_secret_id"
 [ "$(db_psql "SELECT codex_auth_mode FROM runs WHERE id='$CX_RUN'")" = api_key ] \
   || fail "codex run $CX_RUN codex_auth_mode is not 'api_key'"
 [ "$(db_psql "SELECT (anthropic_secret_id IS NULL) FROM runs WHERE id='$CX_RUN'")" = t ] \
   || fail "codex run $CX_RUN carries a non-null anthropic_secret_id -- Anthropic-before-harness regression"
-[ "$(db_psql "SELECT count(*) FROM run_credential_epochs WHERE run_id='$CX_RUN'")" = 0 ] \
-  || fail "codex run $CX_RUN wrote an Anthropic run_credential_epochs row"
-pass "codex run $CX_RUN: bound codex_secret_id/api_key, NO anthropic_secret_id, NO run_credential_epochs row"
+[ "$(db_psql "SELECT count(*) FROM run_credential_epochs WHERE run_id='$CX_RUN'")" -ge 1 ] \
+  || fail "codex run $CX_RUN journaled no run_credential_epochs row (#4201 records the Codex binding)"
+[ "$(db_psql "SELECT count(*) FROM run_credential_epochs e JOIN runs r ON r.id = e.run_id
+    WHERE e.run_id='$CX_RUN' AND (e.secret_id IS DISTINCT FROM r.codex_secret_id
+      OR e.select_reason IS DISTINCT FROM 'codex_binding')")" = 0 ] \
+  || fail "codex run $CX_RUN has a run_credential_epochs row not bound to its Codex secret (codex_binding): $(db_psql "SELECT json_agg(json_build_object('gen', claim_generation, 'secret', secret_id, 'reason', select_reason)) FROM run_credential_epochs WHERE run_id='$CX_RUN'")"
+pass "codex run $CX_RUN: bound codex_secret_id/api_key, NO anthropic_secret_id, epoch rows name only the Codex binding"
 
 # --- (4) a Claude CONTROL run, same worker, same (now dual-credential) admin -------
 # Proves no fallback / no cross-contamination the OTHER direction: adding a Codex
@@ -249,10 +254,12 @@ pass "Codex-only user's plain run $CX_ONLY_RUN implicitly resolved to codex (D11
 # same idiom 22-steer-queue-delivery.sh uses for its own live-worker cancel-at-gate:
 # fire the cancel, then wait_status ... cancelled). Waiting here (rather than firing and
 # moving straight to teardown) settles the run to a terminal state before the phase
-# ends, so it can never still be mid-cancel when driver.sh's end-of-phase leak-sweep
-# quarantine scan runs (a hard fail under E2E_STRICT_LEAKS=1).
+# ends, so it can never still be mid-cancel when driver.sh's end-of-phase boundary
+# samples it (an unsettled run FAILs the phase).
 apipost "/api/runs/$CX_ONLY_RUN/inputs" '{"kind":"cancel","body":""}' >/dev/null 2>&1 || true
 wait_status "$CX_ONLY_RUN" cancelled
+CX_ONLY_GEN="$(db_psql "SELECT claim_generation FROM runs WHERE id = '$CX_ONLY_RUN'")"
+[[ "$CX_ONLY_GEN" =~ ^[1-9][0-9]*$ ]] || fail "codex-only run $CX_ONLY_RUN has no claim generation: '$CX_ONLY_GEN'"
 
 # Explicit restore (not just the trap fail-safe): recreate the default anthropic_token
 # with the SAME seeded literal via the upsert-shaped PUT (34-vault.sh's own restore
@@ -283,6 +290,12 @@ apiget /api/me/secrets | jq -e '
   ' >/dev/null \
   || fail "the codex-activation phase leaked a secret; admin should hold exactly one anthropic_token and zero codex-kind secrets: $(apiget /api/me/secrets | jq -c .)"
 pass "teardown: admin secrets end exactly as found (one anthropic_token, zero codex-kind secrets)"
+
+# The cancelled codex-only run left a capture-less source_only generation hold open that the
+# worker settles only slowly; resolve it explicitly after the dummy-key teardown, so a capture
+# that never settles cannot leave that key behind (the CLI authenticates with the admin's
+# uzc_ token, not the anthropic or openai secret).
+resolve_fixture_source_hold "$CX_ONLY_RUN" "$CX_ONLY_GEN"
 
 # --- (8) no dummy credential leak, in container logs or on the worker's disk -------
 # Same idiom as 23-secret-hygiene.sh: a positive control BEFORE the absence check (an

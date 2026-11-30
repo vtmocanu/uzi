@@ -28,7 +28,7 @@ import { boundedCommandWait } from "../codex/memory-command.js";
 import { screenBashCommand } from "../guardrails.js";
 import type { Logger } from "../log.js";
 import type { WorkerMemoryPressureResult } from "../protocol.js";
-import { makeTextRedactor } from "../redact.js";
+import { SecretSet } from "../redact.js";
 import { sanitizeForLog } from "../run-quiescence.js";
 import { asText, type ToolTextResult } from "../tool-evidence.js";
 import type { RecordedRoot } from "../worker-spawn-mark.js";
@@ -45,6 +45,9 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 export const MAX_COMMAND_TIMEOUT_MS = 3_600_000;
 export const MAX_CONCURRENT_COMMANDS = 8;
 const SPILL_CAP_BYTES = 64 * 1024 * 1024;
+/** Appended to every non-zero `exit` result: the code is the supervised shell's status, so
+ *  passing output from earlier commands can sit above it, and a code over 128 is ambiguous. */
+const NONZERO_EXIT_NOTE = "A non-zero exit code is the exit status of the supervised shell invocation. For a simple sequence that ran to completion, that is normally the status of its last command, so output above from earlier commands may still show success. A code above 128 can also mean the shell or its last command was stopped by a signal (128 + signal number), including a stop from outside the command, but a command can exit with such a code directly, so the number alone does not establish the cause.";
 export const MAX_COMMAND_BYTES = 131_000;
 export const DEFAULT_GRACE_MS = 5000;
 export const DEFAULT_CLEANUP_MS = 10_000;
@@ -104,8 +107,9 @@ export interface ClaudeCommandLaneOptions {
   readonly cliEnv: Readonly<Record<string, string | undefined>>;
   readonly secretPaths: readonly string[];
   readonly dockerWired: boolean;
-  /** Secrets redacted from the inline output. */
-  readonly secrets: readonly string[];
+  /** Secrets redacted from the inline output. A SecretSet is read live, so a secret added after
+   *  construction (an in-place credential switch) is scrubbed too. */
+  readonly secrets: readonly string[] | SecretSet;
   readonly log: Pick<Logger, "debug" | "info" | "warn">;
   /** Capture the worker-memory context for one turn (may throw the runner's retained stop). */
   readonly capturedMemory: () => CapturedMemoryContext;
@@ -192,6 +196,7 @@ export class ClaudeCommandLane {
   private readonly maxTimeoutMs: number;
   private readonly spillCapBytes: number;
   private readonly redact: (text: string) => string;
+  private readonly secretSet: SecretSet;
   /** The physical worktree the spill path is built from (see WRAPPER's parent check). */
   private readonly spillRoot: string;
   private readonly live = new Map<string, LiveCommand>();
@@ -216,7 +221,9 @@ export class ClaudeCommandLane {
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.maxTimeoutMs = opts.maxTimeoutMs ?? MAX_COMMAND_TIMEOUT_MS;
     this.spillCapBytes = opts.spillCapBytes ?? SPILL_CAP_BYTES;
-    this.redact = makeTextRedactor([...opts.secrets]);
+    this.secretSet = opts.secrets instanceof SecretSet ? opts.secrets : new SecretSet([...opts.secrets]);
+    const set = this.secretSet;
+    this.redact = (s) => set.text(s);
     // The wrapper only spills when the spill parent is physically where it is named, so the path
     // must be built from the resolved worktree. When it cannot be resolved, hand the wrapper a
     // path it rejects (the command still runs, unspilled).
@@ -480,7 +487,7 @@ export class ClaudeCommandLane {
   ): Promise<ToolTextResult> {
     const { handle } = launched;
     // (9) Drain the transport from the moment it exists, so the command never blocks on it.
-    const output = new BoundedOutput(this.opts.secrets);
+    const output = new BoundedOutput(this.secretSet.values());
     const streams = [handle.transport.stdout, handle.transport.stderr] as const;
     streams.forEach((stream, source) => {
       stream?.on("data", (chunk: Buffer | string) => { output.write(source as 0 | 1, chunk); });
@@ -636,10 +643,11 @@ export class ClaudeCommandLane {
           notes.push(`The spill file is truncated at ${sizeLabel(this.spillCapBytes)}; it is bounded and not the full output.`);
         }
       }
-      notes.push(...extraNotes);
+      for (const note of extraNotes) notes.push(note);
       if (!eofSeen) {
         notes.push("Output may be incomplete: a background process kept the output open after the command ended and was stopped.");
       }
+      if (first.kind === "exit" && first.code !== 0) notes.push(NONZERO_EXIT_NOTE);
       return notes;
     };
     const { headline, isError } = this.headlineOf(first, timeoutMs);

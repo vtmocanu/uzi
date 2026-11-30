@@ -165,6 +165,15 @@ func TestFilterProtocol_KeepsCrossCheckV1(t *testing.T) {
 	}
 }
 
+func TestFilterProtocolKeepsEvalTrialV1(t *testing.T) {
+	if got := FilterProtocol([]string{EvalTrialV1}); !reflect.DeepEqual(got, []string{EvalTrialV1}) {
+		t.Fatalf("FilterProtocol(eval trial) = %v, want [%s]", got, EvalTrialV1)
+	}
+	if got := Filter([]string{EvalTrialV1}); len(got) != 0 {
+		t.Fatalf("eval trial protocol leaked into scheduler capabilities: %v", got)
+	}
+}
+
 func TestFilterProtocol_SeparateFromSchedulerVocabulary(t *testing.T) {
 	if got := FilterProtocol(Vocabulary()); len(got) != 0 {
 		t.Errorf("FilterProtocol(scheduler vocabulary) = %v, want empty (vocabularies must not overlap)", got)
@@ -226,6 +235,21 @@ func TestFilterProtocol_KeepsCodexCustomModelV1(t *testing.T) {
 	}
 }
 
+// TestFilterProtocol_KeepsClaudePhaseModelsV1 pins PRD #3252: the Claude planning-phase protocol
+// capability survives registration (the claim mirrors read it off workers.protocol_capabilities)
+// and is not a scheduler capability.
+func TestFilterProtocol_KeepsClaudePhaseModelsV1(t *testing.T) {
+	if got := FilterProtocol([]string{ClaudePhaseModelsV1}); !reflect.DeepEqual(got, []string{ClaudePhaseModelsV1}) {
+		t.Errorf("FilterProtocol(%q) = %v, want it KEPT (missing from the protocol vocabulary?)", ClaudePhaseModelsV1, got)
+	}
+	if got := Filter([]string{ClaudePhaseModelsV1}); len(got) != 0 {
+		t.Errorf("Filter(%q) = %v, want empty (a protocol cap must not be a scheduler cap)", ClaudePhaseModelsV1, got)
+	}
+	if got := SelfReportable([]string{ClaudePhaseModelsV1}); len(got) != 0 {
+		t.Errorf("SelfReportable(%q) = %v, want empty", ClaudePhaseModelsV1, got)
+	}
+}
+
 // TestFilterProtocol_KeepsAdviceClaimFenceV1 pins issue #1423: advice_claim_fence_v1 survives
 // registration (the advice-post stamping requirement reads it off workers.protocol_capabilities),
 // is not a scheduler capability, and orders after gate_revision_v1 in protocolOrder.
@@ -283,6 +307,26 @@ func TestFilterProtocol_KeepsJobFilesV1(t *testing.T) {
 	}
 	if JobProtocolFiles != 2 {
 		t.Errorf("JobProtocolFiles = %d: the runs_job_protocol_check migration allows >= 2 and CreateJobRun stamps this", JobProtocolFiles)
+	}
+}
+
+// TestFilterProtocol_KeepsFreshResumeV1 pins issue #4628: fresh_resume_v1 survives registration
+// (the fresh resume destination predicate reads it off workers.protocol_capabilities), is not a
+// scheduler capability, and orders last in protocolOrder. Removing it from protocolVocabulary makes
+// FilterProtocol drop it, and no worker could ever be a destination.
+func TestFilterProtocol_KeepsFreshResumeV1(t *testing.T) {
+	want := []string{RecoveryInventoryV1, TaskReviewSettingsV1, FreshResumeV1}
+	if got := FilterProtocol([]string{FreshResumeV1, TaskReviewSettingsV1, RecoveryInventoryV1}); !reflect.DeepEqual(got, want) {
+		t.Errorf("FilterProtocol = %v, want %v", got, want)
+	}
+	if got := Filter([]string{FreshResumeV1}); len(got) != 0 {
+		t.Errorf("Filter(%q) = %v, want empty (a protocol cap must not be a scheduler cap)", FreshResumeV1, got)
+	}
+	if got := SelfReportable([]string{FreshResumeV1}); len(got) != 0 {
+		t.Errorf("SelfReportable(%q) = %v, want empty", FreshResumeV1, got)
+	}
+	if FreshResumeV1 != "fresh_resume_v1" {
+		t.Errorf("FreshResumeV1 = %q, want fresh_resume_v1", FreshResumeV1)
 	}
 }
 
@@ -478,5 +522,17 @@ func TestCrossCheckOwnerSteeringProtocolToken(t *testing.T) {
 	}
 	if len(Filter([]string{CrossCheckOwnerSteeringV1})) != 0 {
 		t.Fatal("protocol token offered as a repo capability")
+	}
+}
+
+func TestFilterProtocol_KeepsCodexPhaseModelsV1(t *testing.T) {
+	if got := FilterProtocol([]string{CodexPhaseModelsV1}); !reflect.DeepEqual(got, []string{CodexPhaseModelsV1}) {
+		t.Errorf("FilterProtocol(%q) = %v, want it KEPT (missing from the protocol vocabulary?)", CodexPhaseModelsV1, got)
+	}
+	if got := Filter([]string{CodexPhaseModelsV1}); len(got) != 0 {
+		t.Errorf("Filter(%q) = %v, want empty (a protocol cap must not be a scheduler cap)", CodexPhaseModelsV1, got)
+	}
+	if got := SelfReportable([]string{CodexPhaseModelsV1}); len(got) != 0 {
+		t.Errorf("SelfReportable(%q) = %v, want empty", CodexPhaseModelsV1, got)
 	}
 }

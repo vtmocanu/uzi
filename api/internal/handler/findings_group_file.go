@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/issuedraft"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
@@ -166,7 +167,7 @@ func (h *Handler) FileFindingGroup(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "description is too large")
 		return
 	}
-	marker, err := h.settings.FindingLabel(ctx)
+	names, err := h.settings.FilingLabels(ctx)
 	if err != nil {
 		if !releaseFindingGroupOrReport(w, op.ID, dispositionIDs, release) {
 			return
@@ -184,7 +185,16 @@ func (h *Handler) FileFindingGroup(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	tr, err := h.issueTrackerForRepo(ctx, repo.ID, repo.ForgeType, repo.BaseUrl, repo.TokenCiphertext)
+	// PRD 4173 D13: the group is already claimed, so release it before refusing; nothing
+	// has touched the forge.
+	if refusal := store.RefuseNeverEnabled(repo.AwaitingFirstEnable, repo.IssueSourceLocked); refusal != nil {
+		if !releaseFindingGroupOrReport(w, op.ID, dispositionIDs, release) {
+			return
+		}
+		writeNeverEnabled(w, refusal)
+		return
+	}
+	tr, err := h.issueTrackerForRepo(ctx, repo.UserID, repo.ID, repo.IssueTrackerConnectionID, repo.ForgeType, repo.BaseUrl, repo.TokenCiphertext)
 	if err != nil {
 		if !releaseFindingGroupOrReport(w, op.ID, dispositionIDs, release) {
 			return
@@ -199,13 +209,25 @@ func (h *Handler) FileFindingGroup(w http.ResponseWriter, r *http.Request) {
 		writeStoppedFindingGroup(w, op.ID, dispositionIDs, "pre_call")
 		return
 	}
-	filedLabels, requiredLabels := h.findingFilingLabels(callCtx, marker, req.Labels, req.SendToUzi)
+	filedLabels, requiredLabels, err := findingFilingLabels(repo, names, req.Labels, req.SendToUzi)
+	if err != nil {
+		// A marker that would tag the issue eligible: release the claim and refuse before
+		// any write (PRD #4173 M5 review).
+		if !releaseFindingGroupOrReport(w, op.ID, dispositionIDs, release) {
+			return
+		}
+		httpx.Error(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err := tr.EnsureLabels(callCtx, repo.ForgeProjectID, requiredLabels); err != nil {
 		if callCtx.Err() != nil {
 			writeStoppedFindingGroup(w, op.ID, dispositionIDs, "pre_call")
 			return
 		}
 		if !releaseFindingGroupOrReport(w, op.ID, dispositionIDs, release) {
+			return
+		}
+		if writeIssueWriteNotOffered(w, err) {
 			return
 		}
 		httpx.Error(w, http.StatusBadGateway, "could not ensure the finding label on the forge: "+err.Error())
@@ -226,9 +248,16 @@ func (h *Handler) FileFindingGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := tr.CreateIssue(callCtx, repo.ForgeProjectID, title, description, filedLabels)
 	if err != nil {
-		if forge.IsCreateIssueDefinitiveRejection(err) {
+		// A definitive rejection created nothing: release the group instead of marking it
+		// uncertain. The ErrIssueWriteNotOffered branch is defence only, since the guard
+		// passes a create through. On a linked repo every other create failure is treated
+		// as uncertain, because the YouTrack driver returns no definitive rejection.
+		if errors.Is(err, forgesvc.ErrIssueWriteNotOffered) || forge.IsCreateIssueDefinitiveRejection(err) {
 			if !h.releaseDefinitiveFindingGroup(user.ID, op.ID) {
 				writeStoppedFindingGroup(w, op.ID, dispositionIDs, "in_flight")
+				return
+			}
+			if writeIssueWriteNotOffered(w, err) {
 				return
 			}
 			httpx.Error(w, http.StatusBadGateway, "could not create the issue on the forge: "+err.Error())
@@ -262,7 +291,7 @@ func (h *Handler) FileFindingGroup(w http.ResponseWriter, r *http.Request) {
 			phase = "in_flight"
 		}
 	}
-	httpx.JSON(w, http.StatusCreated, apitypes.FindingGroupFileResultDTO{OperationID: op.ID.String(), DispositionIDs: dispositionIDs, Phase: phase, Issue: &apitypes.IncidentalFindingFiledIssueDTO{IID: created.IID, WebURL: created.WebURL, Title: created.Title}, Warning: warning})
+	httpx.JSON(w, http.StatusCreated, apitypes.FindingGroupFileResultDTO{OperationID: op.ID.String(), DispositionIDs: dispositionIDs, Phase: phase, Issue: &apitypes.IncidentalFindingFiledIssueDTO{IID: created.IID, IssueKey: linkedIssueKey(repo, created.IID), WebURL: created.WebURL, Title: created.Title}, Warning: warning})
 }
 
 func writeStoppedFindingGroup(w http.ResponseWriter, operation uuid.UUID, ids []string, phase string) {

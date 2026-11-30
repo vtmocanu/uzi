@@ -116,6 +116,9 @@ const CodexHarnessV1 = "codex_harness_v1"
 // capability, not a user-selectable requirement; every Codex claim requires it.
 const CodexRuntimeV2 = "codex_runtime_v2"
 
+// CodexRuntimeV3 identifies workers targeting the adopted 0.171.0 runtime.
+const CodexRuntimeV3 = "codex_runtime_v3"
+
 // CodexCustomModelV1 is the PROTOCOL capability a worker self-reports (PRD #1551 M4, D6) after its
 // Codex renderer can pass a validated CUSTOM (non-curated) worker-root model to the fixed OpenAI
 // provider WITHOUT substituting the curated Astra fallback. It is a strict addition on top of
@@ -133,6 +136,18 @@ const CodexRuntimeV2 = "codex_runtime_v2"
 // capable-worker custom-model claim test then fails.
 const CodexCustomModelV1 = "codex_custom_model_v1"
 
+// ClaudePhaseModelsV1 is the PROTOCOL capability a worker self-reports (PRD #3252) after its Claude
+// executor can plan on a separate planning model and effort and switch to the run's pair at plan
+// approval (claim plan_phase). Like CodexCustomModelV1 it is a worker/server protocol fact, never a
+// scheduler capability or a user-chosen repo requirement. A Claude lead-lane run whose owner has a
+// planning value set is claimable only by a worker advertising it (every claim mirror in
+// runtime.sql, fn_placement_admitting_workers and the health filters), so an older worker never
+// receives a plan_phase it would ignore and implement on the planning pair.
+const ClaudePhaseModelsV1 = "claude_phase_models_v1"
+
+// CodexPhaseModelsV1 reports support for separate Codex planning settings.
+const CodexPhaseModelsV1 = "codex_phase_models_v1"
+
 // CodexCompletionInterlockV1 identifies workers implementing Codex completion attempts.
 const CodexCompletionInterlockV1 = "codex_completion_interlock_v1"
 
@@ -148,6 +163,21 @@ const CodexCompletionInterlockV1 = "codex_completion_interlock_v1"
 // The advertisement itself (the worker adding it to its register/heartbeat caps) is M5b — this
 // vocabulary entry is what makes FilterProtocol ADMIT it, so a worker that sends it is recorded.
 const CredentialSwitchV1 = "credential_switch_v1" //nolint:gosec // G101: a capability VOCABULARY name, not a credential — the string is a protocol token stored in workers.protocol_capabilities, never a secret.
+
+// CredentialSwitchInPlaceV1 is the PROTOCOL capability a worker self-reports when it can apply a
+// Claude token switch to a live run WITHOUT releasing its claim (issue #4201): it polls the switch
+// signal, POSTs /api/worker/runs/{id}/credential-switch/apply, swaps the token inside the running
+// session and acknowledges. It is separate from CredentialSwitchV1 (the release-and-reclaim
+// protocol, which such a worker also speaks and falls back to), so the api drains /inputs for a
+// pending switch only for a worker that registered this one; a v1-only worker keeps the
+// signal-and-no-drain contract.
+const CredentialSwitchInPlaceV1 = "credential_switch_in_place_v1" //nolint:gosec // G101: a capability VOCABULARY name, not a credential — a protocol token stored in workers.protocol_capabilities, never a secret.
+
+// CodexSwitchStoppedV1 negotiates claim-scoped stopped settlement on switch withdrawal.
+const CodexSwitchStoppedV1 = "codex_switch_stopped_v1"
+
+// CodexCredentialSwitchV1 negotiates pending-only Codex switch requests.
+const CodexCredentialSwitchV1 = "codex_credential_switch_v1" //nolint:gosec // G101: public protocol vocabulary, not a credential.
 
 // WallParkV1 is the PROTOCOL capability a worker self-reports (PRD #1497 M1, D13) to declare it
 // implements the wall-clock PARK protocol — it drops its turn on a system 'wall' pause input,
@@ -198,6 +228,18 @@ const AdviceClaimFenceV1 = "advice_claim_fence_v1"
 // in the protocol vocabulary below, NEVER in `vocabulary`, `required_capabilities` or the web
 // capability picker.
 const JobRunnerV1 = "job_runner_v1"
+
+// EvalTrialV1 identifies workers supporting the forge-silent eval trial protocol.
+const EvalTrialV1 = "eval_trial_v1"
+
+// EvalGradeV1 identifies workers supporting the isolated eval grade protocol.
+const EvalGradeV1 = "eval_grade_v1"
+
+// EvalGradePairwiseV1 identifies workers that handle the tool-free pairwise protocol.
+const EvalGradePairwiseV1 = "eval_grade_pairwise_v1"
+
+// EvalGradeProviderV1 distinguishes provider-aware graders from native-only graders.
+const EvalGradeProviderV1 = "eval_grade_provider_v1"
 
 // JobFilesV1 is the PROTOCOL capability a worker self-reports (PRD #1909 M1) to declare it
 // understands the job file protocol: input files on the claim, output uploads and the
@@ -266,6 +308,53 @@ const CrossCheckCodexLeadV1 = "cross_check_codex_lead_v1"
 // worker_unsupported.
 const CrossCheckGatedV1 = "cross_check_gated_v1"
 
+// ClaudeProviderV1 identifies workers that accept a provider-bound Claude claim (PRD #4320
+// module 5): a claim carrying one `provider` binding and no Anthropic OAuth token. It is a
+// protocol capability, never a repo capability, and a NON-BYPASSABLE ClaimRun, ClaimChatRun and
+// placement clause: an older worker would ignore the unknown `provider` key and start the run
+// with an empty Anthropic credential, so a provider-bound run is claimable only by a worker
+// that advertises it. The worker (agent/src/worker.ts) advertises it: activation landed on
+// 2026-11-19 (#4505), with the pinned Claude CLI's gateway-redirect following accepted as a known
+// limit (ADR-4320; PRD #4320 Decision Log, "M2 finding: the pinned Claude CLI follows gateway
+// redirects"). Until a worker reports it (an older image), a provider-bound run stays queued
+// behind the capability reason.
+const ClaudeProviderV1 = "claude_provider_v1"
+
+// ClaudeProviderJudgeV1 identifies workers whose judge runner can run a provider-bound Claude
+// judge (PRD #4322 M1a): a judge claim carrying one `provider` binding and no Anthropic OAuth
+// token. A protocol capability and a NON-BYPASSABLE ClaimRun and placement clause,
+// layered on ClaudeProviderV1 for kind 'judge' only: a worker that has only claude_provider_v1
+// would run the judge with the vendor judge runner, so a provider-bound judge is claimable and
+// placeable only on a worker that advertises both.
+const ClaudeProviderJudgeV1 = "claude_provider_judge_v1"
+
+// ClaudeProviderJobV1 identifies workers whose job runner can run a provider-bound Claude job
+// (PRD #4322 M1b): a job claim carrying one `provider` binding and no Anthropic OAuth token, with
+// scrubbed output publication. A protocol capability and a NON-BYPASSABLE ClaimRun and placement
+// clause, layered on ClaudeProviderV1 for kind 'job' only: a worker that has only claude_provider_v1
+// would run the job with the vendor job runner, so a provider-bound job is claimable and placeable
+// only on a worker that advertises both.
+const ClaudeProviderJobV1 = "claude_provider_job_v1"
+
+// CodexProviderV1 identifies workers that accept exclusive Responses-provider claims.
+const CodexProviderV1 = "codex_provider_v1"
+
+// CodexProviderJudgeV1 identifies workers whose judge runner can run a provider-bound Codex
+// judge (PRD #4574 M1): a judge claim carrying one `provider` binding on the Codex harness.
+// A protocol capability and a NON-BYPASSABLE ClaimRun and placement clause, layered on
+// CodexProviderV1 for kind 'judge' only: a worker that has only codex_provider_v1 would run
+// the judge with the vendor judge runner, so a provider-bound Codex judge is claimable and
+// placeable only on a worker that advertises both.
+const CodexProviderJudgeV1 = "codex_provider_judge_v1"
+
+// CodexProviderCheckerV1 identifies workers whose cross-check runner can run a provider-bound
+// Codex plan or code checker (PRD #4574 M2): a cross_check claim carrying one `provider`
+// binding on the Codex harness. A protocol capability and a NON-BYPASSABLE ClaimRun and
+// placement clause, layered on CodexProviderV1 for kind 'cross_check' only: a worker that has
+// only codex_provider_v1 would run the checker with the vendor checker runner, so a
+// provider-bound Codex checker is claimable and placeable only on a worker that advertises both.
+const CodexProviderCheckerV1 = "codex_provider_checker_v1"
+
 // CrossCheckSemanticPlanV1 identifies workers whose Claude/Codex checker understands the
 // semantic plan-candidate digest and payload (PRD #1230 D2). It is a protocol capability and a
 // hard ClaimRun clause on a plan-stage checker child whose target run is semantic-enrolled; it
@@ -295,6 +384,16 @@ const CodexAccountParkV1 = "codex_account_park_v1"
 const CodexRefreshRecoveryV1 = "codex_refresh_recovery_v1"
 
 const DindMaintenanceV1 = "dind_maintenance_v1"
+
+// HibernationCachePruneV1 negotiates the hibernation cache prune (PRD #4206): a Docker worker that
+// registers it is sent the heartbeat field hibernation_cache_prune and may report on it with
+// hibernation_cache_prune_report. A worker without it skips cleanup with the reason "unsupported".
+const HibernationCachePruneV1 = "hibernation_cache_prune_v1"
+
+// HibernationInventoryV1 (PRD #4208 M1): the worker reports the identity-bound volume inventory
+// the api asks for while the worker is preparing to hibernate, and holds writer exclusion until
+// its pod terminates. A worker without it reports no inventory, so its volumes are retained.
+const HibernationInventoryV1 = "hibernation_inventory_v1"
 
 // WorkerMemoryPressureV1 negotiates memory reservations and owner-only holds.
 const WorkerMemoryPressureV1 = "worker_memory_pressure_v1"
@@ -330,6 +429,12 @@ const ForgeAPISuccessV1 = "forge_" + "api_" + "success_v1"
 // push) can never claim a default-branch CI-repair run. Never a repo requirement.
 const CIConfigGuardV1 = "ci_config_guard_v1"
 
+// IssueKeyV1 (PRD #4173): the worker renders a linked run's references by issue_key and never
+// closes #<iid>. The ClaimRun clause for a run on a linked repo reads it directly from
+// workers.protocol_capabilities, outside required_capabilities and the capability_aware
+// kill-switch, so a worker image that predates the linked intake can never claim such a run.
+const IssueKeyV1 = "issue_key_v1"
+
 const RepoAgentSourceV1 = "repo_agent_source_v1"
 
 const AgentSourceRequestV1 = "agent_source_request_v1"
@@ -343,8 +448,61 @@ const RecoveryBindinglessClosedV1 = "recovery_bindingless_closed_v1"
 // RecoveryRunOpenHoldsV1 negotiates the run-wide open-hold count on the worker recovery-holds read.
 const RecoveryRunOpenHoldsV1 = "recovery_run_open_holds_v1"
 
+// RecoveryTerminalPreservationV1 negotiates the terminal-preservation route (issue #4007): a
+// worker publishes a terminal run's final work to refs/uzi-terminal/<run-id> through the API. It is
+// a worker/server protocol fact, so it lives in the protocol vocabulary only. No shipped worker
+// reports it; the route refuses unsupported, with no write, for a worker that does not.
+const RecoveryTerminalPreservationV1 = "recovery_terminal_preservation_v1"
+
+// RunEnvV1 (PRD #4416 M2) negotiates run-scoped environment variables: a worker that reports it
+// receives secrets.run_env and secrets.run_env_redact on its claim. A worker that does not report
+// it is never sent either field; a claim that has variables to deliver, or a secret receipt to
+// mask, is requeued instead. A cross-check child receives secrets.run_env_redact only (the lead's
+// secret versions, never run_env) and, on a worker without this capability or RunEnvV2 (which implies it), ends as
+// checker_unavailable when the lead holds secret receipts. The redact maintenance route
+// (GET /api/worker/runs/{id}/run-env-redact) is served to any authenticated worker for the runs it
+// holds or last held, or whose open recovery custody hold it took, and does not check this
+// capability: a worker without it was never sent a value to mask. A run with no governing run
+// (not a lead-lane run and not a cross-check child) answers {protected:false}.
+const RunEnvV1 = "run_env_v1"
+
+// RunEnvV2 (PRD #4416 M4) negotiates user-scope delivery on top of RunEnvV1: a worker that reports
+// it may receive a claim whose secrets.run_env carries user-level variables (scope "user"), the
+// variables of the run owner's account that every repo's runs receive unless a repo variable of the
+// same name shadows them. A worker that reports only RunEnvV1 keeps the repo-scope behaviour and is
+// never sent a user-scope entry: a claim whose effective set holds one is requeued instead. The
+// wider run_env bounds (up to MaxClaimVars entries and MaxClaimValueBytes value bytes per claim,
+// repo plus user scope) apply to claims sent to a worker that reports it.
+const RunEnvV2 = "run_env_v2"
+
+// TemplateEffortV1 (issue #3258) negotiates the per-subagent reasoning effort on claim agents
+// (ClaimAgent.effort). A worker that reports it applies a template's effort pin; the api never
+// sends the key to one that does not and records a run-feed notice instead. It is a worker/server
+// protocol fact, so it lives in the protocol vocabulary only.
+const TemplateEffortV1 = "template_effort_v1"
+
+// TaskReviewSettingsV1 (PRD #1570) negotiates the owner's task-review settings on a review claim
+// (ClaimResponse.task_review_model and, once the effort slice lands, task_review_effort). A worker
+// that reports it must read every task-review field the api sends. The api never sends the keys to
+// one that does not, records a run-feed notice instead, and the old worker runs the built-in
+// review settings, which is the behaviour before the settings existed. It is a worker/server
+// protocol fact, so it lives in the protocol vocabulary only.
+const TaskReviewSettingsV1 = "task_review_settings_v1"
+
+// FreshResumeV1 (issue #4628) negotiates the fresh resume destination protocol: a persistent hosted
+// worker that reports it understands the claim payload's fresh_resume block and the worker fresh
+// resume routes (bundle, abandon, seeded, state). The API never selects a worker as a fresh resume
+// destination without it, and never sends the block to one that lacks it. It is a worker/server
+// protocol fact, so it lives in the protocol vocabulary only.
+const FreshResumeV1 = "fresh_resume_v1"
+
 var protocolVocabulary = map[string]struct{}{
+	TaskReviewSettingsV1:            {},
+	RunEnvV1:                        {},
+	RunEnvV2:                        {},
+	TemplateEffortV1:                {},
 	RecoveryRunOpenHoldsV1:          {},
+	RecoveryTerminalPreservationV1:  {},
 	RecoveryBindinglessClosedV1:     {},
 	ProviderPolicyHoldV1:            {},
 	PendingOutcomeScopedClaimV1:     {},
@@ -354,6 +512,8 @@ var protocolVocabulary = map[string]struct{}{
 	WorkerMemoryAuthorityClaimV1:    {},
 	MemoryParkSettlementV1:          {},
 	DindMaintenanceV1:               {},
+	HibernationCachePruneV1:         {},
+	HibernationInventoryV1:          {},
 	CompletionInterlockV1:           {},
 	RecoveryArchiveV1:               {},
 	RecoveryArchiveV2:               {},
@@ -364,11 +524,17 @@ var protocolVocabulary = map[string]struct{}{
 	RecoveryHeldPublicationV2:       {},
 	CodexHarnessV1:                  {},
 	CodexRuntimeV2:                  {},
+	CodexRuntimeV3:                  {},
 	CodexRefreshRecoveryV1:          {},
 	CodexAccountParkV1:              {},
 	CodexCustomModelV1:              {},
+	ClaudePhaseModelsV1:             {},
+	CodexPhaseModelsV1:              {},
 	CodexCompletionInterlockV1:      {},
 	CredentialSwitchV1:              {},
+	CredentialSwitchInPlaceV1:       {},
+	CodexCredentialSwitchV1:         {},
+	CodexSwitchStoppedV1:            {},
 	MilestoneReconciliationClaimV1:  {},
 	WallParkV1:                      {},
 	ParkRunV1:                       {},
@@ -378,6 +544,10 @@ var protocolVocabulary = map[string]struct{}{
 	PlanRevisionRetryV1:             {},
 	AdviceClaimFenceV1:              {},
 	JobRunnerV1:                     {},
+	EvalGradePairwiseV1:             {},
+	EvalGradeV1:                     {},
+	EvalGradeProviderV1:             {},
+	EvalTrialV1:                     {},
 	JobFilesV1:                      {},
 	IsolatedFetchV1:                 {},
 	IsolatedJobV1:                   {},
@@ -387,6 +557,12 @@ var protocolVocabulary = map[string]struct{}{
 	CrossCheckPinsV1:                {},
 	CrossCheckCodexLeadV1:           {},
 	CrossCheckGatedV1:               {},
+	ClaudeProviderV1:                {},
+	ClaudeProviderJudgeV1:           {},
+	ClaudeProviderJobV1:             {},
+	CodexProviderV1:                 {},
+	CodexProviderJudgeV1:            {},
+	CodexProviderCheckerV1:          {},
 	CrossCheckSemanticPlanV1:        {},
 	CrossCheckOwnerSteeringV1:       {},
 	CompletionSemanticPublicationV1: {},
@@ -394,14 +570,16 @@ var protocolVocabulary = map[string]struct{}{
 	CIConfigGuardV1:                 {},
 	RepoAgentSourceV1:               {},
 	AgentSourceRequestV1:            {},
+	IssueKeyV1:                      {},
 	CIArtifactsV1:                   {},
 	PublicationResumeV1:             {},
 	ForgeAPISuccessV1:               {},
+	FreshResumeV1:                   {},
 }
 
 // protocolOrder fixes FilterProtocol's stable output order (protocolVocabulary is a map,
 // so its own iteration order is not stable). Keep in lockstep with protocolVocabulary.
-var protocolOrder = []string{ProviderPolicyHoldV1, PendingOutcomeScopedClaimV1, ForgeCloneSuccessV1, TaskCheckpointCoordinatesV1, WorkerMemoryPressureV1, WorkerMemoryAuthorityClaimV1, MemoryParkSettlementV1, DindMaintenanceV1, CompletionInterlockV1, RecoveryArchiveV1, RecoveryArchiveV2, RecoveryInventoryV1, RecoveryCompletedPublicationV1, RecoveryHeldPublicationV1, RecoveryHeldPublicationV2, RecoveryBindinglessClosedV1, RecoveryRunOpenHoldsV1, RecoveryPrerequisiteClosureV1, CodexHarnessV1, CodexRuntimeV2, CodexRefreshRecoveryV1, CodexAccountParkV1, CodexCustomModelV1, CodexCompletionInterlockV1, CredentialSwitchV1, MilestoneReconciliationClaimV1, WallParkV1, ParkRunV1, InputReceiptsV1, InputInclusionV1, GateRevisionV1, PlanRevisionRetryV1, AdviceClaimFenceV1, JobRunnerV1, JobFilesV1, IsolatedFetchV1, IsolatedJobV1, CrossCheckV1, CrossCheckLaneV1, CrossCheckRoundsV1, CrossCheckPinsV1, CrossCheckCodexLeadV1, CrossCheckGatedV1, CrossCheckSemanticPlanV1, CrossCheckOwnerSteeringV1, CompletionSemanticPublicationV1, CrossCheckCodeV1, CIConfigGuardV1, RepoAgentSourceV1, AgentSourceRequestV1, CIArtifactsV1, PublicationResumeV1, ForgeAPISuccessV1}
+var protocolOrder = []string{ProviderPolicyHoldV1, PendingOutcomeScopedClaimV1, ForgeCloneSuccessV1, TaskCheckpointCoordinatesV1, WorkerMemoryPressureV1, WorkerMemoryAuthorityClaimV1, MemoryParkSettlementV1, DindMaintenanceV1, HibernationCachePruneV1, HibernationInventoryV1, CompletionInterlockV1, RecoveryArchiveV1, RecoveryArchiveV2, RecoveryInventoryV1, RecoveryCompletedPublicationV1, RecoveryHeldPublicationV1, RecoveryHeldPublicationV2, RecoveryBindinglessClosedV1, RecoveryRunOpenHoldsV1, RecoveryPrerequisiteClosureV1, RecoveryTerminalPreservationV1, CodexHarnessV1, CodexRuntimeV2, CodexRuntimeV3, CodexRefreshRecoveryV1, CodexAccountParkV1, CodexCustomModelV1, ClaudePhaseModelsV1, CodexPhaseModelsV1, CodexCompletionInterlockV1, CredentialSwitchV1, CredentialSwitchInPlaceV1, CodexCredentialSwitchV1, CodexSwitchStoppedV1, MilestoneReconciliationClaimV1, WallParkV1, ParkRunV1, InputReceiptsV1, InputInclusionV1, GateRevisionV1, PlanRevisionRetryV1, AdviceClaimFenceV1, JobRunnerV1, EvalTrialV1, EvalGradeV1, EvalGradePairwiseV1, EvalGradeProviderV1, JobFilesV1, IsolatedFetchV1, IsolatedJobV1, CrossCheckV1, CrossCheckLaneV1, CrossCheckRoundsV1, CrossCheckPinsV1, CrossCheckCodexLeadV1, CrossCheckGatedV1, ClaudeProviderV1, ClaudeProviderJudgeV1, ClaudeProviderJobV1, CodexProviderV1, CodexProviderJudgeV1, CodexProviderCheckerV1, CrossCheckSemanticPlanV1, CrossCheckOwnerSteeringV1, CompletionSemanticPublicationV1, CrossCheckCodeV1, CIConfigGuardV1, RepoAgentSourceV1, AgentSourceRequestV1, IssueKeyV1, CIArtifactsV1, PublicationResumeV1, ForgeAPISuccessV1, RunEnvV1, RunEnvV2, TemplateEffortV1, TaskReviewSettingsV1, FreshResumeV1}
 
 // FilterProtocol returns the members of in that are in the PROTOCOL vocabulary, DROPPING
 // unknowns silently (never an error), deduped, in stable order. It mirrors Filter but

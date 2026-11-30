@@ -6,6 +6,12 @@ metadata:
   labels:
     {{- include "uzi.labels" . | nindent 4 }}
     app.kubernetes.io/component: web
+    {{- with include "uzi.workloadLabels" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+  {{- with include "uzi.workloadAnnotations" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
 spec:
   replicas: {{ .Values.web.replicaCount }}
   selector:
@@ -64,6 +70,17 @@ spec:
             - name: nginx-conf
               mountPath: /etc/nginx/conf.d/default.conf
               subPath: default.conf
+              readOnly: true
+            # Runtime web modules (PRD #4686). subPath mounts never change inside a running
+            # container, so each pod's manifest and locations stay exactly what its nginx
+            # parsed at start; a change rolls the pods through checksum/nginx.
+            - name: nginx-conf
+              mountPath: /etc/nginx/uzi-modules/modules.json
+              subPath: modules.json
+              readOnly: true
+            - name: nginx-conf
+              mountPath: /etc/nginx/uzi-modules/locations.conf
+              subPath: modules-locations.conf
               readOnly: true
       volumes:
         - name: nginx-conf

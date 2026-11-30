@@ -450,7 +450,7 @@ func (m tuiModel) transcriptBudgetWithoutDiskGuidance() int {
 		}
 		return strings.Count(s, "\n") + 1
 	}
-	chrome := len(forgeRunLines(m.detail.run)) + len(workerExhaustionTUILines(m.detail.run)) + len(spendLimitHoldTUILines(m.detail.run)) + len(m.detailHeaderLines()) // the priority header: always 1 row (detailHeaderLines)
+	chrome := len(forgeRunLines(m.detail.run)) + len(workerExhaustionTUILines(m.detail.run)) + len(spendLimitHoldTUILines(m.detail.run)) + len(m.detailHeaderLines()) + len(m.checkDetailLines()) // header plus the completion/cross-check facts
 	// Wrapped provider copy: each element is one physical row.
 	chrome += len(m.providerDetailLines())
 	chrome += len(m.iterationDetailLines())
@@ -466,6 +466,9 @@ func (m tuiModel) transcriptBudgetWithoutDiskGuidance() int {
 		// park are distinct recovery_wait causes),
 		// so together they add at most one physical row that renderDetail must be charged for.
 		// The width-shed fitNearTimeoutLine draws the same single row; presence is width-free.
+	}
+	if weeklyLimitTUILine(m.detail.run) != "" {
+		chrome++ // the weekly-limit line (PRD #4123): its own row, independent of the park slot above
 	}
 	if credentialHoldLine(m.detail.run) != "" ||
 		(!providerHold && !isIterationHold(m.detail.run) && (m.detail.run.Status == statusPaused || m.detail.run.PauseRequestedAt != nil)) {

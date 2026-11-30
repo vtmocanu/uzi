@@ -1,5 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type AppSettings, type AdminDockerAllowlistRepo, type SettingSource, type SettingsResponse } from "../../lib/api";
+import {
+  api,
+  type AppSettings,
+  type AdminDockerAllowlistRepo,
+  type SettingSource,
+  type SettingsResponse,
+  type UpdateSettingsPayload,
+} from "../../lib/api";
 import { errorMessage } from "../../lib/apiError";
 import { trimAllowlistToken, uuidIdentity } from "../../lib/dockerAllowlist";
 import { Alert, Button, Card, SectionTitle } from "../../components/ui";
@@ -38,7 +45,7 @@ export function DockerAllowlistCard({
 }: {
   settings: AppSettings;
   sources: Record<string, SettingSource>;
-  onSaved: (resp: SettingsResponse) => void;
+  onSaved: (resp: SettingsResponse, sent: UpdateSettingsPayload) => void;
 }) {
   const demo = useDemoMode();
   const [repos, setRepos] = useState<AdminDockerAllowlistRepo[]>([]);
@@ -91,8 +98,9 @@ export function DockerAllowlistCard({
     const value = chosenSpellings(selected).join(",");
     setBusy(true);
     try {
-      const resp = await api.updateSettings({ docker_repo_allowlist: value });
-      onSaved(resp);
+      const payload: UpdateSettingsPayload = { docker_repo_allowlist: value };
+      const resp = await api.updateSettings(payload);
+      onSaved(resp, payload);
       setSelected(new Set(parseAllowlist(resp.settings.docker_repo_allowlist)));
       setNotice("Docker worker repo allowlist saved.");
     } catch (err) {
@@ -126,7 +134,7 @@ export function DockerAllowlistCard({
       )}
 
       <form onSubmit={save} className="space-y-4">
-        <fieldset className="space-y-1.5">
+        <fieldset className="min-w-0 space-y-1.5">
           <legend className="text-sm font-medium text-muted">Trusted repositories ({selectedKnown} selected)</legend>
           {reposError ? (
             <p className="text-sm text-warn">
@@ -148,11 +156,11 @@ export function DockerAllowlistCard({
                     checked={selectedIds.has(identity(r.id))}
                     disabled={locked}
                     onChange={() => toggle(r.id)}
-                    className="h-4 w-4 rounded border-edge accent-brand"
+                    className="h-4 w-4 shrink-0 rounded border-edge accent-brand"
                   />
-                  <span className="truncate text-fg">{maskRepoPath(displayLabel(r.path_with_namespace), demo)}</span>{" "}
-                  <span className="text-muted">{maskEmail(displayLabel(r.owner_email), demo)} · {r.forge_type} · {maskHost(displayLabel(r.base_url), demo)}</span>
-                  {!r.enabled && <span className="text-faint">Disabled</span>}
+                  <span className="min-w-0 truncate text-fg">{maskRepoPath(displayLabel(r.path_with_namespace), demo)}</span>{" "}
+                  <span className="min-w-0 truncate text-muted">{maskEmail(displayLabel(r.owner_email), demo)} · {r.forge_type} · {maskHost(displayLabel(r.base_url), demo)}</span>
+                  {!r.enabled && <span className="shrink-0 text-faint">Disabled</span>}
                 </label>
               ))}
             </div>

@@ -12,9 +12,12 @@ const retainedRecoveryAdoptionFailedCause = "retained_recovery_adoption_failed"
 // Closed-set recovery_wait_detail values (issue #4177). A client renders only these and never
 // prints the raw string; nil or any other value selects the generic text and permits nothing new.
 const (
+	recoveryDetailSourceEndDeclined       = "source_end_declined"
 	recoveryDetailSecretRemediationActive = "secret_remediation_active"
 	recoveryDetailRemediationProofUnknown = "remediation_proof_unknown"
 )
+
+const sourceEndDeclinedGuidance = "An earlier flight declined source-use end. The agent did not start; local work and custody are protected. Resume with the unchanged worker registration is refused (409). A different worker registration only enables a guarded attempt; it does not establish that all retained sources are usable. Independently restore only from verified sources with prerequisite commits present; an archive may omit the latest work. Operator discard is separate and requires a verified backup. Cancel remains available."
 
 // adoptionFailedDetail returns the known detail of an adoption-failed park, else "".
 func adoptionFailedDetail(r apitypes.RunDTO) string {
@@ -22,7 +25,7 @@ func adoptionFailedDetail(r apitypes.RunDTO) string {
 		return ""
 	}
 	switch d := strOr(r.RecoveryWaitDetail, ""); d {
-	case recoveryDetailSecretRemediationActive, recoveryDetailRemediationProofUnknown:
+	case recoveryDetailSourceEndDeclined, recoveryDetailSecretRemediationActive, recoveryDetailRemediationProofUnknown:
 		return d
 	}
 	return ""
@@ -72,6 +75,8 @@ func recoveryDecisionLine(r apitypes.RunDTO) string {
 	guidance := idleStallResumeGuidance(r)
 	if strOr(r.RecoveryWaitCause, "") == retainedRecoveryAdoptionFailedCause {
 		switch adoptionFailedDetail(r) {
+		case recoveryDetailSourceEndDeclined:
+			guidance = sourceEndDeclinedGuidance
 		case recoveryDetailSecretRemediationActive:
 			guidance = "The retained source is held under an active secret-scan remediation. Resume cannot succeed unchanged and is refused. Export an available archive (`uzi run export " + cellText(r.ID) + " --output <path>`), which may omit later work kept on the worker; an operator can recover the retained work from worker storage. Cancel ends the run."
 		case recoveryDetailRemediationProofUnknown:
@@ -87,9 +92,14 @@ func recoveryDecisionLine(r apitypes.RunDTO) string {
 		// Issue #4177: the server refuses Resume (409) for this detail, so the CLI never offers it.
 		return state + guidance + " · Cancel: uzi run cancel " + cellText(r.ID) + " (terminal)"
 	}
+	if strOr(r.RecoveryWaitCause, "") == retainedRecoveryAdoptionFailedCause && adoptionFailedDetail(r) == recoveryDetailSourceEndDeclined {
+		return state + guidance + " · Only after a different worker registration, owner guarded attempt: uzi run resume " + cellText(r.ID) +
+			"; Cancel remains available: uzi run cancel " + cellText(r.ID) + " (terminal)"
+	}
 	return state + guidance + " · owner Resume now: uzi run resume " + cellText(r.ID) +
 		"; Cancel: uzi run cancel " + cellText(r.ID) + " (terminal)" +
-		" · Resume requests an attempt; success is not assured · source/archive availability and latest edits unverified"
+		" · Resume requests an attempt; success is not assured · source/archive availability and latest edits unverified" +
+		freshResumeHintSuffix(r)
 }
 
 // secretRemediationActiveDetail reports an adoption-failed park classified secret_remediation_active,
@@ -102,6 +112,16 @@ func recoveryDecisionTUILines(r apitypes.RunDTO) []string {
 	if strOr(r.RecoveryWaitCause, "") == retainedRecoveryAdoptionFailedCause {
 		var guidance []string
 		switch adoptionFailedDetail(r) {
+		case recoveryDetailSourceEndDeclined:
+			guidance = []string{
+				"An earlier flight declined source-use end.",
+				"Unchanged worker registration: Resume refused (409).",
+				"A different registration enables a guarded attempt;",
+				"not all retained sources may be usable.",
+				"Independent restore requires verified sources and",
+				"prerequisite commits. Archives may omit latest work.",
+				"Operator discard is separate: verify a backup first.",
+			}
 		case recoveryDetailSecretRemediationActive:
 			guidance = []string{
 				"The retained source is held under an active",
@@ -137,6 +157,14 @@ func recoveryDecisionTUILines(r apitypes.RunDTO) []string {
 		lines = append(lines, guidance...)
 		if secretRemediationActiveDetail(r) {
 			lines = append(lines, "Cancel: uzi run cancel "+cellText(r.ID)+" (terminal)")
+			return append(lines, workerExhaustionEvidence(r)...)
+		}
+		if adoptionFailedDetail(r) == recoveryDetailSourceEndDeclined {
+			lines = append(lines,
+				"Only after a different worker registration:",
+				"Owner guarded attempt: uzi run resume "+cellText(r.ID),
+				"Cancel remains available: uzi run cancel "+cellText(r.ID)+" (terminal)",
+			)
 			return append(lines, workerExhaustionEvidence(r)...)
 		}
 		lines = append(lines,
@@ -226,4 +254,48 @@ func idleStallResumeGuidance(r apitypes.RunDTO) string {
 		return ""
 	}
 	return "Resume starts a fresh wall and resets the idle-stall count; Cancel ends the run"
+}
+
+// freshResumeEligible mirrors the server's eligibility base (fn_fresh_resume_run_base in migration
+// 00535_run_fresh_resumes.sql) on the fields the CLI has: a recovery_wait with one of four causes, no
+// secret_remediation_active or source_end_declined detail, an explicit null retry stamp (the key must
+// be present), a run kind that can seed, not a claimed Codex run (harness codex and claim_generation
+// >= 1), no codex_policy_hold and no pending reserve pause. Clauses only the server can check, because
+// the DTO lacks the field or the data: codex_material_revision and codex_secret_id in the Codex
+// provenance test, an active publication-resume row, policy_pending_fresh, and the wall budget. The
+// server stays the authority; this only keeps the hint off holds it always refuses.
+func freshResumeEligible(r apitypes.RunDTO) bool {
+	if r.Status != statusRecoveryWait || !r.RecoveryRetryNotBeforePresent || r.RecoveryRetryNotBefore != nil {
+		return false
+	}
+	if r.Harness == "codex" && r.ClaimGeneration != nil && *r.ClaimGeneration >= 1 {
+		return false
+	}
+	if strOr(r.HoldReason, "") == "codex_policy_hold" || strOr(r.PauseMode, "") == "reserve" {
+		return false
+	}
+	switch strOr(r.RecoveryWaitCause, "") {
+	case workerRequeueExhaustedCause, retainedRecoveryExhaustedCause,
+		retainedRecoveryAdoptionFailedCause, retainedContinuationUnwitnessedCause:
+	default:
+		return false
+	}
+	switch strOr(r.RecoveryWaitDetail, "") {
+	case recoveryDetailSecretRemediationActive, recoveryDetailSourceEndDeclined:
+		return false
+	}
+	switch r.Kind {
+	case "issue", "mr_rework", "self_improve":
+		return true
+	}
+	return false
+}
+
+// freshResumeHintSuffix points a held run at `uzi run fresh-resume` (issue #4628) when the run passes
+// freshResumeEligible.
+func freshResumeHintSuffix(r apitypes.RunDTO) string {
+	if !freshResumeEligible(r) {
+		return ""
+	}
+	return " · " + freshResumeHint(r.ID)
 }

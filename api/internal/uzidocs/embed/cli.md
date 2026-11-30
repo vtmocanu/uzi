@@ -149,6 +149,7 @@ uzi run create --repo <id> --issue <iid> [--plan-file <path>]
                 [--agent-source own|repo] [--exclude-agents a,b]
                 [--planned-commit <sha>] [--require-base] [--force]
                 [--harness claude|codex]
+                [--model <id>] [--effort low|medium|high|xhigh|max]
 uzi run approve <id> [--agent-source own|repo] [--exclude-agents a,b]
                 [--override-capabilities]
                 [--expected-gate-revision <n>]
@@ -172,9 +173,10 @@ uzi run inputs <id> [--json]
 uzi run lead-config <id> [--json]
 uzi run expedite <id> [--clear]
 uzi run rework <id> [-m|--message <text>]
+uzi run ci-autofix <id> [--enabled[=false]] [--clear]
 uzi run export <id> --output <path> [--capture <id>]
 uzi run fetches <id> [--json]
-uzi run recovery [<id>] [--json]
+uzi run recovery [<id> | --user <uuid>] [--json]
 uzi run discard <id> --hold <hold-id> [--yes]
 uzi run held <id> [--json]
 uzi run held expire <id> [--yes]
@@ -224,20 +226,30 @@ uzi worker list | rm <id> | set-token <worker-id> <label> | set-token <worker-id
 uzi worker cordon <id> [-m <reason>] [--json]
 uzi worker uncordon <id> [--json]
 uzi repo list | remove <id> [--force]
+uzi repo env list <id> [--json]
+uzi env list [--json]
 uzi project-sync status <repo> | resync <repo>
 uzi pr list [--repo <id>] | checks <iid> [--repo <id>] [--watch]
 uzi ci list [--repo <id>] [--limit <n>] | jobs <run-id> [--repo <id>] | fix <ref> [--repo <id>]
-uzi admin users | runs | workers | rate-limits | cli-tokens | products | guardrail-impact | blocked-repos | review-bots
+uzi admin users | workers | rate-limits | cli-tokens | products | guardrail-impact | blocked-repos | review-bots
+uzi admin runs [--all [--user <uuid|email>] [--since <rfc3339>] [--status <s[,s]>]] [--json]
 uzi admin usage [--window lifetime|last_7_days]
 uzi admin health [--all] [--strict]
 uzi admin agent-source get | status
 uzi admin review backlog [--bucket todo|filed|done|dismissed|all] [--category label,label] | stats [--json]
 uzi admin egress-profile list | show <name>
+uzi admin provider list | get <id|name>
 uzi admin maintenance status [--json]
 uzi settings get
 uzi settings reserve --threshold <1..100|off> [--pause-running[=true|false]]
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
+uzi settings set <setting> [--harness claude|codex] <value>
+uzi settings reset <setting> [--harness claude|codex]
+uzi agent-template list
+uzi agent-template show <name|id>
+uzi agent-template set <name|id> --harness claude|codex [<model>] [--effort <level>]
+uzi agent-template reset <name|id> --harness claude|codex [--effort]
 uzi skill status | install [--force] | install-hook | uninstall-hook
 uzi docs list [--audience user|operator|design|contributor|all]
 uzi docs show <slug>
@@ -260,15 +272,16 @@ A few worth knowing:
 
 - **`uzi admin usage --window lifetime|last_7_days` selects the human report's
   window (default `lifetime`).** The factory summary and per-user rows use
-  the same window for usage-bearing runs, tokens, API-equivalent cost, outcomes and
-  recoverable failures. Failure rate is failed runs divided by finished runs,
-  including runs without usage; `RUNS` counts runs with usage. Cost shows
-  `$0.00` for metered zero and discloses runs without a cost estimate and
-  unreported runs. Incomplete totals include recorded partial costs.
-  Recoverable work may already have been landed.
-  The table's `CLAUDE/CODEX` column shows the selected window's runs by
-  harness (the same runs as `RUNS`, so the two numbers sum to it; cross-check
-  runs count under the harness they ran on). The column is omitted against an
+  the same window. `RUNS` counts primary work runs (issue, task, prompt, job,
+  self_improve) with recorded usage. Finished, failed and the failure rate
+  count every terminal run except chat (helper runs included), including runs
+  without usage; failure rate is failed runs divided by finished runs. Tokens and API-equivalent cost also
+  include helper runs (judge, cross_check, mr_rework, ci_fix); chat is
+  excluded. Cost shows `$0.00` for metered zero and discloses runs without a
+  cost estimate and unreported runs. Incomplete totals include recorded partial
+  costs. Recoverable work may already have been landed.
+  The table's `CLAUDE/CODEX` column splits the selected window's same primary
+  runs as `RUNS` by harness, so the two numbers sum to it. The column is omitted against an
   older API without the split.
   `--json` returns the complete API response with both windows and additive
   per-user seven-day fields, plus `harness_runs` / `last7_harness_runs` per
@@ -281,8 +294,9 @@ A few worth knowing:
   in both windows, showing minutes, hours or days since the last failed run.
   A scope with lifetime finished runs but no failures shows `no failures`;
   one with no lifetime finished runs shows `-`. These are the same definitions
-  as Overview: chat, judge, rejected plans and `base_diverged` required-base
-  rejections do not count as failures. Required-base rejections remain in the
+  as Overview: chat, rejected plans and `base_diverged` required-base
+  rejections do not count as failures; failed helper runs (judge,
+  cross_check, mr_rework, ci_fix) do. Required-base rejections remain in the
   finished-run denominator and have a separate numeric `base_diverged` count
   in usage JSON. See [usage accounting](./run-cost.md#rejected-runs-and-failure-accounting)
   for the partition identity and the web bar's combined **rejected** segment.
@@ -306,7 +320,16 @@ A few worth knowing:
   throughout). A schedule's pin (or `implicit` when unset) shows on `uzi
   schedule get`.
   There's no CLI setter for your own default harness; that's a **Settings →
-  Run defaults** web-only control (see [Worker model](./worker-model.md)).
+  Models** web control (see [Worker model](./worker-model.md)).
+- **`run get` explains a 7-day park.** For a run parked at `limit_wait` on the
+  `seven_day` window, or paused by the weekly usage reserve, `uzi run get`
+  adds a `WEEKLY_LIMIT` row (the credential, its reason in plain words and what
+  happens if you do nothing) and one `FIX` row per copyable fix command (`FIX_FUTURE_RUNS` for advice that only affects runs you start later).
+  Both rows are absent on any other run, including 5-hour and per-model parks,
+  and for the owner only. A token label that cannot be copied safely shows a
+  hint to rename the token in Settings instead of a command. `--json` carries
+  the same block as `weekly_limit`. Reasons, wait statements and fix commands
+  are described in [Why the run did not move to another token](./run-limit-wait.md#why-the-run-did-not-move-to-another-token).
 - **`version` reports two coordinates, not one.** It always prints the CLI's own
   version (the `v*` release this binary was built from). When a server URL is
   configured it additionally reports that server's build info — version, full
@@ -316,7 +339,10 @@ A few worth knowing:
   without a reachable server. Under `--json` the CLI's version stays top-level
   and the server's nests under `server`, leaving existing parsers untouched;
   fields the server did not stamp are omitted rather than sent empty, so an
-  absent `server.commit` means "unknown", never "empty".
+  absent `server.commit` means "unknown", never "empty". When the server's
+  release check has read the Homebrew tap, `server.homebrew_formulas`
+  (`uzi_cli`, `uzi_cli_rc`) carries each formula's tag; it is omitted when the
+  check is off, has not run, or both are unknown.
 - **`uzi tui` also surfaces an available update, unprompted.** Where `version`
   only tells you on request, the TUI checks at every startup and shows a modal
   when this binary is behind the latest published release — see [Startup: an
@@ -363,6 +389,23 @@ A few worth knowing:
   choice is `"agent_selection": {"source": "own"|"repo"}` on
   `POST /api/repos/{id}/runs` without `plan_md`; non-empty `exclusions`
   without `plan_md` returns 400 `exclusions require a plan file or an approval`.
+- **`run create --model <id>` and `--effort <level>` choose this run's model
+  and reasoning effort.** Each is sent only when you pass it, verbatim, and is
+  frozen onto the run, beating your Settings default for the run's lead;
+  omit them and nothing changes.
+  `--model` must be a single token without whitespace, and `--effort` one of
+  `low`, `medium`, `high`, `xhigh` or `max`; anything else is a usage error
+  (exit 2) before any request. Whether the model fits the run's harness is
+  the server's call: an incompatible pair (for example a Claude alias on a
+  Codex run) is refused with 422 `model_incompatible_with_harness` and the
+  CLI prints the server's message, creating no run. A `--model` also opts the
+  run out of the automatic harness choice; `--effort` alone does not. See
+  [Worker model](worker-model.md#a-model-chosen-when-starting-a-run) and
+  [Reasoning effort](worker-effort.md#a-run-level-effort). Over the API the
+  same choice is optional `"model"` and `"effort"` strings on
+  `POST /api/repos/{id}/runs`. `run get` shows the choice with the source
+  "this run" (`--json`: `model_source` / `effort_source` `run_override`,
+  `effort`).
 - **`run create --force` re-runs an issue that already has an open MR.** By
   default, creating a run for an issue whose last completed run still owns an
   open MR is refused (a 409, exit 5) — re-running would spend budget building
@@ -649,9 +692,12 @@ A few worth knowing:
   contract and cannot fix a commit-history publication hold. A separately
   approved milestone reconciliation reset can replace the contract and
   clear ceilings/decisions, but preserves stored non-closing intent.
-  For unpublished history without Stop, use continue with SHA-specific
-  guidance for the lead to reword its own unpublished commits. For published
-  history or Stop, cancel and manually deliver
+  Without Stop, use continue with SHA-specific guidance for the lead to
+  reword its own commits only when no offending commit (including any the
+  feed only counts beyond its listed SHAs) is reachable from the run branch
+  on the forge or a published checkpoint ref. Otherwise, or with Stop,
+  continue cannot clear the hold: finalize restores published commits as
+  ancestors. Cancel and manually deliver
   [preserved work](run-recovery.md#completion-publication-holds).
   Ordinary answers, non-closing declarations and auto-approval waive no work.
   `--json` emits the resumed run object.
@@ -958,13 +1004,15 @@ A few worth knowing:
   run seeds every turn as a follow-up row, so `run inputs` against a chat
   run lists the whole conversation, not just steering messages; an issue or
   CI-fix run's queue starts empty and only ever holds what you actually sent
-  mid-run.
+  mid-run. Owner-only; another user's run is a 404 unless
+  [admin run debug](#admin-run-debug-reading-other-users-runs) applies (a foreign chat run still 404s).
 - **`run fetches <id>`** prints a research run's source log
   ([PRD #1906](../prds/done/1906-official-sources-web-research.md)): one row per web
   fetch the run attempted, oldest first, with `STARTED`, `VERDICT` (`allowed` or
   `refused`), `REASON`, `HTTP` status, `BYTES`, `CONTENT TYPE`, `URL` and
   `FINAL URL` (after redirects). The command follows every page of the log; a read taken while the run is still fetching can miss a row that commits late.
-  Owner-only: another user's run reads as not found (exit 4), and a run that
+  Owner-only: another user's run reads as not found (exit 4) unless
+  [admin run debug](#admin-run-debug-reading-other-users-runs) applies, and a run that
   never fetched, which is every run not bound to a site list, shows
   no rows. URLs are cut in the table; `--json` prints them whole with each file's
   sha256. The text cells are site- or agent-controlled and are printed with
@@ -994,6 +1042,29 @@ A few worth knowing:
   carries optional guidance (or pipe it on stdin); an empty guidance is a valid
   trigger as long as there is a new review comment. It prints the created `mr_rework`
   run; `--json` emits the `{"run": ...}` envelope, like `run create`.
+- **`run ci-autofix <id>`** sets the per-run override for **automatic** CI fixes
+  on the run's branch. It is tri-state: `--enabled` (the default for a bare
+  call) turns them on, `--enabled=false` turns them off, and `--clear` returns
+  the run to inherit (your account default). `--clear` with `--enabled` is a
+  usage error (exit 2) and sends nothing; a foreign or unknown run is not found
+  (exit 4). It is editable on a completed run. The override that counts is the
+  one on the branch's **selected run**: the newest non-cancelled issue,
+  `ci_fix`, prompt or self-improve run that has an MR. A `ci_fix` repair run
+  that ends (completed or failed) with a branch and MR becomes the selected
+  run, as the newest qualifying run, and carries the value it inherited, so
+  re-enabling after a repair means editing that repair run; the command prints
+  the governing run when it is another of your runs. A new issue run taking over the
+  same `agent/issue-N` branch starts from its own default, and `mr_rework`
+  runs, and prompt or self-improve runs on their own run-ID branches, do not
+  displace the selection. CI fixes already in flight keep the value they copied
+  at creation: the command lists your own in-flight fixes so you can cancel
+  them or set the value on them too. The admin gate always wins, and manual
+  Fix CI (`uzi ci fix`) is never blocked by this setting. The override does not
+  expire, so re-enable it when you are done. It prints the updated run
+  (`uzi run get` shows the same state in its `CI_AUTOFIX` row) followed by the
+  governing-run and in-flight notes when they apply; `--json` emits the full
+  `{"run": ..., "ci_autofix_governing_run_id": ..., "ci_autofix_inflight_fix_run_ids": [...]}`
+  envelope. See [Automatic CI fixes](./ci-autofix.md#per-run-override).
 - **`run plan <run-id>` prints the latest plan Markdown verbatim.** Use
   `uzi run plan <run-id> [--version N] [--diff] [--json]` regardless of run
   status, including after approval or once the run has finished. For reading
@@ -1282,6 +1353,22 @@ A few worth knowing:
   triage tally, the cross-user twin of `uzi review stats`. Both are read-only and
   need an `admin_ro` (`uza_`) token, same ceiling as every other `admin` verb;
   the cross-user Mark done and Undo stay cookie-only in the web UI.
+- **`admin provider list` and `admin provider get <id|name>` read the
+  [admin-shared providers](providers.md#admin-shared-providers)** (PRD #4324),
+  model provider definitions an admin shares with every user. `list` prints `NAME`,
+  `ENGINE`, `MODE` (`per_user_key` or `operator_key`), `URL`, `AUTH`, `RETIRED`, `REVISION`,
+  `SELECTED` (users who selected it), `KEYS` (users with a key attached) and `ORG KEY`
+  (the [organization key](providers.md#organization-key-staged) of an `operator_key`
+  definition: `none`, `enabled` or `disabled`; `-` for a per-user-key one). `get` takes the id,
+  or the name matched without regard to case, and prints the fields (including
+  `credential_mode`, `org_key` as above, and `org_key_test`: `-` for a per-user-key definition,
+  `not tested` when no Test result is current, otherwise `<auth>/<tools> at <time>`) plus the
+  model map; key material is never shown. An unknown
+  id or name exits 4 (a personal provider is never shown). `--json` carries the
+  same fields, as `credential_mode` and `operator_key` (`{present, enabled, set_at, probe}`). Read-only and need an `admin_ro` (`uza_`) token; there is no write
+  verb, because creating, editing, retiring and deleting a shared definition, and
+  setting, enabling, disabling, deleting or testing its organization key, are
+  cookie-only admin writes in the web app (Admin → Shared providers).
 - **`admin egress-profile list` and `admin egress-profile show <name>` read the
   [egress profiles](egress-profiles.md)** (PRD #1906), the named site lists for
   official-sources research. `list` prints `NAME`, `HOSTS` (entry count),
@@ -1514,7 +1601,7 @@ uzi run recovery [--json]
   custody. `blocked_runs` excludes continuations eligible for the exemption, and also counts queued runs
   stopped by the hard per-run bound (their own open holds at the limit), even when the owner is below it. If the
   server cannot read a valid `custody_hold_limit`, the listing returns an error instead of
-  guessing a limit; an admin saves a valid value in Admin → Instance settings. For each
+  guessing a limit; an admin saves a valid value in Admin → Workers. For each
   `source_only` hold it reports retained source and archive availability independently.
   An available archive can be exported but may omit latest worker-local work; a latest
   preparing/uploading capture is reported as progress, without promising download or
@@ -1561,7 +1648,10 @@ uzi run recovery <run-id> [--json]
   prerequisite_closure. Its ids are accepted by
   `uzi run export --capture`; it's always `[]`
   rather than null, including when the run itself was deleted (a released hold outlives
-  its run) or the server predates capture-hold linking. Owner-only.
+  its run) or the server predates capture-hold linking. A capture whose hold is not among the
+  listed holds is attached nowhere in your own run's output. Owner-only, except under
+  [admin run debug](#admin-run-debug-reading-other-users-runs), whose read of another user's run
+  can also end with one `unattached` element (described there); your own run never shows it.
 - While the server retains the run's last published checkpoint on origin (PRD #1810), the
   human-readable output adds a line per hold naming where it lives: `hold <id> checkpoint:
   <ref> @ <12-char tip> (<state>)`, where `<ref>` is `refs/uzi-checkpoints/<checkpoint-key>` or, once
@@ -1631,6 +1721,10 @@ differs. V1 remains failed-current-generation only. See
 [Publishing terminal held work](./run-recovery.md#publishing-terminal-held-work)
 for eligibility, deadlines and accepted late-writer risk. Both commands are
 owner-only (a run that is not yours reads as not found) and work with a `uzc_` token.
+The one exception is the read: `uzi run held <run-id>` on another user's run is served as an
+admin run debug read when the server flag is on and you use a `uza_` token (see
+[Admin run debug](#admin-run-debug-reading-other-users-runs)); `uzi run held expire` stays
+owner-only.
 
 ```
 uzi run held <run-id> [--json]
@@ -1647,6 +1741,11 @@ uzi run held <run-id> [--json]
   `--quiet`). A parked run, an excluded failure origin or work handled by the archive
   can have no publication; cancellation alone no longer implies that result under V2. A refused
   create, an unconfirmed create (`create_unknown`) or a created row later deleted still lists a row.
+- **Another user's run (admin run debug read).** The read prints
+  `note: admin run debug read of another user's run (read-only; held expiry is owner-only)` on
+  stderr, omits the owner-only `uzi run held expire` hint and keeps the `git fetch` advice. A
+  refusal prints the [prerequisites hint](#admin-run-debug-reading-other-users-runs). The
+  response carries `admin_debug_read: true`, but `--json` prints the bare array with no marker.
 - **`--json`** prints the array of publication objects (`id`, `run_id`, `generation`, `ref`,
   `tip`, `state`, `created_at`, and when set `ref_created_at`, `acknowledged_at`,
   `expires_at`, `owner_expired_at`, `deleted_at`, `last_error`, `refusal_reason`). An empty
@@ -1699,6 +1798,97 @@ ref that is then acknowledged follows the retention rule. Remove the repo after 
 The body also carries `held_refs` (**at most 5** refs, each named with its state in the error
 text; any further ones are only counted, as `and N more`) and `held_count` (the true total).
 Retry the removal once the refs are deleted or settled.
+
+### Admin run debug: reading other users' runs
+
+Two kinds of read reach another user's run. From the CLI both need a `uza_` (`admin_ro`) token,
+because a `uzc_` token masks admin-ness. Browser admin access is unchanged (the flag-gated reads below
+are CLI-only).
+
+**Owner-or-admin reads, regardless of the flag.** A live admin can read these on any run:
+`run get`, `run logs`, `run plan`, `run lead-config` and `review show`.
+
+**Flag-gated, audited debug reads.** Off by default. A deployment turns it on with
+`UZI_ADMIN_RUN_DEBUG` (chart value `api.adminRunDebug.enabled`; see
+[configuration](./configuration.md#admin-run-debug-issue-4198)). When it is on, a live admin using an
+`admin_ro` (`uza_`) CLI token can read, never change, another user's run data through `run inputs`,
+`run fetches`, `run recovery`, `run held`, `admin runs --all` and `admin run-writers`. A browser cookie or a `uzc_` token
+never qualifies, and demoting the admin takes effect on the next request. Each newly authorized
+cross-user read writes one audit log line.
+
+- **`uzi run inputs <id>` and `uzi run fetches <id>`** work on a foreign run. A foreign chat run still
+  reads as not found. A debug-served inputs or archives response carries `admin_debug_read: true`.
+- **`uzi run recovery --user <uuid>`** lists that user's open custody holds, owner-wide; with `--json` it
+  prints the whole holds DTO (aggregate plus every hold, settled ones included), as the no-argument
+  `--json` does. `--user` takes the full user UUID, no run id. Without `--json` it also prints a
+  one-line read-only notice on stderr.
+- **`uzi run recovery <run-id>`** on a foreign run lists that run's holds and capture metadata. The
+  holds are shown only when the run's capture metadata read succeeds as an admin debug read
+  (`admin_debug_read: true`); if that read fails the result is empty, as for a run you cannot read.
+  Only on such a debug read, and never for your own run, captures whose hold is not among the
+  listed holds arrive with `--json` as ONE final element after the hold elements, carrying no
+  `generation`, `id` or `state` keys, so scripts that read holds should skip elements with
+  `unattached: true`:
+
+```json
+{"run_id": "<run-id>", "unattached": true, "captures": [ ... ]}
+```
+
+  Each entry in `captures` has the same shape as a hold's `captures` entries above. The human view
+  prints a `captures (no listed hold)` table instead.
+- **`uzi run held <id>`** on a foreign run lists its held-work publications (see
+  [`uzi run held`](#fetching-and-expiring-terminal-held-refs-uzi-run-held)). It prints a read-only
+  notice on stderr, drops the owner-only expire hint and keeps the `git fetch` advice. `--json` prints
+  the bare publications array, without the `admin_debug_read` marker.
+- **`uzi admin runs --all [--user <uuid|email>] [--since <rfc3339>] [--status s[,s]]`** lists runs of every
+  status, newest first (`created_at`, then `id`), capped at 500 rows, with the same run-kind exclusions
+  as the active listing (chat, judge and cross-check runs). `--user` limits it to one owner: a user UUID,
+  or an email matched case-insensitively against `admin users` (no match exits 4; several matches exit 1
+  and list the user IDs). `--since` limits it to runs created at or after an RFC3339 time. `--status`
+  takes a comma-separated list of run statuses (for example `failed,cancelled`) and is applied before
+  the 500-row cap; an invalid status exits 2. `--user`, `--since` and `--status` without `--all` exit 2.
+  An older server that ignores `--status` is refused with `this uzi server does not support --status;
+  upgrade the server`. When the cap is hit the CLI prints
+  `note: showing the newest 500 runs; narrow with --user, --since or --status` on stderr. `--json`
+  prints a `{runs, truncated}` envelope of summary rows instead of the table, plus `status_filter` when
+  `--status` was given.
+- **`uzi admin run-writers --repo <uuid> --branch <ref> [--mr <iid>]`** lists the active `ci_fix` and
+  `mr_rework` runs, across all owners, that may push to a branch. Same prerequisites as the rest of this
+  section (`UZI_ADMIN_RUN_DEBUG` and an `admin_ro` token; an older server answers 404). `--repo` and
+  `--branch` are required; `--mr` must be positive. Each read is audited.
+  - **Matching.** `ci_fix` runs match by exact branch; `mr_rework` runs match only by `--mr`, never by
+    branch alone. Equivalent connections across owners count as the same repo: the match is by forge
+    type, the canonical base URL (`:443` folded; `api.github.com` folded to `github.com` for GitHub) and
+    the project id. A writer's REPO column is its own repo id, which may differ from `--repo` because
+    equivalent connections of other owners match.
+  - **Completeness.** `complete=false` means more than 500 matched and the answer is unknown: the CLI
+    prints `incomplete: more than 500 matching writers; absence is unknown` on stderr and exits 1,
+    unlike `admin runs --all`, which only prints a note and exits 0. An empty, complete result proves
+    no matching writer at that database snapshot only: a writer may start after the read.
+  - **Output.** A table (RUN, KIND, STATUS, OWNER, REPO, BRANCH, MR), or with `--json` the
+    decoded `{writers, complete}` document.
+  - **Landing scripts.** The uzi-lander scripts use this lookup and, when it answers 401, 403 or 404 or
+    the CLI predates the verb, fall back to the owner-scoped `uzi run list` check and print
+    `VISIBILITY=owner_only`.
+- **Still owner-only on a foreign run, flag or not:** every steer or other write, archive download, and
+  `uzi run export` (it exits 4 with a message that export is refused, since debug reads are
+  metadata-only). `run discard` and `uzi run held expire` stay owner-only too. The TUI shows no steer controls on a foreign run.
+- **Hints.** When a read that admin run debug could serve is refused or not found (a 404, 401 or 403
+  from `run inputs`, `run fetches`, `run held`, `run recovery --user` or `admin runs --all`), the CLI prints
+  `hint: reading another user's run needs the server flag UZI_ADMIN_RUN_DEBUG (chart
+  api.adminRunDebug.enabled) and an admin_ro (uza_) token` on stderr, at most once per command.
+  `uzi run recovery <run-id>` prints it only when you hold nothing on the run and one of its per-run
+  reads (the run's holds or its capture metadata) returns 404, the answer a refused foreign read
+  gets. Other per-run read failures (401, 403, server errors) stay silent with exit 0. A failed
+  scoped-holds read can still show captures from a successful archives read that the server marked
+  as an admin debug read; the result is empty only when neither read supplies admissible data.
+  A cancelled or expired command context fails the command. A read that hits the 30-second HTTP
+  client timeout while the context is still active follows the other per-run failures: it stays
+  silent with exit 0. The CLI cannot tell
+  a refusal from a missing run or an expired token, so the hint is advisory. It never changes the
+  exit code: commands that fail on the error still fail with it. When one of your own holds lists
+  the run, `run recovery <run-id>` prints no hint (a hold can outlive its run), and with `--json` a
+  capture read failing with anything other than a 404 exits with that error.
 
 ### A failed run's salvage copy: `refs/uzi-salvage/<run-id>`
 
@@ -1770,7 +1960,8 @@ This does three things, in order, and stops before the third if either of the
 first two fails:
 
 1. **Create** — a new `task` run, on the repo matched from your `origin`
-   remote (`--repo <id>` overrides the auto-detection, see `uzi repo list`).
+   remote (`--repo <id>` only picks among the repos your origin matches, see
+   `uzi repo list`; see [Origin matching](#origin-matching) below).
    The server names the branch: `uzi/task/<run-id>`.
 2. **Push** — your local HEAD (or `--base <ref>`, if given) to that branch,
    with **your own** git credentials — the same push you'd type by hand.
@@ -1797,6 +1988,47 @@ git fetch origin uzi/task/<run-id> && git switch uzi/task/<run-id>
 Continuation is the same `uzi run follow-up <id>` you'd use on any other run;
 watch it with `uzi run get`/`uzi run logs --follow`, or drop into
 [`uzi tui`](#watching-runs-live-uzi-tui).
+
+### Origin matching
+
+Because the push goes to `origin`, the connected repo must be the one `origin`
+pushes to: its owner/repo path **and** its host must match. The check reads
+the push destination (`git remote get-url --push --all origin`), which applies
+`pushurl`, `pushInsteadOf` rewrites and multiple `remote.origin.url` values.
+Handoff requires exactly one push destination and refuses otherwise. For SSH
+origins it also refuses a set `remote.origin.receivepack`, which changes the
+remote command the host check evaluates. `--repo` never bypasses this check; it
+only picks among repos that already match.
+
+The check covers creating a handoff only:
+
+- **Pulling the result:** `git fetch origin` (the command above and the CLI's
+  hint) reads origin's *fetch* URL. If that differs from the push destination,
+  add a separate remote for the repository handoff pushed to. Confirm
+  `git remote get-url <remote>` names that repository, then run
+  `git fetch <remote> uzi/task/<run-id>`. Don't paste the output of
+  `git remote get-url --push` back into git, because `insteadOf` rules can
+  rewrite it a second time.
+- **`uzi handoff rm`:** it deletes the branch with `git push origin --delete`,
+  which runs no check and goes to every push destination. Confirm
+  `git remote get-url --push --all origin` before removing.
+
+- **https / http origin:** the host must equal the host of the forge's web URL.
+- **SSH origin (scp-like `git@host:owner/repo` or `ssh://`):** the host your SSH
+  config resolves to must be the forge's web host (or `ssh.github.com` for a
+  GitHub repo on `github.com`). The CLI finds it with `ssh -G`, passing the
+  remote's user, port and the `git-receive-pack` command the push runs, so
+  `Match command` rules resolve as they will for the push. `ssh -G` does not connect, but it does evaluate your
+  SSH config, including any `Match exec` blocks, which can run local commands.
+- **Transport overrides are refused**, even when empty: `GIT_SSH`,
+  `GIT_SSH_COMMAND` and `core.sshCommand` can send the push somewhere `ssh -G`
+  cannot see. `GIT_CONFIG` is refused too: it hides from `git config` the
+  settings the push reads. Use an https remote instead.
+- **Anything else is refused:** `git://`, `file://`, `git+ssh://`, local paths
+  and other schemes, an `ssh://` origin containing `%` or a password, and any
+  origin whose host, user or port holds whitespace or control characters.
+
+No flag bypasses the check.
 
 A few things worth knowing before you rely on this:
 
@@ -1927,6 +2159,30 @@ All five support `--json` (a top-level array for the lists, one object for a
 detail), for agents. The human table's PR/MR noun follows the repo's forge
 (GitLab says MR).
 
+## Issue trackers from the CLI: `uzi issue-tracker` and `uzi repo issue-tracker-states`
+
+Two read-only verbs show how a repo is wired to an issue tracker (see
+[Issue trackers](./issue-trackers.md)). Connecting and linking are web-only.
+
+```sh
+uzi issue-tracker list                     # your issue tracker connections
+uzi repo issue-tracker-states group/proj   # a linked repo's State mapping
+```
+
+- **`uzi issue-tracker list`** shows each connection's kind, base URL, account,
+  created and last verified time.
+- **`uzi repo issue-tracker-states <repo>`** takes the repo by path or id. A path
+  resolves only for a repo `uzi repo list` shows; a repo is linked before it is
+  first enabled, so a repo not yet enabled needs its id, shown in the Map States panel on the web Repos page.
+  It shows the open and closed States, each mapped board column's State, and the
+  project's States with whether each can close or open an issue. It ends a
+  mapping with "Columns not listed are unmapped: a move into one is refused
+  until it is mapped."; map them with "Map States" in the web.
+
+Both support `--json`. On a repo linked to an issue tracker, the CLI and TUI show
+an issue's key (`ABC-12`) instead of `#number` in run, schedule, finding and
+created-issue output; `uzi schedule` fire output and continued issues still show `#number`.
+
 ## Watching runs live: `uzi tui`
 
 ```sh
@@ -1953,7 +2209,10 @@ and, when an upgrade is still needed, shows a modal on top of the board. If the
 formula-owned installed CLI already meets the offered release, it shows a restart
 hint instead. A stable `uzi-cli` install checks stable releases; an `uzi-cli-rc`
 install checks the newer of the latest stable and latest release candidate, while
-staying on its opt-in formula. A stable install needing an upgrade looks like this:
+staying on its opt-in formula. A Homebrew install is offered the "Update now"
+action only once its own formula carries the release (see the first bullet below);
+until then the modal shows release notes only. A stable install whose formula
+carries the release looks like this:
 
 ```
 ▲ Update available
@@ -1970,7 +2229,19 @@ A newer release is available.
   the running binary: `brew upgrade vtmocanu/tap/uzi-cli` for stable or
   `brew upgrade vtmocanu/tap/uzi-cli-rc` for the RC channel, even when it currently
   runs a stable version. These tap-qualified targets select uzi's stable and opt-in
-  RC formulae. Choosing it exits the TUI and runs Homebrew in the foreground, so
+  RC formulae. The action appears only once that **owning** formula installs the
+  offered version or newer, as last read by the server's release check (every
+  `UZI_RELEASE_CHECK_INTERVAL`, default `6h`; see [Update checks](updates.md)). An
+  RC-owned install offered a newer stable is gated on `uzi-cli-rc`, not `uzi-cli`.
+  When the formula is behind, unreadable or unknown, or the server is older and does
+  not report formula versions, the prompt shows release notes only (Not now / Don't
+  remind me, plus `Release notes: <url>`). The tap can lag the GitHub release, so
+  this avoids offering an upgrade Homebrew cannot yet perform. Two consequences:
+  "Not now" on a notes-only prompt is not reopened later in that session when the
+  formula catches up, and "Don't remind me for `<version>`" also suppresses a later
+  Update now for that version. A ready offer is not a promise: `brew upgrade` uses
+  your local tap clone and your Homebrew auto-update settings, so it can still end
+  in the not-reached message below. Choosing it exits the TUI and runs Homebrew in the foreground, so
   the source-build output and any failure stay visible. It does not force a tap
   refresh: Homebrew inherits `HOMEBREW_AUTO_UPDATE_SECS` and
   `HOMEBREW_NO_AUTO_UPDATE` from your environment. A zero exit from Homebrew is
@@ -2234,6 +2505,16 @@ A missing name reads `no worker yet` on a non-terminal run and `—` on a
 completed, failed, or cancelled run. The floor run summary (cost, count, and
 visible row range) sits right-aligned with the account meters, or on its own
 line when space is insufficient.
+
+The floor state word distinguishes `checking`, `reworking`, `compl blocked`,
+`xchecking`, and plan-gate cross-check outcomes (`xchk revise`, `xchk blocked`,
+`xchk n/a`). Each has a one-cell glyph and a word, so the meaning survives
+`NO_COLOR`. A run's detail names its completion phase and any live plan or
+advisory code cross-check on separate lines; `uzi run get` prints a
+`CROSS_CHECK` row while either check is live. The detail read refreshes this
+presence from the server rather than keeping a board snapshot. A held
+completion-blocked run appears under NEEDS YOU and has its own `‖ N` count in
+the floor summary, since it needs an owner decision.
 
 The floor summary, workers list and worker detail share one request chain,
 polling every 5s while any is visible, including an unfocused top pane.
@@ -2771,6 +3052,81 @@ it straight into `file`/`dismiss`/`resolve`. Treat `location`, the title and `re
 untrusted free text (they are agent-authored): render them as data, and branch only
 on the `status`/`bucket` enums.
 
+## Model providers: `uzi provider`
+
+A [model provider](./providers.md) is a named gateway with its own key and model map: an
+Anthropic-compatible one for the Claude engine, or a Responses-compatible one for the Codex
+engine. The CLI manages the parts that never handle a credential:
+
+```sh
+uzi provider list                              # NAME, ENGINE, URL, AUTH, MODELS, KEY, TEST, RETIRED, MANAGED BY
+uzi provider create --name corp-gw --base-url https://gw.example.com/anthropic \
+  --model haiku=corp-haiku:200000 --model sonnet=corp-sonnet:200000
+uzi provider create --engine codex --name code-gw --base-url https://gw.example.com/openai \
+  --model default=gw-model-a:200000 --model gpt-6-sol=gw-model-b:200000
+uzi provider edit corp-gw --name corp --model haiku=corp-haiku:200000
+uzi provider test corp                         # auth and tool-call results, separately
+uzi provider retire corp
+uzi provider use corp                          # select as the source of the provider's own engine
+uzi provider use --none --engine claude        # clear one engine's source (or --engine codex)
+```
+
+`<name|id>` matches an id exactly or a name without regard to case. `create` needs `--name`,
+`--base-url` (exactly one of the URLs your operator allowed; `uzi provider list --json` shows
+them as `allowed_base_urls`) and a model map with its required key. `--engine` is `claude`
+(default) or `codex`. `--auth-style` is `bearer` (default) or `x_api_key`; a Codex provider
+accepts `bearer` only. `--model` is `alias=model[:context_window]` and repeatable; `edit --model`
+replaces the whole map. A trailing `:0` stays part of the model id; any other all-digit suffix
+after the last colon is read as the context window.
+
+The `--model` vocabulary is per engine. Claude: `haiku` (required), `sonnet`, `opus`, `fable`.
+Codex: `default` (required) plus the optional Codex model ids `gpt-6-astra`, `gpt-5.6-sol`,
+`gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna`. A Codex model the map does not name resolves through
+`default` when uzi picks it, but an explicit `--model` on a run or a schedule pin needs its own key
+(`provider_model_unmapped` otherwise); see [Use a provider as your Codex
+source](./providers.md#use-a-provider-as-your-codex-source).
+
+`test` prints an `auth:` line (`ok`, `rejected`, `inconclusive`) and a `tools:` line (`passed`,
+`not_supported`, `inconclusive`, `not_run`), then "Neither result certifies full compatibility
+with its engine." `--json` carries the same fields. Tests are limited to one at a time and 30 per hour
+per user.
+
+Web-only, deliberately: the **API key** (add, replace, remove, enable), a **base URL or auth
+style change**, and **deleting** a provider. There is no key verb or flag, so a stolen CLI token
+cannot mint or redirect a credential. `create` ends by pointing you at Settings for the key.
+A server without `UZI_PROVIDER_ALLOWED_BASE_URLS` has the feature off: `list` says so
+(`--json` gives `enabled: false`); `create` is refused with `provider_base_url_not_allowed` (exit 2), and `edit`, `test` and `retire` exit 5. A refusal prints the server's
+`reason` (for example `provider_base_url_not_allowed`) after the message. Selecting a provider
+as a source is `uzi provider use <name|id>`: it sets the source of the provider's own engine
+(`users.claude_provider_id` for a Claude provider, `users.codex_provider_id` for a Codex one), and
+an optional `--engine` must match the provider. Each engine has its own selection, so clearing
+names the engine: `uzi provider use --none --engine claude|codex` (`--none` alone is a usage
+error). Clearing Claude means Claude runs use your Anthropic token again; clearing Codex means
+Codex runs use your Codex login or OpenAI key again (see
+[Use a provider as your Claude source](./providers.md#use-a-provider-as-your-claude-source) and
+[Use a provider as your Codex source](./providers.md#use-a-provider-as-your-codex-source)). It
+applies to runs you start afterwards, and one engine's selection never affects the other's runs.
+Exit codes: 2 for usage errors (pass a name or id, or `--none --engine ...`, not both; an
+`--engine` that does not match the provider), 4 when the provider is not found, 5 when it is
+retired, has no key or a disabled key, the feature is off, or the server answers
+`provider_source_unusable` (`use --none` only clears the selection, so it succeeds even with the
+feature off). `--json` prints `{"<engine>_provider_id", "name"}`, for example
+`{"codex_provider_id", "name"}`. `run get` shows a `PROVIDER` row and cost as "unknown (custom
+provider)". Claude provider runs start on workers that advertise `claude_provider_v1` and Codex
+ones on workers that advertise `codex_provider_v1` together with the Codex harness capabilities; an
+older worker leaves them queued ("no worker that supports model providers is online"). See [Model
+providers](./providers.md).
+
+**Admin-shared providers.** `list` also shows definitions your admin shares ([Admin-shared
+providers](./providers.md#admin-shared-providers)); the `MANAGED BY` column says `you` for your own
+and `admin` for a shared one (`--json` carries `credential_mode: "per_user_key"` on shared rows).
+`use` and `test` accept either kind and `use` prints "(shared by your admin)" for a shared one. When an
+owned and a shared definition have the same name, `use` and `test` exit 2 and list the matching ids
+(each marked `yours` or `admin`): pass an id. `edit` and `retire` resolve only your own definitions; a
+name or id that identifies a shared one exits 5 with "managed by your admin; only an admin can change
+it", before any write request. The key is still attached in Settings, and your own key and Test result are
+the only ones the CLI shows.
+
 ## Anthropic tokens
 
 You can hold several named [Anthropic credentials](./anthropic-token.md) and
@@ -2857,6 +3213,14 @@ it** — `console-key — auto, 62% headroom`, `console-key — pinned`,
 `console-key — auto (pooled token, no fresh readings)`. See
 [Anthropic tokens](./anthropic-token.md) for the full set and what each
 reason means.
+
+### Worker size
+
+`uzi worker list` and `uzi worker get` carry a `SIZE` column right after `STATUS`:
+a hosted worker's size name (`s`, `m`, `l`, `l-highmem`), or `-` for an external
+worker or one without a size. `--json` carries `hosted_size` (the name) and
+`hosted_size_spec` (its CPU, memory and disk quantities; absent when no size of
+that name exists or the size table cannot be read). An admin can [edit the quantities](./hosted-workers.md#editing-sizes-admins).
 
 ### Upgrade status
 
@@ -2982,6 +3346,35 @@ its container restarts, see
 `memory_authority_lost_at` in `uzi admin workers --json`, or the worker view in
 `uzi tui`.
 
+### Hibernated workers
+
+A [hibernated](hosted-workers.md#hibernation) hosted worker shows `hibernating`,
+`hibernated` or `waking` as its status in `uzi worker list` and
+`uzi admin workers`; a wake not confirmed in time shows `(wake error)` after it, and a manual
+cordon keeps its ` · cordoned (manual)` marker after the state.
+`--json` carries `hibernation_state`, `hibernation_reason`, `hibernated_at`,
+`wake_requested_at` and `wake_error`, and `hibernation_cleanup` (`{state, outcome, reason}`, the
+[cache cleanup](hosted-workers.md#cache-cleanup-before-sleep) before sleep). `uzi tui` shows the state too. There is no
+write verb: hibernating and waking are web-only admin actions.
+
+`--json` also carries the automatic pass's last recorded blocker as
+`hibernation_blocked_reason`, `hibernation_blocked_since` and `hibernation_blocked_at`
+(each null when unset; the same scoping as `hibernation_reason`), and, for a hosted worker,
+the display-only `roll_marker`. After the table, `uzi worker list`, `uzi worker get` and
+`uzi admin workers` print, when set:
+
+```text
+Hibernation blocker (last recorded) worker <id>: <label> (since <RFC3339>, last observed <RFC3339>)
+Roll marker worker <id>: <state> · canary · completed · target <v> · group <g> · reservation · blocked: <text> · observed <RFC3339>
+```
+
+The blocker line is the last recorded blocker, not the current state: it is not cleared
+when the worker returns to work. In the roll marker line only the state is always shown;
+`canary`, `completed`, `target`, `group`, `reservation`, `blocked` and `observed` appear
+only when set. See
+[Diagnosing a blocked hibernation or a stuck roll](hosted-workers.md#diagnosing-a-blocked-hibernation-or-a-stuck-roll)
+for the fields and the `unknown`, `unavailable` and `absent` states.
+
 `uzi run get` gains four rows, each emitted only when the server has
 something to say:
 
@@ -2990,7 +3383,7 @@ something to say:
 | `HOME` | the server has a fresh worker report of the run's size | the run's HOME and cache size, e.g. `4.2 GiB (cache 3.0 GiB)`; `at least` leads when the size walk was truncated (both numbers are then lower bounds) |
 | `CHECKPOINT` | the run is parked (`limit_wait`, `recovery_wait`, or `paused`) and the worker reported it | whether the checkpoint published for this park contains the run's latest committed work: `contains the latest work`, or `does NOT contain the latest committed work (the worker keeps it)` |
 | `DISK` | the run is parked with cause `data_volume_full` | the [waiting-for-disk-space sentence](run-recovery-wait.md#worker-data-volume-full), the timed retry or owner Resume/Cancel guidance (unknown timing labeled separately), and the run's lifetime count of counted disk parks |
-| `SPEND_LIMIT` | the run is held in `recovery_wait` with cause `anthropic_spend_limit` (and not re-queued) | one line: `Anthropic API spend limit reached · Resume uses this run's current credential selection. If it still selects the capped token, raise the limit first: uzi run resume <id> · To choose another token now: uzi token list, then uzi run set-token <id> <label> · Cancel: uzi run cancel <id>`. The "To choose another token now" part is omitted on `chat`, `judge`, `self_improve` and `job` runs, which do not accept a switch. No automatic resume. See [Anthropic API spend limit](run-recovery-wait.md#anthropic-api-spend-limit) |
+| `SPEND_LIMIT` | the run is held in `recovery_wait` with cause `anthropic_spend_limit` (an Anthropic API organization or workspace spend limit, or an exhausted prepaid credit balance; not re-queued) | one line: `Anthropic API spend limit reached · Resume uses this run's current credential selection. If it still selects the capped token, raise the limit first: uzi run resume <id> · To choose another token now: uzi token list, then uzi run set-token <id> <label> · Cancel: uzi run cancel <id>`. The "To choose another token now" part is omitted on `chat`, `judge`, `self_improve` and `job` runs, which do not accept a switch. For an exhausted credit balance, top up credit instead of raising the limit. No automatic resume. See [Anthropic API spend limit](run-recovery-wait.md#anthropic-api-spend-limit) |
 | `EST. TAIL` | a Claude run has usage no result frame covered (an interrupted session) | the [estimated tail](run-cost.md#estimated-tail-of-an-interrupted-session), kept apart from `COST`: `~$1.23 estimated (price-table version) · 1.2M in/34k out · partial: <reasons>`, `<$0.01 estimated` under half a cent, or `cost unknown (unpriced)`; hidden for the all-zero, complete tail |
 
 `CHECKPOINT` shows while the run is actually parked (`limit_wait`,
@@ -3147,9 +3540,11 @@ The human table shows the Plan and Code cross-check cells: stage, harness,
 active/inactive status, stored model and effort, worker default model,
 resolved model and effort, and each resolved field's source. Stored null
 fields show `Default`; explicit choices show `Pin · value`. All
-cells are active and editable in **Settings → Run defaults → Cross-check**:
+cells are active and editable in **Settings → Models → Cross-check**:
 in each stage the Codex cell configures the checker of a Claude lead, the Claude cell the
-checker of a Codex lead. CLI set/reset is deferred to #1703.
+checker of a Codex lead. Pin or clear a cell from the CLI with `uzi settings
+set|reset cross-check` ([Changing model and effort
+settings](#changing-model-and-effort-settings)).
 
 JSON returns the decoded account settings DTO, including
 `cross_check_pins`. Each cell has nullable stored
@@ -3206,8 +3601,9 @@ claude, codex: `harness`, `effort`, `default_effort`, `default_source`,
 `catalog_default`: `state` (`known`, `unknown` or `varies`), `effort`, `model`,
 `runtime_version`, `observed_at`, the last four `null` when `state` is
 `unknown`). `resolved_effort` is `null` exactly when
-`mode` is `runtime_default`. The CLI cannot set effort: the write endpoint is
-cookie-only, so use **Settings → Run defaults → Reasoning effort**. See
+`mode` is `runtime_default`. Change effort with `uzi settings set effort`
+([Changing model and effort settings](#changing-model-and-effort-settings)) or in
+**Settings → Models**. See
 [Reasoning effort](./worker-effort.md#runtime-default).
 
 The human output ends with a `Now summary: on (default)`, `on` or `off` line:
@@ -3216,6 +3612,192 @@ your own switch for the model-written [Now summary](./run-activity.md#now-summar
 [kill switch](./admin-settings.md#run-summaries) can still turn it off for the
 instance). `--json` carries it as `now_summary_enabled` (`null` when unset). Change it in
 **Settings → Run defaults → Run summaries**; there is no CLI write verb for it.
+
+### Changing model and effort settings
+
+The current Codex built-in worker fallback is `gpt-6.2-sol`; the independent
+Codex judge built-in is also `gpt-6.2-sol`. Explicit user, instance, run, schedule
+and template choices are not migrated. Task review and PR descriptions retain
+`gpt-6-sol`; summaries retain `gpt-6-luna`. See the
+[current worker baseline](./worker-model.md#current-codex-worker-baseline).
+
+
+```sh
+uzi settings set worker-model --harness codex gpt-5.5
+uzi settings set effort --harness claude runtime
+uzi settings set judge-model --harness codex <model-id>
+uzi settings set summary-model --harness claude <model-id>
+uzi settings set judge-runs-on codex
+uzi settings set cross-check --stage plan --harness codex --model <model-id> --effort high
+uzi settings reset worker-model --harness codex
+uzi settings reset judge-runs-on
+uzi settings reset cross-check --stage plan --harness codex
+```
+
+`uzi settings set <setting> <value>` and `uzi settings reset <setting>` write
+your own model and effort defaults for new runs (`PUT /api/me/model-settings`,
+which accepts a `uzc_` or `uza_` Bearer token). They write the same stored
+values as the matching **Settings → Models** controls; the other users and
+the instance defaults are untouched.
+
+| Setting | `--harness` | Value | Web control |
+| --- | --- | --- | --- |
+| `worker-model` | `claude` or `codex`, required | A model id, passed through; the server validates it | [Worker model](./worker-model.md) |
+| `effort` | `claude` or `codex`, required | `low`, `medium`, `high`, `xhigh`, `max` or `runtime` | [Reasoning effort](./worker-effort.md) |
+| `judge-model` | `claude` or `codex`, required | A model id, validated by the server (the Codex judge lane accepts only curated models) | [Run judge](./judge.md#which-model-it-runs-on) |
+| `summary-model` | `claude` or `codex`, required | A model id, validated by the server | [Run summaries](./run-summaries.md#which-model-it-runs-on) |
+| `task-review-model` | `claude` or `codex`, required | A model id, validated by the server (Claude: any Claude id, Codex ids refused; Codex: a supported Codex role model). `reset` returns to the built-in (Claude: the SDK default, Codex: `gpt-6-sol`) | [Task review model](./worker-model.md#task-review-model) |
+| `task-review-effort` | `claude` or `codex`, required | `low`, `medium`, `high`, `xhigh`, `max` or `runtime` (Runtime default, no level sent). `reset` follows your worker effort again (the built-in `medium` when that is unset) | [Task review effort](./worker-model.md#task-review-effort) |
+| `judge-runs-on` | none (an error if given) | `same-as-run`, `claude` or `codex` | [Judge runs on](./judge.md#judge-runs-on) |
+| `cross-check` | `claude` or `codex`, required, plus `--stage plan` or `--stage code`, required | No positional value; `--model <id>` and `--effort low`, `medium`, `high`, `xhigh` or `max`, at least one of them (`runtime` is not a checker effort) | [Cross-check pins](./configuration.md#plan-cross-check-model-and-effort-pins) |
+
+`reset` takes the same setting and `--harness` and no value. It clears the stored
+pin, so the setting follows the upstream default again (nothing is stored, so a
+later change to the default applies). For `judge-runs-on`, `reset judge-runs-on` and
+`set judge-runs-on same-as-run` are the same write: they clear the stored value, so
+the judge runs on the harness of the run it reviews.
+
+`set cross-check` pins the checker of one stage and harness cell (the harness
+names the checker's family, as in the settings table). An omitted `--model` or
+`--effort` keeps its stored value, and the model is validated like the web
+control (a model of the wrong family is rejected). `reset cross-check --stage
+<stage> --harness <harness>` clears both the model and the effort of that cell
+only: its model then follows the worker default and its effort the cross-check
+default (`high`); the other cells are untouched.
+A missing or invalid `--stage`, `--harness` or effort, a `--model` or `--effort`
+with no member, and `--stage`, `--model` or `--effort` given to another setting
+exit 2 without a request.
+
+`effort ... runtime` is the explicit **Runtime default** mode: uzi sends no
+effort and the runtime picks its own level (see [Runtime
+default](./worker-effort.md#runtime-default)). It is not a reset. A reset
+removes your choice so the default applies (for the lead, the lead template's
+effort when it has one, else built-in medium); `runtime` is a
+stored choice that `uzi settings get` shows as `runtime default`.
+
+Human output prints the changed row of the **Model settings** table from a fresh
+[effective-settings](#effective-settings) read, so `STORED` and `SOURCE` show what
+the write did (`your choice` after a set; the default's own source after a
+reset). `judge-runs-on` prints the `Judge runs on:` line instead, and
+`cross-check` prints that cell's row of the cross-check table (stored pin,
+resolved value and source). `--json` prints
+the server's response envelope unchanged: `{"settings": {...}, "effective":
+{...}}`, where `effective` is the same effective-settings view
+[`uzi settings get`](#effective-settings) shows. If the server's own effective
+read fails after the save committed, the envelope is `{"settings": {...},
+"effective": null, "effective_error": "settings_effective_readback_failed"}`
+and the write still exits 0.
+
+A saved setting applies to runs that resolve it after the save. It never changes
+a run that froze its own choice, such as a run-level `--model` or `--effort`.
+Effort is resolved when a worker claims the run, so an already queued run picks
+up a new effort setting; see [Reasoning effort](./worker-effort.md). The judge's
+harness is frozen when the judge run is created.
+
+Exit codes:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The write succeeded. If the follow-up effective-settings read fails, the command still exits 0 and prints `Saved; the effective view is unavailable, so only stored values are shown.` (the read error goes to stderr). |
+| 1 | The server predates the route: `this server does not support CLI model-setting writes; upgrade the server`. A malformed success response also exits 1. |
+| 2 | Usage error: an unknown setting, a missing, invalid or unwanted `--harness`, or an invalid value is refused before any request is sent. A value the server rejects (for example a model the harness cannot run) also exits 2, with the server's message; nothing is written. |
+| 3 | Authentication failed. |
+| 6 | Server error or rate limit. Two 500s are worded for the write's state: "the save may or may not have been applied; check with `uzi settings get`" (the commit outcome is unknown) and `settings saved; reading them back failed` (the save is durable). Run `uzi settings get` before retrying. |
+
+Exit 6 and the exit 0 `Saved; ...` line are different cases: exit 6 means the
+server could not confirm or read back the write, while the exit 0 line means
+the server confirmed the write and only the CLI's own effective-settings read
+failed.
+
+The route is an allowlist of nineteen fields: `default_harness`, the two
+worker-model lanes (`default_claude_model`, `default_codex_model`), the two
+effort lanes (`default_effort`, `default_codex_effort`), the four planning fields
+(`planning_claude_model`, `planning_claude_effort`, `planning_codex_model`,
+`planning_codex_effort`), `judge_runs_on`, the two judge-model lanes
+(`judge_model`, `codex_judge_model`), the two summary-model lanes
+(`summary_model`, `codex_summary_model`), the two task-review-model lanes
+(`task_review_model`, `codex_task_review_model`), the two task-review-effort lanes
+(`task_review_effort`, `codex_task_review_effort`) and `cross_check_pins`. The
+**Settings → Models** page saves through this same route, so a Bearer token can
+now also write `default_harness` and the planning fields, though the CLI has no
+command for them. Any other key is a 400 naming it, and the fields of one request
+are written in one transaction.
+
+A 400 keeps the `error` and `field` of the first problem and adds an `errors`
+array with one entry per problem: `{"field", "message"}` plus, where they apply,
+`stage`, `harness` and `member` (the web page uses them to mark the cell). For
+unknown keys only the first five, sorted, are listed, and caller text echoed
+back is clipped to 64 bytes. The 200 body is `{"settings", "effective"}`. The
+guarantee is that the writes commit together or not at all; the response reads
+run as separate queries after the commit, not as a snapshot, so a concurrent
+save from another client can interleave and the returned values may include it.
+A failed prediction read after the commit is still a 200 with `effective: null`
+and `effective_error`; the two 500 reasons (`settings_commit_unknown`,
+`settings_saved_readback_failed`) are unchanged. Consent switches (enabling the judge, cross-check
+or autopilot) and the generic `PUT /api/me/settings` stay cookie-only:
+`judge-runs-on`, `judge-model`, `summary-model`, `task-review-model` and `task-review-effort` choose which harness, model or effort
+already-enabled judge, summary and task-review work uses, and cannot turn that work on.
+
+### Agent-template model and effort pins
+
+```sh
+uzi agent-template list
+uzi agent-template show my-reviewer
+uzi agent-template set my-reviewer --harness claude sonnet
+uzi agent-template set my-reviewer --harness codex <model-id>
+uzi agent-template set my-reviewer --harness codex --effort high
+uzi agent-template set my-reviewer --harness claude sonnet --effort medium
+uzi agent-template reset my-reviewer --harness claude
+uzi agent-template reset my-reviewer --harness claude --effort
+```
+
+`uzi agent-template` reads and edits the Claude pins (`model`, `effort`) and the
+Codex pins (`codex_model`, `codex_effort`) of **your own** agent templates over `GET /api/me/agent-templates`
+and `PUT /api/me/agent-templates/{id}/model-pins`, both of which accept a `uzc_`
+or `uza_` Bearer token. A pin is stored per family; `--harness claude` or
+`--harness codex` is required for `set` and `reset`, and the other family is left
+unchanged. `set` passes the model id through and the server validates it like the
+web editor (see [Model pins](./agent-templates.md#model-pins)). `set` needs a
+model, `--effort <level>` (`low`, `medium`, `high`, `xhigh` or `max`), or both;
+`runtime` is not a template effort. `reset` clears the model pin so the family
+inherits again; `reset --effort` clears only the effort pin and keeps the model
+pin (see [Reasoning effort pins](./agent-templates.md#reasoning-effort-pins)).
+Only the pins change; description,
+tools and prompt are untouched, and the template's `customized` flag stays as it
+was.
+
+`list` prints your builtin, global and own templates with `NAME`, `SCOPE`,
+`CLAUDE PIN`, `CODEX PIN`, `CLAUDE EFFORT`, `CODEX EFFORT`, `EDITABLE` and `ID`.
+`show`, `set` and `reset` print the template's stored pins (`Claude pin`,
+`Codex pin`, `Claude effort`, `Codex effort`), each as the value or `inherit`. The output states
+stored pins only and never a resolved model, because the model a template
+actually uses depends on the run role it fills (see [Model
+pins](./agent-templates.md#model-pins)). `--json` prints the server's envelope;
+`list` prints `{"templates": [...]}`, and `set`, `reset` and `show` print
+`{"template": {...}}` (`show` has no route of its own, so it prints that entry of
+the list unchanged).
+
+Only a template you own (scope `user`) is editable. A builtin or global template
+exits 3 with "builtin and global templates are edited in the web UI by an admin",
+even with an admin token. Another user's template or an unknown name or id exits
+4.
+
+Every verb first lists to resolve `<name|id>`: an exact id (case-insensitive)
+wins over a name; otherwise the name must match exactly one template. A name that
+matches several (a template of yours that shares a builtin's name) exits 2 and
+lists the ids; pass the id of one.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The template was read or the pin written. |
+| 1 | The server predates the routes: the list answered an error-less 404 or 405 (or the write an error-less 405), or the write answered 400 `unknown field effort` / `unknown field codex_effort` (a server that predates effort pins), printing `this server does not support CLI model-setting writes; upgrade the server`. A malformed success response also exits 1. |
+| 2 | Usage error: a missing or invalid `--harness`, a missing or empty model, an invalid `--effort`, `set` with neither a model nor `--effort`, or an ambiguous name (the ids are listed), refused before any write. A pin the server rejects (a model of the wrong family) also exits 2 with the server's message and nothing is written. |
+| 3 | Authentication failed, or the template is builtin or global. |
+| 4 | The template does not exist or belongs to another user, including a `404` on the write. |
+| 6 | Server error or rate limit, including a typed 500 for an unknown commit outcome or a failed readback. |
+
+Only the list's error-less 404 or 405, or an error-less 405 on the write, means an older server; a 404 on the write
+is always exit 4. A malformed template id is a 400, as on `/api/agent-templates`.
 
 ### Effective settings
 
@@ -3228,10 +3810,11 @@ setting prints once. The rows, in order:
 | --- | --- | --- |
 | `start (default)`, `start (claude)`, `start (codex)` | One each | `HARNESS`, `STORED` and `DEFAULT` show `-`. `RESOLVED` is the predicted harness, `claude or codex` when the harness is chosen when the run is created, or `refused: <token>` / `refused: <token> (<detail>)`. `SOURCE` is the harness source label (`your choice for this run`, `your default harness`, `automatic` or `chosen when the run is created`) plus its notes. |
 | `worker model` | `claude`, `codex` | `RESOLVED` and `DEFAULT` show `SDK/account default` when the runtime decides. |
-| `worker effort` | `claude`, `codex` | As the existing effort rows. |
+| `worker effort` | `claude`, `codex` | As the existing effort rows. `SOURCE` reads `lead template` when you have no per-harness effort preference and the lead template's effort is used (see [the lead template's effort](./worker-effort.md#the-lead-templates-effort)). |
+| `planning model`, `planning effort` | `claude`, `codex` | The optional per-harness [planning settings](./worker-model.md#planning-model-and-effort), with one model row and one effort row for each harness. `STORED` shows `Default` when unset, and `RESOLVED` then reads the run's own (implementation) value, for example `opus` or `SDK/account default`. Where a preview shows a run's plan and implement values, it may show them as a pair. Read-only here: there is no CLI setter for these two settings. |
 | `judge`, `summary` | `claude`, `codex` | Unchanged; printed from the settings read. |
-| `task review model` | `claude`, `codex` | Built-in; Codex notes `not configurable`, Claude `the SDK decides`. |
-| `task review effort` | `claude`, `codex` | `not sent` for both. |
+| `task review model` | `claude`, `codex` | Your stored model (`your choice`) or the built-in; an unset Claude model notes `the SDK decides`. Set it with `uzi settings set task-review-model`. |
+| `task review effort` | `claude`, `codex` | Your stored level, else the worker effort it follows (SOURCE is then the worker effort's source and STORED reads Default), else the built-in `medium`; `not sent` only for Runtime default. Set it with `uzi settings set task-review-effort`; `reset` follows the worker effort again. |
 
 `SOURCE` appends each cell's notes after a `·`, for example `built-in · not sent`.
 When a start choice is chosen at creation, the table is followed by one block per
@@ -3254,8 +3837,7 @@ usable. The CLI shows the `GET` only; it does not call the start-preview.
 `--schedule` adds the schedule preview, below.
 
 `--json` carries every key of the settings read plus an `effective` key holding
-the view's body: `version`, `harnesses`, `start`, `models`, `efforts` and
-`cross_check` (fields in [Configuration](./configuration.md#effective-settings)).
+the view's body: `version`, `harnesses`, `start`, `models`, `efforts` (`models` includes Claude and Codex `planning_model` cells and `efforts` their `planning_effort` cells) and `cross_check` (fields in [Configuration](./configuration.md#effective-settings)).
 `effective` is `null` when the server does not have the view or the read failed.
 In that case the human output falls back to the previous Model settings rows, a
 line goes to stderr (`Effective settings: not available on this server` for an
@@ -3280,6 +3862,7 @@ the same columns:
 | --- | --- | --- |
 | `schedule harness` | `-` | `RESOLVED` is the harness, `claude or codex` when it is chosen when the run is created, or `refused: <token>` (with the detail in parentheses). A refusal on a known harness reads `<harness>, refused: <token>`. |
 | `worker model`, `worker effort`, `credential`, `subagents` | `claude` or `codex` | One set per harness the fire can land on; with a single harness the rows are that harness's. |
+| `plan phase model`, `plan phase effort` | `claude`, `codex` | Printed between the worker effort and credential rows, and only on a fire where your [planning settings](./worker-model.md#planning-model-and-effort) apply. `STORED` and `DEFAULT` show `-`. `RESOLVED` is the model or effort the plan phase ships (`SDK/account default` for an empty model), or `same as the worker model` / `same as the worker effort` when the plan phase ships nothing on that side. `SOURCE` is the planning label for a planning value, else the ordinary model or effort label of the implement value that won (for example a schedule pin). On the model row it shows `-` when the plan phase ships no model; the effort row shows the implement effort's label (for example `your choice`). |
 | `fire` | `claude` or `codex` | Replaces the set above for a harness whose fire is refused, as `refused: <token>`. |
 
 When the harness is chosen at creation, the rows for both harnesses follow
@@ -3289,8 +3872,10 @@ run on this harness; the default applies`).
 
 `--json` adds a `schedule_preview` key holding the response body
 (`version`, `harness`, `refusal`, `refusal_detail`, `worker_model`,
-`worker_effort`, `credential`, `subagents`, `notes` and, when the harness is
-chosen at creation, `alternatives`). The key is absent without `--schedule`.
+`worker_effort`, `credential`, `subagents`, `notes`, the optional `plan_phase`
+(`model`, `effort`, `model_source`, `effort_source`, each omitted when absent;
+also on each alternative) and, when the harness is chosen at creation,
+`alternatives`). The key is absent without `--schedule`.
 
 Exit codes follow the schedule being something you asked for: a schedule that
 does not exist for your account (or a server that predates the route) is a 404
@@ -3336,6 +3921,28 @@ On a run the reserve touches, `uzi run get` shows:
   uzi run resume <id>`);
 - a pending reserve pause: the `PAUSE_REQUESTED` suffix described under
   `run pause` above.
+
+### Weekly warning margin
+
+```sh
+uzi settings warning-margin 15
+uzi settings warning-margin off
+```
+
+`uzi settings warning-margin <0..50|off>` sets how many percentage points below its
+effective weekly limit a credential must be before the [early
+warning](./rate-limits.md#early-warning-before-the-weekly-limit) shows. The
+default is 15; `0` (or `off`) turns early warnings off, including the [Slack
+warning](./rate-limits.md#slack-warning) (park explanations stay).
+A value outside 0..50 is a usage error. It posts to `PUT /api/me/weekly-warning-margin`
+(`{"margin_pts": <0..50>}`), which accepts a `uzc_` Bearer token; the response
+is `{"weekly_warning_margin_pts": <n>}`. Human output prints `Weekly warning
+margin: 15 points`, or a `Weekly warning margin: 0 (off ...)` line when off;
+`--json` returns `weekly_warning_margin_pts`. `uzi settings get` prints the same
+`Weekly warning margin:` line and its `--json` carries the field.
+
+For a run that is near its weekly limit but not yet parked, `uzi run get` shows
+the same `WEEKLY_LIMIT` and `FIX` rows as for a park.
 
 ### Codex account mode
 
@@ -3427,8 +4034,9 @@ JSON includes `harness_overflow_enabled`.
 run (default)` when unset, otherwise `Judge runs on: Claude (your setting)` or
 `Judge runs on: Codex (your setting)`. `--json` carries the stored
 `judge_runs_on` (`claude`, `codex` or `null`) and, in `effective`, the
-`judge_harness` cell. The setting is changed in **Settings → Run defaults →
-Run judge**; there is no CLI write verb for it.
+`judge_harness` cell. Change it with `uzi settings set judge-runs-on`
+([Changing model and effort settings](#changing-model-and-effort-settings)) or in
+**Settings → Models → Helper runs**.
 
 Overflow applies at creation to new implicit issue runs started manually,
 by autopilot or by a schedule, with both harnesses usable, and only when your
@@ -3829,7 +4437,10 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   mode](./handoff.md#interactive-mode);
 - `limit_wait` — parked on a Claude or Codex subscription usage window, promoted
   back to `queued` once past its `retry_not_before` (reset plus jitter, or bounded
-  fallback when no usable reset is known); see [Paused on a usage limit](run-limit-wait.md);
+  fallback when no usable reset is known); see [Paused on a usage limit](run-limit-wait.md).
+  A custom-provider run's gateway rate limit also parks here, retries at 1, 5 and
+  15 minutes and then waits for you; `uzi run resume` resumes it (see
+  [A custom provider's gateway rate limit](run-limit-wait.md#a-custom-providers-gateway-rate-limit));
 - `pool_wait` — an `auto` worker held because its Anthropic token pool is
   genuinely empty, resumed once a token is pooled — see [Letting uzi pick the
   token](anthropic-token.md#letting-uzi-pick-the-token-auto-selection);
@@ -3838,7 +4449,8 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   those interruptions on a capped backoff. Disk parks (`data_volume_full`) have
   three timed counted retries by default, then hold for owner Resume/Cancel;
   preventive parks stay uncounted and timed. See [Worker data volume full](run-recovery-wait.md#worker-data-volume-full).
-  An Anthropic API spend limit (`anthropic_spend_limit`) is owner-held with no timer; see
+  An Anthropic API spend limit or an exhausted prepaid credit balance
+  (`anthropic_spend_limit`) is owner-held with no timer; see
   [Anthropic API spend limit](run-recovery-wait.md#anthropic-api-spend-limit).
   Empty-turn and resumed-gate recovery have no lifetime cap;
   negotiated `codex_idle_stall` parks instead have three timed retries by default,
@@ -3904,6 +4516,14 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   Settings, or `uzi run set-token` where the run accepts a token switch),
   `run list` shows `paused (credential disabled)`, and the TUI draws it as
   `⊘ cred disabled` in NEEDS YOU.
+  A `paused` run can also be **held on a model provider** (PRD #4320):
+  `hold_reason: provider_destination_not_allowed` means the operator removed the provider's
+  URL from `UZI_PROVIDER_ALLOWED_BASE_URLS`, and the run resumes by itself once it is allowed
+  again; `hold_reason: provider_binding_stale` means the provider's key or revision changed
+  after the run was created, so it cannot continue. `run get` prints a `HOLD` row reading
+  `provider URL not allowed` or `provider binding changed`; `run logs --follow` and `run wait`
+  name the next step (wait, or `uzi run cancel` and start a new run). `run resume` is refused with a 409 for both, and neither
+  falls back to an Anthropic token. See [Model providers](./providers.md#what-a-run-keeps).
   A `paused` run can also be **waiting because your credentials were reset**
   (`hold_reason: credentials_reset`): a Claude or chat run created before an
   admin-issued [account reset](auth-design.md) found no model credential at
@@ -3925,6 +4545,21 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   registration (the refusal lifts on the worker's acknowledgement, a stale
   heartbeat, worker removal or re-registration), and `run cancel` always works; see
   [Credential-switch holds](run-recovery.md#credential-switch-holds).
+  `settling` means the worker is still finishing its own operations; `unsettled`
+  means it finished them but did not prove the run's processes stopped (nothing
+  was applied, and the next claim re-proves that). They are distinct states;
+  the only change between them is `settling` to `unsettled`, when the worker acknowledges.
+  On a worker with in-place switching, `run set-token` on a live Claude run
+  switches the token without releasing the claim (same worker, same working
+  directory; it resumes the same session where the provider allows, otherwise
+  a fresh session in the same directory with a `resume_lineage_break` notice,
+  reason `credential_switch_resume_refused`).
+  If the worker cannot prove whether that switch took effect, the run is
+  `paused` with no hold reason and a `credential_switch_uncertain` message in
+  the run feed (posted by the worker):
+  On Claude, `uzi run resume <id>` re-resolves the token from the run's current
+  choice. Codex new claims use the database-committed binding; set-token refuses
+  paused Codex runs (422), and neither credential executes while unresolved. See [Paused after an uncertain token switch](./run-pause.md#paused-after-an-uncertain-token-switch).
   A `paused` run created with `--require-base` can also be **held because
   its kept work is not attested** (`hold_reason: base_attestation_missing`):
   it continued its own work, but no checkpoint proves that work was produced
@@ -3942,6 +4577,19 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   `HOLD` row reading `repo agents unreadable`; resume the run with
   `uzi run resume <id>` once the repository can be fetched, or cancel it. See
   [Repo agents](repo-agents.md#which-revision-is-read).
+  A `paused` run can also be **held because its chosen model or effort cannot
+  run on its harness** (`hold_reason: run_override_unavailable`): `run get`
+  prints a `HOLD` row reading `model choice unavailable`, and `run wait` and
+  `run logs --follow` print a notice naming the hold. `uzi run resume <id>` retries only
+  if the choice has become available on that harness; otherwise cancel the run
+  (`uzi run cancel <id>`) and start a new run with a different choice.
+  A `paused` run can also be **held because the switch from its planning
+  model and effort to its own could not be verified**
+  (`hold_reason: phase_switch_unavailable`): `run get` prints a `HOLD` row
+  reading `planning switch unavailable`, and `run wait` and `run logs --follow`
+  print a notice naming the hold. `uzi run resume <id>` retries on a new
+  claim, which verifies the switch again; `uzi run cancel <id>` ends the run.
+  See [Planning model and effort](./worker-model.md#planning-model-and-effort).
 
 For an ordinary pause, human `run get` makes one supplemental message read
 (`tail=100`). Its pause detail reads **paused by the run's lead** for
@@ -4021,8 +4669,8 @@ These are presentation labels: raw JSON, scalar fields and status
 transitions stay unchanged. Filtering raw `status: failed` in JSON still
 includes failed-path cancellations, plan rejections and required-base
 rejections. See [required-base changes](./run-activity.md#when-a-required-base-has-changed)
-for rollout order and older payloads. Neither `run list`
-nor `admin runs` exposes a `--status` flag.
+for rollout order and older payloads. `run list` exposes no `--status` flag;
+`admin runs --all` takes one (see [Admin run debug](#admin-run-debug-reading-other-users-runs)).
 
 ### Provider outage recovery and owner hold
 
@@ -4054,7 +4702,15 @@ finalization can open a new streak.
 The hold retains the claim, worker affinity and the issue lock for issue
 runs. Clone and HOME stay on the worker. Recovery depends on surviving
 worker storage or an available verified recovery copy; it does not promise
-that unpublished latest edits are available on another worker.
+that unpublished latest edits are available on another worker. A Codex run that
+has been claimed once is held for its last worker and is never offered to another;
+when its claimant provenance is valid, wait for that worker or follow the health
+reason's restart advice. Runs claimed before this deployment have no recorded
+claimant (no backfill): waiting cannot enable a fresh claim, even by their last
+worker. An existing flight may continue through readoption under the existing
+fences; otherwise cancel with `uzi run cancel <id>`. Cancellation does not itself
+release custody
+([details](./run-recovery.md#codex-runs-held-for-their-last-worker)).
 `run wait` prints the provider retry/hold notice and continues waiting
 through `paused` unless `--until paused` is selected.
 See [Provider outage streaks](./run-recovery-wait.md#provider-outage-streaks)
@@ -4164,6 +4820,29 @@ uzi run resume-now <id> --policy-mode <mode> --episode <outcome_id> \
 
 Without `--policy-mode`, `uzi run resume-now <id>` is unchanged.
 
+### Codex live credential switch
+
+`uzi run set-token <run-id> <label>` selects an enabled owner-owned Codex
+subscription or OpenAI API-key label. Codex refuses `--auto`, `--default`
+and `--inherit`; it does not use Anthropic pool or binding selection.
+The web picker offers the same explicit choice. An ambiguous eligible label
+(two or more matching credentials, compared case-insensitively) is refused before anything is written; rename a
+credential in the web UI, since the CLI cannot rename, then retry. Running and worker-held
+awaiting_approval/input/followup runs switch at the next safe boundary.
+Claimed returns 409; queued and every park return 422, including worker-held
+limit_wait/recovery_wait. Policy episodes unresolved at request or apply
+refuse the switch; a busy refresh lease/intent asks you to retry.
+
+Success keeps worker, generation and worktree without an attempt, custody
+or reclaim transition. It attempts the saved session; confirmed provider
+refusal alone permits a fresh thread and lineage notice, subject to
+preservation holds. Unproven teardown keeps settling/unsettled custody.
+An uncertain apply pauses with `credential_switch_uncertain`, and neither
+credential executes until resolved. No release/reclaim fallback is added.
+Real cross-account provider acceptance is unproven; owner two-account
+acceptance remains pending and non-closing. See
+[Codex switch and recovery limits](codex-credentials.md#switching-a-live-run).
+
 ### Codex idle stalls
 
 `recovery_wait` / `codex_idle_stall` covers measured no-output and productive
@@ -4180,8 +4859,8 @@ It preserves lifetime recovery backoff, provider streak, session, affinity,
 worker recovery episode and requeue baseline, with ordinary claim-release and
 custody semantics. Timer promotion preserves the count and grants a fresh wall
 window too; the default can therefore buy three extra full wall windows.
-`set-token` can promote a timed park; a held park returns a named 409 requiring
-Resume first.
+Claude `set-token` can promote a timed park; a held park returns a named 409
+requiring Resume first. Codex `set-token` refuses these parks with 422.
 
 Default wait and log follow stop for a NULL-retry hold, continue through finite
 or unknown timing, and report finite-to-held changes within the same cause/status.
@@ -4273,6 +4952,40 @@ inputs view and the TUI show an owner hold. Read `uzi run recovery <id>`, then
 follow stop for this decision; explicit `--until` keeps its status set. See
 [Unwitnessed continuation hold](run-recovery-wait.md#unwitnessed-continuation-hold).
 
+### Fresh resume: `uzi run fresh-resume`
+
+```
+uzi run fresh-resume <run-id> [--yes] [--request-id <uuid> [--selection-token <token>]]
+```
+
+Resumes a run held at a worker-exhaustion `recovery_wait` on a **separate persistent hosted worker**, seeded from the run's saved evidence (a recovery capture or the checkpoint ref). The feature is off unless the operator sets `UZI_FRESH_RESUME` ([Configuration](configuration.md)). Eligibility, how the evidence is chosen and what happens after the start are in [Fresh resume on a separate hosted worker](run-recovery.md#fresh-resume-on-a-separate-hosted-worker).
+
+The command is **preview, then confirm, then start**:
+
+1. **Preview.** It reads the server's preview and prints the evidence generation (`Ge`) and the run's latest claim generation, the evidence kind, the commit, the checkpoint ref or capture id, and any generations that saved no evidence.
+2. **Cutoff text.** It prints what a fresh resume may lose or cost (edits after the evidence may be missing; the original worker's source and custody are kept; unsaved edits may be lost if that worker's volume is gone; a healthy seeded run counts one extra custody admission unit; a repeat fresh resume while two workers hold custody needs a third eligible worker). The text is printed on stderr before the prompt whatever `-q` or `-o json` say. With `--yes` it is printed only for human, non-quiet output.
+3. **Confirm.** An interactive terminal is asked `Start a fresh resume on a separate hosted worker? [y/N]`; anything but `y` or `yes` aborts and starts nothing. Without a terminal and without `--yes` the command refuses with exit 2 and starts nothing.
+4. **Start.** It posts the selection token from the preview with a request id and prints the transfer (`started`, or `already started by this request` for a replay). With `--json` it prints the transfer object (`id`, `run_id`, `request_id`, `state`, `replay`, `evidence_generation`, `kind`, `sha`, `capture_id` or `checkpoint_ref`, `admission_deadline`).
+
+**One request id per confirm.** Each confirm action uses one UUID request id, generated for you unless you pass `--request-id`. If the start's reply is lost to a transport failure, the command retries the **same** request id up to twice, waiting the server's `Retry-After` or a short bounded backoff, and the server answers a replay with the existing transfer rather than creating a second. If the retries are used up, the error prints the retry hint: `retry with --request-id <uuid> --selection-token <token>`. Passing both flags starts directly with that token, without a new preview, so a replay still reaches the server while the transfer is active. `--request-id` alone still goes through the preview and cutoff text, and a `--selection-token` without `--request-id` is a usage error (exit 2). The request id must be a canonical lowercase UUID.
+
+**Exit 5 on a refusal.** A run that is not eligible, or a start the server refuses, exits 5 with nothing started and a one-line explanation. The preview statuses and the 409 reasons are:
+
+| Reason | Meaning |
+| --- | --- |
+| `disabled` | Fresh resume is not enabled on this instance. |
+| `ineligible` | The run is not held in a state a fresh resume can start from. |
+| `no_destination` | No other persistent hosted worker is online with fresh resume support. |
+| `custody_limit` | Starting would take you past your custody hold limit. |
+| `no_evidence`, `expired`, `unbound`, `prereq_unproven`, `ambiguous` | No usable evidence; see [how the evidence is chosen](run-recovery.md#how-the-evidence-is-chosen). |
+| `in_progress`, `fresh_resume_in_progress` | A fresh resume of this run is already pending or claimed. |
+| `stale_selection` | The selection changed since the preview; run the command again to review the new preview. |
+| `request_completed` | That request id already finished; run the command again for a new preview. |
+
+An unknown reason prints a generic refusal line and never the raw server text. With `--json`, a refused preview prints the preview object before exiting 5.
+
+**The hold-line hint.** The hold line the CLI prints for a worker-recovery-exhausted hold and for a retained-recovery hold appends `Fresh resume on a separate hosted worker: uzi run fresh-resume <run-id>` when the run looks eligible (one of the four owner-held `recovery_wait` causes with an explicit null retry stamp, an `issue`, `mr_rework` or `self_improve` run, no `codex_policy_hold` or reserve pause, and not a claimed Codex run). The CLI can only check the fields it has, so the hint merely keeps the line off holds the server always refuses; the server stays the authority and may still refuse with `ineligible`.
+
 ### Waiting for a state: `uzi run wait`
 
 `uzi run wait <id>` blocks until the run reaches a state you can act on — the
@@ -4285,8 +4998,9 @@ except a default wait also stops at `recovery_wait` with cause
 `worker_requeue_exhausted`, `worker_memory_pressure`,
 `retained_recovery_adoption_failed`, `retained_continuation_unwitnessed`, or
 owner-held `retained_recovery_exhausted` or `codex_idle_stall` (NULL retry), `anthropic_spend_limit` (an
-Anthropic API spend-limit hold, Resume, Switch token or Cancel), and at a `paused` run held on
-`base_attestation_missing`, for an owner decision:
+Anthropic API spend-limit or exhausted-credit hold, Resume, Switch token or Cancel), and at a `paused` run held on
+`base_attestation_missing`, `run_override_unavailable`, `phase_switch_unavailable`
+or a credential-switch hold, for an owner decision:
 timed limit and recovery waits retry on a timer, pool waits need an available pooled token,
 and ordinary owner or lead pauses need `uzi run resume`. A bare `run wait` means
 "wait for the plan gate, a clarification, an interactive task's park,

@@ -58,6 +58,18 @@ type userSettingsDTO struct {
 	// CodexSummaryModel is the Codex summary lane (PRD #3248): null = inherit the
 	// instance Codex summary model; a value is a Codex role id.
 	CodexSummaryModel *string `json:"codex_summary_model"`
+	// TaskReviewModel and CodexTaskReviewModel are the owner's per-harness model for the handoff
+	// review pass (PRD #1570): null = the built-in review model. TaskReviewModels is the read-only
+	// resolved view of both lanes, ordered claude then codex; never accepted on a PUT.
+	TaskReviewModel      *string                        `json:"task_review_model"`
+	CodexTaskReviewModel *string                        `json:"codex_task_review_model"`
+	TaskReviewModels     []apitypes.ModelSettingCellDTO `json:"task_review_models"`
+	// TaskReviewEffort and CodexTaskReviewEffort are the owner's per-harness review effort (PRD
+	// #1570): a level or `runtime`, null = inherit the worker effort. TaskReviewEfforts is the
+	// read-only resolved view (claude then codex); never accepted on a PUT.
+	TaskReviewEffort      *string                         `json:"task_review_effort"`
+	CodexTaskReviewEffort *string                         `json:"codex_task_review_effort"`
+	TaskReviewEfforts     []apitypes.EffortSettingCellDTO `json:"task_review_efforts"`
 	// Theme is the DEPRECATED legacy single-theme override (PRD #21); kept one
 	// release. The appearance override lives in the four fields below (PRD #1167).
 	Theme *string `json:"theme"`
@@ -84,6 +96,11 @@ type userSettingsDTO struct {
 	LightTheme     *string `json:"light_theme"`
 	DarkTheme      *string `json:"dark_theme"`
 	Typeface       *string `json:"typeface"`
+	// SidebarMotion is the user's RAW opt-in for animated sidebar icons (issue #4510):
+	// null = not chosen. EffectiveSidebarMotion is the resolved boolean the web reads
+	// (the explicit choice, else the instance fallback).
+	SidebarMotion          *bool `json:"sidebar_motion"`
+	EffectiveSidebarMotion bool  `json:"effective_sidebar_motion"`
 	// DefaultHarness is the user's per-user default harness (PRD #1429 M1 / D3), nullable:
 	// null = "no preference", so implicit run creation falls through D11 rather than pinning.
 	// A non-null value is one of the closed claude|codex set (validateHarness gates the write).
@@ -92,6 +109,11 @@ type userSettingsDTO struct {
 	// "same as the run" (the judge runs on the harness of the run it reviews). A non-null
 	// value is claude|codex (validateJudgeRunsOn gates the write).
 	JudgeRunsOn *string `json:"judge_runs_on"`
+	// ClaudeProviderID is the owner's Claude model-provider source (PRD #4320), nullable: null =
+	// the vendor Claude ladder. READ-ONLY here: the settings PUT never writes it (it is set by
+	// PUT /api/me/providers/claude-source, which validates the provider).
+	ClaudeProviderID *string `json:"claude_provider_id"`
+	CodexProviderID  *string `json:"codex_provider_id"`
 	// JudgeModels is the read-only resolved view of both judge lanes (PRD #3245), ordered
 	// claude then codex. It is never accepted on a PUT.
 	JudgeModels []apitypes.ModelSettingCellDTO `json:"judge_models"`
@@ -101,10 +123,22 @@ type userSettingsDTO struct {
 	// EffortSettings is the read-only resolved view of both ordinary effort preferences
 	// (PRD #3247), ordered claude then codex. It is never accepted on a PUT.
 	EffortSettings []apitypes.EffortSettingCellDTO `json:"effort_settings"`
+	// PlanningClaudeModel and PlanningClaudeEffort are the owner's Claude planning pair (PRD
+	// #3252): null = "Same as the run". PlanningModels and PlanningEfforts are the read-only
+	// resolved views (Claude then Codex); they are never accepted on a PUT.
+	PlanningClaudeModel  *string                         `json:"planning_claude_model"`
+	PlanningClaudeEffort *string                         `json:"planning_claude_effort"`
+	PlanningCodexModel   *string                         `json:"planning_codex_model"`
+	PlanningCodexEffort  *string                         `json:"planning_codex_effort"`
+	PlanningModels       []apitypes.ModelSettingCellDTO  `json:"planning_models"`
+	PlanningEfforts      []apitypes.EffortSettingCellDTO `json:"planning_efforts"`
 	// WeeklyReservePct and WeeklyReservePauseRunning are the weekly usage reserve (PRD
 	// #3522), read-only here: PUT /api/me/usage-reserve owns the write. null = off.
 	WeeklyReservePct          *int `json:"weekly_reserve_pct"`
 	WeeklyReservePauseRunning bool `json:"weekly_reserve_pause_running"`
+	// WeeklyWarningMarginPts is the weekly-limit early-warning margin in percentage points (PRD
+	// #4123), 0..50, 0 = off; read-only here: PUT /api/me/weekly-warning-margin owns the write.
+	WeeklyWarningMarginPts int `json:"weekly_warning_margin_pts"`
 	// CodexAccountMode is the user's Codex account mode (issue #3719): "default" binds the
 	// default alias, "auto" picks among the aliases the user pooled. Read-only here:
 	// PUT /api/me/codex-account-mode owns the write.
@@ -123,17 +157,27 @@ type userSettingsDTO struct {
 // directly (PRD #1209 M1). A nil override uses the value read from GetUserSettings — the PUT
 // path, and the GET path's best-effort fallback when the prune UPDATE failed.
 func (h *Handler) userSettingsResponse(w http.ResponseWriter, r *http.Request, userID uuid.UUID, sidebarCodexOverride *[]uuid.UUID) {
-	s, err := h.q.GetUserSettings(r.Context(), userID)
+	dto, err := h.buildUserSettingsDTO(r, userID, sidebarCodexOverride)
 	if err != nil {
-		slog.Error("get user settings", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	pins, leadCodexPin, err := h.crossCheckPinSettings(r.Context(), userID)
+	httpx.JSON(w, http.StatusOK, map[string]any{"settings": dto})
+}
+
+// buildUserSettingsDTO is the read half of userSettingsResponse, split out so PUT
+// /api/me/model-settings can tell a failed post-commit readback apart from the write. Every
+// failure is logged here and returned as an error the caller maps to its own 500.
+func (h *Handler) buildUserSettingsDTO(r *http.Request, userID uuid.UUID, sidebarCodexOverride *[]uuid.UUID) (userSettingsDTO, error) {
+	s, err := h.q.GetUserSettings(r.Context(), userID)
+	if err != nil {
+		slog.Error("get user settings", "error", err)
+		return userSettingsDTO{}, err
+	}
+	pins, leadCodexPin, leadClaudePin, leadClaudeEffort, leadCodexEffort, err := h.crossCheckPinSettings(r.Context(), userID)
 	if err != nil {
 		slog.Error("get cross-check pins", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return userSettingsDTO{}, err
 	}
 	sidebarCodexIDs := s.SidebarCodexAccountIds
 	if sidebarCodexOverride != nil {
@@ -147,20 +191,17 @@ func (h *Handler) userSettingsResponse(w http.ResponseWriter, r *http.Request, u
 	effHarness, err := h.resolveSettingsHarness(r.Context(), userID)
 	if err != nil {
 		slog.Error("resolve settings harness", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return userSettingsDTO{}, err
 	}
 	codexMode, err := h.q.GetUserCodexAccountMode(r.Context(), userID)
 	if err != nil {
 		slog.Error("get codex account mode", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return userSettingsDTO{}, err
 	}
 	policy, err := h.q.GetHarnessCreationPolicy(r.Context(), userID)
 	if err != nil {
 		slog.Error("get harness overflow preference", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return userSettingsDTO{}, err
 	}
 	legacyModel := s.DefaultClaudeModel
 	if effHarness == workersvc.HarnessCodex {
@@ -192,42 +233,88 @@ func (h *Handler) userSettingsResponse(w http.ResponseWriter, r *http.Request, u
 	// The codex cell's catalog default (issue #3251): the lane default_codex_model wins, then
 	// the lead template's Codex pin read with the pin rows above, then the provider default.
 	catalogDefault := h.codexCatalogDefaultCell(r.Context(), userID, s.DefaultCodexModel, leadCodexPin)
-	httpx.JSON(w, http.StatusOK, map[string]any{
-		"settings": userSettingsDTO{
-			VaultAutoReunlock:      settingsAutoReunlock(r),
-			CrossCheckPins:         pins,
-			DefaultModel:           textPtrValue(legacyModel.Valid, legacyModel.String),
-			DefaultClaudeModel:     textPtrValue(s.DefaultClaudeModel.Valid, s.DefaultClaudeModel.String),
-			DefaultCodexModel:      textPtrValue(s.DefaultCodexModel.Valid, s.DefaultCodexModel.String),
-			DefaultEffort:          textPtrValue(s.DefaultEffort.Valid, s.DefaultEffort.String),
-			DefaultCodexEffort:     textPtrValue(s.DefaultCodexEffort.Valid, s.DefaultCodexEffort.String),
-			JudgeModel:             judgeLane,
-			CodexJudgeModel:        codexJudgeLane,
-			SummaryModel:           summaryLane,
-			CodexSummaryModel:      codexSummaryLane,
-			Theme:                  textPtrValue(s.Theme.Valid, s.Theme.String),
-			MrReworkEnabled:        boolPtrValue(s.MrReworkEnabled),
-			NowSummaryEnabled:      boolPtrValue(s.NowSummaryEnabled),
-			SidebarTokenIds:        uuidStrings(s.SidebarTokenIds),
-			SidebarCodexAccountIds: uuidStrings(sidebarCodexIDs),
-			AppearanceMode:         textPtrValue(s.AppearanceMode.Valid, s.AppearanceMode.String),
-			LightTheme:             textPtrValue(s.LightTheme.Valid, s.LightTheme.String),
-			DarkTheme:              textPtrValue(s.DarkTheme.Valid, s.DarkTheme.String),
-			Typeface:               textPtrValue(s.Typeface.Valid, s.Typeface.String),
-			DefaultHarness:         textPtrValue(s.DefaultHarness.Valid, s.DefaultHarness.String),
-			JudgeRunsOn:            textPtrValue(s.JudgeRunsOn.Valid, s.JudgeRunsOn.String),
-			JudgeModels:            judgeModelCells(judgeLane, codexJudgeLane, instance),
-			SummaryModels:          summaryModelCells(summaryLane, codexSummaryLane, instance),
-			EffortSettings: effortSettingCells(
-				textPtrValue(s.DefaultEffort.Valid, s.DefaultEffort.String),
-				textPtrValue(s.DefaultCodexEffort.Valid, s.DefaultCodexEffort.String),
-				catalogDefault),
-			WeeklyReservePct:          intPtrFromInt2(s.WeeklyReservePct),
-			WeeklyReservePauseRunning: s.WeeklyReservePauseRunning,
-			CodexAccountMode:          codexMode,
-			HarnessOverflowEnabled:    policy.HarnessOverflowEnabled,
+	taskReviewLane := textPtrValue(s.TaskReviewModel.Valid, s.TaskReviewModel.String)
+	codexTaskReviewLane := textPtrValue(s.CodexTaskReviewModel.Valid, s.CodexTaskReviewModel.String)
+	taskReviewEffort := textPtrValue(s.TaskReviewEffort.Valid, s.TaskReviewEffort.String)
+	codexTaskReviewEffort := textPtrValue(s.CodexTaskReviewEffort.Valid, s.CodexTaskReviewEffort.String)
+	planningModel := textPtrValue(s.PlanningClaudeModel.Valid, s.PlanningClaudeModel.String)
+	planningEffort := textPtrValue(s.PlanningClaudeEffort.Valid, s.PlanningClaudeEffort.String)
+	planningCodexModel := textPtrValue(s.PlanningCodexModel.Valid, s.PlanningCodexModel.String)
+	planningCodexEffort := textPtrValue(s.PlanningCodexEffort.Valid, s.PlanningCodexEffort.String)
+	return userSettingsDTO{
+		VaultAutoReunlock:     settingsAutoReunlock(r),
+		CrossCheckPins:        pins,
+		DefaultModel:          textPtrValue(legacyModel.Valid, legacyModel.String),
+		DefaultClaudeModel:    textPtrValue(s.DefaultClaudeModel.Valid, s.DefaultClaudeModel.String),
+		DefaultCodexModel:     textPtrValue(s.DefaultCodexModel.Valid, s.DefaultCodexModel.String),
+		DefaultEffort:         textPtrValue(s.DefaultEffort.Valid, s.DefaultEffort.String),
+		DefaultCodexEffort:    textPtrValue(s.DefaultCodexEffort.Valid, s.DefaultCodexEffort.String),
+		JudgeModel:            judgeLane,
+		CodexJudgeModel:       codexJudgeLane,
+		SummaryModel:          summaryLane,
+		CodexSummaryModel:     codexSummaryLane,
+		TaskReviewModel:       taskReviewLane,
+		CodexTaskReviewModel:  codexTaskReviewLane,
+		TaskReviewModels:      taskReviewModelCells(taskReviewLane, codexTaskReviewLane),
+		TaskReviewEffort:      taskReviewEffort,
+		CodexTaskReviewEffort: codexTaskReviewEffort,
+		TaskReviewEfforts: taskReviewEffortCells(taskReviewEffort, codexTaskReviewEffort,
+			textPtrValue(s.DefaultEffort.Valid, s.DefaultEffort.String), textPtrValue(s.DefaultCodexEffort.Valid, s.DefaultCodexEffort.String)),
+		Theme:                  textPtrValue(s.Theme.Valid, s.Theme.String),
+		MrReworkEnabled:        boolPtrValue(s.MrReworkEnabled),
+		NowSummaryEnabled:      boolPtrValue(s.NowSummaryEnabled),
+		SidebarTokenIds:        uuidStrings(s.SidebarTokenIds),
+		SidebarCodexAccountIds: uuidStrings(sidebarCodexIDs),
+		AppearanceMode:         textPtrValue(s.AppearanceMode.Valid, s.AppearanceMode.String),
+		LightTheme:             textPtrValue(s.LightTheme.Valid, s.LightTheme.String),
+		DarkTheme:              textPtrValue(s.DarkTheme.Valid, s.DarkTheme.String),
+		Typeface:               textPtrValue(s.Typeface.Valid, s.Typeface.String),
+		SidebarMotion:          boolPtrValue(s.SidebarMotion),
+		EffectiveSidebarMotion: theme.ResolveSidebarMotion(boolPtrValue(s.SidebarMotion), sidebarMotionDefault),
+		DefaultHarness:         textPtrValue(s.DefaultHarness.Valid, s.DefaultHarness.String),
+		JudgeRunsOn:            textPtrValue(s.JudgeRunsOn.Valid, s.JudgeRunsOn.String),
+		ClaudeProviderID:       uuidPtrValue(s.ClaudeProviderID),
+		CodexProviderID:        uuidPtrValue(s.CodexProviderID),
+		JudgeModels:            judgeModelCells(judgeLane, codexJudgeLane, instance),
+		SummaryModels:          summaryModelCells(summaryLane, codexSummaryLane, instance),
+		EffortSettings: effortSettingCells(
+			textPtrValue(s.DefaultEffort.Valid, s.DefaultEffort.String),
+			textPtrValue(s.DefaultCodexEffort.Valid, s.DefaultCodexEffort.String),
+			catalogDefault),
+		PlanningCodexModel:   planningCodexModel,
+		PlanningCodexEffort:  planningCodexEffort,
+		PlanningClaudeModel:  planningModel,
+		PlanningClaudeEffort: planningEffort,
+		PlanningModels: planningModelCells(planningModel,
+			textPtrValue(s.DefaultClaudeModel.Valid, s.DefaultClaudeModel.String),
+			textPtrValue(leadClaudePin.Valid, leadClaudePin.String), planningCodexModel,
+			textPtrValue(s.DefaultCodexModel.Valid, s.DefaultCodexModel.String),
+			textPtrValue(leadCodexPin.Valid, leadCodexPin.String)),
+		PlanningEfforts: []apitypes.EffortSettingCellDTO{
+			planningEffortCellFor(workersvc.HarnessClaude, planningEffort, s.DefaultEffort, leadClaudeEffort),
+			planningEffortCellFor(workersvc.HarnessCodex, planningCodexEffort, s.DefaultCodexEffort, leadCodexEffort),
 		},
-	})
+		WeeklyReservePct:          intPtrFromInt2(s.WeeklyReservePct),
+		WeeklyReservePauseRunning: s.WeeklyReservePauseRunning,
+		WeeklyWarningMarginPts:    int(s.WeeklyWarningMarginPts),
+		CodexAccountMode:          codexMode,
+		HarnessOverflowEnabled:    policy.HarnessOverflowEnabled,
+	}, nil
+}
+
+// planningEffortCellFor composes the same per-harness lead and planning resolutions as
+// claim assembly and the effective view, including the selected lead template's effort tier.
+func planningEffortCellFor(harness workersvc.Harness, planning *string, userEffort, rawTemplateEffort pgtype.Text) apitypes.EffortSettingCellDTO {
+	var template pgtype.Text
+	if rawTemplateEffort.Valid && agenttmpl.IsEffortLevel(rawTemplateEffort.String) {
+		template = rawTemplateEffort
+	}
+	effort, source := workersvc.LeadEffortWithTemplate(harness, userEffort, template)
+	lead := workersvc.LeadPrediction{
+		Harness: harness, UserEffort: textPtrValue(userEffort.Valid, userEffort.String),
+		TemplateEffort: textPtrValue(template.Valid, template.String), Effort: effort, EffortSource: source,
+	}
+	return planningEffortCellFromOrdinary(planning, leadEffortSettingCell(string(harness), lead))
 }
 
 // GetMySettings returns the current user's own settings. Session-authenticated
@@ -298,10 +385,18 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 		CodexJudgeModel    json.RawMessage `json:"codex_judge_model"`
 		SummaryModel       json.RawMessage `json:"summary_model"`
 		CodexSummaryModel  json.RawMessage `json:"codex_summary_model"`
-		Theme              json.RawMessage `json:"theme"`
-		MrReworkEnabled    json.RawMessage `json:"mr_rework_enabled"`
-		NowSummaryEnabled  json.RawMessage `json:"now_summary_enabled"`
-		SidebarTokenIds    json.RawMessage `json:"sidebar_token_ids"`
+		// task_review_model / codex_task_review_model (PRD #1570): the handoff review model per
+		// harness, same absent/null/value tri-state. task_review_models is read-only.
+		TaskReviewModel      json.RawMessage `json:"task_review_model"`
+		CodexTaskReviewModel json.RawMessage `json:"codex_task_review_model"`
+		// task_review_effort / codex_task_review_effort: the review effort per harness, same
+		// tri-state. task_review_efforts is read-only.
+		TaskReviewEffort      json.RawMessage `json:"task_review_effort"`
+		CodexTaskReviewEffort json.RawMessage `json:"codex_task_review_effort"`
+		Theme                 json.RawMessage `json:"theme"`
+		MrReworkEnabled       json.RawMessage `json:"mr_rework_enabled"`
+		NowSummaryEnabled     json.RawMessage `json:"now_summary_enabled"`
+		SidebarTokenIds       json.RawMessage `json:"sidebar_token_ids"`
 		// The linked Codex accounts on the sidebar rail (PRD #1209 M1): same
 		// absent/present tri-state as sidebar_token_ids — absent leaves the stored set,
 		// present (a JSON array, or null) replaces it. Unlike sidebar_token_ids, a
@@ -316,6 +411,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 		LightTheme     json.RawMessage `json:"light_theme"`
 		DarkTheme      json.RawMessage `json:"dark_theme"`
 		Typeface       json.RawMessage `json:"typeface"`
+		// sidebar_motion (issue #4510): absent keeps the stored value, true/false sets
+		// it, null clears to NULL (not chosen); any other JSON type is a 400.
+		SidebarMotion json.RawMessage `json:"sidebar_motion"`
 		// default_harness (PRD #1429 M1 / D3), same absent/null/value tri-state as the model
 		// fields: absent ⇒ column unchanged, null ⇒ clear to NULL ("no preference"), a
 		// claude|codex value ⇒ validated then set.
@@ -324,6 +422,13 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 		// absent ⇒ column unchanged, null ⇒ clear to NULL ("same as the run"), a
 		// claude|codex value ⇒ validated then set.
 		JudgeRunsOn json.RawMessage `json:"judge_runs_on"`
+		// planning_claude_model / planning_claude_effort (PRD #3252), same absent/null/value
+		// tri-state: absent ⇒ unchanged, null or blank ⇒ clear ("Same as the run"), a validated
+		// value ⇒ set. planning_models / planning_efforts are read-only and rejected as unknown.
+		PlanningClaudeModel  json.RawMessage `json:"planning_claude_model"`
+		PlanningClaudeEffort json.RawMessage `json:"planning_claude_effort"`
+		PlanningCodexEffort  json.RawMessage `json:"planning_codex_effort"`
+		PlanningCodexModel   json.RawMessage `json:"planning_codex_model"`
 	}
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
@@ -336,14 +441,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var modelVal pgtype.Text
 	modelPresent := req.DefaultModel != nil
 	if modelPresent {
-		var raw *string
-		if err := json.Unmarshal(req.DefaultModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid default_model")
-			return
-		}
-		v, err := validateModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeLegacyDefaultModelField(req.DefaultModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		modelVal = v
@@ -352,20 +452,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var claudeVal pgtype.Text
 	claudePresent := req.DefaultClaudeModel != nil
 	if claudePresent {
-		var raw *string
-		if err := json.Unmarshal(req.DefaultClaudeModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid default_claude_model")
-			return
-		}
-		v, err := validateModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		// Closed-list cross-vocabulary guard: a known Codex role id must not sit in
-		// the Claude lane. Custom ids outside that shared set remain provider-validated.
-		if err := rejectCodexIDInClaudeLane("default_claude_model", v); err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeDefaultClaudeModelField(req.DefaultClaudeModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		claudeVal = v
@@ -374,20 +463,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var codexVal pgtype.Text
 	codexPresent := req.DefaultCodexModel != nil
 	if codexPresent {
-		var raw *string
-		if err := json.Unmarshal(req.DefaultCodexModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid default_codex_model")
-			return
-		}
-		v, err := validateModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		// Closed-list cross-vocabulary guard (D3): a known Claude alias must not sit in the
-		// Codex lane. Only the closed alias set is rejected; a validated custom id passes.
-		if err := rejectClaudeAliasInCodexLane("default_codex_model", v); err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeDefaultCodexModelField(req.DefaultCodexModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		codexVal = v
@@ -396,14 +474,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var effortVal pgtype.Text
 	effortPresent := req.DefaultEffort != nil
 	if effortPresent {
-		var raw *string
-		if err := json.Unmarshal(req.DefaultEffort, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid default_effort")
-			return
-		}
-		v, err := validateDefaultEffort(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeDefaultEffortField(req.DefaultEffort, "default_effort")
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		effortVal = v
@@ -412,14 +485,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var codexEffortVal pgtype.Text
 	codexEffortPresent := req.DefaultCodexEffort != nil
 	if codexEffortPresent {
-		var raw *string
-		if err := json.Unmarshal(req.DefaultCodexEffort, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid default_codex_effort")
-			return
-		}
-		v, err := validateDefaultEffort(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeDefaultEffortField(req.DefaultCodexEffort, "default_codex_effort")
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		codexEffortVal = v
@@ -428,17 +496,12 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var judgeVal pgtype.Text
 	judgePresent := req.JudgeModel != nil
 	if judgePresent {
-		var raw *string
-		if err := json.Unmarshal(req.JudgeModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid judge_model")
-			return
-		}
 		// Same rules as default_model (PRD #69 M2, Decision 4) plus the Claude-lane
 		// guard (PRD #3245): nil/blank trims to NULL = inherit the instance judge_model;
 		// a bad model or a Codex role id is a 400.
-		v, err := validateClaudeJudgeModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, "judge_model: "+err.Error())
+		v, ferr := decodeJudgeModelField(req.JudgeModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		judgeVal = v
@@ -447,14 +510,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var codexJudgeVal pgtype.Text
 	codexJudgePresent := req.CodexJudgeModel != nil
 	if codexJudgePresent {
-		var raw *string
-		if err := json.Unmarshal(req.CodexJudgeModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid codex_judge_model")
-			return
-		}
-		v, err := validateCodexJudgeModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, "codex_judge_model: "+err.Error())
+		v, ferr := decodeCodexJudgeModelField(req.CodexJudgeModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		codexJudgeVal = v
@@ -463,17 +521,12 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var summaryVal pgtype.Text
 	summaryPresent := req.SummaryModel != nil
 	if summaryPresent {
-		var raw *string
-		if err := json.Unmarshal(req.SummaryModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid summary_model")
-			return
-		}
 		// Same Claude-lane validator as judge_model (PRD #362 M2, PRD #3248): nil/blank
 		// trims to NULL = inherit the instance summary_model; a bad model or a Codex
 		// role id is a 400.
-		v, err := validateClaudeJudgeModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, "summary_model: "+err.Error())
+		v, ferr := decodeSummaryModelField(req.SummaryModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		summaryVal = v
@@ -482,17 +535,56 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var codexSummaryVal pgtype.Text
 	codexSummaryPresent := req.CodexSummaryModel != nil
 	if codexSummaryPresent {
-		var raw *string
-		if err := json.Unmarshal(req.CodexSummaryModel, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid codex_summary_model")
-			return
-		}
-		v, err := validateCodexSummaryModel(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, "codex_summary_model: "+err.Error())
+		v, ferr := decodeCodexSummaryModelField(req.CodexSummaryModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		codexSummaryVal = v
+	}
+
+	var taskReviewVal pgtype.Text
+	taskReviewPresent := req.TaskReviewModel != nil
+	if taskReviewPresent {
+		v, ferr := decodeTaskReviewModelField(req.TaskReviewModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		taskReviewVal = v
+	}
+
+	var codexTaskReviewVal pgtype.Text
+	codexTaskReviewPresent := req.CodexTaskReviewModel != nil
+	if codexTaskReviewPresent {
+		v, ferr := decodeCodexTaskReviewModelField(req.CodexTaskReviewModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		codexTaskReviewVal = v
+	}
+
+	var taskReviewEffortVal pgtype.Text
+	taskReviewEffortPresent := req.TaskReviewEffort != nil
+	if taskReviewEffortPresent {
+		v, ferr := decodeDefaultEffortField(req.TaskReviewEffort, "task_review_effort")
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		taskReviewEffortVal = v
+	}
+
+	var codexTaskReviewEffortVal pgtype.Text
+	codexTaskReviewEffortPresent := req.CodexTaskReviewEffort != nil
+	if codexTaskReviewEffortPresent {
+		v, ferr := decodeDefaultEffortField(req.CodexTaskReviewEffort, "codex_task_review_effort")
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		codexTaskReviewEffortVal = v
 	}
 
 	// The legacy theme field (DEPRECATED, PRD #1167) still writes users.theme via
@@ -541,17 +633,12 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var harnessVal pgtype.Text
 	harnessPresent := req.DefaultHarness != nil
 	if harnessPresent {
-		var raw *string
-		if err := json.Unmarshal(req.DefaultHarness, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid default_harness")
-			return
-		}
 		// PRD #1429 M1 / D3: present-null clears to NULL ("no preference"); a claude|codex
 		// value sets the pin; anything else is a 400 (validateHarness). Validated in phase 1
 		// with the other fields so a bad harness leaves nothing half-written.
-		v, err := validateHarness(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeDefaultHarnessField(req.DefaultHarness)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		harnessVal = v
@@ -560,19 +647,58 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	var judgeRunsOnVal pgtype.Text
 	judgeRunsOnPresent := req.JudgeRunsOn != nil
 	if judgeRunsOnPresent {
-		var raw *string
-		if err := json.Unmarshal(req.JudgeRunsOn, &raw); err != nil {
-			httpx.Error(w, http.StatusBadRequest, "invalid judge_runs_on")
-			return
-		}
 		// Validated in phase 1 with the other fields so a bad value leaves nothing
 		// half-written.
-		v, err := validateJudgeRunsOn(raw)
-		if err != nil {
-			httpx.Error(w, http.StatusBadRequest, err.Error())
+		v, ferr := decodeJudgeRunsOnField(req.JudgeRunsOn)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
 			return
 		}
 		judgeRunsOnVal = v
+	}
+
+	var planningModelVal pgtype.Text
+	planningModelPresent := req.PlanningClaudeModel != nil
+	if planningModelPresent {
+		v, ferr := decodePlanningClaudeModelField(req.PlanningClaudeModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		planningModelVal = v
+	}
+
+	var planningEffortVal pgtype.Text
+	planningEffortPresent := req.PlanningClaudeEffort != nil
+	if planningEffortPresent {
+		v, ferr := decodePlanningEffortField(req.PlanningClaudeEffort)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		planningEffortVal = v
+	}
+
+	var planningCodexModelVal pgtype.Text
+	planningCodexModelPresent := req.PlanningCodexModel != nil
+	if planningCodexModelPresent {
+		v, ferr := decodePlanningCodexModelField(req.PlanningCodexModel)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		planningCodexModelVal = v
+	}
+
+	var planningCodexEffortVal pgtype.Text
+	planningCodexEffortPresent := req.PlanningCodexEffort != nil
+	if planningCodexEffortPresent {
+		v, ferr := decodePlanningCodexEffortField(req.PlanningCodexEffort)
+		if ferr != nil {
+			httpx.Error(w, http.StatusBadRequest, ferr.Message)
+			return
+		}
+		planningCodexEffortVal = v
 	}
 
 	var mrVal pgtype.Bool
@@ -604,6 +730,21 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if raw != nil {
 			nowVal = pgtype.Bool{Bool: *raw, Valid: true}
+		}
+	}
+
+	var motionVal pgtype.Bool
+	motionPresent := req.SidebarMotion != nil
+	if motionPresent {
+		// Same tri-state as now_summary_enabled: present-bool sets, present-null clears
+		// back to NULL (not chosen), a non-bool is a 400 before any write.
+		var raw *bool
+		if err := json.Unmarshal(req.SidebarMotion, &raw); err != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid sidebar_motion")
+			return
+		}
+		if raw != nil {
+			motionVal = pgtype.Bool{Bool: *raw, Valid: true}
 		}
 	}
 
@@ -661,7 +802,7 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 	// compute the effective target-lane value the legacy column must mirror — all in phase 1,
 	// so a conflict is a clean 400 that writes nothing. groupParams is nil when no grouped
 	// field is present.
-	groupParams, ok, err := h.buildHarnessModels(r.Context(), user.ID, harnessModelInputs{
+	groupParams, ok, err := h.buildHarnessModels(r.Context(), h.q, user.ID, harnessModelInputs{
 		modelPresent:   modelPresent,
 		modelVal:       modelVal,
 		claudePresent:  claudePresent,
@@ -771,6 +912,34 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if planningModelPresent || planningEffortPresent {
+		if _, err := h.q.SetUserPlanningClaude(r.Context(), store.SetUserPlanningClaudeParams{
+			ID:                   user.ID,
+			SetModel:             planningModelPresent,
+			PlanningClaudeModel:  planningModelVal,
+			SetEffort:            planningEffortPresent,
+			PlanningClaudeEffort: planningEffortVal,
+		}); err != nil {
+			slog.Error("set user planning claude", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+
+	if planningCodexModelPresent || planningCodexEffortPresent {
+		if _, err := h.q.SetUserPlanningCodex(r.Context(), store.SetUserPlanningCodexParams{
+			ID:                  user.ID,
+			SetModel:            planningCodexModelPresent,
+			PlanningCodexModel:  planningCodexModelVal,
+			SetEffort:           planningCodexEffortPresent,
+			PlanningCodexEffort: planningCodexEffortVal,
+		}); err != nil {
+			slog.Error("set user planning codex", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+
 	if judgeRunsOnPresent {
 		if _, err := h.q.SetUserJudgeRunsOn(r.Context(), store.SetUserJudgeRunsOnParams{
 			ID:          user.ID,
@@ -799,6 +968,50 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 			CodexSummaryModel: codexSummaryVal,
 		}); err != nil {
 			slog.Error("set user codex summary model", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+
+	if taskReviewPresent {
+		if _, err := h.q.SetUserTaskReviewModel(r.Context(), store.SetUserTaskReviewModelParams{
+			ID:              user.ID,
+			TaskReviewModel: taskReviewVal,
+		}); err != nil {
+			slog.Error("set user task review model", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+
+	if codexTaskReviewPresent {
+		if _, err := h.q.SetUserCodexTaskReviewModel(r.Context(), store.SetUserCodexTaskReviewModelParams{
+			ID:                   user.ID,
+			CodexTaskReviewModel: codexTaskReviewVal,
+		}); err != nil {
+			slog.Error("set user codex task review model", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+
+	if taskReviewEffortPresent {
+		if _, err := h.q.SetUserTaskReviewEffort(r.Context(), store.SetUserTaskReviewEffortParams{
+			ID:               user.ID,
+			TaskReviewEffort: taskReviewEffortVal,
+		}); err != nil {
+			slog.Error("set user task review effort", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+
+	if codexTaskReviewEffortPresent {
+		if _, err := h.q.SetUserCodexTaskReviewEffort(r.Context(), store.SetUserCodexTaskReviewEffortParams{
+			ID:                    user.ID,
+			CodexTaskReviewEffort: codexTaskReviewEffortVal,
+		}); err != nil {
+			slog.Error("set user codex task review effort", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
 			return
 		}
@@ -852,7 +1065,7 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if setMode || setLight || setDark || setTypeface {
+	if setMode || setLight || setDark || setTypeface || motionPresent {
 		if _, err := h.q.SetUserAppearance(r.Context(), store.SetUserAppearanceParams{
 			ID:             user.ID,
 			SetMode:        setMode,
@@ -863,6 +1076,9 @@ func (h *Handler) PutMySettings(w http.ResponseWriter, r *http.Request) {
 			DarkTheme:      dark,
 			SetTypeface:    setTypeface,
 			Typeface:       typeface,
+
+			SetSidebarMotion: motionPresent,
+			SidebarMotion:    motionVal,
 		}); err != nil {
 			slog.Error("set user appearance", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -1276,7 +1492,9 @@ type harnessModelInputs struct {
 //
 // All reads/decisions happen before the single write, so a conflict/cross-vocab 400 writes
 // nothing. A store error (resolver or the stored-lane read) is returned raw for a 500.
-func (h *Handler) buildHarnessModels(ctx context.Context, userID uuid.UUID, in harnessModelInputs) (store.SetUserHarnessModelsParams, bool, error) {
+// q is the querier for the stored-lane read (PutMySettings passes h.q). PUT /api/me/model-settings
+// does not call this function; it calls harnessModelParams directly with its transaction's queries.
+func (h *Handler) buildHarnessModels(ctx context.Context, q *store.Queries, userID uuid.UUID, in harnessModelInputs) (store.SetUserHarnessModelsParams, bool, error) {
 	if !in.modelPresent && !in.claudePresent && !in.codexPresent && !in.harnessPresent {
 		return store.SetUserHarnessModelsParams{}, false, nil
 	}
@@ -1342,13 +1560,19 @@ func (h *Handler) buildHarnessModels(ctx context.Context, userID uuid.UUID, in h
 		}
 	}
 
-	// A lane absent from the request may supply either the legacy bridge target or the
-	// effective compatibility mirror. Read once when any lane is absent; the grouped web
-	// save supplies both and needs no extra read.
+	return harnessModelParams(ctx, q, userID, in, claudePresent, claudeVal, codexPresent, codexVal, mirror)
+}
+
+// harnessModelParams builds the SetUserHarnessModels statement once the target lanes and the
+// compatibility-mirror harness are known. A lane absent from the request may supply either the
+// legacy bridge target or the effective compatibility mirror, so it reads the stored lanes once
+// through q when any lane is absent; the grouped web save supplies both and needs no extra read.
+func harnessModelParams(ctx context.Context, q *store.Queries, userID uuid.UUID, in harnessModelInputs,
+	claudePresent bool, claudeVal pgtype.Text, codexPresent bool, codexVal pgtype.Text, mirror workersvc.Harness) (store.SetUserHarnessModelsParams, bool, error) {
 	effClaude, effCodex := claudeVal, codexVal
 	needStored := !claudePresent || !codexPresent
 	if needStored {
-		cur, err := h.q.GetUserSettings(ctx, userID)
+		cur, err := q.GetUserSettings(ctx, userID)
 		if err != nil {
 			return store.SetUserHarnessModelsParams{}, false, err
 		}

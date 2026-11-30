@@ -271,21 +271,11 @@ func (s *Service) RerunJudge(ctx context.Context, userID uuid.UUID, isAdmin bool
 		return store.Run{}, err
 	}
 	judgeHarness := judgeHarnessFor(owner.JudgeRunsOn, Harness(target.Harness))
-	// PRD #1429 M3 (D4): a Claude judge keeps the existing Anthropic-token presence check
-	// (byte-identical to before this repair), keyed on the RESOLVED judge harness; a Codex
-	// judge's usability is enforced by the atomic create below, not a hardcoded Anthropic
-	// check.
-	if judgeHarness != HarnessCodex {
-		if _, err := s.q.GetUserSecretCiphertext(ctx, store.GetUserSecretCiphertextParams{
-			UserID: target.UserID,
-			Kind:   store.KindAnthropicToken,
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return store.Run{}, ErrNoAnthropicToken
-			}
-			return store.Run{}, err
-		}
-	}
+	// No lane or token presence read here: the judge's lane, and on the vendor Claude lane the
+	// default-token presence check (ErrNoAnthropicToken, as before), are decided inside the create
+	// transaction under the shared secret-mutation lock (createRunAtomic, JudgeLane). A Codex
+	// judge's lane (vendor or bound to the owner's Codex source) and usability are likewise enforced
+	// there, not by a hardcoded Anthropic check.
 	// PRD #1429 M3 (D4); PRD #3257: routed through the M2 createRunResolved funnel with the
 	// JUDGE's harness as an EXPLICIT selection, so D11 resolution + the INSERT + (for a Codex
 	// judge) the binding freeze commit atomically.
@@ -299,6 +289,10 @@ func (s *Service) RerunJudge(ctx context.Context, userID uuid.UUID, isAdmin bool
 		if err := s.lockJudgeTargetForCreate(ctx, q, target.ID); err != nil {
 			return store.Run{}, err
 		}
+		// Issue #4488: the target must still exist in the repository whose gate was taken.
+		if err := requireGateTargetRepo(ctx, q, target.ID, target.RepoID); err != nil {
+			return store.Run{}, err
+		}
 		judge, err := q.CreateJudgeRun(ctx, store.CreateJudgeRunParams{
 			UserID:           target.UserID,
 			TargetRunID:      pgconv.UUID(target.ID),
@@ -306,12 +300,18 @@ func (s *Service) RerunJudge(ctx context.Context, userID uuid.UUID, isAdmin bool
 			IssueDescription: "",
 			TriggerSource:    "judge_rerun",
 			Harness:          string(resolved.Harness),
+
+			ModelProviderID:          bindingOf(resolved).ProviderID,
+			ModelProviderRevision:    bindingOf(resolved).Revision,
+			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
+			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
+			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
 		})
 		if err == nil && s.judgeAfterInsertHook != nil {
 			s.judgeAfterInsertHook(ctx)
 		}
 		return judge, err
-	})
+	}, harnessCreationOrigin{JudgeLane: true, ConsumerGateRepo: target.RepoID}) // The judge's own lane policy, decided in the create transaction.
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {

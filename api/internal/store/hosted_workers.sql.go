@@ -109,7 +109,7 @@ func (q *Queries) CountHostedWorkersForUser(ctx context.Context, userID uuid.UUI
 const createEphemeralHostedWorker = `-- name: CreateEphemeralHostedWorker :one
 INSERT INTO workers (user_id, name, token_hash, template_declared, kind, hosted_size, docker_enabled, ephemeral, ephemeral_run_id, anthropic_bind_mode, isolated_lane)
 VALUES ($1, $2, $3, $4, 'hosted', $5, $6, true, $7::uuid, $8, $9::boolean)
-RETURNING id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason
+RETURNING id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason, hibernation_state, hibernation_op_id, hibernation_requested_at, hibernated_at, wake_requested_at, wake_error, hibernation_reason, hibernation_admission_pod_uid, hibernation_scaling_down_at, wake_ready_op_id, wake_ready_pod_uid, wake_ready_resource_version, wake_register_op_id, wake_register_pod_uid, credential_switch_apply_nonce, hibernation_cleanup, hibernation_cleanup_reason, cleanup_op_id, cleanup_phase, cleanup_register_nonce, cleanup_pod_uid, cleanup_requested_at, cleanup_started_at, cleanup_unknown_at, cleanup_settled_at, cleanup_cancel_requested, cleanup_reconcile_seq, cleanup_reconciled_at, last_wake_settled_at, hibernation_blocked_reason, hibernation_blocked_at, hibernation_blocked_since, memory_authority_lost_at, hibernation_origin_op_id, hibernation_admit_origin, hibernation_wake_origin, last_manual_wake_settled_at, memory_authority_held_at
 `
 
 type CreateEphemeralHostedWorkerParams struct {
@@ -234,6 +234,44 @@ func (q *Queries) CreateEphemeralHostedWorker(ctx context.Context, arg CreateEph
 		&i.ManualCordonedBy,
 		&i.ManualCordonedByLabel,
 		&i.ManualCordonReason,
+		&i.HibernationState,
+		&i.HibernationOpID,
+		&i.HibernationRequestedAt,
+		&i.HibernatedAt,
+		&i.WakeRequestedAt,
+		&i.WakeError,
+		&i.HibernationReason,
+		&i.HibernationAdmissionPodUid,
+		&i.HibernationScalingDownAt,
+		&i.WakeReadyOpID,
+		&i.WakeReadyPodUid,
+		&i.WakeReadyResourceVersion,
+		&i.WakeRegisterOpID,
+		&i.WakeRegisterPodUid,
+		&i.CredentialSwitchApplyNonce,
+		&i.HibernationCleanup,
+		&i.HibernationCleanupReason,
+		&i.CleanupOpID,
+		&i.CleanupPhase,
+		&i.CleanupRegisterNonce,
+		&i.CleanupPodUid,
+		&i.CleanupRequestedAt,
+		&i.CleanupStartedAt,
+		&i.CleanupUnknownAt,
+		&i.CleanupSettledAt,
+		&i.CleanupCancelRequested,
+		&i.CleanupReconcileSeq,
+		&i.CleanupReconciledAt,
+		&i.LastWakeSettledAt,
+		&i.HibernationBlockedReason,
+		&i.HibernationBlockedAt,
+		&i.HibernationBlockedSince,
+		&i.MemoryAuthorityLostAt,
+		&i.HibernationOriginOpID,
+		&i.HibernationAdmitOrigin,
+		&i.HibernationWakeOrigin,
+		&i.LastManualWakeSettledAt,
+		&i.MemoryAuthorityHeldAt,
 	)
 	return i, err
 }
@@ -241,7 +279,7 @@ func (q *Queries) CreateEphemeralHostedWorker(ctx context.Context, arg CreateEph
 const createHostedWorker = `-- name: CreateHostedWorker :one
 INSERT INTO workers (user_id, name, token_hash, template_declared, kind, hosted_size, docker_enabled, anthropic_bind_mode)
 VALUES ($1, $2, $3, $4, 'hosted', $5, $6, $7)
-RETURNING id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason
+RETURNING id, user_id, name, token_hash, status, last_heartbeat_at, version, created_at, updated_at, template_declared, template_reported, max_concurrent_runs, stats_cpu_pct, stats_mem_bytes, stats_mem_limit_bytes, stats_source, kind, hosted_size, hosted_generation, docker_enabled, anthropic_secret_id, anthropic_bind_mode, online_since, draining_since, capabilities, ephemeral, ephemeral_run_id, stats_disk_nix_bytes, stats_disk_nix_total_bytes, stats_disk_data_bytes, stats_disk_data_total_bytes, stats_disk_pressure_streak, protocol_capabilities, snapshot_epoch, snapshot_register_nonce, pending_overflow, pending_overflow_until, stats_disk_dind_bytes, stats_disk_dind_total_bytes, stats_disk_dind_inodes, stats_disk_dind_total_inodes, stats_disk_data_inodes, stats_disk_data_total_inodes, isolated_lane, lease_since, lease_repo_id, lease_branch, dind_register_floor, dind_meter_epoch, dind_meter_at, dind_pressure_streak, dind_meter_over, dind_below_threshold, maintenance_owns_drain, nix_pressure, data_pressure, maintenance_id, maintenance_nonce, maintenance_phase, maintenance_deployment_uid, maintenance_pvc_uid, maintenance_register_nonce, maintenance_fenced, maintenance_ready_ack, maintenance_ack_at, maintenance_activity_floor, max_cross_check_slots, registered_pod_uid, roll_heartbeat_at, draining_reason, manual_cordoned_at, manual_cordoned_by, manual_cordoned_by_label, manual_cordon_reason, hibernation_state, hibernation_op_id, hibernation_requested_at, hibernated_at, wake_requested_at, wake_error, hibernation_reason, hibernation_admission_pod_uid, hibernation_scaling_down_at, wake_ready_op_id, wake_ready_pod_uid, wake_ready_resource_version, wake_register_op_id, wake_register_pod_uid, credential_switch_apply_nonce, hibernation_cleanup, hibernation_cleanup_reason, cleanup_op_id, cleanup_phase, cleanup_register_nonce, cleanup_pod_uid, cleanup_requested_at, cleanup_started_at, cleanup_unknown_at, cleanup_settled_at, cleanup_cancel_requested, cleanup_reconcile_seq, cleanup_reconciled_at, last_wake_settled_at, hibernation_blocked_reason, hibernation_blocked_at, hibernation_blocked_since, memory_authority_lost_at, hibernation_origin_op_id, hibernation_admit_origin, hibernation_wake_origin, last_manual_wake_settled_at, memory_authority_held_at
 `
 
 type CreateHostedWorkerParams struct {
@@ -364,6 +402,44 @@ func (q *Queries) CreateHostedWorker(ctx context.Context, arg CreateHostedWorker
 		&i.ManualCordonedBy,
 		&i.ManualCordonedByLabel,
 		&i.ManualCordonReason,
+		&i.HibernationState,
+		&i.HibernationOpID,
+		&i.HibernationRequestedAt,
+		&i.HibernatedAt,
+		&i.WakeRequestedAt,
+		&i.WakeError,
+		&i.HibernationReason,
+		&i.HibernationAdmissionPodUid,
+		&i.HibernationScalingDownAt,
+		&i.WakeReadyOpID,
+		&i.WakeReadyPodUid,
+		&i.WakeReadyResourceVersion,
+		&i.WakeRegisterOpID,
+		&i.WakeRegisterPodUid,
+		&i.CredentialSwitchApplyNonce,
+		&i.HibernationCleanup,
+		&i.HibernationCleanupReason,
+		&i.CleanupOpID,
+		&i.CleanupPhase,
+		&i.CleanupRegisterNonce,
+		&i.CleanupPodUid,
+		&i.CleanupRequestedAt,
+		&i.CleanupStartedAt,
+		&i.CleanupUnknownAt,
+		&i.CleanupSettledAt,
+		&i.CleanupCancelRequested,
+		&i.CleanupReconcileSeq,
+		&i.CleanupReconciledAt,
+		&i.LastWakeSettledAt,
+		&i.HibernationBlockedReason,
+		&i.HibernationBlockedAt,
+		&i.HibernationBlockedSince,
+		&i.MemoryAuthorityLostAt,
+		&i.HibernationOriginOpID,
+		&i.HibernationAdmitOrigin,
+		&i.HibernationWakeOrigin,
+		&i.LastManualWakeSettledAt,
+		&i.MemoryAuthorityHeldAt,
 	)
 	return i, err
 }
@@ -471,6 +547,35 @@ WHERE w.id = ANY($1::uuid[])
       )
       OR (w.isolated_lane AND w.online_since IS NOT NULL
           AND NOT ('isolated_fetch_v1' = ANY(w.protocol_capabilities)))
+      OR (w.online_since IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND NOT (
+                          (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+                          OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
+                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.online_since IS NOT NULL
+          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND r.harness = 'codex'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
   )
 `
 
@@ -629,7 +734,10 @@ const listHostedWorkersForController = `-- name: ListHostedWorkersForController 
 
 SELECT w.id,
        w.user_id, w.capabilities, w.protocol_capabilities, w.version,
-       w.status, w.last_heartbeat_at,
+       w.status, w.last_heartbeat_at, w.hibernation_state, w.hibernation_op_id, w.hibernation_scaling_down_at,
+       -- Hibernation cache prune attempt (PRD #4206): the controller projects state 'cleaning' while
+       -- the phase is requested/started/unknown, and needs the stop-proof coordinates when unknown.
+       w.cleanup_phase, w.cleanup_op_id, w.cleanup_pod_uid, w.cleanup_reconcile_seq,
        w.snapshot_register_nonce, w.registered_pod_uid, w.roll_heartbeat_at, w.draining_reason,
        -- Checker eligibility by slot family, matching fn_cross_check_child_eligible:
        -- ordinary_coverage is the legacy run-slot fallback, NOT ordinary-job support.
@@ -707,9 +815,24 @@ SELECT w.id,
            SELECT 1 FROM recovery_custody_holds h
            WHERE h.live_worker_id = w.id AND h.state = 'open'
        ))::boolean AS custody_held,
-       t.token_ciphertext
+       -- inventory_status (PRD #4208 M1): the status of the inventory row for the worker's CURRENT
+       -- hibernation op, NULL when there is none (an awake worker, or an op with no observation yet).
+       -- Only the status leaves the table here; never the entries.
+       i.status AS inventory_status,
+       t.token_ciphertext,
+       -- The size's resolved integers (PRD #4213), NULL when workers.hosted_size names no row.
+       -- ws.name is the presence marker the caller keys on, not any single integer column.
+       ws.name AS size_row_name,
+       ws.cpu_request_millicores AS size_cpu_request_millicores,
+       ws.cpu_limit_millicores AS size_cpu_limit_millicores,
+       ws.memory_request_mib AS size_memory_request_mib,
+       ws.memory_limit_mib AS size_memory_limit_mib,
+       ws.data_gib AS size_data_gib,
+       ws.dind_data_gib AS size_dind_data_gib
 FROM workers w
 LEFT JOIN hosted_worker_tokens t ON t.worker_id = w.id
+LEFT JOIN worker_hibernation_inventories i ON i.worker_id = w.id AND i.op_id = w.hibernation_op_id
+LEFT JOIN worker_sizes ws ON ws.name = w.hosted_size
 WHERE w.kind = 'hosted'
 ORDER BY w.created_at ASC, w.id ASC
 LIMIT 513
@@ -728,6 +851,13 @@ type ListHostedWorkersForControllerRow struct {
 	Version                  pgtype.Text        `json:"version"`
 	Status                   string             `json:"status"`
 	LastHeartbeatAt          pgtype.Timestamptz `json:"last_heartbeat_at"`
+	HibernationState         string             `json:"hibernation_state"`
+	HibernationOpID          pgtype.UUID        `json:"hibernation_op_id"`
+	HibernationScalingDownAt pgtype.Timestamptz `json:"hibernation_scaling_down_at"`
+	CleanupPhase             string             `json:"cleanup_phase"`
+	CleanupOpID              pgtype.UUID        `json:"cleanup_op_id"`
+	CleanupPodUid            pgtype.UUID        `json:"cleanup_pod_uid"`
+	CleanupReconcileSeq      int32              `json:"cleanup_reconcile_seq"`
 	SnapshotRegisterNonce    pgtype.Text        `json:"snapshot_register_nonce"`
 	RegisteredPodUid         pgtype.UUID        `json:"registered_pod_uid"`
 	RollHeartbeatAt          pgtype.Timestamptz `json:"roll_heartbeat_at"`
@@ -755,7 +885,15 @@ type ListHostedWorkersForControllerRow struct {
 	Ephemeral                bool               `json:"ephemeral"`
 	IsolatedLane             bool               `json:"isolated_lane"`
 	CustodyHeld              bool               `json:"custody_held"`
+	InventoryStatus          pgtype.Text        `json:"inventory_status"`
 	TokenCiphertext          []byte             `json:"token_ciphertext"`
+	SizeRowName              pgtype.Text        `json:"size_row_name"`
+	SizeCpuRequestMillicores pgtype.Int8        `json:"size_cpu_request_millicores"`
+	SizeCpuLimitMillicores   pgtype.Int8        `json:"size_cpu_limit_millicores"`
+	SizeMemoryRequestMib     pgtype.Int8        `json:"size_memory_request_mib"`
+	SizeMemoryLimitMib       pgtype.Int8        `json:"size_memory_limit_mib"`
+	SizeDataGib              pgtype.Int8        `json:"size_data_gib"`
+	SizeDindDataGib          pgtype.Int8        `json:"size_dind_data_gib"`
 }
 
 // Hosted workers (PRD #58) --------------------------------------------------
@@ -791,6 +929,13 @@ func (q *Queries) ListHostedWorkersForController(ctx context.Context, arg ListHo
 			&i.Version,
 			&i.Status,
 			&i.LastHeartbeatAt,
+			&i.HibernationState,
+			&i.HibernationOpID,
+			&i.HibernationScalingDownAt,
+			&i.CleanupPhase,
+			&i.CleanupOpID,
+			&i.CleanupPodUid,
+			&i.CleanupReconcileSeq,
 			&i.SnapshotRegisterNonce,
 			&i.RegisteredPodUid,
 			&i.RollHeartbeatAt,
@@ -818,7 +963,15 @@ func (q *Queries) ListHostedWorkersForController(ctx context.Context, arg ListHo
 			&i.Ephemeral,
 			&i.IsolatedLane,
 			&i.CustodyHeld,
+			&i.InventoryStatus,
 			&i.TokenCiphertext,
+			&i.SizeRowName,
+			&i.SizeCpuRequestMillicores,
+			&i.SizeCpuLimitMillicores,
+			&i.SizeMemoryRequestMib,
+			&i.SizeMemoryLimitMib,
+			&i.SizeDataGib,
+			&i.SizeDindDataGib,
 		); err != nil {
 			return nil, err
 		}
@@ -908,6 +1061,35 @@ WHERE w.ephemeral
       )
       OR (w.isolated_lane AND w.online_since IS NOT NULL
           AND NOT ('isolated_fetch_v1' = ANY(w.protocol_capabilities)))
+      OR (w.online_since IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND NOT (
+                          (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+                          OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
+                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.online_since IS NOT NULL
+          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND r.harness = 'codex'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
   )
 FOR UPDATE OF w SKIP LOCKED
 `
@@ -946,6 +1128,27 @@ type LockReapableEphemeralWorkersParams struct {
 //	    heartbeatLoop; keep that order, or key this arm on a column only register writes. (The
 //	    register nonce, snapshot_register_nonce, is not one: an older image sends none, and
 //	    that is the image this arm exists to reap.)
+//	(g) PRD #4320 / #4505: a worker that is online (online_since set) but does not advertise
+//	    its bound run's engine-specific provider capability while that run is provider-bound (model_provider_key_mode set) and
+//	    still non-terminal. An old image cannot pass ClaimRun's non-bypassable provider clause, so it
+//	    can never claim that run, yet it holds the run's uq_workers_ephemeral_run slot and one
+//	    owner-cap slot. No deadline, like (d) and (e); the busy and custody guards above still apply.
+//	    The same register-before-heartbeat online_since caveat as (e) applies. Reaping frees the
+//	    slot so the provider run is demand again (ListUnplaceableQueuedRunsForEphemeral) and a fresh
+//	    worker is provisioned. Re-provision churn is limited in concurrency (the per-user
+//	    ephemeral cap) and in rate (the provision and reap ticks), but the total number of
+//	    cycles is NOT bounded while an image without the required provider capability is provisioned; that is
+//	    accepted, as for arm (e), until the worker image pin advertises it (ADR-4320, 2026-11-19).
+//	(h) registered Codex provider workers missing runtime v3, only while their bound run
+//	    is queued and never admitted (claim_generation = 0). Previously claimed runs retain
+//	    their uniqueness slot for this incompatibility; native runs are excluded.
+//	    The register-before-heartbeat caveat in (e) applies here too. Existing cap and
+//	    tick limits bound concurrency and rate, but total reprovision cycles remain
+//	    unbounded while the provisioned image lacks v3. Busy and custody guards apply.
+//	(i) A registered worker missing eval_trial_v1 cannot serve its queued, never
+//	    claimed eval trial. Reap it to free the bound-worker slot for a replacement.
+//	    The busy and custody guards still apply, and unregistered workers keep
+//	    their normal provision deadline.
 //	(f) PRD #2006: arm (a) is spared while the worker's ephemeral lease is live at
 //	    clock_timestamp(); the lease ending (expiry, drain, re-register) makes (a) true again.
 //

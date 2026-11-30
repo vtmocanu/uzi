@@ -23,12 +23,12 @@ func TestOppositeHarness(t *testing.T) {
 		{"gemini", "", false},
 		{"Claude", "", false},
 	} {
-		got, ok := oppositeHarness(tc.lead)
+		got, ok := OppositeHarness(tc.lead)
 		if got != tc.want || ok != tc.ok {
-			t.Errorf("oppositeHarness(%q) = (%q, %v), want (%q, %v)", tc.lead, got, ok, tc.want, tc.ok)
+			t.Errorf("OppositeHarness(%q) = (%q, %v), want (%q, %v)", tc.lead, got, ok, tc.want, tc.ok)
 		}
 		if isCrossCheckLeadHarness(tc.lead) != tc.ok {
-			t.Errorf("isCrossCheckLeadHarness(%q) disagrees with oppositeHarness", tc.lead)
+			t.Errorf("isCrossCheckLeadHarness(%q) disagrees with OppositeHarness", tc.lead)
 		}
 	}
 }
@@ -150,7 +150,7 @@ func TestHealthClaudeCheckerChildCodexLeadCapability(t *testing.T) {
 			{Status: "online", ProtocolCapabilities: base}, {Status: "offline", ProtocolCapabilities: withLead}}, reasonNoCrossCheckCodexLeadCapableWorker},
 		{"claude child, no cross-check worker at all", "claude", []store.ListWorkersByUserRow{{Status: "online", ProtocolCapabilities: nil}}, reasonNoCrossCheckCapableWorker},
 		{"codex child ignores the capability", "codex", []store.ListWorkersByUserRow{{Status: "online",
-			ProtocolCapabilities: []string{capability.CrossCheckV1, capability.CodexHarnessV1, capability.CodexRuntimeV2}}}, reasonWaitingWorker},
+			ProtocolCapabilities: []string{capability.CrossCheckV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}}}, reasonWaitingWorker},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runRow("queued")
@@ -163,6 +163,36 @@ func TestHealthClaudeCheckerChildCodexLeadCapability(t *testing.T) {
 			got := lastWrite(t, fs, r.ID)
 			if got.Health != healthWaitingWorker || got.HealthReason.String != tc.want {
 				t.Fatalf("health=%s reason=%q want=%q", got.Health, got.HealthReason.String, tc.want)
+			}
+		})
+	}
+}
+
+// PRD #4574 M2: a Codex child may hold its Codex credential as a provider binding instead of the
+// vendor Codex block, but exactly one of the two, never with an Anthropic token, and never a
+// provider binding of the other engine.
+func TestSingleFamilyCheckerCustodyCodexProvider(t *testing.T) {
+	codex := &ClaimCodexSecrets{Capability: "cap"}
+	for _, tc := range []struct {
+		name      string
+		anthropic string
+		codex     *ClaimCodexSecrets
+		provider  *ClaimProviderBinding
+		want      bool
+	}{
+		{"codex block only", "", codex, nil, true},
+		{"codex-engine provider only", "", nil, &ClaimProviderBinding{Engine: "codex"}, true},
+		{"both blocks", "", codex, &ClaimProviderBinding{Engine: "codex"}, false},
+		{"neither", "", nil, nil, false},
+		{"claude-engine provider only", "", nil, &ClaimProviderBinding{Engine: "claude"}, false},
+		{"claude-engine provider beside the codex block", "", codex, &ClaimProviderBinding{Engine: "claude"}, false},
+		{"codex-engine provider with an Anthropic token", "tok", nil, &ClaimProviderBinding{Engine: "codex"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := &ClaimPayload{}
+			payload.Secrets.AnthropicOAuthToken, payload.Secrets.Codex, payload.Secrets.Provider = tc.anthropic, tc.codex, tc.provider
+			if got := singleFamilyCheckerCustody("codex", payload); got != tc.want {
+				t.Fatalf("singleFamilyCheckerCustody(codex, %s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
 	}

@@ -8,13 +8,14 @@ import {
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
+  type Ref,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from "react";
 import { Link } from "react-router-dom";
 import { forgeWaitLabel } from "../lib/forgeCooldown";
 import { diskWaitLabel } from "../lib/diskRecovery";
-import { effectiveRunStatus } from "../lib/runBadge";
+import { effectiveRunStatus, NON_COMPLETION_HOLD_LABEL_MAP, NON_COMPLETION_HOLD_TONES } from "../lib/runBadge";
 import type { RunHealth, RunProgress } from "../lib/apiTypes";
 import { ArrowLeftIcon, EyeIcon, EyeOffIcon } from "./icons";
 
@@ -144,6 +145,8 @@ export function Button({
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: ButtonVariant;
   size?: ButtonSize;
+  /** React 19 passes a ref as a prop; it reaches the <button> through the spread. */
+  ref?: Ref<HTMLButtonElement>;
 }) {
   return (
     <button
@@ -205,7 +208,7 @@ const INPUT_CLASS =
 export function Input({
   className = "",
   ...props
-}: InputHTMLAttributes<HTMLInputElement>) {
+}: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> }) {
   return <input className={cx(INPUT_CLASS, className)} {...props} />;
 }
 
@@ -546,25 +549,15 @@ export const RUN_STATUS_TONES: Record<
   completion_checking: { tone: "info", pulse: true },
   completion_reworking: { tone: "info", pulse: true },
   completion_blocked: { tone: "warning" },
-  /** PRD #1732 D14: a run the server parked because a credential it needs is disabled
-   *  (raw status "paused", overlaid by effectiveRunStatus from hold_reason). Warn like the
-   *  other involuntary holds, NOT the owner-pause info tone, and not pulsing: it does no
-   *  work until the credential is enabled. Label below. */
-  credential_disabled: { tone: "warning" },
-  /** PRD #3989 M3: parked after an account reset deleted every credential; warns like credential_disabled. */
-  credentials_reset: { tone: "warning" },
-  // Provider holds are parked: owner attention and outage retry share a static warning.
-  iteration_budget_exhausted: { tone: "warning" },
-  provider_unavailable: { tone: "warning" },
-  codex_policy_hold: { tone: "warning" },
-  // Issue #3194: a --require-base run held because its adopted work is not attested to the planned base.
-  base_attestation_missing: { tone: "warning" },
-  repo_agent_source_unavailable: { tone: "warning" },
+  /** The server holds that are not completion states (credential_disabled, credentials_reset,
+   *  provider_unavailable, codex_policy_hold, base_attestation_missing, repo_agent_source_unavailable,
+   *  the token-switch holds, iteration_budget_exhausted, run_override_unavailable, phase_switch_unavailable): raw status
+   *  "paused", overlaid by effectiveRunStatus from hold_reason. Tone and label come from
+   *  NON_COMPLETION_HOLDS (runBadge.ts), the single source. Static warning, NOT the owner-pause
+   *  info tone and not pulsing: none does work until the owner (or an Enable) clears it. */
+  ...NON_COMPLETION_HOLD_TONES,
+  // Provider outage is a recovery_wait cause, not a hold: it retries on its own.
   provider_outage: { tone: "warning" },
-  // Issue #3181: token-switch holds (raw "paused", overlaid from hold_reason). Static warning:
-  // the owner's decision is pending (unsettled) or waits on the worker finishing (settling).
-  credential_switch_settling: { tone: "warning" },
-  credential_switch_unsettled: { tone: "warning" },
   completed: { tone: "ok" },
   /** issue #1418: a StatusPill-ONLY pseudo-status for a `failed` run whose committed work
    *  is human-landable (server-derived landing_state === "needs_landing"). RunsList/RunView
@@ -624,19 +617,10 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   completion_checking: "Checking completion",
   completion_reworking: "Reworking unmet milestones",
   completion_blocked: "Completion blocked",
-  // PRD #1732: kept in step with runBadge's matching label.
-  credential_disabled: "waiting: credential disabled",
-  credentials_reset: "waiting: credentials were reset",
-  // Kept in step with runBadge's parked wording by the label-agreement test.
-  iteration_budget_exhausted: "Iteration limit reached",
-  provider_unavailable: "provider unavailable: owner hold",
-  codex_policy_hold: "Codex policy hold",
-  base_attestation_missing: "base unverified: owner hold",
-  repo_agent_source_unavailable: "repo agents unreadable: owner hold",
+  // The non-completion hold labels come from NON_COMPLETION_HOLDS (runBadge.ts), the same
+  // table runBadge's PARK_LABELS reads, so the pill and the board badge cannot diverge.
+  ...NON_COMPLETION_HOLD_LABEL_MAP,
   provider_outage: "waiting for provider",
-  // Issue #3181: kept in step with runBadge's parked wording by the label-agreement test.
-  credential_switch_settling: "settling: token switch",
-  credential_switch_unsettled: "held: token switch",
 };
 
 // A running or live completion row may attach its server estimate to the status pill.
@@ -796,17 +780,21 @@ export function EmptyState({
 // to kill).
 export function PageHeader({
   title,
+  titleRef,
   titleNode,
   description,
   actions,
+  actionsClassName,
   actionsBesideTitle = false,
   backTo,
   backLabel,
 }: {
   title?: string;
+  titleRef?: Ref<HTMLHeadingElement>;
   titleNode?: ReactNode;
   description?: ReactNode;
   actions?: ReactNode;
+  actionsClassName?: string;
   // Run-detail headers reserve a desktop title row for their compact controls.
   actionsBesideTitle?: boolean;
   backTo?: string;
@@ -825,42 +813,16 @@ export function PageHeader({
       <div className={cx("flex flex-wrap items-start justify-between gap-x-6 gap-y-3", actionsBesideTitle && "lg:flex-nowrap")}>
         <div className={cx("min-w-0", actionsBesideTitle && "lg:flex-1")}>
           {titleNode ?? (
-            <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+            <h1 ref={titleRef} className="text-xl font-semibold tracking-tight">{title}</h1>
           )}
           {description && (
             <p className="mt-1 max-w-4xl text-sm text-muted">{description}</p>
           )}
         </div>
         {actions && (
-          <div className={cx("flex flex-wrap items-center gap-2", actionsBesideTitle && "lg:shrink-0 lg:pt-6")}>{actions}</div>
+          <div className={cx("flex flex-wrap items-center gap-2", actionsBesideTitle && "lg:shrink-0 lg:pt-6", actionsClassName)}>{actions}</div>
         )}
       </div>
     </div>
   );
-}
-
-// StatTile: dashboard number tile.
-export function StatTile({
-  label,
-  value,
-  hint,
-  to,
-}: {
-  label: string;
-  value: ReactNode;
-  hint?: string;
-  to?: string;
-}) {
-  const body = (
-    <div className="rounded-xl border border-edge bg-surface p-4 transition-colors hover:border-edge-strong">
-      <p className="text-xs font-medium uppercase tracking-wider text-faint">
-        {label}
-      </p>
-      <p className="mt-1.5 text-2xl font-semibold tabular-nums text-fg">
-        {value}
-      </p>
-      {hint && <p className="mt-0.5 text-xs text-faint">{hint}</p>}
-    </div>
-  );
-  return to ? <Link to={to}>{body}</Link> : body;
 }

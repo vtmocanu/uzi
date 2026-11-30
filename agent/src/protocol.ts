@@ -244,11 +244,21 @@ export type RunState =
   /** issue #3181: the worker's acknowledgement that the held flight's owned operations have
    *  joined (hold_reason credential_switch_unsettled). Same fences as the hold report. */
   | "credential_switch_hold_settled"
+  /** Issue #4201: an in-place apply whose outcome the worker could not determine after proven
+   *  quiescence (`{status:"credential_switch_uncertain", claim_generation, register_nonce, op_id}`,
+   *  feature credential_switch_apply_v1). The server parks the run as a plain owner pause
+   *  (hold_reason NULL), custody kept; the worker starts neither token. */
+  | "credential_switch_uncertain"
   /** Issue #3985: a plan cross-check run whose lead asked a clarification after a HUMAN
    *  revise_plan verdict has the owner's answer; the run returns to awaiting_approval with the
    *  revise still pending (an answer is never plan approval). Carries `clarification_settlement`
    *  and `claim_generation`; requires the `clarification_revision_settlement_v1` feature. */
   | "clarification_settled"
+  /** Issue #4479: an interactive task run whose follow-up wait ended idle or stopped asks the
+   *  server to move it from awaiting_followup back to running before the worker finalizes.
+   *  Carries `claim_generation` and `followup_park_seq` (echoed from the park ACK); requires the
+   *  `followup_finalize_admission_v1` feature. */
+  | "followup_finalize"
   | "completed"
   | "failed";
 
@@ -386,7 +396,11 @@ export type MessageKind =
    *  (Decision 8). Emitted by the runner instead of `paused`; the run stays running. Payload
    *  `{ text: string }` — the human-readable reason, WORKER-authored (the server carries none
    *  on the pause_failed report). A free-form run_messages kind. */
-  | "pause_failed";
+  | "pause_failed"
+  /** Issue #4201: the worker's own feed line for an in-place credential switch whose outcome it could
+   *  not establish (option A, an owner pause). Payload `{ op_id, generation }`. Worker-emitted through
+   *  the batcher so it takes a seq the worker owns; the api writes no such message. */
+  | "credential_switch_uncertain";
 
 /** run_user_inputs.kind (PRD #4 §Schema; PRD #41 adds `revise_plan` — the user asks
  *  for a new plan version at the gate, body = their feedback text; PRD #88 adds
@@ -483,7 +497,7 @@ export interface AnswerBody {
  *
  *  RUN_KINDS is mirrored from the DB `runs_kind_check` constraint (in DB CHECK
  *  order); agent/test/run-kind-db-parity.test.ts keeps the two in sync. */
-export const RUN_KINDS = ["issue", "ci_fix", "chat", "judge", "self_improve", "prompt", "task", "mr_rework", "job", "cross_check"] as const;
+export const RUN_KINDS = ["issue", "ci_fix", "chat", "judge", "self_improve", "prompt", "task", "mr_rework", "job", "cross_check", "eval_trial", "eval_grade"] as const;
 export type RunKind = (typeof RUN_KINDS)[number];
 
 /** How a run's plan_md was produced (PRD #209 D4). "agent": the worker's own Phase-1
@@ -883,6 +897,40 @@ export interface DindMaintenanceReadyACK extends DindMaintenance {
   resampled_epoch: number;
 }
 
+/** Heartbeat response member `hibernation_cache_prune` (PRD #4206): the api's view of the
+ *  worker's hibernation cache prune attempt. Only decoded when the worker advertised
+ *  `hibernation_cache_prune_v1`. */
+export interface HibernationCachePrune {
+  op_id: string;
+  register_nonce: string;
+  phase: "requested" | "started" | "unknown" | "settled";
+  cancel_requested: boolean;
+  reconcile_seq: number;
+}
+
+export type HibernationPruneCommand = "image_prune_dangling" | "builder_prune";
+
+export interface HibernationCachePruneStep {
+  command: HibernationPruneCommand;
+  state: "not_started" | "exited_ok" | "unknown";
+}
+
+/** Heartbeat request member `hibernation_cache_prune_report`; never sent in the same heartbeat as
+ *  a `dind_maintenance_ready_ack`. */
+export interface HibernationCachePruneReport {
+  op_id: string;
+  register_nonce: string;
+  kind: "refused" | "ready" | "result";
+  reason?: "daemon_unreachable" | "custody_stale" | "active_work" | "claim_in_flight" | "gate_not_exclusive" | "cancelled";
+  local_claims?: number;
+  local_executions?: number;
+  custody_clear?: boolean;
+  custody_checked_at?: string;
+  gate_exclusive?: boolean;
+  steps?: HibernationCachePruneStep[];
+  gate_exclusive_throughout?: boolean;
+}
+
 export interface HeartbeatRequest {
   /** Original implemented capabilities and fixed validated local limits, echoed with the
    * original canonical registration nonce once heartbeat_protocol_refresh_v1 is advertised.
@@ -896,6 +944,7 @@ export interface HeartbeatRequest {
   };
   dind_meter?: DindMeter;
   dind_maintenance_ready_ack?: DindMaintenanceReadyACK;
+  hibernation_cache_prune_report?: HibernationCachePruneReport;
   version: string;
   /** Optional container resource sample (PRD #49), same absent-optional convention
    *  as `template` on register: the worker omits it when the collector produced
@@ -972,6 +1021,10 @@ export interface AgentTemplate {
   model?: string | null;
   /** null/absent = inherit all tools; else an allowlist. */
   tools?: string[] | null;
+  /** One of low|medium|high|xhigh|max for the run's harness; absent/null = no
+   *  pin (the subagent follows the run's effort). Sent only to workers that
+   *  advertise `template_effort_v1`. */
+  effort?: string | null;
   prompt_body: string;
   /** This template's allocated skill names (PRD #16), restricted server-side to
    *  names present in the run's skill union. The worker maps these onto the
@@ -1125,6 +1178,8 @@ export interface CodexRefreshResponse {
  */
 export interface ClaimSecrets {
   forge_pat: string;
+  /** Worker-owned HTTPS Git fetch credential, exclusive to eval trials. */
+  forge_fetch_pat?: string;
   // The Anthropic subscription OAuth token (M3 sets it as
   // CLAUDE_CODE_OAUTH_TOKEN). Unused in M2; captured so the shape is stable.
   anthropic_oauth_token?: string;
@@ -1135,7 +1190,89 @@ export interface ClaimSecrets {
    *  run; ordinary Claude claims omit it so their wire is
    *  byte-identical. See {@link ClaimCodexSecrets}. */
   codex?: ClaimCodexSecrets;
+  /** The model-provider binding of a PROVIDER-BOUND run (PRD #4320 module 5). Present ONLY for such a
+   *  run, exclusive with `anthropic_oauth_token` (which is "" or absent then) and `codex`; vendor claims
+   *  omit it (not null, not empty) so their wire is byte-identical. Types only here: decoding the
+   *  exclusivity and building the SDK env from it is a later milestone. See {@link ClaimProviderBinding}. */
+  provider?: ClaimProviderBinding;
+  /** Run-scoped environment variables (PRD #4416 M2). Present ONLY for a worker that advertises
+   *  run_env_v1 and a run that has variables; otherwise the key is absent (not null, not empty), so
+   *  a claim without variables is byte-identical to today's wire. Plaintext: never logged, never
+   *  persisted. Decode with decodeRunEnvClaim (run-env-claim.ts), which fails closed. */
+  run_env?: ClaimRunEnvVar[];
+  /** Secret value versions for redaction only; same presence and handling rules as `run_env`. */
+  run_env_redact?: ClaimRunEnvRedact[];
 }
+
+/** One resolved run environment variable on a claim (api workersvc.ClaimRunEnvVar). */
+export interface ClaimRunEnvVar {
+  var_id: string;
+  scope: "repo" | "user";
+  rev: number;
+  name: string;
+  value: string;
+  secret: boolean;
+  description: string;
+}
+
+/** One secret value version for redaction only (api workersvc.ClaimRunEnvRedact). */
+export interface ClaimRunEnvRedact {
+  var_id: string;
+  scope: "repo" | "user";
+  rev: number;
+  name: string;
+  value: string;
+}
+
+/** Body of the run-env redact maintenance endpoint (api workersvc.RunEnvRedactResponse). When
+ *  `protected` is false there are no versions. */
+export interface RunEnvRedactResponse {
+  protected: boolean;
+  versions?: ClaimRunEnvRedact[];
+}
+
+/** One mapped gateway model of a provider's model map: the gateway model name and an optional
+ *  context window in tokens (api/internal/providers ModelEntry). */
+export interface ClaimProviderModel {
+  model: string;
+  context_window?: number;
+}
+
+/** The provider binding a provider-bound claim carries (api/internal/workersvc ClaimProviderBinding;
+ *  PRD #4320 module 5): the frozen provider revision, the destination (`base_url`, an operator
+ *  allowlist entry), the auth style and the usable gateway key (`credential`: never logged).
+ *  `model_map` keys are the Claude aliases `opus`, `sonnet`, `haiku` (always present) and `fable`. */
+export interface ClaimClaudeProviderBinding {
+  provider_id: string;
+  revision: number;
+  engine: "claude";
+  protocol: "anthropic_messages";
+  base_url: string;
+  auth_style: "bearer" | "x_api_key";
+  credential: string;
+  model_map: {
+    opus?: ClaimProviderModel;
+    sonnet?: ClaimProviderModel;
+    haiku: ClaimProviderModel;
+    fable?: ClaimProviderModel;
+  };
+}
+
+/** Codex provider wire contract. The worker accepts it only when its registration advertised
+ *  codex_provider_v1 with the Codex harness and runtime v2 (client.ts requireProviderCapability). */
+export interface ClaimCodexProviderBinding {
+  provider_id: string;
+  revision: number;
+  engine: "codex";
+  protocol: "openai_responses";
+  base_url: string;
+  auth_style: "bearer";
+  credential: string;
+  model_map: { default: ClaimProviderModel } & Partial<Record<
+    "gpt-6-astra" | "gpt-5.6-sol" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-luna", ClaimProviderModel>>;
+}
+
+export type ClaimProviderBinding = ClaimClaudeProviderBinding | ClaimCodexProviderBinding;
 
 /** PRD #3244: provenance tokens of a lead agent's requested model / effort. Closed sets, pinned to
  *  `vocabulary.model_sources` / `effort_sources` in fixtures/lead-config/contract.json (the Go
@@ -1234,6 +1371,15 @@ export interface ClaimConfig {
   /** PRD #3244: where `default_effort` (or its absence) came from. Always present on a lead-lane
    *  claim of an upgraded API, which makes it the worker's lead-config reporting activation signal. */
   default_effort_source?: LeadEffortSource;
+  /** PRD #3252: the Claude lead's planning-phase model/effort, present only on a Claude lead-lane
+   *  claim whose owner/schedule configured a planning value. Each key resolves independently:
+   *  an absent key means the planning phase uses the implement value. Sources are omitted when empty. */
+  plan_phase?: {
+    model?: string;
+    effort?: EffortLevel;
+    model_source?: LeadModelSource;
+    effort_source?: LeadEffortSource;
+  };
   /** Issue #3251: the opaque catalog context (64 lowercase hex) of a Codex lead-lane claim with a
    *  complete credential binding; echoed verbatim when reporting the catalog default effort. */
   codex_catalog_context?: string;
@@ -1599,9 +1745,13 @@ export interface ClaimPlanCrossCheck {
   size_class: string;
   base_commit: string;
   planning_diff: string;
+  /** Plan stage only: the server's claim-time repository-instructions consent for this check. */
+  plan_repo_instructions_enabled?: boolean;
+  /** Worker-produced from the bare repository at base_commit, never accepted from the server. */
+  repo_instructions_evidence?: import("./plan-cross-check-instructions.js").PlanRepoInstructionsEvidence;
 }
 
-export interface ClaimCodeCrossCheck extends Omit<ClaimPlanCrossCheck, "stage" | "planning_diff"> {
+export interface ClaimCodeCrossCheck extends Omit<ClaimPlanCrossCheck, "stage" | "planning_diff" | "plan_repo_instructions_enabled" | "repo_instructions_evidence"> {
   coverage_supported?: boolean;
   /** Computed locally from Git, never trusted from a server claim. */
   code_inventory?: import("./code-cross-check-coverage.js").CodeInventory;
@@ -1710,6 +1860,10 @@ export interface ClaimResponse extends ClaimMemoryState {
   /** Issue #1324 D9: the half-open API-origin reservation of this claim, sent only to a worker that
    *  advertised forge_api_success_v1. Echoed on a successful direct forge API call; grants no authority. */
   forge_api_origin_reservation?: ForgeOriginReservation;
+  /** Issue #4628: the fresh resume transfer this claim took (api `FreshResumePayload`), sent only to a
+   *  worker that advertised fresh_resume_v1. `capture_id` is set for kind `capture`, `checkpoint_ref` for
+   *  kind `checkpoint_ref`. Decode it with decodeFreshResumeClaim (fresh-resume.ts). */
+  fresh_resume?: unknown;
   /** Issue #1324: the active publication intent, sent only to a publication_resume_v1 worker while an
    *  enrollment is active (api `PublicationResumePayload`). `intent` and `handoff` are opaque here; parse
    *  them with parseClaimPublicationResume (publication-intent.ts), which throws a typed mismatch. */
@@ -1761,6 +1915,12 @@ export interface ClaimResponse extends ClaimMemoryState {
   kind?: RunKind;
   /** The worked issue for an issue run; null for a ci_fix run (no issue). */
   issue_iid: number | null;
+  /** PRD 4173: present only for an issue run on a repo linked to an external issue tracker (the
+   *  issue's key, e.g. "ABC-12"); `issue_iid` is then that issue's number in its project and `#<iid>`
+   *  on the code host is an unrelated forge issue. Its presence (any value) makes the run non-closing
+   *  and names the issue by key (linkedIssueKey in linked-issue.ts); client.ts normalises a present
+   *  non-string to "". Absent for every other run. */
+  issue_key?: string;
   /** Snapshotted at queue time so the run is self-contained (PRD §Schema). For a
    *  ci_fix run these carry a synthesized summary, not a real issue. */
   issue_title: string;
@@ -1787,6 +1947,7 @@ export interface ClaimResponse extends ClaimMemoryState {
    *  approved skills of the product that started the job (PRD #1909 D9; none for a uzc_ job).
    *  The prompt and input contents are UNTRUSTED caller text. */
   job?: ClaimJob;
+  eval_trial?: { base_sha: string; wall_deadline_at: string };
   /** PRD #1908: the job's wall-clock budget in seconds; the job runner aborts and reports
    *  failed at this bound. Present only on a job claim. */
   budget_wall_seconds?: number;
@@ -1907,6 +2068,16 @@ export interface ClaimResponse extends ClaimMemoryState {
   /** The model a judge run runs on (PRD #46), resolved from the judge_model setting.
    *  Present only for kind="judge". */
   judge_model?: string | null;
+  /** The owner-configured task-review model for this harness (PRD #1570). Present only
+   *  on a task-review claim (`review_target_run_id` set), only when the owner configured
+   *  a valid review model, and only for a worker advertising `task_review_settings_v1`.
+   *  Absent means the harness built-in review model applies. */
+  task_review_model?: string;
+  /** The resolved task-review effort level for this harness (PRD #1570 M2). Present only on
+   *  a task-review claim to a worker advertising `task_review_settings_v1`, and only when the
+   *  review should send an effort; the server has already folded in inheritance from the
+   *  worker effort. Absent means send no effort (Runtime default). */
+  task_review_effort?: EffortLevel;
   /** The model the inline run-summary generator runs on (PRD #362), resolved
    *  user-value-wins from users.summary_model over the instance summary_model at
    *  ordinary run claim assembly. Rides eligible run claims (unlike judge_model, which
@@ -2260,9 +2431,12 @@ export interface ChatClaimResponse extends ClaimMemoryState {
   config: ChatClaimConfig;
 }
 
-/** A chat claim's secrets — the Anthropic token and NOTHING else (Decision 9). */
+/** A chat claim's secrets — the Anthropic token (or, for a provider-bound chat, the provider binding) and NOTHING else (Decision 9). */
 export interface ChatClaimSecrets {
   anthropic_oauth_token: string;
+  /** PROVIDER-BOUND chat only (PRD #4320 module 5): `anthropic_oauth_token` is "" and this carries the
+   *  binding. Omitted on every vendor chat claim, so their wire is byte-identical. */
+  provider?: ClaimProviderBinding;
 }
 
 /** Chat lifecycle caps the server pushes down so the worker's clocks match (no
@@ -2427,6 +2601,8 @@ export interface CompletionPermitResponse {
 /** issue #3194: the `hold_reason` of the `--require-base` base-attestation hold (POST
  *  /api/worker/runs/:id/base-attestation-hold). Mirrors workersvc.HoldReasonBaseAttestationMissing. */
 export const BASE_ATTESTATION_HOLD_REASON = "base_attestation_missing";
+/** Issue #3252: the owner hold an active Claude run parks on when the runtime did not switch between the planning and implementation model or effort. */
+export const PHASE_SWITCH_HOLD_REASON = "phase_switch_unavailable";
 
 export const REPO_AGENT_SOURCE_HOLD_REASON = "repo_agent_source_unavailable";
 
@@ -2440,6 +2616,15 @@ export const PLAN_AGENT_SOURCE_FEATURE = "plan_agent_source_v1";
 export type BaseAttestationHoldOutcome =
   | { outcome: "held"; status: string }
   | { outcome: "stale"; status: string }
+  | { outcome: "unknown"; detail: string };
+
+/** Issue #3252: what one phase-switch hold request established. `held` is the server's positive ACK
+ *  (paused + phase_switch_unavailable); `refused` is a 409 carrying the row's current status and hold
+ *  reason (and `reason` such as plan_not_approved); `unknown` proves neither (transport, 5xx, a 404, a
+ *  400 or an unreadable body). */
+export type PhaseSwitchHoldOutcome =
+  | { outcome: "held"; status: string }
+  | { outcome: "refused"; status: string; holdReason: string | null; reason?: string }
   | { outcome: "unknown"; detail: string };
 
 /** Dedicated iteration park evidence. Counters/allowances are positive int32 values;
@@ -2694,6 +2879,10 @@ export interface OutgoingMessage {
    *  `task_description`. Absent whenever the SDK frame omits that field. */
   agent_label?: string;
   payload: Record<string, unknown>;
+  /** Issue #4201 (feature credential_switch_apply_v1): the in-generation credential epoch the frame
+   *  was produced under; absent or 0 is the claim's base epoch, n>=1 the nth applied in-place switch.
+   *  Sent only when the feature is negotiated. */
+  credential_epoch_ordinal?: number;
 }
 
 export interface MessagesRequest {
@@ -2980,9 +3169,46 @@ export interface ClarificationSettlement {
   gate_revision: number;
 }
 
+/** Issue #4479: why the server refused a `followup_finalize` admission. */
+export type FollowupFinalizeRefusal = "followup_pending" | "cancel_pending" | "followup_finalize_refused";
+
+/** Issue #4479: the typed reply to a `followup_finalize` report. A thrown transport error is not a
+ *  result: callers read it as unconfirmed too. */
+export type FollowupFinalizeResult =
+  | { kind: "admitted" }
+  | { kind: "refused"; reason: FollowupFinalizeRefusal }
+  | { kind: "stale_claim" }
+  | { kind: "unconfirmed" };
+
+/** Issue #4257: negotiated feature for the `running` report's checkpoint-publication diagnostic. */
+export const CHECKPOINT_PUBLICATION_WITHHELD_FEATURE = "checkpoint_publication_withheld_v1";
+
+/** Issue #4257: content-free diagnostic that checkpoint publication is withheld by a
+ *  secret-scan restriction (or that the withholding cleared). Carries no finding, path,
+ *  rule or SHA. `report_seq` orders writes within one worker/generation/nonce. */
+export interface CheckpointPublicationReport {
+  state: "withheld" | "cleared";
+  /** RFC3339; required iff `state` is `withheld`. */
+  since?: string;
+  claim_generation: number;
+  register_nonce: string;
+  report_seq: number;
+}
+
+/** What a caller hands the client: the client stamps `register_nonce` and `claim_generation`. */
+export type CheckpointPublicationInput = Pick<CheckpointPublicationReport, "state" | "since" | "report_seq">;
+
+export type CheckpointPublicationAck = "recorded" | "cleared" | "refused" | "unrecorded";
+
 export interface StateRequest {
+  /** Issue #4257: set by the client alone (from the caller's `checkpointPublication` option),
+   *  never read from a caller-supplied body. Content-free. */
+  checkpoint_publication?: CheckpointPublicationReport;
   /** Issue #3985: present only on a `clarification_settled` report. */
   clarification_settlement?: ClarificationSettlement;
+  /** Issue #4479: the park sequence of the awaiting_followup ACK this worker is finalizing from;
+   *  present only on a `followup_finalize` report. */
+  followup_park_seq?: number;
   /** Issue #3859: set by the client alone, never by a caller. */
   registration_evidence?: RunRegistrationEvidence;
   /** Memory-pressure park fence, bound to the current registration. */
@@ -3214,12 +3440,11 @@ export interface StateRequest {
    *  the server allowlists it against its own closed enum and drops anything else,
    *  so the authoritative copy of the vocabulary stays on the trusted side. */
   fail_origin?: string;
-  /** failed (PRD #377 M1): the agent's branch diff, preserved for a human to land when a
-   *  GitHub run's branch touches `.github/workflows/**` — a path the bot's repo-only PAT
-   *  cannot push, so the run fails early with `fail_origin: "workflow_scope_missing"`
-   *  instead of face-planting into the push rejection and discarding the work. Additive +
-   *  optional and carried ONLY on that `failed` report (worker→api); the worker already
-   *  secret-scrubs and size-caps it (git.workflowScopeDiff + redactText), and the server
+  /** failed (PRD #377 M1): the agent's branch diff, preserved for a human to land when the
+   *  run fails before its push (a workflow-scope, CI-config guard, history-rewrite or
+   *  base-align failure). Additive + optional and carried only on such a `failed` report
+   *  (worker→api); the worker already
+   *  secret-scrubs it (redactText) and then size-caps it (capReviewDiff in scanGatedPatch), and the server
    *  clamps it again before storing. Absent on every other report. */
   preserved_patch?: string;
   /** issue #559 M2: the worker-provided wake-guard watermark, sent ONLY on the
@@ -3314,7 +3539,7 @@ export interface StateRequest {
    *  Only with state `recovery_wait`, that cause and a positive `claim_generation`; closed set. Sent only when
    *  the api advertised `recovery_detail_adoption_refusal_v1` at register (an older api 400s the unknown field).
    *  Absent selects the generic text and never permits adoption. */
-  recovery_detail?: "secret_remediation_active" | "remediation_proof_unknown";
+  recovery_detail?: "secret_remediation_active" | "remediation_proof_unknown" | "source_end_declined";
   /** PRD #1809 D8: on a process-ending park report that published a checkpoint (the usage-limit
    *  park, the owner pause park, a recovery park including the mid-run `data_volume_full` one),
    *  whether that published checkpoint contains the run's latest committed work. `false` when the
@@ -3372,7 +3597,58 @@ export interface CompletedPublicationReceipt {
 export type CompletedPublicationReason =
   | "completion_identity_missing" | "not_completed" | "identity_changed"
   | "mr_missing" | "branch_missing" | "branch_mismatch" | "head_mismatch"
-  | "not_ancestor" | "ancestry_unknown" | "forge_timeout" | "unsupported_feature";
+  | "not_ancestor" | "ancestry_unknown" | "forge_timeout" | "unsupported_feature"
+  | "terminal_preservation_pending" | "terminal_preservation_refused";
+
+// Terminal preservation (issue #4007): TS mirrors of api/internal/apitypes/terminal_preservation.go.
+export type TerminalAbandonedClass = "ignored" | "cold_dirty";
+
+export interface TerminalPreservationRequest {
+  generation: number;
+  tip: string;
+  prior_tip?: string;
+  manifest: {
+    run_id: string;
+    generation: number;
+    worker_id: string;
+    roots: Array<{ source_id: string; attempt_id: string; commit: string; tree: string }>;
+    abandoned: Array<{ class: TerminalAbandonedClass; source_id: string; extents: { files: number; bytes: number } }>;
+  };
+  disposition: "preserve";
+  /** Standard-base64 raw (non-thin) packfile; omitted when the tip is already on the forge. */
+  pack?: string;
+}
+
+export const TERMINAL_CONTRIBUTION_STATES = [
+  "published", "invoked", "publish_unknown", "refused", "recorded", "prepared",
+] as const;
+export type TerminalContributionState = (typeof TERMINAL_CONTRIBUTION_STATES)[number];
+
+export const TERMINAL_REASONS = [
+  "send_suppressed", "create_refused", "update_refused",
+  "unsupported", "hold_missing", "identity_changed", "excluded_origin", "manifest_invalid",
+  "manifest_mismatch", "generation_bound", "prior_tip_mismatch", "preservation_retired",
+  "publication_in_flight", "forge_unavailable", "pack_invalid", "pack_too_large", "tip_missing",
+  "ci_config_guard", "not_descendant", "root_unreachable", "tree_mismatch", "walk_too_large",
+  "foreign_tip", "authority_changed",
+] as const;
+export type TerminalReason = (typeof TERMINAL_REASONS)[number];
+/** Reasons a non-200 can carry that the server never stores or lists in the vocabulary fixture. */
+export type TerminalWireOnlyReason = "busy" | "stale_claim" | "missing_claim_generation" | "invalid_request";
+export type TerminalWireReason = TerminalReason | TerminalWireOnlyReason;
+/** The stored run_terminal_contributions.disposition values; the request's "preserve" is never echoed. */
+export type TerminalResponseDisposition = "preserved" | "closed_issue_abandoned" | "closed_pr_abandoned";
+
+export interface TerminalPreservationResponse {
+  preservation_id: string;
+  contribution_id: string;
+  ref: string;
+  tip: string;
+  state: TerminalContributionState;
+  preservation_state: string;
+  disposition: TerminalResponseDisposition;
+  reason?: TerminalReason;
+}
 
 /**
  * What the server answered a state report with (PRD #35's park acknowledgement
@@ -3398,6 +3674,7 @@ export type CompletedPublicationReason =
 export interface StateAck {
   /** Cause read from the same RunDTO as status; required to confirm a typed idle park. */
   recoveryCause?: string;
+  recoveryDetail?: string;
   /** Local acceptance proof from the memory park RPC, never a serialized API receipt.
    *  Only this binding authorizes marking a memory park; status/applied alone do not. */
   readonly memoryParkAccepted?: Readonly<{
@@ -3433,6 +3710,8 @@ export interface StateAck {
   /** Issue #3859: the server's top-level answer to a report that carried registration_evidence.
    *  Logged only; no behavior branches on it. */
   registrationEvidence?: "recorded" | "refused";
+  /** Issue #4257: the server's top-level answer to a report that carried checkpoint_publication. */
+  checkpointPublication?: CheckpointPublicationAck;
   /** Whether the server applied the transition. Diagnostics and logging only —
    *  see the warning above before branching on it. */
   applied: boolean;
@@ -3523,13 +3802,17 @@ export interface StateAck {
    *  when a switch is pending for the claim the worker still holds; the `generation` is the one the
    *  worker must release at. Absent otherwise. M5b (MINOR-7) trips the switch off it — the
    *  reportState closure calls steering.tripCredentialSwitch(generation). */
-  credentialSwitch?: { generation: number };
+  credentialSwitch?: { generation: number; op_id?: string };
   /** PRD #1247 M5b: true when the /state ack carried the top-level `disposition: "stale_claim"`
    *  (a 409) — a held-state switch RELEASED this claim, or a reclaim SUPERSEDED it, so the old
    *  flight must STOP without further reports. Absent otherwise. The reportState closure throws
    *  StaleClaimError on it (BLOCKING-4), which the executeClaim catch chain turns into a clean
    *  stop — no terminal report, no preserve flag. */
   staleClaim?: boolean;
+  /** Issue #4628: true when a park or fail report was refused with a 409 `{run, reason: "fresh_resume_pre_seed"}`: the run's
+   *  fresh resume transfer is claimed for this worker and not yet seeded, so the report was a zero-row no-op. The flight abandons
+   *  the transfer instead of reading the refusal as "the run moved on". Absent otherwise. */
+  freshResumePreSeed?: true;
   /** PRD #1247 M5b (BLOCKING-2 rework): true when the /state ack carried `disposition: "released"`
    *  on a 200 — the held-state credential-switch RELEASE applied. The server sets it for BOTH a
    *  fresh requeue (status 'queued') and an idempotent release after a reclaim (status 'running'),
@@ -3540,8 +3823,18 @@ export interface StateAck {
   credentialSwitchHeld?: boolean;
   /** issue #3181: true when the 200 ack carried `disposition: "hold_settled"`. */
   credentialSwitchHoldSettled?: boolean;
+  /** Issue #4201: true when the 200 ack carried `disposition: "uncertain"` (the uncertain report applied). */
+  credentialSwitchUncertain?: boolean;
   /** Issue #3985: true when the 200 ack carried `disposition: "clarification_settled"`. */
   clarificationSettled?: boolean;
+  /** Issue #4479: the TOP-LEVEL `followup_park_seq` of an applied `awaiting_followup` ACK. A positive
+   *  safe integer only; absent (older api, the run no longer parked, any other shape) means none. */
+  followupParkSeq?: number;
+  /** Issue #4479: the folded reply to a `followup_finalize` report, set on that report's ACK only.
+   *  `admitted` needs a 200 with `applied: true`, disposition `followup_finalize_admitted` and run
+   *  status `running`; `refused` needs a 409 with `applied: false` and a known reason; a
+   *  `stale_claim` disposition keeps its own result; any other answer is `unconfirmed`. */
+  followupFinalize?: FollowupFinalizeResult;
   /** PRD #1795 M1 (decision 5): the TOP-LEVEL `gate_revision` of an `awaiting_approval` ACK — the
    *  revision the report was answered with, allocated or returned inside the report's transaction.
    *  The gate confirms THIS revision for bound-verdict matching. A positive integer only; absent
@@ -3584,7 +3877,7 @@ export interface InputsResponse {
    *  continuously) — so the worker holding the current claim learns a switch was requested. Present
    *  only when a switch is pending for this claim; omitted otherwise. M5b trips the switch off it —
    *  the runner's inputs poll calls steering.maybeTripCredentialSwitch(generation). */
-  credential_switch?: { generation: number };
+  credential_switch?: { generation: number; op_id?: string; target_secret_id?: string };
   /** PRD #2603: the run's effective "Now summary" setting (admin switch AND the owner's user
    *  setting). Absent means OFF: a new worker against an older api, or a reply that took an
    *  early return, never spends tokens on a summary. */

@@ -47,6 +47,9 @@ cd api && ../scripts/sqlc.sh v1.31.1 generate
 | `fixtures/code-cross-check/` | `api/internal/handler/code_cross_check_contract_test.go`, `agent/test/code-cross-check-wire.test.ts` |
 | `fixtures/claims/resume-unapproved-no-session.json` | `api/internal/workersvc/resume_unapproved_claim_livedb_test.go`, `agent/test/runner-gate-verdict-interruption.test.ts` |
 | `fixtures/claims/claim-response-limit.json` | `api/internal/workersvc/claim_size_test.go`, `agent/test/client-claim-response-bound.test.ts` |
+| `fixtures/claims/run-env-claim.json` | `api/internal/workersvc/run_env_claim_wire_test.go`, `agent/test/run-env-claim.test.ts` |
+| `fixtures/claims/run-env-redact-response.json` | `api/internal/workersvc/run_env_claim_wire_test.go`, `agent/test/run-env-claim.test.ts` |
+| `fixtures/run-start-options/cases.json` | `api/internal/handler/run_start_options_livedb_test.go` (LiveDB; the web mock test joins it in M2) |
 | `fixtures/forge-api-origin/cases.json` | `api/internal/store/forge_api_origin_livedb_test.go` (LiveDB), `agent/test/forge-api-origin-parity.test.ts` |
 | `fixtures/recovery-archive-redundancy/vectors.json` | `api/internal/workersvc/archive_redundancy_test.go`, `agent/test/recovery-archive-redundancy.test.ts` |
 | `api/internal/hostedsvc/testdata/` | the controller's contract goldens, the other way |
@@ -87,8 +90,8 @@ Same token-not-annotation mechanism as `+goose`, with GitLab as the parser.
 - `go test ./...` does not cover them: they skip silently without `UZI_TEST_DATABASE_URL`.
 - Run the ordinary gate with that variable unset; exporting it there turns them red, because package binaries race one shared database and truncate mid-flight.
 - Run the sweep via `./e2e/run-store-it.sh`, or by hand with `-p 1`. `-p 1` is load-bearing, not a speed knob: without it you get nondeterministic reds that look like a regression in whatever you just touched.
-- The sweep runs only the packages it enumerates; a `*LiveDB` test in any other package runs nowhere while its skip message claims otherwise. The one list, `PKGS` in `e2e/run-store-it.sh` (CI runs that script, not a copy), carries seven: `store`, `handler`, `forgesvc`, `schedsvc`, `workersvc`, `recovery`, `poller`.
-- A `*LiveDB` test in a new package is a one-list edit, `PKGS` in `./e2e/run-store-it.sh`; CI runs that script once for both the `test-api-store-it` and `test-codex-refresh-lostreply-e2e` contexts. The skip message is a claim about that list: do not write it before it is true.
+- The sweep runs only the packages it enumerates; a `*LiveDB` test in any other package runs nowhere while its skip message claims otherwise. The one list, `ALL_PKGS` in `e2e/run-store-it.sh` (CI runs that script, not a copy), carries twelve: `store`, `handler`, `forgesvc`, `schedsvc`, `workersvc`, `recovery`, `poller`, `hostedsvc`, `issuetrackersvc`, `runlifecycle`, `weeklywarn`, `analyticsprecompute`.
+- A `*LiveDB` test in a new package is a one-list edit, `ALL_PKGS` in `./e2e/run-store-it.sh`; CI splits that one sweep across `test-livedb-workersvc` (`UZI_STORE_IT_GROUP=workersvc`) and `test-codex-refresh-lostreply-e2e` (`rest`, which a new package joins automatically), and `test-api-store-it` requires both. The skip message is a claim about that list: do not write it before it is true.
 - Fixtures share one database across packages, so a fixed literal in a `UNIQUE` column (`workers.token_hash` bit here) passes alone and fails once another package inserted it first. Derive per-test uniqueness from a fresh `uuid.New()`, as `handler/hosted_provision_livedb_test.go` documents.
 
 ## Reading test output: the `PASS=0` family
@@ -220,6 +223,7 @@ task vet:controller                        # or build:controller, individually
 |---|---|
 | `controller/internal/protocol/protocol_contract_test.go` | `../../../api/internal/hostedsvc/testdata/controller_poll_wire.json` |
 | `controller/internal/preset/preset_contract_test.go` (`goldenPath`, shared with `size_display_golden_test.go`) | `../../../api/internal/hostedsvc/testdata/{hosted_sizes,hosted_templates}.json` |
+| `controller/internal/apiclient/poll_capability_bound_test.go` | `../../../api/internal/hostedsvc/testdata/controller_poll_limits.json` (also read by `api/internal/capability`) |
 
 - Those cross-reads are the gate: they make two modules' independently-declared types and tables safe to drift apart, so a `(cached)` run silently retires the only check on the wire format. A warm `GOCACHE` (the job's `cache:`) arms the trap, so it is invisible until the build gets faster.
 

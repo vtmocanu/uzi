@@ -31,7 +31,7 @@ func newPolicyLive(t *testing.T) policyLive {
 	t.Helper()
 	e := setupInterlockLiveDB(t)
 	svc, _ := e.providerParkService(t, ppBound)
-	caps := []string{capability.ProviderPolicyHoldV1, capability.CodexHarnessV1, capability.CodexRuntimeV2}
+	caps := []string{capability.ProviderPolicyHoldV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
 	wid := e.seedWorker(t, caps)
 	worker, err := e.q.GetWorkerByID(e.ctx, wid)
 	if err != nil {
@@ -59,6 +59,8 @@ func (p policyLive) running(t *testing.T, gen int64) uuid.UUID {
 	t.Helper()
 	id := p.e.fpSeedRunning(t, p.wid, gen)
 	p.e.exec(t, "UPDATE runs SET harness='codex',session_id='original-session',started_at=now() WHERE id=$1", id)
+	// A Codex run at generation >= 1 is claimable only by the worker its claim provenance records.
+	seedClaimProvenance(t, p.e.ctx, p.e.pool, func(q string, a ...any) { p.e.exec(t, q, a...) }, id, p.wid, gen)
 	return id
 }
 
@@ -655,8 +657,8 @@ func TestPolicySavedWorkHeadLiveDB(t *testing.T) {
 	t.Run("only a policy-capable worker claims a saved-work row", func(t *testing.T) {
 		p := newPolicyLive(t)
 		id := p.savedWorkRun(t, a)
-		plain := p.e.seedWorker(t, []string{capability.CodexHarnessV1, capability.CodexRuntimeV2})
-		if run, err := p.e.q.ClaimRun(p.e.ctx, p.e.claimParams(plain, []string{capability.CodexHarnessV1, capability.CodexRuntimeV2}, false)); err == nil {
+		plain := p.e.seedWorker(t, []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3})
+		if run, err := p.e.q.ClaimRun(p.e.ctx, p.e.claimParams(plain, []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}, false)); err == nil {
 			t.Fatalf("incapable worker claimed saved-work run %s", run.ID)
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatal(err)

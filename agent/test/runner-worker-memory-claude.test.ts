@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
+import { describe, it, test } from "node:test";
 import { performance } from "node:perf_hooks";
 import type { Executor } from "../src/executor.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { WorkerMemoryRuntime } from "../src/worker-memory-runtime.js";
 import { nullLogger } from "./helpers.js";
+import { SecretSet } from "../src/redact.js";
 import { api, client, fakeGitlab, git, gitlabClaim, homeDir, installHarness, runnerWith } from "./runner-harness.js";
+import { row, send } from "./gate-revision-harness.js";
+import { NEW_TOKEN, OLD_TOKEN, PLAN_V1, PLAN_V2, assertContinuedAtTheSameGate, assertNoAdmissionAndRetired, doneFrames, gateDrive, planFrames } from "./gate-switch-harness.js";
+import { CI_CONFIG_MARKER } from "../src/prompt.js";
+
 
 installHarness();
 
@@ -140,7 +145,7 @@ test("a Claude claim on a guard-bound runner is enrolled; a missing memory field
     assert.equal(calls, 1);
     assert.equal(typeof accessor, "function");
     assert.equal(typeof subscribe, "function");
-    assert.ok(Array.isArray(secrets) && secrets.includes(f.claim.secrets.forge_pat), "the run's redaction secrets ride the ctx");
+    assert.ok(secrets instanceof SecretSet && secrets.values().includes(f.claim.secrets.forge_pat), "the run's redaction secrets ride the ctx");
   } finally { await f.memory.stop(); }
 });
 
@@ -279,4 +284,161 @@ test("a Claude executor that rebuilds the error after the invalidation is report
   const r = await invalidatedRun(() => new Error("rebuilt after the invalidation"));
   assert.ok(r.told, "the invalidation reached the executor");
   assert.equal(r.failed, true);
+});
+
+
+
+describe("issue #4806: a human revise after an applied in-place switch at a guarded human gate", { timeout: 90_000 }, () => {
+  it("(i) checked human gate: the revise is admitted on the new token and persisted at a new gate", async () => {
+    assertContinuedAtTheSameGate(await gateDrive({ lane: "checked" }));
+  });
+  it("(ii) ordinary human gate", async () => {
+    assertContinuedAtTheSameGate(await gateDrive({ lane: "ordinary" }));
+  });
+  it("(iii) witnessed gate: its settle sends running on revise", async () => {
+    const r = await gateDrive({ lane: "ordinary", witnessed: true, approve: false });
+    assertContinuedAtTheSameGate(r, { completes: false });
+    assert.equal(r.witnessCalls() >= 1, true, "the first gate carried a checkpoint witness");
+    assert.ok(r.states.some(s => s.status === "running"), "the witnessed settle sent running");
+  });
+  it("(iv) a clarification asked and answered in a revision after an applied switch settles only its question", async () => {
+    const r = await gateDrive({ lane: "checked", clarify: true });
+    assertContinuedAtTheSameGate(r);
+    const settled = r.states.filter(s => s.status === "clarification_settled");
+    assert.equal(settled.length, 1, "exactly one clarification settled");
+    const asked = r.states.filter(s => s.status === "awaiting_input");
+    assert.equal(asked.length, 1);
+    assert.equal(settled[0]!.clarification_settlement?.revision_input_id, r.revise!.id, "bound to the pending revise");
+    assert.equal(settled[0]!.clarification_settlement?.question_id, asked[0]!.open_question_id, "only the exact question settled");
+    assert.equal(r.turns.length >= 4, true, `planning was re-admitted after the answer: ${r.turns.length}`);
+    assert.equal(r.turns[2]!.admits, true);
+  });
+});
+
+describe("issue #4806: a receipt refusal inside the deferred revision window fails closed", { timeout: 90_000 }, () => {
+  it("an answer refused under a pending switch ends the flight as a retained stop: no release, no apply, no admission", async () => {
+    const r = await gateDrive({ lane: "checked", clarify: true, switchAtQuestion: true, approve: false });
+    const asked = r.states.filter(s => s.status === "awaiting_input");
+    assert.equal(asked.length, 1, "the revision's clarification was asked");
+    assert.deepEqual(r.stops, [{ error: "CredentialSwitchRetainedStop", failClosed: true, early: false }], "the deferred receipt signal was classified fail-closed");
+    assert.equal(api.applyRequests.length, 0, "nothing was applied");
+    for (const status of ["credential_switch", "clarification_settled"])
+      assert.equal(r.states.some(s => s.status === status), false, `no ${status} report`);
+    assert.equal(r.states.some(s => s.status === "failed" && s.failure_reason !== "run cancelled"), false, "never a failure");
+    assertNoAdmissionAndRetired(r);
+  });
+});
+
+describe("issue #4806: control", { timeout: 90_000 }, () => {
+  it("control: with no switch a guarded human revise is admitted and persisted (the fixture is not vacuous)", async () => {
+    const r = await gateDrive({ lane: "checked", control: true });
+    assert.deepEqual(r.captureErrors, []);
+    assert.deepEqual(r.turns.map(t => t.token), [OLD_TOKEN, OLD_TOKEN, OLD_TOKEN]);
+    assert.ok(api.isApplied(r.runId, r.revise!.id));
+    assert.ok(r.states.some(s => s.status === "completed"), r.states.map(s => s.status).join(","));
+  });
+});
+
+describe("issue #4806: renewal keeps the memory allowance, the pressure path and the ci_fix approval", { timeout: 90_000 }, () => {
+  it("a claim with spent interventions renews with exactly the remaining allowance", async () => {
+    const r = await gateDrive({ lane: "checked", count: 1 });
+    assertContinuedAtTheSameGate(r);
+    assert.equal(r.turns[0]!.remaining, 1, "the original context had max - spent");
+    assert.equal(r.turns[1]!.remaining, 1, "the renewed context has max - spent, not a fresh allowance");
+  });
+
+  it("a pressure intervention on the renewed context reaches the real feedback and preservation callbacks", async () => {
+    // The budgets are wide so a loaded host cannot expire the response window; the waits below are barriers on the
+    // real reservation and park reports, and a barrier that never opens fails the test where it stalls.
+    // The preservation capture (three attempts of real git work) runs under memoryHoldDeadlineMs, which the harness
+    // otherwise takes from codexBoundaryDeadlineMs (1 s): on a loaded host that expires mid-capture, the capture is
+    // unverified and the park never comes. The hold budget is wide here; each barrier below has a deadline that records
+    // the stall (and lets the turn end) instead of hanging.
+    const stalls: string[] = [];
+    const barrier = async (promise: Promise<void>, label: string): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([promise, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`barrier "${label}" did not open within 15 s`)), 15_000);
+        })]);
+      } catch (error) { stalls.push(error instanceof Error ? error.message : String(error)); }
+      finally { clearTimeout(timer); }
+    };
+    const r = await gateDrive({ lane: "checked", approve: false, count: 1,
+      memory: { responseBudgetMs: 60_000, sampleMs: 5, holdDeadlineMs: 60_000 }, duringRevisionTurn: async x => {
+      // A live guarded command on the RENEWED context: the intervention needs a victim to act on.
+      const cap = x.captured()!;
+      cap.commands.register(cap.context, {
+        source: "claude-model-command", toolId: "renewed-tool", attemptId: "renewed-attempt",
+        command: "inert fixture", root: { pid: 10, startTime: "10" },
+        observe: async () => {
+          const time = performance.now();
+          return { available: true, complete: true, startedAtMs: time, completedAtMs: time,
+            rows: [{ pid: 10, startTime: "10", rssBytes: 100 }] };
+        },
+        cancel: async () => undefined,
+        drain: async () => ({ confirmed: true }),
+      });
+      const parked = x.stateSeen(b => b.status === "recovery_wait" && b.recovery_cause === "worker_memory_pressure");
+      x.pressure(950);
+      await barrier(x.reserved, "the intervention reservation");
+      // The allowance is spent, so the intervention preserves and parks the run (the real preservation callback).
+      await barrier(parked, "the preservation park report");
+    } });
+    assert.deepEqual(stalls, [], "every barrier opened");
+    assert.equal(r.reservations.length >= 1, true, "the renewed context asked the server to admit an intervention");
+    assert.equal(r.turns[1]?.token, NEW_TOKEN, "the pressured turn ran on the new token");
+    const feed = api.messages(r.runId).filter(m => m.kind === "status" && (m.payload as { event?: string }).event === "worker_memory_pressure");
+    assert.equal(feed.length >= 1, true, "the feedback callback posted the pressure result to the feed");
+    assert.ok(r.states.some(s => s.status === "recovery_wait" && s.recovery_cause === "worker_memory_pressure"),
+      `the preservation callback parked the run: ${r.states.map(s => `${s.status}:${s.recovery_cause ?? ""}`).join(",")}`);
+  });
+
+  it("a gated claim whose kind the check does not cover presents an ordinary gate and still re-joins its wait", async () => {
+    // plan_cross_check_gated is set but self_improve is not check-eligible, so the gate is ordinary while the claim's
+    // continuation is the checked one: it must still find the saved ordinary wait instead of republishing.
+    const r = await gateDrive({ lane: "ordinary", kind: "self_improve", claimExtra: { plan_cross_check_gated: true } });
+    assertContinuedAtTheSameGate(r);
+  });
+
+  it("an auto-approved ci_fix forced to a human gate (CI-config plan) re-joins its wait after the apply", async () => {
+    // claim.auto_approve is true, but a CI-config plan forces the human gate: the ordinary continuation must exist
+    // for this claim too, or the applied switch re-runs gatePlan and republishes.
+    const r = await gateDrive({ lane: "ordinary", kind: "ci_fix", claimExtra: { auto_approve: true },
+      scriptOverride: { 0: planFrames(`${CI_CONFIG_MARKER}\n${PLAN_V1}`), 1: planFrames(`${CI_CONFIG_MARKER}\n${PLAN_V2}`) } });
+    assertContinuedAtTheSameGate(r);
+    assert.equal(r.turns.at(-1)!.ciFixHumanApproved, true, "the forced human gate's approve is a human approval");
+  });
+
+  for (const lane of ["checked", "ordinary"] as const) {
+    it(`ci_fix (${lane}): a human approve of the revised plan applies and the pre-push guard sees the human approval`, async () => {
+      const r = await gateDrive({ lane, kind: "ci_fix" });
+      assertContinuedAtTheSameGate(r);
+      const approves = api.inputRows(r.runId).filter(row => row.kind === "approve_plan");
+      assert.equal(approves.length, 1);
+      assert.ok(api.isApplied(r.runId, approves[0]!.id), "the exact human approve applied");
+      const implement = r.turns.at(-1)!;
+      assert.equal(implement.ciFixHumanApproved, true, "ciFixHumanApproved was true when implementation started");
+    });
+
+    it(`ci_fix (${lane}): a human approve of the ORIGINAL gate through the re-joined wait sets the human approval`, async () => {
+      let approve: ReturnType<typeof send>[number] | undefined;
+      let gatesAtApprove = -1;
+      const r = await gateDrive({ lane, kind: "ci_fix", scriptOverride: { 1: doneFrames }, drive: async x => {
+        const gates = () => x.acks.filter(a => a.body.status === "awaiting_approval");
+        assert.ok(await x.waitFor(() => api.applyRequests.length >= 1 && x.waitTrace.filter(e => e === "enter").length >= 2),
+          "the switch applied and the original wait was re-joined");
+        gatesAtApprove = gates().length;
+        approve = send(x.runId, row("approve_plan"))[0]!;
+        assert.ok(await x.waitFor(() => x.finished()), "the run finished");
+      } });
+      assert.equal(gatesAtApprove, 1, "no gate was republished after the apply");
+      assert.ok(approve && api.isApplied(r.runId, approve.id), "the exact human approve applied");
+      assert.equal(r.acks.filter(a => a.body.status === "awaiting_approval").length, 1, "the approve answered the original gate");
+      const implement = r.turns.at(-1)!;
+      assert.equal(implement.token, NEW_TOKEN, "implementation ran on the new token");
+      assert.equal(implement.ciFixHumanApproved, true, "ciFixHumanApproved was set through the re-joined wait");
+      assert.ok(r.states.some(s => s.status === "completed"), r.states.map(s => s.status).join(","));
+    });
+  }
 });

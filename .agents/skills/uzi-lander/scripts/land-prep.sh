@@ -140,6 +140,8 @@ log() { printf '%s [land-prep #%s] %s\n' "$(date +%H:%M:%S)" "$PR" "$*"; }
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 3
 # shellcheck source=lib/ci-fix.sh
 . "$HERE/lib/ci-fix.sh"
+# shellcheck source=lib/migrations.sh
+. "$HERE/lib/migrations.sh"
 # shellcheck source=lib/net-retry.sh
 . "$HERE/lib/net-retry.sh"
 net_retry_install
@@ -172,22 +174,21 @@ log "branch=$BRANCH base=$BASE head=${HEAD0:0:8}"
 # repo is not connected to uzi skips the check; --no-rework-check is the explicit bypass
 # for a repo that is not on uzi at all.
 mrw_check() {
-  local rl repo_id runs n
+  local rl repo_id active n
   [ "$REWORK_CHECK" -eq 1 ] || { log "rework check skipped by --no-rework-check"; return 0; }
   command -v uzi >/dev/null 2>&1 || { log "uzi CLI absent; cannot rule out an active mr_rework (pass --no-rework-check for a repo not on uzi)"; return 4; }
   rl=$(uzi repo list --json 2>/dev/null) && printf '%s' "$rl" | jq -e 'type=="array"' >/dev/null 2>&1 \
     || { log "uzi repo list failed; cannot rule out an active mr_rework"; return 4; }
   repo_id=$(printf '%s' "$rl" | jq -r --arg p "$REPO" '.[]|select(.path_with_namespace==$p)|.id' | head -1)
   [ -n "$repo_id" ] || { log "$REPO is not connected to uzi; mr_rework check skipped"; return 0; }
-  runs=$(uzi run list --json 2>/dev/null) && printf '%s' "$runs" | jq -e 'type=="array"' >/dev/null 2>&1 \
-    || { log "uzi run list failed; cannot rule out an active mr_rework"; return 4; }
-  n=$(printf '%s' "$runs" | jq -r --arg repo "$repo_id" --argjson pr "$PR" \
-    '[.[]|select(.kind=="mr_rework" and .repo_id==$repo and .mr_iid==$pr and ((.status|test("completed|failed|cancelled"))|not))]|length') \
-    || { log "could not parse uzi run list; cannot rule out an active mr_rework"; return 4; }
-  if [ "${n:-0}" -gt 0 ]; then log "an mr_rework run is ACTIVE on #$PR — defer (scripts/wait-mrrework.sh)"; return 4; fi
+  branch_writers_read "$repo_id" "$BRANCH" "$PR" \
+    || { log "$WRITERS_ERR; cannot rule out active helpers"; return 4; }
+  active=$WRITERS
+  print_writers_visibility | while IFS= read -r l; do log "$l"; done
+  n=$(printf '%s' "$active" | jq -r '[.[] | select(.kind=="mr_rework") | .id] | join(" ")')
+  if [ -n "$n" ]; then log "an mr_rework run is ACTIVE on #$PR ($n) — defer (scripts/wait-mrrework.sh)"; return 4; fi
   # ci_fix shares the worker-owned branch; match pipeline_ref rather than the PR number.
-  n=$(ci_fix_active_ids "$runs" "$repo_id" "$BRANCH" 2>/dev/null) \
-    || { log "could not parse uzi run list; cannot rule out an active ci_fix"; return 4; }
+  n=$(printf '%s' "$active" | jq -r '[.[] | select(.kind=="ci_fix") | .id] | join(" ")')
   if [ -n "$n" ]; then log "a ci_fix run is ACTIVE on $BRANCH ($n); decide wait/cancel with the buddy and confirm terminal state before local branch work"; return 4; fi
   return 0
 }
@@ -508,26 +509,20 @@ else
 fi
 
 # ---- migrations -----------------------------------------------------------------------------
-# Read each listing into a variable first and fail CLOSED on a git error. Piping
-# `git ls-tree | xargs basename | grep -q` under pipefail made an early grep match SIGPIPE
-# xargs, so the pipeline reported failure on a real collision and the renumber was skipped.
-if ! added_paths=$(git diff --name-only --diff-filter=A "origin/$BASE...HEAD" -- api/internal/store/migrations/); then
+# Use the same version <= base-head rule as merge.sh, including unused historical gaps.
+migration_dir=api/internal/store/migrations
+if ! migration_files=$(git diff --no-renames --name-only --diff-filter=A -z "$BASE_SHA...HEAD" -- "$migration_dir/" |
+  jq -Rsc 'split("\u0000") | map(select(length > 0) | {filename: ., status: "added"})'); then
   echo "cannot list the branch's added migrations" >&2; exit 3
 fi
-if [ -n "$added_paths" ]; then
-  if ! base_paths=$(git ls-tree --name-only "origin/$BASE" -- api/internal/store/migrations/); then
-    echo "cannot list origin/$BASE migrations" >&2; exit 3
+if [ "$migration_files" != '[]' ]; then
+  if ! migration_base=$(git ls-tree -r --name-only -z "$BASE_SHA" -- "$migration_dir/" |
+    jq -Rsc 'split("\u0000") | map(split("/") | select(length == 5) | {name: last})') ||
+    ! migration_info=$(migration_report "$migration_files" "$migration_base"); then
+    echo "cannot compare branch migrations with the pinned base" >&2; exit 3
   fi
-  base_names=$(printf '%s\n' "$base_paths" | sed 's|.*/||')
-  collide=0
-  while IFS= read -r m; do
-    [ -z "$m" ] && continue
-    pfx=$(printf '%s' "${m##*/}" | grep -oE '^[0-9]+' || true)
-    [ -n "$pfx" ] || continue
-    if printf '%s\n' "$base_names" | grep -E "^${pfx}_" >/dev/null; then collide=1; fi
-  done <<< "$added_paths"
-  if [ "$collide" -eq 1 ]; then
-    log "migration number collision with origin/$BASE — running task migration:renumber"
+  if [ "$(jq '.collisions | length' <<< "$migration_info")" -gt 0 ]; then
+    log "migration version at or below origin/$BASE head: running task migration:renumber"
     if ! out=$(task migration:renumber 2>&1); then
       printf '%s\n' "$out"; echo "RESULT=renumber_refused WORKTREE=$WT"; exit 6
     fi

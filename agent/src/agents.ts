@@ -46,6 +46,7 @@
 
 import type { AgentDefinition } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentSource, AgentTemplate } from "./protocol.js";
+import { isHarnessEffort, type HarnessEffort } from "./harness.js";
 import { NESTED_AGENT_TOOL, WRITE_PATH_TOOLS } from "./guardrails.js";
 import { SIGNAL_SERVER_NAME } from "./signals.js";
 import { MEMORY_SERVER_NAME } from "./memory-tools.js";
@@ -163,6 +164,7 @@ function toDefinition(
   t: AgentTemplate,
   availableSkills?: ReadonlySet<string>,
   allTemplateSkillNames: readonly string[] = [],
+  runEnvAppend = "",
 ): AgentDefinition {
   const def: AgentDefinition = {
     description: t.description,
@@ -181,7 +183,7 @@ function toDefinition(
     //    body, repo-authored included, can drop it.
     //  - CLAUDE_LONG_COMMAND_APPEND: the Claude Bash tool's long-command recipe. This path
     //    builds Claude subagents only (Codex renders through codex/render.ts without it).
-    prompt: `${t.prompt_body}\n\n${FINDINGS_NUDGE_APPEND}\n\n${WORKER_RUNTIME_APPEND}\n\n${SECRET_FIXTURE_HYGIENE_APPEND}\n\n${CLAUDE_LONG_COMMAND_APPEND}\n\n${SUBAGENT_SAFETY_APPEND}`,
+    prompt: `${t.prompt_body}\n\n${FINDINGS_NUDGE_APPEND}\n\n${WORKER_RUNTIME_APPEND}\n\n${SECRET_FIXTURE_HYGIENE_APPEND}\n\n${CLAUDE_LONG_COMMAND_APPEND}\n\n${runEnvAppend === "" ? "" : `${runEnvAppend}\n\n`}${SUBAGENT_SAFETY_APPEND}`,
     // No subagent may spawn nested agents (defense-in-depth over the fact that
     // `agents` + settingSources:[] already limit spawnable agents to these), reach
     // the run's workflow-signal MCP tools (SIGNAL_SERVER_DENY — the plan gate and
@@ -221,6 +223,9 @@ function toDefinition(
     if (servers.length > 0) def.mcpServers = servers;
   }
   if (t.model) def.model = t.model;
+  // Template effort pin: only one of the five exact levels is projected; anything
+  // else (wrong case, "runtime", junk) is ignored so the subagent follows the run.
+  if (isHarnessEffort(t.effort)) def.effort = t.effort;
   // Skill scoping (PRD #16): a subagent preloads its own ALLOCATED delivered
   // skills (filtered to the materialized survivors, so it never lists a skill
   // dropped by cap/collision) PLUS every all-templates skill — those carry no
@@ -263,6 +268,7 @@ export function assembleAgents(
   templates: AgentTemplate[],
   availableSkills?: ReadonlySet<string>,
   repoSkillNames: readonly string[] = [],
+  runEnvAppend = "",
 ): AssembledAgents {
   const result: AssembledAgents = { subagents: {} };
   const lead = selectLeadTemplate(templates);
@@ -271,7 +277,7 @@ export function assembleAgents(
     if (lead.model) result.leadModel = lead.model;
   }
   for (const t of ownSubagentTemplates(templates)) {
-    result.subagents[t.name] = toDefinition(t, availableSkills, repoSkillNames);
+    result.subagents[t.name] = toDefinition(t, availableSkills, repoSkillNames, runEnvAppend);
   }
   return result;
 }
@@ -316,6 +322,7 @@ export function subagentsFromTemplates(
   exclude: ReadonlySet<string>,
   availableSkills?: ReadonlySet<string>,
   repoSkillNames: readonly string[] = [],
+  runEnvAppend = "",
 ): Record<string, AgentDefinition> {
   // The survivor set already CONTAINS the repo survivors (see PRECONDITION), so
   // unioning `repoSkillNames` back in would append a subset to its own superset —
@@ -325,7 +332,7 @@ export function subagentsFromTemplates(
   const subagents: Record<string, AgentDefinition> = {};
   for (const t of templates) {
     if (exclude.has(t.name)) continue;
-    subagents[t.name] = toDefinition(t, availableSkills, allTemplateSkillNames);
+    subagents[t.name] = toDefinition(t, availableSkills, allTemplateSkillNames, runEnvAppend);
   }
   return subagents;
 }
@@ -333,12 +340,12 @@ export function subagentsFromTemplates(
 /**
  * PRD #305: when a schedule opts into "apply model also to agents", overwrite every
  * subagent's model with the run's resolved model (the same value the lead runs on),
- * overriding each template's own `model:` pin. Applied to BOTH rosters by the
- * executor — the own roster (assembled.subagents, before the plan-turn copy) and the
- * freshly-built repo roster — which is why it is a post-build mutation here rather
- * than a branch in `toDefinition`: the own roster is built and plan-turn-copied before
- * the run model resolves, so `toDefinition` cannot see it (PRD Decision 2 asks for one
- * mechanism covering both rosters; this helper is that mechanism). Mutates in place;
+ * overriding each template's own `model:` pin. The executor applies it per phase
+ * (PRD #3252): to the plan-turn roster copy with the PLAN lead model, and to the
+ * implement roster (own or repo-sourced, as selected) with the IMPLEMENT lead model.
+ * It is a post-build mutation here rather than a branch in `toDefinition` because the
+ * rosters are built before the run models resolve, so `toDefinition` cannot see them
+ * (PRD Decision 2 asks for one mechanism covering both rosters). Mutates in place;
  * the lead is never in these maps (it is the main thread), so it is untouched.
  */
 export function applySubagentModelOverride(
@@ -348,6 +355,24 @@ export function applySubagentModelOverride(
   for (const def of Object.values(subagents)) {
     def.model = model;
   }
+}
+
+/**
+ * Template effort precedence for Claude subagents: a subagent's own pin wins, else
+ * it runs at the lead's resolved effort, else (lead on the Runtime default) no
+ * effort key at all. Returns NEW definitions and never mutates its input, so
+ * `assembled.subagents` stays untouched. Applied to the copies the SDK receives.
+ */
+export function fillSubagentEffort(
+  roster: Record<string, AgentDefinition>,
+  leadEffort: HarnessEffort | undefined,
+): Record<string, AgentDefinition> {
+  const out: Record<string, AgentDefinition> = {};
+  for (const [name, def] of Object.entries(roster)) {
+    const effort = def.effort ?? leadEffort;
+    out[name] = effort === undefined ? { ...def } : { ...def, effort };
+  }
+  return out;
 }
 
 /** What a planning turn runs with (#203): the write-stripped roster, plus the
@@ -478,10 +503,11 @@ export function selectSubagents(
   exclusions: readonly string[],
   availableSkills?: ReadonlySet<string>,
   repoSkillNames: readonly string[] = [],
+  runEnvAppend = "",
 ): Record<string, AgentDefinition> {
   const exclude = new Set(exclusions);
   if (source === "repo") {
-    return subagentsFromTemplates(repoTemplates, exclude, availableSkills, repoSkillNames);
+    return subagentsFromTemplates(repoTemplates, exclude, availableSkills, repoSkillNames, runEnvAppend);
   }
   const out: Record<string, AgentDefinition> = {};
   for (const [name, def] of Object.entries(ownSubagents)) {

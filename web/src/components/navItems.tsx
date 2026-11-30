@@ -29,6 +29,9 @@ export type NavDef = {
   label: string;
   to: string;
   icon: ReactNode;
+  // The sidebar motion key (sidebarMotion.tsx) when it differs from `key`: a module entry keeps
+  // its `module:<id>` key and plays its vocabulary icon's motion. The command menu ignores it.
+  motionKey?: string;
   // Rendered (and listed in the command menu) for admins only.
   adminOnly?: boolean;
   // Active only on an exact path match, so a parent is not lit by its children.
@@ -43,19 +46,22 @@ export type NavDef = {
   hint?: string;
 };
 
-export type NavGroupName = "Work" | "Factory";
-
 export type NavSection = {
-  // null: no label (the leading Overview block and the bottom cluster).
-  group: NavGroupName | null;
+  // A stable identity: AppShell keys the sidebar sections by it, so merging the runtime
+  // module list in (a new "modules" section, extra items) never remounts a neighbour.
+  id: "leading" | "work" | "factory" | "modules" | `modules:${string}` | "system";
+  // null: no label (the leading Overview block and the bottom cluster). Module sections
+  // may carry an operator-chosen heading (manifest `navSection`).
+  group: string | null;
   // The leading block renders without a NavGroup rule above it.
   leading?: true;
   items: NavDef[];
 };
 
 export const NAV_SECTIONS: NavSection[] = [
-  { group: null, leading: true, items: [{ key: "overview", label: "Overview", to: "/dashboard", icon: <HomeIcon /> }] },
+  { id: "leading", group: null, leading: true, items: [{ key: "overview", label: "Overview", to: "/dashboard", icon: <HomeIcon /> }] },
   {
+    id: "work",
     group: "Work",
     items: [
       { key: "repos", label: "Repos", to: "/repos", icon: <BoardIcon />, exactOnly: true },
@@ -73,6 +79,7 @@ export const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    id: "factory",
     group: "Factory",
     items: [
       { key: "agents", label: "Agents", to: "/agents", icon: <BotIcon /> },
@@ -91,6 +98,7 @@ export const NAV_SECTIONS: NavSection[] = [
   // and the five admin pages each held a sidebar row; they are now one tabbed Admin
   // destination (AdminShell), the same treatment the Settings tabs give user surfaces.
   {
+    id: "system",
     group: null,
     items: [
       // Forge has no standalone entry (Decision 3): it lives only under the Settings tabs,
@@ -106,14 +114,16 @@ export const NAV_SECTIONS: NavSection[] = [
 
 export type VisibleNavItem = NavDef & {
   // The section's group name, null for the unlabelled sections.
-  group: NavGroupName | null;
+  group: string | null;
   // The right-hand hint the command menu shows: the item's own hint, else the group.
   hint: string;
 };
 
 // The flat, ordered list of destinations a viewer can reach.
-export function visibleNavItems(isAdmin: boolean): VisibleNavItem[] {
-  return NAV_SECTIONS.flatMap((section) =>
+// `sections` is NAV_SECTIONS merged with the runtime module list (modules/nav.ts) when the
+// caller has one.
+export function visibleNavItems(isAdmin: boolean, sections: NavSection[] = NAV_SECTIONS): VisibleNavItem[] {
+  return sections.flatMap((section) =>
     section.items
       .filter((item) => !item.adminOnly || isAdmin)
       .map((item) => ({

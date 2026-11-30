@@ -129,7 +129,9 @@
 # cache - 51.6s, the pipeline's cold long pole. So there is still a FETCH but no
 # compile (~1-2s to download+verify, not 51.6s), and it still writes nothing to
 # either go.mod. "Installs nothing" remains false as stated: it fetches a binary.
-# Everything else still holds: no `npm ci`, no `go mod download`.
+# Everything else still holds: no `npm ci`, no `go mod download`. The one other exception:
+# `test:web-browser:in-container*` may run `npm ci --ignore-scripts` INSIDE its throwaway
+# container, and only when the copied node_modules cannot load in that image (a musl host).
 # CI does that in .github/workflows/ci.yml's setup steps (`npm ci`); locally your `node_modules`
 # is expected to exist. `cd agent && npm ci` in particular has a documented
 # host-wide side effect (it rewrites `/opt/homebrew/bin/agent-browser`), so this
@@ -321,6 +323,7 @@ tasks:
       - task: test:golangci-wrapper
       # Best-effort deadcode diagnostics and gate verdicts, with fake Go only.
       - task: test:deadcode-gate
+      - task: test:npm-audit-gate
       # Hermetic tests of the oasdiff wrapper's verified-archive cache (PRD #1908 M5): fake
       # curl/uname, a real fixture tarball, no network. Same protection as the line above.
       - task: test:oasdiff-wrapper
@@ -340,6 +343,11 @@ tasks:
       # Hermetic cleanup-ownership contract for the opt-in test:web-nginx script
       # (scripts/assert-web-nginx.sh): fake docker/helm/yq, no network.
       - task: test:web-nginx-cleanup
+      # Hermetic contract of the compose web-modules generator (scripts/web-modules-gen.py, PRD
+      # #4686): the upstream list and the chart values fixtures it shares with the chart's
+      # render driver, no-write-on-invalid, modes, rename order and the projection. Needs
+      # python3, jq and yq (the same tools test:refresh-role-manifest already needs here).
+      - task: test:web-modules-gen
       # Hermetic fetch-retry contract for scan:secrets (scripts/scan-secrets.sh): a
       # fake `go install` failing then succeeding, no real gitleaks and no network,
       # proving a transient proxy failure is retried while a broken scan is not.
@@ -361,7 +369,7 @@ tasks:
       # edit that would tear down the wrong project reddens here instead of on a host.
       - task: test:e2e-reclaim
       # hermetic sibling of test:e2e-reclaim (PRD #966 M2): a fake docker/curl/psql, no
-      # daemon. It exercises the e2e phase-registry driver's fail-soft/quarantine/provides
+      # daemon. It exercises the e2e phase-registry driver's fail-soft/end-of-phase boundary/provides
       # semantics AND guards the tally (>= 8 cases, c == p) so a gutted driver test cannot
       # read green. Before `scan:secrets`, which is deliberately last because it dominates.
       - task: test:e2e-driver
@@ -1034,6 +1042,12 @@ tasks:
     cmds:
       - ./scripts/deadcode-gate.test.sh
 
+  test:npm-audit-gate:
+    desc: hermetic npm audit classification and bounded exception policy
+    cmds:
+      - node --test scripts/npm-audit-exceptions.test.mjs
+      - ./scripts/npm-audit-gate.test.sh
+
   test:golangci-wrapper:
     desc: hermetic tests of the verified golangci-lint archive cache and build-Go guard
     cmds:
@@ -1112,6 +1126,11 @@ tasks:
     cmds:
       - ./scripts/assert-web-nginx.test.sh
 
+  test:web-modules-gen:
+    desc: hermetic contract of scripts/web-modules-gen.py, the compose web-modules generator (no docker, no network)
+    cmds:
+      - ./scripts/web-modules-gen.test.sh
+
   test:sqlc-drift-gate:
     desc: hermetic sqlc release acquisition and drift-gate contracts (fixture archives, no network)
     cmds:
@@ -1149,7 +1168,7 @@ tasks:
       - node ./scripts/ci-postgres.test.mjs
 
   test:renovate-postgres:
-    desc: hermetic CI Postgres pin extraction, digest updates and grouping
+    desc: hermetic shared Postgres pin extraction, digest updates and grouping
     cmds:
       - node ./scripts/renovate-postgres.test.mjs
 
@@ -1238,6 +1257,16 @@ tasks:
       # Separate from component gates: starts one owned throwaway DinD daemon.
       # All prune commands use its inner Unix socket; no host daemon prune.
       - bash ./e2e/dind-recycle/run.sh
+
+  test:dind-builder-prune:
+    desc: "disposable DinD proof for the #4291 builder-cache prune leg"
+    cmds:
+      # Separate from component gates and not part of `task gate` or CI: it starts owned
+      # throwaway DinD daemons (dbp-test-*), one per posture (rootful, rootless), and drives the
+      # real agent controller against them. Every prune runs against an owned daemon only.
+      # Needs agent/node_modules (the worker installs it at run start); ~10 minutes.
+      - cd agent && npx tsc --noEmit -p ../e2e/dind-builder-prune/tsconfig.json
+      - bash ./e2e/dind-builder-prune/run.sh
 
   test:e2e-reclaim:
     desc: behavioral test of the e2e leaked-project reclaim safety contract (fake docker, hermetic)
@@ -1337,6 +1366,7 @@ tasks:
     desc: hermetic devbox workflow token isolation, validated lock transfer and proposal behavior
     cmds:
       - ./scripts/devbox-update.test.sh
+      - python3 -B scripts/refresh-worker-lock.test.py
 
   check:worker-toolchain:
     desc: worker package lock keys and resolved Go satisfy module go and toolchain requirements (offline)
@@ -1354,13 +1384,14 @@ tasks:
       - ./scripts/govulncheck-toolchain.test.sh
 
   test:uzi-lander:
-    desc: hermetic tests of uzi-lander review routing, quota timing, CI discovery, required-check completeness, stale-base push guards, base-move tolerance, land-prep merge mode, CHANGELOG union and release fold, the post-rebase CHANGELOG placement guard, orphan run-PR claims, one session-peers registry fetch per claims/merge invocation, and Go test failure attribution
+    desc: hermetic tests of uzi-lander review routing, quota timing, CI discovery, required-check completeness, stale-base push guards, base-move tolerance, land-prep merge mode, CHANGELOG union and release fold, the post-rebase CHANGELOG placement guard, orphan run-PR claims, one session-peers registry fetch per claims/merge invocation, Go test failure attribution, and the Renovate batch cherry-pick
     cmds:
       - ./.agents/skills/uzi-lander/scripts/lib/review-threads.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/sanitize.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/freshness.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/greptile-verdict.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/cr-signal.test.sh
+      - ./.agents/skills/uzi-lander/scripts/gh-ratelimit.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/required-checks.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/net-retry.test.sh
       - ./.agents/skills/uzi-lander/scripts/lib/ci-fix.test.sh
@@ -1379,6 +1410,8 @@ tasks:
       - ./.agents/skills/uzi-lander/scripts/takeover.test.sh
       - python3 -B ./.agents/skills/uzi-lander/scripts/takeover-timeout.test.py
       - ./.agents/skills/uzi-lander/scripts/takeover-mr-rework.test.sh
+      - ./.agents/skills/uzi-lander/scripts/wait-mrrework.test.sh
+      - ./.agents/skills/uzi-lander/scripts/owned-gates.test.sh
       - python3 -B ./.agents/skills/uzi-lander/scripts/claims-atomic-lock.test.py
       - ./.agents/skills/uzi-lander/scripts/claims-registry-fetch.test.sh
       - ./.agents/skills/uzi-lander/scripts/takeover-run-claim.test.sh
@@ -1387,6 +1420,7 @@ tasks:
       - ./.agents/skills/uzi-lander/scripts/watch-run-ci.test.sh
       - ./.agents/skills/uzi-lander/scripts/attribute-failures.test.sh
       - ./.agents/skills/uzi-lander/scripts/test-linux.test.sh
+      - ./.agents/skills/uzi-lander/scripts/renovate-batch.test.sh
       - python3 -B ./.agents/skills/uzi-lander/scripts/ci-timing-report.test.py
 
   check:changelog-rc-bullets:
@@ -1700,6 +1734,51 @@ tasks:
       # Also runs the issue tracker allowlist render check (PRD #4173 S3: the separate
       # ISSUE_TRACKER_ALLOWED_BASE_URLS, never worker egress), same no-workflow-edit wiring.
       - ./scripts/assert-issue-tracker-allowlist-render.sh
+      # Also runs the admin run debug render check (issue #4198: api.adminRunDebug.enabled
+      # renders UZI_ADMIN_RUN_DEBUG, reserved against api.config/api.secretEnv), same
+      # no-workflow-edit wiring.
+      - ./scripts/assert-admin-run-debug-render.sh
+      # Also runs the provider render check (PRD #4320: providers.allowedBaseURLs renders
+      # UZI_PROVIDER_ALLOWED_BASE_URLS, workers.extraCA reaches the api pod for the provider
+      # Test probe), same no-workflow-edit wiring.
+      - ./scripts/assert-provider-chart-render.sh
+      # Also runs the worker size ceiling render check (PRD #4213: per-tier ceiling and
+      # quota env for the api, exact floor conversion, zero quota accepted, malformed
+      # ceilings refused) and the ephemeral lease/size render check, so CI's helm-chart
+      # job enforces both without a workflow edit.
+      - ./scripts/assert-worker-size-ceilings-render.sh
+      - ./scripts/assert-ephemeral-lease-render.sh
+      # Also runs the per-run cache cap render check (issue #4576: workers.runCacheCapMaxBytes
+      # / runCacheCapFraction relayed verbatim as strings, typed values refused, compose
+      # passthrough), same no-workflow-edit wiring.
+      - ./scripts/assert-run-cache-cap-render.sh
+      # Also runs the runtime web modules render check (PRD #4686: web.modules[] validation, the
+      # public modules.json projection, the per-module nginx locations against the shared
+      # fixture, and the subPath mounts), same no-workflow-edit wiring.
+      - ./scripts/assert-web-modules-render.sh
+
+  render:web-modules-check:
+    desc: assert the chart renders web.modules[] (modules.json projection, nginx locations, subPath mounts, checksum) and refuses invalid modules
+    cmds:
+      # Standalone, NOT wired into gate:repo/gate: the lint job lacks helm. Offline
+      # (CNPG subchart stripped), non-vacuous, needs helm + yq. Also run by
+      # render:openshift-check.
+      - ./scripts/assert-web-modules-render.sh
+
+  render:run-cache-cap-check:
+    desc: assert the chart relays workers.runCacheCapMaxBytes/runCacheCapFraction verbatim as strings to the controller and refuses typed values
+    cmds:
+      # Standalone, NOT wired into gate:repo/gate: the lint job lacks helm. Offline
+      # (CNPG subchart stripped), non-vacuous, needs helm + yq. Also run by
+      # render:openshift-check.
+      - ./scripts/assert-run-cache-cap-render.sh
+
+  render:worker-size-ceilings-check:
+    desc: assert the chart renders the api's worker size ceiling and quota env (exact floor, zero quota accepted, malformed ceilings refused) and the controller's cpu/memory ceilings
+    cmds:
+      # Standalone, NOT wired into gate:repo/gate: the lint job lacks helm. Offline,
+      # needs helm + yq. Also run by render:openshift-check.
+      - ./scripts/assert-worker-size-ceilings-render.sh
 
   render:pvc-expansion-check:
     desc: assert the chart renders the PVC expansion surface (DinD data-size env, ceiling guards, the get-only StorageClass ClusterRole)
@@ -1725,6 +1804,14 @@ tasks:
       # render:openshift-check.
       - ./scripts/assert-issue-tracker-allowlist-render.sh
 
+  render:admin-run-debug-check:
+    desc: assert the chart renders the api's UZI_ADMIN_RUN_DEBUG from api.adminRunDebug.enabled and reserves the key against api.config/api.secretEnv
+    cmds:
+      # Standalone, NOT wired into gate:repo/gate: the lint job lacks helm. Offline
+      # (CNPG subchart stripped), non-vacuous, needs helm + yq. Also run by
+      # render:openshift-check.
+      - ./scripts/assert-admin-run-debug-render.sh
+
   render:drain-knobs-check:
     desc: assert the controller Deployment renders the drain-deadline + force-roll knobs (PRD 422 M5)
     cmds:
@@ -1739,6 +1826,28 @@ tasks:
       # Not in gate:repo (the lint job lacks helm); CI's helm-chart job runs it. Offline +
       # non-vacuous, see the script header.
       - ./scripts/assert-worker-node-selector-render.sh
+
+  render:workload-metadata-check:
+    desc: assert workloadLabels/workloadAnnotations reach every workload and the controller
+    cmds:
+      # Not in gate:repo (the lint job lacks helm); CI's helm-chart job runs it. Offline +
+      # non-vacuous, see the script header.
+      - ./scripts/assert-workload-metadata-render.sh
+
+  render:extra-ca-check:
+    desc: assert workers.extraCA renders (off by default, inline pem, existing ConfigMap) and refuses both at once
+    cmds:
+      # Not in gate:repo (the lint job lacks helm); CI's helm-chart job runs it. Offline +
+      # non-vacuous, see the script header.
+      - ./scripts/assert-worker-extra-ca-render.sh
+
+  render:provider-check:
+    desc: assert providers.allowedBaseURLs renders (off by default, path kept, bad entries refused) and workers.extraCA reaches the api pod
+    cmds:
+      # Standalone, NOT wired into gate:repo/gate: the lint job lacks helm. Offline
+      # (CNPG subchart stripped), non-vacuous. Also run by render:openshift-check, which
+      # CI's helm-chart job runs.
+      - ./scripts/assert-provider-chart-render.sh
 
   render:ephemeral-docker-check:
     desc: assert effective Docker tier availability reaches the api Deployment
@@ -2559,6 +2668,7 @@ tasks:
       # OTHER module, above its own root -
       # internal/protocol -> ../../../api/internal/hostedsvc/testdata/controller_poll_wire.json
       # internal/preset   -> ../../../api/internal/hostedsvc/testdata/{hosted_sizes,hosted_templates}.json
+      # internal/apiclient -> ../../../api/internal/hostedsvc/testdata/controller_poll_limits.json
       # Those cross-reads ARE the gate on the wire format, so a `(cached)` run
       # silently retires the only check on it.
       #
@@ -2744,7 +2854,6 @@ tasks:
       - task: render:openshift-check
       - task: render:drain-knobs-check
       - task: render:ephemeral-docker-check
-      - task: render:ephemeral-lease-check
       # Reuse the tracked-tree scanner and its canaries instead of adding a weaker
       # diff-only scanner. The parent supplies code coverage, not new-text scanning.
       - task: scan:secrets
@@ -2805,9 +2914,10 @@ tasks:
       # WHY `high` AND NOT ZERO: the ruling is high-and-above at zero. When this
       # target was written two moderate react-router advisories survived every
       # option on 6.x; the React Router 7 major has since cleared them (7.18.2
-      # installed, npm audit reports 0 vulnerabilities at this level) and the
+      # installed, the router advisories are cleared). New advisories still gate; the
       # threshold stays `high` per the ruling. scripts/npm-audit-gate.sh's header
       # carries the rest.
+      # ADR-4435 permits only maintainer-approved, expiring dev-only exceptions.
       - ./scripts/npm-audit-gate.sh web high
 
   test:web:
@@ -2828,9 +2938,13 @@ tasks:
       # cache is, and the same fixture mutation reddens it with no flag at all.
       # The two halves of this repo are NOT symmetric here.
       - npm test
+      # node --test over web/scripts/*.test.mjs (CSP scan, sdk transform pin, manifest
+      # traversal): pure node, so it belongs in the ordinary web test lane. It is not repeated
+      # in test:web-modules-browser; the in-container script runs it itself.
+      - npm run test:scripts
 
   test:web-browser:
-    desc: web layout tests in real Chromium (vitest browser mode, *.browser.test.tsx)
+    desc: web layout tests (vitest browser mode, *.browser.test.tsx) plus the runtime-modules built-mode harness, in real Chromium
     dir: web
     env:
       TZ: UTC
@@ -2844,6 +2958,38 @@ tasks:
       # Playwright's image, which ships it. UZI_WEB_BROWSER_CHROMIUM=<path> runs any other
       # Chromium instead.
       - npm run test:browser
+      # Then the built-mode harness for runtime web modules (PRD #4686): it builds the host
+      # and the example module, so it needs the same Chromium and no more.
+      - task: test:web-modules-browser
+
+  test:web-modules-browser:
+    desc: web runtime-modules harness - builds the host and example module, drives real Chromium (PRD 4686)
+    dir: web
+    env:
+      TZ: UTC
+    cmds:
+      # test:modules-browser is the harness itself (scripts/modules-browser-test.mjs:
+      # in-process builds and servers, the scenarios, the process-group cleanup assertions and
+      # the SIGTERM self-test). The node script tests (test:scripts) run in test:web.
+      - npm run test:modules-browser
+
+  test:web-browser:in-container:
+    desc: Opt-in run test:web-browser's tests in the pinned CI Playwright image (docker) against HEAD plus uncommitted changes
+    # For a host whose Chromium cannot start (a worker: the profile socket path is too long
+    # under .uzi/scratch). Exports the candidate to .uzi/scratch/snap-<slot> (SLOT, default
+    # inrun), copies it and web/node_modules into a `docker create --init` container, runs the
+    # browser tests there and removes the container. Not wired into any gate. Exit 2 = the
+    # instrument is broken; the details are in scripts/web-browser-in-container.sh.
+    cmds:
+      - ./scripts/web-browser-in-container.sh
+
+  test:web-browser:in-container-noinit:
+    desc: Same as test:web-browser:in-container but the container has no init (PID 1 does not reap, as in CI), to exercise the zombie-tolerant cleanup path
+    # A static env value (no variable is spliced into a command line).
+    env:
+      NO_INIT: "1"
+    cmds:
+      - ./scripts/web-browser-in-container.sh
 
   # ----------------------------------------------------------- agent (npm) ----
   test:stale-worker-cancel-e2e:
@@ -2855,6 +3001,15 @@ tasks:
         node -e 'if (Number(process.versions.node.split(".")[0]) < 24) process.exit(1)'
         mkdir -p .uzi/scratch
         UZI_STALE_WORKER_CANCEL_E2E=1 TMPDIR="{{.ROOT_DIR}}/.uzi/scratch" ./e2e/run-store-it.sh
+
+  test:livedb-workersvc:
+    desc: LiveDB sweep of the workersvc package alone on a throwaway Postgres (the second CI LiveDB producer)
+    cmds:
+      # ci.yml runs this beside `test:codex-refresh-lostreply-e2e` with UZI_STORE_IT_GROUP=rest;
+      # `test-api-store-it` requires both. Locally, a bare ./e2e/run-store-it.sh still sweeps every package.
+      - |
+        mkdir -p .uzi/scratch
+        UZI_STORE_IT_GROUP=workersvc TMPDIR="{{.ROOT_DIR}}/.uzi/scratch" ./e2e/run-store-it.sh
 
   test:codex-refresh-lostreply-e2e:
     desc: Linux-only combined Codex lost refresh reply proof (real HTTP, Postgres and worker), plus the checkpoint chain bridge
@@ -2981,9 +3136,8 @@ tasks:
     cmds:
       # Same script, same level, same reasons, and the same deliberate absence
       # from `gate:agent` - read vulncheck:web's comment before editing either.
-      # One asymmetry worth knowing: this package's findings are PRODUCTION
-      # dependencies that ship in the worker image, where web's are all dev-tree.
-      # That does not change the recipe; it changes how urgently a red here reads.
+      # Both dependency trees are audited. Production occurrences can never use the
+      # bounded dev-only exceptions documented in ADR-4435.
       - ./scripts/npm-audit-gate.sh agent high
 
   test:agent:
@@ -3026,6 +3180,9 @@ tasks:
       # issue #3644 (PRD #3831 8.1): host-driven proof that killing the namespace init stops a delayed config writer before the
       # successor's admission; it drives the Docker CLI against WORKER_UID_IMAGE (the image this lane tests).
       - cd agent && node --import tsx --test --test-timeout=300000 ../e2e/worker-uid/namespace-teardown-real.test.mts
+      # issue #4481 (m3): a SIGKILLed worker's delayed refusal producers cannot land before a successor's refusalReleaseGate says
+      # ineligible, and are gone after the container stops. The worker starts through the real entrypoint chain (tini, npm run start, tsx).
+      - cd agent && node --import tsx --test --test-timeout=300000 ../e2e/worker-uid/refusal-producer-teardown-real.test.mts
       - |
           if [ "${GITHUB_ACTIONS:-}" = true ]; then
             python3 -B e2e/worker-uid/calibration.py --image "${WORKER_UID_IMAGE:-wuid-2134-base:local}" --mode ci
@@ -3324,6 +3481,17 @@ tasks:
     cmds:
       - ./scripts/assert-web-nginx.sh
 
+  test:web-modules-compose:
+    desc: Opt-in live compose acceptance of runtime web modules (PRD 4686, m5); builds the stack from source
+    # Runs scripts/web-modules-compose-acceptance.sh: a throwaway project mh-4686-<pid>-<nonce> rendered
+    # to a literal file with `env -i`, built once, started with no modules and then with the
+    # example module, driven by a Playwright container. Needs a docker daemon with compose,
+    # jq, yq and python3; the api image builds from source, so it takes many minutes. NOT wired
+    # into gate, gate:repo or gate:web. Exit 2 means the instrument is broken, 1 means a check
+    # failed, and task reports either failure as 201.
+    cmds:
+      - ./scripts/web-modules-compose-acceptance.sh
+
   test:provision-path-split:
     desc: Opt-in build and run the worker-image provision PATH and Codex command fixture (#1685)
     # Separate build and fixture targets permit reusing an existing image after source edits.
@@ -3516,6 +3684,14 @@ tasks:
             ../e2e/codex-m3b/run-lifecycle.sh
         done
 
+  test:codex-provider-spike:
+    desc: Offline pinned-runtime custom Responses provider characterization (standalone only)
+    dir: agent
+    cmds:
+      - ./node_modules/.bin/tsc --noEmit -p ../e2e/codex-provider-spike/tsconfig.json
+      - env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null node --import tsx --test --test-concurrency=1 --test-timeout=120000 ../e2e/codex-provider-spike/*.test.ts
+      - env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null node --import tsx ../e2e/codex-provider-spike/runner.ts
+
   test:codex-m4:
     desc: PRD 1287 C5 - strict Codex/Claude M4 conformance gate (claude/U + codex/U + codex/P)
     # The M4 conformance subsystem (e2e/codex-m4): the machine-readable clause registry, the strict
@@ -3584,6 +3760,8 @@ tasks:
       # arch / a missing CODEX_M4_EVIDENCE fail LOUDLY (D7 point 3).
       - platforms: [darwin]
         cmd: node --import tsx ../e2e/codex-m4/run-macos-linux.ts
+      # Separate process: image build + startup + suite exceed the unit-test timeout.
+      - node --import tsx ../e2e/codex-m4/run-private-ca.ts
       - node --import tsx ../e2e/codex-m4/run-completeness.ts
       - rm -f "$CODEX_M4_EVIDENCE"                       # best-effort cleanup of THIS run's file (gitignored; left in place if a prior cmd failed, for debugging)
 

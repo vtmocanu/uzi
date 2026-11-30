@@ -57,7 +57,7 @@ func (fx *overflowFix) nextIssue() int64 {
 
 func (fx *overflowFix) issue() (store.Run, error) {
 	fx.t.Helper()
-	return fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(), "overflow", nil, nil, false, nil, nil, nil, nil)
+	return fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(), "overflow", nil, nil, false, nil, nil, nil, nil, nil, nil)
 }
 
 func TestHarnessOverflowIssueFreezeAndExplanationLiveDB(t *testing.T) {
@@ -212,7 +212,9 @@ func TestHarnessOverflowCodexDefaultAndHoldsLiveDB(t *testing.T) {
 				fx.cooldown(fx.codex, -30*time.Second)
 				fx.env.exec(`UPDATE codex_account_admission_throttle SET spread_width_ms=60000 WHERE provider_account_id=$1`, fx.codex.account)
 			case "limit":
-				fx.limitReached(fx.codex, 1000)
+				// Reset 1000s after now, not after poolEpoch (process start): an absolute
+				// reset inside the last minute before the run reads as a pre-reset reading.
+				fx.limitReached(fx.codex, time.Now().Unix()-poolEpoch+1000)
 			case "unknown":
 				fx.env.exec(`DELETE FROM codex_account_rate_limits WHERE provider_account_id=$1`, fx.codex.account)
 			case "pool empty":
@@ -393,7 +395,7 @@ func TestHarnessOverflowCodexPreferredDefaultLiveDB(t *testing.T) {
 				fx.reading(fx.codex, 10)
 				fx.cooldown(fx.codex, time.Hour)
 			case "limit":
-				fx.limitReached(fx.codex, 1000)
+				fx.limitReached(fx.codex, time.Now().Unix()-poolEpoch+1000)
 			case "reserve unknown":
 				fx.reserve(20)
 				fx.env.exec(`DELETE FROM codex_account_rate_limits WHERE provider_account_id=$1`, fx.codex.account)
@@ -441,7 +443,7 @@ func TestHarnessOverflowCreationOverrideInheritanceLiveDB(t *testing.T) {
 	for _, mode := range []string{CredentialOverrideModeInherit, CredentialOverrideModeAuto, CredentialOverrideModeDefault} {
 		t.Run(mode, func(t *testing.T) {
 			fx := newOverflowFix(t)
-			run, err := fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(), "override", nil, nil, false, nil, nil, nil, &RawCredentialOverride{Mode: mode})
+			run, err := fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(), "override", nil, nil, false, nil, nil, nil, &RawCredentialOverride{Mode: mode}, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -471,7 +473,7 @@ func TestHarnessOverflowInheritRefusalCompatibilityLiveDB(t *testing.T) {
 				setDefaultHarness(t, fx.env, fx.userID, "codex")
 			}
 			_, err := fx.svc.CreateRun(fx.env.ctx, fx.userID, fx.repoID, fx.nextIssue(),
-				"inherit", nil, nil, false, nil, nil, explicit, &RawCredentialOverride{Mode: CredentialOverrideModeInherit})
+				"inherit", nil, nil, false, nil, nil, explicit, &RawCredentialOverride{Mode: CredentialOverrideModeInherit}, nil, nil)
 			if !errors.Is(err, ErrCredentialOverrideHarnessUnsupported) {
 				t.Fatalf("legacy refusal changed: %v", err)
 			}

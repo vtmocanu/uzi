@@ -60,6 +60,18 @@ func (s *Service) Sweep(ctx context.Context) (SweepResult, error) {
 	var res SweepResult
 	var err error
 
+	if s.settleEvalTrial != nil {
+		if _, err := s.sweepEvalTrials(ctx, graceActive); err != nil {
+			slog.Warn("sweeper: eval trial settlement failed", "error", err)
+		}
+	}
+
+	if s.maintainEvals != nil {
+		if err := s.maintainEvals(ctx); err != nil {
+			slog.Warn("sweeper: eval maintenance failed", "error", err)
+		}
+	}
+
 	if !graceActive {
 		if res.WorkersOffline, err = s.q.MarkStaleWorkersOffline(ctx, staleCutoff); err != nil {
 			return res, fmt.Errorf("mark stale workers offline: %w", err)
@@ -280,6 +292,11 @@ func (s *Service) Sweep(ctx context.Context) (SweepResult, error) {
 			return res, fmt.Errorf("hold publication runs without custodian: %w", err)
 		}
 	}
+
+	// Issue #4628: the fresh resume transfers the sweep must refuse (expired or gate-off pending rows, and
+	// claimed rows with positive loss evidence). The loss evidence reads worker liveness, so the claimed
+	// arms stand down inside the boot grace like the stale-worker passes above.
+	res.FreshResumeRefused = s.sweepFreshResumes(ctx, now.Add(-s.p.WorkerHeartbeatStale), !graceActive)
 
 	// Settle plan cross-check children whose lead left its claim or generation.
 	// The query locks lead rows first and is idempotent across sweep ticks.

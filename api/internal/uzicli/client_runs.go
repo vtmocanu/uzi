@@ -211,13 +211,18 @@ func (c *HTTPClient) RunReview(ctx context.Context, id string) (*apitypes.Review
 }
 
 func (c *HTTPClient) RunInputs(ctx context.Context, id string) ([]apitypes.SteerInputDTO, error) {
-	var env struct {
-		Inputs []apitypes.SteerInputDTO `json:"inputs"`
-	}
+	inputs, _, err := c.RunInputsMeta(ctx, id)
+	return inputs, err
+}
+
+// RunInputsMeta decodes the typed envelope so the admin_debug_read marker (issue #4198) rides
+// along with the queue.
+func (c *HTTPClient) RunInputsMeta(ctx context.Context, id string) ([]apitypes.SteerInputDTO, bool, error) {
+	var env apitypes.RunInputsEnvelopeDTO
 	if err := c.get(ctx, "/api/runs/"+url.PathEscape(id)+"/inputs", &env); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return env.Inputs, nil
+	return env.Inputs, env.AdminDebugRead, nil
 }
 
 func (c *HTTPClient) RunLeadConfigHistory(ctx context.Context, id string) (apitypes.LeadConfigHistoryDTO, error) {
@@ -326,6 +331,29 @@ func (c *HTTPClient) SetRunMrRework(ctx context.Context, id string, enabled *boo
 		return apitypes.RunDTO{}, err
 	}
 	return env.Run, nil
+}
+
+// SetRunCIAutofixResult is the PUT /api/runs/{id}/ci-autofix reply: the updated run plus
+// which run governs automatic CI fixes on its branch (nil when none) and the caller's own
+// in-flight ci_fix run ids on that branch (always a list, possibly empty). The ids are
+// server-supplied strings; print them through the sanitizing Printer.
+type SetRunCIAutofixResult struct {
+	Run               apitypes.RunDTO `json:"run"`
+	GoverningRunID    *string         `json:"ci_autofix_governing_run_id"`
+	InflightFixRunIDs []string        `json:"ci_autofix_inflight_fix_run_ids"`
+}
+
+// SetRunCIAutofix sets the per-run CI-autofix override. enabled is tri-state with NO
+// omitempty, like SetRunMrRework: nil marshals as `"enabled":null` (clear to inherit).
+func (c *HTTPClient) SetRunCIAutofix(ctx context.Context, id string, enabled *bool) (SetRunCIAutofixResult, error) {
+	body := struct {
+		Enabled *bool `json:"enabled"`
+	}{Enabled: enabled}
+	var res SetRunCIAutofixResult
+	if err := c.put(ctx, "/api/runs/"+url.PathEscape(id)+"/ci-autofix", body, &res); err != nil {
+		return SetRunCIAutofixResult{}, err
+	}
+	return res, nil
 }
 
 // RunRework triggers one on-demand MR-rework cycle (PRD #1202 M1). guidance rides the
@@ -485,7 +513,7 @@ func (r *CreatedRunResult) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (c *HTTPClient) CreateRun(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness string) (CreatedRunResult, error) {
+func (c *HTTPClient) CreateRun(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string) (CreatedRunResult, error) {
 	var env struct {
 		Run    apitypes.RunDTO `json:"run"`
 		Notice string          `json:"notice"`
@@ -538,7 +566,10 @@ func (c *HTTPClient) CreateRun(ctx context.Context, repoID string, issueIID int6
 		RequireBase        bool                         `json:"require_base,omitempty"`
 		CredentialOverride *createRunCredentialOverride `json:"credential_override,omitempty"`
 		Harness            string                       `json:"harness,omitempty"`
-	}{IssueIID: issueIID, WaitOnLimit: waitOnLimit, MrReworkEnabled: mrReworkEnabled, Force: force, Harness: harness}
+		// PRD #3250: the start-time model and effort; "" (flag omitted) sends no key.
+		Model  string `json:"model,omitempty"`
+		Effort string `json:"effort,omitempty"`
+	}{IssueIID: issueIID, WaitOnLimit: waitOnLimit, MrReworkEnabled: mrReworkEnabled, Force: force, Harness: harness, Model: model, Effort: effort}
 	if seed != nil {
 		reqBody.PlanMD = &seed.PlanMD
 		reqBody.Selection = seed.Selection

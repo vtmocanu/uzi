@@ -87,6 +87,20 @@ const (
 	// provisioner fires for a run only when BOTH are true. Admin-writable with a
 	// compiled-in default; no seeded row (an absent row synthesizes to the default).
 	KeyEphemeralWorkersEnabled = "ephemeral_workers_enabled"
+	// Worker hibernation (PRD #4205): a bool ("true"/"false"). Off by default, so the
+	// feature is a strict no-op on a fresh instance and on upgrade.
+	KeyWorkerHibernationEnabled = "worker_hibernation_enabled"
+	// Automatic hibernation of idle workers (issue #4207): a bool, off by default. It only
+	// acts while worker_hibernation_enabled is also on.
+	KeyWorkerHibernationAuto = "worker_hibernation_auto"
+	// How long a worker must have no run activity before the automatic pass hibernates it: a
+	// Go duration in [1h, 2160h], default 14 days.
+	KeyWorkerHibernationIdleAfter = "worker_hibernation_idle_after"
+	// Warm-reserve surplus hibernation (issue #4395): a bool, off by default. It only acts
+	// while worker_hibernation_enabled and worker_hibernation_auto are also on.
+	KeyWorkerHibernationSurplus = "worker_hibernation_surplus"
+	// Idle threshold for a surplus pool member: a Go duration in [15m, 336h], default 2h.
+	KeyWorkerHibernationSurplusIdleAfter = "worker_hibernation_surplus_idle_after"
 	// Run-health detector keys (PRD #47). health_enabled is a bool ("true"/"false");
 	// the seconds thresholds are integer seconds validated as {0} ∪ [60, 86400] — 0
 	// disables that one signal, and the upper bound stops a fat-fingered value silently
@@ -137,6 +151,21 @@ const (
 	// where 0 disables self-service entirely (the API then 403s a provision).
 	// Runtime-tunable from the Admin Settings page; no env var.
 	KeyHostedWorkerQuota = "hosted_worker_quota"
+	// KeyEphemeralMaxPerUser (PRD #4212) is the per-user cap on CONCURRENT ephemeral hosted
+	// workers, separate from KeyHostedWorkerQuota. A base-10 integer in [0, maxHostedWorkerQuota],
+	// where 0 stops ephemeral provisioning for everyone. Overlaid by UZI_EPHEMERAL_MAX_PER_USER.
+	KeyEphemeralMaxPerUser = "ephemeral_max_per_user"
+	// KeyEphemeralDefaultSize (PRD #4212) is the workersize preset every ephemeral worker is
+	// provisioned at. Overlaid by UZI_EPHEMERAL_DEFAULT_SIZE.
+	KeyEphemeralDefaultSize = "ephemeral_default_size"
+	// KeyHostedDefaultSize (PRD #4212) is the workersize preset the persistent provision
+	// form preselects (served via HostedConfig.default_size); the provision API still
+	// requires an explicit size (ADR-2240). Runtime-tunable; no env var.
+	KeyHostedDefaultSize = "hosted_default_size"
+	// KeyEphemeralLease (PRD #4212) is how long an idle ephemeral worker lingers after its
+	// run completes: a Go duration in [0, EphemeralLeaseMax], 0 meaning no lease. Overlaid by
+	// UZI_EPHEMERAL_LEASE.
+	KeyEphemeralLease = "ephemeral_lease"
 	// KeyJobMaxActivePerUser (PRD #1908) caps how many NON-TERMINAL job runs one user may have
 	// at once; a create past it is refused (429 over_cap). An integer in [1, maxJobMaxActivePerUser],
 	// validated by validateJobMaxActivePerUser. Runtime-tunable from the Admin Settings API; no env var.
@@ -258,6 +287,10 @@ const (
 	KeyReleaseRCBody        = "release_rc_body"
 	KeyReleaseRCNotesURL    = "release_rc_notes_url"
 	KeyReleaseRCPublishedAt = "release_rc_published_at"
+	// Engine-managed (absent from Defaults): the uzi tag each Homebrew tap formula
+	// installs; "" when unknown (issue #4314).
+	KeyReleaseFormulaStableTag = "release_formula_uzi_cli_tag"
+	KeyReleaseFormulaRCTag     = "release_formula_uzi_cli_rc_tag"
 	// KeyReleaseBannerSnoozeTag records the release tag an admin snoozed the escalation
 	// banner for (PRD #836 M6). Engine/admin-written via the snooze endpoint's
 	// UpsertAppSetting — kept OUT of Defaults (like the remote-fact keys) and never
@@ -353,6 +386,14 @@ const (
 	// fresh instance and on upgrade. Both this instance kill-switch and the per-user
 	// opt-in (users.ephemeral_workers_enabled) must be true before anything provisions.
 	DefaultEphemeralWorkersEnabled = "false"
+	// PRD #4205: hibernation is opt-in.
+	DefaultWorkerHibernationEnabled = "false"
+	// Issue #4207: automatic hibernation is opt-in, after 14 days idle.
+	DefaultWorkerHibernationAuto      = "false"
+	DefaultWorkerHibernationIdleAfter = "336h"
+	// Issue #4395: surplus hibernation is opt-in, after 2h idle.
+	DefaultWorkerHibernationSurplus          = "false"
+	DefaultWorkerHibernationSurplusIdleAfter = "2h"
 	// PRD #69. Judge enforcement is OFF by default: the per-user opt-in gate stands
 	// until an admin flips this on, so the feature is a strict no-op on upgrade.
 	DefaultJudgeEnforceAll = "false"
@@ -399,6 +440,12 @@ const (
 	// which is why a permissive-ish default is safe here and the flag, not this
 	// number, is the real "is this feature on" switch.
 	DefaultHostedWorkerQuota = "2"
+	// PRD #4212: the ephemeral/hosted worker knobs default to what the env-only config
+	// shipped before they became settings, so an upgrade changes no behaviour.
+	DefaultEphemeralMaxPerUser  = "2"
+	DefaultEphemeralDefaultSize = "m"
+	DefaultHostedDefaultSize    = "l"
+	DefaultEphemeralLease       = "2h"
 	// PRD #1908: ten concurrent non-terminal job runs per user by default.
 	DefaultJobMaxActivePerUser = "10"
 	// #3150: the per-owner custody admission limit, formerly a compile-time constant in
@@ -521,7 +568,12 @@ var Defaults = map[string]string{
 	KeyGithubProjectSyncEnabled: DefaultGithubProjectSyncEnabled,
 	// PRD #529 M2 ephemeral worker auto-provisioning kill-switch. Same no-seeded-row
 	// pattern as the judge keys: an absent row synthesizes to the default (off).
-	KeyEphemeralWorkersEnabled: DefaultEphemeralWorkersEnabled,
+	KeyEphemeralWorkersEnabled:           DefaultEphemeralWorkersEnabled,
+	KeyWorkerHibernationEnabled:          DefaultWorkerHibernationEnabled,
+	KeyWorkerHibernationAuto:             DefaultWorkerHibernationAuto,
+	KeyWorkerHibernationIdleAfter:        DefaultWorkerHibernationIdleAfter,
+	KeyWorkerHibernationSurplus:          DefaultWorkerHibernationSurplus,
+	KeyWorkerHibernationSurplusIdleAfter: DefaultWorkerHibernationSurplusIdleAfter,
 	// PRD #362 Decision 8 run-summary model. Same no-seeded-row pattern as the judge
 	// keys: an absent row synthesizes to DefaultSummaryModel ("haiku"), so All/AdminView
 	// surface it to the settings page on every instance and no migration seeds it.
@@ -553,6 +605,11 @@ var Defaults = map[string]string{
 	// an inert knob is cheaper than a settings surface that changes shape with the
 	// deployment.
 	KeyHostedWorkerQuota: DefaultHostedWorkerQuota,
+	// PRD #4212 ephemeral/hosted worker knobs. Same no-seeded-row pattern as the quota.
+	KeyEphemeralMaxPerUser:  DefaultEphemeralMaxPerUser,
+	KeyEphemeralDefaultSize: DefaultEphemeralDefaultSize,
+	KeyHostedDefaultSize:    DefaultHostedDefaultSize,
+	KeyEphemeralLease:       DefaultEphemeralLease,
 	// PRD #1908 per-user active job cap. Same no-seeded-row pattern as the quota above.
 	KeyJobMaxActivePerUser: DefaultJobMaxActivePerUser,
 	// #3150 per-owner custody admission limit. Same no-seeded-row pattern: unset reads as 8.

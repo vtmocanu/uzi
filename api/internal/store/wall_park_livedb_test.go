@@ -57,6 +57,7 @@ func newWPFixture(t *testing.T) *wpFixture {
 	fx := &wpFixture{t: t, ctx: ctx, pool: pool, q: store.New(pool), userID: uuid.New(), connID: uuid.New(), repoID: uuid.New()}
 	mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
 		fx.userID, fmt.Sprintf("wallpark-%s@e2e", fx.userID))
+	t.Cleanup(func() { dropFixtureUser(ctx, pool, fx.userID) })
 	mustExec(ctx, t, pool,
 		`INSERT INTO forge_connections (id, user_id, forge_type, base_url, bot_username, bot_forge_user_id, token_ciphertext)
 		 VALUES ($1, $2, 'gitlab', 'https://forge.e2e', 'bot', 1, $3)`, fx.connID, fx.userID, []byte{0x1})
@@ -933,7 +934,7 @@ func TestCountOnlineWorkersClaimableForRunLiveDB(t *testing.T) {
 		// codex_secret_id FK row is needed.
 		id := fx.run(wpRun{status: "queued", harness: "codex", requiredCaps: []string{"jvm"}})
 		fx.worker("hasCaps", wpWorker{caps: []string{"jvm"}, protocolCaps: []string{}})
-		fx.worker("hasCodex", wpWorker{caps: []string{}, protocolCaps: []string{"codex_harness_v1", "codex_runtime_v2"}})
+		fx.worker("hasCodex", wpWorker{caps: []string{}, protocolCaps: []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3"}})
 		if n := claimable(id, true); n != 0 {
 			t.Fatalf("split-fleet claimable = %d, want 0 (no single worker satisfies capability AND codex protocol)", n)
 		}

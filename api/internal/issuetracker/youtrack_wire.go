@@ -10,13 +10,17 @@ import (
 
 // fields parameters. YouTrack returns only what is asked for.
 const (
-	issueFields     = "id,idReadable,numberInProject,summary,description,created,updated,resolved,reporter(id,login),tags(id,name,owner(id)),project(id,shortName)"
-	tagFields       = "id,name"
-	ownedTagFields  = "id,name,owner(id)"
-	sharingFields   = "permittedGroups(id,name,allUsersGroup,usersCount),permittedUsers(id,login)"
-	sharedTagFields = "id,name,owner(id,login),readSharingSettings(" + sharingFields + "),tagSharingSettings(" + sharingFields + ")"
-	commentFields   = "id,text,created,deleted,author(id,login)"
-	activityFields  = "id,timestamp,author(id,login),added(id,name,owner(id)),removed(id,name,owner(id))"
+	issueFields = "id,idReadable,numberInProject,summary,description,created,updated,resolved,reporter(id,login),tags(id,name,owner(id)),project(id,shortName)"
+	// listingIssueFields adds the custom fields the listing reads the State from;
+	// the single-issue reads do not ask for them, except the State-write resolve,
+	// which asks for customFields(name,$type) only.
+	listingIssueFields = issueFields + ",customFields(name,$type,value(name))"
+	tagFields          = "id,name"
+	ownedTagFields     = "id,name,owner(id)"
+	sharingFields      = "permittedGroups(id,name,allUsersGroup,usersCount),permittedUsers(id,login)"
+	sharedTagFields    = "id,name,owner(id,login),readSharingSettings(" + sharingFields + "),tagSharingSettings(" + sharingFields + ")"
+	commentFields      = "id,text,created,deleted,author(id,login)"
+	activityFields     = "id,timestamp,author(id,login),added(id,name,owner(id)),removed(id,name,owner(id))"
 )
 
 // idReadableRE matches an id-readable such as "UZI-15"; it ends up in WebURL.
@@ -80,9 +84,27 @@ type ytIssue struct {
 	Reporter        *ytUser    `json:"reporter"`
 	Tags            ytTags     `json:"tags"`
 	Project         *ytProject `json:"project"`
+	// CustomFields is the issue's custom fields, capped at maxCustomFields
+	// while decoding (ytCustomFields).
+	CustomFields ytCustomFields `json:"customFields"`
 }
 
 func (w ytIssue) nestedCount() int { return len(w.Tags) }
+
+// stateName returns the name (a state-machine field is read like a state one;
+// writes use StateIssueCustomField only) of the issue's State field value, or "" when the
+// issue has none or the name is one stateNameProblem refuses.
+func (y *youTrack) stateName(w ytIssue) string {
+	for _, f := range w.CustomFields {
+		if f.Name == y.stateField && (f.Type == plainStateType || f.Type == stateMachineType) {
+			if stateNameProblem(f.Value.Name) {
+				return ""
+			}
+			return f.Value.Name
+		}
+	}
+	return ""
+}
 
 func (a ytActivity) nestedCount() int { return len(a.Added) + len(a.Removed) }
 
@@ -102,6 +124,28 @@ type ytActivity struct {
 	Removed   ytTags  `json:"removed"`
 }
 
+// ytTextActivity is an activity of the issue's text (creation, summary or
+// description) as D11 reads it: who made the change, nothing of what changed.
+// An activity without an author (null) leaves Author nil.
+type ytTextActivity struct {
+	ID        string  `json:"id"`
+	Timestamp int64   `json:"timestamp"`
+	Author    *ytUser `json:"author"`
+	Category  *struct {
+		ID string `json:"id"`
+	} `json:"category"`
+}
+
+// ytCommentActivity is a change to a comment's text: who made it and the id of
+// the comment it changed.
+type ytCommentActivity struct {
+	ID     string  `json:"id"`
+	Author *ytUser `json:"author"`
+	Target *struct {
+		ID string `json:"id"`
+	} `json:"target"`
+}
+
 // checkIssue refuses an issue whose entity id, id-readable or tag ids are not
 // well formed: those ids end up in request paths and in WebURL. The tag count is
 // capped while decoding (ytTags).
@@ -119,7 +163,8 @@ func (y *youTrack) checkIssue(w ytIssue) error {
 
 // toIssue maps a wire issue to the neutral type. The issue must carry a valid
 // entity id and id-readable. Its labels follow readLabel, so a tag is reported
-// only when a write could address it.
+// only when a write could address it, and a name labelNameProblem refuses (any
+// user can name a tag, and a caller passes the name on) is left out as well.
 func (y *youTrack) toIssue(ctx context.Context, w ytIssue) (forge.Issue, error) {
 	if err := y.checkIssue(w); err != nil {
 		return forge.Issue{}, err
@@ -145,7 +190,7 @@ func (y *youTrack) toIssue(ctx context.Context, w ytIssue) (forge.Issue, error) 
 		if err != nil {
 			return forge.Issue{}, err
 		}
-		if ok {
+		if ok && !labelNameProblem(name) {
 			issue.Labels = append(issue.Labels, name)
 		}
 	}

@@ -116,6 +116,7 @@ export const mockRuns: Run[] = [
     // PRD #3244 rule 2: a schedule-pinned model on a queued run reads "lead: fable · effort
     // resolves at claim".
     model: "fable",
+    model_source: "schedule_pin",
     lead_config: LEAD_CONFIG_NO_ROWS,
     override_subagent_model: false,
     forge_type: "gitlab",
@@ -529,6 +530,94 @@ export const mockRuns: Run[] = [
     started_at: minsAgo(4),
     finished_at: null,
     created_at: minsAgo(5),
+    updated_at: minsAgo(1),
+  },
+  {
+    harness_decision: null,
+    // PRD #4123 example 1: a RUNNING run on a pooled token ("nearly-spent", worker on auto)
+    // whose weekly reading (88%, matching mockMyTokenRateLimits) is inside the default 15-point
+    // warning margin. The owner's other token "ultra-key" has headroom but is not pooled, so the
+    // server's block is warning tier with "pool it" and "switch this run" fixes. It shows the
+    // early banner on the run page and a `limit` item on the Overview decision card; margin 0
+    // (Settings → Run defaults) hides both.
+    id: "run-weekly-near",
+    repo_id: "repo-uzi",
+    issue_iid: 63,
+    issue_title: "Batch the forge label sync",
+    issue_description: "Sync board labels in one forge call per repo instead of one per issue.",
+    harness: "claude",
+    kind: "issue",
+    title: null,
+    resume_of_run_id: null,
+    pipeline_ref: null,
+    pipeline_web_url: null,
+    fix_verdict: null,
+    status: "running",
+    requeue_count: 0,
+    iteration_count: 3,
+    auto_approve: false,
+    plan_cross_check_required: false,
+    worker_id: "w-laptop",
+    branch: "agent/issue-63",
+    model: null,
+    override_subagent_model: false,
+    forge_type: "gitlab",
+    mr_web_url: null,
+    issue_web_url: null,
+    mr_iid: null,
+    mr_state: null,
+    failure_reason: null,
+    stop_kind: null,
+    stop_reason: null,
+    health: "ok",
+    health_reason: null,
+    health_since: null,
+    plan_md: null,
+    repo_agents: null,
+    agent_source: null,
+    agent_exclusions: null,
+    own_agents: null,
+    anthropic_secret_id: "sec-low",
+    anthropic_secret_label: "nearly-spent",
+    anthropic_select_reason: "auto",
+    anthropic_headroom_pct: 12,
+    wait_on_limit: true,
+    limit_resets_at: null,
+    retry_not_before: null,
+    limit_wait_count: 0,
+    rate_limit_type: null,
+    weekly_limit: {
+      credential_label: "nearly-spent",
+      credential_key: "anthropic:sec-low",
+      harness: "claude",
+      pct: 88,
+      effective_limit: 100,
+      resets_at: minsAhead(24 * 60),
+      tier: "warning",
+      reason: "headroom_outside_pool",
+      alternative_label: "ultra-key",
+      fix: [
+        { kind: "pool_on", target_id: "sec-seven-only", target_label: "ultra-key", command: "uzi token pool --on --kind anthropic -- ultra-key" },
+        { kind: "set_token", target_id: "sec-seven-only", target_label: "ultra-key", command: "uzi run set-token run-weekly-near -- ultra-key" },
+      ],
+      future_runs: [],
+      wait: "waits",
+    },
+    recovery_wait_cause: null,
+    codex_account_action: null,
+    codex_secret_id: null,
+    codex_secret_label: null,
+    codex_select_reason: null,
+    recovery_retry_not_before: null,
+    forge_park_count: 0,
+    provider_park_count: 0,
+    provider_park_streak_started_at: null,
+    can_stop_at_provider_hold: false,
+    forge_park_max: 0,
+    claimed_at: minsAgo(40),
+    started_at: minsAgo(40),
+    finished_at: null,
+    created_at: minsAgo(42),
     updated_at: minsAgo(1),
   },
   {
@@ -1033,6 +1122,11 @@ export const mockRuns: Run[] = [
   {
     harness_decision: null,
     id: "run-done",
+    // PRD #4416 M2: the variables its claim delivered (names, scope and the secret flag; never a value).
+    injected_env: [
+      { name: "DATABASE_URL", scope: "repo", secret: true },
+      { name: "LOG_LEVEL", scope: "user", secret: false },
+    ],
     repo_id: "repo-uzi",
     issue_iid: 18,
     issue_title: "Run view: fold tool results under their calls",
@@ -1087,6 +1181,7 @@ export const mockRuns: Run[] = [
     // null = inherited the owner's Worker default). PRD #3244 rule 3: claimed with no
     // recorded rows, so the chip reads "lead: not recorded" beside the schedule pin.
     model: "fable",
+    model_source: "schedule_pin",
     lead_config: LEAD_CONFIG_NO_ROWS,
     override_subagent_model: true,
     forge_type: "gitlab",
@@ -1994,6 +2089,26 @@ export const mockRuns: Run[] = [
     retry_not_before: minsAgo(3),
     limit_wait_count: 1,
     rate_limit_type: "seven_day",
+    // PRD #4123: a seven_day park gets the server's weekly-limit block. Warning tier: the
+    // owner's other token has headroom but is outside the auto-select pool, so the fix is
+    // pooling it; switching this run directly is offered too.
+    weekly_limit: {
+      credential_label: "console-key",
+      credential_key: "anthropic:sec-console",
+      harness: "claude",
+      pct: 100,
+      effective_limit: 100,
+      resets_at: minsAhead(6 * 24 * 60),
+      tier: "warning",
+      reason: "headroom_outside_pool",
+      alternative_label: "ultra-key",
+      fix: [
+        { kind: "pool_on", target_id: "sec-seven-only", target_label: "ultra-key", command: "uzi token pool --on --kind anthropic -- ultra-key" },
+        { kind: "set_token", target_id: "sec-seven-only", target_label: "ultra-key", command: "uzi run set-token run-limit-wait-due -- ultra-key" },
+      ],
+      future_runs: [],
+      wait: "waits",
+    },
     recovery_wait_cause: null,
     codex_account_action: null,
     codex_secret_id: null,
@@ -2221,6 +2336,17 @@ mockRuns.push({
   mr_web_url: "https://gitlab.example.com/myorg/uzi/-/merge_requests/44", mr_iid: 44,
 });
 
+// Provider-source judge skips (#4322), each paired with a mockJudgeSkips row of the same id.
+for (const [suffix, iid] of [["claude", 3722], ["codex", 3723], ["unusable", 3724], ["unmapped", 3725]] as const) {
+  mockRuns.push({
+    ...mockRuns.find((r) => r.id === "run-judge-skipped")!,
+    id: `run-judge-skipped-provider-${suffix}`, issue_iid: iid,
+    issue_title: `Judge skipped on a model provider (${suffix})`,
+    branch: `agent/issue-${iid}`,
+    mr_web_url: `https://gitlab.example.com/myorg/uzi/-/merge_requests/${iid}`, mr_iid: iid,
+  });
+}
+
 // PRD #3708: gated plan cross-check runs (checked before your review), from the parked gate.
 mockRuns.push(...gatedCrossCheckRuns(mockRuns.find((r) => r.id === "run-awaiting")!));
 
@@ -2258,6 +2384,15 @@ mockRuns.push({
   health: "ok", health_since: null,
   health_reason: "this run has reached its own custody hold limit; retained holds still protect its work; resolve or discard this run's own retained holds to let it start",
 });
+// Issue #4257: a running run whose checkpoint publication is withheld by a secret-scan
+// restriction: open /runs/run-publication-withheld. The reason literal is
+// apitypes.ReasonCheckpointPublicationWithheld (api/internal/apitypes/checkpoint_publication.go);
+// the hint is not on the wire and RunView renders it from lib/runBadge.ts.
+mockRuns.push({
+  ...mockRuns.find((r) => r.id === "run-live")!, id: "run-publication-withheld",
+  health: "publication_withheld", health_since: minsAgo(12),
+  health_reason: "checkpoint publication is withheld by a secret-scan restriction; new work stays on the worker until it is resolved",
+});
 // Issue #3767: a Claude run held on its Anthropic API key's spend limit. Owner-held (explicit
 // null retry stamp); open /runs/run-spend-limit-hold.
 mockRuns.push({
@@ -2278,9 +2413,28 @@ mockRuns.push(
     can_stop_at_provider_hold: true },
   // Issue #3194: a --require-base run held because its adopted work is not attested to the base.
   { ...pausedBase, id: "run-base-attestation-hold", hold_reason: "base_attestation_missing" },
+  // Issue #3252: the runtime did not switch between the planning and implementation model or effort.
+  { ...pausedBase, id: "run-phase-switch-hold", hold_reason: "phase_switch_unavailable" },
   { ...pausedBase, id: "run-provider-recovery", status: "recovery_wait", hold_reason: null,
     recovery_wait_cause: "provider_outage", provider_park_count: 3,
     provider_park_streak_started_at: minsAgo(90), recovery_retry_not_before: minsAhead(5) },
+);
+// PRD #3250 run-start choice shapes (lead-config display cases DC-P1 to DC-P3, DC-P6, DC-P8), built on
+// the paused run (they share its issue); open /runs/<id> for the chip and its tooltip.
+const startChoiceBase: Run = { ...pausedBase, status: "queued", hold_reason: null, lead_config: LEAD_CONFIG_NO_ROWS };
+mockRuns.push(
+  { ...startChoiceBase, id: "run-start-choice-both", model: "opus", model_source: "run_override",
+    effort: "xhigh", effort_source: "run_override" },
+  { ...startChoiceBase, id: "run-start-choice-effort", model: null, model_source: null,
+    effort: "xhigh", effort_source: "run_override" },
+  { ...startChoiceBase, id: "run-start-choice-model", model: "opus", model_source: "run_override",
+    effort: null, effort_source: null },
+  // DC-P6: the choice cannot run on this harness; held before any lead report.
+  { ...startChoiceBase, id: "run-start-choice-hold", status: "paused", hold_reason: "run_override_unavailable",
+    model: "opus", model_source: "run_override", effort: "xhigh", effort_source: "run_override" },
+  // DC-P8: a legacy row, a model with a NULL source, reads as a schedule pin.
+  { ...startChoiceBase, id: "run-start-choice-legacy", model: "opus", model_source: null,
+    effort: null, effort_source: null },
 );
 // Forge recovery: NULL is an owner hold; omitted timing is older-API uncertainty.
 for (const [id, status, retry] of [

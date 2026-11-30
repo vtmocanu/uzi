@@ -25,6 +25,8 @@ import (
 // structured templates (PRD #3 provides several subagents that map to
 // programmatic SDK AgentDefinitions), not a single `template`.
 type ClaimPayload struct {
+	EvalGrade *ClaimEvalGrade `json:"eval_grade,omitempty"`
+	EvalTrial *ClaimEvalTrial `json:"eval_trial,omitempty"`
 	// PublicationResume (issue #1324) is the active write-ahead publication intent, sent only to
 	// a publication_resume_v1 worker while an enrollment is active. Claim assembly is otherwise
 	// unchanged, including credentials.
@@ -40,7 +42,10 @@ type ClaimPayload struct {
 	SemanticPlanning          *apitypes.SemanticEnrollment `json:"semantic_planning,omitempty"`
 	// MemoryParkReference (issue #3639) names the settled memory-pressure park an owner Resume lifted
 	// for exactly this worker incarnation; nil (omitted) for every other claim.
-	MemoryParkReference     *MemoryParkReference `json:"memory_park_reference,omitempty"`
+	MemoryParkReference *MemoryParkReference `json:"memory_park_reference,omitempty"`
+	// FreshResume (issue #4628) names the transfer a fresh claim carries: the evidence the destination
+	// seeds from. Present only on the claim that took a pending fresh resume; omitted for every other.
+	FreshResume             *FreshResumePayload  `json:"fresh_resume,omitempty"`
 	MemoryEpisode           int64                `json:"memory_episode"`
 	MemoryInterventionCount int32                `json:"memory_intervention_count"`
 	MemoryPolicy            *MemoryPolicy        `json:"memory_policy"`
@@ -55,7 +60,15 @@ type ClaimPayload struct {
 	// IssueIID is the worked issue for an issue run, null for a ci_fix run (which
 	// has no issue). IssueTitle/IssueDescription always carry a human summary (for
 	// ci_fix, a synthesized one) so the run stays displayable and self-contained.
-	IssueIID         *int64 `json:"issue_iid"`
+	IssueIID *int64 `json:"issue_iid"`
+	// IssueKey is the issue tracker's key (PRD #4173, ABC-12) of an issue run on a repo
+	// linked to an external issue tracker: the repo link's project short name and
+	// IssueIID. Omitted (not null, not "") for every other claim, which is how the
+	// worker knows a claim is non-closing by the repo link; the field is not sensitive,
+	// so an isolated claim keeps it. A worker that does not advertise issue_key_v1 cannot
+	// claim a run on a linked repo (ClaimRun's standalone clause), so no claim reaches a
+	// worker that would ignore this field and write Closes #<iid>.
+	IssueKey         string `json:"issue_key,omitempty"`
 	IssueTitle       string `json:"issue_title"`
 	IssueDescription string `json:"issue_description"`
 	// IssueComments is the structured, bot/system-filtered, bounded snapshot of the
@@ -339,6 +352,18 @@ type ClaimPayload struct {
 	// JudgeModel is the model alias a JUDGE run runs on (PRD #46 Decision 7), resolved
 	// from the judge_model setting at claim assembly. Present only for kind=judge.
 	JudgeModel *string `json:"judge_model,omitempty"`
+	// TaskReviewModel is the owner's resolved task-review model (PRD #1570) for a REVIEW run
+	// (kind=task with review_target_run_id set) on this harness. Present only on a review claim to a
+	// worker advertising capability.TaskReviewSettingsV1, and omitted unless an owner-configured,
+	// re-validated model applies (either harness): absent, the worker runs its built-in. It is a separate field from
+	// config.default_model on purpose: that is the worker lane, which a review never uses.
+	TaskReviewModel *string `json:"task_review_model,omitempty"`
+	// TaskReviewEffort is the RESOLVED review effort level (PRD #1570 M2): the owner's review effort,
+	// else their stored worker effort for this harness, through agenttmpl.ResolveHarnessEffort. It is
+	// omitted for Runtime default (an explicit `runtime` review effort, or an inherited runtime worker
+	// effort), and set only on a review claim to a worker advertising capability.TaskReviewSettingsV1.
+	// A run_override effort never changes it, and config.default_effort stays what it was.
+	TaskReviewEffort *string `json:"task_review_effort,omitempty"`
 	// SummaryModel is the summary model for this claim's harness (PRD #362 Decision 8,
 	// PRD #3248 D3): the inline run-summary generator's model, resolved user-value-wins
 	// over the instance value and the built-in from the harness's own lane
@@ -469,6 +494,20 @@ type ClaimPayload struct {
 	// never a Codex block (isolateClaim). omitempty keeps every other claim byte-identical
 	// to today's wire. Never logged: Credential is a live bearer secret.
 	IsolatedFetch *ClaimIsolatedFetch `json:"isolated_fetch,omitempty"`
+
+	// runEnv is the (var_id, rev) snapshot of the run environment lists assembleClaim delivered
+	// (PRD #4416 M2). Unexported on purpose: encoding/json never serializes it, so it reaches
+	// neither the wire nor any outbox. finishRunClaimTx recomputes both lists under the owner's
+	// users-row lock and compares them with this snapshot.
+	runEnv *runEnvSnapshot
+
+	// evalSettings is checked again under the eval lock before handing off a claim.
+	evalSettings *EvalTrialSettings
+	// redactEpoch is the vault epoch a cross-check child's RunEnvRedact versions were opened at
+	// (valid only when redactEpochSet). Unexported like runEnv; the finish compares it with the
+	// epoch read under the users-row lock and requeues on a mismatch.
+	redactEpoch    int64
+	redactEpochSet bool
 }
 
 // ClaimIsolatedFetch is the per-run fetch grant: Credential is the plaintext uzf_ token
@@ -527,14 +566,22 @@ type ClaimRepo struct {
 	ClaudemdEnabled bool `json:"claudemd_enabled"`
 }
 
+// ClaimEvalTrial pins the private checkout and the wall clock for a trial.
+type ClaimEvalTrial struct {
+	BaseSHA        string    `json:"base_sha"`
+	WallDeadlineAt time.Time `json:"wall_deadline_at"`
+}
+
 // ClaimSecrets are the decrypted secrets for this run only. The worker holds the
 // PAT (the agent subprocess never sees it) and uses the Anthropic token as the
 // SDK's OAuth credential. Never logged; never persisted on the worker beyond the
 // run. ForgeUsername is the bot login (not sensitive; travels with the PAT for
 // git identity / MR authorship).
 type ClaimSecrets struct {
-	ForgeUsername       string `json:"forge_username"`
-	ForgePAT            string `json:"forge_pat"`
+	ForgeUsername string `json:"forge_username"`
+	ForgePAT      string `json:"forge_pat"`
+	// ForgeFetchPAT is held by the worker for eval checkout and fetches only.
+	ForgeFetchPAT       string `json:"forge_fetch_pat,omitempty"`
 	AnthropicOAuthToken string `json:"anthropic_oauth_token"`
 	// Codex is the Codex credential this claim spends, present ONLY for a Codex-bound
 	// run whose frozen binding can be opened (PRD #1147 M2, activated by PRD #1429). omitempty is
@@ -542,6 +589,52 @@ type ClaimSecrets struct {
 	// BYTE-IDENTICAL to today's wire (no `codex` key), and an old worker that never
 	// learns the key keeps working. Never logged — it carries a usable access token.
 	Codex *ClaimCodexSecrets `json:"codex,omitempty"`
+	// Provider is the model-provider binding of a PROVIDER-BOUND run (PRD #4320 module 5), present
+	// ONLY then and exclusive with AnthropicOAuthToken (which is "" on such a claim) and Codex:
+	// assertClaimSecretsExclusive refuses a payload carrying both. omitempty is load-bearing: every
+	// vendor claim leaves it nil so its emitted JSON is BYTE-IDENTICAL to today's wire (no `provider`
+	// key, not null, not empty; snapshot-tested). Only a worker advertising claude_provider_v1 is
+	// offered such a claim. Never logged: it carries the usable gateway key.
+	Provider *ClaimProviderBinding `json:"provider,omitempty"`
+	// RunEnv are the run-scoped environment variables (PRD #4416 M2) the worker injects into the
+	// commands the agent runs. omitempty is load-bearing: a claim with no variables emits NO
+	// `run_env` key, so its JSON is byte-identical to today's wire. Only a worker advertising
+	// run_env_v1 is sent it; a user-scope entry (scope "user") needs run_env_v2. Secret values are plaintext here: never logged, never persisted.
+	RunEnv []ClaimRunEnvVar `json:"run_env,omitempty"`
+	// RunEnvRedact are the secret versions this run holds a receipt for that are not in RunEnv
+	// (older versions of a rotated secret, disabled secrets, secrets pending deletion): the worker
+	// registers their values with its redactor. A (var_id, rev) is never in both lists. Same
+	// omitempty and never-logged, never-persisted rules as RunEnv.
+	RunEnvRedact []ClaimRunEnvRedact `json:"run_env_redact,omitempty"`
+}
+
+// ClaimRunEnvVar is one resolved run environment variable on a claim. Value is plaintext and is
+// never logged or persisted by the worker beyond the run.
+type ClaimRunEnvVar struct {
+	VarID       string `json:"var_id"`
+	Scope       string `json:"scope"`
+	Rev         int32  `json:"rev"`
+	Name        string `json:"name"`
+	Value       string `json:"value"`
+	Secret      bool   `json:"secret"`
+	Description string `json:"description"`
+}
+
+// ClaimRunEnvRedact is one secret value version for redaction only. Entries are always secrets,
+// so there is no secret flag and no description. Never logged, never persisted.
+type ClaimRunEnvRedact struct {
+	VarID string `json:"var_id"`
+	Scope string `json:"scope"`
+	Rev   int32  `json:"rev"`
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// RunEnvRedactResponse is the body of the run-env redact maintenance endpoint. When Protected is
+// false there are no Versions. Versions carry plaintext secrets: never logged, never persisted.
+type RunEnvRedactResponse struct {
+	Protected bool                `json:"protected"`
+	Versions  []ClaimRunEnvRedact `json:"versions,omitempty"`
 }
 
 // ClaimCodexSecrets is the usable Codex credential for one claim of a Codex-bound run
@@ -638,6 +731,11 @@ type ClaimAgent struct {
 	PromptBody  string   `json:"prompt_body"`
 	Tools       []string `json:"tools"`
 	Model       *string  `json:"model"`
+	// Effort is the template's reasoning-effort pin for the run's harness (issue #3258): one of
+	// agenttmpl.EffortLevels, projected by agenttmpl.EffortForHarness so the other family's value
+	// never rides. It is sent only to a worker advertising capability.TemplateEffortV1 and omitted
+	// otherwise (an older worker's wire is byte-identical); nil means follow the run's effort.
+	Effort *string `json:"effort,omitempty"`
 	// Skills is this template's allocated skill names (shared ∪ owner's overlay),
 	// restricted to names that survived in the per-run union (a name dropped over
 	// the cap is removed; a shadowed name stays because the name is still delivered,
@@ -694,19 +792,23 @@ type ClaimConfig struct {
 	// resolveEffortPtr (the judge lane included, best-effort) EXCEPT when the owner
 	// chose Runtime default (stored `runtime`, PRD #3247): then it is nil and omitempty
 	// drops the key so the runtime picks. A claim never carries the string `runtime`.
-	// Unlike DefaultModel there is no per-run/per-schedule freeze; the owner's
-	// per-user value is the only source (a checker child carries its frozen
-	// cross-check effort instead).
+	// A start-time run_override effort frozen onto the run (runs.effort, PRD #3250) wins over
+	// the owner's value, including `runtime`; otherwise the owner's per-user value is the only
+	// source (a checker child carries its frozen cross-check effort instead).
 	DefaultEffort *string `json:"default_effort,omitempty"`
 	// DefaultModelSource says who decided DefaultModel (a leadcfg.ModelSource token:
-	// schedule_pin or user_default today). PRD #3244: set only on a lead-lane claim
+	// run_override, schedule_pin or user_default). PRD #3244: set only on a lead-lane claim
 	// (leadcfg.LeadLane) and only when DefaultModel is shipped; never for cross-check,
 	// review, isolated-lane, judge, chat or job claims.
 	DefaultModelSource *string `json:"default_model_source,omitempty"`
 	// DefaultEffortSource says who decided DefaultEffort (a leadcfg.EffortSource token:
-	// user_default or builtin today). PRD #3244: present on every lead-lane claim, which makes
+	// run_override, user_default or builtin). PRD #3244: present on every lead-lane claim, which makes
 	// it the worker's activation signal for the lead-config reporter; absent otherwise.
 	DefaultEffortSource *string `json:"default_effort_source,omitempty"`
+	// PlanPhase is the plan-phase model and effort (PRD #3252): set only on a Claude lead-lane
+	// claim whose owner has a planning value that applies; omitted otherwise so the wire is
+	// byte-identical. A claim carrying it requires the worker capability claude_phase_models_v1.
+	PlanPhase *ClaimPhaseSettings `json:"plan_phase,omitempty"`
 	// CodexCatalogContext is the opaque catalog context (issue #3251): lowercase hex SHA-256 of
 	// the credential revision this claim releases (user, secret id, auth mode, material revision,
 	// subscription account key). The worker echoes it verbatim when it reports the Codex catalog's
@@ -836,8 +938,10 @@ type CompletionScopeAccepted struct {
 // agentsFromTemplates maps stored templates to claim-payload agents, decoding
 // the jsonb tools allowlist (NULL/empty ⇒ inherit-all ⇒ nil) and attaching each
 // template's surviving skill names from perTemplateSkills (nil ⇒ empty list, so
-// the JSON carries `skills: []`, never null).
-func agentsFromTemplates(rows []store.AgentTemplate, perTemplateSkills map[string][]string, harness string) []ClaimAgent {
+// the JSON carries `skills: []`, never null). templateEffort is whether the claiming worker
+// advertises capability.TemplateEffortV1; only then is each template's effort pin for the run's
+// harness projected (issue #3258).
+func agentsFromTemplates(rows []store.AgentTemplate, perTemplateSkills map[string][]string, harness string, templateEffort bool) []ClaimAgent {
 	out := make([]ClaimAgent, 0, len(rows))
 	for _, t := range rows {
 		skills := perTemplateSkills[t.Name]
@@ -861,9 +965,27 @@ func agentsFromTemplates(rows []store.AgentTemplate, perTemplateSkills map[strin
 		if m := agenttmpl.PinForHarness(harness, claudePin, codexPin); m != "" {
 			a.Model = &m
 		}
+		// The lead template's effort is not a per-agent pin: it travels only via default_effort.
+		if templateEffort && !agenttmpl.IsLeadName(t.Name) {
+			if e := templateEffortPin(t, harness); e != "" {
+				a.Effort = &e
+			}
+		}
 		out = append(out, a)
 	}
 	return out
+}
+
+// templateEffortPin is the template's valid effort pin for the harness, "" when none.
+func templateEffortPin(t store.AgentTemplate, harness string) string {
+	var claudeEffort, codexEffort string
+	if t.Effort.Valid {
+		claudeEffort = t.Effort.String
+	}
+	if t.CodexEffort.Valid {
+		codexEffort = t.CodexEffort.String
+	}
+	return agenttmpl.EffortForHarness(harness, claudeEffort, codexEffort)
 }
 
 // decodeTools turns the stored jsonb allowlist into a slice; a NULL/empty column

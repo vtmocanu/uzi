@@ -1,9 +1,11 @@
 package workersvc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -222,6 +224,10 @@ type UpgradeInput struct {
 	// process start is a free proxy for "a release just happened" and needs no column.
 	Now          time.Time
 	APIStartedAt time.Time
+	// Hibernation is workers.hibernation_state ("", "none", "preparing", "hibernated",
+	// "waking"). Any value but ""/"none" takes precedence over every roll and version
+	// row: a hibernating worker is not outdated, upgrading or rolling (PRD #4205).
+	Hibernation string
 }
 
 // UpgradeParams are the durations the table compares against. Named fields following
@@ -377,6 +383,20 @@ func classifyWithTarget(in UpgradeInput, p UpgradeParams) (status string, detail
 	// is NOT consulted: the wire's controller_reported_at. See RollSignal.ObservedAt.
 	signalFresh := s != nil && s.Phase != "" && in.Now.Sub(s.ObservedAt) <= p.ControllerSignalTTL
 
+	if IsPodless(in.Hibernation) {
+		// A fresh stuck controller refusal (size_refused / pvc_rejected, PRD #4213) is the
+		// exception: a pod-less worker has no pod to be stuck, the refusal is the reason it has
+		// none, so it falls through to R1 below and surfaces as a failed status with its reason.
+		refused := hosted && signalFresh && s.Phase == PhaseStuck &&
+			(StoredBlockingKind(s) == BlockingKindSizeRefused || StoredBlockingKind(s) == BlockingKindPVCRejected)
+		if !refused {
+			// Precedence: any non-none hibernation state first, waking included. "unknown" raises
+			// no upgrade alert, and the detail names the state; the DTO carries hibernation_state
+			// for display surfaces. A wake that fails is reported by fleet.hibernation_wake.
+			return UpgradeStatusUnknown, "worker is " + hibernationLabel(in.Hibernation), in.CPVersion
+		}
+	}
+
 	// The INV-5 ceiling. Gates R2 ONLY (issue #151): past the window the controller
 	// stops being believed when it claims a roll is still IN PROGRESS, and the row
 	// classifies by version compare alone, so a suppressed `outdated` re-appears.
@@ -470,6 +490,21 @@ func classifyWithTarget(in UpgradeInput, p UpgradeParams) (status string, detail
 	return status, detail, target
 }
 
+// IsPodless reports whether a workers.hibernation_state value means the worker is outside the
+// roll and version machinery: preparing (being scaled down), hibernated, or waking (its pod is
+// still coming up, so it has no settled version to check). A failed wake is reported by
+// fleet.hibernation_wake, not by the roll or upgrade classifiers.
+func IsPodless(state string) bool {
+	return state != "" && state != "none"
+}
+
+func hibernationLabel(state string) string {
+	if state == "preparing" {
+		return "hibernating"
+	}
+	return state
+}
+
 // isBehind reports whether reported is a usable version strictly below target. Used by
 // R3, which must not fire for an unparseable or absent version — that is R5's answer
 // and `unknown` outranks a guess about a roll.
@@ -537,6 +572,14 @@ type PacingReport struct {
 	RetainedVersion  *string `json:"retained_version,omitempty"`
 }
 
+// ValidPacingWorkerID reports whether s is an acceptable pacing worker identifier
+// (a parseable UUID). It is the single definition NormalizePacingReport enforces and
+// the controller status handler uses to omit a bad identifier alone.
+func ValidPacingWorkerID(s string) bool {
+	_, err := uuid.Parse(s)
+	return err == nil
+}
+
 // NormalizePacingReport validates a whole entry and strips control characters from
 // its bounded display reason. Errors contain no controller-supplied values.
 func NormalizePacingReport(in *PacingReport) (*PacingReport, error) {
@@ -557,10 +600,8 @@ func NormalizePacingReport(in *PacingReport) (*PacingReport, error) {
 		return nil, fmt.Errorf("invalid pacing field bounds")
 	}
 	for _, id := range []*string{out.CanaryID, out.BlockingWorkerID} {
-		if id != nil {
-			if _, err := uuid.Parse(*id); err != nil {
-				return nil, fmt.Errorf("invalid pacing worker id")
-			}
+		if id != nil && !ValidPacingWorkerID(*id) {
+			return nil, fmt.Errorf("invalid pacing worker id")
 		}
 	}
 	clean := func(s string) string {
@@ -607,6 +648,90 @@ func ParseFreshPacingReport(data []byte, receipt pgtype.Timestamptz, now time.Ti
 	return reportCopy
 }
 
+// RollMarkerReport is the controller's display-only summary of its retained
+// uzi.dev/image-roll evidence for one worker (issue #4385). It is never an input to
+// scheduling, claim or readiness.
+type RollMarkerReport struct {
+	State         string  `json:"state"`
+	Canary        bool    `json:"canary,omitempty"`
+	Completed     bool    `json:"completed,omitempty"`
+	TargetVersion string  `json:"target_version,omitempty"`
+	CoverageGroup string  `json:"coverage_group,omitempty"`
+	Reservation   bool    `json:"reservation"`
+	Blocked       *string `json:"blocked,omitempty"`
+}
+
+var rollMarkerGroupRE = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// ParseRollMarkerReport decodes a raw wire marker. An empty or JSON null value is
+// "no marker" and returns (nil, nil); anything else must decode and normalize.
+// Errors carry no controller-supplied values.
+func ParseRollMarkerReport(raw json.RawMessage) (*RollMarkerReport, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var in RollMarkerReport
+	if err := json.Unmarshal(trimmed, &in); err != nil {
+		return nil, fmt.Errorf("invalid roll marker encoding")
+	}
+	return NormalizeRollMarkerReport(&in)
+}
+
+// NormalizeRollMarkerReport validates a whole marker and strips unsafe runes from its
+// display strings. Errors contain no controller-supplied values.
+func NormalizeRollMarkerReport(in *RollMarkerReport) (*RollMarkerReport, error) {
+	if in == nil {
+		return nil, nil
+	}
+	out := *in
+	switch out.State {
+	case "present", "unreadable", "absent", "unavailable":
+	default:
+		return nil, fmt.Errorf("invalid roll marker state")
+	}
+	if out.CoverageGroup != "" && !rollMarkerGroupRE.MatchString(out.CoverageGroup) {
+		return nil, fmt.Errorf("invalid roll marker coverage group")
+	}
+	if !utf8.ValidString(out.TargetVersion) || len(out.TargetVersion) > 128 ||
+		(out.Blocked != nil && (!utf8.ValidString(*out.Blocked) || len(*out.Blocked) > 192)) {
+		return nil, fmt.Errorf("invalid roll marker field bounds")
+	}
+	clean := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if termsafe.Unsafe(r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	out.TargetVersion = clean(out.TargetVersion)
+	if out.Blocked != nil {
+		v := clean(*out.Blocked)
+		out.Blocked = &v
+	}
+	return &out, nil
+}
+
+// ParseFreshRollMarker reads a stored marker using only the API receipt time, with the
+// same guard as ParseFreshPacingReport.
+func ParseFreshRollMarker(data []byte, receipt pgtype.Timestamptz, now time.Time) *RollMarkerReport {
+	if !receipt.Valid || receipt.InfinityModifier != pgtype.Finite || receipt.Time.After(now) ||
+		now.Sub(receipt.Time) > DefaultControllerSignalTTL || len(data) == 0 || len(data) > 1024 {
+		return nil
+	}
+	report, err := ParseRollMarkerReport(data)
+	if err != nil || report == nil {
+		return nil
+	}
+	report.TargetVersion = termsafe.CellText(report.TargetVersion)
+	if report.Blocked != nil {
+		v := termsafe.CellText(*report.Blocked)
+		report.Blocked = &v
+	}
+	return report
+}
+
 // RollHealthReport is one validated, sanitized entry from a controller report, ready
 // to persist. The handler does the decoding, enum validation and sanitizing; this
 // layer also validates pacing for callers that do not use the handler.
@@ -614,6 +739,7 @@ type RollHealthReport struct {
 	BlockingKind string
 	Kind         string
 	Pacing       *PacingReport
+	RollMarker   *RollMarkerReport
 	WorkerID     uuid.UUID
 	Phase        string
 	PhaseSince   *time.Time
@@ -663,10 +789,25 @@ func (s *Service) RecordRollHealth(ctx context.Context, rep RollHealthReport) (i
 		}
 	}
 	updatePacing := rep.Kind == "fleet" || (rep.Kind == "" && pacing != nil)
+	marker, err := NormalizeRollMarkerReport(rep.RollMarker)
+	if err != nil {
+		return 0, err
+	}
+	// A nil []byte is SQL NULL; a JSON null is never sent.
+	var markerJSON []byte
+	if marker != nil {
+		markerJSON, err = json.Marshal(marker)
+		if err != nil {
+			return 0, fmt.Errorf("encoding roll marker")
+		}
+	}
+	updateRollMarker := rep.Kind == "fleet" || (rep.Kind == "" && marker != nil)
 	tagValid := semver.IsValid(normSemver(rep.WorkerImageTag))
 	return s.q.UpsertWorkerRollHealth(ctx, store.UpsertWorkerRollHealthParams{
 		Pacing:               pacingJSON,
 		UpdatePacing:         updatePacing,
+		RollMarker:           markerJSON,
+		UpdateRollMarker:     updateRollMarker,
 		WorkerID:             rep.WorkerID,
 		Phase:                rep.Phase,
 		PhaseSince:           pgconv.TimePtr(rep.PhaseSince),
@@ -718,7 +859,7 @@ type UpgradeFleetSummary struct {
 // of the app.
 //
 // The classification is the SAME ClassifyUpgrade the worker DTO uses, over the same
-// inputs. That matters more than the small duplication it avoids: if this endpoint
+// inputs, hibernation state included (#4514). That matters more than the small duplication it avoids: if this endpoint
 // counted with its own rules, the badge could say "1 needs attention" beside a list in
 // which nothing is badged, and no test comparing the two would exist to catch it.
 //
@@ -770,6 +911,7 @@ func (s *Service) UpgradeSummaryForUser(ctx context.Context, userID uuid.UUID, c
 			Signal:              sig,
 			Now:                 now,
 			APIStartedAt:        apiStartedAt,
+			Hibernation:         row.HibernationState,
 		}, p)
 		if !InUpgradeAttentionSet(status) {
 			continue

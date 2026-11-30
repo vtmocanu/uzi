@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/vtmocanu/uzi/api/internal/issuesource"
 	"github.com/vtmocanu/uzi/api/internal/slacksvc"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -28,6 +29,7 @@ func TestTranslateGateSubmitErr(t *testing.T) {
 		{"revise cap", workersvc.ErrReviseCapReached, slacksvc.ErrReviseCapReached},
 		{"approval milestones moved", workersvc.ErrApprovalMilestonesMoved, slacksvc.ErrGateRevisionMismatch},
 		{"invalid selection", workersvc.ErrInvalidSelection, slacksvc.ErrSelectionRejected},
+		{"follow-up finalizing", workersvc.ErrFollowUpFinalizing, slacksvc.ErrFollowUpFinalizing},
 		{"other passes through", other, other},
 	}
 	for _, tc := range cases {
@@ -36,5 +38,36 @@ func TestTranslateGateSubmitErr(t *testing.T) {
 				t.Fatalf("translateGateSubmitErr(%v) = %v, want %v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// A refused linked filing arrives as ErrForgeIssueWrite wrapping the issuesource refusal; Slack
+// must get the non-retryable sentinel, not the "press Create again" one.
+func TestTranslateConfirmProposalErr(t *testing.T) {
+	linked := fmt.Errorf("%w: %w", workersvc.ErrForgeIssueWrite, issuesource.ErrIssueWriteNotOffered)
+	cases := []struct {
+		name string
+		in   error
+		want error
+	}{
+		{"linked repo refusal", linked, slacksvc.ErrChatProposalLinkedRepo},
+		{"plain forge write failure", workersvc.ErrForgeIssueWrite, slacksvc.ErrChatProposalForge},
+		{"not pending", workersvc.ErrProposalNotPending, slacksvc.ErrChatProposalHandled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := translateConfirmProposalErr(tc.in); !errors.Is(got, tc.want) {
+				t.Fatalf("translateConfirmProposalErr(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Issue #4479: a steer card the finalizing run refuses tells the user so, instead of the generic
+// "try again" copy (retrying cannot succeed while the finalize admission is live).
+func TestSteerRunCardMessageFollowUpFinalizing(t *testing.T) {
+	got := steerRunCardMessage(fmt.Errorf("submit: %w", workersvc.ErrFollowUpFinalizing))
+	if got != "That run is finishing; your follow-up was not delivered." {
+		t.Fatalf("steer card copy = %q", got)
 	}
 }

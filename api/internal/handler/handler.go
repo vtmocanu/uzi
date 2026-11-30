@@ -23,6 +23,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agentsource"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/config"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/forgememo"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
@@ -30,10 +31,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/hostedsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/hub"
+	"github.com/vtmocanu/uzi/api/internal/issuetrackersvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/notifysvc"
 	"github.com/vtmocanu/uzi/api/internal/oidc"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/recovery"
 	"github.com/vtmocanu/uzi/api/internal/releasecheck"
@@ -54,9 +57,28 @@ type Handler struct {
 	vaultUnlockLimiter   *mw.Limiter
 	secretTestOnce       sync.Once
 	secretTestClients    *secretTestClients
-	pool                 *pgxpool.Pool
-	q                    *store.Queries
-	cfg                  config.Config
+	// providerProbeOnce builds providerProber and providerProbeLimiter on first use (see
+	// providerProbe); a test may pin either before the first call.
+	providerProbeOnce    sync.Once
+	providerProber       *providers.Prober
+	providerProbeLimiter *providers.ProbeLimiter
+	// adminProbeWrap and adminProbeAfterDial are test-only seams of the admin organization-key Test
+	// (providers_admin_probe.go). A nil adminProbeWrap uses *store.Queries as is; a nil
+	// adminProbeAfterDial does nothing. Neither is set in production.
+	adminProbeWrap      func(operatorProbeStore) operatorProbeStore
+	adminProbeAfterDial func()
+	pool                *pgxpool.Pool
+	q                   *store.Queries
+	// analyticsPrecomputedDoc is a test seam for the stored all-time Spend read; nil reads h.q
+	// (issue #4771).
+	analyticsPrecomputedDoc func(ctx context.Context, section, key string) (doc []byte, generatedAt time.Time, err error)
+	// anthropicHistory is a test-only override of the usage-history recorder the test-connection
+	// handler copies accepted Anthropic readings through; nil means h.q (issue #4692).
+	anthropicHistory anthropicUsageHistory
+	cfg              config.Config
+	// moduleData is the per-user module document store seam (issue #4784); nil in
+	// production means the pool-backed implementation. Tests inject failures.
+	moduleData moduleUserDataStore
 	// secretTestProbeContext is a test-only deadline arm; nil retains the real probe budget.
 	secretTestProbeContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// oauthBeginTx, when non-nil, replaces h.pool.Begin as the transaction source of the OAuth
@@ -64,9 +86,30 @@ type Handler struct {
 	// statement fails and prove a storage error answers 503 temporarily_unavailable at every step
 	// (PRD #1910 D7). nil in production: New leaves it unset.
 	oauthBeginTx func(ctx context.Context) (pgx.Tx, error)
+	// modelSettingsBeginTx and modelSettingsReadback are test seams of PUT /api/me/model-settings.
+	// A non-nil modelSettingsBeginTx replaces h.pool.Begin, so a LiveDB test can hand the route a
+	// transaction whose Commit reports an error after (or instead of) applying; a non-nil
+	// modelSettingsReadback replaces the post-commit settings read, so a test can fail it. Both
+	// are nil in production: New leaves them unset.
+	modelSettingsBeginTx  func(ctx context.Context) (pgx.Tx, error)
+	modelSettingsReadback func(r *http.Request, userID uuid.UUID) (userSettingsDTO, error)
+	// modelSettingsEffectiveReadback replaces the post-commit effective-settings read of the same
+	// route (h.buildEffectiveSettings when nil), so a test can fail it and prove the saved write
+	// still answers 200 with effective null. nil in production.
+	modelSettingsEffectiveReadback func(ctx context.Context, userID uuid.UUID) (apitypes.EffectiveSettingsDTO, error)
+	// templatePinsBeginTx and templatePinsReadback are the same kind of test seams for
+	// PUT /api/me/agent-templates/{id}/model-pins (PRD #3264 M3): a non-nil begin replaces
+	// h.pool.Begin, a non-nil readback replaces the post-commit row read. Both nil in production.
+	templatePinsBeginTx  func(ctx context.Context) (pgx.Tx, error)
+	templatePinsReadback func(ctx context.Context, id uuid.UUID) (store.AgentTemplate, error)
 	// secretBeginTx supplies a real transaction for secret mutations in tests.
 	// Production uses pool.BeginTx; withSecretLock enforces READ COMMITTED.
 	secretBeginTx func(ctx context.Context) (pgx.Tx, error)
+	// runEnvHasReceipt, when non-nil, replaces store.RunEnvVersionHasReceipt as the answer to
+	// "does any run hold a delivery receipt for this variable version" (PRD #4416), so a
+	// test can reach the retire and pending-deletion paths without a run. nil in
+	// production.
+	runEnvHasReceipt func(ctx context.Context, varID uuid.UUID, rev int32) (bool, error)
 	// tmplWriteStore, when non-nil, replaces h.q for the two builtin-definition/reset
 	// agent-template handlers so their DB touch can be faked in a unit test without a
 	// live database (issue #223). nil in production — New leaves it unset and the
@@ -132,8 +175,13 @@ type Handler struct {
 	// memory a clone decodes. A second sync while one runs is refused with a 429.
 	productSkillsSyncing atomic.Bool
 	svc                  *forgesvc.Service
+	evalSvc              *evalsvc.Service
+	evalArtifact         *evalArtifactRoute
 	wsvc                 *workersvc.Service
-	heldSvc              heldPublisher // test seam for WorkerRunHeldPublication; nil = wsvc
+	weeklyLimit          weeklyLimitSource // owner-only weekly-limit block (PRD #4123); nil = no block
+	heldSvc              heldPublisher     // test seam for WorkerRunHeldPublication; nil = wsvc
+	terminalSvc          terminalPublisher // test seam for WorkerRunTerminalPreservation; nil = wsvc
+	runEnvRedactSvc      runEnvRedactor    // test seam for WorkerRunEnvRedact; nil = wsvc
 	// catalogDefaults is the test seam for the settings cell's Codex catalog default read
 	// (issue #3251); nil = wsvc, and a nil wsvc reads unknown.
 	catalogDefaults codexCatalogReader
@@ -187,9 +235,13 @@ type Handler struct {
 	// — which is mounted only when WORKER_HOSTING_ENABLED is true, so it stays nil
 	// on a compose stack and in every test that does not exercise hosting.
 	hsvc *hostedsvc.Service
+	// issueTrackers serves the issue tracker connection routes and the repo link
+	// (PRD #4173 M4); set by SetIssueTrackerService. Left unset, those routes answer 503.
+	issueTrackers *issuetrackersvc.Service
 	// usagePoker pokes the rate-limit poller when a user saves/replaces their
 	// Anthropic token (PRD #53 D3b), so their meters appear within seconds instead
-	// of up to a full poll interval. Wired via SetUsagePoker; nil-safe (the poller
+	// of up to a full poll interval; a vault-ready transition pokes every enabled
+	// token of the user (#4406). Wired via SetUsagePoker; nil-safe (the poller
 	// disabled, or a test handler) — the token still lands, just polled on the next
 	// tick.
 	usagePoker UsagePoker
@@ -234,6 +286,9 @@ type Handler struct {
 	// in the classification path would make the graces testable only by sleeping.
 	now       func() time.Time
 	startedAt time.Time
+	// analyticsDeps serves the scoped usage analytics routes (issue #4684). New builds it only
+	// when there is a pool; nil answers every analytics request with the sanitized 500.
+	analyticsDeps *analyticsDeps
 	// scheduler is the PRD #241 scheduled-runs actor, constructed in New from deps the
 	// handler already holds. M4 uses it ONLY for run-now (POST
 	// /api/schedules/{id}/run-now), which fires a schedule once through the same seam a
@@ -266,11 +321,15 @@ type Handler struct {
 	// healthCacheMu so a fleet of open admin tabs polling every 10 s cost one evaluation
 	// per window rather than one per request.
 	invalidateRepoSync func(uuid.UUID)
-	healthSvc          *healthsvc.Service
-	healthSvcOnce      sync.Once
-	healthCacheMu      sync.Mutex
-	healthCachedAt     time.Time
-	healthCached       *apitypes.HealthDocDTO
+	// requestInitialImport asks the poller to run a just-enabled repo's recorded
+	// first import now (issue #4399). Optional and nil-safe: without it the poller's
+	// regular ticks still run the owed import. It must not block.
+	requestInitialImport func(uuid.UUID)
+	healthSvc            *healthsvc.Service
+	healthSvcOnce        sync.Once
+	healthCacheMu        sync.Mutex
+	healthCachedAt       time.Time
+	healthCached         *apitypes.HealthDocDTO
 }
 
 // ReleaseCheckReconciler is the slice of *releasecheck.Reconciler the admin
@@ -343,6 +402,10 @@ type ProjectSyncer interface {
 // github-project-sync routes then return a clean 500 rather than panic.
 func (h *Handler) SetProjectSync(p ProjectSyncer) { h.projectSync = p }
 
+// SetIssueTrackerService wires the issue tracker connection and link service (PRD #4173 M4)
+// after construction. Safe to leave unset: its routes then answer 503 rather than panic.
+func (h *Handler) SetIssueTrackerService(s *issuetrackersvc.Service) { h.issueTrackers = s }
+
 // SetAgentSourceReconciler wires the agent-source reconciler (PRD #602 M4) after
 // construction. Safe to leave unset — the admin agent-source endpoints then return a
 // clean 500 rather than panic (struct-literal test handlers that don't exercise them).
@@ -366,6 +429,12 @@ func (h *Handler) SetRepoSyncInvalidator(invalidate func(uuid.UUID)) {
 	h.invalidateRepoSync = invalidate
 }
 
+// SetInitialImportRequester wires the non-blocking poller wake (poller.Engine.RequestImport)
+// that SetRepoEnabled calls after a committed enable. Call before serving requests.
+func (h *Handler) SetInitialImportRequester(request func(uuid.UUID)) {
+	h.requestInitialImport = request
+}
+
 // clock reads the classification clock seam, nil-safe.
 //
 // Nil-safe because many tests build a Handler as a struct literal rather than through
@@ -386,9 +455,11 @@ func (h *Handler) clock() time.Time {
 // UsagePoker is the slice of the rate-limit poller the token-save handler needs
 // (PRD #53 D3b): request an out-of-band poll for one user's default token, or for
 // one named token (PokeSecret, the re-enable path of PRD #1732 M3a, whose token is
-// usually not the default). *usagepoller.Engine satisfies it.
+// usually not the default), or for every enabled token of the user (PokeUserAll, the
+// vault-ready path, #4406). *usagepoller.Engine satisfies it.
 type UsagePoker interface {
 	Poke(userID uuid.UUID)
+	PokeUserAll(userID uuid.UUID)
 	PokeSecret(userID, secretID uuid.UUID)
 }
 
@@ -476,24 +547,30 @@ func (h *Handler) templateWriteStore() agentTemplateWriteStore {
 	return h.q
 }
 
-// issueTrackerForRepo builds the issue-tracker half of a repo's forge, going through
-// the injected forgeFactory when one is set and otherwise through
-// forgesvc.Service.IssueTrackerForRepo. It returns a nil issue tracker whenever err != nil,
-// on both paths. nil-safe only when a factory is injected; in production h.svc is
-// always wired.
-func (h *Handler) issueTrackerForRepo(ctx context.Context, repoID uuid.UUID, forgeType, baseURL string, tokenCiphertext []byte) (forge.IssueTracker, error) {
+// issueTrackerForRepo builds the issue-tracker half of a repo's forge for the repo's
+// owner (PRD #4173 DL-5). link is the repo row's issue_tracker_connection_id: the
+// injected forgeFactory test seam is taken only for an unlinked row (a linked row
+// through it is an error, so no test or wiring gap can reach the forge for a linked
+// repo); otherwise forgesvc.Service.IssueTrackerForRepo resolves the row itself. It
+// returns a nil issue tracker whenever err != nil. nil-safe only when a factory is
+// injected; in production h.svc is always wired.
+func (h *Handler) issueTrackerForRepo(ctx context.Context, userID, repoID uuid.UUID, link pgtype.UUID, forgeType, baseURL string, tokenCiphertext []byte) (forge.IssueTracker, error) {
 	if h.forgeFactory != nil {
+		if link.Valid {
+			return nil, forgesvc.ErrLinkedRepoUnresolvable
+		}
 		f, err := h.forgeFactory(forgeType, baseURL, tokenCiphertext)
 		if err != nil {
 			return nil, err
 		}
 		return f, nil
 	}
-	return h.svc.IssueTrackerForRepo(ctx, repoID, forgeType, baseURL, tokenCiphertext)
+	return h.svc.IssueTrackerForRepo(ctx, userID, repoID)
 }
 
-// codeHostForRepo is issueTrackerForRepo for the code-host half.
-func (h *Handler) codeHostForRepo(ctx context.Context, repoID uuid.UUID, forgeType, baseURL string, tokenCiphertext []byte) (forge.CodeHost, error) {
+// codeHostForRepo is issueTrackerForRepo for the code-host half; the link never
+// changes it (S2), so the factory seam is taken for linked rows too.
+func (h *Handler) codeHostForRepo(ctx context.Context, userID, repoID uuid.UUID, _ pgtype.UUID, forgeType, baseURL string, tokenCiphertext []byte) (forge.CodeHost, error) {
 	if h.forgeFactory != nil {
 		f, err := h.forgeFactory(forgeType, baseURL, tokenCiphertext)
 		if err != nil {
@@ -501,7 +578,7 @@ func (h *Handler) codeHostForRepo(ctx context.Context, repoID uuid.UUID, forgeTy
 		}
 		return f, nil
 	}
-	return h.svc.CodeHostForRepo(ctx, repoID, forgeType, baseURL, tokenCiphertext)
+	return h.svc.CodeHostForRepo(ctx, userID, repoID)
 }
 
 // memo returns the process-wide forge-view read memo (PRD #1255 M2b), constructing
@@ -628,8 +705,28 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	// too (PRD #590 M1): the run-now scheduler is nil-safe on the vault (treated as always
 	// unlocked), so a manual self_improve run-now never skips on a vault it cannot see here.
 	scheduler := schedsvc.New(q, wsvc, svc, set, nil, nil, 0, slog.Default())
+	// A manual run-now on an issue or sweep schedule of a repo linked to an issue tracker
+	// resolves its issue side through the same Sources the background scheduler in main.go
+	// gets; without it issueSide fails closed with issuesource.ErrNotWired and the run-now
+	// answers 502 (PRD #4173 DL-5). svc is checked for nil first: a nil *forgesvc.Service
+	// stored in the interface would be non-nil and panic on first use (handler tests
+	// construct a Handler with no forgesvc).
+	if svc != nil {
+		scheduler.SetIssueSources(svc)
+	}
 	scheduler.SetCIRepair(schedsvc.CIRepairConfig{MaxJobs: cfg.CIFixMaxJobs, LogTailBytes: cfg.CIFixLogTailBytes, MaxAttempts: cfg.CIAutofixMaxAttempts, ConfigPaths: cfg.CIAutofixConfigPaths, ArtifactMaxFiles: cfg.CIArtifactMaxFiles, ArtifactMaxBytes: cfg.CIArtifactMaxBytes})
-	return &Handler{pool: pool, q: q, cfg: cfg, box: box, svc: svc, wsvc: wsvc, pcheck: pcheck, hub: h, settings: set, scheduler: scheduler, forgeMemo: forgememo.New(forgeMemoEntries, forgeMemoMaxBytes), forgeBudget: newForgeBudget(cfg.ForgeInteractiveRateMax, time.Now), version: "dev", now: time.Now, startedAt: time.Now()}
+	hd := &Handler{pool: pool, q: q, cfg: cfg, box: box, svc: svc, wsvc: wsvc, pcheck: pcheck, hub: h, settings: set, scheduler: scheduler, forgeMemo: forgememo.New(forgeMemoEntries, forgeMemoMaxBytes), forgeBudget: newForgeBudget(cfg.ForgeInteractiveRateMax, time.Now), version: "dev", now: time.Now, startedAt: time.Now()}
+	if pool != nil {
+		hd.analyticsDeps = newAnalyticsDeps(pool)
+	}
+	if pool != nil && svc != nil && wsvc != nil {
+		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
+		hd.evalSvc.SetGradeAdmission(cfg.EvalGradingEnabled)
+		wsvc.SetEvalTrialSettler(hd.evalSvc.SettleWorkerTrial)
+		wsvc.SetEvalMaintenance(hd.evalSvc.Maintain)
+		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
+	}
+	return hd
 }
 
 // SetVersion stamps the server build version served at GET /api/version. Called
@@ -899,6 +996,12 @@ func (h *Handler) attachReleaseInfo(ctx context.Context, info *apitypes.BuildInf
 			Security:    releasecheck.Security(st.RCBody),
 		}
 	}
+	if st.FormulaStableTag != "" || st.FormulaRCTag != "" {
+		info.HomebrewFormulas = &apitypes.HomebrewFormulasDTO{
+			UziCLI:   st.FormulaStableTag,
+			UziCLIRC: st.FormulaRCTag,
+		}
+	}
 	ua := releasecheck.UpdateAvailable(h.version, st.LatestTag)
 	info.UpdateAvailable = &ua
 	fb := releasecheck.FarBehind(h.version, st.LatestTag, st.PublishedAt, h.clock())
@@ -931,6 +1034,10 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 	r := chi.NewRouter()
 	r.Use(chimw.Recoverer)
 	r.Use(chimw.RequestID)
+	// Issue #4784: every /api/modules/ response is no-store. It is at the root, not in
+	// mountModuleRoutes, because chi answers 405 for a method missing from a route's
+	// methodMap before any subrouter middleware runs.
+	r.Use(moduleUserDataNoStore)
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", h.Health)
@@ -955,13 +1062,16 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		// the Put or it clobbers the PUT method (the two were Route-then-Put inline).
 		h.mountJudgeRoutes(r, forgeLimiter)
 		h.mountMeRoutes(r, authLimiter)
+		h.mountModuleRoutes(r)
 		h.mountSchedulesRoutes(r, forgeLimiter)
+		h.mountEvalRoutes(r)
 		h.mountVaultRoutes(r, authLimiter)
 		h.mountSlackRoutes(r, slackDMLimiter)
 		h.mountAgentRoutes(r)
 		h.mountAdminRoutes(r, forgeLimiter, authLimiter)
 		h.mountForgeRoutes(r, forgeLimiter)
-		h.mountRepoRoutes(r, forgeLimiter, boardOrderLimiter)
+		h.mountIssueTrackerRoutes(r, forgeLimiter)
+		h.mountRepoRoutes(r, forgeLimiter, boardOrderLimiter, authLimiter)
 		h.mountWorkersRoutes(r, hostedLimiter)
 		// The stable external API (PRD #1907): its own auth (RequireV1Caller, Bearer
 		// only) and a per-user limit; read mountV1Routes before adding anything here.
@@ -999,9 +1109,10 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 				// CreateRunInput's auth — no token spend, no forge write.
 				r.Post("/{id}/dispatch", h.DispatchTaskRun)
 				// Steer queue (PRD #95): the run's follow_up inputs with delivery status.
-				// Owner-only (GetRunByIDForUser) — a non-owner, incl. admin_ro, gets 404,
-				// closing a leak (follow-ups are never in run_messages). RequireUser so
-				// `uzi run inputs` reads it from a CLI token.
+				// Owner-only (GetRunByIDForUser) — a non-owner gets 404, closing a leak
+				// (follow-ups are never in run_messages); the one exception is admin run
+				// debug (UZI_ADMIN_RUN_DEBUG: a live admin's admin_ro Bearer, audited).
+				// RequireUser so `uzi run inputs` reads it from a CLI token.
 				r.Get("/{id}/inputs", h.ListRunInputs)
 				// Judge surfacing (PRD #46 M4 / Decision 21): read the review, plus the
 				// active judge run for the target (PRD #119 M1) — owner-or-admin,
@@ -1075,6 +1186,9 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 				// Owner-scoped in SQL (foreign run → 404); no status guard (D2). Guarded
 				// against a cookie-only mis-mount by a router-level auth test.
 				r.Put("/{id}/mr-rework", h.SetRunMrReworkEnabled)
+				// Issue #4617: the per-run CI-autofix override (tri-state). RequireUser so a uzc_
+				// Bearer reaches it; owner-scoped in SQL, no limiter (no forge read).
+				r.Put("/{id}/ci-autofix", h.SetRunCIAutofixEnabled)
 				// On-demand MR rework past the automatic cap (PRD #1202). RequireUser (NOT the
 				// cookie-only RequireAuth group) so the `uzi run rework` CLI verb reaches it
 				// from a uzc_ Bearer, mirroring the mr-rework toggle above; behind the per-user
@@ -1085,16 +1199,27 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 				// Durable recovery archive — owner side (PRD #1296 M2, D6/D7). RequireUser
 				// (browser cookie OR uzc_/uza_ Bearer) so both the web run page and the CLI
 				// reach it. Each handler resolves ownership through h.wsvc.GetRun (owner-only,
-				// admin refused) exactly like ListRunInputs — NOT GetRunForViewer — then the
-				// recovery service's own owner-scoped queries. Download streams decrypted bytes
+				// admin refused, except the audited admin run debug read on the list route)
+				// exactly like ListRunInputs — NOT GetRunForViewer — then the recovery
+				// service's own owner-scoped queries. Download streams decrypted bytes
 				// with private/no-store/nosniff + a server-generated filename and no redirect.
 				r.Get("/{id}/archives", h.ListRecoveryArchives)
 				// Source log of a profile-bound research run (PRD #1906 M3). Same RequireUser
 				// group and the same strict GetRun owner-or-404 gate as the archives above, so
-				// `uzi run fetches` reaches it from a uzc_ Bearer and an admin is refused.
+				// `uzi run fetches` reaches it from a uzc_ Bearer and an admin is refused
+				// unless the admin run debug predicate holds (admin_ro Bearer, flag on).
 				r.Get("/{id}/fetches", h.ListRunFetches)
 				r.Get("/{id}/archives/{captureID}/download", h.DownloadRecoveryArchive)
 				r.Delete("/{id}/archives/{captureID}", h.DiscardRecoveryArchive)
+				// Fresh resume (issue #4628): preview and start an owner's resume of a held run on a
+				// separate persistent hosted worker from durable evidence. Same RequireUser group and
+				// strict owner-or-404 gate as the archive routes above (admin refused), so the CLI
+				// (uzc_ Bearer) and the web reach it. UZI_FRESH_RESUME off: the preview says disabled
+				// and the start is a 409 disabled; neither writes.
+				// Both call the forge (the selection's prerequisite proofs), so they sit behind the
+				// same per-user forge limiter as /{id}/rework.
+				r.With(forgeLimiter.PerUserMiddleware).Get("/{id}/fresh-resume", h.PreviewFreshResume)
+				r.With(forgeLimiter.PerUserMiddleware).Post("/{id}/fresh-resume", h.StartFreshResume)
 				// Exact owner custody-hold DISCARD (PRD #1349 M5, D7). Same RequireUser /runs
 				// group and same strict GetRun owner-or-404 gate as the archive DELETE above, so
 				// both the web dialog and the `uzi run discard` CLI (uzc_/uza_ Bearer) reach it;
@@ -1106,7 +1231,9 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 				// work was published to, and an early expiry of the acknowledged ones. Same
 				// RequireUser group and strict GetRun owner-or-404 gate as the hold discard above, so
 				// `uzi run held` reaches both from a uzc_ Bearer and a worker token is refused. The
-				// expiry deletes nothing: it makes the rows due, and the held_publication sweeper
+				// list is owner-or-404 plus the audited admin_ro debug read of a foreign run
+				// (adminRunDebugForeignRun); the expiry stays strictly owner-only. The expiry
+				// deletes nothing: it makes the rows due, and the held_publication sweeper
 				// pass deletes the refs. Not gated by UZI_HELD_PUBLICATION (cleanup never is).
 				r.Get("/{id}/held-publications", h.ListRunHeldPublications)
 				r.Post("/{id}/held-publications/expire", h.ExpireRunHeldPublications)
@@ -1145,14 +1272,16 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		// Owner recovery custody holds — owner-wide list + aggregate (PRD #1349 M5, D7).
 		// RequireUser (session cookie OR uzc_/uza_ Bearer) so the web board/Workers surface
 		// and the `uzi run recovery` CLI both reach it, mirroring how the owner archive routes
-		// gate ownership. Owner-scoped in SQL by the caller's user id — NO run scope (this is
-		// the owner-wide list; the exact-hold DISCARD is the DELETE under /runs above).
+		// gate ownership. Owner-scoped in SQL by the caller's user id; an optional ?user= or
+		// ?run= names another owner or one run, served to other owners only under the admin
+		// run debug predicate (the exact-hold DISCARD is the DELETE under /runs above).
 		r.Group(func(r chi.Router) {
 			r.Use(h.requireUser())
 			r.Get("/recovery/holds", h.ListRecoveryHolds)
 		})
 
 		h.mountChatRoutes(r, chatLimiter, forgeLimiter)
+		h.mountAnalyticsRoutes(r)
 
 		h.mountWorkerRoutes(r, proposalLimiter)
 		h.mountControllerRoutes(r)
@@ -1216,14 +1345,24 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// research runner needs (laneWorkerAllowlist); every other route here, a new one
 		// included, answers it 403. Ordinary workers pass through untouched.
 		r.Use(laneWorkerRouteGuard)
+		r.Use(h.workerEvalGradeRouteGuard)
 		r.Post("/register", h.WorkerRegister)
 		r.Post("/heartbeat", h.WorkerHeartbeat)
+		// PRD #4208 M1: the volume inventory a preparing worker takes before scale-down, and its
+		// last exclusion report. Identity is the bearer worker; neither is lane-allowlisted.
+		r.Post("/hibernation/inventory", h.WorkerHibernationInventory)
+		r.Post("/hibernation/exclusion-final", h.WorkerHibernationExclusionFinal)
 		r.Post("/runs/claim", h.WorkerClaim)
 		r.Post("/runs/{id}/messages", h.WorkerRunMessages)
 		// Issue #2014: per-message usage for the estimated tail of an interrupted Claude session.
 		// NOT lane-allowlisted: an isolated-lane run is not a Claude run-lane flight that posts it.
 		r.Post("/runs/{id}/usage", h.WorkerRunUsage)
 		r.Post("/runs/{id}/state", h.WorkerRunState)
+		// Issue #4201: the in-place Claude credential switch apply. The response carries the
+		// plaintext token, the service resolves and decrypts a credential per call, and the worker
+		// retries on a lost response, so it rides the per-worker limiter.
+		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/credential-switch/apply", h.WorkerCredentialSwitchApply)
+		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/credential-switch/codex/preflight", h.WorkerCodexSwitchPreflight)
 		// Bounded local lifecycle outcome, like /state and memory outcomes: no rate
 		// limiter or upstream I/O. Strict 17 KiB decoding and worker/run fences apply.
 		r.Post("/runs/{id}/policy-hold", h.WorkerRunPolicyHold)
@@ -1239,17 +1378,17 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// exchange, the same shape as the semantic writes above.
 		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/forge/credential", h.WorkerForgeCredential)
 		// Bound intent body-decoding and enrollment writes per worker, like the semantic candidate.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/publication-intent", h.WorkerPublicationIntent)
-		r.Post("/runs/{id}/memory/reserve", h.WorkerMemoryReserve)
-		r.Post("/runs/{id}/memory/outcome", h.WorkerMemoryOutcome)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/publication-intent", h.WorkerPublicationIntent)
+		r.With(h.refuseEvalTrialRuns).Post("/runs/{id}/memory/reserve", h.WorkerMemoryReserve)
+		r.With(h.refuseEvalTrialRuns).Post("/runs/{id}/memory/outcome", h.WorkerMemoryOutcome)
 		// The receipt decodes up to 512 KiB of worker-supplied JSON, so it rides the per-worker limiter.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/memory/settlement", h.WorkerMemoryParkSettlement)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/memory/settlement", h.WorkerMemoryParkSettlement)
 		// Bound semantic body-decoding work per worker, including while production enrollment is off.
 		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/semantic/candidate", h.WorkerSemanticCandidate)
 		// PRD #1230 D5: each call reads the run's issue from the forge (best effort), so it rides
 		// the per-worker limiter like the other forge-touching worker writes. The service
 		// pre-checks ownership, generation and enrolment before that read.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/semantic/observation", h.WorkerSemanticObservation)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/semantic/observation", h.WorkerSemanticObservation)
 		r.Get("/runs/{id}/semantic/coverage", h.WorkerSemanticCoverageStatus)
 		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/semantic/coverage/reserve", h.WorkerSemanticCoverageReserve)
 		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/semantic/coverage/settle", h.WorkerSemanticCoverageSettle)
@@ -1295,6 +1434,10 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// retained work no checkpoint attests; the service parks its own live claim (running ->
 		// paused, hold_reason='base_attestation_missing') before the agent ever runs.
 		r.Post("/runs/{id}/base-attestation-hold", h.WorkerRunBaseAttestationHold)
+		// PRD #3252 m4: the Claude phase-switch HOLD. The worker could not bind the next plan/implement
+		// phase to a supported model configuration; the service parks its own live claim (running |
+		// awaiting_approval -> paused, hold_reason='phase_switch_unavailable'). A job run never holds.
+		r.With(h.refuseJobRuns).Post("/runs/{id}/phase-switch-hold", h.WorkerRunPhaseSwitchHold)
 		r.Post("/runs/{id}/repo-agent-source-hold", h.WorkerRunRepoAgentSourceHold)
 
 		// Ownership/terminality probe (#559): worker-authenticated, run-scoped,
@@ -1332,27 +1475,38 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// mountWorkerRoutes, new config knobs, and updating the pinned route-table +
 		// limiter-argument-order tests — so it is left as a follow-up rather than folded
 		// into this hardening pass.
-		r.With(h.refuseJobRuns).Post("/runs/{id}/publish", h.WorkerRunPublish)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Post("/runs/{id}/publish", h.WorkerRunPublish)
 
 		// Held-work publication, step A (issue #2545): the worker of a FAILED run uploads one pack
 		// and the api creates refs/uzi-held/<run-id>/<generation> with the stored credential. It
 		// extends its own read/write deadlines (worker_held_publication.go); the body is capped
 		// at maxPackBytes. Eligibility is checked before the body is read.
-		r.With(h.refuseJobRuns).Post("/runs/{id}/held-publication", h.WorkerRunHeldPublication)
-		r.With(h.refuseJobRuns).Post("/runs/{id}/publication-context", h.WorkerRunPublicationContext)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialHeldPublication).Post("/runs/{id}/held-publication", h.WorkerRunHeldPublication)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Post("/runs/{id}/publication-context", h.WorkerRunPublicationContext)
+
+		// Terminal preservation (issue #4007): the worker of a terminal run publishes its final work
+		// to refs/uzi-terminal/<run-id>. Same deadlines, slot pool and pack cap as the route above;
+		// the route refuses unsupported, with no write, for a worker without
+		// recovery_terminal_preservation_v1.
+		r.With(h.refuseJobRuns, h.refuseEvalTrialTerminalPreservation).Post("/runs/{id}/terminal-preservation", h.WorkerRunTerminalPreservation)
+
+		// Run environment redact maintenance (PRD #4416 M2): the secret versions a run was ever
+		// delivered, opened for its owner, so the worker that holds or last held the run can mask
+		// its output. The answer carries plaintext secrets and is never cacheable.
+		r.With(h.refuseJobRuns).Get("/runs/{id}/run-env-redact", h.WorkerRunEnvRedact)
 
 		// Agent memory (PRD #90): the worker's save_memory tool POSTs one bounded
 		// entry; the read half lists the run's (user, repo) memory the worker fences
 		// into the lead's prompt at claim time. Both derive (user_id, repo_id) from
 		// the run claim inside the service — never from the request body.
-		r.With(h.refuseJobRuns).Post("/runs/{id}/memory", h.WorkerSaveMemory)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/memory", h.WorkerListMemory)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Post("/runs/{id}/memory", h.WorkerSaveMemory)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/memory", h.WorkerListMemory)
 
 		// Run decisions memo (issue #2083): the lead saves one bounded memo per run, fenced on the
 		// claim generation; a resumed mr_rework run reads the prior completed run's memo on its MR
 		// lineage. Both are gated by the decisions_memo_enabled admin setting, failing closed.
-		r.With(h.refuseJobRuns).Post("/runs/{id}/decisions-memo", h.WorkerSaveDecisionsMemo)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/decisions-memo", h.WorkerGetDecisionsMemo)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Post("/runs/{id}/decisions-memo", h.WorkerSaveDecisionsMemo)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/decisions-memo", h.WorkerGetDecisionsMemo)
 
 		// Lead-config record (PRD #3244): the worker reports what its lead agent was configured
 		// to use and what the runtime reported, one claim-fenced row per report.
@@ -1369,12 +1523,12 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// run — never from the request — builds a driver, and returns a coordinate-free
 		// DTO (no WebURL, no forge project id/base url/token; driver errors are mapped
 		// to fixed generic messages so the SDK's embedded URL never reaches the agent).
-		r.With(h.refuseJobRuns).Get("/runs/{id}/forge/issues/{iid}", h.WorkerForgeGetIssue)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/forge/issues", h.WorkerForgeListIssues)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/forge/issues/{iid}/label-events", h.WorkerForgeListIssueLabelEvents)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/forge/merge-requests/{iid}", h.WorkerForgeGetMergeRequest)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/forge/pipelines/{pipeline_id}/jobs", h.WorkerForgePipelineJobs)
-		r.With(h.refuseJobRuns).Get("/runs/{id}/forge/latest-pipeline", h.WorkerForgeLatestPipeline)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/forge/issues/{iid}", h.WorkerForgeGetIssue)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/forge/issues", h.WorkerForgeListIssues)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/forge/issues/{iid}/label-events", h.WorkerForgeListIssueLabelEvents)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/forge/merge-requests/{iid}", h.WorkerForgeGetMergeRequest)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/forge/pipelines/{pipeline_id}/jobs", h.WorkerForgePipelineJobs)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Get("/runs/{id}/forge/latest-pipeline", h.WorkerForgeLatestPipeline)
 
 		// Forge WRITE surface (PRD #700 M4): the mr_rework run's write-back — reply in
 		// and resolve the MR review threads it addressed. The only worker-mediated forge
@@ -1382,8 +1536,8 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// OWNED run and enforces the Decision-11 scope check server-side (the reply/
 		// resolve id must belong to a thread in THIS run's review snapshot), so an
 		// injected "resolve all open threads" is a no-op. Neither touches `main`.
-		r.With(h.refuseJobRuns).Post("/runs/{id}/forge/mr-threads/reply", h.WorkerForgeReplyMRThread)
-		r.With(h.refuseJobRuns).Post("/runs/{id}/forge/mr-threads/resolve", h.WorkerForgeResolveMRThread)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Post("/runs/{id}/forge/mr-threads/reply", h.WorkerForgeReplyMRThread)
+		r.With(h.refuseJobRuns, h.refuseEvalTrialRuns).Post("/runs/{id}/forge/mr-threads/resolve", h.WorkerForgeResolveMRThread)
 
 		// Codex credential bridge (PRD #1171 M1), ships DARK. Bearer-only, run-scoped
 		// worker→API routes over the M1 coordinated-refresh service half. release re-fetches
@@ -1405,14 +1559,14 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// REVIEWED run {id} is a job (refuseJobReviewTargets), not when the run the worker holds
 		// is. The publish, memory and forge routes above are refused when the run the worker
 		// holds is a job (refuseJobRuns).
-		r.With(h.refuseJobReviewTargets).Get("/runs/{id}/trace", h.WorkerRunTrace)
-		r.With(h.refuseJobReviewTargets).Post("/runs/{id}/review", h.WorkerRunReview)
+		r.With(h.refuseJobReviewTargets, h.refuseEvalTrialTargets).Get("/runs/{id}/trace", h.WorkerRunTrace)
+		r.With(h.refuseJobReviewTargets, h.refuseEvalTrialTargets).Post("/runs/{id}/review", h.WorkerRunReview)
 
 		// Task diff-review (PRD #400 M4a): a review run (a task carrying
 		// review_target_run_id) posts its structured findings for the reviewed task.
 		// Review-run-scoped (the worker must own the active review run reviewing {id});
 		// {id} is the TARGET run, not the review run.
-		r.With(h.refuseJobReviewTargets).Post("/runs/{id}/task-review", h.WorkerTaskReview)
+		r.With(h.refuseJobReviewTargets, h.refuseEvalTrialTargets).Post("/runs/{id}/task-review", h.WorkerTaskReview)
 
 		// Job result ingest (PRD #1908): a kind='job' run posts its structured result (report +
 		// findings) before it reports `completed`. Fenced on the worker holding the run and the
@@ -1421,6 +1575,9 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// allowlist (laneWorkerAllowlist): a profile-bound job (PRD #1976) posts its result from a
 		// lane worker, still fenced to job runs by the handler.
 		r.Post("/runs/{id}/job-result", h.WorkerJobResult)
+		r.Post("/runs/{id}/eval-artifact", h.evalArtifact.serveHTTP)
+		r.Get("/runs/{id}/eval-grade-input", h.workerEvalGradeInput)
+		r.Post("/runs/{id}/eval-grade-result", h.workerEvalGradeResult)
 
 		// Job input download (PRD #1909 D8): the worker pulls each attached input file named in
 		// its claim. Fenced on the worker holding the run, the claim generation (query param) and
@@ -1440,8 +1597,8 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// investigates its OWNER'S runs. Every query is scoped to the worker's
 		// user_id (a foreign run id is 404), never a bare run_id lookup.
 		r.Get("/chat/runs", h.WorkerChatListRuns)
-		r.Get("/chat/runs/{id}", h.WorkerChatGetRun)
-		r.Get("/chat/runs/{id}/messages", h.WorkerChatRunMessages)
+		r.With(h.refuseEvalTrialTargets).Get("/chat/runs/{id}", h.WorkerChatGetRun)
+		r.With(h.refuseEvalTrialTargets).Get("/chat/runs/{id}/messages", h.WorkerChatRunMessages)
 		// propose_issue (Decision 8): persists a PENDING proposal (never a forge
 		// write). The per-worker proposal limiter caps mass-creation across a
 		// user's chats; the per-run pending cap is the other half.
@@ -1467,10 +1624,10 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// one that creates rows, so like /proposals and /findings it rides the per-worker
 		// proposal limiter; the per-run pending-version cap (409 too_many_versions) is the other
 		// half. Bind, lookup and ack create no rows and are bounded by the run's own versions.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/pr-description/stage", h.WorkerStagePrDescription)
-		r.Post("/runs/{id}/pr-description/bind", h.WorkerBindPrDescription)
-		r.Post("/runs/{id}/pr-description/lookup", h.WorkerLookupPrDescription)
-		r.Post("/runs/{id}/pr-description/ack", h.WorkerAckPrDescription)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/pr-description/stage", h.WorkerStagePrDescription)
+		r.With(h.refuseEvalTrialRuns).Post("/runs/{id}/pr-description/bind", h.WorkerBindPrDescription)
+		r.With(h.refuseEvalTrialRuns).Post("/runs/{id}/pr-description/lookup", h.WorkerLookupPrDescription)
+		r.With(h.refuseEvalTrialRuns).Post("/runs/{id}/pr-description/ack", h.WorkerAckPrDescription)
 
 		// Durable recovery archive — worker side (PRD #1296 M2, D2/D4). Bearer-only
 		// (RequireWorker), authorized by the caller's worker identity against the
@@ -1491,9 +1648,15 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// claim only. Each call that passes the local checks spends the OWNER's forge quota (a
 		// summary, a branch head and one compare per distinct commit), so it rides the per-worker
 		// proposal limiter in its own route bucket, and a refused claim is memoized for an hour.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/archives/{captureID}/redundancy", h.WorkerRecoveryArchiveRedundancy)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialArchiveRedundancy).Post("/runs/{id}/archives/{captureID}/redundancy", h.WorkerRecoveryArchiveRedundancy)
 		r.Post("/runs/{id}/archives/{captureID}/upload", h.WorkerRecoveryUpload)
 		r.Get("/runs/{id}/archives/{captureID}", h.WorkerRecoveryStatus)
+		// Issue #4628: the fresh resume destination's routes. They ignore the UZI_FRESH_RESUME gate;
+		// all but state are fenced on the calling worker, its claim generation and a claimed transfer.
+		r.With(proposalLimiter.PerWorkerMiddleware).Get("/runs/{id}/fresh-resume/{frid}/bundle", h.WorkerFreshResumeBundle)
+		r.Post("/runs/{id}/fresh-resume/{frid}/abandon", h.WorkerFreshResumeAbandon)
+		r.Post("/runs/{id}/fresh-resume/{frid}/seeded", h.WorkerFreshResumeSeeded)
+		r.Get("/runs/{id}/fresh-resume/{frid}/state", h.WorkerFreshResumeState)
 		// PRD #1349 M1: the post-clone generation-exact hold inventory for this worker's run.
 		r.Get("/runs/{id}/recovery-holds", h.WorkerListRecoveryHolds)
 		// Issue #1582 M1: settle ONE older-generation hold on a completed run by the api's own
@@ -1505,13 +1668,13 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// from the proposal and finding routes', but every bucket is sized by the same
 		// PROPOSAL_RATE_LIMIT_MAX / PROPOSAL_RATE_LIMIT_WINDOW settings: a looping worker
 		// cannot burn the owner's forge budget.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/recovery-holds/{holdID}/settle", h.WorkerSettleRecoveryHold)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/recovery-holds/{holdID}/settle", h.WorkerSettleRecoveryHold)
 		// Issue #1751 M2: the LIVE twin — settle ONE older-generation hold while the same-worker
 		// successor is still live, proven against the target it published (checkpoint ref or run
 		// branch). Same forge cost per call (one ref/branch-head read plus up to three compares,
 		// six on Forgejo, which makes two calls per candidate), so it rides the same per-worker
 		// proposal limiter instance, in its own route bucket.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/recovery-holds/{holdID}/settle-live", h.WorkerSettleRecoveryHoldLive)
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/recovery-holds/{holdID}/settle-live", h.WorkerSettleRecoveryHoldLive)
 	})
 }
 
@@ -1537,6 +1700,9 @@ func (h *Handler) mountControllerRoutes(r chi.Router) {
 		// drains before rolling; distinct from the display-only status report.
 		r.Post("/workers/{workerID}/drain", h.ControllerCordonWorker)
 		r.Post("/workers/{workerID}/dind-maintenance", h.ControllerDindMaintenance)
+		// Hibernation control-write (PRD #4205): the controller reports each step of a
+		// hibernate or wake operation, bound to the op id and validated by the state machine.
+		r.Post("/workers/{workerID}/hibernation", h.ControllerHibernation)
 		// Uncordon control-write (issue #458). Clears draining_since when drift was
 		// reverted so the worker resumes claiming; same path, different method.
 		r.Delete("/workers/{workerID}/drain", h.ControllerUncordonWorker)

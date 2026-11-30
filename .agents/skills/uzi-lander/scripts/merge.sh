@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# merge.sh — the guarded merge: re-check the head and the rework lane at the last moment,
+# merge.sh: the guarded merge, re-check the head and helper lanes at the last moment,
 # admin-merge past the ruleset, then CONFIRM it merged and print the merge SHA for the
 # post-merge watch. The decision to merge is the caller's; this is only the mechanics.
 #
-# Usage: merge.sh OWNER/REPO PR [--expect-head SHA] [--expect-closes N[,N...]|none] [--method squash|merge] [--no-admin] [--no-delete-branch] [--no-rework-check] [--confirm-only]
+# Usage: merge.sh OWNER/REPO PR [--expect-head SHA] [--expect-closes N[,N...]|none] [--method squash|merge] [--no-admin] [--no-delete-branch] [--no-rework-check] [--main-ci-gate] [--confirm-only]
 # OWNER/REPO also accepts a github.com/ or https://github.com/ prefix.
 #   --expect-head   reviewed full SHA or unique hex prefix (7+); resolve prefixes on the forge
 #                   before comparing; a different current head refuses (exit 8)
@@ -18,7 +18,12 @@
 #                   Negated prose ("does not close" + an issue ref) counts everywhere.
 #                   Unreadable or an incomplete commit list refuses (exit 2). Without the
 #                   flag, CLOSES= is printed only.
-#   --no-rework-check  skip the mr_rework guard (ONLY for a repo that is not on uzi).
+#   --no-rework-check  skip helper guards (ONLY for a repo that is not on uzi).
+#   --main-ci-gate  user-authorized low-risk fast merge into vtmocanu/uzi main only.
+#                   Require the reviewed full --expect-head. Waive missing/pending/cancelled
+#                   PR CI and gate the batch on main CI. Refuse known failed checks,
+#                   migration files, and recognized trust-boundary or exact-head CI markers.
+#                   The caller must verify eligibility. Every other merge guard still runs.
 #   --confirm-only  do NOT merge: the PR was already merged OUT OF BAND (e.g. the harness
 #                   classifier refused the in-script `gh pr merge --admin` and the user ran it
 #                   via a `!` line, so merge.sh's own confirm/trail block never executed).
@@ -45,13 +50,16 @@
 #      Also malformed repository syntax or unreadable changelog-policy checkout/origin,
 #      fetched main/PR head, merge-base or diff; no merge attempted.
 #      Also unreadable PR files or live-base migration listing.
+#      Also main's active workflow-run listing unreadable, empty or malformed, or a total_count
+#      mismatch that persists across 4 reads (a mismatch is re-read up to 3 times, adding at
+#      most 12 s of backoff per status).
 #   3  gh error, or the merge command was refused (classifier block, ruleset, conflict):
 #      the exact command is printed for the user to run via a `!` line. Also the PR
 #      conflicting with its base (mergeable=CONFLICTING), checked before the required
 #      checks because GitHub runs no pull_request CI on a conflicting PR: run land-prep.sh
 #      Also an unverifiable merge-lock owner identity: no merge attempted and no
 #      alternate command to execute; reconcile native identity or explicit owner overrides.
-#   4  an mr_rework run is active on this MR — defer
+#   4  helper ownership cannot be read or parsed — no merge
 #   5  every-author blockers live (lib/pr-comments.sh): ANY unresolved, non-outdated review
 #      thread (CodeRabbit, Greptile, CodeQL, a human, any other author), an open
 #      code-scanning alert on the head, or an unacknowledged comment / review body (listed
@@ -76,6 +84,26 @@
 #      require fresh exact-head CI before retrying
 #  13  MIGRATION_COLLISION: an added/renamed/copied migration is at or below the live base head;
 #      renumber with land-prep.sh, then require fresh exact-head CI and review
+#  14  active mr_rework on this MR or ci_fix on its branch — wait, or cancel and
+#      confirm terminal state and inspect preserved work before retrying
+#  15  CHANGELOG_FRAGMENTS_UNCITED (vtmocanu/uzi into main): the PR adds two or more
+#      changelog.d/<uuid>.md fragments and no added fragment's headline (the "- **" line)
+#      cites this PR number or a same-repo issue the merge closes (the CLOSES= set). Whole
+#      references only: "#N", "owner/repo#N" for this repo; another repo's, "#N" followed by
+#      a word byte (#420, #42x) or attached to a word (abc#42) never count. Add the PR
+#      number to one headline, e.g. (#4626, #4649). 0 or 1 fragment is not checked.
+#      Also exit 2 for that check: fragment list or blob unreadable, incomplete closing
+#      metadata (no commits, null message, repository-less reference, null page), or a
+#      non-numeric PR. A baseRefName that is not a string reads as no base (exit 2 at the
+#      required-checks read). Residual gap: the closing set accepts commit-message keyword
+#      forms (e.g. "Fixes: #12") that the release oracle's body grammar rejects, and a PR
+#      number citation satisfies the oracle only when it recognises the PR as the released
+#      commit's identity (default squash subject "(#PR)").
+#  16  STACKED_BASE: the merge would delete the head branch while open PRs use it as their
+#      base (GitHub then closes them, and refuses to reopen them). Retarget each listed PR
+#      first (`gh pr edit N --base main`). An unreadable PR list also refuses (exit 2).
+#      --no-delete-branch skips the check only when the repository's automatic head-branch
+#      deletion (delete_branch_on_merge) reads false; on or unreadable, it still runs.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -89,8 +117,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib/pr-comments.sh"
 # shellcheck source=lib/migrations.sh
 . "$HERE/lib/migrations.sh"
+# shellcheck source=lib/ci-fix.sh
+. "$HERE/lib/ci-fix.sh"
 
-REPO=""; PR=""; EXPECT=""; EXPECT_CLOSES=""; METHOD="squash"; ADMIN=1; DELETE=1; REWORK_CHECK=1; CONFIRM_ONLY=0
+REPO=""; PR=""; EXPECT=""; EXPECT_CLOSES=""; METHOD="squash"; ADMIN=1; DELETE=1; REWORK_CHECK=1; CONFIRM_ONLY=0; MAIN_CI_GATE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --expect-head) EXPECT="${2:?}"; shift 2;;
@@ -100,8 +130,9 @@ while [ $# -gt 0 ]; do
     --no-admin) ADMIN=0; shift;;
     --no-delete-branch) DELETE=0; shift;;
     --no-rework-check) REWORK_CHECK=0; shift;;
+    --main-ci-gate) MAIN_CI_GATE=1; shift;;
     --confirm-only) CONFIRM_ONLY=1; shift;;
-    -h|--help) sed -n '2,29p' "$0"; exit 2;;
+    -h|--help) awk 'NR>1 && /^# Coordination:/ {exit} NR>1' "$0"; exit 2;;
     -*) echo "unknown flag: $1" >&2; exit 2;;
     *) if [ -z "$REPO" ]; then REPO="$1"; elif [ -z "$PR" ]; then PR="$1"; else echo "unexpected arg: $1" >&2; exit 2; fi; shift;;
   esac
@@ -118,10 +149,18 @@ if ! [[ "$REPO" =~ ^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$ ]]; then
 fi
 case "${REPO#*/}" in .|..|*.git) echo 'repository name must not be a dot path or end in .git'; exit 2 ;; esac
 
-pj=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,mergeStateStatus,mergeable,mergeCommit,baseRefName 2>/dev/null) || { echo "gh pr view failed" >&2; exit 3; }
+pj=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,headRefName,mergeStateStatus,mergeable,mergeCommit,baseRefName 2>/dev/null) || { echo "gh pr view failed" >&2; exit 3; }
 state=$(printf '%s' "$pj" | jq -r .state); head=$(printf '%s' "$pj" | jq -r .headRefOid)
 ms=$(printf '%s' "$pj" | jq -r .mergeStateStatus); mg=$(printf '%s' "$pj" | jq -r .mergeable)
-base=$(printf '%s' "$pj" | jq -r '.baseRefName // empty')
+base=$(printf '%s' "$pj" | jq -r 'if (.baseRefName|type) == "string" then .baseRefName else empty end')
+
+if [ "$MAIN_CI_GATE" -eq 1 ]; then
+  if [ "$REPO" != vtmocanu/uzi ] || [ "$base" != main ] || [ "$REWORK_CHECK" -ne 1 ] ||
+     [ "$CONFIRM_ONLY" -ne 0 ] || ! [[ "$EXPECT" =~ ^[[:xdigit:]]{40}$ ]]; then
+    echo 'MAIN_CI_GATE_REFUSED: require vtmocanu/uzi main, a full --expect-head and the writer guard; not merging'
+    exit 2
+  fi
+fi
 
 # The terminal evidence contract, from the ONE place that knows the true merge SHA: print
 # MERGED + MERGE_SHA, append the trail's merge line (trail.sh dedupes an identical last line),
@@ -196,15 +235,21 @@ fi
 # case-insensitive, optional colon, then #N or OWNER/REPO#N. A same-repo reference prints as
 # N; another repo's keeps its OWNER/REPO#N identity. Commits come from the paginated REST list
 # and must number exactly the PR's commit count (REST lists at most 250), or the read fails.
-closes_read() {
-  local meta n pages
-  meta=$(gh pr view "$PR" --repo "$REPO" --json closingIssuesReferences,title 2>/dev/null) || return 1
-  n=$(gh api "repos/$REPO/pulls/$PR" --jq .commits 2>/dev/null) || return 1
-  pages=$(gh api "repos/$REPO/pulls/$PR/commits?per_page=100" --paginate --slurp 2>/dev/null) || return 1
-  { printf '%s\n' "$meta"; printf '%s\n' "$n"; printf '%s\n' "$pages"; } | jq -ser --arg repo "$REPO" '
+# The three reads happen exactly once (closes_fetch) into CR_*; closes_compute and the
+# changelog fragment guard's closes_strict both work over those same captured strings, so
+# no later check can see a different forge answer.
+CR_META=""; CR_N=""; CR_PAGES=""
+closes_fetch() {
+  CR_META=$(gh pr view "$PR" --repo "$REPO" --json closingIssuesReferences,title 2>/dev/null) || return 1
+  CR_N=$(gh api "repos/$REPO/pulls/$PR" --jq .commits 2>/dev/null) || return 1
+  CR_PAGES=$(gh api "repos/$REPO/pulls/$PR/commits?per_page=100" --paginate --slurp 2>/dev/null) || return 1
+}
+CLOSES_JQ_DEFS='
     def norm($o; $num): if ($o // "") == "" or (($o|ascii_downcase) == ($repo|ascii_downcase))
       then ($num|tonumber|tostring) else "\($o)#\($num|tonumber)" end;
-    def kw: [scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b(?:\\s*:\\s*|\\s+|(?=#))([\\w.-]+/[\\w.-]+)?#([0-9]+)") | norm(.[0]; .[1])];
+    def kw: [scan("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b(?:\\s*:\\s*|\\s+|(?=#))([\\w.-]+/[\\w.-]+)?#([0-9]+)") | norm(.[0]; .[1])];'
+closes_compute() {
+  { printf '%s\n' "$CR_META"; printf '%s\n' "$CR_N"; printf '%s\n' "$CR_PAGES"; } | jq -ser --arg repo "$REPO" "$CLOSES_JQ_DEFS"'
     .[0] as $meta | .[1] as $n | ((.[2] // []) | add // []) as $cs
     | if (($meta|type) != "object") or ($meta|has("closingIssuesReferences")|not) or ($meta|has("title")|not)
          or (($n|type) != "number") or (($cs|length) != $n) then error("incomplete") else . end
@@ -213,7 +258,37 @@ closes_read() {
        + ([$meta.title // "", ($cs[] | .commit.message // "")] | map(kw) | add))
     | unique | sort_by([test("/"), (if test("/") then . else tonumber end)]) | join(",")'
 }
-if closes=$(closes_read); then
+# The strict variant for the changelog fragment guard: the same grammar and set over the same
+# CR_* strings, but any shape the lenient read tolerates (null message, repository-less
+# reference, null page, zero commits) errors instead of being read as "closes nothing".
+closes_strict() {
+  # Each captured response must be exactly one JSON value: the joined stream below reads only
+  # its first three values, so a trailing extra value would otherwise be ignored silently.
+  local one
+  for one in "$CR_META" "$CR_N" "$CR_PAGES"; do
+    printf '%s\n' "$one" | jq -se 'length == 1' >/dev/null 2>&1 || return 1
+  done
+  { printf '%s\n' "$CR_META"; printf '%s\n' "$CR_N"; printf '%s\n' "$CR_PAGES"; } | jq -ser --arg repo "$REPO" "$CLOSES_JQ_DEFS"'
+    def bad_ref: (type != "object") or ((.number|type) != "number") or ((.repository|type) != "object")
+      or ((.repository.owner|type) != "object") or ((.repository.owner.login|type) != "string")
+      or ((.repository.name|type) != "string");
+    def bad_commit: (type != "object") or ((.commit|type) != "object") or ((.commit.message|type) != "string");
+    .[0] as $meta | .[1] as $n | .[2] as $pages
+    | if (($meta|type) != "object") or (($meta.title|type) != "string")
+         or (($meta.closingIssuesReferences|type) != "array") or ([$meta.closingIssuesReferences[] | select(bad_ref)] | length > 0)
+         or (($n|type) != "number") or ($n < 1) or ($n != ($n|floor))
+         or (($pages|type) != "array") or ($pages|length) == 0 or ([$pages[] | select(type != "array")] | length > 0)
+      then error("incomplete") else . end
+    | ($pages | add) as $cs
+    | if (($cs|length) != $n) or ([$cs[] | select(bad_commit)] | length > 0) then error("incomplete") else . end
+    | ([$meta.closingIssuesReferences[]
+         | norm("\(.repository.owner.login)/\(.repository.name)"; (.number|tostring))]
+       + ([$meta.title, ($cs[] | .commit.message)] | map(kw) | add))
+    | unique | sort_by([test("/"), (if test("/") then . else tonumber end)]) | join(",")'
+}
+closes_known=0
+if closes_fetch && closes=$(closes_compute); then
+  closes_known=1
   echo "CLOSES=${closes:-none}"
 if [ -n "$EXPECT_CLOSES" ] && [ "$closes" != "$want_closes" ]; then
     echo "CLOSING REFERENCES MISMATCH: merging would close [${closes:-none}], expected [${want_closes:-none}]; fix the PR body (a negated \"does not close #N\" still closes) and re-run"; exit 11
@@ -223,25 +298,36 @@ else
   [ -z "$EXPECT_CLOSES" ] || { echo "closing references unreadable; not merging"; exit 2; }
 fi
 
-# mr_rework guard, last moment — FAIL CLOSED: an absent uzi, a failed listing or unreadable
-# JSON cannot rule out an active rework (exit 4). Only a successful listing that shows the
-# repo is not connected skips it; --no-rework-check is the explicit bypass for such a repo.
-if [ "$REWORK_CHECK" -eq 1 ]; then
-  command -v uzi >/dev/null 2>&1 || { echo "uzi CLI absent; cannot rule out an active mr_rework (pass --no-rework-check for a repo not on uzi)"; exit 4; }
+# Helper guard: repeat after the expensive preflights. A snapshot is not a lease.
+# Keep --no-rework-check restricted to repos not on uzi; no active-run bypass.
+helper_guard() {
+  local rl repo_id branch active n
+  [ "$REWORK_CHECK" -eq 1 ] || return 0
+  command -v uzi >/dev/null 2>&1 || { echo "uzi CLI absent; cannot rule out active helpers (pass --no-rework-check for a repo not on uzi)"; return 4; }
   rl=$(uzi repo list --json 2>/dev/null) && printf '%s' "$rl" | jq -e 'type=="array"' >/dev/null 2>&1 \
-    || { echo "uzi repo list failed; cannot rule out an active mr_rework"; exit 4; }
+    || { echo "uzi repo list failed; cannot rule out active helpers"; return 4; }
   repo_id=$(printf '%s' "$rl" | jq -r --arg p "$REPO" '.[]|select(.path_with_namespace==$p)|.id' | head -1)
   if [ -n "$repo_id" ]; then
-    runs=$(uzi run list --json 2>/dev/null) && printf '%s' "$runs" | jq -e 'type=="array"' >/dev/null 2>&1 \
-      || { echo "uzi run list failed; cannot rule out an active mr_rework"; exit 4; }
-    n=$(printf '%s' "$runs" | jq -r --arg repo "$repo_id" --argjson pr "$PR" \
-      '[.[]|select(.kind=="mr_rework" and .repo_id==$repo and .mr_iid==$pr and ((.status|test("completed|failed|cancelled"))|not))]|length') \
-      || { echo "could not parse uzi run list; cannot rule out an active mr_rework"; exit 4; }
-    [ "${n:-0}" -gt 0 ] && { echo "mr_rework ACTIVE on #$PR — defer"; exit 4; }
+    branch=$(printf '%s' "$pj" | jq -er '.headRefName | select(type=="string" and length>0)') \
+      || { echo "PR source branch unreadable; cannot rule out active helpers"; return 4; }
+    branch_writers_read "$repo_id" "$branch" "$PR" \
+      || { echo "$WRITERS_ERR; cannot rule out active helpers"; return 4; }
+    active=$WRITERS
+    print_writers_visibility
+    n=$(printf '%s' "$active" | jq -se 'if length == 1 and (.[0] | type) == "array" then .[0] | length else error("bad") end' 2>/dev/null) \
+      && case "$n" in ''|*[!0-9]*) false;; esac \
+      || { echo "could not parse helper writers; cannot rule out active helpers"; return 4; }
+    if [ "$n" -gt 0 ]; then
+      printf '%s' "$active" | jq -r '.[] | "ACTIVE_HELPER=\(.id) kind=\(.kind) status=\(.status)"'
+      echo "wait (mr_rework: scripts/wait-mrrework.sh), or cancel the exact run and confirm terminal state; inspect branch delta, preserved_patch, recovery and held publications before retrying"
+      return 14
+    fi
   else
     echo "note: $REPO is not connected to uzi; rework check skipped"
   fi
-fi
+  return 0
+}
+helper_guard || exit "$?"
 
 # A conflicting PR gets no pull_request CI at all, so its checks read as "none reported":
 # name the real cause first. UNKNOWN (GitHub still computing) falls through to the checks.
@@ -250,39 +336,41 @@ if [ "$mg" = "CONFLICTING" ]; then
   exit 3
 fi
 
-# Required checks on the head — FAIL CLOSED: unreadable JSON is "not merging", an EMPTY list
-# is "not merging" (a head with no check runs — CI skipped, a missed dispatch — would
-# otherwise merge ungated), a cancelled required check is not green (supersession), pending
-# is not green. gh exits non-zero while still printing the array when a check is failing or
-# pending, so its status only matters when no array came back.
-cj_rc=0
-req=""; [ -n "$base" ] && req=$(required_contexts "$REPO" "$base")
-[ -n "$req" ] || { echo "cannot read the required checks of ${base:-the base branch}; not merging"; exit 2; }
-ci_scope=required; [ "$req" = '[]' ] && ci_scope=all
-cj=$(pr_ci_checks "$REPO" "$PR" "$req" "$head" "$base" 2>/dev/null) || cj_rc=$?
-if ! ci_checks_valid "$cj"; then
-  echo "cannot read the required checks for #$PR (gh exit $cj_rc); not merging"; exit 2
-fi
-if [ "$(printf '%s' "$cj" | jq 'length')" -eq 0 ]; then
-  echo "no $ci_scope checks reported on ${head:0:8}; not merging"; exit 2
-fi
-f=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="fail")]|length')
-p=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="pending")]|length')
-c=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="cancel")]|length')
-[ "$f" -gt 0 ] && { echo "required check failing on ${head:0:8}; not merging"; exit 1; }
-[ "$p" -gt 0 ] && { echo "required checks still pending on ${head:0:8}; not merging"; exit 2; }
-# A required context that has not registered yet is pending too (lib/required-checks.sh).
-miss=$(missing_required "$req" "$cj") || { echo "cannot compare the required checks on ${head:0:8}; not merging"; exit 2; }
-[ "$miss" -gt 0 ] && { echo "$miss required check(s) not yet reported on ${head:0:8}; not merging"; exit 2; }
-[ "$c" -gt 0 ] && { echo "a required check on ${head:0:8} was cancelled (superseded?); not merging"; exit 2; }
-# A non-zero gh exit that no failing or pending check explains is a partial read (an API
-# failure mid-listing), not a verdict. And at least one required check must have PASSED:
-# `skipping` alone means no required gate ran; path-filtered checks that skip next to a
-# passing one are fine.
-[ "$cj_rc" -ne 0 ] && { echo "gh pr checks exited $cj_rc with no failing or pending check on ${head:0:8} (partial read?); not merging"; exit 2; }
-ok=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="pass")]|length')
-if [ "$req" != '[]' ] && [ "$ok" -eq 0 ]; then
-  echo "no required check passed on ${head:0:8} (only: $(printf '%s' "$cj" | jq -r '[.[].bucket]|unique|join(",")')); not merging"; exit 2
+if [ "$MAIN_CI_GATE" -eq 0 ]; then
+  # Required checks on the head — FAIL CLOSED: unreadable JSON is "not merging", an EMPTY list
+  # is "not merging" (a head with no check runs — CI skipped, a missed dispatch — would
+  # otherwise merge ungated), a cancelled required check is not green (supersession), pending
+  # is not green. gh exits non-zero while still printing the array when a check is failing or
+  # pending, so its status only matters when no array came back.
+  cj_rc=0
+  req=""; [ -n "$base" ] && req=$(required_contexts "$REPO" "$base")
+  [ -n "$req" ] || { echo "cannot read the required checks of ${base:-the base branch}; not merging"; exit 2; }
+  ci_scope=required; [ "$req" = '[]' ] && ci_scope=all
+  cj=$(pr_ci_checks "$REPO" "$PR" "$req" "$head" "$base" 2>/dev/null) || cj_rc=$?
+  if ! ci_checks_valid "$cj"; then
+    echo "cannot read the required checks for #$PR (gh exit $cj_rc); not merging"; exit 2
+  fi
+  if [ "$(printf '%s' "$cj" | jq 'length')" -eq 0 ]; then
+    echo "no $ci_scope checks reported on ${head:0:8}; not merging"; exit 2
+  fi
+  f=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="fail")]|length')
+  p=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="pending")]|length')
+  c=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="cancel")]|length')
+  [ "$f" -gt 0 ] && { echo "required check failing on ${head:0:8}; not merging"; exit 1; }
+  [ "$p" -gt 0 ] && { echo "required checks still pending on ${head:0:8}; not merging"; exit 2; }
+  # A required context that has not registered yet is pending too (lib/required-checks.sh).
+  miss=$(missing_required "$req" "$cj") || { echo "cannot compare the required checks on ${head:0:8}; not merging"; exit 2; }
+  [ "$miss" -gt 0 ] && { echo "$miss required check(s) not yet reported on ${head:0:8}; not merging"; exit 2; }
+  [ "$c" -gt 0 ] && { echo "a required check on ${head:0:8} was cancelled (superseded?); not merging"; exit 2; }
+  # A non-zero gh exit that no failing or pending check explains is a partial read (an API
+  # failure mid-listing), not a verdict. And at least one required check must have PASSED:
+  # `skipping` alone means no required gate ran; path-filtered checks that skip next to a
+  # passing one are fine.
+  [ "$cj_rc" -ne 0 ] && { echo "gh pr checks exited $cj_rc with no failing or pending check on ${head:0:8} (partial read?); not merging"; exit 2; }
+  ok=$(printf '%s' "$cj" | jq '[.[]|select(.bucket=="pass")]|length')
+  if [ "$req" != '[]' ] && [ "$ok" -eq 0 ]; then
+    echo "no required check passed on ${head:0:8} (only: $(printf '%s' "$cj" | jq -r '[.[].bucket]|unique|join(",")')); not merging"; exit 2
+  fi
 fi
 
 # ---- every-author blockers, last moment — FAIL CLOSED ---------------------------------------
@@ -375,26 +463,59 @@ release_run_unneeded() {  # $1 = run head sha, $2 = run title
 # release to re-cut (exit 10). A run already in progress in ci.yml or kind-smoke.yml finishes.
 # Ordinary in-flight main CI does not block. Every non-completed run is enumerated (one
 # paginated Actions query per active status, no recency window). Refuses (exit 2) on a failed
-# or empty page set, a record missing the fields the decision reads, or an incomplete listing:
-# every page's total_count must agree and equal the records fetched, and GitHub caps filtered
-# run searches at 1,000 results, so a total_count above 1000 cannot be enumerated.
+# call, empty output, anything but exactly one top-level JSON value, an empty or malformed page
+# set, a record missing the fields the decision reads, a non-integer or negative total_count,
+# or a total_count above 1000 (GitHub caps filtered run searches at 1,000 results, so that
+# cannot be enumerated). None of those is retried.
+# A total_count disagreement between pages, or a total that differs from the records fetched,
+# can be a run listing that changed between page reads, so it is re-read per status: the first
+# read plus up to 3 re-queries, sleeping 2*N seconds before re-query N. That is at most 12 s per
+# status and 60 s across the five statuses of ADDED backoff, with the API call time on top. A
+# mismatch that persists across all 4 reads refuses (exit 2). jq prints OK (then the hit rows)
+# or the single line MISMATCH; any other first line is a parse failure.
 rel=""
 for st in queued in_progress waiting requested pending; do
-  pg=$(gh api --paginate --slurp "repos/$REPO/actions/runs?branch=main&status=$st&per_page=100" 2>/dev/null) \
-    || { echo "cannot read main's $st workflow runs; not merging"; exit 2; }
-  hit=$(printf '%s' "$pg" | jq -r '
-    if type != "array" or length == 0 then error("pages") else . end
-    | if all(.[]; type == "object" and (.workflow_runs|type) == "array" and (.total_count|type) == "number")
-      then . else error("page") end
-    | (.[0].total_count) as $total
-    | if all(.[]; .total_count == $total) and $total <= 1000 and ([.[].workflow_runs|length]|add) == $total
-      then . else error("incomplete") end
-    | [.[].workflow_runs[]]
-    | map(if type == "object" and (.status|type) == "string" and (.display_title|type) == "string"
-            and (.head_sha|type) == "string" and (.id|type) == "number" then . else error("record") end)
-    | [.[] | select(.status != "completed" and (.display_title|startswith("chore(release):")))
-        | "\(.head_sha)\t\(.name // "?") #\(.id) \(.head_sha[0:8])\t\(.display_title)\t\(.status)\t\(.path // "-")"] | join("\n")' 2>/dev/null) \
-    || { echo "cannot parse main's $st workflow runs; not merging"; exit 2; }
+  retry=0
+  while :; do
+    pg=$(gh api --paginate --slurp "repos/$REPO/actions/runs?branch=main&status=$st&per_page=100" 2>/dev/null) \
+      || { echo "cannot read main's $st workflow runs; not merging"; exit 2; }
+    out=$(printf '%s' "$pg" | jq -rs '
+      if length != 1 then error("values") else .[0] end
+      | if type != "array" or length == 0 then error("pages") else . end
+      | . as $pages
+      | if all($pages[]; type == "object" and (.workflow_runs|type) == "array") then . else error("page") end
+      | if all($pages[]; (.total_count|type) == "number" and (.total_count == (.total_count|floor)) and .total_count >= 0)
+        then . else error("count") end
+      | [$pages[].workflow_runs[]] as $recs
+      | if all($recs[]; type == "object" and (.status|type) == "string" and (.display_title|type) == "string"
+            and (.head_sha|type) == "string" and (.id|type) == "number"
+            and (.path == null or (.path|type) == "string")) then . else error("record") end
+      | if any($pages[]; .total_count > 1000) then error("incomplete") else . end
+      | ($pages[0].total_count) as $total
+      | if all($pages[]; .total_count == $total) and ($recs|length) == $total then
+          "OK",
+          # Row fields are tab-joined and read back by field position, so a tab, newline or CR
+          # inside an attacker-chosen string (title, name, path) is flattened to a space first.
+          def flat: gsub("[\t\n\r]"; " ");
+          ($recs[] | select(.status != "completed" and (.display_title|startswith("chore(release):")))
+            | "\(.head_sha|flat)\t\(.name // "?"|flat) #\(.id) \(.head_sha[0:8]|flat)\t\(.display_title|flat)\t\(.status|flat)\t\(.path // "-"|flat)")
+        else "MISMATCH" end' 2>/dev/null) \
+      || { echo "cannot parse main's $st workflow runs; not merging"; exit 2; }
+    first=${out%%$'\n'*}
+    if [ "$first" = OK ]; then
+      hit=${out#OK}; hit=${hit#$'\n'}
+      break
+    elif [ "$out" = MISMATCH ]; then
+      if [ "$retry" -ge 3 ]; then
+        echo "cannot parse main's $st workflow runs (total_count mismatch persisted across 4 reads); not merging"; exit 2
+      fi
+      retry=$((retry + 1))
+      echo "main's $st run listing changed while paging (total_count mismatch); re-reading (retry $retry/3)"
+      sleep $((2 * retry))
+    else
+      echo "cannot parse main's $st workflow runs; not merging"; exit 2
+    fi
+  done
   [ -n "$hit" ] && rel="${rel:+$rel
 }$hit"
 done
@@ -479,6 +600,68 @@ if [ "$REPO" = vtmocanu/uzi ] && [ "$base" = main ]; then
     echo 'Rebase or merge origin/main into the PR branch, then require fresh exact-head CI and review before retrying merge.sh.'
     exit 12
   fi
+  # Changelog fragment citation guard (#4669). Two or more fragments added by this PR
+  # can each only be credited to the release commit through a cited identity, and the squash
+  # commit carries one PR number: refuse unless some added fragment's HEADLINE cites this PR
+  # or a same-repo issue the merge closes. Whole references only; every unreadable input
+  # refuses (exit 2) rather than reading as "no fragments" or "cited".
+  frag_list=$(git -C "$policy_root" diff --no-ext-diff --no-textconv --no-renames --diff-filter=A --name-only \
+    "$policy_base" "$head" -- changelog.d) \
+    || { echo 'cannot list the changelog fragments this PR adds; not merging'; exit 2; }
+  # grep: 0 = matches, 1 = no fragment path (an empty list), anything else = a failed filter.
+  frag_rc=0
+  frags=$(printf '%s\n' "$frag_list" | grep -E '^changelog\.d/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.md$') || frag_rc=$?
+  [ "$frag_rc" -le 1 ] || { echo 'cannot filter the changelog fragments this PR adds; not merging'; exit 2; }
+  frag_count=$(printf '%s' "$frags" | awk 'END { print NR }') && [[ "$frag_count" =~ ^[0-9]+$ ]] \
+    || { echo 'cannot count the changelog fragments this PR adds; not merging'; exit 2; }
+  if [ "$frag_count" -ge 2 ]; then
+    [[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo "PR number '$PR' is not numeric; cannot check the changelog fragment citations; not merging"; exit 2; }
+    # Same captured closing metadata as CLOSES= above (no second forge read), validated strictly.
+    if [ "$closes_known" -ne 1 ] || ! frag_closes=$(closes_strict) || [ "$frag_closes" != "$closes" ]; then
+      echo 'closing metadata incomplete for the changelog fragment check; not merging'; exit 2
+    fi
+    frag_accept=" $PR "
+    for frag_ref in ${closes//,/ }; do
+      case "$frag_ref" in */*) ;; *) frag_accept+="$frag_ref ";; esac
+    done
+    frag_heads=""
+    while IFS= read -r frag_path; do
+      [ -n "$frag_path" ] || continue
+      frag_blob=$(git -C "$policy_root" cat-file blob "$head:$frag_path") \
+        || { echo "cannot read $frag_path at the PR head; not merging"; exit 2; }
+      frag_heads+=$(printf '%s\n' "$frag_blob" | LC_ALL=C grep -a '^- \*\*' || true)$'\n'
+    done <<< "$frags"
+    # A cite is "#<digits>" whose next byte is not a word byte (word() from the release
+    # oracle's subject parser, scripts/assert-changelog-covers-release.sh) and whose run of
+    # word, ".", "/", "-" bytes immediately before "#" is empty or exactly this repository's
+    # owner/repo. Both sides are deliberately stricter than the oracle: its section match
+    # ends a number at any non-digit, and its subject parser ignores the byte before "#".
+    if ! printf '%s' "$frag_heads" | LC_ALL=C awk -v repo="$REPO" -v accept="$frag_accept" '
+        function word(c) { return c ~ /[[:alnum:]_]/ || c > "\177" }
+        function pfx(c) { return word(c) || c == "." || c == "/" || c == "-" }
+        {
+          for (i = 1; i <= length($0); i++) {
+            if (substr($0, i, 1) != "#") continue
+            j = i + 1
+            while (substr($0, j, 1) ~ /^[0-9]$/) j++
+            if (j == i + 1) continue
+            if (j <= length($0) && word(substr($0, j, 1))) continue
+            num = substr($0, i + 1, j - i - 1); sub(/^0+/, "", num)
+            if (num == "") continue
+            k = i - 1
+            while (k >= 1 && pfx(substr($0, k, 1))) k--
+            p = substr($0, k + 1, i - k - 1)
+            if (p == "" || (p ~ /^[^\/]+\/[^\/]+$/ && tolower(p) == repo))
+              if (index(accept, " " num " ")) found = 1
+          }
+        }
+        END { exit found ? 0 : 1 }'; then
+      echo "CHANGELOG_FRAGMENTS_UNCITED: this PR adds $frag_count changelog fragments and no headline cites #$PR or an issue it closes:"
+      printf '%s\n' "$frags" | sed 's/^/  /'
+      echo "Add the PR number to one headline, for example (#<issue>, #$PR); then re-run merge.sh on the new head."
+      exit 15
+    fi
+  fi
 fi
 
 # Read the live base inside the merge-lock window, after all other preflights.
@@ -487,6 +670,22 @@ fi
 # Out-of-band base moves after this snapshot remain a race; GitHub pins only the head.
 migration_files=$(migration_pr_files "$REPO" "$PR") \
   || { echo 'cannot read PR files for migration check; not merging'; exit 2; }
+if [ "$MAIN_CI_GATE" -eq 1 ]; then
+  # Check both paths, so a deleted, modified or renamed-away migration is also ineligible.
+  if ! jq -e '
+    length>0 and all(.[]; (.filename|length)>0 and
+      (if (.status=="renamed" or .status=="copied") then
+        (.previous_filename|type)=="string" and (.previous_filename|length)>0
+      else true end))
+    and all(.[] | .filename, (.previous_filename // "");
+      startswith("api/internal/store/migrations/") | not)
+    and all(.[] | .filename, (.previous_filename // "");
+      test("^(api/internal/(vault|secretbox)/|agent/src/(guardrails|runner-uid|claude-global-config|redact)\\.ts$)") | not)
+    ' <<< "$migration_files" >/dev/null; then
+    echo 'MAIN_CI_GATE_REFUSED: migration, trust-boundary path or incomplete file evidence; not merging'
+    exit 2
+  fi
+fi
 migration_info=$(migration_report "$migration_files" '[]') \
   || { echo 'cannot read introduced migration versions; not merging'; exit 2; }
 if [ "$(printf '%s' "$migration_info" | jq '.added | length')" -gt 0 ]; then
@@ -504,8 +703,69 @@ if [ "$(printf '%s' "$migration_info" | jq '.added | length')" -gt 0 ]; then
   fi
 fi
 
-# --match-head-commit makes GitHub itself refuse the merge if the head moved after the
-# preflight above (a push in the window), so --expect-head is enforced server-side too.
+if [ "$MAIN_CI_GATE" -eq 1 ]; then
+  # A head-pinned rollup distinguishes no checks yet ([]) from an unreadable lookup.
+  # Wait-related states may pass this opt-in; a recorded red cannot.
+  snapshot=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,baseRefName,mergeable,labels,statusCheckRollup 2>/dev/null) ||
+    { echo 'MAIN_CI_GATE_REFUSED: cannot read PR eligibility; not merging'; exit 2; }
+  eligibility=$(jq -ser --arg head "$head" '
+    def blocked_label:
+      ascii_downcase | test("^(security|area::security|trust[-_ ]boundary|exact[-_ ]head[-_ ]ci)$");
+    if length!=1 then error("documents") else .[0] end
+    | if .state!="OPEN" or .headRefOid!=$head or .baseRefName!="main" or .mergeable!="MERGEABLE"
+         or (.labels|type)!="array" or (.statusCheckRollup|type)!="array"
+         or any(.labels[]; (.name|type)!="string")
+         or any(.statusCheckRollup[];
+           if .__typename=="CheckRun" then
+             (.status | IN("QUEUED","IN_PROGRESS","COMPLETED","WAITING","REQUESTED","PENDING") | not)
+             or (.conclusion | IN("","ACTION_REQUIRED","CANCELLED","FAILURE","NEUTRAL","SKIPPED",
+                                   "STALE","STARTUP_FAILURE","SUCCESS","TIMED_OUT") | not)
+             or (.status=="COMPLETED" and .conclusion=="")
+           elif .__typename=="StatusContext" then
+             (.state | IN("EXPECTED","ERROR","FAILURE","PENDING","SUCCESS") | not)
+           else true end)
+      then error("eligibility") else . end
+    | if any(.labels[]; .name|blocked_label) then "marked"
+      elif any(.statusCheckRollup[];
+           if .__typename=="CheckRun" then
+             .conclusion | IN("FAILURE","TIMED_OUT","STARTUP_FAILURE","ACTION_REQUIRED")
+           else .state | IN("FAILURE","ERROR") end) then "red"
+      else "allowed" end' <<< "$snapshot" 2>/dev/null) ||
+    { echo 'MAIN_CI_GATE_REFUSED: PR evidence unreadable, moved or not mergeable; not merging'; exit 2; }
+  case "$eligibility" in
+    marked) echo 'MAIN_CI_GATE_REFUSED: trust-boundary or exact-head CI marker; not merging'; exit 2 ;;
+    red) echo 'MAIN_CI_GATE_REFUSED: a PR check failed; not merging'; exit 1 ;;
+    allowed) : ;;
+    *) echo 'MAIN_CI_GATE_REFUSED: unknown eligibility; not merging'; exit 2 ;;
+  esac
+fi
+# Deleting a branch other open PRs use as their base closes them (#4825). Refuse first.
+# --no-delete-branch only drops gh's own deletion: the repository's automatic deletion still
+# removes the branch, so the guard also runs when that setting is on or unreadable.
+guard_stacked=$DELETE
+if [ "$DELETE" -eq 0 ]; then
+  auto_delete=$(gh api "repos/$REPO" --jq .delete_branch_on_merge 2>/dev/null) || auto_delete=""
+  [ "$auto_delete" = false ] || guard_stacked=1
+fi
+if [ "$guard_stacked" -eq 1 ]; then
+  head_ref=$(printf '%s' "$pj" | jq -r 'if (.headRefName|type) == "string" then .headRefName else empty end')
+  [ -n "$head_ref" ] || { echo 'STACKED_BASE_UNKNOWN: head branch unreadable; not merging'; exit 2; }
+  if ! stacked=$(gh pr list --repo "$REPO" --state open --base "$head_ref" --limit 1000 --json number 2>/dev/null) ||
+     ! stacked=$(printf '%s' "$stacked" | jq -er 'if type == "array" then map(.number|tostring)|join(" ") else error end' 2>/dev/null); then
+    echo "STACKED_BASE_UNKNOWN: open PRs based on $head_ref unreadable; not merging"
+    exit 2
+  fi
+  if [ -n "$stacked" ]; then
+    echo "STACKED_BASE: open PR(s) based on $head_ref: $stacked; deleting it would close them. Retarget first (gh pr edit N --repo $REPO --base $base) and re-run; not merging"
+    exit 16
+  fi
+fi
+# --match-head-commit makes GitHub itself refuse a push after preflight. Keep the writer
+# recheck last so the optional eligibility reads add no delay between it and the merge.
+helper_guard || exit "$?"
+if [ "$MAIN_CI_GATE" -eq 1 ]; then
+  printf 'MAIN_CI_GATE: PR #%s at %s will use batch main CI; PR CI wait waived by user approval\n' "$PR" "$head"
+fi
 cmd=(gh pr merge "$PR" --repo "$REPO" "--$METHOD" --match-head-commit "$head")
 [ "$DELETE" -eq 1 ] && cmd+=(--delete-branch)
 [ "$ADMIN" -eq 1 ] && cmd+=(--admin)

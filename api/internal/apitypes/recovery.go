@@ -73,6 +73,9 @@ type RecoveryArchiveSummaryDTO struct {
 	HasOpenHold bool                          `json:"has_open_hold"`
 	Counts      RecoveryArchiveStateCountsDTO `json:"counts"`
 	Archives    []RecoveryArchiveDTO          `json:"archives"`
+	// AdminDebugRead is true only on an admin run debug read of another user's run
+	// (issue #4198); omitted otherwise.
+	AdminDebugRead bool `json:"admin_debug_read,omitempty"`
 }
 
 // ── Worker-facing archive RPC (PRD #1296 M3 consumes; frozen here, D8) ────────────────
@@ -425,6 +428,12 @@ type RecoveryCustodyAggregateDTO struct {
 	CustodyHoldLimit      int `json:"custody_hold_limit"`
 	DecisionNeeded        int `json:"decision_needed"`
 	BlockedRuns           int `json:"blocked_runs"`
+	// FreshReservedUnits (#4628) is how many of AdmissionCountedHolds are fresh-resume
+	// reservations rather than holds: a pending transfer, or a claimed/seeded/superseded one
+	// while the destination's open hold at the transfer's claim generation exists and is not
+	// otherwise counted. The per-hold counted flags plus this
+	// field sum to AdmissionCountedHolds.
+	FreshReservedUnits int `json:"fresh_reserved_units"`
 }
 
 // RecoveryCustodyHoldsDTO is the owner GET /api/recovery/holds response (PRD #1349 M1 D7). M5
@@ -432,6 +441,10 @@ type RecoveryCustodyAggregateDTO struct {
 type RecoveryCustodyHoldsDTO struct {
 	Aggregate RecoveryCustodyAggregateDTO `json:"aggregate"`
 	Holds     []RecoveryCustodyHoldDTO    `json:"holds"`
+	// OwnerID names whose holds these are. Set only when the request named a ?user= or ?run=
+	// scope (admin run debug); omitted on the plain own-holds listing so that response is
+	// unchanged.
+	OwnerID string `json:"owner_id,omitempty"`
 }
 
 // RecoveryReconcileRequest names the saved archive identity for one ended generation.

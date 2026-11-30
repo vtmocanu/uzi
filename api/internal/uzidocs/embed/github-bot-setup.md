@@ -311,6 +311,8 @@ every repository you named, and the PEM is the complete file.
 
 ## Least privilege: what uzi verifies
 
+Your own token-expiry banner (expired, expiring or unverified) works the same on GitHub; see "Your token-expiry banner" in [GitLab bot setup](./gitlab-bot-setup.md#least-privilege-what-uzi-verifies).
+
 Same posture as [GitLab bot setup](./gitlab-bot-setup.md#least-privilege-what-uzi-verifies),
 mapped onto GitHub's model. The two credential types are checked by different
 code paths: a PAT is checked by its scopes, an App by the permissions on its

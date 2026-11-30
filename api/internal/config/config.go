@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -18,16 +19,51 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/vtmocanu/uzi/api/internal/auth"
 	"github.com/vtmocanu/uzi/api/internal/autoselect"
 	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
 	"github.com/vtmocanu/uzi/api/internal/settings"
-	"github.com/vtmocanu/uzi/api/internal/workersize"
+	"github.com/vtmocanu/uzi/api/internal/workersize/builtin"
 )
+
+// defaultDBMaxConns is the pgx pool size when neither DB_MAX_CONNS nor the DATABASE_URL
+// pool_max_conns parameter sets one. A fixed constant, never derived from runtime.NumCPU.
+const defaultDBMaxConns int32 = 20
+
+// resolveDBMaxConns picks the pool size from raw (the DB_MAX_CONNS value) then the dsn's
+// pool_max_conns parameter, then defaultDBMaxConns, and reports which one won ("env", "dsn",
+// "default"). An invalid raw value is warned about and skipped. A dsn pool_max_conns that is
+// present but not a positive int32 returns (0, "dsn"): no override, so store.OpenPool's own
+// parse fails boot as before. A dsn pgconn cannot parse is never logged (it holds credentials)
+// and falls through to the default.
+func resolveDBMaxConns(raw, dsn string) (int32, string) {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 32); err == nil && v > 0 {
+			return int32(v), "env"
+		}
+		slog.Warn("DB_MAX_CONNS is not a positive 32-bit integer; ignoring it", "value", raw)
+	}
+	if pc, err := pgconn.ParseConfig(dsn); err == nil {
+		if p, ok := pc.RuntimeParams["pool_max_conns"]; ok {
+			if v, perr := strconv.ParseInt(p, 10, 32); perr == nil && v > 0 {
+				return int32(v), "dsn"
+			}
+			return 0, "dsn"
+		}
+	}
+	return defaultDBMaxConns, "default"
+}
 
 // Config holds all runtime settings derived from the environment.
 type Config struct {
+	// EvalGradingEnabled opens admission after every API and maintenance process is upgraded.
+	EvalGradingEnabled bool
+
 	// Addr is the TCP address the API listens on (e.g. ":8080").
 	Addr string
 	// TLSAddr, TLSCertFile and TLSKeyFile configure the OPTIONAL SECOND listener
@@ -52,6 +88,12 @@ type Config struct {
 	TLSKeyFile  string
 	// DatabaseURL is the pgx connection string.
 	DatabaseURL string
+	// DBMaxConns is the resolved pgx pool size: DB_MAX_CONNS first, then the DATABASE_URL
+	// pool_max_conns parameter, then defaultDBMaxConns. 0 means "do not override" (the DSN
+	// carried an invalid pool_max_conns, which store.OpenPool rejects at boot).
+	DBMaxConns int32
+	// DBMaxConnsSource says where DBMaxConns came from: "env", "dsn" or "default".
+	DBMaxConnsSource string
 	// JWTSecret is the validated HS256 signing key.
 	JWTSecret []byte
 	// AuthTokenTTL is the session lifetime and cookie MaxAge.
@@ -158,6 +200,20 @@ type Config struct {
 	// tracker host. EMPTY by default, which means no connection can be created:
 	// IssueTrackerBaseURLAllowed is false for every URL.
 	IssueTrackerAllowedBaseURLs []string
+	// ProviderAllowedBaseURLs is the operator allowlist of exact model-provider base URLs, WITH
+	// path (PRD #4320, UZI_PROVIDER_ALLOWED_BASE_URLS). Entries are normalized by
+	// providers.NormalizeBaseURL; a provider URL matches only an equal entry (no prefix or segment
+	// matching). Empty or unset means the feature is off: no provider can be created.
+	ProviderAllowedBaseURLs []string
+	// ProviderAllowLoopback (UZI_PROVIDER_ALLOW_LOOPBACK, default false) is the explicit dev flag
+	// that lets a loopback host, and http for it, appear in the allowlist and in a provider URL.
+	ProviderAllowLoopback bool
+	// ProviderExtraCAFile (UZI_PROVIDER_EXTRA_CA_FILE) is the path of an extra PEM CA bundle the
+	// provider Test probe trusts in addition to the system roots; empty means system roots only.
+	// ProviderExtraCAPEM is that file's content, read and parsed at boot (an unreadable file or
+	// one with no certificate refuses boot). Only the probe client uses it.
+	ProviderExtraCAFile string
+	ProviderExtraCAPEM  []byte
 	// ForgePollInterval is the per-enabled-repo incremental poll cadence.
 	ForgePollInterval time.Duration
 	// ForgeReconcileEvery is the number of incremental polls between full
@@ -429,6 +485,10 @@ type Config struct {
 	RunIdleTimeout             time.Duration // worker-side no-message idle cap
 	WorkerTaskIdleTimeout      time.Duration // PRD #517 M5: interactive-task park idle cap (worker-side); rides the claim
 	RunMaxIterations           int           // implement⇄review loop cap (worker-side)
+
+	// AnalyticsSnapshotInterval is the cadence of the stored admin all-users all-time documents
+	// (Spend, issue #4771; Reliability, Capacity, Quality and Flow, issue #4837); 0 turns the feature off. UZI_ANALYTICS_SNAPSHOT_INTERVAL, default 4h.
+	AnalyticsSnapshotInterval time.Duration
 	// HandoffRunTimeout / HandoffRunMaxIterations (issue #785) are the dedicated default
 	// wall-clock budget and iteration cap for a NON-interactive `uzi handoff` task run.
 	// Decoupled from RunTimeout / RunMaxIterations so raising one does not move the other.
@@ -756,6 +816,13 @@ type Config struct {
 	// which is today's behavior.
 	HostedWorkerVersion string
 
+	// WorkerSizeCeilings and WorkerSizeQuota are the chart-rendered cluster limits a hosted
+	// worker size is validated against (PRD #4213; UZI_WORKER_SIZE_* env, see
+	// worker_sizes.go). Ceilings are strict at boot; quota is advisory and degrades to
+	// "unavailable" when absent or malformed.
+	WorkerSizeCeilings builtin.Ceilings
+	WorkerSizeQuota    builtin.Quota
+
 	// Ephemeral worker auto-provisioning knobs (PRD #529 M2). The feature is gated by
 	// TWO switches beyond these — the instance kill-switch (app_settings
 	// ephemeral_workers_enabled) and the per-user opt-in (users.ephemeral_workers_enabled)
@@ -799,6 +866,13 @@ type Config struct {
 	// Load returns an error for a malformed, negative or over-cap value so the api refuses
 	// to boot rather than silently running with a different lease.
 	EphemeralLease time.Duration
+
+	// HistoryRetention (UZI_HISTORY_RETENTION, issue #4695) is the opt-in age after which the
+	// history_retention sweeper pass deletes recorded history (pr_history_events except
+	// first_merge rows, and the usage and capacity sample tables). 0 (the default) is off; any
+	// other value must be at least MinHistoryRetention. Load refuses a malformed, negative or
+	// too-short value so the api never boots with a retention the operator did not mean.
+	HistoryRetention time.Duration
 
 	// Durable-recovery archive limits (PRD #1296 M2, D4/D6). Every knob is
 	// operator-configurable via env with the PRD default; byte ceilings are int64 so
@@ -853,11 +927,23 @@ type Config struct {
 	// advertised protocol feature and step B.
 	HeldPublication bool
 
+	// AdminRunDebug (UZI_ADMIN_RUN_DEBUG, default off) enables cross-user, read-only run debug
+	// reads for a live admin using a Bearer CLI token whose stored scope is admin_ro. Cookies
+	// and uzc_ tokens never qualify. Each newly authorized read writes one audit log line.
+	AdminRunDebug bool
+
 	// PublicationResume (issue #1324, RUN_PUBLICATION_RESUME_ENABLED) is the write-ahead
 	// publication intent switch. Unset or empty means on; parsed like UZI_HELD_PUBLICATION.
 	// Off stops advertising publication_resume_v1 and refuses NEW enrollment only: existing
 	// intents keep their meaning and stay guarded.
 	PublicationResume bool
+
+	// FreshResume (issue #4628, UZI_FRESH_RESUME, default OFF) is the fresh resume activation gate:
+	// an owner may start a held run on a separate persistent hosted worker from durable evidence.
+	// Parsed like UZI_HELD_PUBLICATION (on/off or true/false, case-insensitive; anything else fails
+	// startup). While off the preview reports status disabled and start is refused; the worker
+	// routes of a transfer already in flight ignore it so a live claimant still finishes.
+	FreshResume bool
 }
 
 // placeholderSecrets are values that must never be accepted as a real signing
@@ -924,6 +1010,13 @@ const minSecretLen = 16
 // FORGE_ALLOWED_BASE_URLS.
 const defaultForgeBaseURL = "https://github.com"
 
+// DefaultAnalyticsSnapshotInterval is the stored-analytics build cadence when
+// UZI_ANALYTICS_SNAPSHOT_INTERVAL is absent.
+const DefaultAnalyticsSnapshotInterval = 4 * time.Hour
+
+// AnalyticsSnapshotIntervalError is Load's error for an invalid UZI_ANALYTICS_SNAPSHOT_INTERVAL.
+const AnalyticsSnapshotIntervalError = "UZI_ANALYTICS_SNAPSHOT_INTERVAL must be 0 (off) or a Go duration of at least 1h"
+
 // Load reads configuration from the environment and validates it. It returns
 // an error (rather than exiting) so the caller controls the failure path.
 func Load() (Config, error) {
@@ -947,6 +1040,7 @@ func Load() (Config, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		return Config{}, fmt.Errorf("%s is required", dbSource)
 	}
+	cfg.DBMaxConns, cfg.DBMaxConnsSource = resolveDBMaxConns(os.Getenv("DB_MAX_CONNS"), cfg.DatabaseURL)
 
 	jwtRaw, jwtSource, err := resolveSecret("JWT_SECRET")
 	if err != nil {
@@ -967,6 +1061,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.RegistrationEnabled = regEnabled
+	cfg.EvalGradingEnabled, err = parseBool("UZI_EVAL_GRADING_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.AllowedEmailDomains = parseEmailDomains(os.Getenv("UZI_ALLOWED_EMAIL_DOMAINS"))
 
 	// Boot guard for the at-rest encryption key, same stance as JWT_SECRET: a
@@ -1007,6 +1105,22 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.IssueTrackerAllowedBaseURLs = issueTrackerAllowed
+	// PRD #4320: the model-provider allowlist (exact URL with path), default EMPTY (feature off).
+	cfg.ProviderAllowLoopback, err = parseBool("UZI_PROVIDER_ALLOW_LOOPBACK", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ProviderAllowedBaseURLs, err = parseProviderAllowlist(getenv("UZI_PROVIDER_ALLOWED_BASE_URLS", ""), cfg.ProviderAllowLoopback)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ProviderExtraCAFile = strings.TrimSpace(getenv("UZI_PROVIDER_EXTRA_CA_FILE", ""))
+	if cfg.ProviderExtraCAFile != "" {
+		cfg.ProviderExtraCAPEM, err = loadProviderExtraCA(cfg.ProviderExtraCAFile)
+		if err != nil {
+			return Config{}, err
+		}
+	}
 	cfg.ForgePollInterval = parseDuration("FORGE_POLL_INTERVAL", time.Minute)
 	cfg.ForgeReconcileEvery = parseInt("FORGE_RECONCILE_EVERY", 10)
 	cfg.ForgeHTTPTimeout = parseDuration("FORGE_HTTP_TIMEOUT", 15*time.Second)
@@ -1148,6 +1262,14 @@ func Load() (Config, error) {
 		if cfg.RunWallCeiling < time.Second || cfg.RunWallCeiling < cfg.RunTimeout || cfg.RunWallCeiling > 72*time.Hour {
 			return Config{}, fmt.Errorf("RUN_WALL_CEILING must be at least 1s, at least RUN_TIMEOUT, and at most 72h")
 		}
+	}
+	cfg.AnalyticsSnapshotInterval = DefaultAnalyticsSnapshotInterval
+	if raw, present := os.LookupEnv("UZI_ANALYTICS_SNAPSHOT_INTERVAL"); present {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 || (d != 0 && d < time.Hour) {
+			return Config{}, errors.New(AnalyticsSnapshotIntervalError)
+		}
+		cfg.AnalyticsSnapshotInterval = d
 	}
 	cfg.PlanCrossCheckMaxRevisions = DefaultPlanCrossCheckMaxRevisions
 	if raw, present := os.LookupEnv("PLAN_CROSS_CHECK_MAX_REVISIONS"); present {
@@ -1470,20 +1592,33 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.EphemeralLease = lease
+	historyRetention, err := parseHistoryRetention(os.Getenv("UZI_HISTORY_RETENTION"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.HistoryRetention = historyRetention
 	// The default size must be a preset the controller can resolve — an unknown value
 	// would provision a worker that never renders and sits pending until its token
 	// expires (workersize's own doc). Reject a bad value at load rather than at use, and
 	// fall back to "m" with a boot warning so a typo cannot silently disable the feature.
 	cfg.EphemeralDefaultSize = strings.TrimSpace(getenv("UZI_EPHEMERAL_DEFAULT_SIZE", "m"))
-	if !workersize.Valid(cfg.EphemeralDefaultSize) {
-		slog.Warn("UZI_EPHEMERAL_DEFAULT_SIZE is not a known worker size preset; falling back to \"m\"",
-			"configured", cfg.EphemeralDefaultSize, "valid", workersize.Names)
+	// Builtins only, by design (PRD #4213): the size table is not readable at config load, so
+	// the env may name a shipped preset only. That is also what lets a size delete skip the env
+	// overlay: a builtin cannot be deleted. An admin-set ephemeral_default_size may name any
+	// existing size (checked at write time inside the settings transaction).
+	if !builtin.ValidBuiltin(cfg.EphemeralDefaultSize) {
+		slog.Warn("UZI_EPHEMERAL_DEFAULT_SIZE is not a builtin worker size preset; falling back to \"m\"",
+			"configured", cfg.EphemeralDefaultSize, "valid", builtin.Names())
 		cfg.EphemeralDefaultSize = "m"
 	}
 	// PRD #422: the concrete pinned hosted-worker image tag (deploy's workers.image.tag),
 	// used as the hosted-worker upgrade-badge target. Optional, unvalidated at load (empty
 	// falls back to the api's own release at classification time — today's behavior).
 	cfg.HostedWorkerVersion = getenv("HOSTED_WORKER_VERSION", "")
+	// PRD #4213: the chart-rendered ceilings and quota the admin size editor validates against.
+	if err := loadWorkerSizeLimits(&cfg); err != nil {
+		return Config{}, err
+	}
 
 	// Durable-recovery archive limits (PRD #1296 M2, D4/D6). parseInt/parseInt64/
 	// parseDuration all floor at >0, so a non-positive or malformed override falls back
@@ -1531,11 +1666,23 @@ func Load() (Config, error) {
 	}
 	cfg.HeldPublication = heldPublication
 
+	adminRunDebug, err := parseOnOff("UZI_ADMIN_RUN_DEBUG", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AdminRunDebug = adminRunDebug
+
 	publicationResume, err := parseOnOff("RUN_PUBLICATION_RESUME_ENABLED", true)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.PublicationResume = publicationResume
+
+	freshResume, err := parseOnOff("UZI_FRESH_RESUME", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FreshResume = freshResume
 
 	// Must run after Addr and TLSAddr are set (it rejects the two colliding).
 	if err := loadTLS(&cfg); err != nil {
@@ -2258,6 +2405,56 @@ func parseBaseURLAllowlist(envName, raw string) ([]string, error) {
 	return out, nil
 }
 
+// parseProviderAllowlist parses UZI_PROVIDER_ALLOWED_BASE_URLS (PRD #4320): a comma list of
+// exact provider base URLs WITH path. It is the path-aware sibling of parseBaseURLAllowlist, which
+// refuses paths and so cannot be reused. Each entry is normalized by providers.NormalizeBaseURL
+// (https only; loopback and http for it only when allowLoopback; query, fragment, userinfo, dot
+// segments, percent-encoding, semicolons, backslashes and non-ASCII refused), then deduplicated.
+// A bad entry is a hard boot error naming the variable and the entry's position, never its text.
+// An empty list returns nil: the feature is off.
+func parseProviderAllowlist(raw string, allowLoopback bool) ([]string, error) {
+	var out []string
+	seen := map[string]struct{}{}
+	pos := 0
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		pos++
+		norm, err := providers.NormalizeBaseURL(part, allowLoopback)
+		if err != nil {
+			return nil, fmt.Errorf("UZI_PROVIDER_ALLOWED_BASE_URLS entry %d: %w", pos, err)
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+// loadProviderExtraCA reads the UZI_PROVIDER_EXTRA_CA_FILE bundle and requires it to hold at
+// least one parseable certificate, so a typo or a truncated mount refuses boot instead of leaving
+// every private-CA gateway probing "inconclusive". The error names the variable, never the content.
+func loadProviderExtraCA(path string) ([]byte, error) {
+	pem, err := os.ReadFile(path) //nolint:gosec // G304: an operator-set path, read once at boot
+	if err != nil {
+		return nil, fmt.Errorf("UZI_PROVIDER_EXTRA_CA_FILE is unreadable: %w", err)
+	}
+	if err := providers.CheckCABundle(pem); err != nil {
+		return nil, fmt.Errorf("UZI_PROVIDER_EXTRA_CA_FILE: %w", err)
+	}
+	return pem, nil
+}
+
+// ProviderBaseURLAllowed reports the allowlist entry candidate matches exactly (PRD #4320), and
+// false when the list is empty (feature off) or nothing matches.
+func (c Config) ProviderBaseURLAllowed(candidate string) (string, bool) {
+	return providers.MatchAllowed(c.ProviderAllowedBaseURLs, candidate, c.ProviderAllowLoopback)
+}
+
 // ProductSkillsBaseURLAllowed reports whether raw normalizes to an allowlisted product-skills
 // base URL (PRD #1909 D9). It checks the SEPARATE ProductSkillsAllowedBaseURLs list and is false
 // when that list is empty. NormalizeForgeBaseURL keeps only scheme and host, so it does NOT
@@ -2425,6 +2622,33 @@ func parseEphemeralLease(raw string) (time.Duration, error) {
 	}
 	if d > MaxEphemeralLease {
 		return 0, fmt.Errorf("UZI_EPHEMERAL_LEASE: %q exceeds the maximum of %s", raw, MaxEphemeralLease)
+	}
+	return d, nil
+}
+
+// MinHistoryRetention is the shortest UZI_HISTORY_RETENTION Load accepts besides 0 (off).
+const MinHistoryRetention = 24 * time.Hour
+
+// parseHistoryRetention is the strict parser of UZI_HISTORY_RETENTION: unset, empty or a zero
+// duration is off (0); anything malformed, negative or shorter than MinHistoryRetention is an
+// error naming the key. There is no maximum.
+func parseHistoryRetention(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("UZI_HISTORY_RETENTION: %q is not a valid duration (use e.g. 720h, or 0 to disable): %w", raw, err)
+	}
+	if d == 0 {
+		return 0, nil
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("UZI_HISTORY_RETENTION: %q is negative (use 0 to disable)", raw)
+	}
+	if d < MinHistoryRetention {
+		return 0, fmt.Errorf("UZI_HISTORY_RETENTION: %q is shorter than the minimum of %s (use 0 to disable)", raw, MinHistoryRetention)
 	}
 	return d, nil
 }

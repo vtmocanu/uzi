@@ -15,6 +15,7 @@ import { ApiError } from "../../lib/apiError";
 import { trimAllowlistToken, uuidIdentity } from "../../lib/dockerAllowlist";
 import {
   isAppearanceMode,
+  DEFAULT_SIDEBAR_MOTION,
   isDarkTheme,
   isLightTheme,
   isTheme,
@@ -23,21 +24,24 @@ import {
   THEME_POLARITY,
   type Theme,
 } from "../../lib/theme";
-import { daysAgo, mockBuildInfo } from "../data";
+import { daysAgo, mockBuildInfo, MOCK_WEEKLY_WARNING_MARGIN_PTS } from "../data";
 import { hasAnthropicToken, isCodexUsable } from "../../lib/hasToken";
 import { trustedBotsValueError } from "../../lib/trustedReviewBots";
 import { mockVaultMaterial, state } from "../store";
+import { mockClaudeProviderId, mockCodexProviderId, mockSelectedSourceState } from "./providers";
 import { delay, mockScenario, oidcDemo, requireSession, users } from "./shared";
 import { agentSource, mockAllowedAgentSourceHosts } from "./agentSource";
 import { secrets } from "./secrets";
 import { checkerModelWarning, normalizeCheckerValue } from "../../lib/crossCheckSettings";
-import type { CatalogDefault, CodexAccountMode, CrossCheckPinDTO, EffectiveSettings, EffortSettingCell, Harness, ScheduleSettingsPreview, ScheduleSettingsPreviewRequest, StartPreview, StartPreviewRequest } from "../../lib/apiTypes";
+import type { CatalogDefault, CodexAccountMode, CrossCheckPinDTO, EffectiveSettings, EffortSettingCell, Harness, ModelSettingCell, ModelSettingsFieldError, ModelSettingsPatch, ModelSettingsSaveResponse, ScheduleSettingsPreview, ScheduleSettingsPreviewRequest, StartPreview, StartPreviewRequest } from "../../lib/apiTypes";
 import { RECORDED_EFFECTIVE_SCENARIOS, type RecordedEffectiveScenario } from "../data/effectiveSettings";
 import { CODEX_CURATED_MODELS, CODEX_ROLE_MODELS } from "../../lib/codexModels";
 import { MOCK_JUDGE_BUILTINS, mockJudgeModelCells, resolveMockJudgeModel } from "./judgeModels";
 import { MOCK_SUMMARY_BUILTINS, mockSummaryModelCells } from "./summaryModels";
-import { mockDefaultClaudeModel } from "./agents";
+import { claudeReviewModelError, mockTaskReviewEffort, mockTaskReviewEffortCells, mockTaskReviewModelCells } from "./taskReviewModels";
+import { mockDefaultClaudeModel, mockLeadTemplateEfforts } from "./agents";
 import { workersApi } from "./workers";
+import { mockSizeSpec } from "./workerSizes";
 
 // PRD #1551 D3: the two closed cross-vocabulary sets, mirroring the server's lane
 // validation: CODEX_CURATED_MODELS (lib/codexModels.ts, PRD #3245) and the Claude
@@ -87,14 +91,22 @@ const SEED_USER_SETTINGS: UserSettings = {
   default_codex_model: null,
   default_effort: null,
   default_codex_effort: null,
+  // Planning fields stay absent until saved: undefined preserves the recording,
+  // while an explicit null resets that field to "Same as the run".
   judge_model: null,
   // PRD #3245: the Codex judge lane; null = inherit. Resolved per harness into
-  // judge_models (mockJudgeModelCells) and edited on Run defaults.
+  // judge_models (mockJudgeModelCells) and edited on Models.
   codex_judge_model: null,
   summary_model: null,
   // PRD #3248: the Codex summary lane; null = inherit. Resolved per harness into
-  // summary_models (mockSummaryModelCells) and edited on Run defaults.
+  // summary_models (mockSummaryModelCells) and edited on Models.
   codex_summary_model: null,
+  // PRD #1570: the task-review lanes; null = the built-in. Resolved into task_review_models.
+  task_review_model: null,
+  codex_task_review_model: null,
+  // PRD #1570 M2: the task-review efforts; null = inherit the worker effort.
+  task_review_effort: null,
+  codex_task_review_effort: null,
   theme: null,
   // PRD #1167 "Lights on" m2: the four raw appearance overrides, all null = inherit
   // the instance defaults.
@@ -102,6 +114,8 @@ const SEED_USER_SETTINGS: UserSettings = {
   light_theme: null,
   dark_theme: null,
   typeface: null,
+  // Animated sidebar icons are on by default; null follows that default.
+  sidebar_motion: null,
   sidebar_token_ids: [],
   // PRD #1209 M3: LINKED Codex subscription accounts surfaced on the sidebar rail — the
   // Codex sibling of sidebar_token_ids. Default-only (empty).
@@ -115,11 +129,15 @@ const SEED_USER_SETTINGS: UserSettings = {
   default_harness: null,
   // PRD #3257: per-user "Judge runs on"; null = same as the run being reviewed.
   judge_runs_on: null,
+  // PRD #4320: provider the Claude lane runs on; null = vendor Claude ladder.
+  claude_provider_id: null,
   harness_overflow_enabled: false,
   // Issue #3719: how a new Codex run chooses its login. Seeded "auto" so the demo shows the
   // pool at work (a pooled login sits in mocks/data/secrets.ts); the server's own default is
   // "default". Tolerantly validated like default_harness, so no storage-key bump.
   codex_account_mode: "auto",
+  // PRD #4123: the weekly-limit warning margin, at the server's column default.
+  weekly_warning_margin_pts: MOCK_WEEKLY_WARNING_MARGIN_PTS,
 };
 // Persisted pins override these fresh-demo seeds on reload.
 if (mockScenario() === "cross-check-mixed") {
@@ -168,7 +186,20 @@ const SEED_APP_SETTINGS: AppSettings = {
   now_summary_enabled: "true",
   // PRD #529 / #649 M1: ephemeral worker auto-provisioning instance kill-switch, default OFF.
   ephemeral_workers_enabled: "false",
+  // PRD #4205: worker hibernation instance switch, default OFF.
+  worker_hibernation_enabled: "false",
+  // PRD #4207: automatic hibernation of idle workers, default OFF, 14-day threshold.
+  worker_hibernation_auto: "false",
+  worker_hibernation_idle_after: "336h",
+  // PRD #4395: keep one warm worker per pool and hibernate the surplus, default OFF, 2h.
+  worker_hibernation_surplus: "false",
+  worker_hibernation_surplus_idle_after: "2h",
   hosted_worker_quota: "2",
+  // PRD #4212: ephemeral cap/size/lease and the persistent-worker default size.
+  ephemeral_max_per_user: "2",
+  ephemeral_default_size: "m",
+  hosted_default_size: "l",
+  ephemeral_lease: "2h",
   custody_hold_limit: "8",
   // PRD #836: upstream release-check toggles, both default ON (the master air-gap
   // switch and the escalation-banner switch). The Updates card reads the live values
@@ -280,6 +311,12 @@ function isPersistedSettings(p: unknown): p is PersistedSettings {
     // provides it going forward (like judge_model).
     (u.default_effort === undefined || u.default_effort === null || typeof u.default_effort === "string") &&
     (u.default_codex_effort === undefined || u.default_codex_effort === null || typeof u.default_codex_effort === "string") &&
+    // Optional so a pre-#3252 blob stays valid; preserve absent versus explicit null
+    // for withPlanning, while mySettingsResponse projects either as null.
+    (u.planning_claude_model === undefined || u.planning_claude_model === null || typeof u.planning_claude_model === "string") &&
+    (u.planning_codex_model === undefined || u.planning_codex_model === null || typeof u.planning_codex_model === "string") &&
+    (u.planning_codex_effort === undefined || u.planning_codex_effort === null || typeof u.planning_codex_effort === "string") &&
+    (u.planning_claude_effort === undefined || u.planning_claude_effort === null || typeof u.planning_claude_effort === "string") &&
     // Optional so a pre-#69 blob stays valid; absent reads as inherit.
     (u.judge_model === undefined || u.judge_model === null || typeof u.judge_model === "string") &&
     // Optional so a pre-#3245 blob stays valid; absent reads as inherit.
@@ -296,6 +333,8 @@ function isPersistedSettings(p: unknown): p is PersistedSettings {
     (u.light_theme === null || typeof u.light_theme === "string") &&
     (u.dark_theme === null || typeof u.dark_theme === "string") &&
     (u.typeface === null || typeof u.typeface === "string") &&
+    // Optional so a pre-feature blob stays valid; absent reads as inherit (off).
+    (u.sidebar_motion === undefined || u.sidebar_motion === null || typeof u.sidebar_motion === "boolean") &&
     // Optional so a pre-#700 blob stays valid; absent/null reads as the default-ON state.
     (u.mr_rework_enabled === undefined ||
       u.mr_rework_enabled === null ||
@@ -334,6 +373,10 @@ function isPersistedSettings(p: unknown): p is PersistedSettings {
     // Legacy demo settings inherit the quota seed; reject malformed non-string values.
     (a.hosted_worker_quota === undefined || typeof a.hosted_worker_quota === "string") &&
     (a.custody_hold_limit === undefined || typeof a.custody_hold_limit === "string") &&
+    (a.ephemeral_max_per_user === undefined || typeof a.ephemeral_max_per_user === "string") &&
+    (a.ephemeral_default_size === undefined || typeof a.ephemeral_default_size === "string") &&
+    (a.hosted_default_size === undefined || typeof a.hosted_default_size === "string") &&
+    (a.ephemeral_lease === undefined || typeof a.ephemeral_lease === "string") &&
     // PRD #649: accept legacy blobs that predate this field (undefined), but reject a
     // malformed non-string so a bad localStorage blob can't violate the AppSettings contract.
     (a.ephemeral_workers_enabled === undefined || typeof a.ephemeral_workers_enabled === "string") &&
@@ -522,10 +565,16 @@ function releaseCheckStatus(): ReleaseCheckStatus {
 
 let userSettings: UserSettings = loadedSettings.userSettings;
 
+// PRD #4123: the stored weekly-limit warning margin; the run mocks read it so margin 0 hides
+// the near-limit blocks exactly as the server does (park explanations stay).
+export function mockWeeklyWarningMarginPts(): number {
+  return userSettings.weekly_warning_margin_pts ?? MOCK_WEEKLY_WARNING_MARGIN_PTS;
+}
+
 // PRD #1551 D3: the effective-harness lane the deprecated default_model projects to and
 // bridges through. A codex pin resolves to Codex, a claude pin to Claude; with no pin it
 // follows D11 — Codex only when it is the SOLE usable harness — and falls back to Claude
-// when no harness is usable at all. The grouped Run Defaults card never sends or reads
+// when no harness is usable at all. The Models tab never sends or reads
 // default_model, so this serves only the bounded stale-client bridge and the response
 // projection, mirroring the server.
 function effectiveLegacyLane(harness: UserSettings["default_harness"]): "claude" | "codex" {
@@ -565,6 +614,84 @@ function mockEffortCell(harness: Harness, stored: string | null | undefined): Ef
   return { ...base, resolved_effort: "medium", source: "builtin", mode: "explicit" };
 }
 
+// Planning validators mirror the server; the preference-only runtime token is refused.
+function mockPlanningEffort(raw: string | null | undefined, harness: Harness = "claude"): string | null {
+  if (raw != null && typeof raw !== "string") throw new ApiError(400, `planning_${harness}_effort: must be a string or null`);
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "") return null;
+  if (!["low", "medium", "high", "xhigh", "max"].includes(trimmed)) {
+    throw new ApiError(400, `planning_${harness}_effort: effort must be one of low, medium, high, xhigh, max`);
+  }
+  return trimmed;
+}
+
+function mockPlanningModel(raw: string | null | undefined, harness: Harness = "claude"): string | null {
+  const field = `planning_${harness}_model`;
+  if (raw != null && typeof raw !== "string") throw new ApiError(400, `${field}: must be a string or null`);
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "") return null;
+  if (new TextEncoder().encode(trimmed).length > 100) throw new ApiError(400, `${field}: model must be at most 100 characters`);
+  for (const ch of trimmed) {
+    if (ch === "�" || /[\p{Cc}\p{Cf}]/u.test(ch)) throw new ApiError(400, `${field}: model must not contain newlines or control characters`);
+    if (/\s/.test(ch)) throw new ApiError(400, `${field}: model must be a single token with no spaces`);
+  }
+  if (harness === "claude" && CODEX_ROLE_MODELS.includes(trimmed)) throw new ApiError(400, `${field}: model is a Codex model id`);
+  if (harness === "codex" && KNOWN_CLAUDE_ALIASES.includes(trimmed)) throw new ApiError(400, `${field}: a Claude model is not valid for the Codex lane`);
+  return trimmed;
+}
+
+// Each default uses the order the server's planningModelCells composes: the worker lane
+// (user_default), else the given lead pin for the harness (template), else the built-in. The pin
+// comes from mockLeadModelPins, which only approximates the server's lead pins (see there).
+function mockPlanningModelCells(planning: string | null | undefined, lane: string | null | undefined, harness: Harness = "claude", leadPin: string | null = null): (ModelSettingCell & { source: "builtin" | "user_default" | "user_planning_default" | "template" })[] {
+  const valid = (m: string) => harness === "codex" ? !KNOWN_CLAUDE_ALIASES.includes(m) : !CODEX_ROLE_MODELS.includes(m);
+  const laneModel = lane?.trim() ?? "";
+  const pin = leadPin?.trim() ?? "";
+  const def = laneModel !== "" && valid(laneModel)
+    ? { model: laneModel, source: "user_default" as const }
+    : pin !== "" && valid(pin)
+      ? { model: pin, source: "template" as const }
+      : { model: harness === "codex" ? "gpt-6.2-sol" : "", source: "builtin" as const };
+  const stored = planning?.trim() ?? "";
+  const set = stored !== "" && valid(stored);
+  return [{ harness, model: planning ?? null,
+    default_model: def.model, default_source: def.source,
+    resolved_model: set ? stored : def.model, source: set ? "user_planning_default" : def.source }];
+}
+
+// A mock stand-in for the lead template's per-harness model pin the planning Defaults resolve
+// through; it does not reproduce the server's leadClaudePin / leadCodexPin. Claude: a delivered
+// mock lead template's non-null Claude model, else the active recording's template-sourced worker
+// default. Codex: only that recorded fallback. Not modelled: a delivered lead template whose model
+// is null (the mock still falls back to the recording, where the server would have no pin) and a
+// lead template's Codex model.
+function mockLeadModelPins(): Record<Harness, string | null> {
+  const recorded = (h: Harness) => {
+    const c = recordedEffectiveScenario().get.models?.find(m => m.setting === "worker_model" && m.harness === h);
+    return c?.default_source === "template" ? c.default_model : null;
+  };
+  return { claude: (state.session ? mockDefaultClaudeModel() : null) ?? recorded("claude"), codex: recorded("codex") };
+}
+
+function mockPlanningEffortCells(
+  planning: string | null | undefined,
+  effort: string | null | undefined,
+  harness: Harness = "claude",
+  leadEffort: string | null = null,
+): (EffortSettingCell & { source: "builtin" | "user_default" | "user_planning_default" | "template" })[] {
+  let ordinary = mockEffortCell(harness, effort);
+  if (leadEffort && (effort ?? "").trim() === "") {
+    ordinary = { ...ordinary, resolved_effort: leadEffort, source: "template", mode: "explicit" };
+  }
+  const level = (planning ?? "").trim();
+  const set = ["low", "medium", "high", "xhigh", "max"].includes(level);
+  return [{ harness, effort: planning ?? null,
+    default_effort: ordinary.resolved_effort ?? "runtime", default_source: ordinary.source,
+    resolved_effort: set ? level : ordinary.resolved_effort,
+    source: set ? "user_planning_default" : ordinary.source === "template" ? "template" : ordinary.source === "user_default" ? "user_default" : "builtin",
+    mode: set ? "explicit" : ordinary.mode }];
+}
+
 // Issue #3251: the Codex cell's catalog_default as the mock serves it. The mock returns
 // STATIC samples (the server's selection rule is not reimplemented here); a test
 // picks one with setMockCodexCatalogSample, and a module reload restores "known".
@@ -591,7 +718,7 @@ function mySettingsResponse(): { settings: UserSettings } {
     const pin = userSettings.cross_check_pins?.find(p => p.stage === stage && p.harness === harness);
     const model = pin?.model ?? null, effort = pin?.effort ?? null;
     const workerModel = harness === "claude" ? userSettings.default_claude_model ?? mockDefaultClaudeModel()
-      : userSettings.default_codex_model ?? "gpt-6.1-sol";
+      : userSettings.default_codex_model ?? "gpt-6.2-sol";
     // An unpinned checker effort is the server's cross-check default, never the worker effort.
     return { stage, harness, model, effort, worker_default_model: workerModel, resolved_model: model ?? workerModel,
       resolved_effort: effort ?? "high", model_source: model === null ? "worker default" : "pin",
@@ -610,17 +737,36 @@ function mySettingsResponse(): { settings: UserSettings } {
     { claude: userSettings.summary_model, codex: userSettings.codex_summary_model },
     { claude: appSettings.summary_model, codex: appSettings.codex_summary_model },
   );
+  const task_review_models = mockTaskReviewModelCells(userSettings.task_review_model, userSettings.codex_task_review_model);
   const effort_settings = [
     mockEffortCell("claude", userSettings.default_effort),
     { ...mockEffortCell("codex", userSettings.default_codex_effort), catalog_default: { ...MOCK_CODEX_CATALOG_SAMPLES[mockCodexCatalogSample] } },
   ];
+  const leadEfforts = state.session ? mockLeadTemplateEfforts() : { claude: null, codex: null };
+  const leadPins = mockLeadModelPins();
+  const planning_models = [...mockPlanningModelCells(userSettings.planning_claude_model, userSettings.default_claude_model, "claude", leadPins.claude), ...mockPlanningModelCells(userSettings.planning_codex_model, userSettings.default_codex_model, "codex", leadPins.codex)];
+  const planning_efforts = [...mockPlanningEffortCells(userSettings.planning_claude_effort, userSettings.default_effort, "claude", leadEfforts.claude), ...mockPlanningEffortCells(userSettings.planning_codex_effort, userSettings.default_codex_effort, "codex", leadEfforts.codex)];
+  const task_review_efforts = mockTaskReviewEffortCells(
+    { claude: userSettings.task_review_effort, codex: userSettings.codex_task_review_effort },
+    { claude: effort_settings[0], codex: effort_settings[1] },
+  );
   // PRD #3522: the reserve lives on the user row (written by setUsageReserve), and the
   // server's GET /me/settings reads it from there, so project it from the session user.
   const me = state.session;
   const reserve = me
     ? { weekly_reserve_pct: me.weekly_reserve_pct ?? null, weekly_reserve_pause_running: me.weekly_reserve_pause_running ?? true }
     : {};
-  return { settings: { ...userSettings, ...reserve, cross_check_pins, judge_models, summary_models, effort_settings, default_model: projected ?? null } };
+  // PRD #4320: the Claude source selection lives with the mock providers (not the persisted
+  // settings blob) so it can never outlive the in-memory provider list it points into.
+  const claude_provider_id = mockClaudeProviderId();
+  const codex_provider_id = mockCodexProviderId();
+  const effective_sidebar_motion = userSettings.sidebar_motion ?? DEFAULT_SIDEBAR_MOTION;
+  return { settings: { ...userSettings, ...reserve, claude_provider_id, codex_provider_id, effective_sidebar_motion, cross_check_pins, judge_models, summary_models, task_review_models, task_review_efforts, effort_settings, planning_models, planning_efforts,
+    planning_claude_model: userSettings.planning_claude_model ?? null,
+    planning_claude_effort: userSettings.planning_claude_effort ?? null,
+    planning_codex_model: userSettings.planning_codex_model ?? null,
+    planning_codex_effort: userSettings.planning_codex_effort ?? null,
+    default_model: projected ?? null } };
 }
 
 export let appSettings: AppSettings = loadedSettings.appSettings;
@@ -651,6 +797,23 @@ function slackLinkResponse(): { slack: SlackLink } {
   return { slack: { ...slackLink, state, workspace: "unconfigured" } };
 }
 
+// PRD #4212 worker settings the demo lets an admin reset. A key reads "db" once it holds a
+// non-default value or was saved explicitly, else "default" (the demo has no env overlay).
+const EPHEMERAL_WORKER_KEYS = new Set(["ephemeral_max_per_user", "ephemeral_default_size", "hosted_default_size", "ephemeral_lease"]);
+const explicitWorkerKeys = new Set<string>();
+
+/**
+ * The default-size settings keys whose STORED value is the size `name`, sorted by key, as
+ * the api's delete guard reads app_settings (PRD #4213): a key at its compiled-in default and
+ * never saved is not stored, so it names nothing.
+ */
+export function mockStoredSizeSettings(name: string): string[] {
+  return (["ephemeral_default_size", "hosted_default_size"] as const).filter((key) => {
+    const stored = explicitWorkerKeys.has(key) || appSettings[key] !== SEED_APP_SETTINGS[key];
+    return stored && (appSettings[key] ?? "").trim() === name;
+  });
+}
+
 // settingsResponse builds the admin SettingsResponse from the mock's current
 // state: readable non-secret values, per-secret configured flags, and per-key
 // sources (all db/default — the demo has no ENV overlay).
@@ -661,6 +824,10 @@ function settingsResponse(): SettingsResponse {
   // An empty judge_model is the explicit reset (PRD #3245): the response reports the
   // built-in as the effective value with source "default", like the server.
   const effective: AppSettings = { ...appSettings };
+  for (const key of EPHEMERAL_WORKER_KEYS) {
+    const def = SEED_APP_SETTINGS[key as keyof AppSettings];
+    sources[key] = explicitWorkerKeys.has(key) || appSettings[key as keyof AppSettings] !== def ? "db" : "default";
+  }
   if (appSettings.judge_model.trim() === "") {
     effective.judge_model = MOCK_JUDGE_BUILTINS.claude;
     sources.judge_model = "default";
@@ -743,17 +910,20 @@ export function sessionBody() {
       light_theme: resolved.light,
       dark_theme: resolved.dark,
       typeface: resolved.typeface,
+      sidebar_motion: userSettings.sidebar_motion ?? DEFAULT_SIDEBAR_MOTION,
       overrides: {
         mode: userSettings.appearance_mode,
         light_theme: userSettings.light_theme,
         dark_theme: userSettings.dark_theme,
         typeface: userSettings.typeface,
+        sidebar_motion: userSettings.sidebar_motion ?? null,
       },
       defaults: {
         mode: appSettings.default_appearance_mode,
         light_theme: appSettings.default_light_theme,
         dark_theme: appSettings.default_dark_theme,
         typeface: appSettings.default_typeface,
+        sidebar_motion: DEFAULT_SIDEBAR_MOTION,
       },
     },
     // Deprecated single-theme trio (PRD #21), derived from the resolved appearance so
@@ -777,7 +947,7 @@ export function sessionBody() {
 }
 
 function recordedEffectiveScenario(): RecordedEffectiveScenario {
-  const name = ({ "codex-only": "codexOnly", "overflow-codex-default": "overflowCodexDefault" } as Record<string, string>)[mockScenario()] ?? "default";
+  const name = ({ "codex-only": "codexOnly", "overflow-codex-default": "overflowCodexDefault", "planning-pair": "planning", "planning-codex-pair": "planningCodex" } as Record<string, string>)[mockScenario()] ?? "default";
   const found = RECORDED_EFFECTIVE_SCENARIOS.find(s => s.name === name);
   if (!found) throw new Error(`no recorded effective-settings scenario ${name}`);
   return found;
@@ -798,10 +968,68 @@ function withJudgeRunsOn(view: EffectiveSettings, runsOn: Harness | null | undef
   return view;
 }
 
-// Absent and null request members mean the same choice, so key on the normalized triple.
+// Issue #3258 N3: the recordings carry no lead-template effort, so the delivered mock lead
+// template's effort is applied at response time, mirroring how leadEffortSettingCell derives it: when
+// the owner's preference for the harness is NULL or blank, the worker_effort cell resolves to the
+// template's level with source template, and its default names the template. The demo ships no
+// lead row, so without a delivered lead template effort the recording is served unchanged. The
+// extra `c.effort === null` check only keeps a recorded stored preference authoritative.
+function withLeadTemplateEffort(view: EffectiveSettings, efforts: { claude: string | null; codex: string | null }, prefs: { claude: unknown; codex: unknown }): EffectiveSettings {
+  view.efforts = view.efforts.map(c => {
+    if (c.setting !== "worker_effort") return c;
+    const h = c.harness as "claude" | "codex";
+    const level = efforts[h];
+    if (!level) return c;
+    const next = { ...c, default_effort: level, default_source: "template" };
+    const pref = prefs[h];
+    if (c.effort === null && (pref === null || pref === undefined || (typeof pref === "string" && pref.trim() === ""))) {
+      return { ...next, resolved_effort: level, source: "template", mode: "explicit" as const };
+    }
+    return next;
+  });
+  // Planning inherits the resolved run effort, including the template tier, unless pinned.
+  view.efforts = view.efforts.map(c => {
+    if (c.setting !== "planning_effort") return c;
+    const h = c.harness as "claude" | "codex";
+    const ordinary = view.efforts.find(o => o.setting === "worker_effort" && o.harness === h);
+    if (!efforts[h] || !ordinary) return c;
+    const next = { ...c, default_effort: ordinary.resolved_effort ?? "runtime", default_source: ordinary.source };
+    return c.effort === null
+      ? { ...next, resolved_effort: ordinary.resolved_effort, source: ordinary.source, mode: ordinary.mode }
+      : next;
+  });
+  return view;
+}
+
+// Apply only saved fields to their own harness. Null inherits the recorded worker
+// resolution unless an explicit ordinary user preference governs that lane.
+function withPlanning(view: EffectiveSettings): EffectiveSettings {
+  for (const harness of ["claude", "codex"] as const) {
+    const model = userSettings[`planning_${harness}_model`], effort = userSettings[`planning_${harness}_effort`];
+    if (model !== undefined) {
+      const lane = userSettings[`default_${harness}_model`];
+      const [m] = mockPlanningModelCells(model, lane, harness, mockLeadModelPins()[harness]);
+      const inherited = lane != null ? m : view.models.find(c => c.setting === "worker_model" && c.harness === harness) ?? m;
+      const resolved = model === null ? inherited : m;
+      view.models = view.models.map(c => c.setting !== "planning_model" || c.harness !== harness ? c
+        : { ...c, model: m.model, resolved_model: resolved.resolved_model, source: resolved.source });
+    }
+    if (effort !== undefined) {
+      const lane = harness === "claude" ? userSettings.default_effort : userSettings.default_codex_effort;
+      const [e] = mockPlanningEffortCells(effort, lane, harness, mockLeadTemplateEfforts()[harness]);
+      const inherited = lane != null ? e : view.efforts.find(c => c.setting === "worker_effort" && c.harness === harness) ?? e;
+      const resolved = effort === null ? inherited : e;
+      view.efforts = view.efforts.map(c => c.setting !== "planning_effort" || c.harness !== harness ? c
+        : { ...c, effort: e.effort, resolved_effort: resolved.resolved_effort, source: resolved.source, mode: resolved.mode });
+    }
+  }
+  return view;
+}
+
+// Absent and null request members mean the same choice, so key on the normalized five members.
 function previewRequestKey(r: StartPreviewRequest): string {
   const o = r.credential_override;
-  return JSON.stringify([r.harness ?? null, o?.mode ?? null, o?.secret_id ?? null]);
+  return JSON.stringify([r.harness ?? null, o?.mode ?? null, o?.secret_id ?? null, r.model ?? null, r.effort ?? null]);
 }
 
 // A draft's absent and null harness and model mean the same choice, but an absent
@@ -812,6 +1040,375 @@ function scheduleRequestKey(r: ScheduleSettingsPreviewRequest): string {
   const o = r.credential_override;
   const override = o === undefined ? "absent" : o === null ? "null" : [o.mode, o.secret_id ?? null];
   return JSON.stringify([r.target ?? null, r.harness ?? null, r.model ?? null, r.override_subagent_model ?? false, override]);
+}
+
+// stageSettingsPatch applies a PUT /me/settings-style patch to a COPY of `base`: only the
+// fields present in the body, mirroring the real handler so a theme-only save never clears
+// the model and vice versa. It throws the first ApiError and never touches `base`, so a
+// caller commits only after every field validates (the real handler's validate-all-then-write
+// ordering). Shared by putMySettings and putMyModelSettings, so both accept and reject alike.
+function stageSettingsPatch(base: UserSettings, patch: UserSettingsPatch): UserSettings {
+  let next = { ...base };
+  if ("vault_auto_reunlock" in patch) {
+    if (typeof patch.vault_auto_reunlock !== "boolean") throw new ApiError(400, "vault_auto_reunlock must be boolean");
+    next.vault_auto_reunlock = patch.vault_auto_reunlock;
+  }
+  if ("cross_check_pins" in patch) {
+    const list: unknown = patch.cross_check_pins;
+    if (!Array.isArray(list) || list.length > 4) throw new ApiError(400, "cross_check_pins: expected at most four cells");
+    const pins = (base.cross_check_pins ?? []).map(p => ({ ...p }));
+    const seen = new Set<string>();
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new ApiError(400, "cross_check_pins: invalid cell");
+      const cell = raw as Record<string, unknown>;
+      const name = `cross_check_pins[${cell.stage}/${cell.harness}]`;
+      if ((cell.stage !== "plan" && cell.stage !== "code") || (cell.harness !== "claude" && cell.harness !== "codex"))
+        throw new ApiError(400, `${name}: invalid stage/harness`);
+      if (Object.keys(cell).some(k => !["stage", "harness", "model", "effort"].includes(k)))
+        throw new ApiError(400, `${name}: unknown field`);
+      const harness: Harness = cell.harness;
+      const stage = cell.stage;
+      const key = `${stage}/${harness}`;
+      if (seen.has(key)) throw new ApiError(400, `${name}: duplicate cell`);
+      seen.add(key);
+      const previous = pins.find(p => p.stage === stage && p.harness === harness);
+      const pin: CrossCheckPinDTO = previous ?? { stage, harness, model: null, effort: null, worker_default_model: null, resolved_model: null, resolved_effort: "medium", model_source: "worker default", effort_source: "worker default", active: true };
+      for (const field of ["model", "effort"] as const) {
+        if (!(field in cell)) continue;
+        const value = cell[field];
+        if (value !== null && typeof value !== "string") throw new ApiError(400, `${name}.${field}: expected string or null`);
+        const normalized = typeof value === "string" ? normalizeCheckerValue(value) : "";
+        const warning = field === "model" ? checkerModelWarning(normalized, harness)
+          : normalized && !["low", "medium", "high", "xhigh", "max"].includes(normalized) ? "invalid effort" : "";
+        if (warning) throw new ApiError(400, `${name}.${field}: ${warning}`);
+        pin[field] = normalized || null;
+      }
+      if (!previous && ("model" in cell || "effort" in cell)) pins.push(pin);
+    }
+    next.cross_check_pins = pins;
+  }
+  if (patch.default_model !== undefined) {
+    // PRD #1551 D3: the deprecated legacy field is bridged to the effective-harness
+    // lane, never stored on its own. The effective harness is the pin supplied in
+    // THIS patch when present, else the stored pin (resolved through D11). A value that
+    // conflicts with an explicit lane sent in the same body is a 400, and the same
+    // cross-vocabulary rule as the explicit lane applies. New clients never send this.
+    const pin = patch.default_harness !== undefined ? patch.default_harness : base.default_harness;
+    const lane = effectiveLegacyLane(pin);
+    const trimmed = patch.default_model?.trim() ?? "";
+    const val = trimmed === "" ? null : trimmed;
+    if (lane === "codex") {
+      if (val !== null && KNOWN_CLAUDE_ALIASES.includes(val)) {
+        throw new ApiError(400, "default_codex_model: a Claude model is not valid for the Codex lane");
+      }
+      if (patch.default_codex_model !== undefined && (patch.default_codex_model?.trim() || null) !== val) {
+        throw new ApiError(400, "default_model conflicts with default_codex_model");
+      }
+      next = { ...next, default_codex_model: val };
+    } else {
+      if (val !== null && CODEX_ROLE_MODELS.includes(val)) {
+        throw new ApiError(400, "default_claude_model: a Codex model is not valid for the Claude lane");
+      }
+      if (patch.default_claude_model !== undefined && (patch.default_claude_model?.trim() || null) !== val) {
+        throw new ApiError(400, "default_model conflicts with default_claude_model");
+      }
+      next = { ...next, default_claude_model: val };
+    }
+  }
+  if (patch.default_claude_model !== undefined) {
+    // Blank clears to inherit (null); every known Codex role id is rejected here
+    // (cross-vocabulary 400). Other custom Claude ids remain accepted.
+    const trimmed = patch.default_claude_model?.trim() ?? "";
+    const val = trimmed === "" ? null : trimmed;
+    if (val !== null && CODEX_ROLE_MODELS.includes(val)) {
+      throw new ApiError(400, "default_claude_model: a Codex model is not valid for the Claude lane");
+    }
+    next = { ...next, default_claude_model: val };
+  }
+  if (patch.default_codex_model !== undefined) {
+    // PRD #1551 M1/D3/D5: blank clears to inherit (null); a known Claude alias is
+    // rejected here (cross-vocabulary 400). Unlike the other lanes the Codex lane
+    // accepts a custom id, so any non-Claude-alias id is stored as given.
+    const trimmed = patch.default_codex_model?.trim() ?? "";
+    const val = trimmed === "" ? null : trimmed;
+    if (val !== null && KNOWN_CLAUDE_ALIASES.includes(val)) {
+      throw new ApiError(400, "default_codex_model: a Claude model is not valid for the Codex lane");
+    }
+    if (val !== null && /\s/u.test(val)) {
+      throw new ApiError(400, "default_codex_model: model must be a single token with no spaces");
+    }
+    next = { ...next, default_codex_model: val };
+  }
+  if (patch.default_effort !== undefined) {
+    next = { ...next, default_effort: mockDefaultEffort(patch.default_effort) };
+  }
+  if (patch.default_codex_effort !== undefined) {
+    next = { ...next, default_codex_effort: mockDefaultEffort(patch.default_codex_effort) };
+  }
+  // PRD #3252: absent keeps, null/blank clears. Both validate before `next` is committed,
+  // so a bad field writes nothing.
+  if (patch.planning_codex_model !== undefined) next = { ...next, planning_codex_model: mockPlanningModel(patch.planning_codex_model, "codex") };
+  if (patch.planning_codex_effort !== undefined) next = { ...next, planning_codex_effort: mockPlanningEffort(patch.planning_codex_effort, "codex") };
+  if (patch.planning_claude_model !== undefined) {
+    next = { ...next, planning_claude_model: mockPlanningModel(patch.planning_claude_model) };
+  }
+  if (patch.planning_claude_effort !== undefined) {
+    next = { ...next, planning_claude_effort: mockPlanningEffort(patch.planning_claude_effort) };
+  }
+  if (patch.judge_model !== undefined) {
+    // Blank clears to inherit; otherwise validateClaudeJudgeModel's ValidateClaudeLaneModel
+    // (the byte cap, no control/format characters or whitespace, no Codex role id, PRD #3245).
+    const trimmed = patch.judge_model?.trim() ?? "";
+    const modelError = trimmed === "" ? "" : claudeReviewModelError(trimmed);
+    if (modelError !== "") throw new ApiError(400, `judge_model: ${modelError}`);
+    next = { ...next, judge_model: trimmed === "" ? null : trimmed };
+  }
+  if (patch.codex_judge_model !== undefined) {
+    // PRD #3245: blank clears to inherit; otherwise a curated Codex id only, mirroring
+    // the server's validateCodexJudgeModel.
+    const trimmed = patch.codex_judge_model?.trim() ?? "";
+    if (trimmed !== "" && !CODEX_CURATED_MODELS.includes(trimmed)) {
+      throw new ApiError(400, `codex_judge_model: "${trimmed}" is not a supported Codex model`);
+    }
+    next = { ...next, codex_judge_model: trimmed === "" ? null : trimmed };
+  }
+  if (patch.summary_model !== undefined) {
+    // Same rules as judge_model (PRD #362 M2, PRD #3248): the server's Claude-lane validator.
+    const trimmed = patch.summary_model?.trim() ?? "";
+    const modelError = trimmed === "" ? "" : claudeReviewModelError(trimmed);
+    if (modelError !== "") throw new ApiError(400, `summary_model: ${modelError}`);
+    next = { ...next, summary_model: trimmed === "" ? null : trimmed };
+  }
+  if (patch.codex_summary_model !== undefined) {
+    // PRD #3248: blank clears to inherit; otherwise a Codex role id only, mirroring the
+    // server's validateCodexSummaryModel.
+    const trimmed = patch.codex_summary_model?.trim() ?? "";
+    if (trimmed !== "" && !CODEX_ROLE_MODELS.includes(trimmed)) {
+      throw new ApiError(400, `codex_summary_model: "${trimmed}" is not a supported Codex model`);
+    }
+    next = { ...next, codex_summary_model: trimmed === "" ? null : trimmed };
+  }
+  if (patch.task_review_model !== undefined) {
+    // PRD #1570: blank clears to the built-in; the Claude lane refuses a Codex role id,
+    // mirroring the server's Claude-lane validator.
+    const trimmed = patch.task_review_model?.trim() ?? "";
+    const modelError = trimmed === "" ? "" : claudeReviewModelError(trimmed);
+    if (modelError !== "") {
+      throw new ApiError(400, `task_review_model: ${modelError}`);
+    }
+    next = { ...next, task_review_model: trimmed === "" ? null : trimmed };
+  }
+  if (patch.codex_task_review_model !== undefined) {
+    const trimmed = patch.codex_task_review_model?.trim() ?? "";
+    if (trimmed !== "" && !CODEX_ROLE_MODELS.includes(trimmed)) {
+      throw new ApiError(400, `codex_task_review_model: "${trimmed}" is not a supported Codex model`);
+    }
+    next = { ...next, codex_task_review_model: trimmed === "" ? null : trimmed };
+  }
+  if (patch.task_review_effort !== undefined) {
+    next = { ...next, task_review_effort: mockTaskReviewEffort(patch.task_review_effort, "task_review_effort") };
+  }
+  if (patch.codex_task_review_effort !== undefined) {
+    next = { ...next, codex_task_review_effort: mockTaskReviewEffort(patch.codex_task_review_effort, "codex_task_review_effort") };
+  }
+  if (patch.theme !== undefined) {
+    const t = patch.theme?.trim() ?? "";
+    if (t !== "" && !isTheme(t)) throw new ApiError(400, `unknown theme: "${t}"`);
+    // PRD #1167 "Lights on" m2: a valid legacy theme value also FOLDS into the
+    // appearance columns — it sets the matching-polarity slot AND pins appearance_mode
+    // to that polarity, mirroring the Go legacy mapping. Any explicit appearance_* field
+    // in the same PUT wins, because those are applied AFTER this block below. An empty
+    // value clears the legacy override AND the migrated appearance override (mode +
+    // dark slot), mirroring the server's legacy-reset coherence.
+    if (t === "") {
+      next = { ...next, theme: null, appearance_mode: null, dark_theme: null };
+    } else {
+      const polarity = THEME_POLARITY[t as Theme];
+      next = {
+        ...next,
+        theme: t,
+        appearance_mode: polarity,
+        ...(polarity === "light" ? { light_theme: t } : { dark_theme: t }),
+      };
+    }
+  }
+  // PRD #1167 "Lights on" m2: the four raw appearance overrides. Tri-state like the rest
+  // of the patch — absent leaves the field, present-null clears it back to inherit, and a
+  // value is validated (polarity-aware for the theme slots) then set. Applied AFTER the
+  // legacy theme fold above, so an explicit field wins when both are sent in one PUT.
+  if (patch.appearance_mode !== undefined) {
+    if (patch.appearance_mode !== null && !isAppearanceMode(patch.appearance_mode)) {
+      throw new ApiError(400, "appearance_mode: must be one of system, light, dark");
+    }
+    next = { ...next, appearance_mode: patch.appearance_mode };
+  }
+  if (patch.light_theme !== undefined) {
+    if (patch.light_theme !== null && !isLightTheme(patch.light_theme)) {
+      throw new ApiError(400, "light_theme: must be a light theme");
+    }
+    next = { ...next, light_theme: patch.light_theme };
+  }
+  if (patch.dark_theme !== undefined) {
+    if (patch.dark_theme !== null && !isDarkTheme(patch.dark_theme)) {
+      throw new ApiError(400, "dark_theme: must be a dark theme");
+    }
+    next = { ...next, dark_theme: patch.dark_theme };
+  }
+  if (patch.typeface !== undefined) {
+    if (patch.typeface !== null && !isTypeface(patch.typeface)) {
+      throw new ApiError(400, "typeface: must be one of system, plex");
+    }
+    next = { ...next, typeface: patch.typeface };
+  }
+  if (patch.sidebar_motion !== undefined) {
+    // Tri-state: true/false sets, null clears back to inherit; anything else is a 400.
+    if (patch.sidebar_motion !== null && typeof patch.sidebar_motion !== "boolean") {
+      throw new ApiError(400, "sidebar_motion: must be a boolean or null");
+    }
+    next = { ...next, sidebar_motion: patch.sidebar_motion };
+  }
+  if (patch.sidebar_token_ids !== undefined) {
+    // Whole-set replace, mirroring how the real handler would treat a list
+    // value; null clears back to default-only. Ids are stored as given — a
+    // stale id (deleted token) is harmless, it just matches nothing.
+    next = { ...next, sidebar_token_ids: patch.sidebar_token_ids ?? [] };
+  }
+  if (patch.sidebar_codex_account_ids !== undefined) {
+    // Whole-set replace, mirroring the real handler; null clears back to default-only.
+    // The Codex sibling of sidebar_token_ids (PRD #1209 M3).
+    next = { ...next, sidebar_codex_account_ids: patch.sidebar_codex_account_ids ?? [] };
+  }
+  if (patch.mr_rework_enabled !== undefined) {
+    // Tri-state (PRD #700 M6): present-false opts out, present-true re-enables,
+    // present-null clears back to the default-ON state (stored as null). Mirrors
+    // the server treating an absent/null value as ON.
+    next = { ...next, mr_rework_enabled: patch.mr_rework_enabled ?? null };
+  }
+  if (patch.now_summary_enabled !== undefined) {
+    // Tri-state like mr_rework_enabled (PRD #2603): null clears back to the default ON.
+    next = { ...next, now_summary_enabled: patch.now_summary_enabled ?? null };
+  }
+  if (patch.default_harness !== undefined) {
+    // Tri-state (PRD #1429 M1/D3, review fix M4a): present-null clears to "no
+    // preference" (implicit run creation falls through D11); a claude|codex value
+    // sets the pin; anything else is a 400 — mirrors the server's validateHarness so
+    // Models saves (and their notice text) match the real handler in the demo.
+    if (patch.default_harness !== null && patch.default_harness !== "claude" && patch.default_harness !== "codex") {
+      throw new ApiError(400, "default_harness: must be one of claude, codex");
+    }
+    next = { ...next, default_harness: patch.default_harness };
+  }
+  if (patch.judge_runs_on !== undefined) {
+    // Tri-state like default_harness (PRD #3257): null clears to "same as the run"; anything
+    // but claude|codex is a 400, as the server's validateJudgeRunsOn.
+    if (patch.judge_runs_on !== null && patch.judge_runs_on !== "claude" && patch.judge_runs_on !== "codex") {
+      throw new ApiError(400, "invalid judge_runs_on");
+    }
+    next = { ...next, judge_runs_on: patch.judge_runs_on };
+  }
+  return next;
+}
+
+// PRD #3263: PUT /me/model-settings' closed allowlist, in the server's decode order
+// (handler/model_settings.go decodeModelSettingsRequest), so the FIRST error matches the
+// real client's flat error/field pair.
+const MODEL_SETTINGS_SCALAR_KEYS = [
+  "default_claude_model", "default_codex_model", "default_effort", "default_codex_effort",
+  "judge_model", "codex_judge_model", "summary_model", "codex_summary_model",
+  "task_review_model", "codex_task_review_model", "task_review_effort", "codex_task_review_effort",
+  "default_harness", "judge_runs_on",
+  "planning_claude_model", "planning_claude_effort", "planning_codex_model", "planning_codex_effort",
+] as const;
+const MODEL_SETTINGS_KEYS: ReadonlySet<string> = new Set([...MODEL_SETTINGS_SCALAR_KEYS, "cross_check_pins"]);
+
+// A one-shot write-failure injection for tests and demos, mirroring the server's failure
+// model: "write_failed" is a pre-commit 500 (nothing written), "commit_unknown" the 500 whose
+// outcome is unknown (the mock does not apply it), "saved_readback_failed" a durable write whose
+// readback failed, and "effective_readback_failed" a 200 without a prediction.
+type MockModelSettingsFailure = "write_failed" | "commit_unknown" | "saved_readback_failed" | "effective_readback_failed";
+let nextModelSettingsFailure: MockModelSettingsFailure | null = null;
+export function failNextMockModelSettingsWrite(failure: MockModelSettingsFailure | null): void {
+  nextModelSettingsFailure = failure;
+}
+
+// validateModelSettingsBody collects EVERY defect of a PUT /me/model-settings body without
+// writing anything: unknown keys first (sorted, at most five, as the server caps them), then each
+// scalar through the same stageSettingsPatch validators putMySettings uses, then each pin cell
+// member with its stage/harness/member identity.
+function validateModelSettingsBody(body: Record<string, unknown>): ModelSettingsFieldError[] {
+  const unknown = Object.keys(body).filter((k) => !MODEL_SETTINGS_KEYS.has(k)).sort();
+  if (unknown.length > 0) return unknown.slice(0, 5).map((k) => ({ field: k, message: `unknown field ${k}` }));
+  const errors: ModelSettingsFieldError[] = [];
+  const messageOf = (err: unknown) => (err instanceof ApiError ? err.message : String(err));
+  for (const key of MODEL_SETTINGS_SCALAR_KEYS) {
+    if (!(key in body)) continue;
+    const value = body[key];
+    if (value !== null && typeof value !== "string") {
+      errors.push({ field: key, message: `${key}: must be a string or null` });
+      continue;
+    }
+    try {
+      stageSettingsPatch(userSettings, { [key]: value } as UserSettingsPatch);
+    } catch (err) {
+      errors.push({ field: key, message: messageOf(err) });
+    }
+  }
+  if ("cross_check_pins" in body) {
+    const list = body.cross_check_pins;
+    if (!Array.isArray(list) || list.length > 4) {
+      errors.push({ field: "cross_check_pins", message: "cross_check_pins: expected at most four cells" });
+      return errors;
+    }
+    const seen = new Set<string>();
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        errors.push({ field: "cross_check_pins", message: "cross_check_pins: invalid cell" });
+        continue;
+      }
+      const cell = raw as Record<string, unknown>;
+      const name = `cross_check_pins[${String(cell.stage)}/${String(cell.harness)}]`;
+      if ((cell.stage !== "plan" && cell.stage !== "code") || (cell.harness !== "claude" && cell.harness !== "codex")) {
+        errors.push({ field: "cross_check_pins", message: `${name}: invalid stage/harness` });
+        continue;
+      }
+      const stage = cell.stage, harness: Harness = cell.harness;
+      if (Object.keys(cell).some((k) => !["stage", "harness", "model", "effort"].includes(k))) {
+        errors.push({ field: "cross_check_pins", message: `${name}: unknown field`, stage, harness });
+        continue;
+      }
+      if (seen.has(`${stage}/${harness}`)) {
+        errors.push({ field: "cross_check_pins", message: `${name}: duplicate cell`, stage, harness });
+        continue;
+      }
+      seen.add(`${stage}/${harness}`);
+      for (const member of ["model", "effort"] as const) {
+        if (!(member in cell)) continue;
+        try {
+          stageSettingsPatch(userSettings, { cross_check_pins: [{ stage, harness, [member]: cell[member] as string | null }] });
+        } catch (err) {
+          errors.push({ field: "cross_check_pins", message: messageOf(err), stage, harness, member });
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+// Mirrors the server's BothHarnessesUsable gate on the plan/code cross-check toggles
+// (PRD #4574 M2): each half follows its lane decision. A selected usable provider source makes
+// the engine usable (even with no vendor credential); a selected but unusable source refuses
+// (even when the vendor credential is usable); with no selected source the vendor credential
+// decides. Since #4762 there is no stricter Codex-half rule: a selected Claude source with no
+// Codex source no longer refuses the Codex half, the vendor Codex credential decides (the Claude
+// half is unchanged, so an unusable or missing Claude side still refuses).
+function bothHarnessesUsable(): boolean {
+  const half = (engine: "claude" | "codex", vendorUsable: boolean): boolean => {
+    const source = mockSelectedSourceState(engine);
+    if (source === "none") return vendorUsable;
+    return source === "usable";
+  };
+  return half("claude", hasAnthropicToken(secrets)) &&
+    half("codex", isCodexUsable(secrets, userSettings.codex_account_mode));
 }
 
 export const settingsApi = {
@@ -1032,6 +1629,9 @@ export const settingsApi = {
         key === "judge_enabled" ||
         key === "judge_enforce_all" ||
         key === "ephemeral_workers_enabled" ||
+        key === "worker_hibernation_enabled" ||
+        key === "worker_hibernation_auto" ||
+        key === "worker_hibernation_surplus" ||
         key === "now_summary_enabled" ||
         key === "release_check_enabled" ||
         key === "release_check_banner_enabled" ||
@@ -1046,6 +1646,41 @@ export const settingsApi = {
         (nonSecret as Record<string, string>)[key] = value;
         continue;
       }
+      if (key === "worker_hibernation_idle_after") {
+        // PRD #4207: mirrors the server's Go time.ParseDuration + 1h..2160h bound: an
+        // optional sign (after the server's TrimSpace), then "0" or unit-suffixed components (decimals allowed).
+        const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 1e-3, us: 1e-6, "µs": 1e-6, ns: 1e-9 };
+        const comp = "(\\d+(?:\\.\\d*)?|\\.\\d+)(ns|us|µs|ms|h|m|s)";
+        const m0 = new RegExp(`^([-+]?)(0|(?:${comp})+)$`).exec(value.trim());
+        if (!m0) {
+          throw new ApiError(400, 'worker_hibernation_idle_after: must be a duration like "336h"');
+        }
+        let seconds = 0;
+        for (const m of m0[2].matchAll(new RegExp(comp, "g"))) seconds += Number(m[1]) * units[m[2]];
+        if (m0[1] === "-") seconds = -seconds;
+        if (seconds < 3600 || seconds > 2160 * 3600) {
+          throw new ApiError(400, "worker_hibernation_idle_after: must be between 1h and 2160h");
+        }
+        nonSecret.worker_hibernation_idle_after = value;
+        continue;
+      }
+      if (key === "worker_hibernation_surplus_idle_after") {
+        // PRD #4395: same Go time.ParseDuration subset as idle_after, bounded 15m..336h.
+        const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 1e-3, us: 1e-6, "µs": 1e-6, ns: 1e-9 };
+        const comp = "(\\d+(?:\\.\\d*)?|\\.\\d+)(ns|us|µs|ms|h|m|s)";
+        const m0 = new RegExp(`^([-+]?)(0|(?:${comp})+)$`).exec(value.trim());
+        if (!m0) {
+          throw new ApiError(400, 'worker_hibernation_surplus_idle_after: must be a duration like "2h"');
+        }
+        let seconds = 0;
+        for (const m of m0[2].matchAll(new RegExp(comp, "g"))) seconds += Number(m[1]) * units[m[2]];
+        if (m0[1] === "-") seconds = -seconds;
+        if (seconds < 15 * 60 || seconds > 336 * 3600) {
+          throw new ApiError(400, "worker_hibernation_surplus_idle_after: must be between 15m and 336h");
+        }
+        nonSecret.worker_hibernation_surplus_idle_after = value;
+        continue;
+      }
       if (key === "custody_hold_limit") {
         // Mirrors validateCustodyHoldLimit server-side: trim, digits only, 1..1000.
         const t = value.trim();
@@ -1054,6 +1689,36 @@ export const settingsApi = {
           throw new ApiError(400, "custody_hold_limit: must be a whole number between 1 and 1000");
         }
         nonSecret.custody_hold_limit = value;
+        continue;
+      }
+      if (EPHEMERAL_WORKER_KEYS.has(key)) {
+        // PRD #4212: "" (or whitespace, trimmed like the server's NormalizeForStorage) resets
+        // to the default; otherwise mirror the server validators.
+        if (value.trim() === "") {
+          explicitWorkerKeys.delete(key);
+          (nonSecret as Record<string, string>)[key] = SEED_APP_SETTINGS[key as keyof AppSettings] as string;
+          continue;
+        }
+        const t = value.trim();
+        if (key === "ephemeral_max_per_user") {
+          if (!/^[0-9]+$/.test(t) || Number(t) > 20) {
+            throw new ApiError(400, "ephemeral_max_per_user: must be a whole number between 0 and 20");
+          }
+        } else if (key === "ephemeral_lease") {
+          const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 1e-3 };
+          const comp = "(\\d+(?:\\.\\d*)?|\\.\\d+)(ms|h|m|s)";
+          const m0 = new RegExp(`^(0|(?:${comp})+)$`).exec(t);
+          let seconds = 0;
+          if (m0) for (const m of m0[1].matchAll(new RegExp(comp, "g"))) seconds += Number(m[1]) * units[m[2]];
+          if (!m0) throw new ApiError(400, 'ephemeral_lease: must be a duration like "30m"');
+          if (seconds > 2 * 3600) throw new ApiError(400, "ephemeral_lease: must be between 0s and 2h");
+        } else if (!mockSizeSpec(t)) {
+          // Any size in the one mock size list, builtin or admin-added (PRD #4213 M3), as
+          // the api's write checks its size table; the text is the api's.
+          throw new ApiError(400, `${key}: unknown worker size`);
+        }
+        explicitWorkerKeys.add(key);
+        (nonSecret as Record<string, string>)[key] = t;
         continue;
       }
       if (key === "hosted_worker_quota") {
@@ -1301,15 +1966,15 @@ export const settingsApi = {
   // ── Plan cross-check consent (PRD #2149 M1) ─────────────────────────────────
   setCodeCrossCheckEnabled: async (code: boolean) => {
     const u = requireSession();
-    if (code && (!hasAnthropicToken(secrets) || !isCodexUsable(secrets, userSettings.codex_account_mode))) {
-      throw new ApiError(400, "both Claude and Codex credentials must be usable");
+    if (code && !bothHarnessesUsable()) {
+      throw new ApiError(409, "both Claude and Codex credentials must be usable");
     }
     u.code_cross_check_enabled = code;
     return delay({ user: { ...u } }, 200);
   },
   setPlanCrossCheckEnabled: async (plan: boolean) => {
     const u = requireSession();
-    if (plan && (!hasAnthropicToken(secrets) || !isCodexUsable(secrets, userSettings.codex_account_mode))) {
+    if (plan && !bothHarnessesUsable()) {
       throw new ApiError(409, "both Claude and Codex credentials must be usable");
     }
     u.plan_cross_check_enabled = plan;
@@ -1349,6 +2014,23 @@ export const settingsApi = {
     u.weekly_reserve_pct = thresholdPct;
     u.weekly_reserve_pause_running = pauseRunning;
     return delay({ user: { ...u } }, 200);
+  },
+
+  // ── Weekly-limit warning margin (PRD #4123 module 6) ─────────────────────────
+  // Mirrors PUT /api/me/weekly-warning-margin (handler/weekly_warning_margin.go): margin_pts
+  // is required and must be an integer 0..50 (0 = off); a rejected value writes nothing. The
+  // response is the stored value alone. 400 messages match the server.
+  setWeeklyWarningMargin: async (marginPts: number) => {
+    requireSession();
+    if (marginPts === undefined) {
+      throw new ApiError(400, "margin_pts is required (an integer 0..50)");
+    }
+    if (typeof marginPts !== "number" || !Number.isInteger(marginPts) || marginPts < 0 || marginPts > 50) {
+      throw new ApiError(400, "margin_pts must be an integer from 0 to 50");
+    }
+    userSettings = { ...userSettings, weekly_warning_margin_pts: marginPts };
+    persistSettings();
+    return delay({ weekly_warning_margin_pts: marginPts }, 200);
   },
 
   // ── Early-limit-reset Slack alert opt-in (PRD #1020 M4/M5) ────────────────────
@@ -1462,10 +2144,27 @@ export const settingsApi = {
   },
   // PRD #3254 M2: the recorded server behavior for the active demo scenario, not a second
   // resolver. "codex-only" serves the codexOnly recording and "overflow-codex-default" the
-  // overflowCodexDefault one (the recorded refused-alternative case); anything else the default.
+  // overflowCodexDefault one (the recorded refused-alternative case) and "planning-pair" the
+  // planning one (an owner with a Claude planning pair, PRD #3252); anything else the default.
   getEffectiveSettings: async (): Promise<EffectiveSettings> => {
     requireSession();
-    return delay(withJudgeRunsOn(structuredClone(recordedEffectiveScenario().get), userSettings.judge_runs_on), 60);
+    const view = withLeadTemplateEffort(
+      withJudgeRunsOn(structuredClone(recordedEffectiveScenario().get), userSettings.judge_runs_on),
+      mockLeadTemplateEfforts(),
+      { claude: userSettings.default_effort, codex: userSettings.default_codex_effort });
+    view.models = view.models.map(c => {
+      if (c.setting !== "worker_model") return c;
+      const model = c.harness === "claude" ? userSettings.default_claude_model : userSettings.default_codex_model;
+      return model ? { ...c, model, resolved_model: model, source: "user_default" } : c;
+    });
+    view.efforts = view.efforts.map(c => {
+      if (c.setting !== "worker_effort") return c;
+      const pref = c.harness === "claude" ? userSettings.default_effort : userSettings.default_codex_effort;
+      if (!pref) return c;
+      const { effort, resolved_effort, source, mode } = mockEffortCell(c.harness, pref);
+      return { ...c, effort, resolved_effort, source: source === "user_default" ? "user_default" : "builtin", mode };
+    });
+    return delay(withPlanning(view), 60);
   },
   previewStartSettings: async (body: StartPreviewRequest): Promise<StartPreview> => {
     requireSession();
@@ -1488,242 +2187,43 @@ export const settingsApi = {
     return delay(structuredClone(hit.response), 60);
   },
   putMySettings: async (patch: UserSettingsPatch) => {
-    // PATCH-like: apply only the fields present in the body, mirroring the real
-    // handler so a theme-only save never clears the model and vice versa. Staged
-    // into a LOCAL copy first and committed only after every field validates, so a
+    // Staged into a LOCAL copy first and committed only after every field validates, so a
     // body whose first field is valid and second is not (e.g. appearance_mode:"light"
-    // + light_theme:"ember") returns 400 without half-applying — matching the real
-    // handler's validate-all-then-write ordering.
-    let next = { ...userSettings };
-    if ("vault_auto_reunlock" in patch) {
-      if (typeof patch.vault_auto_reunlock !== "boolean") throw new ApiError(400, "vault_auto_reunlock must be boolean");
-      next.vault_auto_reunlock = patch.vault_auto_reunlock;
-    }
-    if ("cross_check_pins" in patch) {
-      const list: unknown = patch.cross_check_pins;
-      if (!Array.isArray(list) || list.length > 4) throw new ApiError(400, "cross_check_pins: expected at most four cells");
-      const pins = (userSettings.cross_check_pins ?? []).map(p => ({ ...p }));
-      const seen = new Set<string>();
-      for (const raw of list) {
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new ApiError(400, "cross_check_pins: invalid cell");
-        const cell = raw as Record<string, unknown>;
-        const name = `cross_check_pins[${cell.stage}/${cell.harness}]`;
-        if ((cell.stage !== "plan" && cell.stage !== "code") || (cell.harness !== "claude" && cell.harness !== "codex"))
-          throw new ApiError(400, `${name}: invalid stage/harness`);
-        if (Object.keys(cell).some(k => !["stage", "harness", "model", "effort"].includes(k)))
-          throw new ApiError(400, `${name}: unknown field`);
-        const harness: Harness = cell.harness;
-        const stage = cell.stage;
-        const key = `${stage}/${harness}`;
-        if (seen.has(key)) throw new ApiError(400, `${name}: duplicate cell`);
-        seen.add(key);
-        const previous = pins.find(p => p.stage === stage && p.harness === harness);
-        const pin: CrossCheckPinDTO = previous ?? { stage, harness, model: null, effort: null, worker_default_model: null, resolved_model: null, resolved_effort: "medium", model_source: "worker default", effort_source: "worker default", active: true };
-        for (const field of ["model", "effort"] as const) {
-          if (!(field in cell)) continue;
-          const value = cell[field];
-          if (value !== null && typeof value !== "string") throw new ApiError(400, `${name}.${field}: expected string or null`);
-          const normalized = typeof value === "string" ? normalizeCheckerValue(value) : "";
-          const warning = field === "model" ? checkerModelWarning(normalized, harness)
-            : normalized && !["low", "medium", "high", "xhigh", "max"].includes(normalized) ? "invalid effort" : "";
-          if (warning) throw new ApiError(400, `${name}.${field}: ${warning}`);
-          pin[field] = normalized || null;
-        }
-        if (!previous && ("model" in cell || "effort" in cell)) pins.push(pin);
-      }
-      next.cross_check_pins = pins;
-    }
-    if (patch.default_model !== undefined) {
-      // PRD #1551 D3: the deprecated legacy field is bridged to the effective-harness
-      // lane, never stored on its own. The effective harness is the pin supplied in
-      // THIS patch when present, else the stored pin (resolved through D11). A value that
-      // conflicts with an explicit lane sent in the same body is a 400, and the same
-      // cross-vocabulary rule as the explicit lane applies. New clients never send this.
-      const pin = patch.default_harness !== undefined ? patch.default_harness : userSettings.default_harness;
-      const lane = effectiveLegacyLane(pin);
-      const trimmed = patch.default_model?.trim() ?? "";
-      const val = trimmed === "" ? null : trimmed;
-      if (lane === "codex") {
-        if (val !== null && KNOWN_CLAUDE_ALIASES.includes(val)) {
-          throw new ApiError(400, "default_codex_model: a Claude model is not valid for the Codex lane");
-        }
-        if (patch.default_codex_model !== undefined && (patch.default_codex_model?.trim() || null) !== val) {
-          throw new ApiError(400, "default_model conflicts with default_codex_model");
-        }
-        next = { ...next, default_codex_model: val };
-      } else {
-        if (val !== null && CODEX_ROLE_MODELS.includes(val)) {
-          throw new ApiError(400, "default_claude_model: a Codex model is not valid for the Claude lane");
-        }
-        if (patch.default_claude_model !== undefined && (patch.default_claude_model?.trim() || null) !== val) {
-          throw new ApiError(400, "default_model conflicts with default_claude_model");
-        }
-        next = { ...next, default_claude_model: val };
-      }
-    }
-    if (patch.default_claude_model !== undefined) {
-      // Blank clears to inherit (null); every known Codex role id is rejected here
-      // (cross-vocabulary 400). Other custom Claude ids remain accepted.
-      const trimmed = patch.default_claude_model?.trim() ?? "";
-      const val = trimmed === "" ? null : trimmed;
-      if (val !== null && CODEX_ROLE_MODELS.includes(val)) {
-        throw new ApiError(400, "default_claude_model: a Codex model is not valid for the Claude lane");
-      }
-      next = { ...next, default_claude_model: val };
-    }
-    if (patch.default_codex_model !== undefined) {
-      // PRD #1551 M1/D3/D5: blank clears to inherit (null); a known Claude alias is
-      // rejected here (cross-vocabulary 400). Unlike the other lanes the Codex lane
-      // accepts a custom id, so any non-Claude-alias id is stored as given.
-      const trimmed = patch.default_codex_model?.trim() ?? "";
-      const val = trimmed === "" ? null : trimmed;
-      if (val !== null && KNOWN_CLAUDE_ALIASES.includes(val)) {
-        throw new ApiError(400, "default_codex_model: a Claude model is not valid for the Codex lane");
-      }
-      next = { ...next, default_codex_model: val };
-    }
-    if (patch.default_effort !== undefined) {
-      next = { ...next, default_effort: mockDefaultEffort(patch.default_effort) };
-    }
-    if (patch.default_codex_effort !== undefined) {
-      next = { ...next, default_codex_effort: mockDefaultEffort(patch.default_codex_effort) };
-    }
-    if (patch.judge_model !== undefined) {
-      // Same rules as default_model (PRD #69 M2): blank clears to inherit, a value with
-      // internal whitespace is rejected, mirroring the server's ValidateModel.
-      const trimmed = patch.judge_model?.trim() ?? "";
-      if (trimmed !== "" && /\s/.test(trimmed)) {
-        throw new ApiError(400, "judge_model must be a single token with no spaces");
-      }
-      // The Claude-lane guard (PRD #3245), mirroring validateClaudeJudgeModel.
-      if (CODEX_ROLE_MODELS.includes(trimmed)) {
-        throw new ApiError(400, "judge_model: model is a Codex model id");
-      }
-      next = { ...next, judge_model: trimmed === "" ? null : trimmed };
-    }
-    if (patch.codex_judge_model !== undefined) {
-      // PRD #3245: blank clears to inherit; otherwise a curated Codex id only, mirroring
-      // the server's validateCodexJudgeModel.
-      const trimmed = patch.codex_judge_model?.trim() ?? "";
-      if (trimmed !== "" && !CODEX_CURATED_MODELS.includes(trimmed)) {
-        throw new ApiError(400, `codex_judge_model: "${trimmed}" is not a supported Codex model`);
-      }
-      next = { ...next, codex_judge_model: trimmed === "" ? null : trimmed };
-    }
-    if (patch.summary_model !== undefined) {
-      // Same rules as judge_model (PRD #362 M2): blank clears to inherit, a value with
-      // internal whitespace is rejected, mirroring the server's ValidateModel.
-      const trimmed = patch.summary_model?.trim() ?? "";
-      if (trimmed !== "" && /\s/.test(trimmed)) {
-        throw new ApiError(400, "summary_model must be a single token with no spaces");
-      }
-      // The Claude-lane guard (PRD #3248), like judge_model above.
-      if (CODEX_ROLE_MODELS.includes(trimmed)) {
-        throw new ApiError(400, "summary_model: model is a Codex model id");
-      }
-      next = { ...next, summary_model: trimmed === "" ? null : trimmed };
-    }
-    if (patch.codex_summary_model !== undefined) {
-      // PRD #3248: blank clears to inherit; otherwise a Codex role id only, mirroring the
-      // server's validateCodexSummaryModel.
-      const trimmed = patch.codex_summary_model?.trim() ?? "";
-      if (trimmed !== "" && !CODEX_ROLE_MODELS.includes(trimmed)) {
-        throw new ApiError(400, `codex_summary_model: "${trimmed}" is not a supported Codex model`);
-      }
-      next = { ...next, codex_summary_model: trimmed === "" ? null : trimmed };
-    }
-    if (patch.theme !== undefined) {
-      const t = patch.theme?.trim() ?? "";
-      if (t !== "" && !isTheme(t)) throw new ApiError(400, `unknown theme: "${t}"`);
-      // PRD #1167 "Lights on" m2: a valid legacy theme value also FOLDS into the
-      // appearance columns — it sets the matching-polarity slot AND pins appearance_mode
-      // to that polarity, mirroring the Go legacy mapping. Any explicit appearance_* field
-      // in the same PUT wins, because those are applied AFTER this block below. An empty
-      // value clears the legacy override AND the migrated appearance override (mode +
-      // dark slot), mirroring the server's legacy-reset coherence.
-      if (t === "") {
-        next = { ...next, theme: null, appearance_mode: null, dark_theme: null };
-      } else {
-        const polarity = THEME_POLARITY[t as Theme];
-        next = {
-          ...next,
-          theme: t,
-          appearance_mode: polarity,
-          ...(polarity === "light" ? { light_theme: t } : { dark_theme: t }),
-        };
-      }
-    }
-    // PRD #1167 "Lights on" m2: the four raw appearance overrides. Tri-state like the rest
-    // of the patch — absent leaves the field, present-null clears it back to inherit, and a
-    // value is validated (polarity-aware for the theme slots) then set. Applied AFTER the
-    // legacy theme fold above, so an explicit field wins when both are sent in one PUT.
-    if (patch.appearance_mode !== undefined) {
-      if (patch.appearance_mode !== null && !isAppearanceMode(patch.appearance_mode)) {
-        throw new ApiError(400, "appearance_mode: must be one of system, light, dark");
-      }
-      next = { ...next, appearance_mode: patch.appearance_mode };
-    }
-    if (patch.light_theme !== undefined) {
-      if (patch.light_theme !== null && !isLightTheme(patch.light_theme)) {
-        throw new ApiError(400, "light_theme: must be a light theme");
-      }
-      next = { ...next, light_theme: patch.light_theme };
-    }
-    if (patch.dark_theme !== undefined) {
-      if (patch.dark_theme !== null && !isDarkTheme(patch.dark_theme)) {
-        throw new ApiError(400, "dark_theme: must be a dark theme");
-      }
-      next = { ...next, dark_theme: patch.dark_theme };
-    }
-    if (patch.typeface !== undefined) {
-      if (patch.typeface !== null && !isTypeface(patch.typeface)) {
-        throw new ApiError(400, "typeface: must be one of system, plex");
-      }
-      next = { ...next, typeface: patch.typeface };
-    }
-    if (patch.sidebar_token_ids !== undefined) {
-      // Whole-set replace, mirroring how the real handler would treat a list
-      // value; null clears back to default-only. Ids are stored as given — a
-      // stale id (deleted token) is harmless, it just matches nothing.
-      next = { ...next, sidebar_token_ids: patch.sidebar_token_ids ?? [] };
-    }
-    if (patch.sidebar_codex_account_ids !== undefined) {
-      // Whole-set replace, mirroring the real handler; null clears back to default-only.
-      // The Codex sibling of sidebar_token_ids (PRD #1209 M3).
-      next = { ...next, sidebar_codex_account_ids: patch.sidebar_codex_account_ids ?? [] };
-    }
-    if (patch.mr_rework_enabled !== undefined) {
-      // Tri-state (PRD #700 M6): present-false opts out, present-true re-enables,
-      // present-null clears back to the default-ON state (stored as null). Mirrors
-      // the server treating an absent/null value as ON.
-      next = { ...next, mr_rework_enabled: patch.mr_rework_enabled ?? null };
-    }
-    if (patch.now_summary_enabled !== undefined) {
-      // Tri-state like mr_rework_enabled (PRD #2603): null clears back to the default ON.
-      next = { ...next, now_summary_enabled: patch.now_summary_enabled ?? null };
-    }
-    if (patch.default_harness !== undefined) {
-      // Tri-state (PRD #1429 M1/D3, review fix M4a): present-null clears to "no
-      // preference" (implicit run creation falls through D11); a claude|codex value
-      // sets the pin; anything else is a 400 — mirrors the server's validateHarness so
-      // Run Defaults saves (and its notice text) match the real handler in the demo.
-      if (patch.default_harness !== null && patch.default_harness !== "claude" && patch.default_harness !== "codex") {
-        throw new ApiError(400, "default_harness: must be one of claude, codex");
-      }
-      next = { ...next, default_harness: patch.default_harness };
-    }
-    if (patch.judge_runs_on !== undefined) {
-      // Tri-state like default_harness (PRD #3257): null clears to "same as the run"; anything
-      // but claude|codex is a 400, as the server's validateJudgeRunsOn.
-      if (patch.judge_runs_on !== null && patch.judge_runs_on !== "claude" && patch.judge_runs_on !== "codex") {
-        throw new ApiError(400, "invalid judge_runs_on");
-      }
-      next = { ...next, judge_runs_on: patch.judge_runs_on };
-    }
-    // Every field validated: commit the staged copy in one shot, then persist.
-    userSettings = next;
+    // + light_theme:"ember") returns 400 without half-applying.
+    userSettings = stageSettingsPatch(userSettings, patch);
     persistSettings();
     return delay(mySettingsResponse());
+  },
+  // PRD #3263: PUT /me/model-settings, mirroring handler.PutMyModelSettings: validate the WHOLE
+  // body first and answer every defect in one 400 (first also as error/field) with nothing
+  // written; only a valid body is applied, in one step, and answered with the canonical
+  // settings plus the existing effective-settings projection.
+  putMyModelSettings: async (patch: ModelSettingsPatch): Promise<ModelSettingsSaveResponse> => {
+    requireSession();
+    const body: unknown = patch;
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new ApiError(400, "invalid request body", { error: "invalid request body" });
+    const errors = validateModelSettingsBody(body as Record<string, unknown>);
+    if (errors.length > 0) {
+      throw new ApiError(400, errors[0].message, { error: errors[0].message, field: errors[0].field, errors });
+    }
+    const failure = nextModelSettingsFailure;
+    nextModelSettingsFailure = null;
+    if (failure === "write_failed") throw new ApiError(500, "internal error", { error: "internal error" });
+    if (failure === "commit_unknown") {
+      const message = "the save may or may not have been applied; check with `uzi settings get`";
+      throw new ApiError(500, message, { error: message, reason: "settings_commit_unknown" });
+    }
+    userSettings = stageSettingsPatch(userSettings, patch as UserSettingsPatch);
+    persistSettings();
+    if (failure === "saved_readback_failed") {
+      const message = "settings saved; reading them back failed";
+      throw new ApiError(500, message, { error: message, reason: "settings_saved_readback_failed" });
+    }
+    const { settings } = mySettingsResponse();
+    if (failure === "effective_readback_failed") {
+      return delay({ settings, effective: null, effective_error: "settings_effective_readback_failed" });
+    }
+    return { settings, effective: await settingsApi.getEffectiveSettings() };
   },
   // ── Slack linking (PRD #25 M3) ───────────────────────────────────────────────
   getMySlack: async () => delay(slackLinkResponse()),

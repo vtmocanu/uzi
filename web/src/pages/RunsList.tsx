@@ -22,6 +22,7 @@ import { useAuth } from "../auth/AuthContext";
 import { api, isTerminalRun, preferForgeUrl, type AdminWorker, type RunSummaryItem, type RunUsage } from "../lib/api";
 import { errorMessage } from "../lib/apiError";
 import { Alert, Badge, Card, EmptyState, Input, ListSkeleton, PageHeader, SectionTitle, StatusPill, cx } from "../components/ui";
+import { PinnedBlock, TabRow, tabClass } from "../components/TabRow";
 import { ActivityIcon } from "../components/icons";
 import { MrChip } from "../components/MrChip";
 import { RunIssueRef } from "../components/RunIssueRef";
@@ -48,6 +49,7 @@ import { useNow } from "../lib/rateLimits";
 import { hasTemplateDrift } from "../lib/workerTemplates";
 import { WorkerRunBadge } from "../components/WorkerRunBadge";
 import { WorkerPendingOutcomeBadge } from "../components/WorkerPendingOutcomeBadge";
+import { WorkerStatusBadge } from "../components/WorkerStatusBadge";
 import { WorkerCordonBadge } from "../components/WorkerCordonBadge";
 import { AdminWorkerResources } from "../components/AdminWorkerResources";
 import { WorkerCustodyBadge } from "../components/WorkerCustodyBadge";
@@ -57,6 +59,7 @@ import { JudgeRunBadge } from "../components/JudgeRunBadge";
 import { RunCredential } from "../components/RunCredential";
 import { HarnessBadge } from "../components/HarnessBadge";
 import { stripUnsafeChars } from "../lib/safeText";
+import { issueRef } from "../lib/issueRef";
 import { formatUptimeSince } from "../lib/formatUptimeSince";
 import { anthropicTokenCount, codexCredentialCount, showsRunAccounts } from "../lib/hasToken";
 import { usePollWhileVisible } from "../lib/usePollWhileVisible";
@@ -248,25 +251,20 @@ function RunsAccountLayout() {
     <div className="space-y-6">
       <PageHeader title="Runs" description={scope === "cross-checks" ? "Plan and code cross-checks on your runs, with retained rounds grouped together." : "Your agent runs. Open one to watch it live."} actions={controls} />
       {notice}
-      <div className="flex gap-1 overflow-x-auto border-b border-edge">
-        {tabs.map((t) => (
-          <NavLink
-            key={t.to}
-            to={{ pathname: t.to, search: tabParams.toString() }}
-            end={t.end}
-            className={({ isActive }) =>
-              cx(
-                "-mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors",
-                isActive
-                  ? "border-brand text-fg"
-                  : "border-transparent text-muted hover:border-edge-strong hover:text-fg",
-              )
-            }
-          >
-            {scope === "cross-checks" ? t.end ? "Active" : "Past checks" : t.label}
-          </NavLink>
-        ))}
-      </div>
+      <PinnedBlock>
+        <TabRow>
+          {tabs.map((t) => (
+            <NavLink
+              key={t.to}
+              to={{ pathname: t.to, search: tabParams.toString() }}
+              end={t.end}
+              className={({ isActive }) => tabClass(isActive)}
+            >
+              {scope === "cross-checks" ? t.end ? "Active" : "Past checks" : t.label}
+            </NavLink>
+          ))}
+        </TabRow>
+      </PinnedBlock>
       {scope === "cross-checks" ? <CrossChecks key={user?.id} lifecycle={lifecycle} /> : <Outlet context={{ runs, loading, error, credentialCounts, reload: () => void load() } satisfies RunsData} />}
     </div>
   );
@@ -374,7 +372,7 @@ export function RunRow({
   // PRD #1429 M4b (D7): the row's cost display, folded from the closed cost_status —
   // never re-derived from cost_usd. undefined when the run has no usage bundle at all
   // (a pre-feature run), matching the meta line's existing `run.usage &&` gate below.
-  const cost = run.usage ? costDisplay(run.usage.cost_status, run.usage.cost_usd) : undefined;
+  const cost = run.usage ? costDisplay(run.usage.cost_status, run.usage.cost_usd, !!run.provider_id) : undefined;
   // PRD #320 M6: the owner's Expedite/undo action on a queued row. Owner-scoped +
   // queued-only, matching the server; a background/restored/normal row offers "Expedite",
   // an already-expedited row offers "Undo". The action lives INSIDE the row's <Link>, so
@@ -412,7 +410,7 @@ export function RunRow({
         // distinct, meaningful accessible names — the title now sits under the overlay
         // and no longer contributes to the link name on its own. issue_title is untrusted
         // forge text, so it stays sanitized (same stripUnsafeChars as the visible title).
-        aria-label={`Open run${run.issue_iid != null ? ` for issue #${run.issue_iid}` : ""}${
+        aria-label={`Open run${run.issue_iid != null ? ` for issue ${issueRef(run.issue_iid, run.issue_key)}` : ""}${
           run.issue_title.trim() ? `: ${stripUnsafeChars(run.issue_title)}` : ""
         }`}
         className="absolute inset-0 rounded-lg"
@@ -460,6 +458,7 @@ export function RunRow({
                 <span className="shrink-0">
                   <RunIssueRef
                     issueIid={run.issue_iid}
+                    issueKey={run.issue_key}
                     issueWebUrl={run.issue_web_url}
                     kind={run.kind}
                     forgeType={run.forge_type}
@@ -511,7 +510,7 @@ export function RunRow({
                     <span className="inline-flex items-center text-brand/90"><MetaSep />{cost.dollars}</span>
                   ) : (
                     <span className="inline-flex items-center text-faint">
-                      <MetaSep />cost n/a
+                      <MetaSep />{cost.kind === "unknown" ? "cost unknown" : "cost n/a"}
                     </span>
                   )}
                 </>
@@ -587,7 +586,7 @@ export function RunRow({
               {/* Which account this run used. Gated by
                   the caller (personal list: viewer holds >1 credential) and self-hiding
                   on a run with no recorded label. */}
-              {showCredential && <RunCredential run={run} variant="compact" displayLabel={listCredentialDisplayLabel(run, credentialCount)} />}
+              {(showCredential || !!run.provider_id) && <RunCredential run={run} variant="compact" displayLabel={listCredentialDisplayLabel(run, credentialCount)} />}
             </>
           )}
         </div>
@@ -802,9 +801,7 @@ export function RunsList() {
                           template drift
                         </Badge>
                       )}
-                      <Badge tone={w.status === "online" ? "ok" : "neutral"} dot>
-                        {w.status}
-                      </Badge>
+                      <WorkerStatusBadge worker={w} />
                       <AdminWorkerResources worker={w} />
                       <WorkerCordonBadge worker={w} />
                       <WorkerRunBadge worker={w} hideIdleCrossChecks />

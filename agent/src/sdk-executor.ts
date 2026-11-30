@@ -22,6 +22,7 @@
 // (testing-credentials policy). The plan/done signals are observed from that
 // stream (see signals.ts), so a scripted fake proves them without a live SDK.
 
+import { PhaseSwitchUnverifiedError } from "./phase-switch-unverified.js";
 import { isParkAnswer, parkRunEnabled, parkRunEligible, PARK_RUN_CONTINUATION } from "./park-run.js";
 import { chunkedTimeout } from "./chunked-timeout.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -40,11 +41,14 @@ import type {
   SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import { buildCIEvidenceServer, CI_EVIDENCE_SERVER, ciEvidencePrompt, withCIEvidenceAgents } from "./ci-evidence-tools.js";
-import type { Executor, ExecutorResult, RunContext, WallParkOutcome } from "./executor.js";
+import type { Executor, ExecutorResult, InPlaceSwitchSite, RunContext, SecretRemediationDecision, WallParkOutcome } from "./executor.js";
 import type { Logger } from "./log.js";
 import { resolveLeadRequest, type LeadRequest, type PhaseEntry } from "./lead-config-report.js";
 import { toLeadObservation } from "./runtime-observation.js";
-import { buildSdkEnv } from "./sdk-env.js";
+import { assertRunEnvDeliverable, buildSdkEnv, sdkRunEnvInjected, type SdkCredential } from "./sdk-env.js";
+import { runEnvDropText } from "./run-env-inject.js";
+import { buildRunEnvBlock } from "./run-env-prompt.js";
+import { assertAgentModelsMapped, isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
 import { startDepsInstall, reportDepsInstall, safeDirLabel } from "./js-deps-provision.js";
 import { makeProgressObserver } from "./milestone-progress-observer.js";
 import type { DockerWiring } from "./docker-wiring.js";
@@ -58,6 +62,7 @@ import {
 } from "./js-deps.js";
 import {
   applySubagentModelOverride,
+  fillSubagentEffort,
   assembleAgents,
   planTurnSubagents,
   selectSubagents,
@@ -135,12 +140,15 @@ import type {
   TurnStreamEnd,
 } from "./harness.js";
 import { evidencesModelProcessing } from "./harness.js";
-import { PlanRejectedError, PlanRevisionReplacedError, stampPrSummaryHead } from "./executor.js";
+import { RESUME_LINEAGE_BREAK_EVENT } from "./harness-messages.js";
+import { isResumeTranscriptIncompatible } from "./sdk-session.js";
+import { PlanRejectedError, PlanRevisionReplacedError, SecretRemediationStoppedError, stampPrSummaryHead } from "./executor.js";
 import { emitPlanMissingNotice, isProseOnlyPlanTurn, PLAN_MISSING_NUDGE, REASON_PLAN_MISSING, resolvePlanMissing } from "./plan-missing.js";
 import { errMessage } from "./util.js";
 import { assertResidueQuarantineOpen } from "./residue-quarantine.js";
+import { uidSplitActive } from "./runner-uid.js";
 import { isSeededOwnerPlan } from "./seeded-plan.js";
-import { SummaryRunner, type PlanSummaryResult } from "./summary-runner.js";
+import { redactPlanSummary, SummaryRunner, type PlanSummaryResult } from "./summary-runner.js";
 import { resolvePrdInput, type PrdInput } from "./prd-link.js";
 import {
   STALL_LIMIT,
@@ -204,6 +212,11 @@ const REASON_CREDENTIAL_SWITCH = "run released for a credential switch";
 // Exported so the runner's failed-report site can map it to a fail_origin
 // (PRD #69 M7a): a missing Anthropic token is a credential_unavailable failure.
 export const REASON_NO_TOKEN = "no Anthropic OAuth token was provided for this run";
+/** PRD #4320 D8: a credential switch on a provider-bound run is refused (the run fails; no OAuth token is injected). */
+const REASON_PROVIDER_SWITCH_REFUSED = "provider_credential_switch_refused: a provider-bound run cannot switch credentials";
+/** PRD #3252: a Claude planning model is set but nothing resolves the implementation model. */
+const REASON_PLAN_MODEL_WITHOUT_IMPLEMENT_MODEL =
+  "unsupported phase configuration: a Claude planning model is set but no implementation model resolves; set an implementation (worker) model, or clear the Claude planning model";
 const REASON_NO_PLAN =
   "the agent ended the planning turn without submitting a plan";
 /** PRD #88 M4: the lead kept asking instead of planning. Distinct from
@@ -321,6 +334,14 @@ export class ProviderTransientError extends Error {
 // on purpose: a self-inflicted kill can recur on resume, so this never joins the uncapped
 // recovery_wait park; exhaustion fails the run exactly as before.
 const CLI_SIGNAL_DEATH_MAX_RETRIES = 2;
+
+/** Issue #4201: the lineage-break reason when a resume is refused after an applied in-place switch. */
+const CREDENTIAL_SWITCH_RESUME_REFUSED = "credential_switch_resume_refused";
+/** Issue #4201: prepended to the prompt of the one fresh-session restart, which has lost the session's history. */
+const RESUME_REFUSED_PROMPT_NOTE =
+  "Note: your earlier session could not be resumed after a credential switch, so this is a fresh session " +
+  "in the same working directory. Your work so far is in the tree and the branch; re-read the plan and " +
+  "the current state before continuing.\n\n";
 // issue #1656: how long, and how often, to poll for a dead CLI's process group to be gone
 // after the group SIGKILL, before a resume. Past the deadline the run fails closed.
 const CLI_GROUP_REAP_CONFIRM_MS = 1_000;
@@ -398,7 +419,7 @@ export function fillOwnerBatch(
   }
   if (queuedOwner.length === 0) {
     const pulled = ctx.pullFollowUps?.(remaining, batch.length === 0);
-    if (pulled !== undefined) batch.push(...pulled);
+    if (pulled !== undefined) for (const item of pulled) batch.push(item);
   }
   return batch.length > 0 ? batch : undefined;
 }
@@ -812,14 +833,28 @@ function unansweredPrompt(questions: AskUserQuestion[]): string {
  *  The first-truthy-session-id latch moved into the per-run reducer (harness-
  *  reducer.ts); the owner delivers ctx.onSessionId from its `firstSessionId`. */
 interface RunDrive {
-  /** PRD #3244: the lead's requested model/effort, the same value the SDK options were built from;
-   *  reported through ctx.leadConfig at each lead phase entry. */
-  leadRequest: LeadRequest;
+  /** PRD #3244 / #3252: the lead's requested model/effort per phase, the same values the SDK options
+   *  were built from; reported through ctx.leadConfig at each lead phase entry. Equal unless the
+   *  claim carries `plan_phase`. */
+  planRequest: LeadRequest;
+  implementRequest: LeadRequest;
   /** PRD #3244 M2: the phase entries whose first turn already carried the runtime-config callback
    *  ("phase:entry"); a later turn of the same entry (revise round, re-drive) does not get one. */
   observedEntries?: Set<string>;
   refreshCodeCrossCheckTools?: () => Promise<void>;
   tripReason?: string;
+  /** Issue #4201: the first failure of a guarded lane quiesce, recorded independently of the
+   *  first-wins carrier (tripCarrier drops it while a switch trip is already held). The in-place
+   *  switch needs it: a lane that did not settle is unproven quiescence. */
+  laneSettlementFailure?: Error;
+  /** Issue #4201: the shared SDK env object (also the guarded lane's cliEnv); an applied switch
+   *  rewrites CLAUDE_CODE_OAUTH_TOKEN in place so the next spawn carries the new token. */
+  credentialEnv?: { CLAUDE_CODE_OAUTH_TOKEN?: string };
+  /** Issue #4201: re-attach the ctx.signal abort listener after an applied switch replaced the
+   *  (spent) signal. Installed by phaseSetup. */
+  reattachSignal?: () => void;
+  /** Issue #4201: the carrier's own copy of the run's token, kept in step with the credential. */
+  rebindDrive?: (token: string) => void;
   /** Issue #4090: sticky for the run. Set when a cancel/pause/switch interrupt landed while another
    *  trip was held, so first-wins dropped it. A declined or refused park then keeps the aborted
    *  ctx.signal fencing guarded commands instead of consuming it in front of the lost stop. */
@@ -850,6 +885,34 @@ interface RunDrive {
   /** Issue #3174: sessions that showed model evidence, across the attempts of one logical turn.
    *  Plan-phase turns add to it too; the implement loop replaces it before each implement turn. */
   turnEvidencedSessions: Set<string>;
+  /** Issue #4201: armed by an applied in-place switch; the first resumed turn after it consumes the flag
+   *  (resume refusal: a fresh init session, or an allowlisted transcript-incompatibility with no model
+   *  evidence, restarts in a fresh session in the same cwd). */
+  postSwitchResume?: boolean;
+  /** Issue #4201: whether the resume-refused lineage break was already emitted for the latest applied switch. */
+  resumeRefusalEmitted?: boolean;
+  /** Issue #4201: whether the most recent driveTurn was the one that consumed `postSwitchResume`, and
+   *  whether it showed model evidence. Read by driveTurnWithEmptyRecovery's refusal arm. */
+  lastTurnPostSwitch?: boolean;
+  lastTurnModelEvidence?: boolean;
+  /** PRD #3252 D8: phases whose settings barrier returned a passing verdict this claim. Set only by that
+   *  verdict, so an in-place restart or an event-free retry before a verdict verifies again. */
+  phaseVerified?: Set<"plan" | "implement">;
+}
+
+/** PRD #3252 D8: on a provider run the CLI resolves an alias through the gateway map, so the runtime
+ *  applies the mapped id; that id is what the settings barrier must see. Undefined = no mapping. */
+const PROVIDER_ALIAS_ENV: Readonly<Record<string, string>> = {
+  opus: "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  sonnet: "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  haiku: "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  fable: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+};
+function providerMappedModel(ctx: RunContext, turnConfig: ClaudeTurnConfig): string | undefined {
+  const key = ctx.provider && turnConfig.model !== undefined && Object.hasOwn(PROVIDER_ALIAS_ENV, turnConfig.model)
+    ? PROVIDER_ALIAS_ENV[turnConfig.model] : undefined;
+  const mapped = key !== undefined ? turnConfig.env[key] : undefined;
+  return mapped !== undefined && mapped !== "" ? mapped : undefined;
 }
 
 /**
@@ -883,7 +946,10 @@ interface DriveState {
   repoInstructionsBlock: string | undefined;
   survivorNames: Set<string>;
   assembled: ReturnType<typeof assembleAgents>;
+  /** The IMPLEMENT lead model (state.implementRequest.model): applied to the implement roster. */
   leadModel: string | undefined;
+  /** The implement turns' model after provider mapping (PRD #3252); undefined leaves the key off. */
+  implementSpawnModel: string | undefined;
   planSubagentNames: string[];
   planSource: AgentSource;
   subagentCanWrite: ReturnType<typeof subagentWriteCapabilities>;
@@ -1342,6 +1408,14 @@ export class SdkExecutor implements Executor {
     finally { clearTimeout(timer); }
   }
 
+  /** Issue #4201: set by the first guarded-lane quiesce failure (see `laneSettlementProven`). */
+  private laneUnsettled = false;
+
+  /** Issue #4201: the executor-side proof for the runner's escaped-signal arm (Executor.laneSettlementProven). */
+  laneSettlementProven(): boolean {
+    return !this.laneUnsettled && !(this.guardLane?.poisoned ?? false);
+  }
+
   /**
    * issue #3181: join, without bound, what this executor already runs: the guarded lane disposal
    * killAgentTree started and the background deps install. Starts, aborts and kills nothing. Never
@@ -1414,8 +1488,11 @@ export class SdkExecutor implements Executor {
     this.planCandidate = candidate;
     return planMd => {
       if (candidate.flight) return candidate.flight.done;
-      const token = ctx.oauthToken?.trim();
-      if (!isRunSummaryKind(ctx.kind) || !token || !this.client || !prdInputP ||
+      // Issue #4201: one credential snapshot at the call's start; the pass uses its token and its usage
+      // frame carries its ordinal, even when an in-place switch lands while it runs.
+      const cred = this.credentialFor(ctx, ctx.oauthToken ?? "");
+      const token = cred.token.trim();
+      if (!isRunSummaryKind(ctx.kind) || (!token && !ctx.provider) || !this.client || !prdInputP ||
           lifecycle.closed || generation !== this.planGeneration) return Promise.resolve();
       // Own the flight before the first await, including a repeated storage callback.
       const owned: IntentFlight & { generation: number; closed: boolean } = { ctrl: new AbortController(),
@@ -1439,7 +1516,7 @@ export class SdkExecutor implements Executor {
           if (!allowed()) return;
           candidate.generated = true;
           const result = await this.summaryRunner.generatePlanSummary({
-            token, model: ctx.summaryModel ?? "", issueTitle: ctx.issueTitle,
+            token, ...(ctx.provider ? { provider: ctx.provider } : {}), model: ctx.summaryModel ?? "", issueTitle: ctx.issueTitle,
             issueBody: ctx.issueDescription, prdText: prd.prdText, planMd,
             signal: AbortSignal.any([owned.ctrl.signal,
               ...(liveSignal ? [liveSignal] : []),
@@ -1451,14 +1528,18 @@ export class SdkExecutor implements Executor {
               if (owned.delivered || owned.abandoned || this.planFlight !== owned
                 || generation !== this.planGeneration || ctx.claimFenced?.()) return;
               owned.delivered = true;
-              ctx.emit({ kind: "summary_usage", agent: "worker", payload: { pass: "plan", model_usage: usage } });
+              ctx.emit({ kind: "summary_usage", agent: "worker", payload: { pass: "plan", model_usage: usage },
+                ...(cred.ordinal > 0 ? { credentialEpochOrdinal: cred.ordinal } : {}) });
             },
           });
           if (!result || !allowed()) return;
+          // PRD #4416 M2: the generated summary and the plan text leave the worker redacted, like every
+          // other agent-derived payload; the redacted value is also what the terminal report carries.
+          const safe = redactPlanSummary(result, ctx.redactText);
           await this.client!.postPlanSummary(ctx.runId, {
-            ...result, plan_md: planMd.replaceAll("\u0000", ""),
+            ...safe, plan_md: (ctx.redactText?.(planMd) ?? planMd).replaceAll("\u0000", ""),
           });
-          if (allowed()) this.latestPlanSummary = result;
+          if (allowed()) this.latestPlanSummary = safe;
         } catch (error) {
           this.log.warn("plan summary hook failed", { run_id: ctx.runId, error: errMessage(error) });
         } finally { this.planFlights.delete(owned); }
@@ -1525,6 +1606,7 @@ export class SdkExecutor implements Executor {
         liveState = state;
         if (ctx.terminalLifecycleSignal?.aborted || ctx.claimFenced?.()) onTerminal();
       });
+      drive.state.rebindDrive = (token) => { drive.oauthToken = token; };
       try {
         const early = await this.phasePlanGate(ctx, drive);
         if (early !== undefined) return (summaryResult = early);
@@ -1587,8 +1669,10 @@ export class SdkExecutor implements Executor {
    * closes over the same `state`/`depsAbort` objects it stores on the carrier.
    */
   private async phaseSetup(ctx: RunContext, observeState: (state: RunDrive) => void): Promise<DriveState> {
+    // PRD #4416 M2: run variables are delivered only under the uid split; refuse before anything is provisioned or started.
+    assertRunEnvDeliverable(ctx.runEnv);
     const oauthToken = ctx.oauthToken?.trim();
-    if (!oauthToken) {
+    if (!oauthToken && !ctx.provider) {
       // OAuth is the sole supported credential (no API keys). Detect its
       // absence up front and fail fast rather than spawning a doomed CLI.
       throw new Error(REASON_NO_TOKEN);
@@ -1620,7 +1704,20 @@ export class SdkExecutor implements Executor {
 
     // issue #1783 (R2): the runner's attempt marker rides the CLI env, so every process the
     // agent starts is positively attributable to this attempt by the quiescence reaper.
-    const env = buildSdkEnv(oauthToken, this.homeDir, toolEnv, this.dockerHost, ctx.runAttempt, ctx.managedGoWorkDir);
+    // PRD #4320 module 6: a provider run builds its env from the frozen binding and never carries an OAuth token.
+    const credential: SdkCredential = ctx.provider ? sdkCredentialFromBinding(ctx.provider) : { kind: "oauth", token: oauthToken! };
+    // PRD #4416 M2: the lead lane alone receives the run's user variables (lowest precedence); each
+    // dropped name is reported as a run event naming the rule, never the value.
+    // The set of variables the builder injects, computed once per executor run after provisioning: each prompt
+    // site reads ctx.injectedRunEnv, and the builder folds exactly this set (RunEnvInjection.set).
+    const runEnvSet = ctx.runEnv && ctx.runEnv.length > 0
+      ? sdkRunEnvInjected(ctx.runEnv, credential, this.homeDir, toolEnv, ctx.runTmpdir)
+      : undefined;
+    if (runEnvSet) ctx.injectedRunEnv = runEnvSet.injected;
+    const env = buildSdkEnv(credential, this.homeDir, toolEnv, this.dockerHost, ctx.runAttempt, ctx.managedGoWorkDir, ctx.runTmpdir,
+      ctx.runEnv && runEnvSet
+        ? { vars: ctx.runEnv, set: runEnvSet, onDrop: (name, rule) => ctx.emit({ kind: "status", agent: "worker", payload: { text: runEnvDropText(name, rule) } }) }
+        : undefined);
     // issue #1866 M2: measure the lead's execution environment once, before the plan turn. The
     // probe runs as the runner uid with this SDK env in its own process group: a baseline for
     // what the lead's commands can do, NOT provably identical to an SDK Bash tool call (the SDK
@@ -1747,34 +1844,55 @@ export class SdkExecutor implements Executor {
     // the materialized survivors, so it never lists a uzi:<name> not in the plugin
     // dir) plus the all-templates repo survivors (PRD §Worker point 3).
     const survivorNames = new Set(runSkills.map((s) => s.name));
+    // PRD #4416 M2: the run-variables block rides every subagent's prompt (own and repo rosters).
+    const runEnvAppend = buildRunEnvBlock(ctx.injectedRunEnv);
     const assembled = assembleAgents(
       ctx.agents ?? [],
       survivorNames,
       prepared.repoSurvivorNames,
+      runEnvAppend,
     );
     // Model precedence (PRD #17 Decision 6): the run owner's per-user default
     // model wins over the lead template's model for the main thread. Set the key
     // ONLY when a model is resolved — `model: undefined` must stay omitted (never
     // an explicit key), so an unset model falls back to the SDK/account default.
     // Computed HERE (before the plan-turn copy at planTurnSubagents) so the PRD #305
-    // own-roster override below can run against the same value the lead uses.
+    // override of the plan-turn roster copy below runs against the plan lead model.
     //
-    // PRD #3244: one LeadRequest per run (equal for both phases in this unit). The model/effort
-    // sent below and the lead-config row reported at each phase entry come from this one value.
-    const leadRequest = resolveLeadRequest({
+    // PRD #3244 / #3252: one LeadRequest per lead phase. Without a claim `plan_phase` the two are
+    // equal. The model/effort sent below and the lead-config row reported at each phase entry come
+    // from these values: `planRequest` drives every plan-block turn, `implementRequest` every
+    // implement turn.
+    const templateModelInput = assembled.leadModel !== undefined ? { templateModel: assembled.leadModel } : {};
+    const implementRequest = resolveLeadRequest({
       harness: "claude",
       phase: "implement",
       config: ctx.config,
-      ...(assembled.leadModel !== undefined ? { templateModel: assembled.leadModel } : {}),
+      ...templateModelInput,
     });
-    const leadModel = leadRequest.model;
-    // PRD #305: apply the run's model to every OWN subagent now, before planTurnSubagents
-    // copies them and before the own-source implement path reuses them, so both the plan
-    // turn and an own-source implement follow the lead model. The repo roster is built
-    // later and overridden where it is built. Off/no-model = pins win (byte-identical).
-    if (ctx.config?.override_subagent_model && leadModel) {
-      applySubagentModelOverride(assembled.subagents, leadModel);
-    }
+    const planRequest = resolveLeadRequest({
+      harness: "claude",
+      phase: "plan",
+      config: ctx.config,
+      ...templateModelInput,
+    });
+    const leadModel = implementRequest.model;
+    const planLeadModel = planRequest.model;
+    // PRD #3252: a planning model with no implementation model to fall back to is an unsupported
+    // phase configuration. It is refused (before any turn) only where the planning model could
+    // reach the implement turn, and per PRD #3252 it fails visibly rather than being replaced, so it is
+    // refused on every non-provider start regardless of approval state. That check sits below, once `preApproved` is known. On a provider run the
+    // provider map's default (the sonnet alias) counts as the implementation model only if the map
+    // yields a name; resolveProviderModel below throws otherwise.
+    // PRD #4320 module 7: a provider run resolves the lead through the bound map BEFORE any content is
+    // sent. An unmapped alias or vendor model ID is a typed refusal (provider_model_unmapped) that
+    // fails the run; an unset model is the sonnet alias. Never rewritten.
+    const spawnModel = ctx.provider ? resolveProviderModel(planLeadModel, ctx.provider.model_map) : planLeadModel;
+    const implementSpawnModel = ctx.provider ? resolveProviderModel(leadModel, ctx.provider.model_map) : leadModel;
+    // PRD #305: the run's model is applied to every subagent of a roster. The plan-turn copy gets
+    // the PLAN lead model (applied to `planAgents` below, after it is copied) and the implement
+    // roster gets the IMPLEMENT lead model where it is selected (phaseRunLoop), so a planning
+    // model never reaches an implement subagent. Off/no-model = pins win (byte-identical).
     // The names come from the RESULT, never from `assembled.subagents`. They feed
     // the plan turn's Agent-guard allowSet AND the "Available subagents to
     // delegate to:" line of every plan prompt, so a name surviving here while its
@@ -1790,6 +1908,7 @@ export class SdkExecutor implements Executor {
         ctx.approvedSelection?.source === "repo" ? ctx.approvedSelection.exclusions : [],
         survivorNames,
         prepared.repoSurvivorNames,
+        runEnvAppend,
       )
       : assembled.subagents;
     const planTurn = planTurnSubagents(planPool);
@@ -1798,10 +1917,14 @@ export class SdkExecutor implements Executor {
     // keys feed the Agent guard's allow set and the delegation lines below.
     const guarded = ctx.capturedMemory !== undefined;
     const planShaped = guarded ? shapeGuardedGrants(planTurn.subagents) : undefined;
-    const planAgents = planShaped ? planShaped.agents : planTurn.subagents;
-    if (planSource === "repo" && ctx.config?.override_subagent_model && leadModel) {
-      applySubagentModelOverride(planAgents, leadModel);
+    // Fill a copy from this phase; explicit effort pins remain unchanged.
+    const planAgents = fillSubagentEffort(planShaped ? planShaped.agents : planTurn.subagents, planRequest.effort);
+    if (ctx.config?.override_subagent_model && planLeadModel) {
+      applySubagentModelOverride(planAgents, planLeadModel);
     }
+    // PRD #4320 module 7: every subagent the plan turn can run resolves through the bound map (own and
+    // repo-sourced rosters alike); an excluded template is never in this map and is not checked.
+    if (ctx.provider) assertAgentModelsMapped(planAgents, ctx.provider.model_map);
     const planUnavailable: UnavailableRole[] = planShaped ? planShaped.unavailable : [];
     const planSubagentNames = Object.keys(planAgents);
     const subagentCanWrite = subagentWriteCapabilities(planPool);
@@ -1959,6 +2082,7 @@ export class SdkExecutor implements Executor {
         runId: ctx.runId,
         claimGeneration: ctx.claimGeneration,
         log: this.log,
+        redactText: ctx.redactText,
       }).server;
       // PRD #158: run-lane forge READ tools (mcp__forge__*). Endpoints are
       // run-scoped, so the server needs only the client + runId — no RunContext
@@ -1972,6 +2096,7 @@ export class SdkExecutor implements Executor {
         client: this.client,
         runId: ctx.runId,
         log: this.log,
+        redactText: ctx.redactText,
       }).server;
       // PRD #333 M2: the incidental-findings capture tool (mcp__findings__report_-
       // incidental_issue). A PLAIN working tool (POST → emit card → ack, turn
@@ -1986,6 +2111,7 @@ export class SdkExecutor implements Executor {
         runId: ctx.runId,
         emit: (m) => ctx.emit(m),
         log: this.log,
+        redactText: ctx.redactText,
       }).server;
     }
 
@@ -2006,9 +2132,10 @@ export class SdkExecutor implements Executor {
     //   `baseConfig` drives both planning turns (first plan in Phase 1, re-plan in the
     //   revise loop) while `implementConfig` spreads `baseConfig` and OVERRIDES this
     //   from `selectSubagents(...)`, which reads `assembled.subagents` directly and is
-    //   therefore untouched. `agents` is one of THREE keys `implementConfig` overrides,
-    //   all plan-turn-scoped by that same spread mechanism: `agents`, `systemPrompt`
-    //   and `preToolUse`. Worth knowing which, because `preToolUse` is where the
+    //   therefore untouched. `agents` is one of the plan-turn-scoped keys `implementConfig`
+    //   overrides after the spread: `agents`, `systemPrompt` and `preToolUse` (plus the
+    //   model/effort pair, which is set or deleted per phase, see below). Worth knowing
+    //   which, because `preToolUse` is where the
     //   recorded upgrade path goes — a plan-turn-only `PreToolUse` deny on the
     //   write-tool family, the one mechanism that would also reach the LEAD's own
     //   writes. DO NOT move that denial down to the adapter's top-level
@@ -2035,15 +2162,18 @@ export class SdkExecutor implements Executor {
     //   synchronous by the Agent guard hook. Native AskUserQuestion is denied because
     //   clarification goes through uzi's MCP ask_user (PRD #88).
     //
-    // `leadModel` is computed above (before the plan-turn copy) so the PRD #305 own-roster
-    // override can use it; here it only drives the top-level lead model. PRD #617 effort
+    // `planLeadModel` / `leadModel` are computed above so the PRD #305 plan-roster override
+    // can use them; `spawnModel` drives the plan-block lead model. PRD #617 effort
     // and issue #916 attribution are set ONLY when present in the config (never an explicit
     // undefined); when a key is absent the adapter omits it and the SDK applies its own
     // fallback. The runtime adds no default of its own — the API is the policy source and
     // now populates effort with the owner's choice or the uzi default `medium` for an
-    // inheriting owner (issue #1157). Both reach the implement turn too, via the
-    // `baseConfig` spread.
-    const effort = leadRequest.effort;
+    // inheriting owner (issue #1157). Attribution reaches the implement turn via the
+    // `baseConfig` spread; model and effort do NOT: phaseRunLoop replaces them with the
+    // implement pair (or deletes the key).
+    // PRD #3252: baseConfig carries the PLAN pair (every plan-block turn reads it); implementConfig
+    // replaces model/effort with the implement pair in phaseRunLoop.
+    const effort = planRequest.effort;
     const baseConfig: ClaudeTurnConfig = {
       cwd: ctx.worktreePath,
       env: env as unknown as Record<string, string | undefined>,
@@ -2061,7 +2191,7 @@ export class SdkExecutor implements Executor {
       mcpServers,
       preToolUse: preToolUse(planSubagentNames, false, planUnavailable),
       ...(lane ? { guardedCommand: true as const } : {}),
-      ...(leadModel ? { model: leadModel } : {}),
+      ...(spawnModel ? { model: spawnModel } : {}),
       ...(effort ? { effort } : {}),
       ...(ctx.config?.attribution_enabled === false
         ? { attributionSettings: { attribution: { commit: "", pr: "" } } }
@@ -2083,7 +2213,8 @@ export class SdkExecutor implements Executor {
     // it. This replaced the applied-once `wallScaled` latch, which swallowed a second bump.
     let maxServedWallMs = initialWallMs;
     const state: RunDrive = {
-      leadRequest,
+      planRequest,
+      implementRequest,
       currentChild: {},
       wallRemainingMs: initialWallMs,
       ...(ctx.codeCrossCheckGate && ctx.codeCrossCheckRepairActive && ctx.codeCrossCheckRepair && ctx.reportCrossCheckDispositions && ctx.claimGeneration ? {
@@ -2137,10 +2268,22 @@ export class SdkExecutor implements Executor {
       depsAbort.abort();
     };
     const onSignal = (): void => tripFromSignal(true);
+    let attachedSignal = ctx.signal;
     if (ctx.signal) {
       if (ctx.signal.aborted) tripFromSignal(false);
       else ctx.signal.addEventListener("abort", onSignal, { once: true });
     }
+    // Issue #4201: an applied in-place switch replaces the spent ctx.signal with a fresh one; this
+    // moves the cancel/pause/switch listener onto it (an already-aborted fresh signal trips at once).
+    state.reattachSignal = (): void => {
+      const live = ctx.signal;
+      if (!live || live === attachedSignal) return;
+      attachedSignal?.removeEventListener("abort", onSignal);
+      attachedSignal = live;
+      if (live.aborted) tripFromSignal(false);
+      else live.addEventListener("abort", onSignal, { once: true });
+    };
+    state.credentialEnv = env;
     // Issue #4090: a re-armable interrupt is a drop when it lands on another held trip, unless it
     // is the synchronous pair of the ctx.signal abort just processed.
     const onInterrupt = (reason: string): void => {
@@ -2177,7 +2320,7 @@ export class SdkExecutor implements Executor {
     let resumeId = ctx.sessionId ?? undefined;
 
     return {
-      oauthToken,
+      oauthToken: oauthToken ?? "",
       toolEnv,
       provisionDir,
       depsAbort,
@@ -2193,6 +2336,7 @@ export class SdkExecutor implements Executor {
       survivorNames,
       assembled,
       leadModel,
+      implementSpawnModel,
       planSubagentNames,
       planSource,
       subagentCanWrite,
@@ -2304,6 +2448,19 @@ export class SdkExecutor implements Executor {
         ctx.resumePhase === "awaiting_approval" &&
         !!ctx.approvedPlan?.trim();
 
+      // PRD #3252: the unsupported-phase-configuration refusal (see leadModel above), regardless
+      // of approval state: a planning model with no implement model has no model key to switch
+      // back with, so every start or resume (pre-approved, resumed at the gate, or fresh) is
+      // refused rather than left to run or resume under the planning model. A provider run is
+      // skipped: resolveProviderModel always yields an explicit model or throws.
+      if (
+        ctx.config?.plan_phase?.model &&
+        state.implementRequest.model === undefined &&
+        !ctx.provider
+      ) {
+        throw new Error(REASON_PLAN_MODEL_WITHOUT_IMPLEMENT_MODEL);
+      }
+
       // Hoisted above the skip so the post-gate code (the ci_fix not_code check, the
       // planning label) reads the same values on both paths.
       const isCIFix = ctx.kind === "ci_fix" && ctx.pipeline != null;
@@ -2398,7 +2555,7 @@ export class SdkExecutor implements Executor {
       // reused by BOTH hooks; it never throws.
       const summariesOn =
         isRunSummaryKind(ctx.kind) &&
-        !!oauthToken &&
+        (!!oauthToken || !!ctx.provider) &&
         !!this.client;
       const prdInputP: Promise<PrdInput> | undefined = summariesOn
         ? resolvePrdInput(ctx.issueDescription, ctx.worktreePath, ctx.issueIid, this.log)
@@ -2420,12 +2577,15 @@ export class SdkExecutor implements Executor {
           delivered: false,
         };
         this.intentFlight = flight;
+        // Issue #4201: one credential snapshot at the call's start (see the plan summary).
+        const cred = this.credentialFor(ctx, oauthToken);
         flight.done = (async () => {
           try {
             const prd = await prdInputP!;
             if (flight.abandoned || flight.ctrl.signal.aborted || ctx.claimFenced?.() || ctx.cancelRequested?.()) return;
             const summary = await this.summaryRunner.generateIntentSummary({
-              token: oauthToken,
+              token: cred.token,
+              ...(ctx.provider ? { provider: ctx.provider } : {}),
               model: ctx.summaryModel ?? "",
               issueTitle: ctx.issueTitle,
               issueBody: ctx.issueDescription,
@@ -2434,11 +2594,15 @@ export class SdkExecutor implements Executor {
               onUsage: (u) => {
                 if (this.intentFlight !== flight || flight.delivered || flight.abandoned || ctx.claimFenced?.()) return;
                 flight.delivered = true;
-                ctx.emit({ kind: "summary_usage", agent: "worker", payload: { pass: "intent", model_usage: u } });
+                ctx.emit({ kind: "summary_usage", agent: "worker", payload: { pass: "intent", model_usage: u },
+                  ...(cred.ordinal > 0 ? { credentialEpochOrdinal: cred.ordinal } : {}) });
               },
             });
             if (summary && this.intentFlight === flight && !flight.abandoned && !flight.ctrl.signal.aborted
-                && !ctx.claimFenced?.() && !ctx.cancelRequested?.()) await this.client!.postIntentSummary(ctx.runId, summary);
+                && !ctx.claimFenced?.() && !ctx.cancelRequested?.()) {
+              // PRD #4416 M2: redacted like the plan summary, since the intent text derives from the issue and PRD.
+              await this.client!.postIntentSummary(ctx.runId, ctx.redactText?.(summary) ?? summary);
+            }
           } catch (err) {
             this.log.warn("intent summary hook failed", {
               run_id: ctx.runId,
@@ -2498,6 +2662,8 @@ export class SdkExecutor implements Executor {
             publishedTip: ctx.publishedTip,
             // PRD #501 REC B: thread the autopilot flag so the plan note renders.
             autoApprove: ctx.autoApprove,
+            // PRD #4416 M2: the run's user variables (names, descriptions, plain values; never a secret value).
+            runEnv: ctx.injectedRunEnv,
           });
         } else if (isSelfImprove) {
           // The self_improve run's issue_description carries the untrusted improve_uzi
@@ -2530,10 +2696,12 @@ export class SdkExecutor implements Executor {
             publishedTip: ctx.publishedTip,
             // PRD #501 REC B: thread the autopilot flag so the plan note renders.
             autoApprove: ctx.autoApprove,
+            runEnv: ctx.injectedRunEnv,
           });
         } else {
           planPrompt = buildPlanPrompt({
             issueIid: ctx.issueIid ?? 0,
+            issueKey: ctx.issueKey,
             issueTitle: ctx.issueTitle,
             issueDescription: ctx.issueDescription,
             // PRD #381: the snapshotted issue comments, rendered under a per-prompt
@@ -2564,6 +2732,7 @@ export class SdkExecutor implements Executor {
             autoApprove: ctx.autoApprove,
             // issue #1866 M2: the run-start environment facts (no block when nothing to say).
             environmentFacts,
+            runEnv: ctx.injectedRunEnv,
           });
         }
         const dockerResume = dockerScratchResumeNote(ctx.dockerScratchResume);
@@ -2590,7 +2759,7 @@ export class SdkExecutor implements Executor {
         // Only for an UNAPPROVED plan (the runner guards the same condition): a plan approved by the
         // server but re-planned here (its session is gone) has no pending gate verdict to read.
         if (ctx.planApproved !== true && ctx.approvedPlan?.trim() && ctx.takeResumedGateEvent) {
-          const step = await this.runThroughSwitch(ctx, state, () => ctx.takeResumedGateEvent!(ctx.signal));
+          const step = await this.runThroughSwitch(ctx, state, () => ctx.takeResumedGateEvent!(ctx.signal), undefined, { site: "gate_resumed" });
           if ("released" in step) return { branch: ctx.branch, switchReleased: true };
           pending = step.value;
         }
@@ -2669,7 +2838,7 @@ export class SdkExecutor implements Executor {
               if (err instanceof CredentialSwitchSignal && planResume === undefined) planResume = state.lastTurnSessionId;
               throw err;
             }
-          });
+          }, undefined, { site: "plan_turn" });
           if ("released" in planStep) return { branch: ctx.branch, switchReleased: true };
           const plan = planStep.value;
           resumeId = plan.sessionId ?? resumeId;
@@ -2707,7 +2876,7 @@ export class SdkExecutor implements Executor {
           const g0 = await this.runThroughSwitch(ctx, state, () =>
             ctx.gatePlan!(approvedPlan, gateMilestones, onPlanPersisted, undefined, semanticSubmission),
 
-            ctx.continueExistingPlanGate, { reopenPlanSummary: true },
+            ctx.continueExistingPlanGate, { site: "plan_gate", reopenPlanSummary: true },
           );
           if ("released" in g0) return { branch: ctx.branch, switchReleased: true };
           verdict = g0.value;
@@ -2767,7 +2936,7 @@ export class SdkExecutor implements Executor {
             });
             const gExhausted = await this.runThroughSwitch(ctx, state, () =>
               ctx.gatePlan!(approvedPlan, gateMilestones, undefined, settles, semanticSubmission),
-              ctx.continueExistingPlanGate,
+              ctx.continueExistingPlanGate, { site: "plan_gate_exhausted" },
             );
             if ("released" in gExhausted) return { branch: ctx.branch, switchReleased: true };
             verdict = gExhausted.value;
@@ -2804,44 +2973,54 @@ export class SdkExecutor implements Executor {
           // memo block on the plain issue/rework path: announce where it is actually placed.
           if (resumeId === undefined && !isCIFix && !isSelfImprove && announceDecisionsMemo(ctx))
             decisionsMemoPlaced = true;
-          const sourceStep = await this.runThroughSwitch(ctx, state, reportPlanSource);
+          const sourceStep = await this.runThroughSwitch(ctx, state, reportPlanSource, undefined, { site: "plan_source" });
           if ("released" in sourceStep) return { branch: ctx.branch, switchReleased: true };
           const runRevisionTurn = () =>
             this.drivePlanningTurn(ctx, baseConfig, resumeId, revisePrompt, state, idleMs, budget, !automatic);
-          let turn: TurnResult & { plan: string };
+          // Issue #4806: a HUMAN revision keeps its defer window open from before the planning turn (including its
+          // ask_user sub-park) until the revised gate is confirmed published and its revise settled, so no switch
+          // trips between the turn and the revised gate. The runner closes it early through releaseSwitchDefer;
+          // this finally closes it on every other exit (idempotent). An automatic checker revision keeps the
+          // turn-only window.
+          const humanDefer = !automatic && ctx.openCredentialSwitchDefer ? ctx.openCredentialSwitchDefer() : undefined;
           try {
-            turn = ctx.deferCredentialSwitch
-              ? await ctx.deferCredentialSwitch(runRevisionTurn)
-              : await runRevisionTurn();
-          } catch (error) {
-            if (!(error instanceof PlanRevisionReplacedError)) throw error;
-            resumeId = error.sessionId;
-            verdict = error.verdict;
-            serverAcceptedReplacement = verdict.automatic !== true;
-            continue;
-          }
-          resumeId = turn.sessionId ?? resumeId;
-          approvedPlan = turn.plan;
-          // Decision 2: the candidate is REPLACED across a revision round.
-          candidateMilestones = turn.milestones;
-          gateMilestones = turn.rejectedMilestones ?? turn.milestones;
-          semanticSubmission = turn.semanticSubmission;
-          // PRD #362 M3c: a re-plan REGENERATES the plan summary (Decision 2), fired from
-          // the gate's onPlanPersisted callback (after the re-report persists the NEW
-          // plan_md) so its stale-write guard matches the new plan.
-          const onPlanPersisted = this.beginPlanSummary(ctx, prdInputP);
-          const gRev = await this.runThroughSwitch(ctx, state, () =>
-            ctx.gatePlan!(
-              approvedPlan,
-              gateMilestones,
-              onPlanPersisted,
-              settles,
-              semanticSubmission,
-            ),
-            ctx.continueExistingPlanGate, { reopenPlanSummary: true },
-          );
-          if ("released" in gRev) return { branch: ctx.branch, switchReleased: true };
-          verdict = gRev.value;
+            let turn: TurnResult & { plan: string };
+            try {
+              turn = humanDefer ? await runRevisionTurn()
+                : ctx.deferCredentialSwitch
+                  ? await ctx.deferCredentialSwitch(runRevisionTurn)
+                  : await runRevisionTurn();
+            } catch (error) {
+              if (!(error instanceof PlanRevisionReplacedError)) throw error;
+              resumeId = error.sessionId;
+              verdict = error.verdict;
+              serverAcceptedReplacement = verdict.automatic !== true;
+              continue;
+            }
+            resumeId = turn.sessionId ?? resumeId;
+            approvedPlan = turn.plan;
+            // Decision 2: the candidate is REPLACED across a revision round.
+            candidateMilestones = turn.milestones;
+            gateMilestones = turn.rejectedMilestones ?? turn.milestones;
+            semanticSubmission = turn.semanticSubmission;
+            // PRD #362 M3c: a re-plan REGENERATES the plan summary (Decision 2), fired from
+            // the gate's onPlanPersisted callback (after the re-report persists the NEW
+            // plan_md) so its stale-write guard matches the new plan.
+            const onPlanPersisted = this.beginPlanSummary(ctx, prdInputP);
+            const gRev = await this.runThroughSwitch(ctx, state, () =>
+              ctx.gatePlan!(
+                approvedPlan,
+                gateMilestones,
+                onPlanPersisted,
+                settles,
+                semanticSubmission,
+                humanDefer?.release,
+              ),
+              ctx.continueExistingPlanGate, { site: "plan_gate_revision", reopenPlanSummary: true },
+            );
+            if ("released" in gRev) return { branch: ctx.branch, switchReleased: true };
+            verdict = gRev.value;
+          } finally { humanDefer?.release(); }
         }
         if (verdict.kind === "reject")
           throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
@@ -2913,6 +3092,7 @@ export class SdkExecutor implements Executor {
     const {
       depsInstall,
       leadModel,
+      implementSpawnModel,
       assembled,
       survivorNames,
       prepared,
@@ -2988,22 +3168,26 @@ export class SdkExecutor implements Executor {
       // full survivor set, since a repo roster has no template rows to allocate
       // against. survivorNames is the filter in both cases, so a skill dropped by
       // the cap or a collision is unreachable either way.
-      const selectedSubagents = selectSubagents(
-        selection.source,
-        assembled.subagents,
-        ctx.repoAgents ?? [],
-        selection.exclusions,
-        survivorNames,
-        prepared.repoSurvivorNames,
+      // Template effort (N2/N5): fill from the lead's resolved effort on a copy; the
+      // `assembled.subagents` entries selectSubagents may return by reference stay untouched.
+      const selectedSubagents = fillSubagentEffort(
+        selectSubagents(
+          selection.source,
+          assembled.subagents,
+          ctx.repoAgents ?? [],
+          selection.exclusions,
+          survivorNames,
+          prepared.repoSurvivorNames,
+          buildRunEnvBlock(ctx.injectedRunEnv),
+        ),
+        state.implementRequest.effort,
       );
-      // PRD #305: repo-source defs are freshly built from repo files here and were NOT
-      // touched by the own-roster override above; apply it so the flag covers the repo
-      // roster (the primary case: an auto-approved scheduled run resolves to the repo
-      // roster). Own-source defs were copied by reference from the already-overridden
-      // assembled.subagents, so this repeat is idempotent for them.
+      // PRD #305: apply the implementation model override to either source's copied roster.
+      // The plan roster used its own copy; effort pins and this phase's effort are preserved.
       if (ctx.config?.override_subagent_model && leadModel) {
         applySubagentModelOverride(selectedSubagents, leadModel);
       }
+      if (ctx.provider) assertAgentModelsMapped(selectedSubagents, ctx.provider.model_map);
       // Issue #2471: a guard-bound run shapes the implement roster the same way as the plan roster.
       const selectedShaped = drive.lane ? shapeGuardedGrants(selectedSubagents) : undefined;
       const implementAgents = selectedShaped ? selectedShaped.agents : selectedSubagents;
@@ -3027,8 +3211,8 @@ export class SdkExecutor implements Executor {
       // `assembled.subagents` — because the repo-source path's defs come from the repo
       // roster and are absent from `assembled.subagents`, so reusing the plan map would
       // miss every repo name and mislabel a write-capable repo subagent read-only.
-      // `selectedSubagents` is pre-strip on both sources (own: assembled defs unchanged;
-      // repo: freshly-mapped repo defs), which is exactly M1's "implement-turn defs".
+      // `selectedSubagents` is pre-strip on both sources (effort-filled copies of the assembled
+      // or freshly-mapped repo defs), which is exactly M1's "implement-turn defs".
       const selectedCanWrite = subagentWriteCapabilities(selectedSubagents);
       drive.enableImplementationSignals();
       const implementConfig: ClaudeTurnConfig = {
@@ -3046,6 +3230,12 @@ export class SdkExecutor implements Executor {
         preToolUse: preToolUse(selectedNames, true, implementUnavailable),
         mcpServers: baseConfig.mcpServers,
       };
+      // PRD #3252: baseConfig carries the PLAN pair; the implement turns take the implement pair.
+      // An unresolved value deletes the key (never `model: undefined`), so the SDK default applies.
+      if (implementSpawnModel) implementConfig.model = implementSpawnModel;
+      else delete implementConfig.model;
+      if (state.implementRequest.effort) implementConfig.effort = state.implementRequest.effort;
+      else delete implementConfig.effort;
       ctx.emit({
         kind: "status",
         agent: "worker",
@@ -3180,7 +3370,7 @@ export class SdkExecutor implements Executor {
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
           throwIfDiskStop(ctx);
           if (state.tripReason) throw this.tripError(state);
-        });
+        }, undefined, { site: "implement_ready" });
         if ("released" in ready) { switchReleased = true; return true; }
         // Capture is outside the switch retry wrapper. Once entered, a switch
         // is deferred by the park ACK; a give-up must never re-enter capture.
@@ -3197,6 +3387,8 @@ export class SdkExecutor implements Executor {
       // the runner reads it in phasePublish to SKIP finalize (the wall seam already parked the run or
       // left it non-terminal, and the finally preserves clone + HOME).
       let walled: { reason: string } | undefined;
+      // PRD #3252 D8: latched when implement-phase verification fails, before or after prompt release.
+      let phaseSwitchHeld: NonNullable<ExecutorResult["phaseSwitchHeld"]> | undefined;
       const stopAtWall = async (reason = REASON_WALL): Promise<boolean> => {
         if (!ctx.completionInterlock || !(completionAttempted || history.priorAttempt)) return false;
         if (await this.routeSummaryHold(ctx, reason, true, { allowDegradedCapture: true }))
@@ -3423,6 +3615,7 @@ export class SdkExecutor implements Executor {
         // park, whatever the soft layer concluded.
         throwIfDiskStop(ctx);
         if (capVerdict === "park") throw new DiskParkSignal(true);
+        await this.warnLiveWritersAtConfigReset();
         // Checkpoints bypass the post-turn limit. Refresh budget/history and honor
         // controls first; a clarification still owns the uncompleted current turn.
         if (iteration - 1 >= maxIterations && !state.tripReason && state.wallRemainingMs > 0 &&
@@ -3452,7 +3645,13 @@ export class SdkExecutor implements Executor {
         // turn, including an attempt-path restore with no surviving provider session.
         // Only remediate owns the prompt; the done/finalize gates remain authoritative.
         if (resumeSecretPreflightPending && !state.tripReason) {
-          const decision = await ctx.secretRemediationGate?.({ unpublishedOnly: true });
+          let decision: SecretRemediationDecision | undefined;
+          try {
+            decision = await ctx.secretRemediationGate?.({ unpublishedOnly: true });
+          } catch (e) {
+            if (e instanceof SecretRemediationStoppedError) this.routeSecretRemediationStop(ctx);
+            throw e;
+          }
           resumeSecretPreflightPending = false;
           this.throwIfTerminal(ctx);
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
@@ -3460,6 +3659,23 @@ export class SdkExecutor implements Executor {
           if (decision?.action === "remediate") followUp = decision.followUp;
           // A switch/pause/wall arriving during the await still goes through the
           // ordinary turn's interruption checks before any model event.
+        }
+        // Issue #4258: the advisory mid-run secret remediation seam, only at a boundary no control
+        // owns and no system text owns (a clarification answer or verdict text in followUp, which
+        // also covers a resume-preflight remediate just above, or a completion rework). The trigger
+        // stays pending for a later boundary otherwise. A terminal fence, sticky cancel or disk stop
+        // arriving during the await is stopped by the explicit post-await checks below; pause,
+        // wall, credential switch and shutdown are routed by the turn's own interruption checks
+        // before any model event. Remediate replaces this turn's prompt and adds no turn.
+        // An exhausted wall (armWall trips it before the next dispatch) must not spend an attempt
+        // on guidance no turn would carry.
+        if (!ctx.interactive && !state.tripReason && state.wallRemainingMs > 0 && followUp === undefined &&
+            !completionRework && ctx.midRunSecretRemediation) {
+          const decision = await ctx.midRunSecretRemediation();
+          this.throwIfTerminal(ctx);
+          if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+          throwIfDiskStop(ctx);
+          if (decision.action === "remediate") followUp = decision.followUp;
         }
         const reworkForTurn = completionRework;
         completionRework = undefined;
@@ -3479,7 +3695,9 @@ export class SdkExecutor implements Executor {
           : undefined;
         // PRD #1064 M1 (Decisions 1/2): a per-turn progress observer. It owns the diff base
         // (seeded from the loop-scope latestProgress, the previous turn's final snapshot, so
-        // a transition already seen does not re-emit) and the frozen titles, emits the
+        // a transition already seen does not re-emit, unioned with the server's served
+        // completed ids so a resumed execution does not re-announce completions) and the
+        // frozen titles, emits the
         // transition frames, and enqueues the immediate push. Built fresh per turn so a
         // milestone reported in_progress then completed WITHIN the turn (two SDK messages)
         // diffs correctly across the turn's several observations.
@@ -3487,6 +3705,7 @@ export class SdkExecutor implements Executor {
           ctx,
           latestProgress,
           frozenMilestones,
+          lastServedScope?.completedIds,
         );
         // issue #1197 (D-RC2b): a resumed implement turn that returns POSITIVELY empty
         // (0 turns, no activity) is retried in-process and, if still empty, escalated to
@@ -3634,6 +3853,8 @@ export class SdkExecutor implements Executor {
             // issue #1866 M2: the run-start environment facts, rendered on first turns only
             // (gated inside buildImplementPrompt).
             environmentFacts,
+            // PRD #4416 M2: first turn only (gated inside buildImplementPrompt).
+            runEnv: ctx.injectedRunEnv,
             // issue #279: teach the lead the report-only evidence path, ISSUE RUNS ONLY —
             // gated on the same isIssueRun discriminator the signal_done schema uses.
             reportOnly: isIssueRun,
@@ -3696,7 +3917,7 @@ export class SdkExecutor implements Executor {
                 if (await handlePauseNow(at)) return { kind: "paused" } as const;
               }
             }
-          });
+          }, undefined, { site: "question_reentry" });
           if ("released" in step) { switchReleased = true; return { kind: "paused" }; }
           return step.value;
         };
@@ -3848,6 +4069,7 @@ export class SdkExecutor implements Executor {
             // askUserOrContinue — keep waiting), never a terminal failure.
             const askStep = await this.runThroughSwitch(ctx, state, () =>
               this.askUserOrContinue(ctx, asked, budget.asked, parkAt, ctx.requestParkRun ? requestPark : undefined),
+              undefined, { site: "ask_user" },
             );
             if ("released" in askStep) {
               switchReleased = true;
@@ -3876,6 +4098,13 @@ export class SdkExecutor implements Executor {
           }
 
         } catch (err) {
+          // PRD #3252 D8: checked FIRST so no credential-switch, pause-now, wall or idle arm below can
+          // swallow it. A contradictory init may follow an admitted request; stop further work and hold.
+          if (err instanceof PhaseSwitchUnverifiedError) {
+            state.phaseVerified?.delete("implement");
+            phaseSwitchHeld = { cause: err.cause, requested: err.requested, observed: err.observed, phase: "implement" };
+            break;
+          }
           // PRD #1247 M5b (data-integrity fix): a held-state credential switch tripped this
           // implement turn (the SDK abort / re-armable interrupt → driveTurn throws
           // CredentialSwitchSignal). Handle it IN PLACE via ctx.attemptCredentialSwitch INSTEAD of
@@ -3894,13 +4123,16 @@ export class SdkExecutor implements Executor {
           //   - no hook wired (stub/test executor) → re-throw, byte-identical to the pre-fix behaviour
           //     (the runner's outer catch is then the safety net).
           if (err instanceof CredentialSwitchSignal) {
-            const outcome = await this.attemptCredentialSwitch(ctx);
+            const outcome = await this.attemptCredentialSwitch(ctx, state, "implement_turn", err);
             if (outcome === "released") {
               switchReleased = true;
               break;
             }
-            if (outcome === "gave_up") {
+            if (outcome === "gave_up" || outcome === "applied") {
               this.throwIfTerminal(ctx);
+              // Issue #4201: an applied switch restarts the turn exactly as a give-up does (same
+              // resumeId and cwd through prepareInPlaceRestart), on the new token.
+              if (outcome === "applied") this.rebindCredential(ctx, state);
               this.clearTrip(state);
               this.markSwitchSignalSpent(ctx);
               throwIfDiskStop(ctx);
@@ -4071,6 +4303,7 @@ export class SdkExecutor implements Executor {
             // previously untested. `ctx.awaitFollowUp` is guaranteed present by the guard above.
             const followUpStep = await this.runThroughSwitch(ctx, state, () =>
               ctx.awaitFollowUp!(followupIdleMs),
+              undefined, { site: "follow_up" },
             );
             if ("released" in followUpStep) {
               switchReleased = true;
@@ -4147,7 +4380,13 @@ export class SdkExecutor implements Executor {
           // rework); `fail` stops here with no done checkpoint and no completion attempt (the runner
           // already recorded the blocked state). Never reached by an interactive run.
           if (!ctx.interactive) {
-            const secretDecision = await ctx.secretRemediationGate?.();
+            let secretDecision: SecretRemediationDecision | undefined;
+            try {
+              secretDecision = await ctx.secretRemediationGate?.();
+            } catch (e) {
+              if (e instanceof SecretRemediationStoppedError) this.routeSecretRemediationStop(ctx);
+              throw e;
+            }
             if (secretDecision?.action === "remediate") {
               followUp = secretDecision.followUp;
               resetStallState();
@@ -4594,7 +4833,9 @@ export class SdkExecutor implements Executor {
       // shape every existing deepStrictEqual on this result asserts and blur the
       // wire distinction between "declared nothing" and "field present but empty".
       if (isIssueRun && declaredPrdPath !== undefined) {
-        result.prdDonePath = declaredPrdPath.slice(0, PRD_DONE_PATH_MAX_LEN);
+        // Redact BEFORE the clamp: a provider key straddling the cut would otherwise leave a prefix
+        // that no later whole-key redaction can match.
+        result.prdDonePath = (ctx.redactText?.(declaredPrdPath) ?? declaredPrdPath).slice(0, PRD_DONE_PATH_MAX_LEN);
       }
       // PRD #265 M1: forward the declared finished-milestone ids on `issue` runs only,
       // for the same reasons the PRD path is gated and OMITTED-not-undefined above. The
@@ -4683,6 +4924,7 @@ export class SdkExecutor implements Executor {
       // pausedAt/completionHeld. NOT gated on isIssueRun (all six timed kinds park). OMITTED (not
       // undefined) on every normal completion so existing deepStrictEqual assertions hold.
       if (walled) result.walled = walled;
+      if (phaseSwitchHeld) result.phaseSwitchHeld = phaseSwitchHeld;
       if (iterationParked) result.iterationParked = iterationParked;
       // PRD #1247 M5b (data-integrity fix): forward the released-in-place disposition. Set only when a
       // held-state credential switch RELEASED the claim (ctx.attemptCredentialSwitch → "released")
@@ -4755,11 +4997,67 @@ export class SdkExecutor implements Executor {
    * settled. Residual: such a pass is cancelled, so its summary is not posted on a later give-up
    * (usage it reports before the settle bound is still emitted).
    */
-  private async attemptCredentialSwitch(ctx: RunContext): Promise<"released" | "gave_up" | undefined> {
+  private async attemptCredentialSwitch(
+    ctx: RunContext, state: RunDrive, site: InPlaceSwitchSite, signal?: unknown,
+  ): Promise<"released" | "gave_up" | "applied" | undefined> {
+    // PRD #4320 D8: no live credential switching on a provider run. The server refuses the switch at
+    // admission; this is the second layer. Nothing is applied and no OAuth token is ever injected.
+    if (ctx.provider) throw new Error(REASON_PROVIDER_SWITCH_REFUSED);
     if (!ctx.attemptCredentialSwitch) return undefined;
     await this.waitIntentSummary();
     await this.closeAndSettlePlanSummary();
-    return ctx.attemptCredentialSwitch();
+    // Issue #4201: the executor-side half of the quiescence proof. The lane failure is read from
+    // the independent record, never from the first-wins carrier.
+    const laneSettled = state.laneSettlementFailure === undefined && !(this.guardLane?.poisoned ?? false);
+    // Issue #4806: the caught error rides along so the runner can tell a switch that surfaced outside every
+    // switch site (a receipt failure inside a deferred revision) from an ordinary trip.
+    return ctx.attemptCredentialSwitch({ site, laneSettled, ...(signal !== undefined ? { signal } : {}) });
+  }
+
+  /** Issue #4201: the run's credential as of this call (token and epoch ordinal). Read once at a consumer's
+   *  start. A stub context without a holder keeps the token it was given at the base epoch. */
+  private credentialFor(ctx: RunContext, fallbackToken: string): { token: string; ordinal: number } {
+    const live = ctx.credential?.();
+    return live ? { token: live.token, ordinal: live.ordinal } : { token: fallbackToken, ordinal: 0 };
+  }
+
+  /** Issue #4201: tell the feed (and the worker log) that the switch's resume was refused and the run
+   *  continues in a fresh session in the same working directory, so the lineage break is attributed. */
+  private emitCredentialResumeRefused(ctx: RunContext, state: RunDrive, epoch: number): void {
+    // At most once per applied switch, whichever arm (a fresh init, or a refused resume) sees the refusal first.
+    if (state.resumeRefusalEmitted === true) return;
+    state.resumeRefusalEmitted = true;
+    this.log.info("resume session refused after a credential switch: continuing in a fresh session in the same working directory", {
+      run_id: ctx.runId, reason: CREDENTIAL_SWITCH_RESUME_REFUSED, event: RESUME_LINEAGE_BREAK_EVENT,
+    });
+    ctx.emit({
+      kind: "status",
+      agent: "worker",
+      payload: {
+        text: "the credential switch was applied, but the earlier session could not be resumed on the new credential — " +
+          "continuing in a fresh session in the same working directory WITHOUT its earlier context; the work is in the tree",
+        event: RESUME_LINEAGE_BREAK_EVENT,
+        reason: CREDENTIAL_SWITCH_RESUME_REFUSED,
+      },
+      ...(epoch > 0 ? { credentialEpochOrdinal: epoch } : {}),
+    });
+  }
+
+  /**
+   * Issue #4201: after an APPLIED in-place switch, point every copy of the run's token at the new
+   * credential: ctx.oauthToken, the shared SDK env object (which the guarded lane launches from),
+   * the drive carrier, and the abort listener (the old ctx.signal is spent).
+   */
+  private rebindCredential(ctx: RunContext, state: RunDrive): void {
+    if (ctx.provider) throw new Error(REASON_PROVIDER_SWITCH_REFUSED);
+    const token = (ctx.credential?.().token ?? ctx.oauthToken)?.trim();
+    if (!token) return;
+    ctx.oauthToken = token;
+    state.postSwitchResume = true;
+    state.resumeRefusalEmitted = false;
+    if (state.credentialEnv) state.credentialEnv.CLAUDE_CODE_OAUTH_TOKEN = token;
+    state.rebindDrive?.(token);
+    state.reattachSignal?.();
   }
 
   private markSwitchSignalSpent(ctx: RunContext): void {
@@ -4804,8 +5102,8 @@ export class SdkExecutor implements Executor {
     ctx: RunContext,
     state: RunDrive,
     run: () => Promise<T>,
-    continueWait?: (otherwise: () => Promise<T>) => Promise<T>,
-    options?: { reopenPlanSummary?: boolean },
+    continueWait: ((otherwise: () => Promise<T>) => Promise<T>) | undefined,
+    options: { site: InPlaceSwitchSite; reopenPlanSummary?: boolean },
   ): Promise<{ value: T } | { released: true }> {
     let attempt = run;
     for (;;) {
@@ -4814,16 +5112,17 @@ export class SdkExecutor implements Executor {
         return { value: await attempt() };
       } catch (err) {
         if (!(err instanceof CredentialSwitchSignal)) throw err;
-        const outcome = await this.attemptCredentialSwitch(ctx);
+        const outcome = await this.attemptCredentialSwitch(ctx, state, options.site, err);
         if (outcome === "released") return { released: true };
-        if (outcome === "gave_up") {
+        if (outcome === "gave_up" || outcome === "applied") {
           this.throwIfTerminal(ctx);
+          if (outcome === "applied") this.rebindCredential(ctx, state);
           this.clearTrip(state);
           this.markSwitchSignalSpent(ctx);
           // PRD #1809 D4: a `disk` stop that landed during the switch attempt lost its trip to the
           // switch's; it parks now instead of re-running the wait.
           throwIfDiskStop(ctx);
-          if (options?.reopenPlanSummary) this.reopenPlanSummary(ctx);
+          if (options.reopenPlanSummary) this.reopenPlanSummary(ctx);
           const guardedRun = (): Promise<T> => {
             this.throwIfTerminal(ctx);
             return run();
@@ -5038,6 +5337,14 @@ export class SdkExecutor implements Executor {
     // Issue #3174: recorded on entry so a pre-dispatch trip, which skips the finally below, leaves
     // this attempt's requested session rather than an earlier attempt's.
     state.lastTurnSessionId = resumeId;
+    // Issue #4201: the first turn after an applied in-place switch spends the flag, whether or not it
+    // resumes a session; only a turn that did ask to resume is watched for a refused resume, so a later
+    // unrelated fresh init or transcript error is never attributed to the switch.
+    const armed = state.postSwitchResume === true;
+    if (armed) state.postSwitchResume = false;
+    const postSwitchResume = armed && resumeId !== undefined;
+    state.lastTurnPostSwitch = postSwitchResume;
+    state.lastTurnModelEvidence = false;
     // A trip may already be pending (e.g. a cancel that landed during the gate).
     if (state.tripReason) throw this.tripError(state);
 
@@ -5049,6 +5356,10 @@ export class SdkExecutor implements Executor {
     state.currentChild = {};
 
     let idleTimer: NodeJS.Timeout | undefined;
+    // Issue #4201: the credential epoch this whole turn runs under, snapshotted once at turn start.
+    // An applied switch cannot happen mid-turn (it needs a trip and a restart), so every frame of
+    // the turn carries one ordinal; the base epoch (0) stays the absent field on the wire.
+    const epoch = ctx.credential?.().ordinal ?? 0;
     // Issue #2471: the guarded command lane of this run (undefined unless guard-bound).
     const lane = this.guardLane;
     const outstandingTools = new Set<string>();
@@ -5102,7 +5413,7 @@ export class SdkExecutor implements Executor {
     let markObserved: (() => void) | undefined;
     if (ctx.leadConfig?.enabled) {
       const reporter = ctx.leadConfig;
-      const entry: PhaseEntry = await reporter.enterPhase(phase, state.leadRequest);
+      const entry: PhaseEntry = await reporter.enterPhase(phase, phase === "plan" ? state.planRequest : state.implementRequest);
       // PRD #3244 M2: only the first turn of a phase entry asks the runtime for its config, so the
       // single settings probe runs at most once per entry. The callback never throws into the turn.
       const key = `${entry.phase}:${entry.entry}`;
@@ -5163,9 +5474,14 @@ export class SdkExecutor implements Executor {
         if (!prompt.startsWith(PARK_RUN_CONTINUATION)) prompt += "\n\n" + PARK_RUN_CONTINUATION;
       }
       if (beforeDispatch) prompt = beforeDispatch(prompt);
+      // PRD #3252 D8: with a claim `plan_phase`, the first implement turn and the first plan turn that
+      // resumes an existing session withhold the prompt until the runtime's applied settings match.
+      const verifyPhase = ctx.config?.plan_phase !== undefined && !state.phaseVerified?.has(phase) &&
+        (phase === "implement" || resumeId !== undefined);
       const request: RunTurnRequest = {
         semanticPlanning: ctx.semanticPlanning,
         ownerDecisionRequested: ctx.completionInterlock === true && resolveRunKind(ctx.kind) === "issue" && !ctx.interactive,
+        redactText: ctx.redactText,
         prompt,
         // The neutral fields below are carried as-is; the placeholders
         // (systemPrompt/agents/leadSkills) are NOT read by the Claude adapter, which
@@ -5179,6 +5495,15 @@ export class SdkExecutor implements Executor {
         agents: {},
         leadSkills: [],
         ...(onRuntimeConfig ? { onRuntimeConfig } : {}),
+        ...(verifyPhase
+          ? {
+              verifyApplied: {
+                ...(turnConfig.model !== undefined ? { model: providerMappedModel(ctx, turnConfig) ?? turnConfig.model } : {}),
+                ...(turnConfig.effort !== undefined ? { effort: turnConfig.effort } : {}),
+              },
+              onPhaseVerified: () => (state.phaseVerified ??= new Set()).add(phase),
+            }
+          : {}),
       };
       const turn = this.harness.startTurn(request);
       for await (const event of turn.events) {
@@ -5208,6 +5533,9 @@ export class SdkExecutor implements Executor {
           markObserved?.();
           if (event.sessionId) initSessionId = event.sessionId;
           if (event.freshSession === true) freshInit = true;
+          // Issue #4201 (a): the SDK started a fresh session instead of resuming the one the switch
+          // continued (ADR-1562 fresh_session). The turn already runs in a fresh session in the same cwd.
+          if (event.freshSession === true && postSwitchResume) this.emitCredentialResumeRefused(ctx, state, epoch);
         } else if (event.sessionId && !(event.kind === "frame" && event.origin.kind === "subagent")) {
           turnSessionId = event.sessionId;
         }
@@ -5233,7 +5561,11 @@ export class SdkExecutor implements Executor {
             { run_id: ctx.runId, kind: d.frameKind },
           );
         }
-        for (const em of reduction.messages) ctx.emit(em);
+        for (const raw of reduction.messages) {
+          // PRD #4320 P7: a provider run reports tokens, never the SDK's vendor-priced cost.
+          const em = ctx.provider ? stripProviderCost(raw) : raw;
+          ctx.emit(epoch > 0 ? { ...em, credentialEpochOrdinal: epoch } : em);
+        }
         if (event.kind === "initialized" && event.pluginErrors && event.pluginErrors.length > 0) {
           this.onPluginLoadErrors(ctx, state, event.pluginErrors);
           // A skills run tripped above: stop now rather than let the turn work without them.
@@ -5282,17 +5614,23 @@ export class SdkExecutor implements Executor {
         // FIRST, so neither stale rate-limit evidence (limitFacts) nor the transient branch can
         // shadow it. The runner decides whether the api can take it; otherwise this error's
         // message is today's failure text.
+        // PRD #4320 D11: on a provider run a terminal gateway 429 or 529 (after the CLI's own bounded
+        // retries) parks as a limit with the provider reason and NO reset time: the vendor reset and
+        // pool machinery does not apply to a gateway.
+        if (ctx.provider && isGatewayLimitStatus(terminal.apiErrorStatus)) {
+          throw new LimitReachedError({ rateLimitType: PROVIDER_GATEWAY_LIMIT, detail: "provider gateway limit" });
+        }
         const spend = classifySpendLimitTerminal(terminal);
         if (spend) {
           throw new SpendLimitHoldError(
-            providerErrorMessage(terminal.apiErrorStatus, terminal.resultText),
+            providerErrorMessage(terminal.apiErrorStatus, terminal.resultText, ctx.redactText),
             spend.detail,
             resumableSessionId(),
           );
         }
         if (!limitFacts && isProviderTransient(terminal)) {
           throw new ProviderTransientError(
-            providerErrorMessage(terminal.apiErrorStatus, terminal.resultText),
+            providerErrorMessage(terminal.apiErrorStatus, terminal.resultText, ctx.redactText),
             terminal.apiErrorStatus,
             resumableSessionId(),
           );
@@ -5311,6 +5649,8 @@ export class SdkExecutor implements Executor {
       // A watchdog/cancel trip surfaces as its static reason, not the raw
       // AbortError the aborted iterator throws.
       if (state.tripReason) throw this.tripError(state);
+      // PRD #3252 D8: an unverified phase switch is final for this claim: no resume, no retry.
+      if (err instanceof PhaseSwitchUnverifiedError) throw err;
       // issue #1656: only with no trip pending — every uzi kill sets tripReason first — is a
       // SIGTERM/SIGKILL death of the CLI foreign, and resumable by the recovery wrapper.
       const death = err instanceof Error ? foreignCliTermination(err) : undefined;
@@ -5323,6 +5663,7 @@ export class SdkExecutor implements Executor {
       // Issue #3174: every exit, trips included, records the session this attempt ran.
       const ranSession = resumableSessionId();
       state.lastTurnSessionId = ranSession;
+      state.lastTurnModelEvidence = sawModelEvidence;
       if (sawModelEvidence && ranSession !== undefined) state.turnEvidencedSessions.add(ranSession);
       if (idleTimer) clearTimeout(idleTimer);
       this.disarmWall(state);
@@ -5337,7 +5678,12 @@ export class SdkExecutor implements Executor {
         try {
           await lane.quiesce(GUARDED_LANE_QUIESCE_MS);
         } catch (err) {
-          this.tripCarrier(state, err instanceof Error ? err : new Error(errMessage(err)));
+          const failure = err instanceof Error ? err : new Error(errMessage(err));
+          // Issue #4201: recorded apart from the first-wins carrier, which keeps an earlier switch
+          // trip and would otherwise lose this failure.
+          state.laneSettlementFailure ??= failure;
+          this.laneUnsettled = true;
+          this.tripCarrier(state, failure);
         }
       }
     }
@@ -5417,6 +5763,8 @@ export class SdkExecutor implements Executor {
     // issue #1656: resumes spent on foreign CLI signal deaths in THIS turn. Declared outside
     // runOnce so the provider/empty-turn retries below can neither reset nor extend it.
     let signalDeathRetries = 0;
+    // Issue #4201 (b): the one restart a refused post-switch resume is allowed.
+    let resumeRefusalSpent = false;
     // issue #3179: the latest attempt ended with an event-free stream (cleared by every other
     // outcome), so the exhaustion throw and the retry notice describe the FINAL attempt.
     let lastEventFree: EventFreeStreamError | undefined;
@@ -5426,9 +5774,12 @@ export class SdkExecutor implements Executor {
     // original hook (whose once-only latch already fired).
     let lastSuffix = "";
     let replayAfterEventFree = false;
+    // Whether the original hook has run (its once-only latch fired), so a replay of lastSuffix is owed.
+    let hookConsulted = false;
     const dispatchHook = beforeDispatch
       ? (input: string): string => {
           if (replayAfterEventFree) return input + lastSuffix;
+          hookConsulted = true;
           const out = beforeDispatch(input);
           lastSuffix = out.startsWith(input) ? out.slice(input.length) : "";
           return out;
@@ -5449,6 +5800,9 @@ export class SdkExecutor implements Executor {
             onFirstEvent,
             dispatchHook,
           );
+          if (ctx.waitForEvalLimit && isPositivelyEmpty(turn) && turn.rateLimit?.status === "rejected") {
+            throw new LimitReachedError({ resetsAtMs: turn.rateLimit.resetsAtMs, rateLimitType: turn.rateLimit.window });
+          }
           lastProviderErr = undefined;
           lastEventFree = undefined;
           replayAfterEventFree = false;
@@ -5456,8 +5810,16 @@ export class SdkExecutor implements Executor {
         } catch (err) {
           // A real cancel/idle/wall trip WINS and keeps its existing outcome.
           if (state.tripReason) throw this.tripError(state);
-          // A usage-limit death routes to the usage-limit wait path, unchanged.
-          if (err instanceof LimitReachedError) throw err;
+          // PRD #3252 D8: ahead of every retry arm below (event-free, signal death, resume refusal).
+          if (err instanceof PhaseSwitchUnverifiedError) throw err;
+          if (err instanceof LimitReachedError) {
+            if (!ctx.waitForEvalLimit) throw err;
+            await ctx.waitForEvalLimit(err);
+            if (state.tripReason) throw this.tripError(state);
+            resumeId = state.lastTurnSessionId ?? resumeId;
+            replayAfterEventFree = hookConsulted;
+            continue;
+          }
           if (err instanceof EventFreeStreamError) {
             // issue #3179: retry like an empty turn, resuming the session driveTurn resolved.
             lastEventFree = err;
@@ -5521,6 +5883,21 @@ export class SdkExecutor implements Executor {
             });
             // Re-drive at once. The wall is not reset: driveTurn re-arms it with the remaining
             // budget and trips an already-spent one before any SDK call.
+            continue;
+          }
+          // Issue #4201 (b): the first resumed turn after an applied in-place switch failed with an
+          // allowlisted transcript-incompatibility and NO model evidence (nothing processed the prompt):
+          // restart ONCE with the resume unset, in the same cwd. Any other failure (auth, billing, policy,
+          // transport, partial) takes the ordinary path below, unchanged.
+          if (!resumeRefusalSpent && state.lastTurnPostSwitch === true && state.lastTurnModelEvidence === false &&
+              resumeId !== undefined && isResumeTranscriptIncompatible(err)) {
+            resumeRefusalSpent = true;
+            resumeId = undefined;
+            // The refused attempt may have consumed beforeDispatch's once-only suffix (the interrupted-calls
+            // note, issue #3179): the restart re-sends exactly what that dispatch appended.
+            replayAfterEventFree = hookConsulted;
+            prompt = RESUME_REFUSED_PROMPT_NOTE + prompt;
+            this.emitCredentialResumeRefused(ctx, state, ctx.credential?.().ordinal ?? 0);
             continue;
           }
           // Any genuine (non-transient) failure fails the run, exactly as before.
@@ -5648,6 +6025,41 @@ export class SdkExecutor implements Executor {
       if (!alive) return false;
       if (Date.now() - started >= this.quietSettleMs) return true;
       await sleep(QUIET_POLL_MS);
+    }
+  }
+
+  /**
+   * PRD #4416: evidence only, never a reap or a refusal. spawnDetached prepares the CLI's config
+   * directory at each CLI start; under the uid split a live runner process cannot change it, so
+   * nothing is scanned or logged there. With one uid a process of this run that is still alive (the
+   * HOME-attributed scan, one pass, no settle poll) can alter it between that preparation and the
+   * CLI's startup read. Logs the count (or an incomplete scan), nothing else. RunProcessOps.scan
+   * takes no budget option, so this scan runs under the scan's own default budget.
+   */
+  private async warnLiveWritersAtConfigReset(): Promise<void> {
+    if (uidSplitActive()) return;
+    // Advisory only: nothing here may fail the run or skip the reset that follows. A scan that
+    // throws or returns a malformed result (no `pids` array) is reported as incomplete, and any
+    // error while logging is swallowed.
+    try {
+      let raw: RunProcessScan | undefined;
+      try {
+        raw = await this.runProcesses.scan(this.homeDir, this.runWorktree, [...this.spawnedPids]);
+      } catch {
+        raw = { pids: [], complete: false };
+      }
+      const pids = Array.isArray(raw?.pids) ? raw.pids : [];
+      const complete = raw?.complete === true && Array.isArray(raw?.pids);
+      if (complete && pids.length === 0) return;
+      const what = complete
+        ? `${pids.length} run processes are alive at this turn boundary`
+        : `the process scan was incomplete (${pids.length} run processes seen) at this turn boundary`;
+      this.log.warn(`${what}; a live process of the run can alter the Claude config directory before the CLI reads it (single uid)`, {
+        count: pids.length,
+        scanComplete: complete,
+      });
+    } catch {
+      /* advisory: never fails the turn */
     }
   }
 
@@ -5823,6 +6235,18 @@ export class SdkExecutor implements Executor {
 
   private throwIfTerminal(ctx: RunContext): void {
     if (ctx.terminalLifecycleSignal?.aborted || ctx.claimFenced?.()) throw new Error(REASON_CANCELLED);
+  }
+
+  /**
+   * Issue #4313: the secret-remediation gate was stopped before it reached a decision. Route the control
+   * that stopped it with the same order as every other post-await check (terminal fence, sticky cancel,
+   * disk stop); a stop no control explains is a cancel. Never returns, and never finalizes.
+   */
+  private routeSecretRemediationStop(ctx: RunContext): never {
+    this.throwIfTerminal(ctx);
+    if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+    throwIfDiskStop(ctx);
+    throw new Error(REASON_CANCELLED);
   }
 
   /**

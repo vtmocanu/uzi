@@ -18,7 +18,7 @@ import type { Outbox } from "./outbox.js";
 import type { ChatContext, ChatExecutorLike, ChatExecutorResult } from "./chat-executor.js";
 import { ChatSteering, type ChatInputSource } from "./steering.js";
 import { buildUziToolsServer, UZI_TOOLS_SERVER_NAME } from "./uzi-tools.js";
-import { makeRedactor, makeTextRedactor } from "./redact.js";
+import { makeRedactor, makeTextRedactor, providerKeyForms } from "./redact.js";
 import { sessionTranscriptResolvable } from "./sdk-session.js";
 import { errMessage } from "./util.js";
 
@@ -139,9 +139,12 @@ export class ChatRunner {
     // token keeps it scrubbed.
     const oauthToken = claim.secrets.anthropic_oauth_token;
     if (oauthToken) this.log.addSecret(oauthToken);
+    // PRD #4320: a provider-bound chat's gateway key is scrubbed exactly like the OAuth token.
+    const providerKeys = claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
+    for (const k of providerKeys) this.log.addSecret(k);
 
     const runLog = this.log.child({ run_id: runId, kind: "chat" });
-    const secrets = [claim.secrets.anthropic_oauth_token, this.joinToken];
+    const secrets = [claim.secrets.anthropic_oauth_token, ...providerKeys, this.joinToken];
     const redact = makeRedactor(secrets);
     const redactText = makeTextRedactor(secrets);
     // redactText also covers the PRD #99 top-level agent_label/agent_instance the
@@ -190,6 +193,7 @@ export class ChatRunner {
       runId,
       emit: (m) => batcher.emit(m),
       log: runLog,
+      redactText,
     });
 
     // Resolve this run's clocks: the claim config (server-pushed, no drift) wins over
@@ -271,6 +275,7 @@ export class ChatRunner {
       const ctx: ChatContext = {
         runId,
         oauthToken: claim.secrets.anthropic_oauth_token,
+        ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}),
         // Preflighted above: the claim's id, or undefined when its transcript is not
         // on this worker (issue #105).
         sessionId,
@@ -339,6 +344,7 @@ export class ChatRunner {
       await source.stop().catch(() => undefined);
       // Evict this chat's token now the run is terminal (Decision 7).
       if (oauthToken) this.log.removeSecret(oauthToken);
+      for (const k of providerKeys) this.log.removeSecret(k);
     }
   }
 }

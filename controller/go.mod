@@ -22,13 +22,13 @@ go 1.26.4
 
 // The patched toolchain below carries stdlib fixes govulncheck gates on. Go
 // auto-downloads it; Renovate keeps it current while `go` remains the floor.
-toolchain go1.27.3
+toolchain go1.27.4
 
 require (
 	gopkg.in/evanphx/json-patch.v4 v4.13.0
-	k8s.io/api v0.37.1
-	k8s.io/apimachinery v0.37.1
-	k8s.io/client-go v0.37.1
+	k8s.io/api v0.37.2
+	k8s.io/apimachinery v0.37.2
+	k8s.io/client-go v0.37.2
 	sigs.k8s.io/yaml v1.6.0
 )
 

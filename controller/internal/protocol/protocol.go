@@ -37,15 +37,31 @@ type PollResponse struct {
 	Workers []DesiredWorker `json:"workers"`
 }
 
+// SizeResources is one size's resolved quantities as plain integers (PRD #4213): CPU in
+// millicores, memory in MiB, disks in GiB. Mirrors the api's hostedsvc.SizeResources.
+type SizeResources struct {
+	CPURequestMillicores int64 `json:"cpu_request_millicores"`
+	CPULimitMillicores   int64 `json:"cpu_limit_millicores"`
+	MemoryRequestMiB     int64 `json:"memory_request_mib"`
+	MemoryLimitMiB       int64 `json:"memory_limit_mib"`
+	DataGiB              int64 `json:"data_gib"`
+	DinDDataGiB          int64 `json:"dind_data_gib"`
+}
+
 // DesiredWorker is one hosted worker's desired state.
 type DesiredWorker struct {
 	RollEvidence   *RollEvidence `json:"roll_evidence,omitempty"`
 	DrainingReason *string       `json:"draining_reason,omitempty"`
 	ID             string        `json:"id"`
 	Template       string        `json:"template"`
-	// Size is the preset NAME (s/m/l/l-highmem). Resolving it to cpu/memory/PVC quantities is
-	// this side's job: the api is not allowed to know what a pod spec looks like.
+	// Size is the size NAME (s/m/l/l-highmem for the shipped sizes). The resolved
+	// integers ride alongside it in Resources (PRD #4213); a DesiredWorker without them
+	// comes from an older api, and this side then uses its compiled-in builtin values
+	// for the name. Mirrors the api's hostedsvc.DesiredWorker.Size.
 	Size string `json:"size"`
+	// Resources is the size's resolved integers (PRD #4213); nil from an older api.
+	// Mirrors the api's hostedsvc.DesiredWorker.Resources.
+	Resources *SizeResources `json:"resources,omitempty"`
 	// Docker is the rootless-DinD sidecar opt-in (PRD #83 M3). true → render this
 	// worker with a privileged DinD native sidecar in the dedicated
 	// `enforce: privileged` namespace (UZI_WORKER_DOCKER_NAMESPACE); false → #58's
@@ -113,7 +129,127 @@ type DesiredWorker struct {
 	// token", never invent one, never clear the existing Secret on account of it,
 	// and never log this field.
 	JoinToken *string `json:"join_token"`
+	// Hibernation is set only while the worker is preparing, hibernated, waking or
+	// cleaning (PRD #4205, #4206); omitted for an awake worker.
+	Hibernation *Hibernation `json:"hibernation,omitempty"`
 }
+
+// Hibernation is a worker's hibernation state as the controller sees it (PRD #4205).
+// State is one of preparing|hibernated|waking; the api sends the field only when the
+// worker is not awake, so a nil Hibernation means "awake" and an old controller that
+// does not know the field behaves exactly as before.
+//
+// "cleaning" (PRD #4206) is sent while a hibernation cache prune attempt is unsettled, whether
+// the api's own state is preparing or waking. The controller must neither scale down nor
+// reopen claims for it; Cleanup is set exactly when State is "cleaning".
+type Hibernation struct {
+	State   string              `json:"state"`
+	OpID    string              `json:"op_id"`
+	Cleanup *HibernationCleanup `json:"cleanup,omitempty"`
+	// InventoryGate is the api's volume-inventory instruction for a preparing worker
+	// (PRD #4208 M1): observe (report the identity, no inventory yet), await (the inventory is
+	// being taken or validated, do not scale down) or permit (scale-down may proceed). Absent
+	// from an api that predates the inventory; a controller that does not know it ignores it.
+	InventoryGate string `json:"inventory_gate,omitempty"`
+}
+
+// HibernationCleanup is the unsettled cache prune attempt (PRD #4206). StopProofPodUID is set only
+// while the attempt's settlement is unknown: it names the pod that ran the attempt, and the
+// controller reports TransitionCleanupStopped once per ReconcileSeq when that exact pod is observed
+// present and stopped. Pod absence is never evidence.
+type HibernationCleanup struct {
+	OpID            string `json:"op_id"`
+	StopProofPodUID string `json:"stop_proof_pod_uid,omitempty"`
+	ReconcileSeq    int32  `json:"reconcile_seq"`
+}
+
+// Hibernation.InventoryGate values.
+const (
+	InventoryGateObserve = "observe"
+	InventoryGateAwait   = "await"
+	InventoryGatePermit  = "permit"
+)
+
+// Hibernation.State values, and the protocol version this controller advertises in
+// StatusReport.Hibernation.
+const (
+	HibernationPreparing  = "preparing"
+	HibernationHibernated = "hibernated"
+	HibernationWaking     = "waking"
+	HibernationCleaning   = "cleaning"
+
+	HibernationProtocolVersion = 2
+
+	// AdminSizesProtocolVersion is the admin-size support version this controller speaks
+	// (PRD #4213), advertised in StatusReport.AdminSizes.
+	AdminSizesProtocolVersion = 1
+)
+
+// HibernationTransition is the body the controller reports for one step of a
+// hibernation or wake operation (PRD #4205). The transition names are a closed set.
+type HibernationTransition struct {
+	OpID            string `json:"op_id"`
+	Transition      string `json:"transition"`
+	DeploymentUID   string `json:"deployment_uid"`
+	ResourceVersion string `json:"resource_version,omitempty"`
+	PodUID          string `json:"pod_uid,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	// CleanupOpID names the cache prune attempt a cleanup_stopped transition is about (PRD #4206).
+	CleanupOpID string `json:"cleanup_op_id,omitempty"`
+	// PVCs is the controller-observed identity of the worker's volumes, sent with the
+	// pre-mutation observed transition (PRD #4208 M1).
+	PVCs []HibernationPVC `json:"pvcs,omitempty"`
+	// PodUIDs, PVCUserPods, DeploymentGeneration, DeploymentReplicas and FenceGeneration
+	// are the controller's observation facts. The two slices are pointers so that a KNOWN-EMPTY
+	// set encodes as [] while an unobserved one is omitted: the api treats absence as
+	// "unproven" and an empty list as "proven none".
+	PodUIDs              *[]string `json:"pod_uids,omitempty"`
+	PVCUserPods          *[]string `json:"pvc_user_pods,omitempty"`
+	DeploymentGeneration *int64    `json:"deployment_generation,omitempty"`
+	DeploymentReplicas   *int32    `json:"deployment_replicas,omitempty"`
+	FenceGeneration      *int64    `json:"fence_generation,omitempty"`
+}
+
+// HibernationPVC is one volume the controller observed on the worker's pod. Role is data,
+// nix or dind_data. ClassReclaimPolicy is the storage class's reclaim policy (Retain, Delete,
+// Recycle) or unknown when it could not be read.
+type HibernationPVC struct {
+	Role               string `json:"role"`
+	Name               string `json:"name"`
+	UID                string `json:"uid"`
+	StorageClass       string `json:"storage_class,omitempty"`
+	ClassReclaimPolicy string `json:"class_reclaim_policy"`
+}
+
+// HibernationPVC.Role values.
+const (
+	PVCRoleData     = "data"
+	PVCRoleNix      = "nix"
+	PVCRoleDindData = "dind_data"
+)
+
+// HibernationPVC.ClassReclaimPolicy values.
+const (
+	ReclaimPolicyRetain  = "Retain"
+	ReclaimPolicyDelete  = "Delete"
+	ReclaimPolicyRecycle = "Recycle"
+	ReclaimPolicyUnknown = "unknown"
+)
+
+// HibernationTransition.Transition values.
+const (
+	TransitionRefused     = "refused"
+	TransitionScalingDown = "scaling_down"
+	TransitionScaledDown  = "scaled_down"
+	TransitionReady       = "ready"
+	// TransitionCleanupStopped reports that the pod of an unknown cache prune attempt was observed
+	// present and stopped (PRD #4206).
+	TransitionCleanupStopped = "cleanup_stopped"
+	// TransitionObserved is the pre-mutation identity report (PRD #4208 M1); TransitionHeld
+	// reports that the worker's writer exclusion is still held.
+	TransitionObserved = "observed"
+	TransitionHeld     = "held"
+)
 
 // ---------------------------------------------------------------------------
 // Status report (controller -> api), PRD #113 M3.
@@ -155,6 +291,13 @@ type StatusReport struct {
 	// independently.
 	WorkerImageTag string         `json:"worker_image_tag"`
 	Workers        []WorkerStatus `json:"workers"`
+	// Hibernation is the highest hibernation protocol version this controller speaks
+	// (PRD #4205); omitted by a controller that predates the feature.
+	Hibernation int `json:"hibernation,omitempty"`
+	// AdminSizes is the controller's admin-size support version (PRD #4213); the api
+	// refuses size edits unless a fresh fleet report advertises it. Omitted (0) by a
+	// controller that predates the feature.
+	AdminSizes int `json:"admin_sizes,omitempty"`
 }
 
 // The closed phase enum, and it is the WIRE contract: the api matches on these
@@ -173,6 +316,17 @@ const (
 	PhaseSettled = "settled"
 )
 
+// BlockingKind values the controller emits for a worker it will not (or cannot) render
+// because of an admin-defined size (PRD #4213). They ride WorkerStatus.BlockingKind on a
+// PhaseStuck row with PodPhase "" (no pod is involved).
+const (
+	// BlockingKindSizeRefused: the size's integers are invalid or exceed a tier ceiling,
+	// so nothing is rendered for the worker; its existing objects are left alone.
+	BlockingKindSizeRefused = "size_refused"
+	// BlockingKindPVCRejected: the apiserver rejected a claim create for the worker.
+	BlockingKindPVCRejected = "pvc_rejected"
+)
+
 // WorkerStatus is one hosted worker's roll health.
 //
 // The pointer fields are pointers because their zero values are meaningful: a
@@ -182,7 +336,10 @@ const (
 // exactly what the golden's settled worker exists to catch.
 type WorkerStatus struct {
 	Pacing *Pacing `json:"pacing,omitempty"`
-	ID     string  `json:"id"`
+	// RollMarker is display-only evidence of the retained image-roll reservation
+	// (issue #4385). It never feeds roll or hibernation decisions.
+	RollMarker *RollMarker `json:"roll_marker,omitempty"`
+	ID         string      `json:"id"`
 	// Phase is the closed enum rolling|stuck|settled. The api validates rather than
 	// sanitizes it, and DROPS an entry carrying anything else rather than rejecting
 	// the whole report — one garbage row must not blind the fleet.
@@ -201,6 +358,31 @@ type WorkerStatus struct {
 	BlockingKind      *string `json:"blocking_kind,omitempty"`
 	RestartCount      int32   `json:"restart_count"`
 	LastExitCode      *int32  `json:"last_exit_code"`
+}
+
+// RollMarker states.
+const (
+	RollMarkerPresent     = "present"
+	RollMarkerUnreadable  = "unreadable"
+	RollMarkerAbsent      = "absent"
+	RollMarkerUnavailable = "unavailable"
+)
+
+// RollMarker is a display-only summary of the controller's retained
+// uzi.dev/image-roll evidence (issue #4385). It never carries the raw annotation,
+// nonce, hash, image or owner id.
+type RollMarker struct {
+	State         string `json:"state"`
+	Canary        bool   `json:"canary,omitempty"`
+	Completed     bool   `json:"completed,omitempty"`
+	TargetVersion string `json:"target_version,omitempty"`
+	// CoverageGroup is 16 lowercase hex characters of sha256(coverage key).
+	CoverageGroup string `json:"coverage_group,omitempty"`
+	Reservation   bool   `json:"reservation"`
+	// Blocked is the roll entry's blocker as of the end of roll planning, so it
+	// includes blockers assigned after the snapshot. A pass-2 failure recorded only on
+	// the pacing outcome appears in the next tick's report.
+	Blocked *string `json:"blocked,omitempty"`
 }
 
 // DindMaintenance binds controller transitions to one operation and incarnation.

@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -43,6 +44,7 @@ type claimKind int
 const (
 	claimData claimKind = iota
 	claimDinD
+	claimNix // expanded only through expandClaimsFor(nixOnly), by the hibernation arm
 )
 
 const maxClaimErrorLen = 200
@@ -57,6 +59,7 @@ func claimObservationOf(ns, workerID string, p *corev1.PersistentVolumeClaim) re
 		WorkerID:         workerID,
 		Phase:            string(p.Status.Phase),
 		Terminating:      p.DeletionTimestamp != nil,
+		CreatedAt:        p.CreationTimestamp.Time,
 		Requested:        p.Spec.Resources.Requests[corev1.ResourceStorage].DeepCopy(),
 		RollAnnotation:   p.Annotations[annotationRoll],
 		ResizeConditions: []string{},
@@ -70,6 +73,8 @@ func claimObservationOf(ns, workerID string, p *corev1.PersistentVolumeClaim) re
 		o.StorageClassName = &sc
 	}
 	_, o.RollAnnotationPresent = p.Annotations[annotationRoll]
+	o.PlacementNew = p.Annotations[AnnotationPlacement] == placementNew
+	o.CodexExtraCA = p.Annotations[AnnotationCodexExtraCA] == codexExtraCAWritten
 	for _, c := range p.Status.Conditions {
 		if c.Status == corev1.ConditionTrue {
 			o.ResizeConditions = append(o.ResizeConditions, string(c.Type))
@@ -128,8 +133,11 @@ func claimGate(w protocol.DesiredWorker, kind claimKind, e *rollEntry, uncertain
 // worker with no roll entry, use Observe's claim. /data with a roll entry uses the
 // roll snapshot's claim exclusively, which must agree with Observe on identity.
 func claimSnapshot(w protocol.DesiredWorker, kind claimKind, e *rollEntry, obs reconcile.ObservedWorker) (*reconcile.ClaimObservation, string) {
-	if kind == claimDinD {
+	switch kind {
+	case claimDinD:
 		return obs.DinDClaim, ""
+	case claimNix:
+		return obs.NixClaim, ""
 	}
 	if e == nil {
 		return obs.DataClaim, ""
@@ -170,10 +178,25 @@ func kindOfClaim(id, name string) (claimKind, bool) {
 // logs and continues on every failure: a refused expansion must not abort the
 // reconcile of the Deployment below it.
 func (m *Materializer) expandClaims(ctx context.Context, w protocol.DesiredWorker, obs reconcile.ObservedWorker, ns string, spec preset.Spec) {
+	m.expandClaimsFor(ctx, w, obs, ns, spec, false)
+}
+
+// expandClaimsFor is expandClaims; nixOnly instead converges just the /nix claim, for the
+// hibernation arm. A hibernating worker sits outside every roll pool (its roll entry is
+// never admitted), so that mode reads the claim without the roll gates: the patch is
+// size-only, upward, and touches nothing but the claim. Elsewhere an undersized /nix
+// claim is the recycle arm's, never expanded.
+func (m *Materializer) expandClaimsFor(ctx context.Context, w protocol.DesiredWorker, obs reconcile.ObservedWorker, ns string, spec preset.Spec, nixOnly bool) {
 	tick, _ := ctx.Value(rollTickKey{}).(*rollTick)
 	e := rollFrom(ctx, w.ID)
+	if nixOnly {
+		e = nil
+	}
 	for _, pvc := range RenderPVCs(m.cfg, w, spec) {
 		kind, ok := kindOfClaim(w.ID, pvc.Name)
+		if nixOnly {
+			kind, ok = claimNix, pvc.Name == nixPVCName(w.ID)
+		}
 		if !ok {
 			continue
 		}
@@ -316,6 +339,50 @@ func (m *Materializer) storageClassVerdict(ctx context.Context, tick *rollTick, 
 	return verdict
 }
 
+// bindingModeWFFC reports whether the named StorageClass exists with volumeBindingMode
+// WaitForFirstConsumer. Any read error (Forbidden, NotFound, other), nil object, nil or
+// Immediate mode yields false. cache memoises every verdict (negatives included) so one
+// Observe pass issues at most one Get per class.
+func (m *Materializer) bindingModeWFFC(ctx context.Context, cache map[string]bool, name string) bool {
+	if v, ok := cache[name]; ok {
+		return v
+	}
+	sc, err := m.client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+	v := err == nil && sc != nil && sc.VolumeBindingMode != nil && *sc.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer
+	cache[name] = v
+	return v
+}
+
+// classReclaimPolicy returns the StorageClass's reclaim policy (Retain, Delete or Recycle)
+// for the hibernation volume inventory, memoised for the tick. A nil or empty class name,
+// a Forbidden, NotFound or any other read error, or an unrecognised value yields
+// "unknown". It reads only the StorageClass object; no PersistentVolume is read.
+func (m *Materializer) classReclaimPolicy(ctx context.Context, name *string) string {
+	if name == nil || *name == "" {
+		return protocol.ReclaimPolicyUnknown
+	}
+	tick, _ := ctx.Value(rollTickKey{}).(*rollTick)
+	if tick != nil {
+		if v, ok := tick.reclaimPolicies[*name]; ok {
+			return v
+		}
+	}
+	policy := protocol.ReclaimPolicyUnknown
+	if sc, err := m.client.StorageV1().StorageClasses().Get(ctx, *name, metav1.GetOptions{}); err == nil && sc != nil && sc.ReclaimPolicy != nil {
+		switch string(*sc.ReclaimPolicy) {
+		case protocol.ReclaimPolicyRetain, protocol.ReclaimPolicyDelete, protocol.ReclaimPolicyRecycle:
+			policy = string(*sc.ReclaimPolicy)
+		}
+	}
+	if tick != nil {
+		if tick.reclaimPolicies == nil {
+			tick.reclaimPolicies = map[string]string{}
+		}
+		tick.reclaimPolicies[*name] = policy
+	}
+	return policy
+}
+
 // resizeState classifies a claim's resize progress from its observed status only.
 func resizeState(c *reconcile.ClaimObservation) (token, reason string) {
 	statuses := make([]string, 0, len(c.AllocatedResourceStatuses))
@@ -354,7 +421,7 @@ func resizeState(c *reconcile.ClaimObservation) (token, reason string) {
 func (m *Materializer) reportClaimStates(desired []protocol.DesiredWorker, observed map[string]reconcile.ObservedWorker, tick *rollTick) {
 	live := map[string]bool{}
 	for _, o := range observed {
-		for _, c := range []*reconcile.ClaimObservation{o.DataClaim, o.DinDClaim} {
+		for _, c := range []*reconcile.ClaimObservation{o.DataClaim, o.DinDClaim, o.NixClaim} {
 			if c != nil {
 				live[c.Namespace+"/"+c.Name] = true
 			}
@@ -370,7 +437,7 @@ func (m *Materializer) reportClaimStates(desired []protocol.DesiredWorker, obser
 		if err != nil {
 			continue
 		}
-		spec, err := m.resolver.Resolve(w.Template, w.Size)
+		spec, err := m.resolveWorker(w)
 		if err != nil {
 			continue
 		}

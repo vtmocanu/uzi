@@ -10,6 +10,7 @@ import {
   type RecoveryCustodyHolds,
   type Run,
   type RunPriority,
+  type RunStartBody,
   type RunInputKind,
   type RunListItem,
   type RunSummaryItem,
@@ -20,7 +21,9 @@ import { ApiError } from "../../lib/apiError";
 import { isCredentialSwitchRefusedLane } from "../../lib/credentialOverride";
 import { credentialSwitchHold } from "../../lib/credentialSwitchHold";
 import { diskWaitMode } from "../../lib/diskRecovery";
+import { isListedRunKind } from "../../lib/runKind";
 import { isTerminalRun } from "../../lib/runStatus";
+import { CODEX_CURATED_MODELS, CODEX_ROLE_MODELS } from "../../lib/codexModels";
 import {
   LIVE_RUN_ID,
   mockAdminCodexRateLimits,
@@ -40,7 +43,7 @@ import { foreignCooldownRun } from "../runProgress";
 import { getRun, nextRunId, patchRun, state } from "../store";
 import { delay, mockScenario, requireSession } from "./shared";
 import { LEAD_NAME_RE, templates } from "./agents";
-import { appSettings, mockVaultRateFields } from "./settings";
+import { appSettings, mockVaultRateFields, mockWeeklyWarningMarginPts } from "./settings";
 import { visibleCodexAccounts, visibleTokenMeters } from "./secrets";
 
 // Fixed at module load so refreshing usage does not reset the demo's elapsed clock.
@@ -68,7 +71,7 @@ function listRunsFor(): Run[] {
 
 // ── Custody recovery mock (PRD #1349 M6) ──────────────────────────────────────
 // The `?mock=custody` scenario seeds a full spread of owner custody holds — every
-// server-derived attention across several workers — so the board alert and the Workers
+// server-derived attention across several workers — so the Held work card and the Workers
 // resolution surface can be seen and driven offline. Any other scenario reports zero open
 // holds, so the alert self-hides and the existing demos stay clean.
 //
@@ -354,9 +357,20 @@ function toSummary(item: RunListItem): RunSummaryItem {
     repo_agents: _repoAgents,
     issue_description: _issueDescription,
     preserved_patch: _preservedPatch,
+    weekly_limit: weeklyLimit,
     ...summary
   } = item;
-  return summary;
+  // PRD #4123: the summary row carries only the compact weekly-limit projection.
+  return weeklyLimit
+    ? {
+        ...summary,
+        weekly_limit: {
+          tier: weeklyLimit.tier,
+          credential_key: weeklyLimit.credential_key,
+          credential_label: weeklyLimit.credential_label,
+        },
+      }
+    : summary;
 }
 
 // PRD #4040: the server sets `pending_question` only on the caller's own awaiting_input rows
@@ -381,6 +395,21 @@ function withCrossCheckActive(item: RunListItem): RunListItem {
   return { ...item, cross_check_active: active };
 }
 
+// PRD #4123 module 6: margin 0 turns the early (near/at) weekly-limit blocks off, the way the
+// server's weeklylimit loader does; a run parked on its weekly limit (a seven_day limit_wait or
+// a weekly-reserve pause) keeps its park explanation whatever the margin.
+function withWeeklyMargin<T extends { status: string; rate_limit_type?: string | null; hold_reason?: string | null; weekly_limit?: unknown }>(
+  item: T,
+): T {
+  if (item.weekly_limit === undefined || mockWeeklyWarningMarginPts() > 0) return item;
+  const parked =
+    (item.status === "limit_wait" && item.rate_limit_type === "seven_day") ||
+    (item.status === "paused" && item.hold_reason === "weekly_reserve");
+  if (parked) return item;
+  const { weekly_limit: _dropped, ...rest } = item;
+  return rest as T;
+}
+
 // Overload order mirrors realApi.listRuns: summary first, legacy LAST.
 function mockListRuns(params: {
   repoId?: string;
@@ -402,16 +431,13 @@ function mockListRuns(params?: {
   view?: "summary";
 }): Promise<{ runs: RunListItem[] | RunSummaryItem[] }> {
   const items = listRunsFor()
-    // Chat conversations ride runs but have their own page (PRD #39), and judge
-    // is a repo-less meta-run — both are excluded here exactly as the real
-    // ListRunsForUser excludes them (`kind NOT IN ('chat', 'judge', 'cross_check')`, PRD #239 D4).
-    .filter((r) => r.kind !== "chat" && r.kind !== "judge" && r.kind !== "cross_check")
+    .filter((r) => isListedRunKind(r.kind))
     // Caller-scoped, like the real ListRunsForUser: other demo users' runs
     // (mockOtherRunOwners) belong to the admin all-users list only.
     .filter((r) => !(r.id in mockOtherRunOwners))
     .filter((r) => (params?.repoId ? r.repo_id === params.repoId : true))
     .filter((r) => (params?.issueIid != null ? r.issue_iid === params.issueIid : true))
-    .map((r) => withCrossCheckActive(withPendingQuestion(runListItem(harnessOverlay(r)))));
+    .map((r) => withWeeklyMargin(withCrossCheckActive(withPendingQuestion(runListItem(harnessOverlay(r))))));
   return delay({ runs: params?.view === "summary" ? items.map(toSummary) : items });
 }
 
@@ -421,8 +447,7 @@ function mockAdminListRuns(params?: {
   view?: "summary";
 }): Promise<{ runs: RunListItem[] | RunSummaryItem[] }> {
   const items = listRunsFor()
-    // Like the real ListActiveRunsAll: no chat, judge or cross-check runs (#3987).
-    .filter((r) => !["chat", "judge", "cross_check"].includes(r.kind))
+    .filter((r) => isListedRunKind(r.kind))
     .filter((r) => !["completed", "failed", "cancelled"].includes(r.status))
     // Owner attribution: the mock's owner column is mockOtherRunOwners; every
     // other run belongs to the session admin. Before this map existed, EVERY
@@ -443,21 +468,51 @@ function mockAdminListRuns(params?: {
   return delay({ runs: params?.view === "summary" ? items.map(toSummary) : items });
 }
 
+// PRD #3250: the mock's half of the create-time start-option checks, mirroring the Go
+// handler's validateRunStartOptions and runOverrideModelHonorable (workersvc). Both halves
+// iterate fixtures/run-start-options/cases.json (mockApi.runStartOptions.test.ts here), so
+// the demo refuses exactly what the server refuses. Values are NOT trimmed.
+const RUN_START_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const RUN_START_MODEL_MAX_BYTES = 100;
+
+function runStartShapeError(start: RunStartBody): string {
+  const { model, effort } = start;
+  if (model !== undefined) {
+    if (model === "" || /\s/u.test(model)) return "model must not contain whitespace; omit it to use your default";
+    if (new TextEncoder().encode(model).length > RUN_START_MODEL_MAX_BYTES) {
+      return `model must be at most ${RUN_START_MODEL_MAX_BYTES} characters`;
+    }
+    if (/[\p{Cc}\p{Cf}\uFFFD]/u.test(model)) return "model must not contain newlines or control characters";
+  }
+  if (effort !== undefined && !RUN_START_EFFORTS.includes(effort)) {
+    return "effort must be one of low, medium, high, xhigh, max";
+  }
+  return "";
+}
+
+function runOverrideModelHonorable(harness: Harness, model: string): boolean {
+  return harness === "codex" ? CODEX_CURATED_MODELS.includes(model) : !CODEX_ROLE_MODELS.includes(model);
+}
+
+function runStartModelRefusal(harness: Harness, model: string): string {
+  if (harness === "codex") {
+    const list = [...CODEX_CURATED_MODELS].sort().join(", ");
+    return `${model} is not a model a Codex run can start with, and this run resolved to the codex harness; start it on the Claude harness or choose one of: ${list}`;
+  }
+  return `${model} cannot run on the Claude harness, and this run resolved to the claude harness; start it on the Codex harness or choose a Claude model`;
+}
+
 export const runsApi = {
   // ── Runs ────────────────────────────────────────────────────────────────────
   // Runs-in-progress count for the Runs nav badge (PRD #239). Counted LIVE from the
-  // fixtures the same way the real endpoint counts rows: non-terminal runs, excluding
-  // chat/judge kinds (Decision 1 + Decision 4), so the demo build shows a real number
-  // that moves as runs start and finish rather than a hardcoded constant. (It lived in
-  // the retired notifications mock module beside the bell's poll until PRD #1650.)
+  // fixtures the same way the real endpoint counts rows: listed, non-terminal runs.
   runsInProgressCount: async () => {
     // Other users' runs are excluded exactly as the real /me/runs/in-progress-count
     // is caller-scoped — the badge counts YOUR queue, not the factory's.
     const count = [...state.runs.values()].filter(
       (r) =>
         !isTerminalRun(r.status) &&
-        r.kind !== "chat" &&
-        r.kind !== "judge" &&
+        isListedRunKind(r.kind) &&
         !(r.id in mockOtherRunOwners),
     ).length;
     return delay({ count }, 40);
@@ -465,17 +520,25 @@ export const runsApi = {
   createRun: async (
     repoId: string,
     issueIid: number,
+    // PRD #3250 M2: mirror the real client's start-option object (lib/startRun.ts's
+    // runStartBody). An explicit harness is stamped verbatim (never overridden by the
+    // scenario: D2's "explicit never falls back" holds even in the mock); omitted falls
+    // through to the scenario's implicit resolution, mirroring D11 (the "codex-only"
+    // scenario has no usable Claude, so it implicitly resolves codex, same as the real
+    // server would). The credential override is stamped read-side ({mode,label}) so a demo
+    // start-with-token is visible; model and effort are checked against the shared
+    // fixtures/run-start-options cases and stamped with run_override sources.
+    start: RunStartBody = {},
     force?: boolean,
-    // PRD #1247 M7: mirror the real client's optional override arg. The mock stamps the
-    // read-side {mode,label} onto the created run so a demo start-with-token is visible.
-    credentialOverride?: { mode: string; secret_id?: string },
-    // PRD #1429 M4a: mirror the real client's optional harness arg. An explicit pick is
-    // stamped verbatim (never overridden by the scenario — D2's "explicit never falls
-    // back" holds even in the mock); omitted falls through to the scenario's implicit
-    // resolution, mirroring D11 (the "codex-only" scenario has no usable Claude, so it
-    // implicitly resolves codex, same as the real server would).
-    harness?: Harness,
   ) => {
+    // The pre-forge shape step answers before any issue lookup, like the handler.
+    const shapeError = runStartShapeError(start);
+    if (shapeError) throw new ApiError(400, shapeError);
+    const { credential_override: credentialOverride, harness: explicitHarness, model, effort } = start;
+    const harness: Harness = explicitHarness ?? (mockScenario() === "codex-only" ? "codex" : "claude");
+    if (model !== undefined && !runOverrideModelHonorable(harness, model)) {
+      throw new ApiError(422, runStartModelRefusal(harness, model), { code: "model_incompatible_with_harness", harness });
+    }
     const b = state.boards.get(repoId);
     const card = b?.cards.find((c) => c.iid === issueIid);
     if (!b || !card) throw new ApiError(404, "issue not found");
@@ -515,7 +578,7 @@ export const runsApi = {
       issue_iid: issueIid,
       issue_title: card.title,
       issue_description: "See the linked PRD.",
-      harness: harness ?? (mockScenario() === "codex-only" ? "codex" : "claude"),
+      harness,
       title: null,
       resume_of_run_id: null,
       status: "queued",
@@ -527,7 +590,11 @@ export const runsApi = {
       plan_cross_check_required: false,
       worker_id: null,
       branch: null,
-      model: null,
+      // PRD #3250: stamp only the supplied values; an absent setting leaves its pair null.
+      model: model ?? null,
+      model_source: model !== undefined ? "run_override" : null,
+      effort: effort ?? null,
+      effort_source: effort !== undefined ? "run_override" : null,
       override_subagent_model: false,
       mr_iid: null,
       mr_state: null,
@@ -689,8 +756,9 @@ export const runsApi = {
       run_count: 23,
       // PRD #1293 failed-run outcomes. Internally consistent: finished === completed +
       // cancelled + plan_rejected + base_diverged + failed, and sum(fail_origins) === failed. finished is a
-      // different population from run_count (D2) — infra failures spend no tokens, so it sits
-      // a little above the 23 usage-bearing runs. Mirrors the u-vlad row below ("you").
+      // different population from run_count (D2): finished counts every non-chat run kind
+      // (including reworks and CI fixes) and infra failures spend no tokens, so it need not
+      // track the 23 primary work runs with usage. Mirrors the u-vlad row below ("you").
       // needs_landing (issue #1418) is the sub-cut of failed whose committed work is
       // human-landable (here the workflow-scope + push-secret failures); needs_landing <= failed.
       outcomes: {
@@ -850,7 +918,7 @@ export const runsApi = {
     // (a no-op for the default/unknown scenario, and for a run switched this session).
     // PRD #1429 M4a: layered with the harness overlay, so a "codex-only" run also
     // reads harness=codex on the detail page.
-    const decorated = { ...harnessOverlay(credentialOverlay(id in mockOtherRunOwners ? foreignCooldownRun(run) : run)) };
+    const decorated = withWeeklyMargin({ ...harnessOverlay(credentialOverlay(id in mockOtherRunOwners ? foreignCooldownRun(run) : run)) });
     if (id in mockOtherRunOwners) {
       delete decorated.account_cooldown_class;
       delete decorated.account_cooldown_eligible_at;
@@ -950,6 +1018,18 @@ export const runsApi = {
     if (!run) throw new ApiError(404, "run not found");
     patchRun(id, { mr_rework_enabled: enabled });
     return delay({ run: { ...getRun(id)! } }, 80);
+  },
+
+  // Issue #4617: set (or clear) a run's per-run CI-autofix override. The demo has no
+  // sibling-run governance, so the hints are empty.
+  setRunCiAutofix: async (id: string, enabled: boolean | null) => {
+    const run = getRun(id);
+    if (!run) throw new ApiError(404, "run not found");
+    patchRun(id, { ci_autofix_enabled: enabled });
+    return delay(
+      { run: { ...getRun(id)! }, ci_autofix_governing_run_id: null, ci_autofix_inflight_fix_run_ids: [] },
+      80,
+    );
   },
 
   // PRD #1202: start an ON-DEMAND MR-review-rework run for a run's open MR. Mirrors the
@@ -1233,6 +1313,27 @@ export const runsApi = {
     const inputs = (mockRunInputs[id] ?? []).map((i) => ({ ...i }));
     return delay({ inputs }, 60);
   },
+  // Fresh resume (issue #4628) demo: a run held at recovery_wait previews as available, any other run
+  // as ineligible; a start succeeds. No selection or request id is validated.
+  getFreshResumePreview: async (id: string) => {
+    const r = getRun(id);
+    if (!r) throw new ApiError(404, "run not found");
+    if (r.status !== "recovery_wait") return delay({ status: "ineligible" as const, uncovered_generations: [], notes: [] }, 60);
+    return delay({
+      status: "available" as const, selection_token: "mock-selection-token",
+      evidence_generation: 2, claim_generation: 3, kind: "checkpoint_ref" as const,
+      checkpoint_ref: `refs/uzi-checkpoints/agent/issue-${r.issue_iid ?? 0}`,
+      sha: "0123456789abcdef0123456789abcdef01234567", uncovered_generations: [3], notes: [],
+    }, 60);
+  },
+  startFreshResume: async (id: string, body: { selection_token: string; request_id: string }) => {
+    if (!getRun(id)) throw new ApiError(404, "run not found");
+    return delay({
+      id: "00000000-0000-0000-0000-00000000f001", run_id: id, request_id: body.request_id, state: "pending", replay: false,
+      evidence_generation: 2, kind: "checkpoint_ref", sha: "0123456789abcdef0123456789abcdef01234567",
+      admission_deadline: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }, 60);
+  },
   // PRD #1296 M5 (D6/D7): the owner-scoped recovery aggregate. Demo mode shows a
   // realistic AVAILABLE archive for a failed run so the "Recovery archives" section
   // renders its committed-history + secret-review copy and the enabled download; every
@@ -1323,7 +1424,7 @@ export const runsApi = {
         : [];
     return delay({ publications }, 80);
   },
-  // PRD #1349 M6 (D7/D8): the owner-wide custody hold listing + aggregate the board alert and
+  // PRD #1349 M6 (D7/D8): the owner-wide custody hold listing + aggregate the Held work card and
   // the Workers resolution surface read. Rich under ?mock=custody; empty otherwise so the
   // alert self-hides and the other demos stay clean.
   getRecoveryHolds: async () => delay(custodyResponse(), 80),

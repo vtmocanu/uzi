@@ -53,6 +53,80 @@ func printWorkerDrainDetail(p *uzicli.Printer, w apitypes.WorkerDTO) {
 	}
 }
 
+// hibernationBlockedLabels maps the closed set of hibernation_blocked_reason codes to a human
+// label. The keys mirror workersvc.Blocked* (a test pins them to workersvc.HibernationBlockedReasons;
+// the CLI does not import the server package) and the wording mirrors healthsvc's
+// hibernationBlockedLabel. An unknown code (a newer api) renders sanitized via manualWorkerField.
+var hibernationBlockedLabels = map[string]string{
+	"custody_hold":               "recovery custody hold",
+	"manual_cordon":              "manual cordon",
+	"maintenance":                "maintenance",
+	"roll":                       "image roll",
+	"draining":                   "draining",
+	"pending_wake_demand":        "a queued run is waking it",
+	"controller_not_advertising": "controller not advertising hibernation",
+	"no_pod_identity":            "no pod identity",
+	"controller_refused":         "controller refused",
+	"intake_fenced":              "intake fenced",
+}
+
+// printWorkerHibernationDetail prints the last recorded reason the automatic hibernation pass
+// could not hibernate an idle worker, when the api recorded one: the reason, since when, and
+// when the pass last observed it. The blocked columns are not cleared when a worker returns to
+// work, so the line is labeled "last recorded" and never reads as current. It then prints the
+// roll-marker line for a hosted worker that carries one.
+func printWorkerHibernationDetail(p *uzicli.Printer, w apitypes.WorkerDTO) {
+	if w.HibernationBlockedReason != nil && strings.TrimSpace(*w.HibernationBlockedReason) != "" {
+		code := *w.HibernationBlockedReason
+		label, ok := hibernationBlockedLabels[code]
+		if !ok {
+			label = manualWorkerField(code)
+		}
+		p.Printf("Hibernation blocker (last recorded) worker %s: %s (since %s, last observed %s)\n",
+			manualWorkerField(w.ID), label, workerBlockedTime(w.HibernationBlockedSince), workerBlockedTime(w.HibernationBlockedAt))
+	}
+	if w.Kind == "hosted" && w.RollMarker != nil {
+		p.Printf("%s\n", rollMarkerLine(w.ID, w.RollMarker))
+	}
+}
+
+// rollMarkerLine renders the display-only roll marker; every controller-supplied value is
+// sanitized through manualWorkerField.
+func rollMarkerLine(id string, m *apitypes.RollMarkerDTO) string {
+	var b strings.Builder
+	b.WriteString("Roll marker worker " + manualWorkerField(id) + ": " + manualWorkerField(m.State))
+	if m.Canary != nil && *m.Canary {
+		b.WriteString(" · canary")
+	}
+	if m.Completed != nil && *m.Completed {
+		b.WriteString(" · completed")
+	}
+	if m.TargetVersion != nil && *m.TargetVersion != "" {
+		b.WriteString(" · target " + manualWorkerField(*m.TargetVersion))
+	}
+	if m.CoverageGroup != nil && *m.CoverageGroup != "" {
+		b.WriteString(" · group " + manualWorkerField(*m.CoverageGroup))
+	}
+	if m.Reservation != nil && *m.Reservation {
+		b.WriteString(" · reservation")
+	}
+	if m.Blocked != nil && strings.TrimSpace(*m.Blocked) != "" {
+		b.WriteString(" · blocked: " + manualWorkerField(*m.Blocked))
+	}
+	if m.ObservedAt != nil {
+		b.WriteString(" · observed " + m.ObservedAt.UTC().Format(time.RFC3339))
+	}
+	return b.String()
+}
+
+// workerBlockedTime renders a blocker timestamp as RFC3339 UTC, "-" when absent.
+func workerBlockedTime(t *time.Time) string {
+	if t == nil {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 // manualWorkerField bounds a sanitized single-line field by Unicode code points.
 func manualWorkerField(s string) string {
 	r := []rune(strings.Join(strings.Fields(uzicli.CellText(ansi.Strip(s))), " "))
@@ -87,6 +161,7 @@ func printWorkerManualResult(env Env, gf *globalFlags, w apitypes.WorkerDTO) err
 		}
 		printWorkerManualDetail(p, w)
 		printWorkerDrainDetail(p, w)
+		printWorkerHibernationDetail(p, w)
 		p.Printf("Held work continues; automatic drains and other fences can remain.\n")
 	}
 	return nil
@@ -152,7 +227,7 @@ func newWorkerCmd(env Env, gf *globalFlags) *cobra.Command {
 					version = "-"
 				}
 				rows = append(rows, []string{
-					w.ID, cellText(w.Name), statusCell(w), uptimeCell(w), version, upgradeCell(w), bindModeCell(w), workerSlots(w), workerCrossCheckSlots(w), reportedRunsCell(w), largestRunCell(w), outboxCell(w),
+					w.ID, cellText(w.Name), statusCell(w), sizeCell(w), uptimeCell(w), version, upgradeCell(w), bindModeCell(w), workerSlots(w), workerCrossCheckSlots(w), reportedRunsCell(w), largestRunCell(w), outboxCell(w),
 				})
 			}
 			// VERSION is here because docs/run-auto-stopped.md's first remedy for an
@@ -178,12 +253,13 @@ func newWorkerCmd(env Env, gf *globalFlags) *cobra.Command {
 			// LARGEST RUN is PRD #1809 M6 (D8): the HOME size of the worker's largest run, so one
 			// run growing toward filling the data volume is visible before it does. "-" when the
 			// worker reports no run sizes; also before OUTBOX.
-			if err := p.Table([]string{"ID", "NAME", "STATUS", "UPTIME", "VERSION", "ROLL", "TOKEN", "RUN SLOTS", "CROSS-CHECKS", "RUNS", "LARGEST RUN", "OUTBOX"}, rows); err != nil {
+			if err := p.Table([]string{"ID", "NAME", "STATUS", "SIZE", "UPTIME", "VERSION", "ROLL", "TOKEN", "RUN SLOTS", "CROSS-CHECKS", "RUNS", "LARGEST RUN", "OUTBOX"}, rows); err != nil {
 				return err
 			}
 			for _, w := range workers {
 				printWorkerManualDetail(p, w)
 				printWorkerDrainDetail(p, w)
+				printWorkerHibernationDetail(p, w)
 				for _, line := range workerForgeLines(w) {
 					p.Printf("Worker %s: %s\n", cellText(w.ID), line)
 				}
@@ -452,11 +528,12 @@ func newWorkerCmd(env Env, gf *globalFlags) *cobra.Command {
 				if p.Format == uzicli.FormatJSON {
 					return p.JSON(w)
 				}
-				if err := p.Table([]string{"ID", "NAME", "STATUS"}, [][]string{{cellText(w.ID), cellText(w.Name), statusCell(w)}}); err != nil {
+				if err := p.Table([]string{"ID", "NAME", "STATUS", "SIZE"}, [][]string{{cellText(w.ID), cellText(w.Name), statusCell(w), sizeCell(w)}}); err != nil {
 					return err
 				}
 				printWorkerManualDetail(p, w)
 				printWorkerDrainDetail(p, w)
+				printWorkerHibernationDetail(p, w)
 				for _, line := range workerForgeLines(w) {
 					p.Printf("%s\n", line)
 				}
@@ -467,6 +544,42 @@ func newWorkerCmd(env Env, gf *globalFlags) *cobra.Command {
 	}
 	cmd.AddCommand(list, get, rm, setToken, cordon, uncordon)
 	return cmd
+}
+
+// sizeCell is the SIZE column: a hosted worker's size name (untrusted, an admin can add
+// sizes) through cellText, "-" for an external worker or one without a size.
+func sizeCell(w apitypes.WorkerDTO) string {
+	if w.Kind != "hosted" {
+		return "-"
+	}
+	if s := cellText(strOr(w.HostedSize, "")); s != "" {
+		return capCell(s, 16)
+	}
+	return "-"
+}
+
+// workerSizeSpecText renders a size's quantities in human units, e.g.
+// "0.25–1 CPU · 1–2 GiB RAM · 5 GiB data"; "" when the api sent no spec (older api).
+func workerSizeSpecText(s *apitypes.WorkerSizeSpec) string {
+	if s == nil {
+		return ""
+	}
+	num := func(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+	rng := func(a, b float64) string {
+		if a == b {
+			return num(a)
+		}
+		return num(a) + "–" + num(b)
+	}
+	parts := []string{
+		rng(float64(s.CPURequestMillicores)/1000, float64(s.CPULimitMillicores)/1000) + " CPU",
+		rng(float64(s.MemoryRequestMiB)/1024, float64(s.MemoryLimitMiB)/1024) + " GiB RAM",
+		num(float64(s.DataGiB)) + " GiB data",
+	}
+	if s.DinDDataGiB > 0 {
+		parts = append(parts, num(float64(s.DinDDataGiB))+" GiB dind")
+	}
+	return strings.Join(parts, " · ")
 }
 
 // statusCell annotates the STATUS column for `uzi worker list` so a cordoned/draining
@@ -497,7 +610,21 @@ func newWorkerCmd(env Env, gf *globalFlags) *cobra.Command {
 // the TUI worker view (tui_workers.go, through renderer.Plain). The raw
 // draining_since, ephemeral, memory_authority_lost_at and residue_quarantine_* fields also ride along in `--json`
 // untouched, so scripting keys off them rather than parsing this annotation.
+//
+// Worker hibernation (PRD #4205) takes precedence over everything above: a worker whose
+// hibernation_state is not "none" reads `hibernating` (preparing), `hibernated` or `waking`
+// (plus ` (wake error)` when a wake past its timeout failed), never offline, cordoned or
+// outdated. The manual-cordon marker is the one exception: it is kept after the hibernation
+// label (`hibernated · cordoned (manual)`). The wake_error text itself is never put in a table cell.
 func statusCell(w apitypes.WorkerDTO) string {
+	if h := hibernationLabel(w); h != "" {
+		// The manual cordon is an operator decision that outlives the hibernation label, so it
+		// keeps its marker (the TUI and web show it beside the state too).
+		if w.ManualCordonedAt != nil {
+			h += " · cordoned (manual)"
+		}
+		return h
+	}
 	s := w.Status
 	if w.EffectiveCordoned && w.ManualCordonedAt == nil && w.DrainingSince == nil {
 		s += " · intake fenced"
@@ -841,4 +968,22 @@ func bindModeCell(w apitypes.WorkerDTO) string {
 		return cellText(*w.AnthropicSecretLabel)
 	}
 	return w.AnthropicBindMode
+}
+
+// hibernationLabel is the display word for a worker's hibernation_state, or "" when the
+// worker is not hibernating. It reads only the closed enum and whether wake_error is set.
+func hibernationLabel(w apitypes.WorkerDTO) string {
+	var label string
+	switch w.HibernationState {
+	case "preparing":
+		label = "hibernating"
+	case "hibernated", "waking":
+		label = w.HibernationState
+	default:
+		return ""
+	}
+	if w.WakeError != nil && *w.WakeError != "" {
+		label += " (wake error)"
+	}
+	return label
 }

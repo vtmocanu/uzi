@@ -39,10 +39,8 @@ const (
 	sourceCrossCheckPin           = "cross_check_pin"
 	sourceCrossCheckWorkerDefault = "cross_check_worker_default"
 	sourceCrossCheckDefault       = "cross_check_default"
-	sourceBuiltin                 = "builtin"
 
 	noteSDKDefault             = "sdk_default"
-	noteNotConfigurable        = "not_configurable"
 	noteNotSent                = "not_sent"
 	noteNotUsed                = "not_used"
 	noteDefaultHarnessUnusable = "user_default_harness_unusable"
@@ -54,6 +52,11 @@ const (
 	refusalCredentialNotFound     = "credential_not_found"      //nolint:gosec // G101: refusal-reason token, not a secret
 	refusalOverrideUnsupported    = "credential_override_harness_unsupported"
 	refusalOverrideInvalid        = "credential_override_invalid"
+	refusalModelIncompatible      = "model_incompatible_with_harness"
+	refusalProviderSourceUnusable = "provider_source_unusable"
+	// refusalOverrideProviderSource is a credential override refused because the owner's Claude
+	// source is a model provider (PRD #4320 D8).
+	refusalOverrideProviderSource = "credential_override_provider_source"
 	detailCredentialDisabled      = "credential_disabled" //nolint:gosec // G101: refusal-reason token, not a secret
 )
 
@@ -81,6 +84,8 @@ func (r refusal) ptrs() (token, detail *string) {
 // which the caller treats as a failure.
 func startRefusal(err error) (refusal, bool) {
 	switch {
+	case errors.Is(err, workersvc.ErrProviderSourceUnusable):
+		return refusal{Token: refusalProviderSourceUnusable}, true
 	case errors.Is(err, workersvc.ErrHarnessCredentialDisabled):
 		return refusal{refusalNoCredentialForHarness, detailCredentialDisabled}, true
 	case errors.Is(err, workersvc.ErrCodexPoolUnavailable):
@@ -93,6 +98,9 @@ func startRefusal(err error) (refusal, bool) {
 		return refusal{Token: refusalCredentialDisabled}, true
 	case errors.Is(err, workersvc.ErrCredentialOverrideSecretNotFound):
 		return refusal{Token: refusalCredentialNotFound}, true
+	case errors.Is(err, workersvc.ErrCredentialOverrideProviderSource):
+		// Checked before the Codex arm below, which this sentinel wraps.
+		return refusal{Token: refusalOverrideProviderSource}, true
 	case errors.Is(err, workersvc.ErrCredentialOverrideHarnessUnsupported):
 		return refusal{Token: refusalOverrideUnsupported}, true
 	case errors.Is(err, workersvc.ErrCredentialOverridePinnedNeedsSecret),
@@ -221,7 +229,7 @@ func (h *Handler) buildEffectiveSettings(ctx context.Context, userID uuid.UUID) 
 	if err != nil {
 		return apitypes.EffectiveSettingsDTO{}, fmt.Errorf("get user settings: %w", err)
 	}
-	pins, _, err := h.crossCheckPinSettings(ctx, userID)
+	pins, _, _, _, _, err := h.crossCheckPinSettings(ctx, userID)
 	if err != nil {
 		return apitypes.EffectiveSettingsDTO{}, fmt.Errorf("get cross-check pins: %w", err)
 	}
@@ -242,6 +250,11 @@ func (h *Handler) buildEffectiveSettings(ctx context.Context, userID uuid.UUID) 
 
 	// Worker, judge, summary and task review, each Claude then Codex.
 	dto.Models = append(dto.Models, workerModelCell(leads[workersvc.HarnessClaude]), workerModelCell(leads[workersvc.HarnessCodex]))
+	// PRD #3252: the planning models, beside the worker cells it defaults to.
+	planningModel := textPtrValue(s.PlanningClaudeModel.Valid, s.PlanningClaudeModel.String)
+	planningEffort := textPtrValue(s.PlanningClaudeEffort.Valid, s.PlanningClaudeEffort.String)
+	dto.Models = append(dto.Models, planningModelCell(leads[workersvc.HarnessClaude], planningModel),
+		planningModelCell(leads[workersvc.HarnessCodex], textPtrValue(s.PlanningCodexModel.Valid, s.PlanningCodexModel.String)))
 	if h.settings != nil {
 		instance, notes := h.effectiveInstanceModels(ctx)
 		judgeLane := textPtrValue(s.JudgeModel.Valid, s.JudgeModel.String)
@@ -262,16 +275,19 @@ func (h *Handler) buildEffectiveSettings(ctx context.Context, userID uuid.UUID) 
 	}
 	dto.Models = append(dto.Models, reviewModelCell(reviews[workersvc.HarnessClaude]), reviewModelCell(reviews[workersvc.HarnessCodex]))
 
-	claudeEffort := effortSettingCell("claude", leads[workersvc.HarnessClaude].UserEffort)
-	codexEffort := effortSettingCell("codex", leads[workersvc.HarnessCodex].UserEffort)
+	claudeEffort := leadEffortSettingCell("claude", leads[workersvc.HarnessClaude])
+	codexEffort := leadEffortSettingCell("codex", leads[workersvc.HarnessCodex])
 	codexEffort.CatalogDefault = h.codexCatalogDefaultForModel(ctx, userID, leads[workersvc.HarnessCodex].Model)
-	reviewCodexEffort := reviewEffortCell("codex")
+	reviewClaudeEffort, reviewClaudeNotes := reviewEffortCell(reviews[workersvc.HarnessClaude])
+	reviewCodexEffort, reviewCodexNotes := reviewEffortCell(reviews[workersvc.HarnessCodex])
 	reviewCodexEffort.CatalogDefault = h.codexCatalogDefaultForModel(ctx, userID, reviews[workersvc.HarnessCodex].Model)
 	dto.Efforts = []apitypes.EffectiveEffortCellDTO{
 		{EffortSettingCellDTO: claudeEffort, Setting: "worker_effort", FixedAt: workersvc.FixedAtClaim, Notes: []string{}},
 		{EffortSettingCellDTO: codexEffort, Setting: "worker_effort", FixedAt: workersvc.FixedAtClaim, Notes: []string{}},
-		{EffortSettingCellDTO: reviewEffortCell("claude"), Setting: "task_review_effort", FixedAt: workersvc.FixedAtClaim, Notes: []string{noteNotSent}},
-		{EffortSettingCellDTO: reviewCodexEffort, Setting: "task_review_effort", FixedAt: workersvc.FixedAtClaim, Notes: []string{noteNotSent}},
+		{EffortSettingCellDTO: reviewClaudeEffort, Setting: "task_review_effort", FixedAt: workersvc.FixedAtClaim, Notes: reviewClaudeNotes},
+		{EffortSettingCellDTO: reviewCodexEffort, Setting: "task_review_effort", FixedAt: workersvc.FixedAtClaim, Notes: reviewCodexNotes},
+		planningEffortCell(leads[workersvc.HarnessClaude], planningEffort),
+		planningEffortCell(leads[workersvc.HarnessCodex], textPtrValue(s.PlanningCodexEffort.Valid, s.PlanningCodexEffort.String)),
 	}
 	dto.CrossCheck = apitypes.EffectiveCrossCheckDTO{Models: checkModels, Efforts: checkEfforts}
 	return dto, nil
@@ -342,6 +358,43 @@ func workerModelCell(p workersvc.LeadPrediction) apitypes.EffectiveModelCellDTO 
 	}
 }
 
+// planPhaseDTO maps the claim's plan_phase onto the wire (PRD #3252); nil stays nil so a preview
+// with no planning value applying is unchanged.
+func planPhaseDTO(p *workersvc.ClaimPhaseSettings) *apitypes.EffectivePlanPhaseDTO {
+	if p == nil {
+		return nil
+	}
+	return &apitypes.EffectivePlanPhaseDTO{Model: p.Model, Effort: p.Effort, ModelSource: p.ModelSource, EffortSource: p.EffortSource}
+}
+
+// planningModelCell is the planning models cell (PRD #3252): the stored planning value, the
+// implement resolution as its Default (what the worker model cell resolves to), and, when the claim's
+// plan pair came from the planning lane, that value with source user_planning_default. The pair is
+// read off the claim's own resolution (LeadPrediction.Plan), so a stored value the claim ignores (a
+// Codex role id) leaves the cell on the default. Read when a worker claims the run.
+func planningModelCell(lead workersvc.LeadPrediction, stored *string) apitypes.EffectiveModelCellDTO {
+	cell := apitypes.ModelSettingCellDTO{
+		Harness: string(lead.Harness), Model: stored,
+		DefaultModel: lead.Model, DefaultSource: lead.ModelSource,
+		ResolvedModel: lead.Model, Source: lead.ModelSource,
+	}
+	if p := lead.Plan; p != nil && p.Model != nil && p.ModelSource == planningSourceUserPlanningDefault {
+		cell.ResolvedModel, cell.Source = *p.Model, p.ModelSource
+	}
+	return apitypes.EffectiveModelCellDTO{
+		ModelSettingCellDTO: cell, Setting: "planning_model", FixedAt: workersvc.FixedAtClaim, Notes: modelNotes(cell.ResolvedModel),
+	}
+}
+
+// planningEffortCell builds the effective planning effort from the resolved lead, including
+// its template tier, matching the per-harness /me/settings planning cell.
+func planningEffortCell(lead workersvc.LeadPrediction, stored *string) apitypes.EffectiveEffortCellDTO {
+	return apitypes.EffectiveEffortCellDTO{
+		EffortSettingCellDTO: planningEffortCellFromOrdinary(stored, leadEffortSettingCell(string(lead.Harness), lead)),
+		Setting:              "planning_effort", FixedAt: workersvc.FixedAtClaim, Notes: []string{},
+	}
+}
+
 // claimedModelCell wraps a shared settings cell (judge, summary) read at claim.
 func claimedModelCell(setting string, c apitypes.ModelSettingCellDTO, notes []string) apitypes.EffectiveModelCellDTO {
 	return apitypes.EffectiveModelCellDTO{
@@ -350,29 +403,29 @@ func claimedModelCell(setting string, c apitypes.ModelSettingCellDTO, notes []st
 	}
 }
 
-// reviewModelCell is the task-review model: a built-in the user cannot configure. The Claude
-// review sends no model, so the SDK decides.
+// reviewModelCell is the task-review model (PRD #1570): the owner's stored review model for the
+// harness (user_default) or, when none is usable, the built-in. An unset Claude model keeps the
+// sdk_default note, since the review then sends no model.
 func reviewModelCell(p workersvc.LeadPrediction) apitypes.EffectiveModelCellDTO {
-	cell := apitypes.EffectiveModelCellDTO{
+	return apitypes.EffectiveModelCellDTO{
 		ModelSettingCellDTO: apitypes.ModelSettingCellDTO{
-			Harness: string(p.Harness), DefaultModel: p.DefaultModel, DefaultSource: p.DefaultModelSource,
+			Harness: string(p.Harness), Model: p.LaneModel, DefaultModel: p.DefaultModel, DefaultSource: p.DefaultModelSource,
 			ResolvedModel: p.Model, Source: p.ModelSource,
 		},
-		Setting: "task_review_model", FixedAt: workersvc.FixedAtClaim,
+		Setting: "task_review_model", FixedAt: workersvc.FixedAtClaim, Notes: modelNotes(p.Model),
 	}
-	if p.Harness == workersvc.HarnessCodex {
-		cell.Notes = []string{noteNotConfigurable}
-	} else {
-		cell.Notes = modelNotes(p.Model)
-	}
-	return cell
 }
 
-// reviewEffortCell is the task-review effort: neither review pass sends one.
-func reviewEffortCell(harness string) apitypes.EffortSettingCellDTO {
-	return apitypes.EffortSettingCellDTO{
-		Harness: harness, DefaultSource: sourceBuiltin, Source: sourceBuiltin, Mode: agenttmpl.EffortModeRuntimeDefault,
+// reviewEffortCell is the task-review effort (PRD #1570): Effort is the stored review preference
+// (nil when it inherits), DefaultEffort and DefaultSource the worker effort a reset selects, and
+// the resolved pair the claim's task_review_effort. A Runtime default resolution sends no level.
+func reviewEffortCell(p workersvc.LeadPrediction) (apitypes.EffortSettingCellDTO, []string) {
+	cell := reviewEffortCellFrom(string(p.Harness), p.UserEffort, p.ReviewWorkerEffort, p.ReviewEffort)
+	notes := []string{}
+	if p.ReviewEffort.Mode == agenttmpl.EffortModeRuntimeDefault {
+		notes = append(notes, noteNotSent)
 	}
+	return cell, notes
 }
 
 // crossCheckEffectiveCells maps the cross-check pin cells onto the model and effort cell shapes,
@@ -517,12 +570,17 @@ func (h *Handler) PreviewStartSettings(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "credential_override must have a mode of inherit, auto, default or pinned and a valid secret_id")
 		return
 	}
+	// The same shape step create runs (no trim, exact validators), before any prediction.
+	if msg := validateRunStartOptions(req.Model, req.Effort); msg != "" {
+		httpx.Error(w, http.StatusBadRequest, msg)
+		return
+	}
 	if h.wsvc == nil {
 		slog.Error("start preview: no worker service")
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	dto, err := h.buildStartPreview(r.Context(), user.ID, explicit, override)
+	dto, err := h.buildStartPreview(r.Context(), user.ID, explicit, override, req.Model, req.Effort)
 	if err != nil {
 		slog.Error("start preview", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -534,15 +592,37 @@ func (h *Handler) PreviewStartSettings(w http.ResponseWriter, r *http.Request) {
 // buildStartPreview predicts the harness with the override in the creation context (any non-inherit
 // override makes the creation-time policies ineligible), then validates the override against the
 // resulting harness, or, when the harness is chosen at creation, against each alternative.
-func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, explicit *workersvc.Harness, ov *previewOverride) (apitypes.StartPreviewDTO, error) {
+//
+// A start-time model opts the run out of the creation-time harness policies (D22), exactly as create
+// passes it in the creation origin; effort never touches the origin, so an effort-only request can
+// still leave the harness undecided. The model and effort cells come from the claim's own resolver
+// (PredictRunOverrideLead); an incompatible model is the model_incompatible_with_harness refusal.
+//
+// Refusal precedence mirrors the create route: with an explicit harness the model refusal comes
+// before any credential refusal (create fast-fails it before the credential checks); with a harness
+// the server decides, the credential refusals come first (create's in-transaction model check runs
+// after them).
+func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, explicit *workersvc.Harness, ov *previewOverride, model, effort *string) (apitypes.StartPreviewDTO, error) {
 	dto := apitypes.StartPreviewDTO{Version: apitypes.EffectiveSettingsVersion}
 	origin := workersvc.IssueStartOrigin()
 	origin.AnthropicOverride = ov != nil && ov.Mode != workersvc.CredentialOverrideModeInherit
+	origin.Model = model
+	modelFirst := explicit != nil && model != nil && !workersvc.RunOverrideModelHonorable(*explicit, *model)
+	// refuseModel answers the explicit-harness model refusal over a credential refusal: the decided
+	// harness is the explicit one and the credential cell is null.
+	refuseModel := func() apitypes.StartPreviewDTO {
+		dto.Harness = harnessValue(workersvc.HarnessPrediction{Harness: *explicit, Rule: workersvc.PredictRuleExplicit}, harnessSourceRunOverride)
+		dto.Refusal, dto.RefusalDetail = refusal{Token: refusalModelIncompatible}.ptrs()
+		return dto
+	}
 	out, err := h.predictStart(ctx, userID, explicit, origin)
 	if err != nil {
 		return dto, err
 	}
 	if out.refused.Token != "" {
+		if modelFirst {
+			return refuseModel(), nil
+		}
 		dto.Refusal, dto.RefusalDetail = out.refused.ptrs()
 		return dto, nil
 	}
@@ -554,10 +634,22 @@ func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, expli
 			return dto, err
 		}
 		if ref.Token != "" {
+			if modelFirst {
+				return refuseModel(), nil
+			}
 			dto.Refusal, dto.RefusalDetail = ref.ptrs()
 			return dto, nil
 		}
 		dto.Credential = cred
+		cells, err := h.runOverrideCells(ctx, userID, pred.Harness, model, effort)
+		if err != nil {
+			return dto, err
+		}
+		if cells.refused.Token != "" {
+			dto.Refusal, dto.RefusalDetail = cells.refused.ptrs()
+			return dto, nil
+		}
+		dto.WorkerModel, dto.WorkerEffort, dto.PlanPhase = cells.model, cells.effort, cells.plan
 		return dto, nil
 	}
 
@@ -589,12 +681,65 @@ func (h *Handler) buildStartPreview(ctx context.Context, userID uuid.UUID, expli
 		}
 		alt.Credential = cred
 		alt.Refusal, alt.RefusalDetail = ref.ptrs()
+		if ref.Token == "" {
+			// A request with a model never reaches here (D22 decides its harness), so only effort remains.
+			cells, err := h.runOverrideCells(ctx, userID, hn, nil, effort)
+			if err != nil {
+				return dto, err
+			}
+			alt.WorkerEffort, alt.PlanPhase = cells.effort, cells.plan
+		}
 		dto.Alternatives = append(dto.Alternatives, alt)
 	}
 	if ref := commonAlternativeRefusal(dto.Alternatives); ref.Token != "" {
 		dto.Refusal, dto.RefusalDetail = ref.ptrs()
 	}
 	return dto, nil
+}
+
+// runOverrideResult is the start-time model and effort cells on one harness, or the refusal that
+// replaces them. A nil cell is a choice the request did not carry.
+type runOverrideResult struct {
+	model   *apitypes.ModelSettingCellDTO
+	effort  *apitypes.EffortSettingCellDTO
+	plan    *apitypes.EffectivePlanPhaseDTO
+	refused refusal
+}
+
+// runOverrideCells predicts a start-time model and effort on harness hn through the claim's own
+// resolver, and the plan pair (PRD #3252) even when the request carried neither. An
+// incompatible model is a refusal, never a different model.
+func (h *Handler) runOverrideCells(ctx context.Context, userID uuid.UUID, hn workersvc.Harness, model, effort *string) (runOverrideResult, error) {
+	var out runOverrideResult
+	lead, err := h.wsvc.PredictRunOverrideLead(ctx, userID, hn, model, effort)
+	if err != nil {
+		return out, fmt.Errorf("predict run override lead %s: %w", hn, err)
+	}
+	if u := lead.Unhonorable; u != nil {
+		if u.Setting != "model" {
+			// Effort is shape-checked before prediction, so only a model can be unhonorable here.
+			return out, fmt.Errorf("predict run override lead %s: unexpected unhonorable %s", hn, u.Setting)
+		}
+		out.refused = refusal{Token: refusalModelIncompatible}
+		return out, nil
+	}
+	// PRD #3252: the plan pair of a Claude run, from the same resolver call as the cells above; nil
+	// unless the owner's planning lane contributes.
+	out.plan = planPhaseDTO(lead.Plan)
+	if model != nil {
+		out.model = &apitypes.ModelSettingCellDTO{
+			Harness: string(hn), Model: model, DefaultModel: lead.DefaultModel, DefaultSource: lead.DefaultModelSource,
+			ResolvedModel: lead.Model, Source: lead.ModelSource,
+		}
+	}
+	if effort != nil {
+		def := agenttmpl.ResolveHarnessEffort(string(hn), nil)
+		out.effort = &apitypes.EffortSettingCellDTO{
+			Harness: string(hn), Effort: lead.Effort, DefaultEffort: def.Level, DefaultSource: def.Source,
+			ResolvedEffort: lead.Effort, Source: lead.EffortSource, Mode: agenttmpl.EffortModeExplicit,
+		}
+	}
+	return out, nil
 }
 
 // commonAlternativeRefusal is the top-level refusal of a chosen-at-create start-preview response

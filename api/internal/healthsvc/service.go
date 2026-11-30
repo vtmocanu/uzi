@@ -74,6 +74,7 @@ const (
 type Store interface {
 	RecoveryStorageHealth(context.Context, store.RecoveryStorageHealthParams) ([]store.RecoveryStorageHealthRow, error)
 	ListEnabledRepoIDs(context.Context) ([]uuid.UUID, error)
+	ListEnabledLinkedRepoIDs(context.Context) ([]uuid.UUID, error)
 	// fleet.roll + fleet.disk read every worker with its roll-health join.
 	ListAllWorkers(ctx context.Context) ([]store.ListAllWorkersRow, error)
 	ListWorkerUpgradeBlockers(context.Context, []uuid.UUID) ([]store.ListWorkerUpgradeBlockersRow, error)
@@ -91,7 +92,8 @@ type Store interface {
 	// maintenance.active: the instance intake-pause singleton (pgx.ErrNoRows when the row was
 	// deleted, which fn_instance_intake_paused reads as paused).
 	GetInstanceIntakePause(ctx context.Context) (store.InstanceIntakePause, error)
-	// board.drift: given-up column moves in a cutoff window (issue_iid filtered in Go, D12).
+	// board.drift: pending column moves read in two cutoff bands (still retrying, given up);
+	// issue_iid is filtered in Go (D12).
 	ListGaveUpColumnMoves(ctx context.Context, arg store.ListGaveUpColumnMovesParams) ([]store.ListGaveUpColumnMovesRow, error)
 	// custody.holds: owners at/over the custody admission limit.
 	ListOwnersOverCustodyLimit(ctx context.Context, arg store.ListOwnersOverCustodyLimitParams) ([]uuid.UUID, error)
@@ -104,6 +106,10 @@ type Store interface {
 	// eligible branch), compared to CIWatchMaxRefs. finishedAfter = now - CIWatchRunWindow.
 	CountEligibleCIWatchRefsPerRepo(ctx context.Context, finishedAfter pgtype.Timestamptz) ([]store.CountEligibleCIWatchRefsPerRepoRow, error)
 	ListRecentUnpricedCodexModels(context.Context, store.ListRecentUnpricedCodexModelsParams) ([]store.ListRecentUnpricedCodexModelsRow, error)
+	// fleet.hibernation (issue #4207): idle workers the automatic pass could not hibernate, and
+	// workers whose only runs are parked; each row carries the exact window total.
+	ListAutoHibernationBlockers(context.Context, store.ListAutoHibernationBlockersParams) ([]store.ListAutoHibernationBlockersRow, error)
+	ListAutoHibernationBlockersSurplusMode(context.Context, store.ListAutoHibernationBlockersSurplusModeParams) ([]store.ListAutoHibernationBlockersSurplusModeRow, error)
 }
 
 // Settings is the slice of the settings cache healthsvc reads: the run-health kill switch
@@ -120,6 +126,14 @@ type Settings interface {
 	AgentSourceRepoURL(context.Context) (string, error)
 	AgentSourceRef(context.Context) (string, error)
 	AgentSourceStatus(context.Context) (settings.AgentSourceStatus, error)
+	// fleet.hibernation (issue #4207): the check is live only while hibernation and its
+	// automatic pass are both on; idleAfter is the threshold a blocker is measured against.
+	WorkerHibernationEnabled(context.Context) (bool, error)
+	WorkerHibernationAuto(context.Context) (bool, error)
+	WorkerHibernationIdleAfter(context.Context) (time.Duration, error)
+	// Warm-reserve surplus hibernation (issue #4395).
+	WorkerHibernationSurplus(context.Context) (bool, error)
+	WorkerHibernationSurplusIdleAfter(context.Context) (time.Duration, error)
 }
 
 // dbStat is the db check's raw probe result. Separating it from the severity logic is what
@@ -133,6 +147,10 @@ type dbStat struct {
 	schemaHead    int64
 	schemaAtHead  bool
 	schemaErr     error
+	// Cumulative pgxpool counters since pool creation; the db check works on their deltas.
+	emptyAcquireCount    int64
+	emptyAcquireWait     time.Duration
+	canceledAcquireCount int64
 }
 
 // Config carries the injected collaborators. Every field is a seam a unit test overrides.
@@ -149,7 +167,11 @@ type Config struct {
 	// memory authority (issue #3142); workersvc.Service.MemoryAuthorityLostFor satisfies it.
 	// nil reads as "nobody gated", so fleet.memory_authority is ok.
 	MemoryAuthorityLost func(workerID uuid.UUID) (time.Time, bool)
-	Store               Store
+	// HibernationRetirement is the PRD #4208 M1 dry-run retirement evaluator;
+	// workersvc.Service.EvaluateHibernationRetirement satisfies it. nil reads as "no hibernated
+	// worker", so fleet.hibernation_retirement is `na`.
+	HibernationRetirement func(context.Context) (workersvc.RetirementReport, error)
+	Store                 Store
 	// MaintenanceReadout reads the maintenance drain readout (PRD #3454), called only while
 	// maintenance is active; wired to store.ReadMaintenanceReadout over the pool. nil leaves
 	// the counts out of maintenance.active's evidence.
@@ -200,7 +222,9 @@ type Config struct {
 	// (a struct-literal test handler that never wired loops) makes loops degrade to `na`.
 	Registry          *BeatRegistry
 	ForgeSyncRegistry *SyncRegistry
-	ForgeSyncInterval time.Duration
+	// IssueTrackerSyncRegistry feeds issue_tracker.sync (linked repos' issue sync results).
+	IssueTrackerSyncRegistry *SyncRegistry
+	ForgeSyncInterval        time.Duration
 }
 
 // Service holds the injected deps plus the process-memory slack "first-saw-non-connected"
@@ -226,6 +250,15 @@ type Service struct {
 	dbSizeInitialized bool
 	dbSizeResult      apitypes.HealthCheckDTO
 	dbSizeRefreshedAt time.Time
+
+	// poolWaitMu guards the db pool-wait window state (see poolWaitVerdict).
+	poolWaitMu          sync.Mutex
+	poolWaitInitialized bool
+	poolWaitBaselineAt  time.Time
+	poolWaitBaseCount   int64
+	poolWaitBaseWait    time.Duration
+	poolWaitBaseCancels int64
+	poolWaitCached      poolWait
 }
 
 // New builds a Service from cfg. The db probe defaults to the live-pool probe; a nil pool
@@ -307,6 +340,10 @@ func (s *Service) Evaluate(ctx context.Context) (Doc, error) {
 		s.checkFleetRunDisk(ctx, now, workers),
 		s.checkFleetQuarantine(now, workers),
 		s.checkFleetMemoryAuthority(now, workers),
+		s.checkFleetHibernationWake(now, workers),
+		s.checkFleetHibernationCleanup(workers),
+		s.checkFleetHibernation(ctx, now, workers),
+		s.checkFleetHibernationRetirement(ctx),
 		waiting,
 		s.checkQueueUndispatched(ctx, now),
 		controllerReport,
@@ -315,6 +352,7 @@ func (s *Service) Evaluate(ctx context.Context) (Doc, error) {
 		s.checkLoops(now),
 		s.checkForgeCIWatch(ctx, now),
 		s.checkForgeSync(ctx, now),
+		s.checkIssueTrackerSync(ctx, now),
 		s.checkSlackSocket(now),
 		s.checkSchedulesPaused(ctx, now),
 		s.checkMaintenanceActive(ctx),

@@ -28,9 +28,13 @@ import type {
   CrossCheckHistoryAvailabilityDTO,
   CrossCheckHistoryParams,
   AdminBlockedRepos,
+  AdminRepoActivity,
   AdminMaintenance,
   MaintenanceState,
   AdminDockerAllowlistRepos,
+  AdminWorkerSizes,
+  AdminWorkerSizeWrite,
+  WorkerSizeSpec,
   AdminCodexRateLimits,
   AdminRateLimits,
   AdminUsage,
@@ -63,6 +67,9 @@ import type {
   AdminOAuthConnection,
   OAuthRedirect,
   EffectiveSettings,
+  ModelSettingsFieldError,
+  ModelSettingsPatch,
+  ModelSettingsSaveResponse,
   ScheduleSettingsPreview,
   ScheduleSettingsPreviewRequest,
   StartPreview,
@@ -92,8 +99,15 @@ import type {
   EgressProfileWriteInput,
   ForgeConfig,
   ForgeConnection,
-  Harness,
   HealthDoc,
+  IssueTrackerConfig,
+  IssueTrackerConnection,
+  IssueTrackerLinkRequest,
+  IssueTrackerLinkResult,
+  IssueTrackerProject,
+  IssueTrackerStateMapping,
+  IssueTrackerStatesView,
+  IssueTrackerTag,
   HostedConfig,
   IncidentalFinding,
   IncidentalFindingBacklog,
@@ -121,6 +135,9 @@ import type {
   ProjectSyncStatus,
   HeldPublications,
   RecoveryArchiveSummary,
+  FreshResumePreview,
+  FreshResumeStart,
+  FreshResumeStartRequest,
   RecoveryCustodyHolds,
   ReleaseCheckStatus,
   Repo,
@@ -128,6 +145,8 @@ import type {
   RunInputKind,
   RunListItem,
   RunMessage,
+  RunStartBody,
+  SetRunCiAutofixResponse,
   RunSummaryItem,
   RunNowResponse,
   RunReview,
@@ -155,6 +174,10 @@ import type {
   TemplateAllocation,
   TemplateAllocationsInput,
   TemplateSkills,
+  RunEnvDeleteResult,
+  RunEnvList,
+  RunEnvVar,
+  RunEnvWriteInput,
   ToolAllowlistEntry,
   ToolAllowlistWriteInput,
   TriageCounts,
@@ -164,6 +187,16 @@ import type {
   UserSettingsPatch,
   Worker,
   CodexAccountMode,
+  HibernationResult,
+  AdminSharedProvider,
+  AdminSharedProviderList,
+  AdminSharedProviderCreateInput,
+  CreateProviderInput,
+  ProviderAuthStyle,
+  ProviderDTO,
+  ProviderModelMap,
+  ProvidersList,
+  ProviderProbe,
 } from "./apiTypes";
 export type * from "./apiTypes";
 export { DEFAULT_AUTOPILOT_LABEL, RATE_LIMIT_SOURCES } from "./apiTypes";
@@ -268,6 +301,9 @@ function readCookie(name: string): string | null {
 // still trips it. Clearing the session (not an imperative redirect) is what
 // composes safely. The session probe (api.me) opts out and reports its own 401 to
 // AuthContext, which applies it only if no login, register or logout happened since.
+// The forge-token banner's background read (api.listConnectionsBackground) opts out
+// too: its 401 may belong to a previous account's session and must not sign out a
+// newer one; a real expiry is still caught by every other request.
 type UnauthorizedHandler = () => void;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 export function setUnauthorizedHandler(
@@ -370,14 +406,45 @@ export function egressProfileProblems(err: unknown): EgressProfileProblem[] | nu
   return problems.length > 0 ? problems : null;
 }
 
+// modelSettingsFieldErrors returns every defect of a PUT /me/model-settings 400 (PRD #3263).
+// The additive `errors` array is preferred; a body without it (an older server, or an invalid
+// body) falls back to the flat field/error pair, and a 400 naming no field yields one entry with
+// an empty field so the caller can still show the message. Anything but a 400 is [].
+export function modelSettingsFieldErrors(err: unknown): ModelSettingsFieldError[] {
+  if (!(err instanceof ApiError) || err.status !== 400) return [];
+  const body = err.body as { errors?: unknown; field?: unknown } | null;
+  if (Array.isArray(body?.errors)) {
+    const listed = body.errors.filter(
+      (e): e is ModelSettingsFieldError =>
+        typeof e === "object" && e !== null &&
+        typeof (e as ModelSettingsFieldError).field === "string" &&
+        typeof (e as ModelSettingsFieldError).message === "string",
+    );
+    if (listed.length > 0) return listed;
+  }
+  return [{ field: typeof body?.field === "string" ? body.field : "", message: err.message }];
+}
+
+// The two 500 reasons PUT /me/model-settings distinguishes from a plain failure, so the Models
+// page can say whether the save may have happened (commit_unknown) or did happen (readback).
+export type ModelSettingsFailureReason = "settings_commit_unknown" | "settings_saved_readback_failed";
+
+export function modelSettingsFailureReason(err: unknown): ModelSettingsFailureReason | null {
+  if (!(err instanceof ApiError) || err.status !== 500) return null;
+  const reason = (err.body as { reason?: unknown } | null)?.reason;
+  return reason === "settings_commit_unknown" || reason === "settings_saved_readback_failed" ? reason : null;
+}
+
 async function request<T>(
   method: string,
   path: string,
   body?: unknown,
   extraHeaders?: Record<string, string>,
-  // false keeps a 401 out of the global unauthorized handler. Only the session probe
-  // passes it: AuthContext handles the probe's own 401 behind its generation check,
-  // so a probe that started before a login cannot sign that login out (#1991).
+  // false keeps a 401 out of the global unauthorized handler. Two callers pass it: the
+  // session probe (AuthContext handles its own 401 behind a generation check, so a probe
+  // that started before a login cannot sign that login out, #1991) and the forge-token
+  // banner's background read (a background read's 401 must not sign out a possibly
+  // different, newer session; any other request still catches a real expiry, #4817).
   notifyUnauthorized = true,
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -422,6 +489,44 @@ async function request<T>(
     throw new ApiError(res.status, message, payload);
   }
   return payload as T;
+}
+
+// moduleApiRequest is the transport behind a runtime web module's `sdk.api.request`
+// (PRD #4686). `path` is relative to /api and must start with "/". It rejects, with a
+// 400 ApiError and no fetch, anything that could leave /api/: a method outside
+// GET/POST/PUT/PATCH/DELETE; in the whole string, backslashes, whitespace and C0/C1
+// control characters; and in the path part only (before the first "?" or "#", so query
+// values such as `branch=a%2Fb` or `next=//x` stay legal), "//" empty segments, encoded
+// separators or dots (%2f, %5c, %2e, any case) and "." / ".." segments. It then checks
+// the normalized URL still sits under /api/. A passing path goes to the private
+// request() unchanged, so the session cookie, CSRF header, passive handling, the 401
+// logout path and vault-lock handling all apply. Mock (demo) builds never touch the network.
+const MODULE_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
+export function moduleApiRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+  if (MOCK_MODE) return Promise.reject(new ApiError(503, "not available in demo mode"));
+  const reject = (why: string) => Promise.reject(new ApiError(400, `invalid module api path: ${why}`));
+  if (typeof method !== "string" || !MODULE_API_METHODS.has(method)) {
+    return Promise.reject(new ApiError(400, "invalid module api method"));
+  }
+  if (typeof path !== "string" || !path.startsWith("/")) return reject("must start with /");
+  if (path.includes("\\")) return reject("backslash");
+  for (const ch of path) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || /\s/.test(ch)) {
+      return reject("control or whitespace character");
+    }
+  }
+  const pathname = path.split(/[?#]/)[0];
+  if (pathname.includes("//")) return reject("empty segment");
+  if (/%(2f|5c|2e)/i.test(pathname)) return reject("encoded separator or dot");
+  if (pathname.split("/").some((seg) => seg === "." || seg === "..")) return reject("dot segment");
+  try {
+    if (!new URL(`/api${path}`, window.location.origin).pathname.startsWith("/api/")) return reject("leaves /api/");
+  } catch {
+    return reject("unparseable");
+  }
+  return request<T>(method, path, body);
 }
 
 // uploadBrandingLogo PUTs a RAW image body to the admin logo endpoint (PRD #685).
@@ -601,7 +706,7 @@ const realApi = {
   getReleaseCheck: () =>
     request<{ release_check: ReleaseCheckStatus }>("GET", "/admin/release-check"),
   // Admin-health document (PRD #1484 M1): the closed registry of checks with the overall
-  // verdict, tally and evidence, backing the Admin > Health tab and the Overview card.
+  // verdict, tally and evidence, backing the Admin > Health tab and the Overview HealthChip.
   // RequireAdminRO (a uza_ CLI token or an admin session); unlike release-check it returns
   // the document unwrapped. The endpoint caches one evaluation for 5s server-side.
   getAdminHealth: () => request<HealthDoc>("GET", "/admin/health"),
@@ -676,6 +781,12 @@ const realApi = {
       threshold_pct: thresholdPct,
       pause_running: pauseRunning,
     }),
+  // Set the current user's weekly-limit warning margin (PRD #4123), an integer 0..50 with
+  // 0 = off. Session identity only. Returns the stored value; GET /me/settings reads it back.
+  setWeeklyWarningMargin: (marginPts: number) =>
+    request<{ weekly_warning_margin_pts: number }>("PUT", "/me/weekly-warning-margin", {
+      margin_pts: marginPts,
+    }),
   // Flip the current user's early-limit-reset Slack alert opt-in (PRD #1020 M4/M5).
   // Session identity only — the body carries no user id. Returns the updated user.
   setNotifyEarlyReset: (enabled: boolean) =>
@@ -695,6 +806,34 @@ const realApi = {
     return request<{ user: User }>("PUT", "/me/judge", body);
   },
   listSecrets: () => request<{ secrets: SecretMeta[] }>("GET", "/me/secrets"),
+  // Custom providers (PRD #4320 M3). Cookie session like the secrets routes; the key
+  // is write-only (PUT /key) and never comes back in any response.
+  listProviders: () => request<ProvidersList>("GET", "/me/providers"),
+  createProvider: (input: CreateProviderInput) =>
+    request<{ provider: ProviderDTO }>("POST", "/me/providers", {
+      ...input,
+      engine: input.engine ?? "claude",
+      protocol: input.protocol ?? (input.engine === "codex" ? "openai_responses" : "anthropic_messages"),
+    }),
+  patchProvider: (id: string, body: { name?: string; model_map?: ProviderModelMap }) =>
+    request<{ provider: ProviderDTO }>("PATCH", `/me/providers/${id}`, body),
+  patchProviderEndpoint: (id: string, body: { base_url?: string; auth_style?: ProviderAuthStyle }) =>
+    request<{ provider: ProviderDTO }>("PATCH", `/me/providers/${id}/endpoint`, body),
+  putProviderKey: (id: string, key: string) =>
+    request<{ provider: ProviderDTO }>("PUT", `/me/providers/${id}/key`, { key }),
+  deleteProviderKey: (id: string) => request<null>("DELETE", `/me/providers/${id}/key`),
+  setProviderKeyEnabled: (id: string, enabled: boolean) =>
+    request<{ provider: ProviderDTO }>("PATCH", `/me/providers/${id}/key/enabled`, { enabled }),
+  retireProvider: (id: string) => request<{ provider: ProviderDTO }>("POST", `/me/providers/${id}/retire`),
+  deleteProvider: (id: string) => request<null>("DELETE", `/me/providers/${id}`),
+  // PUT /me/providers/claude-source: select a provider as the Claude source, or null to
+  // return to Anthropic. A 409 reason provider_source_unusable names why it cannot serve.
+  setClaudeProviderSource: (providerId: string | null) =>
+    request<{ claude_provider_id: string | null }>("PUT", "/me/providers/claude-source", { provider_id: providerId }),
+  setCodexProviderSource: (providerId: string | null) =>
+    request<{ codex_provider_id: string | null }>("PUT", "/me/providers/codex-source", { provider_id: providerId }),
+  testProvider: (id: string) =>
+    request<{ probe: ProviderProbe }>("POST", `/me/providers/${id}/test`),
   testSecret: (kind: "anthropic_token" | "codex_auth" | "openai_api_key", id: string) =>
     request<TestSecretResult>("POST", `/me/secrets/${kind}/${id}/test`),
   // PRD #104 M2 token CRUD. create/rename/set-default/rotate/delete are all
@@ -846,6 +985,11 @@ const realApi = {
     }),
   putMySettings: (patch: UserSettingsPatch) =>
     request<{ settings: UserSettings }>("PUT", "/me/settings", patch),
+  // PRD #3263: the Models tab's one atomic save. A 400 lists every defect; read them with
+  // modelSettingsFieldErrors. A 500 reason distinguishes an unknown commit outcome from a
+  // committed save whose readback failed (modelSettingsFailureReason).
+  putMyModelSettings: (patch: ModelSettingsPatch) =>
+    request<ModelSettingsSaveResponse>("PUT", "/me/model-settings", patch),
   // Slack linking (PRD #25 M3), own-user only. member_id null clears the override
   // (falls back to email auto-match). A 409 from setMySlackOverride means the id is
   // already linked to another account.
@@ -943,17 +1087,80 @@ const realApi = {
       packages,
     }),
 
+  // Per-repo run environment variables (PRD #4416 M1). Owner-only; writes carry the
+  // CSRF header through request(). A secret's value is write-only.
+  listRepoEnv: (repoId: string) =>
+    request<RunEnvList>("GET", `/repos/${repoId}/env`),
+  putRepoEnv: (repoId: string, name: string, input: RunEnvWriteInput) =>
+    request<{ variable: RunEnvVar }>(
+      "PUT",
+      `/repos/${repoId}/env/${encodeURIComponent(name)}`,
+      input,
+    ),
+  disableRepoEnv: (repoId: string, name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/repos/${repoId}/env/${encodeURIComponent(name)}/disable`,
+    ),
+  enableRepoEnv: (repoId: string, name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/repos/${repoId}/env/${encodeURIComponent(name)}/enable`,
+    ),
+  deleteRepoEnv: (repoId: string, name: string) =>
+    request<RunEnvDeleteResult>(
+      "DELETE",
+      `/repos/${repoId}/env/${encodeURIComponent(name)}`,
+    ),
+
+  // User-level run environment variables (PRD #4416 M4): same contract as the repo
+  // calls above, applied to every repo the user owns.
+  listMyEnv: () => request<RunEnvList>("GET", "/me/env"),
+  putMyEnv: (name: string, input: RunEnvWriteInput) =>
+    request<{ variable: RunEnvVar }>(
+      "PUT",
+      `/me/env/${encodeURIComponent(name)}`,
+      input,
+    ),
+  disableMyEnv: (name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/me/env/${encodeURIComponent(name)}/disable`,
+    ),
+  enableMyEnv: (name: string) =>
+    request<{ variable: RunEnvVar }>(
+      "POST",
+      `/me/env/${encodeURIComponent(name)}/enable`,
+    ),
+  deleteMyEnv: (name: string) =>
+    request<RunEnvDeleteResult>(
+      "DELETE",
+      `/me/env/${encodeURIComponent(name)}`,
+    ),
+
   // Forge integration.
   forgeConfig: () => request<ForgeConfig>("GET", "/forge/config"),
   listConnections: () =>
     request<{ connections: ForgeConnection[] }>("GET", "/forge/connections"),
-  createConnection: (baseUrl: string, token: string, forgeType = "gitlab", authMode?: "github_app") =>
-    // A distinct route prevents a newer UI from passing an App credential envelope
-    // to an older API that would treat the entire PEM-bearing JSON as a PAT.
+  // The forge-token banner's background read: same data, but a 401 stays out of the
+  // global unauthorized handler (see request's notifyUnauthorized).
+  listConnectionsBackground: () =>
+    request<{ connections: ForgeConnection[] }>("GET", "/forge/connections", undefined, undefined, false),
+  // replace=true is the explicit opt-in to rotate an EXISTING connection's
+  // credential. Without it the API refuses a create that targets an already
+  // connected user + forge type + base URL with 409 forge_connection_exists, so a
+  // user who re-submits the same host cannot silently destroy the token they
+  // already had.
+  //
+  // authMode "github_app" posts to a distinct route: an App credential envelope is
+  // a PEM-bearing JSON document, and an older API would treat that whole string as
+  // a PAT if it arrived on the plain connection route.
+  createConnection: (baseUrl: string, token: string, forgeType = "gitlab", replace = false, authMode?: "github_app") =>
     request<{ connection: ForgeConnection }>("POST", authMode === "github_app" ? "/forge/connections/github-app" : "/forge/connections", {
       base_url: baseUrl,
       token,
       forge_type: forgeType,
+      ...(replace ? { replace: true } : {}),
     }),
   verifyConnection: (id: string) =>
     request<{ connection: ForgeConnection }>(
@@ -982,6 +1189,59 @@ const realApi = {
     request<{ repos: Repo[] }>(
       "GET",
       `/forge/connections/${connectionId}/projects`,
+    ),
+
+  // Issue tracker connections (PRD #4173 M6). Session-only, except the list, which a
+  // CLI token can read too. The token is write-only: it travels only in the create
+  // body and no response carries it. Reconnecting with the same base URL replaces it.
+  issueTrackerConfig: () =>
+    request<IssueTrackerConfig>("GET", "/issue-trackers/config"),
+  listIssueTrackerConnections: () =>
+    request<{ connections: IssueTrackerConnection[] }>(
+      "GET",
+      "/issue-trackers/connections",
+    ),
+  createIssueTrackerConnection: (kind: string, baseUrl: string, token: string) =>
+    request<{ connection: IssueTrackerConnection }>(
+      "POST",
+      "/issue-trackers/connections",
+      { kind, base_url: baseUrl, token },
+    ),
+  deleteIssueTrackerConnection: (id: string) =>
+    request<null>(
+      "DELETE",
+      `/issue-trackers/connections/${encodeURIComponent(id)}`,
+    ),
+  listIssueTrackerProjects: (id: string) =>
+    request<{ projects: IssueTrackerProject[] }>(
+      "GET",
+      `/issue-trackers/connections/${encodeURIComponent(id)}/projects`,
+    ),
+  listIssueTrackerTags: (id: string) =>
+    request<{ tags: IssueTrackerTag[] }>(
+      "GET",
+      `/issue-trackers/connections/${encodeURIComponent(id)}/tags`,
+    ),
+  // Link a never-enabled repo to one issue tracker project and eligibility tag. Session
+  // only; the link is permanent (no unlink or relink).
+  linkRepoToIssueTracker: (repoId: string, body: IssueTrackerLinkRequest) =>
+    request<{ link: IssueTrackerLinkResult }>(
+      "PUT",
+      `/repos/${encodeURIComponent(repoId)}/issue-tracker-link`,
+      body,
+    ),
+  // A linked repo's State mapping and its project's States. The GET also takes a CLI
+  // token; the PUT is session-only and replaces the whole mapping.
+  getIssueTrackerStates: (repoId: string) =>
+    request<IssueTrackerStatesView>(
+      "GET",
+      `/repos/${encodeURIComponent(repoId)}/issue-tracker-link/states`,
+    ),
+  putIssueTrackerStates: (repoId: string, mapping: IssueTrackerStateMapping) =>
+    request<{ mapping: IssueTrackerStateMapping }>(
+      "PUT",
+      `/repos/${encodeURIComponent(repoId)}/issue-tracker-link/states`,
+      mapping,
     ),
 
   listRepos: () => request<{ repos: Repo[] }>("GET", "/repos"),
@@ -1238,6 +1498,24 @@ const realApi = {
   // Hosted workers (PRD #58). Deletion rides deleteWorker above — the route is
   // kind-blind on purpose, so there is no hosted delete to add here.
   hostedConfig: () => request<HostedConfig>("GET", "/workers/hosted/config"),
+  // Admin worker sizes (PRD #4213). The read is open to every admin; the edit and reset are
+  // cookie-only writes the api refuses with 409 (read_only_reason) until a fresh controller
+  // report advertises admin-size support, and with 400 { fields } on a value it cannot save.
+  getAdminWorkerSizes: () => request<AdminWorkerSizes>("GET", "/admin/worker-sizes"),
+  updateAdminWorkerSize: (name: string, spec: WorkerSizeSpec) =>
+    request<AdminWorkerSizeWrite>("PUT", `/admin/worker-sizes/${encodeURIComponent(name)}`, spec),
+  resetAdminWorkerSize: (name: string) =>
+    request<AdminWorkerSizeWrite>("POST", `/admin/worker-sizes/${encodeURIComponent(name)}/reset`),
+  // PRD #4213 M3: PUT on an absent name creates the size (201). `If-None-Match: *` makes it
+  // create-only: an existing name is refused 412 {reason: "size_exists"} instead of edited,
+  // so a stale local list cannot turn an add into a silent overwrite.
+  createAdminWorkerSize: (name: string, spec: WorkerSizeSpec) =>
+    request<AdminWorkerSizeWrite>("PUT", `/admin/worker-sizes/${encodeURIComponent(name)}`, spec, {
+      "If-None-Match": "*",
+    }),
+  // 409 {reason: "builtin" | "in_use", used_by: {workers, settings}} when the size cannot go.
+  deleteAdminWorkerSize: (name: string) =>
+    request<{ deleted: string }>("DELETE", `/admin/worker-sizes/${encodeURIComponent(name)}`),
   /**
    * Provision a hosted worker: one the CONTROLLER runs in the cluster.
    *
@@ -1272,26 +1550,21 @@ const realApi = {
       docker,
     }),
 
-  createRun: (
-    repoId: string,
-    issueIid: number,
-    force?: boolean,
-    // PRD #1247 M7: the per-run Anthropic credential override. Sent ONLY when the user
-    // picked a non-inherit value (the caller passes undefined for inherit), so an inherit
-    // run's body is byte-identical to a pre-#1247 create and the run follows the worker
-    // binding. The write shape mirrors the Go create handler ({mode, secret_id?}).
-    credentialOverride?: { mode: string; secret_id?: string },
-    // PRD #1429 M4a: the explicit harness choice. Sent ONLY when the user picked one
-    // (lib/harnessSelection.ts's runHarnessBody returns undefined for "inherit"), so an
-    // inherit start is byte-identical to a pre-M4a create and the server's D11 resolver
-    // picks implicitly.
-    harness?: Harness,
-  ) =>
+  // PRD #3250 M2: `start` is the object lib/startRun.ts's runStartBody builds (the one
+  // builder): it already omits every Default value and every value whose dialog row is
+  // hidden, so each key here is sent only when present. An empty object (one-click Start
+  // run) yields `{issue_iid}` alone, byte-identical to the pre-#1247 create; the key order
+  // (issue_iid, force, credential_override, harness, then model, effort) is kept so a
+  // body that predates the dialog serializes exactly as before. `force` (issue #856) is
+  // the open-MR overwrite retry, which re-sends the same `start`.
+  createRun: (repoId: string, issueIid: number, start: RunStartBody, force?: boolean) =>
     request<{ run: Run }>("POST", `/repos/${repoId}/runs`, {
       issue_iid: issueIid,
       ...(force ? { force: true } : {}),
-      ...(credentialOverride ? { credential_override: credentialOverride } : {}),
-      ...(harness ? { harness } : {}),
+      ...(start.credential_override ? { credential_override: start.credential_override } : {}),
+      ...(start.harness ? { harness: start.harness } : {}),
+      ...(start.model !== undefined ? { model: start.model } : {}),
+      ...(start.effort !== undefined ? { effort: start.effort } : {}),
     }),
   /** Queue a CI-fix run for a failed pipeline on a watched ref (PRD #6). */
   createCIFixRun: (repoId: string, ref: string) =>
@@ -1350,12 +1623,18 @@ const realApi = {
   // attachment link, see runArchiveDownloadUrl.
   getRunArchives: (id: string) =>
     request<RecoveryArchiveSummary>("GET", `/runs/${id}/archives`),
+  // Fresh resume (issue #4628): the owner's preview and confirm. The preview answers 200 for every
+  // status; a start refusal is a 409 whose body `reason` names it.
+  getFreshResumePreview: (id: string) =>
+    request<FreshResumePreview>("GET", `/runs/${id}/fresh-resume`),
+  startFreshResume: (id: string, body: FreshResumeStartRequest) =>
+    request<FreshResumeStart>("POST", `/runs/${id}/fresh-resume`, body),
   // A failed run's held-work publications (issue #2545): RequireUser owner route. A server
   // without it answers 404; the run-page panel treats any failure as "nothing to show".
   getRunHeldPublications: (id: string) =>
     request<HeldPublications>("GET", `/runs/${id}/held-publications`),
   // Owner custody holds (PRD #1349 M5/M6, D7/D8; #1371): the owner-wide hold listing plus the
-  // aggregate safety-slot/decision/blocked counts that drive the board alert and the
+  // aggregate safety-slot/decision/blocked counts that drive the Overview Held work card and the
   // Workers resolution surface. RequireUser (session cookie OR owner CLI Bearer), so it is
   // NOT the per-run getRunArchives strict-owner-404 path — it returns the caller's own
   // holds across every run. Best-effort at the call sites: a fetch failure hides the alert.
@@ -1481,6 +1760,16 @@ const realApi = {
    */
   setRunMrRework: (id: string, enabled: boolean | null) =>
     request<{ run: Run }>("PUT", `/runs/${id}/mr-rework`, { enabled }),
+
+  /**
+   * Issue #4617: set (or clear) THIS run's per-run CI-autofix override. `true`/`false` is an
+   * explicit override; `null` clears back to inherit the owner's Settings default. Owner-scoped.
+   * The response carries the updated run plus, when another run on the branch governs the
+   * setting (ci_autofix_governing_run_id) or CI fixes are already in flight
+   * (ci_autofix_inflight_fix_run_ids, which keep their own setting), the ids to tell the owner.
+   */
+  setRunCiAutofix: (id: string, enabled: boolean | null) =>
+    request<SetRunCiAutofixResponse>("PUT", `/runs/${id}/ci-autofix`, { enabled }),
 
   /**
    * PRD #1202: start an ON-DEMAND MR-review-rework run for THIS run's open MR, right now.
@@ -1984,11 +2273,21 @@ const realApi = {
 
   adminListWorkers: () =>
     request<{ workers: AdminWorker[] }>("GET", "/admin/workers"),
+  // Worker hibernation (PRD #4205): cookie admin writes. 200 {worker_id, state, op_id}. A
+  // refused request is a 409 {error, reason_code}; hibernationErrorMessage maps the code to
+  // human text. The reason is optional and server-sanitized.
+  adminHibernateWorker: (id: string, reason?: string) =>
+    request<HibernationResult>("POST", `/admin/workers/${encodeURIComponent(id)}/hibernate`, reason ? { reason } : {}),
+  adminWakeWorker: (id: string, reason?: string) =>
+    request<HibernationResult>("POST", `/admin/workers/${encodeURIComponent(id)}/wake`, reason ? { reason } : {}),
   adminListRuns,
   // Admin cross-user blocked-repos list (PRD #66 M9, D8). Returns the envelope with
   // checks_unknown so the page can say "unknown" rather than "none blocked" (R1).
   adminListBlockedRepos: () =>
     request<AdminBlockedRepos>("GET", "/admin/blocked-repos"),
+  // Admin repo activity for the Overview Repos chip (issue #4334): every enabled repo plus
+  // every disabled repo with a listed non-terminal run, each with its last run time.
+  adminRepoActivity: () => request<AdminRepoActivity>("GET", "/admin/repo-activity"),
   // Egress profiles, "site lists" (PRD #1906 M1/M1w). Reads sit in the admin read group;
   // create/replace/delete are cookie-only admin writes (request() echoes the CSRF cookie).
   // A refused write is a 422 whose body carries `problems` (see egressProfileProblems).
@@ -2005,6 +2304,36 @@ const realApi = {
     ),
   adminDeleteEgressProfile: (name: string) =>
     request<null>("DELETE", `/admin/egress-profiles/${encodeURIComponent(name)}`),
+  // Admin-shared provider definitions (PRD #4324). Reads sit in the admin read group; every
+  // write is a cookie-only admin route. Create is keyless (each user attaches their own key)
+  // and sends the engine with its matching protocol;
+  // PATCH changes the name and/or model map only (base_url/auth_style are a 400); DELETE is a
+  // 409 provider_in_use_as_source while any user has the definition selected.
+  adminListSharedProviders: () =>
+    request<AdminSharedProviderList>("GET", "/admin/providers"),
+  adminCreateSharedProvider: (input: AdminSharedProviderCreateInput) =>
+    request<{ provider: AdminSharedProvider }>("POST", "/admin/providers", {
+      ...input,
+      protocol: input.engine === "codex" ? "openai_responses" : "anthropic_messages",
+    }),
+  // Organization key of an operator_key definition (PRD #4540): cookie-only admin writes. Each
+  // answers {provider} (the key itself is never returned); a per_user_key definition is a 409
+  // provider_not_operator_key on those, but a 404 on Test (it only looks up operator definitions).
+  // Test answers {probe} and is rate limited (429, Retry-After).
+  adminPutOperatorKey: (id: string, key: string) =>
+    request<{ provider: AdminSharedProvider }>("PUT", `/admin/providers/${encodeURIComponent(id)}/key`, { key }),
+  adminSetOperatorKeyEnabled: (id: string, enabled: boolean) =>
+    request<{ provider: AdminSharedProvider }>("PATCH", `/admin/providers/${encodeURIComponent(id)}/key/enabled`, { enabled }),
+  adminDeleteOperatorKey: (id: string) =>
+    request<{ provider: AdminSharedProvider }>("DELETE", `/admin/providers/${encodeURIComponent(id)}/key`),
+  adminTestOperatorKey: (id: string) =>
+    request<{ probe: ProviderProbe }>("POST", `/admin/providers/${encodeURIComponent(id)}/test`),
+  adminPatchSharedProvider: (id: string, body: { name?: string; model_map?: ProviderModelMap }) =>
+    request<{ provider: AdminSharedProvider }>("PATCH", `/admin/providers/${encodeURIComponent(id)}`, body),
+  adminRetireSharedProvider: (id: string) =>
+    request<{ provider: AdminSharedProvider }>("POST", `/admin/providers/${encodeURIComponent(id)}/retire`),
+  adminDeleteSharedProvider: (id: string) =>
+    request<{ deleted: boolean; deleted_key_count: number }>("DELETE", `/admin/providers/${encodeURIComponent(id)}`),
 
   // Runs-in-progress count for the Runs nav badge (PRD #239). Owner-scoped, one
   // indexed count(*): the caller's non-terminal runs, kind NOT IN ('chat','judge')

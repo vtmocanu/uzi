@@ -63,6 +63,8 @@ import { maskRepoPath } from "../lib/demoMask";
 import { LockIcon } from "./icons";
 import { XIcon, TrashIcon, CopyIcon } from "./icons";
 import { ModelSelect } from "./ModelSelect";
+import { SchedulePreview } from "./SchedulePreview";
+import { schedulePreviewRequest } from "../lib/schedulePreview";
 import { modelFieldWarning } from "../lib/agentTemplates";
 import { browserTimezone } from "../lib/timezone";
 import {
@@ -354,8 +356,8 @@ export function ScheduleModal({
   // A sweep default's baked catalog guidance is read-only and travels in a SEPARATE
   // DTO field (issue #675); the editable `guidance` state above is the owner overlay.
   const bakedGuidance = editing?.baked_guidance ?? "";
-  // Per-schedule model override; "" = use the owner's worker model (Run defaults →
-  // Harness and worker models) for the schedule's harness.
+  // Per-schedule model override; "" = use the owner's worker model (Settings →
+  // Models) for the schedule's harness.
   // Applies to ALL targets (unlike guidance). Injection-suspect custom IDs are gated
   // below (modelWarning) mirroring the server's ValidateModel reject.
   const [model, setModel] = useState<string>(editing?.model ?? "");
@@ -461,7 +463,7 @@ export function ScheduleModal({
   // this schedule fires WILL resolve to Codex implicitly. Fix 1 (M4a review follow-up):
   // also thread the owner's CURRENT default_harness (an edit-time hint only — the real
   // resolution happens at fire time), so a both-usable owner with a usable Codex/Claude
-  // default (D11 rule 2) sees the same hide/show IssueView's start dialog would.
+  // default (D11 rule 2) sees the same hide/show the Run options dialog would.
   const scheduleStartsOnCodex = effectiveHarnessIsCodex(
     harnessSel,
     claudeUsableForHarness,
@@ -1180,7 +1182,12 @@ export function ScheduleModal({
                       mode checks the single repoint target; create mode checks EACH selected
                       repo (PRD #636 Decision 8), since the fan-out lands one schedule per repo. */}
                   {isEdit ? (
-                    <SweepLabelWarn repoId={repoId} repoPath={repoPath} labels={labels} />
+                    <SweepLabelWarn
+                      repoId={repoId}
+                      repoPath={repoPath}
+                      labels={labels}
+                      linked={!!repos.find((r) => r.id === repoId)?.issue_tracker_link}
+                    />
                   ) : (
                     selectedRepoIds.map((rid) => (
                       <SweepLabelWarn
@@ -1188,6 +1195,7 @@ export function ScheduleModal({
                         repoId={rid}
                         repoPath={maskRepoPath(repos.find((r) => r.id === rid)?.path_with_namespace, demo)}
                         labels={labels}
+                        linked={!!repos.find((r) => r.id === rid)?.issue_tracker_link}
                       />
                     ))
                   )}
@@ -1486,7 +1494,6 @@ export function ScheduleModal({
                   value={credentialSel}
                   onChange={onCredentialChange}
                   tokens={tokens}
-                  inheritLabel="Default · worker's token (worker binding)"
                 />
                 <p className="mt-1 text-[11px] text-faint">
                   Runs fired by this schedule spend this token. Leave on Default to follow the
@@ -1513,6 +1520,21 @@ export function ScheduleModal({
                 </span>
               </span>
             </div>
+
+            {/* Issue #3260: read-only prediction of what a fire would resolve to. The request is
+                rebuilt every render (it reads the modal's closures); useSchedulePreview dedups by
+                key. It never feeds submit or canSubmit. */}
+            <SchedulePreview
+              request={schedulePreviewRequest({
+                scheduleId: editing?.id,
+                target,
+                harnessPatch: harnessPatch(),
+                credentialPatch: credentialOverridePatch(),
+                model,
+                overrideSubagentModel,
+              })}
+              bothUsable={showHarnessPicker}
+            />
           </fieldset>
 
           {/* Options */}

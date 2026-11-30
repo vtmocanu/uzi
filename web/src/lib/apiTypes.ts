@@ -142,6 +142,104 @@ export interface SecretDependents {
   enabled_siblings: SecretDependentPage<{ id: string; label: string }>;
 }
 
+// ── Custom providers (PRD #4320 M3) ──────────────────────────────────────────
+export type ProviderModelRole = "opus" | "sonnet" | "haiku" | "fable" | "default" | "gpt-6-astra" | "gpt-5.6-sol" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-luna";
+
+export interface ProviderModelEntry {
+  model: string;
+  context_window?: number;
+}
+
+// The engine requires haiku (Claude) or default (Codex); remaining entries are optional.
+export type ProviderModelMap = Partial<Record<ProviderModelRole, ProviderModelEntry>>;
+
+export type ProviderAuthStyle = "bearer" | "x_api_key";
+
+export interface ProviderProbe {
+  auth_result: "ok" | "rejected" | "inconclusive";
+  tool_result?: "passed" | "not_supported" | "inconclusive" | "not_run";
+  probed_at: string;
+}
+
+export interface ProviderDTO {
+  id: string;
+  name: string;
+  engine: "claude" | "codex";
+  retired: boolean;
+  current_revision: number;
+  protocol: "anthropic_messages" | "openai_responses";
+  base_url: string;
+  auth_style: ProviderAuthStyle;
+  model_map: ProviderModelMap;
+  /** null for a personal provider; "per_user_key" for an admin-shared definition (PRD #4324),
+   *  whose has_key, key_enabled and probe then describe the caller's own key only. */
+  credential_mode: "per_user_key" | null;
+  has_key: boolean;
+  key_enabled: boolean;
+  probe: ProviderProbe | null;
+}
+
+// ── Admin-shared providers (PRD #4324) ───────────────────────────────────────
+/** GET /api/admin/providers row: a shared definition plus two counts. It never carries a key
+ *  or any user's Test evidence. Endpoint and auth style are fixed at creation. */
+export interface AdminSharedProvider {
+  id: string;
+  name: string;
+  engine: ProviderDTO["engine"];
+  retired: boolean;
+  current_revision: number;
+  protocol: ProviderDTO["protocol"];
+  base_url: string;
+  auth_style: ProviderAuthStyle;
+  model_map: ProviderModelMap;
+  credential_mode: "per_user_key" | "operator_key";
+  selected_user_count: number;
+  attached_key_count: number;
+  /** Present only for an organization-funded definition (credential_mode "operator_key", PRD #4540):
+   *  the state of its one organization key. Never the key itself. */
+  operator_key?: {
+    present: boolean;
+    enabled: boolean;
+    set_at?: string;
+    probe?: ProviderProbe;
+  };
+}
+
+export interface AdminSharedProviderList {
+  providers: AdminSharedProvider[];
+}
+
+/** POST /api/admin/providers body: keyless (each user attaches their own key). The client
+ *  derives the protocol from the engine: Claude speaks Anthropic Messages, Codex speaks
+ *  OpenAI Responses and is bearer-only with a required `default` slot. */
+export interface AdminSharedProviderCreateInput {
+  engine: ProviderDTO["engine"];
+  name: string;
+  base_url: string;
+  auth_style: ProviderAuthStyle;
+  model_map: ProviderModelMap;
+  /** Omitted means "per_user_key". "operator_key" (Claude only, PRD #4540) is an
+   *  organization-funded definition: the admin sets one key that granted users' runs receive. */
+  credential_mode?: "per_user_key" | "operator_key";
+  /** Required true for an operator_key definition: the admin accepts the recipient-trust disclosures. */
+  acknowledge_recipient_trust?: boolean;
+}
+
+export interface ProvidersList {
+  enabled: boolean;
+  allowed_base_urls: string[];
+  providers: ProviderDTO[];
+}
+
+export interface CreateProviderInput {
+  engine?: ProviderDTO["engine"];
+  protocol?: ProviderDTO["protocol"];
+  name: string;
+  base_url: string;
+  auth_style: ProviderAuthStyle;
+  model_map: ProviderModelMap;
+}
+
 // TestSecretResult is the flat, sanitized response from the explicit credential Test action.
 export interface TestSecretResult {
   status: "ok" | "rejected" | "permission_denied" | "inconclusive";
@@ -218,7 +316,7 @@ export interface ModelSettingCell {
 /** One harness's cell of the ordinary reasoning-effort setting (PRD #3247), parallel to
  *  ModelSettingCell. `effort` is the stored token (null = Default, a level, or
  *  "runtime"); `resolved_effort` is the level a claim sends, null exactly when `mode`
- *  is "runtime_default". `source` is user_default | builtin; labelled by
+ *  is "runtime_default". `source` and `default_source` are user_default | template | builtin; labelled by
  *  fixtures/model-settings/contract.json. */
 export interface EffortSettingCell {
   harness: Harness;
@@ -249,18 +347,34 @@ export interface CatalogDefault {
  *  source_labels of fixtures/model-settings/contract.json. */
 type EffectiveModelSource =
   | "user_default" | "instance_default" | "builtin" | "schedule_pin" | "template"
-  | "cross_check_pin" | "cross_check_worker_default";
+  | "cross_check_pin" | "cross_check_worker_default" | "run_override" | "user_planning_default";
 type EffectiveEffortSource =
-  | "user_default" | "builtin" | "cross_check_pin" | "cross_check_default";
+  | "user_default" | "builtin" | "cross_check_pin" | "cross_check_default" | "template" | "run_override" | "user_planning_default";
 type EffectiveHarnessSource = "run_override" | "schedule_pin" | "user_default" | "automatic" | "chosen_at_create" | "same_as_run";
 type EffectiveCredentialSource =
   | "claim_selection" | "codex_default_credential" | "chosen_at_create" | "auto_selection" | "owner_default" | "token_override";
 type EffectiveRefusal =
   | "no_credential_for_harness" | "no_usable_credential" | "credential_disabled" | "credential_not_found"
-  | "credential_override_harness_unsupported" | "credential_override_invalid";
+  | "credential_override_harness_unsupported" | "credential_override_invalid"
+  | "model_incompatible_with_harness" | "provider_source_unusable"
+  | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
+  | "provider_destination_not_allowed" | "credential_override_provider_source";
 type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable";
-type EffectiveModelSetting = "worker_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
-type EffectiveEffortSetting = "worker_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
+type EffectiveModelSetting = "worker_model" | "planning_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
+type EffectiveEffortSetting = "worker_effort" | "planning_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
+
+/** PRD #3252: the lead model and effort of every turn before plan approval, exactly the claim's
+ *  `plan_phase`. Present on a preview only for a run whose owner's harness planning model or
+ *  effort applies; omitted otherwise. `model` / `effort` are omitted when the plan side ships none
+ *  (it then follows the implement side, the preview's own worker cells). The sources are the claim's
+ *  provenance tokens: `user_planning_default` for a planning value, else the implement value's
+ *  source (`run_override` or `schedule_pin` freeze the model in both phases). */
+export interface EffectivePlanPhase {
+  model?: string;
+  effort?: string;
+  model_source?: EffectiveModelSource;
+  effort_source?: EffectiveEffortSource;
+}
 
 /** PRD #3254: a supplied value that does not apply (a schedule's model pin on the other harness). */
 export interface EffectiveIgnored {
@@ -343,6 +457,11 @@ export interface StartPreviewCredentialOverride {
 export interface StartPreviewRequest {
   harness: string | null;
   credential_override: StartPreviewCredentialOverride | null;
+  /** PRD #3250: the start-time model, shape-checked like run create (no trim). A model opts the
+   *  run out of automatic harness selection. Omit for the default. */
+  model?: string | null;
+  /** PRD #3250: the start-time reasoning effort (low, medium, high, xhigh or max). Omit for the default. */
+  effort?: string | null;
 }
 
 /** One harness a creation-time policy might choose, computed as if it were chosen. A refused
@@ -352,23 +471,41 @@ export interface StartPreviewAlternative {
   credential: Credential | null;
   refusal: EffectiveRefusal | null;
   refusal_detail: EffectiveRefusalDetail | null;
+  /** Present only when the request carried an effort (source run_override). There is no worker_model
+   *  here: a request with a model never leaves the harness undecided (D22). */
+  worker_effort?: EffortSettingCell;
+  /** PRD #3252: the harness plan-phase pair; present only when the planning lane applies. */
+  plan_phase?: EffectivePlanPhase;
 }
 
 /** The start-preview response. When the harness is chosen at creation, `credential` is null and
- *  `alternatives` lists Claude then Codex. A top-level `refusal` is set only for a failure before
- *  a harness is decided, or when every alternative is refused for the same reason. */
+ *  `alternatives` lists Claude then Codex. A top-level `refusal` is set for a failure before a
+ *  harness is decided, for a refusal on a decided harness, or when every alternative is refused for
+ *  the same reason. A credential refusal leaves `credential` null; `model_incompatible_with_harness`
+ *  keeps it whenever the credential resolves, and is null only when, on a request that named the
+ *  harness, it superseded a credential refusal (create checks that model first). */
 export interface StartPreview {
   version: number;
   harness: HarnessValue | null;
   refusal: EffectiveRefusal | null;
   refusal_detail: EffectiveRefusalDetail | null;
   credential: Credential | null;
+  /** Present only when the request carried that choice and the harness is decided (source
+   *  run_override, effort mode explicit); with an undecided harness each alternative carries its own. */
+  worker_model?: ModelSettingCell;
+  worker_effort?: EffortSettingCell;
+  /** PRD #3252: the harness plan-phase pair; present only when the harness is decided and
+   *  the planning lane applies. */
+  plan_phase?: EffectivePlanPhase;
   alternatives?: StartPreviewAlternative[];
 }
 
 /** PRD #3254 M3: the schedule preview's refusals, the start-preview set plus the save-step
  *  (invalid_model, credential_override_lane_not_switchable) and fire-step (codex_override_conflict,
- *  codex_pool_unavailable) ones, mirroring handler/effective_settings_schedule.go and the
+ *  codex_pool_unavailable) ones; the PRD #4320 provider refusals (provider_source_unusable,
+ *  provider_lane_unsupported, provider_model_unmapped, provider_binding_stale,
+ *  provider_destination_not_allowed, credential_override_provider_source) are in EffectiveRefusal
+ *  and so in this union too. It mirrors handler/effective_settings_schedule.go and the
  *  scheduler's skip reasons it maps. */
 type ScheduleRefusal =
   | EffectiveRefusal | "invalid_model" | "credential_override_lane_not_switchable"
@@ -414,6 +551,8 @@ export interface ScheduleAlternative {
   subagents: EffectiveSubagents | null;
   refusal: ScheduleRefusal | null;
   refusal_detail: EffectiveRefusalDetail | null;
+  /** PRD #3252: the harness plan-phase pair; omitted unless the planning lane applies. */
+  plan_phase?: EffectivePlanPhase;
 }
 
 /** The schedule-preview response: what firing the schedule now and claiming the run would use.
@@ -432,6 +571,9 @@ export interface ScheduleSettingsPreview {
   subagents: EffectiveSubagents | null;
   notes: string[];
   alternatives?: ScheduleAlternative[];
+  /** PRD #3252: the harness plan-phase pair of a fire on its harness; omitted unless the planning lane
+   *  applies (carried per alternative when the harness is chosen at creation). */
+  plan_phase?: EffectivePlanPhase;
 }
 
 export interface UserSettings {
@@ -449,7 +591,7 @@ export interface UserSettings {
    *  default_model, and a curated Codex id is rejected here (D3 cross-vocabulary 400). */
   default_claude_model?: string | null;
   /** Per-user Codex worker-model default (PRD #1551 M1/D2); null = inherit the Codex
-   *  fallback (gpt-6.1-sol). Optional for the same back-compat reason. Unlike the other
+   *  fallback (gpt-6.2-sol). Optional for the same back-compat reason. Unlike the other
    *  lanes it accepts a custom id (D5), but a known Claude alias is rejected here (D3). */
   default_codex_model?: string | null;
   /** Per-user default reasoning effort (PRD #617); null means the user has not chosen
@@ -481,6 +623,28 @@ export interface UserSettings {
   /** Read-only resolved view of both summary lanes (PRD #3248), claude then codex.
    *  Never sent on a PUT. Optional for older servers. */
   summary_models?: ModelSettingCell[];
+  /** Per-user task-review model for the optional `uzi handoff --review` pass (PRD #1570);
+   *  null inherits the built-in default. Claude lane: any non-Codex model id. */
+  task_review_model?: string | null;
+  /** Per-user Codex task-review model (PRD #1570); null inherits the built-in default. */
+  codex_task_review_model?: string | null;
+  /** Read-only resolved view of both task-review lanes (PRD #1570), claude then codex. */
+  task_review_models?: ModelSettingCell[] | null;
+  /** Per-user task-review effort per harness (PRD #1570 M2): a level, "runtime", or null =
+   *  inherit the worker effort. */
+  task_review_effort?: string | null;
+  codex_task_review_effort?: string | null;
+  /** Read-only resolved task-review effort cells, claude then codex. Never sent on a PUT. */
+  task_review_efforts?: EffortSettingCell[] | null;
+  /** Per-user planning model and effort (PRD #3252); null inherits. Optional for
+   *  older servers. */
+  planning_claude_model?: string | null;
+  planning_claude_effort?: string | null;
+  planning_codex_model?: string | null;
+  planning_codex_effort?: string | null;
+  /** Read-only resolved planning cells (PRD #3252), Claude then Codex cells. Never sent on a PUT. */
+  planning_models?: ModelSettingCell[];
+  planning_efforts?: EffortSettingCell[];
   theme: string | null;
   /** PRD #1167 "Lights on" (m2): the four RAW per-user appearance overrides, each
    *  null = inherit the instance default. appearance_mode is system|light|dark;
@@ -491,6 +655,13 @@ export interface UserSettings {
   light_theme: string | null;
   dark_theme: string | null;
   typeface: string | null;
+  /** Raw per-user choice for animated sidebar icons; null = inherit the instance
+   *  default (on). Optional for older servers: absent follows the default, never
+   *  a stored false. */
+  sidebar_motion?: boolean | null;
+  /** Resolved sidebar-icon animation flag (override else the server default).
+   *  Read-only; never sent on a PUT. Optional for older servers. */
+  effective_sidebar_motion?: boolean;
   /** Ids of NON-default tokens whose rate meters the user also wants on the
    *  sidebar rail. The default token always shows and is never listed here.
    *  Absent (older server) reads as []: default-only, the pre-feature look. */
@@ -513,6 +684,10 @@ export interface UserSettings {
   weekly_reserve_pct?: number | null;
   /** PRD #3522: also pause running runs at the reserve (default true). */
   weekly_reserve_pause_running?: boolean;
+  /** PRD #4123: the weekly-limit early-warning margin in percentage points (0..50, default 15);
+   *  0 turns the early warnings off (park explanations stay). Written only through
+   *  PUT /me/weekly-warning-margin. Absent on a server that predates the setting. */
+  weekly_warning_margin_pts?: number;
   /** Issue #3719: how a new Codex run chooses its login. "default" binds the default alias;
    *  "auto" picks among the pooled aliases. Absent on a server that predates the setting. */
   codex_account_mode?: CodexAccountMode | string;
@@ -525,6 +700,11 @@ export interface UserSettings {
   /** Per-user "Judge runs on" (PRD #3257); null = same as the run being reviewed. One of
    *  claude|codex when set. Always present on the wire, like default_harness. */
   judge_runs_on: Harness | null;
+  /** Provider the Claude lane runs on (PRD #4320); null = the vendor Claude ladder. Always on the
+   *  wire; typed optional so pre-feature fixtures stay valid until the UI milestone. Read-only
+   *  on the settings PUT: it is set by PUT /api/me/providers/claude-source. */
+  claude_provider_id?: string | null;
+  codex_provider_id?: string | null;
 }
 
 // UserSettingsPatch is the PATCH-like body of PUT /me/settings: a field present
@@ -547,6 +727,11 @@ export interface UserSettingsPatch {
   /** Per-user reasoning effort (PRD #617); present-null clears back to inherit. */
   default_effort?: string | null;
   default_codex_effort?: string | null;
+  /** Per-user planning model and effort (PRD #3252); present-null clears to "Same as the run". */
+  planning_claude_model?: string | null;
+  planning_claude_effort?: string | null;
+  planning_codex_model?: string | null;
+  planning_codex_effort?: string | null;
   /** Per-user judge model (PRD #69 M2); present-null clears back to inherit. */
   judge_model?: string | null;
   /** Per-user Codex judge model (PRD #3245); present-null clears back to inherit. */
@@ -555,6 +740,12 @@ export interface UserSettingsPatch {
   summary_model?: string | null;
   /** Per-user Codex summary model (PRD #3248); present-null clears back to inherit. */
   codex_summary_model?: string | null;
+  /** Per-user task-review models (PRD #1570); present-null clears back to the built-in. */
+  task_review_model?: string | null;
+  codex_task_review_model?: string | null;
+  /** Task-review efforts (PRD #1570 M2): a level or "runtime"; present-null clears to inherit. */
+  task_review_effort?: string | null;
+  codex_task_review_effort?: string | null;
   theme?: string | null;
   /** PRD #1167 "Lights on" (m2): tri-state appearance override fields — absent leaves
    *  the field unchanged, present-null clears it back to inherit, a value sets it
@@ -564,6 +755,9 @@ export interface UserSettingsPatch {
   light_theme?: string | null;
   dark_theme?: string | null;
   typeface?: string | null;
+  /** Sidebar icon animations: absent keeps, true/false sets, null clears back to
+   *  inherit. */
+  sidebar_motion?: boolean | null;
   /** Replaces the whole sidebar-token set (null clears it); absent leaves it. */
   sidebar_token_ids?: string[] | null;
   /** Replaces the whole sidebar Codex-account set (null clears it); absent leaves it.
@@ -583,6 +777,60 @@ export interface UserSettingsPatch {
   /** Per-user "Judge runs on" (PRD #3257); same tri-state as default_harness: a value sets the
    *  judge harness, null clears back to "same as the run", absent leaves it unchanged. */
   judge_runs_on?: Harness | null;
+}
+
+/** One cross_check_pins cell of PUT /me/model-settings: omitted members stay unchanged,
+ *  null clears that member's override. */
+export interface ModelSettingsPinPatch {
+  stage: "plan" | "code";
+  harness: Harness;
+  model?: string | null;
+  effort?: string | null;
+}
+
+/** PUT /api/me/model-settings body (PRD #3263): the closed 19-key allowlist, written in one
+ *  transaction. Omitted keys stay unchanged; null clears an override. Values are validated
+ *  server-side, so the scalars are plain strings here. */
+export interface ModelSettingsPatch {
+  default_harness?: string | null;
+  default_claude_model?: string | null;
+  default_codex_model?: string | null;
+  default_effort?: string | null;
+  default_codex_effort?: string | null;
+  planning_claude_model?: string | null;
+  planning_claude_effort?: string | null;
+  planning_codex_model?: string | null;
+  planning_codex_effort?: string | null;
+  judge_runs_on?: string | null;
+  judge_model?: string | null;
+  codex_judge_model?: string | null;
+  summary_model?: string | null;
+  codex_summary_model?: string | null;
+  task_review_model?: string | null;
+  codex_task_review_model?: string | null;
+  task_review_effort?: string | null;
+  codex_task_review_effort?: string | null;
+  cross_check_pins?: ModelSettingsPinPatch[];
+}
+
+/** The 200 body of PUT /me/model-settings: the canonical settings read after commit, and the
+ *  effective-settings prediction. `effective` is null, with effective_error
+ *  "settings_effective_readback_failed", when only the prediction could not be read: the save
+ *  still committed. */
+export interface ModelSettingsSaveResponse {
+  settings: UserSettings;
+  effective: EffectiveSettings | null;
+  effective_error?: string;
+}
+
+/** One entry of the 400 `errors` array of PUT /me/model-settings. stage/harness/member are set
+ *  only for a cross_check_pins cell defect. */
+export interface ModelSettingsFieldError {
+  field: string;
+  message: string;
+  stage?: "plan" | "code";
+  harness?: Harness;
+  member?: "model" | "effort";
 }
 
 // AgentTemplateScope mirrors the skill scopes (PRD #18 M6): builtin (shipped),
@@ -614,6 +862,10 @@ export interface AgentTemplate {
   description: string;
   model: string | null;
   codex_model: string | null;
+  // Per-harness reasoning-effort pins (PRD #3258): one of low|medium|high|xhigh|max, or null for
+  // no pin. Optional for api/web rollout skew (a server that predates them omits the keys).
+  effort?: string | null;
+  codex_effort?: string | null;
   tools: string[] | null;
   prompt_body: string;
   is_builtin: boolean;
@@ -621,7 +873,7 @@ export interface AgentTemplate {
   user_id: string | null;
   updated_by: string | null;
   // differs_from_builtin is computed server-side per request (issue #201 M4a):
-  // whether this row's five mutable columns still match the definition the
+  // whether this row's mutable columns still match the definition the
   // running release ships under the same name. It is false for anything that has
   // no shipped counterpart — a global row, a user row that merely shares a
   // builtin's name, and a builtin this release no longer ships.
@@ -658,6 +910,8 @@ export interface BuiltinDefinition {
   description: string;
   model: string | null;
   codex_model: string | null;
+  effort?: string | null;
+  codex_effort?: string | null;
   tools: string[] | null;
   prompt_body: string;
 }
@@ -672,6 +926,9 @@ export interface AgentTemplateInput {
   model: string | null;
   // Omitted on PUT preserves the stored pin; null or blank clears it.
   codex_model?: string | null;
+  // Omitted on PUT preserves the stored effort pin; null or blank clears it.
+  effort?: string | null;
+  codex_effort?: string | null;
   tools: string[] | null;
   prompt_body: string;
   scope?: "global" | "user";
@@ -845,11 +1102,24 @@ export interface PipelineStatus {
   synced_at: string;
 }
 
+// A repo's link to an issue tracker project and eligibility tag, as stored at link time.
+export interface RepoIssueTrackerLink {
+  connection_id: string;
+  project_id: string;
+  project_short_name: string;
+  tag_id: string;
+  tag_name: string;
+  // RFC 3339.
+  linked_at: string;
+}
+
 export interface Repo {
   ignored_inferred_capabilities?: string[];
   /** Separate checker consent; absent on older APIs means off. */
   cross_check_repo_instructions_enabled?: boolean;
   code_cross_check_guidance?: string | null;
+  /** Live environment variables (enabled and disabled; not those pending deletion). */
+  env_var_count: number;
   id: string;
   connection_id: string;
   forge_project_id: number;
@@ -902,6 +1172,13 @@ export interface Repo {
   // and zero eligible online workers. Drives the Setup chip's info escalation; computed
   // from eligibility, not the sweeper's health text. Set by the list handlers.
   docker_blocked: boolean;
+  // The repo's link to an external issue tracker project (PRD #4173 M6). The key is
+  // absent when the repo is not linked; null is tolerated and reads the same.
+  issue_tracker_link?: RepoIssueTrackerLink | null;
+  // Advisory, absent when false: the repo still awaits its first enable, is not linked,
+  // and an issue tracker allowlist or connection exists, so the link control is offered.
+  // The link service decides and refuses; the web shows its answer.
+  issue_tracker_linkable?: boolean;
   // Caller-scoped GitHub Projects v2 sync-health summary (PRD #576 M2), null/absent
   // when the repo is not linked. Drives the Sync badge tone: linked && healthy → green
   // (ok), linked && !healthy (last_error set) → danger, absent → neutral. Derived from
@@ -1040,6 +1317,23 @@ export interface AdminBlockedRepos {
   requests: GuardrailOverrideRequest[];
 }
 
+// RepoActivity is one row of GET /api/admin/repo-activity (issue #4334): a repo's id, forge
+// path, whether it is enabled and when its newest run of any kind was created (null when it
+// has never run). `path_with_namespace` is user-controlled: sanitize before rendering.
+export interface RepoActivity {
+  id: string;
+  path_with_namespace: string;
+  enabled: boolean;
+  last_run_at: string | null;
+}
+
+// AdminRepoActivity is the GET /api/admin/repo-activity envelope: every enabled repo plus
+// every disabled repo that has a listed non-terminal run. The handler always sends an array
+// (never null), so an empty list is "no repos", not "unknown".
+export interface AdminRepoActivity {
+  repos: RepoActivity[];
+}
+
 // EgressProfileWarning is a note about a stored host entry of an egress profile (PRD
 // #1906 Decision 4), mirroring apitypes.EgressProfileWarningDTO. Codes:
 // "multi_publisher_override" (a multi-publisher host admitted by an explicit override),
@@ -1105,6 +1399,49 @@ export interface ToolAllowlistEntry {
   updated_by: string | null;
   created_at: string;
   updated_at: string;
+}
+
+// Per-repo run environment variables (PRD #4416 M1). A secret's value is never
+// returned: `value` is null for it. A plain value is null only while the vault is
+// locked (`value_withheld`).
+export type RunEnvState = "enabled" | "disabled" | "pending_deletion";
+
+export interface RunEnvVar {
+  var_id: string;
+  name: string;
+  secret: boolean;
+  description: string;
+  value: string | null;
+  value_withheld: boolean;
+  state: RunEnvState;
+  rev: number;
+  disabled_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RunEnvCounts {
+  total: number;
+  disabled: number;
+  pending_deletion: number;
+  limit: number;
+}
+
+export interface RunEnvList {
+  variables: RunEnvVar[];
+  counts: RunEnvCounts;
+  vault_locked: boolean;
+}
+
+/** Write body: every field optional; an omitted value keeps the stored one. */
+export interface RunEnvWriteInput {
+  value?: string;
+  secret?: boolean;
+  description?: string;
+}
+
+export interface RunEnvDeleteResult {
+  state: "deleted" | "pending_deletion";
 }
 
 export interface ToolAllowlistWriteInput {
@@ -1185,11 +1522,16 @@ export interface LatestRun {
   // (api/internal/handler/board.go latestRunDTO.HoldReason). effectiveRunStatus overlays
   // 'credential_disabled' so the card reads "waiting: credential disabled", not "paused",
   // 'credentials_reset' (PRD #3989) likewise reads "waiting: credentials were reset", and
+  // 'provider_destination_not_allowed' / 'provider_binding_stale' (PRD #4320) read "provider URL not allowed: waiting" /
+  // "provider binding changed: start a new run", and
   // the issue #3181 token-switch holds ('credential_switch_settling' / 'credential_switch_unsettled')
   // so they read "settling: token switch" / "held: token switch".
   // 'base_attestation_missing' (issue #3194) reads "base unverified: owner hold" likewise.
   // 'iteration_budget_exhausted' is a nonterminal owner hold: "Iteration limit reached".
   // Resume grants a fresh finite allowance; Extend adds wall time without resuming; Cancel ends it.
+  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold". The set of
+  // 'phase_switch_unavailable' (issue #3252) reads "planning switch unavailable: owner hold". The set of
+  // these non-completion holds is NON_COMPLETION_HOLDS in lib/runBadge.ts.
   // Optional for api/web rollout skew: an absent key reads as no hold.
   hold_reason?: string | null;
   owner_name: string;
@@ -1205,6 +1547,10 @@ export interface Card {
   title: string;
   state: string;
   labels: string[];
+  // The issue tracker's readable id (e.g. "ABC-12", PRD 4173 M4), set only for a repo linked
+  // to an issue tracker. Shown in place of `#iid`. It does not decide eligibility: the
+  // board payload's `eligibility_label` does.
+  issue_key?: string;
   // Forge user ids assigned to the issue (PRD #767 M5). The board widens "is this card
   // uzi's to run" to "carries the `uzi` label OR the board's bot is one of these ids",
   // so this rides the card alongside labels. A current server always sends [] not null,
@@ -1261,6 +1607,22 @@ export interface Board {
   // Optional: an OLD api replica during a rollout skew may omit it entirely, which the
   // consumer treats as "no bot" (0), the same as unresolved.
   bot_forge_user_id?: number;
+  // The repo's durable first-import status (issue #4399). null for a legacy or disabled
+  // repo. Optional: an OLD api replica during a rollout skew omits it, which the board
+  // treats the same as null (no banner).
+  initial_import?: InitialImport | null;
+  // The stored eligibility tag name of a repo linked to an issue tracker (PRD #4173 M6):
+  // an issue is uzi's when its labels include it. Absent on an unlinked repo, where the
+  // configured uzi label decides.
+  eligibility_label?: string;
+}
+
+// InitialImport is a just-enabled repo's first issue import, as the board reports it.
+// error_class is present only when state is "failed".
+export interface InitialImport {
+  state: "waiting" | "running" | "succeeded" | "failed";
+  updated_at: string;
+  error_class?: string;
 }
 
 // BoardPrefs is the current user's per-repo board view preferences (PRD #196 M3),
@@ -1310,11 +1672,119 @@ export interface IssueDetail {
   // skew may omit it entirely, which the consumer treats as "no bot" (0), the same as
   // unresolved.
   bot_forge_user_id?: number;
+  // The issue's key ("ABC-12") and the stored eligibility tag name, on a repo linked to
+  // an issue tracker only (PRD #4173 M6); absent on an unlinked repo.
+  issue_key?: string;
+  eligibility_label?: string;
 }
 
 export interface ForgeConfig {
   allowed_base_urls: string[];
   forge_types: string[];
+}
+
+// GET /api/issue-trackers/config (PRD #4173 M6): the operator's issue tracker base URL
+// allowlist (always an array; empty means an operator must set it) and the supported kinds.
+export interface IssueTrackerConfig {
+  allowed_base_urls: string[];
+  kinds: string[];
+}
+
+// An issue tracker connection (PRD #4173 M6, GET/POST /api/issue-trackers/connections).
+// It carries no token field: the token is write-only, sent once in the create body.
+export interface IssueTrackerConnection {
+  id: string;
+  kind: string;
+  base_url: string;
+  account_id: string;
+  account_login: string;
+  // RFC 3339.
+  created_at: string;
+  last_verified_at: string;
+}
+
+// A project the connection's account can see (GET …/connections/{id}/projects).
+export interface IssueTrackerProject {
+  id: string;
+  short_name: string;
+  name: string;
+}
+
+export interface IssueTrackerAccount {
+  id: string;
+  login: string;
+}
+
+// A named group in a tag's sharing settings. users_count is 0 when the issue tracker
+// did not report it, which never counts as members (PRD #4173 D14).
+export interface IssueTrackerGroup {
+  id: string;
+  name: string;
+  all_users: boolean;
+  users_count: number;
+}
+
+export interface IssueTrackerSharing {
+  groups: IssueTrackerGroup[];
+  users: IssueTrackerAccount[];
+}
+
+// A tag with its see (`read`) and apply (`use`) sharing settings and the two link
+// verdicts judged for the connection's account (GET …/connections/{id}/tags).
+export interface IssueTrackerTag {
+  id: string;
+  name: string;
+  owner: IssueTrackerAccount;
+  read: IssueTrackerSharing;
+  use: IssueTrackerSharing;
+  account_can_apply: boolean;
+  others_can_apply: boolean;
+}
+
+// PUT /api/repos/{id}/issue-tracker-link body (PRD #4173 M6). There is no unlink or
+// relink: a refusal is a 409 (400 for a project the connection cannot see) whose text
+// the web shows verbatim.
+export interface IssueTrackerLinkRequest {
+  connection_id: string;
+  project_id: string;
+  tag_id: string;
+}
+
+// The PUT's answer: the stored link, with the repo it belongs to.
+export interface IssueTrackerLinkResult extends RepoIssueTrackerLink {
+  repo_id: string;
+}
+
+// One board column of a linked repo mapped to the State it stands for. A column absent
+// from a mapping is unmapped: a move into it is refused until it is mapped.
+export interface IssueTrackerColumnState {
+  label_name: string;
+  state: string;
+}
+
+// A linked repo's State mapping (GET/PUT /api/repos/{id}/issue-tracker-link/states). The
+// PUT replaces the whole mapping; no two roles may share a State.
+export interface IssueTrackerStateMapping {
+  open_state: string;
+  closed_state: string;
+  columns: IssueTrackerColumnState[];
+}
+
+// A State of the linked project. closable: it may be the closed State (resolved and
+// means done, never "Won't fix"); openable: it may be the open State or a column's.
+export interface IssueTrackerState {
+  name: string;
+  resolved: boolean;
+  archived: boolean;
+  closable: boolean;
+  openable: boolean;
+}
+
+// GET …/issue-tracker-link/states: the saved mapping (null until one is saved) and the
+// project's States.
+export interface IssueTrackerStatesView {
+  mapping: IssueTrackerStateMapping | null;
+  states: IssueTrackerState[];
 }
 
 // AppSettings is the instance-level settings surface (PRD #19). Admin-only. The
@@ -1378,8 +1848,31 @@ export interface AppSettings {
   // users can still individually opt in on the Workers page. Web-only surfacing — the
   // key already round-trips through GET/PUT /admin/settings.
   ephemeral_workers_enabled: string;
+  // Worker hibernation instance switch (PRD #4205): "true"/"false", default "false".
+  // Turning it off wakes every hibernated worker (at most 10 per pass); waking
+  // never depends on it. Optional so older responses and fixtures still type-check.
+  worker_hibernation_enabled?: string;
+  // Automatic hibernation of idle workers (PRD #4207): "true"/"false", default "false",
+  // effective only while worker_hibernation_enabled is "true". idle_after is a Go
+  // duration (default "336h", valid 1h..2160h). Optional for older responses.
+  worker_hibernation_auto?: string;
+  worker_hibernation_idle_after?: string;
+  // Warm reserve (PRD #4395): "true"/"false", default "false", effective only while
+  // enabled and auto are both "true". surplus_idle_after is a Go duration (default
+  // "2h", valid 15m..336h); the server uses min(surplus_idle_after, idle_after).
+  worker_hibernation_surplus?: string;
+  worker_hibernation_surplus_idle_after?: string;
   // Per-user persistent hosted-worker quota: integer 0..20, default 2. Zero disables provisioning.
   hosted_worker_quota: string;
+  // Ephemeral worker admin settings (PRD #4212). Optional for older responses.
+  // ephemeral_max_per_user: integer 0..20, default "2"; ephemeral_default_size and
+  // hosted_default_size: a worker size name, defaults "m" and "l" (writes accept any size
+  // that exists, builtin or admin-added; "<key>: unknown worker size" otherwise, PRD #4213);
+  // ephemeral_lease: Go duration 0..2h, default "2h".
+  ephemeral_max_per_user?: string;
+  ephemeral_default_size?: string;
+  hosted_default_size?: string;
+  ephemeral_lease?: string;
   // Per-owner custody admission limit: whole number 1..1000, default "8". Lowering it blocks future claims only.
   custody_hold_limit: string;
   // Upstream release-check toggles (PRD #836). Both the text "true"/"false" (default
@@ -1606,6 +2099,9 @@ export interface AgentSourceStagedRole {
   // Review pins are always present; empty means Default for that harness.
   claude_model: string;
   codex_model: string;
+  // The source role's Claude-family effort pin (#3258); empty means Default. Absent on
+  // an older server.
+  effort?: string;
   tools?: string[];
   prompt_body?: string;
   // True when the displayed `prompt_body` differs from the raw applied body because
@@ -1676,17 +2172,22 @@ export interface AppearanceState {
   light_theme: string;
   dark_theme: string;
   typeface: string;
+  /** Resolved sidebar-icon animation flag. Optional for older servers: only a
+   *  strict `true` reads as on. */
+  sidebar_motion?: boolean;
   overrides: {
     mode: string | null;
     light_theme: string | null;
     dark_theme: string | null;
     typeface: string | null;
+    sidebar_motion?: boolean | null;
   };
   defaults: {
     mode: string;
     light_theme: string;
     dark_theme: string;
     typeface: string;
+    sidebar_motion?: boolean;
   };
 }
 
@@ -1835,6 +2336,12 @@ export interface BuildInfo {
     published_at?: string;
     notes_url?: string;
     security?: boolean;
+  };
+  // Uzi tag each public Homebrew tap formula installs; an absent key means
+  // unknown. Not consumed by the web (the CLI reads it).
+  homebrew_formulas?: {
+    uzi_cli?: string;
+    uzi_cli_rc?: string;
   };
   update_available?: boolean;
   far_behind?: boolean;
@@ -2406,6 +2913,7 @@ export type ScheduleSkipReason =
   | "already_running"
   | "description_too_large"
   | "fetch_failed"
+  | "consumer_gate_busy"
   | "vault_locked"
   | "self_improve_mr_cap_reached"
   | "open_mr_exists"
@@ -2416,6 +2924,12 @@ export type ScheduleSkipReason =
   | "no_usable_credential"
   | "credential_disabled"
   | "codex_pool_unavailable"
+  | "provider_source_unusable"
+  | "provider_lane_unsupported"
+  | "provider_model_unmapped"
+  | "provider_binding_stale"
+  | "provider_destination_not_allowed"
+  | "credential_override_provider_source"
   | "ci_green"
   | "ci_already_handled"
   | "ci_halted_no_progress"
@@ -2524,6 +3038,9 @@ export interface Schedule {
   target: ScheduleTarget;
   // Set only for target "issue"; null otherwise.
   issue_iid: number | null;
+  /** The issue tracker key ("ABC-12") of issue_iid on a repo linked to an issue tracker
+   *  (PRD #4173 M6); absent on an unlinked repo and for a schedule with no issue. */
+  issue_key?: string;
   // Sweep label selector; null (empty) ⇒ the PRD label at fire time (Decision 9).
   labels: string[] | null;
   // Stored prompt for target "prompt"; "" otherwise (Decision 10).
@@ -2799,6 +3316,23 @@ export interface WorkerRunDisk {
   sampled_at: string;
 }
 
+/**
+ * Controller's retained uzi.dev/image-roll evidence for one hosted worker (issue #4385).
+ * state "unknown" means no fresh report (older controller, expired, or not reported, e.g. while
+ * hibernating); "unavailable" means the controller's cluster snapshot failed; "absent" is a
+ * positively observed "no marker". observed_at is the API's receipt time ("last observed").
+ */
+export interface WorkerRollMarker {
+  state: "present" | "unreadable" | "absent" | "unavailable" | "unknown" | (string & {});
+  canary: boolean | null;
+  completed: boolean | null;
+  target_version: string | null;
+  coverage_group: string | null;
+  reservation: boolean | null;
+  blocked: string | null;
+  observed_at: string | null;
+}
+
 // Fresh, read-only controller diagnostics. The Go DTO carries opaque JSON;
 // members are optional for skew and its recorded empty-object contract fixture.
 export interface WorkerRollPacing {
@@ -2823,6 +3357,12 @@ export interface ForgeOriginCooldown {
   surfaces?: string[];
 }
 
+export interface WorkerHibernationCleanup {
+  state: "none" | "cleaning" | "unknown" | "settled";
+  outcome: "pruned" | "skipped" | "failed" | null;
+  reason: string | null;
+}
+
 export interface Worker {
   forge_origin_cooldowns?: ForgeOriginCooldown[];
   // Optional for compatibility with APIs predating manual owner cordons.
@@ -2831,18 +3371,42 @@ export interface Worker {
   manual_cordoned_by_label?: string | null;
   manual_cordon_reason?: string | null;
   effective_cordoned?: boolean;
+  // Worker hibernation (PRD #4205), always sent. Check hibernation_state before
+  // upgrade_status or cordon state: a non-"none" worker reports upgrade_status "unknown" and
+  // is never outdated/rolling.
+  hibernation_state: "none" | "preparing" | "hibernated" | "waking";
+  hibernation_reason: string | null;
+  hibernated_at: string | null;
+  wake_requested_at: string | null;
+  wake_error: string | null;
+  // The automatic hibernation pass's recorded blocker (issue #4385): the workersvc reason code,
+  // when this reason started holding (restarts only when the reason changes) and when it was
+  // last observed. Null when unset; optional for older APIs.
+  hibernation_blocked_reason?: string | null;
+  hibernation_blocked_since?: string | null;
+  hibernation_blocked_at?: string | null;
+  // Hibernation cache cleanup (PRD #4206). The key is always sent by a current api, null when
+  // no attempt was made; optional here for older APIs and bare fixtures.
+  hibernation_cleanup?: WorkerHibernationCleanup | null;
   // Omitted when absent, invalid or older than the API's independent receipt TTL.
   roll_pacing?: WorkerRollPacing;
+  // Controller's retained roll-marker evidence (issue #4385), hosted workers only; absent for
+  // external workers and older APIs. Display-only.
+  roll_marker?: WorkerRollMarker;
   id: string;
   name: string;
   status: string; // "offline" | "online"
   // Hosted workers (PRD #58). kind is never null — the column is NOT NULL DEFAULT
   // 'external' — so every worker carries one and a pre-#58 row reports "external".
-  // hosted_size is the preset name ("s"|"m"|"l"|"l-highmem", lowercase on the wire) and is null
-  // for an external worker. hosted_generation is deliberately not here: it is
-  // controller-internal and the DTO does not carry it.
+  // hosted_size is the size name (lowercase on the wire; the builtins are s, m, l and
+  // l-highmem, and admins edit what each buys, PRD #4213) and is null for an external worker.
+  // hosted_generation is deliberately not here: it is controller-internal and the DTO does
+  // not carry it.
   kind: "external" | "hosted";
   hosted_size: string | null;
+  // hosted_size's resolved integers (PRD #4213), so an admin-edited size shows its real
+  // quantities. Omitted for an external worker and when no size row of that name exists.
+  hosted_size_spec?: WorkerSizeSpec;
   // Whether this hosted worker carries the rootless-DinD sidecar (PRD #83 M3).
   // Absent/undefined or null for an external worker (docker is not applicable),
   // false for a hosted worker without the sidecar, true for a docker-capable one.
@@ -3075,6 +3639,13 @@ export interface Worker {
 /** The closed set of worker bind modes (PRD #111 M3), mirroring the server's CHECK. */
 export type BindMode = "default" | "pinned" | "auto";
 
+/** 200 body of POST /admin/workers/{id}/hibernate and /wake (PRD #4205). */
+export interface HibernationResult {
+  worker_id: string;
+  state: "none" | "preparing" | "hibernated" | "waking";
+  op_id?: string;
+}
+
 export interface AdminWorker extends Worker {
   owner_email: string;
   disk_pressure_volumes: string[];
@@ -3096,6 +3667,130 @@ export interface HostedConfig {
   // Whether the instance admin gate permits ephemeral auto-provisioning (PRD #649),
   // independent of `quota`, which governs manual self-service.
   ephemeral_enabled: boolean;
+  // Admin-chosen size the provision form preselects (PRD #4212). Optional: an older API
+  // omits it, and an unknown name is ignored by the form.
+  default_size?: string;
+  // Every size a worker can be provisioned at, in display order, with its resolved
+  // integers (PRD #4213). Optional: an older API omits it, and the form then falls back to
+  // the builtin sizes.
+  sizes?: HostedConfigSize[];
+}
+
+/**
+ * A hosted worker size's six resolved integers (PRD #4213): CPU in millicores, memory in
+ * MiB, disks in GiB. Every size display reads these; no client parses a quantity string.
+ */
+export interface WorkerSizeSpec {
+  cpu_request_millicores: number;
+  cpu_limit_millicores: number;
+  memory_request_mib: number;
+  memory_limit_mib: number;
+  data_gib: number;
+  dind_data_gib: number;
+}
+
+/** One entry of HostedConfig.sizes: a size name plus its integers. */
+export interface HostedConfigSize extends WorkerSizeSpec {
+  name: string;
+}
+
+/** One row of GET /admin/worker-sizes. shipped is the builtin default, null for an admin-added size. */
+export interface AdminWorkerSize extends WorkerSizeSpec {
+  name: string;
+  display_order: number;
+  builtin: boolean;
+  customized: boolean;
+  shipped: WorkerSizeSpec | null;
+  updated_at: string;
+}
+
+/** A binding ceiling: the smallest applicable integer and the chart value that moves it. */
+export interface WorkerSizeCeiling {
+  value: number;
+  chart_path: string;
+}
+
+/** The ceilings sizes are validated against. A null entry means no chart ceiling applies. */
+export interface WorkerSizeCeilings {
+  cpu_limit_millicores: WorkerSizeCeiling | null;
+  memory_limit_mib: WorkerSizeCeiling | null;
+  data_gib: WorkerSizeCeiling | null;
+  dind_data_gib: WorkerSizeCeiling | null;
+  // workers.docker.dindDataSize overrides the per-size DinD claim, so dind_data_gib has no ceiling.
+  dind_overridden: boolean;
+  // Tiers the ceilings were minimized over; null when the api does not know.
+  enabled_tiers: string[] | null;
+}
+
+/** A non-blocking note on a size write. */
+export interface WorkerSizeWarning {
+  kind: string; // "disk_lowered"
+  field: string;
+  message: string;
+}
+
+/**
+ * A quota advisory for one size and tier. quota_unavailable means the api cannot compare,
+ * never that the size fits. tier is "" when the enabled tiers are unknown.
+ */
+export interface WorkerSizeAdvisory {
+  size: string;
+  tier: string;
+  kind: "quota_unavailable" | "quota_zero" | "quota_exceeded";
+  field: string;
+  message: string;
+}
+
+/**
+ * A worker the cluster would not run at its size (PRD #4213): the controller refused the
+ * size (size_refused, e.g. above a controller ceiling) or the cluster rejected one of its
+ * volume claims (pvc_rejected). reason is the controller's own text.
+ */
+export interface WorkerSizeRefusal {
+  size: string;
+  worker_id: string;
+  worker_name: string;
+  kind: "size_refused" | "pvc_rejected";
+  reason: string;
+  reported_at: string;
+}
+
+/** GET /admin/worker-sizes. */
+export interface AdminWorkerSizes {
+  sizes: AdminWorkerSize[];
+  ceilings: WorkerSizeCeilings;
+  editable: boolean;
+  read_only_reason: string | null;
+  read_only_code: string | null;
+  advisories: WorkerSizeAdvisory[];
+  max_sizes: number;
+  /**
+   * At most three details per size and sixteen sizes. Always an array on a current api;
+   * absent from an older one, which reads as none.
+   */
+  refusals?: WorkerSizeRefusal[];
+  /**
+   * Per size present in refusals, the true count of fresh refusals before the three-per-size
+   * cap. Always an object on a current api; absent from an older one.
+   */
+  refusal_totals?: Record<string, number>;
+}
+
+/** PUT /admin/worker-sizes/{name} and POST /admin/worker-sizes/{name}/reset. */
+export interface AdminWorkerSizeWrite {
+  size: AdminWorkerSize;
+  warnings: WorkerSizeWarning[];
+  advisories: WorkerSizeAdvisory[];
+}
+
+/**
+ * The 409 body of DELETE /admin/worker-sizes/{name}: a builtin size (reset it instead), or a
+ * size still in use by hosted workers and/or named by a stored default-size setting key.
+ */
+export interface WorkerSizeDeleteRefusal {
+  error: string;
+  reason: "builtin" | "in_use";
+  used_by?: { workers: number; settings: string[] };
 }
 
 export type RunStatus =
@@ -3191,7 +3886,7 @@ export type StopKind =
 export type JudgeVerdict = "ideal" | "ok" | "issues";
 
 export type RunHealth =
-  "ok" | "stalled" | "looping" | "slow" | "waiting_worker" | "approval_idle" | "waiting_account_cooldown";
+  "ok" | "stalled" | "looping" | "slow" | "waiting_worker" | "approval_idle" | "waiting_account_cooldown" | "publication_withheld";
 
 // FixVerdict is a ci_fix run's outcome (PRD #6): verified/fix_failed are stamped
 // server-side from the post-fix pipeline; not_code is the agent's "not a code
@@ -3509,7 +4204,64 @@ export interface HarnessDecision {
   other_weekly_reset_at: string | null;
 }
 
+/** PRD #4416 M2: one variable delivered to a run's current claim; never a value. */
+export interface RunInjectedEnvVar {
+  name: string;
+  scope: string;
+  secret: boolean;
+}
+
+/** PRD #4123: one allowlisted action in a weekly-limit block (Go WeeklyLimitFixDTO). `command`
+ *  is rendered once by the server, the same string on every surface; it is absent with
+ *  command_unavailable "label" when the target label is not command-safe, and absent for a
+ *  Settings-only fix (edit_reserve). target_label is OWNER text: render as plain text. */
+export interface WeeklyLimitFix {
+  kind: "set_token" | "auto_select" | "pool_on" | "resume_reserve" | "edit_reserve";
+  target_id?: string;
+  target_label?: string;
+  command?: string;
+  command_unavailable?: "label";
+}
+
+/** PRD #4123: the owner-only weekly-limit block on run detail (Go WeeklyLimitDTO), computed
+ *  on read by the server; the web renders it and derives nothing. Labels are owner text. */
+export interface WeeklyLimit {
+  credential_label: string;
+  /** Owner-scoped grouping identity ("anthropic:<secret id>" / "codex:<account id>"), never shown. */
+  credential_key: string;
+  harness: string;
+  /** Weekly utilisation in percent; null when no fresh reading exists. */
+  pct: number | null;
+  /** The reserve when set, else 100. */
+  effective_limit: number;
+  resets_at: string | null;
+  /** warning when the run itself has a fix, else notice. */
+  tier: "warning" | "notice";
+  /** A workersvc NextClaimReason: pinned | not_auto | can_switch | selection_unchanged |
+   *  headroom_outside_pool | pool_exhausted | no_alternative | account_bound | switch_pending |
+   *  unknown. Typed as string so a future value degrades to the unknown wording. */
+  reason: string;
+  alternative_label?: string;
+  /** Advice for runs created afterwards. */
+  future_runs: WeeklyLimitFix[];
+  /** Advice for this run. */
+  fix: WeeklyLimitFix[];
+  wait: "waits" | "fails" | "reserve_pause" | "unknown";
+}
+
+/** PRD #4123: the compact projection on a run summary row (Go WeeklyLimitSummaryDTO). */
+export interface WeeklyLimitSummary {
+  tier: "warning" | "notice";
+  credential_key: string;
+  credential_label: string;
+}
+
 export interface Run {
+  /** PRD #4416 M2: the variables the current claim delivered (names only, owner-only). */
+  injected_env?: RunInjectedEnvVar[];
+  /** PRD #4123: owner-only weekly-limit block; absent unless the run's credential is parked on its weekly
+   *  limit (and, from M2, near it). */
+  weekly_limit?: WeeklyLimit;
   policy_hold?: {
     preserve_required: boolean;
     pending_fresh: boolean;
@@ -3551,6 +4303,12 @@ export interface Run {
       truncated: boolean;
     }[];
   };
+  /** PRD #4320: the custom model provider this run was bound to; null for a vendor (Anthropic)
+   *  run. Owner-scoped DTOs only; optional so a build talking to an older server reads absent as null. */
+  provider_id?: string | null;
+  /** The provider's name for display. null for a vendor run OR when the provider has since been
+   *  deleted (provider_id is then still set). UNTRUSTED user text: render as escaped plain text. */
+  provider_name?: string | null;
   /** Repo display path on detail reads; absent on older servers, empty when unavailable. */
   repo_path?: string;
   /** Frozen repo inference policy; explicit requirements take precedence. */
@@ -3571,6 +4329,10 @@ export interface Run {
   kind: RunKind;
   /** The worked issue for an issue run; null for a ci_fix or chat run (no issue). */
   issue_iid: number | null;
+  /** The issue tracker key ("ABC-12") of issue_iid on a repo linked to an issue tracker
+   *  (PRD #4173 M6); absent on an unlinked repo and for a run with no issue. Optional for
+   *  older API responses. */
+  issue_key?: string;
   /** Optional for older API responses; task continuation metadata, separate from issue_iid. */
   continued_issue_iid?: number | null;
   issue_title: string;
@@ -3644,6 +4406,9 @@ export interface Run {
   plan_cross_check_gated?: boolean;
   /** Persisted forced-gate reason; optional for older server and mock responses. */
   plan_cross_check_gate_reason?: string | null;
+  /** Live plan/code cross-check presence, shared by the run list and single-run detail.
+   *  Older APIs omit it; null or absent means no visible live check. */
+  cross_check_active?: "plan" | "code" | null;
   /** Planning-diff refusal sub-code; set only while the gate reason is planning_diff_refused. */
   plan_cross_check_diff_refusal?: string | null;
   /** Owner detail only. Historical findings describe an earlier plan. */
@@ -3658,10 +4423,19 @@ export interface Run {
   trigger_source?: RunTriggerSource;
   worker_id: string | null;
   branch: string | null;
-  /** PRD #300: the per-schedule model a schedule froze onto this run at fire time;
-   *  null = the run inherited the owner's worker model (Run defaults). Applies to all
-   *  schedule targets (unlike guidance). */
+  /** The model frozen onto this run at create time: chosen when the run was started
+   *  (model_source run_override, PRD #3250) or pinned by the schedule that created it
+   *  (schedule_pin, PRD #300); null = the run inherits the owner's worker model at claim. */
   model: string | null;
+  /** PRD #3250: the reasoning effort chosen when the run was started, frozen at create;
+   *  null = the claim-time setting applies. OPTIONAL here only to avoid forcing mock-object
+   *  updates (like trigger_source); the server always sends it. */
+  effort?: string | null;
+  /** Writer of `model`: run_override or schedule_pin; null for no model and for a legacy
+   *  row (display reads a model with no source as schedule_pin). */
+  model_source?: "run_override" | "schedule_pin" | null;
+  /** Writer of `effort`: run_override; null when there is no effort. */
+  effort_source?: "run_override" | null;
   /** PRD #305: the frozen "apply model also to agents" flag; true means this run's
    *  model was applied to every subagent (overriding pins), false is the default. */
   override_subagent_model: boolean;
@@ -3675,7 +4449,7 @@ export interface Run {
    *  issue is no longer cached. Rendered through isHttpsUrl into the #<iid> link. */
   issue_web_url: string | null;
   /** Confirmed issues created by a scheduled prompt; detail read only. */
-  created_issues?: { iid: number; title: string; web_url: string }[];
+  created_issues?: { iid: number; issue_key?: string; title: string; web_url: string }[];
   /** PRD #764 M2: whether the run's issue links a `prds/*.md` file, so the run view can
    *  show a neutral "PRD" presence badge. OPTIONAL for api/web rollout skew: a pre-#764
    *  api pod omits the key, and an absent value reads as no PRD (the badge stays hidden). */
@@ -3691,6 +4465,9 @@ export interface Run {
    *  per-run override. Kept `boolean | null` (never `any`) to preserve the
    *  omitted-vs-null-vs-value distinction, exactly like mr_state's nullability. */
   mr_rework_enabled?: boolean | null;
+  /** Issue #4617: this run's per-run CI-autofix override. null/absent = inherit the owner's
+   *  Settings default; an explicit true/false overrides it for this run's branch. */
+  ci_autofix_enabled?: boolean | null;
   /** PRD #1202 D11: the OWNER-ONLY view of the automatic rework loop guard, so the owner
    *  can see why the watcher stopped. `mr_rework_auto_cycles` is the automatic cycles spent
    *  (0 when none), `mr_rework_auto_cap` the live admin cap. Both are populated only on the
@@ -4027,7 +4804,7 @@ export interface Run {
   /** PRD #1392 M1: the TYPED cause of a `recovery_wait` park. Null is the LEGACY/untyped
    *  park — the empty-turn park (#1197) writes null, so render null as the generic
    *  "waiting to recover" wording, NOT as any particular cause. Known non-null values:
-   *  "forge_unreachable" (the forge stayed unreachable at clone), "codex_account_unavailable"
+   *  "forge_unreachable" (the forge could not be reached: at clone or fetch, during publication, or, for a started run, by the api's guardrail read at claim, issue #4689), "codex_account_unavailable"
    *  (PRD #1590: held on its Codex account) and "vault_locked" (issue #1766: a Codex
    *  credential refresh or release found the run owner's vault locked; the run resumes at its
    *  next retry, `recovery_retry_not_before`, once the vault is unlocked, and waits `queued`
@@ -4047,8 +4824,9 @@ export interface Run {
    *  the claim was released, local work and custody are kept, and only the owner can Resume or
    *  Cancel. Owner-held with no automatic retry, and not an integrity refusal.
    *  "anthropic_spend_limit" (issue #3767) means a Claude run's Anthropic API key hit its
-   *  organization or workspace spend limit. Owner-held, recovery_retry_not_before is null and
-   *  nothing resumes it automatically. The owner can Resume (the next claim re-selects the
+   *  organization or workspace spend limit, or (issue #4426) ran out of prepaid credit.
+   *  Owner-held, recovery_retry_not_before is null and nothing resumes it automatically.
+   *  The owner can Resume (the next claim re-selects the
    *  credential through the run's own selection, which may pick the capped token again),
    *  switch token (switchable kinds only) or Cancel. A queued run can keep this value stale
    *  after set-token, so also require status === "recovery_wait".
@@ -4057,12 +4835,15 @@ export interface Run {
    *  rate_limit_type. */
   recovery_wait_cause: string | null;
   /** Issue #4177: closed-set classification of a `retained_recovery_adoption_failed` hold,
-   *  set only for status `recovery_wait` with that cause. "secret_remediation_active": the
+   *  set only for status `recovery_wait` with that cause. "source_end_declined": an earlier
+   *  flight declined source-use end; Resume with unchanged worker registration is refused (409).
+   *  Only after a different registration can the owner request a guarded attempt; Cancel remains
+   *  available. This does not establish source usability. "secret_remediation_active": the
    *  retained source is held under an active secret-scan remediation, so Resume cannot succeed
    *  unchanged (the server refuses it with a 409). "remediation_proof_unknown": the remediation
    *  proof could not be verified; a retry may help. Null, absent or any other value selects the
    *  generic adoption-failure copy and never permits adoption. Never render the raw string. */
-  recovery_wait_detail?: "secret_remediation_active" | "remediation_proof_unknown" | null;
+  recovery_wait_detail?: "source_end_declined" | "secret_remediation_active" | "remediation_proof_unknown" | null;
   /** Issue #1324: which part of the run a `recovery_wait` park interrupted. "publication"
    *  is a forge outage met while publishing: the run keeps its publication intent and
    *  resumes publication only. Null for every other park. Render an unrecognised value
@@ -4239,6 +5020,16 @@ export interface Run {
    *  'iteration_budget_exhausted' is a nonterminal iteration hold: owner Resume or Cancel,
    *  never completed-scope Stop. Extend wall time first only when remaining wall is spent;
    *  Extend leaves it paused, and credential changes never retry it automatically.
+   *  Issue #3250: 'run_override_unavailable' is a nonterminal owner hold: the run's chosen model
+   *  or effort cannot run on its harness; owner Resume retries only if the choice has become available
+   *  on that harness, otherwise Cancel and start a new run with a different choice.
+   *  The non-completion holds (credential_disabled, credentials_reset, provider_unavailable,
+   *  codex_policy_hold, base_attestation_missing, repo_agent_source_unavailable, the two token-switch
+   *  holds, iteration_budget_exhausted, run_override_unavailable and phase_switch_unavailable
+   *  (issue #3252: the runtime did not switch planning to implementation model or effort; owner
+   *  Resume retries on a new claim, otherwise Cancel); NOT completion_blocked,
+   *  budget_exhausted or weekly_reserve) form one set, NON_COMPLETION_HOLDS in lib/runBadge.ts, which owns their
+   *  tone, label and owner-resumability (fixtures/hold-reasons/presentation.json).
    *  Render an unrecognised value honestly.
    *  `hold_context` is the constant "unavailable(same_worker_only)" ONLY while held, else null:
    *  the UI/CLI state the hold's durability HONESTLY from it — the hold is same-worker-only and
@@ -4390,6 +5181,19 @@ export interface CredentialOverride {
   label: string | null;
 }
 
+/** RunStartBody is the optional start-option part of POST /repos/{id}/runs (PRD #3250 M2),
+ *  shaped by lib/startRun.ts's runStartBody, the one builder. Every key is OPTIONAL and sent
+ *  only when present: an empty object is today's one-click body ({issue_iid} alone).
+ *  credential_override mirrors the Go create handler's write shape ({mode, secret_id?}),
+ *  harness is an explicit pick, and model / effort are sent verbatim (the server does not
+ *  trim them). */
+export interface RunStartBody {
+  credential_override?: { mode: string; secret_id?: string };
+  harness?: Harness;
+  model?: string;
+  effort?: string;
+}
+
 /** CredentialEpoch is one claim's credential attribution (PRD #1247 M1, D7): the
  *  generation, the token it spent (secret_id + label + select_reason, all null-tolerant for
  *  a deleted token's history), and when it was applied. claim_generation is a plain JSON
@@ -4397,11 +5201,45 @@ export interface CredentialOverride {
  *  and reused, so switch detection keys on the id, not the label); null when the token was
  *  deleted. */
 export interface CredentialEpoch {
+  /** Nullable historical Codex snapshots are omitted rather than reconstructed. */
+  codex_auth_mode?: string;
+  codex_material_revision?: number;
+  codex_account_key?: string;
+  codex_account_id?: string;
+  codex_claim_epoch?: number;
   claim_generation: number;
   secret_id: string | null;
   label: string | null;
   select_reason: string | null;
   applied_at: string;
+  /** 0 (or absent on an older API) for a claim's base epoch; n >= 1 for the nth in-place
+   *  switch inside that claim generation (issue #4201). Order epochs by
+   *  (claim_generation, ordinal). */
+  ordinal?: number;
+  /** Seq of the run's credential_switch message for an in-place switch; omitted for a base epoch. */
+  message_seq?: number;
+  /** The epoch's own spend; omitted when the run recorded none. */
+  usage?: CredentialEpochUsage;
+}
+
+/** CredentialSwitchMessagePayload is the body of a `credential_switch` run message (PRD #1247
+ *  M9; api/internal/workersvc/secretchoice.go). label is user-authored (null when unlabelled);
+ *  ordinal is n >= 1 for the nth in-place switch in a claim (issue #4201) and absent on a
+ *  claim-time switch. */
+export interface CredentialSwitchMessagePayload {
+  label: string | null;
+  select_reason: string;
+  secret_id: string;
+  ordinal?: number;
+}
+
+/** CredentialEpochUsage is one credential epoch's spend (issue #4201). */
+export interface CredentialEpochUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cost_usd: number;
 }
 
 // RunActivity is the server-derived "now" line for a run (PRD #1064 D3): who is acting,
@@ -4556,6 +5394,16 @@ export interface UsageTail {
   models: UsageTailModel[];
 }
 
+/** Issue #4617: PUT /runs/{id}/ci-autofix response. The two optional-looking hints name
+ *  OTHER runs on the same branch so the UI can tell the owner where the setting is read. */
+export interface SetRunCiAutofixResponse {
+  run: Run;
+  /** The run whose override currently governs automatic CI fixes on this branch, or null. */
+  ci_autofix_governing_run_id: string | null;
+  /** CI-fix runs already in flight on this branch; they keep their own setting. */
+  ci_autofix_inflight_fix_run_ids: string[];
+}
+
 // RunListItem is a run row for the index + admin overview: the run plus display
 // context. owner_email is present only on the admin (all-users) list.
 // RunListItem is the LIST row — GET /api/runs. It extends Run, and that inheritance is a
@@ -4583,11 +5431,6 @@ export interface RunListItem extends Run {
    *  render as plain text. */
   pending_question?: string;
 
-  /** Which cross-check is live for this run: "plan" or "code". Non-null only while the
-   *  run's plan or code cross-check is live. Older APIs omit it, and an absent value
-   *  shows no tag. */
-  cross_check_active?: "plan" | "code" | null;
-
   repo_path: string;
   worker_name: string | null;
   owner_email?: string;
@@ -4599,11 +5442,35 @@ export interface RunListItem extends Run {
  *  or ordering reads only these keys; the run detail page fetches the full Run. */
 export type RunSummaryItem = Omit<
   RunListItem,
-  "plan_md" | "repo_agents" | "repo_agent_source_commit" | "issue_description" | "preserved_patch"
+  "plan_md" | "repo_agents" | "repo_agent_source_commit" | "issue_description" | "preserved_patch" | "injected_env"
   | "reset_state_digest" | "milestone_reconciliations" | "milestone_reconciliations_next_before_gate_revision"
   | "semantic_gate" | "completion_pending" | "semantic_drift"
   | "capability_provenance" | "lead_config" | "created_issues"
->;
+  // PRD #3250: the start-time choice is on the run page and the list, not the polling shape.
+  | "effort" | "model_source" | "effort_source"
+  // PRD #4123: the summary row carries only the compact projection.
+  | "weekly_limit"
+> & {
+  weekly_limit?: WeeklyLimitSummary;
+};
+
+/** The GET /api/runs/{id}/inputs response (Go RunInputsEnvelopeDTO, issue #4198): the steer
+ *  queue plus, only on an admin run debug read of another user's run, admin_debug_read=true. */
+export interface RunInputsEnvelope {
+  inputs: SteerInput[];
+  admin_debug_read?: boolean;
+}
+
+/** The GET /api/admin/runs?state=all response (Go AdminRunsDebugDTO, issue #4198 admin run
+ *  debug listing): summary rows of every status, newest first. runs is always an array on the
+ *  wire; truncated is true when more matching runs existed than the server's row cap. */
+export interface AdminRunsDebug {
+  runs: RunSummaryItem[];
+  truncated: boolean;
+  /** Echo of the applied ?status= filter. Absent when no filter was sent, and also from an
+   *  older server that ignored the filter, so a client that asked for one can detect that. */
+  status_filter?: string[];
+}
 
 // RunOutcomes is the failed-run rate aggregate for one scope+window (PRD #1293).
 // Counted over `runs` directly, NOT the usage rollup (D1): a run that fails before
@@ -4641,8 +5508,10 @@ export interface RunOutcomes {
 }
 
 // SelfUsage is the caller's own consumption (GET /api/usage, PRD #40): lifetime and
-// last-7-days totals plus the count of their usage-bearing runs. run_count === 0
-// means "nothing yet" — the card renders that state, not fabricated zeros.
+// last-7-days totals plus the count of their primary work runs with recorded usage
+// (issue #4209: helper runs add tokens and cost but not run_count). run_count === 0 alone no
+// longer means "nothing yet": a helper-only user has spend. The card renders the empty state
+// only when tokens, cost and run counts are all zero (hasRecordedUsage).
 export interface SelfUsage {
   lifetime: RunUsage;
   last_7_days: RunUsage;
@@ -4689,9 +5558,9 @@ export interface AdminUsageUser {
   /** Issue #3686: this user's lifetime and seven-day PR counts. Absent on older APIs. */
   pr_count?: number;
   last7_pr_count?: number;
-  /** Issue #3876: this user's lifetime and seven-day runs split by harness. The same runs as
-   *  run_count / last7_run_count, so each split sums to its window's count; a cross-check run
-   *  counts under the harness it ran on. Absent on older APIs. */
+  /** Issue #3876: this user's lifetime and seven-day runs split by harness. The same primary
+   *  work runs as run_count / last7_run_count, so each split sums to its window's count.
+   *  Absent on older APIs. */
   harness_runs?: HarnessRuns;
   last7_harness_runs?: HarnessRuns;
 }
@@ -4708,8 +5577,8 @@ export interface HarnessRuns {
 export interface AdminUsage {
   factory: SelfUsage;
   users: AdminUsageUser[];
-  /** ISO timestamp of the factory's earliest usage-bearing run (for the "since
-   *  <date>" line); null when the factory has no usage yet (PRD #40). */
+  /** ISO timestamp of the factory's earliest usage-bearing run's creation time (helper runs included;
+   *  for the "since <date>" line); null when the factory has no usage yet (PRD #40). */
   earliest_run: string | null;
 }
 
@@ -5096,7 +5965,11 @@ export interface PendingJudge {
 }
 
 // JudgeSkip is the recorded reason the AUTOMATIC judge of a run was skipped (issue #3257,
-// apitypes.JudgeSkipDTO): the judge's harness had no usable credential. A third sibling key on
+// apitypes.JudgeSkipDTO): the judge could not start. The reasons are no_usable_credential,
+// credential_disabled, codex_pool_unavailable, provider_lane_unsupported (no longer recorded:
+// older Claude and Codex rows are historical, since both judges now run on providers),
+// provider_source_unusable and
+// provider_model_unmapped. A third sibling key on
 // the review envelope, always present and null when nothing was skipped; the server sets it
 // only when `review` and `pending_judge` are both null (read precedence review > pending >
 // skip). `harness` and `reason` are fixed server codes, typed as strings on purpose: the panel
@@ -5385,6 +6258,9 @@ export interface IncidentalFinding {
   dismiss_reason?: string;
   set_via?: string;
   filed_issue_iid?: number;
+  // filed_issue_key is the issue tracker key ("ABC-12") of filed_issue_iid on a repo linked to
+  // an issue tracker (PRD #4173 M6); absent on an unlinked repo.
+  filed_issue_key?: string;
   // filed_issue_url is the stored forge URL a filed coordinate produced (stamped at settle
   // time). It is the DTO-carried source the backlog links "Filed #<iid>" through — present for a
   // backlog-loaded filed row too, not just one filed this session — and is undefined until
@@ -5422,6 +6298,8 @@ export interface IncidentalFindingIssueDraft {
 // (mirrors the handler's createdIssueDTO): only what the click produced.
 export interface IncidentalFindingFiledIssue {
   iid: number;
+  /** The issue tracker key of iid on a linked repo (PRD #4173 M6); absent otherwise. */
+  issue_key?: string;
   web_url: string;
   title: string;
 }
@@ -5652,6 +6530,8 @@ export interface ChatListResponse {
 // human's Create click produced. The card renders its link (https-guarded).
 export interface CreatedIssue {
   iid: number;
+  /** The issue tracker key of iid on a linked repo (PRD #4173 M6); absent otherwise. */
+  issue_key?: string;
   web_url: string;
   title: string;
 }
@@ -5897,6 +6777,8 @@ export interface RecoveryArchiveSummary {
   has_open_hold: boolean;
   counts: RecoveryArchiveStateCounts;
   archives: RecoveryArchive[];
+  /** True only on an admin run debug read of another user's run (issue #4198); omitted otherwise. */
+  admin_debug_read?: boolean;
 }
 
 // ── Owner-facing custody holds (PRD #1349 M1) ─────────────────────────────────
@@ -5962,7 +6844,7 @@ export interface RecoveryCustodyHold {
   admission_reason?: string;
 }
 
-// RecoveryCustodyAggregate is the owner-level custody summary the board alert and the
+// RecoveryCustodyAggregate is the owner-level custody summary the Overview Held work card and the
 // one-per-episode Slack DM read. Counts are numeric (0 is meaningful).
 // admission_counted_holds is optional for compatibility with older servers.
 export interface RecoveryCustodyAggregate {
@@ -5971,6 +6853,9 @@ export interface RecoveryCustodyAggregate {
   custody_hold_limit: number;
   decision_needed: number;
   blocked_runs: number;
+  // #4628: how many admission units are fresh-resume reservations rather than holds; the
+  // per-hold counted flags plus this sum to admission_counted_holds. Optional for older servers.
+  fresh_reserved_units?: number;
 }
 
 // HeldPublication is one held-work publication of a failed run (issue #2545), mirroring
@@ -5994,10 +6879,13 @@ export interface HeldPublication {
   refusal_reason?: string;
 }
 
-// HeldPublications is the owner GET /api/runs/{id}/held-publications response. publications
-// is always an array on the wire, never null.
+// HeldPublications is the owner GET /api/runs/{id}/held-publications response, also served to
+// an admin_ro token on another user's run as an audited admin debug read (admin_debug_read).
+// publications is always an array on the wire, never null.
 export interface HeldPublications {
   publications: HeldPublication[];
+  /** True only on an admin run debug read of another user's run (issue #4198); absent otherwise. */
+  admin_debug_read?: boolean;
 }
 
 // RecoveryCustodyHolds is the owner GET /api/recovery/holds response (M5 populates the
@@ -6005,6 +6893,8 @@ export interface HeldPublications {
 export interface RecoveryCustodyHolds {
   aggregate: RecoveryCustodyAggregate;
   holds: RecoveryCustodyHold[];
+  /** Whose holds these are; present only when the request named ?user= or ?run= (admin run debug). */
+  owner_id?: string;
 }
 
 /** Explicit owner consent; null binds legacy runs with no completion contract. */
@@ -6034,4 +6924,995 @@ export interface PolicyHoldResumeRequest {
 export interface PolicyHoldResumeResponse {
   run: Run;
   replay?: true;
+}
+
+// ── Fresh resume (issue #4628) ────────────────────────────────────────────────
+// The Go source is api/internal/apitypes/fresh_resume.go. GET /api/runs/{id}/fresh-resume answers
+// 200 for every status; only "available" carries a selection token.
+export type FreshResumeStatus =
+  | "available" | "disabled" | "no_destination" | "custody_limit" | "no_evidence" | "expired"
+  | "unbound" | "prereq_unproven" | "ambiguous" | "in_progress" | "ineligible";
+
+export interface FreshResumePreview {
+  status: FreshResumeStatus;
+  selection_token?: string;
+  /** The claim generation the evidence was saved under (Ge). */
+  evidence_generation?: number;
+  /** The run's latest claim generation. */
+  claim_generation?: number;
+  kind?: "capture" | "checkpoint_ref";
+  capture_id?: string;
+  checkpoint_ref?: string;
+  sha?: string;
+  /** Generations after the evidence's that saved nothing; never null on the wire. */
+  uncovered_generations: number[];
+  notes: string[];
+}
+
+export interface FreshResumeStartRequest {
+  selection_token: string;
+  /** Client-generated UUID, one per confirm action. */
+  request_id: string;
+}
+
+export interface FreshResumeStart {
+  id: string;
+  run_id: string;
+  request_id: string;
+  state: string;
+  replay: boolean;
+  evidence_generation: number;
+  kind: string;
+  capture_id?: string;
+  checkpoint_ref?: string;
+  sha: string;
+  admission_deadline: string;
+}
+
+// ── Scoped usage analytics (issue #4684) ─────────────────────────────────────
+// Mirrors api/internal/apitypes/analytics.go: GET /api/analytics/{options,spend} and
+// GET /api/admin/analytics/{options,spend}. Timestamps are UTC RFC 3339 strings. Dollar
+// amounts are numbers (a recorded-spend figure, not a bill). A rate or ratio that is null
+// always travels with a reason. Slices are never null on the real wire (the handler emits
+// []), even though the recorded zero fixtures carry null for them.
+
+export interface AnalyticsScopeDTO {
+  /** "owner" (the caller's own runs) or "admin". */
+  route: string;
+  /** "all" on an admin response spanning every user, else a user id. */
+  user: string;
+}
+
+export interface AnalyticsBucketDTO {
+  label: string;
+  start: string;
+  end: string;
+  partial: boolean;
+}
+
+export interface AnalyticsRollingDTO {
+  start: string;
+  end: string;
+  partial: boolean;
+}
+
+export interface AnalyticsEnvelopeDTO {
+  scope: AnalyticsScopeDTO;
+  generated_at: string;
+  /** 7d, 30d, 90d or all. */
+  window: string;
+  timezone: string;
+  from: string;
+  to: string;
+  /** Absent for window=all. */
+  previous_from?: string;
+  previous_to?: string;
+  /** Null when the scope has no matching run. */
+  history_start: string | null;
+  /** 1 for day buckets; 7 times the week count for window=all. */
+  bucket_width_days: number;
+  buckets: AnalyticsBucketDTO[];
+  rolling: AnalyticsRollingDTO[];
+}
+
+export interface AnalyticsRepoOptionDTO {
+  id: string;
+  path: string;
+}
+
+export interface AnalyticsRepoOptionsDTO {
+  items: AnalyticsRepoOptionDTO[];
+  truncated: boolean;
+}
+
+export interface AnalyticsUserOptionDTO {
+  id: string;
+  email: string;
+}
+
+export interface AnalyticsUserOptionsDTO {
+  items: AnalyticsUserOptionDTO[];
+  truncated: boolean;
+}
+
+export interface AnalyticsOptionsDTO {
+  scope: AnalyticsScopeDTO;
+  generated_at: string;
+  /** "all" for an admin response spanning every user, else the user id. */
+  selected_user: string;
+  repos: AnalyticsRepoOptionsDTO;
+  /** Null with users_reason "not_applicable" on the owner route. */
+  users: AnalyticsUserOptionsDTO | null;
+  users_reason: string | null;
+  windows: string[];
+  kinds: string[];
+  harnesses: string[];
+  splits: string[];
+  breakdowns: string[];
+}
+
+export interface AnalyticsDisclosureDTO {
+  metered: number;
+  subscription: number;
+  unreported: number;
+  missing: number;
+  incomplete: boolean;
+}
+
+export interface AnalyticsCoverageDTO {
+  metered: number;
+  applicable: number;
+  /** Null with a reason for an empty population. */
+  value: number | null;
+  reason: string | null;
+}
+
+export interface AnalyticsSpendBlockDTO {
+  cost_usd: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  runs: number;
+  disclosure: AnalyticsDisclosureDTO;
+  coverage: AnalyticsCoverageDTO;
+}
+
+export interface AnalyticsSpendCellDTO extends AnalyticsSpendBlockDTO {
+  index: number;
+}
+
+export interface AnalyticsSpendTotalsDTO {
+  current: AnalyticsSpendBlockDTO;
+  /** Absent for window=all. */
+  previous?: AnalyticsSpendBlockDTO;
+}
+
+export interface AnalyticsSplitGroupDTO {
+  rank: number;
+  is_other: boolean;
+  key: string | null;
+  label: string | null;
+  id: string | null;
+  totals: AnalyticsSpendBlockDTO;
+  buckets: AnalyticsSpendCellDTO[];
+}
+
+export interface AnalyticsSplitDTO {
+  dimension: string;
+  non_additive: boolean;
+  groups: AnalyticsSplitGroupDTO[];
+}
+
+export interface AnalyticsRatioDTO {
+  numerator_usd: number;
+  denominator: number;
+  value: number | null;
+  reason: string | null;
+  disclosure: AnalyticsDisclosureDTO;
+}
+
+export interface AnalyticsRatioCellDTO extends AnalyticsRatioDTO {
+  index: number;
+}
+
+export interface AnalyticsRatioPanelDTO {
+  current: AnalyticsRatioDTO;
+  /** Absent for window=all. */
+  previous?: AnalyticsRatioDTO;
+  buckets: AnalyticsRatioCellDTO[];
+  rolling: AnalyticsRatioCellDTO[];
+}
+
+export interface AnalyticsCacheReadDTO {
+  cache_read_tokens: number;
+  input_tokens: number;
+  cache_creation_tokens: number;
+  denominator: number;
+  value: number | null;
+  reason: string | null;
+  disclosure: AnalyticsDisclosureDTO;
+}
+
+export interface AnalyticsTopRunDTO {
+  run_id: string;
+  kind: string;
+  harness: string;
+  run_status: string;
+  usage_status: string;
+  primary_model: string;
+  created_at: string;
+  cost_usd: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  /** The repo id, "no_repo" or "inaccessible_repo". */
+  repo_key: string;
+  repo_id: string | null;
+  repo_path: string | null;
+  /**
+   * Null = withheld (inaccessible_repo: all three; no_repo: the numbers) or none recorded.
+   * The internal issue number; links go through the issue-key/URL contract.
+   */
+  issue_iid: number | null;
+  /** The run's stored title, untruncated ("" when stored empty). Render as plain text. */
+  issue_title: string | null;
+  /** The run's MR number; null for an unbound CI fix or when withheld. */
+  mr_iid: number | null;
+  user_id: string;
+  user_email: string;
+}
+
+export interface AnalyticsNullableNumberDTO {
+  value: number | null;
+  reason: string | null;
+}
+
+export interface AnalyticsOutcomesDTO {
+  completed: number;
+  cancelled: number;
+  plan_rejected: number;
+  base_diverged: number;
+  failed: number;
+}
+
+export interface AnalyticsBreakdownRowDTO extends AnalyticsSpendBlockDTO {
+  rank: number;
+  is_other: boolean;
+  key: string | null;
+  label: string | null;
+  id: string | null;
+  finished: number;
+  outcomes: AnalyticsOutcomesDTO;
+  failure_rate: AnalyticsNullableNumberDTO;
+  completion_ratio: AnalyticsNullableNumberDTO;
+  cost_share: AnalyticsNullableNumberDTO;
+  elapsed_p50_seconds: AnalyticsNullableNumberDTO;
+  elapsed_p90_seconds: AnalyticsNullableNumberDTO;
+  merged_prs: number;
+}
+
+export interface AnalyticsBreakdownDTO {
+  dimension: string;
+  rows: AnalyticsBreakdownRowDTO[];
+}
+
+export interface AnalyticsSpendDTO extends AnalyticsEnvelopeDTO {
+  /** "all" for an admin response spanning every user, else the user id. */
+  selected_user: string;
+  untracked_chat_runs: number;
+  totals: AnalyticsSpendTotalsDTO;
+  /** series[i] is the ungrouped spend of buckets[i]. */
+  series: AnalyticsSpendCellDTO[];
+  split: AnalyticsSplitDTO;
+  cost_per_completed_run: AnalyticsRatioPanelDTO;
+  cost_per_merged_pr: AnalyticsRatioPanelDTO;
+  cache_read: AnalyticsCacheReadDTO;
+  top_runs: AnalyticsTopRunDTO[];
+  breakdown: AnalyticsBreakdownDTO;
+}
+
+/** Snapshot metadata of a stored admin all-users all-time document (Spend #4771; Reliability, Capacity, Quality and Flow #4837). */
+export interface AnalyticsSnapshotMetaDTO {
+  /** When the build that produced the document took its snapshot (RFC 3339). */
+  generated_at: string;
+  /** True once the document is older than twice the configured build interval. */
+  stale: boolean;
+}
+
+/** The admin all-users all-time Spend response: the live Spend body plus a snapshot member. */
+export type AnalyticsSpendSnapshotDTO = AnalyticsSpendDTO & { snapshot: AnalyticsSnapshotMetaDTO };
+
+// ── Reliability analytics (issue #4685) ──────────────────────────────────────
+// Mirrors the Reliability types of api/internal/apitypes/analytics.go: GET
+// /api/analytics/reliability and GET /api/admin/analytics/reliability. It reuses the envelope,
+// outcome classes and nullable number above. A failure rate is failed / finished; a breakdown
+// row or rolling point over fewer than five finished runs is null with insufficient_runs and
+// keeps its raw counts.
+
+export interface AnalyticsReliabilityBlockDTO {
+  finished: number;
+  outcomes: AnalyticsOutcomesDTO;
+  failure_rate: AnalyticsNullableNumberDTO;
+  requeued_runs: number;
+}
+
+export interface AnalyticsReliabilityTotalsDTO {
+  current: AnalyticsReliabilityBlockDTO;
+  /** Absent for window=all. */
+  previous?: AnalyticsReliabilityBlockDTO;
+}
+
+export interface AnalyticsReliabilityCellDTO {
+  /** Zero-based position in the response's buckets array. */
+  index: number;
+  finished: number;
+  outcomes: AnalyticsOutcomesDTO;
+}
+
+export interface AnalyticsReliabilityCauseDTO {
+  rank: number;
+  is_other: boolean;
+  /** Null for the Other row. */
+  origin: string | null;
+  runs: number;
+  share: number;
+}
+
+export interface AnalyticsReliabilityCausesDTO {
+  failed: number;
+  items: AnalyticsReliabilityCauseDTO[];
+}
+
+export interface AnalyticsReliabilityPointDTO {
+  /** Zero-based position in the response's rolling array. */
+  index: number;
+  finished: number;
+  failed: number;
+  /** Null with a reason: insufficient_runs below five finished runs, or not_applicable. */
+  value: number | null;
+  reason: string | null;
+}
+
+export interface AnalyticsReliabilityHarnessSeriesDTO {
+  harness: string;
+  points: AnalyticsReliabilityPointDTO[];
+}
+
+export interface AnalyticsReliabilityRollingDTO {
+  overall: AnalyticsReliabilityPointDTO[];
+  harnesses: AnalyticsReliabilityHarnessSeriesDTO[];
+}
+
+export interface AnalyticsReliabilityRowDTO {
+  rank: number;
+  is_other: boolean;
+  key: string | null;
+  /** User email or repo path; null otherwise and for a repo the caller may not see. */
+  label: string | null;
+  id: string | null;
+  /** The row's finished runs. */
+  n: number;
+  outcomes: AnalyticsOutcomesDTO;
+  failure_rate: AnalyticsNullableNumberDTO;
+  requeued_runs: number;
+}
+
+export interface AnalyticsReliabilityBreakdownDTO {
+  dimension: string;
+  rows: AnalyticsReliabilityRowDTO[];
+}
+
+export interface AnalyticsReliabilityLatestFailureDTO {
+  failed_at: string;
+  origin: string;
+  run_id: string;
+  user_id: string;
+  completed_since_last_failure: number;
+}
+
+export interface AnalyticsReliabilityNeedsLandingDTO {
+  runs: number;
+  /** Always "work_may_already_have_landed". */
+  caveat: string;
+}
+
+export interface AnalyticsReliabilityDTO extends AnalyticsEnvelopeDTO {
+  /** "all" for an admin response spanning every user, else the user id. */
+  selected_user: string;
+  /** False, with reason "supporting_kinds_only", when the kind filter selects no delivery kind. */
+  applicable: boolean;
+  reason: string | null;
+  totals: AnalyticsReliabilityTotalsDTO;
+  /** series[i] is the outcome cell of buckets[i]. */
+  series: AnalyticsReliabilityCellDTO[];
+  causes: AnalyticsReliabilityCausesDTO;
+  rolling_failure_rate: AnalyticsReliabilityRollingDTO;
+  breakdown: AnalyticsReliabilityBreakdownDTO;
+  /** Null when the scope has no failure. */
+  latest_failure: AnalyticsReliabilityLatestFailureDTO | null;
+  needs_landing: AnalyticsReliabilityNeedsLandingDTO;
+}
+
+// ── Capacity analytics (issue #4731) ─────────────────────────────────────────
+// GET /api/analytics/capacity and GET /api/admin/analytics/capacity. Every slice is
+// non-null on the wire. A null value always travels with a reason from a closed set.
+
+export interface AnalyticsCapacityFiltersDTO {
+  /** The authorized repo filter, null when none was given. */
+  repo: string | null;
+  harness: "claude" | "codex" | null;
+  /** The run kinds the measures cover; chat is never listed. */
+  kinds: string[];
+}
+
+export interface AnalyticsCapacityPopulationDTO {
+  /** Sum of with_interval, without_start and invalid_interval. */
+  candidates: number;
+  with_interval: number;
+  without_start: number;
+  invalid_interval: number;
+  end_from_status_since: number;
+  ongoing: number;
+  cross_check_kind_included: number;
+}
+
+/** The closed set of occupancy limitation codes the server emits. */
+export type AnalyticsCapacityLimitationCode =
+  | "elapsed_envelope_includes_waits"
+  | "claim_and_resume_history_not_recovered"
+  | "lane_assignment_history_limited"
+  | "missing_start_excluded"
+  | "invalid_interval_excluded"
+  | "end_from_status_since"
+  | "ongoing_end_is_generated_at"
+  | "cross_check_kind_not_on_lane_included";
+
+export interface AnalyticsCapacityLimitationDTO {
+  code: AnalyticsCapacityLimitationCode;
+  /** Runs the limit applies to; null when it describes the method. */
+  runs: number | null;
+}
+
+export interface AnalyticsCapacityOccupancyCellDTO {
+  run_seconds: number;
+  duration_seconds: number;
+  /** Null with a reason when the duration is zero. */
+  average_concurrent_runs: number | null;
+  reason: "zero_duration_bucket" | "zero_duration_range" | null;
+}
+
+export interface AnalyticsCapacityOccupancyBucketDTO extends AnalyticsCapacityOccupancyCellDTO {
+  index: number;
+}
+
+export interface AnalyticsCapacityOccupancyDTO {
+  time_basis: "interval_overlap";
+  unit: "average_concurrent_runs";
+  population: AnalyticsCapacityPopulationDTO;
+  limitations: AnalyticsCapacityLimitationDTO[];
+  window: AnalyticsCapacityOccupancyCellDTO;
+  buckets: AnalyticsCapacityOccupancyBucketDTO[];
+}
+
+export interface AnalyticsCapacityUsageWaitCellDTO {
+  count: number;
+  n: number;
+  /** Null with no_applicable_runs when n is zero. */
+  share: number | null;
+  reason: "no_applicable_runs" | null;
+}
+
+export interface AnalyticsCapacityUsageWaitBucketDTO extends AnalyticsCapacityUsageWaitCellDTO {
+  index: number;
+}
+
+export interface AnalyticsCapacityUsageWaitDTO {
+  time_basis: "created_at";
+  cohort: "creation";
+  basis: "limit_wait_count";
+  current: AnalyticsCapacityUsageWaitCellDTO;
+  buckets: AnalyticsCapacityUsageWaitBucketDTO[];
+}
+
+export interface AnalyticsCapacityNotTrackedDTO {
+  measure: "historical_provider_headroom" | "slot_count" | "utilization" | "parked_duration";
+  /** Always null. */
+  value: number | null;
+  reason: "not_tracked";
+}
+
+export interface AnalyticsCapacityEffectiveScopeDTO {
+  user: string;
+  provider: "anthropic" | "codex";
+  /** The request selectors the gauge could not honor, in the order repo then kind. */
+  unattributed_selectors: ("repo" | "kind")[];
+  /** "shared_quota_not_attributable" when the list is not empty. */
+  reason: "shared_quota_not_attributable" | null;
+}
+
+export interface AnalyticsCapacityGaugeBaseDTO {
+  provider: "anthropic" | "codex";
+  status: "available" | "unavailable" | "not_selected";
+  /** Null when available. */
+  reason: "gauge_unavailable" | "vault_status_unavailable" | "not_selected" | null;
+  time_basis: "current_observation";
+  effective_scope: AnalyticsCapacityEffectiveScopeDTO;
+  truncated: boolean;
+  /** Null unless available; identities are cut at 200. */
+  set_state: "empty" | "complete" | "truncated" | null;
+}
+
+export interface AnalyticsCapacityAnthropicIdentityDTO {
+  secret_id: string;
+  label: string;
+  is_default: boolean;
+  /** user_id and email are set on an admin all-users response, null otherwise. */
+  user_id: string | null;
+  email: string | null;
+  limits: MyRateLimits;
+}
+
+export interface AnalyticsCapacityAnthropicGaugeDTO extends AnalyticsCapacityGaugeBaseDTO {
+  identities: AnalyticsCapacityAnthropicIdentityDTO[];
+}
+
+export interface AnalyticsCapacityCodexIdentityDTO extends CodexAccountRateLimit {
+  user_id: string | null;
+  email: string | null;
+}
+
+export interface AnalyticsCapacityCodexGaugeDTO extends AnalyticsCapacityGaugeBaseDTO {
+  vault_state_basis: "live_observation";
+  identities: AnalyticsCapacityCodexIdentityDTO[];
+}
+
+export interface AnalyticsCapacityGaugesDTO {
+  anthropic: AnalyticsCapacityAnthropicGaugeDTO;
+  codex: AnalyticsCapacityCodexGaugeDTO;
+}
+
+export interface AnalyticsCapacityDTO extends AnalyticsEnvelopeDTO {
+  /** "all" for an admin response spanning every user, else the user id. */
+  selected_user: string;
+  filters: AnalyticsCapacityFiltersDTO;
+  /** "chat" when kind=chat was requested (outside the population), else null. */
+  excluded_kind_selected: "chat" | null;
+  occupancy: AnalyticsCapacityOccupancyDTO;
+  usage_wait: AnalyticsCapacityUsageWaitDTO;
+  not_tracked: AnalyticsCapacityNotTrackedDTO[];
+  gauges: AnalyticsCapacityGaugesDTO;
+}
+
+// Issue #4730: the Quality response (GET /api/analytics/quality and
+// /api/admin/analytics/quality). Mirrors api/internal/apitypes/analytics_quality.go.
+
+/** Applicability header of one Quality measure; reason is null when applicable. */
+export interface AnalyticsQualitySectionDTO {
+  applicable: boolean;
+  reason: string | null;
+  time_basis: string;
+}
+
+export interface AnalyticsQualityReworkGroupsDTO {
+  zero: number;
+  one: number;
+  two: number;
+  three_plus: number;
+}
+
+export interface AnalyticsQualityReworkBucketDTO {
+  index: number;
+  prs: number;
+  groups: AnalyticsQualityReworkGroupsDTO;
+}
+
+export interface AnalyticsQualityReworkDTO extends AnalyticsQualitySectionDTO {
+  applicable_prs: number;
+  groups: AnalyticsQualityReworkGroupsDTO;
+  buckets: AnalyticsQualityReworkBucketDTO[];
+  unwitnessed_prs: number;
+  unverified_links: number;
+  shared_external_prs: number;
+  shared_detection_unavailable: number;
+  /** Always "retained_runs_only". */
+  retention: string;
+  /** Always null with reason "not_tracked". */
+  merge_day_activity: AnalyticsNullableNumberDTO;
+  run_end_to_merge_seconds: AnalyticsNullableNumberDTO;
+}
+
+export interface AnalyticsQualityCIFixBucketDTO {
+  index: number;
+  runs: number;
+  finished: number;
+  in_flight: number;
+  outcomes: AnalyticsOutcomesDTO;
+}
+
+export interface AnalyticsQualityCIFixDTO extends AnalyticsQualitySectionDTO {
+  runs: number;
+  finished: number;
+  in_flight: number;
+  outcomes: AnalyticsOutcomesDTO;
+  buckets: AnalyticsQualityCIFixBucketDTO[];
+}
+
+export interface AnalyticsQualityPlanResultsDTO {
+  approve: number;
+  revise: number;
+  block: number;
+  failed: number;
+}
+
+export interface AnalyticsQualityCodeResultsDTO {
+  completed: number;
+  failed: number;
+}
+
+export interface AnalyticsQualityClassesDTO {
+  passed: number;
+  raised_issues: number;
+  didnt_finish: number;
+  replaced: number;
+  unclassified: number;
+}
+
+export interface AnalyticsQualityCheckerHarnessDTO {
+  claude: number;
+  codex: number;
+  unknown: number;
+}
+
+export interface AnalyticsQualityPlanBucketDTO {
+  index: number;
+  decided: number;
+  stored_result: AnalyticsQualityPlanResultsDTO;
+  classes: AnalyticsQualityClassesDTO;
+}
+
+export interface AnalyticsQualityCodeBucketDTO {
+  index: number;
+  decided: number;
+  stored_result: AnalyticsQualityCodeResultsDTO;
+  classes: AnalyticsQualityClassesDTO;
+}
+
+export interface AnalyticsQualityPlanUndatedDTO {
+  /** Always "not_applied". */
+  window: string;
+  count: number;
+  stored_result: AnalyticsQualityPlanResultsDTO;
+}
+
+export interface AnalyticsQualityCodeUndatedDTO {
+  /** Always "not_applied". */
+  window: string;
+  count: number;
+  stored_result: AnalyticsQualityCodeResultsDTO;
+}
+
+export interface AnalyticsQualityPlanStageDTO extends AnalyticsQualitySectionDTO {
+  decided_in_window: number;
+  stored_result: AnalyticsQualityPlanResultsDTO;
+  classes: AnalyticsQualityClassesDTO;
+  checker_harness: AnalyticsQualityCheckerHarnessDTO;
+  undated: AnalyticsQualityPlanUndatedDTO;
+  buckets: AnalyticsQualityPlanBucketDTO[];
+}
+
+export interface AnalyticsQualityCodeStageDTO extends AnalyticsQualitySectionDTO {
+  decided_in_window: number;
+  stored_result: AnalyticsQualityCodeResultsDTO;
+  classes: AnalyticsQualityClassesDTO;
+  checker_harness: AnalyticsQualityCheckerHarnessDTO;
+  undated: AnalyticsQualityCodeUndatedDTO;
+  buckets: AnalyticsQualityCodeBucketDTO[];
+}
+
+export interface AnalyticsQualityEffectiveFiltersDTO {
+  /** Null when no repo filter was applied. */
+  repo: string | null;
+  /** Null when no harness filter was applied. */
+  harness: string | null;
+  kinds: string[];
+}
+
+export interface AnalyticsQualityPendingDTO extends AnalyticsQualitySectionDTO {
+  /** Always "not_applied". */
+  window: string;
+  total: number;
+  plan: number;
+  code: number;
+  effective_filters: AnalyticsQualityEffectiveFiltersDTO;
+}
+
+export interface AnalyticsQualityCrossCheckDTO {
+  plan: AnalyticsQualityPlanStageDTO;
+  code: AnalyticsQualityCodeStageDTO;
+  pending: AnalyticsQualityPendingDTO;
+}
+
+export interface AnalyticsQualityJudgeCandidatesDTO {
+  total: number;
+  completed: number;
+  failed: number;
+}
+
+export interface AnalyticsQualityJudgeCompleteDTO {
+  total: number;
+  ideal: number;
+  ok: number;
+  issues: number;
+}
+
+export interface AnalyticsQualityJudgeEligibleDTO {
+  total: number;
+  unreviewed: number;
+  unreviewed_skipped: number;
+  failed: number;
+  complete: AnalyticsQualityJudgeCompleteDTO;
+}
+
+export interface AnalyticsQualityJudgeExcludedDTO {
+  cancelled: number;
+  in_flight: number;
+  skip_origin: number;
+  reviewed_excluded: number;
+}
+
+export interface AnalyticsQualityJudgeBucketDTO {
+  index: number;
+  eligible: number;
+  complete: number;
+  /** Null with reason "no_applicable_runs" when eligible is zero. */
+  coverage: AnalyticsNullableNumberDTO;
+}
+
+export interface AnalyticsQualityJudgeDTO extends AnalyticsQualitySectionDTO {
+  candidates: AnalyticsQualityJudgeCandidatesDTO;
+  eligible: AnalyticsQualityJudgeEligibleDTO;
+  excluded: AnalyticsQualityJudgeExcludedDTO;
+  coverage: AnalyticsNullableNumberDTO;
+  buckets: AnalyticsQualityJudgeBucketDTO[];
+  /** Always "retained_target_properties". */
+  selection: string;
+  limitations: string[];
+}
+
+export interface AnalyticsQualityDTO extends AnalyticsEnvelopeDTO {
+  /** "all" for an admin response spanning every user, else the user id. */
+  selected_user: string;
+  rework: AnalyticsQualityReworkDTO;
+  ci_fix: AnalyticsQualityCIFixDTO;
+  cross_check: AnalyticsQualityCrossCheckDTO;
+  judge: AnalyticsQualityJudgeDTO;
+}
+
+// Issue #4729: the scoped run Flow response (GET /api/analytics/flow and
+// /api/admin/analytics/flow). Every list is an array, never null; every block carries
+// time_basis and population; a null percentile always travels with a reason. The response
+// names no repo id or path beyond the caller's own repo selector echoed in filters.
+export interface AnalyticsFlowFiltersDTO {
+  repo: string | null;
+  harness: string | null;
+  kinds: string[];
+}
+
+export interface AnalyticsFlowWaitStateDTO {
+  state: string;
+  count: number;
+  oldest_status_since: string | null;
+  oldest_age_seconds: number | null;
+}
+
+export interface AnalyticsFlowWaitingDTO {
+  time_basis: string;
+  population: string;
+  states: AnalyticsFlowWaitStateDTO[];
+  total: number;
+}
+
+export interface AnalyticsFlowCreatedCellDTO {
+  index: number;
+  count: number;
+}
+
+export interface AnalyticsFlowCreatedDTO {
+  time_basis: string;
+  population: string;
+  total: number;
+  buckets: AnalyticsFlowCreatedCellDTO[];
+}
+
+export interface AnalyticsFlowOutcomeCountsDTO {
+  completed: number;
+  cancelled: number;
+  plan_rejected: number;
+  base_diverged: number;
+  failed: number;
+  total: number;
+}
+
+export interface AnalyticsFlowFinishedCellDTO extends AnalyticsFlowOutcomeCountsDTO {
+  index: number;
+}
+
+export interface AnalyticsFlowFinishedDTO {
+  time_basis: string;
+  population: string;
+  excluded_kinds: string[];
+  total: AnalyticsFlowOutcomeCountsDTO;
+  buckets: AnalyticsFlowFinishedCellDTO[];
+}
+
+export interface AnalyticsFlowActivityDTO {
+  created: AnalyticsFlowCreatedDTO;
+  finished: AnalyticsFlowFinishedDTO;
+}
+
+export interface AnalyticsFlowFirstStartDTO {
+  time_basis: string;
+  population: string;
+  approximate: boolean;
+  limitations: string[];
+  observed: number;
+  not_started: number;
+  invalid: number;
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+}
+
+export interface AnalyticsFlowResponseReasonsDTO {
+  ambiguous: number;
+  no_presentation: number;
+  invalid_chronology: number;
+  excluded_disposition: number;
+  reconciliation_only: number;
+  legacy_unbound: number;
+}
+
+export interface AnalyticsFlowUnknownDTO {
+  total: number;
+  reasons: AnalyticsFlowResponseReasonsDTO;
+}
+
+export interface AnalyticsFlowPlanResponseDTO {
+  time_basis: string;
+  population: string;
+  approximate: boolean;
+  n: number;
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+  unknown: AnalyticsFlowUnknownDTO;
+  not_approved: number;
+}
+
+export interface AnalyticsFlowStagesDTO {
+  created: number;
+  plan_settled: number;
+  completed: number;
+  pr_present: number;
+  merged: number;
+}
+
+export interface AnalyticsFlowPlanningDTO {
+  settled_human: number;
+  settled_auto: number;
+  skipped: number;
+  rejected: number;
+  in_progress: number;
+  failed: number;
+  cancelled: number;
+  unknown: number;
+}
+
+export interface AnalyticsFlowOutcomesDTO {
+  completed: number;
+  failed: number;
+  cancelled: number;
+  plan_rejected: number;
+  base_diverged: number;
+  in_progress: number;
+}
+
+export interface AnalyticsFlowFunnelDisclosureDTO {
+  historical_approval_only: number;
+  ambiguous_current: number;
+  legacy_evidence: number;
+}
+
+export interface AnalyticsFlowPRUnitCellDTO {
+  index: number;
+  present: number;
+  merged: number;
+}
+
+export interface AnalyticsFlowPRUnitsDTO {
+  present: number;
+  merged: number;
+  buckets: AnalyticsFlowPRUnitCellDTO[];
+}
+
+export interface AnalyticsFlowFunnelDTO {
+  time_basis: string;
+  population: string;
+  applicable: boolean;
+  reason: string | null;
+  stages: AnalyticsFlowStagesDTO;
+  planning: AnalyticsFlowPlanningDTO;
+  outcomes: AnalyticsFlowOutcomesDTO;
+  disclosure: AnalyticsFlowFunnelDisclosureDTO;
+  pr_units: AnalyticsFlowPRUnitsDTO;
+}
+
+export interface AnalyticsFlowApprovalReasonsDTO {
+  ambiguous: number;
+  legacy_unbound: number;
+  historical_approval_only: number;
+  no_evidence: number;
+}
+
+export interface AnalyticsFlowApprovalUnknownDTO {
+  total: number;
+  reasons: AnalyticsFlowApprovalReasonsDTO;
+}
+
+export interface AnalyticsFlowApprovalDTO {
+  time_basis: string;
+  population: string;
+  applicable: boolean;
+  reason: string | null;
+  total: number;
+  human: number;
+  auto_approve_configured: number;
+  unknown: AnalyticsFlowApprovalUnknownDTO;
+}
+
+export interface AnalyticsFlowHistogramBinDTO {
+  lower_seconds: number;
+  /** null for the last, open-ended bin. */
+  upper_seconds: number | null;
+  count: number;
+}
+
+export interface AnalyticsFlowElapsedCellDTO {
+  index: number;
+  /** The calendar's marker: the bucket still open at generated_at. */
+  partial: boolean;
+  n: number;
+  unfinished: number;
+  invalid: number;
+  incomplete: boolean;
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+}
+
+export interface AnalyticsFlowElapsedDTO {
+  time_basis: string;
+  population: string;
+  applicable: boolean;
+  reason: string | null;
+  n: number;
+  unfinished: number;
+  invalid: number;
+  incomplete: boolean;
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+  histogram: AnalyticsFlowHistogramBinDTO[];
+  buckets: AnalyticsFlowElapsedCellDTO[];
+}
+
+export interface AnalyticsFlowDTO extends AnalyticsEnvelopeDTO {
+  /** "all" for an admin response spanning every user, else the user id. */
+  selected_user: string;
+  filters: AnalyticsFlowFiltersDTO;
+  waiting_now: AnalyticsFlowWaitingDTO;
+  activity: AnalyticsFlowActivityDTO;
+  first_start_delay: AnalyticsFlowFirstStartDTO;
+  plan_response: AnalyticsFlowPlanResponseDTO;
+  delivery_funnel: AnalyticsFlowFunnelDTO;
+  approval: AnalyticsFlowApprovalDTO;
+  issue_elapsed: AnalyticsFlowElapsedDTO;
 }

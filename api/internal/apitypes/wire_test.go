@@ -95,6 +95,8 @@ var runDTOKeys = []string{
 	// PRD #122 M1: the FROZEN milestone list, always on the wire (nil ⇒ null ⇒ a run
 	// with no milestones, which is every pre-feature run).
 	"auto_approve", "plan_cross_check_required", "code_cross_check_required", "plan_cross_check_gate_reason", "plan_cross_check_diff_refusal",
+	// Issue #4345: the live presence field shared by list and detail, null when neither check runs.
+	"cross_check_active",
 	// issue #857: the run's trigger provenance (what/how/who started it), NOT NULL
 	// (DEFAULT 'manual') so always on the wire.
 	"trigger_source",
@@ -250,6 +252,9 @@ var runDTOKeys = []string{
 	"disk_park_count",
 	// PRD #1733: the open provider-park streak (count, and when it began; null when none is open).
 	"provider_park_count", "provider_park_streak_started_at",
+	// PRD #4320: the bound custom model provider (both null for a vendor run; the name is also null
+	// once the provider is deleted).
+	"provider_id", "provider_name",
 	// PRD #1590 D6: the derived owner action for a codex_account_unavailable hold (null otherwise).
 	"codex_account_action",
 	// Issue #1730: the run's bound alias id and its independent snapshotted label.
@@ -259,12 +264,17 @@ var runDTOKeys = []string{
 	// tell "no per-run opinion" (null) from an explicit true/false and render the
 	// effective inherited value.
 	"mr_rework_enabled",
+	// Issue #4617: the per-run CI-autofix override, same tri-state *bool, NOT omitempty.
+	"ci_autofix_enabled",
 	// PRD #1202 D11: the owner-only automatic-rework loop-guard view (cycles spent / live
 	// cap), both nullable *int, populated only on the owner's run-detail read.
 	"mr_rework_auto_cycles", "mr_rework_auto_cap",
 	// PRD #300: the per-schedule model a schedule froze onto the run at fire time (nil ⇒
 	// null ⇒ the run inherited the owner's per-user default). Always on the wire.
 	"model",
+	// PRD #3250: the start-time effort and the writers (run_override | schedule_pin) of the frozen
+	// model and effort, each nullable and always on the wire.
+	"effort", "model_source", "effort_source",
 	// PRD #305: the frozen "apply model also to agents" flag (bool NOT NULL ⇒ always
 	// present; false is the default for a run that did not opt in).
 	"override_subagent_model",
@@ -376,7 +386,7 @@ func TestRunListItemDTOTags(t *testing.T) {
 	// worker_name field shadows the embedded one (json collapses the duplicate tag to one key), so it
 	// is NOT appended here any more.
 	// is_revising moved onto RunDTO (issue #2760), so it is in runDTOKeys.
-	want := append(append([]string{}, runDTOKeys...), "judge_verdict", "judge_todo_count", "cross_check_active")
+	want := append(append([]string{}, runDTOKeys...), "judge_verdict", "judge_todo_count")
 	assertTags(t, "RunListItemDTO(no owner)", RunListItemDTO{}, want...)
 	// owner_email present when set.
 	email := "u@example.test"
@@ -878,7 +888,20 @@ func TestRepoDTOTags(t *testing.T) {
 		"docker_allowlisted",
 		// PRD #361 M3: the computed, caller-scoped "is a run on this repo actually
 		// blocked by the Docker-allowlist gap right now" bool, from eligibility directly.
-		"docker_blocked")
+		"docker_blocked",
+		// PRD #4416: how many environment variables the repo has (enabled and disabled).
+		"env_var_count",
+		// PRD #4173 M6: issue_tracker_link / issue_tracker_linkable are omitempty, so an
+		// unlinked, non-linkable repo carries neither (the pre-M6 bytes); the populated
+		// case is pinned below.
+	)
+	assertTags(t, "RepoDTO(linked)", RepoDTO{IssueTrackerLink: &RepoIssueTrackerLinkDTO{}, IssueTrackerLinkable: true},
+		"id", "connection_id", "forge_project_id", "path_with_namespace", "web_url",
+		"default_branch", "enabled", "repo_skills_enabled", "agent_source_default", "repo_claudemd_enabled", "repo_devbox_opt_in",
+		"code_cross_check_guidance", "cross_check_repo_instructions_enabled",
+		"repo_fold_improve_uzi_backlog", "required_capabilities", "ignored_inferred_capabilities",
+		"pipeline", "guardrail_override", "guardrail_blocked", "docker_allowlisted", "docker_blocked",
+		"env_var_count", "issue_tracker_link", "issue_tracker_linkable")
 }
 
 func TestGuardrailOverrideDTOTags(t *testing.T) {
@@ -958,6 +981,10 @@ var workerDTOKeys = []string{
 	// Issue #3142: when the api first gated this worker's run-lane claims for lost memory
 	// authority (api clock). Null when not gated; overlaid from an in-process tracker.
 	"memory_authority_lost_at",
+	// PRD #4205: worker hibernation lifecycle. hibernation_state is always present;
+	// the reason, hibernated_at, wake_requested_at and wake_error are null outside the
+	// state that sets them. Display-only for the workers UI.
+	"hibernation_state", "hibernation_reason", "hibernation_blocked_reason", "hibernation_blocked_since", "hibernation_blocked_at", "hibernated_at", "wake_requested_at", "wake_error", "hibernation_cleanup",
 }
 
 func TestWorkerDTOTags(t *testing.T) {
@@ -1207,6 +1234,8 @@ func TestUserSettingsDTOTags(t *testing.T) {
 		"mr_rework_enabled",
 		// PRD #1167: the four raw per-field appearance overrides (each null ⇒ inherit).
 		"appearance_mode", "light_theme", "dark_theme", "typeface",
+		// Issue #4510: the animated-sidebar-icons opt-in (raw, null = not chosen) and its resolved flag.
+		"sidebar_motion", "effective_sidebar_motion",
 		// PRD #1429 M1 (D3): the per-user default harness (null ⇒ no preference).
 		"default_harness",
 		// PRD #1209 M1: the linked Codex accounts surfaced on the sidebar rail (codex sibling
@@ -1218,12 +1247,24 @@ func TestUserSettingsDTOTags(t *testing.T) {
 		"now_summary_enabled",
 		// PRD #3245: the Codex judge lane and the read-only resolved judge cells.
 		"codex_judge_model", "judge_models", "judge_runs_on",
+		// PRD #4320: the provider the Claude lane runs on (null ⇒ vendor ladder).
+		"claude_provider_id",
+		// Issue #4323: the Codex provider source (null ⇒ vendor ladder).
+		"codex_provider_id",
 		// PRD #3248: the Codex summary lane and the read-only resolved summary cells.
 		"codex_summary_model", "summary_models",
+		// PRD #1570: the per-harness task-review models (null ⇒ built-in) and their read-only cells.
+		"task_review_model", "codex_task_review_model", "task_review_models",
+		// PRD #1570 M2: the per-harness review efforts (null ⇒ inherit the worker effort) and their cells.
+		"task_review_effort", "codex_task_review_effort", "task_review_efforts",
 		// PRD #3247: the read-only resolved ordinary effort cells.
 		"effort_settings",
+		// PRD #3252: the Claude planning pair (null ⇒ "Same as the run") and its read-only cells.
+		"planning_claude_model", "planning_claude_effort", "planning_codex_model", "planning_codex_effort", "planning_models", "planning_efforts",
 		// PRD #3522: the weekly usage reserve (null threshold ⇒ off).
 		"weekly_reserve_pct", "weekly_reserve_pause_running",
+		// PRD #4123: the weekly-limit early-warning margin in points (0 = off).
+		"weekly_warning_margin_pts",
 		// Issue #3719: the user's Codex account mode (default|auto).
 		"codex_account_mode", "harness_overflow_enabled")
 }
@@ -1367,6 +1408,11 @@ func TestAdminDockerAllowlistDTOTags(t *testing.T) {
 	assertTags(t, "AdminDockerAllowlistReposDTO", AdminDockerAllowlistReposDTO{}, "repos")
 }
 
+func TestAdminRepoActivityDTOTags(t *testing.T) {
+	assertTags(t, "AdminRepoActivityDTO", AdminRepoActivityDTO{}, "repos")
+	assertTags(t, "RepoActivityDTO", RepoActivityDTO{}, "id", "path_with_namespace", "enabled", "last_run_at")
+}
+
 func TestAdminBlockedReposDTOTags(t *testing.T) {
 	assertTags(t, "AdminBlockedReposDTO", AdminBlockedReposDTO{}, "repos", "checks_unknown",
 		// PRD #1432: the pending cross-user override-request queue, non-omitempty
@@ -1414,6 +1460,14 @@ func TestRecoveryArchiveSummaryDTOTags(t *testing.T) {
 		"preparing", "uploading", "available", "needs_action", "expired", "discarded")
 	assertTags(t, "RecoveryArchiveSummaryDTO", RecoveryArchiveSummaryDTO{},
 		"supported", "legacy", "has_open_hold", "counts", "archives")
+	// admin_debug_read is omitempty (issue #4198): present only on an admin run debug read.
+	assertTags(t, "RecoveryArchiveSummaryDTO(admin debug)", RecoveryArchiveSummaryDTO{AdminDebugRead: true},
+		"supported", "legacy", "has_open_hold", "counts", "archives", "admin_debug_read")
+}
+
+func TestRunInputsEnvelopeDTOTags(t *testing.T) {
+	assertTags(t, "RunInputsEnvelopeDTO", RunInputsEnvelopeDTO{}, "inputs")
+	assertTags(t, "RunInputsEnvelopeDTO(admin debug)", RunInputsEnvelopeDTO{AdminDebugRead: true}, "inputs", "admin_debug_read")
 }
 
 // The worker-facing archive RPC shapes (M3 consumes; mirrored in agent/src/protocol.ts).
@@ -1536,5 +1590,37 @@ func TestRunCreatedIssuesWire(t *testing.T) {
 	}
 	if len(decoded.CreatedIssues) != 1 || decoded.CreatedIssues[0] != want[0] {
 		t.Fatalf("roundtrip=%+v", decoded.CreatedIssues)
+	}
+}
+
+// TestEffectivePlanPhaseIsOmittedUnlessSet pins PRD #3252: plan_phase rides the start and schedule
+// previews (and their alternatives) only when set, so a preview with no planning value applying is
+// byte-identical to one that predates it, and the object carries the claim's own plan_phase keys.
+func TestEffectivePlanPhaseIsOmittedUnlessSet(t *testing.T) {
+	for name, v := range map[string]any{
+		"StartPreviewDTO": StartPreviewDTO{}, "StartPreviewAlternativeDTO": StartPreviewAlternativeDTO{},
+		"ScheduleSettingsPreviewDTO": ScheduleSettingsPreviewDTO{}, "ScheduleAlternativeDTO": ScheduleAlternativeDTO{},
+	} {
+		for _, k := range tagSet(t, v) {
+			if k == "plan_phase" {
+				t.Errorf("%s zero value carries plan_phase", name)
+			}
+		}
+	}
+	m, e := "opus", "high"
+	raw, err := json.Marshal(StartPreviewDTO{PlanPhase: &EffectivePlanPhaseDTO{Model: &m, Effort: &e, ModelSource: "user_planning_default", EffortSource: "user_planning_default"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(body["plan_phase"]); got != `{"model":"opus","effort":"high","model_source":"user_planning_default","effort_source":"user_planning_default"}` {
+		t.Fatalf("plan_phase = %s", got)
+	}
+	// Neither side's values: the object is empty, never null members.
+	if raw, _ := json.Marshal(EffectivePlanPhaseDTO{}); string(raw) != `{}` {
+		t.Fatalf("empty plan_phase = %s", raw)
 	}
 }

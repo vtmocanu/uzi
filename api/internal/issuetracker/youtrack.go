@@ -1,7 +1,9 @@
 package issuetracker
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -35,8 +37,10 @@ type youTrack struct {
 	stateField  string
 	openState   string
 	closedState string
-	client      *http.Client
-	red         redactor
+	// columnStates maps a board column label to the State name MoveToColumn writes.
+	columnStates map[string]string
+	client       *http.Client
+	red          redactor
 
 	// accountMu guards account, the token's own account. It is read from
 	// users/me the first time tag ownership matters, then kept (see connAccount).
@@ -64,22 +68,40 @@ func buildYouTrack(opts Options, base http.RoundTripper) (*youTrack, error) {
 	if err := ValidBinding(Binding{Project: opts.Project, ProjectID: opts.ProjectID, EligibilityTag: opts.EligibilityTag}); err != nil {
 		return nil, err
 	}
+	// ValidBinding checks only the kind-neutral stored shape; a bound project and
+	// tag must also be YouTrack entity ids.
+	if err := validYouTrackRef(opts.Project.ID, opts.EligibilityTag.ID); err != nil {
+		return nil, err
+	}
 	stateField := opts.StateField
 	if stateField == "" {
 		stateField = defaultStateField
 	}
 	return &youTrack{
-		baseURL:     baseURL,
-		token:       opts.Token,
-		project:     opts.Project,
-		projectID:   opts.ProjectID,
-		eligibility: opts.EligibilityTag,
-		stateField:  stateField,
-		openState:   opts.OpenState,
-		closedState: opts.ClosedState,
-		client:      newHTTPClient(opts.Timeout, base),
-		red:         newRedactor(opts.Token),
+		baseURL:      baseURL,
+		token:        opts.Token,
+		project:      opts.Project,
+		projectID:    opts.ProjectID,
+		eligibility:  opts.EligibilityTag,
+		stateField:   stateField,
+		openState:    opts.OpenState,
+		closedState:  opts.ClosedState,
+		columnStates: maps.Clone(opts.ColumnStates),
+		client:       newHTTPClient(opts.Timeout, base),
+		red:          newRedactor(opts.Token),
 	}, nil
+}
+
+// validYouTrackRef refuses a project or tag id that is set but is not a YouTrack
+// entity id (entityIDRE). An empty id passes: the binding is optional.
+func validYouTrackRef(projectID, tagID string) error {
+	if projectID != "" && !entityIDRE.MatchString(projectID) {
+		return errors.New("issuetracker: invalid project id")
+	}
+	if tagID != "" && !entityIDRE.MatchString(tagID) {
+		return errors.New("issuetracker: invalid eligibility tag id")
+	}
+	return nil
 }
 
 // strictBaseURL accepts only https://host[:port] with an optional single

@@ -7,6 +7,7 @@
   <a href="https://github.com/vtmocanu/uzi/actions/workflows/deadcode-nightly.yml"><img src="https://github.com/vtmocanu/uzi/actions/workflows/deadcode-nightly.yml/badge.svg?branch=main" alt="Nightly deadcode"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Status: alpha">
   <img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome">
+  <a href="https://join.slack.com/t/uzi-dark-factory/shared_invite/zt-4eppr0sf5-LTvGru83gPhpVGwFgllt8w"><img src="https://img.shields.io/badge/Slack-join%20the%20community-4A154B?logo=slack&logoColor=white" alt="Join uzi on Slack"></a>
   <a href="https://github.com/vtmocanu/uzi/stargazers"><img src="https://img.shields.io/github/stars/vtmocanu/uzi" alt="GitHub stars"></a>
 </p>
 
@@ -266,7 +267,7 @@ Full docs live in [docs/](docs/), and the same golden-path pages are browsable i
 
 **Using uzi:** [Board](docs/board.md) · [CLI](docs/cli.md) · [Autopilot](docs/autopilot.md) · [Chat](docs/chat.md) · [Slack](docs/slack.md) · [Handoff](docs/handoff.md) · [Judge](docs/judge.md) · [Findings](docs/findings.md) · [Scheduling](docs/scheduling.md) · [Memory](docs/memory.md) · [Agent templates](docs/agent-templates.md)
 
-**Operating:** [Hosted workers](docs/hosted-workers.md) · [Worker model](docs/worker-model.md) / [tools](docs/worker-tools.md) / [Docker](docs/worker-docker.md) · [Rate limits](docs/rate-limits.md) · [OIDC](docs/oidc.md) · [Updates](docs/updates.md) · [Admin settings](docs/admin-settings.md)
+**Operating:** [Hosted workers](docs/hosted-workers.md) · [Worker model](docs/worker-model.md) / [tools](docs/worker-tools.md) / [Docker](docs/worker-docker.md) · [Rate limits](docs/rate-limits.md) · [OIDC](docs/oidc.md) · [Updates](docs/updates.md) · [Admin settings](docs/admin-settings.md) · [Web modules](docs/web-modules.md) ([developing one](docs/web-modules-dev.md))
 
 **Design:** [Auth design](docs/auth-design.md) · [Proc hardening](docs/proc-hardening.md) · [Security gate](docs/security-gate.md) · [Vault threat model](docs/vault-threat-model.md) · [Why a hosted run costs less](docs/run-cost.md) · [Developer conventions](docs/dev-conventions.md)
 

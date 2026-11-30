@@ -52,6 +52,11 @@ afterEach(() => {
 });
 
 const provisioned: Worker = {
+  hibernation_state: "none",
+  hibernation_reason: null,
+  hibernated_at: null,
+  wake_requested_at: null,
+  wake_error: null,
   id: "w-new",
   name: "base (M)",
   status: "offline",
@@ -336,6 +341,105 @@ describe("HostedWorkers provisioning", () => {
     await waitFor(() => expect((screen.getByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("l"));
   });
 
+  it("preselects the admin default size once the config arrives", async () => {
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false, default_size: "m" });
+    mockApi.provisionHostedWorker.mockResolvedValue({ worker: provisioned });
+    renderCard(0);
+    expect((await screen.findByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("m");
+    fireEvent.click(await provisionButton());
+    // The request still carries an explicit size.
+    await waitFor(() => expect(mockApi.provisionHostedWorker).toHaveBeenCalledWith("base", "m", false));
+  });
+
+  it("resets to the admin default size after a successful provision", async () => {
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false, default_size: "m" });
+    mockApi.provisionHostedWorker.mockResolvedValue({ worker: provisioned });
+    renderCard(0);
+    fireEvent.change(await screen.findByLabelText("Hosted worker size"), { target: { value: "s" } });
+    fireEvent.click(await provisionButton());
+    await waitFor(() => expect(mockApi.provisionHostedWorker).toHaveBeenCalledWith("base", "s", false));
+    await waitFor(() => expect((screen.getByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("m"));
+  });
+
+  it("falls back to l when default_size is missing", async () => {
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false });
+    renderCard(0);
+    expect((await screen.findByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("l");
+  });
+
+  it("falls back to l when default_size names an unknown size", async () => {
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false, default_size: "xl" });
+    renderCard(0);
+    expect((await screen.findByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("l");
+  });
+
+  // PRD #4213: sizes are admin-editable data that ride the config read.
+  const seed = [
+    { name: "s", cpu_request_millicores: 250, cpu_limit_millicores: 1000, memory_request_mib: 2048, memory_limit_mib: 4096, data_gib: 5, dind_data_gib: 20 },
+    { name: "l", cpu_request_millicores: 1000, cpu_limit_millicores: 4000, memory_request_mib: 14336, memory_limit_mib: 20480, data_gib: 50, dind_data_gib: 50 },
+  ];
+  const optionTexts = async () =>
+    Array.from(((await screen.findByLabelText("Hosted worker size")) as HTMLSelectElement).options).map((o) => o.textContent);
+
+  it("a freshly mounted form shows an admin-edited size's quantities from config.sizes", async () => {
+    mockApi.hostedConfig.mockResolvedValueOnce({ enabled: true, quota: 2, ephemeral_enabled: false, sizes: seed });
+    renderCard(0);
+    expect(await optionTexts()).toEqual(["S — up to 1 CPU / 4Gi RAM / 5Gi disk", "L — up to 4 CPU / 20Gi RAM / 50Gi disk"]);
+    cleanup();
+    // The admin raised L's memory limit to 24Gi; the next mount's one-shot read carries it.
+    mockApi.hostedConfig.mockResolvedValueOnce({
+      enabled: true, quota: 2, ephemeral_enabled: false,
+      sizes: [seed[0], { ...seed[1], memory_limit_mib: 24576 }],
+    });
+    renderCard(0);
+    expect(await optionTexts()).toEqual(["S — up to 1 CPU / 4Gi RAM / 5Gi disk", "L — up to 4 CPU / 24Gi RAM / 50Gi disk"]);
+    expect(mockApi.hostedConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers only the listed sizes and falls back to the first when l is not listed", async () => {
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false, default_size: "m", sizes: [seed[0]] });
+    mockApi.provisionHostedWorker.mockResolvedValue({ worker: provisioned });
+    renderCard(0);
+    expect(await optionTexts()).toEqual(["S — up to 1 CPU / 4Gi RAM / 5Gi disk"]);
+    expect((screen.getByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("s");
+    fireEvent.click(await provisionButton());
+    await waitFor(() => expect(mockApi.provisionHostedWorker).toHaveBeenCalledWith("base", "s", false));
+  });
+
+  it("lists an admin-added size in the api's order, labelled with its limits, and provisions it", async () => {
+    const xs = { name: "xs", cpu_request_millicores: 250, cpu_limit_millicores: 1000, memory_request_mib: 1024, memory_limit_mib: 2048, data_gib: 5, dind_data_gib: 10 };
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false, default_size: "l", sizes: [...seed, xs] });
+    mockApi.provisionHostedWorker.mockResolvedValue({ worker: provisioned });
+    renderCard(0);
+    expect(await optionTexts()).toEqual([
+      "S — up to 1 CPU / 4Gi RAM / 5Gi disk",
+      "L — up to 4 CPU / 20Gi RAM / 50Gi disk",
+      "XS — up to 1 CPU / 2Gi RAM / 5Gi disk",
+    ]);
+    fireEvent.change(screen.getByLabelText("Hosted worker size"), { target: { value: "xs" } });
+    fireEvent.click(await provisionButton());
+    await waitFor(() => expect(mockApi.provisionHostedWorker).toHaveBeenCalledWith("base", "xs", false));
+  });
+
+  it("preselects an admin-added default size", async () => {
+    const xs = { name: "xs", cpu_request_millicores: 250, cpu_limit_millicores: 1000, memory_request_mib: 1024, memory_limit_mib: 2048, data_gib: 5, dind_data_gib: 10 };
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false, default_size: "xs", sizes: [...seed, xs] });
+    renderCard(0);
+    await optionTexts();
+    expect((screen.getByLabelText("Hosted worker size") as HTMLSelectElement).value).toBe("xs");
+  });
+
+  it("falls back to the builtin sizes when an older api sends no list", async () => {
+    mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false });
+    renderCard(0);
+    expect(await optionTexts()).toEqual([
+      "S — up to 1 CPU / 4Gi RAM / 5Gi disk",
+      "M — up to 4 CPU / 12Gi RAM / 25Gi disk",
+      "L — up to 4 CPU / 20Gi RAM / 50Gi disk",
+      "L-HIGHMEM — up to 4 CPU / 32Gi RAM / 50Gi disk",
+    ]);
+  });
+
   it("shows the 409 quota refusal verbatim (the server's words, not ours)", async () => {
     mockApi.hostedConfig.mockResolvedValue({ enabled: true, quota: 2, ephemeral_enabled: false });
     // The client-side gate is a hint, not the rule: a stale count gets here and the
@@ -483,7 +587,7 @@ describe("HostedWorkers ephemeral Docker preference", () => {
     expect(screen.getByText("Persistent worker")).toBeTruthy();
     expect(screen.getByText("Ephemeral workers")).toBeTruthy();
     expect(screen.getByText(/Runs in the cluster/).textContent).toBe(
-      "Runs in the cluster, not on your machine: no join token, no container to start. It shows up under Your workers and you delete it there. Docker-capable gives it a Docker daemon for container builds and tests, at extra CPU and storage. A Docker-capable worker can pick up repo runs only when an admin has added the repo to the Docker worker repo allowlist under Admin → Instance. Runs on other repos need another eligible worker.",
+      "Runs in the cluster, not on your machine: no join token, no container to start. It shows up under Your workers and you delete it there. Docker-capable gives it a Docker daemon for container builds and tests, at extra CPU and storage. A Docker-capable worker can pick up repo runs only when an admin has added the repo to the Docker worker repo allowlist under Admin → Workers. Runs on other repos need another eligible worker.",
     );
     expect(checkbox.parentElement?.parentElement).toBe(autoSwitch().parentElement?.parentElement);
     expect(checkbox.getAttribute("aria-describedby")).toBe(autoSwitch().getAttribute("aria-describedby"));

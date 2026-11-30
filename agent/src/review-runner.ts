@@ -1,4 +1,4 @@
-import { acquireCodexOperationScope } from "./codex-operation-scope.js";
+import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./codex-operation-scope.js";
 // The ReviewRunner (PRD #400 M4b): the WORKER-side executor for a handoff `--review`
 // run. A review run is a `task`-kind claim carrying a non-null `review_target_run_id`
 // (the reviewed target task run's id). Structurally it mirrors JudgeRunner — a slim
@@ -13,11 +13,14 @@ import { acquireCodexOperationScope } from "./codex-operation-scope.js";
 // the structured findings POSTed to `POST /worker/runs/{target}/task-review`.
 
 import os from "node:os";
+import { PROVIDER_LANE_UNSUPPORTED } from "./provider-binding.js";
 
 import type { WorkerClient } from "./client.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { GitCache } from "./git.js";
 import type { Logger } from "./log.js";
+import { makeTextRedactor, providerKeyForms } from "./redact.js";
+import { redactStrings } from "./publication-intent.js";
 import type { AdviceUsageSnapshot } from "./harness.js";
 import { fenceNonce } from "./prompt.js";
 import { defaultQueryFn } from "./sdk-messages.js";
@@ -31,12 +34,13 @@ import {
 import type { Outbox } from "./outbox.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { extractJsonObject } from "./judge-runner.js";
-import { selectCodexBinding } from "./codex/select.js"; // PRD #1429 M3: the pure, fail-closed claim-shape discriminator — NOT a Codex class construction
-import type { CodexBinding } from "./codex/select.js";
+import { selectCodexExecutionAuthority } from "./codex/select.js"; // PRD #1429 M3: the pure, fail-closed claim-shape discriminator — NOT a Codex class construction
+import type { CodexExecutionAuthority } from "./codex/select.js";
 import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js"; // type-only — the injected seam, never constructed here
 import { CODEX_TASK_REVIEW_MODEL } from "./codex/task-review-model.js"; // PRD #1551 M2: leaf value import (no runtime dep on the heavy codex-executor)
+import { isHarnessEffort, type HarnessEffort } from "./harness.js";
 import { errMessage } from "./util.js";
-import type { ClaimResponse, TaskReviewFinding, TaskReviewRequest } from "./protocol.js";
+import type { ClaimProviderBinding, ClaimResponse, TaskReviewFinding, TaskReviewRequest } from "./protocol.js";
 
 // Wall-clock cap on the single reviewer model turn, mirroring JUDGE_MODEL_TIMEOUT_MS.
 // Without it a review run whose model call hangs or retries indefinitely only ends when
@@ -44,6 +48,14 @@ import type { ClaimResponse, TaskReviewFinding, TaskReviewRequest } from "./prot
 // the SDK query AND hard-reject the race, so runModel always settles within the budget
 // and review() falls back to a `failed` review.
 const REVIEW_MODEL_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** An error-derived review summary, capped at 500 chars. The claim's provider key is redacted from
+ *  the error text BEFORE the cap, so a key straddling the cut cannot leave a readable prefix. */
+function boundedClaimError(claim: ClaimResponse, prefix: string, err: unknown): string {
+  const credential = claim.secrets?.provider?.credential;
+  const message = credential ? makeTextRedactor(providerKeyForms(credential))(errMessage(err)) : errMessage(err);
+  return `${prefix}${message}`.slice(0, 500);
+}
 
 // The prompt char budget for the diff. The git layer already caps the diff at 512 KiB
 // (REVIEW_DIFF_MAX_BYTES); this is a second, char-domain clamp so a diff of mostly
@@ -141,11 +153,24 @@ export class ReviewRunner {
    *  run failed (and, where possible, posts a `failed` review) and returns, so the
    *  worker's claim loop keeps going. */
   async execute(claim: ClaimResponse, signal?: AbortSignal): Promise<void> {
-    const scope = claim.secrets.codex?.auth_mode === "subscription"
-      ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, this.log) : undefined;
-    scope?.own();
-    try { await this.executeClaim(claim, signal); }
-    finally { scope?.close(); }
+    // PRD #4320: key redaction is independent of provider engine, including refused claims.
+    const providerKeys = claim.secrets?.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [];
+    for (const k of providerKeys) this.log.addSecret(k);
+    try {
+      try { if (claim.secrets.provider) selectCodexExecutionAuthority(claim.secrets); }
+      catch {
+        await safeReportFailed(this.client, this.log, "review", claim.run_id,
+          PROVIDER_LANE_UNSUPPORTED, undefined, claim.claim_generation, this.terminalDeps);
+        return;
+      }
+      const scope = claim.secrets.codex?.auth_mode === "subscription"
+        ? acquireCodexOperationScope(this.client, claim.run_id, claim.claim_generation ?? 0, {}, undefined, undefined, this.log, codexOperationAuthorityIdentity(claim.secrets.codex.capability)) : undefined;
+      scope?.own();
+      try { await this.executeClaim(claim, signal); }
+      finally { scope?.close(); }
+    } finally {
+      for (const k of providerKeys) this.log.removeSecret(k);
+    }
   }
 
   private async executeClaim(claim: ClaimResponse, signal?: AbortSignal): Promise<void> {
@@ -190,7 +215,7 @@ export class ReviewRunner {
         if (registration === undefined || operation.kind !== "advice") return undefined;
         const token = this.activeRuns?.setAccountCooldown(reviewRunId, claim.claim_generation ?? 0, operation, registration);
         return token === undefined ? undefined : () => this.activeRuns?.clearAccountCooldown(reviewRunId, claim.claim_generation ?? 0, token);
-      }, ["advice"], this.log) : undefined;
+      }, ["advice"], this.log, codexOperationAuthorityIdentity(claim.secrets.codex.capability)) : undefined;
     // Compute the review. Any failure BEFORE the post falls back to a `failed` review so
     // the reviewed run still receives a (report-only) result rather than nothing.
     let review: TaskReviewRequest;
@@ -244,11 +269,12 @@ export class ReviewRunner {
         // Anthropic-token check — the SAME pure, fail-closed discriminator the run lane
         // uses (agent/src/main.ts's makeExecutor). A malformed codex block falls through
         // to the outer catch's failed-review fallback exactly like any other prep failure.
-        const selection = selectCodexBinding({ codex: claim.secrets.codex });
+        const selection = selectCodexExecutionAuthority(claim.secrets);
         const onUsage = (snapshot: AdviceUsageSnapshot): void => {
           // The Claude result fold assumes a provider cost. Token-only interrupted
           // evidence would otherwise fabricate metered zero; keep that gap explicit.
-          if (selection.kind === "claude" && !hasProviderCostForEveryModel(snapshot)) {
+          // PRD #4320 P7: a provider review reports tokens only (no vendor-priced cost exists to require).
+          if (selection.kind === "claude" && !claim.secrets?.provider && !hasProviderCostForEveryModel(snapshot)) {
             this.log.warn("review pass usage unavailable", { run_id: reviewRunId });
             return;
           }
@@ -258,11 +284,11 @@ export class ReviewRunner {
           review = await this.reviewCodex(claim, diff, selection.binding, onUsage, signal);
         } else {
           const token = claim.secrets?.anthropic_oauth_token?.trim();
-          if (!token) {
+          if (!token && !claim.secrets?.provider) {
             this.log.warn("review claim carried no Anthropic token; posting failed review", { run_id: reviewRunId });
             review = { status: "failed", summary: "No Anthropic token available for review.", findings: [] };
           } else {
-            review = await this.review(claim, diff, token, onUsage);
+            review = await this.review(claim, diff, token ?? "", onUsage, claim.secrets?.provider);
           }
         }
       }
@@ -271,7 +297,7 @@ export class ReviewRunner {
         run_id: reviewRunId,
         error: errMessage(err),
       });
-      review = { status: "failed", summary: `Review could not be produced: ${errMessage(err)}`.slice(0, 500), findings: [] };
+      review = { status: "failed", summary: boundedClaimError(claim, "Review could not be produced: ", err), findings: [] };
     }
 
     try {
@@ -318,7 +344,13 @@ export class ReviewRunner {
         }
       }
       try {
-        await this.client.postTaskReview(targetId, review, claim.claim_generation, reviewRunId);
+        // The review's summary and findings are model- or error-authored; scrub the claim's provider
+        // key (every encoded form) here, at the one sink, whichever path produced them.
+        const providerCredential = claim.secrets?.provider?.credential;
+        const scrubbed = providerCredential
+          ? redactStrings(review, makeTextRedactor(providerKeyForms(providerCredential)))
+          : review;
+        await this.client.postTaskReview(targetId, scrubbed, claim.claim_generation, reviewRunId);
       } catch (err) {
         // Issue #1423: the server fence refused the write because this flight's claim was
         // superseded (reclaimed at a newer generation), released, reassigned, or its review run
@@ -371,17 +403,18 @@ export class ReviewRunner {
   private async review(
     claim: ClaimResponse, diff: string, token: string,
     onUsage: (snapshot: AdviceUsageSnapshot) => void,
+    provider?: ClaimProviderBinding,
   ): Promise<TaskReviewRequest> {
     try {
       const prompt = buildReviewPrompt(diff);
-      const text = await this.runModel(token, prompt, onUsage);
+      const text = await this.runModel(token, prompt, onUsage, provider, configuredReviewModel(claim), configuredReviewEffort(claim));
       return parseTaskReview(text);
     } catch (err) {
       this.log.warn("review model call failed; posting failed review", {
         run_id: claim.run_id,
         error: errMessage(err),
       });
-      return fallbackTaskReview(`The reviewer model call did not complete: ${errMessage(err)}`.slice(0, 500));
+      return fallbackTaskReview(boundedClaimError(claim, "The reviewer model call did not complete: ", err));
     }
   }
 
@@ -391,7 +424,7 @@ export class ReviewRunner {
    *  factory (a wiring gap) fails closed the same way any other model failure does: a
    *  `failed` review still lands, never a silent Claude substitution. */
   private async reviewCodex(
-    claim: ClaimResponse, diff: string, binding: CodexBinding,
+    claim: ClaimResponse, diff: string, binding: CodexExecutionAuthority,
     onUsage: (snapshot: AdviceUsageSnapshot) => void,
     signal?: AbortSignal,
   ): Promise<TaskReviewRequest> {
@@ -403,11 +436,14 @@ export class ReviewRunner {
       const text = await runReadOnlyModelPass({
         systemPrompt: REVIEW_SYSTEM_PROMPT,
         prompt,
-        // PRD #1551 (M2, D5): Codex task review runs on the built-in review model, NOT the
-        // claim's default_model (which assembly does not even read for a review run). It is
-        // selected here in the advice request's `model`, flows to AdviceRequest.model, and is
-        // a curated contract model the advice renderer accepts.
-        model: CODEX_TASK_REVIEW_MODEL,
+        // PRD #1551 (M2, D5) / PRD #1570: Codex task review runs on the owner-configured
+        // review model (`claim.task_review_model`) when the claim carries one, else the
+        // built-in review model; never the claim's default_model. Selected here in the
+        // advice request's `model`, which flows to AdviceRequest.model.
+        model: configuredReviewModel(claim) ?? CODEX_TASK_REVIEW_MODEL,
+        // PRD #1570 M2: the server-resolved review effort (inheritance already folded in);
+        // omitted when the claim carries none or an unknown value.
+        ...configuredReviewEffortOpt(claim),
         homeRoot: this.homeRoot,
         homePrefix: "uzi-review-",
         label: "review",
@@ -425,13 +461,19 @@ export class ReviewRunner {
         run_id: claim.run_id,
         error: errMessage(err),
       });
-      return fallbackTaskReview(`The reviewer model call did not complete: ${errMessage(err)}`.slice(0, 500));
+      return fallbackTaskReview(boundedClaimError(claim, "The reviewer model call did not complete: ", err));
     }
   }
 
-  private async runModel(token: string, prompt: string, onUsage: (snapshot: AdviceUsageSnapshot) => void): Promise<string> {
+  private async runModel(
+    token: string, prompt: string, onUsage: (snapshot: AdviceUsageSnapshot) => void,
+    provider?: ClaimProviderBinding, model?: string, effort?: HarnessEffort,
+  ): Promise<string> {
     return runReadOnlyModelPass({
       token,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(provider ? { provider } : {}),
       systemPrompt: REVIEW_SYSTEM_PROMPT,
       prompt,
       homeRoot: this.homeRoot,
@@ -445,6 +487,26 @@ export class ReviewRunner {
     });
   }
 
+}
+
+/** PRD #1570: the owner-configured review model on the claim, or undefined when absent or
+ *  blank (the harness built-in applies). Never reads default_model / default_effort. */
+function configuredReviewModel(claim: ClaimResponse): string | undefined {
+  const m = (claim.task_review_model ?? "").trim();
+  return m === "" ? undefined : m;
+}
+
+/** PRD #1570 M2: the server-resolved review effort on the claim, or undefined when absent or
+ *  not one of the closed effort levels (send none). Never reads config.default_effort: the
+ *  server already folded worker-effort inheritance into `task_review_effort`. */
+function configuredReviewEffort(claim: ClaimResponse): HarnessEffort | undefined {
+  const e = claim.task_review_effort;
+  return isHarnessEffort(e) ? e : undefined;
+}
+
+function configuredReviewEffortOpt(claim: ClaimResponse): { effort?: HarnessEffort } {
+  const effort = configuredReviewEffort(claim);
+  return effort ? { effort } : {};
 }
 
 /** Build the reviewer's user prompt: the git diff, fenced as UNTRUSTED DATA under a

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/httpx"
+	"github.com/vtmocanu/uzi/api/internal/issuesource"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -38,14 +39,14 @@ func (h *Handler) CreateChat(w http.ResponseWriter, r *http.Request) {
 	}
 	run, err := h.wsvc.CreateChatRun(r.Context(), user.ID, req.Message)
 	if err != nil {
-		if h.writeChatInputError(w, err) {
+		if h.writeChatInputError(w, err) || writeProviderCreateRefusal(w, err) {
 			return
 		}
 		slog.Error("create chat", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)))
+	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), h.runDTO(r.Context(), run)))
 }
 
 // chatListDTO is one conversation in the Chat page's list: the display + activity
@@ -167,13 +168,14 @@ func (h *Handler) ContinueChat(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusNotFound, "chat not found")
 		case errors.Is(err, workersvc.ErrChatNotEnded):
 			httpx.Error(w, http.StatusConflict, "this conversation is still active")
+		case writeProviderCreateRefusal(w, err):
 		default:
 			slog.Error("continue chat", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
 		}
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)))
+	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), h.runDTO(r.Context(), run)))
 }
 
 // startChatRunRequest is the body of the chat start-run card's Start click (PRD #191
@@ -222,7 +224,7 @@ func (h *Handler) StartChatRun(w http.ResponseWriter, r *http.Request) {
 		h.writeStartRunError(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)))
+	httpx.JSON(w, http.StatusCreated, h.createdRunBody(r.Context(), h.runDTO(r.Context(), run)))
 }
 
 // cancelChatRunRequest is the body of the chat cancel card's Cancel click (PRD #322):
@@ -313,6 +315,9 @@ func (h *Handler) SteerChatRun(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusConflict, "run has already finished")
 		case errors.Is(err, workersvc.ErrChatInputNotAllowed):
 			httpx.Error(w, http.StatusConflict, "steering applies to issue runs, not chats")
+		case errors.Is(err, workersvc.ErrFollowUpFinalizing):
+			// Issue #4479: the run's worker is finalizing it; the follow-up was not delivered.
+			httpx.ErrorReason(w, http.StatusConflict, "run is finishing; your follow-up was not delivered", "follow_up_finalizing")
 		default:
 			slog.Error("steer chat run", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -324,9 +329,11 @@ func (h *Handler) SteerChatRun(w http.ResponseWriter, r *http.Request) {
 
 // createdIssueDTO is the confirm response: the real forge issue the click created.
 type createdIssueDTO struct {
-	IID    int64  `json:"iid"`
-	WebURL string `json:"web_url"`
-	Title  string `json:"title"`
+	IID int64 `json:"iid"`
+	// IssueKey is the issue tracker key of IID on a linked repo, omitted otherwise (PRD #4173 M6).
+	IssueKey string `json:"issue_key,omitempty"`
+	WebURL   string `json:"web_url"`
+	Title    string `json:"title"`
 }
 
 // ConfirmProposal executes a proposed issue on the forge (Decision 8): the ONLY
@@ -346,6 +353,10 @@ func (h *Handler) ConfirmProposal(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, workersvc.ErrProposalRepoGone):
 			httpx.Error(w, http.StatusNotFound, "the proposal's target repo is no longer available")
+		case errors.Is(err, workersvc.ErrRepoNeverEnabled):
+			writeNeverEnabled(w, err)
+		case errors.Is(err, issuesource.ErrIssueWriteNotOffered):
+			writeIssueWriteNotOffered(w, err)
 		case errors.Is(err, workersvc.ErrForgeIssueWrite):
 			// err wraps the driver's already-redacted message.
 			httpx.Error(w, http.StatusBadGateway, err.Error())
@@ -359,7 +370,7 @@ func (h *Handler) ConfirmProposal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.JSON(w, http.StatusOK, map[string]any{
-		"issue": createdIssueDTO{IID: created.IID, WebURL: created.WebURL, Title: created.Title},
+		"issue": createdIssueDTO{IID: created.IID, IssueKey: created.IssueKey, WebURL: created.WebURL, Title: created.Title},
 	})
 }
 

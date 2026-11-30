@@ -290,40 +290,34 @@ func newRunResumeCmd(env Env, gf *globalFlags) *cobra.Command {
 
 // newRunSetTokenCmd builds `uzi run set-token` (PRD #1247 M4, D12).
 //
-// `uzi run set-token <run-id> <label>|--auto|--default|--inherit` re-points which Anthropic
-// token ONE run spends: the positional LABEL pins the run to that token; the three flags
-// force a mode. Exactly one of {label, --auto, --default, --inherit} is required and they
-// are mutually exclusive (mirroring `--token` on `run create`, D12). A label is resolved to
-// an anthropic_token id CLIENT-SIDE (ListSecrets + findSecretByLabel), so an unknown or
-// wrong-kind label is refused before any request; the keywords need no round-trip.
+// `uzi run set-token <run-id> <label>|--auto|--default|--inherit` selects a credential
+// for ONE run. Claude accepts the three mode flags or an Anthropic token label;
+// Codex requires an explicit subscription or API-key label. Exactly one label or
+// mode is required. The owner-scoped run selects the harness before ListSecrets
+// resolves a matching credential kind, so unknown, wrong-kind and ambiguous labels
+// are refused before any write.
 //
-// On a queued run the switch takes effect at the next claim; on a parked run it promotes
-// the run back to queued at once; on a RUNNING or gated run held by a capability worker it
-// REQUESTS the switch, which takes effect when the worker releases its claim (PRD #1247 M5).
-// The server may return a D6 WARNING (no headroom, auto will hold in pool_wait) on the 200
-// without refusing — it is printed to STDERR regardless of --format (mirroring
-// renderCreatedRun), so a scripted/--json consumer still sees the advisory while stdout
-// stays a bare RunDTO.
+// Claude supports queued/parked rebinding and live switch requests. Codex requests
+// pin a target for a safe-boundary resume attempt in the same claim and worktree;
+// requestCodexCredentialSwitch leaves the current binding intact until apply.
 func newRunSetTokenCmd(env Env, gf *globalFlags) *cobra.Command {
 	setToken := &cobra.Command{
 		Use:   "set-token <run-id> [<label>]",
-		Short: "Switch which Anthropic token a run spends",
-		Long: "Re-point which Anthropic token ONE run spends (PRD #1247). A positional token " +
-			"LABEL pins the run to that token; `--auto` auto-selects from your pool, `--default` " +
-			"uses your default token, and `--inherit` clears the override back to the worker's " +
-			"binding. Exactly one of {label, --auto, --default, --inherit} is required and they " +
-			"are mutually exclusive.\n\n" +
-			"On a QUEUED run it takes effect at the next claim; on a PARKED run (limit_wait, " +
-			"pool_wait, recovery_wait, paused) it promotes the run back to `queued` at once so the " +
-			"next claim spends the chosen token. A recovery_wait run on an owner hold (for example worker " +
-			"memory pressure, worker requeue exhausted or a retained recovery cause) is refused (409, exit 5) " +
-			"with the hold named and nothing written; use Resume or Cancel. On a RUNNING or gated run held by a capable worker " +
-			"the switch is REQUESTED and takes effect when the worker releases its claim; it is refused " +
-			"(409, exit 5) when no live worker holds the run or the holding worker predates the " +
-			"credential_switch capability. A foreign or unknown run — or an unknown token label — is " +
-			"refused (404 / usage); a codex run is 422.\n\n" +
-			"It may print a warning (the token has no headroom, or auto will hold in pool_wait) " +
-			"WITHOUT refusing — the switch still applies.",
+		Short: "Switch which model credential a run spends",
+		Long: "Re-point the credential ONE run spends. A positional LABEL pins an explicit " +
+			"credential, resolved using the owner-scoped run harness. Claude accepts Anthropic " +
+			"tokens, --auto, --default or --inherit. Codex accepts only an explicit Codex subscription " +
+			"(codex_auth) or OpenAI API key (openai_api_key) label; no auto/default/inherit. " +
+			"Exactly one label or mode is required. Ambiguous eligible labels are refused; rename " +
+			"them in the web UI before retrying.\n\n" +
+			"For Claude, QUEUED switches apply at next claim and eligible PARKED switches requeue. " +
+			"Live Codex switches request a safe-boundary resume attempt in the same claim and " +
+			"worktree, without promising provider resume. A request leaves the committed binding " +
+			"unchanged until apply. Codex queued and parked runs are out of scope (422); claimed " +
+			"runs are refused (409). The server validates live states, worker capability, policy " +
+			"holds and credential usability; a policy refusal is 409, with nothing written. " +
+			"Foreign or unknown runs are 404. Warnings print to stderr without refusing. " +
+			"The response shows pending versus committed state; a request is not an applied switch.",
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := env.client(gf)
@@ -357,12 +351,8 @@ func newRunSetTokenCmd(env Env, gf *globalFlags) *cobra.Command {
 	return setToken
 }
 
-// setTokenOverride resolves `uzi run set-token`'s positional label + mode flags into the
-// wire override (PRD #1247 M4, D12): exactly one of {label, --auto, --default, --inherit},
-// mutually exclusive. A label is resolved CLIENT-SIDE to {pinned, secret_id} via
-// ListSecrets + findSecretByLabel (kind-filtered to anthropic_token); an unknown label is a
-// clean usage refusal naming `uzi token list`, and a wrong-kind label names its kind. The
-// three keywords ride as a bare mode with no server round-trip.
+// setTokenOverride resolves labels against the owner-scoped run harness, never
+// against a provider account inferred from a label. State eligibility remains server-owned.
 func setTokenOverride(cmd *cobra.Command, args []string, c uzicli.Client) (uzicli.SetRunCredentialOverride, error) {
 	auto, _ := cmd.Flags().GetBool("auto")
 	def, _ := cmd.Flags().GetBool("default")
@@ -388,6 +378,20 @@ func setTokenOverride(cmd *cobra.Command, args []string, c uzicli.Client) (uzicl
 			"a token label, --auto, --default and --inherit are mutually exclusive; pass exactly one")
 	}
 
+	run, err := c.GetRun(cmd.Context(), args[0])
+	if err != nil {
+		return uzicli.SetRunCredentialOverride{}, err
+	}
+	codex := run.Harness == "codex"
+	if run.Harness != "claude" && !codex {
+		return uzicli.SetRunCredentialOverride{}, uzicli.Exitf(uzicli.ExitUsage,
+			"set-token does not support harness %q", sanitizeTTY(run.Harness))
+	}
+	if codex && label == "" {
+		return uzicli.SetRunCredentialOverride{}, uzicli.Exitf(uzicli.ExitUsage,
+			"Codex requires an explicit codex_auth or openai_api_key label; no auto/default/inherit")
+	}
+
 	switch {
 	case auto:
 		return uzicli.SetRunCredentialOverride{Mode: "auto"}, nil
@@ -402,17 +406,49 @@ func setTokenOverride(cmd *cobra.Command, args []string, c uzicli.Client) (uzicl
 	if err != nil {
 		return uzicli.SetRunCredentialOverride{}, err
 	}
-	target, ok := findSecretByLabel(secrets, kindAnthropicToken, label)
-	if !ok {
-		// A NON-anthropic secret carrying this label: name its kind so the refusal reads true.
-		if other, found := findSecretByLabel(secrets, "", label); found {
+	noun := "Anthropic token"
+	allowed := "Anthropic tokens"
+	if codex {
+		noun = "Codex credential (codex_auth or openai_api_key)"
+		allowed = "Codex subscriptions (codex_auth) or OpenAI API keys (openai_api_key)"
+	}
+	var targetID string
+	matches := 0
+	var disabled bool
+	var otherKind string
+	for _, secret := range secrets {
+		if !strings.EqualFold(secret.Label, label) {
+			continue
+		}
+		eligible := secret.Kind == kindAnthropicToken
+		if codex {
+			eligible = secret.Kind == kindCodexAuth || secret.Kind == kindOpenAIAPIKey
+		}
+		if !eligible {
+			otherKind = secret.Kind
+			continue
+		}
+		matches++
+		targetID = secret.ID
+		disabled = secretDisabled(secret)
+	}
+	if matches > 1 {
+		return uzicli.SetRunCredentialOverride{}, uzicli.Exitf(uzicli.ExitUsage,
+			"ambiguous %s label %q; rename credentials in the web UI", noun, sanitizeTTY(label))
+	}
+	if matches == 0 {
+		if otherKind != "" {
 			return uzicli.SetRunCredentialOverride{}, uzicli.Exitf(uzicli.ExitUsage,
-				"set-token accepts only Anthropic tokens; %q is a %s credential", label, tokenKindAlias(other.Kind))
+				"set-token accepts only %s for this harness; %q is a %s credential", allowed, sanitizeTTY(label), sanitizeTTY(tokenKindAlias(otherKind)))
 		}
 		return uzicli.SetRunCredentialOverride{}, uzicli.Exitf(uzicli.ExitUsage,
-			"no Anthropic token labelled %q; `uzi token list` shows yours", label)
+			"no %s labelled %q; `uzi token list` shows yours", noun, sanitizeTTY(label))
 	}
-	return uzicli.SetRunCredentialOverride{Mode: "pinned", SecretID: target.ID}, nil
+	if disabled || targetID == "" {
+		return uzicli.SetRunCredentialOverride{}, uzicli.Exitf(uzicli.ExitUsage,
+			"credential %q is disabled or unavailable; choose an enabled credential", sanitizeTTY(label))
+	}
+	return uzicli.SetRunCredentialOverride{Mode: "pinned", SecretID: targetID}, nil
 }
 
 // newRunMrReworkCmd builds `uzi run mr-rework`.
@@ -462,6 +498,67 @@ func newRunMrReworkCmd(env Env, gf *globalFlags) *cobra.Command {
 	mrRework.Flags().Bool("enabled", true, "whether this run's MR review comments are auto-reworked; pass --enabled=false to turn it off")
 	mrRework.Flags().Bool("clear", false, "clear the per-run override back to inherit (follow the account default)")
 	return mrRework
+}
+
+// newRunCIAutofixCmd builds `uzi run ci-autofix`.
+func newRunCIAutofixCmd(env Env, gf *globalFlags) *cobra.Command {
+	ciAutofix := &cobra.Command{
+		Use:   "ci-autofix <run-id>",
+		Short: "Set whether automatic CI fixes run on this run's branch (--enabled[=false], or --clear to inherit)",
+		Long: "Set the per-run override for AUTOMATIC CI fixes on this run's branch. Tri-state, and " +
+			"editable on a COMPLETED run:\n\n" +
+			"  --enabled            allow automatic CI fixes on this run's branch\n" +
+			"  --enabled=false      stop them (a red pipeline is never auto-fixed)\n" +
+			"  --clear              clear the override back to inherit (follow your account default)\n\n" +
+			"The override that counts is the one on the branch's selected run: the newest non-cancelled " +
+			"issue, ci_fix, prompt or self-improve run that has an MR. A ci_fix repair run inherits the " +
+			"value and can become the selected run, so after a repair, re-enable it by editing that run; " +
+			"the command prints the governing run when it is another of your runs. The admin gate always wins. A manual Fix CI " +
+			"(the web button or the ci fix command) is never blocked by this setting. The override does not expire, so " +
+			"re-enable it when you are done.\n\n" +
+			"A foreign or unknown run is a 404 (exit 4). Prints the run's resulting CI_AUTOFIX state " +
+			"(inherit/on/off); --json prints the full result including the governing run and your " +
+			"in-flight CI fix runs.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := env.client(gf)
+			if err != nil {
+				return err
+			}
+			clear, _ := cmd.Flags().GetBool("clear")
+			var enabled *bool
+			if clear {
+				if cmd.Flags().Changed("enabled") {
+					return uzicli.Exitf(uzicli.ExitUsage, "--clear and --enabled are mutually exclusive")
+				}
+			} else {
+				v, _ := cmd.Flags().GetBool("enabled")
+				enabled = &v
+			}
+			res, err := c.SetRunCIAutofix(cmd.Context(), args[0], enabled)
+			if err != nil {
+				return err
+			}
+			p := env.printer(gf)
+			if p.Format == uzicli.FormatJSON {
+				return p.JSON(res)
+			}
+			if err := renderRunDetail(p, res.Run); err != nil {
+				return err
+			}
+			if res.GoverningRunID != nil {
+				p.Printf("run %s governs automatic CI fixes on this branch; edit that run to change them\n", *res.GoverningRunID)
+			}
+			if len(res.InflightFixRunIDs) > 0 {
+				p.Printf("CI fix run(s) %s in flight on this branch keep their own setting; cancel them or set it on them too\n",
+					strings.Join(res.InflightFixRunIDs, ", "))
+			}
+			return nil
+		},
+	}
+	ciAutofix.Flags().Bool("enabled", true, "whether automatic CI fixes run on this run's branch; pass --enabled=false to turn them off")
+	ciAutofix.Flags().Bool("clear", false, "clear the per-run override back to inherit (follow your account default)")
+	return ciAutofix
 }
 
 // newRunReworkCmd builds `uzi run rework`.

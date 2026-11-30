@@ -1,0 +1,296 @@
+package handler
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/vtmocanu/uzi/api/internal/auth"
+	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/forgesvc"
+	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+)
+
+func TestEvalPublicRoutesLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	forges := forgesvc.New(fixture.q, fixture.box, time.Second, nil)
+	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
+	lim := mw.NewLimiter(100, time.Minute, nil)
+	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
+
+	owner := cliSeedUser(t, pool, false)
+	foreign := cliSeedUser(t, pool, false)
+	ownerJWT := cliMintJWT(t, pool, owner)
+	ownerToken := cliMintToken(t, pool, owner, "user")
+	foreignToken := cliMintToken(t, pool, foreign, "user")
+	repo := cliSeedOwnedRepo(t, pool, owner)
+
+	evalID, candidateID, trialID := uuid.New(), uuid.New(), uuid.New()
+	baseSHA := strings.Repeat("a", 40)
+	patch := "diff --git a/a b/a\n"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(patch)))
+	cliMustExec(t, pool, `INSERT INTO evals
+		(id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title,
+		 issue_body, issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at, finished_at)
+		VALUES ($1, $2, $3, 'eval-route-test', 2, 42, 'issue', '', $4, $5, 1, '{}', 'completed', now(), now())`,
+		evalID, owner, repo, digest, baseSHA)
+	cliMustExec(t, pool, `INSERT INTO eval_candidates
+		(id, eval_id, label, harness, model, effort, trials) VALUES ($1, $2, 'a', 'claude', 'sonnet', '', 1)`, candidateID, evalID)
+	cliMustExec(t, pool, `INSERT INTO eval_trials
+		(id, eval_id, candidate_id, ordinal, base_sha, status, finished_at, artifact_receipt_id,
+		 artifact_worker_id, artifact_claim_generation, artifact_digest, patch, patch_sha256, patch_size)
+		VALUES ($1, $2, $3, 1, $4, 'completed', now(), $5, $6, 1, $7, $8, $7, $9)`,
+		trialID, evalID, candidateID, baseSHA, uuid.New(), uuid.New(), digest, []byte(patch), len(patch))
+
+	evalPath := "/api/evals/" + evalID.String()
+	confirmPath := evalPath + "/confirm"
+	patchPath := evalPath + "/trials/" + trialID.String() + "/patch"
+	createBody := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"idempotency_key":"create","candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1},{"label":"b","harness":"claude","model":"sonnet","trials":1}],"lead_reviewer":{"harness":"claude","model":"opus"}}`, repo.String())
+	confirmBody := `{"revision":2}`
+	assertStatus := func(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+		t.Helper()
+		if rec.Code != want {
+			t.Fatalf("status = %d, want %d, body = %s", rec.Code, want, rec.Body.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/evals", createBody},
+		{http.MethodGet, evalPath, ""},
+		{http.MethodPost, confirmPath, confirmBody},
+		{http.MethodGet, patchPath, ""},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+			assertStatus(t, rec, http.StatusUnauthorized)
+			assertStatus(t, bearerReqBody(router, tc.method, tc.path, foreignToken, tc.body), http.StatusNotFound)
+			if tc.method == http.MethodPost {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: ownerJWT}) //nolint:gosec // The test sends a session cookie to httptest.
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				assertStatus(t, rec, http.StatusForbidden)
+			}
+		})
+	}
+
+	for _, rec := range []*httptest.ResponseRecorder{
+		cookieReq(t, router, http.MethodGet, evalPath, ownerJWT, ""),
+		cookieReq(t, router, http.MethodPost, confirmPath, ownerJWT, confirmBody),
+		bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, confirmBody),
+	} {
+		assertStatus(t, rec, http.StatusOK)
+		var view evalsvc.View
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.ID != evalID || view.Revision != 2 ||
+			view.TrialID == nil || *view.TrialID != trialID {
+			t.Fatalf("unexpected eval response %s (decode error %v)", rec.Body.String(), err)
+		}
+	}
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":1}`), http.StatusConflict)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":2} {}`), http.StatusBadRequest)
+	cliMustExec(t, pool, `UPDATE evals SET grade_config = '{}' WHERE id = $1`, evalID)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, confirmBody), http.StatusBadRequest)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":1,"confirm_grading":true}`), http.StatusConflict)
+	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":2,"confirm_grading":true}`), http.StatusOK)
+
+	rec := bearerReq(router, http.MethodGet, patchPath, ownerToken)
+	assertStatus(t, rec, http.StatusOK)
+	if got := rec.Body.String(); got != patch {
+		t.Fatalf("patch = %q, want %q", got, patch)
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="trial.patch"` {
+		t.Errorf("Content-Disposition = %q", got)
+	}
+	assertStatus(t, bearerReq(router, http.MethodGet, evalPath+"/report", foreignToken), http.StatusNotFound)
+	assertStatus(t, bearerReq(router, http.MethodGet, evalPath+"/report", ownerToken), http.StatusOK)
+	list := bearerReq(router, http.MethodGet, "/api/evals", foreignToken)
+	assertStatus(t, list, http.StatusOK)
+	if strings.Contains(list.Body.String(), evalID.String()) {
+		t.Fatal("foreign list includes owner eval")
+	}
+	cliMustExec(t, pool, `UPDATE evals SET finished_at=now()-interval '31 days' WHERE id=$1`, evalID)
+	assertStatus(t, bearerReq(router, http.MethodGet, patchPath, ownerToken), http.StatusNotFound)
+	if err := h.evalSvc.Maintain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var purged bool
+	if err := pool.QueryRow(t.Context(), `SELECT patch IS NULL AND patch_size=$2 AND artifacts_purged_at IS NOT NULL
+		FROM eval_trials WHERE id=$1`, trialID, len(patch)).Scan(&purged); err != nil || !purged {
+		t.Fatalf("expiry did not preserve metadata: purged=%t err=%v", purged, err)
+	}
+	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, foreignToken), http.StatusNotFound)
+	assertStatus(t, bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusNoContent)
+	assertStatus(t, bearerReq(router, http.MethodGet, evalPath, ownerToken), http.StatusNotFound)
+
+}
+
+func TestEvalRetentionCapOnCancelLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	h := New(pool, fixture.q, fixture.cfg, fixture.box, forgesvc.New(fixture.q, fixture.box, time.Second, nil),
+		fixture.wsvc, nil, fixture.hub, fixture.settings)
+	owner := cliSeedUser(t, pool, false)
+	repo := cliSeedOwnedRepo(t, pool, owner)
+	active := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key,
+		issue_iid, issue_title, issue_body, issue_digest, base_sha, max_trials, admission_summary,
+		status, confirmed_at, finished_at)
+		SELECT gen_random_uuid(), $1, $2, 'retained-'||n, 42, 'issue','',repeat('a',64),repeat('b',40),1,
+		'{}','completed',now(),now()-make_interval(secs=>n)
+		FROM generate_series(1,50) n`, owner, repo)
+	cliMustExec(t, pool, `INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key,
+		issue_iid, issue_title, issue_body, issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at)
+		VALUES ($1,$2,$3,'cancel-at-cap',42,'issue','',repeat('a',64),repeat('b',40),1,'{}','running',now())`, active, owner, repo)
+	cliMustExec(t, pool, `INSERT INTO eval_candidates (eval_id,label,harness,model,effort,trials)
+		SELECT id,'a','claude','sonnet','',1 FROM evals WHERE owner_user_id=$1`, owner)
+	cliMustExec(t, pool, `INSERT INTO eval_trials (eval_id,candidate_id,ordinal,base_sha,status,finished_at,
+		artifact_receipt_id,artifact_worker_id,artifact_claim_generation,artifact_digest,patch,patch_sha256,patch_size,neutral_pack)
+		SELECT e.id,c.id,1,e.base_sha,'completed',COALESCE(e.finished_at,now()-interval '2 days'),gen_random_uuid(),gen_random_uuid(),
+		1,repeat('c',64),repeat('x',2097152)::bytea,repeat('c',64),2097152,repeat('x',2097152)::bytea
+		FROM evals e JOIN eval_candidates c ON c.eval_id=e.id WHERE e.owner_user_id=$1`, owner)
+	if view, err := h.evalSvc.Cancel(t.Context(), owner, active); err != nil || view.Status != "cancelled" {
+		t.Fatalf("cancel at cap: %s, %v", view.Status, err)
+	}
+	var bytes int64
+	var evicted bool
+	if err := pool.QueryRow(t.Context(), `SELECT
+		sum(COALESCE(octet_length(t.patch),0)+COALESCE(octet_length(t.neutral_pack),0)),
+		bool_or(e.idempotency_key='cancel-at-cap' AND t.patch IS NULL AND t.neutral_pack IS NULL
+			AND t.artifacts_purged_at IS NOT NULL AND t.artifact_receipt_id IS NOT NULL AND t.patch_size=2097152)
+		FROM evals e JOIN eval_trials t ON t.eval_id=e.id WHERE e.owner_user_id=$1`, owner).
+		Scan(&bytes, &evicted); err != nil || bytes != 200*1024*1024 || !evicted {
+		t.Fatalf("retention cap = %d bytes, oldest evicted=%t, err=%v", bytes, evicted, err)
+	}
+
+	// A contended owner at the front of the expiry page must not prevent
+	// another owner's artifact from expiring during the same sweep.
+	other := cliSeedUser(t, pool, false)
+	otherRepo := cliSeedOwnedRepo(t, pool, other)
+	otherEval := uuid.New()
+	cliMustExec(t, pool, `INSERT INTO evals(id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,issue_body,
+		issue_digest,base_sha,max_trials,admission_summary,status,finished_at)
+		VALUES($1,$2,$3,'other-expired',42,'issue','',repeat('a',64),repeat('b',40),1,'{}','completed',now()-interval '31 days')`,
+		otherEval, other, otherRepo)
+	cliMustExec(t, pool, `WITH candidate AS (
+		INSERT INTO eval_candidates(eval_id,label,harness,model,effort,trials)
+		VALUES($1,'a','claude','sonnet','',1) RETURNING id)
+		INSERT INTO eval_trials(eval_id,candidate_id,ordinal,base_sha,status,finished_at,patch,patch_sha256,patch_size)
+		SELECT $1,id,1,repeat('b',40),'completed',now()-interval '31 days','x'::bytea,repeat('c',64),1 FROM candidate`, otherEval)
+	cliMustExec(t, pool, `UPDATE evals SET finished_at=now()-interval '32 days'
+		WHERE owner_user_id=$1 AND idempotency_key='retained-50'`, owner)
+	ctx := t.Context()
+	locker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = locker.Rollback(ctx) }()
+	if err := fixture.q.WithTx(locker).LockEvalOwner(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.evalSvc.Maintain(ctx); err == nil {
+		t.Fatal("contended owner did not reach the bounded lock timeout")
+	}
+	var otherPurged bool
+	if err := pool.QueryRow(ctx, "SELECT patch IS NULL FROM eval_trials WHERE eval_id=$1", otherEval).Scan(&otherPurged); err != nil || !otherPurged {
+		t.Fatalf("second owner starved behind locked owner: purged=%t err=%v", otherPurged, err)
+	}
+	if err := locker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cliMustExec(t, pool, "UPDATE evals SET finished_at=now()-interval '32 days' WHERE owner_user_id=$1", owner)
+	remaining := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_trials t JOIN evals e ON e.id=t.eval_id
+			WHERE e.owner_user_id=$1 AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL)`, owner).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if err := h.evalSvc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := remaining(); n == 0 || n >= 50 {
+		t.Fatalf("first expiry page removed the wrong number of artifacts: remaining=%d", n)
+	}
+	if err := h.evalSvc.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := remaining(); n != 0 {
+		t.Fatalf("second expiry page left %d artifacts", n)
+	}
+
+}
+
+func TestEvalSnapshotReadQuotasLiveDB(t *testing.T) {
+	fixture, _, pool := cliLiveDB(t)
+	owner := cliSeedUser(t, pool, false)
+	ownerID := pgconv.UUID(owner)
+	for _, tc := range []struct {
+		name        string
+		rows, bytes int
+	}{
+		{"count", 257, 1},
+		{"bytes", 40, 65536},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := uuid.New()
+			cliMustExec(t, pool, `INSERT INTO agent_templates(id,name,description,prompt_body,scope,user_id)
+				VALUES($1,$2,'description','body','user',$3)`, template, "skill-quota-"+tc.name, owner)
+			cliMustExec(t, pool, `WITH made AS (
+				INSERT INTO skills(name,description,body,scope,user_id)
+				SELECT $2||n,'description',repeat('x',$3),'user',$1 FROM generate_series(1,$4::int) n
+				RETURNING id)
+				INSERT INTO agent_skill_allocations(template_id,skill_id,user_id)
+				SELECT $5,id,$1 FROM made`, owner, tc.name, tc.bytes, tc.rows, template)
+			rows, err := fixture.q.ListEvalSkillAllocations(t.Context(), ownerID)
+			if err != nil || len(rows) == 0 || len(rows) > 257 {
+				t.Fatalf("skill quota rows=%d err=%v", len(rows), err)
+			}
+			for _, row := range rows {
+				if row.WithinLimit || row.Body != "" || row.Description != "" {
+					t.Fatal("oversized skills returned body data")
+				}
+			}
+			cliMustExec(t, pool, "DELETE FROM skills WHERE user_id=$1", owner)
+		})
+	}
+	for _, tc := range []struct {
+		name        string
+		rows, bytes int
+	}{
+		{"template_count", 65, 1},
+		{"template_bytes", 32, 65536},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliMustExec(t, pool, "DELETE FROM agent_templates WHERE user_id=$1", owner)
+			cliMustExec(t, pool, `WITH made AS (
+				INSERT INTO agent_templates(name,description,prompt_body,scope,user_id)
+				SELECT 'template-quota-'||n,'description',repeat('x',$3),'user',$1 FROM generate_series(1,$2::int) n
+				RETURNING id)
+				INSERT INTO agent_template_allocations(template_id,user_id,enabled)
+				SELECT id,$1,true FROM made`, owner, tc.rows, tc.bytes)
+			if tc.name == "template_bytes" {
+				visible, err := fixture.q.ListClaimAgentTemplates(t.Context(), ownerID)
+				if err != nil || len(visible) > 64 {
+					t.Fatalf("template byte fixture would trip row quota: rows=%d err=%v", len(visible), err)
+				}
+			}
+			snapshot, err := fixture.q.GetEvalTemplateSnapshot(t.Context(), ownerID)
+			if err != nil || snapshot.WithinLimit || string(snapshot.Payload) != "[]" {
+				t.Fatalf("oversized template snapshot: within=%t bytes=%d err=%v", snapshot.WithinLimit, len(snapshot.Payload), err)
+			}
+		})
+	}
+}

@@ -39,8 +39,8 @@ func (*scopedClaimTx) Commit(context.Context) error                 { return nil
 func (*scopedClaimTx) Rollback(context.Context) error               { return nil }
 func (tx *scopedClaimTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if strings.Contains(sql, "name: SetWorkerSnapshotState ") {
-		tx.worker.SnapshotEpoch = args[0].(int64)
-		if args[1].(bool) {
+		tx.worker.SnapshotEpoch = args[2].(int64) // $1 held receipt, $2 register nonce, $3 epoch, $4 overflow
+		if args[3].(bool) {
 			tx.worker.PendingOverflowUntil = pgconv.Time(time.Now().Add(time.Hour))
 		}
 	}
@@ -103,6 +103,10 @@ func (tx *scopedClaimTx) QueryRow(_ context.Context, sql string, args ...any) pg
 			return scopedClaimRow{err: pgx.ErrNoRows}
 		}
 		return scopedClaimRow{value: r}
+	case "HasQueuedRunForUser":
+		// Issue #4602 idle precheck: the fixture always offers a claimable candidate, so the
+		// owner has a queued run and ClaimRun stays the authoritative claim.
+		return scopedClaimRow{value: true}
 	case "ClaimRun":
 		tx.claims++
 		return scopedClaimRow{value: tx.candidate}
@@ -118,6 +122,9 @@ func (tx *scopedClaimTx) QueryRow(_ context.Context, sql string, args ...any) pg
 		return scopedClaimRow{err: pgx.ErrNoRows}
 	case "LockSecretEnablementForShareNowait":
 		return scopedClaimRow{value: false}
+	case "LockUserVaultStateForKeyShareNowait":
+		// PRD #4416: a lead-lane claim finish share-locks the owner row; the fixture owner is unlocked.
+		return scopedClaimRow{value: store.LockUserVaultStateForKeyShareNowaitRow{VaultMode: store.VaultModeUnprotected}}
 	case "GetUserCredentialsResetAt":
 		// Scoped-claim fixture users have never redeemed a reset link (NULL marker).
 		return scopedClaimRow{value: pgtype.Timestamptz{}}
@@ -157,7 +164,8 @@ func (tx *scopedClaimTx) Query(_ context.Context, sql string, _ ...any) (pgx.Row
 		if tx.afterTargets != nil {
 			tx.afterTargets()
 		}
-	case "ListWorkerPendingSince", "ListFreshWorkerPendingOutcomeSince", "LockOpenCustodyHoldsForRunWorkerGeneration":
+	case "ListWorkerPendingSince", "ListFreshWorkerPendingOutcomeSince", "LockOpenCustodyHoldsForRunWorkerGeneration",
+		"ListRunEnvEffectiveKeysForRun", "ListRunEnvRedactKeysForRun":
 	default:
 		return nil, fmt.Errorf("unexpected collection query %s", strings.Fields(sql)[2])
 	}

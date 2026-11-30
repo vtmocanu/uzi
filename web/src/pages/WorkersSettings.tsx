@@ -4,11 +4,12 @@
 // (fleet status, upgrade rolls, the sidebar attention badge), not a preference.
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { api, type BindMode, type Worker } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, PageHeader, SectionTitle, Select, Skeleton, cx } from "../components/ui";
+import { keepInRowView, PinnedBlock, TabRow, tabClass } from "../components/TabRow";
 import { FleetUpgradePanel, WorkerUpgradeBadge, WorkerUpgradeDetail } from "../components/WorkerUpgradeBadge";
 import { useAppVersion } from "../components/AppShell";
 import { PlusIcon, ServerIcon } from "../components/icons";
@@ -17,6 +18,8 @@ import { HostedWorkers } from "../components/HostedWorkers";
 import { WorkerRunBadge } from "../components/WorkerRunBadge";
 import { WorkerPendingOutcomeBadge } from "../components/WorkerPendingOutcomeBadge";
 import { ForgeOriginStatus } from "../components/ForgeOriginStatus";
+import { WorkerStatusBadge } from "../components/WorkerStatusBadge";
+import { hibernationCleanupText, isHibernating } from "../lib/workerHibernation";
 import { WorkerCordonBadge } from "../components/WorkerCordonBadge";
 import { WorkerCordonMetadata } from "../components/WorkerCordonMetadata";
 import { WorkerCordonControls } from "../components/WorkerCordonControls";
@@ -40,6 +43,7 @@ const deleteButtonId = (workerId: string) => `worker-delete-${workerId}`;
 // tabIndex={-1} so the at-quota "delete one to provision another" jump can focus the
 // first hosted row's CONTAINER after crossing tabs (D10) — never a Delete button.
 const rowId = (workerId: string) => `worker-row-${workerId}`;
+const WORKER_HASH_PREFIX = "#worker-row-";
 // Stable id for the row's worker-name <span>, mirroring rowId/deleteButtonId. The row
 // <li> points aria-labelledby here so a screen reader announces the worker's name when
 // the at-quota jump programmatically focuses the row — an aria-label would suppress the
@@ -127,10 +131,6 @@ type Tab = "workers" | "add";
 const TAB_ORDER: Tab[] = ["workers", "add"];
 const tabId = (t: Tab) => `workers-tab-${t}`;
 const panelId = (t: Tab) => `workers-panel-${t}`;
-const TAB_BASE =
-  "-mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors";
-const TAB_ACTIVE = "border-brand text-fg";
-const TAB_INACTIVE = "border-transparent text-muted hover:border-edge-strong hover:text-fg";
 
 // A hosted worker that counts toward the manual hosted quota. Mirrors the server's
 // CountHostedWorkersForUser (`kind = 'hosted' AND NOT ephemeral`): ephemeral workers,
@@ -356,7 +356,10 @@ export function WorkersSettings() {
     e.preventDefault();
     const target = TAB_ORDER[next];
     selectTab(target);
-    tabRefs.current[target]?.focus();
+    const el = tabRefs.current[target];
+    el?.focus({ preventScroll: true });
+    // preventScroll also skips the row's sideways scroll, so reveal the tab ourselves.
+    keepInRowView(el?.closest<HTMLElement>('[role="tablist"]'), el);
   };
 
   // rebind points one worker at a named token, or clears the binding when the
@@ -430,7 +433,7 @@ export function WorkersSettings() {
     // Resolved #200 (the M3 exhaustive-deps review): `announce` is now listed rather
     // than suppressed. Because it is stable its only effect is lint compliance — no
     // added churn, so the M3 concern (a dep re-creating this callback on churn the
-    // paragraph argues cannot happen) does not arise. Same treatment as Dashboard's
+    // paragraph argues cannot happen) does not arise. Same treatment as the Overview hook's
     // first-load effect; the exhaustive-deps disable directive is gone.
     [pooledCount, announce, acquire, release, acceptWorker],
   );
@@ -528,6 +531,42 @@ export function WorkersSettings() {
       setTab(workers.length === 0 ? "add" : "workers");
     }
   }, [loading, workers.length, searchParams]);
+
+  // Deep link `#worker-row-<encodeURIComponent(id)>` (command menu, pasted URL): once per
+  // location.key, switch to Your workers (also from the Add tab of a mounted page) and queue
+  // a reveal. It sits after the landing-tab effect and takes the latch so that effect cannot
+  // overwrite the tab it sets. The reveal effect below waits for the load and for the panel
+  // to un-hide; an id the list does not hold is dropped without moving focus.
+  const location = useLocation();
+  const consumedLocationKey = useRef<string | null>(null);
+  const [pendingReveal, setPendingReveal] = useState<string | null>(null);
+  const [revealedId, setRevealedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!location.hash.startsWith(WORKER_HASH_PREFIX)) return;
+    if (consumedLocationKey.current === location.key) return;
+    consumedLocationKey.current = location.key;
+    let id: string;
+    try {
+      id = decodeURIComponent(location.hash.slice(WORKER_HASH_PREFIX.length));
+    } catch {
+      return;
+    }
+    if (!id) return;
+    initialTabApplied.current = true;
+    setTab("workers");
+    setRevealedId(null);
+    setPendingReveal(id);
+  }, [location.key, location.hash]);
+  useEffect(() => {
+    if (!pendingReveal || loading || tab !== "workers") return;
+    setPendingReveal(null);
+    if (!workers.some((w) => w.id === pendingReveal)) return;
+    const el = document.getElementById(rowId(pendingReveal));
+    if (!el) return;
+    el.scrollIntoView?.({ block: "nearest" });
+    el.focus();
+    setRevealedId(pendingReveal);
+  }, [pendingReveal, loading, tab, workers]);
 
   // Move focus to whatever we just announced. Deleting destroys the control the user
   // acted through — the row and its button both go — so focus would otherwise land on
@@ -646,7 +685,8 @@ export function WorkersSettings() {
           with two role=tab buttons carrying ids, aria-selected, aria-controls, a roving
           tabIndex and the arrow/Home/End handler. Both tabs are always rendered (a
           one-tab tablist is an a11y smell). `Your workers · N` carries the live count. */}
-      <div className="flex gap-1 overflow-x-auto border-b border-edge" role="tablist" aria-label="Workers">
+      <PinnedBlock>
+      <TabRow role="tablist" aria-label="Workers">
         <button
           type="button"
           role="tab"
@@ -659,7 +699,7 @@ export function WorkersSettings() {
           }}
           onKeyDown={onTabKeyDown}
           onClick={() => selectTab("workers")}
-          className={cx(TAB_BASE, tab === "workers" ? TAB_ACTIVE : TAB_INACTIVE)}
+          className={tabClass(tab === "workers")}
         >
           Your workers{workers.length > 0 ? ` · ${workers.length}` : ""}
         </button>
@@ -675,11 +715,12 @@ export function WorkersSettings() {
           }}
           onKeyDown={onTabKeyDown}
           onClick={() => selectTab("add")}
-          className={cx(TAB_BASE, tab === "add" ? TAB_ACTIVE : TAB_INACTIVE)}
+          className={tabClass(tab === "add")}
         >
           Add a worker
         </button>
-      </div>
+      </TabRow>
+      </PinnedBlock>
 
       {tab === null ? (
         /* Before the first load resolves: no tab is selected and neither panel is shown,
@@ -720,7 +761,7 @@ export function WorkersSettings() {
             {/* PRD #1349 M6 (D8): the durable custody resolution surface. Self-hides when
                 there is no held work; when present it leads the panel so held work that
                 blocks claims is the first thing the owner sees on the Workers page. It is the
-                deep-link target for the board alert's "Review held work" action. */}
+                deep-link target for the Held work card's "Review held work" action. */}
             <RecoveryHoldsSurface />
 
             <Card className="space-y-3">
@@ -768,6 +809,14 @@ export function WorkersSettings() {
                 // hosted row's container here (D10). Harmless on every row.
                 id={rowId(w.id)}
                 tabIndex={-1}
+                data-revealed={revealedId === w.id ? "true" : undefined}
+                onBlur={
+                  revealedId === w.id
+                    ? (e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setRevealedId(null);
+                      }
+                    : undefined
+                }
                 // Named by its worker-name <span> (below) so a screen reader announces the
                 // worker when the at-quota jump focuses this row. aria-label would suppress
                 // the badges; aria-labelledby names the row without hiding them.
@@ -776,7 +825,10 @@ export function WorkersSettings() {
                 // focus-ring rule (index.css) excludes [tabindex="-1"], and this row is ONLY
                 // ever focused programmatically (never a tab stop), so a plain :focus ring —
                 // the app's ring convention — is safe: it can only appear right after the jump.
-                className="flex flex-col gap-2 rounded-lg border border-edge bg-raised/40 px-3 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:ring-offset-ink"
+                className={cx(
+                  "flex flex-col gap-2 rounded-lg border border-edge bg-raised/40 px-3 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:ring-offset-ink",
+                  revealedId === w.id && "ring-2 ring-brand/60 ring-offset-2 ring-offset-ink",
+                )}
               >
                 <WorkerCordonControls worker={w} disabled={rowBusy.has(w.id) || confirmingDelete === w.id}
                   hideAction={confirmingDelete === w.id}
@@ -886,9 +938,13 @@ export function WorkersSettings() {
                               {cap}
                             </Badge>
                           ))}
-                          <Badge tone="neutral" dot title="Worker heartbeat status; does not verify forge reachability.">
-                            {w.status}
-                          </Badge>
+                          {isHibernating(w) ? (
+                            <WorkerStatusBadge worker={w} />
+                          ) : (
+                            <Badge tone="neutral" dot title="Worker heartbeat status; does not verify forge reachability.">
+                              {w.status}
+                            </Badge>
+                          )}
                           <WorkerCordonBadge worker={w} />
                           <WorkerQuarantineBadge worker={w} />
                           <WorkerMemoryAuthorityBadge worker={w} />
@@ -899,6 +955,9 @@ export function WorkersSettings() {
                       </div>
 
                       <WorkerCordonMetadata worker={w} />
+                      {hibernationCleanupText(w) && (
+                        <p className="mt-1 text-xs text-muted">{hibernationCleanupText(w)}</p>
+                      )}
                       {w.forge_origin_cooldowns?.map((cooldown, index) => <ForgeOriginStatus key={index} cooldown={cooldown} />)}
                       <p className="mt-1 text-xs text-muted">Forge reachability is unverified. Cooldown advice is a bounded snapshot; missing origins do not prove health.</p>
                       {(w.forge_origin_cooldowns?.length ?? 0) >= 32 && <p className="mt-1 text-xs text-muted">Showing up to 32 origins for this worker; additional origins may be omitted.</p>}

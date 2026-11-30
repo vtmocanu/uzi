@@ -1,6 +1,11 @@
 -- PRD #3989 M3: the park writers take the hold reason (credential_disabled, or credentials_reset
--- for a run claimed after its owner's account reset), guarded to those two values. The promoter,
--- list, lock and settle queries below read both reasons; the two reassign queries stay on
+-- for a run claimed after its owner's account reset), guarded to those two values.
+-- PRD #4320 module 5: the same two park writers also park a PROVIDER-BOUND run whose claim was
+-- refused (hold_reason provider_destination_not_allowed or provider_binding_stale). Only the
+-- destination hold has a promoter arm (the list, lock and settle queries below read it too);
+-- provider_binding_stale is final: the run's frozen key or revision changed, so only a new run
+-- helps, and no query below reads it. The promoter, list, lock and settle queries below read
+-- both credential reasons plus the destination hold; the two reassign queries stay on
 -- credential_disabled (a credentials_reset hold has no credential to re-point).
 --
 -- Credential disablement parks an UNDELIVERED claim (status 'claimed', exact worker and
@@ -50,10 +55,77 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.worker_id = @worker_id
-  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset')
+  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
   AND runs.claim_generation = @claim_generation
   AND runs.claim_released_at IS NULL
   AND runs.status = 'claimed';
+
+-- PRD #3250: the claim finisher's park for a run whose start-time run_override model or effort the
+-- claim cannot honor (the model is not servable by the run's harness, or the effort is out of set).
+-- It is ParkCredentialDisabledRun's twin with the reason fixed: the same exact-claim fence (status
+-- 'claimed' at this worker and generation, claim unreleased), the same undelivered-claim shape
+-- (worker_id kept as affinity, claim_released_at set, capability revoked and epoch bumped, no
+-- released_worker_* pair), and the same one-claim Fresh restore (#3607 Mf) because the payload was
+-- never delivered. hold_reason is overwritten unconditionally, as there (a resumed completion_blocked
+-- annotation is superseded). No automatic promoter reads this hold: only the owner's resume
+-- (ResumePausedRun) leaves it, and the next claim parks it again until the run is replaced.
+-- name: ParkRunOverrideUnavailableRun :execrows
+WITH fresh_restored AS (
+    INSERT INTO run_user_inputs (run_id, kind, body)
+    SELECT r.id, 'resume', '{"policy_fresh":"restored","generation":' || r.claim_generation::text || '}'
+    FROM runs r
+    WHERE r.id = @id AND r.worker_id = @worker_id AND r.claim_generation = @claim_generation
+      AND r.claim_released_at IS NULL AND r.status = 'claimed'
+      AND r.policy_fresh_consumed_generation = @claim_generation::bigint
+      AND r.policy_fresh_confirmed_generation IS NULL AND r.policy_preserve_required
+    RETURNING 1
+)
+UPDATE runs SET
+    policy_pending_fresh = CASE WHEN runs.policy_fresh_consumed_generation = @claim_generation::bigint AND runs.policy_fresh_confirmed_generation IS NULL AND runs.policy_preserve_required
+        THEN true ELSE runs.policy_pending_fresh END,
+    policy_fresh_consumed_generation = CASE WHEN runs.policy_fresh_consumed_generation = @claim_generation::bigint AND runs.policy_fresh_confirmed_generation IS NULL AND runs.policy_preserve_required
+        THEN NULL ELSE runs.policy_fresh_consumed_generation END,
+    status = 'paused',
+    status_since = now(),
+    hold_reason = 'run_override_unavailable',
+    claim_released_at = now(),
+    codex_cap_hash = NULL,
+    codex_claim_epoch = codex_claim_epoch + 1,
+    health = 'ok', health_reason = NULL, health_since = NULL,
+    updated_at = now()
+WHERE runs.id = @id AND runs.worker_id = @worker_id
+  AND runs.claim_generation = @claim_generation
+  AND runs.claim_released_at IS NULL
+  AND runs.status = 'claimed';
+
+-- PRD #3250: the run feed line for a run_override_unavailable park, written in the SAME transaction
+-- as ParkRunOverrideUnavailableRun (the caller holds the run row lock). A server-authored message on
+-- a held run has no live claim, so it appends at the next free seq (past runs.last_seq and the stored
+-- maximum) and advances runs.last_seq in the same statement, as InsertCodexReadmitRunMessage does.
+-- Fenced on the hold itself; no row back (the run left the hold, or a seq collision) is
+-- pgx.ErrNoRows and the caller rolls the park back. The payload carries no secret material.
+-- name: InsertRunOverrideUnavailableMessage :one
+WITH next AS (
+    SELECT r.id,
+           GREATEST(r.last_seq,
+                    COALESCE((SELECT MAX(m.seq) FROM run_messages m WHERE m.run_id = r.id), 0)) + 1 AS seq
+    FROM runs r
+    WHERE r.id = @run_id
+      AND r.status = 'paused' AND r.hold_reason = 'run_override_unavailable'
+),
+ins AS (
+    INSERT INTO run_messages (run_id, seq, kind, payload)
+    SELECT next.id, next.seq, 'run_override_unavailable', @payload::jsonb FROM next
+    ON CONFLICT (run_id, seq) DO NOTHING
+    RETURNING seq
+),
+bump AS (
+    UPDATE runs SET last_seq = GREATEST(runs.last_seq, ins.seq)
+    FROM ins
+    WHERE runs.id = @run_id
+    RETURNING runs.id
+)
+SELECT ins.seq FROM ins;
 
 -- The chat lane's twin of ParkCredentialDisabledRun (PRD #1732 D2/D14). ClaimChatRun has no
 -- claim generation, capability or custody hold, so the fence is the claimed chat row this
@@ -68,7 +140,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.worker_id = @worker_id
-  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset')
+  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
   AND runs.kind = 'chat'
   AND runs.status = 'claimed';
 
@@ -76,7 +148,7 @@ WHERE runs.id = @id AND runs.worker_id = @worker_id
 -- re-evaluates the current credential requirement before promoting each row.
 -- name: ListCredentialDisabledRuns :many
 SELECT id, user_id, status_since FROM runs
-WHERE user_id = @user_id AND status = 'paused' AND hold_reason IN ('credential_disabled', 'credentials_reset')
+WHERE user_id = @user_id AND status = 'paused' AND hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
   AND (sqlc.narg('after_status_since')::timestamptz IS NULL
        OR (status_since, id) > (sqlc.narg('after_status_since')::timestamptz,
                                 sqlc.narg('after_id')::uuid))
@@ -89,7 +161,7 @@ LIMIT @page_size::int;
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE runs.id = @id AND runs.user_id = @user_id
-  AND runs.status = 'paused' AND runs.hold_reason IN ('credential_disabled', 'credentials_reset')
+  AND runs.status = 'paused' AND runs.hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
   AND runs.pause_requested_at IS NULL
   AND runs.credential_override_mode IS NOT DISTINCT FROM sqlc.narg('expected_override_mode')::text
   AND runs.credential_override_secret_id IS NOT DISTINCT FROM sqlc.narg('expected_override_secret_id')::uuid
@@ -151,7 +223,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.user_id = @user_id
-  AND runs.status = 'paused' AND runs.hold_reason IN ('credential_disabled', 'credentials_reset')
+  AND runs.status = 'paused' AND runs.hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
   AND runs.pause_requested_at IS NULL
   -- The requirement the promoter evaluated must still be the run's requirement: a
   -- concurrent reassignment or rebind that is not serialized by the caller's locks
@@ -282,7 +354,7 @@ FOR SHARE NOWAIT;
 -- credential_disabled. The partial promoter index serves the DISTINCT scan.
 -- name: ListCredentialDisabledUsers :many
 SELECT DISTINCT user_id FROM runs
-WHERE status = 'paused' AND hold_reason IN ('credential_disabled', 'credentials_reset')
+WHERE status = 'paused' AND hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
   AND (sqlc.narg('after_user_id')::uuid IS NULL OR user_id > sqlc.narg('after_user_id')::uuid)
 ORDER BY user_id
 LIMIT @page_size::int;
@@ -292,6 +364,10 @@ LIMIT @page_size::int;
 -- name: LockCredentialDisabledRunForPromotion :one
 SELECT id, user_id, kind, harness, status, hold_reason, pause_requested_at, pause_mode,
        credential_override_mode, credential_override_secret_id, codex_secret_id, worker_id, checkpoint_coordinates,
+       -- PRD #4320 module 5: the frozen provider binding rides the locked read, so the promoter's
+       -- provider arms decide on the run row it already locked instead of a second GetRunByID.
+       model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev,
+       claim_generation,
        (runs.pause_requested_at IS NULL
         AND (runs.kind IN ('chat', 'judge') OR runs.interactive OR runs.started_at IS NULL OR
              (COALESCE(runs.budget_wall_seconds, @global_timeout_seconds::int)
@@ -301,6 +377,21 @@ SELECT id, user_id, kind, harness, status, hold_reason, pause_requested_at, paus
 FROM runs
 WHERE id = @id AND user_id = @user_id
 FOR UPDATE;
+
+-- PRD #4320 module 5: the promoter's rewrite of a provider_destination_not_allowed hold whose binding
+-- went stale while the run was parked (frozen key disabled, rotated, deleted, or the revision gone).
+-- The hold's copy ("resumes automatically when the URL is allowed") is false then, and only
+-- provider_binding_stale (a new run picks up the current key) is true. Guarded like the park writers:
+-- the exact status and hold, the claim generation the promoter read under the run lock, and a
+-- provider-bound run; status_since is untouched (it is the paused-time accounting anchor).
+-- name: RewriteProviderDestinationHoldStale :execrows
+UPDATE runs SET
+    hold_reason = 'provider_binding_stale',
+    updated_at = now()
+WHERE id = @id AND user_id = @user_id
+  AND status = 'paused' AND hold_reason = 'provider_destination_not_allowed'
+  AND claim_generation = @claim_generation
+  AND model_provider_id IS NOT NULL;
 
 -- The set-token verb's run lock (PRD #1733). SetRunCredential reads a run unlocked, validates the
 -- override, then takes the owner's secret mutation lock; this re-reads the run FOR UPDATE under
@@ -392,7 +483,7 @@ WITH settled_inputs AS (
     UPDATE run_user_inputs u SET consumed_at = COALESCE(u.consumed_at, now()), applied_at = now()
     WHERE u.run_id = @id AND u.kind = 'pause' AND u.applied_at IS NULL
       AND EXISTS (SELECT 1 FROM runs r WHERE r.id = @id AND r.user_id = @user_id
-                  AND r.status = 'paused' AND r.hold_reason IN ('credential_disabled', 'credentials_reset')
+                  AND r.status = 'paused' AND r.hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
                   AND r.pause_requested_at IS NOT NULL)
 )
 UPDATE runs SET
@@ -405,7 +496,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.user_id = @user_id
-  AND runs.status = 'paused' AND runs.hold_reason IN ('credential_disabled', 'credentials_reset')
+  AND runs.status = 'paused' AND runs.hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
   AND runs.pause_requested_at IS NOT NULL
   AND runs.credential_override_mode IS NOT DISTINCT FROM sqlc.narg('expected_override_mode')::text
   AND runs.credential_override_secret_id IS NOT DISTINCT FROM sqlc.narg('expected_override_secret_id')::uuid
@@ -434,7 +525,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE id = @id AND user_id = @user_id
-  AND status = 'paused' AND hold_reason IN ('credential_disabled', 'credentials_reset')
+  AND status = 'paused' AND hold_reason IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed')
   AND pause_requested_at IS NULL
   AND credential_override_mode IS NOT DISTINCT FROM sqlc.narg('expected_override_mode')::text
   AND credential_override_secret_id IS NOT DISTINCT FROM sqlc.narg('expected_override_secret_id')::uuid
@@ -448,9 +539,10 @@ WHERE id = @id AND user_id = @user_id
 RETURNING id, user_id, status;
 
 -- A one-time schedule held on credential_disabled (PRD #1732 D2) records why it waits: only
--- last_fire is written. next_fire_at, status and last_fired_at are untouched, so the row stays
+-- last_fire and its recent_fires entry are written. next_fire_at, status and last_fired_at are untouched, so the row stays
 -- due and fires once the credential is enabled. Guarded to a still-active one-time row so a
--- concurrent edit, disable or fire is never overwritten with a stale hold.
+-- concurrent edit, disable or fire is never overwritten with a stale hold; fire_epoch (issue #4512)
+-- additionally refuses a hold from an occurrence a re-arm has since replaced.
 -- name: RecordScheduleHeldFire :execrows
 UPDATE run_schedules
 SET last_fire = @last_fire,
@@ -460,4 +552,4 @@ SET last_fire = @last_fire,
       THEN jsonb_path_query_array(jsonb_build_array(@last_fire::jsonb) || recent_fires, '$[0 to 9]')
       ELSE recent_fires END,
     updated_at = now()
-WHERE id = @id AND timing = 'once' AND status = 'active';
+WHERE id = @id AND timing = 'once' AND status = 'active' AND fire_epoch = @fire_epoch;

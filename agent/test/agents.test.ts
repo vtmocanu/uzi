@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   applySubagentModelOverride,
   assembleAgents,
+  fillSubagentEffort,
   LEAD_NAME_RE,
   planTurnSubagents,
   selectSubagents,
@@ -15,6 +16,7 @@ import {
   subagentCanWrite,
   subagentWriteCapabilities,
 } from "../src/agents.js";
+import { shapeGuardedGrants } from "../src/claude-command/grants.js";
 import { reportIncidentalIssueToolName, FINDINGS_SERVER_NAME } from "../src/findings-tools.js";
 import { FORGE_SERVER_NAME } from "../src/forge-tools.js";
 import { MEMORY_SERVER_NAME } from "../src/memory-tools.js";
@@ -124,6 +126,37 @@ describe("assembleAgents", () => {
     }
   });
 
+  it("issue #4346: every composed subagent prompt forbids `go clean` and routes pressure to the lead", () => {
+    const rule = "Never run `go clean` in any form; report Go build cache or disk pressure to the lead, who decides on cleanup.";
+    assert.ok(!reviewer.prompt_body.includes("go clean"), "precondition: the raw reviewer body does not mention go clean");
+    const emptyBodied: AgentTemplate = { ...reviewer, name: "blank", prompt_body: "" };
+    const { subagents } = assembleAgents([reviewer, emptyBodied]);
+    for (const name of ["reviewer", "blank"]) {
+      const flatPrompt = subagents[name]?.prompt?.replace(/\s+/g, " ") ?? "";
+      assert.ok(flatPrompt.includes(rule), `${name}: carries the go clean prohibition`);
+      // The lead-only cleanup permission must never reach a subagent.
+      for (const leadOnly of ["completed validation-wave boundary", "Run `go clean -cache` only", "kept (filesystem episode not re-armed)"]) {
+        assert.ok(!flatPrompt.includes(leadOnly), `subagent prompt carries lead-only ${JSON.stringify(leadOnly)}`);
+      }
+    }
+  });
+
+  it("cold Go module cache: every composed subagent prompt carries the module fetch rule, also after the guard swap", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    assert.ok(!reviewer.prompt_body.includes("go list -m"), "precondition: the raw reviewer body lacks the rule");
+    const emptyBodied: AgentTemplate = { ...reviewer, name: "blank", prompt_body: "" };
+    const { subagents } = assembleAgents([reviewer, emptyBodied]);
+    const guarded = shapeGuardedGrants(subagents).agents;
+    for (const [label, defs] of [["plain", subagents], ["guarded", guarded]] as const) {
+      for (const name of ["reviewer", "blank"]) {
+        const flatPrompt = defs[name]?.prompt?.replace(/\s+/g, " ") ?? "";
+        assert.ok(flatPrompt.includes(rule), `${label} ${name}: carries the module fetch rule`);
+        assert.ok(!flatPrompt.includes("go mod download"), `${label} ${name}: no prefetch step`);
+      }
+    }
+  });
+
   it("blocks nested Agent spawning, the workflow-signal MCP server, and the memory MCP server on every subagent", () => {
     // PRD #43 M2 + PRD #90: disallowedTools denies nested Agent spawning, the run's
     // signal server (mcp__uzi → submit_plan/signal_done), AND the memory server
@@ -228,6 +261,20 @@ describe("subagentsFromTemplates (PRD #37 repo source)", () => {
     }
   });
 
+  it("cold Go module cache: repo-sourced subagent prompts carry the module fetch rule", () => {
+    const rule =
+      "During implementation or validation, give a required Go build, test, vet or lint command enough time for a cold module cache and a possible toolchain download, within the harness limits and remaining turn budget. Run no Go command just to warm the cache, and report a fetch failure or timeout without skipping, weakening or claiming success for a required check. If you need dependency source during that work, locate it with `go list -m -f '{{.Dir}}' <module>` and read that directory through the permitted shell; an empty or failed lookup does not establish that the source is missing.";
+    const subagents = subagentsFromTemplates([repoLead, repoAuditor], new Set());
+    const guarded = shapeGuardedGrants(subagents).agents;
+    for (const [label, defs] of [["plain", subagents], ["guarded", guarded]] as const) {
+      for (const name of ["lead", "auditor"]) {
+        const flatPrompt = defs[name]?.prompt?.replace(/\s+/g, " ") ?? "";
+        assert.ok(flatPrompt.includes(rule), `${label} repo ${name}: carries the module fetch rule`);
+        assert.ok(!flatPrompt.includes("go mod download"), `${label} repo ${name}: no prefetch step`);
+      }
+    }
+  });
+
   it("drops excluded names", () => {
     const subagents = subagentsFromTemplates([repoLead, repoAuditor], new Set(["lead"]));
     assert.deepStrictEqual(Object.keys(subagents), ["auditor"]);
@@ -247,6 +294,62 @@ describe("subagentsFromTemplates (PRD #37 repo source)", () => {
     const inherit = subagentsFromTemplates([repoAuditor], new Set());
     assert.strictEqual(inherit.auditor!.tools, undefined, "inherit-all is not materialized into an allowlist");
     assert.strictEqual(inherit.auditor!.prompt, withNudge("audit body"), "inherit-all subagent's prompt still carries the nudge");
+  });
+});
+
+describe("issue #3258: template effort on Claude subagents", () => {
+  const pinnedA: AgentTemplate = { name: "arch", description: "a", prompt_body: "A body", effort: "high" };
+  const unpinnedB: AgentTemplate = { name: "bee", description: "b", prompt_body: "B body" };
+
+  it("a pinned subagent keeps its pin and an unpinned one follows the run effort", () => {
+    const { subagents } = assembleAgents([pinnedA, unpinnedB]);
+    const filled = fillSubagentEffort(subagents, "medium");
+    assert.strictEqual(filled.arch?.effort, "high");
+    assert.strictEqual(filled.bee?.effort, "medium");
+  });
+
+  it("under the Runtime default (no lead effort) a pin survives and an unpinned subagent carries no effort key", () => {
+    const { subagents } = assembleAgents([pinnedA, unpinnedB]);
+    const filled = fillSubagentEffort(subagents, undefined);
+    assert.strictEqual(filled.arch?.effort, "high");
+    assert.ok(!("effort" in filled.bee!), "no effort key is added when the lead runs on the Runtime default");
+  });
+
+  it("does not mutate the input roster or its definitions", () => {
+    const { subagents } = assembleAgents([pinnedA, unpinnedB]);
+    const beeBefore = subagents.bee;
+    const filled = fillSubagentEffort(subagents, "low");
+    assert.notStrictEqual(filled, subagents);
+    assert.notStrictEqual(filled.bee, beeBefore);
+    assert.ok(!("effort" in subagents.bee!), "the assembled definition stays unfilled");
+    assert.strictEqual(subagents.arch?.effort, "high");
+  });
+
+  it("the schedule model override keeps each subagent's effort as is", () => {
+    const { subagents } = assembleAgents([pinnedA, unpinnedB]);
+    const filled = fillSubagentEffort(subagents, "medium");
+    applySubagentModelOverride(filled, "sonnet");
+    assert.strictEqual(filled.arch?.model, "sonnet");
+    assert.strictEqual(filled.arch?.effort, "high");
+    assert.strictEqual(filled.bee?.effort, "medium");
+  });
+
+  it("projects each of the five levels", () => {
+    for (const level of ["low", "medium", "high", "xhigh", "max"]) {
+      const { subagents } = assembleAgents([{ ...unpinnedB, effort: level }]);
+      assert.strictEqual(subagents.bee?.effort, level);
+    }
+  });
+
+  it("never projects a hostile or out-of-contract pin", () => {
+    for (const bad of ["HIGH", "runtime", "ultra", " high", "", "high\n"]) {
+      const own = assembleAgents([{ ...pinnedA, effort: bad }]).subagents;
+      assert.ok(!("effort" in own.arch!), `own path ignores ${JSON.stringify(bad)}`);
+      const repo = subagentsFromTemplates([{ ...pinnedA, effort: bad }], new Set());
+      assert.ok(!("effort" in repo.arch!), `repo path ignores ${JSON.stringify(bad)}`);
+    }
+    const nulled = assembleAgents([{ ...pinnedA, effort: null }]).subagents;
+    assert.ok(!("effort" in nulled.arch!), "a null pin is no pin");
   });
 });
 

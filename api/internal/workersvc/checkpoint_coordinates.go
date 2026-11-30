@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -52,7 +54,20 @@ func frozenCheckpointCoordinates(run store.Run) (*CheckpointCoordinates, error) 
 // claimCheckpointRun owns a savepoint for each of three attempts. Lineage lock
 // contention or drift rolls back custody, enrollment and the claim together.
 // Exhaustion returns idle so another normal admission can try later.
+//
+// Issue #4602: an idle precheck runs first, on the caller's transaction and before any
+// savepoint. HasQueuedRunForUser tests exact top-level conjuncts of ClaimRun's target, so
+// false means ClaimRun would claim nothing at the precheck's statement snapshot; the poll is then idle without
+// planning or executing ClaimRun. Nothing is cached between polls, and a true result admits
+// nothing by itself: ClaimRun below remains the authoritative claim.
 func (s *Service) claimCheckpointRun(ctx context.Context, tx pgx.Tx, params store.ClaimRunParams) (store.Run, error) {
+	queued, err := store.New(tx).HasQueuedRunForUser(ctx, params.UserID)
+	if err != nil {
+		return store.Run{}, err
+	}
+	if !queued {
+		return store.Run{}, pgx.ErrNoRows
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		sp, err := tx.Begin(ctx)
 		if err != nil {
@@ -64,6 +79,21 @@ func (s *Service) claimCheckpointRun(ctx context.Context, tx pgx.Tx, params stor
 			return store.Run{}, err
 		}
 		run, err := q.ClaimRun(ctx, params)
+		if err == nil {
+			run, err = expireCodexSwitchOnFreshClaim(ctx, q, run)
+		}
+		if err == nil && run.Kind == runkind.EvalTrial {
+			if run.ClaimGeneration != 1 {
+				_ = sp.Rollback(ctx)
+				return store.Run{}, pgx.ErrNoRows
+			}
+			// Admission and the first wall stamp commit together, before the worker
+			// can start checkout. The store preserves an existing deadline.
+			_, err = q.StampEvalTrialDeadline(ctx, pgconv.UUID(run.ID))
+			if errors.Is(err, pgx.ErrNoRows) {
+				err = fmt.Errorf("stamp eval trial deadline for run %s: no active trial", run.ID)
+			}
+		}
 		if err == nil && run.Kind == "task" {
 			run.CheckpointCoordinates, err = q.EnrollCheckpointCoordinates(ctx, store.EnrollCheckpointCoordinatesParams{
 				RunID: run.ID, WorkerID: uuid.UUID(params.WorkerID.Bytes), Generation: run.ClaimGeneration,

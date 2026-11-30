@@ -108,7 +108,7 @@ may propose SQL in your report.
 - Migration-safety check: `task check:migration-additive` and `task check:migration-numbering`
   (both in `gate:repo`). Neither inspects lock levels or rewrites; that part is yours.
 - Disposable database: `./e2e/run-store-it.sh` (its own PID-unique container, torn down on
-  exit), or a throwaway `postgres:17` container named OUTSIDE the `uzi-` namespace (`dba-*`),
+  exit), or a throwaway `postgres:18.7` container named OUTSIDE the `uzi-` namespace (`dba-*`),
   removed by exact name. Never touch `uzi-db-1` or the hosted database without the user's
   permission in the dispatch; follow CLAUDE.md "Destructive operations".
 - A load-bearing plan property ships as a `*LiveDB` test asserting it (`idx_run_messages_plan_seq` and its

@@ -184,18 +184,6 @@ func TestGateBlocksRepoAgentFolder(t *testing.T) {
 	}
 }
 
-// revisePendingBlocks prompts for a threaded "what should change" reply and carries
-// NO buttons (unlike reject-pending's escape hatch) — the feedback text is required.
-func TestRevisePendingBlocksPromptNoButtons(t *testing.T) {
-	ids, section := gateSummary(revisePendingBlocks(uuid.New()))
-	if len(ids) != 0 {
-		t.Fatalf("revise-pending must carry no buttons: %v", ids)
-	}
-	if !strings.Contains(strings.ToLower(section), "what should change") {
-		t.Fatalf("revise-pending must prompt for the change: %q", section)
-	}
-}
-
 // The plan-in-thread render routes the WHOLE plan blob through SlackMrkdwn (PRD #292
 // M3), which owns its own &<>-escaping: any <, >, <@Uxxx> mention, or spoofed
 // <https://evil|Open> link a hostile plan embeds is rendered INERT, while the genuine

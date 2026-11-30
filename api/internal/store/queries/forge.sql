@@ -107,9 +107,13 @@ WHERE id = $1;
 
 -- name: UpsertRepo :one
 -- Upserted whenever the membership list is fetched. Never touches `enabled`, so
--- a re-listing does not un-enable a repo the user already turned on.
-INSERT INTO repos (connection_id, forge_project_id, path_with_namespace, web_url, default_branch)
-VALUES ($1, $2, $3, $4, $5)
+-- a re-listing does not un-enable a repo the user already turned on. The insert
+-- branch marks a newly discovered repo awaiting_first_enable (PRD #4173 D13), but the
+-- repos trigger from 00475 clears it again when a removal marker says the project was
+-- enabled before it was removed; the conflict branch never touches it, and the repos
+-- trigger from 00474 clears it on first enable.
+INSERT INTO repos (connection_id, forge_project_id, path_with_namespace, web_url, default_branch, awaiting_first_enable)
+VALUES ($1, $2, $3, $4, $5, true)
 ON CONFLICT (connection_id, forge_project_id) DO UPDATE
 SET path_with_namespace = EXCLUDED.path_with_namespace,
     web_url             = EXCLUDED.web_url,
@@ -130,7 +134,20 @@ JOIN forge_connections c ON c.id = r.connection_id
 WHERE c.user_id = $1 AND r.enabled = true
 ORDER BY r.path_with_namespace ASC;
 
+-- name: ListLinkedIssueTrackerProjectShorts :many
+-- The issue tracker project short name of each LINKED repo among @ids (PRD #4173 M6): the
+-- piece the issue key of a run, schedule or finding on that repo is built from. An unlinked
+-- or unknown repo is absent from the result, so a caller reads "absent" as "no key".
+SELECT r.id, r.issue_tracker_project_short::text AS project_short
+FROM repos r
+WHERE r.id = ANY(@ids::uuid[])
+  AND r.issue_tracker_connection_id IS NOT NULL
+  AND r.issue_tracker_project_short <> '';
+
 -- name: GetRepoForUser :one
+-- issue_source_locked (PRD #4173 D13): the project was linked to an issue tracker before it was
+-- removed and this row is not linked. Every refusal of an operation that reads, imports or
+-- writes issues or starts a run reads it with awaiting_first_enable (store.RefuseNeverEnabled).
 -- One repo plus the connection fields needed to build a forge client, scoped to
 -- the owning user. guardrail_override_reason feeds the #66 gates (M4 enable, M5
 -- create): a non-NULL reason means the admin per-repo override is active, so the
@@ -139,6 +156,13 @@ ORDER BY r.path_with_namespace ASC;
 SELECT r.id, r.connection_id, r.forge_project_id, r.path_with_namespace, r.web_url,
        r.default_branch, r.enabled, r.fold_improve_uzi_backlog,
        r.guardrail_override_reason, r.guardrail_override_by, r.guardrail_override_at,
+       r.initial_import_state, r.initial_import_error_class, r.initial_import_updated_at,
+       r.issue_tracker_connection_id, r.issue_tracker_project_id, r.issue_tracker_project_short,
+       r.eligibility_tag_id, r.eligibility_tag_name, r.issue_tracker_linked_at, r.awaiting_first_enable,
+       (r.issue_tracker_connection_id IS NULL AND EXISTS (
+           SELECT 1 FROM repo_removal_markers m
+           WHERE m.user_id = c.user_id AND m.forge_type = c.forge_type AND m.base_url = c.base_url
+             AND m.forge_project_id = r.forge_project_id AND m.was_linked))::boolean AS issue_source_locked,
        c.forge_type, c.base_url, c.token_ciphertext, c.user_id, c.bot_forge_user_id
 FROM repos r
 JOIN forge_connections c ON c.id = r.connection_id
@@ -159,6 +183,12 @@ WHERE r.id = $1 AND c.user_id = $2;
 -- plus forge_project_id for slug/issue resolution.
 SELECT r.id, r.connection_id, r.forge_project_id, r.path_with_namespace, r.web_url,
        r.default_branch, r.enabled,
+       r.issue_tracker_connection_id, r.issue_tracker_project_id, r.issue_tracker_project_short,
+       r.eligibility_tag_id, r.eligibility_tag_name, r.issue_tracker_linked_at, r.awaiting_first_enable,
+       (r.issue_tracker_connection_id IS NULL AND EXISTS (
+           SELECT 1 FROM repo_removal_markers m
+           WHERE m.user_id = c.user_id AND m.forge_type = c.forge_type AND m.base_url = c.base_url
+             AND m.forge_project_id = r.forge_project_id AND m.was_linked))::boolean AS issue_source_locked,
        c.forge_type, c.base_url, c.token_ciphertext, c.user_id
 FROM repos r
 JOIN forge_connections c ON c.id = r.connection_id
@@ -218,11 +248,72 @@ JOIN users u ON u.id = c.user_id
 LEFT JOIN users ab ON ab.id = r.guardrail_override_by
 ORDER BY u.email ASC, r.path_with_namespace ASC;
 
+-- name: AdminListEnabledRepoActivity :many
+-- Issue #4334: the admin cross-user repo-activity list. UNSCOPED (admin-only,
+-- gated by RequireAdminRO on the route, precedent AdminListReposWithPrivilege). Returns every repo
+-- that is enabled OR has a listed-active run, i.e. a non-terminal run whose kind is
+-- not chat/judge/cross_check/eval_trial. That predicate mirrors the listed-active filter of
+-- ListActiveRunsAll in runtime.sql, minus its LIMIT 500, so the count is exact.
+-- last_run_at is the newest runs.created_at of any kind (NULL when the repo never
+-- ran).
+SELECT r.id, r.path_with_namespace, r.enabled,
+  (SELECT max(ru.created_at) FROM runs ru WHERE ru.repo_id = r.id)::timestamptz AS last_run_at
+FROM repos r
+WHERE r.enabled OR EXISTS (SELECT 1 FROM runs a WHERE a.repo_id = r.id
+  AND a.status NOT IN ('completed','failed','cancelled') AND a.kind NOT IN ('chat','judge','cross_check','eval_trial'))
+ORDER BY r.path_with_namespace, r.id;
+
 -- name: SetRepoEnabledForUser :one
 UPDATE repos SET enabled = $2
 WHERE repos.id = $1
   AND repos.connection_id IN (SELECT forge_connections.id FROM forge_connections WHERE forge_connections.user_id = $3)
 RETURNING *;
+
+-- name: EnableRepoForUser :one
+-- Owner-scoped enable that also records the first-import intent (issue #4399).
+-- A newly enabled repo, or one whose import has not succeeded, gets a new
+-- generation in state 'waiting' for the poller to run; re-enabling an already
+-- enabled repo whose import succeeded changes nothing. The SET expressions read
+-- the OLD row, so `repos.enabled` below is the pre-update value.
+UPDATE repos SET
+  enabled = true,
+  initial_import_generation = CASE
+    WHEN NOT repos.enabled OR repos.initial_import_state IS DISTINCT FROM 'succeeded'
+    THEN repos.initial_import_generation + 1 ELSE repos.initial_import_generation END,
+  initial_import_state = CASE
+    WHEN NOT repos.enabled OR repos.initial_import_state IS DISTINCT FROM 'succeeded'
+    THEN 'waiting' ELSE repos.initial_import_state END,
+  initial_import_error_class = CASE
+    WHEN NOT repos.enabled OR repos.initial_import_state IS DISTINCT FROM 'succeeded'
+    THEN NULL ELSE repos.initial_import_error_class END,
+  initial_import_updated_at = CASE
+    WHEN NOT repos.enabled OR repos.initial_import_state IS DISTINCT FROM 'succeeded'
+    THEN now() ELSE repos.initial_import_updated_at END
+WHERE repos.id = $1
+  AND repos.connection_id IN (SELECT forge_connections.id FROM forge_connections WHERE forge_connections.user_id = $2)
+RETURNING *;
+
+-- name: ClaimRepoInitialImport :execrows
+-- The poller's claim of the repo's owed first import at the generation it read.
+-- Zero rows means the generation moved (disable/enable) or the import is not owed.
+UPDATE repos SET
+  initial_import_state = 'running',
+  initial_import_error_class = NULL,
+  initial_import_updated_at = now()
+WHERE repos.id = $1
+  AND repos.initial_import_generation = $2
+  AND repos.initial_import_state IN ('waiting','running','failed');
+
+-- name: FinishRepoInitialImport :execrows
+-- Settles a claimed import: state 'succeeded' with a NULL class, or 'failed' with
+-- a class. Generation- and state-guarded so a stale finisher writes zero rows.
+UPDATE repos SET
+  initial_import_state = sqlc.arg('state')::text,
+  initial_import_error_class = sqlc.narg('error_class')::text,
+  initial_import_updated_at = now()
+WHERE repos.id = sqlc.arg('id')
+  AND repos.initial_import_generation = sqlc.arg('generation')
+  AND repos.initial_import_state = 'running';
 
 -- name: DeleteRepoForUser :execrows
 -- Owner-scoped hard delete of a single repo (PRD #357). The `AND enabled = false`
@@ -386,6 +477,9 @@ RETURNING *;
 -- engine's poller set.
 SELECT r.id, r.connection_id, r.forge_project_id, r.path_with_namespace, r.web_url,
        r.default_branch, r.enabled,
+       r.initial_import_state, r.initial_import_generation,
+       r.issue_tracker_connection_id, r.issue_tracker_project_id, r.issue_tracker_project_short,
+       r.eligibility_tag_id, r.eligibility_tag_name, r.issue_tracker_linked_at, r.awaiting_first_enable,
        c.forge_type, c.base_url, c.token_ciphertext, c.user_id
 FROM repos r
 JOIN forge_connections c ON c.id = r.connection_id
@@ -447,8 +541,8 @@ WHERE repo_id = @repo_id AND position >= @from_position;
 -- TestUpsertIssuePreservesBoardPositionLiveDB, because a comment cannot catch an edit.
 INSERT INTO issues (
     repo_id, forge_issue_iid, title, state, labels, assignee_ids, web_url, author,
-    has_prd_link, forge_updated_at, synced_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+    has_prd_link, forge_updated_at, issue_key, synced_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
 ON CONFLICT (repo_id, forge_issue_iid) DO UPDATE
 SET title            = EXCLUDED.title,
     state            = EXCLUDED.state,
@@ -458,8 +552,61 @@ SET title            = EXCLUDED.title,
     author           = EXCLUDED.author,
     has_prd_link     = EXCLUDED.has_prd_link,
     forge_updated_at = EXCLUDED.forge_updated_at,
+    -- A forge-only writer passes NULL; it must not erase the key of a linked row.
+    issue_key        = COALESCE(EXCLUDED.issue_key, issues.issue_key),
     synced_at        = now()
 RETURNING *;
+
+-- name: UpsertIssueIfChanged :exec
+-- The linked issue sync's write (PRD #4173): the same columns as UpsertIssue (and the same
+-- board_position omission, with the same reason), but a row whose cached values are all
+-- unchanged is left untouched, so a tick that finds nothing new rewrites nothing and
+-- issues.synced_at is not refreshed by it. Nothing reads issues.synced_at. issue_key is
+-- compared as written (the linked sync always passes it). It is also the one upsert that
+-- writes issues.issue_tracker_column (PRD #4173 M5), the card's board column read from its
+-- issue tracker State: NULL is the Open lane, and the column is part of the change check so
+-- a changed State mapping is cached again. UpsertIssue and UpsertIssueLabels never touch it.
+INSERT INTO issues (
+    repo_id, forge_issue_iid, title, state, labels, assignee_ids, web_url, author,
+    has_prd_link, forge_updated_at, issue_key, issue_tracker_column, synced_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+ON CONFLICT (repo_id, forge_issue_iid) DO UPDATE
+SET title            = EXCLUDED.title,
+    state            = EXCLUDED.state,
+    labels           = EXCLUDED.labels,
+    assignee_ids     = EXCLUDED.assignee_ids,
+    web_url          = EXCLUDED.web_url,
+    author           = EXCLUDED.author,
+    has_prd_link     = EXCLUDED.has_prd_link,
+    forge_updated_at = EXCLUDED.forge_updated_at,
+    issue_key        = EXCLUDED.issue_key,
+    issue_tracker_column = EXCLUDED.issue_tracker_column,
+    synced_at        = now()
+WHERE (issues.title, issues.state, issues.labels, issues.assignee_ids, issues.web_url, issues.author,
+       issues.has_prd_link, issues.forge_updated_at, issues.issue_key, issues.issue_tracker_column)
+      IS DISTINCT FROM
+      (EXCLUDED.title, EXCLUDED.state, EXCLUDED.labels, EXCLUDED.assignee_ids, EXCLUDED.web_url, EXCLUDED.author,
+       EXCLUDED.has_prd_link, EXCLUDED.forge_updated_at, EXCLUDED.issue_key, EXCLUDED.issue_tracker_column);
+
+-- name: SetIssueTrackerColumn :one
+-- The cached board column of a linked card after a successful move (PRD #4173 M5):
+-- writes ONLY issue_tracker_column (an empty column is the Open lane and is stored as
+-- NULL, because the table's CHECK refuses an empty string) and synced_at, never state, labels or
+-- board_position. Forge-first like every cache write here: the caller has already moved
+-- the issue in the issue tracker. RETURNING * for the single-card re-render.
+UPDATE issues
+SET issue_tracker_column = NULLIF(@issue_tracker_column::text, ''), synced_at = now()
+WHERE repo_id = @repo_id AND forge_issue_iid = @forge_issue_iid
+RETURNING *;
+
+-- name: ClearIssueTrackerColumnsNotIn :exec
+-- Clears the cached column of every issue of the repo whose column is no longer one of
+-- the board's columns (PRD #4173 M5), so a removed column puts its cards back in the Open
+-- lane instead of leaving a column no board shows. keep is never NULL (NULL would match
+-- nothing): an empty array clears every cached column.
+UPDATE issues
+SET issue_tracker_column = NULL
+WHERE repo_id = @repo_id AND issue_tracker_column <> ALL(@keep::text[]);
 
 -- name: UpsertIssueLabels :one
 -- Labels is the INSERT seed only. On conflict, remove from CURRENT issues.labels,
@@ -790,6 +937,11 @@ FROM latest l
 JOIN issues i ON i.repo_id = @repo_id AND i.forge_issue_iid = l.issue_iid
 WHERE l.status = 'completed'
   AND l.mr_iid IS NOT NULL
+  -- A repo linked to an external issue tracker (PRD #4173 M4) is owned by
+  -- ListBoardFreeMRStateWatchCandidates entirely: that lane moves the card through the
+  -- issue tracker (PRD #4173 M5), so its MR state must not depend on the issue cache or a
+  -- column label. Excluding the repo here keeps the two lanes disjoint.
+  AND NOT EXISTS (SELECT 1 FROM repos lr WHERE lr.id = @repo_id AND lr.issue_tracker_connection_id IS NOT NULL)
   AND (
     -- Lane A (UNCHANGED): open-issue board-move watch — card in Human Review
     -- (close-edge) or run already recorded closed (reopen-edge, Decision 10).
@@ -829,16 +981,48 @@ LIMIT 100;
 -- gate, the mr_rework ledger eviction, and stop-on-close cancellation all work for these runs.
 -- Self-bounding like Lane B: poll a run only until its mr_state reaches a terminal value
 -- (merged/closed), then it drops out of this set. LIMIT 100 is a hardcoded burst bound (mirrors
--- ListMRWatchCandidates), not a sqlc param, so zero Go signature change. Keep this rationale
--- ABOVE the statement — a comment trailing after the `;` is grabbed by sqlc as the NEXT query's doc.
-SELECT id, branch, mr_iid, mr_state
+-- ListMRWatchCandidates), not a sqlc param, so zero Go signature change. A repo linked to an
+-- external issue tracker (PRD #4173 M4) is widened IN whole: every issue-lane run of such a repo
+-- belongs here (the board lane excludes the repo), so linked runs record mr_state and cancel
+-- rework, and the issue's latest run moves the linked card on a close or reopen (M5); an unlinked repo matches exactly as before. On a linked repo the
+-- lane also keeps watching an issue-lane run recorded mr_state='closed', so a reopen is recorded
+-- back to 'opened' (the board lane's Lane A reopen-edge watch, Decision 10), bounded as Lane A is:
+-- only the issue's LATEST run (no newer non-scheduled run of the issue, so a superseded rework
+-- MR is not watched) and only while the cached issue exists AND is opened (an evicted or closed
+-- issue is not polled forever). Live rows (NULL/opened/locked mr_state) sort ahead of closed
+-- reopen-watch rows so the latter can never starve them under the LIMIT; among live rows the
+-- order is created_at DESC as before, so an unlinked repo's order is unchanged. The output also
+-- carries issue_iid, kind and is_latest (PRD #4173 M5): the caller tells an issue-lane run from a
+-- scheduled or issue-less one by the first two, and is_latest is true iff no newer run of the same
+-- repo and issue_iid with kind NOT IN ('prompt','self_improve') exists, regardless of its status
+-- (the board lane's DISTINCT ON (issue_iid) ORDER BY created_at DESC semantics: every status
+-- counts), so a linked card moves only for its issue's latest run. They add no filter and change
+-- no ordering. Keep this rationale ABOVE the statement — a comment trailing after the `;` is
+-- grabbed by sqlc as the NEXT query's doc.
+SELECT id, branch, mr_iid, mr_state, issue_iid, kind,
+       (issue_iid IS NULL OR kind IN ('prompt', 'self_improve')
+        OR NOT EXISTS (SELECT 1 FROM runs nl
+                       WHERE nl.repo_id = runs.repo_id AND nl.issue_iid = runs.issue_iid
+                         AND nl.kind NOT IN ('prompt', 'self_improve')
+                         AND nl.created_at > runs.created_at))::boolean AS is_latest
 FROM runs
 WHERE repo_id = @repo_id::uuid
-  AND (issue_iid IS NULL OR kind IN ('prompt', 'self_improve'))
+  AND (issue_iid IS NULL OR kind IN ('prompt', 'self_improve')
+       OR EXISTS (SELECT 1 FROM repos lr WHERE lr.id = @repo_id::uuid AND lr.issue_tracker_connection_id IS NOT NULL))
   AND status = 'completed'
   AND mr_iid IS NOT NULL
-  AND (mr_state IS NULL OR mr_state IN ('opened', 'locked'))
-ORDER BY created_at DESC
+  AND (mr_state IS NULL OR mr_state IN ('opened', 'locked')
+       OR (mr_state = 'closed'
+           AND issue_iid IS NOT NULL
+           AND kind NOT IN ('prompt', 'self_improve')
+           AND EXISTS (SELECT 1 FROM repos lr WHERE lr.id = @repo_id::uuid AND lr.issue_tracker_connection_id IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM runs newer
+                           WHERE newer.repo_id = runs.repo_id AND newer.issue_iid = runs.issue_iid
+                             AND newer.kind NOT IN ('prompt', 'self_improve')
+                             AND newer.created_at > runs.created_at)
+           AND EXISTS (SELECT 1 FROM issues i
+                       WHERE i.repo_id = runs.repo_id AND i.forge_issue_iid = runs.issue_iid AND i.state = 'opened')))
+ORDER BY (mr_state IS NOT DISTINCT FROM 'closed'), created_at DESC
 LIMIT 100;
 
 -- name: GetIssueByIID :one
@@ -850,9 +1034,12 @@ SELECT * FROM issues WHERE repo_id = $1 AND forge_issue_iid = $2;
 --
 -- Since PRD #102 M6 the keep-set is the UNION of TWO fetches — the PRD-labelled set
 -- and every open issue — so a caller that builds it from one of them wipes whatever
--- the other owns, on every poll. forgesvc.FullSync is the only production caller and
--- it fails closed if either fetch errors, which is what makes an empty keep-set here
--- mean "the forge really is empty" rather than "one request timed out".
+-- the other owns, on every poll. forgesvc.FullSync is the production caller for a
+-- forge-backed repo and it fails closed if either fetch errors, which is what makes an
+-- empty keep-set here mean "the forge really is empty" rather than "one request timed
+-- out". The linked issue sync's full form (forgesvc.syncLinkedIssues) is the other
+-- caller: its keep-set is the eligibility tag's listing, evicted only after the
+-- listing and every upsert succeeded.
 DELETE FROM issues
 WHERE repo_id = $1 AND forge_issue_iid <> ALL(@keep_iids::bigint[]);
 
@@ -955,6 +1142,11 @@ WHERE id = @id AND prd_patch_settled_at IS NULL;
 -- name: ListEnabledRepoIDs :many
 SELECT id FROM repos WHERE enabled = true;
 
+-- name: ListEnabledLinkedRepoIDs :many
+-- Enabled repos linked to an issue tracker connection: the issue_tracker.sync health
+-- check's enumeration.
+SELECT id FROM repos WHERE enabled = true AND issue_tracker_connection_id IS NOT NULL;
+
 -- name: RemoveCachedIssueLabel :one
 -- Existing cached rows only: remove one label from the current array, preserving
 -- concurrent label additions and every non-label column. Array order is retained.
@@ -977,3 +1169,23 @@ UPDATE repos SET
  cross_check_repo_instructions_enabled = COALESCE(sqlc.narg('instructions_enabled')::boolean, cross_check_repo_instructions_enabled)
 WHERE repos.id = @id AND repos.connection_id IN (SELECT fc.id FROM forge_connections fc WHERE fc.user_id = @user_id)
 RETURNING repos.*;
+
+-- name: ListActiveMRTargetRuns :many
+-- Issue #4616 early-polling enumeration: the active ci_fix / mr_rework runs of one repo
+-- that carry a verified MR target, so the poller can cancel them once that MR merges or
+-- closes. repo_id leads uq_runs_one_active_branch_ref (migration 00167) and
+-- idx_runs_repo (00020), so the scan is repo-scoped through an index. The
+-- caller takes 32 rows and keeps a keyset cursor (id > @after_id); LIMIT 33 lets it tell
+-- whether another page exists. An unbound ci_fix (NULL ci_fix_mr_iid) is deliberately
+-- excluded: there is no branch-to-MR inference here.
+SELECT id, kind, status, worker_id, claim_generation, pipeline_ref,
+       (CASE kind WHEN 'ci_fix' THEN ci_fix_mr_iid ELSE mr_iid END)::bigint AS target_mr_iid
+FROM runs
+WHERE repo_id = @repo_id::uuid
+  AND kind IN ('ci_fix', 'mr_rework')
+  AND status NOT IN ('completed', 'failed', 'cancelled')
+  AND ((kind = 'ci_fix' AND ci_fix_mr_iid IS NOT NULL)
+       OR (kind = 'mr_rework' AND mr_iid IS NOT NULL))
+  AND id > @after_id::uuid
+ORDER BY id
+LIMIT 33;

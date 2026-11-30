@@ -1,3 +1,4 @@
+import { NO_SCAN_NEEDLES } from "./run-env-test-support.js";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import fs from "node:fs/promises";
@@ -19,7 +20,7 @@ it("unadopted empty-settle retry stops at the shared cancellation deadline", asy
   let now = 0, releases = 0;
   const budget = new MaintenanceBudget(600_000, () => now);
   const attempted = deferred();
-  const coordinator = new RecoveryCoordinator({
+  const coordinator = new RecoveryCoordinator({ ...NO_SCAN_NEEDLES,
     recoveryRoot: root, workerToken: "fixture", log: nullLogger(),
     client: {
       hasFeature: () => true,
@@ -59,7 +60,7 @@ it("capture tail expiry preserves FIFO and never starts the expired action", asy
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "budget-tail-"));
   const entered = deferred(), release = deferred();
   let actions = 0, now = 0;
-  const coordinator = new RecoveryCoordinator({ recoveryRoot: root, workerToken: "fixture", log: nullLogger(),
+  const coordinator = new RecoveryCoordinator({ ...NO_SCAN_NEEDLES, recoveryRoot: root, workerToken: "fixture", log: nullLogger(),
     client: { hasFeature: () => true, listRecoveryHolds: async () => ({ run_id: "run", holds: [{
       hold_id: "00000000-0000-4000-8000-000000000001", generation: 1, inventory_guarded: true,
     }] }) } as never, git: {} as never, testHooks: { afterPinObserve: async () => {
@@ -97,7 +98,7 @@ it("journal queued abort performs no mutation", async t => {
     writes++; if (writes === 1) { entered.resolve(); await release.promise; }
     return original(...args);
   });
-  const coordinator = new RecoveryCoordinator({ recoveryRoot: root, workerToken: "fixture", log: nullLogger(), client: { hasFeature: () => true, listRecoveryHolds: async () => ({ run_id: "run", holds: [1, 2].map(generation => ({ generation, inventory_guarded: true, hold_id: `hold-${generation}` })) }) } as never, git: {} as never });
+  const coordinator = new RecoveryCoordinator({ ...NO_SCAN_NEEDLES, recoveryRoot: root, workerToken: "fixture", log: nullLogger(), client: { hasFeature: () => true, listRecoveryHolds: async () => ({ run_id: "run", holds: [1, 2].map(generation => ({ generation, inventory_guarded: true, hold_id: `hold-${generation}` })) }) } as never, git: {} as never });
   const input = { runId: "run", inventoryGuarded: true, kind: "issue" as const, branch: "task", sourceSha: tip };
   const budget = new MaintenanceBudget(100, () => now);
   try {
@@ -130,7 +131,7 @@ for (const late of ["range", "scan", "pack", "cumulative"] as const) {
         cancel: () => { cancelled++; }, exited: Promise.resolve(0).then(code => { order.push("exited"); return code; }) }; },
     } as unknown as HeldGit;
     try {
-      await assert.rejects(MaintenanceBudget.run(budget, () => prepareFrozenHeld({ git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 999_999 })), /maintenance deadline/);
+      await assert.rejects(MaintenanceBudget.run(budget, () => prepareFrozenHeld({ literals: [], git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 999_999 })), /maintenance deadline/);
       if (late === "range") assert.deepEqual(order, ["range"]);
       if (late === "scan" || late === "cumulative") assert.deepEqual(order, ["range", "scan"]);
       if (late === "pack") { assert.equal(cancelled, 1); assert.equal(order.at(-1), "exited"); }
@@ -151,7 +152,7 @@ it("pack abort cancels the stream and awaits child exit before returning", async
     checkpointPack: async () => ({ tipOid: tip, pack: stream, cancel: () => { cancelled++; }, exited: exited.promise.then(() => 0) }),
   } as unknown as HeldGit;
   try {
-    const pending = MaintenanceBudget.run(budget, () => prepareFrozenHeld({ git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 99_999 }));
+    const pending = MaintenanceBudget.run(budget, () => prepareFrozenHeld({ literals: [], git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 99_999 }));
     const rejected = assert.rejects(pending, /maintenance deadline/).then(() => { returned = true; });
     await entered.promise;
     now = 100; assert.throws(() => budget.check());
@@ -181,7 +182,7 @@ it("#4140 R0 held preparation inside a named attempt leaves no budget attached a
   try {
     await MaintenanceBudget.runAttempt("run-4140:7", () => { factories++; return activated = new MaintenanceBudget(600_000); }, async () => {
       assert.equal(MaintenanceBudget.current(), undefined, "the attempt starts with no active budget");
-      const prepared = await prepareFrozenHeld({ git, barePath: "bare", branch: "task", sourceSha: tip, policy: policy0, deadlineMs: 30_000 });
+      const prepared = await prepareFrozenHeld({ literals: [], git, barePath: "bare", branch: "task", sourceSha: tip, policy: policy0, deadlineMs: 30_000 });
       assert.deepEqual(order, ["pack"]);
       assert.ok("pack" in prepared && prepared.pack.toString() === "PACK", "preparation itself succeeds");
       assert.ok(preparingBudget, "preparation runs under its own deadline");
@@ -213,7 +214,7 @@ it("#4140 R0 an owned-pass abort during preparation stops preparation", async ()
   } as unknown as HeldGit;
   await assert.rejects(
     MaintenanceBudget.runOwned(owned.signal, () => MaintenanceBudget.runAttempt("run-4140:8", () => new MaintenanceBudget(600_000), () =>
-      prepareFrozenHeld({ git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 30_000 }))),
+      prepareFrozenHeld({ literals: [], git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 30_000 }))),
     /owned pass cancelled/,
     "inherited owned-pass cancellation must bind preparation",
   );
@@ -236,7 +237,7 @@ it("#4140 R0 cancellation observed during preparation activates the attempt's ow
   try {
     await MaintenanceBudget.runAttempt("run-4140:9", () => { factories++; return activated = new MaintenanceBudget(600_000); }, async () => {
       assert.equal(MaintenanceBudget.current(), undefined);
-      await prepareFrozenHeld({ git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 30_000 });
+      await prepareFrozenHeld({ literals: [], git, barePath: "bare", branch: "task", sourceSha: tip, policy, deadlineMs: 30_000 });
       assert.equal(factories, 1, "the factory runs exactly once");
       assert.ok(activated);
       assert.notEqual(preparingBudget, activated);

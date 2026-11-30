@@ -15,6 +15,7 @@ import { commitDependencySlice, exerciseDependencyWaitRunner, exerciseExpiredWal
 const HAS_PROCFS = process.platform === "linux";
 import type { Options as SdkOptions, SDKMessage, HookInput } from "@anthropic-ai/claude-agent-sdk";
 import { providerErrorMessage } from "../src/sdk-messages.js";
+import { makeTextRedactor, providerKeyForms } from "../src/redact.js";
 import { SdkExecutor, embedSeededPlan, TransientRecoveryError, ProviderTransientError, type SdkQueryFn, type SdkExecutorOptions, type ContextUsageReading } from "../src/sdk-executor.js";
 import { configureGoConcurrency } from "../src/go-concurrency.js";
 import { TrustedExecutionRefusal } from "../src/trusted-execution-refusal.js";
@@ -25,6 +26,7 @@ import { PauseNowSignal, CredentialSwitchSignal, type PlanVerdict } from "../src
 import { LeadConfigReporter, leadConfigActive, type LeadConfigClient } from "../src/lead-config-report.js";
 import type { ClaimConfig, LeadConfigReportBody } from "../src/protocol.js";
 import type { AgentTemplate, ClaimSkill, Milestone, MilestoneAgent, MilestoneProgress } from "../src/protocol.js";
+import type { ClaimRunEnvVar } from "../src/protocol.js";
 import type { JsDepsResult } from "../src/js-deps.js";
 import { mrCompletionBlock } from "../src/runner.js";
 import { SEEDED_PLAN_RULES } from "../src/seeded-plan.js";
@@ -57,6 +59,9 @@ import { REASON_COMPLETION_STALL } from "../src/completion-attempt.js";
 import { leadRequestCaseAgents, makeClaim, nonexistentWorktreeFactory, nullLogger, recordingLogger } from "./helpers.js";
 import { makeGitRepo, PR_SUMMARY_EXPECTED, PR_SUMMARY_INPUT } from "./pr-summary-fixture.js";
 import { REQUESTED_SOURCE_TABLE, NO_ROSTER_NOTE, caseLabel } from "./requested-agent-source-table.js";
+import { withAppliedSettings } from "./phase-settings-fake.js";
+import { CLAUDE_CANONICAL_MODELS } from "../src/claude-canonical-models.js";
+import { PhaseSwitchUnverifiedError } from "../src/phase-switch-unverified.js";
 
 // A worktree path that is UNIQUE PER PROCESS AND PER CALL, and that deliberately
 // never exists. Both halves matter. Non-existence is the point of these fixtures --
@@ -357,6 +362,13 @@ describe("issue #3870: managed Go work dir reaches the lead CLI env", () => {
     }
   });
 
+  it("issue #4420: sets TMPDIR from ctx.runTmpdir and keeps it through guardedCommandEnv", async () => {
+    const leaf = "/data/runner/.tmp/run-123e4567-e89b-42d3-a456-426614174000";
+    const options = await launchEnv({ runTmpdir: leaf });
+    assert.equal(options.env?.TMPDIR, leaf);
+    assert.equal(guardedCommandEnv(options.env!).TMPDIR, leaf);
+  });
+
   it("launches without GOTMPDIR when the ctx carries no managed dir", async () => {
     const options = await launchEnv({});
     assert.equal(Object.hasOwn(options.env ?? {}, "GOTMPDIR"), false);
@@ -540,9 +552,9 @@ describe("SdkExecutor attribution opt-out (issue #916)", () => {
 
     assert.strictEqual(turns.length, 2);
     // Plan turn carries the suppression...
-    assert.deepEqual(turns[0]!.options.settings, { attribution: { commit: "", pr: "" } });
+    assert.deepEqual(turns[0]!.options.settings, { attribution: { commit: "", pr: "" }, enabledPlugins: { "cc-plugin-privacy@builtin": false } });
     // ...and it cascades into the implement turn via the baseOptions spread.
-    assert.deepEqual(turns[1]!.options.settings, { attribution: { commit: "", pr: "" } });
+    assert.deepEqual(turns[1]!.options.settings, { attribution: { commit: "", pr: "" }, enabledPlugins: { "cc-plugin-privacy@builtin": false } });
   });
 
   it("explicit true → sets nothing (SDK default preserved, no settings key)", async () => {
@@ -550,8 +562,8 @@ describe("SdkExecutor attribution opt-out (issue #916)", () => {
     const probe = makeCtx({ agents: [lead, coder, reviewer], config: { attribution_enabled: true } }, approve);
     await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(probe.ctx);
 
-    assert.equal(turns[0]!.options.settings, undefined);
-    assert.equal(turns[1]!.options.settings, undefined);
+    assert.deepEqual(turns[0]!.options.settings, { enabledPlugins: { "cc-plugin-privacy@builtin": false } });
+    assert.deepEqual(turns[1]!.options.settings, { enabledPlugins: { "cc-plugin-privacy@builtin": false } });
   });
 
   it("absent field (null config) → sets nothing (back-compat with an older server)", async () => {
@@ -559,8 +571,8 @@ describe("SdkExecutor attribution opt-out (issue #916)", () => {
     const probe = makeCtx({ agents: [lead, coder, reviewer], config: null }, approve);
     await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(probe.ctx);
 
-    assert.equal(turns[0]!.options.settings, undefined);
-    assert.equal(turns[1]!.options.settings, undefined);
+    assert.deepEqual(turns[0]!.options.settings, { enabledPlugins: { "cc-plugin-privacy@builtin": false } });
+    assert.deepEqual(turns[1]!.options.settings, { enabledPlugins: { "cc-plugin-privacy@builtin": false } });
   });
 });
 
@@ -2178,6 +2190,31 @@ describe("SdkExecutor immediate progress push + transition frames (PRD #1064 M1)
     ]);
   });
 
+  it("(c3) resumed execution: a completion the server already holds is not re-announced; a server reset re-allows it", async () => {
+    // The loop-scope latestProgress starts undefined on every execution (a resume or re-claim),
+    // so the only record of an earlier execution's completions is the server's served completedIds.
+    const runWith = async (served: string[]) => {
+      const { queryFn } = fakeTurns([
+        [submitPlanWithMilestones(), resultSuccess()], // plan
+        [reportProgress(["m1", "m2"], []), signalDone(), resultSuccess()], // re-reports cumulative completed
+      ]);
+      const probe = makeCtx({
+        reportProgress: async () => {},
+        reportIteration: async () => ({ completedIds: served }),
+      });
+      await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(probe.ctx);
+      return transitionFrames(probe.emits);
+    };
+    assert.deepStrictEqual(await runWith(["m1"]), [
+      `milestone m2 reported complete — Decouple both detectors`,
+    ]);
+    // ClearRunMilestonesCompleted (cross-worker reseed) serves an empty list: both re-announce.
+    assert.deepStrictEqual(await runWith([]), [
+      `milestone m1 reported complete — Thread the toggle`,
+      `milestone m2 reported complete — Decouple both detectors`,
+    ]);
+  });
+
   it("(c2) resumed run: a milestone absent from the loop-scope frozen list falls back to the claim's frozen list, then degrades to a titleless frame", async () => {
     // frozenMilestones (loop-scope) stays undefined here because the plan turn declares no
     // milestones; the claim's frozen list (ctx.frozenMilestones) supplies m1's title, and m3
@@ -2645,7 +2682,7 @@ describe("SdkExecutor guardrail options", () => {
           // worker secret. TMPDIR is not a secret. AGENT_BROWSER_ARGS is a non-secret browser launch
           // FLAG (buildSdkEnv, issue #709): it guarantees --no-sandbox survives a shim bypass, not a
           // credential — the no-PAT / no-join-token assertions below still hold.
-          const expected = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "HOME", "PATH", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AGENT_BROWSER_ARGS",
+          const expected = new Set(["CLAUDE_CODE_OAUTH_TOKEN", "HOME", "CLAUDE_CONFIG_DIR", "PATH", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AGENT_BROWSER_ARGS",
           "AGENT_BROWSER_EXECUTABLE_PATH", "CHROME_PATH"]);
           if (process.env.UZI_RUNNER_TMPDIR || process.env.TMPDIR) expected.add("TMPDIR");
           if (sqlcDir !== undefined) expected.add("UZI_SQLC_DIR");
@@ -3326,6 +3363,70 @@ describe("SdkExecutor reasoning effort on baseOptions (PRD #617)", () => {
   });
 });
 
+describe("SdkExecutor template effort on subagents (issue #3258)", () => {
+  const pinnedReviewer: AgentTemplate = { ...reviewer, effort: "high" };
+  const pinnedRepoAuditor: AgentTemplate = { ...repoAuditor, effort: "low" };
+
+  async function runTurns(overrides: Partial<RunContext>, verdict?: PlanVerdict) {
+    const { queryFn, turns } = fakeTurns([
+      [submitPlan("plan"), resultSuccess()],
+      [signalDone(), resultSuccess()],
+    ]);
+    const probe = verdict === undefined ? makeCtx(overrides) : makeCtx(overrides, verdict);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(probe.ctx);
+    return turns;
+  }
+
+  it("own roster: a pinned subagent keeps its pin and an unpinned one follows the run effort, on BOTH turns", async () => {
+    const turns = await runTurns(
+      { agents: [lead, coder, pinnedReviewer], config: { default_effort: "medium" } },
+      approveWith("own"),
+    );
+    for (const o of [turns[0]!.options, turns[1]!.options]) {
+      assert.strictEqual(o.agents!.reviewer!.effort, "high");
+      assert.strictEqual(o.agents!.coder!.effort, "medium");
+    }
+  });
+
+  it("own roster under the Runtime default: the pin survives and an unpinned subagent carries no effort key", async () => {
+    const turns = await runTurns(
+      { agents: [lead, coder, pinnedReviewer], config: { default_model: "sonnet" } },
+      approveWith("own"),
+    );
+    for (const o of [turns[0]!.options, turns[1]!.options]) {
+      assert.strictEqual(o.agents!.reviewer!.effort, "high");
+      assert.ok(!("effort" in o.agents!.coder!), "no effort key is added under the Runtime default");
+    }
+  });
+
+  it("repo roster: an unpinned repo agent follows the run effort and a pinned one keeps its pin", async () => {
+    const turns = await runTurns({
+      agents: [lead, coder, reviewer],
+      repoAgents: [repoCoder, pinnedRepoAuditor],
+      config: { default_effort: "medium" },
+    });
+    const impl = turns[1]!.options;
+    assert.deepStrictEqual(Object.keys(impl.agents ?? {}).sort(), ["auditor", "coder"]);
+    assert.strictEqual(impl.agents!.coder!.effort, "medium");
+    assert.strictEqual(impl.agents!.auditor!.effort, "low");
+  });
+
+  it("the schedule model override leaves each subagent's effort as is", async () => {
+    const turns = await runTurns(
+      {
+        agents: [lead, coder, pinnedReviewer],
+        config: { default_model: "fable", default_effort: "medium", override_subagent_model: true },
+      },
+      approveWith("own"),
+    );
+    for (const o of [turns[0]!.options, turns[1]!.options]) {
+      assert.strictEqual(o.agents!.reviewer!.model, "fable");
+      assert.strictEqual(o.agents!.reviewer!.effort, "high");
+      assert.strictEqual(o.agents!.coder!.effort, "medium");
+    }
+  });
+});
+
 describe("SdkExecutor lead-config reporting (PRD #3244)", () => {
   const approve: PlanVerdict = { kind: "approve", selection: { status: "absent" } };
   const revise: PlanVerdict = { kind: "revise", feedback: "tighten it" };
@@ -3426,7 +3527,7 @@ describe("SdkExecutor lead-config reporting (PRD #3244)", () => {
       fs.readFileSync(path.join(import.meta.dirname, "..", "..", "fixtures", "lead-config", "contract.json"), "utf8"),
     ) as { request_cases: Array<{ id: string; harness: string; phase: "plan" | "implement"; config: ClaimConfig; templateModel?: string; agents?: Array<{ name: string; model?: string | null }>; expect: import("../src/lead-config-report.js").LeadRequest }> };
     const cases = contract.request_cases.filter((c) => c.harness === "claude");
-    assert.equal(cases.length, 13, "all Claude request cases loaded");
+    assert.equal(cases.length, 32, "all Claude request cases loaded");
     const visited: string[] = [];
     for (const c of cases) {
       const agents = leadRequestCaseAgents(c);
@@ -3444,6 +3545,14 @@ describe("SdkExecutor lead-config reporting (PRD #3244)", () => {
           : { agents, config: c.config, leadConfig: reporter, planApproved: true, seeded: true, sessionId: null, approvedPlan: "# Approved" },
         approveWith("own"),
       );
+      if (c.id.includes("unsupported")) {
+        // PRD #3252: the contract case records the request the claim resolves to, which no turn may
+        // send: the executor refuses the unsupported phase configuration regardless of approval state.
+        await assert.rejects(() => new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx), /unsupported phase configuration/);
+        assert.equal(turns.length, 0, `${c.id}: the refusal precedes every turn`);
+        visited.push(c.id);
+        continue;
+      }
       await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
       assert.ok(turns.length >= 1, `${c.id}: a turn ran`);
       // Only the turns of the case's own phase: the first turn is the plan turn, the rest implement.
@@ -3472,7 +3581,7 @@ describe("SdkExecutor lead-config reporting (PRD #3244)", () => {
       visited.push(c.id);
     }
     assert.deepEqual(visited, cases.map((c) => c.id));
-    assert.equal(visited.length, 13);
+    assert.equal(visited.length, 32);
   });
 
   /** fakeTurns plus init frames carrying `effort`, and an optional getSettings on each instance. */
@@ -4227,6 +4336,16 @@ describe("SdkExecutor prd_done_path (PRD #72 M4)", () => {
     const { result } = await runDeclaring({ prd_done_path: huge });
     assert.strictEqual(result.prdDonePath!.length, 512);
     assert.ok(result.prdDonePath!.startsWith("prds/done/aaa"));
+  });
+
+  it("redacts the run's secrets BEFORE the clamp, so a key straddling the bound leaves no prefix", async () => {
+    const key = ["Hd6y", "Nc/3", "uV+9", "&pB1", "<z5>", "eT8m"].join("");
+    const declared = "prds/done/" + "a".repeat(480) + key + ".md"; // the 512 cut falls inside the key
+    assert.ok(declared.slice(0, 512).includes(key.slice(0, 2)) && !declared.slice(0, 512).includes(key), "fixture straddles the cut");
+    const { result } = await runDeclaring({ prd_done_path: declared }, { redactText: (s: string) => s.split(key).join("[REDACTED]") });
+    assert.ok(result.prdDonePath!.length <= 512);
+    for (let n = 8; n <= key.length; n++) assert.ok(!result.prdDonePath!.includes(key.slice(0, n)), `prefix ${n} leaked`);
+    assert.ok(result.prdDonePath!.includes("[REDACTED]"));
   });
 
   it("forwards a hostile path unchanged — validation is the api's job, not a second implementation", async () => {
@@ -5013,6 +5132,23 @@ describe("SdkExecutor JS dependency provisioning (PRD #121 M2)", () => {
     assert.equal(seen.length, 2);
     assert.strictEqual(seen[0]!.GOTMPDIR, goWork);
     assert.strictEqual(seen[1]!.GOTMPDIR, undefined);
+  });
+
+  it("issue #4420: the install env TMPDIR is ctx.runTmpdir when set", async () => {
+    const leaf = "/data/runner/.tmp/run-123e4567-e89b-42d3-a456-426614174000";
+    const seen: Array<NodeJS.ProcessEnv> = [];
+    const { queryFn } = fakeTurns([
+      [submitPlan("# plan"), resultSuccess()],
+      [signalDone(), resultSuccess()],
+    ]);
+    const installDeps: SdkExecutorOptions["installDeps"] = async (_root, env) => {
+      seen.push(env);
+      return { results: [], truncated: false };
+    };
+    const probe = makeCtx({ runTmpdir: leaf });
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn, installDeps }).run(probe.ctx);
+    assert.equal(seen.length, 1);
+    assert.strictEqual(seen[0]!.TMPDIR, leaf);
   });
 
   it("says so plainly when the repo has no JS dependencies to install", async () => {
@@ -7341,6 +7477,28 @@ describe("SdkExecutor empty-turn limit routing (PRD #1349 M3)", () => {
         err.rateLimitType === "five_hour" &&
         err.resetsAtMs === IN_5H,
     );
+  });
+
+  it("retries an eval limit in the session that hit it without repeating planning", async () => {
+    const session = "eval-limit-session";
+    const { queryFn, turns } = fakeTurns([
+      [rateLimitEvent("rejected", { resetsAt: IN_5H, rateLimitType: "five_hour" }), resultEmpty(session)],
+      [submitPlan("trial plan", session), resultSuccess(session)],
+      [signalDone(session), resultSuccess(session)],
+    ]);
+    const seen: LimitReachedError[] = [];
+    const probe = makeCtx({
+      waitForEvalLimit: async error => {
+        assert.equal(turns.length, 1);
+        seen.push(error);
+      },
+    });
+    await new SdkExecutor(nullLogger(), homeDir, recovery(queryFn)).run(probe.ctx);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.resetsAtMs, IN_5H);
+    assert.equal(turns.length, 3);
+    assert.equal(turns[1]?.options.resume, session);
+    assert.deepEqual(probe.gated, ["trial plan"]);
   });
 
   for (const [label, resetsAt] of [
@@ -10299,5 +10457,480 @@ describe("SdkExecutor spend-limit terminal (issue #3767)", () => {
     const probe = makeCtx();
     const result = await new SdkExecutor(nullLogger(), homeDir, fast(queryFn)).run(probe.ctx);
     assert.ok(result, "the run completed without throwing");
+  });
+
+  // The provider-failure message is clamped to 200 chars; ctx.redactText must run BEFORE that cut,
+  // else a key straddling it leaves an unmatchable prefix in the thrown message.
+  describe("ctx.redactText reaches the provider failure message before its clamp", () => {
+    const KEY = ["Hd6y", "Nc/3", "uV+9", "&pB1", "<z5>", "eT8m"].join("");
+    const redactText = makeTextRedactor(providerKeyForms(KEY));
+    // First line whose key starts at offset 188 of the status-led text (after the "API Error:" strip),
+    // so 12 key characters survive the 200-char clamp when nothing redacts first.
+    const straddle = (status: number, lead: string): string => {
+      const head = `${status} ${lead}`;
+      return `API Error: ${head}${"x".repeat(188 - head.length)}${KEY}`;
+    };
+    const assertNoPrefix = (message: string): void => {
+      for (let n = 8; n <= KEY.length; n++) assert.ok(!message.includes(KEY.slice(0, n)), `key prefix of length ${n} leaked`);
+    };
+
+    it("SpendLimitHoldError message carries no key prefix", async () => {
+      const raw = straddle(400, SPEND_TEXT);
+      const unredacted = new SdkExecutor(nullLogger(), homeDir, fast(fakeTurns([[resultApiError(400, raw)]]).queryFn));
+      const bare = await rejection(unredacted.run(makeCtx().ctx));
+      assert.ok(bare instanceof SpendLimitHoldError);
+      assert.ok(bare.message.includes(KEY.slice(0, 8)), "without redactText the fixture straddles the cut");
+      const { queryFn } = fakeTurns([[resultApiError(400, raw)]]);
+      const err = await rejection(new SdkExecutor(nullLogger(), homeDir, fast(queryFn)).run(makeCtx({ redactText }).ctx));
+      assert.ok(err instanceof SpendLimitHoldError);
+      assertNoPrefix(err.message);
+    });
+
+    it("ProviderTransientError text (surfaced through the recovery park message) carries no key prefix", async () => {
+      const raw = straddle(529, "Overloaded ");
+      const opts = (queryFn: SdkQueryFn): SdkExecutorOptions => ({ queryFn, emptyTurnBackoffBaseMs: 1, emptyTurnMaxRetries: 0 });
+      const bare = await rejection(new SdkExecutor(nullLogger(), homeDir, opts(fakeTurns([[resultApiError(529, raw)]]).queryFn)).run(makeCtx().ctx));
+      assert.ok(bare instanceof TransientRecoveryError);
+      assert.ok(bare.message.includes(KEY.slice(0, 8)), "without redactText the fixture straddles the cut");
+      const { queryFn } = fakeTurns([[resultApiError(529, raw)]]);
+      const err = await rejection(new SdkExecutor(nullLogger(), homeDir, opts(queryFn)).run(makeCtx({ redactText }).ctx));
+      assert.ok(err instanceof TransientRecoveryError);
+      assert.match(err.message, /provider transient error persisted/);
+      assertNoPrefix(err.message);
+    });
+  });
+});
+
+describe("SdkExecutor Claude planning phase model/effort (PRD #3252 M3)", () => {
+  const PHASE_CONFIG: ClaimConfig = {
+    default_model: "sonnet", default_model_source: "user_default",
+    default_effort: "medium", default_effort_source: "user_default",
+    plan_phase: {
+      model: "opus", effort: "high",
+      model_source: "user_planning_default", effort_source: "user_planning_default",
+    },
+  };
+  const approve: PlanVerdict = { kind: "approve", selection: { status: "absent" } };
+  const revise: PlanVerdict = { kind: "revise", feedback: "tighten it" };
+  const fast = { emptyTurnBackoffBaseMs: 0 };
+  const sent = (t: { options: SdkOptions }) => [t.options.model, t.options.effort];
+  const PLAN_PAIR = ["opus", "high"];
+  const IMPL_PAIR = ["sonnet", "medium"];
+  /** `fakeTurns` whose queries answer `getSettings` the way a runtime that honoured the request would. */
+  function phaseTurns(scripts: Script[], answer?: Parameters<typeof withAppliedSettings>[1]) {
+    const base = fakeTurns(scripts);
+    const calls = { count: 0 };
+    return { queryFn: withAppliedSettings(base.queryFn, answer, calls), turns: base.turns, calls };
+  }
+
+  function reporterRig() {
+    const posts: LeadConfigReportBody[] = [];
+    const client: LeadConfigClient = { async recordLeadConfig(_r, body) { posts.push(body); return { kind: "ok" }; } };
+    const make = (config: ClaimConfig | null) => new LeadConfigReporter({
+      client, runId: "r1", claimGeneration: 4, active: leadConfigActive(config), logger: nullLogger(),
+    });
+    return { posts, make };
+  }
+
+  it("example 1: plan row opus/high user_planning_default, implement row sonnet/medium user_default, and the SDK is sent the same", async () => {
+    const { posts, make } = reporterRig();
+    const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG, leadConfig: make(PHASE_CONFIG) }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    const row = (phase: string) => posts.filter((p) => p.phase === phase).map((p) =>
+      [p.requested_model, p.requested_model_source, p.requested_effort, p.requested_effort_mode, p.requested_effort_source]);
+    assert.deepEqual(row("plan"), [["opus", "user_planning_default", "high", "explicit", "user_planning_default"]]);
+    assert.deepEqual(row("implement"), [["sonnet", "user_default", "medium", "explicit", "user_default"]]);
+    assert.deepEqual(turns.map(sent), [PLAN_PAIR, IMPL_PAIR]);
+  });
+
+  it("planning and template effort compose without leaking plan effort into implement subagents", async () => {
+    const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [lead, coder, { ...reviewer, effort: "max" }],
+      config: { ...PHASE_CONFIG, default_effort: "low", default_effort_source: "template", override_subagent_model: true },
+    }, approveWith("own"));
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    const plan = turns[0]!.options;
+    const implement = turns[1]!.options;
+    assert.equal(plan.agents!.coder!.effort, "high");
+    assert.equal(implement.agents!.coder!.effort, "low");
+    assert.equal(plan.agents!.coder!.model, "opus");
+    assert.equal(implement.agents!.coder!.model, "sonnet");
+    assert.equal(plan.agents!.reviewer!.effort, "max");
+    assert.equal(implement.agents!.reviewer!.effort, "max");
+  });
+
+  it("a revise round and the implement turn after it: plan pair on every plan-block turn, implement pair after approval", async () => {
+    const { queryFn, turns } = phaseTurns([
+      [submitPlan("v1"), resultSuccess()], [submitPlan("v2"), resultSuccess()], [signalDone(), resultSuccess()],
+    ]);
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, [revise, approve]);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    assert.deepEqual(turns.map(sent), [PLAN_PAIR, PLAN_PAIR, IMPL_PAIR]);
+  });
+
+  it("a clarification round (ask_user) stays on the plan pair", async () => {
+    const { queryFn, turns } = phaseTurns([
+      [askUserTurn("which config?"), resultSuccess()], [submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()],
+    ]);
+    const { ctx } = makeCtx({
+      agents: [lead, coder], config: PHASE_CONFIG,
+      askUser: async () => ({ kind: "answer", answers: ["the default"] }),
+    }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    assert.deepEqual(turns.map(sent), [PLAN_PAIR, PLAN_PAIR, IMPL_PAIR]);
+  });
+
+  it("a missing-plan nudge turn stays on the plan pair", async () => {
+    const { queryFn, turns } = phaseTurns([
+      [assistantText("thinking"), resultSuccess()], [submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()],
+    ]);
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(turns.length, 3);
+    assert.deepEqual(turns.map(sent), [PLAN_PAIR, PLAN_PAIR, IMPL_PAIR]);
+  });
+
+  it("a plan-turn in-place restart (credential-switch give-up) stays on the plan pair", async () => {
+    const abortTurn: Script = () => (async function* () { yield* []; throw new CredentialSwitchSignal(); })();
+    const { queryFn, turns } = phaseTurns([abortTurn, [submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [lead, coder], config: PHASE_CONFIG, attemptCredentialSwitch: async () => "gave_up" as const,
+    }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.deepEqual(turns.map(sent), [PLAN_PAIR, PLAN_PAIR, IMPL_PAIR]);
+  });
+
+  it("a reclaimed unapproved run re-plans on the plan pair", async () => {
+    const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG, sessionId: "sess-1" }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    assert.deepEqual(turns.map(sent), [PLAN_PAIR, IMPL_PAIR]);
+  });
+
+  it("pre-approved (reclaimed after approval) runs only the implement pair, and an implement in-place restart keeps it", async () => {
+    const pauseTurn: Script = () => (async function* () { yield* []; throw new PauseNowSignal(); })();
+    const { queryFn, turns } = phaseTurns([pauseTurn, [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [lead, coder], config: { ...PHASE_CONFIG }, planApproved: true, seeded: true, sessionId: null,
+      approvedPlan: "# Approved", parkForPause: async () => false,
+    });
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(turns.length, 2);
+    assert.deepEqual(turns.map(sent), [IMPL_PAIR, IMPL_PAIR]);
+  });
+
+  it("without plan_phase the plan and implement turns carry identical model/effort options", async () => {
+    const config: ClaimConfig = { ...PHASE_CONFIG };
+    delete config.plan_phase;
+    const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({ agents: [lead, coder], config }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    assert.deepEqual(turns.map(sent), [IMPL_PAIR, IMPL_PAIR]);
+  });
+
+  it("an implement side with no effort omits the effort key on the implement turn while the plan turn carries its planning effort", async () => {
+    const config: ClaimConfig = {
+      default_effort_source: "builtin",
+      plan_phase: { model: "opus", effort: "high", model_source: "user_planning_default", effort_source: "user_planning_default" },
+    };
+    const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const withTemplate: AgentTemplate = { name: "lead", description: "leads", prompt_body: "LEAD SYSTEM PROMPT", model: "sonnet" };
+    const { ctx } = makeCtx({ agents: [withTemplate, coder], config }, approve);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    assert.deepEqual(sent(turns[0]!), PLAN_PAIR);
+    assert.equal(turns[1]!.options.model, "sonnet");
+    assert.ok(!("effort" in turns[1]!.options), "an unresolved implement effort deletes the key");
+  });
+
+  describe("subagent model override per phase", () => {
+    const pinnedReviewer: AgentTemplate = { ...reviewer, model: "haiku" };
+    const OVERRIDE: ClaimConfig = { ...PHASE_CONFIG, override_subagent_model: true };
+
+    it("own roster: the plan turn's subagents take the plan model, the implement turn's the implement model", async () => {
+      const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+      const { ctx } = makeCtx({ agents: [lead, coder, pinnedReviewer], config: OVERRIDE }, approveWith("own"));
+      await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.equal(turns[0]!.options.agents!.reviewer!.model, "opus", "plan subagent: plan model");
+      assert.equal(turns[1]!.options.agents!.reviewer!.model, "sonnet", "implement subagent: no plan model leaked");
+    });
+
+    it("repo roster: the plan copy takes the plan model, the implement roster the implement model", async () => {
+      const pinnedRepoAuditor: AgentTemplate = { ...repoAuditor, model: "haiku" };
+      const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+      const { ctx } = makeCtx({
+        agents: [lead, coder, pinnedReviewer], repoAgents: [repoCoder, pinnedRepoAuditor], config: OVERRIDE, requestedAgentSource: "repo",
+      }, approveWith("repo"));
+      await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.equal(turns[0]!.options.agents!.auditor!.model, "opus");
+      assert.equal(turns[1]!.options.agents!.auditor!.model, "sonnet");
+    });
+
+    it("without plan_phase the rosters equal the single-model behavior on both turns", async () => {
+      const config: ClaimConfig = { ...OVERRIDE };
+      delete config.plan_phase;
+      const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+      const { ctx } = makeCtx({ agents: [lead, coder, pinnedReviewer], config }, approveWith("own"));
+      await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.equal(turns[0]!.options.agents!.reviewer!.model, "sonnet");
+      assert.equal(turns[1]!.options.agents!.reviewer!.model, "sonnet");
+    });
+  });
+
+  it("a planning model with no implementation model fails visibly before any turn, naming both remedies", async () => {
+    const noModelLead: AgentTemplate = { name: "lead", description: "leads", prompt_body: "LEAD SYSTEM PROMPT" };
+    const config: ClaimConfig = {
+      default_effort_source: "builtin",
+      plan_phase: { model: "opus", model_source: "user_planning_default" },
+    };
+    const { queryFn, turns } = phaseTurns([[submitPlan("plan"), resultSuccess()]]);
+    const { ctx } = makeCtx({ agents: [noModelLead, coder], config }, approve);
+    await assert.rejects(
+      () => new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx),
+      (err: Error) => /set an implementation \(worker\) model, or clear the Claude planning model/.test(err.message),
+    );
+    assert.equal(turns.length, 0, "no turn ran");
+  });
+
+  it("the unsupported configuration is refused when a pre-approved start resumes an existing session", async () => {
+    const noModelLead: AgentTemplate = { name: "lead", description: "leads", prompt_body: "LEAD SYSTEM PROMPT" };
+    const config: ClaimConfig = { plan_phase: { model: "opus" } };
+    const { queryFn, turns } = phaseTurns([[signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [noModelLead, coder], config, planApproved: true, seeded: true, sessionId: "sess-1", approvedPlan: "# Approved",
+    });
+    await assert.rejects(() => new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx), /clear the Claude planning model/);
+    assert.equal(turns.length, 0);
+  });
+
+  it("the unsupported configuration is refused at a resumed gate with no session (a revise would plan on the planning model)", async () => {
+    const noModelLead: AgentTemplate = { name: "lead", description: "leads", prompt_body: "LEAD SYSTEM PROMPT" };
+    const config: ClaimConfig = { plan_phase: { model: "opus" } };
+    const { queryFn, turns } = phaseTurns([[signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [noModelLead, coder], config, planApproved: false, resumePhase: "awaiting_approval", sessionId: null, approvedPlan: "# Submitted",
+    });
+    await assert.rejects(() => new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx), /clear the Claude planning model/);
+    assert.equal(turns.length, 0);
+  });
+
+  it("the unsupported configuration is refused even for a fresh pre-approved seeded start with no session", async () => {
+    const noModelLead: AgentTemplate = { name: "lead", description: "leads", prompt_body: "LEAD SYSTEM PROMPT" };
+    const config: ClaimConfig = { plan_phase: { model: "opus" } };
+    const { queryFn, turns } = phaseTurns([[signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [noModelLead, coder], config, planApproved: true, seeded: true, sessionId: null, approvedPlan: "# Approved",
+    });
+    await assert.rejects(
+      () => new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx),
+      (err: Error) => /set an implementation \(worker\) model, or clear the Claude planning model/.test(err.message),
+    );
+    assert.equal(turns.length, 0, "no turn ran");
+  });
+});
+
+describe("SdkExecutor settings barrier on a phase switch (PRD #3252 m4)", () => {
+  const PHASE_CONFIG: ClaimConfig = {
+    default_model: "sonnet", default_model_source: "user_default",
+    default_effort: "medium", default_effort_source: "user_default",
+    plan_phase: { model: "opus", effort: "high", model_source: "user_planning_default", effort_source: "user_planning_default" },
+  };
+  const approve: PlanVerdict = { kind: "approve", selection: { status: "absent" } };
+  const fast = { emptyTurnBackoffBaseMs: 0 };
+  const PLANNING_ID = "claude-opus-5-5";
+
+  function barrierTurns(scripts: Script[], answer?: Parameters<typeof withAppliedSettings>[1]) {
+    const base = fakeTurns(scripts);
+    const calls = { count: 0 };
+    return { queryFn: withAppliedSettings(base.queryFn, answer, calls), turns: base.turns, calls };
+  }
+
+  it("an implement turn on the kept planning model makes exactly one query, no retry, and returns phaseSwitchHeld", async () => {
+    // The plan turn answers honestly; the implement turn's runtime still reports the planning model.
+    const { queryFn, turns, calls } = barrierTurns(
+      [[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]],
+      (o) => (o.model === "sonnet" ? { model: PLANNING_ID, effort: "medium" } : { model: PLANNING_ID, effort: "high" }),
+    );
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, approve);
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.deepEqual(result.phaseSwitchHeld, {
+      cause: "model_mismatch", phase: "implement",
+      requested: { model: "sonnet", effort: "medium" }, observed: { model: PLANNING_ID, effort: "medium" },
+    });
+    assert.equal(turns.length, 2, "one plan query and exactly one implement query: no retry, no fresh-session restart");
+    assert.equal(turns[1]!.promptText, undefined, "the implement prompt was never delivered");
+    assert.equal(calls.count, 1, "only the implement turn consulted the runtime");
+  });
+
+  it("an effort mismatch on the implement turn holds with cause effort_mismatch", async () => {
+    const { queryFn } = barrierTurns(
+      [[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]],
+      () => ({ model: "claude-sonnet-5-5", effort: "high" }),
+    );
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, approve);
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(result.phaseSwitchHeld?.cause, "effort_mismatch");
+    assert.equal(result.phaseSwitchHeld?.observed.effort, "high");
+  });
+
+  it("the hold is not swallowed by the implement loop's credential-switch arm", async () => {
+    let switched = 0;
+    const { queryFn } = barrierTurns(
+      [[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]],
+      () => "reject",
+    );
+    const { ctx } = makeCtx({
+      agents: [lead, coder], config: PHASE_CONFIG,
+      attemptCredentialSwitch: async () => { switched++; return "gave_up" as const; },
+    }, approve);
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(result.phaseSwitchHeld?.cause, "malformed");
+    assert.equal(switched, 0);
+  });
+
+  it("a runtime without getSettings holds the implement turn as method_missing", async () => {
+    const { queryFn } = barrierTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]], () => "none");
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, approve);
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(result.phaseSwitchHeld?.cause, "method_missing");
+  });
+
+  it("a plan turn that resumes a session on the kept implementation model throws instead of planning", async () => {
+    const { queryFn, turns } = barrierTurns(
+      [[submitPlan("plan"), resultSuccess()]],
+      () => ({ model: "claude-sonnet-5-5", effort: "medium" }),
+    );
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG, sessionId: "sess-1" }, approve);
+    const err = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx).then(() => undefined, (e: unknown) => e);
+    assert.ok(err instanceof PhaseSwitchUnverifiedError);
+    assert.equal(err.cause, "model_mismatch");
+    assert.deepEqual(err.requested, { model: "opus", effort: "high" });
+    assert.equal(turns.length, 1, "no retry and no fresh-session restart");
+  });
+
+  it("a resumed-gate revise whose plan-phase barrier fails stays unsettled: the revise input is acknowledged only by a gate call after a verified turn", async () => {
+    const resumedGate = (settledWith: Array<number | undefined>) => ({
+      agents: [lead, coder], config: PHASE_CONFIG, sessionId: "sess-1", planApproved: false, resumePhase: "awaiting_approval" as const,
+      approvedPlan: "# Submitted",
+      takeResumedGateEvent: async () => ({ kind: "revise" as const, feedback: "split it", inputId: 7 }),
+      gatePlan: async (_plan: string, _milestones: unknown, _persisted: unknown, settles?: number) => {
+        settledWith.push(settles);
+        return approve;
+      },
+    });
+    // Control: a verified revise turn reaches the gate, which settles input 7.
+    const okSettled: Array<number | undefined> = [];
+    const ok = barrierTurns([[submitPlan("revised"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn: ok.queryFn, ...fast }).run(makeCtx(resumedGate(okSettled)).ctx);
+    assert.deepEqual(okSettled, [7], "the verified revise settles its input at the re-gate");
+    assert.equal(ok.turns[0]!.options.model, "opus", "the revise turn resumed the session with the planning pair");
+    // A barrier that cannot prove the planning pair holds the run before the turn and before any settle.
+    const heldSettled: Array<number | undefined> = [];
+    const bad = barrierTurns([[submitPlan("revised"), resultSuccess()]], () => ({ model: "claude-sonnet-5-5", effort: "medium" }));
+    const err = await new SdkExecutor(nullLogger(), homeDir, { queryFn: bad.queryFn, ...fast })
+      .run(makeCtx(resumedGate(heldSettled)).ctx).then(() => undefined, (e: unknown) => e);
+    assert.ok(err instanceof PhaseSwitchUnverifiedError, `got ${String(err)}`);
+    assert.deepEqual(heldSettled, [], "no gate call, hence no settle or acknowledgement of the revise input");
+    assert.equal(bad.turns.length, 1, "no retry");
+    assert.equal(bad.turns[0]!.promptText, undefined, "the revise prompt was never delivered");
+  });
+
+  it("the first plan turn of a claim (no session to resume) is not gated", async () => {
+    const { queryFn, calls } = barrierTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, approve);
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(result.phaseSwitchHeld, undefined);
+    assert.equal(calls.count, 1, "only the implement turn is verified");
+  });
+
+  it("the verified latch: an in-place restart of an already verified implement turn does not verify again", async () => {
+    const pauseTurn: Script = () => (async function* () { yield* []; throw new PauseNowSignal(); })();
+    const { queryFn, turns, calls } = barrierTurns([pauseTurn, [signalDone(), resultSuccess()]]);
+    const { ctx } = makeCtx({
+      agents: [lead, coder], config: { ...PHASE_CONFIG }, planApproved: true, seeded: true, sessionId: null,
+      approvedPlan: "# Approved", parkForPause: async () => false,
+    });
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    assert.equal(result.phaseSwitchHeld, undefined);
+    assert.equal(turns.length, 2);
+    assert.equal(calls.count, 1);
+  });
+
+  it("a pre-approved start gates its first implement turn, and a claim without plan_phase is never gated", async () => {
+    const approved = barrierTurns([[signalDone(), resultSuccess()]]);
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn: approved.queryFn, ...fast }).run(makeCtx({
+      agents: [lead, coder], config: PHASE_CONFIG, planApproved: true, seeded: true, sessionId: null, approvedPlan: "# Approved",
+    }).ctx);
+    assert.equal(approved.calls.count, 1);
+    const config: ClaimConfig = { ...PHASE_CONFIG };
+    delete config.plan_phase;
+    const plain = barrierTurns([[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]], () => "none");
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn: plain.queryFn, ...fast }).run(makeCtx({ agents: [lead, coder], config }, approve).ctx);
+    assert.equal(result.phaseSwitchHeld, undefined);
+    assert.equal(plain.calls.count, 0);
+  });
+
+  it("example 3: an implement model of fable proceeds when the pin characterizes it, otherwise holds as uncharacterized", async () => {
+    const config: ClaimConfig = {
+      default_model: "fable", default_model_source: "user_default",
+      default_effort: "high", default_effort_source: "user_default",
+      plan_phase: { model: "opus", effort: "high", model_source: "user_planning_default", effort_source: "user_planning_default" },
+    };
+    const { queryFn, turns } = barrierTurns(
+      [[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]],
+      // The fake applies whatever the pin characterizes for fable, so the case tracks the table on a CLI bump.
+      (o) => (o.model === "fable" ? { model: CLAUDE_CANONICAL_MODELS.fable ?? "claude-fable-5-2", effort: "high" } : { model: PLANNING_ID, effort: "high" }),
+    );
+    const { ctx } = makeCtx({ agents: [lead, coder], config }, approve);
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
+    if ("fable" in CLAUDE_CANONICAL_MODELS) {
+      assert.equal(result.phaseSwitchHeld, undefined, "fable is characterized: the implement turn proceeds");
+      assert.equal(turns.length, 2);
+      assert.notEqual(turns[1]!.promptText, undefined);
+    } else {
+      assert.equal(result.phaseSwitchHeld?.cause, "no_characterized_expectation");
+      assert.equal(turns[1]!.promptText, undefined);
+    }
+  });
+});
+
+// PRD 4416 M2: the prompt lists the run variables the env builder actually injected, not the claim's list.
+describe("SdkExecutor prompts: the listed run variables are the injected ones", () => {
+  const rv = (name: string, value: string): ClaimRunEnvVar =>
+    ({ var_id: "0b8d7a52-91c4-4e0f-8a36-5d2f9c1e7b44", scope: "repo", rev: 1, name, value, secret: false, description: "" });
+
+  // Run variables are delivered only under the uid split.
+  let priorSplit: string | undefined;
+  beforeEach(() => {
+    priorSplit = process.env.UZI_UID_SPLIT;
+    process.env.UZI_UID_SPLIT = "1";
+  });
+  afterEach(() => {
+    if (priorSplit === undefined) delete process.env.UZI_UID_SPLIT;
+    else process.env.UZI_UID_SPLIT = priorSplit;
+  });
+
+  it("omits a variable the tool profile already set, and lists a normal one", async () => {
+    const provision: SdkExecutorOptions["provision"] = async () => ({ toolEnv: { NPM_TOKEN: "x" } });
+    const { queryFn, turns } = fakeTurns([
+      [submitPlan("# plan"), resultSuccess()],
+      [assistantText("impl"), signalDone(), resultSuccess()],
+    ]);
+    const probe = makeCtx({
+      runId: "12121212-1212-1212-1212-121212121212",
+      agents: [lead, coder],
+      config: { tool_packages: ["jq"] },
+      runEnv: [rv("NPM_TOKEN", "run-value"), rv("REGION", "eu-west")],
+    });
+    await new SdkExecutor(nullLogger(), homeDir, { queryFn, provision }).run(probe.ctx);
+
+    const env = turns[0]!.options.env as Record<string, string>;
+    assert.strictEqual(env.NPM_TOKEN, "x", "the tool profile wins");
+    assert.strictEqual(env.REGION, "eu-west");
+    const prompts = turns.map((t) => t.promptText ?? "").join("\n");
+    assert.match(prompts, /<run_env_[0-9a-f]+>/);
+    assert.match(prompts, /- REGION \(repo scope\)/);
+    assert.doesNotMatch(prompts, /- NPM_TOKEN/);
   });
 });

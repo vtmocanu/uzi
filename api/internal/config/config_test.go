@@ -1198,6 +1198,45 @@ func TestLoadHeldPublication(t *testing.T) {
 	}
 }
 
+// TestLoadFreshResume pins UZI_FRESH_RESUME (issue #4628): default OFF (unlike the held-publication
+// switch), on/off spellings parse, and an unrecognised value refuses to start.
+func TestLoadFreshResume(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://uzi:pw@db:5432/uzi?sslmode=disable")
+	t.Setenv("JWT_SECRET", "unit-test-jwt-signing-key-not-a-real-secret")
+	varied := make([]byte, secretbox.KeySize)
+	for i := range varied {
+		varied[i] = byte(i + 1)
+	}
+	t.Setenv("UZI_SECRET_KEY", base64.StdEncoding.EncodeToString(varied))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if cfg.FreshResume {
+		t.Fatal("FreshResume default = true, want off")
+	}
+	for raw, want := range map[string]bool{
+		"": false, "off": false, "false": false, "0": false,
+		"on": true, "ON": true, " true ": true, "1": true, "yes": true,
+	} {
+		t.Setenv("UZI_FRESH_RESUME", raw)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() with UZI_FRESH_RESUME=%q: %v", raw, err)
+		}
+		if cfg.FreshResume != want {
+			t.Errorf("UZI_FRESH_RESUME=%q -> %v, want %v", raw, cfg.FreshResume, want)
+		}
+	}
+	for _, raw := range []string{"enabled", "of", "2", "tru"} {
+		t.Setenv("UZI_FRESH_RESUME", raw)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "UZI_FRESH_RESUME") {
+			t.Errorf("UZI_FRESH_RESUME=%q: Load() err = %v, want a UZI_FRESH_RESUME error", raw, err)
+		}
+	}
+}
+
 // TestNormalizeTrustedBotBaseURLMatchesConfig pins settings.NormalizeTrustedBotBaseURL (a copy,
 // because this package imports settings) to NormalizeForgeBaseURL: the trusted review-bot
 // allowlist is matched against the connection's normalized base URL, so the two must agree.
@@ -1417,5 +1456,41 @@ func TestLoadPrerequisiteClosureForges(t *testing.T) {
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "UZI_PREREQUISITE_CLOSURE_FORGES") {
 			t.Errorf("UZI_PREREQUISITE_CLOSURE_FORGES=%q: Load() err = %v, want a UZI_PREREQUISITE_CLOSURE_FORGES error", raw, err)
 		}
+	}
+}
+
+// settings cannot import config, so its EphemeralLeaseMax is a copy of
+// MaxEphemeralLease; this pins the two together (PRD #4212).
+func TestEphemeralLeaseMaxMatchesSettings(t *testing.T) {
+	if settings.EphemeralLeaseMax != MaxEphemeralLease {
+		t.Fatalf("settings.EphemeralLeaseMax = %s, config.MaxEphemeralLease = %s; they must match",
+			settings.EphemeralLeaseMax, MaxEphemeralLease)
+	}
+}
+
+// TestLoadEphemeralMaxPerUser pins the lenient UZI_EPHEMERAL_MAX_PER_USER parse the
+// env overlay of PRD #4212 relies on: malformed and zero fall back to 2, values above
+// the admin bound of 20 are honoured.
+func TestLoadEphemeralMaxPerUser(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        int
+	}{
+		{"malformed", "abc", 2},
+		{"zero", "0", 2},
+		{"in range", "7", 7},
+		{"above the admin bound", "25", 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			autoselectEnv(t)
+			t.Setenv("UZI_EPHEMERAL_MAX_PER_USER", tc.value)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(): %v", err)
+			}
+			if cfg.EphemeralMaxPerUser != tc.want {
+				t.Fatalf("EphemeralMaxPerUser = %d, want %d", cfg.EphemeralMaxPerUser, tc.want)
+			}
+		})
 	}
 }

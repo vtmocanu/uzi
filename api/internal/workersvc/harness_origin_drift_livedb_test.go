@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -66,6 +67,12 @@ func (f *originDriftForge) GetIssue(_ context.Context, _ int64, iid int64) (forg
 	return forge.Issue{IID: iid, Title: "origin-drift issue", Description: "d", State: "opened"}, nil
 }
 
+// GetMergeRequestSummary answers merged for every PR: the CI-fix origin seeds a recorded PR so
+// the automatic path has a selected run (issue #4617), and a merged answer leaves the fix unbound.
+func (f *originDriftForge) GetMergeRequestSummary(_ context.Context, _ int64, iid int64) (forge.MergeRequestSummary, error) {
+	return forge.MergeRequestSummary{IID: iid, State: forge.MRStateMerged, SourceBranch: "merged"}, nil
+}
+
 func (f *originDriftForge) ListIssueComments(_ context.Context, _ int64, _ int64) ([]forge.IssueComment, error) {
 	return nil, nil
 }
@@ -109,7 +116,7 @@ func runOriginDriftOrigins(t *testing.T, env codexTestEnv, svc *Service, userID,
 	t.Run("manual issue create (Service.CreateRun)", func(t *testing.T) {
 		iid := iidBase + 1
 		seedEligibleIssue(t, env, repoID, iid)
-		run, err := svc.CreateRun(env.ctx, userID, repoID, iid, "desc", nil, nil, false, nil, nil, nil, nil)
+		run, err := svc.CreateRun(env.ctx, userID, repoID, iid, "desc", nil, nil, false, nil, nil, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("CreateRun: %v", err)
 		}
@@ -129,7 +136,7 @@ func runOriginDriftOrigins(t *testing.T, env codexTestEnv, svc *Service, userID,
 	t.Run("scheduled issue (Service.CreateScheduledRun)", func(t *testing.T) {
 		iid := iidBase + 3
 		seedEligibleIssue(t, env, repoID, iid)
-		run, err := svc.CreateScheduledRun(env.ctx, userID, repoID, iid, "desc", nil, nil, nil, false, nil, nil, nil)
+		run, err := svc.CreateScheduledRun(env.ctx, userID, repoID, iid, "desc", nil, nil, nil, false, nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("CreateScheduledRun: %v", err)
 		}
@@ -140,7 +147,7 @@ func runOriginDriftOrigins(t *testing.T, env codexTestEnv, svc *Service, userID,
 		iid := iidBase + 4
 		seedEligibleIssue(t, env, repoID, iid)
 		waitOnLimit := false
-		run, err := svc.CreateScheduledAutopilotRun(env.ctx, userID, repoID, iid, "desc", &waitOnLimit, nil, nil, false, nil, nil)
+		run, err := svc.CreateScheduledAutopilotRun(env.ctx, userID, repoID, iid, "desc", &waitOnLimit, nil, nil, false, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("CreateScheduledAutopilotRun: %v", err)
 		}
@@ -178,6 +185,9 @@ func runOriginDriftOrigins(t *testing.T, env codexTestEnv, svc *Service, userID,
 
 	t.Run("CI-fix (Service.CreateAutoCIFixRun)", func(t *testing.T) {
 		ref := "origin-drift-cifix-" + uuid.NewString()
+		// The automatic path needs a selected run on the branch (issue #4617). Its recorded PR
+		// answers merged from the fake forge, so the binding passes and stays unbound.
+		seedRecordedPR(t, env, userID, repoID, ref, iidBase+7, time.Now().Add(-time.Hour))
 		run, err := svc.CreateAutoCIFixRun(env.ctx, userID, repoID, ref, "Fix CI", "desc", sampleSnapshot(), nil)
 		if err != nil {
 			t.Fatalf("CreateAutoCIFixRun: %v", err)
@@ -231,7 +241,7 @@ func TestOriginDriftExplicitPinHonoredLiveDB(t *testing.T) {
 	const iid = 92001
 	seedEligibleIssue(t, env, repoID, iid)
 	codex := HarnessCodex
-	run, err := svc.CreateRun(env.ctx, userID, repoID, iid, "desc", nil, nil, false, nil, nil, &codex, nil)
+	run, err := svc.CreateRun(env.ctx, userID, repoID, iid, "desc", nil, nil, false, nil, nil, &codex, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateRun with explicit codex pin: %v", err)
 	}

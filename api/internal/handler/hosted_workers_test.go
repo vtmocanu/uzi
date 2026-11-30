@@ -112,7 +112,8 @@ func TestProvisionHostedWorkerValidatesTemplateAndSize(t *testing.T) {
 		{"path-ish template", `{"template":"../base","size":"m"}`},
 		{"empty size", `{"template":"base","size":""}`},
 		{"missing size", `{"template":"base"}`},
-		{"unknown size", `{"template":"base","size":"xl"}`},
+		// A well-formed but unknown size ("xl") needs the database, so it is covered by
+		// TestProvisionHostedWorkerUnknownSizeLiveDB.
 		// The UI upper-cases for display; the wire value is lowercase. An accepted
 		// "M" would be stored and sent, and never resolve on the controller side.
 		{"upper-case size", `{"template":"base","size":"M"}`},
@@ -287,5 +288,32 @@ func TestHostedConfigDockerTier(t *testing.T) {
 		if got := hostedConfig(t, h)["docker_enabled"]; got != (tc.hosting && tc.tier) {
 			t.Fatalf("hosting=%v tier=%v docker=%v", tc.hosting, tc.tier, got)
 		}
+	}
+}
+
+// PRD #4212: HostedConfig reports the admin-chosen persistent-worker size so the
+// provision form can preselect it.
+func TestHostedConfigReportsDefaultSize(t *testing.T) {
+	for _, tc := range []struct{ name, stored, want string }{
+		{"unset uses compiled-in default", "", "l"},
+		{"stored preset", "m", "m"},
+		{"stored highmem preset", "l-highmem", "l-highmem"},
+		// A well-formed name is carried as-is (an admin-added size, PRD #4213); only a
+		// malformed stored value falls back.
+		{"well-formed admin size is kept", "xl", "xl"},
+		{"malformed stored value falls back", "XL?", "l"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHostedHandler(true, "5")
+			if tc.stored != "" {
+				h.settings = settings.New(&settingsStore{rows: []store.AppSetting{
+					{Key: settings.KeyHostedWorkerQuota, Value: "5"},
+					{Key: settings.KeyHostedDefaultSize, Value: tc.stored},
+				}}, time.Minute)
+			}
+			if got := hostedConfig(t, h)["default_size"]; got != tc.want {
+				t.Fatalf("default_size = %v, want %q", got, tc.want)
+			}
+		})
 	}
 }

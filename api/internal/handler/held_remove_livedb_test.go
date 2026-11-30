@@ -124,7 +124,7 @@ func TestDeleteForeignConnectionWithHeldIs404LiveDB(t *testing.T) {
 
 // The insert-after-count interleaving: a transaction records the held row after the handler counted
 // (uncommitted, so the count sees nothing) and commits while the handler's cascade is blocked on the
-// run row the insert's FK check locked. The cascade then hits the RESTRICT (23503 on
+// run row the insert's FK check locked. The cascade then hits the RESTRICT (on
 // run_held_publications_live_run_id_fkey), which must map to the held 409, not a 500.
 func TestDeleteRacingHeldInsertIs409LiveDB(t *testing.T) {
 	f := newHeldRemoveFixture(t)
@@ -210,7 +210,7 @@ func TestDeleteRacingHeldInsertIs409LiveDB(t *testing.T) {
 	}
 }
 
-// Only a 23503 on run_held_publications' live pointer maps to the held 409.
+// Only a RESTRICT violation on run_held_publications' live pointer maps to the held 409.
 func TestIsHeldRestrict(t *testing.T) {
 	cases := []struct {
 		name string

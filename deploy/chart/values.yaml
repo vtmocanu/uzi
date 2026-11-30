@@ -99,6 +99,27 @@ forge:
 issueTracker:
   allowedBaseURLs: []
 
+# --- providers: the operator allowlist for user-defined model providers (PRD #4320) -----
+#
+# Renders into the api's UZI_PROVIDER_ALLOWED_BASE_URLS env. A user may create a provider
+# (an Anthropic-compatible gateway with its own key) only at a base URL that EQUALS one
+# of these entries exactly, path included: https://gateway.example.com/anthropic allows
+# that URL (and the same with a trailing slash) and nothing under or beside it. Each entry
+# must be https; userinfo, a query, a fragment, percent-encoding, a semicolon, a backslash,
+# dot or empty path segments, a comma or whitespace fail the render (the message never
+# echoes the entry); the api re-validates at boot. Empty (the default) turns the feature
+# off. It never feeds the worker egress lists: a worker's network access to the gateway is
+# yours to open, and the api itself must reach the gateway (the Test button dials from the
+# api, directly, ignoring HTTPS_PROXY/HTTP_PROXY, and admits private gateway addresses).
+# The compose-only loopback dev flag (UZI_PROVIDER_ALLOW_LOOPBACK) has no chart value, and
+# setting it in api.config fails the render: in a cluster it would let the probe reach the
+# api's own local ports. Set this
+# per-cluster instead of api.config.UZI_PROVIDER_ALLOWED_BASE_URLS (setting BOTH fails the
+# render, see api-configmap.yaml). A gateway behind a private CA also needs
+# workers.extraCA, which the provider Test probe trusts too (see there).
+providers:
+  allowedBaseURLs: []
+
 # --- releaseCheck: the periodic GitHub release-availability check (PRD #836) -------
 #
 # The api periodically polls GitHub's releases API for vtmocanu/uzi and surfaces an
@@ -223,6 +244,17 @@ api:
   # LATER than we warn, so DO NOT "align" the two — the gap is intentional (reviewer
   # note, PRD Decision context).
   diskPressureThreshold: 0.90
+  # Admin run debug reads (issue #4198). When enabled, a LIVE admin using a Bearer uza_
+  # CLI token whose stored scope is admin_ro can read other users' runs' debug data
+  # through the CLI: steer inputs, recovery capture metadata, fetch logs, recovery
+  # holds, and an all-states admin run listing. All read-only. A browser cookie or a
+  # uzc_ token never qualifies, and admin-ness is re-read live on every request. Each
+  # newly authorized cross-user read writes one audit log line, "admin run debug read".
+  # OFF by default. Rendering it sets UZI_ADMIN_RUN_DEBUG=true in the api ConfigMap.
+  # UZI_ADMIN_RUN_DEBUG is reserved to this value: setting it in api.config or
+  # api.secretEnv fails the render, whatever the value.
+  adminRunDebug:
+    enabled: false
   resources:
     # Requests sized to a live fleet's steady state (~107m CPU / ~280Mi measured
     # 2026-10-06 with 8 hosted workers); running above its request
@@ -261,6 +293,10 @@ api:
   # database.mode external set it HERE as a QUOTED string
   # ("107374182400"; an unquoted number renders as 1.073741824e+11, which the api rejects);
   # under simple/cnpg the chart renders it from the database storage size and setting it here too fails the render (duplicate key).
+  # DB_MAX_CONNS (optional, QUOTED string, e.g. "20"): api DB pool size per replica. Budget
+  # api replicas x value against Postgres max_connections. Unset means the DATABASE_URL
+  # pool_max_conns, else 20. Per-connection memory, statement-cache overrides and the sizing
+  # estimate: docs/configuration.md "Database connection memory and sizing".
   config:
     API_ADDR: ":8080"
     # Optional startup forge seed type: gitlab (default), forgejo, or github.
@@ -283,8 +319,11 @@ api:
     # `ephemeral_workers_enabled` turned on (PUT /settings) AND the per-user
     # opt-in. These env knobs only TUNE an already-enabled feature; leave them
     # unset to use config.go's defaults. Uncomment to override.
+    # The per-user cap is an admin setting (ephemeral_max_per_user, Admin -> Workers);
+    # an env value pins it and locks the admin field.
     # UZI_EPHEMERAL_MAX_PER_USER: "2"          # per-user concurrent-ephemeral cap
-    # Provision size is chart-owned: use workers.ephemeralDefaultSize below.
+    # Provision size and lease are admin settings too; to pin them from the chart use
+    # workers.ephemeralDefaultSize / workers.ephemeralLease below (env locks the field).
     # UZI_EPHEMERAL_PROVISION_DEADLINE: 10m    # GC deadline for never-booted / idle-stolen workers
     # UZI_EPHEMERAL_SATURATION_DELAY: 90s     # debounce before bursting on a saturated (all capable workers full) fleet
     # Job files and product skill sets (PRD #1909). Unset => config.go's defaults
@@ -305,6 +344,7 @@ api:
     # UZI_JOB_FILES_INSTANCE_BYTES: "1073741824"    # 1 GiB retained instance-wide
     # UZI_STORED_FILES_BUDGET_BYTES: "4294967296"   # 4 GiB: job files + recovery archives
     # UZI_JOB_FILES_RETENTION: 168h
+    # UZI_HISTORY_RETENTION: 2160h   # example only, no suggested age; opt-in; default off (empty or 0). Minimum 24h. Trims PR history events (never first merges) and usage/capacity samples
     # UZI_JOB_UPLOAD_TTL: 1h
     # UZI_PRODUCT_SKILLS_ALLOWED_BASE_URLS: https://github.com   # EXAMPLE, not a default (default: empty, feature off)
   # Infisical-synced secret env: ENV_VAR -> the key in the `uzi-secrets` Secret.
@@ -433,6 +473,17 @@ api:
     # host->pod probe traffic; CONFIRM at M6 before trusting empty.
     probeCIDRs: []
 
+# Extra metadata on every workload uzi creates: the chart's Deployments and StatefulSet
+# (api, web, controller, fetcher, simple postgres) and every hosted worker Deployment
+# the controller renders. For admission policies that key on workload metadata (an
+# exemption annotation, a required owner label). Values must be strings. Object metadata
+# only, never the pod template, so no worker or app pod rolls (the controller restarts to
+# read them); a hosted worker picks them up on the controller's next update to its
+# Deployment. A label uzi sets, or any uzi.dev/ key, is refused at render and at the
+# controller's boot.
+workloadLabels: {}
+workloadAnnotations: {}
+
 # --- hosted workers: the namespace, its RBAC, its policies, the controller -------
 #
 # M3 built the security ENVELOPE (namespace, RBAC, quotas, policies); M6 added the
@@ -459,6 +510,57 @@ workers:
   # and supplies a pre-created api.tls.secretName. It exists so that deviation is
   # VISIBLE in the values file that chose it, instead of being an inherited default.
   allowPlaintextAPI: false
+  # An extra CA bundle every hosted worker trusts ON TOP of the api's own CA, for
+  # private-CA hosts the worker's Node process and the Claude Code CLI call over HTTPS:
+  # an Anthropic-compatible LLM gateway, or a self-hosted GitHub Enterprise / GitLab /
+  # Forgejo API. The controller appends it to the api CA in each worker's Secret. It does
+  # not change git's or the toolchain's OpenSSL trust, so a private-CA forge still fails
+  # at git clone. Needs api.tls.enabled. Under workers.uidSplit the CLI runs as another
+  # uid that cannot read the Secret, so it covers the worker process only (isolated-lane
+  # workers never take the split, so their CLI still gets it).
+  # Workers verify the api with the same bundle, so the extra CA is ALSO trusted for the
+  # worker-to-api connection, not only for outbound hosts: a broad corporate root here
+  # can vouch for the api too. Prefer the narrowest CA that covers your hosts.
+  # Set ONE of the two:
+  #   pem: the bundle inline; the chart writes it into a ConfigMap.
+  #   configMap: an existing ConfigMap in the RELEASE namespace (e.g. a trust-manager
+  #     Bundle target), by name and key.
+  # Like the api CA, it is written into a worker's Secret when the worker is created:
+  # adding or changing it reaches new workers only, so reprovision existing ones (a bundle
+  # change A to B leaves them on A). The controller reads it at boot; an inline pem change
+  # restarts the controller, an edit to an existing ConfigMap needs a controller restart.
+  # UZI_CODEX_CA_FILE is rendered only for a non-isolated worker whose own Secret the
+  # controller has confirmed holds the Codex CA key (a uzi.dev/codex-extra-ca annotation on
+  # its /data PVC), so enabling this never rolls a uid-split worker whose Secret lacks the
+  # key; a Codex provider behind a private CA on such a worker fails TLS rather than crashing
+  # it. Without workers.uidSplit, turning it on also adds UZI_CLI_CA_FILE to the worker pod
+  # template, which can start paced worker rolls; those rolls never add UZI_CODEX_CA_FILE
+  # for a Secret that lacks the key, and a roll does not rewrite an existing Secret.
+  # Removing it withdraws UZI_CODEX_CA_FILE (and, without workers.uidSplit, UZI_CLI_CA_FILE);
+  # existing Secrets and NODE_EXTRA_CA_CERTS keep the original bundle. A Secret recreated by
+  # hand is not tracked.
+  # UPGRADE: no worker has recorded evidence yet, so a worker whose deployed template already
+  # carries UZI_CODEX_CA_FILE (earlier controllers added it whenever this was set) now drifts
+  # and, once the ordinary roll admits it, rolls without it; those created with the extra CA
+  # lose the Codex CA until reprovisioned. A worker still on its pre-CA template does not
+  # drift on this account. A controller restart between a new worker's Secret create and its
+  # /data claim create leaves that worker without the Codex CA (its first Deployment never
+  # gets it). A controller restart during a /data recycle that keeps the Deployment at zero
+  # replicas does not lose it: the controller records the evidence on the Deployment
+  # (uzi.dev/codex-extra-ca: written) before deleting the /data claim (and clears it if the
+  # claim being deleted is unstamped), and the stamped replacement claim lets the worker
+  # resume. A recycle that deletes the Deployment keeps only in-process evidence: a restart
+  # mid-recycle recreates the worker (when its recreation is admitted) without
+  # UZI_CODEX_CA_FILE, so a private-CA Codex provider fails TLS rather than crashing it.
+  # The same bundle is also mounted read-only into the api pod (UZI_PROVIDER_EXTRA_CA_FILE)
+  # and trusted, on top of the system roots, by the provider Test probe (providers.*) and by
+  # no other api client; the api refuses to boot if the file is unreadable or holds no
+  # certificate, and rolls when the inline pem changes.
+  extraCA:
+    pem: ""
+    configMap:
+      name: ""
+      key: ca.crt
   # The DEDICATED namespace, which must contain NOTHING but hosted workers. A Role
   # that can create pods in a namespace can mount any Secret and impersonate any
   # ServiceAccount in it — RBAC cannot scope `create` by label — so this namespace's
@@ -479,6 +581,11 @@ workers:
   # owner-authorized exception to the otherwise namespace-only RBAC. Set create to false
   # (for example where a cluster admin owns RBAC) and expansion fails closed: the
   # controller logs class-lookup-forbidden and leaves every existing claim untouched.
+  # The same read lets the controller confirm WaitForFirstConsumer for the paused-restore
+  # bind-timeout exemption (#4468); with it disabled the exemption does not apply, a
+  # waiting paced restore's claims can be reported stranded after the bind timeout, and
+  # that report keeps the restore unadmitted at zero replicas, so its claims cannot bind
+  # and its roll pool stays held until the read is restored or an operator intervenes.
   storageClassRead:
     create: true
 
@@ -632,7 +739,17 @@ workers:
   #   The same flag also enables the pressure-only anonymous-volume prune leg (issue
   #   #3891) on busy or custody-held workers; false disables that leg too, along with
   #   PVC recycle and the cache prune (it is not leg-only).
+  #   It likewise disables the pressure-only builder-cache prune leg (issue #4291,
+  #   see dindBuilderPruneEnabled below).
   diskRecycleEnabled: true
+  # dindBuilderPruneEnabled: default-on switch for the pressure-only builder-cache
+  #   prune leg (issue #4291): `docker builder prune -f --filter type=regular
+  #   --filter until=24h --max-used-space 4GiB`, run on busy or custody-held docker
+  #   workers. Subordinate to diskRecycleEnabled: false there disables this leg too.
+  #   Setting this false disables only this leg. Flipping it changes docker worker
+  #   pods' spec hash, so they roll through the normal safe drift roll. Strict boolean
+  #   (a string or null refuses to render); always sent explicitly.
+  dindBuilderPruneEnabled: true
   # diskRecycleCooldown: the PVC-age thrash guard (Decision D6). A worker back at pressure
   #   within this window is a CAPACITY problem (working set exceeds nixSize) — it is
   #   capacity-warned and skipped, not recycled in a loop. An ordinary Go duration
@@ -662,7 +779,7 @@ workers:
     # so the fleet rolls as its workers finish their runs. It must be concrete: the
     # controller-deployment template wraps it in `required`, so a blank tag fails the
     # render loudly rather than shipping an empty image reference.
-    tag: "0.87.0-rc.10"
+    tag: "0.87.0-rc.32"
   # The Harbor pull secret IN THE WORKER NAMESPACE. It cannot be the release
   # namespace's copy: a ServiceAccount's imagePullSecrets can only name a Secret in
   # its OWN namespace. Empty = no pull secret (the KinD smoke, where the agent image
@@ -713,6 +830,32 @@ workers:
   # the workers the same way a nodeSelector change does. The controller validates the
   # list at boot. The api, web and controller pods are not affected.
   tolerations: []
+  # An opt-in second placement for moving workers to a new node pool (for example a
+  # dedicated, tainted pool in another storage zone). Off by default: empty renders
+  # no env and nothing changes. When set, the controller stamps a worker volume it
+  # creates with `uzi.dev/placement: new` unless that worker still has an unstamped
+  # volume (a legacy worker's missing volume is recreated unstamped), and ONLY a worker
+  # whose volumes are all stamped uses it; every other worker keeps the global
+  # nodeSelector/tolerations above. Setting it rolls no worker still on the global
+  # placement; changing it, or re-setting it with different values, rolls already-stamped
+  # workers through normal roll admission. A roll does not move their volumes: retarget
+  # only to nodes that can attach every stamped worker's existing volumes; otherwise do
+  # not retarget (the per-worker procedure cannot move already-stamped workers).
+  #
+  # Both fields REPLACE (never merge with) the global ones for such a worker: keep
+  # `kubernetes.io/arch: amd64` in nodeSelector and repeat any global toleration still
+  # needed. A tolerations-only newPlacement renders no nodeSelector at all.
+  #
+  # Moving each worker is a manual, per-worker procedure that permanently deletes its
+  # volumes: see docs/hosted-workers.md "Moving workers to a new node pool". When no
+  # unstamped worker remains, copy newPlacement into workers.nodeSelector and
+  # workers.tolerations FIRST, then clear newPlacement; clearing it earlier sends
+  # stamped workers back to the old nodes. Helm merges maps, so an empty
+  # `nodeSelector: {}` keeps the amd64 default: use `nodeSelector: null` when the new
+  # placement has none, and render the chart to confirm before clearing newPlacement.
+  newPlacement:
+    nodeSelector: {}
+    tolerations: []
   # A cluster-scoped PriorityClass for hosted worker pods (issue #1341). When enabled,
   # the chart creates the PriorityClass AND the controller stamps its name onto every
   # worker pod's priorityClassName, so a busy worker outranks lower-priority pods for
@@ -781,6 +924,26 @@ workers:
   # an aggregate worker limit. See docs/configuration.md.
   goBuildParallelism: ""
   goMaxProcs: ""
+  # Optional GOMEMLIMIT for worker commands: a per-process soft GC memory target for
+  # the Go runtime, not a worker-wide limit. Empty = unset. A string of a positive
+  # integer <= 2147483647 followed by the required unit MiB or GiB (for example
+  # "6GiB"); surrounding ASCII whitespace is trimmed. Strings only: a typed number
+  # has no unit and fails the render. Relayed through UZI_WORKER_GO_MEMLIMIT to
+  # WORKER_GO_MEMLIMIT. See docs/configuration.md.
+  goMemLimit: ""
+  # Optional per-run cache cap settings (issue #4576). Relayed through
+  # UZI_WORKER_RUN_CACHE_CAP_MAX_BYTES / UZI_WORKER_RUN_CACHE_CAP_FRACTION to the worker
+  # pod's UZI_RUN_CACHE_CAP_MAX_BYTES / UZI_RUN_CACHE_CAP_FRACTION.
+  #   - Empty means nothing is rendered and the worker defaults apply (a 15 GiB ceiling,
+  #     a 0.5 fraction).
+  #   - Any nonempty STRING is relayed verbatim: "off" disables the ceiling, and an invalid
+  #     string reaches the worker, whose lenient parser falls back to its default.
+  #   - Quote the value in YAML or use --set-string. A typed value (integer, boolean,
+  #     unquoted number, unquoted off) fails the render with "must be a string".
+  #   - --set-string splits on commas.
+  #   - Setting or changing a value changes the pod spec and rolls hosted workers.
+  runCacheCapMaxBytes: ""
+  runCacheCapFraction: ""
   # The WORKER container's requests.ephemeral-storage (issue #224 →
   # UZI_WORKER_EPHEMERAL_REQUEST). Docker workers get workers.docker.ephemeralRequest
   # INSTEAD of this, not on top of it.
@@ -828,8 +991,8 @@ workers:
   # "WorkerData" for exactly that reason.
   #
   # It REPLACES the size preset's DataSize for a run-bound worker, on both tiers: the
-  # worker's CPU/memory still follow its preset (the api's UZI_EPHEMERAL_DEFAULT_SIZE
-  # unless the run asks for one), but /data does not, because a run-bound worker holds
+  # worker's CPU/memory still follow its preset (the default size, an admin setting or
+  # the api's UZI_EPHEMERAL_DEFAULT_SIZE when pinned, unless the run asks for one), but /data does not, because a run-bound worker holds
   # one clone for one run and its disk need tracks the repository, not the size. So an
   # ephemeral `s` worker gets MORE than its preset's /data (5Gi → 40Gi) and an
   # ephemeral `m` or `l` worker gets 40Gi, replacing its 25Gi or 50Gi preset.
@@ -862,18 +1025,27 @@ workers:
   # The lease ends early on a cordon, roll or restart, and the oldest leased worker is
   # evicted if the per-user ephemeral cap is hit. "0" DISABLES it (torn down at the run's
   # end, as before). Maximum 2h: a larger value or a malformed duration refuses to boot
-  # the api. Unset or null renders the 2h default.
+  # the api.
   #
-  # This is a DIRECT env entry on the api Deployment, so it OVERRIDES a UZI_EPHEMERAL_LEASE
-  # set through api.config (envFrom): set it here, not there.
-  ephemeralLease: "2h"
+  # Unset (null) by default: the admin setting Admin -> Workers supplies the default (2h)
+  # and is editable without a restart. Setting it here pins it through the api's
+  # UZI_EPHEMERAL_LEASE env, and the admin field then shows it as set by the environment
+  # (locked). An explicit "0" is rendered (it is not treated as unset). Set it only here:
+  # the same key in api.config or api.secretEnv fails the render.
+  ephemeralLease: ~
   # Issue #2412: a run-bound worker needs one run's memory headroom, not a
-  # persistent L worker's two-run budget. M reserves 8Gi instead of 14Gi while
-  # both presets request 1 CPU and can burst to 4 CPU. Valid values: s, m, l, l-highmem; invalid values fail
+  # persistent L worker's two-run budget. The shipped defaults for M reserve 8Gi
+  # instead of 14Gi while both presets request 1 CPU and can burst to 4 CPU
+  # (admins can edit these size quantities under Admin -> Workers, PRD #4213). Valid values: s, m, l, l-highmem; invalid values fail
   # chart rendering. Existing workers keep their stored size; persistent workers
-  # still preselect L. Set the size only here: the same key in api.config or
+  # still preselect L.
+  #
+  # Unset (null) by default: the admin setting Admin -> Workers supplies the default (m)
+  # and is editable without a restart. Setting it here pins it through the api's
+  # UZI_EPHEMERAL_DEFAULT_SIZE env, and the admin field then shows it as set by the
+  # environment (locked). Set the size only here: the same key in api.config or
   # api.secretEnv fails the render.
-  ephemeralDefaultSize: m
+  ephemeralDefaultSize: ~
   # Where the hosted worker's join-token Secret (worker_token + ca.crt) mounts (issue
   # #1761). Empty keeps the default /run/secrets, and then nothing about the worker pod
   # changes. OpenShift/OKD MUST set it (the render fails otherwise when
@@ -896,6 +1068,12 @@ workers:
   secretMountPathAllowUnversionedImage: false
   # Namespace ResourceQuota (Decision 8). Defense in depth under the api's per-user
   # quota: an app-level bug must not noisy-neighbour a shared cluster.
+  #
+  # The size quantities named in these comments (`l` = 1 CPU / 14Gi and so on) are the
+  # SHIPPED DEFAULTS of the built-in sizes: admins can edit them and define their own
+  # (PRD #4213), and the api validates each against the LimitRange ceilings below, which
+  # the chart hands it as integers (uzi.workerSizeEnv). The budgets below are sized on
+  # the defaults, so re-check them after raising a size.
   #
   # CPU and memory are budgeted on `l` (the persistent default, ADR-2240;
   # ephemeral workers default to the smaller `m`, #2412): 20 workers x 1 CPU
@@ -964,7 +1142,8 @@ workers:
   # The backstop, never the source: every hosted worker pod arrives from the
   # controller with explicit requests + limits from its size preset.
   #
-  # `max` MUST stay >= the LARGEST preset's limits (l-highmem = 4 CPU / 32Gi) or that preset
+  # `max` MUST stay >= the LARGEST size's limits (the default l-highmem = 4 CPU / 32Gi; an
+  # admin-defined size above `max` is refused by the api) or that size
   # stops being admissible — which would surface as a worker that provisions and never
   # appears. maxPVCStorage likewise >= l's /data (50Gi) and >= ephemeralWorkerDataSize
   # (a run-bound worker's /data, 40Gi).
@@ -1023,9 +1202,15 @@ workers:
     # Supplies no attestation; empty runtime below keeps scratch. Attempt deletion stays canary-only.
     scratchDeletion: true
     # Default-on per-startup observation records for `.retire-*` retirement scratch parents
-    # (kept only; no reclaim). false renders worker UZI_RETIRE_SCRATCH_OUTCOMES=0 after
-    # controller reconciliation; takes effect at the next worker startup.
+    # (they delete nothing; retireScratchReclaim below gates the epoch's retire-scratch phase). false renders
+    # worker UZI_RETIRE_SCRATCH_OUTCOMES=0 after controller reconciliation; takes effect at the
+    # next worker startup.
     retireScratchOutcomes: true
+    # Default-on verified-epoch retire-scratch phase (uid-split Docker workers only): it deletes
+    # no bound `.retire-*` parent and clears the binding of a gone one; unbound parents stay kept; binding writes continue either way. false renders worker
+    # UZI_RETIRE_SCRATCH_RECLAIM=0 after controller reconciliation (a no-op on older worker
+    # images); takes effect at the next worker startup.
+    retireScratchReclaim: true
     deletionCanaryWorkerId: ""
   docker:
     podEpochReclaim:
@@ -1118,7 +1303,7 @@ workers:
     # ephemeral storage.
     #
     # Sized for the 10 workers deployments advertises. CPU and memory are budgeted on
-    # `l` (persistent default, ADR-2240; ephemeral default `m`, #2412),
+    # the shipped default `l` size (admins can edit sizes, PRD #4213; persistent default, ADR-2240; ephemeral default `m`, #2412),
     # plus all sidecars from render.go/render_dind.go. `l-highmem` (24Gi request, 32Gi
     # limit) is deliberately not fleet-budgeted: it consumes more of this shared budget,
     # a quota hit shows as the Deployment's ReplicaFailure, and operators must check node
@@ -1180,7 +1365,7 @@ workers:
       max:
         cpu: "4"
         memory: 32Gi
-      # FOUR claimants sit at or under this ceiling: `l`'s DataSize (50Gi) exactly,
+      # FOUR claimants sit at or under this ceiling: the default `l` size's DataSize (50Gi) exactly,
       # the DinD data root (per-preset up to 50Gi, exactly at the ceiling for
       # `l`/`l-highmem`, or workers.docker.dindDataSize when set), nixSize and a
       # run-bound worker's /data (20Gi nix; workers.ephemeralWorkerDataSize is 40Gi). Raising any of them
@@ -1315,7 +1500,7 @@ workers:
       node: []
     # The lane's own ResourceQuota and LimitRange, the restricted tier's shape. Lane
     # workers are run-bound (one run, then removed). CPU and memory ceilings cover
-    # ten `l` workers from render.go (the ephemeral default is the smaller
+    # ten `l` workers from render.go (the shipped default `l` size; the ephemeral default is the smaller
     # `m`, #2412, but a run may ask for `l`): 10 x 1 CPU / 14Gi = 10 CPU / 140Gi.
     # `l-highmem` (24Gi request, 32Gi limit) is deliberately not fleet-budgeted: it
     # consumes more of this shared budget, a quota hit shows as the Deployment's
@@ -1329,7 +1514,8 @@ workers:
       requestsStorage: 600Gi
       persistentVolumeClaims: "20"
       deployments: "10"
-    # `max` must stay >= the largest worker preset's limits (l-highmem = 4 CPU / 32Gi).
+    # `max` must stay >= the largest worker size's limits (the default l-highmem = 4 CPU / 32Gi;
+    # admin-defined sizes are validated against it).
     # This lane is run-bound, so maxPVCStorage must admit ephemeralWorkerDataSize and
     # the 20Gi nix claim.
     limitRange:
@@ -1626,9 +1812,45 @@ web:
     #    re-resolved at request time (survives a Service recreate). REQUIRES
     #    web.nginx.resolver set to the cluster's kube-dns/CoreDNS ClusterIP.
     dynamicResolution: false
-    # The cluster DNS resolver IP (only used when dynamicResolution: true). Find it
+    # The cluster DNS resolver IP (used when dynamicResolution: true, and always, in every module
+    # location, when web.modules is non-empty). Find it
     # with `kubectl -n kube-system get svc kube-dns -o jsonpath={.spec.clusterIP}`.
     resolver: ""
+  # Runtime web modules (PRD #4686): UI modules served by their own Deployment and loaded
+  # into the SPA at run time, so adding one needs no web image rebuild. Each entry:
+  #   id        (required) ^[a-z][a-z0-9-]{0,31}$, unique. The module is served at /modules/<id>/
+  #             and rendered by the SPA at /m/<id>/*.
+  #   version   (required) a string shown to admins in error cards (quote it: 1.0 is a number).
+  #   page      (required) the module's exposed page name.
+  #   label     (required) the nav label, 1 to 40 characters, no control or invisible characters.
+  #   icon      (required) one of activity board book bot bug chart-line chat clock factory
+  #             file-text gear git home key package scale search server shield skill terminal.
+  #   navGroup  (required) work | factory | modules (the sidebar section).
+  #   navSection (optional) the sidebar heading for a navGroup modules entry (default "Modules");
+  #             1 to 24 characters after trimming whitespace, no control or invisible characters;
+  #             refused with navGroup work or factory. Entries with the same heading share a section.
+  #   adminOnly (optional) boolean, default false. A UI visibility rule only: anyone can
+  #             fetch /modules.json and the module files (no authentication on those paths). Never put a secret in a module.
+  #   upstream  (required) [http://]HOST:PORT of the module's static server; HOST is a lowercase
+  #             DNS-1123 name or an IPv4 address, PORT 1-65535, nothing else (no path or query).
+  #             A dotless HOST (a Service name) expands to <host>.<release namespace>.svc.cluster.local.
+  #             The upstream never appears in /modules.json.
+  # PREREQUISITE: web.nginx.resolver must be set (above): nginx resolves each module upstream per
+  # request, so an absent module is a 502 for its own path and never stops nginx or the web pod.
+  # The list is rendered into the web ConfigMap and mounted with subPath, so a change rolls the
+  # web pods through checksum/nginx; during the rollout pods can serve different generations.
+  # Example:
+  #   modules:
+  #     - id: example
+  #       version: "1.0.0"
+  #       page: Page
+  #       label: Example
+  #       icon: package
+  #       navGroup: modules
+  #       navSection: Tools
+  #       adminOnly: false
+  #       upstream: example-module:8080
+  modules: []
   ingress:
     enabled: true
     className: nginx
@@ -1673,6 +1895,41 @@ web:
     # e.g. [{name: shared, namespace: gateway-system}] (Gateway API parentRefs, verbatim)
     parentRefs: []
     annotations: {}
+    # Gateway API HTTPRouteTimeouts for POST /api/v1/files (input-file upload): {request,
+    # backendRequest}, each a Gateway API Duration ("300s", "5m", "1h30m"; quote it). Empty
+    # (the default) renders today's route unchanged and leaves the timeout to the Gateway
+    # implementation, which for Envoy-based gateways is commonly 15s. Set, it renders a
+    # dedicated `Exact /api/v1/files` rule carrying exactly the keys given. HTTPRoute timeouts
+    # are a Gateway API Extended feature: set this only on a gateway that supports them.
+    # Recommended: {request: "300s", backendRequest: "300s"}, sized for a 25 MiB upload on a
+    # slow link. Web nginx buffers the whole request body before the api sees any of it, so
+    # what 300s bounds depends on when the gateway starts its request timer, which Gateway
+    # API leaves to the implementation:
+    # - timer from request start: 300s caps the whole transaction, client upload included.
+    #   A 25 MiB upload at the api's assumed 100 KiB/s floor takes 256s, leaving ~44s for
+    #   forwarding and api processing; a client slower than ~85 KiB/s on average is cut off.
+    # - timer after the body is received: the client upload is not counted against
+    #   `request`, and 300s covers the api's own budget for the buffered body: its upload
+    #   deadline is the larger of the request deadline (UZI_RECOVERY_REQUEST_DEADLINE, 120s)
+    #   and the declared size at 100 KiB/s (256s at 25 MiB), plus a 15s response grace, 271s.
+    #   On a gateway that streams the request body upstream, upload time can still count
+    #   against `backendRequest` even when `request` starts after the body is received.
+    # So 300s is not a portable cap on total upload duration. Raising the per-file cap
+    # (UZI_JOB_INPUT_FILE_MAX_BYTES) needs a larger value.
+    # This value must cover web nginx's /api/v1/files budgets, as web.ingress.annotations do
+    # for Ingress; size it as a TOTAL budget, not by copying nginx's numbers, because nginx's
+    # client_body/proxy_send/proxy_read timeouts (120s/150s/150s) bound inactivity between
+    # operations, not total duration. Set backendRequest too: omitted, the implementation
+    # applies its own backend timeout, which may be shorter. The render fails on a value that
+    # is not a map (false, [], "", 0), an unknown key, a malformed duration, or backendRequest longer than request (compared as parsed
+    # durations, so 300s == 5m; request "0s" disables that timeout and allows any
+    # backendRequest). /api/ws stays on the general rule below, untouched by this value.
+    timeouts: {}
+    # The same HTTPRouteTimeouts shape and validation for the general `PathPrefix /` rule
+    # (SPA, every other /api/ route, and the /api/ws WebSocket). Empty by default; set it only
+    # to override the gateway's default for all of that traffic, and check how your
+    # implementation applies a request timeout to WebSocket upgrades first.
+    rootTimeouts: {}
 
 # --- Runtime secrets via Infisical (opt-in; used only when secrets.mode: infisical) ---
 # When selected, the chart renders InfisicalSecret CRs (from infisicalList) so a cluster
@@ -1777,7 +2034,7 @@ web_containerSecurityContext:
 # converge on the api's single DATABASE_URL secret ref (api.database), so the api
 # Deployment is identical across modes.
 #   simple   (DEFAULT — public / self-host): the chart runs a single plain
-#            postgres:17 StatefulSet + PVC in-namespace and auto-generates the
+#            postgres:18.7 StatefulSet + PVC in-namespace and auto-generates the
 #            password, so a stranger's `helm install` just works with no operator and
 #            no external deps. NOT highly available (one replica).
 #   cnpg     (production): the CloudNativePG operator subchart (postgres.* below).
@@ -1791,7 +2048,7 @@ database:
   simple:
     image:
       repository: postgres
-      tag: "17"
+      tag: "18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
       pullPolicy: IfNotPresent
     # DB name + owning role, created on first boot by the postgres image entrypoint.
     user: uzi
@@ -1838,16 +2095,12 @@ database:
 
 # --- CloudNativePG Postgres (subchart, aliased `postgres`) ----------------------
 # Used ONLY with database.mode: cnpg. uzi REQUIRES a database (unlike example-app, which wired CNPG for a future feature).
-# SHIPS DISABLED here (generic default, so the chart stays cluster-agnostic — no
-# concrete image/storageClass/S3 target); every cluster that deploys uzi turns it on
-# in deploy/values/<cluster>.yaml and supplies those. The api's DATABASE_URL is
-# wired to the CNPG-generated postgres-uzi-cluster-app Secret (api.database above).
-#
-# Postgres image: the per-cluster values pin a specific tag from a private registry
-# mirror (cloudnative-pg). dev-cluster standardizes on 16.x (fleet-consistent
-# + confirmed mirrored); do NOT copy example-app's PG18 image here. (The fleet's CNPG
-# operator 1.30.1 supports newer majors, so 16.x is a fleet-convention choice, not an
-# operator-imposed ceiling.)
+# Disabled by default. CNPG mode requires an explicit operand image and
+# rejects image catalogs. Supply storage classes and backup configuration in
+# the deployment values. The API reads DATABASE_URL from the
+# CNPG-generated postgres-uzi-cluster-app Secret (api.database above).
+# For an existing cluster, follow the PostgreSQL major-upgrade runbook before
+# changing the image. Keep the configured major and the image tag in sync.
 postgres:
   enabled: false
   type: postgresql
@@ -1857,9 +2110,8 @@ postgres:
   # (postgres-uzi-cluster-app, ...) and the S3 serverName follow it.
   fullnameOverride: postgres-uzi-cluster
   version:
-    # Major series; the pinned imageName in the per-cluster values is authoritative
-    # for the exact tag. Keep this major in sync with that tag.
-    postgresql: "16"
+    # Keep this major in sync with the explicit imageName.
+    postgresql: "18"
   cluster:
     # Protect the DB from ArgoCD prune: without Prune=false a chart refactor /
     # rollback / disabling postgres would let Argo delete the Cluster + its PVCs.
@@ -1869,7 +2121,7 @@ postgres:
       argocd.argoproj.io/sync-options: Prune=false
     # Dev sizing: single instance (no HA). Raise per-cluster for stage/prod.
     instances: 1
-    # Cluster-specific (a private registry mirror) -> set in deploy/values/<cluster>.yaml.
+    # Set the operand image explicitly in deployment values.
     imageName: ""
     imagePullSecrets: []
     # The PriorityClass the subchart stamps onto every instance pod. Must equal the name

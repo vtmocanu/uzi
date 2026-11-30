@@ -1,5 +1,17 @@
+import { EvalTrialError, validateEvalClaim } from "./eval-trial.js";
+import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
+import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
+import { runEnvContextField } from "./run-env-lane.js";
+import { markRunEnvSeen, runEnvSeen } from "./run-env-seen.js";
 import type { RemediationRestrictionProgress, RetainedAdoptionRefusal } from "./git.js";
+import { FreshConfigLockedError, FreshSeedError } from "./git.js";
+import { FreshAbandoned, FreshNoAuthority, FreshUnresolved, abandonFresh, classifyFreshState, commitFreshReceipt, decodeFreshResumeClaim, isFreshPreSeedAck, preemptFresh, produceFreshAttemptId, seedFresh, type FreshAbandonOutcome, type FreshDeps, type FreshResumeClaim } from "./fresh-resume.js";
+import type { FreshResumeState } from "./client.js";
+import { freshJournalJson, type FreshJournal } from "./fresh-journal.js";
 import { policyOwnershipGeneration, type CurrentPolicyAuthority } from "./policy-resolve.js";
+import { RESUME_LINEAGE_BREAK_EVENT } from "./harness-messages.js";
+import { terminalPreservationActive, type TerminalPreservationTestHooks } from "./terminal-preservation.js";
+import { preserveInLane, terminalHeadAdmitted, type TerminalLaneResult } from "./terminal-preservation-lane.js";
 import { validatePolicyHoldRequest } from "./protocol.js";
 import { checkpointCoordinatesForClaim, type CheckpointCoordinates } from "./checkpoint-coordinates.js";
 import { prepareCIEvidence, validateCIRepairClaim, type PreparedCIEvidence } from "./ci-evidence.js";
@@ -24,16 +36,18 @@ import type { WorkerClient } from "./client.js";
 import type { WorkerMemoryRuntime } from "./worker-memory-runtime.js";
 import { GUARDED_LANE_JOIN_MS } from "./claude-command/lane.js";
 import type { CapturedMemoryContext } from "./codex/broker.js";
-import type { BaseAttestationHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
-import { BASE_ATTESTATION_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
+import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause } from "./phase-switch-unverified.js";
+import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
+import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
-import { RequestError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE } from "./client.js";
+import { RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
 import type { ClarificationSettlement } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
 import { MaintenanceResources } from "./recovery-maintenance.js";
 import { AuthorityRefusal, AuthorityShutdownRefusal, SourceUseHeldRefusal } from "./authority-lock.js";
-import type { AuthorityRuntime, AuthorityWait } from "./authority-runtime.js";
+import { InventorySourceExclusionRefusal, INVENTORY_SCAN_BUDGET_MS, INVENTORY_STATUS_TIMEOUT_MS } from "./inventory-exclusion.js";
+import { SOURCE_END_REASONS, type SourceEndReason, type AuthorityRuntime, type AuthorityWait } from "./authority-runtime.js";
 import { leaseEpoch, leaseHarness, processWorkerIncarnation, type SourceUseLease } from "./completion-authority.js";
 import { CacheTargetBinding } from "./cache-target.js";
 import { RestoreCompositeBlockedError, RestoreCompositeError, RestoreSeedError, restoreDigest } from "./restore-journal.js";
@@ -41,9 +55,10 @@ import { writeRetainedHomeMarker } from "./retained-homes.js";
 import { evaluateRestoreRoute, restorePinStillSelected, type EligibilityDeps, type EligibilityInput, type EligibleVerdict, type RestoreKnown, type RestoreRouteOutcome } from "./restore-route.js";
 import { processBoundary, processBoundaryDisabledReason, readBoundaryRecord, readBoundaryRecordRaw, readLiveIdentity, runAttributionCensus, type LiveIdentityOptions, type RestoreUnsupported } from "./restore-boundary.js";
 import { buildClaudeSourceCore, buildCodexSourceCore, serializeSourceFence, sourceFenceOf } from "./completion-source.js";
-import type { CheckpointPublicationContext, PushPublicationContext, RemediationRestrictionIdentity, RemediationRecovery, MemoryParkRecord, WipIncompleteInfo, CodeSnapshotFreshReceipt, GitCache, RunnerClone, CheckpointOverlayContext, CheckpointRange, OwedCandidateContext, FetchAgentBranchOptions, TrackingUpdateResult, TrackingAttemptToken } from "./git.js";
+import type { CheckpointPublicationContext, PushPublicationContext, RemediationRestrictionIdentity, RemediationRecovery, MemoryParkRecord, WipIncompleteInfo, CodeSnapshotFreshReceipt, GitCache, RunnerClone, CheckpointOverlayContext, CheckpointRange, OwedCandidateContext, FetchAgentBranchOptions, TrackingUpdateResult, TrackingAttemptToken, RefusalReleaseGate } from "./git.js";
 import {
   CheckpointSoftDeadlineError,
+  RecoveryOwnerBareIdentityHoldError,
   RecoveryChargeInterruptedError,
   RecoveryBudgetExhaustedError,
   RecoveryDeadlineExhaustedError,
@@ -57,6 +72,7 @@ import {
   isWorkflowScopeRejection,
   INVENTORY_CONTENT_PROOF_BOUNDS,
   RECOVERY_MAX_BUNDLE_BYTES,
+  capReviewDiff,
 } from "./git.js";
 import type { SecretFinding } from "./secret-scan-guard.js";
 import {
@@ -69,14 +85,16 @@ import type {
   CredentialFreeSettleOutcome,
   Executor,
   ExecutorResult,
+  FollowUpOutcome,
   RunContext,
   SecretRemediationDecision,
   WallParkOutcome,
   IterationParkOutcome,
   WallParkRefresh,
 } from "./executor.js";
-import { PlanRejectedError } from "./executor.js";
-import { acquireCodexOperationScope } from "./codex-operation-scope.js";
+import { PlanRejectedError, SecretRemediationStoppedError } from "./executor.js";
+import type { InPlaceSwitchSite } from "./executor.js";
+import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./codex-operation-scope.js";
 import { type CodexOperationController, type CodexOperationWaitPolicy } from "./codex-operation-controller.js";
 import { CodexOperationAdmissionError } from "./client.js";
 import { transientOwnershipReadCause } from "./ownership-read-transient.js";
@@ -98,6 +116,7 @@ import {
   LiveAttemptRegistry,
   describeProcesses,
   describeRootContext,
+  inventoryClearVerdict,
   mintAttemptId,
   newRunAttempt,
   quiesceRunAttempt,
@@ -130,6 +149,7 @@ import type {
   AgentTemplate,
   AskUserQuestion,
   ClaimCodexSecrets,
+  ClaimProviderBinding,
   ClaimConfig,
   ClaimResponse,
   GatePresentedRequirements,
@@ -140,6 +160,7 @@ import type {
   RunOwnershipResponse,
   StateAck,
   StateRequest,
+  FollowupFinalizeResult,
   PublicationHoldReason,
 } from "./protocol.js";
 import { resolveAgentSelection, RUN_KINDS } from "./protocol.js";
@@ -165,7 +186,7 @@ import {
   type RepoAgentHarness,
   type RepoAgentRevisionReader,
 } from "./repoagents.js";
-import { CandidateReservationRefusedError, MessageBatcher } from "./batcher.js";
+import { CandidateReservationRefusedError, MessageBatcher, type CredentialSwitchHold as BatcherSwitchHold } from "./batcher.js";
 import type { Outbox, ReportRetirementContext } from "./outbox.js";
 import {
   PUBLICATION_RESUME_UNAVAILABLE,
@@ -175,6 +196,7 @@ import {
   resendPublicationRecord,
   samePublicationGuardAndMr,
   boundedPrSummaryJson,
+  redactStrings,
   sliceWellFormed,
   attachServerSequence,
   chooseResumeRecord,
@@ -199,6 +221,7 @@ import {
   type TerminalOutboxDeps,
 } from "./terminal-resolve.js";
 import { rmTeardownTree, type TeardownTestDeps } from "./rmtree.js";
+import { prepareRunTmpdir } from "./run-tmpdir.js";
 import { prepareManagedGoWork, removeGoWorkLeaves, type GoWorkFsOps } from "./go-work.js";
 import { uidSplitActive } from "./runner-uid.js";
 import { dropRunCaches } from "./run-caches.js";
@@ -237,10 +260,14 @@ import {
   latchOnUnattributedUnreadable,
   residueQuarantine,
 } from "./residue-quarantine.js";
-import { makeRedactor, makeTextRedactor } from "./redact.js";
+import { ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { makeTextRedactor, providerKeyForms, REDACTION_WITHHELD, redactNonClosingReason, SecretSet } from "./redact.js";
+import { CredentialHolder } from "./credential-holder.js";
+import { coordinateCodexSwitchPreflight, type CodexSwitchAuthority, type CodexSwitchOperation } from "./codex-switch-preflight.js";
+import { applyThroughLedger, type CredentialSwitchOpLedger, type LedgerApplyResult, NOT_APPLIED_PROOF_REASONS } from "./credential-switch-op-ledger.js";
 import { sessionTranscriptResolvable } from "./sdk-session.js";
 import { CodexSessionStore } from "./codex/session-state.js";
-import { selectCodexBinding } from "./codex/select.js";
+import { selectCodexBinding, selectCodexExecutionAuthority } from "./codex/select.js";
 import { errMessage, RUN_ID_RE, sleep } from "./util.js";
 import {
   AttemptReleaseError,
@@ -275,6 +302,7 @@ import {
   classifyPlanningCaptureError,
   classifyGitStderr,
   newTrackingAttemptToken,
+  PATCH_SCAN_TIMEOUT_MS,
 } from "./git.js";
 import {
   buildCheckEnv,
@@ -298,6 +326,7 @@ import {
   repoPathFromUrl,
   type ReconcileResult,
 } from "./pr-description-publisher.js";
+import { linkedIssueKey, linkedIssueLabel } from "./linked-issue.js";
 import { closingDirectiveFor, escapeInline, nonClosingTitle, renderCompletionBlock, type KindSection } from "./pr-description.js";
 import type { CompletionQuestionTrigger } from "./completion-attempt.js";
 import type { SummaryRunner } from "./summary-runner.js";
@@ -310,6 +339,7 @@ import { REASON_NO_TOKEN, TransientRecoveryError } from "./sdk-executor.js";
 import { PLAN_MISSING_QUESTION, PLAN_MISSING_QUESTION_HEADER, REASON_PLAN_MISSING } from "./plan-missing.js";
 import { REASON_SKILLS_PLUGIN_LOAD_FAILED } from "./plugin-errors.js";
 import { reportProofTiming } from "./report-proof-timing.js";
+import { hibernationWriters } from "./hibernation-inventory.js";
 import {
   clampUtf8Bytes,
   DECISIONS_MEMO_MAX_BYTES,
@@ -329,6 +359,26 @@ const RECEIPT_REPAIR_NEEDED_MESSAGE = "recovery source does not belong to this k
 /** Cap on a reported failure_reason, matching the forge error-body cap
  *  (forge.ts) so a runaway SDK error can't bloat the run row or the stream. */
 const MAX_FAILURE_REASON_LEN = 512;
+
+/** Redact the trigger paths of a toolchain detection's capability evidence (agent-chosen repo paths) once, so every
+ *  report that carries `detection.evidence` sees the redacted form. */
+function redactToolchainEvidence(detection: ToolchainDetection, redactText: (text: string) => string): ToolchainDetection {
+  const evidence: ToolchainDetection["evidence"] = {};
+  for (const cap of ["docker", "jvm"] as const) {
+    const entry = detection.evidence[cap];
+    if (entry) evidence[cap] = { ...entry, triggers: entry.triggers.map((t) => ({ ...t, path: redactText(t.path) })) };
+  }
+  return { ...detection, evidence };
+}
+
+/** `body` with its `failure_reason` scrubbed of the run's secrets, then capped to MAX_FAILURE_REASON_LEN. The
+ *  scrub sees the whole reason, so a secret that straddles the cap is masked before the cut. The same object
+ *  when the reason is absent, carries no secret and is within the cap. */
+function redactFailureReason<T extends { failure_reason?: string }>(redactText: (text: string) => string, body: T): T {
+  if (typeof body.failure_reason !== "string") return body;
+  const safe = redactText(body.failure_reason).slice(0, MAX_FAILURE_REASON_LEN);
+  return safe === body.failure_reason ? body : { ...body, failure_reason: safe };
+}
 /** Bound remembered unsafe markers per flight; unknown identity or overflow stays blocked. */
 const WIP_UNSAFE_MARKER_LIMIT = 64;
 
@@ -350,6 +400,9 @@ const TERMINAL_RUN_STATUSES = new Set(["cancelled", "completed", "failed"]);
  *  report is produced while the run is at the `running` (finalize) phase, so this is the honest
  *  value; kept as one constant so every site agrees. */
 const TERMINAL_JOURNAL_PHASE = "running";
+/** issue #4645: warn logged when a permanent message failure lands after a confirmed hold or wall park. */
+export const CONFIRMED_DISPOSITION_TRIP_LOG =
+  "permanent message failure after a confirmed hold or wall park; keeping the accepted disposition";
 
 /** PRD #1391 Run B M4: the FIXED log line the queued-duplicate claim router emits when it ends the
  *  attempt WITHOUT executing (a terminal/held row, a different generation, a definitive not-owned, or
@@ -702,7 +755,8 @@ type RecoveryParkCause =
   | { kind: "publication_forge_unreachable"; surface: "git" | "api"; step: "floor_refresh" | "push" | "mr_create" }
   | { kind: "vault_locked" | "refresh_unknown" | "account_unavailable" | "credential_release_unavailable" }
   | { kind: "data_volume_full"; preventive: boolean }
-  /** Issue #3767: the Claude lead hit an Anthropic organization or workspace spend limit. */
+  /** Issue #3767: the Claude lead hit an Anthropic organization or workspace spend limit, or
+   *  (issue #4426) its API key's prepaid credit balance ran out. */
   | { kind: "anthropic_spend_limit"; detail: string };
 
 /* Exact local revocation from assertHeldFreeCapture, distinct from an arbitrary refusal. */
@@ -958,6 +1012,33 @@ class OrdinaryOwnerPaused extends Error {}
 
 class SecretRemediationPendingError extends Error {}
 
+/** The exact-key push scan found the run's provider key in (or could not clear) the objects about to be
+ *  uploaded. A subclass, so every existing catch of SecretRemediationPendingError classifies it
+ *  (finalize: push_secret_blocked; checkpoint: secret_remediation_pending). The message is fixed text:
+ *  it never carries a matched byte, a path or a key form. */
+class ProviderKeyBlockedError extends SecretRemediationPendingError {
+  constructor() { super("provider key scan blocked the upload"); this.name = "ProviderKeyBlockedError"; }
+}
+
+/** The run's provider key forms, `[]` for a vendor run. `RunFlight.providerKeyForms` is required and buildFlight
+ *  always sets it; the `?? []` only tolerates the partial flights hand-built by unit tests, which are never provider-bound. */
+const keyFormsOf = (flight: Pick<RunFlight, "providerKeyForms">): readonly string[] => flight.providerKeyForms ?? [];
+
+/** PRD 4416 M2: the exact-value scan found a registered form of one of the run's secret variables in the
+ *  objects about to be published. A subclass, so every catch of SecretRemediationPendingError classifies it
+ *  (finalize: push_secret_blocked; checkpoint: secret_remediation_pending). `findings` name the variables
+ *  and carry no value; the message is fixed text. */
+class RunEnvBlockedError extends SecretRemediationPendingError {
+  constructor(readonly findings: SecretFinding[], readonly tip: string) {
+    super("run variable scan blocked the upload");
+    this.name = "RunEnvBlockedError";
+  }
+}
+
+/** The run's scan needles, `[]` when the claim carried no secret variable, when its forms were over budget (no
+ *  needle set exists then: consumers must check `flight.scanOverBudget` first) or on a hand-built test flight. */
+const needlesOf = (flight: Pick<RunFlight, "scanNeedles">): readonly ScanNeedle[] => flight.scanNeedles ?? [];
+
 /** issue #1597 M1: the typed result of {@link RunRunner.publishCheckpointOutcome}. Only the
  *  allowlisted skip label and the numeric HTTP status are carried — never an error message,
  *  remote text or credential. */
@@ -1040,6 +1121,8 @@ type CheckpointBodyOutcome =
 /** issue #1597 M2: how long a durable sink waits for a surviving tick process group before it
  *  proceeds anyway (and logs the residual). */
 const SURVIVOR_SINK_WAIT_MS = 2_000;
+/** Issue #4258: bound on WAITING for the bare lock in the mid-run seam's cleanup (never on a started reconcile). */
+const MID_RUN_LOCK_RECONCILE_WAIT_MS = 10_000;
 
 /** Most runs whose announced-heads ledger a worker remembers (oldest evicted). */
 const OWED_ANNOUNCED_RUNS = 256;
@@ -1093,6 +1176,16 @@ function checkpointStopFields(steering: SteeringChannel, now: () => number): Omi
     authorityRevoked: () => steering.isCancelled() || steering.claimFence() !== undefined ||
       steering.pendingCredentialSwitch() !== undefined || steering.getPauseMode() === "disk",
   };
+}
+
+/** The owned-scope handles {@link RunRunner.withOwnedRemediationScope} gives its body: the bounded wait for the
+ *  source-authority transaction, the scan and path-scan sub-scopes, and a read of the scope's stop state. */
+interface RemediationScopes {
+  wait: AuthorityWait;
+  scanScope: <T>(fn: () => Promise<T>) => Promise<T>;
+  pathScope: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** True once the scope's stop aborted or the policy's classifier reads a stop now. */
+  stopped: () => boolean;
 }
 
 /** Marks checked-gate failures whose escalation may be refused by held transport. */
@@ -1253,8 +1346,11 @@ type FetchBackOutcome =
 interface OwedAnnounced { heads: Set<string>; archived: Set<string> }
 
 class PreservationRefusedError extends Error {
-  constructor(message = "tracking preservation refused") {
+  /** issue #4481: the incoming head an owed-cap refusal named (`owed_limit` only). */
+  readonly refusedSha: string | undefined;
+  constructor(message = "tracking preservation refused", refusedSha?: string) {
     super(message);
+    this.refusedSha = refusedSha;
     this.name = "PreservationRefusedError";
   }
 }
@@ -1378,7 +1474,7 @@ const GUARDED_COMMAND_SETTLE_MS = GUARDED_LANE_JOIN_MS;
  * (no failed report), keeping the clone + HOME so the sweeper's requeue lets a reclaim resume the
  * retained work. Local, like TerminalReportError / StaleClaimError.
  */
-class RetainedRecoveryStop extends Error {
+export class RetainedRecoveryStop extends Error {
   constructor(options?: ErrorOptions) { super("retained recovery stopped; custody retained", options); }
 }
 
@@ -1388,6 +1484,15 @@ class RetainedRecoveryCancelled extends RetainedRecoveryStop {}
  *  eligible verdict with the restore disabled). The discovery catch rethrows it untouched: it is never a discovery failure and
  *  never reported. */
 class RestoreRouteStop extends RetainedRecoveryStop {}
+
+/** issue #4628: a nonterminal stop decided by the fresh-resume destination: the transfer was abandoned before its receipt, the
+ *  receipt named no current authority, a `config.lock` was in the way, or the claim was malformed. The discovery catch rethrows it
+ *  untouched, executeClaim keeps clone, HOME and custody, and it is never reported as a failure. */
+class FreshReconcileStop extends RetainedRecoveryStop {}
+/** issue #4652: the reason of the cancel abort that handlePermanentFailure raises in the independent-restore window (the
+ *  predecessor is still guarded). It is a RetainedRecoveryStop like any other, but distinct so an op-fenced credential switch
+ *  that arrives afterwards can still reach the predecessor-specific hold (see transportStopSwitchEligible). */
+class RestoreTransportStop extends RetainedRecoveryStop {}
 
 /** issue #3644: a change the restore's authoritative pass found under J (before any write): refuses like a seed refusal. */
 class RestoreRefused extends Error {
@@ -1438,6 +1543,9 @@ class OrphanHandoffReadmit extends Error {
 
 /** The re-admissions one claimant's clone phase takes after a handoff before it stops retained. */
 const ORPHAN_HANDOFF_MAX_READMITS = 2;
+/** issue #4632: longest a seed waits for a retained inventory proof's same-key exclusion to settle after one
+ *  InventorySourceExclusionRefusal, before it retries once and then stops the claim for a nonterminal retry. */
+const SEED_EXCLUSION_WAIT_MS = 30_000;
 
 /** issue #4058: thrown by {@link RunRunner.reclaimTerminalOrphan} when the terminal owner's journal carries an active
  *  remediation recovery record bound to this branch. Nothing was written, moved, detached or released. phaseClone maps
@@ -1571,13 +1679,66 @@ function classifyRetainedDiscoveryError(error: unknown, deadlineElapsed: boolean
 }
 
 class CredentialSwitchRetainedStop extends Error {
-  /** issue #3181: `held` is a server-confirmed switch hold (the run is paused), not an unconfirmed stop. */
-  constructor(readonly held = false) {
-    super(held ? "credential switch held; retaining work and stopping the flight"
+  /** issue #3181: `held` is a server-confirmed switch hold (the run is paused), not an unconfirmed stop.
+   *  Issue #4201: `uncertain` is a server-confirmed `credential_switch_uncertain` owner pause: an in-place
+   *  apply may have committed, so neither token is used again and the work and custody are kept. */
+  constructor(readonly disposition: "unconfirmed" | "held" | "uncertain" = "unconfirmed") {
+    super(disposition === "held" ? "credential switch held; retaining work and stopping the flight"
+      : disposition === "uncertain" ? "credential switch outcome uncertain; retaining work and stopping the flight"
       : "credential switch unconfirmed; retaining work and stopping the flight");
     this.name = "CredentialSwitchRetainedStop";
   }
+  get held(): boolean { return this.disposition === "held"; }
 }
+
+/**
+ * Issue #4201: the flight's checkpoint-independent cancel controller, as a stable facade. Steering
+ * owns the real controller and REPLACES it after an applied in-place switch (an AbortController cannot
+ * be reset), so every reader goes through `signal` at use time. Before a replacement this is the
+ * original controller verbatim; after one, `signal` follows the steering controller's fresh signal and
+ * `abort` (the runner's own stops) aborts a runner-side supplement that the same signal also watches.
+ */
+class FlightCancel {
+  private current: AbortSignal;
+  private supplement: AbortController | undefined;
+  constructor(private readonly original: AbortController) { this.current = original.signal; }
+  get signal(): AbortSignal { return this.current; }
+  abort(reason?: unknown): void {
+    if (this.supplement) this.supplement.abort(reason);
+    else this.original.abort(reason);
+  }
+  /** Steering's fresh cancel signal after an applied switch (SteeringChannel.onCancelSignalReplaced). */
+  replace(fresh: AbortSignal): void {
+    this.supplement = new AbortController();
+    this.current = AbortSignal.any([fresh, this.supplement.signal]);
+  }
+}
+
+/** Issue #4201: what the in-place credential switch decided; the hook maps each to its caller's action. */
+type InPlaceSwitchOutcome =
+  | { kind: "continue" }
+  | { kind: "gave_up" }
+  | { kind: "v1_release" }
+  | { kind: "fence_held"; held: boolean }
+  | { kind: "option_a" }
+  | { kind: "retained_stop" }
+  | { kind: "stale_stop" };
+
+/** Issue #4201: the facts an eligible in-place switch is decided on (Runner.inPlaceSwitchContext). */
+interface InPlaceSwitchContext {
+  ledger: CredentialSwitchOpLedger; holder: CredentialHolder; nonce: string; generation: number; opId: string; retained: boolean;
+}
+
+/** Issue #4201: the in-place hold and uncertain reports retry on a capped exponential backoff (recoveryRetryMs
+ *  doubling, up to this many doublings) until confirmed, refused, or the claim or lifecycle ends the wait. */
+const IN_PLACE_REPORT_MAX_DOUBLINGS = 4;
+/** Issue #4201: from this attempt on, a failed in-place report is followed by an ownership read, which can confirm
+ *  a report whose reply was lost. */
+const IN_PLACE_REPORT_PROBE_AFTER = 4;
+/** Issue #4201: bounded same-op retries of an apply whose answer was ambiguous. */
+const IN_PLACE_APPLY_ATTEMPTS = 3;
+/** Issue #4201: how long a `superseded` apply waits for the newer op to reach steering. */
+const SWITCH_SUPERSEDE_WAIT_MS = 30_000;
 
 /** Issue #1604 (D3): why a resumed claim parks when the inputs sent before its release cannot be
  *  read within the channel's bound. */
@@ -1993,6 +2154,8 @@ export function composeHistoryRewrittenReason(publishedTip: string): string {
  * pointer to where retained work, if any, is listed (held publication, ADR-2545, then recovery),
  * without claiming the work exists. The terminal `failure_reason` is composed separately and never
  * carries the pointer. A run id that is not a UUID is shown as `<run-id>`. Exported for a direct test.
+ * Issue #4268: the held closing route is fixed text (no commit text); continue applies only when no
+ * offending commit is reachable from published history, which the finalize bridge re-parents back.
  */
 export function composePrepushRefusalStatus(
   kind: "closing" | "unknown" | "context", failureReason: string, holdEligible: boolean,
@@ -2002,7 +2165,7 @@ export function composePrepushRefusalStatus(
     ? holdEligible
       ? "Completion state could not be confirmed before push; the run is held for the owner."
       : "Completion state could not be confirmed before push; publication stopped."
-    : `${failureReason}; work is preserved for owner history correction; partial or accept decisions cannot fix commit history.${holdEligible ? " For unpublished history on a run without a Stop, choose continue with guidance for the lead to reword its own commits; for published history or a Stop, cancel and deliver the preserved work with corrected messages." : ""}`;
+    : `${failureReason}; work is preserved for owner history correction; partial or accept decisions cannot fix commit history.${holdEligible ? " Continue with guidance naming the SHAs for the lead to reword its own commits only if no offending commit, including any counted as more, is reachable from the run branch as published on the forge or from a published checkpoint ref (see uzi run recovery); when some are only counted, the listed SHAs alone cannot show that. Otherwise, or with a Stop, cancel and deliver the preserved work with corrected messages: finalize restores published commits as ancestors, so continue cannot clear the hold." : ""}`;
   if (!refresh) return text;
   const id = RUN_ID_RE.test(runId) ? runId : "<run-id>";
   return `${text}${text.endsWith(".") ? " " : ". "}Retained work, if any, is listed by uzi run held ${id} or uzi run recovery ${id}.`;
@@ -2264,7 +2427,7 @@ export type ExecutorFactory = (runId: string, codex?: ClaimCodexSecrets, addr?: 
 
 /** issue #3644: which per-attempt directories an executor is built for. `generation` set = an independent restore's successor,
  *  whose HOME and provision dir are `<runId>.g<generation>`; absent = today's `<runId>` paths. */
-export interface RunExecutorAddress { generation?: number }
+export interface RunExecutorAddress { generation?: number; provider?: ClaimProviderBinding }
 
 /**
  * PRD #218 M1 — the worker-shutdown registry entry for one in-flight run. A graceful
@@ -2509,6 +2672,21 @@ type OwnMemoryPark = {
   attemptId?: string | null;
 };
 /** What {@link RunRunner.endFlightSourceUse} ended: the source paths of the flight and the confirmed ends among them. */
+type SourceEndDiagnostics = {
+  stage: "teardown" | "source_end";
+  terminal: "skipped" | "incomplete" | "rejected" | "invalid" | "joined" | "not_required";
+  executor: boolean; process: boolean; commands: boolean; steering: boolean;
+  auxiliaries: boolean; memory: boolean; park_reap: boolean;
+  remediation: "none" | "confirmed" | "denied" | "held" | "unconfirmed";
+  barrier: "not_attempted" | "joined" | "unconfirmed";
+  publication: "not_attempted" | "published" | "ended" | "unpublished";
+  outcome: "early_exit" | "no_authority" | "no_sources" | "tails_unjoined" | "remediation_held" | "ended" | "unconfirmed";
+  reasons: SourceEndReason[];
+  sources: number; kept: number; foreign: boolean; no_lease: boolean; publication_epoch_mismatch: boolean;
+};
+const sourceEndDiagnostics = new WeakMap<RunFlight, SourceEndDiagnostics>();
+const sourceEndDiagnosticsEmitted = new WeakSet<RunFlight>();
+
 type FlightSourceEnd = Readonly<{
   paths: readonly string[];
   endedSlots: ReadonlyArray<Readonly<{ path: string; key: string; epoch: string; seq: number; worker: string }>>;
@@ -2556,6 +2734,12 @@ type MemoryFlight = {
   readonly feedback: Map<string, { readonly context: MemoryContext; readonly result: WorkerMemoryPressureResult;
     operation?: Promise<boolean> }>;
   unsubscribe?: () => void;
+  /** Issue #4806: set when a credential-switch trip retired the context of a flight PARKED at a human gate (not
+   *  running, holding its phase). The applied-switch arm renews exactly that context; every other retire clears it. */
+  parkedSwitchRetired?: boolean;
+  /** Issue #4806: removes the retire listeners of the CURRENT context (never chained into `unsubscribe`). Called and
+   *  cleared when that context retires, and at teardown. */
+  contextCleanup?: () => void;
   /** Issue #2471: executor listeners told when the worker memory runtime invalidates this flight
    *  (the invalidation subscription only; never a renewal, non-running report or preservation). */
   authorityLost?: Set<(stop: Error) => void>;
@@ -2630,6 +2814,7 @@ type SourceGenesis = Readonly<{
 type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string; writeUnresolved?: boolean }>;
 
 interface RunFlight {
+  evalLeadConfig?: LeadConfigReporter;
   /** Per-writer attribution behind preserveRecoveryClone, preserveSession and keepGuardedInventoryOpen. */
   readonly retention: FlightRetention;
   registrationToken?: symbol;
@@ -2637,6 +2822,35 @@ interface RunFlight {
    *  turns it into the registration_evidence of the flight's first `running` report, which clears
    *  it. Captured once at registration, never re-read from the registry at send time. */
   registrationEpoch?: number;
+  /** Issue #4257: the current "checkpoint publication withheld" episode, if any. `withheld` while a
+   *  secret-scan restriction holds checkpoints back; `clear_pending` once a later publication was
+   *  admitted and accepted with no newer trusted finding after its admission, until a `cleared` ACK
+   *  retires the episode. Content-free by construction: nothing here names a finding, path, rule or SHA. */
+  checkpointWithheld?: { episode: number; since: string; phase: "withheld" | "clear_pending" };
+  /** Issue #4257: the flight's trusted-finding provenance, the only thing that lets a hold outcome
+   *  start a withheld episode. Set from a trusted scan finding, confirmed enrolled restriction facts
+   *  or a matching recovery record; never from a latch alone (a failed facts read also latches).
+   *  Valid only while all three identity fields still equal the flight's; cleared when an admitted,
+   *  accepted publication retires it (noteCheckpointPublished). Holds no OIDs or finding content. */
+  trustedFindingEvidence?: { runId: string; barePath: string; branch: string };
+  /** Issue #4257: monotonic version of the trusted-finding evidence, advanced by every fresh trusted
+   *  scan finding (noteTrustedFinding "scan"); historical re-assertions ("record") never advance it.
+   *  The admission guard captures it when it admits, so an accepted publication clears the episode
+   *  only if no scan finding arrived after that admission. */
+  trustedFindingSeq?: number;
+  /** Issue #4257: set when an accepted publication retired the evidence; while set, historical
+   *  re-assertions (confirmed enrolled facts, a journal record) cannot record it again. Only a fresh
+   *  trusted scan finding clears it. */
+  trustedFindingRetired?: boolean;
+  /** Issue #4257: monotonic per flight. A new episode takes the next number. */
+  withheldEpisodeSeq?: number;
+  /** Issue #4257: monotonic per flight; every diagnostic send (retries included) takes the next one. */
+  withheldReportSeq?: number;
+  /** Issue #4257: the newest diagnostic send, so an ACK can tell whether it answers the latest one. */
+  withheldLastSent?: { episode: number; state: "withheld" | "cleared"; report_seq: number };
+  /** Issue #4257: the per-run running-report chain (enqueueRunningReport), so a class-level site
+   *  can queue a dedicated running report behind pending ones. Set once the chain exists. */
+  enqueueRunningReport?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
   /** Irrevocable local selection, independent of delivery ACK or source cleanup proof. */
   policyHold?: { readonly outcomeId: string; body?: Readonly<import("./protocol.js").PolicyHoldRequest> };
   policyAdmission?: boolean;
@@ -2655,6 +2869,8 @@ interface RunFlight {
   policyFreshAllowance?: { remaining: number };
   forgeCloneSuccess?: AbortController;
   defaultBranchTip?: string;
+  codexAuthority?: Readonly<import("./codex-switch-coordinator.js").CodexSwitchBundle>;
+  codexSecrets?: NonNullable<ClaimResponse["secrets"]["codex"]>;
   operationAdmission?: CodexOperationController;
   operationScope?: ReturnType<typeof acquireCodexOperationScope>;
   releaseOperationAdmission?: () => void;
@@ -2711,6 +2927,10 @@ interface RunFlight {
   sourceOriginalInputs?: Readonly<{ barePath: string; branch: string; key: string;
     kind: RunKind; defaultBranch: string; cloneUrl: string; repoId: string }>;
   sourceJoinFailed?: boolean;
+  /** issue #4263: retainStoppedSource lifted this flight's preserveRecoveryClone on a `covered` verdict, so the owner
+   *  terminal retire that follows is classed `owner_terminal_covered` (a retirement scratch binding that never settles).
+   *  A parked flight (`parked`) that reaches the ordinary terminal retire is classed the same way. */
+  coveredLiftRetire?: boolean;
   /** issue #3239: an unvetted marker may remain in history. Captures never reset this refusal;
    * only a complete-history absence proof permits publication of an exact candidate. */
   wipMarkerUnsafe?: boolean;
@@ -2752,8 +2972,10 @@ interface RunFlight {
    *  `held`: the server confirmed the switch hold, so the finally joins this executor's owned
    *  operations and then acknowledges the hold settled. `hold_pending`: a report may have applied
    *  without local confirmation, so the same post-join acknowledgement is owed (a server no-op if
-   *  no hold applied). `unproven`: no hold report is outstanding; join without acknowledging. */
-  retainedSwitchSettlement?: "held" | "hold_pending" | "unproven";
+   *  no hold applied). `unproven`: no hold report is outstanding; join without acknowledging.
+   *  `stopped_unconfirmed`: A is reaped, but the captured stopped tuple is not acknowledged;
+   *  retain custody and join without sending a hold-settled acknowledgement. */
+  retainedSwitchSettlement?: "held" | "hold_pending" | "unproven" | "stopped_unconfirmed";
   completedRetainedSuccessor?: RecoveryJournalEntry;
   retainedLocalCustody?: boolean;
   /** Retries spent by discoverRetained on confirmed operational errors; in-memory, per claim. */
@@ -2774,12 +2996,21 @@ interface RunFlight {
   /** Issue #3870: this claim's managed Go work leaf (`<runHome>/.uzi-go-work/g<gen>`), set in
    *  phasePreflightHandoff for a Claude flight only; undefined when none was prepared. */
   managedGoWorkDir?: string;
+  /** Issue #4420: this flight's run-owned scratch leaf (`<scratch root>/run-<runId>`), set beside
+   *  managedGoWorkDir for a Claude flight only; undefined when none was prepared. */
+  runTmpdir?: string;
   readonly runScopedSecrets: string[];
   readonly runLog: Logger;
-  readonly redact: ReturnType<typeof makeRedactor>;
-  readonly redactText: ReturnType<typeof makeTextRedactor>;
+  /** Issue #4201: the ONE flight-scoped secret set every redaction sink reads at use time (the batcher's
+   *  payload and text redactors, failure_reason, the guarded lane, and through addSecret the logger), so a
+   *  token an in-place switch publishes later is scrubbed everywhere. */
+  readonly secrets: SecretSet;
+  /** Issue #4201: the run's current Anthropic credential; undefined for a claim with no token. */
+  readonly credential: CredentialHolder | undefined;
+  readonly redact: SecretSet["payload"];
+  readonly redactText: SecretSet["text"];
   readonly batcher: MessageBatcher;
-  readonly cancel: AbortController;
+  readonly cancel: FlightCancel;
   readonly steering: SteeringChannel;
   /** PRD #1247 M5b: the claim-lane generation THIS claim holds (from claim.claim_generation).
    *  Threaded onto every mutating report (the reportState closure) and every message batch (the
@@ -2792,6 +3023,12 @@ interface RunFlight {
   /** Exact server name used only to authorize checkpoint blob omission. */
   readonly checkpointDefaultBranch: string | undefined;
   owedContext: Promise<OwedCandidateContext> | undefined;
+  /** issue #4481: latch for the one refusal-provenance admission of this flight's authenticated positive
+   *  generation. Independent of `owedContext`, which a soft-deadline reset may clear. */
+  refusalAdmission: Promise<"written" | "existing" | "failed"> | undefined;
+  /** issue #4481: the head a cap-path terminal transfer released for a generation, so a second terminal
+   *  pass (the fence is closed by then) re-proves it instead of re-importing. */
+  terminalTransfer: { generation: number; head: string } | undefined;
   /** `pending` names the terminal about to be sent, so a held-eligible failure can defer its archive
    *  capture (issue #2545); omitted, the pass freezes and captures as before. */
   prepareTerminalInventory: (pending?: PendingTerminal) => Promise<void>;
@@ -2856,10 +3093,12 @@ interface RunFlight {
   parked: boolean;
   /** Accepted pause ACK; delivery failures must not replace this park with a terminal. */
   pauseParkAccepted: boolean;
-  /** Issue #1784: true only once the server answered `paused` to a completion hold or a wall park on
-   *  THIS flight (enterCompletionHold / enterWallPark). A confirmed-`paused` run's credential
-   *  reconcile is refused by the server. executeClaim also bypasses the finalize boundary for
-   *  unresolved completionHeld results. An undeliverable wall park leaves this false. */
+  /** Issues #1784, #4645: true only once the server answered `paused` to a hold or wall park on THIS flight.
+   *  Set by enterCompletionHold (confirmed; also via the interlocked hold and the prepush completion-attempt
+   *  finish), enterPreflightHold and enterPhaseSwitchHold (`held`), enterWallPark (confirmedPark). Cleared by
+   *  retainForPublicationReconciliation and at enterCompletionHold request start. Read by executeClaim (finalize
+   *  bypass), canYieldMemoryToOwnerPause and handlePermanentFailure (keeps the accepted disposition on a breaker
+   *  trip). An undeliverable wall park leaves this false. */
   holdOrWallParkConfirmed: boolean;
   /** Process-local hold proof; unresolved retains artifacts without claiming a park. */
   completionHoldOutcome: "none" | "unresolved" | "confirmed" | "refused";
@@ -2892,6 +3131,10 @@ interface RunFlight {
    *  checkpoint boundary reaped the OLD epoch and must NOT settle against the new provider. `undefined`
    *  for Claude/stub (no safety), which equals the live `executor.safety` and settles as before. */
   permanentFailureReapSafety?: unknown;
+  /** #4007 slice B (production-dark): the in-lane terminal operation's result for this flight (set once by
+   *  {@link RunRunner.preserveTerminalInLane}) and the local secret latch a secret finding raises. */
+  terminalPreservation?: TerminalLaneResult;
+  secretBlocked?: boolean;
   preserveSession: boolean;
   recoveryRetentionCause?: string;
   /** Captured support, not permission to downgrade a later source-bearing write. */
@@ -2985,6 +3228,18 @@ interface RunFlight {
    *  every checkpoint and held publication is checked against, over the exact candidate SHA, before
    *  any upload. Absent for unguarded runs (no check, no extra git calls). */
   ciConfigGuardGlobs?: string[];
+  /** Provider-bound runs: every encoded form of the bound provider key (providerKeyForms). Every upload
+   *  path scans its objects for these before any network write. Empty for a vendor run, which does no
+   *  extra git work. */
+  providerKeyForms: readonly string[];
+  /** PRD 4416 M2: the exact-value scan needles of this run's secret variables, one per variable name, built from
+   *  the claim and never persisted. Empty when the claim carried no secret variable; every scanned publish
+   *  searches its whole outgoing range for them (requireNoRunEnv). */
+  scanNeedles?: readonly ScanNeedle[];
+  /** The registered line forms of this run's multi-line secret variables, per variable name. */
+  scanLineForms?: readonly ScanNeedle[];
+  /** The claim's forms passed the budget: no needle set is complete, so every scanned publish withholds. */
+  scanOverBudget?: boolean;
   /** issue #1030: distinct checkpoint-publish failure/skip outcomes already surfaced on
    *  the run feed for THIS run, keyed as `http:<code>` / `skip:<reason>` / `error`. Dedupes
    *  the feed line so the ~20-min time-gated retry of a persistently-failing publish does
@@ -3018,6 +3273,11 @@ interface RunFlight {
   kickMidTurnTick?: () => void;
   runnerClone: RunnerClone | undefined;
   ciFixHumanApproved: boolean;
+  /** Issue #4806: the published human gate of a claim with no associated cross-check gate, kept across a
+   *  CredentialSwitchSignal rejection so an APPLIED in-place switch re-joins the very wait (never republishes). */
+  ordinaryGateWait?: { gate: symbol; wait: () => Promise<PlanVerdict> };
+  /** Issue #4806: the outcome of the last attemptCredentialSwitch hook call; consumed once by the continuation. */
+  lastSwitchOutcome?: "released" | "gave_up" | "applied";
   /** Issue #2083: the server enabled the private decisions memo for this run (set at claim
    *  time from a validated read; false on any failure). Gates the end-of-run memo save. */
   decisionsMemoEnabled: boolean;
@@ -3075,9 +3335,31 @@ interface RunFlight {
    *  assigns the flight's worktreePath. While set, {@link RunRunner.quiesceRun} refuses P's targets and HOME, a retained credential
    *  switch stops before settling, and the teardown keeps P's HOME. It stays set on every other exit, a seed failure included. */
   restorePredecessor?: { clonePath: string; home: string | undefined; executor: Executor };
+  /** issue #4628: the fresh resume transfer this claim took. `pre_receipt` until the server's seeded receipt returns (any failure
+   *  or a park/fail refusal in that window abandons the transfer), `receipted` once it has, `abandoned` after an abandon. */
+  freshResume?: { claim: FreshResumeClaim; stage: "pre_receipt" | "receipted" | "abandoned"; attemptId?: string; receipt?: FreshResumeState;
+    seed?: { barePath: string; branch: string; key: string } };
+  /** Issue #4201 (A.3): the steering hold opened at phaseClone entry for an in-place-eligible flight. It latches a
+   *  switch for the whole retained-recovery prologue (so no window throws it) and is closed with service:true
+   *  just before executor.run, or service:false on any exit. */
+  prologueSwitchHold?: CredentialSwitchHold;
   /** issue #3644: an unsupported-predecessor owner hold was requested (or attempted) for this flight; the park teardown that would
    *  otherwise reap and drop the caches of the HOME the flight holds must not run. */
   restoreUnsupportedHold?: boolean;
+  /** issue #4644: the batcher breaker tripped while the restore route's predecessor was still guarded (`restorePredecessor` set).
+   *  Written only by handlePermanentFailure; read by restoreTransportGuard so the flight stops nonterminally even when its cancel
+   *  signal was already spent (a PauseNowSignal or a settled switch) and the abort could not land. */
+  restoreTransportStopped?: boolean;
+  /** issue #4628: holdFreshResumeRetained asked for (or attempted) an owner hold. Like `restoreUnsupportedHold`, a tripped batcher
+   *  breaker during it is nonterminal: the park is sent through reportState, and no `failed` report is made. */
+  freshResumeHold?: boolean;
+  /** issue #4628: the batcher breaker tripped in the fresh pre-seed window or during the fresh owner hold. Written only by
+   *  handlePermanentFailure; read by restoreTransportGuard so the flight stops nonterminally even when its cancel signal was spent. */
+  freshResumeTransportStopped?: boolean;
+  /** issue #4627: a retained claim whose bare storage identity (device or inode) changed was refused before any source action and
+   *  an owner hold was requested (or attempted). The park teardown must not reap or drop the caches of the HOME it holds, and the
+   *  exit retains the owed tip without moving any ref that already retains it. */
+  bareIdentityHold?: boolean;
   /** issue #3644: the `status` of this flight's first `running` report's ACK. Read-only; the unsupported-predecessor park is sent
    *  only when it is `running` (a redundant client-side check of the server's own fence). */
   runningAckStatus?: string;
@@ -3139,7 +3421,12 @@ interface RunFlight {
    *  of them that is an ancestor of the tip.
    *  `overflow` =
    *  the flagged-commit list hit its cap, after which D5 fails closed and every checkpoint publish
-   *  is held. */
+   *  is held.
+   *  `midRunTrigger` (issue #4258) = a CONTENT-FREE pending hint (no findings, rules or paths): the
+   *  mid-turn checkpoint scan saw a trusted finding whose every commit is above the floors. Only
+   *  `runMidRunSecretRemediation` consumes it, at an admitted work-turn boundary, and it revalidates
+   *  everything from scratch (the stored tip never scans or authorizes anything). `midRunSeq` numbers
+   *  observations; a newer arming replaces an older pending one. The done gate clears it. */
   secretRemediation?: {
     attempts: number;
     known?: SecretFinding[];
@@ -3150,7 +3437,11 @@ interface RunFlight {
     everKnown?: boolean;
     withholdPaths?: boolean;
     overflow?: boolean;
+    midRunTrigger?: { observation: number; tip: string };
+    midRunSeq?: number;
   };
+  /** Issue #4479: how many times a followup_pending refusal re-armed this flight's follow-up wait. */
+  followUpPendingRearms?: number;
 }
 
 /** PRD #1390 M2a: the four run states a worker's ActiveSnapshot may report as a `phase`
@@ -3196,10 +3487,67 @@ function publicationOnlyExecutor(claim: Pick<ClaimResponse, "publication_resume"
  * A credential-switch release still passes through it and takes phasePublish's early return.
  */
 export function isFinalizeBoundResult(
-  result: Pick<ExecutorResult, "pausedAt" | "completionHeld" | "walled" | "switchReleased" | "iterationParked">,
+  result: Pick<ExecutorResult, "pausedAt" | "completionHeld" | "walled" | "switchReleased" | "iterationParked" | "phaseSwitchHeld">,
 ): boolean {
-  return !result.pausedAt && !result.completionHeld && !result.walled && !result.switchReleased && !result.iterationParked;
+  return !result.pausedAt && !result.completionHeld && !result.walled && !result.switchReleased && !result.iterationParked &&
+    !result.phaseSwitchHeld;
 }
+
+/** Whether the claim runs on the Codex engine, vendor block or Codex provider binding alike. Uses the
+ *  engine-aware selector; a malformed Codex block or binding throws there (fail-closed executor), so it
+ *  counts as Codex-bound here too. */
+function isCodexBoundClaim(claim: ClaimResponse): boolean {
+  let codexBound = false;
+  try {
+    codexBound = selectCodexExecutionAuthority(claim.secrets).kind === "codex";
+  } catch {
+    codexBound = true;
+  }
+  return codexBound;
+}
+
+/** Issue #3252: the owner-facing status line of a phase-switch hold. Runtime-reported ids are
+ *  stripped of control and non-ASCII characters first (so a character inserted inside a key cannot hide
+ *  it from the exact-match redactor and then be removed, rebuilding the key), then redacted (every
+ *  registered secret form, including a provider key's encodings), then clipped; nothing else from the
+ *  runtime reaches the feed. The clip runs last, on already-redacted text, so a registered secret form is
+ *  never cut into a leftover prefix that the redactor could no longer match. */
+function phaseSwitchHoldText(
+  phase: "plan" | "implement",
+  cause: PhaseSwitchCause,
+  requested: PhaseSettings,
+  observed: PhaseSettings,
+  redact: (text: string) => string,
+): string {
+  const clip = (v: string | undefined): string => (v === undefined || v === "" ? "an unknown value" : redact(v.replace(/[^\x20-\x7e]/g, "")).slice(0, 80));
+  const tail = "Resume retries on a new claim; Cancel ends the run.";
+  const kept = phase === "implement" ? "planning" : "implementation";
+  const mismatch = (noun: "model" | "effort"): string => {
+    const have = clip(observed[noun]);
+    const want = clip(requested[noun]);
+    return phase === "implement"
+      ? `Paused: the runtime kept the ${kept} ${noun} ${have} instead of switching to ${want}. ${tail}`
+      : `Paused: the runtime kept the ${kept} ${noun} ${have} instead of switching back to the planning ${noun} ${want}. ${tail}`;
+  };
+  if (cause === "model_mismatch") return mismatch("model");
+  if (cause === "effort_mismatch") return mismatch("effort");
+  if (cause === "timeout" || cause === "malformed") {
+    return `Paused: the runtime's settings could not be verified before switching models. ${tail}`;
+  }
+  const target = requested.model !== undefined ? clip(requested.model) : requested.effort !== undefined ? clip(requested.effort) : "the requested settings";
+  return `Paused: this worker cannot verify a switch to ${target}. Choose a supported model (opus, sonnet, haiku, fable) or a full model id, or clear the Claude planning setting, then Resume; Cancel ends the run.`;
+}
+
+/** Issue #3252: follow-up feed lines when a phase-switch hold ended without the server confirming it,
+ *  so the earlier "Paused:" line is not left standing. "nonlive" is a definitive ownership answer (this
+ *  claim is released, terminal or superseded); "stopped" (deadline, shutdown) is not, since an applied hold whose ACK was lost
+ *  followed by failed reads is indistinguishable from an unapplied one, so it states only what is known. */
+const PHASE_SWITCH_NONLIVE_TEXT =
+  "This worker no longer holds the run and has stopped working on it. This worker keeps its copy of the work.";
+const PHASE_SWITCH_UNCONFIRMED_TEXT =
+  "The pause could not be confirmed; the run may not be paused. This worker keeps the work.";
+const phaseSwitchServerParkedText = (reason: string): string =>
+  `The server paused the run first (${reason}); this worker keeps the work.`;
 
 function snapshotPhaseOf(status: StateRequest["status"]): ActiveSnapshotPhase | undefined {
   return SNAPSHOT_PHASES.has(status as ActiveSnapshotPhase) ? (status as ActiveSnapshotPhase) : undefined;
@@ -3234,14 +3582,20 @@ export interface CheckpointTestHooks {
   beforeBusyProbe?: () => Promise<void>;
   /** Fires between the pinned secret scan and the pack of an overlay-less checkpoint publish. */
   afterCheckpointScan?: (ctx: { barePath: string; branch: string; range: CheckpointRange }) => Promise<void>;
+  /** Fires right after the done/resume remediation gate's range scan resolves, before any state write. */
+  afterRemediationGateScan?: () => void | Promise<void>;
   /** Rewrite / observe the tick's child processes (see TickSpawnerTestHooks). */
   tickSpawn?: TickSpawnerTestHooks;
   /** Observe every tick's outcome class (the same value logged as "mid-turn checkpoint tick"). */
   onTickOutcome?: (outcome: string) => void;
   /** SIGTERM → SIGKILL grace for a cancelled tick child (default 2s). */
   tickKillGraceMs?: number;
+  /** Bound on the mid-run seam cleanup's wait to ACQUIRE the bare lock (default 10s). */
+  midRunLockReconcileWaitMs?: number;
   /** The checkpoint secret-scan deadline (default CHECKPOINT_SCAN_TIMEOUT_MS, 60s). */
   scanDeadlineMs?: number;
+  /** The mid-run seam's path-scan (scanPatchForSecrets) deadline (default PATCH_SCAN_TIMEOUT_MS, 2min). */
+  pathScanDeadlineMs?: number;
   /** Override FLAGGED_COMMITS_CAP (the per-run flagged-commit list cap) so a test can reach overflow. */
   flaggedCommitsCap?: number;
   /** Observe the flight bookkeeping right after a confirmed PINNED publish. */
@@ -3258,6 +3612,9 @@ export interface CheckpointTestHooks {
 /** Tuning the runner needs beyond the collaborators (defaults keep M2/M3 tests terse). */
 export interface RunnerOptions {
   codexOperationWaitPolicy?: CodexOperationWaitPolicy;
+  /** TEST-ONLY, constructor-only (#4007 slice B): turns the production-dark terminal-preservation gate on for this
+   *  instance. Never passed by main.ts or worker.ts; see terminal-preservation.ts. */
+  terminalPreservationTestOverride?: TerminalPreservationTestHooks;
   /** issue #3404 M2 U3: the completion-authority runtime. Every runner path that reaches a hooked
    *  GitCache effect opens its transaction through it, BEFORE any C/S/J/B it takes; the flight's
    *  executor is bound to its clone through it. Absent (unit tests): legacy behaviour. */
@@ -3294,6 +3651,8 @@ export interface RunnerOptions {
   teardownTestDeps?: TeardownTestDeps;
   /** Test-only: inject a syscall failure into the managed Go work dir creation (issue #3870). */
   goWorkTestDeps?: { fsOps?: GoWorkFsOps };
+  /** Test-only: replace the run TMPDIR leaf preparation (issue #4420); production never sets it. */
+  runTmpdirTestDeps?: { prepare?: (runId: string) => ReturnType<typeof prepareRunTmpdir> };
   queueTerminalRejectionReconciliation?: (runId: string, generation: number) => void;
   /** How often the steering channel polls /inputs (default 3s). */
   pollMs?: number;
@@ -3346,6 +3705,11 @@ export interface RunnerOptions {
   recoveryRetryMs?: number;
   /** TEST-ONLY budget for the single ambiguous completion-hold ownership read. */
   completionHoldReconcileTimeoutMs?: number;
+  /** TEST-ONLY (issue #3252): an independent wall-clock bound for enterPhaseSwitchHold's unknown-outcome
+   *  retry loop. Production sets none: ending a flight whose hold row may still be running would let the
+   *  missing-from-snapshot path requeue or fail it, so the loop stops only on a definitive ownership
+   *  answer, the worker's shutdown signal, or a run paused at this claim with another reason. */
+  phaseSwitchHoldDeadlineMs?: number;
   /** TEST-ONLY bound (ms) for the single owner-cancel read at a held-predecessor refusal. Default 10s. */
   heldSeamCancelObserveMs?: number;
   /** PRD #1171 m4: the bounded absolute deadline (ms) for a Codex durability-sink
@@ -3353,6 +3717,19 @@ export interface RunnerOptions {
    *  executor is Codex-selected (`executor.safety`); a Claude/stub run ignores it. The finalize
    *  boundary uses its own deadline (`codexFinalizeBoundaryDeadlineMs`, issue #1900). */
   codexBoundaryDeadlineMs?: number;
+  /** TEST-ONLY (issue #4069): the worker-memory hold/closing budget (preparePreservation, the exhausted-allowance
+   *  hold, and the feedback batcher close). Defaults to `codexBoundaryDeadlineMs`; a test shortens it without also
+   *  bounding the unrelated launch remediation rounds that `codexBoundaryDeadlineMs` governs. A non-positive value
+   *  falls back to the default. */
+  memoryHoldDeadlineMs?: number;
+  /** TEST-ONLY (issue #4528): the deadline (ms) of the one bounded operation in which a retained re-claim's failure path
+   *  persists its blocker (the `blockRecoveryEpisode` write inside `fail()`). Defaults to `codexBoundaryDeadlineMs`
+   *  (30s in production, unchanged). Unlike its neighbours this knob exists so a test can LENGTHEN that one deadline back
+   *  to the production budget while keeping the rest of the Codex boundary shortened: a 1s boundary otherwise lets a
+   *  loaded host miss the write, leaving the journal at `captured`. Only a positive finite value is accepted (stricter
+   *  than `memoryHoldDeadlineMs`); anything else falls back to the default. Not applied to the `source_missing` save or
+   *  the adoption-rediscovery operation, which these tests do not reach (the latter swallows its own errors). */
+  retainedBlockerPersistDeadlineMs?: number;
   /** TEST-ONLY (issue #3980): shortens the 60s deadline `prepareGateCheckpoint` enforces on a Claude
    *  changed-plan gate checkpoint. A non-positive or non-finite value falls back to 60s. */
   gateCheckpointDeadlineMs?: number;
@@ -3368,13 +3745,23 @@ export interface RunnerOptions {
   retainedSwitchSettlementMs?: number;
   /** issue #3181: the evidence-verification allowance of a retained credential switch, started after
    *  settlement returns. Defaults to `codexBoundaryDeadlineMs`; a test shortens it without also
-   *  bounding the unrelated recovery discovery that `codexBoundaryDeadlineMs` governs. */
+   *  bounding the unrelated recovery discovery that `codexBoundaryDeadlineMs` governs.
+   *  Issue #4652: it also bounds the late op-fenced hold report that holdSwitchAfterTransportStop makes after a permanent
+   *  message failure stopped the restore transport. */
   retainedSwitchVerificationMs?: number;
+  /** Issue #4201: the durable write-ahead ledger of in-place credential switch applies. ONE instance per
+   *  worker data dir, shared by every runner on it (see credential-switch-op-ledger.ts). Absent ⇒ the
+   *  in-place switch is not eligible and every switch takes the release path. */
+  credentialSwitchLedger?: CredentialSwitchOpLedger;
+  /** TEST-ONLY (issue #4201): how long a `superseded` apply waits for the newer op. Default 30s. */
+  switchSupersedeWaitMs?: number;
   /** Issue #1900 (test-only): overrides CODEX_FINALIZE_BOUNDARY_DEADLINE_MS, the finite deadline
    *  of the Codex finalize boundary. A 0/negative value falls back to the default. */
   codexFinalizeBoundaryDeadlineMs?: number;
   /** Injectable clock for tests; defaults to Date.now. */
   now?: () => number;
+  /** TEST-ONLY (issue #4536): clock for every time read of the run's SteeringChannel (follow-up idle window, receipt deadlines); default Date.now. */
+  steeringNow?: () => number;
   /** Injectable answer-deadline timer for tests; defaults to setTimeout (unref'd)
    *  paired with a clearTimeout canceller. Lets a test arm and OBSERVE the per-run
    *  answer budget deterministically — the per-run-vs-per-question distinction is a
@@ -3573,6 +3960,7 @@ export class RunRunner {
   /** Issue #1831: test-only teardown seams; production always uses pinned removal. */
   private readonly teardownTestDeps: TeardownTestDeps | undefined;
   private readonly goWorkTestDeps: { fsOps?: GoWorkFsOps } | undefined;
+  private readonly runTmpdirTestDeps: { prepare?: (runId: string) => ReturnType<typeof prepareRunTmpdir> } | undefined;
   /** issue #1597 M2: test-only seams (undefined in production). */
   private readonly checkpointTestHooks: CheckpointTestHooks | undefined;
   private readonly planCrossCheckTiming: PlanCrossCheckTiming | undefined;
@@ -3580,14 +3968,22 @@ export class RunRunner {
   private readonly recoveryRetryMs: number;
   private readonly afterPublicationEnrolled: RunnerOptions["afterPublicationEnrolled"];
   private readonly completionHoldReconcileTimeoutMs: number;
+  private readonly phaseSwitchHoldDeadlineMs: number;
   private readonly heldSeamCancelObserveMs: number;
   /** PRD #1171 m4: bounded absolute deadline (ms) for a Codex durability-sink withBoundary. */
   private readonly codexBoundaryDeadlineMs: number;
+  /** issue #4069: see RunnerOptions.memoryHoldDeadlineMs. */
+  private readonly memoryHoldDeadlineMs: number;
+  /** issue #4528: see RunnerOptions.retainedBlockerPersistDeadlineMs. */
+  private readonly retainedBlockerPersistDeadlineMs: number;
   private readonly gateCheckpointDeadlineMs: number;
   /** issue #2969: the predecessor FINAL pass budget (constants unless a test shortens them). */
   private readonly predecessorFinalBudget: { successorPrepAllowanceMs: number; actionCapMs: number; settlementMarginMs: number };
   /** issue #3181: see RunnerOptions.retainedSwitchSettlementMs. */
   private readonly retainedSwitchSettlementMs: number;
+  /** Issue #4201: see RunnerOptions.credentialSwitchLedger / switchSupersedeWaitMs. */
+  private readonly credentialSwitchLedger: CredentialSwitchOpLedger | undefined;
+  private readonly switchSupersedeWaitMs: number;
   /** issue #3181: see RunnerOptions.retainedSwitchVerificationMs. */
   private readonly retainedSwitchVerificationMs: number;
   private readonly codexFinalizeBoundaryDeadlineMs: number;
@@ -3595,6 +3991,8 @@ export class RunRunner {
    *  Also feeds the PRD #88 answer-deadline math (askUser), so that budget is testable
    *  on the same clock. */
   private readonly now: () => number;
+  /** TEST-ONLY (issue #4536): see RunnerOptions.steeringNow. */
+  private readonly steeringNow: (() => number) | undefined;
   /** PRD #88: injectable answer-deadline timer (defaults to setTimeout/clearTimeout),
    *  so a test can arm and observe the per-run answer budget without a wall-clock race. */
   private readonly setTimer: (cb: () => void, ms: number) => () => void;
@@ -3652,6 +4050,8 @@ export class RunRunner {
    *  its persisted gate under the persisted presentation id (or adopt an id-less one). Consumed by
    *  the claim's first gatePlan; cleared with gatedRuns. */
   private readonly gateResumes = new Map<string, GateResume>();
+  /** PRD 4416 M2: per live run, the exact-value scan needles of the claim in flight (memory only). */
+  private readonly liveScanNeedles = new Map<string, readonly ScanNeedle[] | typeof FORMS_OVER_BUDGET>();
   /** PRD #218 M1: the in-flight runs, so a graceful shutdown can abort each and let its
    *  catch fetch the committed work back before the container dies. Registered before
    *  retained discovery so shutdown can interrupt pre-clone work too; deregistered
@@ -3701,6 +4101,13 @@ export class RunRunner {
   private readonly shutdownSignal = new AbortController();
   /** PRD #1809 D6 (N3): see RunnerOptions.dataVolumeReclaimWaitMs. */
   private readonly dataVolumeReclaimWaitMs: number;
+  private readonly terminalPreservationTestOverride: TerminalPreservationTestHooks | undefined;
+
+  /** #4007 slice B production-dark gate: the first statement of every terminal-preservation entry point. Not private
+   *  only because no production caller exists yet (noUnusedLocals would reject an unread private member). */
+  terminalPreservationEnabled(): boolean {
+    return terminalPreservationActive(this.terminalPreservationTestOverride);
+  }
 
   constructor(
     private readonly client: WorkerClient,
@@ -3716,6 +4123,7 @@ export class RunRunner {
     opts: RunnerOptions = {},
   ) {
     this.authority = opts.authority;
+    this.terminalPreservationTestOverride = opts.terminalPreservationTestOverride;
     this.restoreIdentity = opts.restoreIdentity;
     this.independentRestore = opts.independentRestore !== false;
     this.restoreSkipExecutionComparison = opts.restoreSkipExecutionComparison === true;
@@ -3728,6 +4136,19 @@ export class RunRunner {
     this.liveAttempts = opts.liveAttempts ?? new LiveAttemptRegistry();
     this.predecessorFinalForTests = opts.predecessorFinalForTests === true;
     this.quiesceImpl = opts.quiesceRun ?? ((req) => quiesceRunAttempt(req));
+    // issue #4632: the observe-only probe GitCache runs to learn that a retained-inventory proof's git is gone from a key.
+    // Any failure is not_clear (the exclusion then stays).
+    this.git.setInventoryExclusionProbe?.(async req => {
+      try {
+        const outcome = await this.quiesceImpl({
+          mode: "capture", attempt: undefined, cloneKey: req.cloneKey, targetPaths: req.targetPaths,
+          processes: process.platform === "linux", dockerHost: undefined, registry: this.liveAttempts,
+          otherClaimInFlight: false, site: "inventory_source:clear_probe", forceHelper: true, observeOnly: true,
+          deadlineAt: req.deadlineAt, ...(req.protectedMarkers ? { protectedMarkers: req.protectedMarkers } : {}),
+        });
+        return inventoryClearVerdict(outcome.process);
+      } catch { return "not_clear"; }
+    });
     this.dockerHost = opts.dockerHost;
     this.onSourceRetained = opts.onSourceRetained;
     this.attemptPaths = !!opts.dockerHost;
@@ -3744,11 +4165,15 @@ export class RunRunner {
       opts.recovery ??
       new RecoveryCoordinator({
         ...(opts.authority ? { authority: opts.authority } : {}),
+        // #4007 slice B: one gate for the runner and its coordinator (test-only; main never sets it).
+        ...(opts.terminalPreservationTestOverride ? { terminalPreservationTestOverride: opts.terminalPreservationTestOverride } : {}),
         client: this.client,
         git: this.git,
         log: this.log,
         recoveryRoot: this.git.recoveryRoot,
         terminalRecordProtection: (runId) => this.git.hasPhysicalTerminalProtection(runId),
+        // PRD 4416 M2: bundle uploads and held or terminal packs are searched for the run's secret variable values.
+        scanNeedlesFor: (runId, signal) => this.resolveRunScanNeedles(runId, signal),
         // Operator Case B: the clone inventory with identities, and the worker-wide retained-source view (no selector,
         // no bare filter: the coordinator filters and judges completeness itself).
         operatorSourceEvidence: async (runId, bare, signal) => ({
@@ -3864,6 +4289,7 @@ export class RunRunner {
     this.semanticCoverageTestTransport = opts.semanticCoverageTestTransport;
     this.teardownTestDeps = opts.teardownTestDeps;
     this.goWorkTestDeps = opts.goWorkTestDeps;
+    this.runTmpdirTestDeps = opts.runTmpdirTestDeps;
     this.shutdownPublishTimeoutMs = opts.shutdownPublishTimeoutMs ?? 15_000;
     this.recoveryRetryMs = Math.max(1, Math.min(opts.recoveryRetryMs ?? 1_000, 30_000));
     const holdBudget = opts.completionHoldReconcileTimeoutMs === undefined
@@ -3872,6 +4298,8 @@ export class RunRunner {
       throw new Error("completionHoldReconcileTimeoutMs must be positive and finite");
     }
     this.completionHoldReconcileTimeoutMs = holdBudget;
+    this.phaseSwitchHoldDeadlineMs = opts.phaseSwitchHoldDeadlineMs !== undefined && opts.phaseSwitchHoldDeadlineMs > 0
+      ? opts.phaseSwitchHoldDeadlineMs : Number.POSITIVE_INFINITY;
     this.heldSeamCancelObserveMs = opts.heldSeamCancelObserveMs !== undefined && opts.heldSeamCancelObserveMs > 0
       ? opts.heldSeamCancelObserveMs : 10_000;
     // PRD #1171 m4: bounded, never unbounded. Clamp a caller-supplied 0/negative to the default.
@@ -3879,6 +4307,17 @@ export class RunRunner {
       opts.codexBoundaryDeadlineMs && opts.codexBoundaryDeadlineMs > 0
         ? opts.codexBoundaryDeadlineMs
         : 30_000;
+    this.credentialSwitchLedger = opts.credentialSwitchLedger;
+    this.switchSupersedeWaitMs =
+      typeof opts.switchSupersedeWaitMs === "number" && Number.isFinite(opts.switchSupersedeWaitMs) &&
+      opts.switchSupersedeWaitMs >= 0 ? opts.switchSupersedeWaitMs : SWITCH_SUPERSEDE_WAIT_MS;
+    this.memoryHoldDeadlineMs =
+      opts.memoryHoldDeadlineMs && opts.memoryHoldDeadlineMs > 0
+        ? opts.memoryHoldDeadlineMs
+        : this.codexBoundaryDeadlineMs;
+    this.retainedBlockerPersistDeadlineMs =
+      typeof opts.retainedBlockerPersistDeadlineMs === "number" && Number.isFinite(opts.retainedBlockerPersistDeadlineMs) &&
+      opts.retainedBlockerPersistDeadlineMs > 0 ? opts.retainedBlockerPersistDeadlineMs : this.codexBoundaryDeadlineMs;
     this.gateCheckpointDeadlineMs =
       typeof opts.gateCheckpointDeadlineMs === "number" && Number.isFinite(opts.gateCheckpointDeadlineMs) &&
       opts.gateCheckpointDeadlineMs > 0 ? opts.gateCheckpointDeadlineMs : 60_000;
@@ -3902,6 +4341,7 @@ export class RunRunner {
         ? opts.codexFinalizeBoundaryDeadlineMs
         : CODEX_FINALIZE_BOUNDARY_DEADLINE_MS;
     this.now = opts.now ?? (() => Date.now());
+    this.steeringNow = opts.steeringNow;
     const realTimer = (cb: () => void, ms: number): (() => void) => {
       const t = setTimeout(cb, ms);
       t.unref?.();
@@ -4006,9 +4446,67 @@ export class RunRunner {
     const prior = this.publicationAdmissions.get(body);
     if (prior !== undefined) return prior;
     const admitted = this.eligiblePublicationCompletion(flight, body) &&
-      this.client.canStartPublicationCompletion?.(flight.runId, flight.claimGeneration) !== false;
+      this.client.canStartPublicationCompletion?.(flight.runId, flight.claimGeneration) !== false &&
+      this.terminalPreservationAdmits(flight, body);
     this.publicationAdmissions.set(body, admitted);
     return admitted;
+  }
+
+  /** #4007 slice B: with the gate on, a branch-source completion is admitted only when the in-lane terminal operation
+   *  published or recorded and the body's head is a declared manifest root. Gate off: always true. */
+  private terminalPreservationAdmits(flight: RunFlight, body: StateRequest | Record<string, unknown>): boolean {
+    if (!this.terminalPreservationEnabled()) return true;
+    const head = body.completion_final_head;
+    return typeof head === "string" && terminalHeadAdmitted(flight, head);
+  }
+
+  /** #4007 slice B: run the terminal operation in place for `body` (total: never throws). The caller has checked the
+   *  gate; `quiesce` is false only where the caller's own reap already proved quiescence. */
+  private async preserveTerminalInLane(
+    claim: ClaimResponse, flight: RunFlight, body: { status: string; fail_origin?: string; failure_reason?: string },
+    site: { quiesce: boolean; site: string; signal?: AbortSignal; deadlineAt?: number },
+  ): Promise<TerminalLaneResult> {
+    const hooks = this.terminalPreservationTestOverride;
+    const failureFirst = (): string | undefined => {
+      const mapped = typeof body.failure_reason === "string" ? failOriginForReason(body.failure_reason) : undefined;
+      if (mapped === "push_secret_blocked" || mapped === "worker_residue_blocked") return mapped;
+      // Defensive: the only writer of flight.secretBlocked is the terminal lane itself (a secret finding latches it); active
+      // remediation is refused by the lane's own policy().blocked gate, which also runs before any universe read.
+      if (flight.secretBlocked === true) return "secret_blocked";
+      if (residueQuarantine() !== undefined) return "residue_quarantined";
+      return undefined;
+    };
+    const skip = (): string | undefined => {
+      // journalAndSendTerminal's early-return predicates, then the already-attempted and permanent-failure-reap guards.
+      if (flight.policyHold || flight.iterationParkState !== "none") return "policy_or_park";
+      if (body.status === "failed" && flight.completionHoldOutcome === "unresolved") return "completion_hold";
+      if (flight.steering?.claimFence() !== undefined) return "claim_fence";
+      if (this.terminalDeps()?.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration) ?? false) return "pending_terminal";
+      if (flight.completionSendAttempted ||
+          this.attemptedPublicationTerminals.has(this.completionKey(flight.runId, flight.claimGeneration))) return "previously_attempted";
+      if (flight.permanentFailureReap !== undefined) return "permanent_failure_reap";
+      return undefined;
+    };
+    // A claim without a default branch is resolved by the lane inside its own window and signal (never before it).
+    const claimBranch = claim.repo.default_branch?.trim() || undefined;
+    const lookupBare = claimBranch === undefined ? flight.barePath : undefined;
+    return preserveInLane({
+      git: this.git, recovery: this.recovery, client: this.client, hooks,
+      workerId: this.client.memoryIncarnation?.worker_id ?? hooks?.workerId,
+      defaultBranch: claimBranch ?? (lookupBare ? undefined : "main"),
+      ...(lookupBare ? { lookupDefaultBranch: (b: { signal: AbortSignal; deadline: number }) =>
+        this.git.withReportProofBudget(b, () => this.git.terminalDefaultBranch(lookupBare)) } : {}),
+      readDefaultBranchTip: (bare, branch, b) => this.git.withReportProofBudget(b, () => this.git.defaultBranchTip(bare, branch)),
+      egressBound: false,
+      skip, failureFirst, policy: () => this.frozenHeldPolicy(flight),
+      remediationHold: sha => this.checkpointRemediationHold(flight, flight.barePath!, sha, false),
+      ciHold: sha => this.ciConfigGuardVerdict(flight, flight.barePath!, sha, "terminal preservation"),
+      ...(site.quiesce ? { quiesce: ({ deadlineAt, signal }) => this.quiesceOrBlockSink(flight, flight.executor, site.site, { deadlineAt, stop: { signal } }) } : {}),
+      ...(site.signal ? { signal: site.signal } : {}),
+      ...(site.deadlineAt !== undefined ? { remainingMs: site.deadlineAt - Date.now() } : {}),
+      log: (step, fields) => flight.runLog.info(`terminal preservation: ${step}`, { run_id: flight.runId, ...fields }),
+      now: () => Date.now(),
+    }, flight, body);
   }
 
   private eligiblePublicationCompletion(flight: RunFlight, body: StateRequest | Record<string, unknown>): boolean {
@@ -4079,7 +4577,8 @@ export class RunRunner {
    * Only a site whose call can reach a mutating hook (admitSourceUse, beginBareMutation,
    * beginDestructive) needs this. A site whose only hook is assertBareClear does not: that hook is a
    * read-only load that needs no transaction. Legacy imports, updateTrackingRef,
-   * retainCurrentOwedCandidate and anchorRecoveryHead run without A. Attempt-bound imports and
+   * retainCurrentOwedCandidate and anchorRecoveryHead run without A. The refusal release gate runs under A
+   * (refusalGateInAuthority): its reconciliation of finished import stages deletes through beginBareMutation. Attempt-bound imports and
    * remediation scans take A before B to authenticate their producing source. Attempt-bound
    * imports use short proof phases around their B-only transport.
    *
@@ -4137,6 +4636,31 @@ export class RunRunner {
     return {
       signal: AbortSignal.any([flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]),
       timeoutMs: Math.max(1, Math.min(boundaryMs, budget)),
+    };
+  }
+
+  /** The wait for A of the terminal refusal-release fetch after an owed-limit stop (issue #4481). The stop
+   *  aborts the flight's cancel, lifecycle and terminal lifecycle signals itself, so none of them can
+   *  gate the release (the same reasoning as {@link cleanupAuthorityWait}, whose shutdown, maintenance
+   *  budget and boundary deadline this wait keeps). A cancel or claim fence already recorded when the wait
+   *  is built refuses; fetchTracking builds it at each source-authority acquisition, so the check is
+   *  re-evaluated there (no polling). The terminal lifecycle signal joins only while the stop has not
+   *  aborted it. While owedLimitStop is latched but the flight was not stopped, a credential switch or
+   *  PauseNow no longer aborts this acquisition (matching {@link credentialSwitchCaptureWait}). After the
+   *  stop has aborted the terminal lifecycle signal, a cancel or claim fence recorded while an acquisition
+   *  is already queued (steering's receipt lanes can still fence then) does not abort that acquisition;
+   *  while that signal is still live, a fence aborts it through the terminal signal. The import writes only this worker's bare; the runner's local claim-fence
+   *  checks (reportState) and the server's generation fences still stop any later report or release. */
+  private owedStopReleaseWait(flight: RunFlight): AuthorityWait {
+    // Same shutdown, budget and boundary-deadline terms as cleanupAuthorityWait, spelled out here so that
+    // wait keeps exactly its pinned callers (runner-cleanup-authority-wait.test.ts).
+    const budget = MaintenanceBudget.current();
+    const terminal = flight.steering.terminalLifecycleSignal();
+    const refused = flight.steering.isCancelled() || flight.steering.claimFence() !== undefined;
+    return {
+      signal: AbortSignal.any([this.shutdownSignal.signal, ...(budget ? [budget.signal] : []),
+        ...(refused ? [AbortSignal.abort()] : []), ...(terminal.aborted ? [] : [terminal])]),
+      timeoutMs: Math.max(1, Math.min(this.codexBoundaryDeadlineMs, budget?.remainingMs() ?? Infinity)),
     };
   }
 
@@ -4234,8 +4758,10 @@ export class RunRunner {
       checkRemediation();
       if (!record) return;
       const scan = await this.scanRemediationRange(flight, flight.barePath!, flight.branch!, record.ownedTip, { explicitTip: true });
-      if (scan.trusted && scan.findings.length)
+      if (scan.trusted && scan.findings.length) {
+        this.noteTrustedFinding(flight, flight.barePath, flight.branch, "scan");
         await this.persistRemediationRestrictions(flight, flight.barePath!, flight.branch!, scan.range.tipSha, scan.findings);
+      }
       if (!scan.trusted || scan.findings.length) throw new Error("remediation continuation history unavailable");
       for (const floor of this.remediationRangeFloors(scan.range, scan.floorCandidates))
         for (const root of flight.remediationRestrictions!.roots)
@@ -4414,6 +4940,12 @@ export class RunRunner {
       // Also observe mocked readers that return facts without invoking the channel.
       progress.observe!(facts);
       if (facts.blocked) throw new Error("restriction evidence is custody only");
+      // Issue #4257: only confirmed (not blocked, not a failed read) enrolled facts carrying flagged
+      // OIDs are trusted-finding provenance: git.recordRemediationRestrictions writes them only from a
+      // trusted scan with findings. Never from progress.observe or the catch below, which also latch
+      // custody-only and failed-read states.
+      if (facts.enrolled && facts.flaggedOIDs.length > 0 && flight.runId === runId)
+        this.noteTrustedFinding(flight, barePath, branch, "record");
       if (!facts.enrolled && initial && flight.remediationRestrictions === initial &&
           initial.clearable === true && initial.contributions === contributions && !flight.predecessorCapture &&
           (flight.remediationDenialRevision ?? 0) === revision &&
@@ -4484,6 +5016,10 @@ export class RunRunner {
       const state = flight.remediationRestrictions ??= { roots: [] };
       state.clearable = false;
       state.roots = [...new Set([...state.roots, ...record.flaggedOIDs, ...record.edges.map(edge => edge.from), ...(record.excludedRoots ?? [])])];
+      // Issue #4257: a journal record for this run and branch that names flagged OIDs is trusted-finding
+      // provenance (see bootstrapRemediationRestrictions); never from the catch.
+      if (record.flaggedOIDs.length > 0 && record.runId === flight.runId && record.branch === flight.branch)
+        this.noteTrustedFinding(flight, flight.barePath, flight.branch, "record");
       return record;
     } catch (error) {
       const preAcquisition = !!progress && progress.cause === "pre_read_unavailable" && !progress.started && !progress.acquired;
@@ -4537,101 +5073,150 @@ export class RunRunner {
    * call itself moved to `ineligible` (`endedSlots`, the only positive end evidence) and whether a publication
    * handled the bound source (`published`, true also for a publication that only ended it).
    */
+  private sourceEndDiagnosticState(flight: RunFlight): SourceEndDiagnostics {
+    let state = sourceEndDiagnostics.get(flight);
+    if (!state) {
+      state = { stage: "teardown", terminal: "skipped", executor: false, process: false,
+        commands: false, steering: false, auxiliaries: false, memory: false, park_reap: false,
+        remediation: "none", barrier: "not_attempted", publication: "not_attempted",
+        outcome: "early_exit", reasons: [], sources: 0, kept: 0, foreign: false, no_lease: false, publication_epoch_mismatch: false };
+      sourceEndDiagnostics.set(flight, state);
+    }
+    return state;
+  }
+
+  private emitSourceEndDiagnostics(flight: RunFlight, runLog: Logger): void {
+    if (sourceEndDiagnosticsEmitted.has(flight)) return;
+    sourceEndDiagnosticsEmitted.add(flight);
+    try {
+      const diagnostic = this.sourceEndDiagnosticState(flight);
+      const healthy = diagnostic.outcome === "ended" || diagnostic.outcome === "no_sources" || diagnostic.outcome === "no_authority";
+      runLog[healthy ? "info" : "warn"]("source use teardown summary", { ...diagnostic });
+    } catch { /* Logging cannot replace the original error or change source disposition. */ }
+  }
+
   private async endFlightSourceUse(flight: RunFlight, runLog: Logger): Promise<FlightSourceEnd> {
-    const authority = this.authority;
-    const none: FlightSourceEnd = { paths: [], endedSlots: [], published: false, ownedEpochs: {} };
-    if (!authority) return none;
-    const sink = flight.sourceUsePaths ??= new Set();
-    const retire = (): void => {
-      authority.retireSink(sink);
-      flight.sourceAdmissionRetired = true;
-    };
-    const remediation: { kind: "confirmed" | "denied" | "held" } = { kind: "confirmed" };
-    if (flight.remediationRestrictions && flight.sourceTailsJoined === true) {
-      remediation.kind = "held";
-      try {
-        // One bounded acquisition/confirmation attempt. Retire under the same owning A.
-        // A callback can latch synchronously while the Git proof awaits; changed knowledge
-        // keeps custody even if the earlier snapshot could be confirmed.
-        await this.inFlightAuthority(flight, async () => {
-          if (flight.remediationRestrictions?.clearable === true && this.remediationLatchIsEmpty(flight)) {
-            await this.bootstrapRemediationRestrictions(flight, flight.barePath, flight.branch, undefined,
-              Date.now() + this.sourceUseEndWaitMs);
+    const diagnostic = this.sourceEndDiagnosticState(flight);
+    diagnostic.stage = "source_end";
+    diagnostic.outcome = "unconfirmed";
+    try {
+      const warn = (message: string, fields?: Record<string, unknown>): void => {
+        try { runLog.warn(message, fields); } catch { /* Diagnostics cannot change teardown disposition. */ }
+      };
+      const authority = this.authority;
+      const none: FlightSourceEnd = { paths: [], endedSlots: [], published: false, ownedEpochs: {} };
+      if (!authority) { diagnostic.outcome = "no_authority"; return none; }
+      const sink = flight.sourceUsePaths ??= new Set();
+      const retire = (): void => {
+        authority.retireSink(sink);
+        flight.sourceAdmissionRetired = true;
+      };
+      const remediation: { kind: "confirmed" | "denied" | "held" } = { kind: "confirmed" };
+      if (flight.remediationRestrictions && flight.sourceTailsJoined === true) {
+        remediation.kind = "held";
+        try {
+          // One bounded acquisition/confirmation attempt. Retire under the same owning A.
+          // A callback can latch synchronously while the Git proof awaits; changed knowledge
+          // keeps custody even if the earlier snapshot could be confirmed.
+          await this.inFlightAuthority(flight, async () => {
+            if (flight.remediationRestrictions?.clearable === true && this.remediationLatchIsEmpty(flight)) {
+              await this.bootstrapRemediationRestrictions(flight, flight.barePath, flight.branch, undefined,
+                Date.now() + this.sourceUseEndWaitMs);
+              if (!flight.remediationRestrictions) {
+                remediation.kind = "confirmed";
+                retire();
+                return;
+              }
+            }
+            const pending = flight.remediationRestrictions?.pending;
             if (!flight.remediationRestrictions) {
               remediation.kind = "confirmed";
               retire();
               return;
             }
-          }
-          const pending = flight.remediationRestrictions?.pending;
-          if (!flight.remediationRestrictions) {
-            remediation.kind = "confirmed";
-            retire();
-            return;
-          }
-          if (!pending) {
-            // A latch with no pending entry (sticky, or a clearable one the re-read did not clear) cannot be
-            // confirmed here: stay held, no publication, slots stay active.
-            retire();
-            return;
-          }
-          const snapshot = canonicalJson(pending);
-          try {
-            remediation.kind = await this.withRemediationLifecycle(undefined, () => this.confirmPendingRemediation(flight));
-          }
-          finally {
-            retire();
-            if (canonicalJson(flight.remediationRestrictions?.pending) !== snapshot) remediation.kind = "held";
-          }
-        }, this.cleanupAuthorityWait(this.sourceUseEndWaitMs));
-      } catch {
-        remediation.kind = "held";
-        runLog.warn("source use left active: remediation durability unconfirmed");
-      } finally {
-        // Acquisition can fail before the callback runs.
+            if (!pending) {
+              // A latch with no pending entry (sticky, or a clearable one the re-read did not clear) cannot be
+              // confirmed here: stay held, no publication, slots stay active.
+              retire();
+              return;
+            }
+            const snapshot = canonicalJson(pending);
+            try {
+              remediation.kind = await this.withRemediationLifecycle(undefined, () => this.confirmPendingRemediation(flight));
+            }
+            finally {
+              retire();
+              if (canonicalJson(flight.remediationRestrictions?.pending) !== snapshot) remediation.kind = "held";
+            }
+          }, this.cleanupAuthorityWait(this.sourceUseEndWaitMs));
+        } catch {
+          remediation.kind = "held";
+          diagnostic.remediation = "unconfirmed";
+          warn("source use left active: remediation durability unconfirmed");
+        } finally {
+          // Acquisition can fail before the callback runs.
+          retire();
+        }
+      } else {
         retire();
       }
-    } else {
-      retire();
-    }
-    // Barrier: an admission that passed its entry check before the retirement may still be running under A. Taking A
-    // once proves it finished (its path is in the sink and its owner recorded) before the snapshot below.
-    const quiescent = await authority.awaitSinkQuiescent({ timeoutMs: this.sourceUseEndWaitMs });
-    const paths = new Set(flight.sourceUsePaths ?? []);
-    // Normalized like the authority's own keys (sourceUsePaths), so the publication check below compares like with like.
-    for (const clone of [flight.worktreePath, flight.runnerClone?.path]) if (clone) paths.add(resolvePath(clone));
-    if (paths.size === 0) return none;
-    const allPaths = [...paths];
-    const ownedEpochs: Record<string, string> = {};
-    for (const p of allPaths) { const epoch = authority.ownedSourceEpoch(p, sink); if (epoch !== undefined) ownedEpochs[p] = epoch; }
-    if (!quiescent) {
-      // Not fatal, and fail closed: every admission names its path before it writes, so the snapshot still covers it. An
-      // admission still running here is either before its lease (the end below keeps its key and never queues or ends it)
-      // or after it (ended only if the end gets A after the admission finished, else queued). Either way a key without an
-      // endedSlots entry blocks the settlement; the owned epochs may also be short, which leaves the park record unwritten.
-      runLog.warn("source use end: the admission barrier could not take the authority lock", { sources: paths.size });
-    }
-    if (flight.sourceTailsJoined !== true) {
-      runLog.warn("source use left active: this flight's source-capable tails were not positively joined", {
-        sources: paths.size });
-      return { paths: allPaths, endedSlots: [], published: false, ownedEpochs };
-    }
-    if (remediation.kind === "held")
-      return { paths: allPaths, endedSlots: [], published: false, ownedEpochs };
-    // U4: a flight whose completing source the journal durably bound publishes it (Codex: sealed; Claude:
-    // claude_ready) instead of ending it. Publication moves the slot out of `active` itself and returns its
-    // lease, so only the paths that did NOT publish still need the ineligible step below.
-    const bound = flight.completionSourceBound;
-    let published = false;
-    if (remediation.kind !== "denied" && bound && paths.has(resolvePath(bound.clonePath))) {
-      // "ended": a failed publication already moved the slot to ineligible under its own A.
-      const outcome = await this.publishFlightSource(flight, bound, runLog);
-      if (outcome !== "unpublished") { paths.delete(resolvePath(bound.clonePath)); published = true; }
-    }
-    if (paths.size === 0) return { paths: allPaths, endedSlots: [], published, ownedEpochs };
-    const outcome = await authority.endSourceUse(paths, { timeoutMs: this.sourceUseEndWaitMs, sink });
-    if (outcome.kept.length > 0) runLog.warn("source use left active for some paths", { kept: outcome.kept.length });
-    return { paths: allPaths, endedSlots: outcome.endedSlots, published, ownedEpochs };
+      // Barrier: an admission that passed its entry check before the retirement may still be running under A. Taking A
+      // once proves it finished (its path is in the sink and its owner recorded) before the snapshot below.
+      const quiescent = await authority.awaitSinkQuiescent({ timeoutMs: this.sourceUseEndWaitMs });
+      const paths = new Set(flight.sourceUsePaths ?? []);
+      // Normalized like the authority's own keys (sourceUsePaths), so the publication check below compares like with like.
+      for (const clone of [flight.worktreePath, flight.runnerClone?.path]) if (clone) paths.add(resolvePath(clone));
+      diagnostic.remediation = diagnostic.remediation === "unconfirmed" ? "unconfirmed" :
+        flight.remediationRestrictions ? remediation.kind : "none";
+      diagnostic.barrier = quiescent ? "joined" : "unconfirmed";
+      diagnostic.sources = Math.min(paths.size, 2048);
+      if (paths.size === 0) { diagnostic.outcome = "no_sources"; return none; }
+      const allPaths = [...paths];
+      const ownedEpochs: Record<string, string> = {};
+      for (const p of allPaths) { const epoch = authority.ownedSourceEpoch(p, sink); if (epoch !== undefined) ownedEpochs[p] = epoch; }
+      if (!quiescent) {
+        // Not fatal, and fail closed: every admission names its path before it writes, so the snapshot still covers it. An
+        // admission still running here is either before its lease (the end below keeps its key and never queues or ends it)
+        // or after it (ended only if the end gets A after the admission finished, else queued). Either way a key without an
+        // endedSlots entry blocks the settlement; the owned epochs may also be short, which leaves the park record unwritten.
+        warn("source use end: the admission barrier could not take the authority lock", { sources: Math.min(paths.size, 2048) });
+      }
+      if (flight.sourceTailsJoined !== true) {
+        diagnostic.outcome = "tails_unjoined";
+        if (quiescent) authority.markSourceEndDeclined(allPaths, sink);
+        warn("source use left active: this flight's source-capable tails were not positively joined", {
+          sources: Math.min(paths.size, 2048) });
+        return { paths: allPaths, endedSlots: [], published: false, ownedEpochs };
+      }
+      if (remediation.kind === "held") {
+        diagnostic.outcome = "remediation_held";
+        if (quiescent) authority.markSourceEndDeclined(allPaths, sink);
+        return { paths: allPaths, endedSlots: [], published: false, ownedEpochs };
+      }
+      // U4: a flight whose completing source the journal durably bound publishes it (Codex: sealed; Claude:
+      // claude_ready) instead of ending it. Publication moves the slot out of `active` itself and returns its
+      // lease, so only the paths that did NOT publish still need the ineligible step below.
+      const bound = flight.completionSourceBound;
+      let published = false;
+      if (remediation.kind !== "denied" && bound && paths.has(resolvePath(bound.clonePath))) {
+        // "ended": a failed publication already moved the slot to ineligible under its own A.
+        const outcome = await this.publishFlightSource(flight, bound, runLog);
+        diagnostic.publication = outcome;
+        if (outcome !== "unpublished") { paths.delete(resolvePath(bound.clonePath)); published = true; }
+      }
+      if (paths.size === 0) { diagnostic.outcome = "ended"; return { paths: allPaths, endedSlots: [], published, ownedEpochs }; }
+      for (const path of paths) {
+        diagnostic.foreign ||= authority.heldByOtherSink(path, sink);
+        diagnostic.no_lease ||= !authority.leaseFor(path);
+      }
+      const outcome = await authority.endSourceUse(paths, { timeoutMs: this.sourceUseEndWaitMs, sink });
+      if (outcome.kept.length > 0) warn("source use left active for some paths", { kept: Math.min(outcome.kept.length, 2048) });
+      // Older internal doubles may omit reasons. Never infer a queued retry from kept paths.
+      diagnostic.reasons = SOURCE_END_REASONS.filter(reason => outcome.reasons?.includes(reason));
+      diagnostic.kept = Math.min(outcome.kept.length, 2048);
+      diagnostic.outcome = outcome.kept.length ? "unconfirmed" : "ended";
+      return { paths: allPaths, endedSlots: outcome.endedSlots, published, ownedEpochs };
+    } finally { this.emitSourceEndDiagnostics(flight, runLog); }
   }
 
   /**
@@ -4648,7 +5233,7 @@ export class RunRunner {
     const authority = this.authority;
     const lease = flight.sourceLease;
     const unpublished = (reason: string): "unpublished" => {
-      runLog.warn("completion source not published; its source use ends ineligible", { reason });
+      try { runLog.warn("completion source not published; its source use ends ineligible", { reason }); } catch { /* Diagnostics only. */ }
       return "unpublished";
     };
     if (!authority || !lease) return "unpublished";
@@ -4661,7 +5246,10 @@ export class RunRunner {
       if (flight.sourceJoinFailed) return unpublished("a source-capable cleanup did not complete");
       if (codex !== (executor.executorIncarnation !== undefined)) return unpublished("the executor does not match the lease's harness");
       if (!codex && (flight.initiallyCodex || executor.safety || executor.sealLifetime)) return unpublished("a Codex flight cannot publish as Claude");
-      if (authority.leaseFor(bound.clonePath) !== lease) return unpublished("the flight's source lease is not the current lease for its clone");
+      if (authority.leaseFor(bound.clonePath) !== lease) {
+        this.sourceEndDiagnosticState(flight).publication_epoch_mismatch = true;
+        return unpublished("the flight's source lease is not the current lease for its clone");
+      }
       let seal: unknown;
       if (codex) {
         if (!executor.sealLifetime || !executor.acceptsLifetimeSeal) return unpublished("the executor cannot seal its lifetime");
@@ -4671,43 +5259,55 @@ export class RunRunner {
       }
       const rootsKey = (roots: CompletionSource["roots"]): string => canonicalJson(
         roots.map(r => ({ sha: r.sha, contexts: r.contexts.map(c => canonicalJson(c)).sort() })).sort((a, b) => a.sha < b.sha ? -1 : a.sha > b.sha ? 1 : 0));
+      let publicationDiagnostic: "head_changed" | "roots_changed" | "fence_conflict" | "bare_unresolved" | undefined;
       const outcome = await authority.publishSource(bound.clonePath, lease, { timeoutMs: this.sourceUseEndWaitMs }, async ({ tx, store }) => {
-        const { barePath, branch, runId, generation } = bound.context;
-        // The roots are read without the bare lock: a bare mutation another operation left unresolved on this
-        // bare (a running pending record) means they may not describe a settled bare, so publication refuses.
-        await authority.hooks.assertBareClear(barePath, "publish-source");
-        if (await this.git.worktreeHead(bound.clonePath) !== bound.expectedHead) throw new Error("the source HEAD changed since it was bound");
-        if (rootsKey(await this.completionRoots(barePath, runId, generation)) !== rootsKey(bound.roots)) {
-          throw new Error("the source roots changed since they were bound");
+        try {
+          const { barePath, branch, runId, generation } = bound.context;
+          // The roots are read without the bare lock: a bare mutation another operation left unresolved on this
+          // bare (a running pending record) means they may not describe a settled bare, so publication refuses.
+          await authority.hooks.assertBareClear(barePath, "publish-source");
+          if (await this.git.worktreeHead(bound.clonePath) !== bound.expectedHead) {
+            publicationDiagnostic = "head_changed";
+            throw new Error("the source HEAD changed since it was bound");
+          }
+          if (rootsKey(await this.completionRoots(barePath, runId, generation)) !== rootsKey(bound.roots)) {
+            publicationDiagnostic = "roots_changed";
+            throw new Error("the source roots changed since they were bound");
+          }
+          const core = codex ? buildCodexSourceCore({ store, base: bound, lease, seal }) : buildClaudeSourceCore({ store, base: bound, lease });
+          const certified = await store.certifySource(tx, lease, core, codex ? { seal } : undefined);
+          await this.recovery.publishCompletionSource({
+            bound, certified,
+            installFence: async () => {
+              const expected = { runId, clonePath: bound.clonePath, ...(bound.attemptId === undefined ? {} : { attemptId: bound.attemptId }) };
+              const fence = sourceFenceOf(certified);
+              // A fence an earlier, never-completed publication left behind (a published source is never resumed:
+              // GitCache refuses a fenced journal) is replaced only when the authority slot proves it dead: this
+              // publication's lease is the slot's current, active, owned epoch, and the old fence names a
+              // different epoch.
+              const old = await this.git.readCompletionSourceFence(barePath, branch, expected);
+              let replaceStale: { expectedOld: typeof fence } | undefined;
+              if (old !== undefined && serializeSourceFence(old) !== serializeSourceFence(fence)) {
+                const slot = await store.readSlot(tx, await store.slotKey(tx, bound.clonePath));
+                if (slot && slot.state === "active" && slot.owner.worker === store.workerIncarnation &&
+                    slot.epoch === leaseEpoch(lease) && old.sourceUseEpoch !== slot.epoch) replaceStale = { expectedOld: old };
+              }
+              return this.git.installCompletionSourceFence(barePath, branch, expected, fence, replaceStale ? { replaceStale } : {});
+            },
+            commit: captureIds => store.transition(tx, lease, codex ? "sealed" : "claude_ready", { source: certified, captureIds }),
+          });
+        } catch (error) {
+          // Keep the finite diagnostic locally: publishSource consumes callback errors.
+          if (error instanceof AuthorityRefusal && error.kind === "bare_unresolved") publicationDiagnostic = "bare_unresolved";
+          else if (isCompletionSourceFenceError(error) && error.kind === "fence_conflict") publicationDiagnostic = "fence_conflict";
+          throw error;
         }
-        const core = codex ? buildCodexSourceCore({ store, base: bound, lease, seal }) : buildClaudeSourceCore({ store, base: bound, lease });
-        const certified = await store.certifySource(tx, lease, core, codex ? { seal } : undefined);
-        await this.recovery.publishCompletionSource({
-          bound, certified,
-          installFence: async () => {
-            const expected = { runId, clonePath: bound.clonePath, ...(bound.attemptId === undefined ? {} : { attemptId: bound.attemptId }) };
-            const fence = sourceFenceOf(certified);
-            // A fence an earlier, never-completed publication left behind (a published source is never resumed:
-            // GitCache refuses a fenced journal) is replaced only when the authority slot proves it dead: this
-            // publication's lease is the slot's current, active, owned epoch, and the old fence names a
-            // different epoch.
-            const old = await this.git.readCompletionSourceFence(barePath, branch, expected);
-            let replaceStale: { expectedOld: typeof fence } | undefined;
-            if (old !== undefined && serializeSourceFence(old) !== serializeSourceFence(fence)) {
-              const slot = await store.readSlot(tx, await store.slotKey(tx, bound.clonePath));
-              if (slot && slot.state === "active" && slot.owner.worker === store.workerIncarnation &&
-                  slot.epoch === leaseEpoch(lease) && old.sourceUseEpoch !== slot.epoch) replaceStale = { expectedOld: old };
-            }
-            return this.git.installCompletionSourceFence(barePath, branch, expected, fence, replaceStale ? { replaceStale } : {});
-          },
-          commit: captureIds => store.transition(tx, lease, codex ? "sealed" : "claude_ready", { source: certified, captureIds }),
-        });
       });
       if (outcome.published) return "published";
-      unpublished(outcome.reason);
+      unpublished(publicationDiagnostic ?? "publication_refused");
       return outcome.ended ? "ended" : "unpublished";
-    } catch (error) {
-      return unpublished(errMessage(error));
+    } catch {
+      return unpublished("publication_unconfirmed");
     }
   }
 
@@ -4902,37 +5502,93 @@ export class RunRunner {
         };
       }
       if (this.liveAttempts.isLivePath(clone.clonePath)) return fail("live_attempt_path", { check: "live_attempt_path" }, clone.clonePath);
-      const before = await this.quiesceImpl(request);
-      if (before.process?.state !== "quiescent")
-        return fail("process_not_quiescent_before_git", inventoryProcessDiagnostic("process_not_quiescent_before_git", before.process, otherClaimInFlight), clone.clonePath);
-      if (!grant) {
-        // Ordinary terminal FINAL: byte-for-byte base behaviour (worktreeStatus, no content proof, caps or budget).
-        // A record disposition leaves the source untouched, so only its cleanliness is not required.
-        const status = record ? "" : await this.git.worktreeStatus(clone.clonePath);
-        const after = await this.quiesceImpl({ ...request, dockerHost: undefined, site: "inventory_source:after_runner_git" });
-        if (status === null) return fail("worktree_status_unreadable", { check: "worktree_status_unreadable" }, clone.clonePath);
-        if (status.length !== 0) return fail("worktree_status_dirty", { check: "worktree_status_dirty" }, clone.clonePath);
+      // issue #4632: everything that starts runner-uid git or scans the clone runs as one section under the bare lock, with a
+      // same-key exclusion standing until the observe-only probe proves nothing it started is still in scope. The body only
+      // RECORDS a verdict; `fail` (and the grant's refusals) are called here, after the section returned, so a late
+      // continuation of an abandoned section never reports.
+      type CloneVerdict = { pass: true } | { pass: false; check: PredecessorRefusalCheck; diagnostic: InventorySourceDiagnostic };
+      const unsettled: CloneVerdict = { pass: false, check: "source_settlement_unproven", diagnostic: { check: "source_settlement_unproven" } };
+      const scopeLost = (): boolean => {
+        if (!grant) return false;
+        if (!grant.live()) return true;
+        try { this.assertHeldFreeCapture(grant.flight, grant.held); return false; } catch { return true; }
+      };
+      const sectionResult = await this.git.withInventorySourceLock(barePath, {
+        clonePath: clone.clonePath, branch: clone.branch, isLive: p => this.liveAttempts.isLivePath(p),
+        // Predecessor path: every stage start is gated on the grant (and its held capture) still being live.
+        ...(grant ? { live: () => !scopeLost() } : {}),
+      }, async (section): Promise<CloneVerdict> => {
+        const quiesce = (req: QuiesceRunRequest) => section.stage(() => this.quiesceImpl({
+          // helperDeadline: issue #4632, owner-required; set only on these inventory scans.
+          ...req, forceHelper: true, helperDeadline: true, deadlineAt:Math.min(section.deadlineAt, Date.now() + INVENTORY_SCAN_BUDGET_MS),
+        }));
+        const beforeStage = await quiesce(request);
+        if (!beforeStage.ok) return unsettled;
+        const before = beforeStage.value;
+        if (before.process?.state !== "quiescent")
+          return { pass: false, check: "process_not_quiescent_before_git",
+            diagnostic: inventoryProcessDiagnostic("process_not_quiescent_before_git", before.process, otherClaimInFlight) };
+        const afterRequest: QuiesceRunRequest = { ...request, dockerHost: undefined, site: "inventory_source:after_runner_git" };
+        if (!grant) {
+          // Ordinary terminal FINAL: worktreeStatus, no content proof, caps or budget beyond the section's.
+          // A record disposition leaves the source untouched, so only its cleanliness is not required.
+          let statusStage: { ok: true; value: string[] | null } | { ok: false; why: "stopped" | "deadline" } = { ok: true, value: [] };
+          if (!record) {
+            section.markGitStarted();
+            statusStage = await section.stage(() => this.git.worktreeStatus(clone.clonePath, { timeoutMs: INVENTORY_STATUS_TIMEOUT_MS }));
+          }
+          if (!statusStage.ok) return unsettled;
+          const afterStage = await quiesce(afterRequest);
+          if (!afterStage.ok) return unsettled;
+          const after = afterStage.value;
+          section.afterScanQuiescent(after.process?.state === "quiescent");
+          const status = statusStage.value;
+          if (status === null) return { pass: false, check: "worktree_status_unreadable", diagnostic: { check: "worktree_status_unreadable" } };
+          if (status.length !== 0) return { pass: false, check: "worktree_status_dirty", diagnostic: { check: "worktree_status_dirty" } };
+          if (after.process?.state !== "quiescent")
+            return { pass: false, check: "process_not_quiescent_after_git",
+              diagnostic: inventoryProcessDiagnostic("process_not_quiescent_after_git", after.process, otherClaimInFlight) };
+          return { pass: true };
+        }
+        // Predecessor FINAL only: the strict byte-exact proof (agent/src/git.ts inventorySourceContentProof) and the
+        // ignored-residue gate, bounded by the grant's deadline and the section's, each its own stage.
+        const bounds = {
+          ...INVENTORY_CONTENT_PROOF_BOUNDS, deadlineAt: Math.min(grant.deadlineAt, section.deadlineAt), stopped: () => section.stopped(),
+        };
+        section.markGitStarted();
+        const contentStage = await section.stage(() => this.git.inventorySourceContentProof(clone.clonePath, bounds));
+        if (!contentStage.ok) return unsettled;
+        if (scopeLost()) { section.noteAbort(); return unsettled; }
+        const content = contentStage.value;
+        let ignored: Awaited<ReturnType<GitCache["inventoryIgnoredResidue"]>> | "clean" = "clean";
+        if (content === "clean") {
+          const ignoredStage = await section.stage(() => this.git.inventoryIgnoredResidue(clone.clonePath, bounds));
+          if (!ignoredStage.ok) return unsettled;
+          if (scopeLost()) { section.noteAbort(); return unsettled; }
+          ignored = ignoredStage.value;
+        }
+        const afterStage = await quiesce(afterRequest);
+        if (!afterStage.ok) return unsettled;
+        const after = afterStage.value;
+        section.afterScanQuiescent(after.process?.state === "quiescent");
+        if (scopeLost()) { section.noteAbort(); return unsettled; }
+        // A process alive across the git reads makes every content verdict above untrustworthy, so it outranks
+        // dirty/unreadable/over_bound/residue (an integrity STOP, not a clean residue skip).
         if (after.process?.state !== "quiescent")
-          return fail("process_not_quiescent_after_git", inventoryProcessDiagnostic("process_not_quiescent_after_git", after.process, otherClaimInFlight), clone.clonePath);
-        continue;
-      }
-      // Predecessor FINAL only: the strict byte-exact proof (agent/src/git.ts inventorySourceContentProof) and the
-      // ignored-residue gate, bounded by the grant's deadline.
-      const bounds = { ...INVENTORY_CONTENT_PROOF_BOUNDS, deadlineAt: grant.deadlineAt };
-      const content = await this.git.inventorySourceContentProof(clone.clonePath, bounds);
-      const ignored = content === "clean" ? await this.git.inventoryIgnoredResidue(clone.clonePath, bounds) : "clean";
-      const after = await this.quiesceImpl({ ...request, dockerHost: undefined, site: "inventory_source:after_runner_git" });
+          return { pass: false, check: "process_not_quiescent_after_git",
+            diagnostic: inventoryProcessDiagnostic("process_not_quiescent_after_git", after.process, otherClaimInFlight) };
+        if (content === "unreadable") return { pass: false, check: "worktree_status_unreadable", diagnostic: { check: "worktree_status_unreadable" } };
+        if (content === "over_bound") return { pass: false, check: "over_bound", diagnostic: { check: "worktree_status_unreadable" } };
+        if (content === "dirty") return { pass: false, check: "worktree_status_dirty", diagnostic: { check: "worktree_status_dirty" } };
+        // A build directory or node_modules the successor would lose is residue, reported as dirty.
+        if (ignored === "residue") return { pass: false, check: "ignored_residue", diagnostic: { check: "worktree_status_dirty" } };
+        if (ignored === "over_bound") return { pass: false, check: "over_bound", diagnostic: { check: "worktree_status_unreadable" } };
+        return { pass: true };
+      });
       scope();
-      // A process alive across the git reads makes every content verdict above untrustworthy, so it outranks
-      // dirty/unreadable/over_bound/residue (an integrity STOP, not a clean residue skip).
-      if (after.process?.state !== "quiescent")
-        return fail("process_not_quiescent_after_git", inventoryProcessDiagnostic("process_not_quiescent_after_git", after.process, otherClaimInFlight), clone.clonePath);
-      if (content === "unreadable") return fail("worktree_status_unreadable", { check: "worktree_status_unreadable" }, clone.clonePath);
-      if (content === "over_bound") return fail("over_bound", { check: "worktree_status_unreadable" }, clone.clonePath);
-      if (content === "dirty") return fail("worktree_status_dirty", { check: "worktree_status_dirty" }, clone.clonePath);
-      // A build directory or node_modules the successor would lose is residue, reported as dirty.
-      if (ignored === "residue") return fail("ignored_residue", { check: "worktree_status_dirty" }, clone.clonePath);
-      if (ignored === "over_bound") return fail("over_bound", { check: "worktree_status_unreadable" }, clone.clonePath);
+      if (sectionResult.kind === "refused") return fail(sectionResult.check, { check: sectionResult.check }, clone.clonePath);
+      if (sectionResult.timedOut || sectionResult.aborted || sectionResult.value === undefined) return fail("source_settlement_unproven", { check: "source_settlement_unproven" }, clone.clonePath);
+      if (!sectionResult.value.pass) return fail(sectionResult.value.check, sectionResult.value.diagnostic, clone.clonePath);
     }
     scope();
     const afterGit = await read();
@@ -5154,7 +5810,7 @@ export class RunRunner {
       if (after.process?.state !== "quiescent") return retain("not_quiescent");
       if (!open()) return retain("vetoed");
       await this.git.retireRunnerClone(ctx.barePath, source.clonePath, ctx.branch, ctx.runId, {
-        discard: true, attemptId: source.attemptId, completionSource: { expectedHead: source.expectedHead, canDelete: open,
+        discard: true, attemptId: source.attemptId, dispositionClass: "completion", completionSource: { expectedHead: source.expectedHead, canDelete: open,
           ...(durable ? { expectedFence: durable.expectedFence, beforeDestroy: durable.enter } : {}) },
         ...(classification.kind === "knownCodex" ? { processProof: open } : {}),
       });
@@ -5520,6 +6176,7 @@ export class RunRunner {
   }
 
   async execute(claim: ClaimResponse): Promise<void> {
+    validateEvalClaim(claim);
     validateCIRepairClaim({ ...claim, config: claim.config ?? undefined }, claim.claim_generation);
     const runId = claim.run_id;
     // Defense in depth (PRD #42): runId becomes a path segment in the per-run HOME
@@ -5875,7 +6532,7 @@ export class RunRunner {
   private async executeClaimInAttempt(claim: ClaimResponse, onFlight: (flight: RunFlight) => void,
     ownMemory: (operation: Promise<void>) => void): Promise<void> {
     const eligible = this.client.supportsPolicyHold && !!this.outbox && !!this.snapshotRegistry &&
-      !!claim.secrets.codex && Number.isSafeInteger(claim.claim_generation) && (claim.claim_generation ?? 0) > 0 &&
+      isCodexBoundClaim(claim) && Number.isSafeInteger(claim.claim_generation) && (claim.claim_generation ?? 0) > 0 &&
       claim.interactive !== true &&
       ["issue", "task", "prompt", "self_improve"].includes(claim.kind ?? "issue");
     const reservation = eligible ? this.outbox!.reservePolicyFlight(claim.run_id, claim.claim_generation ?? 0) : undefined;
@@ -5887,11 +6544,38 @@ export class RunRunner {
     }
   }
 
+  private makeClaimExecutor(runId: string, codex: ClaimCodexSecrets | undefined, addr?: RunExecutorAddress): RunExecution {
+    try {
+      // Preserve the vendor factory's original argument count.
+      return addr === undefined ? this.makeExecutor(runId, codex) : this.makeExecutor(runId, codex, addr);
+    } catch (error) {
+      if (error instanceof ProviderLaneUnsupportedError) throw new ProviderLaneUnsupportedError();
+      const canaries = [
+        ...(codex ? [codex.access_token, codex.capability] : []),
+        ...(addr?.provider ? providerKeyForms(addr.provider.credential) : []),
+      ];
+      if (canaries.length === 0) throw error;
+      const redact = makeTextRedactor(canaries);
+      // Even reading an unknown error message may throw; never let that exception
+      // bypass redaction when the claim's registrations are about to be evicted.
+      let message: string;
+      try { message = errMessage(error); } catch { message = "executor construction failed"; }
+      // Never carry an original cause or arbitrary object fields past secret eviction.
+      throw new Error(redactThenSanitize(redact, message));
+    }
+  }
+
   private async executeReservedPolicyClaim(claim: ClaimResponse, onFlight: (flight: RunFlight) => void,
     ownMemory: (operation: Promise<void>) => void, reservation?: symbol): Promise<void> {
     const runId = claim.run_id;
     const admission = await this.preparePolicyAdmission(claim);
     if (admission === false) return;
+    // PRD 4416 M2: a claim that carries variables is recorded durably BEFORE the executor, the redactor
+    // registrations or the scan needles exist, so no variable is handed out without the marker. A failed write
+    // throws out of the claim: the run never starts with variables.
+    if ((claim.secrets.run_env?.length ?? 0) > 0 || (claim.secrets.run_env_redact?.length ?? 0) > 0) {
+      await markRunEnvSeen(this.git.runEnvSeenRoot, runId);
+    }
     // PRD #1171 M3 (redactor canary hoist): register the Codex access-token + capability
     // canaries with the logger BEFORE makeExecutor, so a construction error inside the
     // Codex executor factory can never log an unredacted token. Both are secrets; absent on
@@ -5903,8 +6587,18 @@ export class RunRunner {
     for (const s of codexCanaries) this.log.addSecret(s);
     // This run's OWN executor + private HOME (PRD #42 Decisions 4/5), built fresh
     // per execution so nothing subprocess-scoped is shared with a concurrent run. The
-    // DARK Codex selection seam reads claim.secrets.codex (absent ⇒ the literal Claude path).
-    const initialExecutor = this.makeExecutor(runId, claim.secrets.codex);
+    // provider binding is forwarded by identity alongside the native vendor credential.
+    const providerForms = claim.secrets.provider ? providerKeyForms(claim.secrets.provider.credential) : [];
+    for (const s of providerForms) this.log.addSecret(s);
+    let initialExecutor: RunExecution;
+    try {
+      initialExecutor = this.makeClaimExecutor(runId, claim.secrets.codex,
+        claim.secrets.provider ? { provider: claim.secrets.provider } : undefined);
+    } catch (error) {
+      // makeClaimExecutor detaches diagnostics before reference-counted eviction.
+      for (const s of [...providerForms, ...codexCanaries]) this.log.removeSecret(s);
+      throw error;
+    }
     // Issue #1324 M5: a publication-only claim still needs its executor object (quiescence, capture and the
     // finalize boundary read it) but no model work may ever start on it.
     let executor = publicationOnlyExecutor(claim, initialExecutor.executor);
@@ -5922,14 +6616,25 @@ export class RunRunner {
     // (base64(user:pat)) only ever lives in a GIT_CONFIG_VALUE (never argv/logs),
     // but register it too so a future leak through the git env would still be scrubbed.
     const runScopedSecrets = [claim.secrets.forge_pat, gitBasic];
+    const evalTrial = claim.eval_trial;
+    const fetchSecrets = claim.secrets.forge_fetch_pat ? [claim.secrets.forge_fetch_pat,
+      gitBasicCredential(claim.secrets.forge_fetch_pat, claim.secrets.forge_username)] : [];
+    for (const s of fetchSecrets) this.log.addSecret(s);
     if (claim.secrets.anthropic_oauth_token)
       runScopedSecrets.push(claim.secrets.anthropic_oauth_token);
+    // PRD #4416 M2: the forms of every secret run variable (live and older versions), rebuilt from each
+    // claim and evicted with the other per-run secrets at terminal. Plain variables are not registered.
+    // An over-budget claim registers its raw values only: it fails below, before the executor starts.
+    const runEnvForms = runEnvClaimForms(claim.secrets.run_env, claim.secrets.run_env_redact);
+    // A loop, not an argument spread: the form count is data-sized and a spread past the engine's call-argument limit throws RangeError.
+    for (const form of runEnvForms.redaction) runScopedSecrets.push(form);
     for (const s of runScopedSecrets) this.log.addSecret(s);
-    // The codex canaries were ALREADY addSecret'd above (before makeExecutor); append them
+    // Codex canaries and provider forms were ALREADY registered before construction; append them
     // to runScopedSecrets AFTER the add loop — never inside it — so each is registered
     // exactly ONCE yet still evicted at the terminal (removeSecret is ref-counted, so a
     // second add here would leave a dangling registration the single eviction can't clear).
-    runScopedSecrets.push(...codexCanaries);
+    for (const canary of codexCanaries) runScopedSecrets.push(canary);
+    for (const form of providerForms) runScopedSecrets.push(form);
 
     const flight = this.buildFlight(
       claim,
@@ -5938,15 +6643,20 @@ export class RunRunner {
       initialRunHome,
       gitBasic,
       runScopedSecrets,
+      runEnvForms,
     );
     flight.policyReservation = reservation;
+    // PRD 4416 M2: a live flight's claim set is the authority for lanes that publish with no flight in hand
+    // (the recovery coordinator's held, terminal and bundle lanes); removed with the run's other secrets.
+    // An over-budget claim has no complete needle set: lanes with no flight withhold rather than read an empty one.
+    this.liveScanNeedles.set(runId, runEnvForms.overBudget ? FORMS_OVER_BUDGET : flight.scanNeedles!);
     if (admission) {
       flight.policyAdmission = true;
       flight.policyHold = { outcomeId: admission.outcome_id, body: admission };
       flight.retention.holdForPolicyAdmission();
     }
     onFlight(flight);
-    const { runLog, batcher, reportState, steering } = flight;
+    const { runLog, batcher, reportState, steering, cancel } = flight;
     // PRD #1390 M2a: register this run in the active-run snapshot registry at `running`,
     // at the generation it was claimed at, so the worker's next ActiveSnapshot lists it.
     // The reportState choke point advances its phase as it parks/resumes; the terminal
@@ -5967,7 +6677,7 @@ export class RunRunner {
             this.snapshotRegistry?.setAccountCooldown(runId, flight.claimGeneration, operation, registration);
           return token === undefined ? undefined :
             () => this.snapshotRegistry?.clearAccountCooldown(runId, flight.claimGeneration, token);
-      }, ["root", "child"], flight.runLog);
+      }, ["root", "child"], flight.runLog, codexOperationAuthorityIdentity(claim.secrets.codex.capability));
       flight.operationScope.own();
       flight.operationAdmission = flight.operationScope.controller;
       flight.releaseOperationAdmission = () => flight.operationScope?.close();
@@ -5976,7 +6686,7 @@ export class RunRunner {
     // `executor.safety`; its caches live on its own per-run volume) with a HOME, and only runs
     // that can take the claim-fenced disk park (a claim generation to fence it with): anything
     // else keeps today's handling. Unregistered at the end of the finally below.
-    if (this.diskGovernor && initialRunHome && !executor.safety && this.dataVolumeParkable(claim)) {
+    if (this.diskGovernor && initialRunHome && !evalTrial && !executor.safety && this.dataVolumeParkable(claim)) {
       // Issue #1830: every phase is covered. A run that cannot take the counted park right now (a
       // gate or question wait, a revision turn, finalize) has its rebuildable caches dropped in
       // place instead; the governor decides which, from the statuses this runner reports.
@@ -6017,6 +6727,11 @@ export class RunRunner {
       });
     }
     const executionRejection: ExecutionRejection = { rejected: false };
+    const evalDeadline = evalTrial ? Date.parse(evalTrial.wall_deadline_at) : undefined;
+    const evalWallError = new EvalTrialError("wall_exceeded");
+    const evalTimer = evalDeadline === undefined ? undefined :
+      setTimeout(() => cancel.abort(evalWallError), Math.max(0, evalDeadline - Date.now()));
+    evalTimer?.unref();
     const recoveryDisposition = async (action: () => Promise<boolean>): Promise<boolean> => {
       const shuttingDownAtEntry = flight.active?.shuttingDown === true;
       try { return await action(); }
@@ -6039,6 +6754,18 @@ export class RunRunner {
       }
     };
     const dispatchFailure = async (failure: unknown, allowDiskDeferral = false): Promise<void> => {
+      if (evalTrial) {
+        await batcher.close().catch(() => undefined);
+        if (failure instanceof StaleClaimError || failure instanceof RunningAckTerminalError ||
+            steering.claimFence() !== undefined) return;
+        const reason = steering.isCancelled() ? "run cancelled"
+          : flight.active?.shuttingDown ? "infra_failure: worker_lost"
+          : Date.now() >= evalDeadline! ? evalWallError.message
+          : cancel.signal.reason instanceof EvalTrialError ? cancel.signal.reason.message
+          : failure instanceof EvalTrialError ? failure.message : "eval_trial_failed";
+        await flight.reportState({ status: "failed", failure_reason: reason });
+        return;
+      }
       if (flight.iterationParkState !== "none") {
         this.retainCaptureSource(flight);
         await batcher.close().catch(() => undefined);
@@ -6070,6 +6797,9 @@ export class RunRunner {
         : flight.owedLimitStop !== undefined && !flight.steering?.isCancelled() &&
         !flight.active?.shuttingDown && flight.steering?.claimFence() === undefined
         ? flight.owedLimitStop : failure;
+      // issue #4628: nothing but a nonterminal stop leaves a flight whose fresh resume transfer has no receipt yet. The transfer is
+      // abandoned first; a typed nonterminal error, a cancel, a shutdown or a lost claim keeps its own arm below.
+      if (flight.freshResume?.stage === "pre_receipt") err = await this.freshPreReceiptFailure(flight, err);
       if (err instanceof EpochCleanupUnprovenError &&
           err.safety === flight.refusedPauseCaptureSafety &&
           !flight.steering.isCancelled() && flight.steering.claimFence() === undefined) {
@@ -6594,7 +7324,10 @@ export class RunRunner {
         flight.preserveRecoveryClone = true;
         flight.preserveSession = true;
         await batcher.close().catch(() => undefined);
-      } else if (flight.active?.shuttingDown && !(err instanceof RetainedRecoveryStop)) {
+      } else if (flight.active?.shuttingDown && !(err instanceof RetainedRecoveryStop) &&
+          !(err instanceof ServerWallParkedError)) {
+        // A confirmed server wall park keeps its clone, HOME and retirement path below,
+        // even if shutdown started after the ACK was parsed.
         // Issue #3767: a spend-limit terminal that arrives while the worker is already shutting down
         // takes this arm and sends no park request.
         if (err instanceof SpendLimitHoldError) {
@@ -6768,6 +7501,7 @@ export class RunRunner {
         if (memory?.closing) {
           await this.joinWorkerMemory(closed, memory.closingDeadline!).catch(() => undefined);
         } else await closed.catch(() => undefined);
+        await this.holdSwitchAfterTransportStop(claim, flight, runLog, err);
       } else if (err instanceof CredentialSwitchRetainedStop) {
         // PRD #1247 M5b (BLOCKING-2/3 rework): the in-place ctx.attemptCredentialSwitch could not
         // CONFIRM the switch (an unverified give-up whose stamp-clear the server never confirmed, or
@@ -6782,11 +7516,27 @@ export class RunRunner {
           runLog.info("credential switch held; run processes unproven, work and custody kept for an owner Resume or Cancel", {
             run_id: flight.runId,
           });
+        } else if (err.disposition === "uncertain") {
+          // Issue #4201: an in-place apply may have committed; the run is an owner pause and neither token
+          // was used again.
+          runLog.info("credential switch outcome uncertain; run paused for the owner, work and custody kept", {
+            run_id: flight.runId,
+          });
         } else runLog.info("credential switch unconfirmed; retaining work and leaving the run non-terminal for requeue", {
           run_id: flight.runId,
         });
         await batcher.close().catch(() => undefined);
       } else if (err instanceof CredentialSwitchSignal) {
+        // The Codex executor has unwound: neither continuation A nor Claude release is safe.
+        if (isCodexBoundClaim(claim)) {
+          flight.preserveRecoveryClone = true;
+          flight.preserveSession = true;
+          flight.keepGuardedInventoryOpen = true;
+          flight.retainedLocalCustody = true;
+          runLog.warn("Codex switch escaped its live boundary; retaining work without release", { run_id: flight.runId });
+          await batcher.close().catch(() => undefined);
+          return;
+        }
         // PRD #1247 M5b (data-integrity fix): a SAFETY NET. The switch is now handled IN PLACE by the
         // executor via ctx.attemptCredentialSwitch — the implement loop's turn catch and each idle
         // held-state waiter (plan gate / question / follow-up) call it and, on a give-up, CONTINUE the
@@ -6803,6 +7553,52 @@ export class RunRunner {
           runLog.error(CANDIDATE_TRANSPORT_INVARIANT_MESSAGE, { run_id: flight.runId });
           await batcher.close().catch(() => undefined);
           await this.reportGenericFailure(claim, flight, new CandidateTransportInvariantError());
+          return;
+        }
+        // Issue #4806: a switch signal a receipt failure raised inside a deferred revision window is not a trip
+        // this arm may release or hold on. It becomes the typed control it stands for, or fails closed with the
+        // retention flags set; the fence and shutdown arms above already ran. Never thrown from here.
+        if (flight.steering.isDeferredReceiptSignal(err)) {
+          const stop = this.classifyDeferredReceiptSignal(flight, false);
+          if (stop.failClosed) this.retainForSwitchStop(flight);
+          // This dispatch is not a stopped-source denial, so restore the default selected above.
+          flight.sourceDispatchDenied = priorSourceExitDenied;
+          await dispatchFailure(stop.error);
+          return;
+        }
+        // Issue #4201 (R2): an apply-negotiated worker never releases or requeues here. The executor has
+        // unwound, so the proof decides between option A (proven) and the hold fence (unproven).
+        await this.awaitPendingSwitchOpId(claim, flight);
+        const escaped = this.inPlaceSwitchContext(claim, flight) ?? this.closedInPlaceSwitch(claim, flight);
+        if (escaped) {
+          try {
+            // Issue #4652: after a restore transport stop, the identity check tolerates RestoreTransportStop, so this hold gets the
+            // same finite budget as the late hook (holdSwitchAfterTransportStop) instead of retrying without end.
+            await this.escapedInPlaceSwitch(flight, runLog, escaped, undefined, this.transportStopSwitchEligible(claim, flight)
+              ? { deadline: Date.now() + this.retainedSwitchVerificationMs }
+              : undefined);
+          } catch (stop) {
+            // A cancel, fence, shutdown or lost ownership during the escaped proof or its reports.
+            await dispatchFailure(stop);
+            return;
+          }
+          await batcher.close().catch(() => undefined);
+          return;
+        }
+        if (flight.steering.isSettledSwitchSignal(err)) {
+          // Issue #4201 (N2): the spent signal of a switch that steering already marked settled (any outcome:
+          // applied, gave_up or cleared) surfaced after that settlement, with no newer op pending. It wraps no
+          // other error and is not a switch to release (a v1 release here would requeue an apply-negotiated
+          // worker's run after an apply). Conservative: end the flight with the work and custody kept and no
+          // terminal report, leaving the run non-terminal for a reclaim.
+          flight.preserveRecoveryClone = true;
+          flight.preserveSession = true;
+          flight.keepGuardedInventoryOpen = true;
+          flight.retainedLocalCustody = true;
+          runLog.warn("a settled credential switch signal surfaced after its settlement; ending the flight with work and custody kept, no release", {
+            run_id: flight.runId,
+          });
+          await batcher.close().catch(() => undefined);
           return;
         }
         if (flight.retainedEpisode || flight.retainedLocalCustody || flight.retainedEpisodeCustody ||
@@ -6851,6 +7647,18 @@ export class RunRunner {
         // never failed, so it reports NO terminal state and keeps its clone and custody on every
         // outcome of the hold request (enterBaseAttestationHold).
         await this.enterBaseAttestationHold(claim, flight, err, runLog);
+      } else if (err instanceof PhaseSwitchUnverifiedError && !flight.steering.isCancelled()) {
+        // PRD #3252 D8 (m4): a plan-phase switch back to the planning model could not be verified. The
+        // pre-release failure sent no prompt; a contradictory init may follow an admitted request.
+        // Stop further work and hold the run for its owner, never fail it.
+        if (await this.enterPhaseSwitchHold(flight, claim, "plan", err.cause, err.requested, err.observed, runLog)) {
+          // An owner Cancel arrived while the hold was unconfirmed: take the ordinary cancelled route.
+          // This dispatch is not a stopped-source denial, so restore the default selected above.
+          flight.sourceDispatchDenied = priorSourceExitDenied;
+          await dispatchFailure(new Error("run cancelled"));
+          return;
+        }
+        await batcher.close().catch(() => undefined);
       } else if (err instanceof RepoAgentSourceUnavailableError && this.client.protocolFeatures.includes(REPO_AGENT_SOURCE_FEATURE)) {
         await this.enterRepoAgentSourceHold(claim, flight, err, runLog);
         if (err.beforeSeed && flight.parked) await this.settleUnadoptedGuardedClaim(claim, flight, runLog, true);
@@ -6956,8 +7764,21 @@ export class RunRunner {
         flight.keepGuardedInventoryOpen = true;
         throw new Error("transport permanently failed (outbox_unavailable)");
       }
-      this.bindWorkerMemory(claim, flight);
-      await this.phaseClone(claim, flight);
+      // The variables' forms passed the budget: no complete form set exists, so the run fails before the clone,
+      // the executor or any output.
+      if (runEnvForms.overBudget) {
+        // A pending policy outcome is settled first.
+        if (flight.policyAdmission && !await this.reconcilePolicyAdmission(claim, flight)) return;
+        throw new Error(`${RUN_ENV_FORMS_OVER_BUDGET}: the run's secret variables exceed ${RUN_ENV_FORM_CHARS_MAX} characters of registered forms`);
+      }
+      if (evalTrial && claim.auto_approve !== true) throw new EvalTrialError("needs_human: approval_blocked");
+      if (!evalTrial) this.bindWorkerMemory(claim, flight);
+      if (evalDeadline === undefined) await this.phaseClone(claim, flight);
+      else {
+        if (Date.now() >= evalDeadline) throw evalWallError;
+        await this.git.withRecoveryOperation(AbortSignal.any([cancel.signal, this.shutdownSignal.signal]),
+          evalDeadline, () => this.phaseClone(claim, flight));
+      }
       executor = flight.executor;
       flight.cacheTarget?.refreshExecutor(executor);
       if (flight.policyAdmission && !await this.reconcilePolicyAdmission(claim, flight)) return;
@@ -6966,6 +7787,18 @@ export class RunRunner {
       // and no plan summary or description pass is ever created for it: phasePublicationOnly rebuilds the
       // publish inputs from the record and the live claim and then hands to the ordinary phasePublish.
       const publicationOnly = claim.publication_resume !== undefined;
+      if (evalTrial) {
+        cancel.signal.throwIfAborted();
+        // A base the artifact capture can never stage (a submodule gitlink, an over-budget
+        // tree) is refused here, before the executor starts and spends model budget.
+        if (!flight.worktreePath || !await this.git.evalBaseSupported(flight.worktreePath, evalTrial.base_sha)) {
+          throw new EvalTrialError("unsupported_base");
+        }
+        await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
+        cancel.signal.throwIfAborted();
+        await this.finishEvalTrial(flight, evalTrial.base_sha, evalDeadline!, [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
+        return;
+      }
       const sessionId = publicationOnly ? undefined : await this.phaseResume(claim, flight);
       // PRD #1349 M2 (D1/D3): after clone/reseed and BEFORE model work, record this run's exact
       // claim generation into the durable journal (the restore point it starts from) and
@@ -6999,6 +7832,7 @@ export class RunRunner {
         flight.result?.iterationParked ||
         flight.result?.pausedAt ||
         flight.result?.completionHeld ||
+        flight.result?.phaseSwitchHeld ||
         (flight.result?.walled && flight.holdOrWallParkConfirmed) ||
         (flight.result?.walled && flight.uncertainWallPark) ||
         (flight.result?.walled && flight.completionHoldOutcome === "refused")
@@ -7076,8 +7910,18 @@ export class RunRunner {
     } catch (err) {
       // A refusal after the restore swap (phaseClone never returned) must act on the successor's executor, not the disposed one.
       if (flight.restoreExecutorSwapped) executor = flight.executor;
+      // Issue #4201 (A.3): a flight that ends in the prologue discards its latched switch (the server stamp
+      // stays pending and the next claim serves it in place).
+      // Issue #4652: a latched op-fenced switch is served, not discarded, when the restore transport stopped first.
+      flight.prologueSwitchHold?.close({
+        service: err instanceof RetainedRecoveryStop && !(err instanceof RetainedRecoveryCancelled) && this.transportStopSwitchEligible(claim, flight),
+      });
       await dispatchFailure(err, true);
     } finally {
+      clearTimeout(evalTimer);
+      const diagnostic = this.sourceEndDiagnosticState(flight);
+      try {
+      flight.prologueSwitchHold?.close({ service: false });
       if (flight.restoreExecutorSwapped) executor = flight.executor;
       flight.forgeCloneSuccess?.abort();
       if (flight.policyHold) {
@@ -7098,9 +7942,12 @@ export class RunRunner {
       await batcher.awaitPermanentFailureSettled();
       await this.reconcileWorkerMemory(flight);
       this.retireWorkerMemory(flight);
+      flight.ordinaryGateWait = undefined;
       if (flight.workerMemory) {
         flight.workerMemory.ended = true;
         flight.workerMemory.unsubscribe?.();
+        flight.workerMemory.contextCleanup?.();
+        flight.workerMemory.contextCleanup = undefined;
         const pending = [
           ...(!flight.workerMemory.settled && flight.workerMemory.operation ? [flight.workerMemory.operation] : []),
           ...(!flight.workerMemory.executorSettled && flight.workerMemory.executorRun ? [flight.workerMemory.executorRun] : []),
@@ -7137,18 +7984,26 @@ export class RunRunner {
           const disposal = await terminalSafety.dispose({ boundary: "terminal", deadlineMs: this.codexBoundaryDeadlineMs });
           flight.terminalDisposal = Object.freeze({ source: terminalSource, result: disposal });
           terminalDisposeUnproven = !this.terminalProcessProof(flight);
-          terminalDisposition = disposal.kind === "incomplete" ? "incomplete" : "invalid";
+          // An incomplete result describes this attempt only when the current facade
+          // recorded that exact outcome; a foreign or malformed result is invalid.
+          const recordedOutcome = "terminalDisposalOutcome" in terminalSafety &&
+            typeof terminalSafety.terminalDisposalOutcome === "function"
+            ? terminalSafety.terminalDisposalOutcome() : undefined;
+          terminalDisposition = this.terminalSourceCurrent(flight, terminalSource) &&
+            recordedOutcome === disposal && disposal.kind === "incomplete" && Array.isArray(disposal.errors)
+            ? "incomplete" : "invalid";
           if (!terminalDisposeUnproven) flight.evidenceProcessJoined = terminalExecutor;
         } catch {
           terminalDisposition = "rejected";
         }
       }
+      diagnostic.terminal = !terminalCodex ? "not_required" : terminalDisposeUnproven ? terminalDisposition : "joined";
       if (terminalDisposeUnproven) {
         flight.evidenceJoinFailed = true;
         flight.sourceJoinFailed = true;
         flight.preserveRecoveryClone = true;
         flight.keepGuardedInventoryOpen = true;
-        runLog.warn("codex terminal disposal unproven; retaining runner clone", { disposition: terminalDisposition });
+        try { runLog.warn("codex terminal disposal unproven; retaining runner clone", { disposition: terminalDisposition }); } catch { /* Diagnostics only. */ }
       }
       // Consume exactly once, before any later independent custody decision.
       const deferredRelease = flight.deferredTerminalRelease;
@@ -7196,6 +8051,7 @@ export class RunRunner {
       this.rearm?.delete(runId);
       let steeringJoined = false;
       await steering.stop().then(() => { steeringJoined = true; }).catch(() => { flight.sourceJoinFailed = true; });
+      diagnostic.steering = steeringJoined;
       // PRD #41: drop this run's plan-approval deadline + gate-tracking (normally cleared
       // when the gate resolves terminally, but a run that ends by any other path must not
       // leak either).
@@ -7227,7 +8083,9 @@ export class RunRunner {
       // terminal report … the evict/HOME-cleanup below only ever fire for a run that
       // will not resume". The park is the first path that reaches here and DOES
       // resume, so both sentences are corrected above rather than left to mislead.)
-      for (const s of runScopedSecrets) this.log.removeSecret(s);
+      for (const s of [...runScopedSecrets, ...fetchSecrets]) this.log.removeSecret(s);
+      const live = this.liveScanNeedles.get(runId);
+      if (live === flight.scanNeedles || (live === FORMS_OVER_BUDGET && flight.scanOverBudget)) this.liveScanNeedles.delete(runId);
       // ── The park / shutdown carve-out (PRD #35 Decision 6a; PRD #556 M1) ──────
       // EXACTLY two filesystem removals below are skipped for a parked run, and
       // nothing else in this finally is. The two are what a resume needs: the
@@ -7305,10 +8163,19 @@ export class RunRunner {
           const retain = async () =>
             this.git.retainCurrentOwedCandidate(flight.barePath!, await this.owedOptions(flight, flight.barePath!, flight.branch!));
           // Retained-flight cleanup must not requeue behind a lock its lifecycle just cancelled.
+          // issue #4627: a bare-identity hold first asks whether an exact owed pin already retains the tip (no write); only an
+          // `unretained` answer falls back to today's retainCurrentOwedCandidate (exception E1, additive pin).
+          const retainForExit = async () => {
+            if (flight.bareIdentityHold === true && typeof this.git.owedTipRetained === "function") {
+              const probed = await this.git.owedTipRetained(flight.barePath!, await this.owedOptions(flight, flight.barePath!, flight.branch!));
+              if (probed.kind !== "unretained") return probed;
+            }
+            return retain();
+          };
           const retained = await this.runCancellationMaintenance(flight, () => flight.retainedLocalCustody
             ? this.git.withRecoveryOperation(this.retainedLifecycleSignal(flight), Date.now() + this.codexBoundaryDeadlineMs,
-              async () => { this.retainedLifecycleGuard(flight); return retain(); })
-            : retain());
+              async () => { this.retainedLifecycleGuard(flight); return retainForExit(); })
+            : retainForExit());
           sourceOwedJoined = retained.kind === "updated";
           if (!sourceOwedJoined) flight.sourceJoinFailed = true;
           if (retained.kind === "not_updated" && claim.inventory_guarded === true) flight.preserveRecoveryClone = true;
@@ -7374,6 +8241,7 @@ export class RunRunner {
               flight.branch!,
               runId,
               { discard: true, attemptId: flight.runnerClone?.attemptId,
+                dispositionClass: flight.parked || flight.coveredLiftRetire === true ? "owner_terminal_covered" : "owner_terminal",
                 ...(terminalCodex ? { processProof: cloneReleaseProof } : {}),
                 onRetirementUnproven: () => { flight.sourceJoinFailed = true; } },
             ));
@@ -7411,7 +8279,7 @@ export class RunRunner {
             const q = await this.quiesceRun(flight, flight.executor, { mode: "own", site: "terminal_retire" });
             if (!q.blocked && await acknowledged() && !this.cancellationExpired(flight)) {
               await this.runCancellationMaintenance(flight, () => this.git.retireRunnerClone(flight.barePath!, flight.worktreePath!, flight.branch!, runId, {
-                discard: true, attemptId: flight.attemptId,
+                discard: true, attemptId: flight.attemptId, dispositionClass: "verified_successor",
                 ...(terminalCodex ? { processProof: successorProcessProof } : {}),
                 verifiedSuccessor: { key: this.cloneCoordinates(claim).key, generation: flight.claimGeneration,
                   expected: flight.completedRetainedSuccessor!, acknowledged },
@@ -7484,7 +8352,7 @@ export class RunRunner {
       // runs only (no `executor.safety`): a Codex run's caches sit on its own per-run volume
       // (PRD #1809, Codex caches). Never throws: dropRunCaches logs and swallows its failures.
       if (runHome && preserveResumeArtifacts && flight.parked && !executor.safety && !flight.providerParkUnproven &&
-          !flight.restoreUnsupportedHold && !predecessorHome) {
+          !flight.restoreUnsupportedHold && !flight.bareIdentityHold && !predecessorHome) {
         parkReapApplied = true;
         // "Only a park that ended the run's processes drops": the park's process-group reap misses
         // what the agent backgrounded (the pinned CLI runs each Bash command detached, in its own
@@ -7588,6 +8456,14 @@ export class RunRunner {
         (flight.evidenceAuxiliaries === undefined || flight.evidenceAuxiliaries === "joined") &&
         (!executor.settleWorkerCommands || (commands === this.commandSettlements.get(executor) && commands?.confirmed === true && !commands.failed)) &&
         memorySettled && !this.memoryRuntime?.sinkReceipts.some(receipt => receipt.context.flight === flight);
+      diagnostic.executor = flight.executor === executor;
+      diagnostic.process = flight.evidenceProcessJoined === executor && !flight.evidenceJoinFailed;
+      diagnostic.commands = !executor.settleWorkerCommands ||
+        (commands === this.commandSettlements.get(executor) && commands?.confirmed === true && !commands.failed);
+      diagnostic.steering = steeringJoined;
+      diagnostic.auxiliaries = flight.evidenceAuxiliaries === undefined || flight.evidenceAuxiliaries === "joined";
+      diagnostic.memory = memorySettled && !this.memoryRuntime?.sinkReceipts.some(receipt => receipt.context.flight === flight);
+      diagnostic.park_reap = !parkReapIncomplete;
       flight.sourceTailsJoined = sourceTails && !parkReapIncomplete;
       flight.evidenceJoinsConfirmed = sourceTails && !flight.sourceJoinFailed &&
         !batcher.isTripped() && !batcher.isSpilled() && batcher.bufferedCount() === 0;
@@ -7597,6 +8473,7 @@ export class RunRunner {
       // issue #3638 D3: the cooperative memory-park record, after the source use ended. Never throws.
       await this.recordMemoryParkOutcome(flight, runLog, sourceEnd, {
         steeringJoined, parkReap: parkReapApplied ? "complete" : "not_applicable" });
+      } finally { this.emitSourceEndDiagnostics(flight, runLog); }
     }
   }
 
@@ -8040,7 +8917,8 @@ export class RunRunner {
     if (!await this.provePolicyClaim(claim)) return false;
     await this.resolveRunPendingTerminals(flight.runId, {
       claimGeneration: flight.claimGeneration,
-      continuationMode: flight.effectiveAttemptPaths ? "fresh_from_saved_work" : "same_conversation",
+      // Before phaseClone sets effectiveAttemptPaths, the runner's own attemptPaths mode applies.
+      continuationMode: (flight.effectiveAttemptPaths ?? this.attemptPaths) ? "fresh_from_saved_work" : "same_conversation",
     });
     // A void resolver return is not settlement proof; authenticate through EOF.
     if (await this.outbox!.hasPendingPolicyOutcome(flight.runId) || !await this.provePolicyClaim(claim)) return false;
@@ -8125,6 +9003,9 @@ export class RunRunner {
     // Issue #1673: a flight an input receipt fenced (released or superseded claim) sends and
     // journals no terminal; the StaleClaimError reaches executeClaim's quiet stop.
     if (flight.steering?.claimFence() !== undefined) throw new StaleClaimError();
+    // Every terminal report is journaled and sent from here: the reason is scrubbed, then capped, before it is
+    // stored.
+    body = redactFailureReason(flight.redactText, body);
     const deps = this.terminalDeps();
     const preexistingPending = deps?.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration) ?? false;
     const previouslyAttempted = flight.completionSendAttempted ||
@@ -8315,12 +9196,53 @@ export class RunRunner {
    */
   private async handlePermanentFailure(claim: ClaimResponse, flight: RunFlight, reason: string): Promise<void> {
     // issue #4058: a predecessor-remediation hold reports no terminal state and aborts nothing; the flight stops
-    // retained through holdForPredecessorRemediation.
-    if (flight.orphanRemediationHold) return;
+    // retained through holdForPredecessorRemediation. issue #4627: a bare-identity hold is likewise nonterminal and keeps its
+    // source; a permanent refusal of its guidance flush (the batcher breaker) must not turn the held park into a `failed` report.
+    // issue #4644: the #3644 unsupported-predecessor owner hold is nonterminal too; every exit from holdUnsupportedRestore throws,
+    // and its park is sent through reportState, so a tripped guidance flush still reaches the intended park.
+    if (flight.orphanRemediationHold || flight.bareIdentityHold || flight.restoreUnsupportedHold) return;
+    // issue #4628: the fresh owner hold is nonterminal too (its park goes through reportState) and stays early here. The pre-seed
+    // window (stage pre_receipt: the transfer is claimed and not yet seeded, so a `failed` report is refused by the server anyway)
+    // sits below the #4645/#4655 confirmed-disposition return, so a confirmed hold or wall park wins over it. The policyHold
+    // check below is not expected to meet a pre_receipt flight: only a Codex flight writes a policy_hold outbox entry
+    // (policyHoldEligible requires initiallyCodex), and the fresh run base checked when the resume is requested refuses a claimed
+    // Codex-provenance run and excludes policy_pending_fresh and codex_policy_hold (api/internal/store/migrations/00535_run_fresh_resumes.sql);
+    // the claim never places it on the run's own or released worker (api/internal/store/queries/fresh_resume.sql);
+    // preparePolicyAdmission reads only this worker's own outbox after resolving its pending terminals; and enterPolicyHold runs only
+    // after clone setup (post-receipt for a fresh flight). This rests on a run's harness and Codex provenance never being cleared; if
+    // it were, such a flight would return below without a failed report but without the pre_receipt stop (no custody retention, no
+    // FreshReconcileStop).
+    if (flight.freshResumeHold) { flight.freshResumeTransportStopped = true; return; }
     if (flight.policyHold || flight.iterationParkState !== "none") return;
     if (flight.workerMemory?.hold) {
       this.retainWorkerMemoryCustody(flight);
       flight.cancel.abort(new RetainedRecoveryStop());
+      return;
+    }
+    // issue #4644: from restore-route selection until the seed hands off, P's process, clone and HOME belong to the other
+    // incarnation (#3644 amendment 15, ADR-1197): no `failed`, no terminal reap (on Codex its withBoundary would run before
+    // quiesceRun's predecessor guard). Stop nonterminally with custody kept. The sticky flag covers a cancel that was already spent,
+    // where this abort cannot land; steering's lifecycle is deliberately left alone so an active credential switch keeps precedence.
+    if (flight.restorePredecessor !== undefined) {
+      flight.restoreTransportStopped = true;
+      this.retainWorkerMemoryCustody(flight);
+      if (!flight.cancel.signal.aborted) flight.cancel.abort(new RestoreTransportStop());
+      return;
+    }
+    // issue #4645: the server already accepted a completion/preflight/phase-switch hold or a wall park (paused) on this flight, so a
+    // permanent message failure after that confirmation (in practice the final drain) must not turn that accepted disposition into a
+    // `failed` report, an abort or a terminal reap. workerMemory.hold keeps precedence (above). Not covered here (tracked in #4646):
+    // trips during an unresolved or refused hold request, the phase-switch pre-request flush, the wall pre-park flush and the
+    // reportWallPark window, and a callback already entered before the flag was set.
+    if (flight.holdOrWallParkConfirmed) {
+      flight.runLog.warn(CONFIRMED_DISPOSITION_TRIP_LOG, { run_id: flight.runId, reason });
+      return;
+    }
+    // issue #4628: the pre-seed window, nonterminal. The sticky flag covers a cancel already spent.
+    if (flight.freshResume?.stage === "pre_receipt") {
+      flight.freshResumeTransportStopped = true;
+      this.retainWorkerMemoryCustody(flight);
+      if (!flight.cancel.signal.aborted) flight.cancel.abort(new FreshReconcileStop());
       return;
     }
     if (flight.pauseParkAccepted || flight.completionHoldOutcome === "unresolved") return;
@@ -8332,7 +9254,7 @@ export class RunRunner {
         TERMINAL_JOURNAL_PHASE,
         {
           status: "failed",
-          failure_reason: reason.slice(0, MAX_FAILURE_REASON_LEN),
+          failure_reason: reason,
         },
         (b, sig) => flight.reportState(b, sig),
         async () => {
@@ -8564,7 +9486,8 @@ export class RunRunner {
         ? false
         : flight.permanentFailureReap !== undefined
           ? this.permanentFailureReapValid(flight)
-          : await this.reapRecoveryProviderForSettle(claim, flight, runLog, "terminal");
+          : await this.reapRecoveryProviderForSettle(claim, flight, runLog, "terminal", undefined,
+            this.terminalPreservationEnabled() ? { fail_origin: failOrigin, failure_reason: reason } : undefined);
     if (flight.sourceNormalFailure && reaped && !opts.keepCustody)
       flight.sourceNormalFailure.providerReaped = true;
     if (reaped && (!opts.keepCustody || flight.completedRetainedSuccessor)) {
@@ -8583,10 +9506,11 @@ export class RunRunner {
       err instanceof ResidueQuarantinedError
         ? archiveFailureReasonSuffix(await this.archiveQuarantinedSource(claim, flight))
         : "";
+    const safeReason = flight.redactText(reason);
     const reportedReason =
       archiveSuffix === ""
-        ? reason.slice(0, MAX_FAILURE_REASON_LEN)
-        : reason.slice(0, MAX_FAILURE_REASON_LEN - archiveSuffix.length) + archiveSuffix;
+        ? safeReason.slice(0, MAX_FAILURE_REASON_LEN)
+        : safeReason.slice(0, MAX_FAILURE_REASON_LEN - archiveSuffix.length) + archiveSuffix;
     // Cap what lands in the run row (matches the GitLab error-body cap). Journal it WRITE-AHEAD then
     // resolve it (D3): on reserve_exhausted it degrades to today's direct send, whose throw the
     // .catch below still logs; on the journaled path journalAndSendTerminal never throws (a send that
@@ -9838,6 +10762,10 @@ export class RunRunner {
       withholdPaths: true,
       overflow: sr.overflow,
     };
+    // Issue #4257: a recorded flagged commit came from a trusted scan of the original flight. A
+    // publication-only flight runs no executor, but a graceful-shutdown checkpoint still reaches
+    // publishCheckpointOutcome, so its hold outcome needs this evidence to be reported.
+    if (sr.flagged_commits.length > 0) this.noteTrustedFinding(flight, flight.barePath, record.branch, "record");
 
     // The model-free publish inputs: the branch, and the lead's recorded claims (redacted, re-validated) for
     // the description ladder's lead_only rung. The scope flags and every closing directive come from the live
@@ -9852,6 +10780,9 @@ export class RunRunner {
     // and the live claim.config.non_closing decide there.
     if (claim.config?.completion_contract_version == null && resolveRunKind(claim.kind) === "issue" &&
         typeof claim.issue_iid === "number" && claim.config?.non_closing == null &&
+        // PRD 4173: a linked run never closes by design (nonClosingDelivery holds it non-closing),
+        // so its empty recorded closing set is not an "original delivery did not close" signal.
+        !linkedIssueKey(claim).linked &&
         (claim.config?.completion_scope?.deferred?.length ?? 0) === 0 &&
         !record.mr.closing.includes(`#${claim.issue_iid}`)) {
       flight.result.nonClosing = { reason: "The original delivery did not close its issue; the resumed publication keeps it open." };
@@ -10161,6 +11092,42 @@ export class RunRunner {
     throw err;
   }
 
+  private async finishEvalTrial(flight: RunFlight, base: string, deadline: number, credentials: readonly string[]): Promise<void> {
+    const { executor, result, worktreePath } = flight;
+    if (result?.walled) throw new EvalTrialError("wall_exceeded");
+    if (!result || !worktreePath || result.pausedAt || result.iterationParked || result.completionHeld ||
+        result.phaseSwitchHeld || result.switchReleased) throw new EvalTrialError("eval_trial_failed");
+    const signal = AbortSignal.any([flight.cancel.signal, flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+    try {
+      const remaining = () => Math.max(0, deadline - Date.now());
+      if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
+        const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
+        const artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
+          await this.quiesceOrBlockSink(flight, executor, "eval_artifact", { deadlineAt: deadline, stop: { signal: boundSignal } });
+          const artifact = await this.git.captureEvalArtifact(worktreePath, base, credentials);
+          await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
+            processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
+          });
+          return artifact;
+        });
+        if (!await flight.batcher.flushOwnedMessages(AbortSignal.any([boundSignal, AbortSignal.timeout(remaining())]))) {
+          throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
+        }
+        if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+        await flight.evalLeadConfig?.awaitPending(AbortSignal.any([
+          boundSignal, AbortSignal.timeout(Math.min(remaining(), 5_000)),
+        ]));
+        if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+        await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, artifact, boundSignal);
+      });
+    } catch (error) {
+      if (error instanceof EvalTrialError) throw error;
+      flight.runLog.warn("eval artifact capture or upload failed", { error: flight.redactText(errMessage(error)) });
+      throw new EvalTrialError("artifact_capture");
+    }
+  }
+
   private async phasePublish(
     claim: ClaimResponse,
     flight: RunFlight,
@@ -10170,6 +11137,7 @@ export class RunRunner {
     heldCapture?: HeldAuthenticatedCapture,
     captureContinuation?: FinalizeCaptureContinuation,
   ): Promise<void> {
+    if (RUN_KIND_PROFILES[flight.runKind].delivery === "eval_artifact") throw new EvalTrialError("eval_trial_failed");
     const { runLog, batcher, redactText, executor, runHome } = flight;
     // A naturally completed executor may finalize during graceful shutdown. Its
     // publication still obeys terminal revocation and the existing shutdown deadline.
@@ -10289,6 +11257,8 @@ export class RunRunner {
     // completion ACK, and the settle itself runs only AFTER the terminal outcome resolved (the
     // outbox journal retired / terminalResolved latched), off the terminal send path.
     const journalTerminalReport = async (body: Parameters<RunFlight["reportState"]>[0]) => {
+      if (this.terminalPreservationEnabled())
+        await this.preserveTerminalInLane(claim, flight, body, { quiesce: true, site: "terminal_preservation", signal: publicationSignal, deadlineAt: heldCapture?.deadlineAt });
       // A report-only capped slice carries permit identity, but has no pushed settlement head.
       if (!(body as StateRequest).report_only) await this.persistSettlementPushedHead(claim, flight, body);
       await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, reportState);
@@ -10301,10 +11271,15 @@ export class RunRunner {
     ): Promise<void> => {
       // Persist the source fence with the proof, including on boot-time replay.
       if (body.source_publication !== undefined) body = { ...body, claim_generation: flight.claimGeneration };
+      // #4007 slice B: preserve in place, inside this permit, before the head is frozen; the head is attached below only
+      // when that operation proved it.
+      if (this.terminalPreservationEnabled() && body.status === "completed")
+        await this.preserveTerminalInLane(claim, flight, body, { quiesce: true, site: "terminal_preservation", signal: publicationSignal, deadlineAt: heldCapture?.deadlineAt });
       // Freeze delivered identity before journal installation and before fallback can change HEAD.
       const finalHead = body.head ?? flight.successfulPushedSha;
       if (flight.inventoryGuarded && ["issue", "mr_rework", "self_improve"].includes(flight.runKind) &&
-          body.status === "completed" && typeof finalHead === "string" && /^[0-9a-f]{40}$/.test(finalHead))
+          body.status === "completed" && typeof finalHead === "string" && /^[0-9a-f]{40}$/.test(finalHead) &&
+          (!this.terminalPreservationEnabled() || terminalHeadAdmitted(flight, finalHead)))
         body = { ...body, completion_final_head: finalHead };
       if (deferCommittedTerminal) {
         deferCommittedTerminal(async () => {
@@ -10574,6 +11549,23 @@ export class RunRunner {
         });
         return;
       }
+      // PRD #3252 D8 (m4): implement-phase verification failed. A contradictory init may follow an
+      // admitted request. Hold the run for its owner (quiesce, preserve, status, hold post)
+      // and skip finalization: no push, no PR, no terminal report.
+      if (result.phaseSwitchHeld) {
+        const held = result.phaseSwitchHeld;
+        if (await this.enterPhaseSwitchHold(flight, claim, held.phase, held.cause, held.requested, held.observed, runLog)) {
+          // An owner Cancel arrived while the hold was unconfirmed: the generic arm reports it cancelled.
+          throw new Error("run cancelled");
+        }
+        await closeBatcher().catch(() => undefined);
+        runLog.info("phase switch hold handled; skipping finalization", {
+          run_id: runId,
+          cause: held.cause,
+          hold_parked: flight.parked,
+        });
+        return;
+      }
       // PRD #1497 M2: the run PARKED at its WALL-CLOCK limit (ctx.parkForWall → "parked", or
       // "undeliverable" so the flight ends non-terminal keeping the work, D17). Like the pause park and
       // the completion hold above, the run is non-terminal and the wall seam already handled it (a
@@ -10768,7 +11760,10 @@ export class RunRunner {
               await this.client.recordCompletionAttempt(runId, {
                 milestonesCompleted: [], head: fallbackHead, worktreeFingerprint: null,
                 claimGeneration: flight.claimGeneration,
-                nonClosing: result.nonClosing ?? claim.config?.non_closing,
+                nonClosing: (() => {
+                  const declared = result.nonClosing ?? claim.config?.non_closing;
+                  return declared ? { ...declared, reason: redactNonClosingReason(flight.redactText, declared.reason) } : declared;
+                })(),
               }, fallbackSignal);
               recorded = true;
             } catch (error) {
@@ -10808,7 +11803,7 @@ export class RunRunner {
         await journalTerminalReport({
           status: "completed",
           report_only: true,
-          report_md: result.summary,
+          report_md: result.summary === undefined ? undefined : redactText(result.summary),
         });
         runLog.info("run completed report-only (no MR)", { run_id: runId });
         return;
@@ -10879,7 +11874,7 @@ export class RunRunner {
     // execute()'s generic catch preserves the push_secret_blocked origin instead of defaulting to
     // agent_failure. NEVER attach preserved_patch (the diff carries the detected secret).
     const reportPushSecretBlocked = async (reason: string): Promise<void> => {
-      const capped = reason.slice(0, MAX_FAILURE_REASON_LEN);
+      const capped = flight.redactText(reason).slice(0, MAX_FAILURE_REASON_LEN);
       try {
         await journalTerminalReport({
           status: "failed",
@@ -10900,10 +11895,25 @@ export class RunRunner {
       findings: SecretFinding[] | undefined,
       withholdFromState: boolean,
       knownFinding = true,
+      providerKey = false,
+      runEnvFindings?: SecretFinding[],
     ): Promise<void> => {
       let reason: string;
       let statusText: string;
-      if (findings) {
+      if (runEnvFindings) {
+        // PRD 4416 M2: the exact-value scan names the variable(s) and nothing else: no value, form or path.
+        const names = hitVariableNames(runEnvFindings).slice(0, 10).join(", ");
+        reason = `This run's branch was not pushed: the pre-push scan found the value of the secret variable${names.includes(",") ? "s" : ""} ${names} in the objects to push. ` +
+          "The diff is withheld because it carries the value; if a durable-recovery archive of this run is available, export it with `uzi run export`.";
+        statusText = `the pre-push scan found the value of the secret variable ${names} in the objects to push; failing without pushing and withholding the diff`;
+        runLog.info("run failed: the run variable scan blocked the push; withholding diff", { run_id: runId, variables: names });
+      } else if (providerKey) {
+        // The exact-key push scan: fixed text only, so no key form, path or match can reach the api.
+        reason = "This run's branch was not pushed: the pre-push scan found this run's provider key in the objects to push, or could not verify they are free of it. " +
+          "The diff is withheld because it may carry the key; if a durable-recovery archive of this run is available, export it with `uzi run export`.";
+        statusText = "the pre-push scan found the run's provider key in the objects to push (or could not rule it out); failing without pushing and withholding the diff";
+        runLog.info("run failed: the provider key scan blocked the push; withholding diff", { run_id: runId });
+      } else if (findings) {
         const withholdPaths = withholdFromState || (await this.withholdPathsFor(findings));
         reason = composeLocalScanBlockedReason(findings, { redact: redactText, withholdPaths });
         statusText = `the pre-push secret scan flagged ${renderSecretFindings(findings, { redact: redactText, withholdPaths })}; failing early without pushing — the diff is withheld because it may carry the secret`;
@@ -11067,9 +12077,9 @@ export class RunRunner {
               report_only: true,
               scope_capped: true,
               ...(interlocked ? { branch: runnerClone.branch, head: cappedHead } : {}),
-              report_md:
+              report_md: redactText(
                 result.summary ??
-                "Stopped by operator scope directive before any committed work; nothing to land.",
+                "Stopped by operator scope directive before any committed work; nothing to land."),
             });
             runLog.info("run completed scope-capped with no committed work (no MR)", {
               run_id: runId,
@@ -11160,14 +12170,14 @@ export class RunRunner {
         await journalTerminalReport({
           status: "completed",
           report_only: true,
-          report_md: result.summary,
+          report_md: result.summary === undefined ? undefined : redactText(result.summary),
           // PRD #929 M2: a scheduled prompt run's deliverable can be a structured proposal
           // (title + body) the agent conveyed on signal_done, which the server files as a
           // forge issue. Thread it through ONLY when the agent actually produced one — the
           // key is OMITTED otherwise (spread nothing) so a normal/mr-mode prompt run's
           // completion payload is byte-identical to before.
           ...(result.proposal !== undefined
-            ? { proposal: result.proposal }
+            ? { proposal: redactStrings(result.proposal, redactText) }
             : {}),
         });
         runLog.info("prompt run completed report-only (no MR): zero-diff", {
@@ -11225,6 +12235,7 @@ export class RunRunner {
         runHome ?? os.tmpdir(),
         result.toolEnv,
         runHome ? flight.managedGoWorkDir : undefined,
+        flight.runTmpdir,
       );
       // Issue #1830: the governor's in-place drop keeps `.npm/_cacache` while this install runs.
       flight.jsDepsInstalling = true;
@@ -11292,7 +12303,10 @@ export class RunRunner {
     const refreshPublication = resolveRunKind(claim.kind) === "mr_rework" ||
       (resolveRunKind(claim.kind) === "ci_fix" && !!claim.pipeline && result.branch === claim.pipeline.ref);
     const publicationContextLatch = new PublicationContextLatch();
-    let closingGateIid = issuePublication && effectiveDeclared ? claim.issue_iid! : undefined;
+    // PRD 4173: a run linked to an external issue tracker never closes `#<iid>` (an unrelated forge issue
+    // there), so its commit messages are gated like a declared non-closing run's.
+    const linkedRun = issuePublication && linkedIssueKey(claim).linked;
+    let closingGateIid = issuePublication && (effectiveDeclared || linkedRun) ? claim.issue_iid! : undefined;
     const refreshPublicationContext = async (head: string | null): Promise<void> => {
       if (!refreshPublication) return;
       try {
@@ -11346,7 +12360,7 @@ export class RunRunner {
       if (!holdEligible) {
         try {
           await closeBatcher();
-          await journalTerminalReport({ status: "failed", failure_reason: failureReason.slice(0, MAX_FAILURE_REASON_LEN) });
+          await journalTerminalReport({ status: "failed", failure_reason: failureReason });
         } finally {
           // Guarded inventory settlement owns its existing verified-cleanup policy. Legacy
           // refresh refusals retain the local source unless the original pinned H was archived.
@@ -11367,7 +12381,7 @@ export class RunRunner {
             await this.client.recordCompletionAttempt(runId, {
               milestonesCompleted: [], head, worktreeFingerprint: null,
               claimGeneration: flight.claimGeneration,
-              ...(effectiveDeclared && this.client.hasFeature("completion_non_closing_v1") ? { nonClosing: effectiveDeclared } : {}),
+              ...(effectiveDeclared && this.client.hasFeature("completion_non_closing_v1") ? { nonClosing: { ...effectiveDeclared, reason: redactNonClosingReason(flight.redactText, effectiveDeclared.reason) } } : {}),
             }, signal);
             break;
           } catch (error) {
@@ -11396,7 +12410,7 @@ export class RunRunner {
           return;
         }
         await closeBatcher();
-        await journalTerminalReport({ status: "failed", failure_reason: failureReason.slice(0, MAX_FAILURE_REASON_LEN) });
+        await journalTerminalReport({ status: "failed", failure_reason: failureReason });
       };
       await finalizeHold(holdReason, { publishCheckpoint: false, allowDegradedCapture: true, signal }, finish);
     };
@@ -11407,7 +12421,30 @@ export class RunRunner {
     // is not enough on its own: it can be trustworthy AND carry findings.
     const scanGatedPatch = async (rawPatch: string | null, site: string): Promise<string | undefined> => {
       if (rawPatch === null) return undefined;
-      const patch = redactText(rawPatch);
+      // PRD 4416 M2: the RAW, uncapped patch is judged before redaction. It is withheld whole (not shipped
+      // scrubbed) when the claim's forms were over budget, when a whole-value form occurs in the patch or in any
+      // hunk's rebuilt pre- or post-image, when a registered line form of a multi-line secret occurs, when the
+      // run holds any multi-line secret at all (live or a retained version, any length: fragments split across
+      // files or hunks cannot be matched), or when the patch cannot be rebuilt into hunk images.
+      if (flight.scanOverBudget) {
+        runLog.warn("preserved patch withheld: the run's secret forms were over budget", { run_id: runId, site });
+        return undefined;
+      }
+      const verdict = patchScanVerdict(rawPatch, needlesOf(flight), flight.scanLineForms ?? [],
+        multiLineSecretVariables(claim.secrets.run_env, claim.secrets.run_env_redact));
+      if (verdict.withhold) {
+        runLog.warn("preserved patch withheld: run secret scan", {
+          run_id: runId, site, reason: verdict.reason, variables: verdict.variables.slice(0, 10),
+        });
+        return undefined;
+      }
+      const redactedPatch = redactText(rawPatch);
+      if (redactedPatch === REDACTION_WITHHELD) {
+        // The redactor passed its work budget and withheld the whole text: there is no patch to ship.
+        runLog.warn("preserved patch withheld: redaction work budget exceeded", { run_id: runId, site });
+        return undefined;
+      }
+      const patch = capReviewDiff(redactedPatch);
       const scan = await this.git.scanPatchForSecrets(patch);
       if (scan.trusted && scan.findings.length === 0) return patch;
       runLog.warn("preserved patch withheld: its secret scan was not trusted and clean", {
@@ -11437,7 +12474,7 @@ export class RunRunner {
       if (ciConfigGuardReported) return;
       ciConfigGuardReported = true;
       const patch = await scanGatedPatch(await this.git.workflowScopeDiff(guardBarePath, ref), "ci_config_guard");
-      const reason = composeCIConfigGuardReason(paths, patch !== undefined);
+      const reason = composeCIConfigGuardReason(paths === null ? null : paths.map((p) => redactText(p)), patch !== undefined);
       batcher.emit({ kind: "status", agent: "worker", payload: { text: reason } });
       runLog.warn("ci-config guard refused publication", { run_id: runId, computed: paths !== null });
       await closeBatcher();
@@ -11501,7 +12538,8 @@ export class RunRunner {
           checkpoint_key: flight.runKind === "task" ? (flight.checkpointCoordinates?.checkpoint_key ?? null) : null,
         },
         mr: {
-          // Redacted exactly like the MR path (buildDeliveryContext / redactText) before it enters the durable intent.
+          // Redacted with the flight's redactText before it enters the durable intent; the MR path redacts the
+          // lead's claim the same way (redactStrings at the description publisher's `lead`).
           title: sliceWellFormed(redactText(mrTitle(claim, result.scopeCapped, completionScope)), 1024),
           // The structured claim as redacted, well-formed JSON (never a cut one): the publisher's lead_only and
           // deterministic_only modes (leadFields in pr-description-publisher.ts) are built from exactly this
@@ -11513,7 +12551,7 @@ export class RunRunner {
           // (phasePublicationOnly) uses this value only to TIGHTEN: when the live rules would close the issue of a
           // non-interlocked run but this set omits it, the resume delivers non-closing. It never adds a closing
           // directive: phasePublish recomputes those from the live claim and the delivery rules.
-          closing: issuePublication && typeof claim.issue_iid === "number" && !effectiveDeclared && !result.scopeCapped &&
+          closing: issuePublication && typeof claim.issue_iid === "number" && !effectiveDeclared && !linkedRun && !result.scopeCapped &&
             (completionScope?.deferred?.length ?? 0) === 0 && !interlocked ? [`#${claim.issue_iid}`] : [],
           contract_revision: claim.config?.completion_contract_version ?? 0,
         },
@@ -11579,7 +12617,7 @@ export class RunRunner {
       } });
       await closeBatcher();
       await journalTerminalReport({ status: "failed", fail_origin: "workflow_scope_missing",
-        failure_reason: composeWorkflowScopeReason(paths, patch !== undefined).slice(0, MAX_FAILURE_REASON_LEN),
+        failure_reason: composeWorkflowScopeReason(paths.map((p) => redactText(p)), patch !== undefined).slice(0, MAX_FAILURE_REASON_LEN),
         preserved_patch: patch });
     };
     const freshWorkflowFiles = async (
@@ -11648,7 +12686,7 @@ export class RunRunner {
       }
       publicationPending = publicationAck.completionPending;
       pendingNonClosing = (publicationPending?.criteria.length ?? 0) > 0;
-      if (effectiveDeclared || result.scopeCapped || publicationProjection.deferredIds.length > 0 || pendingNonClosing)
+      if (effectiveDeclared || linkedRun || result.scopeCapped || publicationProjection.deferredIds.length > 0 || pendingNonClosing)
         closingGateIid = claim.issue_iid!;
     }
 
@@ -11858,9 +12896,14 @@ export class RunRunner {
       } catch (error) {
         // A deadline/cancel abort stays permanent: an aborted fetch classifies transient but is not an outage.
         if (boundarySignal?.aborted) throw error;
+        if (error instanceof RunEnvBlockedError) {
+          await this.persistRunEnvHit(flight, finalizeBarePath, result.branch, error);
+          await reportRemediationBlocked(undefined, false, true, false, error.findings);
+          throw new PushSecretBlockedSignal();
+        }
         if (error instanceof SecretRemediationPendingError) {
           await reportRemediationBlocked(undefined, false, flight.secretRemediation?.everKnown === true ||
-            Boolean(flight.remediationRestrictions?.flaggedOIDs?.length));
+            Boolean(flight.remediationRestrictions?.flaggedOIDs?.length), error instanceof ProviderKeyBlockedError);
           throw new PushSecretBlockedSignal();
         }
         if (error instanceof ScratchPublicationError && error.kind === "floor_unreachable") {
@@ -11905,6 +12948,7 @@ export class RunRunner {
       }
       if (trusted && findings.length > 0) {
         this.recordFlaggedCommits((flight.secretRemediation ??= { attempts: 0 }), findings, runLog);
+        this.noteTrustedFinding(flight, scanBare, result.branch, "scan");
         // issue #1932: local-scan wording on every forge (no GH013 / GitHub Push Protection claim).
         const withholdPaths = await this.withholdPathsFor(findings);
         const reason = composeLocalScanBlockedReason(findings, { redact: redactText, withholdPaths });
@@ -12220,7 +13264,7 @@ export class RunRunner {
               // diff a human needs to land.
               await journalTerminalReport({
                 status: "failed",
-                failure_reason: composeBaseAlignConflictReason(alignDefaultBranch, patch !== undefined, stage),
+                failure_reason: composeBaseAlignConflictReason(redactText(alignDefaultBranch), patch !== undefined, stage),
                 fail_origin: "finalize_base_align_conflict",
                 preserved_patch: patch,
               });
@@ -12693,7 +13737,7 @@ export class RunRunner {
       await finishCommittedPublish({
         status: "completed",
         branch: result.branch,
-        prd_done_path: result.prdDonePath,
+        prd_done_path: result.prdDonePath === undefined ? undefined : flight.redactText(result.prdDonePath),
         milestones_completed: result.milestonesCompleted,
       }, "task run completed (no MR)", { branch: result.branch });
       return;
@@ -12863,7 +13907,11 @@ export class RunRunner {
     // blocker arm (a delivery that must not close its issue) needs BOTH: a matching non-closing arm in
     // issueArm (setting this flag alone still renders `Closes #N`, and the publisher's scan skips uzi's
     // own completion block), and this flag set here rather than its own check at one of those sites.
-    const nonClosingDelivery = isOwnerPartial || !!result.scopeCapped || !!effectiveNonClosing || pendingNonClosing;
+    // PRD 4173: a run linked to an external issue tracker (claim.issue_key) is non-closing by the repo link:
+    // `#<iid>` is an unrelated forge issue there, so no body may carry a closing directive for it
+    // and issueArm's linkedIssue arm never writes Closes.
+    const linkedDelivery = runKind === "issue" && linkedIssueKey(claim).linked;
+    const nonClosingDelivery = isOwnerPartial || !!result.scopeCapped || !!effectiveNonClosing || pendingNonClosing || linkedDelivery;
     const createCloses = renderCloses && !nonClosingDelivery;
     // H1: a forge response over its byte cap (ForgeResponseTooLarge) is a deterministic answer, not
     // a blip: classifyForgeError classifies it permanent, so it is never retried. Both the publisher
@@ -12879,6 +13927,14 @@ export class RunRunner {
       });
     // The description describes the exact successfully pushed candidate.
     const landedHead = flight.successfulPushedSha ?? "";
+    // Issue #4201: the editor pass reads the credential ONCE, here at the publication's start: it uses that
+    // token and its usage frame carries that epoch ordinal, whatever an in-place switch does meanwhile.
+    const descCredential = flight.credential?.current();
+    const codexOrdinal = flight.codexAuthority?.ordinal;
+    const currentClaim = this.claimWithCodexAuthority(claim, flight);
+    const descClaim = descCredential
+      ? { ...claim, secrets: { ...claim.secrets, anthropic_oauth_token: descCredential.token } }
+      : currentClaim;
     const publisher = new PrDescriptionPublisher({
       forge,
       api: this.client,
@@ -12891,7 +13947,8 @@ export class RunRunner {
       // (publishing is awaited before it closes); a fenced (lost) claim emits nothing.
       emitUsage: (u) => {
         if (flight.steering.claimFence() !== undefined) return;
-        batcher.emit({ kind: "summary_usage", agent: "worker", payload: { pass: "pr_description", model_usage: u } });
+        batcher.emit({ kind: "summary_usage", agent: "worker", payload: { pass: "pr_description", model_usage: u },
+          ...((descCredential?.ordinal ?? codexOrdinal ?? 0) > 0 ? { credentialEpochOrdinal: descCredential?.ordinal ?? codexOrdinal } : {}) });
       },
       forgeRetry,
       headLagRetryMs: this.prDescriptionHeadLagMs,
@@ -12904,7 +13961,7 @@ export class RunRunner {
       {
         runId,
         claimGeneration: flight.claimGeneration,
-        claim,
+        claim: descClaim,
         repoUrl: claim.repo.url,
         pat: claim.secrets.forge_pat,
         repoPath,
@@ -12916,7 +13973,8 @@ export class RunRunner {
         // only destroy human text.
         blindFallback: !interlocked,
         prior: claim.pr_description,
-        lead: result.prSummary,
+        // Every string of the lead's claim is redacted here: the publisher stages these fields into the PR body.
+        lead: result.prSummary ? redactStrings(result.prSummary, redactText) : result.prSummary,
         facts: async (s) => {
           const size = await computeSize(this.git, barePath, s.targetBranch, s.headSha || null, runLog);
           let baseSha: string | null = null;
@@ -12978,9 +14036,10 @@ export class RunRunner {
     // deliveries keep the plain title. Interlocked owner-partial and scope-capped publication also
     // refuses closing commit history using the publication-start projection and exact candidate.
     const nonClosingTitleDelivery = nonClosingDelivery && scanIid !== undefined;
+    const issueTitleLabel = linkedDelivery ? linkedIssueLabel(linkedIssueKey(claim)) : undefined;
     const titleFor = (): string => {
-      const title = mrTitle(claim, result.scopeCapped, completionScope);
-      return nonClosingTitleDelivery ? nonClosingTitle(title, scanIid!, repoPath) : title;
+      const title = redactText(mrTitle(claim, result.scopeCapped, completionScope));
+      return nonClosingTitleDelivery ? nonClosingTitle(title, scanIid!, repoPath, issueTitleLabel) : title;
     };
     let mr: Awaited<ReturnType<typeof forge.createMergeRequest>>;
     try {
@@ -13057,14 +14116,14 @@ export class RunRunner {
           const actual = await readTitle();
           if (actual === undefined) return false;
           if (!closingDirectiveFor(actual, scanIid!, repoPath)) return true;
-          let written = nonClosingTitle(actual, scanIid!, repoPath);
+          let written = nonClosingTitle(actual, scanIid!, repoPath, issueTitleLabel);
           try {
             await writeTitle(written);
           } catch (e) {
             // A forge may refuse the broken title (e.g. a length cap after the inserted characters);
             // one retry with the fixed non-closing fallback, anything else fails closed.
             if (!(e instanceof ForgeError && (e.status === 422 || e.status === 400))) throw e;
-            written = `Work on issue #${scanIid}`;
+            written = `Work on issue ${issueTitleLabel ?? `#${scanIid}`}`;
             await writeTitle(written);
           }
           const reread = await readTitle();
@@ -13292,7 +14351,7 @@ export class RunRunner {
       branch: result.branch,
       mr_iid: mr.iid,
       mr_web_url: mr.webUrl || undefined,
-      prd_done_path: result.prdDonePath,
+      prd_done_path: result.prdDonePath === undefined ? undefined : flight.redactText(result.prdDonePath),
       milestones_completed: result.milestonesCompleted,
       // PRD #634 M3: stamp the scope-capped disposition so the server records
       // stop_kind='scope_capped'. OMITTED (not false) on a normal completion, so the wire
@@ -13343,6 +14402,7 @@ export class RunRunner {
     runHome: string | undefined,
     gitBasic: string,
     runScopedSecrets: string[],
+    runEnvForms: RunEnvClaimForms,
   ): RunFlight {
     const runLog = this.log.child({
       run_id: runId,
@@ -13355,6 +14415,8 @@ export class RunRunner {
     const secrets = [
       claim.secrets.forge_pat,
       claim.secrets.anthropic_oauth_token,
+      ...(claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : []),
+      ...runEnvForms.redaction,
       this.joinToken,
       gitBasic,
     ];
@@ -13365,8 +14427,11 @@ export class RunRunner {
     if (claim.secrets.codex) {
       secrets.push(claim.secrets.codex.access_token, claim.secrets.codex.capability);
     }
-    const redact = makeRedactor(secrets);
-    const redactText = makeTextRedactor(secrets);
+    // Issue #4201: ONE live set. An in-place switch adds its new token to it, and every sink below reads
+    // the set at use time instead of a list frozen here.
+    const secretSet = new SecretSet(secrets);
+    const redact = secretSet.payload;
+    const redactText = secretSet.text;
     // PRD #1247 M5b: the claim-lane generation this claim holds. Server-side NOT NULL DEFAULT 0;
     // `?? 0` covers a pre-#1296 payload that omits the field. Held on the flight and stamped on
     // every mutating report + message batch so the server's per-query fence can engage.
@@ -13389,6 +14454,9 @@ export class RunRunner {
         // fall back to the batcher's own defaults when unset.
         ...(this.outbox ? { outbox: this.outbox } : {}),
         generation: claim.claim_generation ?? 0,
+        // Issue #4201: a frame's credential epoch ordinal reaches the wire only on an api that
+        // negotiated the apply feature (an older api strict-decodes unknown fields).
+        credentialEpochsNegotiated: () => this.client.hasFeature("credential_switch_apply_v1") || this.client.supportsInPlaceCodexCredentialSwitch(),
         ...(this.transientTripMs !== undefined ? { transientTripMs: this.transientTripMs } : {}),
         ...(this.outboxSpillBufferBytes !== undefined
           ? { spillBufferBytes: this.outboxSpillBufferBytes }
@@ -13420,8 +14488,20 @@ export class RunRunner {
         // signal ONLY when it targets THIS claim (a signal for a superseded claim is ignored).
         onCancel: () => { this.observeCancellation(flight); },
         claimGeneration,
+        now: this.steeringNow,
       },
     );
+    // Issue #4201: an applied in-place switch makes steering replace its (spent) cancel controller;
+    // every runner reader follows through this facade, which tracks the fresh signal.
+    // Issue #4201: a newer claim generation retires the ledger entries of older ones (never the current
+    // generation's: an unresolved send there is the only memory that it may have committed).
+    if (this.credentialSwitchLedger && claimGeneration > 0 && !claim.secrets.codex) {
+      void this.credentialSwitchLedger.pruneGenerationsBelow(runId, claimGeneration).catch((err: unknown) => {
+        runLog.warn("credential switch ledger prune failed", { run_id: runId, error: errMessage(err) });
+      });
+    }
+    const flightCancel = new FlightCancel(cancel);
+    steering.onCancelSignalReplaced((fresh) => flightCancel.replace(fresh));
     // issue #552 M3: a graceful `uzi run stop` (PRD #517 M4) consumed into the worker's
     // stopRequested flag is lost if the worker dies before winding the park down. The
     // server re-delivers the durable runs.stop_kind='stopped' fact as claim.stop_pending
@@ -13516,10 +14596,13 @@ export class RunRunner {
       runHome,
       runScopedSecrets,
       runLog,
+      secrets: secretSet,
+      credential: claim.secrets.anthropic_oauth_token
+        ? new CredentialHolder({ token: claim.secrets.anthropic_oauth_token, ordinal: 0 }) : undefined,
       redact,
       redactText,
       batcher,
-      cancel,
+      cancel: flightCancel,
       steering,
       claimGeneration,
       sourcePublicationNegotiated: this.client.hasFeature("refresh_publication_context_v1"),
@@ -13527,6 +14610,8 @@ export class RunRunner {
       owedDefaultBranch: claim.repo.default_branch?.trim() || undefined,
       checkpointDefaultBranch: claim.repo.default_branch ?? undefined,
       owedContext: undefined,
+      refusalAdmission: undefined,
+      terminalTransfer: undefined,
       owedFeedClosed: false,
       owedLimitStop: undefined,
       owedAnnounced: this.owedAnnouncedFor(runId),
@@ -13597,12 +14682,19 @@ export class RunRunner {
       observedSessionId: undefined,
       latestContractRevision: undefined,
       reportState: async (body, signal, checked = false) => {
+        if (claim.eval_trial && body.status !== undefined &&
+            body.status !== "running" && body.status !== "failed") {
+          if (body.status === "awaiting_input") throw new EvalTrialError("needs_human: question");
+          if (body.status === "awaiting_approval") throw new EvalTrialError("needs_human: approval_blocked");
+          throw new EvalTrialError("eval_trial_failed");
+        }
         if (flight.policyHold) return { applied: false };
         if (flight.iterationParkState !== "none" && body.status !== undefined &&
             !(body === flight.iterationCancellationReport && steering.isCancelled() &&
               body.status === "failed" && body.failure_reason === "run cancelled"))
           throw new RetainedRecoveryStop();
         if (steering.claimFence() !== undefined) throw new StaleClaimError();
+        body = redactFailureReason(redactText, body);
         const memory = flight.workerMemory;
         const memorySequence = memory && body.status !== undefined ? ++memory.stateSequence : undefined;
         const reportOrdinal = body.status !== undefined ? (flight.stateReportOrdinal = (flight.stateReportOrdinal ?? 0) + 1) : undefined;
@@ -13615,7 +14707,12 @@ export class RunRunner {
         // the context it captured), no hold, and on a running ACK no change to `running`. Any other
         // ACK takes the ordinary path below.
         const continuing = body.status === "pause_failed";
-        if (memory && body.status !== undefined && body.status !== "running" && !continuing && !settling) {
+        // Issue #4479: the follow-up finalize admission leaves the follow-up hold as it is until the
+        // server admits it: no retire and no new hold before the send. It is released below only on
+        // an admitted ACK, and never moves the snapshot phase before that.
+        const finalizing = body.status === "followup_finalize";
+        const finalizeToken = finalizing ? memory?.phaseToken : undefined;
+        if (memory && body.status !== undefined && body.status !== "running" && !continuing && !settling && !finalizing) {
           memory.running = false;
           memory.resumeReady = false;
           memory.epochReady = false;
@@ -13643,10 +14740,15 @@ export class RunRunner {
             // issue #3181: the hold report is a switch outcome too; a switch tripped by a refused
             // approve would otherwise abort its own hold with the switch signal.
             body.status !== "credential_switch_held" &&
+            // Issue #4201: the in-place uncertain report is the switch's own outcome as well.
+            body.status !== "credential_switch_uncertain" &&
             steering.approveRefusedBySwitchPending()
           )
             throw new CredentialSwitchSignal();
-          await steering.awaitReceiptSettlement(signal);
+          await steering.awaitReceiptSettlement(signal, {
+            switchOutcome: body.status === "credential_switch" || body.status === "credential_switch_failed" ||
+              body.status === "credential_switch_held" || body.status === "credential_switch_uncertain",
+          });
         }
         // A control/receipt fence may have ended the flight while this report waited.
         // It permits no resume or competing terminal outcome through the stopped claim.
@@ -13694,12 +14796,20 @@ export class RunRunner {
           witnessEpoch = flight.registrationEpoch;
           flight.registrationEpoch = undefined;
         }
+        // Issue #4257: EVERY running report carries the diagnostic built from the CURRENT flight
+        // state here, at send time (after the barriers above, inside the serialized chain slot for
+        // chained reports), so a retried or reordered report never replays a stale fact.
+        const publication = !checked && body.status === "running" && body !== flight.iterationCancellationReport
+          ? this.buildCheckpointPublication(flight) : undefined;
         const transport = () => checked === "semantic"
           ? this.client.reportSemanticPlanGateState(runId, stamped, signal)
           : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)
           : body === flight.iterationCancellationReport
             ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true })
-            : this.client.reportState(runId, stamped, signal, witnessEpoch === undefined ? undefined : { registrationEpoch: witnessEpoch });
+            : this.client.reportState(runId, stamped, signal, witnessEpoch === undefined && publication === undefined ? undefined : {
+              ...(witnessEpoch === undefined ? {} : { registrationEpoch: witnessEpoch }),
+              ...(publication === undefined ? {} : { checkpointPublication: publication.input }),
+            });
         // Preservation expiry cannot prevent the honest terminal report. FINAL stays budgeted.
         const sending = body.status === "failed" || body.status === "completed"
           ? MaintenanceBudget.withoutAttempt(transport) : transport();
@@ -13709,6 +14819,8 @@ export class RunRunner {
         try { ack = await sending; }
         finally { senders.delete(sending); }
         if (diskSeq !== undefined) this.diskGovernor?.statusAcked(runId, diskSeq, ack.status);
+        if (publication !== undefined && ack.checkpointPublication !== undefined)
+          this.settleCheckpointPublication(flight, publication.sent, ack.checkpointPublication);
         // PRD #1247 M5b (MINOR-7): the held-state switch signal rides the state ACK too — the
         // advertised SECONDARY transport beside /inputs. Feed it into the SAME generation-checked,
         // idempotent, defer-aware trigger the inputs poll uses (tripCredentialSwitch), so a failing
@@ -13716,7 +14828,7 @@ export class RunRunner {
         // inputs poll, and the two transports compose (a switch trips at most once). Fed BEFORE the
         // stale_claim check below; the two never co-occur (workerStateAck omits the switch signal
         // from the stale_claim disposition), so ordering is immaterial to correctness.
-        if (ack.credentialSwitch) flight.steering.tripCredentialSwitch(ack.credentialSwitch.generation);
+        if (ack.credentialSwitch) flight.steering.tripCredentialSwitch(ack.credentialSwitch.generation, ack.credentialSwitch.op_id);
         // PRD #1497 M2 (D5/D16): recognise a SERVER-side wall park BEFORE the generic stale handling.
         // A fenced report whose ACK reads disposition:"stale_claim" (the fence rejected it) AND
         // status:"paused" + hold_reason:"budget_exhausted" (the sweep parked the row at the wall)
@@ -13742,7 +14854,22 @@ export class RunRunner {
           if (memory) memory.ended = true;
           throw new StaleClaimError();
         }
+        // Issue #4628: before the fresh resume receipt, a park or fail report that came back refused (the pre-seed 409, or any
+        // unapplied answer) means the server holds this run's transfer claimed and will not let the report through: abandon the
+        // transfer and stop nonterminally. It is never read as "the run moved on".
+        if (flight.freshResume?.stage === "pre_receipt" && body.status !== undefined && body.status !== "running" &&
+            (isFreshPreSeedAck(ack) || ack.applied === false)) {
+          throw await this.freshPreReceiptRefused(flight, isFreshPreSeedAck(ack) ? "fresh_resume_pre_seed" : "report_not_applied");
+        }
         if (ack.status === "cancelled") this.observeCancellation(flight);
+        // Issue #4201: the ledger is cleaned up only at a terminal state (and keeps any entry still
+        // sending or ambiguous for this generation); never while a switch could still be applying.
+        if (this.credentialSwitchLedger && (body.status === "completed" || body.status === "failed") &&
+            ack.applied !== false && flight.steering.pendingCredentialSwitchOp() === undefined) {
+          void this.credentialSwitchLedger.cleanup(runId, flight.claimGeneration).catch((err: unknown) => {
+            runLog.warn("credential switch ledger cleanup failed", { run_id: runId, error: errMessage(err) });
+          });
+        }
         // Issue #3240: only an applied running ACK confirms pause_failed's continuing flight. Any other
         // answer (declined, or a non-running status) gets the ordinary non-running handling it skipped
         // above: the flight stops running and its context is retired, so no shell authority survives.
@@ -13774,6 +14901,14 @@ export class RunRunner {
           }
         }
         if (settling && settled && flight.stateReportOrdinal === reportOrdinal) this.snapshotRegistry?.setPhase(runId, "awaiting_approval");
+        // Issue #4479: only an admitted ACK releases the follow-up hold and moves the snapshot phase to
+        // running (a snapshot still saying awaiting_followup would make the server's re-adopt drop an
+        // admitted run). Guarded by the report ordinal like the settlement above.
+        if (finalizing && ack.followupFinalize?.kind === "admitted") {
+          if (memory && finalizeToken && this.memoryRuntime!.commands.releasePhase(finalizeToken) &&
+              memory.phaseToken === finalizeToken && memory.context === finalizeToken.context) memory.phaseToken = undefined;
+          if (flight.stateReportOrdinal === reportOrdinal) this.snapshotRegistry?.setPhase(runId, "running");
+        }
         // Issue #3985: a new presentation at a later gate revision supersedes the pending revise.
         if (body.status === "awaiting_approval" && ack.applied === true && ack.status === "awaiting_approval" &&
             flight.pendingHumanRevision && (ack.gateRevision ?? 0) > flight.pendingHumanRevision.gateRevision)
@@ -13819,6 +14954,10 @@ export class RunRunner {
       ...(claim.config?.ci_config_guard === true
         ? { ciConfigGuardGlobs: [...DEFAULT_CI_CONFIG_PATHS, ...(claim.config?.ci_config_paths ?? [])] }
         : {}),
+      providerKeyForms: claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : [],
+      scanNeedles: runEnvForms.needles,
+      scanOverBudget: runEnvForms.overBudget,
+      scanLineForms: runEnvForms.lineForms,
       // issue #1030: per-run dedupe set for checkpoint-publish outcome feed lines.
       reportedPublishOutcomes: new Set<string>(),
       // issue #1597 M2: the per-flight sink gate (mid-turn tick vs every durable-state path) and the
@@ -13898,7 +15037,7 @@ export class RunRunner {
         const memory = flight.workerMemory;
         if (memory && (memory.hold || memory.feedback.size)) {
           // Cleanup owns a fresh budget even when the feedback/capture deadline expired.
-          const deadline = Date.now() + this.codexBoundaryDeadlineMs;
+          const deadline = Date.now() + this.memoryHoldDeadlineMs;
           memory.closingDeadline = deadline;
           const expiry = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
           const signal = args[0] ? AbortSignal.any([args[0], expiry]) : expiry;
@@ -14181,13 +15320,19 @@ export class RunRunner {
       // rule: survivors or unverified leave journal, ledger and path untouched.
       let proof: { outcome: QuiesceRunOutcome; blocked: boolean };
       try {
-        proof = await this.quiesceRun(flight, flight.executor, {
-          mode: "capture",
-          site: "orphan_reclaim",
-          targetPaths: retained?.paths ?? [journaledPath],
-          clonePath: journaledPath,
-        });
-      } catch {
+        // issue #4632: every target shares the owner's branch. The admission clears (or refuses on) each target key under the
+        // bare lock, then holds it for the whole proof so a retained-inventory section cannot start meanwhile.
+        const targets = (retained?.paths ?? [journaledPath]).map(path => ({ path, branch }));
+        proof = await this.git.withReclaimAdmission(barePath, targets, p => this.liveAttempts.isLivePath(p), () =>
+          this.quiesceRun(flight, flight.executor, {
+            mode: "capture",
+            site: "orphan_reclaim",
+            targetPaths: retained?.paths ?? [journaledPath],
+            clonePath: journaledPath,
+          }));
+      } catch (error) {
+        // A same-key retained-inventory exclusion is nonterminal and handled by the seed loop's readmitted().
+        if (error instanceof InventorySourceExclusionRefusal) throw error;
         return refuse("quiescence", "quiescence_error");
       }
       if (proof.blocked) {
@@ -14207,7 +15352,7 @@ export class RunRunner {
         await this.git.releaseAttemptInPlace(barePath, journaledPath, branch, ownerRunId, "reclaimed");
         disposition = "retained-in-place";
       } else {
-        disposition = await this.git.retireRunnerClone(barePath, journaledPath, branch, ownerRunId, { discard: false, orphanDiagnostics: diagnostics });
+        disposition = await this.git.retireRunnerClone(barePath, journaledPath, branch, ownerRunId, { discard: false, orphanDiagnostics: diagnostics, dispositionClass: "other" });
       }
     } catch (error) {
       return refuseAfterReread(error instanceof AttemptReleaseError ? (error.stage === "ledger" ? "attempt_ledger" : "attempt_journal") : "retirement",
@@ -14443,6 +15588,10 @@ export class RunRunner {
     const runId = claim.run_id;
     const active: ActiveRun = (flight.active = { registrationToken: flight.registrationToken, claimGeneration: flight.claimGeneration, cancel, steering, shuttingDown: false, retainedLocalCustody: () => flight.retainedLocalCustody === true });
     this.activeRuns.set(runId, active);
+    // Issue #4201 (A.3): for an in-place-eligible flight a switch that arrives during the prologue is
+    // latched, not tripped, so none of the retained-recovery windows rethrows it. It is served at the
+    // first executor site (closed with service:true just before executor.run) and discarded on any exit.
+    if (this.inPlaceRouteOpen(claim, flight)) flight.prologueSwitchHold = steering.holdCredentialSwitch();
     if (this.shuttingDownGlobal) {
       active.shuttingDown = true;
       active.gracefulShutdownCheckpoint = steering.workerShutdown(this.shutdownDeadlineAt!);
@@ -14473,6 +15622,7 @@ export class RunRunner {
     // issue #3639: before any discovery, source admission, memory context, reservation, capture or model turn, decide
     // what this claim's memory-park reference (or its absence) means. Returns for an ordinary claim or a passed gate.
     await this.memoryReceiptGate(claim, flight);
+    this.freshResumeGate(claim, flight);
 
     // issue #2213: a quarantined worker starts no credentialed git or provider turn. The claim
     // loop already refuses new claims while latched; this refuses a claim that was in flight (or
@@ -14527,6 +15677,14 @@ export class RunRunner {
           // issue #3644 m4a: classify the branch from the bare's config alone BEFORE any legacy discovery (which lstats every
           // source it names). A composite or an invalid one stops here; a receipt flight only needs that stop (its own source
           // is bound by the receipt); the active-key route decision is made for ordinary retained claims below.
+          // issue #4628: a fresh claim skips retained discovery entirely (whether or not the bare exists). Any local state for the
+          // branch abandons the transfer; otherwise the claim goes on to a fresh clone and the fresh seed.
+          if (flight.freshResume !== undefined) {
+            await this.freshPreempt(claim, flight, branch, cachePresent);
+            return;
+          }
+          // issue #4628: any other claim of a run whose branch carries a fresh journal reconciles it first (restart and Proof A).
+          if (cachePresent) await this.freshResumeDiscovery(claim, flight, branch, coordinates.key);
           const opaque = cachePresent ? await this.opaquePreDiscovery(claim, flight, branch) : undefined;
           if (receipt) {
             // issue #3639: bound to the receipt's source, read-only, and no flight coordinate is assigned here.
@@ -14594,6 +15752,9 @@ export class RunRunner {
         // Discovery can stop before a source identity reaches the flight. Keep unknown
         // custody and preserve either typed abort reason after terminal precedence.
         this.retainedTerminalGuard(flight);
+        // Discovery runs only inside phaseClone, before executor.run, and an in-place switch settles only
+        // from the executor's hook (or the escaped arm), so no switch signal can be settled yet here: no
+        // spent-signal exemption is needed, unlike retainedLifecycleSignals.
         if (error instanceof CredentialSwitchSignal ||
             flight.cancel.signal.reason instanceof CredentialSwitchSignal ||
             flight.steering.lifecycleSignal().reason instanceof CredentialSwitchSignal) {
@@ -14605,7 +15766,7 @@ export class RunRunner {
           throw error;
         }
         this.retainedLifecycleGuard(flight);
-        if (error instanceof RestoreRouteStop) throw error;
+        if (error instanceof RestoreRouteStop || error instanceof FreshReconcileStop) throw error;
         if (flight.memoryReceipt && !(error instanceof RetainedRecoveryStop)) {
           // issue #3639: every discovery failure of a receipt flight is a receipt fallback: no recovery episode is blocked,
           // no coordinate is assigned and no generic failure is reported.
@@ -14650,7 +15811,7 @@ export class RunRunner {
         }
       }
     };
-    await discoverRetained();
+    if (!claim.eval_trial) await discoverRetained();
     // issue #3644 m4a: every non-restore outcome is the legacy route, which binds the governor's cache target to the initial
     // executor and HOME before any HOME use (the receipt handoff, the attributed-process reap, the recovery itself). The restore
     // route stays unbound through classification and every refusal.
@@ -14716,7 +15877,8 @@ export class RunRunner {
     // a run's first claim and every Codex run. The worker-wide check runs on EVERY claim.
     await this.checkWorkerResidueBeforeFetch(runId, "pre_clone", runLog);
     let barePath: string;
-    const defaultBranch = this.defaultBranchCapture(claim);
+    const evalBase = claim.eval_trial?.base_sha;
+    const defaultBranch = evalBase === undefined ? this.defaultBranchCapture(claim) : undefined;
     try {
       // PRD #1809 D6: a clone/fetch that fails because the data volume is full runs the D7
       // reclaim and retries once; still full → DataVolumeFullError, which executeClaim parks
@@ -14726,8 +15888,9 @@ export class RunRunner {
         flight,
         "clone/fetch",
         this.git.barePathFor(claim.repo.clone_url),
-        () =>
-          this.git.ensureClone(
+        () => evalBase !== undefined
+          ? this.git.ensureEvalBase(claim.repo.clone_url, evalBase, claim.secrets.forge_fetch_pat!, claim.secrets.forge_username)
+          : this.git.ensureClone(
             claim.repo.clone_url,
             claim.secrets.forge_pat,
             claim.secrets.forge_username,
@@ -14743,7 +15906,7 @@ export class RunRunner {
             defaultBranch,
           ),
       );
-      flight.defaultBranchTip = defaultBranch?.tip;
+      flight.defaultBranchTip = evalBase ?? defaultBranch?.tip;
     } catch (err) {
       if (err instanceof DataVolumeFullError) throw err;
       if (classifyForgeError(err) === "transient") {
@@ -14779,28 +15942,31 @@ export class RunRunner {
     // did the preceding `running` report carry it, so the next snapshot that omits the run stamps a witnessed
     // departure charged against RUN_MAX_REQUEUES (the claimed-never-started charge), parking at
     // worker_requeue_exhausted. Otherwise the existing per-run custody bound (ADR-1751 D2a) is what stops the loop.
-    const stopOnHeldSource = (err: SourceUseHeldRefusal | AuthorityShutdownRefusal): never => {
-      this.retainedLifecycleGuard(flight);
-      // issue #4066: a shutdown refusal is the same nonterminal stop; it is never a verdict about the clone.
-      flight.runLog.warn(err instanceof AuthorityShutdownRefusal
-        ? "authority sealed for worker shutdown; stopping claim for retry"
-        : "clone path held by an earlier flight's unended source use; stopping claim for retry", {
-        error: errMessage(err), claim_generation: flight.claimGeneration });
-      throw new RetainedRecoveryStop({ cause: err });
-    };
+    const stopOnHeldSource = async (err: SourceUseHeldRefusal | AuthorityShutdownRefusal | InventorySourceExclusionRefusal): Promise<never> =>
+      this.disposeHeldSource(claim, flight, err instanceof SourceUseHeldRefusal ? err.blockedSourceKey : undefined, err);
     // The re-seed after a reclaimed terminal orphan runs inside the loop's catch, which has no handler for a
     // refusal raised there, so it maps the refusal itself.
     const reseedAfterReclaim = async (): Promise<void> => {
-      try {
-        await refreshAttemptSeed();
-        const runnerClone = (flight.runnerClone = await this.runnerCloneForClaim(barePath, claim, reseed, flight.executor, attemptSeed, flight.checkpointCoordinates ?? null, flight.checkpointClaimEvidence, flight));
-        flight.worktreePath = runnerClone.path;
-        flight.branch = runnerClone.branch;
-        await this.bindFlightSource(flight, runnerClone.path);
-      } catch (err) {
-        if (err instanceof SourceUseHeldRefusal || err instanceof AuthorityShutdownRefusal) stopOnHeldSource(err);
-        stopOnRetiringSlot(err);
-        throw err;
+      // issue #4632: one inline retry after the bounded wait for a same-key inventory exclusion; a second refusal stops the claim.
+      for (let waited = false; ; ) {
+        try {
+          await refreshAttemptSeed();
+          const runnerClone = (flight.runnerClone = await this.runnerCloneForClaim(barePath, claim, reseed, flight.executor, attemptSeed, flight.checkpointCoordinates ?? null, flight.checkpointClaimEvidence, flight));
+          flight.worktreePath = runnerClone.path;
+          flight.branch = runnerClone.branch;
+          await this.bindFlightSource(flight, runnerClone.path);
+          return;
+        } catch (err) {
+          if (err instanceof InventorySourceExclusionRefusal) {
+            if (waited) await stopOnHeldSource(err);
+            waited = true;
+            await this.awaitInventoryExclusionSettled(flight, err);
+            continue;
+          }
+          if (err instanceof SourceUseHeldRefusal || err instanceof AuthorityShutdownRefusal) await stopOnHeldSource(err);
+          stopOnRetiringSlot(err);
+          throw err;
+        }
       }
     };
     // issue #3645: a terminal owner's journal that changed or was retired under the reclaim (OrphanHandoffReadmit) sends
@@ -14826,11 +15992,20 @@ export class RunRunner {
         "completion_retirement_pending", undefined, undefined, "completion_pending");
       throw new RetainedRecoveryStop({ cause: err });
     };
+    let readmitExclusionWaited = false;
     const readmitted = async (reclaim: () => Promise<void>): Promise<boolean> => {
       try {
         await reclaim();
         return false;
       } catch (error) {
+        // issue #4632: a same-key inventory exclusion refused the reclaim admission. Wait once (not a handoff readmit) and
+        // re-enter admission; a second refusal stops the claim for a nonterminal retry.
+        if (error instanceof InventorySourceExclusionRefusal) {
+          if (readmitExclusionWaited) await stopOnHeldSource(error);
+          readmitExclusionWaited = true;
+          await this.awaitInventoryExclusionSettled(flight, error);
+          return true;
+        }
         // issue #4058: an active remediation record on the terminal owner's journal holds this claim for the owner.
         if (error instanceof OrphanRemediationHold) return this.holdForPredecessorRemediation(flight, error);
         if (!(error instanceof OrphanHandoffReadmit)) throw error;
@@ -14848,13 +16023,23 @@ export class RunRunner {
     // issue #1786: a canonical seed refused because the key now has a kept stopped canonical source
     // (or recovered attempt mode) is retried ONCE on a fresh attempt path when the re-read mode says
     // so: the mode can land between the read above and the seed under the bare lock.
-    for (let freshRetry = false; ; ) {
+    // issue #4628: a fresh resume seeds its own attempt (L0 to L3) instead of the ordinary seed loop below.
+    // The receipt commit (L4, journal ownership, only with current authority) follows the seed directly: nothing between them may throw
+    // into an ordinary failure report with the seed and a pending ledger entry on disk.
+    const peeledMarkerOf = (): string | undefined => flight.runnerClone?.wipRecovered === true && flight.runnerClone.wipCherryPicked !== true &&
+      /^[0-9a-f]{40}$/.test(flight.runnerClone.adoptedSource) ? flight.runnerClone.adoptedSource : undefined;
+    if (flight.freshResume !== undefined) {
+      await this.seedFreshResume(claim, flight, barePath, coordinates);
+      await this.commitFreshResume(claim, flight, barePath, peeledMarkerOf());
+    }
+    for (let freshRetry = false, exclusionWaited = false; flight.freshResume === undefined; ) {
       try {
         const runnerClone = (flight.runnerClone = await this.runnerCloneForClaim(barePath, claim, reseed, flight.executor, attemptSeed, flight.checkpointCoordinates ?? null, flight.checkpointClaimEvidence, flight));
         flight.worktreePath = runnerClone.path;
         flight.branch = runnerClone.branch;
         await this.bindFlightSource(flight, runnerClone.path);
       } catch (err) {
+        if (claim.eval_trial) throw err;
         if (!freshRetry && !flight.effectiveAttemptPaths &&
             (err instanceof RetainedStoppedSourceError || (err instanceof Error && err.message === "recovered key requires a fresh attempt path"))) {
           freshRetry = true;
@@ -14898,10 +16083,17 @@ export class RunRunner {
           // The SAME owner-derived validation decides; any unmet predicate fails closed.
           if (await readmitted(() => this.reclaimTerminalOrphan(barePath, claim, flight, err.journaledPath, err.branch, err.ownerRunId, err))) continue;
           await reseedAfterReclaim();
+        } else if (err instanceof InventorySourceExclusionRefusal) {
+          // issue #4632: a retained inventory proof's same-key work may still be in scope. Wait once (bounded), retry the
+          // seed, and on a second refusal stop the claim for a nonterminal retry.
+          if (exclusionWaited) await stopOnHeldSource(err);
+          exclusionWaited = true;
+          await this.awaitInventoryExclusionSettled(flight, err);
+          continue;
         } else if (err instanceof SourceUseHeldRefusal || err instanceof AuthorityShutdownRefusal) {
           // The canonical clone path is shared by every run of the issue on this worker, so an earlier flight of
           // this process can still hold it with no confirmed end (held_unended).
-          stopOnHeldSource(err);
+          await stopOnHeldSource(err);
         } else {
           stopOnRetiringSlot(err);
           throw err;
@@ -14921,7 +16113,7 @@ export class RunRunner {
     flight.publicationFloor = flight.runnerClone?.publicationFloor ?? { kind: "unverified" };
     flight.publishedTip = flight.publicationFloor.kind === "pinned" ? flight.publicationFloor.oid : undefined;
     flight.checkpointFloor = flight.publishedTip;
-    if (this.recovery.enabled && claim.secrets.codex && isCodePublishingKind(resolveRunKind(claim.kind)) && !flight.predecessorCapture) {
+    if (this.recovery.enabled && isCodexBoundClaim(claim) && isCodePublishingKind(resolveRunKind(claim.kind)) && !flight.predecessorCapture) {
       const privateHead = await this.git.worktreeHead(flight.worktreePath!);
       const configuredDefaultTip = claim.repo.default_branch?.trim()
         ? await this.git.originBranchTip(barePath, claim.repo.default_branch.trim())
@@ -14940,10 +16132,9 @@ export class RunRunner {
     // before this line, with no agent work in it.
     // issue #3239: a seed that peeled a `wip(park):` marker with `reset --soft` (not the diverged
     // cherry-pick leg, which has no single adopted marker) journals it as this attempt's lineage.
-    const peeledMarker = flight.runnerClone?.wipRecovered === true && flight.runnerClone.wipCherryPicked !== true &&
-      /^[0-9a-f]{40}$/.test(flight.runnerClone.adoptedSource) ? flight.runnerClone.adoptedSource : undefined;
-    await this.git.markRecoveryCapture(barePath, flight.worktreePath!, flight.branch!, runId, flight.runnerClone?.attemptId,
-      peeledMarker);
+    // A fresh resume committed its ownership (L4) right after the seed, above.
+    if (flight.freshResume === undefined) await this.git.markRecoveryCapture(barePath, flight.worktreePath!, flight.branch!, runId, flight.runnerClone?.attemptId,
+      peeledMarkerOf());
     await this.withLaunchLockRetry(flight, round => this.cloneRemediationRound(flight, round));
     batcher.emit({
       kind: "status",
@@ -14983,7 +16174,7 @@ export class RunRunner {
       return;
     }
     if (!claim.session_id) throw new PolicyContinuationRejected("session_missing", true);
-    if (claim.secrets.codex &&
+    if (isCodexBoundClaim(claim) &&
         (!flight.runHome || await CodexSessionStore.inspectSession(join(flight.runHome, "codex-session-store"), claim.session_id) !== "present"))
       throw new PolicyContinuationRejected("transcript_unknown", true);
   }
@@ -15074,7 +16265,20 @@ export class RunRunner {
     // loss notice fires only when NOTHING — committed or WIP — was recovered: the residual
     // #218-M3 loss case.
     const wipRecovered = runnerClone.wipRecovered === true;
-    if (runnerClone.seededFrom === "restore_pin") {
+    if (runnerClone.seededFrom === "fresh_resume") {
+      // issue #4628: a fresh resume on this worker from the server-selected evidence; the previous worker's later edits are not here.
+      const fresh = runnerClone.freshResume;
+      batcher.emit({
+        kind: "status",
+        agent: "worker",
+        payload: {
+          text: sanitizeForLog(flight.redactText(
+            `continues from saved work selected for a fresh resume (evidence ${(fresh?.artifactSha ?? "").slice(0, 12)}, execution base ${(fresh?.executionBase ?? "").slice(0, 12)}` +
+            `${fresh?.peeledOverlay ? ", workflow overlay removed" : ""}${fresh?.wipRecovered ? ", uncommitted work restored" : ""}); ` +
+            "edits made after it on the previous worker are not included"), 600),
+        },
+      });
+    } else if (runnerClone.seededFrom === "restore_pin") {
       // issue #3644: an independent restore. This is neither a recovery of commits nor of work-in-progress: the clone holds the
       // verified pin and nothing the predecessor did after it, and the predecessor's clone is kept on the worker, unread.
       const note = flight.restoreSeedNote;
@@ -15236,11 +16440,21 @@ export class RunRunner {
           reason: "cwd_changed_attempt_path",
         },
       });
+    } else if (!sessionId && isCodexBoundClaim(claim) && flight.retainedEpisode) {
+      // Retained work proves a predecessor existed, but its conversation id was
+      // never reported. Do not imply that the recovered work carries its context.
+      runLog.info("retained Codex conversation id unavailable; starting a fresh thread", {
+        event: RESUME_LINEAGE_BREAK_EVENT, reason: "session_id_unavailable",
+      });
+      batcher.emit({ kind: "status", agent: "worker", payload: {
+        text: "this run was picked up again without its earlier conversation id — continuing WITHOUT its earlier context; its retained work is preserved",
+        event: RESUME_LINEAGE_BREAK_EVENT, reason: "session_id_unavailable",
+      } });
     }
     if (
       sessionId &&
       runHome &&
-      (claim.secrets.codex
+      (isCodexBoundClaim(claim)
         ? (await CodexSessionStore.inspectSession(join(runHome, "codex-session-store"), sessionId)) !== "present"
         : !(await sessionTranscriptResolvable(runHome, sessionId, runLog)))
     ) {
@@ -15295,6 +16509,13 @@ export class RunRunner {
           },
         });
       }
+    }
+    // Codex can only re-present the persisted gate with its preflighted conversation.
+    // Without it the executor replans, so buffered approval must not inherit the old gate.
+    // SDK retains its existing session-less gate recovery behaviour.
+    if (isCodexBoundClaim(claim) && !sessionId && claim.plan_approved !== true && claim.plan_md?.trim()) {
+      this.gatedRuns.add(runId);
+      this.gateResumes.delete(runId);
     }
     return sessionId;
   }
@@ -15358,7 +16579,8 @@ export class RunRunner {
           plannedBase: claim.planned_base_commit!,
           identity,
           attestedSource: flight.checkpointClaimEvidence.attestedSource,
-          continuation: runnerClone.seededFrom === "tracking" || runnerClone.seededFrom === "checkpoint" || runnerClone.seededFrom === "restore_pin",
+          continuation: runnerClone.seededFrom === "tracking" || runnerClone.seededFrom === "checkpoint" || runnerClone.seededFrom === "restore_pin" ||
+            runnerClone.seededFrom === "fresh_resume",
           wipCherryPicked: runnerClone.wipCherryPicked === true,
           planned: await this.git.resolveCommitUnique(barePath, claim.planned_base_commit!),
           identityTree: await this.git.commitTreeOid(barePath, identity),
@@ -15407,7 +16629,7 @@ export class RunRunner {
       claim,
       barePath,
       flight.defaultBranchTip,
-      claim.secrets.codex ? "codex" : "claude",
+      isCodexBoundClaim(claim) ? "codex" : "claude",
       batcher,
       runLog,
     );
@@ -15444,7 +16666,7 @@ export class RunRunner {
     // the FROZEN set on the autopilot running report — threaded through gatePlan below.
     let toolchainDetection: ToolchainDetection | undefined;
     try {
-      toolchainDetection = await detectToolchain(runnerClone.path);
+      toolchainDetection = redactToolchainEvidence(await detectToolchain(runnerClone.path), flight.redactText);
     } catch (err) {
       runLog.warn("toolchain detection failed; continuing without a requirement set", {
         error: errMessage(err),
@@ -15458,7 +16680,7 @@ export class RunRunner {
     // never fails the run: memory is advisory, never load-bearing.
     let memory: Awaited<ReturnType<WorkerClient["getMemory"]>> = [];
     try {
-      memory = await this.client.getMemory(runId);
+      if (!claim.eval_trial) memory = await this.client.getMemory(runId);
     } catch (err) {
       runLog.warn("could not fetch cross-run memory; continuing without it", {
         error: errMessage(err),
@@ -15506,12 +16728,7 @@ export class RunRunner {
     // A Codex-bound claim never reads, writes or shows the memo (Codex has no seam for it), so
     // skip the GET entirely. Same discriminator makeExecutor's seam uses; a malformed Codex
     // block throws there (fail-closed executor), so it counts as Codex-bound here too.
-    let codexBound = false;
-    try {
-      codexBound = selectCodexBinding({ codex: claim.secrets.codex }).kind === "codex";
-    } catch {
-      codexBound = true;
-    }
+    const codexBound = isCodexBoundClaim(claim);
     if (isDecisionsMemoKind(claimKind) && !codexBound) {
       try {
         const parsed = parseDecisionsMemoResponse(
@@ -15633,6 +16850,8 @@ export class RunRunner {
       );
       return run;
     };
+
+    flight.enqueueRunningReport = enqueueRunningReport;
 
     // PRD #122 M6 / issue #1597 M2: the checkpoint BODY, un-gated. ctx.checkpoint (below) runs it
     // under the flight's sink gate; the mid-turn tick calls it DIRECTLY while it already holds the
@@ -15957,6 +17176,7 @@ export class RunRunner {
         // issue #1597 M2 (round 3): a publish DEFERRED out of a Codex permit (below) is owed: the
         // next overlay-less checkpoint outside a permit publishes regardless of the time gate.
         if (remediationHold) {
+          this.noteCheckpointWithheld(flight, true);
           bodyOutcome = "secret_remediation_pending";
           this.reportPublishOutcome(
             flight,
@@ -15968,7 +17188,9 @@ export class RunRunner {
           // milestone whose overlay is undefined) is SCANNED first, over a range PINNED to SHAs, and
           // packs exactly that range. An overlay publish (and every park/shutdown/pause/capture sink,
           // which do not come through here) is byte-unchanged and not scanned.
-          if (!resolvedOverlay && inPermit) {
+          // PRD 4416 M2: a run holding secret variables defers every in-permit publish, overlay or not, because the
+          // exact-value scan at the pack seam must not run inside a permit either.
+          if (inPermit && (!resolvedOverlay || needlesOf(flight).length > 0 || flight.scanOverBudget)) {
             // issue #1597 M2 (round 3): NEVER run gitleaks inside a Codex permit. A permit-held child
             // cannot be killed on its own and execScoped's scoped branch ignores `timeout`, while
             // gitleaks' own git-mode `--timeout` yields a silent clean partial scan — so a slow scan
@@ -16383,6 +17605,18 @@ export class RunRunner {
       claimGeneration: number; round: number; nextRound: number; planMd: string; milestones: string; verdict: PlanVerdict;
     } | undefined;
     let presentedCandidate: { planMd: string; milestones: string } | undefined;
+    // Issue #4806: re-join the saved ordinary human-gate wait after an APPLIED switch, never republishing. The slot is
+    // set from the actual presentation (no associated checked gate), so both plan-gate continuations consult it.
+    const joinOrdinaryGate = async (switchOutcome: RunFlight["lastSwitchOutcome"]): Promise<PlanVerdict | undefined> => {
+      const held = flight.ordinaryGateWait;
+      if (switchOutcome === "applied" && held) {
+        const verdict = await held.wait();
+        this.settleGateVerdict(flight, verdict, revisionRecovery, false);
+        return verdict;
+      }
+      flight.ordinaryGateWait = undefined;
+      return undefined;
+    };
     // PRD #1230 M4 (D3/D4): the one-way, flight-scoped human-gate latch of a semantic run. Once
     // coverage was not complete, a maintainer criterion exists, or the required checker did not
     // APPROVE, this execution never auto-approves again, including a later (e.g. human-revised)
@@ -16421,20 +17655,30 @@ export class RunRunner {
     // or a claim that is not an issue run (on the Claude harness with a token, or on the Codex
     // harness with a valid binding and a wired advice factory) ⇒ no summary call. The controller only reads steering state and the frames the run
     // already emits; everything it does is advisory and swallowed (now-summary.ts).
+    const codexSwitchRegistrationNonce = this.client.registrationNonce();
     const nowSummary =
       this.nowSummaryOpts !== undefined
         ? new NowSummaryController({
             steering,
             claim: {
               kind: resolveRunKind(claim.kind),
-              claude: !claim.secrets.codex && !!claim.secrets.anthropic_oauth_token,
-              ...nowSummaryCodexClaim(runId, claim.secrets.codex, this.nowSummaryOpts.codexAdviceHarnessFactory, claim.claim_generation),
+              claude: !claim.secrets.codex && (!!claim.secrets.anthropic_oauth_token || claim.secrets.provider?.engine === "claude"),
+              ...nowSummaryCodexClaim(runId, claim.secrets.codex,
+                codexBound && this.nowSummaryOpts.codexAdviceHarnessFactory
+                  ? executor.bindCodexSummaryFactory?.(this.nowSummaryOpts.codexAdviceHarnessFactory)
+                    ?? this.nowSummaryOpts.codexAdviceHarnessFactory
+                  : this.nowSummaryOpts.codexAdviceHarnessFactory,
+                claim.claim_generation, claim.secrets),
             },
             emit: (m) => batcher.emit(m),
             redact: flight.redactText,
+            // Issue #4201: the call-start credential snapshot (token and epoch ordinal).
+            ...(flight.credential ? { credential: () => flight.credential!.current() } : {}),
             runPass: runReadOnlyModelPass,
             pass: {
-              token: claim.secrets.anthropic_oauth_token,
+              // Placeholder only: every call overrides it with the credential snapshot (deps.credential).
+              token: flight.credential?.current().token ?? "",
+              ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}),
               homeRoot: this.nowSummaryOpts.homeRoot,
               queryFn: this.nowSummaryOpts.queryFn,
             },
@@ -16480,9 +17724,96 @@ export class RunRunner {
         if ("dir" in prepared) flight.managedGoWorkDir = prepared.dir;
       }
     }
+    const prepareDispatch = (scope: RunFlight["operationScope"], assertAdmission?: () => void): RunContext["prepareCodexRootDispatch"] => {
+      const controller = scope?.controller;
+      return scope?.bind(async (signal, localCheck, kind = "root") => {
+        assertAdmission?.();
+        if (!controller?.active())
+          return () => !controller?.active();
+        const source = revisionRecovery?.dispatchSource();
+        const control = new AbortController();
+        const operationSignal = AbortSignal.any([
+          signal, control.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal,
+        ]);
+        const check = (): void => {
+          assertAdmission?.();
+          localCheck();
+          operationSignal.throwIfAborted();
+          if (steering.isCancelled()) throw new Error("run cancelled");
+          if (steering.claimFence() !== undefined || flight.claimGeneration !== (claim.claim_generation ?? 0))
+            throw new StaleClaimError();
+          if (flight.active?.shuttingDown || this.shuttingDownGlobal)
+            throw new Error("worker shutdown during Codex operation admission");
+          try { revisionRecovery?.assertDispatchSource(source, kind === "root"); }
+          catch (error) {
+            // A lead check can consume a replacement verdict. Preserve
+            // that control outcome when the admission catch rechecks currency.
+            control.abort(error);
+            throw error;
+          }
+        };
+        check();
+        const unsubscribe = steering.observeRevisionDispatchControl(() => {
+          try { check(); } catch (error) { control.abort(error); }
+        });
+        let permit!: () => boolean;
+        try {
+          permit = await controller.admit({ operation_id: randomUUID(), kind,
+            ...(source ? { source } : {}) }, operationSignal, check,
+          async () => { await revisionRecovery?.proveDispatchSource(source, check, kind === "root"); check(); });
+        } catch (error) {
+          check();
+          if (error instanceof CodexOperationAdmissionError) {
+            if (error.reason === "authority_lost") throw new StaleClaimError();
+            if (error.reason === "stale_source")
+              throw new PlanRevisionRecoveryStoppedError("plan revision dispatch lost its source");
+          }
+          throw error;
+        } finally { unsubscribe(); }
+        permit();
+        check();
+        return () => { const valid = permit(); check(); return valid; };
+      });
+    };
+    const epochEmitter = (ordinal: number): RunContext["emit"] => m => {
+      if (claim.secrets.codex && (flight.codexAuthority?.ordinal ?? 0) !== ordinal)
+        throw new Error("Codex epoch callback retired");
+      const frame = { ...m, ...(ordinal > 0 ? { credentialEpochOrdinal: ordinal } : {}) };
+      batcher.emit(frame);
+      nowSummary?.observeFrame(frame);
+    };
+    // Issue #4420: the run-owned TMPDIR leaf. Same Claude-only gate as above; any failure launches with
+    // today's shared TMPDIR and logs a fixed reason token only.
+    if (!flight.executor.safety && flight.executor.sandboxesCommands !== true && !claim.secrets.codex &&
+      flight.runHome && process.platform === "linux") {
+      const prepared = await (this.runTmpdirTestDeps?.prepare ?? prepareRunTmpdir)(runId);
+      if ("dir" in prepared) flight.runTmpdir = prepared.dir;
+      else {
+        runLog.warn("run TMPDIR unavailable; launching with the shared TMPDIR", {
+          reason: prepared.reason,
+          generation: Number.isFinite(flight.claimGeneration) ? flight.claimGeneration : null,
+        });
+      }
+    }
+    let evalLimitWaits = 0;
+    // Issue #4806: one credential-switch defer window; `release` is idempotent (the executor and the gate both call it).
+    const openSwitchDefer = (): { release: () => void } => {
+      steering.beginCredentialSwitchDefer();
+      let open = true;
+      return { release: () => { if (!open) return; open = false; steering.endCredentialSwitchDefer(); } };
+    };
+    const leadConfig = new LeadConfigReporter({
+      client: this.client,
+      runId,
+      claimGeneration: claim.claim_generation ?? 0,
+      active: leadConfigActive(claim.config),
+      logger: runLog,
+    });
+    if (claim.kind === "eval_trial") flight.evalLeadConfig = leadConfig;
     const ctx: RunContext = {
       semanticPlanning,
       managedGoWorkDir: flight.managedGoWorkDir,
+      runTmpdir: flight.runTmpdir,
       ...(claim.kind === "prompt" && claim.config?.ci_config_guard === true && claim.ci_repair != null ? {
         prepareCIEvidence: async () => {
           if (!flight.runHome) throw new Error("CI evidence requires a prepared run home");
@@ -16505,13 +17836,7 @@ export class RunRunner {
       claimGeneration: claim.claim_generation,
       // PRD #3244: the one lead-config reporter of this claim. Executors, harnesses and epochs only
       // call it; inactive unless the claim carries default_effort_source.
-      leadConfig: new LeadConfigReporter({
-        client: this.client,
-        runId,
-        claimGeneration: claim.claim_generation ?? 0,
-        active: leadConfigActive(claim.config),
-        logger: runLog,
-      }),
+      leadConfig,
       ...(codexCatalogReportActive(claim.config?.codex_catalog_context, claim.claim_generation)
         ? {
           // Issue #3251: one catalog-default reporter, only for a well-formed context.
@@ -16530,8 +17855,9 @@ export class RunRunner {
       ...(flight.workerMemory ? {
         capturedMemory: () => this.captureWorkerMemory(flight),
         // Issue #2471: the run's redaction secrets for the guarded command lane's output windows.
-        guardedCommandSecrets: [...flight.runScopedSecrets, this.joinToken]
-          .filter((secret): secret is string => typeof secret === "string" && secret.length > 0),
+        // Issue #4201: the flight's live set (it holds the run-scoped secrets and the join token), so a
+        // token an in-place switch adds later is scrubbed from guarded command output too.
+        guardedCommandSecrets: flight.secrets,
         onMemoryAuthorityLost: (listener: (stop: Error) => void) => {
           const memory = flight.workerMemory!;
           (memory.authorityLost ??= new Set()).add(listener);
@@ -16540,6 +17866,7 @@ export class RunRunner {
       } : {}),
       kind: resolveRunKind(claim.kind),
       issueIid: claim.issue_iid,
+      ...(claim.issue_key !== undefined ? { issueKey: claim.issue_key } : {}),
       issueTitle: claim.issue_title,
       issueDescription: claim.issue_description,
       // PRD #381: carry the snapshotted issue-comment set onto the ctx; the SDK
@@ -16570,10 +17897,7 @@ export class RunRunner {
       // threaded to prompt-build time so both builders name it on a run with a published
       // floor. Absent (fresh branch) ⇒ no note.
       publishedTip: flight.publishedTip,
-      emit: (m) => {
-        batcher.emit(m);
-        nowSummary?.observeFrame(m);
-      },
+      emit: epochEmitter(flight.codexAuthority?.ordinal ?? 0),
       // Issue #2686: the same predicate the Now summary checks before a usage-only emit.
       claimFenced: () => flight.steering.claimFence() !== undefined,
       // Issue #2014: the run's usage-tail recorder; the batcher drains it first at every flush/close.
@@ -16581,6 +17905,11 @@ export class RunRunner {
       // Issue #1583: the claim-secret text redactor, for projections that bound text pre-batcher.
       redactText: flight.redactText,
       oauthToken: claim.secrets.anthropic_oauth_token,
+      ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}),
+      // PRD #4416 M2: the run's user variables, for the lead lane's env builders.
+      // Only a lead-lane run (leadLaneRunEnv mirrors the api's LeadLane); redaction forms are registered for every kind.
+      ...runEnvContextField(claim, claim.secrets.run_env),
+      ...(flight.credential ? { credential: () => flight.credential!.current() } : {}),
       // PRD #362 M3c: the run-summary model resolved server-side (user-value-wins),
       // and whether the intent summary is already set so the executor skips
       // re-generating it on a resume/re-claim (Decision 3). Both absent on older
@@ -16680,8 +18009,34 @@ export class RunRunner {
           }
         },
       } : {}),
-      signal: cancel.signal,
+      // Issue #4201: read at use time; an applied in-place switch replaces the spent cancel signal.
+      get signal(): AbortSignal { return cancel.signal; },
       terminalLifecycleSignal: steering.terminalLifecycleSignal(),
+      waitForEvalLimit: claim.eval_trial ? async error => {
+        const deadline = Date.parse(claim.eval_trial!.wall_deadline_at);
+        const signal = AbortSignal.any([cancel.signal, steering.lifecycleSignal(),
+          steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+        signal.throwIfAborted();
+        const now = Date.now();
+        if (now >= deadline) throw new EvalTrialError("wall_exceeded");
+        const reset = error.resetsAtMs;
+        const hasReset = reset !== undefined && Number.isSafeInteger(reset) && reset > now;
+        const retryDelay = Math.min(120_000, (hasReset ? 1000 : 15_000) * 2 ** Math.min(evalLimitWaits++, 7));
+        const retryAt = Math.max(now + retryDelay, hasReset ? reset : now);
+        const wakeAt = Math.min(retryAt, deadline);
+        batcher.emit({
+          kind: "limit_wait", agent: "worker",
+          payload: { resets_at: new Date(wakeAt).toISOString(), ...(error.rateLimitType === undefined
+            ? {} : { rate_limit_type: flight.redactText(error.rateLimitType) }) },
+        });
+        if (!await batcher.flushOwnedMessages(AbortSignal.any([signal, AbortSignal.timeout(deadline - now)]))) {
+          signal.throwIfAborted();
+          throw new EvalTrialError(Date.now() >= deadline ? "wall_exceeded" : "eval_usage_unacknowledged");
+        }
+        await sleep(Math.max(0, wakeAt - Date.now()), signal);
+        signal.throwIfAborted();
+        if (retryAt >= deadline || Date.now() >= deadline) throw new EvalTrialError("wall_exceeded");
+      } : undefined,
       lifecycleSignal: () => steering.lifecycleSignal(),
       onModelTurnSettled: async (processedEvents) => {
         // PRD #1733: counted before the retained-episode early return below; a failed turn never
@@ -16724,16 +18079,20 @@ export class RunRunner {
       // today's behaviour.
       onCredentialSwitch: (cb) => steering.onCredentialSwitch(cb),
       // PRD #1247 M5b (MAJOR-6): run `fn` with credential-switch trips DEFERRED (the signal held,
-      // not tripped) — the executor wraps a plan-REVISION planning turn in this so a switch never
-      // releases before gatePlan has persisted the revised plan. Balanced begin/finally-end.
+      // not tripped) — the executor wraps an automatic plan-revision planning turn in this so a switch never
+      // releases before gatePlan has persisted the revised plan. Human revisions use openCredentialSwitchDefer
+      // instead. Balanced begin/finally-end.
       deferCredentialSwitch: async (fn) => {
-        steering.beginCredentialSwitchDefer();
+        const defer = openSwitchDefer();
         try {
           return await fn();
         } finally {
-          steering.endCredentialSwitchDefer();
+          defer.release();
         }
       },
+      // Issue #4806: the same window as a handle that outlives one call (a human revision's turn AND its
+      // revised gate). `release` closes it exactly once.
+      openCredentialSwitchDefer: () => openSwitchDefer(),
       // PRD #1247 M5b (data-integrity fix): attempt the held-state credential switch IN PLACE from
       // wherever the executor was when it tripped (a live implement turn, or an idle gate/question/
       // follow-up waiter), INSTEAD of letting the CredentialSwitchSignal reach the outer catch and
@@ -16748,11 +18107,466 @@ export class RunRunner {
       // place and must KEEP the flags to leave the run non-terminal for a requeue.
       // issue #1597 M2: gated end to end — from the wip marker captureRecoveryRestorePoint commits to
       // the give-up's undoWipMarker — so a mid-turn tick can never publish that throwaway marker.
-      attemptCredentialSwitch: async () => {
+      attemptCodexCredentialSwitch: async (opts) => {
+        const retain = (): never => {
+          flight.preserveRecoveryClone = true;
+          flight.preserveSession = true;
+          flight.keepGuardedInventoryOpen = true;
+          flight.retainedLocalCustody = true;
+          throw new CredentialSwitchRetainedStop();
+        };
+        const nonce = codexSwitchRegistrationNonce;
+        const generation = claim.claim_generation;
+        // One monotonic budget includes drains, persistence and every preflight successor.
+        let deadline = performance.now() + 10_000;
+        let timeout = new AbortController();
+        let timer = setTimeout(() => timeout.abort(), 10_000);
+        let signal = AbortSignal.any([timeout.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+        const guard = (): void => {
+          if (steering.cancelCommittedUnderWithheldSwitch() || steering.isCancelled()) throw new Error("run cancelled");
+          this.retainedTerminalGuard(flight);
+          for (const lifecycle of this.retainedLifecycleSignals(flight)) {
+            if (lifecycle.aborted && !(lifecycle.reason instanceof CredentialSwitchSignal)) throw new RetainedRecoveryStop();
+          }
+          if (steering.claimFence() !== undefined || this.client.registrationNonce() !== nonce ||
+              flight.claimGeneration !== generation) throw new StaleClaimError();
+          if (signal.aborted || performance.now() >= deadline) retain();
+        };
+        const bounds = { get signal() { return signal; }, get deadline() { return deadline; }, guard };
+        const remaining = () => Math.max(0, Math.floor(deadline - performance.now()));
+        const effect = async <T,>(fn: () => Promise<T>): Promise<T> => {
+          guard();
+          let abort!: () => void;
+          const stopped = new Promise<never>((_, reject) => {
+            abort = () => reject(new CredentialSwitchRetainedStop());
+            signal.addEventListener("abort", abort, { once: true });
+          });
+          try { const value = await Promise.race([fn(), stopped]); guard(); return value; }
+          finally { signal.removeEventListener("abort", abort); }
+        };
+        const ownedEffect = async <T,>(fn: () => Promise<T>): Promise<T> => {
+          let raw: Promise<T> | undefined;
+          try {
+            return await effect(() => { raw = fn(); return raw; });
+          } finally {
+            // The lease operation retains sink custody until its owned work settles,
+            // even if effect's guard has already interrupted the caller.
+            if (raw) await raw.catch(() => {});
+          }
+        };
+        let revision = 0;
+        let lastOp: string | undefined;
+        const reconcile = async (afterTeardown = false): Promise<CodexSwitchAuthority> => {
+          const own = await effect(() => this.getObservedRunOwnership(flight,
+            { signal, deadline: Date.now() + remaining() }));
+          if (own.cancellation_requested) { this.observeCancellation(flight); guard(); }
+          const inputs = await effect(() => this.client.getInputs(runId, generation, signal, 1024 * 1024));
+          if (inputs.terminalCancelled) { this.observeCancellation(flight); guard(); }
+          if (inputs.staleObservation) retain();
+          const p = inputs.credentialSwitch;
+          let pending: CodexSwitchOperation | undefined;
+          if (p) {
+            if (p.generation !== generation || !p.op_id || !p.target_secret_id) retain();
+            if (lastOp !== p.op_id) { revision++; lastOp = p.op_id; }
+            // Recheck each successor too: a crash-left sending/apply record cannot be cleared.
+            if (!this.credentialSwitchLedger || (!afterTeardown &&
+                await effect(() => this.credentialSwitchLedger!.stateOf(runId, p.op_id!)))) retain();
+            pending = { claimGeneration: p.generation, registerNonce: nonce!, opId: p.op_id!,
+              targetSecretId: p.target_secret_id!, revision };
+          }
+          // Separate reads are not a DB snapshot; preflight/clear supply the final locked fences.
+          return { owned: own.claim_generation === generation && own.claim_released === false && own.hold_reason == null &&
+              ["running", "awaiting_approval", "awaiting_input", "awaiting_followup"].includes(own.status),
+            claimGeneration: own.claim_generation ?? 0, registerNonce: this.client.registrationNonce() ?? "",
+            routeAvailable: this.client.supportsCodexSwitchStopped(),
+            ledgerAvailable: !!this.credentialSwitchLedger, pending };
+        };
+        const confirmClear = async (operation: CodexSwitchOperation, reason: string): Promise<boolean> => {
+          const before = await reconcile();
+          if (!before.owned || before.pending?.opId !== operation.opId ||
+              before.pending.targetSecretId !== operation.targetSecretId) return false;
+          // Call directly after the guard: capture this registration nonce before any report queue can yield.
+          const ack = await effect(() => this.client.reportState(runId, {
+            status: "credential_switch_failed", claim_generation: generation, op_id: operation.opId, failure_reason: reason,
+          }, signal));
+          if (ack.applied !== true) return false;
+          const after = await reconcile();
+          return after.owned && after.registerNonce === nonce && !after.pending;
+        };
+        try {
+          return await this.runGatedSink(flight, async () => {
+            guard();
+            if (!claim.secrets.codex || !Number.isSafeInteger(generation) || !generation || generation < 0 ||
+                !nonce || !opts.laneSettled || !this.client.supportsCodexSwitchStopped() ||
+                !this.credentialSwitchLedger || !executor.suspendCodexEpoch) retain();
+            const initial = await reconcile();
+            if (!initial.owned) throw new StaleClaimError();
+            if (!initial.pending) retain();
+            const operation = initial.pending!;
+            guard();
+            const nowLease = nowSummary?.suspendCodexSwitch({ signal, remainingMs: remaining() });
+            if (nowLease && (await effect(() => nowLease.drained)).kind !== "drained") retain();
+            const a = await effect(() => executor.suspendCodexEpoch!(bounds));
+            if ((await effect(() => a.reconcileA(bounds, remaining()))).kind !== "ready") retain();
+            guard();
+            const hold = batcher.holdForCredentialSwitch();
+            if (!(await effect(() => hold.prepare(remaining(), signal))).prepared) retain();
+            const oldCumulative = batcher.lastSessionCumulative();
+            const reopen = async (op: CodexSwitchOperation, reason: Extract<import("./codex-switch-preflight.js").CodexSwitchPreflightDecision, { kind: "continued_A" }>["reason"] | "rollout_persist_failed"): Promise<"continued_A"> => {
+              guard(); hold.cancel(); guard();
+              await effect(() => a.reopenA(bounds));
+              guard();
+              if (nowLease && !nowLease.reopenA()) retain();
+              guard(); steering.settleCredentialSwitch(op.opId, "gave_up"); guard();
+              steering.rearmLifecycle(); guard();
+              batcher.emit({ kind: "status", agent: "worker", payload: {
+                event: "credential_switch_failed", reason, text: `Credential switch declined (${reason}); continuing with the current credential.`,
+              } });
+              return "continued_A";
+            };
+            let saved: import("./executor.js").UsableSavedRollout;
+            try { saved = await effect(() => a.persistRollout(bounds)); }
+            catch { guard(); saved = { kind: "failed" }; }
+            if (saved.kind !== "usable" || !saved.sessionId) {
+              if (await confirmClear(operation, "rollout_persist_failed")) return await reopen(operation, "rollout_persist_failed");
+              retain();
+            }
+            const savedSessionId = saved.kind === "usable" ? saved.sessionId : "";
+            const decision = await coordinateCodexSwitchPreflight({
+              initial: operation, signal, now: () => performance.now(), reconcile: () => reconcile(),
+              probe: op => effect(() => this.client.preflightCodexCredentialSwitch(runId, { ...op, oldCumulative }, signal)),
+              confirmFailedClear: confirmClear,
+              delay: ms => effect(() => new Promise<void>((resolve, reject) => {
+                const done = () => { clearTimeout(wait); signal.removeEventListener("abort", aborted); };
+                const aborted = () => { done(); reject(new CredentialSwitchRetainedStop()); };
+                const wait = setTimeout(() => { done(); resolve(); }, Math.min(ms, remaining()));
+                signal.addEventListener("abort", aborted, { once: true });
+              })),
+            });
+            guard();
+            if (decision.kind === "continued_A") return await reopen(decision.operation, decision.reason);
+            if (decision.kind === "fenced") throw new StaleClaimError();
+            if (decision.kind !== "ready") return retain();
+            const expectedEpoch = decision.expectedEpoch;
+            let selected = decision.operation;
+            const current = await reconcile();
+            if (!current.owned) throw new StaleClaimError();
+            if (!current.routeAvailable || current.pending?.opId !== selected.opId || current.registerNonce !== nonce ||
+                current.pending.targetSecretId !== selected.targetSecretId) return retain();
+            // Only a confirmed pass starts the separate cleanup/apply/hold budget.
+            // The same sink gate and terminal claim nonce remain held.
+            clearTimeout(timer);
+            deadline = performance.now() + this.codexBoundaryDeadlineMs;
+            timeout = new AbortController();
+            signal = AbortSignal.any([timeout.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+            timer = setTimeout(() => timeout.abort(), this.codexBoundaryDeadlineMs);
+            let possibleApply = false;
+            const ownerHold = async (opId: string, reason: string): Promise<never> => {
+              if (possibleApply) this.releaseHoldPastPossibleApply(hold, flight, runLog);
+              else hold.cancel(); // Reporting only: A is never reopened after teardown.
+              // Identical reports retry serially within the cleanup deadline. No status-only proof.
+              for (let attempt = 0; ; attempt++) {
+                guard();
+                if (attempt) await effect(() => this.waitRecoveryRetry(flight, true,
+                  this.inPlaceReportBackoffMs(attempt), signal));
+                try {
+                  const ack = await effect(() => this.client.reportState(runId, {
+                    status: "credential_switch_uncertain", claim_generation: generation,
+                    op_id: opId, failure_reason: reason,
+                  }, signal));
+                  if (ack.credentialSwitchUncertain === true) {
+                    flight.parked = true;
+                    batcher.emit({ kind: "credential_switch_uncertain", agent: "worker",
+                      payload: { op_id: opId, generation, reason, text: reason === "not_applied_after_teardown"
+                        ? "Credential switch was not applied; the previous process is stopped. Owner action required."
+                        : "Credential switch outcome requires owner action; model execution remains stopped." } });
+                    return retain();
+                  }
+                  if (ack.applied === false) return retain();
+                } catch (error) {
+                  guard();
+                  if (error instanceof StaleClaimError || isCheckedLifecycleControl(error)) throw error;
+                  if (!this.inPlaceReportRetryable(error)) return retain();
+                }
+              }
+            };
+            const pauseCurrent = async (reason: string): Promise<never> => {
+              const latest = await reconcile(true);
+              if (latest.claimGeneration !== generation || latest.registerNonce !== nonce)
+                throw new StaleClaimError();
+              if (latest.pending) {
+                if (!latest.owned) throw new StaleClaimError();
+                return await ownerHold(latest.pending.opId, reason);
+              }
+              if (!latest.owned) {
+                if (possibleApply) throw new StaleClaimError();
+                // Private stopped-only replay observation. Never grants B publication authority.
+                const stopped = await effect(() => this.getObservedRunOwnership(flight,
+                  { signal, deadline: Date.now() + remaining() }));
+                if (stopped.status !== "paused" || stopped.claim_generation !== generation ||
+                    stopped.claim_released !== false || stopped.hold_reason != null)
+                  throw new StaleClaimError();
+              }
+              if (possibleApply) this.releaseHoldPastPossibleApply(hold, flight, runLog);
+              else hold.cancel();
+              // Possible commits require op evidence; a stopped report cannot settle them.
+              if (possibleApply) return await ownerHold(selected.opId, "apply_uncertain");
+              const stoppedTuple = Object.freeze({
+                claimGeneration: generation!, registerNonce: nonce!, expectedEpoch,
+              });
+              // Three serial attempts share the cleanup deadline; every refusal retains the
+              // same tuple. A lost successful response can only settle through an explicit replay ACK.
+              for (let attempt = 0; attempt < 3; attempt++) {
+                const ack = await effect(() => this.client.settleCodexSwitchStopped(runId, stoppedTuple, signal));
+                if (ack.kind === "fenced") throw new StaleClaimError();
+                if (ack.kind === "confirmed") {
+                  flight.parked = true;
+                  flight.retainedSwitchSettlement = undefined;
+                  return retain();
+                }
+              }
+              return retain();
+            };
+            let reaped = false;
+            // Register the obligation before teardown can start or the effect guard can throw.
+            flight.retainedSwitchSettlement = "unproven";
+            let rawTeardown: Promise<boolean> | undefined;
+            try {
+              reaped = await effect(() => {
+                rawTeardown = a.teardown(bounds);
+                return rawTeardown;
+              });
+            } catch { guard(); }
+            finally {
+              // The lease promise itself owns cleanup; the executor may have no join hook.
+              // Keep sink custody through cancellation, fencing and deadline interruption.
+              if (rawTeardown) await rawTeardown.catch(() => {});
+            }
+            if (!reaped) {
+              flight.retainedSwitchSettlement = "unproven";
+              hold.cancel();
+              await effect(() => this.holdRetainedSwitch(flight, runLog, signal, guard,
+                "codex_teardown_unproven", "unverified", { opId: selected.opId }));
+              return retain();
+            }
+            flight.retainedSwitchSettlement = "stopped_unconfirmed";
+            guard();
+            // Required Now/executor users drained before preflight, and teardown proved the root gone.
+            // Preflight refusal must never close this scope.
+            flight.operationScope?.close();
+            const seenSuccessors = new Set([selected.opId]);
+            let priorAmbiguous = false;
+            let result: LedgerApplyResult;
+            // Successors run serially under the existing cleanup deadline, with at most
+            // 32 outer iterations (the preflight helper also probes internally).
+            // A refusal stops the chain; A remains reaped throughout.
+            for (let attempt = 0; ; attempt++) {
+              const beforeApply = await reconcile(true);
+              if (!beforeApply.owned && !possibleApply && !beforeApply.pending)
+                return await pauseCurrent("not_applied_after_teardown");
+              if (!beforeApply.owned || beforeApply.claimGeneration !== generation ||
+                  beforeApply.registerNonce !== nonce) throw new StaleClaimError();
+              if (attempt >= 32 || !beforeApply.routeAvailable || !beforeApply.ledgerAvailable)
+                return await pauseCurrent(possibleApply ? "apply_uncertain" : "not_applied_after_teardown");
+              const next = beforeApply.pending;
+              if (!next) return await pauseCurrent(possibleApply ? "apply_uncertain" : "not_applied_after_teardown");
+              if (next.opId !== selected.opId || next.targetSecretId !== selected.targetSecretId ||
+                  next.revision !== selected.revision) {
+                if (next.claimGeneration !== generation || next.registerNonce !== nonce ||
+                    !Number.isSafeInteger(next.revision) || next.revision <= selected.revision ||
+                    seenSuccessors.has(next.opId))
+                  return await pauseCurrent(possibleApply ? "apply_uncertain" : "not_applied_after_teardown");
+                seenSuccessors.add(next.opId);
+                selected = next;
+                const observedSuccessors = new Set<string>();
+                const successor = await coordinateCodexSwitchPreflight({
+                  initial: selected, signal, now: () => performance.now(),
+                  reconcile: async () => {
+                    if (priorAmbiguous) throw new Error("successor ledger uncertain");
+                    const authority = await reconcile(true);
+                    const p = authority.pending;
+                    if (p && p.opId !== selected.opId && seenSuccessors.has(p.opId))
+                      throw new Error("successor cycle");
+                    if (p) observedSuccessors.add(p.opId);
+                    return authority;
+                  },
+                  probe: async op => {
+                    try {
+                      if (await effect(() => this.credentialSwitchLedger!.stateOf(runId, op.opId)))
+                        throw new Error("successor ledger already contains an operation");
+                    } catch (error) {
+                      possibleApply = priorAmbiguous = true;
+                      throw error;
+                    }
+                    return effect(() => this.client.preflightCodexCredentialSwitch(runId, { ...op, oldCumulative }, signal));
+                  },
+                  // A is irreversibly stopped: a refusal can only hold the current op.
+                  confirmFailedClear: async () => false,
+                  delay: ms => effect(() => new Promise<void>((resolve, reject) => {
+                    const done = () => { clearTimeout(wait); signal.removeEventListener("abort", aborted); };
+                    const aborted = () => { done(); reject(new CredentialSwitchRetainedStop()); };
+                    const wait = setTimeout(() => { done(); resolve(); }, Math.min(ms, remaining()));
+                    signal.addEventListener("abort", aborted, { once: true });
+                  })),
+                });
+                guard();
+                if (priorAmbiguous) return await pauseCurrent("apply_uncertain");
+                if (successor.kind === "fenced") throw new StaleClaimError();
+                if (successor.kind !== "ready" || successor.expectedEpoch !== expectedEpoch)
+                  return await pauseCurrent(possibleApply ? "apply_uncertain" : "not_applied_after_teardown");
+                if (successor.operation.opId !== selected.opId) {
+                  if (seenSuccessors.has(successor.operation.opId) ||
+                      successor.operation.revision <= selected.revision)
+                    return await pauseCurrent(possibleApply ? "apply_uncertain" : "not_applied_after_teardown");
+                  seenSuccessors.add(successor.operation.opId);
+                }
+                for (const opId of observedSuccessors) seenSuccessors.add(opId);
+                selected = successor.operation;
+                // Reconcile once more after readonly preflight, before the fenced send.
+                continue;
+              }
+              possibleApply = true;
+              try {
+                result = await effect(() => applyThroughLedger({
+                  applyCredentialSwitch: (id, request) => {
+                    guard();
+                    return this.client.applyCredentialSwitch(id, request, signal);
+                  },
+                }, this.credentialSwitchLedger!, runId, {
+                  claimGeneration: selected.claimGeneration, registerNonce: nonce, opId: selected.opId, oldCumulative,
+                }));
+              } catch (error) {
+                guard();
+                if (error instanceof StaleClaimError || isCheckedLifecycleControl(error)) throw error;
+                return await ownerHold(selected.opId, "apply_uncertain");
+              }
+              if (result.kind === "fenced") throw new StaleClaimError();
+              priorAmbiguous ||= "priorAmbiguous" in result && result.priorAmbiguous === true;
+              if (result.kind !== "superseded") break;
+              possibleApply = priorAmbiguous;
+              const latest = await reconcile(true);
+              if (!latest.owned || latest.claimGeneration !== generation || latest.registerNonce !== nonce)
+                throw new StaleClaimError();
+              if (!latest.pending || latest.pending.opId === selected.opId)
+                return await pauseCurrent(possibleApply ? "apply_uncertain" : "not_applied_after_teardown");
+            }
+            const clean = !priorAmbiguous &&
+              ["not_applied", "route_absent", "ledger_unavailable"].includes(result.kind);
+            if (clean) possibleApply = false;
+            if (result.kind !== "codex_applied")
+              return await ownerHold(selected.opId, clean ? "not_applied_after_teardown" : "apply_uncertain");
+            let binding: ReturnType<typeof selectCodexBinding>;
+            try { binding = selectCodexBinding({ codex: result.codex }); }
+            catch { return await ownerHold(selected.opId, "apply_uncertain"); }
+            if (binding.kind !== "codex" || result.ordinal !== (flight.codexAuthority?.ordinal ?? 0) + 1 ||
+                !Number.isSafeInteger(result.ordinal) || !Number.isSafeInteger(result.capabilityEpoch) ||
+                result.capabilityEpoch <= 0 || !Number.isSafeInteger(result.messageSeq) ||
+                result.messageSeq <= 0 || result.replay)
+              return await ownerHold(selected.opId, "apply_uncertain");
+            const bundle = Object.freeze({ binding: Object.freeze(binding.binding),
+              ordinal: result.ordinal, capabilityEpoch: result.capabilityEpoch, messageSeq: result.messageSeq });
+            const appliedAuthority = async (): Promise<void> => {
+              // A settled ledger entry is expected here; do not use the pre-apply ledger check.
+              const current = await reconcile(true);
+              if (!current.owned || current.registerNonce !== nonce) throw new StaleClaimError();
+              if (current.pending) throw new Error("pending operation after Codex apply");
+            };
+            try {
+              await appliedAuthority();
+              guard();
+              for (const token of [bundle.binding.accessToken, bundle.binding.capability]) {
+                flight.secrets.add(token); this.log.addSecret(token); flight.runScopedSecrets.push(token);
+              }
+              flight.codexAuthority = bundle;
+              flight.codexSecrets = Object.freeze({ ...result.codex });
+              flight.operationScope = undefined;
+              flight.operationAdmission = undefined;
+              if (bundle.binding.authMode === "subscription") {
+                const scope = acquireCodexOperationScope(this.client, runId, generation!,
+                  this.codexOperationWaitPolicy, operation => {
+                    const token = flight.registrationToken === undefined ? undefined :
+                      this.snapshotRegistry?.setAccountCooldown(runId, generation!, operation, flight.registrationToken);
+                    return token === undefined ? undefined :
+                      () => this.snapshotRegistry?.clearAccountCooldown(runId, generation!, token);
+                  }, ["root", "child"], runLog, codexOperationAuthorityIdentity(bundle.binding.capability));
+                scope.own();
+                flight.operationScope = scope;
+                flight.operationAdmission = scope.controller;
+                flight.releaseOperationAdmission = () => flight.operationScope?.close();
+              }
+              let replacementAdmissionOpen = false;
+              ctx.prepareCodexRootDispatch = prepareDispatch(flight.operationScope, () => {
+                if (!replacementAdmissionOpen || flight.codexAuthority !== bundle)
+                  throw new Error("Codex replacement operation admission closed or retired");
+              });
+              ctx.emit = epochEmitter(bundle.ordinal);
+              await ownedEffect(() => a.publishB(bundle, bounds));
+              if (nowLease && !nowLease.publishB(bundle)) throw new Error("Now publication refused");
+              await appliedAuthority();
+              const started = await ownedEffect(() => a.restartAndResume(savedSessionId, bounds));
+              let fresh = false;
+              if (started.kind === "confirmed_resume_refusal") {
+                if (ctx.preserveConversation) {
+                  // The credential operation committed, but B must never admit model work.
+                  // Revalidate after provider I/O, then retire only this operation's stop
+                  // so the existing policy capture can run. An ordinary pause here would
+                  // make the policy endpoint ineligible; other stop causes stay sticky.
+                  await appliedAuthority();
+                  guard();
+                  if (!hold.release({ messageSeq: bundle.messageSeq }) &&
+                      !hold.release({ messageSeq: Math.max(bundle.messageSeq, batcher.currentSeq()) }))
+                    throw new Error("Codex preserving resume sequence hold release refused");
+                  steering.settleCredentialSwitch(selected.opId, "applied");
+                  steering.rearmLifecycle();
+                  // No await or admission opening between settlement and rejection.
+                  // Keep the separate retained process-join obligation through cleanup.
+                  throw new PolicyContinuationRejected("provider_resume_rejected");
+                }
+                await appliedAuthority();
+                await ownedEffect(() => a.startFreshLineage(bounds));
+                fresh = true;
+              } else if (started.kind !== "resumed") throw new Error("Codex resume uncertain");
+              await appliedAuthority();
+              await ownedEffect(() => a.finishB(bounds));
+              guard();
+              if (nowLease && !nowLease.finishB()) throw new Error("Now finish refused");
+              if (!hold.release({ messageSeq: bundle.messageSeq }) &&
+                  !hold.release({ messageSeq: Math.max(bundle.messageSeq, batcher.currentSeq()) }))
+                throw new Error("Codex sequence hold release refused");
+              flight.retainedSwitchSettlement = undefined;
+              steering.settleCredentialSwitch(selected.opId, "applied");
+              steering.rearmLifecycle();
+              replacementAdmissionOpen = true;
+              return fresh ? "fresh_B" : "resumed_B";
+            } catch (error) {
+              guard();
+              if (error instanceof PolicyContinuationRejected || error instanceof StaleClaimError || isCheckedLifecycleControl(error)) throw error;
+              return await ownerHold(selected.opId, "initialization_failed");
+            }
+          }, { stop: { signal }, deadlineAt: Date.now() + remaining() });
+        } catch (error) {
+          flight.preserveRecoveryClone = true;
+          flight.preserveSession = true;
+          flight.keepGuardedInventoryOpen = true;
+          flight.retainedLocalCustody = true;
+          guard();
+          if (error instanceof PolicyContinuationRejected || error instanceof StaleClaimError || isCheckedLifecycleControl(error)) throw error;
+          return retain();
+        } finally { clearTimeout(timer); }
+      },
+      attemptCredentialSwitch: async (opts) => {
         // Issue #3974: an owner cancel was committed while the switch was withheld. Do not enter the
         // switch (no capture, no credential_switch* report): throw the ordinary cancel error so the
         // executor lets it reach executeClaim's dispatchFailure, which reports "run cancelled".
         if (steering.cancelCommittedUnderWithheldSwitch()) throw new Error("run cancelled");
+        // This hook belongs to Claude, including its give-up and v1 release outcomes.
+        if (isCodexBoundClaim(claim)) {
+          flight.preserveRecoveryClone = true;
+          flight.preserveSession = true;
+          flight.keepGuardedInventoryOpen = true;
+          flight.retainedLocalCustody = true;
+          throw new CredentialSwitchRetainedStop();
+        }
         if (batcher.hasCandidateReservation()) {
           // Invariant guard: no capture, report, clear or continuation. Not a checked lifecycle
           // control, so it reaches dispatchFailure's generic branch (reportGenericFailure closes
@@ -16760,9 +18574,30 @@ export class RunRunner {
           runLog.error(CANDIDATE_TRANSPORT_INVARIANT_MESSAGE, { run_id: flight.runId });
           throw new CandidateTransportInvariantError();
         }
+        flight.lastSwitchOutcome = undefined;
+        // Issue #4806: a switch signal a receipt failure raised inside a deferred revision window reached this
+        // hook from outside every switch site. It is never entered: it ends as the typed control it stands for,
+        // or fails closed with the retained custody flags set. Untagged and Codex signals keep the order above.
+        if (opts?.signal !== undefined && steering.isDeferredReceiptSignal(opts.signal)) {
+          const stop = this.classifyDeferredReceiptSignal(flight, true);
+          if (stop.failClosed) this.retainForSwitchStop(flight);
+          throw stop.error;
+        }
         const outcome = await this.runGatedSink(flight, async () => {
+          // Issue #4201: the in-place switch goes first. It decides before anything destructive runs and
+          // falls through to today's release path only on a clean `v1_release`.
+          const inPlace = await this.inPlaceCredentialSwitch(claim, flight, runLog, opts?.site ?? "implement_turn", opts?.laneSettled ?? true);
+          switch (inPlace.kind) {
+            case "continue": return "applied" as const;
+            case "gave_up": return "gave_up" as const;
+            case "fence_held": throw new CredentialSwitchRetainedStop(inPlace.held ? "held" : "unconfirmed");
+            case "option_a": throw new CredentialSwitchRetainedStop("uncertain");
+            case "retained_stop": throw new CredentialSwitchRetainedStop();
+            case "stale_stop": throw new StaleClaimError();
+            case "v1_release": break;
+          }
           const outcome = await this.enterCredentialSwitch(claim, flight, runLog);
-          if (outcome === "retained_held") throw new CredentialSwitchRetainedStop(true);
+          if (outcome === "retained_held") throw new CredentialSwitchRetainedStop("held");
           if (outcome === "retained_stop") {
             // The switch could not be confirmed (BLOCKING-2/3 rework). enterCredentialSwitch RETAINED
             // all work (the preserve flags stay set); STOP the flight NON-TERMINAL by throwing to
@@ -16790,7 +18625,19 @@ export class RunRunner {
         });
         // The marker cleanup and the switch settle must leave the sink before the next tick starts.
         // A release or an uncertain settle keeps the interrupted lifecycle sticky.
+        flight.lastSwitchOutcome = outcome;
         if (outcome === "gave_up") steering.rearmLifecycle();
+        if (outcome === "applied") {
+          // The held-state trip is spent and the credential moved: re-arm the lifecycle (as a give-up
+          // does) and point the context's token at the published credential.
+          steering.rearmLifecycle();
+          ctx.oauthToken = flight.credential!.current().token;
+          // Issue #4806: renew the memory context a trip retired at a parked human gate.
+          this.renewParkedWorkerMemory(flight, opts?.site ?? "implement_turn");
+        }
+        if (outcome === "gave_up" || outcome === "released") {
+          if (flight.workerMemory) flight.workerMemory.parkedSwitchRetired = undefined;
+        }
         if (outcome === "released") {
           pendingCheckedApproval = undefined;
           pendingCheckedRevise = undefined;
@@ -16827,58 +18674,22 @@ export class RunRunner {
         } }
         : {}),
       codexRootAdmissionActive: () => flight.operationAdmission?.active() ?? false,
-      prepareCodexRootDispatch: flight.operationScope?.bind(async (signal, localCheck, kind = "root") => {
-        if (!flight.operationAdmission?.active())
-          return () => !flight.operationAdmission?.active();
-        const source = revisionRecovery?.dispatchSource();
-        const control = new AbortController();
-        const operationSignal = AbortSignal.any([
-          signal, control.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal,
-        ]);
-        const check = (): void => {
-          localCheck();
-          operationSignal.throwIfAborted();
-          if (steering.isCancelled()) throw new Error("run cancelled");
-          if (steering.claimFence() !== undefined || flight.claimGeneration !== (claim.claim_generation ?? 0))
-            throw new StaleClaimError();
-          if (flight.active?.shuttingDown || this.shuttingDownGlobal)
-            throw new Error("worker shutdown during Codex operation admission");
-          try { revisionRecovery?.assertDispatchSource(source, kind === "root"); }
-          catch (error) {
-            // A lead check can consume a replacement verdict. Preserve
-            // that control outcome when the admission catch rechecks currency.
-            control.abort(error);
-            throw error;
-          }
-        };
-        check();
-        const unsubscribe = steering.observeRevisionDispatchControl(() => {
-          try { check(); } catch (error) { control.abort(error); }
-        });
-        let permit!: () => boolean;
-        try {
-          permit = await flight.operationAdmission.admit({ operation_id: randomUUID(), kind,
-            ...(source ? { source } : {}) }, operationSignal, check,
-          async () => { await revisionRecovery?.proveDispatchSource(source, check, kind === "root"); check(); });
-        } catch (error) {
-          check();
-          if (error instanceof CodexOperationAdmissionError) {
-            if (error.reason === "authority_lost") throw new StaleClaimError();
-            if (error.reason === "stale_source")
-              throw new PlanRevisionRecoveryStoppedError("plan revision dispatch lost its source");
-          }
-          throw error;
-        } finally { unsubscribe(); }
-        permit();
-        check();
-        return () => { const valid = permit(); check(); return valid; };
-      }),
+      prepareCodexRootDispatch: prepareDispatch(flight.operationScope),
       beforePlanRevisionTurn: (observer, remainingWallMs) => revisionRecovery?.beforeTurn(observer, remainingWallMs) ?? Promise.resolve(),
       retryPlanRevisionTurn: async (cause, observer, remainingWallMs) => {
         if (!(cause instanceof TransientRecoveryError) || (!cause.providerOrigin && cause.idleStallKind !== "zero_evidence") || !revisionRecovery) throw cause;
         return revisionRecovery.retry(cause, observer, remainingWallMs);
       },
-      gatePlan: async (planMd, milestones, onPlanPersisted, settles, semanticSubmission) => {
+      gatePlan: async (rawPlanMd, rawMilestones, onPlanPersisted, settles, rawSemanticSubmission, releaseSwitchDefer) => {
+        // The semantic proposal is model-authored too and reaches the compile (and the persisted
+        // candidate); `{ invalid: true }` keeps its shape since it carries no strings.
+        const semanticSubmission = rawSemanticSubmission === undefined ? undefined : redactStrings(rawSemanticSubmission, flight.redactText);
+        // The plan and milestone titles are model-authored and reach the api through the semantic
+        // compile, the cross-check candidate and the awaiting_approval/running reports. The api's
+        // scrub is pattern-based and cannot catch a prefixless provider key, so redact every string
+        // here, before any of those consumers, with the run's own secret set.
+        const planMd = flight.redactText(rawPlanMd);
+        const milestones = rawMilestones === undefined ? undefined : redactStrings(rawMilestones, flight.redactText);
         flight.initialPlanningEligible = false;
         if (flight.workerMemory) flight.workerMemory.revisionContext = undefined;
         // PRD #71 M5: a CI-config-classified ci_fix plan must NOT take the auto-approve
@@ -16894,7 +18705,7 @@ export class RunRunner {
         if (semanticGate) {
           try {
             if (!barePath) throw new Error("semantic candidate: bare source unavailable");
-            semanticDiff = await this.captureCheckedPlanningDiff(runnerClone.path, runnerClone.baseCommit, barePath, steering.lifecycleSignal(), runLog);
+            semanticDiff = await this.captureCheckedPlanningDiff(runnerClone.path, runnerClone.baseCommit, barePath, steering.lifecycleSignal(), runLog, flight.redactText);
             if ("refusal" in semanticDiff) throw new Error(`semantic candidate: planning diff unavailable (${semanticDiff.refusal}: ${semanticDiff.diagnostic})`);
             semanticSources = await captureSemanticSources(this.git, {
               barePath, repo: claim.repo.id, headSha: runnerClone.baseCommit,
@@ -16946,7 +18757,7 @@ export class RunRunner {
         const eligible = requiredEligible || gatedEligible;
         // Older api (no plan_cross_check_codex_lead): do not submit a Codex lead's check, park at
         // the human gate. This is a capability check, NOT a mapping of 409 refusals.
-        const codexLeadUnsupported = !!claim.secrets.codex && claim.plan_cross_check_codex_lead !== true;
+        const codexLeadUnsupported = isCodexBoundClaim(claim) && claim.plan_cross_check_codex_lead !== true;
         let crossCheckReason: string | undefined;
         let checkedApproval: Extract<Awaited<ReturnType<typeof checkPlan>>, { kind: "approve" }>["response"] | undefined;
         let checkedFields: PlanCrossCheckStateRequest | undefined;
@@ -17049,7 +18860,7 @@ export class RunRunner {
               checkedFields = { status: "awaiting_approval", plan_cross_check_gate_reason: "codex_lead_unsupported" };
               checkedHuman = { phase: "publishinginitial", onApplied: () => releaseStateBarrier?.() };
             } else {
-              const captured = semanticDiff ?? await this.captureCheckedPlanningDiff(runnerClone.path, runnerClone.baseCommit, barePath, steering.lifecycleSignal(), runLog);
+              const captured = semanticDiff ?? await this.captureCheckedPlanningDiff(runnerClone.path, runnerClone.baseCommit, barePath, steering.lifecycleSignal(), runLog, flight.redactText);
               if ("refusal" in captured) {
                 crossCheckReason = `plan cross-check: planning diff refused (${captured.refusal}: ${captured.diagnostic})`;
                 checkedFields = { status: "awaiting_approval", plan_cross_check_gate_reason: "planning_diff_refused",
@@ -17205,6 +19016,7 @@ export class RunRunner {
         // backlog drained), whatever the executor. A gate shown first would bump the epoch, and a
         // replayed approve read after it would approve a plan no human saw. Resolves at once once
         // delivered (an SDK claim already awaited it in takeResumedGateEvent).
+        if (claim.eval_trial && !effectiveAutoApprove) throw new EvalTrialError("needs_human: approval_blocked");
         if (claim.plan_approved !== true && !!claim.plan_md?.trim() && !effectiveAutoApprove)
           await this.awaitResumedDelivery(runId, steering, batcher, runLog, checkedHuman ? steering.lifecycleSignal() : cancel.signal);
         const semanticReports = new WeakMap<StateRequest, PlanCrossCheckStateRequest>();
@@ -17234,6 +19046,7 @@ export class RunRunner {
           steering,
           semanticCompiled ? reportSemanticState : checkedHuman || checkedApproval ? reportCheckedState : reportState,
           runLog,
+          (text) => flight.redactText(text),
           effectiveAutoApprove,
           crossCheckReason,
           repoAgents,
@@ -17280,6 +19093,14 @@ export class RunRunner {
           gatedPresentation ? { ...gatedPresentation, milestones: presentedMilestones ?? [],
             claimGeneration: flight.claimGeneration } : undefined,
           claim.requested_agent_source,
+          releaseSwitchDefer,
+          // Issue #4806: an ordinary human gate (no associated checked gate) keeps its published wait so an applied
+          // in-place switch re-joins it.
+          !checkedHuman && !checkedApproval ? { set: (wait) => {
+            const gate = Symbol("ordinary-gate");
+            flight.ordinaryGateWait = { gate, wait };
+            return gate;
+          }, clear: (gate) => { if (flight.ordinaryGateWait?.gate === gate) flight.ordinaryGateWait = undefined; } } : undefined,
         ).catch((error) => {
           if (checkedHuman || checkedApproval) {
             if (error instanceof CredentialSwitchSignal) {
@@ -17295,23 +19116,14 @@ export class RunRunner {
         }
         // Human-in-the-loop iff the plan reached an approve verdict via the PARK path
         // (not the auto short-circuit). Read by the pre-push guard below.
-        flight.ciFixHumanApproved = verdict.kind === "approve" && !effectiveAutoApprove;
-        const memory = flight.workerMemory;
-        if (memory && verdict.kind === "approve") {
-          memory.resumeReady = true;
-          memory.epochReady = true;
-        } else if (memory && verdict.kind === "revise" && verdict.automatic !== true && verdict.inputId !== undefined && memory.context) {
-          if (memory.phaseToken && this.memoryRuntime!.commands.releasePhase(memory.phaseToken)) {
-            memory.phaseToken = undefined;
-            memory.revisionContext = memory.context;
-          }
-        }
-        revisionRecovery?.accept(verdict);
-        this.trackRevisionVerdict(flight, verdict);
+        this.settleGateVerdict(flight, verdict, revisionRecovery, effectiveAutoApprove);
         return verdict;
       },
       ...((claim.auto_approve && claim.plan_cross_check_required || !claim.auto_approve && claim.plan_cross_check_gated) && !seeded ? {
         continueExistingPlanGate: async (otherwise: () => Promise<PlanVerdict>) => {
+          // Issue #4806: the outcome of the switch that interrupted the wait, consumed once.
+          const switchOutcome = flight.lastSwitchOutcome;
+          flight.lastSwitchOutcome = undefined;
           // Issue #3953: a serviced switch after an automatic checker REVISE resumes with that
           // exact verdict (one-shot) instead of re-running the plan gate; any other continuation
           // clears it.
@@ -17326,18 +19138,39 @@ export class RunRunner {
             return tracked(revise.verdict);
           }
           if (continueCheckedStorage) return tracked(await continueCheckedStorage());
-          if (!checkedHuman) return tracked(await otherwise());
+          if (!checkedHuman) return await joinOrdinaryGate(switchOutcome) ?? tracked(await otherwise());
           if (!checkedHuman.continueWait || checkedHuman.phase === "terminal" || checkedHuman.phase === "revisionplanning")
             return checkedFailure(new Error("plan cross-check: existing human wait unavailable"));
-          try { return tracked(await checkedHuman.continueWait()); }
+          let verdict: PlanVerdict;
+          try { verdict = await checkedHuman.continueWait(); }
           catch (error) { return checkedFailure(error); }
+          // Issue #4806: after an APPLIED switch this wait is the only verdict path (the gatePlan tail never runs
+          // for it), so the same bookkeeping the tail does runs here, outside the failure handling above.
+          if (switchOutcome === "applied") {
+            this.settleGateVerdict(flight, verdict, revisionRecovery, false);
+            return verdict;
+          }
+          return tracked(verdict);
+        },
+      } : !seeded ? {
+        // Issue #4806: an ordinary human gate re-joins its very wait after an APPLIED switch, never republishing. An
+        // auto-approved claim forced to a human gate (e.g. ci_fix) takes the same path; with nothing saved it re-runs.
+        continueExistingPlanGate: async (otherwise: () => Promise<PlanVerdict>) => {
+          const switchOutcome = flight.lastSwitchOutcome;
+          flight.lastSwitchOutcome = undefined;
+          return await joinOrdinaryGate(switchOutcome) ?? otherwise();
         },
       } : {}),
       // PRD #88 clarification park: surface the question, post awaiting_input, and
       // return the answer the steering channel resolves. An autopilot claim
       // short-circuits to a sentinel answer (see askUser) — such a run never parks.
-      askUser: (questions) =>
-        this.askUser(
+      askUser: async (questions) => {
+        if (claim.eval_trial) {
+          const error = new EvalTrialError("needs_human: question");
+          cancel.abort(error);
+          throw error;
+        }
+        return this.askUser(
           runId,
           questions,
           batcher,
@@ -17349,7 +19182,8 @@ export class RunRunner {
           { confirmRunning: (resolveRunKind(claim.kind) === "issue" && !claim.interactive) ||
             revisionRecovery?.hasActiveRevision === true,
             revisionSettlement },
-        ),
+        );
+      },
       // Issue #1593: the worker-authored fallback park for a planning turn that stayed
       // prose-only after a nudge. Fixed question, no model text; autopilot never parks.
       askPlanMissing: () =>
@@ -17403,6 +19237,9 @@ export class RunRunner {
         // into a server-derived MAX(consumed) and strand the run: the last-DELIVERED id does
         // NOT advance during the round-trip (the follow-up waiter is armed only AFTER this
         // report returns, below), so the racing follow-up is excluded and its later wake wins.
+        // Issue #4479: the park sequence THIS park's ACK carried; local to this invocation, so a
+        // later park never reuses it. Unset on the skip path and on an api that does not send it.
+        let parkSeq: number | undefined;
         if (!steering.hasPendingFollowUpOutcome()) {
           // Read the ACK the same way askUser and the limit park do: the park TOOK only if
           // the server reports `awaiting_followup`. SetRunAwaitingFollowup (M2) matches
@@ -17419,6 +19256,7 @@ export class RunRunner {
               `${REASON_FOLLOWUP_NOT_PARKED} (server reports ${parked ?? "an unreadable status"})`,
             );
           }
+          parkSeq = ack.followupParkSeq;
           runLog.info("interactive task: awaiting follow-up", { run_id: runId });
         } else {
           // issue #559 M3: the SKIP path. A follow-up (or stop/cancel) is already buffered,
@@ -17458,7 +19296,14 @@ export class RunRunner {
             );
           }
         }
-        const outcome = await steering.awaitFollowUp(idleMs);
+        let outcome = await steering.awaitFollowUp(idleMs);
+        // Issue #4479: an idle or stopped end is about to finalize; move the server's awaiting_followup
+        // row back to running first, or the publication intent refuses it forever. Nothing changes
+        // without this park's sequence, the negotiated feature or a usable publication resume (the
+        // callee checks the last two before each send that follows no unknown send).
+        if (parkSeq !== undefined && outcome.kind === "ended" && (outcome.reason === "idle" || outcome.reason === "stopped")) {
+          outcome = await this.admitFollowUpFinalize(flight, outcome, idleMs, parkSeq, (body) => reportState(body));
+        }
         if (outcome.kind === "followup" && flight.workerMemory) flight.workerMemory.resumeReady = true;
         return outcome;
       },
@@ -17598,6 +19443,7 @@ export class RunRunner {
       // (file://, no PAT) — so a future credentialed git op MUST stay after the reap.
       // Best-effort throughout: a checkpoint must NEVER fail the run.
       checkpoint: async (opts) => {
+        if (claim.eval_trial) return;
         if (opts.reap && opts.sink === "done_checkpoint" && executor.safety) {
           if (!codeGate) clearCodeSnapshot();
           // A new actual completion attempt resets only its fallback identity.
@@ -17622,7 +19468,11 @@ export class RunRunner {
       },
       // issue #1932 D2: the pre-exit secret remediation gate, serialized with the mid-turn tick.
       secretRemediationGate: (options) =>
-        this.runGatedSink(flight, () => this.runSecretRemediationGate(flight, barePath, runnerClone, options)),
+        this.runGatedSink(flight, () => this.runSecretRemediationGateScoped(flight, barePath, runnerClone, options)),
+      // issue #4258: advisory, non-terminal mid-run consumer; a no-op unless a trigger is pending.
+      midRunSecretRemediation: () => flight.secretRemediation?.midRunTrigger
+        ? this.runGatedSink(flight, () => this.runMidRunSecretRemediationScoped(flight, barePath, runnerClone))
+        : Promise.resolve({ action: "proceed" as const }),
       ...(claim.code_cross_check_required === true
         && isCodePublishingKind(claim.kind ?? "issue") ? {
         codeCrossCheckGate: async (completion: { interlocked: boolean; reportOnly?: boolean; repairAvailable?: boolean; notCode?: boolean; confirmedEmptyPrompt?: boolean }) => {
@@ -17634,7 +19484,8 @@ export class RunRunner {
               if (!barePath) return "";
               const read = await readRepoInstructionsAtCommit(this.git, barePath, instructionsCommit, { timeoutMs: 15_000, signal });
               if (!("text" in read)) runLog.warn("code cross-check repository instructions not read", { reason: read.dropped });
-              return "text" in read ? read.text : "";
+              // PRD #4416 M2: repository text leaves the worker redacted with the run's own secret set.
+              return "text" in read ? flight.redactText(read.text) : "";
             },
             snapshot: async () => {
               if (!barePath || (executor.safety && (steering.lifecycleSignal().aborted || this.shuttingDownGlobal))) {
@@ -17720,7 +19571,8 @@ export class RunRunner {
         reportCrossCheckDispositions: (batch: import("./code-cross-check-contract.js").CodeCrossCheckDispositionBatch) =>
           this.runGatedSink(flight, async () => {
             if (!codeGate) throw new Error("code cross-check repair is not active");
-            return codeGate.report(batch);
+            // The model-authored `reason` is POSTed to the api, whose scrub cannot catch a prefixless provider key.
+            return codeGate.report(batch.map(d => ({ ...d, reason: flight.redactText(d.reason) })));
           }),
         codeCrossCheckSummary: () => this.runGatedSink(flight, async () => codeGate?.persistedSummary()),
       } : {}),
@@ -17767,7 +19619,7 @@ export class RunRunner {
           return { kind: "paused" } as const;
         };
         const checkAck = (ack: StateAck): void => {
-          if (ack.credentialSwitch) steering.tripCredentialSwitch(ack.credentialSwitch.generation);
+          if (ack.credentialSwitch) steering.tripCredentialSwitch(ack.credentialSwitch.generation, ack.credentialSwitch.op_id);
           if (ack.status === "paused" && ack.holdReason === "budget_exhausted") throw new ServerWallParkedError();
           if (ack.staleClaim || ack.credentialSwitchReleased) throw new StaleClaimError();
           if (ack.reason === "wall_pending" || ack.reason === "wall_expired") steering.seedPauseRequested("wall");
@@ -17861,6 +19713,7 @@ export class RunRunner {
         }
       },
       parkForPause: async (pausedAt) => {
+        if (claim.eval_trial) throw new EvalTrialError("eval_trial_failed");
         const parked = await this.handlePausePark(claim, flight, pausedAt, { origin: "owner" });
         if (!parked) steering.rearmLifecycle();
         return parked;
@@ -17878,6 +19731,7 @@ export class RunRunner {
         ? at => this.enterIterationPark(flight, claim, runLog, at)
         : undefined,
       parkForWall: async () => {
+        if (claim.eval_trial) throw new EvalTrialError("wall_exceeded");
         const episode = this.isCodexCapture(claim, flight) ? this.newCaptureEpisode(flight) : undefined;
         const outcome = await this.runGatedSink(flight, () => this.enterWallPark(flight, claim, runLog, { episode }));
         if (outcome === "refused" && !(flight.wallParkRefresh?.completionAttempts && flight.wallParkRefresh.completionAttempts > 0)) steering.rearmLifecycle();
@@ -17905,7 +19759,7 @@ export class RunRunner {
       recordCompletionAttempt: async ({ declared, head, worktreeFingerprint, nonClosing }) => {
         const result = await this.client.recordCompletionAttempt(runId, {
           milestonesCompleted: declared,
-          nonClosing,
+          nonClosing: nonClosing === undefined ? undefined : { ...nonClosing, reason: redactNonClosingReason(flight.redactText, nonClosing.reason) },
           head,
           worktreeFingerprint,
           // PRD #1247 M5: stamp the claim-lane generation (the SAME value the reportState closure
@@ -17930,6 +19784,7 @@ export class RunRunner {
       // above is true; a legacy or seeded run leaves it false and never reaches this seam.
       // issue #1597 M2: gated against the mid-turn tick (it reaps and captures a restore point).
       enterCompletionHold: (reason, options) => {
+        if (claim.eval_trial) throw new EvalTrialError("needs_human: approval_blocked");
         const episode = this.isCodexCapture(claim, flight) ? this.newCaptureEpisode(flight) : undefined;
         return this.runGatedSink(flight, () => this.enterCompletionHold(flight, claim, reason, runLog, {
           ...options, episode,
@@ -17991,7 +19846,7 @@ export class RunRunner {
     // signal (steering.lifecycleSignal(), re-armed after a declined pause or refused wall park),
     // not flight.cancel; a shutdown aborts that lifecycle as well as flight.cancel, so the same
     // settlement happens before the shutdown branch runs.
-    const ticker = barePath
+    const ticker = barePath && !claim.eval_trial
       ? this.startMidTurnTicker(flight, barePath, runnerClone.path, runnerClone.branch, (tickOpts) =>
           checkpointBody({ reap: false, quiet: true, tickSteps: true, ...tickOpts }),
         )
@@ -18039,6 +19894,10 @@ export class RunRunner {
         const checkRemediation = await this.withLaunchLockRetry(flight, round => this.requireLaunchAuthority(flight, round));
         let execution: Promise<ExecutorResult>;
         checkRemediation();
+        // Issue #4201 (A.3): the prologue is over. A switch latched during it trips here, synchronously, and
+        // the executor's first wait or turn rejects with it, which its site handles in place (proof before
+        // apply). Closed immediately before run so nothing awaits between the service and the executor.
+        flight.prologueSwitchHold?.close({ service: true });
         try { execution = executor.run(ctx); }
         catch (value) {
           executionRejection.executorRejected = true;
@@ -18067,7 +19926,7 @@ export class RunRunner {
       // the outbox as `finalize record not written` and the run continues exactly as before).
       // Only this run lane writes it, and a rejected executor.run never reaches this line.
       this.retireWorkerMemory(flight);
-      await this.journalFinalizeRecord(flight, result);
+      if (!claim.eval_trial) await this.journalFinalizeRecord(flight, result);
     } catch (err) {
       diskParked = err instanceof DiskParkSignal || (err instanceof PauseNowSignal && steering.getPauseMode() === "disk");
       throw err;
@@ -18237,12 +20096,14 @@ export class RunRunner {
     flight: RunFlight,
     executor: Executor,
     site: string,
-    opts: { processOnly?: boolean; keepClone?: boolean } = {},
+    opts: { processOnly?: boolean; keepClone?: boolean; deadlineAt?: number; stop?: CheckpointStop } = {},
   ): Promise<void> {
     const q = await this.quiesceRun(flight, executor, {
       mode: "own",
       site: opts.processOnly ? `${site}:after_runner_git` : site,
       processOnly: opts.processOnly,
+      ...(opts.deadlineAt !== undefined ? { deadlineAt: opts.deadlineAt } : {}),
+      ...(opts.stop !== undefined ? { stop: opts.stop } : {}),
     });
     if (!q.blocked) return;
     // Keep the clone and its recovery journal: the terminal finally must not retire a tree a
@@ -18326,6 +20187,142 @@ export class RunRunner {
     }
   }
 
+  /**
+   * Issue #4479: an interactive task park whose follow-up wait ended idle or stopped finalizes next, but
+   * the server still holds the run at awaiting_followup, where the publication intent refuses (it needs
+   * running). Ask the server to move the run back to running (`followup_finalize`, bound to the park
+   * sequence its park ACK carried) BEFORE the outcome reaches the executor. Only an `admitted` reply
+   * returns the finalize outcome; observing `running` through ownership never proves admission.
+   *
+   * `parkSeq` is local to one park. Before every send that follows no unknown send, the negotiated feature
+   * and a usable publication resume are re-checked; without them the outcome is returned untouched, as before, unless a cancel arrived.
+   * After a send whose reply is unknown the loop only ever resends (the server replay is idempotent)
+   * under the interrupts of the publication enrollment reconciliation: it never re-runs the park and
+   * never lets the finalize outcome through unconfirmed.
+   *
+   * An unconfirmed admission holds the flight indefinitely: it resends until a reply confirms it, or
+   * until a cancel, a shutdown, a lifecycle abort or a claim fence interrupts the loop. It publishes
+   * nothing meanwhile. An error thrown before any request is issued (the client's local guard) is never
+   * ambiguous: while no earlier send is unknown, the outcome returns untouched, as before. While the feature
+   * is absent after an unknown send nothing is resent (the loop only waits, and logs once per streak);
+   * sending resumes when a later heartbeat advert restores the feature.
+   */
+  private async admitFollowUpFinalize(
+    flight: RunFlight,
+    first: FollowUpOutcome,
+    idleMs: number,
+    parkSeq: number,
+    send: (body: StateRequest) => Promise<StateAck>,
+  ): Promise<FollowUpOutcome> {
+    const { runLog } = flight;
+    const cancelled: FollowUpOutcome = { kind: "ended", reason: "cancelled" };
+    let outcome: FollowUpOutcome = first;
+    let ambiguous = false;
+    let sentOnce = false;
+    let unsendableLogged = false;
+    // After an unknown send, a send the client refuses locally (feature gone) or an api that does not know
+    // the state leaves nothing to resend: say so once per streak.
+    const unsendable = (why: string): void => {
+      if (unsendableLogged) return;
+      unsendableLogged = true;
+      runLog.warn("interactive task: follow-up finalize is not being resent after an unconfirmed attempt; holding until it can be", { run_id: flight.runId, why });
+    };
+    const keep = (): void => {
+      flight.preserveRecoveryClone = true;
+      flight.preserveSession = true;
+      flight.stoppedSourceKept = true;
+    };
+    // The #3846 interrupt set. A cancel is not thrown: it becomes the cancelled outcome, which the
+    // executor raises as REASON_CANCELLED. A credential-switch abort after an unknown
+    // send is deliberately skipped (the park is never re-run, so it counts as unconfirmed).
+    const interrupted = (): boolean => {
+      try {
+        if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
+        if (flight.steering.isCancelled()) return true;
+        if (flight.active?.shuttingDown || this.shuttingDownGlobal) throw new Error("worker shutdown");
+        for (const lifecycle of this.retainedLifecycleSignals(flight)) {
+          if (ambiguous && lifecycle.aborted && lifecycle.reason instanceof CredentialSwitchSignal) continue;
+          lifecycle.throwIfAborted();
+        }
+      } catch (error) {
+        keep();
+        throw error;
+      }
+      return false;
+    };
+    for (;;) {
+      if (outcome.kind !== "ended" || (outcome.reason !== "idle" && outcome.reason !== "stopped")) return outcome;
+      const stopped = outcome.reason === "stopped";
+      // While no earlier send is unknown, a withdrawn feature or publication resume means today's behaviour.
+      // A cancel that arrived meanwhile still wins over that return.
+      if (!ambiguous && (!this.client.hasFeature(FOLLOWUP_FINALIZE_ADMISSION_FEATURE) || !this.publicationResumeAvailable()))
+        return flight.steering.isCancelled() ? cancelled : outcome;
+      if (sentOnce) {
+        if (interrupted()) return cancelled;
+      } else if (flight.steering.isCancelled()) return cancelled;
+      sentOnce = true;
+      let result: FollowupFinalizeResult;
+      try {
+        const ack = await send({ status: "followup_finalize", followup_park_seq: parkSeq });
+        result = ack.followupFinalize ?? { kind: "unconfirmed" };
+        unsendableLogged = false;
+      } catch (error) {
+        if (error instanceof StaleClaimError || error instanceof RetainedRecoveryStop || error instanceof ServerWallParkedError) throw error;
+        if (error instanceof ReportPreconditionError) {
+          // Thrown by the client before any request: never ambiguous.
+          if (!ambiguous) return flight.steering.isCancelled() ? cancelled : outcome;
+          unsendable("client_precondition");
+          result = { kind: "unconfirmed" };
+        } else if (isFollowupFinalizeUnsupported(error)) {
+          // A rolled-back api that does not know the state: today's behaviour on the first send, and
+          // never a license to finalize once an earlier send might have applied.
+          if (!ambiguous) return flight.steering.isCancelled() ? cancelled : outcome;
+          unsendable("api_does_not_know_the_state");
+          result = { kind: "unconfirmed" };
+        } else if (this.isDefinitiveApiRefusal(error)) {
+          // The api will answer this the same way every time (ownership unknown): retain, report nothing.
+          keep();
+          throw new StaleClaimError();
+        } else if (error instanceof CredentialSwitchSignal && !ambiguous) {
+          throw error;
+        } else {
+          result = { kind: "unconfirmed" };
+          runLog.warn("interactive task: follow-up finalize send not confirmed; retrying", { run_id: flight.runId, error: errMessage(error) });
+        }
+      }
+      switch (result.kind) {
+        case "admitted":
+          runLog.info("interactive task: follow-up finalize admitted", { run_id: flight.runId, reason: outcome.reason });
+          return flight.steering.isCancelled() ? cancelled : outcome;
+        // A stale_claim reply never reaches here: the reportState closure throws StaleClaimError first.
+        case "refused": {
+          if (result.reason === "followup_finalize_refused")
+            throw new TrustedExecutionRefusal(`${REASON_FOLLOWUP_NOT_PARKED} (the server refused the follow-up finalize admission)`);
+          if (result.reason === "followup_pending" && stopped)
+            throw new TrustedExecutionRefusal(`${REASON_FOLLOWUP_NOT_PARKED} (the server reports a pending follow-up after a stop)`);
+          if (result.reason === "followup_pending") flight.followUpPendingRearms = (flight.followUpPendingRearms ?? 0) + 1;
+          runLog.info("interactive task: follow-up finalize refused; waiting again", {
+            run_id: flight.runId, reason: result.reason, followup_pending_rearms: flight.followUpPendingRearms ?? 0,
+          });
+          // A definite answer: the run is still parked. Wait again with a fresh idle window; a pending
+          // follow-up or cancel is delivered by the poll loop and resolves this wait.
+          ambiguous = false;
+          outcome = await flight.steering.awaitFollowUp(idleMs);
+          if (outcome.kind === "ended" && (outcome.reason === "idle" || outcome.reason === "stopped")) {
+            // The wait ended idle or stopped again: pay the backoff so the resend is bounded (a sticky
+            // stop returns at once).
+            await this.waitRecoveryRetry(flight, false, this.recoveryRetryMs);
+          }
+          break;
+        }
+        case "unconfirmed":
+          ambiguous = true;
+          await this.waitRecoveryRetry(flight, false, this.recoveryRetryMs);
+          break;
+      }
+    }
+  }
+
   private async getObservedRunOwnership(
     flight: RunFlight, options?: Parameters<WorkerClient["getRunOwnership"]>[1],
   ): Promise<RunOwnershipResponse> {
@@ -18387,7 +20384,9 @@ export class RunRunner {
       /** issue #3644: `<run>:<attempt>` markers that must be neither killed nor ignored (an independent restore's predecessor). */
       protectedMarkers?: string[];
       /** issue #3980: absolute deadline of a bounded Claude gate checkpoint; absent = unchanged behaviour. */
-      deadlineAt?: number },
+      deadlineAt?: number;
+      /** Terminal preservation lane stop: aborted = refuse queued gate admission and start no further step; absent = unchanged behaviour. */
+      stop?: CheckpointStop },
   ): Promise<{ outcome: QuiesceRunOutcome; blocked: boolean }> {
     // issue #3644 plan 3.4 (a): until the restore's seed returns, P's processes, clone and HOME belong to the other incarnation.
     // Refuse before any kill, settle, scan or reap; every caller reads a blocked proof as "not quiescent" and keeps what it holds.
@@ -18399,9 +20398,14 @@ export class RunRunner {
     //   not reached    the shutdown arm's reapForSink -> quiesceOrBlockSink: RestoreRouteStop / RetainedRecoveryStop are excluded from
     //                  that arm, so it is unreachable in the window. Were it ever reached on a Codex executor, safety.withBoundary
     //                  would run BEFORE this guard, so the guard alone would not protect P there.
+    //   not reached    handlePermanentFailure's terminal reapRecoveryProviderForSettle -> reapForSink (the batcher breaker): the
+    //                  handler IS reached in the window, but it returns for restoreUnsupportedHold first and, behind its
+    //                  policyHold/iterationParkState/workerMemory returns, stops nonterminally while restorePredecessor is set,
+    //                  before any reap (#4644).
     //   permitted      the seed's own beforeSeed sweep (S's executor, explicit P-free targets).
     //   covered else   settleForCredentialCapture and the credential switch: enterRetainedCredentialSwitch stops before settling
-    //                  (3.4 b); the finally's park reap and HOME teardown skip P's HOME (3.4 d, restoreUnsupportedHold).
+    //                  (3.4 b), and escapedInPlaceSwitch (the closed-route arm) skips settlement and goes straight to the op-fenced
+    //                  hold for a restore-route predecessor flight; the finally's park reap and HOME teardown skip P's HOME (3.4 d, restoreUnsupportedHold).
     //   unreachable    every site after the window: pause_park, iteration_park, wall_park, completion_hold, finalize, the milestone
     //                  checkpoint and the tick, handleRecoveryExhausted's disk/transient/credential parks (their errors are not
     //                  thrown by the route), the legacy recovery loop and the retained rehold (the route returns or stops before
@@ -18420,9 +20424,10 @@ export class RunRunner {
     }
     try { return await flight.sinkGate.run(async () => {
       MaintenanceBudget.current()?.check();
-      const deadlineExpired = (): boolean => opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt;
+      const deadlineExpired = (): boolean =>
+        (opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt) || opts.stop?.signal.aborted === true;
       const deadlineBlocked = (reap?: RunProcessReap | { failure: string }): { outcome: QuiesceRunOutcome; blocked: boolean } => {
-        flight.runLog.warn("run quiescence not attempted: the gate checkpoint deadline is exhausted", { site: opts.site });
+        flight.runLog.warn("run quiescence not attempted: the gate checkpoint deadline is exhausted or its stop is aborted", { site: opts.site });
         if (!executor.safety) flight.evidenceJoinFailed = true;
         const base: QuiesceRunOutcome = {
           process: { state: "unverified", processes: [], killed: [], detail: "gate checkpoint deadline exhausted" },
@@ -18568,7 +20573,17 @@ export class RunRunner {
         });
       }
       return { outcome, blocked };
-    }); } catch (error) {
+    }, opts.stop); } catch (error) {
+      if (opts.stop?.signal.aborted && (error instanceof CheckpointSoftDeadlineError || error instanceof GitBoundaryAbortError)) {
+        // The stop refused or forfeited the gate wait, or fired during/after the gated body (whose result is then discarded):
+        // not proven quiescent, so blocked and unverified like deadlineBlocked.
+        flight.runLog.warn("run quiescence not completed: the terminal preservation stop is aborted", { site: opts.site });
+        if (!executor.safety) flight.evidenceJoinFailed = true;
+        return { outcome: {
+          process: { state: "unverified", processes: [], killed: [], detail: "terminal preservation stop" },
+          docker: { state: "not_wired", removed: [], detail: "terminal preservation stop" },
+        }, blocked: true };
+      }
       if (!this.cancellationExpired(flight) && !MaintenanceBudget.current()?.signal.aborted) throw error;
       flight.preserveRecoveryClone = true;
       flight.preserveSession = true;
@@ -18662,6 +20677,16 @@ export class RunRunner {
       throw error;
     }
     if (context.barePath !== barePath || context.branch !== branch) throw new Error("owed candidate flight context changed");
+    // issue #4481: the only admission writer. One attempt per flight, before the first fetch or pin
+    // of this generation, and only for inventory-guarded code-publishing flights (the only ones a cap
+    // release can serve). A failed admission is latched and logged; that generation then lacks
+    // provenance, so the cap release gate fails closed later.
+    if (context.generation !== null && flight.inventoryGuarded === true && isCodePublishingKind(flight.runKind) && flight.refusalAdmission === undefined) {
+      const positive = context;
+      flight.refusalAdmission = (async () => this.git.admitRefusalProvenance(positive))().catch(() => "failed" as const);
+      const admitted = await flight.refusalAdmission;
+      if (admitted === "failed") flight.runLog.warn("refusal provenance admission failed; cap release will fail closed", { generation: positive.generation });
+    } else if (flight.refusalAdmission !== undefined) await flight.refusalAdmission;
     flight.trackingAttemptToken ??= newTrackingAttemptToken(() => this.ownershipRepairAdmitted(flight));
     const selected = this.remediationSource(flight);
     return { context, remotelyConfirmedSha: flight.lastCheckpointRefTip, attemptToken: flight.trackingAttemptToken,
@@ -18836,6 +20861,21 @@ export class RunRunner {
           ctx.runId === claim.run_id && ctx.generation === claim.claim_generation))?.sha;
         currentSha ??= originalSourceSha;
         if (!currentSha) { flight.preserveRecoveryClone = true; return; }
+        // issue #4481: a durable refusal ledger that does not prove completeness keeps custody open.
+        // `none` (no refusals at or below the cap) and `eligible` proceed unchanged.
+        // The gate's reconciliation deletes through the shared-bare authority hook, so it needs A. This inline
+        // wait is shutdown plus the maintenance budget and boundary deadline only (no flight signal: a cancelled
+        // or parked flight settles here too).
+        const gateBudget = MaintenanceBudget.current();
+        const gate = await this.refusalGateInAuthority(barePath, claim.run_id, claim.claim_generation!, currentSha, branch, {
+          signal: AbortSignal.any([this.shutdownSignal.signal, ...(gateBudget ? [gateBudget.signal] : [])]),
+          timeoutMs: Math.max(1, Math.min(this.codexBoundaryDeadlineMs, gateBudget?.remainingMs() ?? Infinity)),
+        });
+        if (gate.kind === "ineligible") {
+          flight.preserveRecoveryClone = true;
+          flight.runLog.warn("recovery: refusal release gate ineligible; no freeze, custody retained", { reason: gate.reason });
+          return;
+        }
         const record = await this.recovery.freezeInventory({
           context, currentSha, originalSourceSha, locallyQuiescent, repoId: claim.repo.id,
           heldPolicy: this.frozenHeldPolicy(flight),
@@ -19009,6 +21049,7 @@ export class RunRunner {
         ...(flight.runKind === "task" ? { checkpointKey: flight.checkpointCoordinates!.checkpoint_key } : {}) } : {}),
       extraFloors: [...(flight.publishedRealTips ?? []), flight.publishedTip]
         .filter((f): f is string => typeof f === "string" && /^[0-9a-f]{40}$/.test(f)),
+      ...(keyFormsOf(flight).length > 0 ? { providerKeyScan: true as const } : {}),
     };
   }
 
@@ -19016,16 +21057,19 @@ export class RunRunner {
     claim: ClaimResponse, flight: RunFlight, record: RecoveryRecord, signal?: AbortSignal,
   ): Promise<{ pack: Buffer } | { reason: string }> {
     const negative = await this.bootstrapRemediationRestrictions(flight, flight.barePath, record.branch, signal);
-    if (negative.kind === "unavailable" || flight.remediationRestrictions)
+    if (negative.kind === "unavailable" || flight.remediationRestrictions || flight.scanOverBudget)
       return { reason: "secret_remediation_pending" };
     return prepareFrozenHeld({
       git: this.git, barePath: flight.barePath!, branch: record.branch, sourceSha: record.sourceSha,
-      policy: record.heldPolicy!, deadlineMs: this.scanDeadlineMs(),
+      policy: record.heldPolicy!, deadlineMs: this.scanDeadlineMs(), literals: keyFormsOf(flight),
+      needles: needlesOf(flight),
       defaultBranch: claim.repo.default_branch ?? undefined,
       maxBytes: this.checkpointTestHooks?.heldPackMaxBytes,
       onScan: scan => {
-        if (scan.trusted && scan.findings.length)
+        if (scan.trusted && scan.findings.length) {
           this.recordFlaggedCommits((flight.secretRemediation ??= { attempts: 0 }), scan.findings, flight.runLog);
+          this.noteTrustedFinding(flight, flight.barePath, record.branch, "scan");
+        }
       },
       remediationHold: () => this.checkpointRemediationHold(flight, flight.barePath!, record.sourceSha, true),
       ciHold: () => this.ciConfigGuardVerdict(flight, flight.barePath!, record.sourceSha, "held publication"),
@@ -19116,7 +21160,7 @@ export class RunRunner {
     return sha;
   }
 
-  private async fetchTracking(flight: RunFlight, barePath: string, worktreePath: string, branch: string, options: Pick<FetchAgentBranchOptions, "expectedCandidateSha" | "checkpointImportMode" | "checkpointStep"> = {}, importScope: <T>(action: () => Promise<T>) => Promise<T> = action => action(), sourceAuthorityWait?: AuthorityWait): Promise<Extract<TrackingUpdateResult, { kind: "updated" }>> {
+  private async fetchTracking(flight: RunFlight, barePath: string, worktreePath: string, branch: string, options: Pick<FetchAgentBranchOptions, "expectedCandidateSha" | "checkpointImportMode" | "checkpointStep"> = {}, importScope: <T>(action: () => Promise<T>) => Promise<T> = action => action(), sourceAuthorityWait?: AuthorityWait | (() => AuthorityWait)): Promise<Extract<TrackingUpdateResult, { kind: "updated" }>> {
     if (flight.wipMarkerUnsafe || flight.wipUnsafeMarkers?.size) {
       const safeTip = await this.wipSafeTip(flight, worktreePath, branch);
       if (safeTip === null || (options.expectedCandidateSha !== undefined && options.expectedCandidateSha !== safeTip))
@@ -19131,11 +21175,17 @@ export class RunRunner {
         barePath, worktreePath, branch, flight.runId, { ...owed, ...options,
           // Git invokes this only outside B, before transport and again before promotion.
           // The transport inherits the existing import scope and caller budget without A.
+          // A factory is evaluated at each acquisition, so its refusal state is read then, not once up front.
           withSourceAuthority: action => this.inFlightAuthority(flight, action,
-            sourceAuthorityWait ?? this.authorityWait(flight)),
+            (typeof sourceAuthorityWait === "function" ? sourceAuthorityWait() : sourceAuthorityWait) ?? this.authorityWait(flight)),
         },
       );
-      if (result.kind === "not_updated") throw this.preservationRefused(flight, result.reason);
+      if (result.kind === "not_updated") {
+        const refused = this.preservationRefused(flight, result.reason);
+        // The cap stop stays latched on the flight; this throw only carries the refused head to the terminal transfer.
+        if (result.reason === "owed_limit" && result.refusedSha !== undefined) throw new PreservationRefusedError(refused.message, result.refusedSha);
+        throw refused;
+      }
       if (result.divergence === "divergent") {
         const heads = result.displacedSha && result.retainedShas.includes(result.displacedSha) ? [result.displacedSha] : [];
         for (const sha of heads) if (/^[0-9a-f]{40}$/.test(sha) && !flight.owedFeedClosed) {
@@ -19561,6 +21611,10 @@ export class RunRunner {
   /** issue #1597 M2: the checkpoint secret-scan deadline (a test may shorten it). */
   private scanDeadlineMs(): number {
     return this.checkpointTestHooks?.scanDeadlineMs ?? CHECKPOINT_SCAN_TIMEOUT_MS;
+  }
+
+  private pathScanDeadlineMs(): number {
+    return this.checkpointTestHooks?.pathScanDeadlineMs ?? PATCH_SCAN_TIMEOUT_MS;
   }
 
   /**
@@ -20131,23 +22185,24 @@ export class RunRunner {
   }
 
   private async persistRemediationRestrictions(flight: RunFlight, barePath: string, branch: string,
-    tip: string, findings: readonly SecretFinding[]): Promise<void> {
+    tip: string, findings: readonly SecretFinding[], wait?: AuthorityWait): Promise<void> {
     const flaggedOIDs = this.latchRemediationFindings(flight, barePath, branch, findings);
     if (flaggedOIDs === undefined) return;
     const source = this.remediationSource(flight);
     await this.inFlightAuthority(flight, () => this.git.recordRemediationRestrictions(barePath, branch,
       { runId: source.runId, clonePath: source.clonePath!, attemptId: source.attemptId! },
-      { trusted: true, tip, flaggedOIDs }), this.authorityWait(flight));
+      { trusted: true, tip, flaggedOIDs }), wait ?? this.authorityWait(flight));
   }
 
   private async persistRemediationScan(flight: RunFlight, barePath: string, branch: string,
-    tip: string, findings: readonly SecretFinding[], origin?: "checkpoint-pending" | "pre-exit"): Promise<void> {
+    tip: string, findings: readonly SecretFinding[], origin?: "checkpoint-pending" | "pre-exit",
+    wait?: AuthorityWait): Promise<void> {
     const flaggedOIDs = this.latchRemediationFindings(flight, barePath, branch, findings);
     if (flaggedOIDs === undefined) return;
     const source = this.remediationSource(flight);
     await this.inFlightAuthority(flight, () => this.git.recordRemediationScan(barePath, branch,
       { runId: source.runId, clonePath: source.clonePath!, attemptId: source.attemptId! },
-      { trusted: true, tip, flaggedOIDs, ...(origin ? { origin } : {}) }), this.authorityWait(flight));
+      { trusted: true, tip, flaggedOIDs, ...(origin ? { origin } : {}) }), wait ?? this.authorityWait(flight));
   }
 
   /**
@@ -20165,7 +22220,10 @@ export class RunRunner {
    * never published. Never throws.
    *
    * BY DESIGN ordinary unenrolled park / shutdown / pause / capture publishes (and overlays) are NOT
-   * scanned: permitted candidates reach the forge UNSCANNED, but #1964 holds findings
+   * gitleaks-scanned (issue #4505 adds one exception: a provider-bound run's exact-key scan,
+   * {@link RunRunner.requireNoProviderKey}, runs at the shared pack seam of EVERY upload, so those
+   * publishes are blocked on a hit and on a scanner failure): permitted candidates reach the forge
+   * without a gitleaks scan, but #1964 holds findings
    * remembered in this flight at the shared pack/publish seam before any producer starts.
    * Enrolled publications additionally scan their actual source, transformed candidate and floors
    * at the shared pack admission seam, including producer replays.
@@ -20203,14 +22261,17 @@ export class RunRunner {
       const range = await this.git.resolveCheckpointRange(barePath, branch, {
         defaultBranch: flight.checkpointDefaultBranch,
         confirmedTip: flight.lastCheckpointRefTip,
+        captureConfirmedBlob: true,
         extraFloors: flight.publishedRealTips,
       });
       if (!range) {
         if ((await this.git.trackingTip(barePath, branch)) === null) return { kind: "none" };
         return untrusted("range_unresolved");
       }
+      // An over-budget claim carries no needle set: report it untrusted rather than scan.
+      if (flight.scanOverBudget) return untrusted(FORMS_OVER_BUDGET);
       const scan = await (scanScope ?? ((fn) => fn()))(() =>
-        this.git.secretScanCheckpointRange(barePath, range, { deadlineMs: this.scanDeadlineMs() }),
+        this.git.secretScanCheckpointRange(barePath, range, { deadlineMs: this.scanDeadlineMs(), literals: keyFormsOf(flight), needles: needlesOf(flight) }),
       );
       if (scan.findings.length > 0) {
         // A TRUSTED finding is remembered as flaggedCommits (without setting `known`). Its SHA
@@ -20219,6 +22280,11 @@ export class RunRunner {
         if (scan.trusted) {
           this.latchRemediationFindings(flight, barePath, branch, scan.findings);
           this.recordFlaggedCommits((flight.secretRemediation ??= { attempts: 0 }), scan.findings, flight.runLog);
+          // Issue #4257: synchronous, ahead of the awaited trigger/persistence below, so a rejecting
+          // or blocking persistence cannot suppress it. Keyed on the TRUSTED scan, not the outcome.
+          this.noteTrustedFinding(flight, barePath, branch, "scan");
+          this.noteCheckpointWithheld(flight, false);
+          await this.noteMidRunTrigger(flight, barePath, range.tipSha, scan.findings, scanScope);
           await this.persistRemediationScan(flight, barePath, branch, range.tipSha, scan.findings, "checkpoint-pending");
         }
         // D6(c) on this log surface too: a committed filename can itself be a secret. The path
@@ -20255,11 +22321,14 @@ export class RunRunner {
    * gitleaks; true (withhold EVERY path on every surface) when that scan is untrusted or flags any
    * path (fail closed).
    */
-  private async withholdPathsFor(findings: readonly SecretFinding[]): Promise<boolean> {
+  private async withholdPathsFor(
+    findings: readonly SecretFinding[],
+    pathScope?: <T>(fn: () => Promise<T>) => Promise<T>,
+  ): Promise<boolean> {
     try {
-      const pathScan = await this.git.scanPatchForSecrets(
+      const pathScan = await (pathScope ?? ((fn) => fn()))(() => this.git.scanPatchForSecrets(
         findings.map((f) => (typeof f.file === "string" ? f.file : "")).join("\n"),
-      );
+      ));
       return !pathScan.trusted || pathScan.findings.length > 0;
     } catch {
       return true;
@@ -20280,7 +22349,7 @@ export class RunRunner {
     barePath: string,
     branch: string,
     expectedTip: string,
-    options?: { explicitTip?: boolean; unpublishedOnly?: boolean },
+    options?: { explicitTip?: boolean; unpublishedOnly?: boolean; scanScope?: <T>(fn: () => Promise<T>) => Promise<T> },
   ): Promise<
     | { trusted: true; range: CheckpointRange; findings: SecretFinding[]; floorCandidates: string[] }
     | { trusted: false; why: string; publishedOnly?: true }
@@ -20288,12 +22357,7 @@ export class RunRunner {
     // PUBLISHED-ONLY floors: never a bare flight.checkpointFloor (it can be a local-only bridge that
     // contains a flagged commit). lastAttemptedCheckpointRefTip is an ambiguous publish and counts as
     // published; lastCheckpointRefTip stays an ancestor-checked floor (resolveCheckpointRange).
-    const floorCandidates = [
-      ...(flight.publishedRealTips ?? []),
-      flight.lastAttemptedCheckpointRefTip,
-      flight.publishedTip,
-      flight.lastCheckpointRefTip,
-    ].filter((f): f is string => typeof f === "string" && /^[0-9a-f]{40}$/.test(f));
+    const floorCandidates = this.remediationFloorCandidates(flight);
     const range = await this.git.resolveCheckpointRange(barePath, branch, {
       defaultBranch: flight.checkpointDefaultBranch,
       confirmedTip: flight.lastCheckpointRefTip,
@@ -20304,9 +22368,84 @@ export class RunRunner {
     if (options?.unpublishedOnly && (range.tipSha === range.excludeSha || range.scanFloorShas?.includes(range.tipSha))) {
       return { trusted: false, why: "published_only", publishedOnly: true };
     }
-    const scan = await this.git.secretScanCheckpointRange(barePath, range, { deadlineMs: this.scanDeadlineMs() });
+    // An over-budget claim carries no needle set: report it untrusted rather than scan.
+    if (flight.scanOverBudget) return { trusted: false, why: FORMS_OVER_BUDGET };
+    const scan = await (options?.scanScope ?? ((fn) => fn()))(() =>
+      this.git.secretScanCheckpointRange(barePath, range, { deadlineMs: this.scanDeadlineMs(), literals: keyFormsOf(flight), needles: needlesOf(flight) }));
     if (!scan.trusted) return { trusted: false, why: scan.reason ?? "scan_untrusted" };
     return { trusted: true, range, findings: scan.findings, floorCandidates };
+  }
+
+  /** The published-only floor SHAs (40-hex) shared by every remediation scan and the floor classifier. */
+  private remediationFloorCandidates(flight: RunFlight): string[] {
+    return [
+      ...(flight.publishedRealTips ?? []),
+      flight.lastAttemptedCheckpointRefTip,
+      flight.publishedTip,
+      flight.lastCheckpointRefTip,
+    ].filter((f): f is string => typeof f === "string" && /^[0-9a-f]{40}$/.test(f));
+  }
+
+  /**
+   * Shared floor classifier for the done gate and the mid-run trigger. `at_floor` wins only when a
+   * finding is PROVEN an ancestor of a published floor (or of a local-only bridge `checkpointFloor`
+   * that is not a published tip) or has no 40-hex commit; `unknown` when no finding is proven at a
+   * floor but some ancestry could not be determined; otherwise `above`. The done gate maps
+   * `unknown` to at-floor (never ask for a rewrite of possibly published history).
+   */
+  private async classifyFindingFloors(
+    flight: RunFlight,
+    barePath: string,
+    findings: readonly SecretFinding[],
+    floorCandidates: readonly string[],
+  ): Promise<"above" | "at_floor" | "unknown"> {
+    let unknown = false;
+    for (const f of findings) {
+      if (typeof f.commit !== "string" || !/^[0-9a-f]{40}$/i.test(f.commit)) return "at_floor";
+      const findingCommit = f.commit.toLowerCase();
+      const floors = [...floorCandidates];
+      // A local-only bridge checkpoint floor (not a published tip) that already contains the finding:
+      // the finalize bridge re-adds it over any rewrite, so a remediation turn would be futile.
+      const localFloor = flight.checkpointFloor;
+      if (
+        typeof localFloor === "string" &&
+        !(flight.publishedRealTips ?? []).includes(localFloor) &&
+        localFloor !== flight.publishedTip
+      ) floors.push(localFloor);
+      for (const floor of floors) {
+        const rel = await this.git.ancestry(barePath, findingCommit, floor);
+        if (rel === "ancestor") return "at_floor";
+        if (rel !== "divergent") unknown = true;
+      }
+    }
+    return unknown ? "unknown" : "above";
+  }
+
+  /**
+   * Issue #4258: record a content-free pending mid-run trigger when a trusted mid-turn finding set is
+   * provably ABOVE every floor. Arms nothing on at-floor, unknown ancestry, overflow or any throw,
+   * and never throws.
+   */
+  private async noteMidRunTrigger(
+    flight: RunFlight,
+    barePath: string,
+    tip: string,
+    findings: readonly SecretFinding[],
+    scanScope?: <T>(fn: () => Promise<T>) => Promise<T>,
+  ): Promise<void> {
+    try {
+      const state = flight.secretRemediation;
+      if (!state || state.overflow) return;
+      if (findings.length === 0 || findings.some((f) => typeof f.commit !== "string" || !/^[0-9a-f]{40}$/i.test(f.commit))) return;
+      const verdict = await (scanScope ?? ((fn) => fn()))(() =>
+        this.classifyFindingFloors(flight, barePath, findings, this.remediationFloorCandidates(flight)));
+      if (verdict !== "above") return;
+      const seq = (state.midRunSeq ?? 0) + 1;
+      state.midRunSeq = seq;
+      state.midRunTrigger = { observation: seq, tip };
+    } catch (e) {
+      flight.runLog.warn("mid-run remediation trigger not armed", { run_id: flight.runId, error: errMessage(e) });
+    }
   }
 
   /** The same resolved floors protect model launch, successor admission and publication. */
@@ -20370,6 +22509,474 @@ export class RunRunner {
     return out;
   }
 
+  /** Issue #4258: per retained flagged commit, its ancestry against `tip` (tri-state, index-aligned). */
+  private async classifyFlaggedReachability(
+    state: NonNullable<RunFlight["secretRemediation"]>,
+    barePath: string,
+    tip: string,
+  ): Promise<Array<"ancestor" | "divergent" | "unknown">> {
+    const out: Array<"ancestor" | "divergent" | "unknown"> = [];
+    for (const commit of state.flaggedCommits ?? []) out.push(await this.git.ancestry(barePath, commit, tip));
+    return out;
+  }
+
+  /**
+   * Issue #4258 — the NON-TERMINAL mid-run consumer (`RunContext.midRunSecretRemediation`). Returns only
+   * proceed or remediate; never fail, and it never sets `blocked`, `known`, `everKnown` or `cleanTip`.
+   * It revalidates from scratch (fresh fetch-back, tip agreement, restriction certainty, fresh scan);
+   * the trigger's stored tip is never used. Anything uncertain DEFERS: the trigger is kept, no turn is given and no attempt
+   * is spent, and the done gate stays the authority. The seam runs under the owned `stop` scope of
+   * {@link runMidRunSecretRemediationScoped}: a cancel, claim fence or worker shutdown stops its git/gitleaks work,
+   * and an aborted seam defers ("aborted") with the trigger kept, no attempt spent and nothing emitted.
+   * If `persistRemediationScan` throws after the
+   * restrictions and flaggedCommits were recorded, that recorded state stays, which fails closed. Shares `attempts` with the done gate.
+   */
+  private async runMidRunSecretRemediation(
+    flight: RunFlight,
+    barePath: string | undefined,
+    runnerClone: RunnerClone,
+    stop: AbortSignal,
+    scopes: {
+      wait: AuthorityWait;
+      scanScope: <T>(fn: () => Promise<T>) => Promise<T>;
+      pathScope: <T>(fn: () => Promise<T>) => Promise<T>;
+    },
+  ): Promise<SecretRemediationDecision> {
+    const { runLog, runId } = flight;
+    const state = flight.secretRemediation;
+    const proceed = { action: "proceed" as const };
+    if (!state?.midRunTrigger || !barePath) return proceed;
+    const defer = (why: string): { action: "proceed" } => {
+      runLog.info("mid-run secret remediation deferred", { run_id: runId, why });
+      return proceed;
+    };
+    // A stopped seam never clears the trigger: the revalidation did not complete.
+    const clear = (): { action: "proceed" } => {
+      if (stop.aborted) return defer("aborted");
+      state.midRunTrigger = undefined;
+      return proceed;
+    };
+    if (state.blocked && state.blocked.length > 0) return clear();
+    const branch = runnerClone.branch;
+    try {
+      const fetched = await this.fetchBackBestEffort(barePath, runnerClone.path, branch, flight, runLog,
+        {}, undefined, scopes.wait);
+      const cloneTip = await this.git.branchTip(runnerClone.path, branch);
+      const trackTip = await this.git.trackingTip(barePath, branch);
+      if (fetched.kind === "refused") throw new PreservationRefusedError();
+      if (stop.aborted) return defer("aborted");
+      if (fetched.kind !== "updated" || cloneTip === null || trackTip === null || cloneTip !== trackTip) return defer("tracking_tip_stale");
+      const pending = flight.remediationRestrictions?.pending;
+      if (pending?.bindingUncertain || pending?.requireDenial) return defer("restriction_uncertain");
+      if (state.overflow) return defer("overflow");
+      const scanned = await this.scanRemediationRange(flight, barePath, branch, cloneTip,
+        { unpublishedOnly: true, scanScope: scopes.scanScope });
+      // Record ONCE, straight after a trusted result and before any later await or stop return. A pending
+      // trigger is not a publication hold: checkpointRemediationHold reads only the recorded flagged commits,
+      // so a stop (or a deferring/clearing exit below) must not drop a trusted finding. This is negative
+      // knowledge only: no turn, no attempt, no trigger change, and none of known/blocked/everKnown/cleanTip.
+      if (scanned.trusted) {
+        this.recordFlaggedCommits(state, scanned.findings, runLog);
+        if (scanned.findings.length > 0) this.noteTrustedFinding(flight, barePath, branch, "scan");
+      }
+      if (stop.aborted) return defer("aborted");
+      if (!scanned.trusted) return scanned.publishedOnly ? clear() : defer(scanned.why);
+      // A fresh finding the bounded list could not hold fails closed (overflow holds publication) and defers.
+      if (state.overflow) return defer("overflow");
+      const { range, floorCandidates } = scanned;
+      const reach = await this.classifyFlaggedReachability(state, barePath, cloneTip);
+      if (stop.aborted) return defer("aborted");
+      // Unknown retained ancestry authorizes no guidance and the trigger stays; the fresh findings were recorded above.
+      if (reach.includes("unknown")) return defer("flagged_ancestry_unknown");
+      const retained = state.flaggedFindings ?? [];
+      // Every fresh finding is kept as is (a commit adding two secret files yields two); only
+      // ancestor-reachable retained findings whose commit the fresh scan did not report are appended.
+      const findings: SecretFinding[] = [...scanned.findings];
+      const seen = new Set<string>();
+      for (const f of scanned.findings) if (typeof f.commit === "string") seen.add(f.commit.toLowerCase());
+      reach.forEach((r, i) => {
+        const f = retained[i];
+        if (r !== "ancestor" || !f) return;
+        const key = typeof f.commit === "string" ? f.commit.toLowerCase() : undefined;
+        if (key !== undefined) {
+          if (seen.has(key)) return;
+          seen.add(key);
+        }
+        findings.push(f);
+      });
+      if (findings.length === 0) return clear();
+      // The range's resolved floors (default-branch tip, scan floors, pack excludes) protect a finding here too.
+      const verdict = await this.classifyFindingFloors(flight, barePath, findings,
+        this.remediationRangeFloors(range, floorCandidates));
+      if (stop.aborted) return defer("aborted");
+      if (verdict === "unknown") return defer("floor_ancestry_unknown");
+      if (verdict === "at_floor") return clear();
+      if (state.attempts >= SECRET_REMEDIATION_MAX_ATTEMPTS) return clear();
+      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, scopes.wait);
+      if (stop.aborted) return defer("aborted");
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", scopes.wait);
+      if (stop.aborted) return defer("aborted");
+      const withholdPaths = await this.withholdPathsFor(findings, scopes.pathScope);
+      // No await separates this check from the attempt spend, the trigger clear and the emit below.
+      if (stop.aborted) return defer("aborted");
+      state.attempts++;
+      const floorSha =
+        flight.checkpointFloor &&
+        (flight.publishedRealTips ?? []).includes(flight.checkpointFloor) &&
+        range.scanFloorShas?.includes(flight.checkpointFloor)
+          ? flight.checkpointFloor
+          : range.excludeSha;
+      const renderOpts = { redact: flight.redactText, withholdPaths };
+      state.midRunTrigger = undefined;
+      flight.batcher.emit({
+        kind: "status",
+        agent: "worker",
+        payload: {
+          text: `mid-run checkpoint secret scan flagged ${findings.length} finding(s) (rule ${renderRuleIds(findings)}); returning to the lead to rewrite the commit (attempt ${state.attempts} of ${SECRET_REMEDIATION_MAX_ATTEMPTS})`,
+        },
+      });
+      runLog.info("mid-run checkpoint secret scan flagged commits above the checkpoint floor; returning to the lead", {
+        run_id: runId,
+        attempt: state.attempts,
+        findings: findings.slice(0, 20).map((f) => renderSecretFinding(f, renderOpts)),
+      });
+      return {
+        action: "remediate",
+        followUp: buildSecretRemediationFollowUp(findings, {
+          ...renderOpts,
+          floorSha,
+          attempt: state.attempts,
+          maxAttempts: SECRET_REMEDIATION_MAX_ATTEMPTS,
+          phase: "mid-run",
+        }),
+      };
+    } catch (e) {
+      if (e instanceof PreservationRefusedError) throw e;
+      if (stop.aborted) return defer("aborted");
+      if (isCheckpointBoundaryFailure(e)) throw e;
+      return defer(`threw: ${errMessage(e)}`);
+    }
+  }
+
+  /**
+   * Issue #4258: the owned process scope around {@link runMidRunSecretRemediation}, built like the
+   * mid-turn tick (startMidTurnTicker). A hard stop (cancel, claim fence, shutdown deadline) kills the
+   * seam's git/gitleaks children through `ac`; a soft stop (graceful lifecycle abort) is cooperative
+   * through `softAc`. Either one makes the revalidation defer ("aborted"). The caller holds the sink gate
+   * (runGatedSink), and this method returns only after every child exited and lock custody ran; when a
+   * child survived its SIGKILL it keeps waiting, still inside the gate, until the group is gone.
+   */
+  private async runMidRunSecretRemediationScoped(
+    flight: RunFlight,
+    barePath: string | undefined,
+    runnerClone: RunnerClone,
+  ): Promise<SecretRemediationDecision> {
+    const { runLog, runId } = flight;
+    const proceed = { action: "proceed" as const };
+    if (!flight.secretRemediation?.midRunTrigger || !barePath) return proceed;
+    const deferPre = (why: string): { action: "proceed" } => {
+      runLog.info("mid-run secret remediation deferred", { run_id: runId, why });
+      return proceed;
+    };
+    if (this.tickSurvivorsRemain(flight)) return deferPre("tick_process_survived");
+    if (await this.retainedBareLockRemains(flight)) return deferPre("bare_lock_retained");
+    return await this.withOwnedRemediationScope(
+      flight, barePath, runnerClone, { policy: "mid_run", label: "mid-run secret remediation" },
+      (stop, scopes) => this.runMidRunSecretRemediation(flight, barePath, runnerClone, stop, scopes),
+      (e, stop) => {
+        if (e instanceof PreservationRefusedError) throw e;
+        if (stop.aborted) return deferPre("aborted");
+        if (isCheckpointBoundaryFailure(e)) throw e;
+        return deferPre(`threw: ${errMessage(e)}`);
+      },
+    );
+  }
+
+  /**
+   * The owned abortable process scope shared by the mid-run seam (issue #4258, policy "mid_run") and the
+   * terminal done/resume gate (issue #4313, policy "terminal"). A hard stop kills the body's git/gitleaks
+   * children through `ac`; a soft stop is cooperative through `softAc`. The caller holds the sink gate
+   * (runGatedSink). This method returns (or throws) only after every child exited and lock custody ran;
+   * when a child survived its SIGKILL it keeps waiting, still inside the gate, until the group is gone.
+   * `mapError` maps a body failure while the scope is still open (it sees the scope's `stop`).
+   *
+   * "mid_run" classifies every revocation with the done-path rule (checkCheckpointStop). "terminal" is
+   * narrower: HARD on a terminal lifecycle abort with no graceful shutdown in effect, a sticky cancel, a
+   * claim fence and the shutdown deadline; SOFT on a worker graceful shutdown and a disk stop. Pause-now, a
+   * credential switch, authority-only revocation and the wall are not stops of a terminal scope.
+   */
+  private async withOwnedRemediationScope<T>(
+    flight: RunFlight,
+    barePath: string,
+    runnerClone: RunnerClone,
+    opts: { policy: "mid_run" | "terminal"; label: string },
+    body: (stop: AbortSignal, scopes: RemediationScopes) => Promise<T>,
+    mapError: (e: unknown, stop: AbortSignal) => T,
+  ): Promise<T> {
+    const { runLog, batcher, runId } = flight;
+    const { policy, label } = opts;
+    const hooks = this.checkpointTestHooks;
+    const ac = new AbortController();
+    const softAc = new AbortController();
+    const stop = AbortSignal.any([ac.signal, softAc.signal]);
+    const steering = flight.steering;
+    const now = hooks?.absoluteNow ?? Date.now;
+    const neverStop = new AbortController().signal;
+    const lifecycleSignal = steering.lifecycleSignal();
+    const terminalSignal = steering.terminalLifecycleSignal();
+    const authoritySignal = steering.checkpointAuthoritySignal();
+    const shutdownSignal = this.shutdownSignal.signal;
+    const classify = (): "hard" | "soft" | "none" => {
+      try {
+        if (policy === "terminal") {
+          const shutdown = steering.workerShutdownCheckpoint();
+          if (steering.isCancelled() || steering.claimFence() !== undefined) return "hard";
+          if (terminalSignal.aborted && !shutdown) return "hard";
+          if (shutdown || shutdownSignal.aborted || steering.getPauseMode() === "disk") return "soft";
+          return "none";
+        }
+        checkCheckpointStop({ ...checkpointStopFields(steering, now), signal: neverStop });
+        return steering.lifecycleSignal().aborted ? "soft" : "none";
+      } catch {
+        return "hard";
+      }
+    };
+    let shutdownAttached = false;
+    let cancelShutdownTimer: (() => void) | undefined;
+    const attachShutdown = (): void => {
+      if (shutdownAttached) return;
+      const shutdown = steering.workerShutdownCheckpoint();
+      if (!shutdown) return;
+      shutdownAttached = true;
+      cancelShutdownTimer = this.setTimer(() => ac.abort(), Math.max(0, shutdown.deadlineAt - now()));
+    };
+    const onEvent = (): void => {
+      attachShutdown();
+      const verdict = classify();
+      if (verdict === "hard") ac.abort();
+      else if (verdict === "soft") softAc.abort();
+    };
+    // The worker's own shutdown must bound the seam even when the steering classification reads "none".
+    const onShutdown = (): void => {
+      onEvent();
+      if (!stop.aborted) softAc.abort();
+    };
+    lifecycleSignal.addEventListener("abort", onEvent, { once: true });
+    terminalSignal.addEventListener("abort", onEvent, { once: true });
+    authoritySignal.addEventListener("abort", onEvent, { once: true });
+    shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+    // Initial state: authoritySignal is sticky for the flight (a given-up credential switch leaves it
+    // aborted), so it counts only as an event, never as a standing stop.
+    attachShutdown();
+    if (policy === "terminal") {
+      // The classifier alone decides: a spent pause-now lifecycle, a given-up credential switch and the
+      // sticky authority signal are not stops of this scope.
+      if (shutdownSignal.aborted) onShutdown();
+      else onEvent();
+    } else if (terminalSignal.aborted || steering.isCancelled() || steering.claimFence() !== undefined) {
+      onEvent();
+      if (!stop.aborted) ac.abort();
+    } else if (lifecycleSignal.aborted || shutdownSignal.aborted) {
+      onShutdown();
+    }
+
+    const spawner = new TickSpawner({
+      signal: ac.signal,
+      barePath,
+      branch: runnerClone.branch,
+      log: runLog,
+      ...(hooks?.tickKillGraceMs !== undefined ? { killGraceMs: hooks.tickKillGraceMs } : {}),
+      ...(hooks?.tickSpawn ? { hooks: hooks.tickSpawn } : {}),
+    });
+    let survivedHere = false;
+    const recordSurvivors = (): void => {
+      const survivors = spawner.survivors();
+      if (survivors.length === 0) return;
+      survivedHere = true;
+      runLog.warn("mid-turn checkpoint: a tick process group survived its SIGKILL; blocking the sink", {
+        run_id: runId,
+        pgids: survivors.map((g) => g.pgid),
+      });
+      const wasBlocked = flight.retainedBareLocks.length > 0 || flight.survivingTickGroups.length > 0;
+      for (const g of survivors) {
+        if (!flight.survivingTickGroups.some((x) => x.pgid === g.pgid)) flight.survivingTickGroups.push(g);
+      }
+      if (!wasBlocked) {
+        batcher.emit({
+          kind: "status",
+          agent: "worker",
+          payload: { text: "mid-turn checkpoint sink blocked: a checkpoint process survived being stopped" },
+        });
+      }
+    };
+    const blockSinkOnLocks = (paths: readonly string[]): void => {
+      if (paths.length === 0) return;
+      const wasBlocked = flight.retainedBareLocks.length > 0 || flight.survivingTickGroups.length > 0;
+      for (const p of paths) {
+        if (!flight.retainedBareLocks.includes(p)) flight.retainedBareLocks.push(p);
+      }
+      if (!wasBlocked) {
+        batcher.emit({
+          kind: "status",
+          agent: "worker",
+          payload: { text: "mid-turn checkpoint sink blocked: a git lock file remains in the worker repository" },
+        });
+      }
+    };
+    const recordLocks = (res: { removed: string[]; retained: RetainedLock[] }): void => {
+      for (const p of res.removed) {
+        runLog.info("mid-turn checkpoint removed a lock file its cancelled child provably owned", { run_id: runId, path: p });
+      }
+      if (res.retained.length === 0) return;
+      runLog.warn("mid-turn checkpoint retained a git lock file in the worker bare", {
+        run_id: runId,
+        retained: res.retained.map((r) => ({
+          path: r.path,
+          dev: r.dev,
+          ino: r.ino,
+          size: r.size,
+          mtime_ms: r.mtimeMs,
+          pre_spawn: r.preSpawn,
+          reason: r.reason,
+          argv_class: r.argvClass,
+        })),
+      });
+      blockSinkOnLocks(res.retained.map((r) => r.path));
+    };
+    // The reconcile result was never obtained (not run, or it threw before returning): fail closed on every
+    // lock path that exists now. A reconcile that returned is recorded through recordLocks instead.
+    const recordUnreconciledLocks = async (): Promise<void> => {
+      const present: string[] = [];
+      try {
+        for (const p of await spawner.unreconciledLockCandidates()) {
+          // Only ENOENT proves absence; any other lstat failure (EACCES, EIO) may hide a live lock, so keep it.
+          if (await fs.lstat(p).then(() => true, (e: unknown) => (e as NodeJS.ErrnoException)?.code !== "ENOENT")) present.push(p);
+        }
+      } catch (e) {
+        runLog.warn(`${label} could not list lock candidates`, { run_id: runId, error: errMessage(e) });
+      }
+      blockSinkOnLocks(present);
+    };
+    // Settle + reconcile while the per-bare lock is still held, as the tick does.
+    const beforeLockRelease = async (key: string): Promise<void> => {
+      if (key !== barePath || !stop.aborted) return;
+      await spawner.settled();
+      recordSurvivors();
+      recordLocks(await spawner.reconcileLocks());
+    };
+    // A sub-scope aborted by the seam's stop and by its own scan deadline (the range scan's, or the
+    // path scan's). A deadline expiry aborts only the scope's children; it is not a stop.
+    const subScope = (deadlineMs?: number) =>
+      <T>(fn: () => Promise<T>): Promise<T> => {
+        const sub = new AbortController();
+        const onStop = (): void => sub.abort();
+        if (stop.aborted) sub.abort();
+        else stop.addEventListener("abort", onStop, { once: true });
+        const cancel = deadlineMs === undefined ? undefined : this.setTimer(() => sub.abort(), deadlineMs);
+        return this.git
+          .withBoundaryProcessSpawner(spawner.scoped(sub.signal), sub.signal, fn, { beforeLockRelease })
+          .finally(() => {
+            cancel?.();
+            stop.removeEventListener("abort", onStop);
+          });
+      };
+    // "terminal" waits with no lifecycle signal and no cancel controller (the terminalLifecycleCaptureWait
+    // precedent): a pause-now or credential switch must not abort a lock acquisition the gate still owns.
+    // Its own stop (hard or soft) and shutdown do.
+    const scopes: RemediationScopes = {
+      wait: {
+        ...this.authorityWait(flight),
+        signal: AbortSignal.any(policy === "terminal"
+          ? [terminalSignal, shutdownSignal, ac.signal, softAc.signal]
+          : [this.retainedLifecycleSignal(flight), ac.signal]),
+      },
+      scanScope: <U>(fn: () => Promise<U>): Promise<U> => subScope(this.scanDeadlineMs())(fn),
+      pathScope: <U>(fn: () => Promise<U>): Promise<U> => subScope(this.pathScanDeadlineMs())(fn),
+      stopped: () => stop.aborted || classify() !== "none",
+    };
+    try {
+      return await this.git.withBoundaryProcessSpawner(
+        spawner.spawn,
+        ac.signal,
+        () => body(stop, scopes),
+        { beforeLockRelease, softSignal: softAc.signal },
+      );
+    } catch (e) {
+      return mapError(e, stop);
+    } finally {
+      cancelShutdownTimer?.();
+      lifecycleSignal.removeEventListener("abort", onEvent);
+      terminalSignal.removeEventListener("abort", onEvent);
+      authoritySignal.removeEventListener("abort", onEvent);
+      shutdownSignal.removeEventListener("abort", onShutdown);
+      // Full settlement before the gate is released: every child exited, then lock custody.
+      await spawner.settled();
+      recordSurvivors();
+      if (spawner.cancelledAny()) {
+        // Only the WAIT for the bare lock is bounded: the first act of the lock callback cancels the
+        // timer, so a started reconcile (fs-only) is never interrupted by it.
+        const waitAc = new AbortController();
+        const cancelWait = this.setTimer(() => waitAc.abort(), hooks?.midRunLockReconcileWaitMs ?? MID_RUN_LOCK_RECONCILE_WAIT_MS);
+        let acquired = false;
+        let res: { removed: string[]; retained: RetainedLock[] } | undefined;
+        let failure: unknown;
+        try {
+          res = await this.git.withRecoveryOperation(waitAc.signal, Infinity, () =>
+            this.git.withBareLock(barePath, async () => {
+              acquired = true;
+              cancelWait();
+              // Kept outside the wrappers: a rejection after this point (the lock's or the recovery
+              // operation's post-action interruption check) must not discard the recorded evidence.
+              res = await spawner.reconcileLocks();
+              return res;
+            }));
+        } catch (e) {
+          failure = e;
+        } finally {
+          cancelWait();
+        }
+        if (res) {
+          // The reconcile ran to completion; a later wrapper failure only needs to be reported.
+          if (failure !== undefined) {
+            runLog.warn("mid-turn checkpoint lock reconcile failed", {
+              run_id: runId, reconciled: true, error: errMessage(failure),
+            });
+          }
+          recordLocks(res);
+        } else if (!acquired && waitAc.signal.aborted) {
+          runLog.warn(`${label} lock reconcile not run`, {
+            run_id: runId, reconciled: false, reason: "lock_wait_timeout",
+          });
+          await recordUnreconciledLocks();
+        } else {
+          runLog.warn("mid-turn checkpoint lock reconcile failed", {
+            run_id: runId, reconciled: false, error: errMessage(failure),
+          });
+          await recordUnreconciledLocks();
+        }
+      }
+      // A surviving group may still be running: the seam does not return (and the sink gate stays
+      // held) until it is gone. Unbounded by design: each awaitTickSurvivorsGone round re-sends a
+      // checked SIGKILL and logs its own line; this seam adds one line per verdict change. Unlike
+      // other sinks it never proceeds on "stuck" or "unconfirmed".
+      if (survivedHere) {
+        let last: "stuck" | "unconfirmed" | undefined;
+        for (;;) {
+          const verdict = await this.awaitTickSurvivorsGone(flight);
+          if (verdict === "gone") break;
+          if (verdict !== last) {
+            last = verdict;
+            const log = verdict === "stuck" ? runLog.warn : runLog.error;
+            log.call(runLog, `${label} waiting for a surviving process group to exit`, {
+              run_id: runId,
+              verdict,
+            });
+          }
+        }
+      }
+    }
+  }
+
   /**
    * issue #1932 D2 — the pre-exit secret remediation gate (`RunContext.secretRemediationGate`).
    * Called by the executor at the done point, BEFORE any done checkpoint. Credential-free only
@@ -20393,21 +23000,103 @@ export class RunRunner {
    *    push_secret_blocked
    *  - trusted, all findings above every floor, attempts < cap => remediate (attempts++)
    *  - trusted, findings above the floors, attempts == cap => blocked, fail
+   *
+   * Every call that reaches a decision also clears a pending issue #4258 mid-run trigger
+   * (`state.midRunTrigger`): the done and resume gates own the decision from here, so no duplicate
+   * mid-run turn follows. A call stopped by {@link SecretRemediationStoppedError} reached no decision and
+   * leaves the trigger pending.
+   *
+   * Issue #4313: the production wiring runs this under {@link runSecretRemediationGateScoped}, which passes
+   * `owned` (the scope's stop signal and handles). After a cancel, claim fence, terminal fence, graceful
+   * worker shutdown or disk stop the gate throws SecretRemediationStoppedError at its next check and changes
+   * nothing from then on, except that a trusted finding set it already holds is latched and recorded (a
+   * negative-knowledge hold for the unscanned shutdown-capture publish). Without `owned` it never stops.
    */
   private async runSecretRemediationGate(
     flight: RunFlight,
     barePath: string | undefined,
     runnerClone: RunnerClone,
     options?: { unpublishedOnly: true },
+    owned?: { stop: AbortSignal; scopes: RemediationScopes },
+  ): Promise<SecretRemediationDecision> {
+    const state = (flight.secretRemediation ??= { attempts: 0 });
+    try {
+      const decision = await this.decideSecretRemediation(flight, barePath, runnerClone, options, owned);
+      // Issue #4258: this gate (the done gate and the resume preflight) now owns the decision, so a
+      // pending mid-run trigger must not also produce a duplicate turn.
+      state.midRunTrigger = undefined;
+      return decision;
+    } catch (e) {
+      if (!(e instanceof SecretRemediationStoppedError)) state.midRunTrigger = undefined;
+      throw e;
+    }
+  }
+
+  /** Issue #4313: the terminal gate under its owned abortable scope (policy "terminal"). */
+  private async runSecretRemediationGateScoped(
+    flight: RunFlight,
+    barePath: string | undefined,
+    runnerClone: RunnerClone,
+    options?: { unpublishedOnly: true },
+  ): Promise<SecretRemediationDecision> {
+    if (!barePath) return await this.runSecretRemediationGate(flight, barePath, runnerClone, options);
+    return await this.withOwnedRemediationScope(
+      flight, barePath, runnerClone, { policy: "terminal", label: "pre-exit secret remediation" },
+      (stop, scopes) => this.runSecretRemediationGate(flight, barePath, runnerClone, options, { stop, scopes }),
+      (e, stop) => {
+        // The gate maps its own stops; a scope error surfacing here after the gate settled is one too, except
+        // the refusals that must stay visible whatever stopped the scope.
+        if (e instanceof SecretRemediationStoppedError || e instanceof PreservationRefusedError ||
+            e instanceof TrustedExecutionRefusal) throw e;
+        if (stop.aborted) throw new SecretRemediationStoppedError();
+        throw e;
+      },
+    );
+  }
+
+  private async decideSecretRemediation(
+    flight: RunFlight,
+    barePath: string | undefined,
+    runnerClone: RunnerClone,
+    options: { unpublishedOnly: true } | undefined,
+    owned: { stop: AbortSignal; scopes: RemediationScopes } | undefined,
   ): Promise<SecretRemediationDecision> {
     const { runLog, runId } = flight;
     const state = (flight.secretRemediation ??= { attempts: 0 });
+    const wait = owned?.scopes.wait;
+    const stopped = (): boolean => owned !== undefined && (owned.stop.aborted || owned.scopes.stopped());
+    const throwIfStopped = (): void => {
+      if (stopped()) throw new SecretRemediationStoppedError();
+    };
+    // A stop after the gate holds a trusted finding set: latch (sync) and record it before throwing. The mid-run
+    // seam only records; here the latch matters too, because checkpointRemediationHold reads the latched
+    // restrictions (when present) for the unscanned shutdown-capture publish.
+    const stopHolding = (found: readonly SecretFinding[], source: "scan" | "record"): never => {
+      let refusal: unknown;
+      try {
+        this.latchRemediationFindings(flight, barePath!, runnerClone.branch, found);
+      } catch (e) {
+        // The identity errors latchRemediationFindings throws come AFTER it latched: swallowed, the latch
+        // holds. A refusal (SourceUseHeldRefusal: the flight's source use ended, nothing latched) is kept and
+        // rethrown below; defensively, so is a TrustedExecutionRefusal. Either way the flagged commits are
+        // recorded first. The gate's catch then rethrows a TrustedExecutionRefusal as is and reports any
+        // other error under a stop as SecretRemediationStoppedError (the designed catch order).
+        if (e instanceof TrustedExecutionRefusal || e instanceof AuthorityRefusal) refusal = e;
+      }
+      this.recordFlaggedCommits(state, [...found], runLog);
+      if (found.length > 0) this.noteTrustedFinding(flight, barePath, runnerClone.branch, source);
+      if (refusal !== undefined) throw refusal;
+      throw new SecretRemediationStoppedError();
+    };
+    // A stopped scope routes its control and keeps the blocked set and the pending midRunTrigger; it must not fail on an old blocked set.
+    throwIfStopped();
     if (state.blocked && state.blocked.length > 0) return { action: "fail" };
     if (!barePath) return { action: "proceed" };
     const branch = runnerClone.branch;
     // `authoritativeTip` is the clone tip when the fetch-back succeeded and matches the tracking tip
     // (the scan itself was untrusted but the tip is real); undefined in the stale-tip / thrown case.
     const failOrProceed = async (why: string, authoritativeTip?: string): Promise<SecretRemediationDecision> => {
+      throwIfStopped();
       if (flight.remediationRestrictions?.pending || (state.known && state.known.length > 0)) {
         state.blocked = state.known;
         runLog.warn("pre-exit secret scan could not be trusted after a known finding; failing", { run_id: runId, why });
@@ -20424,6 +23113,8 @@ export class RunRunner {
         } catch {
           reachable = undefined;
         }
+        // A stop that killed the ancestry child reads as "unreadable" above: it must not become `blocked`.
+        throwIfStopped();
         if (reachable === undefined || reachable.length > 0) {
           state.blocked = reachable && reachable.length > 0 ? reachable : (state.flaggedFindings ?? []);
           runLog.warn("pre-exit secret scan untrusted with a flagged commit still reachable (or unreadable); failing", {
@@ -20440,31 +23131,44 @@ export class RunRunner {
       return { action: "proceed" };
     };
     try {
-      const fetched = await this.fetchBackBestEffort(barePath, runnerClone.path, branch, flight, runLog);
+      const fetched = await this.fetchBackBestEffort(barePath, runnerClone.path, branch, flight, runLog,
+        {}, undefined, wait);
       const cloneTip = await this.git.branchTip(runnerClone.path, branch);
       const trackTip = await this.git.trackingTip(barePath, branch);
       if (fetched.kind === "refused") throw new PreservationRefusedError();
+      throwIfStopped();
       if (fetched.kind !== "updated" || cloneTip === null || trackTip === null || cloneTip !== trackTip) {
         return await failOrProceed("tracking_tip_stale");
       }
-      const scanned = await this.scanRemediationRange(flight, barePath, branch, cloneTip, options);
+      const scanned = await this.scanRemediationRange(flight, barePath, branch, cloneTip,
+        owned ? { ...options, scanScope: owned.scopes.scanScope } : options);
+      await this.checkpointTestHooks?.afterRemediationGateScan?.();
+      // Straight after the scan and before any state write or proceed. A trusted finding set is held first.
+      if (stopped()) {
+        if (scanned.trusted && scanned.findings.length > 0) stopHolding(scanned.findings, "scan");
+        throw new SecretRemediationStoppedError();
+      }
       // An advisory first-turn check must neither scan published history nor clear
       // prior findings when there is no unpublished range to inspect.
       if (!scanned.trusted && scanned.publishedOnly) return { action: "proceed" };
       if (!scanned.trusted) return await failOrProceed(scanned.why, cloneTip);
       const { range, floorCandidates } = scanned;
       let findings = scanned.findings;
+      let source: "scan" | "record" = "scan";
       if (findings.length === 0) {
         // A flagged commit still in the tip's ancestry is NOT cleared, even when a floor exclusion
         // (possibly a local-only bridge) hid it from this range: keep it known.
         const still = await this.reachableFlaggedFindings(state, barePath, cloneTip);
+        throwIfStopped();
         if (still.length === 0) {
-          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, []);
+          await this.persistRemediationScan(flight, barePath, branch, range.tipSha, [], undefined, wait);
+          throwIfStopped();
           state.known = undefined;
           state.cleanTip = range.tipSha;
           return { action: "proceed" };
         }
         findings = still;
+        source = "record";
       }
       const required = this.latchRemediationFindings(flight, barePath, branch, findings);
       if (required !== undefined) {
@@ -20473,8 +23177,10 @@ export class RunRunner {
         state.known = findings;
         state.everKnown = true;
       }
-      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings);
+      await this.persistRemediationRestrictions(flight, barePath, branch, range.tipSha, findings, wait);
+      if (stopped()) stopHolding(findings, source);
       this.recordFlaggedCommits(state, findings, runLog);
+      if (findings.length > 0) this.noteTrustedFinding(flight, barePath, branch, source);
       if (state.overflow) {
         state.known = findings;
         state.blocked = findings;
@@ -20484,35 +23190,16 @@ export class RunRunner {
       // issue #1932 D6(c): a committed filename can itself be a secret. Scan the raw path list with
       // gitleaks before rendering anything; an untrusted or flagging scan withholds EVERY path on
       // every surface (prompt, feed, failure_reason, log).
-      const withholdPaths = await this.withholdPathsFor(findings);
+      const withholdPaths = await this.withholdPathsFor(findings, owned?.scopes.pathScope);
+      // A stopped path scan reads as "untrusted" (withhold): that must not be written as the gate's answer.
+      if (stopped()) stopHolding(findings, source);
       state.withholdPaths = withholdPaths;
       state.everKnown = true;
-      let atFloor = false;
-      for (const f of findings) {
-        let reachable = typeof f.commit !== "string" || !/^[0-9a-f]{40}$/i.test(f.commit);
-        const findingCommit = typeof f.commit === "string" ? f.commit.toLowerCase() : "";
-        for (const floor of floorCandidates) {
-          if (reachable) break;
-          // Tri-state: an "unknown" ancestry (a git error) counts as at-floor, the conservative
-          // answer: never ask for a rewrite of possibly published history.
-          reachable = (await this.git.ancestry(barePath, findingCommit, floor)) !== "divergent";
-        }
-        // A local-only bridge checkpoint floor (not a published tip) that already contains the finding:
-        // the finalize bridge re-adds it over any rewrite, so a remediation turn would be futile.
-        const localFloor = flight.checkpointFloor;
-        if (
-          !reachable &&
-          typeof localFloor === "string" &&
-          !(flight.publishedRealTips ?? []).includes(localFloor) &&
-          localFloor !== flight.publishedTip
-        ) {
-          reachable = (await this.git.ancestry(barePath, findingCommit, localFloor)) !== "divergent";
-        }
-        if (reachable) {
-          atFloor = true;
-          break;
-        }
-      }
+      // An "unknown" ancestry (a git error) counts as at-floor, the conservative answer: never ask
+      // for a rewrite of possibly published history.
+      const floorVerdict = await this.classifyFindingFloors(flight, barePath, findings, floorCandidates);
+      if (stopped()) stopHolding(findings, source);
+      const atFloor = floorVerdict !== "above";
       state.known = findings;
       if (atFloor) {
         // Not remediable (already reachable from a durable floor): no rewrite turn. `known` stays
@@ -20529,7 +23216,8 @@ export class RunRunner {
         runLog.warn("pre-exit secret scan: remediation attempts exhausted; failing", { run_id: runId });
         return { action: "fail" };
       }
-      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit");
+      await this.persistRemediationScan(flight, barePath, branch, range.tipSha, findings, "pre-exit", wait);
+      if (stopped()) stopHolding(findings, source);
       state.attempts++;
       // An ancestor-verified floor: the checkpoint floor when it is one of the range's scan floors,
       // else the range's exclude SHA.
@@ -20562,8 +23250,14 @@ export class RunRunner {
         }),
       };
     } catch (e) {
-      if (isCheckpointBoundaryFailure(e)) throw e;
       if (e instanceof PreservationRefusedError) throw e;
+      // An unsafe cleanup (a CheckpointUnsafeCleanupError is one) and any trusted-execution refusal stay
+      // visible even when a stop is in effect: neither is a clean stop.
+      if (e instanceof TrustedExecutionRefusal) throw e;
+      if (e instanceof SecretRemediationStoppedError) throw e;
+      // A scope abort surfaces as GitBoundaryAbortError / CheckpointSoftDeadlineError or as a failed child.
+      if (stopped()) throw new SecretRemediationStoppedError();
+      if (isCheckpointBoundaryFailure(e)) throw e;
       return await failOrProceed(`gate_threw: ${errMessage(e)}`);
     }
   }
@@ -21043,6 +23737,9 @@ export class RunRunner {
               if (scan.trusted && scan.findings.length) {
                 findings.push({ tip: scan.range.tipSha, findings: scan.findings });
                 this.latchRemediationFindings(flight, barePath, branch, scan.findings);
+                // Issue #4257: the hold this throw becomes is gated on evidence, and
+                // recordFlaggedCommits is skipped here; a failing persist in the finally must not hide it.
+                this.noteTrustedFinding(flight, barePath, branch, "scan");
                 throw new SecretRemediationPendingError();
               }
               check();
@@ -21071,6 +23768,99 @@ export class RunRunner {
     })();
   }
 
+  /**
+   * The exact-key upload guard (owner decision, issue #4505): for a provider-bound run, scan every object
+   * the upload of `tip` would carry (`rev-list --objects tip --not excludes`, plus the bare's origin
+   * remote-tracking refs for a branch push) for every encoded form of the bound provider key, and throw
+   * {@link ProviderKeyBlockedError} on a finding OR on any scanner failure (fail closed) BEFORE a network
+   * write. A vendor run has no forms and does no git work. Called from guards that hold the bare lock, so
+   * it takes none. Local work and custody are untouched; only the refusal is typed and redacted.
+   */
+  private async requireNoProviderKey(
+    flight: RunFlight, barePath: string, tip: string, excludes: readonly string[], what: string,
+    excludeRemoteTracking = false,
+  ): Promise<void> {
+    if (keyFormsOf(flight).length === 0) return;
+    let scan: Awaited<ReturnType<GitCache["scanObjectsForLiterals"]>>;
+    try {
+      scan = await this.git.scanObjectsForLiterals(barePath, { tip, excludes, excludeRemoteTracking },
+        keyFormsOf(flight), { deadlineMs: this.scanDeadlineMs() });
+    } catch (e) {
+      if (isCheckpointBoundaryFailure(e)) throw e;
+      scan = { trusted: false, reason: "scan_threw" };
+    }
+    if (scan.trusted && scan.findings.length === 0) return;
+    flight.runLog.warn("provider key scan blocked an upload", {
+      run_id: flight.runId, what, trusted: scan.trusted,
+      ...(scan.trusted
+        ? { findings: scan.findings.slice(0, 5).map((f) => renderSecretFinding(f, { redact: flight.redactText, withholdPaths: true })) }
+        : { reason: scan.reason }),
+    });
+    throw new ProviderKeyBlockedError();
+  }
+
+  /**
+   * PRD 4416 M2: the fail-closed exact-value scan of the objects an upload of `tip` would carry, for the
+   * registered forms of this run's secret variables (same range rules as {@link requireNoProviderKey}). Throws
+   * {@link RunEnvBlockedError} on a hit, after latching it into the existing remediation state (flagged commit,
+   * trusted-finding evidence) so the hold, the held-publication outcomes and the follow-up all fire; throws
+   * {@link SecretRemediationPendingError} when the range could not be proven clean (the work stays local and the
+   * caller retries later). Returns the clean verdict so a caller can bind it to the candidate it then publishes.
+   * Called from guards that hold the bare lock, so it takes none and persists nothing: the catch sites persist
+   * a hit with {@link persistRunEnvHit}. No variable in the claim: no git work.
+   */
+  private async requireNoRunEnv(
+    flight: RunFlight, barePath: string, tip: string, excludes: readonly string[], what: string,
+    excludeRemoteTracking = false,
+  ): Promise<RunEnvScanVerdict> {
+    if (flight.scanOverBudget) {
+      flight.runLog.warn("run variable scan withheld an upload", { run_id: flight.runId, what, reason: RUN_ENV_FORMS_OVER_BUDGET });
+      throw new SecretRemediationPendingError();
+    }
+    const needles = needlesOf(flight);
+    const range = { tip, excludes, ...(excludeRemoteTracking ? { excludeRemoteTracking: true } : {}) };
+    if (needles.length === 0) return { kind: "clean", range };
+    let verdict: RunEnvScanVerdict;
+    try {
+      verdict = await scanRunEnvRange(this.git, barePath, range, needles, { deadlineMs: this.scanDeadlineMs() });
+    } catch (e) {
+      if (isCheckpointBoundaryFailure(e)) throw e;
+      verdict = { kind: "withhold", reason: "scan_threw" };
+    }
+    if (verdict.kind === "clean") return verdict;
+    if (verdict.kind === "withhold") {
+      flight.runLog.warn("run variable scan withheld an upload", { run_id: flight.runId, what, reason: verdict.reason });
+      throw new SecretRemediationPendingError();
+    }
+    this.recordFlaggedCommits((flight.secretRemediation ??= { attempts: 0 }), verdict.findings, flight.runLog);
+    if (barePath === flight.barePath && flight.branch) this.noteTrustedFinding(flight, barePath, flight.branch, "scan");
+    flight.runLog.warn("run variable scan blocked an upload", {
+      run_id: flight.runId, what, variables: hitVariableNames(verdict.findings).slice(0, 10),
+    });
+    throw new RunEnvBlockedError(verdict.findings, tip);
+  }
+
+  /** Persists a run-variable hit into the remediation record, outside any bare lock. Best effort: the in-memory
+   *  latch of {@link requireNoRunEnv} already holds every later publish, and a failure here only logs. */
+  private async persistRunEnvHit(flight: RunFlight, barePath: string, branch: string, hit: RunEnvBlockedError): Promise<void> {
+    try {
+      await this.persistRemediationScan(flight, barePath, branch, hit.tip, hit.findings, "checkpoint-pending");
+    } catch (e) {
+      if (isCheckpointBoundaryFailure(e)) throw e;
+      flight.runLog.warn("could not persist a run variable finding", { run_id: flight.runId, error: errMessage(e) });
+    }
+  }
+
+  /** The needles for a publish that has no flight in hand: the live claim's set, else the api's maintenance
+   *  answer ({@link resolveScanNeedles}); an unresolvable answer withholds. */
+  private resolveRunScanNeedles(runId: string, signal?: AbortSignal): Promise<NeedleResolution> {
+    return resolveScanNeedles({
+      live: this.liveScanNeedles.get(runId),
+      fetchProtected: () => this.client.getRunEnvRedact(runId, signal),
+      runEnvSeen: () => runEnvSeen(this.git.runEnvSeenRoot, runId),
+    });
+  }
+
   /** Final push seam, shared by plain and aligned candidates and every network retry. */
   private async pushRemediationCandidate(flight: RunFlight, barePath: string, branch: string,
     pat: string, repoUrl: string, username: string | undefined,
@@ -21083,6 +23873,13 @@ export class RunRunner {
           await admission.admit(context.originalHead, candidate,
             [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
             context.restrictionFacts);
+          await this.requireNoProviderKey(flight, barePath, candidate,
+            [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
+            "branch push", true);
+          // PRD 4416 M2: every forge, fail closed, bound to this exact candidate; gitleaks stays as it was.
+          await this.requireNoRunEnv(flight, barePath, candidate,
+            [context.originalFloor, context.remoteFloor].flatMap(floor => floor.kind === "pinned" ? [floor.oid] : []),
+            "branch push", true);
         }, admission.identity)), signal, deadlineAt);
   }
 
@@ -21143,11 +23940,107 @@ export class RunRunner {
     const changed = await this.git.changedFilesNoRenames(barePath, sha);
     const flagged = changed === null ? null : flagCIConfigPathsRaw(changed, globs);
     if (flagged !== null && flagged.length === 0) return "clear";
-    const shown = flagged === null ? "diff could not be computed" : flagged.slice(0, 5).map(displayGuardPath).join(", ") +
+    const shown = flagged === null ? "diff could not be computed" : flagged.slice(0, 5).map((p) => displayGuardPath(flight.redactText(p))).join(", ") +
       (flagged.length > 5 ? `, and ${flagged.length - 5} more` : "");
     this.reportPublishOutcome(flight, `ci_config_guard:${what}`,
       `${what} skipped: CI-config guard (${shown}); work stays local`, { sha: sha.slice(0, 12) });
     return flagged === null ? "unknown" : "blocked";
+  }
+
+  /**
+   * Issue #4257: a secret-scan restriction is holding checkpoint publication back. Starts a new
+   * episode unless one is already `withheld`; a set while a clear is pending supersedes it (new
+   * episode, the obsolete clear is cancelled) and queues a dedicated running report. `gated` sites
+   * (hold outcomes) additionally require trusted-finding evidence for this flight's identity
+   * (hasTrustedFindingEvidence); a restriction latch alone is not evidence, because a failed
+   * restriction-facts read latches an empty one. Content-free: only counters and a timestamp are kept.
+   */
+  private noteCheckpointWithheld(flight: RunFlight, gated: boolean): void {
+    if (gated && !this.hasTrustedFindingEvidence(flight)) return;
+    if (flight.checkpointWithheld?.phase === "withheld") return;
+    const episode = flight.withheldEpisodeSeq = (flight.withheldEpisodeSeq ?? 0) + 1;
+    flight.checkpointWithheld = { episode, since: new Date(this.now()).toISOString(), phase: "withheld" };
+    this.queueCheckpointPublicationReport(flight);
+  }
+
+  /** Issue #4257: record trusted-finding provenance, only for this flight's own run, bare and branch.
+   *  Changes the diagnostic's eligibility and nothing else (no hold, latch or publish outcome).
+   *  Callers pass `scan` only with the non-empty findings of a trusted scan they just ran; fresh
+   *  rescans of retained state (the remediation rescans, the done gate's scan) count as `scan`. Every
+   *  `scan` advances trustedFindingSeq and lifts a retirement. Findings re-added from retained state
+   *  (enrolled facts, a journal record, a persisted remediation record, the done gate's replay of
+   *  remembered flagged commits) are `record`: ignored once an accepted publication retired the
+   *  evidence, and they never advance the seq. */
+  private noteTrustedFinding(flight: RunFlight, barePath: string | undefined, branch: string | undefined,
+    source: "scan" | "record" = "scan"): void {
+    if (!flight.runId || !barePath || !branch || barePath !== flight.barePath || branch !== flight.branch) return;
+    if (source === "scan") {
+      flight.trustedFindingSeq = (flight.trustedFindingSeq ?? 0) + 1;
+      flight.trustedFindingRetired = false;
+    } else if (flight.trustedFindingRetired) {
+      return;
+    }
+    flight.trustedFindingEvidence = { runId: flight.runId, barePath, branch };
+  }
+
+  private hasTrustedFindingEvidence(flight: RunFlight): boolean {
+    const evidence = flight.trustedFindingEvidence;
+    return !!evidence && evidence.runId === flight.runId && evidence.barePath === flight.barePath &&
+      evidence.branch === flight.branch;
+  }
+
+  /** Issue #4257: an accepted publication that was admitted under `admittedEpisode` clears that
+   *  episode only while it is still `withheld` (a newer episode is never cleared by an older call),
+   *  and only when no newer trusted scan finding arrived after the publication was admitted
+   *  (`admittedEvidenceSeq`, captured by the last successful admission guard). If one did, or the
+   *  admission version is unknown, nothing changes: the episode stays withheld, no report is queued
+   *  and the evidence is kept. Otherwise it retires the evidence and moves the episode to
+   *  `clear_pending`. Retirement happens at acceptance, never on an ACK. */
+  private noteCheckpointPublished(flight: RunFlight, admittedEpisode: number | undefined,
+    admittedEvidenceSeq?: number): void {
+    const current = flight.checkpointWithheld;
+    if (admittedEpisode === undefined || current?.episode !== admittedEpisode || current.phase !== "withheld") return;
+    if (admittedEvidenceSeq === undefined || (flight.trustedFindingSeq ?? 0) > admittedEvidenceSeq) return;
+    flight.trustedFindingEvidence = undefined;
+    flight.trustedFindingRetired = true;
+    current.phase = "clear_pending";
+    this.queueCheckpointPublicationReport(flight);
+  }
+
+  /** Issue #4257: queue a dedicated running report behind the pending ones. Fire-and-forget (the
+   *  chain never rejects into the caller); a failure only logs, because any later running report
+   *  rebuilds the diagnostic from the then-current state and so re-sends a pending clear. */
+  private queueCheckpointPublicationReport(flight: RunFlight): void {
+    if (!this.client.hasFeature(CHECKPOINT_PUBLICATION_WITHHELD_FEATURE) || !flight.enqueueRunningReport) return;
+    void flight.enqueueRunningReport(() => flight.reportState({ status: "running" })).catch((e) =>
+      flight.runLog.warn("could not report checkpoint publication state", { run_id: flight.runId, error: errMessage(e) }));
+  }
+
+  /** Issue #4257: the diagnostic for one running send, from the CURRENT flight state; undefined
+   *  when there is no episode. Each build takes a strictly higher report_seq and is recorded as the
+   *  latest send. */
+  private buildCheckpointPublication(flight: RunFlight): {
+    input: { state: "withheld" | "cleared"; since?: string; report_seq: number };
+    sent: NonNullable<RunFlight["withheldLastSent"]>;
+  } | undefined {
+    const current = flight.checkpointWithheld;
+    if (!current) return undefined;
+    const report_seq = flight.withheldReportSeq = (flight.withheldReportSeq ?? 0) + 1;
+    const state = current.phase === "withheld" ? "withheld" : "cleared";
+    const sent = flight.withheldLastSent = { episode: current.episode, state, report_seq };
+    return { input: state === "withheld" ? { state, since: current.since, report_seq } : { state, report_seq }, sent };
+  }
+
+  /** Issue #4257: apply an ACK only to the (episode, state, report_seq) its own send carried, so a
+   *  delayed ACK for an older send can never retire a newer episode. `cleared` retires a
+   *  clear_pending episode; `refused` (the server's fence says this flight no longer owns the fact)
+   *  drops the episode only when it answers the LATEST send. `recorded`/`unrecorded`: no change. */
+  private settleCheckpointPublication(flight: RunFlight, sent: NonNullable<RunFlight["withheldLastSent"]>,
+    answer: "recorded" | "cleared" | "refused" | "unrecorded"): void {
+    const current = flight.checkpointWithheld;
+    if (current?.episode !== sent.episode) return;
+    if (answer === "cleared" && sent.state === "cleared" && current.phase === "clear_pending") flight.checkpointWithheld = undefined;
+    else if (answer === "refused" && flight.withheldLastSent?.report_seq === sent.report_seq) flight.checkpointWithheld = undefined;
   }
 
   private async publishCheckpointBestEffort(
@@ -21231,6 +24124,15 @@ export class RunRunner {
       if (await this.checkpointRemediationHold(flight, barePath, sourceSha, reap, sourceSha, signal, deadlineAt)) {
         throw new SecretRemediationPendingError();
       }
+      // Issue #4257: the episode that was active when THIS call's hold admitted the candidate; only
+      // an accepted publication of this call may clear that same episode.
+      const admittedEpisode = flight.checkpointWithheld?.episode;
+      // Issue #4257: the evidence version when the last successful admission guard ran (a retry
+      // re-captures); an accepted publication clears the episode only if no trusted finding arrived
+      // after this version (noteCheckpointPublished).
+      let admittedEvidenceSeq: number | undefined;
+      // PRD 4416 M2: every clean exact-value verdict this publish took, one per guarded candidate.
+      const scannedForVariables: RunEnvScanVerdict[] = [];
       let guard: (candidate: string, context?: CheckpointPublicationContext) => Promise<void>;
       const produce = <T,>(start: (identity: RemediationRestrictionIdentity) => Promise<T>) =>
         this.withRemediationCandidateAdmission(flight, barePath, branch, async admission => {
@@ -21244,7 +24146,16 @@ export class RunRunner {
             if (!flight.remediationRestrictions &&
                 await this.checkpointRemediationHold(flight, barePath, wantedSha, reap, sourceSha, signal, deadlineAt))
               throw new SecretRemediationPendingError();
+            // Exact-key scan of exactly what the producer will send (packExcludeShas is the exclude
+            // list the pack uses, including the zero-range parent form), before any producer starts.
+            await this.requireNoProviderKey(flight, barePath, wantedSha, context.packExcludeShas, "checkpoint publish");
+            // PRD 4416 M2: the exact-value scan of the objects this very pack carries (same tip, same
+            // excludes), before any producer starts. The clean verdict is remembered so the candidate that is
+            // then sent can be checked against it below.
+            const scanned = await this.requireNoRunEnv(flight, barePath, wantedSha, context.packExcludeShas, "checkpoint publish");
+            scannedForVariables.push(scanned);
             signal?.throwIfAborted();
+            admittedEvidenceSeq = flight.trustedFindingSeq ?? 0;
           };
           return start(admission.identity);
         }, signal, deadlineAt);
@@ -21261,6 +24172,7 @@ export class RunRunner {
         [flight.lastAttemptedCheckpointRefTip, flight.lastCheckpointRefTip],
         { defaultBranch: flight.checkpointDefaultBranch, signal, restrictionIdentity: identity,
           markerTrustedTip: flight.lastCheckpointRefTip,
+          confirmedBlobTip: flight.lastCheckpointRefTip,
           chainWorkflowSwap: flight.checkpointChainForge === true }));
       // tracking tip unresolved (no tracking ref, or it could not be read) — nothing to pack; not a
       // publish failure, stay silent
@@ -21268,6 +24180,12 @@ export class RunRunner {
       producer = packed;
       observeProducer();
       packedTip = packed.tipOid;
+      // PRD 4416 M2: the pack's tip must be a candidate the exact-value scan covered; otherwise what would be
+      // published is not what was scanned, and nothing is sent.
+      if ((needlesOf(flight).length > 0 || flight.scanOverBudget) && !scanCoversCandidate(scannedForVariables, { tip: packed.tipOid })) {
+        flight.runLog.warn("run variable scan does not cover the candidate; withholding the upload", { run_id: flight.runId });
+        throw new SecretRemediationPendingError();
+      }
       let res;
       // Only an explicit 5xx is retriable. Three requests share the caller's deadline AND one
       // request allowance, created once here and never renewed by a retry; any failed guard,
@@ -21310,6 +24228,7 @@ export class RunRunner {
         // declared tip (the overlay `O_ov`, or realTip on the no-overlay path), so the NEXT
         // overlay carries it as parent[0] (base-first) and stays a fast-forward the broker takes.
         flight.lastCheckpointRefTip = packed.tipOid;
+        this.noteCheckpointPublished(flight, admittedEpisode, admittedEvidenceSeq);
         await this.reconcileConfirmedOwed(flight, barePath, packed.tipOid, onStep);
         // issue #1086 (F2): a confirmed publish reconciles the broker's ref, so clear any pending
         // attempted tip — the confirmed tip is now authoritative.
@@ -21347,6 +24266,8 @@ export class RunRunner {
     } catch (e) {
       if (isCheckpointBoundaryFailure(e)) throw e;
       if (e instanceof SecretRemediationPendingError) {
+        if (e instanceof RunEnvBlockedError) await this.persistRunEnvHit(flight, barePath, branch, e);
+        this.noteCheckpointWithheld(flight, true);
         this.reportPublishOutcome(flight, "secret:remediation", "checkpoint publish skipped: secret_remediation_pending");
         return { published: false, reason: "secret_remediation_pending" };
       }
@@ -21762,11 +24683,22 @@ export class RunRunner {
     const generation = flight.claimGeneration;
     if (!Number.isSafeInteger(generation) || generation <= 0) return;
     const signal = flight.cancel.signal;
+    // PRD #4208: the detached settle journals records and outlives runActive, so it is a registered
+    // hibernation writer, entered before it detaches. Refused while latched. The sweep only settles legs
+    // already journaled, so a refused trigger does not retry itself: the live leg for this publication
+    // is observed by a later publication or at terminal ancestry settlement, so custody release may be
+    // delayed. No work is lost.
+    const releaseWriter = hibernationWriters.enter("live_settle");
+    if (!releaseWriter) return;
     this.detached(() => {
       void (async () => {
-        await this.settler.observeLivePublication(flight.runId, generation, publishedSha, target);
-        if (signal.aborted) return;
-        await this.settler.settleLive(flight.runId, signal);
+        try {
+          await this.settler.observeLivePublication(flight.runId, generation, publishedSha, target);
+          if (signal.aborted) return;
+          await this.settler.settleLive(flight.runId, signal);
+        } finally {
+          releaseWriter();
+        }
       })().catch((err: unknown) => {
         flight.runLog.warn("recovery settlement: live settle trigger failed (the sweep retries)", {
           run_id: flight.runId,
@@ -21993,13 +24925,32 @@ export class RunRunner {
     // Fetch the run's tip into the worker bare's tracking ref (refs/uzi-runner/<branch>), so the exact
     // clone-only head's objects are now present in the trusted bare. fetchAgentBranch THROWS on
     // failure (unlike the void fetchBackBestEffort), so a failed transfer is caught here.
+    // issue #4481: after a cap-path transfer the fence is closed, so a second terminal pass for this
+    // generation (the hook runs again when the terminal is journaled and sent) re-proves the head the
+    // first pass released instead of re-importing. Every other pass imports exactly as before.
+    // issue #4481: stopForOwedLimit aborts the flight's cancel, lifecycle and terminal lifecycle signals,
+    // so the default authority wait would reject the refused head's release fetch at once. The fetch falls
+    // back to the flight's default authority wait when neither choice applies, but the refusal gate's wait for A
+    // (gateWait below) falls back to this.owedStopReleaseWait(flight) instead.
+    const sourceWait: AuthorityWait | (() => AuthorityWait) | undefined = heldCapture
+      ? { signal: heldCapture.signal, timeoutMs: Math.max(1, Math.min(this.codexBoundaryDeadlineMs, heldCapture.deadlineAt - Date.now())) }
+      : flight.owedLimitStop !== undefined ? () => this.owedStopReleaseWait(flight) : undefined;
+    const gateWait = (): AuthorityWait =>
+      (typeof sourceWait === "function" ? sourceWait() : sourceWait) ?? this.owedStopReleaseWait(flight);
+    const prior = flight.terminalTransfer?.generation === generation ? flight.terminalTransfer : undefined;
+    if (prior) return await this.transferAtOwedCap(runLog, barePath, worktreePath, runId, generation, prior.head, check, branch, gateWait);
     let fetched: Extract<TrackingUpdateResult, { kind: "updated" }>;
     try {
-      fetched = await this.fetchTracking(flight, barePath, worktreePath, branch, {}, undefined,
-        heldCapture ? { signal: heldCapture.signal, timeoutMs: Math.max(1, Math.min(this.codexBoundaryDeadlineMs, heldCapture.deadlineAt - Date.now())) } : undefined);
+      fetched = await this.fetchTracking(flight, barePath, worktreePath, branch, {}, undefined, sourceWait);
       check();
     } catch (e) {
       runLog.warn("recovery: settle transfer fetch-back failed", { error: errMessage(e) });
+      if (e instanceof PreservationRefusedError && e.refusedSha !== undefined) {
+        this.closeRefusalFence(runId, generation);
+        const head = await this.transferAtOwedCap(runLog, barePath, worktreePath, runId, generation, e.refusedSha, check, branch, gateWait);
+        if (head !== null) flight.terminalTransfer = { generation, head };
+        return head;
+      }
       return null;
     }
     // POSITIVELY VERIFY the bare's tracking ref now covers the run's current HEAD (incl. any WIP
@@ -22026,6 +24977,20 @@ export class RunRunner {
       runLog.warn("recovery: settle transfer — run HEAD does not match the proved fetched candidate");
       return null;
     }
+    // issue #4481: an inventory-guarded code-publishing flight (the only kind that writes admissions) at the cap,
+    // or with refusal evidence, releases only through the provenance gate even when this fetch succeeded (a
+    // re-pin of an already-held head). The fence closes, the second terminal pass re-proves instead of
+    // re-importing, and an ineligible gate retains custody. Ordinary below-cap flights (gate none) and every
+    // unguarded flight take the unchanged path below.
+    if (generation >= 1 && flight.inventoryGuarded === true && isCodePublishingKind(flight.runKind)) {
+      const gate = await this.refusalGateInAuthority(barePath, runId, generation, head, branch, gateWait());
+      check();
+      if (gate.kind !== "none") {
+        this.closeRefusalFence(runId, generation);
+        flight.terminalTransfer = { generation, head };
+        return await this.transferAtOwedCap(runLog, barePath, worktreePath, runId, generation, head, check, branch, gateWait);
+      }
+    }
     // Durably anchor the exact verified head under a run+generation-scoped pin ref, so it stays
     // referenced through bundle production / journal handoff even if another run moves the branch
     // tracking ref afterward. A false anchor (the object is absent in the bare, or the update
@@ -22040,9 +25005,57 @@ export class RunRunner {
     return head;
   }
 
+  /** issue #4481: the refusal release gate under A. Its reconciliation deletes leftover import stages through the
+   *  shared-bare authority hook, which needs an active outer transaction. If A cannot be acquired (refusal, abort or
+   *  deadline) the gate is ineligible and the caller keeps custody. The branch hint enables the tracking anchor. */
+  private async refusalGateInAuthority(barePath: string, runId: string, generation: number, head: string,
+    branch: string, wait: AuthorityWait): Promise<RefusalReleaseGate> {
+    try {
+      return await this.inAuthority(() => this.git.refusalReleaseGate(barePath, runId, generation, head, branch), wait);
+    } catch (cause) {
+      return { kind: "ineligible", reason: `authority unavailable for the refusal gate: ${errMessage(cause)}` };
+    }
+  }
+
+  /** issue #4481: closes the in-process refusal fence for this run and generation. Never throws. */
+  private closeRefusalFence(runId: string, generation: number): void {
+    if (!Number.isSafeInteger(generation) || generation < 1) return;
+    try { this.git.closeRefusalGeneration(runId, generation); } catch { /* an invalid id leaves nothing to fence */ }
+  }
+
+  /** issue #4481: the terminal fetch was refused at the owed cap for `refusedSha`. The head may still
+   *  transfer, only when it IS the clone head and the durable refusal gate proves every refused head
+   *  covered; the verified head is then anchored exactly as on the ordinary path (the tracking cover
+   *  check is skipped: the refused head was never imported into tracking). Otherwise null, as before. */
+  private async transferAtOwedCap(
+    runLog: Logger, barePath: string, worktreePath: string, runId: string,
+    generation: number, refusedSha: string, check: () => void, branch: string, gateWait: () => AuthorityWait,
+  ): Promise<string | null> {
+    if (generation < 1) return null;
+    const head = await this.git.worktreeHead(worktreePath);
+    check();
+    if (head === null || head !== refusedSha) {
+      runLog.warn("recovery: owed-cap refusal does not name the clone head; custody retained");
+      return null;
+    }
+    const gate = await this.refusalGateInAuthority(barePath, runId, generation, head, branch, gateWait());
+    check();
+    if (gate.kind !== "eligible") {
+      runLog.warn("recovery: owed-cap release gate not eligible; custody retained", { gate: gate.kind === "ineligible" ? gate.reason : gate.kind });
+      return null;
+    }
+    const anchored = await this.git.anchorRecoveryHead(barePath, runId, generation, head);
+    check();
+    if (!anchored) {
+      runLog.warn("recovery: owed-cap head could not be anchored in the trusted bare");
+      return null;
+    }
+    return head;
+  }
+
   private isCredentialFreeOwnerCancel(claim: ClaimResponse, flight: RunFlight): boolean {
     return this.recovery.enabled && !!flight.worktreePath && !!flight.barePath &&
-      isCodePublishingKind(resolveRunKind(claim.kind)) && !!claim.secrets.codex &&
+      isCodePublishingKind(resolveRunKind(claim.kind)) && isCodexBoundClaim(claim) &&
       flight.steering.isCancelled();
   }
 
@@ -22329,10 +25342,12 @@ export class RunRunner {
     runLog: Logger,
     boundary: BoundaryRequest["boundary"],
     held?: HeldAuthenticatedCapture,
+    /** #4007 slice B: the failed body reportGenericFailure is about to report; present only with the gate on. */
+    failure?: { fail_origin?: string; failure_reason?: string },
   ): Promise<boolean> {
     if (flight.cancellationBudget && this.cancellationExpired(flight)) return false;
     if (!MaintenanceBudget.current() && flight.cancellationBudget) {
-      return this.runCancellationMaintenance(flight, () => this.reapRecoveryProviderForSettle(claim, flight, runLog, boundary)).catch(() => false);
+      return this.runCancellationMaintenance(flight, () => this.reapRecoveryProviderForSettle(claim, flight, runLog, boundary, undefined, failure)).catch(() => false);
     }
     if (!this.recovery.enabled) return false; // token-less harness: no credentialed settle, no reap needed
     if (!isCodePublishingKind(resolveRunKind(claim.kind))) return false;
@@ -22347,12 +25362,18 @@ export class RunRunner {
       // reap + Docker teardown) before any credentialed settle may run. A surviving or
       // unattributable run-owned process throws RunResidueBlockedError: the settle is skipped, the
       // hold (custody) stays open and the clone + journal are kept (preserveRecoveryClone).
+      // The lane runs inside this boundary permit: it gets the permit's signal and the boundary's absolute deadline.
+      const reapDeadlineAt = Date.now() + this.codexBoundaryDeadlineMs;
       await this.reapForSink(
         flight.executor,
         { boundary, deadlineMs: this.codexBoundaryDeadlineMs },
-        async () => {
-          // Empty body: the reap itself is the point. The credentialed settle runs OUTSIDE the
+        async permit => {
+          // The reap itself is the point. The credentialed settle runs OUTSIDE the
           // boundary (mirroring the park path), after the provider root is reaped.
+          // #4007 slice B (production-dark): the reap proved quiescence, so the lane skips its own proof.
+          if (this.terminalPreservationEnabled() && failure !== undefined && flight.permanentFailureReap === undefined)
+            await this.preserveTerminalInLane(claim, flight, { status: "failed", ...failure },
+              { quiesce: false, site: "terminal_preservation", deadlineAt: reapDeadlineAt, ...(permit?.signal ? { signal: permit.signal } : {}) });
         },
         flight,
       );
@@ -24126,7 +27147,7 @@ export class RunRunner {
       this.assertHeldFreeCapture(flight, held);
       let fetched: FetchBackOutcome = { kind: "updated" }; // ownership is checked even without a fetch
       if (preTip !== null && (preTip !== runnerClone.baseCommit ||
-          runnerClone.seededFrom === "tracking" || runnerClone.seededFrom === "checkpoint")) {
+          runnerClone.seededFrom === "tracking" || runnerClone.seededFrom === "checkpoint" || runnerClone.seededFrom === "fresh_resume")) {
         fetched = await this.fetchBackBestEffort(
           barePath,
           runnerClone.path,
@@ -25058,6 +28079,213 @@ export class RunRunner {
     return undefined;
   }
 
+  /**
+   * Issue #3252 D8 (m4): hold a Claude run whose settings barrier could not prove the runtime applied
+   * the requested phase model or effort, or a later init contradicted the admitted pair. Stop further work
+   * and retain any effects of an already admitted request: the run is held for its owner
+   * (paused, phase_switch_unavailable), never failed. Order: quiesce the agent tree, preserve the
+   * clone and session (plus a best-effort checkpoint), post the status line, then request the hold.
+   *
+   * Only a positive, fully populated ownership observation at THIS flight's generation settles the
+   * outcome; every other answer (transport, 5xx, a 404 on the POST, missing fields, an unexpected status)
+   * is unknown and is retried, ownership read first, with a bounded backoff until the hold is proven,
+   * the claim is provably gone (the wall-clock sweep's ParkRunsAtWall releases the claim, so it ends here as
+   * non-live), the run is paused at this generation with another hold reason and the claim kept
+   * (`server_parked`, a defensive arm: no server-only path is known to produce it today), or the worker shuts down. There is no
+   * independent timeout (only the test-only {@link phaseSwitchHoldDeadlineMs}): ending a flight whose row
+   * may still be running would let the missing-from-snapshot path requeue or fail it. A wall pause request
+   * reaches the executor loop, which is stopped here, so it is honoured server-side by ParkRunsAtWall,
+   * which releases the claim (observed as non-live). The wall sweep skips interactive and
+   * awaiting_approval rows, so an unknown outcome on those retries until shutdown, cancel or a claim change. The flight stays registered meanwhile, so its heartbeats continue.
+   * An unknown read never counts as success.
+   *
+   * Returns true when an owner Cancel was observed while the hold was unconfirmed (the cancel input, or
+   * an ownership read naming a cancellation request). The preserve flags are then released like
+   * enterCompletionHold's cancellation check does, the batcher is left open, and the caller throws
+   * "run cancelled" into the generic terminal arm so the run reports cancelled.
+   */
+  private async enterPhaseSwitchHold(
+    flight: RunFlight,
+    claim: ClaimResponse,
+    phase: "plan" | "implement",
+    cause: PhaseSwitchCause,
+    requested: PhaseSettings,
+    observed: PhaseSettings,
+    runLog: Logger,
+  ): Promise<boolean> {
+    const { batcher } = flight;
+    const runId = flight.runId;
+    // 1. Quiesce: nothing of the agent may run while the hold is requested or the clone is captured.
+    await flight.executor.closeAndSettlePlanSummary?.();
+    await this.settleGuardedCommands(flight.executor);
+    flight.executor.killAgentTree?.();
+    const quiescence = await this.quiesceRun(flight, flight.executor, { mode: "own", site: "phase_switch_hold" });
+    // 2. Preserve: the clone and the plan session survive on every outcome below.
+    const previousClone = flight.preserveRecoveryClone;
+    const previousSession = flight.preserveSession;
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    let head: string | undefined;
+    if (!quiescence.blocked && !flight.steering.isCancelled()) {
+      try {
+        const captured = await this.captureHoldContext(claim, flight, runLog);
+        if (captured.verified && captured.head) head = captured.head;
+      } catch (error) {
+        runLog.warn("phase switch hold: checkpoint capture failed; holding without a head", { run_id: runId, error: errMessage(error) });
+      }
+    }
+    // 3. Status line, flushed ahead of the hold request.
+    batcher.emit({ kind: "status", agent: "worker", payload: { text: phaseSwitchHoldText(phase, cause, requested, observed, flight.redactText) } });
+    await batcher.flush(AbortSignal.timeout(this.completionHoldReconcileTimeoutMs)).catch(() => undefined);
+    // 4. The hold request, retried against ownership evidence.
+    const deadline = Date.now() + this.phaseSwitchHoldDeadlineMs;
+    const perRequest = (): AbortSignal =>
+      AbortSignal.timeout(Math.max(1, Math.min(this.completionHoldReconcileTimeoutMs, deadline - Date.now())));
+    const post = (at: "plan" | "implement"): Promise<PhaseSwitchHoldOutcome> =>
+      this.client.requestPhaseSwitchHold(runId, { ...(head !== undefined ? { head } : {}), claimGeneration: flight.claimGeneration, phase: at }, perRequest())
+        .catch((e: unknown): PhaseSwitchHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
+    const stopped = (): boolean =>
+      flight.active?.shuttingDown === true || this.shuttingDownGlobal || flight.steering.isCancelled() ||
+      flight.steering.claimFence() !== undefined || Date.now() >= deadline;
+    let postPhase = phase;
+    let planRepostSpent = false;
+    let backoff = this.recoveryRetryMs;
+    const wait = async (): Promise<void> => {
+      await this.waitRecoveryRetry(flight, true, Math.min(backoff, Math.max(1, deadline - Date.now())));
+      backoff = Math.min(backoff * 2, this.recoveryRetryMs * 16);
+    };
+    let outcome: "held" | "resumed" | "nonlive" | "server_parked" | "stopped" | undefined;
+    const serverParked: { reason?: string } = {};
+    // An owner Cancel that arrived while the agent was quiescing needs no hold: skip the first post.
+    let ack: PhaseSwitchHoldOutcome = flight.steering.isCancelled()
+      ? { outcome: "unknown", detail: "cancelled" }
+      : await post(postPhase);
+    for (;;) {
+      if (ack.outcome === "held") { outcome = "held"; break; }
+      if (ack.outcome === "refused" && ack.reason === "plan_not_approved" && postPhase === "implement" && !planRepostSpent) {
+        postPhase = "plan";
+        planRepostSpent = true;
+        if (stopped()) { outcome = "stopped"; break; }
+        ack = await post(postPhase);
+        continue;
+      }
+      if (stopped()) { outcome = "stopped"; break; }
+      // Anything else: only an ownership observation can say what happened.
+      const verdict = await this.observePhaseSwitchOwnership(flight, perRequest(), runLog, serverParked);
+      if (verdict === "held" || verdict === "resumed" || verdict === "nonlive" || verdict === "server_parked") { outcome = verdict; break; }
+      if (verdict === "live") {
+        if (ack.outcome === "refused" && postPhase === "implement" && !planRepostSpent) {
+          // An implement hold the server refused although the run is live and unheld: the plan is
+          // not approved yet, so the hold belongs to the plan phase.
+          postPhase = "plan";
+          planRepostSpent = true;
+        } else {
+          await wait();
+        }
+        if (stopped()) { outcome = "stopped"; break; }
+        ack = await post(postPhase);
+        continue;
+      }
+      // unknown: no post without a live observation; read again after a backoff.
+      await wait();
+      if (stopped()) { outcome = "stopped"; break; }
+      ack = { outcome: "unknown", detail: "ownership unknown" };
+    }
+    // A cancel observed in the loop (either signal) wins over every unconfirmed outcome; a confirmed
+    // hold or resume stands, since the server already owns that row's state.
+    const cancelled = outcome !== "held" && outcome !== "resumed" && outcome !== "server_parked" &&
+      flight.steering.isCancelled() && flight.steering.claimFence() === undefined;
+    if (outcome === "held") {
+      flight.parked = true;
+      flight.holdOrWallParkConfirmed = true;
+      runLog.info("run held on an unverified phase switch; clone, HOME and custody retained", {
+        run_id: runId, hold_reason: PHASE_SWITCH_HOLD_REASON, phase, cause,
+      });
+    } else if (outcome === "resumed") {
+      // Held, then resumed by the owner: the row is queued for a new claim. Nothing more is sent; the
+      // flight ends non-terminally with clone, session and custody kept, and frees its slot.
+      runLog.info("phase switch hold already applied and resumed; ending the flight without a report", { run_id: runId, phase, cause });
+    } else if (outcome === "server_parked") {
+      // Defensive: the run is paused at our generation with another hold reason and the claim kept
+      // (no server-only producer is known today; the wall sweep releases the claim and ends as non-live). Nothing more is posted; clone and session stay.
+      runLog.info("phase switch hold: the server parked the run first; ending the flight without a report", {
+        run_id: runId, phase, cause, hold_reason: serverParked.reason,
+      });
+      batcher.emit({ kind: "status", agent: "worker", payload: { text: phaseSwitchServerParkedText(serverParked.reason ?? "unknown") } });
+    } else if (cancelled) {
+      // An owner Cancel (the input poll, or an ownership read naming a cancellation request) ended the
+      // hold attempt. Release the hold's provisional retention exactly as enterCompletionHold's
+      // cancellation check does, and let the caller route "run cancelled" into the generic terminal arm.
+      flight.preserveRecoveryClone = previousClone || this.captureRetentions.has(flight);
+      flight.preserveSession = previousSession || this.captureRetentions.has(flight);
+      runLog.info("phase switch hold: the run was cancelled while the hold was unconfirmed; reporting the cancel", {
+        run_id: runId, phase, cause,
+      });
+      return true;
+    } else {
+      if (outcome === "nonlive") {
+        runLog.info("phase switch hold: this claim is no longer live; ending the flight", { run_id: runId, phase, cause });
+      } else {
+        runLog.warn("phase switch hold not confirmed; ending the flight non-terminal with clone and custody retained", {
+          run_id: runId, phase, cause, claim_generation: claim.claim_generation,
+        });
+      }
+      // The feed said "Paused:" but the hold was not confirmed: say what is known.
+      batcher.emit({ kind: "status", agent: "worker", payload: {
+        text: outcome === "nonlive" ? PHASE_SWITCH_NONLIVE_TEXT : PHASE_SWITCH_UNCONFIRMED_TEXT,
+      } });
+    }
+    await batcher.close().catch(() => undefined);
+    return false;
+  }
+
+  /** Issue #3252: one ownership read, classified for the phase-switch hold. `held`, `resumed` and
+   *  `live` need a fully populated row at this flight's generation with the claim not released;
+   *  `nonlive` is a definitive loss of the claim (404, released, another generation, a cancellation
+   *  request the input read confirmed, or a terminal status); `server_parked` is paused at this
+   *  generation with a hold reason other than the phase-switch one (reason copied into `parked`);
+   *  everything else, a failed read included, is `unknown`. */
+  private async observePhaseSwitchOwnership(
+    flight: RunFlight, signal: AbortSignal, runLog: Logger, parked: { reason?: string },
+  ): Promise<"held" | "resumed" | "live" | "nonlive" | "server_parked" | "unknown"> {
+    let own: RunOwnershipResponse;
+    try {
+      own = await this.getObservedRunOwnership(flight, signal);
+    } catch (e) {
+      if (e instanceof RequestError && e.status === 404) return "nonlive";
+      runLog.warn("phase switch hold: ownership read failed", { run_id: flight.runId, error: errMessage(e) });
+      return "unknown";
+    }
+    const generation = Number.isSafeInteger(own.claim_generation) ? own.claim_generation : undefined;
+    if (own.claim_released === true ||
+        (typeof own.status === "string" && TERMINAL_RUN_STATUSES.has(own.status)) ||
+        (generation !== undefined && generation !== flight.claimGeneration)) {
+      return "nonlive";
+    }
+    if (own.cancellation_requested === true) {
+      // The claim is still ours: an owner Cancel is pending. Mark it through the input read so the
+      // caller takes the ordinary cancel path; if that read fails or names no cancel yet, this is not
+      // a definitive answer, so retry rather than end the flight as if the claim were gone.
+      await flight.steering.observePendingCancellation(signal).catch(() => undefined);
+      return flight.steering.isCancelled() ? "nonlive" : "unknown";
+    }
+    if (generation !== flight.claimGeneration || own.claim_released !== false || typeof own.status !== "string" ||
+        own.hold_reason === undefined) return "unknown";
+    if (own.hold_reason === PHASE_SWITCH_HOLD_REASON) {
+      if (own.status === "paused") return "held";
+      if (own.status === "queued") return "resumed";
+      return "unknown";
+    }
+    if (own.hold_reason === null && (own.status === "running" || own.status === "awaiting_approval")) return "live";
+    // Defensive: paused at our generation with another hold reason and the claim not released — a park
+    // that is not our hold. (The wall sweep releases the claim, so it is classified non-live above.)
+    if (own.status === "paused" && typeof own.hold_reason === "string" && own.hold_reason !== "") {
+      parked.reason = own.hold_reason;
+      return "server_parked";
+    }
+    return "unknown";
+  }
+
   /** Entry is synchronous: admission, capture and reporting cannot precede local retention.
    * Repeated callback invocations join this same episode and never renew its request budget. */
   private enterIterationPark(
@@ -25945,6 +29173,12 @@ export class RunRunner {
     return { branch: `agent/issue-${claim.issue_iid}`, key: `issue-${claim.issue_iid}`, issueIid: claim.issue_iid };
   }
 
+  /** Capture current credential authority once for a later capture, restore or delivery call. */
+  private claimWithCodexAuthority(claim: ClaimResponse, flight: RunFlight): ClaimResponse {
+    const codex = flight.codexSecrets;
+    return codex ? { ...claim, secrets: { ...claim.secrets, codex } } : claim;
+  }
+
   private bindWorkerMemory(claim: ClaimResponse, flight: RunFlight): void {
     if (!this.memoryRuntime) return;
     const incarnation = this.client.memoryIncarnation;
@@ -25972,21 +29206,29 @@ export class RunRunner {
         try { listener(new RetainedRecoveryStop()); } catch { /* the listener owns its failure */ }
       }
     });
-    const retire = () => this.retireWorkerMemory(flight);
-    // Listeners own only this flight and are removed at its terminal reconciliation.
+    // Listeners own only this flight and are removed at its terminal reconciliation. Each passes its abort
+    // reason (issue #4806), so a credential-switch trip is told apart from any other stop.
     const signals = [flight.cancel.signal, flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal];
-    for (const signal of signals) signal.addEventListener("abort", retire, { once: true });
+    const listeners = signals.map((signal) => () => this.retireWorkerMemory(flight, signal.reason));
+    signals.forEach((signal, i) => signal.addEventListener("abort", listeners[i]!, { once: true }));
     const unsubscribe = memory.unsubscribe;
     memory.unsubscribe = () => {
       unsubscribe?.();
-      for (const signal of signals) signal.removeEventListener("abort", retire);
+      signals.forEach((signal, i) => signal.removeEventListener("abort", listeners[i]!));
     };
   }
 
-  private retireWorkerMemory(flight: RunFlight): void {
+  /**
+   * `cause` is the abort reason when a signal listener retires the context. Issue #4806: a credential-switch trip
+   * that retires the context of a flight parked at a human gate (not running, holding its phase) is recorded in
+   * `parkedSwitchRetired`, so the applied-switch arm can renew exactly that context. A call with no context to retire
+   * returns before touching the marker, so a later no-op retire never clears a recorded trip.
+   */
+  private retireWorkerMemory(flight: RunFlight, cause?: unknown): void {
     const memory = flight.workerMemory;
     const commands = this.memoryRuntime?.commands;
     if (!memory?.context || !commands) return;
+    memory.parkedSwitchRetired = cause instanceof CredentialSwitchSignal && !memory.running && memory.phaseToken !== undefined;
     const context = memory.context;
     const remaining = commands.remaining(context);
     if (remaining !== undefined && context.memory_policy)
@@ -25995,6 +29237,80 @@ export class RunRunner {
     commands.retire(context);
     memory.context = undefined;
     memory.phaseToken = undefined;
+    memory.contextCleanup?.();
+    memory.contextCleanup = undefined;
+  }
+
+  /**
+   * Issue #4806: the typed stop for a CredentialSwitchSignal that a receipt failure raised inside a deferred
+   * revision window (SteeringChannel.isDeferredReceiptSignal), outside every switch site. Modelled on
+   * launchControl, in this order: the claim fence, an owner cancel, a worker shutdown, a disk then a now/wall
+   * pause, an input-receipt failure that ended the flight, and otherwise the fail-closed retained stop. A terminal
+   * lifecycle abort alone is never read as a cancel. `early: false` skips the fence and shutdown steps (the earlier
+   * arms of executeClaim already handle them).
+   */
+  private classifyDeferredReceiptSignal(flight: RunFlight, early: boolean): { error: unknown; failClosed: boolean } {
+    const steering = flight.steering;
+    if (early) {
+      if (steering.claimFence() !== undefined) return { error: new StaleClaimError(), failClosed: false };
+    }
+    if (steering.isCancelled()) return { error: new Error("run cancelled"), failClosed: false };
+    if (early && (this.shutdownSignal.signal.aborted || flight.active?.shuttingDown || this.shuttingDownGlobal))
+      return { error: new Error("worker shutdown"), failClosed: false };
+    const mode = steering.getPauseMode();
+    if (mode === "disk") return { error: new DiskParkSignal(false), failClosed: false };
+    if (mode === "now" || mode === "wall") return { error: new PauseNowSignal(), failClosed: false };
+    const terminal = steering.terminalLifecycleSignal();
+    if (terminal.aborted && isInputReceiptError(terminal.reason)) return { error: terminal.reason, failClosed: false };
+    return { error: new CredentialSwitchRetainedStop("unconfirmed"), failClosed: true };
+  }
+
+  /** The four retention flags a fail-closed retained stop sets (as the Codex branch of the switch hook does). */
+  private retainForSwitchStop(flight: RunFlight): void {
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    flight.retainedLocalCustody = true;
+  }
+
+  /**
+   * Issue #4806 (D): at an APPLIED in-place switch whose trip retired the context of a flight parked at a human
+   * gate, begin the renewed context from the original registration, episode, claim generation and spent
+   * allowance, holding the gate's phase as the parked flight did. Control stops skip the renewal (the flight
+   * continues as before); memory stops retire and throw the retained stop.
+   */
+  private renewParkedWorkerMemory(flight: RunFlight, site: InPlaceSwitchSite): void {
+    const memory = flight.workerMemory;
+    const runtime = this.memoryRuntime;
+    if (!memory || !runtime || memory.parkedSwitchRetired !== true) return;
+    const steering = flight.steering;
+    if (site !== "plan_gate" && site !== "plan_gate_revision" && site !== "plan_gate_exhausted") {
+      memory.parkedSwitchRetired = undefined;
+      return;
+    }
+    // A newer switch op owns the marker; every other outcome of this decision consumes it.
+    if (steering.pendingCredentialSwitch() !== undefined) return;
+    memory.parkedSwitchRetired = undefined;
+    const mode = steering.getPauseMode();
+    if (steering.isCancelled() || steering.claimFence() !== undefined ||
+        this.shutdownSignal.signal.aborted || flight.active?.shuttingDown || this.shuttingDownGlobal ||
+        mode === "disk" || steering.terminalLifecycleSignal().aborted || mode === "now" || mode === "wall" ||
+        // An abort already on the replacement controller (e.g. a deferred now-pause abort a pause_cancel left
+        // behind) would never reach a listener attached after it: never renew onto an aborted signal.
+        flight.cancel.signal.aborted || steering.lifecycleSignal().aborted) return;
+    if (memory.incarnation !== this.client.memoryIncarnation || memory.held || memory.hold || memory.ended) {
+      this.retireWorkerMemory(flight);
+      throw new RetainedRecoveryStop();
+    }
+    const context = this.beginMemoryContext(flight, memory);
+    this.assertMemoryAllowance(flight, memory, context);
+    const token = runtime.commands.holdPhase(context);
+    if (!token) {
+      this.retireWorkerMemory(flight);
+      throw new RetainedRecoveryStop();
+    }
+    memory.phaseToken = token;
+    this.watchMemoryContext(flight, memory, context);
   }
 
   private captureWorkerMemory(flight: RunFlight): CapturedMemoryContext | undefined {
@@ -26023,6 +29339,20 @@ export class RunRunner {
     }
     // Renewal uses only the original registration, episode and spent allowance.
     // A retired context is never made current again.
+    const context = this.beginMemoryContext(flight, memory);
+    // A persisted exhausted allowance has no new victim or outcome. Capture the
+    // full binding before retaining custody; executeClaim reconciles the same
+    // original owner operation used by pressure-triggered preservation.
+    this.assertMemoryAllowance(flight, memory, context);
+    if (!memory.running) memory.phaseToken = runtime.commands.holdPhase(context);
+    this.watchMemoryContext(flight, memory, context);
+    return Object.freeze({ commands: runtime.commands, context, flight,
+      lifecycleRevision: context.lifecycleRevision });
+  }
+
+  /** A new memory context for this flight from its original registration, episode, claim generation and spent allowance. */
+  private beginMemoryContext(flight: RunFlight, memory: MemoryFlight): MemoryContext {
+    const runtime = this.memoryRuntime!;
     const context = runtime.begin({
       run_id: flight.runId, worker_id: memory.incarnation.worker_id,
       register_nonce: memory.incarnation.register_nonce, claim_generation: memory.claim.claim_generation!,
@@ -26053,7 +29383,7 @@ export class RunRunner {
         if (captured.flight !== flight || memory.hold) return;
         this.retainWorkerMemoryCustody(flight);
         memory.hold = Object.freeze({ context: captured,
-          deadline: Date.now() + this.codexBoundaryDeadlineMs,
+          deadline: Date.now() + this.memoryHoldDeadlineMs,
           humanRevision: memory.revisionContext === captured,
           origin: this.memoryHoldOrigin(flight),
           interventionIds: Object.freeze([result.intervention_id]) });
@@ -26064,27 +29394,37 @@ export class RunRunner {
         await this.joinWorkerMemory(this.startWorkerMemoryPreservation(flight),
           Math.min(memory.hold.deadline, Date.now() + remainingMs), signal);
       },
-      preservationBudgetMs: this.codexBoundaryDeadlineMs,
+      preservationBudgetMs: this.memoryHoldDeadlineMs,
     });
     memory.context = context;
-    // A persisted exhausted allowance has no new victim or outcome. Capture the
-    // full binding before retaining custody; executeClaim reconciles the same
-    // original owner operation used by pressure-triggered preservation.
-    if (runtime.commands.remaining(context) === 0) {
-      this.retainWorkerMemoryCustody(flight);
-      memory.hold = Object.freeze({ context, deadline: Date.now() + this.codexBoundaryDeadlineMs,
-        humanRevision: memory.revisionContext === context, origin: this.memoryHoldOrigin(flight),
-        interventionIds: Object.freeze([]) });
-      this.retireWorkerMemory(flight);
-      throw new RetainedRecoveryStop();
-    }
-    if (!memory.running) memory.phaseToken = runtime.commands.holdPhase(context);
-    const retire = () => { if (memory.context === context) this.retireWorkerMemory(flight); };
-    lifecycle.addEventListener("abort", retire, { once: true });
-    const unsubscribe = memory.unsubscribe;
-    memory.unsubscribe = () => { unsubscribe?.(); lifecycle.removeEventListener("abort", retire); };
-    return Object.freeze({ commands: runtime.commands, context, flight,
-      lifecycleRevision: context.lifecycleRevision });
+    memory.parkedSwitchRetired = undefined;
+    return context;
+  }
+
+  /** A persisted exhausted allowance holds the flight and stops it with the retained stop (the capture arm). */
+  private assertMemoryAllowance(flight: RunFlight, memory: MemoryFlight, context: MemoryContext): void {
+    if (this.memoryRuntime!.commands.remaining(context) !== 0) return;
+    this.retainWorkerMemoryCustody(flight);
+    memory.hold = Object.freeze({ context, deadline: Date.now() + this.memoryHoldDeadlineMs,
+      humanRevision: memory.revisionContext === context, origin: this.memoryHoldOrigin(flight),
+      interventionIds: Object.freeze([]) });
+    this.retireWorkerMemory(flight);
+    throw new RetainedRecoveryStop();
+  }
+
+  /** Retire `context` when the CURRENT lifecycle or cancel signal aborts (each passes its reason). */
+  private watchMemoryContext(flight: RunFlight, memory: MemoryFlight, context: MemoryContext): void {
+    memory.contextCleanup?.();
+    const lifecycle = flight.steering.lifecycleSignal();
+    const cancel = flight.cancel.signal;
+    const onLifecycle = (): void => { if (memory.context === context) this.retireWorkerMemory(flight, lifecycle.reason); };
+    const onCancel = (): void => { if (memory.context === context) this.retireWorkerMemory(flight, cancel.reason); };
+    lifecycle.addEventListener("abort", onLifecycle, { once: true });
+    cancel.addEventListener("abort", onCancel, { once: true });
+    memory.contextCleanup = () => {
+      lifecycle.removeEventListener("abort", onLifecycle);
+      cancel.removeEventListener("abort", onCancel);
+    };
   }
 
   /** The identity a hold is written under: read synchronously, so a later substitution of the flight's executor cannot rewrite it. */
@@ -26428,7 +29768,7 @@ export class RunRunner {
         identity();
         // The server's accepted-park binding, carried out of the held callback for the witness below.
         const carried: { binding?: MemoryParkWitness["binding"] } = {};
-        const result = await this.runFreeCapture(memory.claim, flight, deadline, signal, async held => {
+        const result = await this.runFreeCapture(this.claimWithCodexAuthority(memory.claim, flight), flight, deadline, signal, async held => {
           const check = async () => {
             this.assertHeldFreeCapture(flight, held);
             identity();
@@ -26454,7 +29794,7 @@ export class RunRunner {
           // Three attempts share one deadline. Failure holds this flight; siblings continue.
           for (let attempt = 0; attempt < 3 && !captured.verified; attempt++) {
             await check();
-            captured = await this.captureRecoveryRestorePoint(memory.claim, flight, flight.runLog, "recovery_capture", {
+            captured = await this.captureRecoveryRestorePoint(this.claimWithCodexAuthority(memory.claim, flight), flight, flight.runLog, "recovery_capture", {
               credentialFree: true, heldCapture: held, publish: true, signal: held.signal, beforeMutation: check,
             });
           }
@@ -26782,6 +30122,7 @@ export class RunRunner {
               if (terminalRequest && flight.terminalReleaseOwner) flight.terminalReleaseOwner.provisional(false);
               else flight.preserveRecoveryClone = false;
               flight.stoppedSourceKept = false;
+              flight.coveredLiftRetire = true;
               log.info("stopped source: clean and already held by the worker bare (tracking tip, owed pin or default branch); teardown proceeds", { clone: clonePath, reason });
               return "covered";
             }
@@ -26831,16 +30172,30 @@ export class RunRunner {
     const cancel = flight.cancel.signal;
     // parkForPause/parkForWall rearm the current lifecycle after refusal; the shared
     // cancel controller retains its first PauseNowSignal for the rest of this flight.
-    return cancel.aborted && cancel.reason instanceof PauseNowSignal ? [lifecycle] : [cancel, lifecycle];
+    // Issue #4201: a CredentialSwitchSignal that steering marked settled (an in-place switch applied)
+    // is spent in the same way, so a retained flight that applied in place does not rethrow the old
+    // signal from every later guard.
+    const spent = (signal: AbortSignal): boolean => signal.aborted && flight.steering.isSettledSwitchSignal(signal.reason);
+    const live = spent(lifecycle) ? [] : [lifecycle];
+    return cancel.aborted && (cancel.reason instanceof PauseNowSignal || spent(cancel)) ? live : [cancel, ...live];
   }
 
   private retainedLifecycleGuard(flight: RunFlight): void {
     this.retainedTerminalGuard(flight);
     const signals = this.retainedLifecycleSignals(flight);
+    this.restoreTransportGuard(flight, signals, true);
+    if (signals.some(signal => signal.aborted)) throw new RetainedRecoveryStop();
+  }
+
+  /** An active credential switch first, then issue #4644's sticky restore-window stop. `windowOnly` reads the flag only while the
+   *  restore route's predecessor is still guarded; the explicit post-seed check reads it unconditionally. */
+  private restoreTransportGuard(flight: RunFlight, signals: AbortSignal[] = this.retainedLifecycleSignals(flight), windowOnly = false): void {
     for (const signal of signals) {
       if (signal.aborted && signal.reason instanceof CredentialSwitchSignal) throw signal.reason;
     }
-    if (signals.some(signal => signal.aborted)) throw new RetainedRecoveryStop();
+    if (flight.restoreTransportStopped && (!windowOnly || flight.restorePredecessor !== undefined)) throw new RetainedRecoveryStop();
+    // During the owner hold the flag is recorded but must not stop the hold's own park report; the hold ends in a stop regardless.
+    if (flight.freshResumeTransportStopped && !flight.freshResumeHold) throw new FreshReconcileStop();
   }
 
   /** Outcome-safety predicate for the held-predecessor seam: true only when every synchronous
@@ -26896,9 +30251,9 @@ export class RunRunner {
         }
       }
     } catch {
-      flight.runLog.warn(restore ? "owner cancel read at the restore stop did not complete; stopping without cancel"
+      try { flight.runLog.warn(restore ? "owner cancel read at the restore stop did not complete; stopping without cancel"
         : "owner cancel read at the held-predecessor refusal did not complete; stopping without cancel",
-      { claim_generation: flight.claimGeneration });
+      { claim_generation: flight.claimGeneration }); } catch { /* Preserve cancellation disposition. */ }
     }
     if (cause !== undefined) throw new RetainedRecoveryCancelled({ cause });
   }
@@ -27065,6 +30420,569 @@ export class RunRunner {
   }
 
   /**
+   * Issue #4201: the in-place credential switch, behind `ctx.attemptCredentialSwitch`. Nothing here is
+   * destructive before it has decided: no capture, no teardown, no release report, no new attempt dir.
+   *
+   * Order, each step holding before the next:
+   *  1. Eligibility (after a bounded wait for an op-less pending switch's op id, awaitPendingSwitchOpId; then synchronous, and any miss is `v1_release` with no effect): the ledger, the holder, the
+   *     registration nonce, a pending op id, the negotiated apply capability, a Claude flight, and no
+   *     restore-route predecessor. A flight with retained authority is eligible (R1): it proves under the
+   *     `retained_credential_switch` site and keeps its custody flags.
+   *  2. PROOF under one MaintenanceBudget: the executor's lane is settled, the settle observed the run
+   *     empty, and the own-mode quiescence proof is not blocked (`settleSwitchQuiescence`). Unproven sends
+   *     `credential_switch_held` WITH the op id (identical retries of transient failures on a capped backoff until confirmed, refused, stale or a lifecycle stop; any other failure ends it unconfirmed) and stops the flight held:
+   *     nothing is applied and no turn starts on either token.
+   *  3. Proven: hold sequence numbering and drain the transport (`holdForCredentialSwitch`), then apply
+   *     through the write-ahead ledger. `applied` publishes the token to every sink in one synchronous
+   *     block (secret set, logger, holder), releases the hold at the server's `message_seq`, and
+   *     re-arms steering. Every other outcome is mapped below.
+   *
+   * SEQ RULE: an apply that MAY have committed (uncertain, refused_committed, option A) never cancels the
+   * hold: cancel would number held frames from tail+1, where the server's `credential_switch` frame may
+   * already sit. They are released from tail+2.
+   */
+  private async inPlaceCredentialSwitch(
+    claim: ClaimResponse, flight: RunFlight, runLog: Logger, site: InPlaceSwitchSite, laneSettled: boolean,
+  ): Promise<InPlaceSwitchOutcome> {
+    await this.awaitPendingSwitchOpId(claim, flight);
+    const fixed = this.inPlaceSwitchContext(claim, flight);
+    if (!fixed) {
+      // A negotiated worker whose route is closed for this flight (a restore predecessor, a completed
+      // retained successor, no ledger or holder) must not release: the api refuses the v1 release for it.
+      const closed = this.closedInPlaceSwitch(claim, flight);
+      if (!closed) return { kind: "v1_release" };
+      try {
+        return await this.escapedInPlaceSwitch(flight, runLog, closed, laneSettled);
+      } catch (error) {
+        if (isRunOwnershipLost(error, flight.runId)) return { kind: "stale_stop" };
+        throw error;
+      }
+    }
+    try {
+      return await this.runInPlaceSwitch(flight, runLog, site, laneSettled, fixed);
+    } catch (error) {
+      if (isRunOwnershipLost(error, flight.runId)) return { kind: "stale_stop" };
+      throw error;
+    }
+  }
+
+  /**
+   * Eligibility for the in-place switch, synchronous and without effect: the ledger, the holder, the
+   * registration nonce, the negotiated apply capability, a Claude flight, no restore-route predecessor and
+   * a pending op id on this claim's generation. `undefined` means the v1 path. R1: retained authority does
+   * not make a flight ineligible; it only changes the proof's site and the custody flags kept on a hold.
+   */
+  /** The part of the eligibility that does not depend on a pending op (also decides the prologue hold). */
+  private inPlaceRouteOpen(claim: ClaimResponse, flight: RunFlight): boolean {
+    const generation = flight.claimGeneration;
+    return !!this.credentialSwitchLedger && !!flight.credential && !!this.client.registrationNonce() &&
+      Number.isSafeInteger(generation) && generation! > 0 &&
+      this.client.supportsInPlaceCredentialSwitch() && !this.isCodexCapture(claim, flight) &&
+      flight.restorePredecessor === undefined && !flight.completedRetainedSuccessor;
+  }
+
+  /**
+   * A pending, op-fenced switch on this claim's generation for a worker that negotiated in-place apply,
+   * on a Claude flight whose in-place route is closed because of a restore-route predecessor or a completed
+   * retained successor (see inPlaceRouteOpen). Such a flight never takes the v1
+   * release or an op-less hold: the api refuses both with `credential_switch_release_retired`. It gets the
+   * escaped-arm treatment instead (proof, then option A or the op-fenced hold; a restore-route predecessor
+   * gets no proof and goes straight to the op-fenced hold, #3644 3.4(b)). Closed-route cases handled:
+   * a restore-route predecessor, a completed retained successor, and a flight lacking a ledger, holder,
+   * registration nonce or claim generation. `undefined` for: no negotiated capability, no pending op on this
+   * generation, an open route, and a Codex flight (which uses its separate live-switch path).
+   */
+  private closedInPlaceSwitch(claim: ClaimResponse, flight: RunFlight): { opId: string; retained: boolean } | undefined {
+    const pending = flight.steering.pendingCredentialSwitchOp();
+    if (this.isCodexCapture(claim, flight) || !this.client.supportsInPlaceCredentialSwitch() || pending?.opId === undefined ||
+        pending.generation !== flight.claimGeneration || this.inPlaceRouteOpen(claim, flight)) return undefined;
+    const retained = flight.retainedEpisode === true || flight.retainedLocalCustody === true || flight.retainedEpisodeCustody === true;
+    return { opId: pending.opId, retained };
+  }
+
+  /**
+   * Issue #4652: true only for a Claude flight on an apply-negotiated worker whose restore transport was stopped by a permanent
+   * message failure (handlePermanentFailure's independent-restore window) while the restore route's predecessor is still guarded.
+   * An op-fenced credential switch on such a flight must still reach the predecessor-specific hold rather than a plain stop.
+   */
+  private transportStopSwitchEligible(claim: ClaimResponse, flight: RunFlight): boolean {
+    return flight.restoreTransportStopped === true && flight.restorePredecessor !== undefined &&
+      !isCodexBoundClaim(claim) && !this.isCodexCapture(claim, flight) && this.client.supportsInPlaceCredentialSwitch();
+  }
+
+  /**
+   * Issue #4652: the late hold. The RetainedRecoveryStop arm of executeClaim calls this once, after the batcher closed. When the
+   * restore transport was stopped by a permanent failure and an op-fenced switch is pending (it arrived after the window's last
+   * poll was served, or was latched and served by the catch), report the op-fenced hold, retrying within the
+   * retainedSwitchVerificationMs budget. It never waits for a switch and never clears flight.retainedSwitchSettlement: a
+   * `hold_pending` left by an expired hold is settled by the existing finally join. One exception reports a state: an owner
+   * cancel observed while the hold retries is reported as the RetainedRecoveryStop arm reports one ("run cancelled", custody
+   * kept), unless shutdown or a claim fence decided the exit. Every other failure is logged and swallowed; the flight stays
+   * nonterminal with custody kept.
+   */
+  private async holdSwitchAfterTransportStop(claim: ClaimResponse, flight: RunFlight, runLog: Logger, err: unknown): Promise<void> {
+    if (err instanceof RetainedRecoveryCancelled || !this.transportStopSwitchEligible(claim, flight)) return;
+    try {
+      // No pending op-fenced switch: nothing to hold, and nothing to warn about. With one pending, a cancel, fence or shutdown
+      // that already decided the exit refuses here (and again inside escapedInPlaceSwitch's identity check), before the
+      // "held" line is logged.
+      const closed = this.closedInPlaceSwitch(claim, flight);
+      if (closed === undefined) return;
+      this.retainedTerminalGuard(flight);
+      runLog.info("restore transport stopped; a pending credential switch is held through the op-fenced fence", {
+        run_id: flight.runId, op_id: closed.opId,
+      });
+      await this.escapedInPlaceSwitch(flight, runLog, closed, undefined, { deadline: Date.now() + this.retainedSwitchVerificationMs });
+    } catch (error) {
+      // An owner cancel observed while the hold retried is reported as the RetainedRecoveryStop arm reports one, with custody
+      // kept; flight.retainedSwitchSettlement is left for the finally join. Shutdown and a claim fence keep the plain stop.
+      if (error instanceof RetainedRecoveryCancelled) {
+        if (!flight.active?.shuttingDown && !this.shuttingDownGlobal && flight.steering.claimFence() === undefined) {
+          await this.reportGenericFailure(claim, flight, new Error("run cancelled"), { keepCustody: true });
+        }
+        return;
+      }
+      runLog.warn("late credential switch hold after the restore transport stopped did not complete; run left non-terminal, custody kept",
+        { run_id: flight.runId, error: errMessage(error) });
+    }
+  }
+
+  private inPlaceSwitchContext(claim: ClaimResponse, flight: RunFlight): InPlaceSwitchContext | undefined {
+    const ledger = this.credentialSwitchLedger;
+    const holder = flight.credential;
+    const pending = flight.steering.pendingCredentialSwitchOp();
+    const nonce = this.client.registrationNonce();
+    const generation = flight.claimGeneration;
+    if (!ledger || !holder || !nonce || pending?.opId === undefined || pending.generation !== generation ||
+        !Number.isSafeInteger(generation) || generation <= 0 ||
+        !this.inPlaceRouteOpen(claim, flight)) return undefined;
+    // R1: a flight that carries retained authority (a retained episode or local custody) runs the same
+    // proof under its existing `retained_credential_switch` site and, once proven, applies in place with
+    // its custody flags left as they are. It never verifies-and-releases while the in-place route is open.
+    const retained = flight.retainedEpisode === true || flight.retainedLocalCustody === true || flight.retainedEpisodeCustody === true;
+    return { ledger, holder, nonce, generation, opId: pending.opId, retained };
+  }
+
+  /**
+   * R2: the switch signal escaped the executor (a stub executor, or an await no site wraps) and the
+   * executor has unwound, so no turn can continue on either token and nothing is applied. For an
+   * apply-negotiated worker the flight never requeues and never releases: a PROVEN-quiescent run is
+   * reported `credential_switch_uncertain` (option A, an owner pause: the standing override stays pending
+   * for the owner), an UNPROVEN one is fenced with `credential_switch_held`. Work and custody are kept
+   * either way. A cancel, fence, shutdown or lost ownership is rethrown (RetainedRecoveryStop /
+   * StaleClaimError) for executeClaim's dispatch; any other failure leaves the run non-terminal with its work retained.
+   */
+  private async escapedInPlaceSwitch(
+    flight: RunFlight, runLog: Logger, fixed: { opId: string; retained: boolean }, laneSettledIn?: boolean,
+    /** Issue #4652: only holdSwitchAfterTransportStop passes it. The whole call (lifecycle and identity) ends with
+     *  RecoveryDeadlineExhaustedError once `deadline` (epoch ms) passes. */
+    budget?: { deadline: number },
+  ): Promise<InPlaceSwitchOutcome> {
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    if (fixed.retained) flight.retainedLocalCustody = true;
+    // Timer pattern of requireRetainedOwnership: an AbortController aborted at the deadline, cleared in the finally.
+    const budgetAbort = budget ? new AbortController() : undefined;
+    const budgetTimer = budget
+      ? setTimeout(() => budgetAbort!.abort(new RecoveryDeadlineExhaustedError()), Math.max(0, budget.deadline - Date.now()))
+      : undefined;
+    const lifecycle = AbortSignal.any([flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal,
+      ...(budgetAbort ? [budgetAbort.signal] : [])]);
+    // Issue #4652: handlePermanentFailure's restore-window cancel abort (RestoreTransportStop) is the only lifecycle reason
+    // tolerated, and only while a pending op-fenced switch on this generation is waiting for the predecessor hold. The claim-free
+    // checks suffice (no claim param): a restorePredecessor implies a closed route, which closedInPlaceSwitch (every caller) only
+    // answers for a non-Codex, apply-negotiated flight.
+    const transportStopTolerated = (signal: AbortSignal): boolean => {
+      if (signal !== flight.cancel.signal || !(signal.reason instanceof RestoreTransportStop)) return false;
+      const pending = flight.steering.pendingCredentialSwitchOp();
+      return flight.restoreTransportStopped === true && flight.restorePredecessor !== undefined &&
+        pending?.opId !== undefined && pending.generation === flight.claimGeneration;
+    };
+    const identity = (): void => {
+      this.retainedTerminalGuard(flight);
+      for (const signal of this.retainedLifecycleSignals(flight)) {
+        if (signal.aborted && !(signal.reason instanceof CredentialSwitchSignal) && !transportStopTolerated(signal)) {
+          throw new RetainedRecoveryStop();
+        }
+      }
+      if (budget && Date.now() >= budget.deadline) throw new RecoveryDeadlineExhaustedError();
+    };
+    try {
+      identity();
+      // issue #3644 plan 3.4 (b): until the restore's seed returns, flight.executor IS the predecessor's executor and its
+      // processes, clone and HOME belong to the other incarnation. No settlement (it settles the executor's commands and plan
+      // summary, then reaps HOME-attributed processes) and no proof: go straight to the op-fenced hold, unproven.
+      const predecessor = flight.restorePredecessor !== undefined;
+      let proof: { settled: true } | { settled: false; detail: string; survivors: string };
+      if (predecessor) {
+        flight.retainedSwitchSettlement = "unproven";
+        runLog.warn("in-place credential switch deferred to a hold: the restore route's predecessor is untouchable until the successor is seeded",
+          { run_id: flight.runId });
+        proof = { settled: false, detail: "restore_predecessor_untouchable", survivors: "unverified" };
+      } else {
+        const laneSettled = laneSettledIn ?? flight.executor.laneSettlementProven?.() ?? true;
+        proof = await this.settleSwitchQuiescence(flight, identity,
+          fixed.retained ? "retained_credential_switch" : "in_place_credential_switch", laneSettled);
+      }
+      const opId = flight.steering.pendingCredentialSwitchOp()?.opId ?? fixed.opId;
+      if (!proof.settled) {
+        const disposition = await this.holdRetainedSwitch(flight, runLog, lifecycle, identity, proof.detail, proof.survivors,
+          { opId });
+        return { kind: "fence_held", held: disposition === "held" };
+      }
+      const outcome = await this.inPlaceOptionA(flight, runLog, opId, undefined, lifecycle, identity);
+      if (outcome.kind === "option_a") {
+        runLog.info("credential switch escaped the executor; run paused for the owner (outcome uncertain), work and custody kept", { run_id: flight.runId });
+      }
+      return outcome;
+    } catch (error) {
+      // Mapped as runInPlaceSwitch's caller maps them: a lifecycle stop (cancel, fence, shutdown, an owner
+      // pause) is rethrown so executeClaim's dispatch keeps its precedence; ownership loss is a stale stop.
+      if (error instanceof RetainedRecoveryStop || error instanceof StaleClaimError) throw error;
+      if (isRunOwnershipLost(error, flight.runId)) throw new StaleClaimError();
+      runLog.warn("credential switch escaped the executor and could not be settled; work and custody retained, run left non-terminal", {
+        run_id: flight.runId, error: errMessage(error),
+      });
+      return { kind: "retained_stop" };
+    } finally {
+      if (budgetTimer !== undefined) clearTimeout(budgetTimer);
+    }
+  }
+
+  private async runInPlaceSwitch(
+    flight: RunFlight, runLog: Logger, site: InPlaceSwitchSite, laneSettled: boolean,
+    fixed: InPlaceSwitchContext,
+  ): Promise<InPlaceSwitchOutcome> {
+    const { ledger, holder, nonce, generation, retained } = fixed;
+    let opId = fixed.opId;
+    const lifecycle = AbortSignal.any([flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+    // Lifecycle changes (cancel, fence, shutdown, a pause) throw and keep their precedence; the switch's
+    // own abort of the shared signals is expected here. A moved or cleared op is handled by the caller.
+    const identity = (): void => {
+      this.retainedTerminalGuard(flight);
+      for (const signal of this.retainedLifecycleSignals(flight)) {
+        if (signal.aborted && !(signal.reason instanceof CredentialSwitchSignal)) throw new RetainedRecoveryStop();
+      }
+    };
+    identity();
+    runLog.info("in-place credential switch: proving the run quiescent", { run_id: flight.runId, generation, site });
+    const proof = await this.settleSwitchQuiescence(flight, identity,
+      retained ? "retained_credential_switch" : "in_place_credential_switch", laneSettled);
+    if (!proof.settled) {
+      // Unproven: keep everything, tell the owner (op-fenced), apply nothing. The flight stays inside the
+      // hook (so it keeps heartbeating) while the report retries, then stops held; executeClaim's finally
+      // joins the executor's operations and acknowledges the hold settled.
+      flight.preserveRecoveryClone = true;
+      flight.preserveSession = true;
+      flight.keepGuardedInventoryOpen = true;
+      if (retained) flight.retainedLocalCustody = true;
+      const latest = flight.steering.pendingCredentialSwitchOp()?.opId ?? opId;
+      const disposition = await this.holdRetainedSwitch(flight, runLog, lifecycle, identity, proof.detail, proof.survivors,
+        { opId: latest });
+      return { kind: "fence_held", held: disposition === "held" };
+    }
+    // The op may have moved while the proof ran; follow the newest. Nothing pending any more means the
+    // stamp cleared under us: continue on the old token with no report.
+    const moved = flight.steering.pendingCredentialSwitchOp();
+    if (moved?.opId === undefined || moved.generation !== generation) {
+      runLog.warn("in-place credential switch: the pending switch cleared during the proof; continuing on the current token", { run_id: flight.runId });
+      flight.steering.settleCredentialSwitch(opId, "cleared");
+      return { kind: "gave_up" };
+    }
+    opId = moved.opId;
+
+    let hold: BatcherSwitchHold;
+    try {
+      hold = flight.batcher.holdForCredentialSwitch();
+    } catch (error) {
+      runLog.warn("in-place credential switch: sequence hold unavailable; giving up on the old token", { run_id: flight.runId, error: errMessage(error) });
+      return this.inPlaceGiveUp(flight, runLog, opId, lifecycle);
+    }
+    let holdDone = false;
+    let mayHaveCommitted = false;
+    try {
+      const prepared = await hold.prepare(this.retainedSwitchSettlementMs, lifecycle)
+        .catch((): { prepared: false } => ({ prepared: false }));
+      identity();
+      if (!prepared.prepared) {
+        hold.cancel();
+        holdDone = true;
+        runLog.warn("in-place credential switch: the message transport could not be drained; giving up on the old token", { run_id: flight.runId });
+        return await this.inPlaceGiveUp(flight, runLog, opId, lifecycle);
+      }
+      // The old credential's last known cumulative reading, read once after the drain and sent
+      // unchanged on every same-op retry and for the newer op after a `superseded` answer. Informational
+      // only; omitted when there is none.
+      const oldCumulative = flight.batcher.lastSessionCumulative();
+      let uncertainAttempts = 0;
+      for (;;) {
+        let result: LedgerApplyResult;
+        try {
+          result = await applyThroughLedger(this.client, ledger, flight.runId, {
+            claimGeneration: generation, registerNonce: nonce, opId,
+            ...(oldCumulative !== undefined ? { oldCumulative } : {}),
+          });
+        } catch (error) {
+          runLog.warn("in-place credential switch: the apply call threw; treating the outcome as uncertain", { run_id: flight.runId, error: errMessage(error) });
+          result = { kind: "uncertain", detail: "apply_threw" };
+        }
+        // Sticky for this op: once a send of it was ambiguous, only an answer the server gives AFTER its
+        // replay check proves it did not commit: `superseded`, and `not_applied` with a reason in
+        // NOT_APPLIED_PROOF_REASONS (no_pending_switch, generation_mismatch). The replay of a committed op would
+        // have answered applied or refused_committed, in the same transaction under the run lock.
+        // generation_mismatch is permanent: the stamp generation is fixed per op (the other stamp writer only
+        // keeps or nulls it), and the step-0 fence plus the increment-only runs.claim_generation rule out a
+        // delayed send at another generation. `fenced` is
+        // not proof, because the fence runs before the replay (credential_switch_apply.go). Any other
+        // not_applied reason (credential_busy, vault_locked, ...) leaves the op pending, so a delayed earlier
+        // send could still commit and the flag stays set.
+        // Persisted ambiguity: the ledger held an ambiguous (or crash-left `sending`) entry for this op before this
+        // send, which this invocation's own memory cannot know after a restart or re-entry.
+        if (result.kind === "uncertain" || result.kind === "refused_committed" ||
+            (result.kind !== "ledger_unavailable" && result.priorAmbiguous === true)) mayHaveCommitted = true;
+        if (result.kind === "superseded" || (result.kind === "not_applied" && NOT_APPLIED_PROOF_REASONS.has(result.reason))) mayHaveCommitted = false;
+        const dropHold = (): void => {
+          if (mayHaveCommitted) this.releaseHoldPastPossibleApply(hold, flight, runLog);
+          else hold.cancel();
+        };
+        switch (result.kind) {
+          case "applied": {
+            if (result.ordinal <= holder.current().ordinal) {
+              runLog.error("in-place credential switch: the applied epoch is not newer than the current one", { run_id: flight.runId, ordinal: result.ordinal });
+              mayHaveCommitted = true;
+              holdDone = true;
+              return await this.inPlaceOptionA(flight, runLog, opId, hold, lifecycle, identity);
+            }
+            // One synchronous block: no await between publishing the token to its redaction sinks and
+            // releasing the held frames, so no frame can carry the token unscrubbed.
+            flight.secrets.add(result.token);
+            this.log.addSecret(result.token);
+            flight.runScopedSecrets.push(result.token);
+            holder.publish({ token: result.token, ordinal: result.ordinal });
+            if (!hold.release({ messageSeq: result.messageSeq }) &&
+                !hold.release({ messageSeq: Math.max(result.messageSeq, flight.batcher.currentSeq()) })) {
+              runLog.error("in-place credential switch: the sequence hold could not be released", { run_id: flight.runId });
+            }
+            holdDone = true;
+            flight.steering.settleCredentialSwitch(opId, "applied");
+            runLog.info("in-place credential switch applied; continuing on the new token in place", {
+              run_id: flight.runId, generation, site, ordinal: result.ordinal, replay: result.replay,
+            });
+            return { kind: "continue" };
+          }
+          case "superseded": {
+            const next = await this.awaitNewerSwitchOp(flight, opId, lifecycle);
+            identity();
+            if (next !== undefined) {
+              opId = next;
+              uncertainAttempts = 0;
+              mayHaveCommitted = false;
+              continue;
+            }
+            // No newer switch is pending (or it never reached this flight in time): nothing was applied and
+            // nothing is owed to the server for the superseded op. Late polls carrying it are ignored.
+            dropHold();
+            holdDone = true;
+            flight.steering.settleCredentialSwitch(opId, "cleared");
+            runLog.info("in-place credential switch superseded with no newer switch pending; continuing on the current token", { run_id: flight.runId });
+            return { kind: "gave_up" };
+          }
+          case "not_applied":
+          case "ledger_unavailable":
+            // A not_applied that is not permanent proof, after a send that may have committed, cannot be
+            // given up on: option A keeps both tokens unused and releases the hold past the possible apply.
+            if (mayHaveCommitted && result.kind === "not_applied") {
+              holdDone = true;
+              return await this.inPlaceOptionA(flight, runLog, opId, hold, lifecycle, identity);
+            }
+            dropHold();
+            holdDone = true;
+            runLog.warn("in-place credential switch not applied; giving up on the old token", {
+              run_id: flight.runId, reason: result.kind === "not_applied" ? sanitizeForLog(result.reason, 128) : "ledger_unavailable",
+            });
+            return await this.inPlaceGiveUp(flight, runLog, opId, lifecycle);
+          case "route_absent":
+            // Clean (the ledger proved no earlier send): the api does not serve the route after all.
+            dropHold();
+            holdDone = true;
+            return { kind: "v1_release" };
+          case "fenced":
+            dropHold();
+            holdDone = true;
+            return { kind: "stale_stop" };
+          case "refused_committed":
+            holdDone = true;
+            return await this.inPlaceOptionA(flight, runLog, opId, hold, lifecycle, identity);
+          case "uncertain":
+            if (++uncertainAttempts < IN_PLACE_APPLY_ATTEMPTS) {
+              await this.waitRecoveryRetry(flight, true, undefined, lifecycle);
+              identity();
+              continue;
+            }
+            holdDone = true;
+            return await this.inPlaceOptionA(flight, runLog, opId, hold, lifecycle, identity);
+        }
+      }
+    } catch (error) {
+      if (!holdDone) {
+        if (mayHaveCommitted) this.releaseHoldPastPossibleApply(hold, flight, runLog);
+        else hold.cancel();
+      }
+      throw error;
+    }
+  }
+
+  /** SEQ RULE: release a hold whose apply may have committed so held frames number from tail+2. */
+  private releaseHoldPastPossibleApply(hold: BatcherSwitchHold, flight: RunFlight, runLog: Logger): void {
+    if (!hold.release({ messageSeq: flight.batcher.currentSeq() + 1 })) {
+      runLog.error("in-place credential switch: the sequence hold could not be released past a possible apply", { run_id: flight.runId });
+    }
+  }
+
+  /** Nothing was applied: clear the stamp on the old token (op-fenced) and continue, or retain and stop. */
+  private async inPlaceGiveUp(
+    flight: RunFlight, runLog: Logger, opId: string, signal: AbortSignal,
+  ): Promise<InPlaceSwitchOutcome> {
+    let cleared = false;
+    try {
+      const ack = await flight.reportState({ status: "credential_switch_failed", op_id: opId }, signal);
+      cleared = ack.applied === true;
+      if (!cleared) {
+        runLog.warn("in-place credential switch give-up: the server did not confirm the stamp cleared; retaining and stopping", {
+          run_id: flight.runId, server_status: ack.status ?? "unknown",
+        });
+      }
+    } catch (error) {
+      if (error instanceof StaleClaimError || error instanceof RetainedRecoveryStop) throw error;
+      runLog.warn("in-place credential switch give-up: could not confirm the stamp cleared; retaining and stopping", {
+        run_id: flight.runId, error: errMessage(error),
+      });
+    }
+    if (!cleared) {
+      flight.preserveRecoveryClone = true;
+      flight.preserveSession = true;
+      flight.keepGuardedInventoryOpen = true;
+      return { kind: "retained_stop" };
+    }
+    flight.steering.settleCredentialSwitch(opId, "gave_up");
+    return { kind: "gave_up" };
+  }
+
+  /**
+   * Option A: an apply that may have committed. The run is reported `credential_switch_uncertain` (an owner
+   * pause), neither token is used again, and the work and custody stay on this worker. The report retries
+   * on a lost reply, and a positive ownership read (paused, no hold reason, this generation) also confirms.
+   */
+  private async inPlaceOptionA(
+    flight: RunFlight, runLog: Logger, opId: string, hold: BatcherSwitchHold | undefined, signal: AbortSignal, guard: () => void,
+  ): Promise<InPlaceSwitchOutcome> {
+    // `hold` is absent on the escaped arm (R2), where nothing was applied and no hold was opened.
+    if (hold) this.releaseHoldPastPossibleApply(hold, flight, runLog);
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    let confirmed = false;
+    let refused = false;
+    // The flight stays alive (the worker's heartbeat is independent of this wait) and keeps custody: the report
+    // retries on a capped backoff through transient failures only (transport errors, 5xx, 408, 429 and unreadable
+    // acks). It ends on a confirmation, a definitive refusal (a reachable api answering applied:false), a stale
+    // claim or lost ownership (thrown to the stale stop with work retained), a lifecycle stop (it arrives as
+    // guard()'s throw), or a non-transient failure (unconfirmed: retained_stop, work and custody kept).
+    for (let attempt = 0; !confirmed && !refused; attempt++) {
+      if (attempt > 0) {
+        await this.waitRecoveryRetry(flight, true, this.inPlaceReportBackoffMs(attempt), signal);
+        guard();
+      }
+      try {
+        const ack = await flight.reportState({ status: "credential_switch_uncertain", op_id: opId }, signal);
+        refused = ack.applied === false;
+        guard();
+        if (ack.credentialSwitchUncertain === true) confirmed = true;
+      } catch (error) {
+        guard();
+        if (error instanceof StaleClaimError || error instanceof RetainedRecoveryStop || isRunOwnershipLost(error, flight.runId)) throw error;
+        runLog.warn("in-place credential switch uncertain report failed", { run_id: flight.runId, attempt, error: errMessage(error) });
+        if (!this.inPlaceReportRetryable(error)) break;
+      }
+      if (!confirmed && !refused && attempt >= IN_PLACE_REPORT_PROBE_AFTER) {
+        // A lost reply can leave the run paused server-side: a positive ownership read confirms it.
+        try {
+          const own = await withForgeRetry(() => this.getObservedRunOwnership(flight, signal), { signal, log: runLog, schedule: [] });
+          guard();
+          confirmed = own.status === "paused" && own.claim_generation === flight.claimGeneration && own.hold_reason == null;
+        } catch (error) {
+          guard();
+          if (isRunOwnershipLost(error, flight.runId)) throw error;
+          runLog.warn("in-place credential switch uncertain ownership read failed", { run_id: flight.runId, error: errMessage(error) });
+        }
+      }
+    }
+    if (!confirmed) {
+      runLog.warn("in-place credential switch outcome uncertain and the report is unconfirmed; work and custody retained", { run_id: flight.runId });
+      return { kind: "retained_stop" };
+    }
+    // The owner-pause feed line is the worker's own frame, emitted once and only now that the pause is
+    // confirmed (a refused or unconfirmed report leaves the run unpaused, so no line), at a seq the worker
+    // owns because the held frames were released past the possible apply above.
+    flight.batcher.emit({ kind: "credential_switch_uncertain", agent: "worker", payload: {
+      op_id: opId, generation: flight.claimGeneration,
+    } });
+    flight.parked = true;
+    return { kind: "option_a" };
+  }
+
+  /** Backoff before in-place report retry `attempt` (>= 1): recoveryRetryMs doubling, capped at 2^IN_PLACE_REPORT_MAX_DOUBLINGS. */
+  private inPlaceReportBackoffMs(attempt: number): number {
+    return this.recoveryRetryMs * 2 ** Math.min(attempt - 1, IN_PLACE_REPORT_MAX_DOUBLINGS);
+  }
+
+  /** Whether a failed in-place report is worth repeating: `isTransient` (transport, 5xx, 408, 429; an unparseable
+   *  ack is not an error and simply leaves the report unconfirmed, while an oversized one throws
+   *  `ResponseBodyOverflowError`, which is not transient), except the client's local precondition refusal
+   *  (`ReportPreconditionError`, which `isTransient` alone would count as transport, being no `RequestError`). */
+  private inPlaceReportRetryable(error: unknown): boolean {
+    if (error instanceof ReportPreconditionError) return false;
+    return isTransient(error);
+  }
+
+  /**
+   * Issue #4201 (ADR Residual 9): when steering learned of the switch only through a refused APPLIED (a 409
+   * switch_pending carries no op id), the pending switch is op-less until the next inputs GET names it. Wait (bounded
+   * by switchSupersedeWaitMs) for that op id before choosing the in-place or escaped path, which both need one. Only
+   * for a non-Codex flight on a worker that negotiated in-place apply; every other case returns at once. If no op id
+   * arrives the caller proceeds exactly as before.
+   */
+  private async awaitPendingSwitchOpId(claim: ClaimResponse, flight: RunFlight): Promise<void> {
+    const opless = (): boolean => {
+      const pending = flight.steering.pendingCredentialSwitchOp();
+      return pending !== undefined && pending.opId === undefined && pending.generation === flight.claimGeneration;
+    };
+    if (this.isCodexCapture(claim, flight) || !this.client.supportsInPlaceCredentialSwitch() || !opless()) return;
+    const signal = AbortSignal.any([flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
+    const deadline = Date.now() + this.switchSupersedeWaitMs;
+    while (opless()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || signal.aborted) return;
+      await sleep(Math.min(10, remaining), signal);
+    }
+  }
+
+  /** Wait (bounded) for steering to name a switch op other than `current`. `undefined` means none came:
+   *  the stamp cleared, or the newer op never reached this flight within the bound. */
+  private async awaitNewerSwitchOp(flight: RunFlight, current: string, signal: AbortSignal): Promise<string | undefined> {
+    const deadline = Date.now() + this.switchSupersedeWaitMs;
+    for (;;) {
+      const pending = flight.steering.pendingCredentialSwitchOp();
+      if (pending === undefined) return undefined;
+      if (pending.opId !== undefined && pending.opId !== current) return pending.opId;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || signal.aborted) return undefined;
+      await sleep(Math.min(10, remaining), signal);
+    }
+  }
+
+  /**
    * issue #3181: wait for the operations this flight's executor still owns (no kill, no abort, no
    * new work), then acknowledge a confirmed or possibly applied hold settled. A worker shutdown
    * stops the wait and the acknowledgement: the process exit ends those operations and the server
@@ -27152,6 +31070,17 @@ export class RunRunner {
   private async settleRetainedSwitch(
     flight: RunFlight, identity: () => void,
   ): Promise<{ settled: true } | { settled: false; detail: string; survivors: string }> {
+    return this.settleSwitchQuiescence(flight, identity, "retained_credential_switch");
+  }
+
+  /**
+   * The settlement proof shared by the retained switch and the in-place switch (issue #4201); `site`
+   * names the quiescence request. `laneSettled === false` is the executor's own word that its guarded
+   * lane did not settle (a failed or poisoned lane), which is unproven quiescence before any proof runs.
+   */
+  private async settleSwitchQuiescence(
+    flight: RunFlight, identity: () => void, site: string, laneSettled = true,
+  ): Promise<{ settled: true } | { settled: false; detail: string; survivors: string }> {
     const budget = new MaintenanceBudget(this.retainedSwitchSettlementMs);
     // Set once settlement is proven, BEFORE the last lifecycle check: a lifecycle throw after that
     // point propagates as the lifecycle change it is and never relabels a proven settlement unproven.
@@ -27167,6 +31096,11 @@ export class RunRunner {
       // scope because MaintenanceBudget.run would otherwise attach this allowance to that attempt
       // and leave every later await of the flight under a spent budget.
       return await MaintenanceBudget.withoutAttempt(() => MaintenanceBudget.run(budget, () => RetainedSwitchSettlement.run(async () => {
+        if (!laneSettled) {
+          const verdict = unsettled("guarded lane settlement failed", "settle unconfirmed");
+          identity();
+          return verdict;
+        }
         const settle = await this.settleForCredentialCapture(flight.executor, budget.remainingMs());
         if (settle.kind !== "observed_empty") {
           const verdict = unsettled(settle.errors.map((e) => e.message).join("; ") || "settle incomplete", "settle unconfirmed");
@@ -27175,7 +31109,7 @@ export class RunRunner {
         }
         identity();
         const proof = await this.quiesceRun(flight, flight.executor, {
-          mode: "own", site: "retained_credential_switch", propagateControl: true,
+          mode: "own", site, propagateControl: true,
         });
         if (proof.blocked) {
           const process = proof.outcome.process;
@@ -27200,7 +31134,7 @@ export class RunRunner {
   /**
    * issue #3181: the retained switch could not be settled. Keep work and custody, tell the feed, and
    * report `credential_switch_held` when the server supports it. Confirmed by a positive ACK or, when
-   * the report throws (one identical retry first), by an ownership read showing the run paused on a
+   * the report throws (one identical retry first on the v1 op-less path only), by an ownership read showing the run paused on a
    * switch-settling hold at this generation. An unconfirmed or refused hold is a residual
    * non-terminal stop. A possibly applied report still owes a post-join acknowledgement, even if
    * guard's deadline or a transport failure prevents confirmation; only a definitive refusal clears
@@ -27208,6 +31142,11 @@ export class RunRunner {
    */
   private async holdRetainedSwitch(
     flight: RunFlight, runLog: Logger, signal: AbortSignal, guard: () => void, detail: string, survivors: string,
+    /** Issue #4201: the in-place switch's report. `opId` fences it. It retries the identical report on a capped
+     *  backoff while the failure is transient, until confirmed or refused; a stale claim or lost ownership ends it
+     *  (the caller stops with work retained); a lifecycle stop arrives as guard()'s throw; any other failure ends it
+     *  unconfirmed. The v1 (op-less) report keeps its two attempts. */
+    inPlace?: { opId: string },
   ): Promise<"held" | "stopped"> {
     // The flight is already marked `unproven` by settleRetainedSwitch. The owner feed carries only
     // the fixed `survivors` phrase; the sanitized raw `detail` stays in the worker log.
@@ -27236,26 +31175,53 @@ export class RunRunner {
     flight.retainedSwitchSettlement = "hold_pending";
     let confirmed = false;
     let refused = false;
-    for (let attempt = 0; attempt < 2 && !confirmed && !refused; attempt++) {
+    const ownershipConfirmsHold = async (): Promise<void> => {
+      const own = await withForgeRetry(() => this.getObservedRunOwnership(flight, signal), {
+        signal, log: runLog, schedule: [],
+      });
+      guard();
+      confirmed = own.status === "paused" && own.claim_generation === generation &&
+        (own.hold_reason === "credential_switch_settling" || own.hold_reason === "credential_switch_unsettled");
+    };
+    for (let attempt = 0; (inPlace !== undefined || attempt < 2) && !confirmed && !refused; attempt++) {
+      if (inPlace && attempt > 0) {
+        // A lifecycle abort (an owner cancel included) can end the backoff with the bare abort reason; guard() first, so
+        // it surfaces as the same typed stop a later guard() would throw.
+        try {
+          await this.waitRecoveryRetry(flight, true, this.inPlaceReportBackoffMs(attempt), signal);
+        } catch (error) {
+          guard();
+          throw error;
+        }
+        guard();
+      }
       try {
-        const ack = await flight.reportState({ status: "credential_switch_held" }, signal);
+        const ack = await flight.reportState({
+          status: "credential_switch_held", ...(inPlace ? { op_id: inPlace.opId } : {}),
+        }, signal);
         refused = ack.applied === false;
         if (refused) flight.retainedSwitchSettlement = "unproven";
         guard();
         if (ack.credentialSwitchHeld === true) confirmed = true;
       } catch (error) {
         guard();
+        if (inPlace && (error instanceof StaleClaimError || error instanceof RetainedRecoveryStop || isRunOwnershipLost(error, flight.runId))) throw error;
         runLog.warn("retained credential switch hold report failed", { run_id: flight.runId, attempt, error: errMessage(error) });
+        if (inPlace && !this.inPlaceReportRetryable(error)) break;
+      }
+      // In place the retries never end on their own, so past the first few identical (idempotent) reports a lost reply
+      // is also checked against the server's view (a hold that did land confirms by the ownership read).
+      if (inPlace && !confirmed && !refused && attempt >= IN_PLACE_REPORT_PROBE_AFTER) {
+        try { await ownershipConfirmsHold(); } catch (error) {
+          guard();
+          if (isRunOwnershipLost(error, flight.runId)) throw error;
+          runLog.warn("retained credential switch hold ownership read failed", { run_id: flight.runId, error: errMessage(error) });
+        }
       }
     }
-    if (!confirmed && !refused) {
+    if (!confirmed && !refused && !inPlace) {
       try {
-        const own = await withForgeRetry(() => this.getObservedRunOwnership(flight, signal), {
-          signal, log: runLog, schedule: [],
-        });
-        guard();
-        confirmed = own.status === "paused" && own.claim_generation === generation &&
-          (own.hold_reason === "credential_switch_settling" || own.hold_reason === "credential_switch_unsettled");
+        await ownershipConfirmsHold();
       } catch (error) {
         guard();
         runLog.warn("retained credential switch hold ownership read failed", { run_id: flight.runId, error: errMessage(error) });
@@ -27395,6 +31361,19 @@ export class RunRunner {
     throw new RetainedRecoveryStop({ cause: hold });
   }
 
+  /** issue #4632: wait (bounded by {@link SEED_EXCLUSION_WAIT_MS}, the flight's cancel and the worker's shutdown) until every
+   *  piece of work a retained inventory section of this key started has settled. Never throws; the caller retries either way. */
+  private async awaitInventoryExclusionSettled(flight: RunFlight, refusal: InventorySourceExclusionRefusal): Promise<void> {
+    const signal = AbortSignal.any([flight.cancel.signal, this.shutdownSignal.signal, AbortSignal.timeout(SEED_EXCLUSION_WAIT_MS)]);
+    await new Promise<void>(resolve => {
+      const done = (): void => { signal.removeEventListener("abort", done); resolve(); };
+      if (signal.aborted) return done();
+      signal.addEventListener("abort", done, { once: true });
+      this.git.inventoryExclusionSettled(refusal.bare, refusal.key).then(done, done);
+    });
+    this.retainedLifecycleGuard(flight);
+  }
+
   /** Per pass, two identical reports and at most two ownership probes; a capacity-only (marked) pass that
    * the api answers 400 is followed by at most one unmarked pass. All passes share one boundary deadline.
    * In the caller's capacity-only witness comparison, the r.* === w.* checks duplicate the
@@ -27403,9 +31382,41 @@ export class RunRunner {
    * in the window went unwitnessed.
    * Ownership only authorizes replay: only the report ACK's exact status/cause confirms.
    * Any unresolved outcome stops this flight without terminal reporting or releasing custody. */
+  private async disposeHeldSource(
+    claim: ClaimResponse, flight: RunFlight, sourceKey?: string, cause?: unknown,
+  ): Promise<never> {
+    // Retain custody synchronously, before cancellation, ownership or network awaits.
+    flight.retainedLocalCustody = true;
+    flight.retainedEpisodeCustody = true;
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    // One fixed-message warning per held disposition, including shutdown and holds
+    // without declined evidence. Logging cannot change the custody decision.
+    try {
+      if (cause instanceof InventorySourceExclusionRefusal) {
+        flight.runLog.warn("retained inventory proof still settling on this clone key; stopping claim for retry", {
+          claim_generation: flight.claimGeneration, cause: "inventory_source_exclusion",
+          key: sanitizeForLog(cause.key), reason: cause.reason });
+      } else flight.runLog.warn(cause instanceof AuthorityShutdownRefusal
+        ? "authority sealed for worker shutdown; stopping claim for retry"
+        : "clone path held by an earlier flight's unended source use; stopping claim for retry", {
+        claim_generation: flight.claimGeneration });
+    } catch { /* Preserve held disposition when the logger throws. */ }
+    this.retainedLifecycleGuard(flight);
+    await this.observeCancelAtHeldSeam(claim, flight);
+    this.retainedLifecycleGuard(flight);
+    const nonce = this.client.sourceEndDeclinedRegistration(flight.runId, flight.claimGeneration);
+    if (sourceKey && nonce && await this.authority?.sourceEndDeclined(sourceKey, flight.sourceUsePaths)) {
+      await this.parkRetainedRecoveryExhausted(flight, "retained_recovery_adoption_failed",
+        { detail: "source_end_declined", registerNonce: nonce });
+    }
+    throw new RetainedRecoveryStop({ cause });
+  }
+
   private async parkRetainedRecoveryExhausted(flight: RunFlight,
     cause: "retained_recovery_exhausted" | "retained_recovery_adoption_failed" = "retained_recovery_exhausted",
-    opts?: { capacityOnly?: boolean; detail?: RetainedAdoptionRefusal },
+    opts?: { capacityOnly?: boolean; detail?: RetainedAdoptionRefusal | "source_end_declined"; registerNonce?: string },
   ): Promise<boolean> {
     const deadline = Date.now() + this.codexBoundaryDeadlineMs;
     const timeout = new AbortController();
@@ -27420,9 +31431,11 @@ export class RunRunner {
       this.client.hasFeature(RETAINED_CAPACITY_HOLD_FEATURE);
     // Issue #4177: the adoption-refusal detail rides the one body object (a replay stays byte-identical), only on the
     // adoption cause and only to an api that advertised it. A 400 falls back to the same body without it.
+    const sourceDeclined = opts?.detail === "source_end_declined";
+    if (sourceDeclined) body.register_nonce = opts.registerNonce;
     const detailed = opts?.detail !== undefined && cause === "retained_recovery_adoption_failed" &&
       Number.isSafeInteger(flight.claimGeneration) && flight.claimGeneration > 0 &&
-      this.client.hasFeature(RETAINED_ADOPTION_DETAIL_FEATURE);
+      this.client.hasFeature(sourceDeclined ? "retained_source_end_hold_v1" : RETAINED_ADOPTION_DETAIL_FEATURE);
     // One pass of the two-report loop. A 400 under `rejectToFallback` leaves the pass (the api may not
     // understand the marker) and reports whether any earlier report in the pass was left unresolved.
     const pass = async (reqBody: StateRequest, rejectToFallback: boolean, priorUncertain: boolean):
@@ -27440,7 +31453,10 @@ export class RunRunner {
           if (cause === "retained_recovery_adoption_failed" && ack.status === "recovery_wait" &&
               ack.recoveryCause !== undefined && ack.recoveryCause !== cause)
             throw new RetainedRecoveryStop();
-          if (ack.status === "recovery_wait" && ack.recoveryCause === cause) {
+          if (ack.status === "recovery_wait" && ack.recoveryCause === cause &&
+              (!sourceDeclined || (ack.runId === flight.runId && ack.workerIdentityMatches === true &&
+                ack.sentClaimGeneration === flight.claimGeneration && ack.recoveryDetail === "source_end_declined" &&
+                this.client.sourceEndDeclinedRegistration(flight.runId, flight.claimGeneration) === opts?.registerNonce))) {
             flight.parked = true;
             return "confirmed";
           }
@@ -27481,9 +31497,11 @@ export class RunRunner {
     };
     try {
       let uncertain = false;
+      if (sourceDeclined && !detailed) throw new RetainedRecoveryStop();
       if (detailed) {
-        const outcome = await pass({ ...body, recovery_detail: opts!.detail }, true, false);
+        const outcome = await pass({ ...body, recovery_detail: opts!.detail }, !sourceDeclined, false);
         if (outcome === "confirmed") return true;
+        if (sourceDeclined) throw new RetainedRecoveryStop();
         if (typeof outcome === "object") uncertain = outcome.uncertain;
       }
       if (marked) {
@@ -28109,6 +32127,60 @@ export class RunRunner {
   }
 
   /**
+   * issue #4627: a retained claim's first reservation found the bare's storage identity (device or inode) changed while the owner
+   * record's path, branch, key and run still match, on a journal that is not blocked. Execution stays refused and nothing is
+   * written to the journal, owner record or ledger; the run is parked for its owner at `recovery_wait` /
+   * `retained_recovery_adoption_failed`, modelled on {@link holdUnsupportedRestore}. Always ends in {@link RetainedRecoveryStop};
+   * a stale claim, a credential switch, a lost ownership and an owner Cancel propagate as there.
+   */
+  private async holdForBareIdentityChange(claim: ClaimResponse, flight: RunFlight, error: RecoveryOwnerBareIdentityHoldError): Promise<never> {
+    flight.bareIdentityHold = true;
+    const detail = { recorded_dev: error.recorded.dev, recorded_ino: error.recorded.ino, current_dev: error.current.dev,
+      current_ino: error.current.ino, claim_generation: claim.claim_generation };
+    flight.runLog.warn("retained recovery bare storage identity changed; execution refused", detail);
+    const emitCorrected = () => flight.batcher.emit({ kind: "status", agent: "worker", payload: { text: sanitizeForLog(flight.redactText(
+      "The owner hold for the changed storage identity was not confirmed; the run is not failed and its work and custody stay on " +
+      "this worker. Unless the hold was applied without its acknowledgement, automatic retries follow the ordinary requeue accounting."), 600) } });
+    flight.batcher.emit({ kind: "status", agent: "worker", payload: { text: sanitizeForLog(flight.redactText(
+      "The retained work's storage identity changed (for example a pod replacement remounted the volume), so execution was refused " +
+      "before any source action. The work and custody stay on this worker. The worker is requesting an owner hold; the run's " +
+      "status shows whether it was applied. Inspect the run with `uzi run recovery <run>`, and export or recover its work (`uzi run export` or the recovery routes) rather than Resume: a claimed " +
+      "Resume holds again unchanged and adds a custody hold, up to the custody hold limit. Cancel ends the run."), 1200) } });
+    try {
+      const delivered = await flight.batcher.flushOwned(
+        AbortSignal.any([this.retainedLifecycleSignal(flight), AbortSignal.timeout(GUIDANCE_FLUSH_MS)]));
+      if (!delivered) {
+        this.retainedLifecycleGuard(flight);
+        flight.runLog.warn("guidance_unconfirmed", { reason: "not_confirmed" });
+      }
+    } catch (flushError) {
+      this.retainedLifecycleGuard(flight);
+      flight.runLog.warn("guidance_unconfirmed", { reason: "flush_error", ...formatRetainedRecoveryDiagnostic(flushError, flight.redactText) });
+    }
+    this.retainedLifecycleGuard(flight);
+    let held = false;
+    try { held = await this.parkRetainedRecoveryExhausted(flight, "retained_recovery_adoption_failed"); }
+    catch (parkError) {
+      if (!(parkError instanceof RetainedRecoveryStop) || parkError instanceof RetainedRecoveryCancelled) throw parkError;
+      // Same disposition as holdUnsupportedRestore: a stale claim, a credential switch and a cancel own an executeClaim arm each;
+      // a lost ownership is rethrown as the nonterminal RetainedRecoveryStop wrapper.
+      const cause = parkError.cause;
+      if (cause instanceof StaleClaimError || cause instanceof RetainedRecoveryCancelled || cause instanceof CredentialSwitchSignal) throw cause;
+      if (isRunOwnershipLost(cause, flight.runId)) throw parkError;
+    }
+    if (held) {
+      flight.runLog.info("retained recovery bare identity change held", detail);
+      throw new RetainedRecoveryStop();
+    }
+    flight.runLog.warn("retained recovery bare identity change hold unconfirmed", detail);
+    emitCorrected();
+    try {
+      await flight.batcher.flushOwned(AbortSignal.any([this.retainedLifecycleSignal(flight), AbortSignal.timeout(GUIDANCE_FLUSH_MS)]));
+    } catch { /* best effort: the stop below is nonterminal either way */ }
+    throw new RetainedRecoveryStop();
+  }
+
+  /**
    * issue #3644 plan 3.6 (ii): the successor's executor and HOME, installed BEFORE the seed so the seed's own quiescence uses
    * them and nothing of the predecessor's HOME is ever reachable from the flight again. Built at `{generation}` (HOME
    * agent-home/<runId>.g<N>, provision/<runId>.g<N>); a Codex (safety-bearing) initial executor is disposed BEFORE the
@@ -28119,7 +32191,7 @@ export class RunRunner {
   private async swapRestoreExecutor(claim: ClaimResponse, flight: RunFlight): Promise<void> {
     const generation = flight.claimGeneration;
     const initialHome = flight.runHome;
-    const built = this.makeExecutor(flight.runId, claim.secrets.codex, { generation });
+    const built = this.makeClaimExecutor(flight.runId, this.claimWithCodexAuthority(claim, flight).secrets.codex, { generation, ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}) });
     if (initialHome !== undefined && built.homeDir === initialHome) throw new Error("the successor executor was built on the predecessor's HOME");
     const next = publicationOnlyExecutor(claim, built.executor);
     const prior = flight.executor;
@@ -28208,8 +32280,7 @@ export class RunRunner {
       defaultBranch: claim.repo.default_branch?.trim() || "", cloneUrl: claim.repo.clone_url, repoId: claim.repo.id });
     const lifecycle = this.retainedLifecycleSignal(flight);
     let seeded: Awaited<ReturnType<GitCache["seedIndependentAttempt"]>>;
-    try {
-      seeded = await this.inFlightAuthority(flight, () => this.recovery.withRestoreJournalLock(runId, async () => {
+    const seedOnce = () => this.inFlightAuthority(flight, () => this.recovery.withRestoreJournalLock(runId, async () => {
         // 3.4 step 3: the selected pin record, re-authenticated under J.
         if (!restorePinStillSelected(await this.recovery.restoreRecordsUnderJournalLock(runId), runId, branch, verdict))
           throw new RestoreRefused("pin_changed");
@@ -28271,9 +32342,19 @@ export class RunRunner {
           deadlineMs: RESTORE_SEED_DEADLINE_MS,
         });
       }, lifecycle), this.authorityWait(flight, CLONE_AUTHORITY_WAIT_MS));
+    try {
+      try { seeded = await seedOnce(); }
+      catch (first) {
+        // issue #4632: a same-key inventory exclusion refused the seed before any write. Wait once (bounded) and re-enter the same
+        // authority wrapper with the same attempt id; a second refusal stops the route below.
+        if (!(first instanceof InventorySourceExclusionRefusal)) throw first;
+        await this.awaitInventoryExclusionSettled(flight, first);
+        seeded = await seedOnce();
+      }
     } catch (error) {
       this.retainedLifecycleGuard(flight);
       if (isControl(error)) throw error;
+      if (error instanceof InventorySourceExclusionRefusal) refuse("inventory_source_exclusion", { detail: error.reason });
       if (error instanceof RestoreSeedError) refuse(error.reason, { detail: sanitizeForLog(errMessage(error.cause ?? error)) }, { window: error.window, step: error.step });
       if (error instanceof RestoreRefused) refuse(error.reason);
       refuse("seed_failed", { detail: sanitizeForLog(errMessage(error)) });
@@ -28302,6 +32383,8 @@ export class RunRunner {
     flight.publishedTip = flight.publicationFloor.kind === "pinned" ? flight.publicationFloor.oid : undefined;
     flight.checkpointFloor = flight.publishedTip;
     try {
+      // issue #4644: a breaker trip during the seed stops here with S kept (the catch below), an active switch first.
+      this.restoreTransportGuard(flight);
       // The legacy handoff's re-check after adoption, mirrored: the server may have moved the claim while the seed ran. The seed
       // is already durable, so a lost claim stops with S kept (the catch below); the live restore entry refuses later claims.
       await this.confirmPostAdoptionOwnership(flight, Date.now() + this.codexBoundaryDeadlineMs, lifecycle);
@@ -28334,6 +32417,283 @@ export class RunRunner {
         formatRetainedRecoveryDiagnostic(error, flight.redactText));
       throw new RestoreRouteStop({ cause: error });
     }
+  }
+
+  /** issue #4628: decode the claim's fresh resume object. A malformed one, or one on a claim with no generation to fence the
+   *  transfer, stops nonterminally (there is nothing to abandon without an id and a generation). */
+  private freshResumeGate(claim: ClaimResponse, flight: RunFlight): void {
+    let fr: FreshResumeClaim | undefined;
+    try { fr = decodeFreshResumeClaim(claim.fresh_resume); } catch (error) { throw this.freshStop(flight, error); }
+    if (fr === undefined) return;
+    const generation = claim.claim_generation;
+    if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation <= 0)
+      throw this.freshStop(flight, new FreshAbandoned("no_claim_generation"));
+    flight.freshResume = { claim: fr, stage: "pre_receipt" };
+  }
+
+  private freshDeps(flight: RunFlight): FreshDeps {
+    return { git: this.git, client: this.client, log: flight.runLog };
+  }
+
+  /** issue #4628: every fresh failure is a nonterminal {@link FreshReconcileStop} (never a `failed` report). A control error
+   *  (a stale claim, a credential switch, an existing retained stop) keeps its own type and handling. */
+  private freshStop(flight: RunFlight, error: unknown): Error {
+    if (error instanceof FreshReconcileStop || error instanceof RetainedRecoveryStop || error instanceof CredentialSwitchSignal ||
+        error instanceof StaleClaimError) return error;
+    const reason = error instanceof FreshAbandoned || error instanceof FreshUnresolved ? error.reason : error instanceof FreshConfigLockedError ? "config_locked"
+      : error instanceof FreshNoAuthority ? "no_current_authority" : error instanceof FreshSeedError ? error.reason : "fresh_resume_failed";
+    flight.runLog.warn("fresh resume stopped nonterminally", { reason, error: sanitizeForLog(errMessage(error)) });
+    flight.batcher.emit({ kind: "status", agent: "worker", payload: {
+      text: sanitizeForLog(flight.redactText(`fresh resume stopped (${reason}); the run is not failed and stays held`), 240) } });
+    return new FreshReconcileStop({ cause: error });
+  }
+
+  /** The preemption: local state for the branch (or any restore composite) abandons the transfer. */
+  private async freshPreempt(claim: ClaimResponse, flight: RunFlight, branch: string, cachePresent: boolean): Promise<void> {
+    const fr = flight.freshResume!;
+    const outcome: FreshAbandonOutcome = { closed: false };
+    try {
+      await preemptFresh(this.freshDeps(flight), { runId: flight.runId, fr: fr.claim, generation: claim.claim_generation!,
+        barePath: this.git.barePathFor(claim.repo.clone_url), branch, cachePresent, outcome });
+    } catch (error) {
+      // `abandoned` only after the server closed the transfer: otherwise it stays `pre_receipt` and dispatchFailure abandons again.
+      if (outcome.closed) fr.stage = "abandoned";
+      this.retainedLifecycleGuard(flight);
+      throw this.freshStop(flight, error);
+    }
+  }
+
+  /** L0 to L3 for a fresh resume claim: evidence proof, the seed of A and the server's receipt. Leaves the flight on the seeded
+   *  clone. A valid receipt without current authority stops here, before L4 and any model start. */
+  private async seedFreshResume(claim: ClaimResponse, flight: RunFlight, barePath: string, coordinates: { branch: string; key: string }): Promise<void> {
+    const fr = flight.freshResume!;
+    const generation = claim.claim_generation!;
+    const attemptId = produceFreshAttemptId(generation, new Date(this.now()));
+    if (attemptId === undefined) throw this.freshStop(flight, new FreshAbandoned("no_claim_generation"));
+    flight.attemptId = attemptId;
+    flight.effectiveAttemptPaths = true;
+    fr.attemptId = attemptId;
+    fr.seed = { barePath, branch: coordinates.branch, key: coordinates.key };
+    const attemptSeed = this.attemptSeedOptions(claim, flight)!;
+    const lifecycle = this.retainedLifecycleSignal(flight);
+    let result: Awaited<ReturnType<typeof seedFresh>>;
+    const outcome: FreshAbandonOutcome = { closed: false };
+    try {
+      result = await seedFresh(this.freshDeps(flight), {
+        runId: flight.runId, fr: fr.claim, generation, attemptId, barePath, branch: coordinates.branch, key: coordinates.key,
+        selfContained: flight.executor.sandboxesCommands === true || claim.plan_cross_check_required === true ||
+          claim.plan_cross_check_gated === true || claim.code_cross_check_required === true,
+        isLive: attemptSeed.isLive, beforeSeed: attemptSeed.beforeSeed, ...(attemptSeed.onSeeded ? { onSeeded: attemptSeed.onSeeded } : {}),
+        guard: () => this.retainedLifecycleGuard(flight), signal: lifecycle, deadlineMs: RESTORE_SEED_DEADLINE_MS, outcome,
+        seedScope: fn => this.inFlightAuthority(flight, fn, this.authorityWait(flight, CLONE_AUTHORITY_WAIT_MS)),
+        awaitExclusion: refusal => this.awaitInventoryExclusionSettled(flight, refusal),
+      });
+    } catch (error) {
+      // `abandoned` only after the server closed the transfer: otherwise it stays `pre_receipt` and dispatchFailure abandons again.
+      if (outcome.closed) fr.stage = "abandoned";
+      this.retainedLifecycleGuard(flight);
+      throw this.freshStop(flight, error);
+    }
+    // The receipt is valid: from here the seed is the server's too, so nothing abandons. A failure stops with the seed kept.
+    fr.stage = "receipted";
+    fr.receipt = result.receipt;
+    try {
+      const runnerClone = (flight.runnerClone = result.seeded);
+      flight.worktreePath = runnerClone.path;
+      flight.branch = runnerClone.branch;
+      await this.bindFlightSource(flight, runnerClone.path);
+      // A 200 is not enough: the server's row must name this A and G' as seeded, else nothing here is confirmed (no L4, no start).
+      const receiptOutcome = classifyFreshState({ attemptId, generation }, result.receipt);
+      if (receiptOutcome.kind !== "positive") throw new FreshUnresolved(`receipt_${receiptOutcome.reason}`);
+      if (!result.receipt.current_authority) throw new FreshNoAuthority(result.receipt);
+    } catch (error) {
+      this.keepFreshCustody(flight);
+      this.retainedLifecycleGuard(flight);
+      throw this.freshStop(flight, error);
+    }
+  }
+
+  /** The four flags that keep the seeded source and its custody on this worker after a fresh failure past the receipt. */
+  private keepFreshCustody(flight: RunFlight): void {
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.retainedLocalCustody = true;
+    flight.keepGuardedInventoryOpen = true;
+  }
+
+  /** L4 for a fresh resume flight, run only after a receipt with current authority: the recovery journal, the live ledger entry and
+   *  the ready fresh journal in one rename. Any failure stops with the seed kept. */
+  private async commitFreshResume(claim: ClaimResponse, flight: RunFlight, barePath: string, peeledMarker: string | undefined): Promise<void> {
+    const fr = flight.freshResume!;
+    try {
+      if (fr.receipt === undefined || fr.attemptId === undefined) throw new FreshAbandoned("receipt_missing");
+      await commitFreshReceipt({ git: this.git }, fr.receipt, {
+        barePath, branch: flight.branch!, runId: flight.runId, clonePath: flight.worktreePath!, attemptId: fr.attemptId, frid: fr.claim.id,
+        generation: claim.claim_generation!, sha: fr.claim.sha, ...(peeledMarker === undefined ? {} : { peeledMarker }),
+      });
+      flight.runLog.info("fresh resume committed", { transfer: fr.claim.id, attempt: fr.attemptId });
+    } catch (error) {
+      this.keepFreshCustody(flight);
+      this.retainedLifecycleGuard(flight);
+      throw this.freshStop(flight, error);
+    }
+  }
+
+  /**
+   * issue #4628: restart reconciliation and Proof A for a run whose branch carries a fresh journal (L0). The journal is read first,
+   * the server's state route is asked OUTSIDE every lock, and only then does the worker act, rechecking the journal's digest:
+   *   ready journal (L4 landed)   decided locally and never asked about: L4 follows only a positive receipt with authority, so the
+   *       ordinary same-worker path goes on and the flight's own running ACK fences authority.
+   *   positive (`seeded` for this A and G')   L4 runs (only with current authority, and only while the slot is not
+   *       foreign-active); a foreign-active slot (a hard restart), an end of source use that was kept, or a stale `config.lock` stops
+   *       and takes the owner hold through {@link holdFreshResumeRetained}. Otherwise the ordinary discovery goes on.
+   *   negative (`refused`/`cancelled`, never seeded)   A is marked `fresh_unbound`: never adopted, kept for the guarded discard. With
+   *       no ledger entry at all (a crash between L0 and L1) the journal and its artifact ref are cleared instead.
+   *   anything else (404, a differing A, an unavailable or malformed reply, an unknown state)   a nonterminal stop, custody kept,
+   *       and never `fresh_unbound`.
+   */
+  private async freshResumeDiscovery(claim: ClaimResponse, flight: RunFlight, branch: string, key: string): Promise<void> {
+    const barePath = this.git.barePathFor(claim.repo.clone_url);
+    const readJournal = async (): Promise<FreshJournal | undefined> => {
+      try { return await this.git.readFreshJournal(barePath, branch); }
+      catch (error) { throw this.freshStop(flight, new FreshUnresolved("journal_unreadable", { cause: error })); }
+    };
+    const journal = await readJournal();
+    if (journal === undefined) return;
+    // A ready journal was written by L4, which lands only after a positive receipt with current authority: it is decided locally.
+    // It asks the server nothing and needs no fresh ledger entry (A is live, or retired and gone); the ordinary same-worker path
+    // goes on, and the live flight's own running ACK fences authority.
+    if (journal.stage === "ready") return;
+    const generation = claim.claim_generation;
+    if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation <= 0)
+      throw this.freshStop(flight, new FreshUnresolved("no_claim_generation"));
+    const entry = await this.git.readFreshAttemptEntry(barePath, branch, journal.attemptId)
+      .catch((error: unknown) => { throw this.freshStop(flight, new FreshUnresolved("ledger_unreadable", { cause: error })); });
+    // An attempt already proven unbound needs no further question; every later claim sets it aside.
+    if (entry?.state === "fresh_unbound") return;
+    if (entry !== undefined && entry.runId !== flight.runId) throw this.freshStop(flight, new FreshUnresolved("ledger_missing"));
+    let state: FreshResumeState | null;
+    try {
+      state = await this.client.getFreshResumeState(flight.runId, journal.frid, generation, this.retainedLifecycleSignal(flight));
+    } catch (error) {
+      this.retainedLifecycleGuard(flight);
+      throw this.freshStop(flight, new FreshUnresolved("state_unavailable", { cause: error }));
+    }
+    this.retainedLifecycleGuard(flight);
+    const outcome = classifyFreshState(journal, state);
+    // The locks are taken only now: the journal must still be the one the answer was asked about.
+    const again = await readJournal();
+    if (again === undefined || freshJournalJson(again) !== freshJournalJson(journal)) throw this.freshStop(flight, new FreshUnresolved("journal_changed"));
+    if (entry === undefined) {
+      // L0 without L1 (a crash between them, or a failed L1 write): there is no attempt to discard. Only the server's proof that the
+      // transfer was never seeded frees the branch; anything else stops, nonterminally.
+      if (outcome.kind !== "negative") throw this.freshStop(flight, new FreshUnresolved("ledger_missing"));
+      const cleared = await this.git.clearFreshJournal(barePath, branch, journal)
+        .catch((error: unknown) => { throw this.freshStop(flight, new FreshUnresolved("unbind_failed", { cause: error })); });
+      if (!cleared) throw this.freshStop(flight, new FreshUnresolved("journal_changed"));
+      flight.runLog.warn("fresh resume transfer was never seeded and left no attempt; its journal is cleared", { transfer: journal.frid, server_state: outcome.reason });
+      return;
+    }
+    if (outcome.kind === "stop") throw this.freshStop(flight, new FreshUnresolved(outcome.reason));
+    if (outcome.kind === "negative") {
+      if (entry.state !== "fresh_pending") throw this.freshStop(flight, new FreshUnresolved("negative_after_commit"));
+      const unbound = await this.git.markFreshUnbound({ barePath, branch, key, runId: flight.runId, attemptId: journal.attemptId, expectedJournal: journal })
+        .catch((error: unknown) => { throw this.freshStop(flight, new FreshUnresolved("unbind_failed", { cause: error })); });
+      // The recheck under the lock found another journal: nothing was written, so this claim stops rather than proceeding unreconciled.
+      if (!unbound) throw this.freshStop(flight, new FreshUnresolved("journal_changed"));
+      flight.runLog.warn("fresh resume transfer was never seeded; the destination attempt is unbound", { transfer: journal.frid, server_state: outcome.reason });
+      return;
+    }
+    // Positive: the server holds A as this transfer's destination.
+    const receipt = outcome.state;
+    const authority = this.authority;
+    let slotHold: "foreign_active" | "source_end_kept" | undefined;
+    if (authority) {
+      let slot: Awaited<ReturnType<AuthorityRuntime["peekSlot"]>>;
+      try { slot = await authority.peekSlot(entry.clonePath); }
+      catch (error) { throw this.freshStop(flight, new FreshUnresolved("slot_unreadable", { cause: error })); }
+      if (slot !== null) {
+        const self = authority.authorityIncarnation() ?? processWorkerIncarnation();
+        if (slot.owner.worker !== self) {
+          if (slot.state === "active" || slot.pending !== null) slotHold = "foreign_active";
+        } else if (slot.state === "active" && await authority.sourceEndDeclined(entry.clonePath)) slotHold = "source_end_kept";
+      }
+    }
+    if (slotHold !== undefined) return this.holdFreshResumeRetained(claim, flight, slotHold);
+    if (!receipt.current_authority) throw this.freshStop(flight, new FreshNoAuthority(receipt));
+    try {
+      await commitFreshReceipt({ git: this.git }, receipt, { barePath, branch, runId: flight.runId, clonePath: entry.clonePath,
+        attemptId: journal.attemptId, frid: journal.frid, generation: journal.generation, sha: journal.sha });
+      flight.runLog.info("fresh resume receipt committed on restart", { transfer: journal.frid, attempt: journal.attemptId });
+    } catch (error) {
+      this.retainedLifecycleGuard(flight);
+      if (error instanceof FreshConfigLockedError) return this.holdFreshResumeRetained(claim, flight, "config_locked");
+      throw this.freshStop(flight, error);
+    }
+  }
+
+  /**
+   * issue #4628: the hosted owner hold for a fresh resume's retained source, reached only from {@link freshResumeDiscovery}. It
+   * reuses {@link parkRetainedRecoveryExhausted} under the same preconditions as {@link refuseRestoreRoute} (an api that advertises
+   * the cause, a claim generation, a first `running` report that came back `running`) with fresh-specific wording. A hold counts
+   * as confirmed only when the park returns true (its ACK applied); otherwise the stop is the same but unconfirmed, custody kept.
+   * Always ends in {@link FreshReconcileStop}; a stale claim, a credential switch and a cancel propagate unchanged.
+   */
+  private async holdFreshResumeRetained(claim: ClaimResponse, flight: RunFlight, reason: string): Promise<never> {
+    this.keepFreshCustody(flight);
+    let held = false;
+    if (this.client.hasFeature(RETAINED_ADOPTION_FAILED_FEATURE) && Number.isSafeInteger(flight.claimGeneration) &&
+        flight.claimGeneration > 0 && flight.runningAckStatus === "running") {
+      flight.freshResumeHold = true;
+      flight.runLog.warn("fresh resume source retained; requesting an owner hold", { reason, claim_generation: claim.claim_generation });
+      flight.batcher.emit({ kind: "status", agent: "worker", payload: { text: sanitizeForLog(flight.redactText(
+        `A fresh resume left saved work on this worker that cannot be continued here (${reason}). The work and its custody stay on this worker. ` +
+        "The worker is requesting an owner hold; the run's status shows whether it was applied. Resume asks for a bounded new attempt, " +
+        "which holds again if the work cannot be adopted. Cancel ends the run."), 800) } });
+      try {
+        const delivered = await flight.batcher.flushOwned(
+          AbortSignal.any([this.retainedLifecycleSignal(flight), AbortSignal.timeout(GUIDANCE_FLUSH_MS)]));
+        if (!delivered) { this.retainedLifecycleGuard(flight); flight.runLog.warn("guidance_unconfirmed", { reason: "not_confirmed" }); }
+      } catch (error) {
+        this.retainedLifecycleGuard(flight);
+        flight.runLog.warn("guidance_unconfirmed", { reason: "flush_error", ...formatRetainedRecoveryDiagnostic(error, flight.redactText) });
+      }
+      this.retainedLifecycleGuard(flight);
+      try { held = await this.parkRetainedRecoveryExhausted(flight, "retained_recovery_adoption_failed"); }
+      catch (error) {
+        if (!(error instanceof RetainedRecoveryStop) || error instanceof RetainedRecoveryCancelled) throw error;
+        const cause = error.cause;
+        if (cause instanceof StaleClaimError || cause instanceof RetainedRecoveryCancelled || cause instanceof CredentialSwitchSignal) throw cause;
+        if (isRunOwnershipLost(cause, flight.runId)) throw error;
+      }
+    }
+    if (held) {
+      flight.runLog.info("fresh resume owner hold confirmed", { reason, claim_generation: claim.claim_generation });
+      throw this.freshStop(flight, new FreshUnresolved(`held_${reason}`));
+    }
+    flight.runLog.warn("fresh resume owner hold unconfirmed; stopped with custody kept", { reason, claim_generation: claim.claim_generation });
+    throw this.freshStop(flight, new FreshUnresolved(`unheld_${reason}`));
+  }
+
+  /** A park or fail report was refused before the receipt: give the transfer back and stop. */
+  private async freshPreReceiptRefused(flight: RunFlight, reason: string): Promise<Error> {
+    const fr = flight.freshResume;
+    if (fr === undefined || fr.stage !== "pre_receipt") return new FreshReconcileStop();
+    const closed = await abandonFresh(this.freshDeps(flight), flight.runId, fr.claim, flight.claimGeneration, reason);
+    // Only a closed transfer is done with; a failed abandon keeps `pre_receipt` so the next terminal dispatch tries it again.
+    if (closed) fr.stage = "abandoned";
+    if (closed && fr.attemptId !== undefined && fr.seed !== undefined)
+      await this.git.markFreshUnbound({ ...fr.seed, runId: flight.runId, attemptId: fr.attemptId }).catch(() => undefined);
+    return this.freshStop(flight, new FreshAbandoned(reason));
+  }
+
+  /** Any error that reaches terminal dispatch before the receipt: abandon first, then keep a typed control error, a cancel or a
+   *  shutdown as it is, and turn everything else into the nonterminal stop. */
+  private async freshPreReceiptFailure(flight: RunFlight, error: unknown): Promise<unknown> {
+    const stop = await this.freshPreReceiptRefused(flight, error instanceof Error ? error.name : "failure");
+    if (error instanceof FreshReconcileStop || error instanceof RetainedRecoveryStop || error instanceof StaleClaimError ||
+        error instanceof ServerWallParkedError || flight.steering.isCancelled() || flight.active?.shuttingDown || this.shuttingDownGlobal) return error;
+    return stop;
   }
 
   /** At most three durably precharged iterations per server recovery episode.
@@ -28389,10 +32749,7 @@ export class RunRunner {
     // below remains the authoritative backstop if another flight acquires the source after this read.
     if (this.authority?.heldByOtherSink(source.clonePath, flight.sourceUsePaths ??= new Set())) {
       this.retainedLifecycleGuard(flight);
-      flight.runLog.warn("retained predecessor held by an earlier flight's unended source use; stopping claim for retry", {
-        claim_generation: flight.claimGeneration });
-      await this.observeCancelAtHeldSeam(claim, flight);
-      throw new RetainedRecoveryStop();
+      await this.disposeHeldSource(claim, flight, source.clonePath);
     }
     // issue #3644 m4a: both diagnostics read the predecessor's source tree (settlement sources, maintenance family), which the
     // restore route must never touch.
@@ -28411,6 +32768,8 @@ export class RunRunner {
     // A park may carry the capacity-only marker only when every consumed reservation ended in a data
     // volume capacity refusal and the window began here (see the authorization in fail()).
     let startedHere: boolean | undefined;
+    // issue #4627: true once this claim's first reservation succeeded; a bare-identity hold is only for a claim with no source action.
+    let reservedThisClaim = false;
     let lastWitnessed: Pick<import("./recovery-progress.js").RecoveryProgress, "startedAt" | "deadline" | "attempts" | "episode" | "claimGeneration"> | undefined;
     let observed = 0;
     let allCapacity = true;
@@ -28436,7 +32795,7 @@ export class RunRunner {
       let persisted: RecoveryJournalEntry | undefined;
       let persistedPaths: string[] = [];
       try {
-        await this.git.withRecoveryOperation(this.retainedLifecycleSignal(flight), Date.now() + this.codexBoundaryDeadlineMs,
+        await this.git.withRecoveryOperation(this.retainedLifecycleSignal(flight), Date.now() + this.retainedBlockerPersistDeadlineMs,
           async () => {
             this.retainedLifecycleGuard(flight);
             // Owner accounting authorizes renewed work, never preservation. A
@@ -28651,6 +33010,12 @@ export class RunRunner {
         this.retainedLifecycleGuard(flight);
         if (error instanceof RetainedRecoveryStop || error instanceof CredentialSwitchSignal) throw error;
         if (error instanceof RecoveryChargeInterruptedError) throw new RetainedRecoveryStop({ cause: error });
+        // issue #4627: a changed bare storage identity on the first reservation of a not-blocked journal is held for the owner,
+        // only when the read-only probe produced the hold form; a base-class error from any other owner read takes fail().
+        if (error instanceof RecoveryOwnerBareIdentityHoldError &&!reservedThisClaim && source.recovery?.stage !== "blocked" &&
+            this.client.hasFeature(RETAINED_ADOPTION_FAILED_FEATURE) &&
+            Number.isSafeInteger(flight.claimGeneration) && flight.claimGeneration > 0 && flight.runningAckStatus === "running")
+          return this.holdForBareIdentityChange(claim, flight, error);
         // A spent window or clock is not evidence against a capacity-only history; any other reservation
         // failure is, because the journal may hold a reservation this flight never witnessed.
         if (!(error instanceof RecoveryBudgetExhaustedError || error instanceof RecoveryDeadlineExhaustedError)) allCapacity = false;
@@ -28660,6 +33025,7 @@ export class RunRunner {
         await fail();
       }
       const iteration = reservation!;
+      reservedThisClaim = true;
       episode = iteration;
       startedHere ??= iteration.attempts === 1;
       lastWitnessed = { startedAt: iteration.startedAt, deadline: iteration.deadline, attempts: iteration.attempts,
@@ -28687,10 +33053,7 @@ export class RunRunner {
               // (run_registration_evidence_v1) and it was negotiated and not dropped: then the witnessed departure
               // of this retained continuation is charged against RUN_MAX_REQUEUES and parks at
               // worker_requeue_exhausted. Otherwise the existing per-run custody bound (ADR-1751 D2a) stops it.
-              flight.runLog.warn("retained predecessor held by an earlier flight's unended source use; stopping claim for retry", {
-                error: errMessage(error), claim_generation: flight.claimGeneration });
-              await this.observeCancelAtHeldSeam(claim, flight);
-              throw new RetainedRecoveryStop({ cause: error });
+              await this.disposeHeldSource(claim, flight, error.blockedSourceKey, error);
             }
             if (error instanceof AuthorityShutdownRefusal) {
               // issue #4066: the authority is sealed because this worker is leaving. That says nothing about the
@@ -28885,6 +33248,7 @@ export class RunRunner {
                     if (scan.trusted && scan.findings.length) {
                       deferredRestrictions = { tip: input.sourceTip, findings: scan.findings };
                       this.latchRemediationFindings(flight, bare, branch, scan.findings);
+                      this.noteTrustedFinding(flight, bare, branch, "scan");
                       return noteCallbackRefusal("secret_remediation_active");
                     }
                     this.retainedLifecycleGuard(flight);
@@ -28975,7 +33339,7 @@ export class RunRunner {
             const disposal = await flight.executor.safety?.dispose({ boundary: "shutdown", deadlineMs: Math.max(1, Math.min(this.codexBoundaryDeadlineMs, iteration.deadline - Date.now())) });
             await this.confirmPostAdoptionOwnership(flight, iteration.deadline, signal);
             if (flight.executor.safety && disposal?.kind !== "disposed") throw finalize;
-            flight.executor = publicationOnlyExecutor(claim, this.makeExecutor(claim.run_id, claim.secrets.codex).executor);
+            flight.executor = publicationOnlyExecutor(claim, this.makeClaimExecutor(claim.run_id, this.claimWithCodexAuthority(claim, flight).secrets.codex, claim.secrets.provider ? { provider: claim.secrets.provider } : undefined).executor);
             this.registerEvidenceExecutor(flight);
           }
           // The (possibly new) executor is bound to the successor's epoch before it runs anything there.
@@ -29297,7 +33661,9 @@ export class RunRunner {
     // also refuses object alternates, including for Claude. Dissociate either clone at seed.
     // `executor.sandboxesCommands` is set at construction; `executor.safety` is populated
     // only inside run(), so it is still unset here. Ordinary Claude/stub clones pass false.
-    const cloneOpts = { checkpointWriteUnresolved: frozenEvidence.writeUnresolved, checkpointKey: checkpointCoordinates?.checkpoint_key ?? (claim.kind === "task" ? null : undefined), selfContained: executor.sandboxesCommands === true || claim.plan_cross_check_required === true || claim.plan_cross_check_gated === true || claim.code_cross_check_required === true };
+    const cloneOpts = claim.eval_trial
+      ? { selfContained: true, checkpointKey: null, evalBase: claim.eval_trial.base_sha }
+      : { checkpointWriteUnresolved: frozenEvidence.writeUnresolved, checkpointKey: checkpointCoordinates?.checkpoint_key ?? (claim.kind === "task" ? null : undefined), selfContained: executor.sandboxesCommands === true || claim.plan_cross_check_required === true || claim.plan_cross_check_gated === true || claim.code_cross_check_required === true };
     // PRD #983 M4b: the per-kind branch derivations (ci_fix's default-branch vs run-branch
     // choice, self_improve/prompt's fresh-per-cycle run-id branch, task/mr_rework's
     // pre-seeded branch with its loud missing-branch guard) live in RUN_KIND_PROFILES. A
@@ -29465,6 +33831,9 @@ export class RunRunner {
    *  autopilot short-circuit is unchanged and never returns a revise. */
   private async captureCheckedPlanningDiff(
     clonePath: string, baseCommit: string, barePath: string | undefined, signal: AbortSignal, runLog: Logger,
+    // PRD #4416 M2: the run's redactor. The gitleaks scan below cannot know a run variable's value, so the
+    // diff that leaves the worker is passed through it after the scan.
+    redactText?: (text: string) => string,
   ): Promise<{ diff: string } | { refusal: PlanCrossCheckDiffRefusal; diagnostic: string }> {
     if (!/^[a-f0-9]{40}$/.test(baseCommit)) {
       runLog.warn("plan cross-check: planning diff refused", { refusal: "base_unavailable", diagnostic: "base_invalid" });
@@ -29497,7 +33866,10 @@ export class RunRunner {
         signal.throwIfAborted();
         if (!scan.trusted || ownerSignal.aborted) return { refusal: "scan_failed", diagnostic: "scan_untrusted" };
         if (scan.findings.length) return { refusal: "secret_detected", diagnostic: "secret_detected" };
-        return { diff };
+        const redacted = redactText ? redactText(diff) : diff;
+        // Redaction can grow the text (each match becomes a longer placeholder), so the cap holds for what leaves.
+        if (Buffer.byteLength(redacted, "utf8") > 512 * 1024) return { refusal: "diff_too_large", diagnostic: "output_cap" };
+        return { diff: redacted };
       });
     } finally {
       clearTimeout(timer);
@@ -29513,6 +33885,31 @@ export class RunRunner {
     return result;
   }
 
+  /**
+   * The bookkeeping every human gate verdict goes through once the gate wait settles (issue #4806: factored from
+   * the plan-gate callback so a wait re-joined after an applied switch does the same). In order: the ci_fix human
+   * approval flag, the memory flags of an approve, the revision recorder for every verdict, the phase release of a
+   * bound human revise, and the revision tracking.
+   */
+  private settleGateVerdict(
+    flight: RunFlight, verdict: PlanVerdict, revisionRecovery: PlanRevisionRecovery | undefined, effectiveAutoApprove: boolean,
+  ): void {
+    flight.ciFixHumanApproved = verdict.kind === "approve" && !effectiveAutoApprove;
+    const memory = flight.workerMemory;
+    if (memory && verdict.kind === "approve") {
+      memory.resumeReady = true;
+      memory.epochReady = true;
+    }
+    revisionRecovery?.accept(verdict);
+    if (memory && verdict.kind === "revise" && verdict.automatic !== true && verdict.inputId !== undefined && memory.context) {
+      if (memory.phaseToken && this.memoryRuntime!.commands.releasePhase(memory.phaseToken)) {
+        memory.phaseToken = undefined;
+        memory.revisionContext = memory.context;
+      }
+    }
+    this.trackRevisionVerdict(flight, verdict);
+  }
+
   private async gatePlan(
     runId: string,
     planMd: string,
@@ -29526,6 +33923,8 @@ export class RunRunner {
     // narrowed the return would make the park branch unable to reuse this closure.
     reportState: (body: StateRequest) => Promise<StateAck>,
     runLog: Logger,
+    // The run's redactor (required: no identity default): plan_changed_files are raw porcelain lines naming agent-chosen paths.
+    redactText: (text: string) => string,
     autoApprove: boolean,
     crossCheckReason: string | undefined,
     repoAgents: AgentTemplate[],
@@ -29563,6 +33962,11 @@ export class RunRunner {
     onSemanticPresented?: (ack: StateAck) => Promise<void>,
     presentedCanonical?: Extract<PlanVerdict, { approval: "cross_check" }>["canonical"],
     requestedSource?: AgentSource | null,
+    // Issue #4806: closes the executor's credential-switch defer window once this revised gate is confirmed and
+    // its revise settled (idempotent; the executor also closes it on every other exit).
+    releaseSwitchDefer?: () => void,
+    // Issue #4806: where an ordinary human gate (no associated checked gate) keeps its published wait.
+    gateWaitSlot?: { set(wait: () => Promise<PlanVerdict>): symbol; clear(gate: symbol): void },
   ): Promise<PlanVerdict> {
     // PRD #1795 (decision 6): nothing is confirmed until THIS gate's own applied awaiting_approval
     // ACK says which revision it published, so a verdict bound to an earlier gate cannot act on
@@ -29714,7 +34118,7 @@ export class RunRunner {
     // PRD #212: surface the plan turn's worktree writes at the gate. Runner-uid status,
     // best-effort (planChangedFiles swallows errors → []), computed EVERY round so a
     // revision gate reflects that round's tree (a revert between rounds clears the list).
-    const planChangedFiles = await this.git.planChangedFiles(worktreePath);
+    const planChangedFiles = (await this.git.planChangedFiles(worktreePath)).map((line) => redactPorcelainLine(line, redactText));
     // PRD #1795 (decision 9): this gate waits on a human (a CI-config ci_fix plan forces one even on
     // an auto-approve claim), so bound/unbound verdict handling applies.
     steering.setHumanGated(true);
@@ -29764,6 +34168,10 @@ export class RunRunner {
     let confirmed = false;
     let appliedAck: StateAck | undefined;
     let epoch: number;
+    let pendingSwitchDefer = releaseSwitchDefer;
+    // Issue #4806: release at the verdict wait only after this presentation applied or was explicitly declined.
+    let gatePersisted = false;
+    let gateDeclined = false;
     const presentAndWait = async (): Promise<PlanVerdict> => {
     if (!confirmed) {
     let ack: StateAck;
@@ -29811,6 +34219,8 @@ export class RunRunner {
     // verdict bound to exactly it may act, including one routed while the ACK was in flight (B1).
     if (ack.applied === true && ack.status === "awaiting_approval" && ack.gateRevision !== undefined)
       steering.setGateRevision(ack.gateRevision);
+    gatePersisted = ack.applied === true && ack.status === "awaiting_approval";
+    gateDeclined = ack.applied === false;
     if (this.gatedRuns.has(runId)) steering.bumpEpoch();
     else this.gatedRuns.add(runId);
     epoch = steering.currentEpoch();
@@ -29845,6 +34255,20 @@ export class RunRunner {
       }
     }
 
+    }
+    // Issue #4806: the revised gate is confirmed published and its revise settled; the defer window the executor
+    // held across the revision closes here, before the verdict wait. A presentation without an atomic revision
+    // receipt settles the revise through a plain APPLIED receipt, which must land first.
+    // The receipt wait runs once per gate: a re-join after the window closed (an applied switch, a retried
+    // wait) skips it, so it does not wait on receipts again.
+    // A definite decline leaves the revise replayable and lets a pending switch proceed without settling it.
+    // An unknown ACK keeps the window open until the gate exits.
+    if (pendingSwitchDefer && (gatePersisted || gateDeclined)) {
+      const release = pendingSwitchDefer;
+      pendingSwitchDefer = undefined;
+      if (gatePersisted && settles !== undefined && request.revision_input_id === undefined) {
+        try { await steering.awaitReceiptSettlement(); } finally { release(); }
+      } else release();
     }
     // A terminal verdict ends the gate → clear the shared per-run gate state. A revise
     // keeps the shared budget/epoch state running; the re-report above does the bump.
@@ -29919,6 +34343,18 @@ export class RunRunner {
     const publishAndWait = (): Promise<PlanVerdict> =>
       inflight ??= presentAndWait().finally(() => { inflight = undefined; });
     if (associated) associated.continueWait = publishAndWait;
+    if (!associated && gateWaitSlot) {
+      // Keep the wait across a switch if its presentation applied or the ACK is still unknown. An unknown ACK
+      // can replay the same request, but a known declined presentation must go back through gatePlan.
+      const gate: symbol = gateWaitSlot.set(() => tracked());
+      const tracked = (): Promise<PlanVerdict> => publishAndWait().then(
+        (verdict) => { gateWaitSlot.clear(gate); return verdict; },
+        (error: unknown) => {
+          if (!(error instanceof CredentialSwitchSignal) || (confirmed && !gatePersisted)) gateWaitSlot.clear(gate);
+          throw error;
+        });
+      return tracked();
+    }
     return publishAndWait();
   }
 
@@ -30438,14 +34874,8 @@ export class RunRunner {
   }
 }
 
-/** PRD #332 / issue #334 — the `run_usage` lineage-break marker. Tagged onto the
- *  worker slog line AND the run-feed status payload emitted when a resume is DROPPED
- *  and the runner starts a FRESH SDK session (the ONLY path that breaks run_usage
- *  resume-lineage). Low-cardinality and stable so a maintainer can aggregate its
- *  frequency — e.g. `count(*) from run_messages where payload->>'event' =
- *  'resume_lineage_break'` — to decide whether #332's deferred Option B is worth a
- *  schema+protocol change. Renaming this literal silently breaks that aggregation. */
-export const RESUME_LINEAGE_BREAK_EVENT = "resume_lineage_break";
+// RESUME_LINEAGE_BREAK_EVENT lives in harness-messages.ts (re-exported here for existing importers).
+export { RESUME_LINEAGE_BREAK_EVENT };
 
 /** PRD #556 M2 (D5) — the positive counterpart to `resume_lineage_break`. Emitted
  *  when a re-claim RESOLVES its prior SDK session and CONTINUES it (M1 preserves the
@@ -30577,7 +35007,9 @@ export function mrTitle(
   if (kindTitle !== undefined) return kindTitle;
   // #1801: NOT `Resolve issue #N` — GitLab's default merge/squash commit messages carry the title,
   // and `Resolve` + ref there closes the issue on the default branch.
-  return `${prefix}Work on issue #${claim.issue_iid}`;
+  const linked = linkedIssueKey(claim);
+  const linkedIssue = resolveRunKind(claim.kind) === "issue" && linked.linked;
+  return `${prefix}Work on issue ${linkedIssue ? linkedIssueLabel(linked) : `#${claim.issue_iid}`}`;
 }
 
 /** PRD #1798: the options mrCompletionBlock takes after its positional parameters. All optional.
@@ -30638,12 +35070,14 @@ export function mrCompletionBlock(
   // RUN_KIND_PROFILES.completionLine. A row's undefined — ci_fix with no pipeline, and the
   // issue/chat/judge kinds that carry none — takes the issue arm (Related / Closes / partial /
   // accepted / gates) inside renderCompletionBlock.
+  const linked = linkedIssueKey(claim);
   const kindLine = RUN_KIND_PROFILES[resolveRunKind(claim.kind)].completionLine?.(claim, {
     branch,
     baseBranch: claim.base_branch?.trim() || undefined,
   });
   return renderCompletionBlock({
     issueIid: claim.issue_iid,
+    ...(resolveRunKind(claim.kind) === "issue" && linked.linked ? { linkedIssue: { label: linked.label } } : {}),
     branch,
     kindLine,
     kindSections: [selfImproveSection, promptGuardSection, codeCrossCheckSummary ? [{ codeCrossCheck: codeCrossCheckSummary }] : undefined],

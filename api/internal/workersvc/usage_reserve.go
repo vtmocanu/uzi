@@ -24,8 +24,8 @@ import (
 //   - reserveSnapshot reads the owner's threshold and, only when one is set, their fresh 7-day
 //     readings (usagereserve.EvaluateClaude / EvaluateCodex), and derives the verdict of every
 //     enabled Anthropic token and every enabled Codex alias.
-//   - reserveEnforced is the single exemption rule (no threshold, chat, an active manual-resume
-//     override, a started run while the pause toggle is off).
+//   - reserveEnforced is the single exemption rule (no threshold, chat, a run frozen to a custom model
+//     provider, an active manual-resume override, a started run while the pause toggle is off).
 //   - reserveHeld resolves the credential a run would spend in claimSecretID's order and reports
 //     whether its verdict blocks it.
 //
@@ -88,6 +88,13 @@ type reserveSnap struct {
 	defaultID   uuid.UUID
 	judgeMode   string
 	judgeSecret *uuid.UUID
+	// weeklyClaude is every Anthropic token's raw weekly reading, kept only when the snapshot was
+	// built with keepWeekly (the next-claim preview); nil otherwise. Codex readings are read by
+	// the preview from the account rate limits instead.
+	weeklyClaude map[uuid.UUID]usagereserve.WeeklyReading
+	// marginPts is the owner's weekly-limit warning margin (users.weekly_warning_margin_pts, PRD #4123),
+	// read with the reserve settings in the same one query. The claim path never reads it.
+	marginPts int
 }
 
 func (r *reserveSnap) on() bool { return r != nil && r.threshold != nil }
@@ -111,24 +118,33 @@ func (s *Service) reserveSnapshot(ctx context.Context, userID uuid.UUID, now tim
 	if !ok {
 		return &reserveSnap{userID: userID}, nil
 	}
-	return buildReserveSnapshot(ctx, q, userID, now, s.reserveIntervals())
+	return buildReserveSnapshot(ctx, q, userID, now, s.reserveIntervals(), false)
 }
 
-func buildReserveSnapshot(ctx context.Context, q reserveQueries, userID uuid.UUID, now time.Time, iv reserveIntervals) (*reserveSnap, error) {
+// buildReserveSnapshot reads the owner's reserve state. keepWeekly additionally reads the credential
+// readings when NO threshold is set and keeps every credential's raw weekly reading
+// (usagereserve.ClaudeWeekly / CodexWeekly) in the snapshot; the claim path passes false, so its reads
+// are exactly what they were. With no threshold the verdicts stay OK and the snapshot stays OFF.
+func buildReserveSnapshot(ctx context.Context, q reserveQueries, userID uuid.UUID, now time.Time, iv reserveIntervals, keepWeekly bool) (*reserveSnap, error) {
 	set, err := q.GetUserUsageReserve(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("weekly reserve settings: %w", err)
 	}
-	snap := &reserveSnap{userID: userID}
-	if !set.WeeklyReservePct.Valid {
+	snap := &reserveSnap{userID: userID, marginPts: int(set.WeeklyWarningMarginPts)}
+	if !set.WeeklyReservePct.Valid && !keepWeekly {
 		return snap, nil
 	}
-	thr := set.WeeklyReservePct.Int16
-	snap.threshold = &thr
-	snap.pauseRunning = set.WeeklyReservePauseRunning
+	if set.WeeklyReservePct.Valid {
+		thr := set.WeeklyReservePct.Int16
+		snap.threshold = &thr
+		snap.pauseRunning = set.WeeklyReservePauseRunning
+	}
 	snap.claude = map[uuid.UUID]usagereserve.Verdict{}
 	snap.codex = map[uuid.UUID]usagereserve.Verdict{}
 	snap.synced = map[uuid.UUID]time.Time{}
+	if keepWeekly {
+		snap.weeklyClaude = map[uuid.UUID]usagereserve.WeeklyReading{}
+	}
 
 	tokens, err := q.ListReserveClaudeTokens(ctx, userID)
 	if err != nil {
@@ -150,6 +166,9 @@ func buildReserveSnapshot(ctx context.Context, q reserveQueries, userID uuid.UUI
 			snap.synced[t.UserSecretID] = v
 		}
 		snap.claude[t.UserSecretID] = usagereserve.EvaluateClaude(snap.threshold, r, iv.claude, now)
+		if keepWeekly {
+			snap.weeklyClaude[t.UserSecretID] = usagereserve.ClaudeWeekly(r, iv.claude, now)
+		}
 		// A probe-rejected token is never picked by the auto lane (autoselect.Floor skips it), so it is
 		// not part of the pool the reserve reasons about: counting it as permitted would admit a run
 		// the picker then cannot place on any permitted token.
@@ -396,12 +415,17 @@ func sortedBlocked(m map[uuid.UUID]usagereserve.Verdict) []uuid.UUID {
 // --- exemptions and the held decision ----------------------------------------------------------
 
 // reserveEnforced is the single exemption rule: the reserve applies to a run only when the owner has a
-// threshold, the run is not chat (the interactive use the reserve protects), no manual-resume
-// override is active, and the run is either never-started or the owner's pause toggle is on (a
-// previously started run's resume claim is gated only while pausing is enabled). ClaimRun's reserve
-// clause mirrors these arms in SQL.
+// threshold, the run is not chat (the interactive use the reserve protects), the run is not frozen to
+// a custom model provider (it spends its own gateway key, never a vendor credential, so the VENDOR
+// weekly reserve has nothing to protect), no manual-resume override is active, and the run is either
+// never-started or the owner's pause toggle is on (a previously started run's resume claim is gated
+// only while pausing is enabled). ClaimRun's reserve clause mirrors these arms in SQL.
 func reserveEnforced(run store.Run, snap *reserveSnap, now time.Time) bool {
 	if !snap.on() || run.Kind == runkind.Chat {
+		return false
+	}
+	// The same discriminator claim assembly uses to send a run down the provider path (providerBoundRun).
+	if providerBoundRun(run) {
 		return false
 	}
 	if overrideActive(run, snap, now) {
@@ -721,7 +745,7 @@ func EphemeralReserveHeld(ctx context.Context, q *store.Queries, runID uuid.UUID
 	if run.Status != "queued" {
 		return false, nil
 	}
-	snap, err := buildReserveSnapshot(ctx, q, run.UserID, now, reserveIntervals{claude: iv.Claude, codex: iv.Codex})
+	snap, err := buildReserveSnapshot(ctx, q, run.UserID, now, reserveIntervals{claude: iv.Claude, codex: iv.Codex}, false)
 	if err != nil {
 		return false, err
 	}

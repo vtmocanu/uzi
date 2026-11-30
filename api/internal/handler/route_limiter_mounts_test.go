@@ -66,7 +66,7 @@ var limiterNames = [...]string{
 	limOAuth,
 }
 
-// The limiter names, as constants so a typo in the 389-row table below is a compile
+// The limiter names, as constants so a typo in the 483-row table below is a compile
 // error rather than a failing row. Spelled `lim*` rather than matching the parameter
 // names exactly, so nothing here shadows a parameter inside Routes.
 //
@@ -220,6 +220,18 @@ var limiterNames = [...]string{
 // owner-or-admin read like /review), making it 389 rows. Issue #3811 adds the two owner-only
 // cross-check history reads, making it 391 rows. The earlier history figures above were not re-tallied.
 // Issue #3251 adds POST /api/worker/runs/{id}/codex-catalog-default (noLimiter, like lead-config).
+// PRD #4205 adds POST /api/admin/workers/{id}/hibernate, POST /api/admin/workers/{id}/wake and
+// POST /api/controller/workers/{workerID}/hibernation (all noLimiter), making the table 411 rows
+// (len(wantRouteMounts) at that change). Issue #4334 adds GET /api/admin/repo-activity (noLimiter); re-tallied at that change,
+// len(wantRouteMounts) is 414 (the earlier figures above were not re-tallied).
+// PRD #4208 adds the two noLimiter inventory/exclusion-final routes, making 416 rows.
+// PRD #4416 M1 adds the five per-repo environment variable routes (GET /api/repos/{id}/env,
+// PUT and DELETE /api/repos/{id}/env/{name}, POST .../disable and .../enable; local DB reads and
+// writes with no forge call), making 421 rows; re-tallied at that change. M2 puts the four writes
+// under authLimiter (the per-user secret-write budget) and adds the noLimiter worker route
+// GET /api/worker/runs/{id}/run-env-redact (422 rows). M4 adds the five user-level routes
+// (GET /api/me/env/, PUT and DELETE /api/me/env/{name}, POST .../disable and .../enable), five more rows; re-tallied at this change, len(wantRouteMounts) is 489 (the 422 figure above predates other
+// routes added since and was not carried forward row by row).
 // THIS SENTENCE IS DOWNSTREAM OF ANY NEW ROUTE — see the note above wantRouteMounts for
 // which lines a mount-adder owns.
 //
@@ -302,10 +314,28 @@ var wantRouteMounts = []routeMount{
 	// writes cookie-only; every one a local DB statement with no forge call → noLimiter.
 	{"GET", "/api/admin/egress-profiles", noLimiter},
 	{"GET", "/api/admin/egress-profiles/{name}", noLimiter},
+	// Admin-shared provider definitions (PRD #4324): local DB reads and writes, no egress.
+	{"GET", "/api/admin/providers", noLimiter},
+	{"GET", "/api/admin/providers/{id}", noLimiter},
+	{"POST", "/api/admin/providers", noLimiter},
+	{"PATCH", "/api/admin/providers/{id}", noLimiter},
+	{"POST", "/api/admin/providers/{id}/retire", noLimiter},
+	{"DELETE", "/api/admin/providers/{id}", noLimiter},
+	// PRD #4540: the organization key writes are local DB writes. The admin Test dials the definition's
+	// own gateway but is limited inside the handler (one in flight per definition, four instance-wide,
+	// 30 per definition per hour), not by a route limiter.
+	{"PUT", "/api/admin/providers/{id}/key", noLimiter},
+	{"DELETE", "/api/admin/providers/{id}/key", noLimiter},
+	{"PATCH", "/api/admin/providers/{id}/key/enabled", noLimiter},
+	{"POST", "/api/admin/providers/{id}/test", noLimiter},
 	// PRD #3989: admin-issued reset link, a cookie-only admin DB write with no per-user limiter.
 	{"POST", "/api/admin/users/{id}/reset-link", noLimiter},
 	{"POST", "/api/admin/egress-profiles", noLimiter},
 	{"PUT", "/api/admin/egress-profiles/{name}", noLimiter},
+	{"PUT", "/api/me/providers/claude-source", noLimiter},
+	// Issue #4323: owned local DB source selection, with no outbound probe.
+	{"PUT", "/api/me/providers/codex-source", noLimiter},
+	{"PUT", "/api/me/providers/{id}/key", noLimiter},
 	{"DELETE", "/api/admin/egress-profiles/{name}", noLimiter},
 	// PRD #685 M1: admin clear of a branding logo — cookie-only admin DB delete, no
 	// forge call → noLimiter, like the settings PUT and guardrail-override it sits
@@ -324,11 +354,16 @@ var wantRouteMounts = []routeMount{
 	{"DELETE", "/api/admin/products/{id}/egress-profiles/{name}", noLimiter},
 	{"DELETE", "/api/agent-templates/{id}", noLimiter},
 	{"DELETE", "/api/forge/connections/{id}", noLimiter},
+	{"DELETE", "/api/issue-trackers/connections/{id}", noLimiter},
 	{"DELETE", "/api/me/cli-tokens/{id}", noLimiter},
+	{"DELETE", "/api/me/providers/{id}", noLimiter},
+	{"DELETE", "/api/me/providers/{id}/key", noLimiter},
 	// PRD #1907 M5: revoke one of the caller's own product tokens, a cookie-only,
 	// owner-scoped DB write → noLimiter, like the CLI-token revoke above.
 	{"DELETE", "/api/me/product-tokens/{id}", noLimiter},
 	{"DELETE", "/api/me/memory/{id}", noLimiter},
+	// PRD #4416 M4: the user-level environment variable writes, limAuth like the repo ones.
+	{"DELETE", "/api/me/env/{name}", limAuth},
 	{"DELETE", "/api/me/secrets/anthropic_token", noLimiter},
 	{"DELETE", "/api/me/secrets/anthropic_token/{id}", noLimiter},
 	// PRD #1147 M1 codex credential deletes: owner-scoped DB delete, no forge call, no
@@ -338,6 +373,7 @@ var wantRouteMounts = []routeMount{
 	// Explicit per-repo remove (PRD #357): owner-scoped DB delete, no forge call →
 	// noLimiter, like the schedule/connection deletes it sits beside.
 	{"DELETE", "/api/repos/{id}", noLimiter},
+	{"DELETE", "/api/repos/{id}/env/{name}", limAuth},
 	// GitHub Projects v2 sync disable (issue #534, PRD #364 follow-up): relocated
 	// from /admin to the owner-or-admin /repos group (D4). Owner preflight + DB
 	// teardown, no user-spammable forge proxying → noLimiter, like the admin write
@@ -367,6 +403,8 @@ var wantRouteMounts = []routeMount{
 	// PRD #66 M9 (D8): the admin cross-user blocked-repos list reads the STORED
 	// privilege_report (no forge call) → noLimiter.
 	{"GET", "/api/admin/blocked-repos", noLimiter},
+	// Issue #4334: the admin repo-activity read is a DB-only cross-user list, like blocked-repos.
+	{"GET", "/api/admin/repo-activity", noLimiter},
 	// PRD #66 M3: the live guardrail impact scan carries the per-user forge budget,
 	// like POST /{id}/privilege-check — it makes the same class of upstream forge
 	// reads (2 + 2×repos), so it draws from the forge pocket rather than none.
@@ -389,15 +427,29 @@ var wantRouteMounts = []routeMount{
 	// call, no token spend) in the admin read group → noLimiter, like /rate-limits beside it.
 	{"GET", "/api/admin/codex-rate-limits", noLimiter},
 	{"GET", "/api/admin/runs", noLimiter},
+	{"GET", "/api/admin/run-writers", noLimiter},
 	{"GET", "/api/admin/agent-source", noLimiter},
 	// PRD #836 M3: the admin Updates-card data source — a cache-backed read, no forge
 	// call → noLimiter, like the agent-source GET beside it.
 	{"GET", "/api/admin/release-check", noLimiter},
 	{"GET", "/api/admin/settings", noLimiter},
 	{"GET", "/api/admin/maintenance", noLimiter},
+	// PRD #4213 M2: the sizes editor. Local reads and writes (no token spend, no forge call).
+	{"GET", "/api/admin/worker-sizes", noLimiter},
+	{"PUT", "/api/admin/worker-sizes/{name}", noLimiter},
+	{"POST", "/api/admin/worker-sizes/{name}/reset", noLimiter},
+	{"DELETE", "/api/admin/worker-sizes/{name}", noLimiter},
 	{"GET", "/api/admin/docker-allowlist-repos", noLimiter},
 	{"GET", "/api/admin/slack/status", noLimiter},
 	{"GET", "/api/admin/usage", noLimiter},
+	// Issue #4684: scoped usage analytics. Store reads behind single-flight admission and an 8s
+	// snapshot deadline (no forge call, no token spend) → noLimiter, like /usage beside them.
+	{"GET", "/api/admin/analytics/options", noLimiter},
+	{"GET", "/api/admin/analytics/spend", noLimiter},
+	{"GET", "/api/admin/analytics/capacity", noLimiter},
+	{"GET", "/api/admin/analytics/reliability", noLimiter},
+	{"GET", "/api/admin/analytics/quality", noLimiter},
+	{"GET", "/api/admin/analytics/flow", noLimiter},
 	{"GET", "/api/admin/users", noLimiter},
 	{"GET", "/api/admin/vault-migration", noLimiter},
 	{"GET", "/api/admin/workers", noLimiter},
@@ -450,8 +502,16 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/forge/config", noLimiter},
 	{"GET", "/api/forge/connections/", noLimiter},
 	{"GET", "/api/forge/connections/{id}/projects", limForge},
+	// PRD #4173 M4: the issue tracker connection list reads only the store; projects and tags
+	// call the issue tracker, so they ride the per-user forge budget.
+	{"GET", "/api/issue-trackers/config", noLimiter},
+	{"GET", "/api/issue-trackers/connections/", noLimiter},
+	{"GET", "/api/issue-trackers/connections/{id}/projects", limForge},
+	{"GET", "/api/issue-trackers/connections/{id}/tags", limForge},
 	{"GET", "/api/health", noLimiter},
 	{"GET", "/api/me/cli-tokens/", noLimiter},
+	{"GET", "/api/me/providers/", noLimiter},
+	{"GET", "/api/me/providers/{id}", noLimiter},
 	// PRD #1907 M5: the caller's own product-token list and the mint picker, cookie-only
 	// metadata reads with no forge call → noLimiter, like the CLI-token list above.
 	{"GET", "/api/me/product-tokens/", noLimiter},
@@ -499,9 +559,17 @@ var wantRouteMounts = []routeMount{
 	// PRD #3254: the effective-settings view. Owner-scoped reads of the caller's own state, no
 	// forge or provider call, no token spend → noLimiter, like /me/settings.
 	{"GET", "/api/me/effective-settings", noLimiter},
+	// PRD #3264 M3: the caller's own restricted template list (ListMyAgentTemplates), an
+	// owner-scoped store read, no spend, no forge call.
+	{"GET", "/api/me/agent-templates", noLimiter},
 	{"GET", "/api/me/secrets/", noLimiter},
 	{"GET", "/api/me/secrets/{kind}/{id}/dependents", noLimiter},
 	{"GET", "/api/me/settings/", noLimiter},
+	// Issue #4784: per-user module documents, cookie-only local DB reads and writes, no
+	// forge call and no spend -> noLimiter.
+	{"GET", "/api/modules/{module_id}/user-data/", noLimiter},
+	{"PUT", "/api/modules/{module_id}/user-data/", noLimiter},
+	{"DELETE", "/api/modules/{module_id}/user-data/", noLimiter},
 	{"GET", "/api/me/slack/", noLimiter},
 	// PRD #1349 M5: the owner-wide custody hold list + aggregate. Owner-scoped RequireUser read,
 	// no forge call, no token spend → noLimiter, like the owner recovery-archive reads.
@@ -528,9 +596,20 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/repos/{id}/ci/runs", limForge},
 	{"GET", "/api/repos/{id}/ci/runs/{run_id}", limForge},
 	{"GET", "/api/repos/{id}/tool-profile", noLimiter},
+	{"GET", "/api/repos/{id}/env", noLimiter},
+	{"GET", "/api/me/env/", noLimiter},
 	// Issue #3811: owner-only bounded local history reads, no forge call or token spend.
 	{"GET", "/api/cross-checks", noLimiter},
 	{"GET", "/api/cross-checks/availability", noLimiter},
+	{"POST", "/api/evals", noLimiter},
+	{"GET", "/api/evals/{id}", noLimiter},
+	{"POST", "/api/evals/{id}/confirm", noLimiter},
+	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
+	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
+	{"GET", "/api/evals", noLimiter},
+	{"GET", "/api/evals/{id}/report", noLimiter},
+	{"POST", "/api/evals/{id}/cancel", noLimiter},
+	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},
 	{"GET", "/api/runs/{id}", noLimiter},
 	// PRD #1296 M2 owner recovery-archive routes. noLimiter — owner-scoped DB reads/writes
@@ -563,6 +642,12 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/skills/{id}", noLimiter},
 	{"GET", "/api/tool-allowlist/", noLimiter},
 	{"GET", "/api/usage", noLimiter},
+	{"GET", "/api/analytics/options", noLimiter},
+	{"GET", "/api/analytics/spend", noLimiter},
+	{"GET", "/api/analytics/capacity", noLimiter},
+	{"GET", "/api/analytics/reliability", noLimiter},
+	{"GET", "/api/analytics/quality", noLimiter},
+	{"GET", "/api/analytics/flow", noLimiter},
 	// PRD #1907 M3 (D15): the stable external API's whoami. The per-user limiter (v1Limiter
 	// since PRD #1908 D-B) is mounted on the whole /api/v1 subtree after RequireV1Caller
 	// (routes_v1.go), so it keys on the caller's user, not the token: minting more tokens
@@ -610,6 +695,9 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/workers/hosted/config", noLimiter},
 	{"GET", "/api/ws", noLimiter},
 	{"PATCH", "/api/admin/users/{id}", noLimiter},
+	{"PATCH", "/api/me/providers/{id}/key/enabled", noLimiter},
+	{"PATCH", "/api/me/providers/{id}/endpoint", noLimiter},
+	{"PATCH", "/api/me/providers/{id}", noLimiter},
 	// PRD #1907 M4: admin edit of a product's description / enabled flag — cookie-only
 	// admin DB write → noLimiter.
 	{"PATCH", "/api/admin/products/{id}", noLimiter},
@@ -743,6 +831,9 @@ var wantRouteMounts = []routeMount{
 	// limiter — like the poll and status routes above.
 	{"POST", "/api/controller/workers/{workerID}/drain", noLimiter},
 	{"POST", "/api/controller/workers/{workerID}/dind-maintenance", noLimiter},
+	// PRD #4205: controller hibernation report. Fleet-scoped controller-only route behind
+	// RequireController, no per-user credential, so no per-user limiter — like /drain above.
+	{"POST", "/api/controller/workers/{workerID}/hibernation", noLimiter},
 	// Controller uncordon control-write (issue #458): same fleet-scoped controller-only
 	// route (same path, DELETE) behind RequireController, so no per-user limiter either.
 	{"DELETE", "/api/controller/workers/{workerID}/drain", noLimiter},
@@ -754,12 +845,16 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/forge/connections/github-app", limForge},
 	{"POST", "/api/forge/connections/{id}/privilege-check", limForge},
 	{"POST", "/api/forge/connections/{id}/verify", limForge},
+	{"POST", "/api/issue-trackers/connections/", limForge},
 	{"POST", "/api/me/cli-tokens/", noLimiter},
 	{"POST", "/api/me/cli-tokens/revoke-all", noLimiter},
 	// PRD #3254: start-preview is a read that takes a token choice in a body; it writes nothing.
 	{"POST", "/api/me/effective-settings/start-preview", noLimiter},
 	// PRD #3254 M3: schedule-preview is the same kind of read (a draft or a schedule id in the body).
 	{"POST", "/api/me/effective-settings/schedule-preview", noLimiter},
+	{"POST", "/api/me/providers/", noLimiter},
+	{"POST", "/api/me/providers/{id}/retire", noLimiter},
+	{"POST", "/api/me/providers/{id}/test", noLimiter},
 	// PRD #1907 M5: the product-token MINT rides the credential-surface limiter per user
 	// (a (pattern, user) bucket), on top of the handler's per-product cap (D15).
 	{"POST", "/api/me/product-tokens/", limAuth},
@@ -778,6 +873,10 @@ var wantRouteMounts = []routeMount{
 	// follow-up): relocated from /admin to owner-or-admin /repos (D4). Adopt/provision
 	// make forge calls but are infrequent manual actions, not user-spammable proxying,
 	// so they wear no per-user limiter → noLimiter, as in the admin write group they left.
+	{"POST", "/api/me/env/{name}/disable", limAuth},
+	{"POST", "/api/me/env/{name}/enable", limAuth},
+	{"POST", "/api/repos/{id}/env/{name}/disable", limAuth},
+	{"POST", "/api/repos/{id}/env/{name}/enable", limAuth},
 	{"POST", "/api/repos/{id}/github-project-sync", noLimiter},
 	{"POST", "/api/repos/{id}/github-project-sync/provision", noLimiter},
 	// PRD #576 M3 Resync: re-seed an already-linked board; infrequent manual action in
@@ -854,6 +953,10 @@ var wantRouteMounts = []routeMount{
 	// On-demand MR rework (PRD #1202): reads the MR's review comments off the forge on
 	// every call, so it carries the per-user forge limiter, like ci-fix-runs.
 	{"POST", "/api/runs/{id}/rework", limForge},
+	// Issue #4628: fresh resume preview and start prove the evidence's prerequisite commits on the
+	// forge, so both carry the per-user forge limiter, like rework above.
+	{"GET", "/api/runs/{id}/fresh-resume", limForge},
+	{"POST", "/api/runs/{id}/fresh-resume", limForge},
 	{"POST", "/api/skills/", noLimiter},
 	{"POST", "/api/skills/{id}/reset", noLimiter},
 	{"POST", "/api/tool-allowlist/", noLimiter},
@@ -863,6 +966,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/vault/passphrase", limAuth},
 	{"POST", "/api/vault/unlock", limAuth},
 	{"POST", "/api/worker/heartbeat", noLimiter},
+	// PRD #4208 M1: bounded (1.25 MiB / 8 KiB) strict decode, one write each per hibernation attempt.
+	{"POST", "/api/worker/hibernation/inventory", noLimiter},
+	{"POST", "/api/worker/hibernation/exclusion-final", noLimiter},
 	{"POST", "/api/worker/register", noLimiter},
 	{"POST", "/api/worker/runs/claim", noLimiter},
 	// PRD #1171 M1: the Codex credential release/refresh bridge. Bearer-only, scoped to
@@ -903,6 +1009,7 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/worker/runs/{id}/pause", noLimiter},
 	// issue #3194: the base-attestation HOLD report, fenced server-side like the wall park above.
 	{"POST", "/api/worker/runs/{id}/base-attestation-hold", noLimiter},
+	{"POST", "/api/worker/runs/{id}/phase-switch-hold", noLimiter},
 	{"POST", "/api/worker/runs/{id}/repo-agent-source-hold", noLimiter},
 	// PRD #333 M2: the incidental-findings capture route. It rides
 	// proposalLimiter.PerWorkerMiddleware (a per-WORKER, IP-fallback mount), which this
@@ -950,8 +1057,15 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/worker/runs/{id}/proposals", noLimiter},
 	{"POST", "/api/worker/runs/{id}/publish", noLimiter},
 	// Issue #2545 step A: the failed run's held-work upload. Worker-authenticated, no per-user
-	// limiter; a process-wide slot cap bounds it instead (AcquireHeldPublishSlot).
+	// limiter; shared global and per-worker slots bound it (AcquireHeldPublishSlot).
 	{"POST", "/api/worker/runs/{id}/held-publication", noLimiter},
+	// Issue #4007: the terminal-preservation upload, worker-authenticated and unlimited like the held-work upload above.
+	{"POST", "/api/worker/runs/{id}/terminal-preservation", noLimiter},
+	{"POST", "/api/worker/runs/{id}/eval-artifact", noLimiter},
+	{"GET", "/api/worker/runs/{id}/eval-grade-input", noLimiter},
+	{"POST", "/api/worker/runs/{id}/eval-grade-result", noLimiter},
+	// PRD #4416 M2: the run-env redact maintenance read. Worker-authenticated, no per-user limiter.
+	{"GET", "/api/worker/runs/{id}/run-env-redact", noLimiter},
 	{"POST", "/api/worker/runs/{id}/review", noLimiter},
 	// PRD #400 M4a: the review run's diff-findings POST. Worker-authenticated, no per-user
 	// limiter, matching the judge's worker review POST above it.
@@ -963,6 +1077,10 @@ var wantRouteMounts = []routeMount{
 	// PRD #1909 M4: the worker output-file upload, worker-authenticated and unlimited like the download above (bounded by the upload slots).
 	{"POST", "/api/worker/runs/{id}/files", noLimiter},
 	{"POST", "/api/worker/runs/{id}/state", noLimiter},
+	// Issue #4201: the in-place credential switch apply rides proposalLimiter.PerWorkerMiddleware
+	// (per-WORKER), which this per-USER probe reads as noLimiter.
+	{"POST", "/api/worker/runs/{id}/credential-switch/apply", noLimiter},
+	{"POST", "/api/worker/runs/{id}/credential-switch/codex/preflight", noLimiter},
 	// Bounded local lifecycle report, no forge/provider I/O; both actual router
 	// chains are also pinned by TestPolicyHoldRouteHasNoRateLimiter.
 	{"POST", "/api/worker/runs/{id}/policy-hold", noLimiter},
@@ -999,6 +1117,13 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/worker/runs/{id}/pr-description/bind", noLimiter},
 	{"POST", "/api/worker/runs/{id}/pr-description/lookup", noLimiter},
 	{"POST", "/api/worker/runs/{id}/pr-description/ack", noLimiter},
+	// Issue #4628: the fresh resume destination routes. The bundle stream rides
+	// proposalLimiter.PerWorkerMiddleware (read as noLimiter by this per-USER probe); abandon, seeded
+	// and state are fenced local DB calls with no forge call or token spend, so unlimited.
+	{"GET", "/api/worker/runs/{id}/fresh-resume/{frid}/bundle", noLimiter},
+	{"POST", "/api/worker/runs/{id}/fresh-resume/{frid}/abandon", noLimiter},
+	{"POST", "/api/worker/runs/{id}/fresh-resume/{frid}/seeded", noLimiter},
+	{"GET", "/api/worker/runs/{id}/fresh-resume/{frid}/state", noLimiter},
 	{"POST", "/api/workers/", noLimiter},
 	{"POST", "/api/workers/hosted", limHosted},
 	// PRD #685 M1: admin upload of a branding logo — cookie-only admin write, raw body
@@ -1010,6 +1135,11 @@ var wantRouteMounts = []routeMount{
 	{"PUT", "/api/admin/judge/recommendations/disposition", noLimiter},
 	{"PUT", "/api/admin/settings", noLimiter},
 	{"PUT", "/api/admin/maintenance", noLimiter},
+	// PRD #4205: admin hibernate/wake — cookie-only admin DB state transitions
+	// (wsvc.HibernateWorker/WakeWorker), no forge/kube call and no token spend; the controller
+	// acts later via its poll → noLimiter, like PUT /api/admin/maintenance.
+	{"POST", "/api/admin/workers/{id}/hibernate", noLimiter},
+	{"POST", "/api/admin/workers/{id}/wake", noLimiter},
 	{"PUT", "/api/admin/users/{id}/ci-autofix", noLimiter},
 	// PRD #1976 M1: allow one site list for a product — a cookie-only admin DB write → noLimiter.
 	{"PUT", "/api/admin/products/{id}/egress-profiles/{name}", noLimiter},
@@ -1049,8 +1179,17 @@ var wantRouteMounts = []routeMount{
 	// PRD #3522: the weekly usage reserve (SetUsageReserve). One owner-scoped UPDATE of two
 	// columns, no spend, no forge write, no fan-out: the same shape as /me/notify-early-reset.
 	{"PUT", "/api/me/usage-reserve", noLimiter},
+	// PRD #4123 M2: the weekly-limit warning margin (SetWeeklyWarningMargin). One owner-scoped UPDATE
+	// of one column: the same shape as /me/usage-reserve.
+	{"PUT", "/api/me/weekly-warning-margin", noLimiter},
 	{"PUT", "/api/me/codex-account-mode", noLimiter},
 	{"PUT", "/api/me/harness-overflow", noLimiter},
+	// PRD #3264: the model and effort defaults (PutMyModelSettings). One bounded body, one transaction
+	// on the caller's own users row, no spend, no forge write, no fan-out: like /me/usage-reserve.
+	{"PUT", "/api/me/model-settings", noLimiter},
+	// PRD #3264 M3: pin-only write to the caller's own user template (PutMyAgentTemplateModelPins):
+	// one bounded body, one transaction on one row, no spend, no forge write.
+	{"PUT", "/api/me/agent-templates/{id}/model-pins", noLimiter},
 	// PRD #46: the run-judge consent toggle (SetJudgeEnabled). A single boolean
 	// UPDATE on the caller's own users row, spends no Anthropic token at toggle time
 	// — noLimiter, matching /me/autopilot and /me/ci-autofix beside it. Its route
@@ -1081,7 +1220,14 @@ var wantRouteMounts = []routeMount{
 	{"PUT", "/api/repos/{id}/board/prefs", noLimiter},
 	// PRD #557 board-access visibility write: same owner-or-admin group → noLimiter.
 	{"PUT", "/api/repos/{id}/github-project-sync/visibility", noLimiter},
+	// PRD #4173 M4: the repo link reads the issue tracker (token, projects, tags).
+	{"PUT", "/api/repos/{id}/issue-tracker-link", limForge},
+	// PRD #4173 M5: the State mapping reads the issue tracker's States on both verbs.
+	{"GET", "/api/repos/{id}/issue-tracker-link/states", limForge},
+	{"PUT", "/api/repos/{id}/issue-tracker-link/states", limForge},
 	{"PUT", "/api/repos/{id}/tool-profile", noLimiter},
+	{"PUT", "/api/me/env/{name}", limAuth},
+	{"PUT", "/api/repos/{id}/env/{name}", limAuth},
 	// PRD #35 Decision 7, the per-run toggle. noLimiter for the same reason as
 	// /me/wait-on-limit: one owner-scoped boolean UPDATE, no spend, no forge write,
 	// and it cannot even change the run's status. Contrast /runs/{id}/rejudge above,
@@ -1091,6 +1237,7 @@ var wantRouteMounts = []routeMount{
 	// write, and no status change. Unlike wait-on-limit it is mounted on RequireUser (D3),
 	// but the limiter dimension is the same.
 	{"PUT", "/api/runs/{id}/mr-rework", noLimiter},
+	{"PUT", "/api/runs/{id}/ci-autofix", noLimiter},
 	{"PUT", "/api/runs/{id}/wait-on-limit", noLimiter},
 	{"PUT", "/api/runs/{id}/review/recommendations/{recID}/disposition", noLimiter},
 	{"PUT", "/api/skills/{id}", noLimiter},

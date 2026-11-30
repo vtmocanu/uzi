@@ -4,6 +4,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { getEventListeners } from "node:events";
 
 import {
   HELD_CONTEXT_CALLBACKS,
@@ -19,10 +20,14 @@ import {
 } from "../src/now-summary.js";
 import type { EmittedMessage, RunContext } from "../src/executor.js";
 import type { AdviceUsageSnapshot } from "../src/harness.js";
+import { createCodexProviderExecutionAuthority } from "../src/codex/select.js";
+import { providerKeyForms } from "../src/redact.js";
 import { LimitReachedError } from "../src/limit.js";
-import type { ReadOnlyModelPassOpts } from "../src/model-pass.js";
+import { runReadOnlyModelPass, type ReadOnlyModelPassOpts } from "../src/model-pass.js";
+import { ownedSummaryFactories } from "../src/codex/summary-ownership.js";
 import type { Milestone, MilestoneProgress } from "../src/protocol.js";
 import { nullLogger } from "./helpers.js";
+import { CredentialSwitchSignal, PauseNowSignal } from "../src/steering.js";
 
 const MIN = 60_000;
 
@@ -97,10 +102,11 @@ function usage(input: number, output: number, extra: Partial<AdviceUsageSnapshot
   };
 }
 
-function harness(over: { claude?: boolean; codex?: boolean; kind?: import("../src/protocol.js").RunKind; enabled?: boolean; ignoreAbort?: boolean; redact?: (s: string) => string } = {}) {
+function harness(over: { claude?: boolean; codex?: boolean; kind?: import("../src/protocol.js").RunKind; enabled?: boolean; ignoreAbort?: boolean; redact?: (s: string) => string; credential?: () => { token: string; ordinal: number } } = {}) {
   const clock = new FakeClock();
   const emitted: EmittedMessage[] = [];
   const calls: PassCall[] = [];
+  const factoryCalls: NonNullable<ReadOnlyModelPassOpts["codex"]>[] = [];
   const warns: string[] = [];
   const st = {
     enabled: over.enabled ?? true,
@@ -119,11 +125,12 @@ function harness(over: { claude?: boolean; codex?: boolean; kind?: import("../sr
       kind: over.kind ?? "issue",
       claude: over.codex ? false : (over.claude ?? true),
       ...(over.codex
-        ? { codex: { runId: "run-1", binding: { authMode: "api_key", capability: "cap" } as never, buildHarness: (() => { throw new Error("the controller must go through runPass"); }) as never } }
+        ? { codex: { runId: "run-1", binding: { authMode: "api_key", accessToken: "A-token", capability: "cap" } as never, claimGeneration: 7, buildHarness: ((params: NonNullable<ReadOnlyModelPassOpts["codex"]>) => { factoryCalls.push(params); return Promise.resolve({} as never); }) as never } }
         : {}),
     },
     emit: (m) => void emitted.push(m),
     ...(over.redact ? { redact: over.redact } : {}),
+    ...(over.credential ? { credential: over.credential } : {}),
     runPass: (opts) =>
       new Promise<string>((resolve, reject) => {
         calls.push({ opts, resolve, reject });
@@ -138,9 +145,11 @@ function harness(over: { claude?: boolean; codex?: boolean; kind?: import("../sr
     clearTimer: clock.clearTimer,
     log,
   };
+  // This synthetic pass models the owned contract: its promise includes raw completion.
+  if (deps.claim.codex) ownedSummaryFactories.add(deps.claim.codex.buildHarness);
   const c = new NowSummaryController(deps);
   const notes = (): Record<string, unknown>[] => emitted.filter((m) => m.kind === "progress_note").map((m) => m.payload);
-  return { c, clock, st, calls, emitted, notes, warns };
+  return { c, clock, st, calls, emitted, notes, warns, deps, factoryCalls };
 }
 
 /** Start the controller with milestone m1 active. */
@@ -151,6 +160,161 @@ async function running(h: ReturnType<typeof harness>, ...ids: string[]): Promise
   h.c.observeFrame(toolUse("lead", "Read", { file_path: "first.md" }));
   await h.clock.advance(0);
 }
+
+function providerNow(ignoreAbort = false) {
+  const h = harness({ codex: true, ignoreAbort });
+  const binding = createCodexProviderExecutionAuthority({
+    provider_id: "now-fixture", revision: 1, engine: "codex", protocol: "openai_responses",
+    auth_style: "bearer", base_url: "https://gateway.example/v1",
+    credential: 'fixture/key<&"encoded', model_map: { default: { model: "gateway-model" } },
+  });
+  const diagnostics: unknown[] = [];
+  h.deps.claim.codex = { ...h.deps.claim.codex!, binding };
+  h.deps.log = { ...nullLogger(), warn: (...args: unknown[]) => { diagnostics.push(args); } };
+  h.c = new NowSummaryController(h.deps);
+  return { ...h, binding, diagnostics };
+}
+
+describe("provider Now focused proofs", () => {
+  for (const stop of ["cancel", "claim-fence loss"] as const) {
+    it(`provider Now ${stop} aborts pending work and rejects late publication`, async () => {
+      const h = providerNow(true);
+      await running(h);
+      assert.equal(h.calls.length, 1);
+      if (stop === "cancel") h.st.life.abort();
+      else h.st.fence = "retired claim";
+      const stopped = h.c.stop();
+      assert.equal(h.calls[0]!.opts.signal!.aborted, true);
+      await h.clock.advance(NOW_STOP_BOUND_MS);
+      await stopped;
+      h.calls[0]!.opts.onUsage?.(usage(17, 5));
+      h.calls[0]!.resolve("Stale provider result");
+      await settle();
+      assert.deepEqual(h.notes(), []);
+      assert.equal(h.clock.pendingTimers, 0);
+    });
+  }
+
+  it("provider Now scrubs encoded text, usage member names and errors without logger helpers", async () => {
+    const h = providerNow();
+    const forms = providerKeyForms(h.binding.providerBinding.credential);
+    await running(h);
+    h.calls[0]!.opts.onUsage?.(Object.fromEntries(forms.map((form, i) => [
+      `model-${i}-${form}`, { inputTokens: 17, outputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+    ])));
+    h.calls[0]!.resolve("Working " + forms.join(" "));
+    await settle();
+    assert.equal(h.notes().length, 1);
+    const models = h.notes()[0]!.model_usage as AdviceUsageSnapshot;
+    assert.equal(Object.keys(models).length, forms.length);
+    for (const value of Object.values(models)) assert.equal(value.inputTokens, 17);
+    await h.clock.advance(NOW_MIN_INTERVAL_MS);
+    h.c.observeProgress(progress(["m2"], ["m1"]), frozen("m1", "m2"));
+    h.c.observeFrame(toolUse("lead", "Read", { file_path: "next.md" }));
+    await h.clock.advance(0);
+    assert.equal(h.calls.length, 2);
+    h.calls[1]!.reject(new Error(forms.join(" ")));
+    await settle();
+    assert.ok(h.diagnostics.length > 0);
+    for (const form of forms) {
+      assert.equal(JSON.stringify(h.notes()).includes(JSON.stringify(form).slice(1, -1)), false);
+      assert.equal(JSON.stringify(h.diagnostics).includes(JSON.stringify(form).slice(1, -1)), false);
+    }
+    await h.c.stop();
+  });
+});
+
+// Test-only provider whose raw run deliberately ignores abort. Completion includes its finally.
+function realCodexPass(owned: boolean) {
+  const h = harness({ codex: true });
+  let release!: () => void;
+  const raw = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  let rawFinished = false;
+  let providerSignal: AbortSignal | undefined;
+  const buildHarness = (async () => ({
+    kind: "codex",
+    run: async (request: { signal?: AbortSignal }) => {
+      providerSignal = request.signal;
+      started();
+      try {
+        await raw;
+        return { text: "provider text" };
+      } finally {
+        rawFinished = true;
+      }
+    },
+  })) as unknown as NonNullable<ReadOnlyModelPassOpts["codex"]>["buildHarness"];
+  // Only this synthetic owned fixture promises that raw completion includes provider cleanup.
+  if (owned) ownedSummaryFactories.add(buildHarness);
+  let passDone: Promise<unknown> = Promise.resolve();
+  const deps: NowSummaryDeps = {
+    ...h.deps,
+    claim: { ...h.deps.claim, codex: { ...h.deps.claim.codex!, buildHarness } },
+    runPass: (opts) => {
+      const pass = runReadOnlyModelPass({ ...opts, graceMs: 10 });
+      passDone = pass.then(() => {}, () => {});
+      return pass;
+    },
+  };
+  h.c = new NowSummaryController(deps);
+  return {
+    h, entered,
+    pending: () => !rawFinished,
+    signal: () => providerSignal,
+    cleanup: async () => { release(); await passDone; await h.c.stop(); },
+    release,
+  };
+}
+
+describe("NowSummaryController: real model-pass ownership", () => {
+  it("refuses an unowned factory while its abort-ignoring provider is pending", async () => {
+    const p = realCodexPass(false);
+    try {
+      await running(p.h);
+      await p.entered;
+      assert.equal(p.pending(), true, "raw provider is blocked on the explicit barrier");
+      assert.throws(() => p.h.c.suspendCodexSwitch({
+        signal: new AbortController().signal, remainingMs: 50,
+      }), /Now Codex switch unavailable/);
+      assert.equal(p.signal()!.aborted, false, "refusal happens before gate/drain abort");
+      assert.equal(p.pending(), true);
+    } finally {
+      await p.cleanup();
+    }
+  });
+
+  for (const end of ["raw", "deadline", "cancel"] as const) {
+    it(`owned real model-pass waits beyond grace until ${end}`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const p = realCodexPass(true);
+      try {
+        await running(p.h);
+        await p.entered;
+        const cancel = new AbortController();
+        const lease = p.h.c.suspendCodexSwitch({ signal: cancel.signal, remainingMs: 50 });
+        let result: unknown;
+        void lease.drained.then((value) => { result = value; });
+        await settle();
+        assert.equal(p.signal()!.aborted, true);
+        t.mock.timers.tick(11);
+        await settle();
+        assert.equal(p.pending(), true, "raw provider remains blocked after ordinary grace");
+        assert.equal(result, undefined, "ordinary grace cannot certify owned drain");
+        if (end === "raw") p.release();
+        else if (end === "deadline") await p.h.clock.advance(50);
+        else cancel.abort();
+        assert.deepEqual(await lease.drained, { kind: end === "raw" ? "drained" : end === "deadline" ? "timeout" : "cancelled" });
+        assert.equal(p.pending(), end !== "raw");
+        assert.equal(p.h.clock.pendingTimers, 0);
+      } finally {
+        await p.cleanup();
+        t.mock.timers.reset();
+      }
+    });
+  }
+});
 
 describe("NowSummaryController: M4 work-description prompts", () => {
   it("Claude and Codex receive identical instructions and data apart from the per-call nonce", async () => {
@@ -1030,5 +1194,292 @@ describe("NowSummaryController: review-rework behaviours", () => {
       const text = String(h.notes()[0]!.text);
       assert.ok(text !== "" && !text.includes(fragment.slice(0, 6)));
     });
+  });
+});
+
+// Issue #4201 m2d: each call snapshots the run's credential at its START. It uses that token and every frame
+// it posts (the note, or the usage-only note) carries that epoch ordinal, even when an in-place switch
+// publishes a newer credential while the call is in flight.
+describe("NowSummaryController: Codex switch suspension", () => {
+  const bundle = (mode: "api_key" | "subscription" = "subscription") => ({
+    ordinal: 1, capabilityEpoch: 91, messageSeq: 12,
+    binding: {
+      authMode: mode, accessToken: "B-token", capability: "B-cap",
+      ...(mode === "subscription" ? { generation: 8, chatgptAccountId: "B-account", chatgptPlanType: null } : {}),
+    } as import("../src/codex/select.js").CodexBinding,
+  });
+
+  it("permits the switch-owned lifecycle stop but never a pause or terminal stop", async () => {
+    for (const replace of [false, true]) {
+      const h = harness({ codex: true });
+      await running(h);
+      h.st.life.abort(new CredentialSwitchSignal());
+      const lease = h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 });
+      assert.deepEqual(await lease.drained, { kind: "drained" });
+      if (replace) {
+        assert.equal(lease.publishB(bundle()), true);
+        assert.equal(lease.finishB(), true);
+      } else assert.equal(lease.reopenA(), true);
+      h.c.observeFrame(toolUse("reviewer", "Read", { file_path: "next" }));
+      await h.clock.advance(NOW_MIN_INTERVAL_MS);
+      assert.equal(h.calls.length, 1, "the interrupted lifecycle still blocks model admission");
+      h.st.life = new AbortController();
+      h.c.observeSetting();
+      await h.clock.advance(0);
+      assert.equal(h.calls.length, 2);
+      assert.ok(h.calls[1]!.opts.codex!.binding.authMode !== "provider");
+      assert.equal(h.calls[1]!.opts.codex!.binding.accessToken, replace ? "B-token" : "A-token");
+      h.calls[1]!.resolve("settled");
+      await settle();
+      await h.c.stop();
+    }
+    for (const reason of [new PauseNowSignal(), new Error("terminal stop")]) {
+      const h = harness({ codex: true });
+      h.st.life.abort(reason);
+      const lease = h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 });
+      await lease.drained;
+      assert.equal(lease.reopenA(), false);
+      assert.equal(lease.publishB(bundle()), false);
+      await h.c.stop();
+    }
+  });
+
+  it("snapshots initial authority and refuses missing factories or malformed initial bindings", async () => {
+    const h = harness({ codex: true });
+    for (const codex of [
+      { ...h.deps.claim.codex!, buildHarness: undefined },
+      { ...h.deps.claim.codex!, claimGeneration: undefined },
+      { ...h.deps.claim.codex!, claimGeneration: 0 },
+      { ...h.deps.claim.codex!, runId: "" },
+      { ...h.deps.claim.codex!, binding: { ...h.deps.claim.codex!.binding, accessToken: "" } },
+    ]) {
+      const c = new NowSummaryController({ ...h.deps, claim: { ...h.deps.claim, codex: codex as never } });
+      assert.throws(() => c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 }));
+    }
+    h.deps.claim.codex = { ...h.deps.claim.codex!, runId: "mutated", claimGeneration: 999 };
+    await running(h);
+    assert.equal(h.calls[0]!.opts.codex!.runId, "run-1");
+    assert.equal(h.calls[0]!.opts.codex!.claimGeneration, 7);
+  });
+
+  it("cancel after publication and stop after publication both prevent finishB", async () => {
+    for (const stop of [false, true]) {
+      const h = harness({ codex: true });
+      const cancel = new AbortController();
+      const lease = h.c.suspendCodexSwitch({ signal: cancel.signal, remainingMs: 50 });
+      await lease.drained;
+      assert.equal(lease.publishB(bundle()), true);
+      if (stop) await h.c.stop();
+      else cancel.abort();
+      assert.equal(lease.finishB(), false);
+      assert.equal(lease.reopenA(), false);
+      assert.equal(getEventListeners(cancel.signal, "abort").length, 0);
+      assert.equal(h.clock.pendingTimers, 0);
+    }
+  });
+
+  it("cancellation cannot authorize A or B, even after raw settlement", async () => {
+    const h = harness({ codex: true, ignoreAbort: true });
+    await running(h);
+    const cancel = new AbortController();
+    const lease = h.c.suspendCodexSwitch({ signal: cancel.signal, remainingMs: 50 });
+    cancel.abort();
+    assert.deepEqual(await lease.drained, { kind: "cancelled" });
+    assert.equal(getEventListeners(cancel.signal, "abort").length, 0);
+    assert.equal(h.clock.pendingTimers, 0);
+    h.calls[0]!.resolve("late");
+    await settle();
+    assert.equal(lease.reopenA(), false);
+    assert.equal(lease.publishB(bundle()), false);
+    assert.equal(lease.finishB(), false);
+    assert.throws(() => h.c.suspendCodexSwitch({ signal: cancel.signal, remainingMs: 50 }));
+  });
+
+  it("a raw call settling within the duration proves drain and can reopen identical A", async () => {
+    const h = harness({ codex: true, ignoreAbort: true });
+    await running(h);
+    const initial = h.calls[0]!.opts.codex!;
+    const signal = new AbortController().signal;
+    const lease = h.c.suspendCodexSwitch({ signal, remainingMs: 50 });
+    assert.equal(lease.reopenA(), false);
+    assert.equal(lease.publishB(bundle()), false);
+    h.calls[0]!.resolve("aborted text");
+    assert.deepEqual(await lease.drained, { kind: "drained" });
+    assert.equal(h.clock.pendingTimers, 0);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+    assert.equal(lease.reopenA(), true);
+    assert.equal(lease.reopenA(), false);
+    h.c.observeFrame(toolUse("reviewer", "Read", { file_path: "next" }));
+    await h.clock.advance(NOW_MIN_INTERVAL_MS);
+    assert.equal(h.calls[1]!.opts.codex!.binding, initial.binding);
+    assert.equal(h.calls[1]!.opts.codex!.buildHarness, initial.buildHarness);
+    assert.equal(h.notes().length, 0);
+  });
+
+  it("publication retains nested callback holds and switches whole authority both directions", async () => {
+    for (const firstMode of ["api_key", "subscription"] as const) {
+      const h = harness({ codex: true, ignoreAbort: true });
+      // A first switch supplies a subscription A for the reverse direction.
+      if (firstMode === "subscription") {
+        const seed = h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 });
+        await seed.drained;
+        assert.equal(seed.publishB(bundle()), true);
+        assert.equal(seed.finishB(), true);
+      }
+      await running(h);
+      const a = h.calls[0]!;
+      const old = a.opts.codex!;
+      let release!: () => void;
+      const ctx = { attemptCredentialSwitch: () => new Promise<void>((r) => { release = r; }) };
+      holdContextCallbacks(ctx as unknown as RunContext, h.c);
+      const held = ctx.attemptCredentialSwitch();
+      const lease = h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 });
+      a.opts.onUsage?.(usage(1, 2));
+      a.resolve("A text");
+      assert.deepEqual(await lease.drained, { kind: "drained" });
+      const b = { ...bundle(firstMode === "api_key" ? "subscription" : "api_key"), ordinal: firstMode === "subscription" ? 2 : 1 };
+      assert.equal(lease.publishB(b), true);
+      assert.equal(lease.reopenA(), false);
+      assert.equal(lease.publishB(b), false);
+      // A late onUsage only writes the old call-local usage; its settled promise cannot
+      // emit again. There is no observable callback-retirement defect to assert here.
+      h.c.observeFrame(toolUse("reviewer", "Read", { file_path: "B-work" }));
+      await h.clock.advance(NOW_MIN_INTERVAL_MS);
+      assert.equal(h.calls.length, 1, "publication keeps admission closed");
+      assert.equal(lease.finishB(), true);
+      await h.clock.advance(0);
+      assert.equal(h.calls.length, 1, "the held callback still blocks admission");
+      release();
+      await held;
+      await h.clock.advance(0);
+      const next = h.calls[1]!;
+      assert.ok(next.opts.codex!.binding.authMode !== "provider");
+      assert.equal(next.opts.codex!.binding.accessToken, "B-token");
+      assert.equal(next.opts.codex!.binding.authMode, b.binding.authMode);
+      assert.notEqual(next.opts.codex!.binding, old.binding);
+      assert.equal(Object.isFrozen(next.opts.codex!.binding), true);
+      assert.equal(next.opts.codex!.runId, old.runId);
+      assert.equal(next.opts.codex!.claimGeneration, old.claimGeneration);
+      assert.equal(next.opts.codex!.buildHarness, old.buildHarness);
+      await next.opts.codex!.buildHarness(next.opts.codex!);
+      assert.equal(h.factoryCalls.length, 1);
+      assert.ok(h.factoryCalls[0]!.binding.authMode !== "provider");
+      assert.equal(h.factoryCalls[0]!.binding.accessToken, "B-token");
+      assert.equal(h.factoryCalls[0]!.binding.authMode, b.binding.authMode);
+      assert.equal(h.factoryCalls[0]!.claimGeneration, 7);
+      assert.equal((next.opts.codex as unknown as { capabilityEpoch: number }).capabilityEpoch, 91);
+      next.opts.onUsage?.(usage(3, 4));
+      next.resolve("B work");
+      await settle();
+      assert.equal(h.emitted.at(-1)!.credentialEpochOrdinal, b.ordinal);
+    }
+  });
+
+  it("refuses invalid metadata and Claude, and stop wins over a pending or drained lease", async () => {
+    assert.throws(() => harness().c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 }));
+    for (const pending of [false, true]) {
+      const h = harness({ codex: true, ignoreAbort: true });
+      if (pending) await running(h);
+      const lease = h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 });
+      assert.throws(() => h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 }));
+      if (!pending) {
+        await lease.drained;
+        for (const bad of [
+          { ...bundle(), ordinal: 0 }, { ...bundle(), ordinal: 2 },
+          { ...bundle(), capabilityEpoch: 0 }, { ...bundle(), capabilityEpoch: NaN },
+          { ...bundle(), messageSeq: 0 }, { ...bundle(), messageSeq: NaN },
+          { ...bundle(), binding: { ...bundle().binding, accessToken: "" } },
+        ]) assert.equal(lease.publishB(bad), false);
+      }
+      const stopped = h.c.stop();
+      if (pending) await h.clock.advance(NOW_STOP_BOUND_MS);
+      await stopped;
+      assert.deepEqual(await lease.drained, { kind: pending ? "stopped" : "drained" });
+      assert.equal(lease.reopenA(), false);
+      assert.equal(lease.publishB(bundle()), false);
+      assert.equal(lease.finishB(), false);
+      if (pending) {
+        h.calls[0]!.resolve("late");
+        await settle();
+      }
+    }
+  });
+
+  it("never treats timeout of an unfinished raw call as drain proof", async () => {
+    const h = harness({ codex: true, ignoreAbort: true });
+    await running(h);
+    const lease = h.c.suspendCodexSwitch({ signal: new AbortController().signal, remainingMs: 50 });
+    assert.equal(h.calls[0]!.opts.signal!.aborted, true);
+    await h.clock.advance(50);
+    assert.deepEqual(await lease.drained, { kind: "timeout" });
+    assert.equal(lease.reopenA(), false);
+    h.calls[0]!.resolve("late A");
+    await settle();
+    assert.equal(lease.reopenA(), false);
+    assert.equal(h.clock.pendingTimers, 0);
+  });
+});
+
+describe("NowSummaryController: credential epoch attribution (issue #4201)", () => {
+  it("a call started before an apply and settled after it keeps the old token and the base epoch", async () => {
+    const cred = { token: "old-token", ordinal: 0 };
+    const h = harness({ credential: () => ({ ...cred }) });
+    await running(h);
+    assert.equal(h.calls[0]!.opts.token, "old-token");
+    cred.token = "new-token"; cred.ordinal = 1; // the switch lands while the call is in flight
+    h.calls[0]!.opts.onUsage?.(usage(10, 5));
+    h.calls[0]!.resolve("Running the api gate");
+    await settle();
+    const note = h.emitted.find((m) => m.kind === "progress_note")!;
+    assert.equal(note.credentialEpochOrdinal, undefined, "the old-token note keeps the base epoch (field absent)");
+  });
+
+  it("a call started after the apply uses the new token and stamps epoch 1 on its note", async () => {
+    const cred = { token: "new-token", ordinal: 1 };
+    const h = harness({ credential: () => ({ ...cred }) });
+    await running(h);
+    assert.equal(h.calls[0]!.opts.token, "new-token");
+    h.calls[0]!.opts.onUsage?.(usage(10, 5));
+    h.calls[0]!.resolve("Running the api gate");
+    await settle();
+    assert.equal(h.emitted.find((m) => m.kind === "progress_note")!.credentialEpochOrdinal, 1);
+  });
+
+  it("a usage-only note (the text discarded) carries the call's start epoch, not the current one", async () => {
+    const cred = { token: "old-token", ordinal: 0 };
+    const h = harness({ credential: () => ({ ...cred }) });
+    await running(h);
+    h.st.enabled = false;
+    cred.token = "new-token"; cred.ordinal = 1;
+    h.calls[0]!.opts.onUsage?.(usage(7, 3));
+    h.calls[0]!.resolve("discarded");
+    await settle();
+    const usageOnly = h.emitted.filter((m) => m.kind === "progress_note" && m.payload.text === "" && m.payload.model_usage);
+    assert.equal(usageOnly.length, 1);
+    assert.equal(usageOnly[0]!.credentialEpochOrdinal, undefined);
+  });
+
+  it("without a credential view the dependency's token and the base epoch are used unchanged", async () => {
+    const h = harness();
+    await running(h);
+    assert.equal(h.calls[0]!.opts.token, "tok");
+    h.calls[0]!.resolve("note");
+    await settle();
+    assert.equal(h.emitted[0]!.credentialEpochOrdinal, undefined);
+  });
+
+  it("a credential dependency that throws leaves no lifecycle abort listener behind (one per retry otherwise)", async () => {
+    const h = harness({ credential: () => { throw new Error("no holder"); } });
+    const before = getEventListeners(h.st.life.signal, "abort").length;
+    h.c.start();
+    h.c.observeProgress(progress(["m1"]), frozen("m1", "m2"));
+    for (let i = 0; i < 3; i++) {
+      h.c.observeFrame(toolUse("lead", "Read", { file_path: `f${i}.md` }));
+      await h.clock.advance(60_000);
+    }
+    assert.equal(h.calls.length, 0, "a throwing dep starts no call");
+    assert.ok(h.warns.length > 0, "the failure is swallowed with a warning");
+    assert.equal(getEventListeners(h.st.life.signal, "abort").length, before, "no listener leaked");
+    await h.c.stop();
   });
 });

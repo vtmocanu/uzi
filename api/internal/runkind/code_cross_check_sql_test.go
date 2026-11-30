@@ -23,7 +23,8 @@ func TestCodeCrossCheckInsertParity(t *testing.T) {
 		"CreateAutoMRReworkRun": true, "CreateManualMRReworkRunAndAdvance": true,
 		"CreateTaskRun": true, "CreateThenFixRun": true, "CreateTaskReviewRun": true,
 	}
-	others := map[string]bool{"CreateChatRun": true, "CreateChatContinueRun": true, "CreateJobRun": true, "CreateJudgeRun": true, "CreatePlanCrossCheckChild": true, "CreateCodeCrossCheckChild": true}
+	others := map[string]bool{"CreateChatRun": true, "CreateChatContinueRun": true, "CreateJobRun": true, "CreateJudgeRun": true, "CreatePlanCrossCheckChild": true, "CreateCodeCrossCheckChild": true, "AdmitLeadEvalGrade": true,
+		"AdmitEvalTrial": true}
 	paths, err := filepath.Glob(filepath.Join("..", "store", "queries", "*.sql"))
 	if err != nil {
 		t.Fatal(err)

@@ -84,15 +84,22 @@ if [ "\${1:-}" = pr ] && [ "\${2:-}" = view ]; then
   case "\$*" in
     *closingIssuesReferences*)
       [ "\${CLOSES_FAIL:-0}" = 1 ] && exit 1
-      printf '{"closingIssuesReferences":%s,"title":%s}\n' "\${CLOSES_JSON:-[]}" "\$(jq -n --arg t "\${PR_TITLE:-fix(x): y}" '\$t')"; exit 0 ;;
+      cj_now=\${CLOSES_JSON:-[]}
+      # CLOSES_SEQ_FILE counts metadata reads; from the second read on CLOSES_JSON_LATER is returned.
+      if [ -n "\${CLOSES_SEQ_FILE:-}" ]; then
+        sq=0; [ -f "\$CLOSES_SEQ_FILE" ] && sq=\$(cat "\$CLOSES_SEQ_FILE"); sq=\$((sq+1)); echo "\$sq" > "\$CLOSES_SEQ_FILE"
+        [ "\$sq" -lt 2 ] || cj_now=\${CLOSES_JSON_LATER:-[]}
+      fi
+      [ -z "\${PR_META_JSON:-}" ] || { printf '%s\n' "\$PR_META_JSON"; exit 0; }
+      printf '{"closingIssuesReferences":%s,"title":%s}\n' "\$cj_now" "\$(jq -n --arg t "\${PR_TITLE:-fix(x): y}" '\$t')"; exit 0 ;;
   esac
   case "\$*" in
     *'-q .state'*) printf '%s\n' "\$st" ;;
     *-q*)  printf '%s\n' "\$oid" ;;   # the retry: gh -q '.mergeCommit.oid // empty' prints the oid
     *)     if [ -n "\$oid" ]; then
-             echo '{"state":"'"\$st"'","headRefOid":"$HEAD","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","mergeCommit":{"oid":"'"\$oid"'"},"baseRefName":"main"}'
+             echo '{"state":"'"\$st"'","headRefOid":"$HEAD","headRefName":"agent/issue-42","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","mergeCommit":{"oid":"'"\$oid"'"},"baseRefName":"main"}'
            else
-             echo '{"state":"'"\$st"'","headRefOid":"$HEAD","mergeStateStatus":"BLOCKED","mergeable":"'"\${MERGEABLE:-MERGEABLE}"'","mergeCommit":null,"baseRefName":"main"}'
+             echo '{"state":"'"\$st"'","headRefOid":"$HEAD","headRefName":"agent/issue-42","mergeStateStatus":"BLOCKED","mergeable":"'"\${MERGEABLE:-MERGEABLE}"'","mergeCommit":null,"baseRefName":"main"}'
            fi ;;
   esac
   exit 0
@@ -103,6 +110,8 @@ fi
 # (CS_MODE alert|broken), issue comments (COMMENTS_FILE) and reviews (none). Default: clear.
 if [ "\${1:-}" = api ]; then
   case "\$*" in
+    # The repository's automatic head-branch deletion: AUTO_DELETE (default false), AUTO_DELETE_FAIL=1 = unreadable.
+    *'--jq .delete_branch_on_merge'*) [ "\${AUTO_DELETE_FAIL:-0}" = 1 ] && exit 1; echo "\${AUTO_DELETE:-false}"; exit 0 ;;
     *'/commits/deadbee '*) [ "\${EXPECT_AMBIGUOUS:-0}" = 1 ] && exit 1; echo '$HEAD'; exit 0 ;;
     *'/commits/abcdef0 '*) echo 'abcdef0123456789abcdef0123456789abcdef01'; exit 0 ;;
     *'/contents/.github/workflows/'*)
@@ -118,7 +127,9 @@ if [ "\${1:-}" = api ]; then
       [ "\${BASE_MIG_FAIL:-0}" = 1 ] && exit 1
       printf '%s\n' "\${BASE_MIG_JSON:-[]}"
       exit 0 ;;
-    *'/pulls/42/commits'*) [ "\${CLOSES_FAIL:-0}" = 1 ] && exit 1; printf '[%s]\n' "\${COMMITS_JSON:-[]}"; exit 0 ;;
+    *'/pulls/42/commits'*) [ "\${CLOSES_FAIL:-0}" = 1 ] && exit 1
+      [ -z "\${COMMIT_PAGES_JSON:-}" ] || { printf '%s\n' "\$COMMIT_PAGES_JSON"; exit 0; }
+      printf '[%s]\n' "\${COMMITS_JSON:-[]}"; exit 0 ;;
     *'/pulls/42 --jq .commits'*) printf '%s\n' "\${COMMIT_COUNT:-\$(printf '%s' "\${COMMITS_JSON:-[]}" | jq length)}"; exit 0 ;;
     *'/protection/required_status_checks'*)
       printf 'HTTP/2.0 %s Test\r\n\r\n' "\${CLASSIC_HTTP:-404}"
@@ -149,12 +160,21 @@ fi
 # main's workflow runs via the Actions API, one paginated query per status: MAIN_RUNS_JSON is
 # the full run list (Actions shape); the stub filters by status and splits it into pages of 2,
 # so a release run past any recency window is still reached. RUNS_FAIL=1 = an unreadable page.
-# MAIN_RUNS_PAGE overrides the raw slurped pages (malformed payloads).
+# MAIN_RUNS_PAGE overrides the raw slurped pages (malformed payloads). Every call, failed ones
+# included, appends its status to runs-calls.log. MAIN_RUNS_SEQ_DIR holds files <status>.<n>:
+# the raw stdout for the n-th call of that status (no file = the generation below).
+# MAIN_RUNS_EMPTY=1 prints nothing and exits 0.
 if [ "\${1:-}" = api ] && case "\$*" in *actions/runs*) true;; *) false;; esac; then
+  st=\$(printf '%s' "\$*" | sed -n 's/.*status=\\([a-z_]*\\).*/\\1/p')
+  echo "\$st" >> "$WORK/runs-calls.log"
   [ "\${RUNS_FAIL:-0}" = 1 ] && { echo 'HTTP 502' >&2; exit 1; }
+  [ "\${MAIN_RUNS_EMPTY:-0}" = 1 ] && exit 0
+  if [ -n "\${MAIN_RUNS_SEQ_DIR:-}" ]; then
+    n=\$(grep -cFx -- "\$st" "$WORK/runs-calls.log" || true)
+    [ -f "\$MAIN_RUNS_SEQ_DIR/\$st.\$n" ] && { cat "\$MAIN_RUNS_SEQ_DIR/\$st.\$n"; exit 0; }
+  fi
   [ -n "\${MAIN_RUNS_PAGE:-}" ] && { printf '%s\n' "\$MAIN_RUNS_PAGE"; exit 0; }
   [ -n "\${MAIN_RUNS_PAGE_FILE:-}" ] && { cat "\$MAIN_RUNS_PAGE_FILE"; exit 0; }
-  st=\$(printf '%s' "\$*" | sed -n 's/.*status=\\([a-z_]*\\).*/\\1/p')
   printf '%s' "\${MAIN_RUNS_JSON:-[]}" | jq -c --arg s "\$st" '[.[]|select(.status==\$s)] as \$r
     | (\$r|length) as \$n | if \$n==0 then [{total_count:0,workflow_runs:[]}] else [range(0; \$n; 2) as \$i | {total_count:\$n,workflow_runs: \$r[\$i:\$i+2]}] end'
   exit 0
@@ -170,6 +190,12 @@ if [ "\${1:-}" = run ] && [ "\${2:-}" = list ]; then
     printf '%s' "\${MAIN_RUNS_JSON:-[]}" | jq -c --argjson n "\$lim" '.[:\$n]|map({status,displayTitle:.display_title,headSha:.head_sha,name,databaseId:.id})'
   fi
   exit 0
+fi
+# Open PRs stacked on the head branch: STACKED_JSON (default none), STACKED_FAIL=1 = unreadable.
+if [ "\${1:-}" = pr ] && [ "\${2:-}" = list ]; then
+  echo "\$*" >> "$WORK/list.log"
+  [ "\${STACKED_FAIL:-0}" != 1 ] || exit 1
+  printf '%s\n' "\${STACKED_JSON:-[]}"; exit 0
 fi
 if [ "\${1:-}" = pr ] && [ "\${2:-}" = merge ]; then echo "\$*" >> "$WORK/merge.log"; exit 0; fi
 echo "unexpected gh call: \$*" >&2
@@ -206,6 +232,34 @@ seed_state() {  # a live claim + a pre-merge trail for #42, so the terminal side
 # 1. Already MERGED out of band → --confirm-only emits the owed terminal evidence (MERGED, the
 #    true MERGE_SHA, the trail's admin-merged line) THEN releases the claim but preserves the
 #    trail until the post-merge result is appended, printed and explicitly purged.
+cat > "$WORK/bin/uzi" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  'repo list --json') jq -cn --arg repo "${HELPER_REPO:-test/repo}" '[{id:"repo",path_with_namespace:$repo}]' ;;
+  'run list --json')
+    n=0; [ ! -f "$HELPER_CALLS" ] || n=$(cat "$HELPER_CALLS")
+    n=$((n+1)); echo "$n" > "$HELPER_CALLS"
+    [ "${HELPER_RUNS_RC:-0}" -eq 0 ] || exit "$HELPER_RUNS_RC"
+    if [ "${HELPER_LATE:-0}" = 1 ] && [ "$n" -eq 1 ]; then echo '[]'
+    else printf '%s\n' "$HELPER_RUNS"; fi ;;
+  # cobra prints the parent help (rc 0) for any subcommand; the verb line exists only on a new CLI.
+  'admin --help')
+    printf 'Admin commands\n\nUsage:\n  uzi admin [command]\n\nAvailable Commands:\n  review      Review backlog\n'
+    [ -z "${ADMIN_RW:-}" ] || printf '  run-writers List active ci_fix and mr_rework writers\n'
+    printf '\nFlags:\n  -h, --help   help for admin\n' ;;
+  'admin run-writers '*)
+    echo "$*" >> "$WRITERS_ARGS"
+    n=0; [ ! -f "$WRITERS_CALLS" ] || n=$(cat "$WRITERS_CALLS")
+    n=$((n+1)); echo "$n" > "$WRITERS_CALLS"
+    if [ "${WRITERS_LATE:-0}" = 1 ] && [ "$n" -eq 1 ]; then echo '{"writers":[],"complete":true}'; exit 0; fi
+    [ "${WRITERS_RC:-0}" -eq 0 ] || { echo "HTTP ${WRITERS_HTTP:-500}" >&2; exit "$WRITERS_RC"; }
+    printf '%s\n' "$WRITERS_OUT" ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/bin/uzi"
+
 if [ "${UZI_MERGE_POLICY_ONLY:-0}" != 1 ]; then
 MERGE_STATE=MERGED; export MERGE_STATE
 seed_state
@@ -302,7 +356,7 @@ grep -q 'not MERGED' "$WORK/open.out" || fail "--confirm-only OPEN did not repor
 #    skipping-only list refuse; pass+skipping and pass reach the merge.
 MERGE_STATE=OPEN; export MERGE_STATE
 merge_run() { # label -> rc, output in $WORK/m.<label>
-  rm -f "$WORK/merge.log"
+  rm -f "$WORK/merge.log" "$WORK/runs-calls.log"
   set +e
   bash "$SCRIPT" test/repo 42 --no-rework-check ${MERGE_ARGS[@]+"${MERGE_ARGS[@]}"} > "$WORK/m.$1" 2>&1
   rc=$?
@@ -386,6 +440,133 @@ grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "pass+ski
 CHECKS_JSON='[{"name":"ci","bucket":"pass"}]' CHECKS_RC=0
 merge_run green
 grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "a green required-checks list did not reach the merge: $(cat "$WORK/m.green")"
+grep -qF -- '--base agent/issue-42' "$WORK/list.log" || fail "merge did not look for PRs stacked on the head branch"
+# Deleting a branch that open PRs use as their base closes them (#4825): refuse with 16 and
+# name them; an unreadable list refuses with 2; --no-delete-branch skips the lookup.
+export STACKED_JSON='[{"number":7},{"number":9}]'
+merge_run stacked
+[ "$rc" -eq 16 ] || fail "stacked base returned rc=$rc, want 16: $(cat "$WORK/m.stacked")"
+grep -q 'STACKED_BASE: open PR(s) based on agent/issue-42: 7 9' "$WORK/m.stacked" || fail "stacked PRs not named: $(cat "$WORK/m.stacked")"
+[ ! -e "$WORK/merge.log" ] || fail "merged while deleting a stacked base"
+MERGE_ARGS=(--expect-head deadbee --no-delete-branch); rm -f "$WORK/list.log"
+merge_run stacked_keep
+grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "--no-delete-branch did not merge: $(cat "$WORK/m.stacked_keep")"
+! grep -q -- '--delete-branch' "$WORK/merge.log" || fail "--no-delete-branch still deleted the branch"
+[ ! -e "$WORK/list.log" ] || fail "--no-delete-branch still listed stacked PRs"
+# Automatic deletion on (or unreadable) still deletes the branch: --no-delete-branch keeps the guard.
+for mode in on unreadable; do
+  if [ "$mode" = on ]; then export AUTO_DELETE=true; else export AUTO_DELETE_FAIL=1; fi
+  rm -f "$WORK/merge.log"
+  merge_run "stacked_auto_$mode"
+  [ "$rc" -eq 16 ] || fail "--no-delete-branch with automatic deletion $mode returned rc=$rc, want 16: $(cat "$WORK/m.stacked_auto_$mode")"
+  [ ! -e "$WORK/merge.log" ] || fail "--no-delete-branch with automatic deletion $mode merged over a stacked base"
+  unset AUTO_DELETE AUTO_DELETE_FAIL
+done
+MERGE_ARGS=(--expect-head deadbee); unset STACKED_JSON; STACKED_FAIL=1; export STACKED_FAIL
+merge_run stacked_unknown
+[ "$rc" -eq 2 ] || fail "unreadable stacked list returned rc=$rc, want 2: $(cat "$WORK/m.stacked_unknown")"
+grep -q 'STACKED_BASE_UNKNOWN' "$WORK/m.stacked_unknown" || fail "unreadable stacked list not named"
+[ ! -e "$WORK/merge.log" ] || fail "merged with an unreadable stacked list"
+unset STACKED_FAIL
+# A green head is still owned by an active helper. The second lookup models a
+# helper appearing while the other merge preflights run; no real factory is used.
+export HELPER_CALLS="$WORK/helper.calls" WRITERS_CALLS="$WORK/writers.calls" WRITERS_ARGS="$WORK/writers.args" CONFIRM_AFTER_MERGE=1
+helper_merge() {
+  rm -f "$WORK/merge.log" "$HELPER_CALLS" "$WRITERS_CALLS" "$WRITERS_ARGS"
+  set +e
+  bash "$SCRIPT" test/repo 42 > "$WORK/m.helper" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq "$1" ] || fail "helper guard rc=$rc, want $1: $(cat "$WORK/m.helper")"
+  if [ "$1" -ne 0 ]; then [ ! -e "$WORK/merge.log" ] || fail 'helper refusal merged'; fi
+}
+export HELPER_RUNS='[{"id":"fix-active","kind":"ci_fix","repo_id":"repo","pipeline_ref":"agent/issue-42","status":"running"}]'
+helper_merge 14
+grep -qF 'fix-active' "$WORK/m.helper" || fail 'active ci_fix id missing'
+export HELPER_LATE=1
+helper_merge 14
+[ "$(cat "$HELPER_CALLS")" -eq 2 ] || fail 'merge did not refresh ownership'
+unset HELPER_LATE
+export HELPER_RUNS='[{"id":"rework-active","kind":"mr_rework","repo_id":"repo","mr_iid":42,"status":"awaiting_approval"}]'
+helper_merge 14
+grep -qF 'wait-mrrework.sh' "$WORK/m.helper" || fail 'rework wait guidance missing'
+export HELPER_RUNS='not-json'
+helper_merge 4
+export HELPER_RUNS='[{"id":"bad","kind":"ci_fix","repo_id":"repo","pipeline_ref":"agent/issue-42","status":null}]'
+helper_merge 4
+export HELPER_RUNS='[{"id":"unrelated","kind":"ci_fix","repo_id":"repo","pipeline_ref":"agent/issue-420","status":"running"}]'
+helper_merge 0
+[ -s "$WORK/merge.log" ] || fail 'unrelated branch prevented merge'
+# Authorized all-owners read (uzi admin run-writers). Owner list is empty or unparseable in every
+# case below, proving the decision comes from the authorized read and never downgrades.
+export ADMIN_RW=1 HELPER_RUNS='not-json'
+wrow() { jq -nc --arg id "$1" --arg kind "$2" --arg st "$3" --arg ref "$4" --argjson mr "$5" \
+  '{run_id:$id,kind:$kind,status:$st,owner_id:"other-owner",repo_id:"repo",pipeline_ref:(if $ref=="" then null else $ref end),mr_iid:$mr,created_at:"2026-01-01T00:00:00Z"}'; }
+wout() { jq -nc --argjson w "$1" --argjson c "${2:-true}" '{writers:$w,complete:$c}'; }
+export WRITERS_OUT; WRITERS_OUT=$(wout "[$(wrow foreign-fix ci_fix running agent/issue-42 null)]")
+helper_merge 14
+grep -qF 'ACTIVE_HELPER=foreign-fix kind=ci_fix' "$WORK/m.helper" || fail 'foreign ci_fix not named'
+grep -qF 'VISIBILITY=all_owners' "$WORK/m.helper" || fail 'all_owners visibility missing'
+grep -qF -- '--repo repo --branch agent/issue-42 --mr 42 --json' "$WORK/writers.args" || fail "run-writers args: $(cat "$WORK/writers.args")"
+WRITERS_OUT=$(wout "[$(wrow foreign-rw mr_rework awaiting_approval '' 42)]")
+helper_merge 14
+grep -qF 'ACTIVE_HELPER=foreign-rw kind=mr_rework' "$WORK/m.helper" || fail 'authorized mr_rework not named'
+# A writer that appears between the preflight and the final refresh stops the merge (no gh pr merge).
+export WRITERS_LATE=1
+WRITERS_OUT=$(wout "[$(wrow late-fix ci_fix queued agent/issue-42 null)]")
+helper_merge 14
+[ "$(cat "$WRITERS_CALLS")" -eq 2 ] || fail 'authorized read was not refreshed before the merge'
+grep -qF 'late-fix' "$WORK/m.helper" || fail 'late writer not named'
+unset WRITERS_LATE
+# Complete empty result proceeds, and the merge still pins the head.
+WRITERS_OUT=$(wout '[]')
+helper_merge 0
+grep -qF 'VISIBILITY=all_owners' "$WORK/m.helper" || fail 'empty authorized read lacks visibility line'
+grep -q -- '--match-head-commit' "$WORK/merge.log" || fail 'merge lost --match-head-commit'
+# Anything but a clean complete result refuses (exit 4), never a downgrade to the owner list.
+export HELPER_RUNS='[]'
+refuse_case() { # name rc out
+  WRITERS_RC=$2 WRITERS_OUT=$3 helper_merge 4
+  grep -qF 'cannot rule out active helpers' "$WORK/m.helper" || fail "$1: refusal not explained: $(cat "$WORK/m.helper")"
+  [ ! -s "$HELPER_CALLS" ] || fail "$1: downgraded to the owner run list"
+}
+refuse_case malformed 0 'not-json'
+refuse_case incomplete-rc0 0 "$(wout '[]' false)"
+refuse_case incomplete-rc1 1 "$(wout '[]' false)"
+refuse_case rc1 1 ''
+refuse_case rc2 2 ''
+refuse_case rc6 6 ''
+refuse_case rc5 5 "$(wout '[]')"
+refuse_case terminal-entry 0 "$(wout "[$(wrow finished ci_fix completed agent/issue-42 null)]")"
+refuse_case bad-id 0 "$(wout "[$(wrow 'a b' ci_fix running agent/issue-42 null)]")"
+refuse_case bad-kind 0 "$(wout "[$(wrow k issue running agent/issue-42 null)]")"
+refuse_case ci_fix-other-branch 0 "$(wout "[$(wrow k ci_fix running agent/issue-43 null)]")"
+refuse_case rework-other-mr 0 "$(wout "[$(wrow k mr_rework running '' 43)]")"
+refuse_case writers-not-array 0 '{"writers":{},"complete":true}'
+# 401/403 (CLI rc 3) and 404 (rc 4) fall back to the owner-scoped list; owner-only is labelled.
+for pair in 401:3 403:3 404:4; do
+  export WRITERS_HTTP=${pair%%:*} WRITERS_RC=${pair##*:}
+  export HELPER_RUNS='[{"id":"own-fix","kind":"ci_fix","repo_id":"repo","pipeline_ref":"agent/issue-42","status":"running"}]'
+  helper_merge 14
+  grep -qF 'ACTIVE_HELPER=own-fix' "$WORK/m.helper" || fail "$pair: owner writer not refused"
+  export HELPER_RUNS='[]'
+  helper_merge 0
+  grep -qF 'VISIBILITY=owner_only' "$WORK/m.helper" || fail "$pair: owner_only not printed"
+  grep -qxF 'note: owner-only visibility; foreign or older writers are not excluded' "$WORK/m.helper" || fail "$pair: owner-only note missing"
+done
+unset WRITERS_HTTP WRITERS_RC
+# A failed or malformed fallback refuses, whatever row is malformed (even a non-matching one).
+export HELPER_RUNS='[]'; WRITERS_RC=3 HELPER_RUNS_RC=1 helper_merge 4
+for bad in '[{}]' '[1]' '[{"id":"x","kind":"mr_rework","repo_id":"repo","mr_iid":"7","status":"running"}]' \
+  '[{"id":"o","kind":"issue","repo_id":"elsewhere","status":"RUNNING"}]' '[{"id":"o","kind":"issue","repo_id":7,"status":"running"}]'; do
+  WRITERS_RC=4 HELPER_RUNS=$bad helper_merge 4
+done
+# An older CLI (no run-writers line in admin help) falls back without calling the verb.
+unset ADMIN_RW WRITERS_RC
+export HELPER_RUNS='[{"id":"old-fix","kind":"ci_fix","repo_id":"repo","pipeline_ref":"agent/issue-42","status":"running"}]'
+helper_merge 14
+[ ! -e "$WRITERS_ARGS" ] || fail 'older CLI still called run-writers'
+unset HELPER_RUNS HELPER_CALLS WRITERS_CALLS WRITERS_ARGS WRITERS_OUT CONFIRM_AFTER_MERGE
 # A required context the base branch's rules name but the head has not reported is pending:
 # right after a push only the fast required checks have registered.
 export RULES_JSON='[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci"},{"context":"slow"}]}}]'
@@ -619,12 +800,19 @@ MAIN_RUNS_JSON="[$(prun in_progress .github/workflows/codeql.yml 914)]"; export 
 relrefuse relcodeql
 MAIN_RUNS_JSON="[$(prun in_progress .github/workflows/ci.yml 915),$(prun queued .github/workflows/kind-smoke.yml 916)]"; export MAIN_RUNS_JSON
 relrefuse relhalf
+# A tab inside the title must not shift the tab-joined row: the title below would, if split,
+# read as status=in_progress and path=ci.yml (the trailing @ is what running_run_finishes cuts
+# the rest of a split path at), which relrunning shows is allowed. It is a queued run: refuse.
+TABTITLE=$(printf 'chore(release): v0.86.0-rc.30\tin_progress\t.github/workflows/ci.yml@')
+MAIN_RUNS_JSON="[$(jq -nc --arg t "$TABTITLE" '{status:"queued",display_title:$t,head_sha:"5f9145cbaaaa0000",name:"CI",path:".github/workflows/other.yml",id:917}')]"; export MAIN_RUNS_JSON
+relrefuse reltabtitle
 unset WF_BODY_FILE
 unset MAIN_RUNS_JSON
 export RUNS_FAIL=1
 merge_run runsfail
 [ "$rc" -eq 2 ] || fail "an unreadable main run page did not refuse, rc=$rc: $(cat "$WORK/m.runsfail")"
 [ ! -e "$WORK/merge.log" ] || fail "merged with an unreadable main run list"
+[ "$(wc -l < "$WORK/runs-calls.log")" -eq 1 ] || fail "runsfail: a failed gh call was retried: $(cat "$WORK/runs-calls.log")"
 unset RUNS_FAIL
 for bad in '{}' '[]' '[{}]' '[{"total_count":1,"workflow_runs":[{}]}]' '[{"total_count":1,"workflow_runs":[{"status":"queued","display_title":"x","head_sha":"a"}]}]' '[{"total_count":0,"workflow_runs":{}}]' \
     '[{"workflow_runs":[]}]' '[{"total_count":3,"workflow_runs":[]}]' '[{"total_count":1,"workflow_runs":[]},{"total_count":2,"workflow_runs":[]}]'; do
@@ -642,6 +830,82 @@ merge_run capped
 [ "$rc" -eq 2 ] || fail "1,000 of total_count 1001 did not refuse, rc=$rc: $(cat "$WORK/m.capped")"
 [ ! -e "$WORK/merge.log" ] || fail "merged on a capped run listing"
 unset MAIN_RUNS_PAGE_FILE
+# A total_count disagreement can be a listing that changed between page reads: re-read per
+# status (first read + up to 3 re-queries). Hard failures (unreadable, empty, several values,
+# malformed, non-integer or over-cap counts) are never retried. MAIN_RUNS_SEQ_DIR scripts the
+# n-th stdout per status; runs-calls.log records every call.
+runs_calls() { # status -> number of actions/runs calls for it
+  { grep -cFx -- "$1" "$WORK/runs-calls.log" 2>/dev/null || true; }
+}
+runs_total() { wc -l < "$WORK/runs-calls.log" | tr -d ' '; }
+seq_put() { mkdir -p "$WORK/seq"; printf '%s' "$3" > "$WORK/seq/$1.$2"; } # status n raw-stdout
+seq_reset() { rm -rf "$WORK/seq"; mkdir -p "$WORK/seq"; export MAIN_RUNS_SEQ_DIR="$WORK/seq"; }
+ordrun() { jq -nc --argjson id "$1" '{status:"in_progress",display_title:"ordinary",head_sha:"5f9145cbaaaa0000",name:"CI",id:$id}'; }
+EMPTYPG='[{"total_count":0,"workflow_runs":[]}]'
+MISPG="[{\"total_count\":2,\"workflow_runs\":[$(ordrun 1),$(ordrun 2)]},{\"total_count\":3,\"workflow_runs\":[$(ordrun 3)]}]"
+# 1. pages that disagree once, then agree: the guard passes after one re-read
+seq_reset; seq_put in_progress 1 "$MISPG"; seq_put in_progress 2 "$EMPTYPG"
+merge_run retrypages
+grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "case retrypages: merge stub not reached: $(cat "$WORK/m.retrypages")"
+[ "$(runs_calls in_progress)" -eq 2 ] || fail "case retrypages: in_progress calls $(runs_calls in_progress), want 2"
+grep -qF "main's in_progress run listing changed while paging (total_count mismatch); re-reading (retry 1/3)" "$WORK/m.retrypages" || fail "case retrypages: retry line missing: $(cat "$WORK/m.retrypages")"
+# 2. fewer records than the total, then consistent
+seq_reset; seq_put in_progress 1 "[{\"total_count\":3,\"workflow_runs\":[$(ordrun 1),$(ordrun 2)]},{\"total_count\":3,\"workflow_runs\":[]}]"; seq_put in_progress 2 "$EMPTYPG"
+merge_run retryshort
+grep -q -- '--match-head-commit' "$WORK/merge.log" 2>/dev/null || fail "case retryshort: merge stub not reached: $(cat "$WORK/m.retryshort")"
+[ "$(runs_calls in_progress)" -eq 2 ] || fail "case retryshort: in_progress calls $(runs_calls in_progress), want 2"
+# 3. the retry finds a release run in a cancelling workflow
+seq_reset; seq_put in_progress 1 "$MISPG"
+seq_put in_progress 2 "[{\"total_count\":1,\"workflow_runs\":[$(prun in_progress .github/workflows/ci.yml 921)]}]"
+export WF_BODY_FILE="$WF_TRUE"
+merge_run retryrelease
+unset WF_BODY_FILE
+[ "$rc" -eq 10 ] || fail "case retryrelease: release run found on the re-read did not refuse, rc=$rc: $(cat "$WORK/m.retryrelease")"
+[ ! -e "$WORK/merge.log" ] || fail "case retryrelease: merged over a release run seen on the re-read"
+[ "$(runs_calls in_progress)" -eq 2 ] || fail "case retryrelease: in_progress calls $(runs_calls in_progress), want 2"
+# 4. a mismatch on every read refuses after exactly 4 reads
+seq_reset; for n in 1 2 3 4 5; do seq_put in_progress "$n" "$MISPG"; done
+merge_run retrypersist
+[ "$rc" -eq 2 ] || fail "case retrypersist: persistent mismatch rc=$rc: $(cat "$WORK/m.retrypersist")"
+[ ! -e "$WORK/merge.log" ] || fail "case retrypersist: merged on a persistent mismatch"
+[ "$(runs_calls in_progress)" -eq 4 ] || fail "case retrypersist: in_progress calls $(runs_calls in_progress), want 4"
+grep -qF "main's in_progress run listing changed while paging (total_count mismatch); re-reading (retry 3/3)" "$WORK/m.retrypersist" || fail "case retrypersist: retry 3/3 line missing: $(cat "$WORK/m.retrypersist")"
+grep -qF "cannot parse main's in_progress workflow runs (total_count mismatch persisted across 4 reads); not merging" "$WORK/m.retrypersist" || fail "case retrypersist: persistence message missing: $(cat "$WORK/m.retrypersist")"
+# 5. empty stdout with rc 0 is a parse failure, not "no release run" (green-merge setup)
+unset MAIN_RUNS_SEQ_DIR
+# CONFIRM_AFTER_MERGE=1 makes a merge that reaches the merge command confirm as MERGED, so the
+# pre-fix behaviour (no release run found, merge proceeds) exits 0 here instead of 9.
+PRIOR_CAM="${CONFIRM_AFTER_MERGE-__unset__}"; export CONFIRM_AFTER_MERGE=1
+export MAIN_RUNS_EMPTY=1
+merge_run emptyout
+unset MAIN_RUNS_EMPTY
+[ "$rc" -eq 2 ] || fail "case emptyout: empty run listing rc=$rc: $(cat "$WORK/m.emptyout")"
+[ ! -e "$WORK/merge.log" ] || fail "case emptyout: merged on an empty run listing"
+[ "$(runs_total)" -eq 1 ] || fail "case emptyout: calls $(runs_total), want 1"
+grep -qF "cannot parse main's queued workflow runs; not merging" "$WORK/m.emptyout" || fail "case emptyout: parse refusal missing: $(cat "$WORK/m.emptyout")"
+# 6. two concatenated, individually valid page arrays are not one page set
+export MAIN_RUNS_PAGE="${EMPTYPG}${EMPTYPG}"
+merge_run concatpages
+unset MAIN_RUNS_PAGE
+[ "$rc" -eq 2 ] || fail "case concatpages: concatenated page arrays rc=$rc: $(cat "$WORK/m.concatpages")"
+[ ! -e "$WORK/merge.log" ] || fail "case concatpages: merged on concatenated page arrays"
+[ "$(runs_total)" -eq 1 ] || fail "case concatpages: calls $(runs_total), want 1"
+if [ "$PRIOR_CAM" = __unset__ ]; then unset CONFIRM_AFTER_MERGE; else export CONFIRM_AFTER_MERGE="$PRIOR_CAM"; fi
+# Mutation controls: hard failures are never retried (1 call, exit 2, no merge).
+ctl() { # label status-1 raw: exit 2 after exactly one call
+  seq_reset; seq_put queued 1 "$2"
+  merge_run "$1"
+  [ "$rc" -eq 2 ] || fail "control $1: rc=$rc, want 2: $(cat "$WORK/m.$1")"
+  [ ! -e "$WORK/merge.log" ] || fail "control $1: merged"
+  [ "$(runs_total)" -eq 1 ] || fail "control $1: calls $(runs_total), want 1"
+}
+ctl ctlnonarray '[7]'
+ctl ctlbadrec "[{\"total_count\":2,\"workflow_runs\":[{}]},{\"total_count\":3,\"workflow_runs\":[]}]"
+ctl ctlbadpath "[{\"total_count\":2,\"workflow_runs\":[{\"status\":\"queued\",\"display_title\":\"x\",\"head_sha\":\"a\",\"id\":1,\"path\":{}}]},{\"total_count\":3,\"workflow_runs\":[]}]"
+ctl ctlcap "$(cat "$WORK/capped-pages.json")"
+ctl ctlnegative '[{"total_count":-1,"workflow_runs":[]}]'
+ctl ctlfraction '[{"total_count":1.5,"workflow_runs":[]}]'
+unset MAIN_RUNS_SEQ_DIR
 # --expect-closes: GitHub's closingIssuesReferences counts negated prose too (PR #2629's
 # "this PR does not close #1912" closed #1912 on merge). A mismatch refuses before the merge.
 export CLOSES_JSON='[{"number":1912}]'
@@ -815,7 +1079,11 @@ case " $* " in
     fi
     printf '%s\n' "$*" >> "$POLICY_GIT_LOG"
     [ "${POLICY_FETCH_FAIL:-0}" != 1 ] || exit 88 ;;
-  *' diff '*) [ "${POLICY_DIFF_FAIL:-0}" != 1 ] || exit 89 ;;
+  *' diff '*)
+    [ "${POLICY_DIFF_FAIL:-0}" != 1 ] || exit 89
+    # Fails only the fragment listing (its pathspec is changelog.d), not the policy diff.
+    if [ "${POLICY_FRAGMENT_DIFF_FAIL:-0}" = 1 ] && [[ " $* " == *' -- changelog.d '* ]]; then exit 90; fi ;;
+  *' cat-file blob '*) [ "${POLICY_FRAGMENT_BLOB_FAIL:-0}" != 1 ] || exit 91 ;;
 esac
 exec "$REAL_GIT" -c core.fsmonitor=false -c "url.${POLICY_REMOTE}.insteadOf=https://github.com/vtmocanu/uzi.git" "$@"
 STUB
@@ -823,13 +1091,34 @@ cat > "$WORK/policy-bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 printf '%s\n' "$*" >> "$POLICY_GH_LOG"
+# POLICY_BASE_REF serves another base branch (its rules answer as main's); POLICY_BASE_JSON
+# sets a raw baseRefName value (a non-string).
+args=()
+for a in "$@"; do
+  if [ -n "${POLICY_BASE_REF:-}" ] && [[ "$a" == */rules/branches/"$POLICY_BASE_REF" ]]; then a=${a%/*}/main; fi
+  args+=("$a")
+done
 if [ "${1:-}" = pr ] && [ "${2:-}" = view ] && [[ "$*" == *headRefOid* ]]; then
-  "$POLICY_BASE_GH" "$@" | jq --arg h "$POLICY_HEAD" '.headRefOid=$h'
+  "$POLICY_BASE_GH" "${args[@]}" | jq --arg h "$POLICY_HEAD" --argjson b "${POLICY_BASE_JSON:-null}" --arg r "${POLICY_BASE_REF:-}" \
+    '.headRefOid=$h | if $b != null then .baseRefName=$b elif $r != "" then .baseRefName=$r else . end' |
+    if [[ "$*" == *statusCheckRollup* ]]; then
+      jq --argjson labels "${POLICY_LABELS:-[]}" --argjson checks "${POLICY_ROLLUP:-[]}" \
+        --arg head "${ELIGIBILITY_HEAD:-$POLICY_HEAD}" '. + {headRefOid:$head,labels:$labels,statusCheckRollup:$checks}'
+    else cat; fi
 else
-  exec "$POLICY_BASE_GH" "$@"
+  exec "$POLICY_BASE_GH" "${args[@]}"
 fi
 STUB
-chmod +x "$WORK/policy-bin/git" "$WORK/policy-bin/gh"
+REAL_GREP=$(command -v grep); export REAL_GREP
+cat > "$WORK/policy-bin/grep" <<'STUB'
+#!/usr/bin/env bash
+# POLICY_FRAGMENT_GREP_FAIL fails only the fragment path filter (its uuid pattern), as a grep error.
+if [ "${POLICY_FRAGMENT_GREP_FAIL:-0}" = 1 ]; then
+  for a in "$@"; do case "$a" in *'changelog\.d/[0-9a-f]{8}'*) exit 2 ;; esac; done
+fi
+exec "$REAL_GREP" "$@"
+STUB
+chmod +x "$WORK/policy-bin/git" "$WORK/policy-bin/gh" "$WORK/policy-bin/grep"
 export PATH="$WORK/policy-bin:$PATH" CONFIRM_AFTER_MERGE=1 MERGE_STATE=OPEN
 export CHECKS_JSON='[{"name":"ci","bucket":"pass"}]' CHECKS_RC=0
 export RULES_JSON='[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci"}]}}]'
@@ -838,7 +1127,11 @@ policy_run() {
   if [ "$#" -gt 0 ]; then shift; fi
   rm -f "$WORK/merge.log"
   set +e
-  bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" --no-rework-check "$@" > "$WORK/policy.out" 2>&1
+  if [ "${POLICY_REWORK:-0}" = 1 ]; then
+    bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" "$@" > "$WORK/policy.out" 2>&1
+  else
+    bash "$SCRIPT" "$repo" 42 --expect-head "$POLICY_HEAD" --no-rework-check "$@" > "$WORK/policy.out" 2>&1
+  fi
   rc=$?
   set -e
 }
@@ -963,7 +1256,208 @@ set -e
 [ "$(wc -l < "$POLICY_GIT_LOG")" = "$fetches_before" ] || fail 'confirm-only fetched policy after an out-of-band merge'
 unset POLICY_FETCH_FAIL
 [ -s "$POLICY_GIT_LOG" ] || fail 'policy freshness never fetched under the merge lock'
-echo 'PASS merge-policy: six changes/admin modes/repo spellings refuse stale policy; rebase/unrelated-main/own-policy-edit/remote-head accept; Git errors refuse; optional lock still checks; confirm-only skips'
+
+# Changelog fragment citation guard (#4669): two or more fragments added by the PR need one
+# headline citing the PR number or a same-repo issue the merge closes. PR is #42.
+export MERGE_STATE=OPEN
+pol_reset() {
+  unset CLOSES_JSON CLOSES_JSON_LATER CLOSES_SEQ_FILE CLOSES_FAIL COMMITS_JSON COMMIT_COUNT COMMIT_PAGES_JSON PR_META_JSON \
+    PR_TITLE FRAG_DESC POLICY_BASE_REF POLICY_BASE_JSON POLICY_FRAGMENT_DIFF_FAIL POLICY_FRAGMENT_BLOB_FAIL POLICY_FRAGMENT_GREP_FAIL
+  MERGE_ARGS=()
+}
+pol_commits() { # [message of the first commit]: a stub commit list matching the topic branch
+  local n; n=$(git -C "$POLICY_ROOT" rev-list --count main..HEAD)
+  COMMITS_JSON=$(jq -cn --argjson n "$n" --arg m "${1:-docs: fixture}" '[range(0;$n) | {commit:{message:(if . == 0 then $m else "docs: fixture" end)}}]')
+  COMMIT_COUNT=$n; export COMMITS_JSON COMMIT_COUNT
+}
+pol_pr() { # branch, then N=headline per fragment (one commit each); none = a docs-only commit
+  local name=$1 spec n; shift
+  git -C "$POLICY_ROOT" checkout -q -B "$name" main
+  mkdir -p "$POLICY_ROOT/changelog.d"
+  for spec in "$@"; do
+    n=${spec%%=*}
+    printf '### Fixed\n\n- **%s**\n  %s\n' "${spec#*=}" "${FRAG_DESC:-Description line.}" > "$POLICY_ROOT/changelog.d/$(printf '%08x-1111-4111-8111-%012x' "$n" "$n").md"
+    git -C "$POLICY_ROOT" add changelog.d
+    git -C "$POLICY_ROOT" commit -qm "docs: fragment $n"
+  done
+  if [ "$#" -eq 0 ]; then printf '%s\n' "$name" > "$POLICY_ROOT/api/doc.md"; git -C "$POLICY_ROOT" commit -qam 'docs: no fragment'; fi
+  POLICY_HEAD=$(git -C "$POLICY_ROOT" rev-parse HEAD); export POLICY_HEAD
+  pol_commits
+}
+pol_want() { # label, rc, 1 = merged | 0 = not merged
+  [ "$rc" -eq "$2" ] || fail "fragment guard $1: want rc $2, got $rc: $(cat "$WORK/policy.out")"
+  if [ "$3" = 1 ]; then
+    [ -s "$WORK/merge.log" ] || fail "fragment guard $1: did not merge: $(cat "$WORK/policy.out")"
+  else
+    [ ! -e "$WORK/merge.log" ] || fail "fragment guard $1: reached the forge merge"
+  fi
+}
+pol_same_repo() { printf '[{"number":%s,"repository":{"owner":{"login":"vtmocanu"},"name":"uzi"}}]' "$1"; }
+F1=$(printf 'changelog.d/%08x-1111-4111-8111-%012x.md' 1 1); F2=$(printf 'changelog.d/%08x-1111-4111-8111-%012x.md' 2 2)
+
+# 1. Regression: two fragments citing only the issue, nothing closed, no PR number.
+pol_reset; pol_pr frag-1 '1=Fix a (#4626).' '2=Fix b (#4626).'
+policy_run; pol_want uncited 15 0
+grep -qF "$F1" "$WORK/policy.out" && grep -qF "$F2" "$WORK/policy.out" || fail "uncited refusal omitted a fragment path: $(cat "$WORK/policy.out")"
+grep -qF 'CHANGELOG_FRAGMENTS_UNCITED' "$WORK/policy.out" || fail 'uncited refusal lacks its marker'
+grep -qF 'add the PR number to one headline' "$WORK/policy.out" || grep -qF 'Add the PR number to one headline' "$WORK/policy.out" || fail 'uncited refusal lacks the fix'
+grep -qF '(#<issue>, #42)' "$WORK/policy.out" || fail 'uncited refusal lacks the example'
+# 2./3. The PR number, bare or as this repository's owner/repo#N, in any one headline.
+for cite in '(#4626, #42)' 'vtmocanu/uzi#42' 'Vtmocanu/Uzi#42' '(#042)' '#42.' '[#42]'; do
+  pol_reset; pol_pr frag-2 "1=Fix a $cite" '2=Fix b (#4626).'
+  policy_run; pol_want "cite $cite" 0 1
+done
+# 4. A same-repo issue the merge closes (body reference or commit-message keyword) counts.
+pol_reset; pol_pr frag-4 '1=Fix a (#4626).' '2=Fix b (#4626).'
+export CLOSES_JSON; CLOSES_JSON=$(pol_same_repo 4626)
+policy_run vtmocanu/uzi --expect-closes 4626; pol_want 'closed same-repo issue' 0 1
+pol_reset; pol_pr frag-4b '1=Fix a (#4626).' '2=Fix b (#4626).'; pol_commits 'fix(x): y
+
+Closes #4626'
+policy_run vtmocanu/uzi --expect-closes 4626; pol_want 'closed by a commit keyword' 0 1
+# 5. Another repository's reference never counts, as a citation or as a closing reference.
+pol_reset; pol_pr frag-5 '1=Fix a (other/repo#42).' '2=Fix b (#4626).'
+policy_run; pol_want 'foreign cite' 15 0
+pol_reset; pol_pr frag-5b '1=Fix a (#4626).' '2=Fix b (#4626).'
+export CLOSES_JSON; CLOSES_JSON=$(pol_same_repo 4626 | sed 's/"vtmocanu"/"other"/; s/"uzi"/"repo"/')
+policy_run; pol_want 'foreign closing reference' 15 0
+# 6. Whole references only.
+for cite in '#420' '#42suffix' '#42_name' '#42é' 'café#42' 'abc#42' 'a/b/vtmocanu/uzi#42' '#46260'; do
+  pol_reset; pol_pr frag-6 "1=Fix a ($cite)." '2=Fix b (#9999).'
+  if [ "$cite" = '#46260' ]; then export CLOSES_JSON; CLOSES_JSON=$(pol_same_repo 4626); fi
+  policy_run; pol_want "partial cite $cite" 15 0
+done
+# 7. Only the headline counts, not the description.
+pol_reset; FRAG_DESC='Related to #42.' pol_pr frag-7 '1=Fix a (#4626).' '2=Fix b (#4626).'
+policy_run; pol_want 'description-only cite' 15 0
+# 8. Zero or one fragment is never checked.
+pol_reset; pol_pr frag-8 '1=Fix a (#4626).'
+policy_run; pol_want 'one fragment' 0 1
+pol_reset; pol_pr frag-8b
+policy_run; pol_want 'no fragment' 0 1
+# 9. Fragments that main gained after the branch point are not the PR's.
+pol_reset; pol_pr frag-9
+git -C "$POLICY_ROOT" checkout -q main
+for n in 3 4; do
+  printf '### Fixed\n\n- **Main fix %s (#4626).**\n  Description line.\n' "$n" > "$POLICY_ROOT/changelog.d/$(printf '%08x-1111-4111-8111-%012x' "$n" "$n").md"
+done
+git -C "$POLICY_ROOT" add changelog.d; git -C "$POLICY_ROOT" commit -qm 'docs: main fragments'; git -C "$POLICY_ROOT" push -q origin main
+POLICY_HEAD=$(git -C "$POLICY_ROOT" rev-parse frag-9); export POLICY_HEAD
+policy_run; pol_want 'fragments added on main' 0 1
+# 10. Other repositories and other base branches are out of scope.
+pol_reset; pol_pr frag-10 '1=Fix a (#4626).' '2=Fix b (#4626).'
+policy_run vtmocanu/other; pol_want 'another repository' 0 1
+export POLICY_BASE_REF=release
+policy_run; pol_want 'non-main base' 0 1
+# 11. An unreadable fragment list or blob refuses.
+pol_reset; pol_pr frag-11 '1=Fix a (#42).' '2=Fix b (#4626).'
+export POLICY_FRAGMENT_DIFF_FAIL=1; policy_run; pol_want 'fragment list unreadable' 2 0
+unset POLICY_FRAGMENT_DIFF_FAIL
+export POLICY_FRAGMENT_BLOB_FAIL=1; policy_run; pol_want 'fragment blob unreadable' 2 0
+unset POLICY_FRAGMENT_BLOB_FAIL
+export POLICY_FRAGMENT_GREP_FAIL=1; policy_run; pol_want 'fragment filter failed' 2 0
+grep -qF 'cannot filter the changelog fragments' "$WORK/policy.out" || fail "fragment filter failure: wrong refusal: $(cat "$WORK/policy.out")"
+unset POLICY_FRAGMENT_GREP_FAIL
+# 12. Unreadable closing metadata refuses, cited or not.
+export CLOSES_FAIL=1
+policy_run; pol_want 'closes unreadable, cited' 2 0
+pol_reset; pol_pr frag-12 '1=Fix a (#4626).' '2=Fix b (#4626).'
+export CLOSES_FAIL=1
+policy_run; pol_want 'closes unreadable, uncited' 2 0
+# 13./14. Metadata the lenient CLOSES= read tolerates is incomplete for the guard (even when
+# the PR is cited), while a one-fragment PR keeps the lenient behaviour.
+pol_fixture() { # name -> exports that fixture's environment (after pol_reset)
+  case "$1" in
+    a) export COMMITS_JSON='[{}]' COMMIT_COUNT=1 ;;
+    b) export COMMITS_JSON='[{"commit":{"message":null}}]' COMMIT_COUNT=1 ;;
+    c) export PR_META_JSON='{"closingIssuesReferences":[],"title":null}' ;;
+    d) export COMMIT_PAGES_JSON='[null,[{"commit":{"message":"x"}}]]' COMMIT_COUNT=1 ;;
+    e) export CLOSES_JSON='[{"number":4626}]' ;;
+    f) export COMMIT_PAGES_JSON='[[]]' COMMIT_COUNT=0 ;;
+    g) export COMMIT_PAGES_JSON='[[{"commit":{"message":"x"}}]] {"extra":1}' COMMIT_COUNT=1 ;;
+  esac
+}
+for fx in a b c d e f g; do
+  cite='(#42)'; [ "$fx" = e ] && cite='(#4626)'
+  pol_reset; pol_pr "frag-13$fx" "1=Fix a $cite." "2=Fix b $cite."; pol_fixture "$fx"
+  policy_run; pol_want "incomplete metadata $fx" 2 0
+  grep -qF 'closing metadata incomplete for the changelog fragment check' "$WORK/policy.out" || fail "incomplete metadata $fx: wrong refusal: $(cat "$WORK/policy.out")"
+  want=none; [ "$fx" = e ] && want=4626
+  pol_reset; pol_pr "frag-14$fx" "1=Fix a $cite."; pol_fixture "$fx"
+  policy_run vtmocanu/uzi --expect-closes "$want"; pol_want "one fragment $fx with flag" 0 1
+  grep -qxF "CLOSES=$want" "$WORK/policy.out" || fail "one fragment $fx: CLOSES= line changed: $(cat "$WORK/policy.out")"
+  policy_run; pol_want "one fragment $fx without flag" 0 1
+  grep -qxF "CLOSES=$want" "$WORK/policy.out" || fail "one fragment $fx without flag: CLOSES= line changed: $(cat "$WORK/policy.out")"
+done
+# 15. A non-string base is no base: refused before any merge.
+pol_reset; pol_pr frag-15 '1=Fix a (#4626).' '2=Fix b (#4626).'
+export POLICY_BASE_JSON=true; policy_run; pol_want 'non-string base' 2 0
+# The old `jq -r` read stringified it ("of true"); the new read has no base at all.
+grep -qF 'cannot read the required checks of the base branch' "$WORK/policy.out" \
+  || fail "non-string base was read as a branch name: $(cat "$WORK/policy.out")"
+# 15b. Only added changelog.d/<uuid>.md paths count: a new README.md beside one fragment is one.
+pol_reset; pol_pr frag-17 '1=Fix a (#4626).'
+printf 'notes\n' > "$POLICY_ROOT/changelog.d/README.md"
+git -C "$POLICY_ROOT" add changelog.d; git -C "$POLICY_ROOT" commit -qm 'docs: changelog readme'
+POLICY_HEAD=$(git -C "$POLICY_ROOT" rev-parse HEAD); export POLICY_HEAD; pol_commits
+policy_run; pol_want 'non-uuid added path' 0 1
+# 15c. Editing two inherited fragments (main's 3 and 4 from case 9) adds none.
+pol_reset; git -C "$POLICY_ROOT" checkout -q -B frag-18 main
+for n in 3 4; do
+  printf '### Fixed\n\n- **Main fix %s reworded (#4626).**\n  Description line.\n' "$n" > "$POLICY_ROOT/changelog.d/$(printf '%08x-1111-4111-8111-%012x' "$n" "$n").md"
+done
+git -C "$POLICY_ROOT" commit -qam 'docs: reword inherited fragments'
+POLICY_HEAD=$(git -C "$POLICY_ROOT" rev-parse HEAD); export POLICY_HEAD; pol_commits
+policy_run; pol_want 'modified inherited fragments' 0 1
+# 16. One captured read: a later forge answer cannot change the guard's closing set.
+pol_reset; pol_pr frag-16 '1=Fix a (#4626).' '2=Fix b (#4626).'
+export CLOSES_SEQ_FILE="$WORK/closes-seq" CLOSES_JSON='[]' CLOSES_JSON_LATER; CLOSES_JSON_LATER=$(pol_same_repo 4626)
+rm -f "$CLOSES_SEQ_FILE"
+policy_run vtmocanu/uzi --expect-closes none; pol_want 'single closing read' 15 0
+[ "$(cat "$CLOSES_SEQ_FILE")" = 1 ] || fail "closing metadata read $(cat "$CLOSES_SEQ_FILE") times, want 1"
+pol_reset
+# Fast main CI is an opt-in for the reviewed full head and low-risk files.
+pol_reset; pol_pr main-ci-gate
+export POLICY_REWORK=1 HELPER_REPO=vtmocanu/uzi ADMIN_RW=1
+export HELPER_CALLS="$WORK/helper.calls" WRITERS_CALLS="$WORK/writers.calls" WRITERS_ARGS="$WORK/writers.args"
+export WRITERS_OUT='{"writers":[],"complete":true}'
+export PR_FILES_JSON='[{"filename":".agents/skills/uzi-lander/references/batch.md","status":"modified"}]'
+CHECKS_JSON='[]' policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate on unregistered checks' 0 1
+grep -qF "MAIN_CI_GATE: PR #42 at $POLICY_HEAD" "$WORK/policy.out" || fail 'main CI waiver not logged'
+for status in added removed modified; do
+  PR_FILES_JSON="[{\"filename\":\"api/internal/store/migrations/00003_new.sql\",\"status\":\"$status\"}]" \
+    policy_run vtmocanu/uzi --main-ci-gate
+  pol_want "main CI gate refuses a $status migration" 2 0
+  grep -qF 'MAIN_CI_GATE_REFUSED: migration' "$WORK/policy.out" || fail 'migration was refused for another reason'
+done
+PR_FILES_JSON='[{"filename":"tmp/archive.sql","status":"renamed","previous_filename":"api/internal/store/migrations/00003_new.sql"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a renamed-away migration' 2 0
+PR_FILES_JSON='[{"filename":"agent/src/guardrails.ts","status":"modified"}]' policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a trust-boundary path' 2 0
+POLICY_LABELS='[{"name":"area::security"}]' policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a trust-boundary marker' 2 0
+POLICY_ROLLUP='[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"FAILURE"}]' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a known red' 1 0
+POLICY_ROLLUP='null' policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses unreadable checks' 2 0
+ELIGIBILITY_HEAD="$HEAD" policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a head that moved during preflight' 2 0
+policy_run vtmocanu/uzi --main-ci-gate --expect-head deadbee
+pol_want 'main CI gate refuses a short SHA' 2 0
+policy_run vtmocanu/uzi --main-ci-gate --no-rework-check
+pol_want 'main CI gate refuses a writer-check bypass' 2 0
+rm -f "$WRITERS_CALLS"
+WRITERS_LATE=1 WRITERS_OUT='{"writers":[{"run_id":"late-fix","kind":"ci_fix","status":"queued","pipeline_ref":"agent/issue-42"}],"complete":true}' \
+  policy_run vtmocanu/uzi --main-ci-gate
+pol_want 'main CI gate refuses a pending writer at the final recheck' 14 0
+[ "$(cat "$WRITERS_CALLS")" = 2 ] || fail 'main CI gate skipped the final writer read'
+unset POLICY_REWORK HELPER_REPO ADMIN_RW HELPER_CALLS WRITERS_CALLS WRITERS_ARGS WRITERS_OUT PR_FILES_JSON
+echo 'PASS main-ci-gate: exact-head waiver does not bypass migration, trust, known red or writer refusal'
+
+echo 'PASS merge-policy: six changes/admin modes/repo spellings refuse stale policy; rebase/unrelated-main/own-policy-edit/remote-head accept; Git errors refuse; optional lock still checks; confirm-only skips; fragment guard refuses uncited multi-fragment PRs (15) and incomplete metadata (2), counting only added <uuid>.md fragments'
 if [ "${UZI_MERGE_POLICY_ONLY:-0}" = 1 ]; then exit 0; fi
 
-echo "PASS merge: --confirm-only reconciles an out-of-band merge; empty/unreadable/partial/skipping-only/unregistered required checks refuse; a conflicting PR names the conflict; every unresolved thread (bots included), alerts and unacknowledged comments refuse; an in-flight release run on main refuses unless it is already running in a no-cancel workflow (#4107) or its tag is on origin and coverage holds without it; --expect-closes refuses a closing-reference mismatch"
+echo "PASS merge: --confirm-only reconciles an out-of-band merge; empty/unreadable/partial/skipping-only/unregistered required checks refuse; a conflicting PR names the conflict; every unresolved thread (bots included), alerts and unacknowledged comments refuse; an in-flight release run on main refuses unless it is already running in a no-cancel workflow (#4107) or its tag is on origin and coverage holds without it; a run-listing total_count mismatch is re-read up to 3 times while empty, malformed or unreadable listings refuse without retry; --expect-closes refuses a closing-reference mismatch"

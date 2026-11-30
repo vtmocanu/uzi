@@ -67,10 +67,23 @@ type Contract struct {
 type ServerInputs struct {
 	// Lane is the owner's model lane for the case's harness (users.default_*_model); null is unset.
 	Lane *string `json:"lane"`
-	// RunModel is the schedule-frozen runs.model; null is unset.
+	// RunModel is the create-time runs.model; null is unset.
 	RunModel *string `json:"run_model"`
+	// RunModelSource is runs.model_source (run_override or schedule_pin); absent is NULL, which
+	// reads as schedule_pin for a set RunModel.
+	RunModelSource *string `json:"run_model_source"`
+	// RunEffort and RunEffortSource are the start-time runs.effort and runs.effort_source; absent is NULL.
+	RunEffort       *string `json:"run_effort"`
+	RunEffortSource *string `json:"run_effort_source"`
 	// UserEffort is the owner's per-harness effort column; null is unset.
 	UserEffort *string `json:"user_effort"`
+	// TemplateEffort is the lead template's stored effort for the case's harness family (issue #3258
+	// N3); absent or null is unset. It applies only when UserEffort is unset.
+	TemplateEffort *string `json:"template_effort"`
+	// PlanningModel and PlanningEffort are the owner's planning columns for the case's harness (PRDs #3252/#3253);
+	// null is unset.
+	PlanningModel  *string `json:"planning_model"`
+	PlanningEffort *string `json:"planning_effort"`
 	// TemplateClaude and TemplateCodex are the lead template's stored per-harness pins. The case's own
 	// agents / templateModel are the form the claim delivers after PinForHarness filtering.
 	TemplateClaude *string `json:"template_claude"`

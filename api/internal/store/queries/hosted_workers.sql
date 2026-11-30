@@ -18,7 +18,10 @@
 -- entire snapshot when it exceeds 512; a truncated set would permit orphan teardown.
 SELECT w.id,
        w.user_id, w.capabilities, w.protocol_capabilities, w.version,
-       w.status, w.last_heartbeat_at,
+       w.status, w.last_heartbeat_at, w.hibernation_state, w.hibernation_op_id, w.hibernation_scaling_down_at,
+       -- Hibernation cache prune attempt (PRD #4206): the controller projects state 'cleaning' while
+       -- the phase is requested/started/unknown, and needs the stop-proof coordinates when unknown.
+       w.cleanup_phase, w.cleanup_op_id, w.cleanup_pod_uid, w.cleanup_reconcile_seq,
        w.snapshot_register_nonce, w.registered_pod_uid, w.roll_heartbeat_at, w.draining_reason,
        -- Checker eligibility by slot family, matching fn_cross_check_child_eligible:
        -- ordinary_coverage is the legacy run-slot fallback, NOT ordinary-job support.
@@ -96,9 +99,24 @@ SELECT w.id,
            SELECT 1 FROM recovery_custody_holds h
            WHERE h.live_worker_id = w.id AND h.state = 'open'
        ))::boolean AS custody_held,
-       t.token_ciphertext
+       -- inventory_status (PRD #4208 M1): the status of the inventory row for the worker's CURRENT
+       -- hibernation op, NULL when there is none (an awake worker, or an op with no observation yet).
+       -- Only the status leaves the table here; never the entries.
+       i.status AS inventory_status,
+       t.token_ciphertext,
+       -- The size's resolved integers (PRD #4213), NULL when workers.hosted_size names no row.
+       -- ws.name is the presence marker the caller keys on, not any single integer column.
+       ws.name AS size_row_name,
+       ws.cpu_request_millicores AS size_cpu_request_millicores,
+       ws.cpu_limit_millicores AS size_cpu_limit_millicores,
+       ws.memory_request_mib AS size_memory_request_mib,
+       ws.memory_limit_mib AS size_memory_limit_mib,
+       ws.data_gib AS size_data_gib,
+       ws.dind_data_gib AS size_dind_data_gib
 FROM workers w
 LEFT JOIN hosted_worker_tokens t ON t.worker_id = w.id
+LEFT JOIN worker_hibernation_inventories i ON i.worker_id = w.id AND i.op_id = w.hibernation_op_id
+LEFT JOIN worker_sizes ws ON ws.name = w.hosted_size
 WHERE w.kind = 'hosted'
 ORDER BY w.created_at ASC, w.id ASC
 LIMIT 513;
@@ -253,6 +271,27 @@ WHERE w.ephemeral
 --       heartbeatLoop; keep that order, or key this arm on a column only register writes. (The
 --       register nonce, snapshot_register_nonce, is not one: an older image sends none, and
 --       that is the image this arm exists to reap.)
+--   (g) PRD #4320 / #4505: a worker that is online (online_since set) but does not advertise
+--       its bound run's engine-specific provider capability while that run is provider-bound (model_provider_key_mode set) and
+--       still non-terminal. An old image cannot pass ClaimRun's non-bypassable provider clause, so it
+--       can never claim that run, yet it holds the run's uq_workers_ephemeral_run slot and one
+--       owner-cap slot. No deadline, like (d) and (e); the busy and custody guards above still apply.
+--       The same register-before-heartbeat online_since caveat as (e) applies. Reaping frees the
+--       slot so the provider run is demand again (ListUnplaceableQueuedRunsForEphemeral) and a fresh
+--       worker is provisioned. Re-provision churn is limited in concurrency (the per-user
+--       ephemeral cap) and in rate (the provision and reap ticks), but the total number of
+--       cycles is NOT bounded while an image without the required provider capability is provisioned; that is
+--       accepted, as for arm (e), until the worker image pin advertises it (ADR-4320, 2026-11-19).
+--   (h) registered Codex provider workers missing runtime v3, only while their bound run
+--       is queued and never admitted (claim_generation = 0). Previously claimed runs retain
+--       their uniqueness slot for this incompatibility; native runs are excluded.
+--       The register-before-heartbeat caveat in (e) applies here too. Existing cap and
+--       tick limits bound concurrency and rate, but total reprovision cycles remain
+--       unbounded while the provisioned image lacks v3. Busy and custody guards apply.
+--   (i) A registered worker missing eval_trial_v1 cannot serve its queued, never
+--       claimed eval trial. Reap it to free the bound-worker slot for a replacement.
+--       The busy and custody guards still apply, and unregistered workers keep
+--       their normal provision deadline.
 --   (f) PRD #2006: arm (a) is spared while the worker's ephemeral lease is live at
 --       clock_timestamp(); the lease ending (expiry, drain, re-register) makes (a) true again.
 --
@@ -308,6 +347,35 @@ WHERE w.ephemeral
       )
       OR (w.isolated_lane AND w.online_since IS NOT NULL
           AND NOT ('isolated_fetch_v1' = ANY(w.protocol_capabilities)))
+      OR (w.online_since IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND NOT (
+                          (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+                          OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
+                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.online_since IS NOT NULL
+          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND r.harness = 'codex'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
   )
 FOR UPDATE OF w SKIP LOCKED;
 
@@ -362,6 +430,35 @@ WHERE w.id = ANY(@ids::uuid[])
       )
       OR (w.isolated_lane AND w.online_since IS NOT NULL
           AND NOT ('isolated_fetch_v1' = ANY(w.protocol_capabilities)))
+      OR (w.online_since IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND NOT (
+                          (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)))
+                          OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
+                              AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
+                              AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))))
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_trial'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.last_heartbeat_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.kind = 'eval_grade'
+                      AND NOT fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.id)
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
+      OR (w.online_since IS NOT NULL
+          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
+          AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
+                      AND r.model_provider_key_mode IS NOT NULL
+                      AND r.harness = 'codex'
+                      AND r.status = 'queued'
+                      AND r.claim_generation = 0))
   );
 
 -- name: LeaseClockNow :one

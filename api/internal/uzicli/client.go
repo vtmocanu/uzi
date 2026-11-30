@@ -72,10 +72,15 @@ type Client interface {
 	// re-judge in flight over an existing verdict).
 	RunReview(ctx context.Context, id string) (*apitypes.ReviewDTO, *apitypes.PendingJudgeDTO, *apitypes.JudgeSkipDTO, error)
 	// RunInputs returns a run's follow_up steer queue (newest-first) with delivery
-	// status (PRD #95). Owner-only server-side (GetRunByIDForUser): a non-owner —
-	// including an admin_ro token on another user's run — gets a 404 →
-	// *ExitError{ExitNotFound}, never another user's steer text.
+	// status (PRD #95). Owner-only server-side (GetRunByIDForUser): a non-owner gets a
+	// 404 → *ExitError{ExitNotFound}, never another user's steer text. The one exception
+	// is admin run debug (server flag UZI_ADMIN_RUN_DEBUG): a live admin's admin_ro (uza_)
+	// token may read a foreign non-chat run's queue, read-only and audited.
 	RunInputs(ctx context.Context, id string) ([]apitypes.SteerInputDTO, error)
+	// RunInputsMeta is RunInputs plus the response's admin_debug_read marker: true only when
+	// the server served another user's queue under admin run debug (issue #4198), so a
+	// caller can keep the view read-only. A server predating the marker reports false.
+	RunInputsMeta(ctx context.Context, id string) ([]apitypes.SteerInputDTO, bool, error)
 	// RunLeadConfigHistory returns every recorded lead model/effort row of a run, newest claim
 	// generation first (PRD #3244 M3): GET /api/runs/{id}/lead-config. Owner-or-admin server-side;
 	// another user's run is a 404 -> *ExitError{ExitNotFound}. A run with no lead agent yields an
@@ -99,6 +104,20 @@ type Client interface {
 	// entry's value appears nowhere — there is no reveal endpoint.
 	ListSecrets(ctx context.Context) ([]apitypes.SecretDTO, error)
 	TestSecret(ctx context.Context, kind, id string) (apitypes.SecretTestResult, error)
+	// Model providers (PRD #4320): /api/me/providers, RequireUser. The key and endpoint routes
+	// are cookie-only and deliberately absent here.
+	ListProviders(ctx context.Context) (apitypes.ProviderListDTO, error)
+	CreateProvider(ctx context.Context, req apitypes.ProviderCreateRequest) (apitypes.ProviderDTO, error)
+	EditProvider(ctx context.Context, id string, req apitypes.ProviderPatchRequest) (apitypes.ProviderDTO, error)
+	RetireProvider(ctx context.Context, id string) (apitypes.ProviderDTO, error)
+	TestProvider(ctx context.Context, id string) (*apitypes.ProviderProbeDTO, error)
+	// SetClaudeProviderSource selects (id non-nil) or clears (nil) the caller's Claude model-provider
+	// source via PUT /api/me/providers/claude-source and returns the id the server now reports (nil
+	// once cleared). An unusable provider (retired, keyless, not allowlisted) is a 409 with reason
+	// provider_source_unusable, an unknown or foreign one a 404.
+	SetClaudeProviderSource(ctx context.Context, id *string) (*string, error)
+	// SetCodexProviderSource selects or clears only the caller's Codex provider source.
+	SetCodexProviderSource(ctx context.Context, id *string) (*string, error)
 	// SetTokenAutoEligible opts one of the caller's Anthropic tokens into or out of
 	// the auto-selection pool (PRD #111 M2, D2): PATCH
 	// /api/me/secrets/anthropic_token/{id}/auto-eligible {auto_eligible}.
@@ -142,11 +161,10 @@ type Client interface {
 	ResumePolicyHold(ctx context.Context, id, mode, episodeID, guidance string) (apitypes.RunDTO, bool, error)
 	// SetRunCredential is the `uzi run set-token` verb (PRD #1247 M4, D4/D12): POST
 	// /api/runs/{id}/credential {mode, secret_id?}, RequireUser so a uzc_ CLI Bearer reaches
-	// it. It re-points which Anthropic token a queued or parked run spends (promoting a
-	// parked run to queued at once) and returns the updated run plus an optional D6 warning
-	// string. A held/claimed/terminal run is 409 → ExitConflict (5); a foreign/unknown run
-	// or token is 404 → ExitNotFound (4); a codex-harness run is 422; a bad mode is 400 →
-	// ExitUsage (2) — all via the shared status→exit mapping.
+	// it. Claude supports eligible queued, parked and live token changes. Codex requires
+	// an explicit credential on a live worker-held run; claimed is 409, queued and every
+	// park are 422. It returns the updated run and an optional warning. Foreign/unknown
+	// runs or credentials are 404. Errors use the shared status-to-exit mapping.
 	SetRunCredential(ctx context.Context, id string, override SetRunCredentialOverride) (apitypes.RunDTO, string, error)
 	// SetRunMrRework sets the per-run MR review-rework override (PRD #841 M3): PUT
 	// /api/runs/{id}/mr-rework {enabled: bool|null}, RequireUser so a CLI `uzc_` token can
@@ -155,6 +173,11 @@ type Client interface {
 	// null`). No status guard: editable on a completed run for as long as its MR is open. A
 	// foreign/absent run is 404 → 4.
 	SetRunMrRework(ctx context.Context, id string, enabled *bool) (apitypes.RunDTO, error)
+	// SetRunCIAutofix sets the per-run CI-autofix override: PUT /api/runs/{id}/ci-autofix
+	// {enabled: bool|null}, RequireUser. Tri-state like SetRunMrRework (nil sends null =
+	// inherit). The reply also names the run that governs automatic CI fixes on the branch
+	// and the caller's in-flight ci_fix runs there. A foreign/unknown run is 404 → 4.
+	SetRunCIAutofix(ctx context.Context, id string, enabled *bool) (SetRunCIAutofixResult, error)
 	// RunRework starts ONE on-demand MR-rework cycle on a completed run whose MR is open,
 	// past the automatic cap (PRD #1202 M1): POST /api/runs/{id}/rework {guidance},
 	// RequireUser so a `uzc_` token reaches it. guidance is the optional operator note
@@ -216,6 +239,25 @@ type Client interface {
 	// caller (PRD #3254): GET /api/me/effective-settings. RequireUser, read-only, owner-scoped;
 	// no credential id, label or value is in the body. An older server answers 404.
 	GetEffectiveSettings(ctx context.Context) (apitypes.EffectiveSettingsDTO, error)
+	// PutModelSettings writes model and effort defaults (PRD #3264): PUT /api/me/model-settings
+	// with a patch object whose key is the API field and whose value is the string to set or nil
+	// to clear (JSON null). Absent keys are left alone. The result carries the decoded settings
+	// and the server's envelope bytes so --json can print them unchanged. A server without the
+	// route answers an error-less 404 or 405, mapped to an "upgrade the server" error.
+	PutModelSettings(ctx context.Context, patch map[string]*string) (ModelSettingsResult, error)
+	// PutCrossCheckPins writes checker pins through the same route (PRD #3264 M2): the body is
+	// {"cross_check_pins": cells}. A cell names its stage and harness and carries only the members
+	// being changed; a nil member value is JSON null (a clear). The reply and the older-server
+	// mapping are PutModelSettings'.
+	PutCrossCheckPins(ctx context.Context, cells []CrossCheckPinWire) (ModelSettingsResult, error)
+	// ListMyAgentTemplates lists the builtin, global and caller-owned agent templates in the
+	// restricted pin view (PRD #3264 M3): GET /api/me/agent-templates. The result carries the
+	// server envelope for --json. An error-less 404 or 405 is an older server.
+	ListMyAgentTemplates(ctx context.Context) (AgentTemplateListResult, error)
+	// PutAgentTemplateModelPins sets or clears (nil value, JSON null) the model and codex_model
+	// pins of one of the caller's own templates: PUT /api/me/agent-templates/{id}/model-pins.
+	// Absent keys are left alone. Builtin and global templates answer 403 template_not_editable.
+	PutAgentTemplateModelPins(ctx context.Context, id string, patch map[string]*string) (AgentTemplatePinsResult, error)
 	// PreviewScheduleSettings returns what firing a saved schedule now, and claiming the run,
 	// would use (PRD #3254): POST /api/me/effective-settings/schedule-preview with the schedule
 	// id. RequireUser, read-only, owner-scoped; the server loads the stored override, so a stored
@@ -228,6 +270,10 @@ type Client interface {
 	// subscription; pauseRunning also pauses running runs. Both are always sent (the
 	// server requires both). RequireUser, so a uzc_ token reaches it. Returns the updated user.
 	SetUsageReserve(ctx context.Context, thresholdPct *int, pauseRunning bool) (apitypes.UserDTO, error)
+	// SetWeeklyWarningMargin sets the caller's weekly-limit early-warning margin (PRD #4123):
+	// PUT /api/me/weekly-warning-margin {"margin_pts": 0..50}, 0 = off. RequireUser, so a
+	// uzc_ token reaches it. Returns the saved value.
+	SetWeeklyWarningMargin(ctx context.Context, marginPts int) (int, error)
 	ListRepos(ctx context.Context) ([]apitypes.RepoDTO, error)
 	// DeleteRepo removes a single repo: DELETE /api/repos/{id}, 204 on success
 	// (PRD #357 M3). The server only removes a DISABLED repo and refuses one that
@@ -256,6 +302,20 @@ type Client interface {
 	// AdminListRunSummaries is AdminListRuns' compact projection
 	// (GET /api/admin/runs?view=summary, issue #2661), polled by the admin TUI board.
 	AdminListRunSummaries(ctx context.Context) ([]apitypes.RunSummaryItemDTO, error)
+	// AdminListRunsDebug is the admin run debug listing (issue #4198): GET
+	// /api/admin/runs?state=all[&user=<uuid>][&since=<RFC3339>][&status=a,b], summary rows
+	// (of every status, or only the requested statuses), newest first, with Truncated set
+	// when the server's row cap cut the list. A server that ignored the status filter is
+	// refused (CheckAdminRunsDebugStatusFilter). The
+	// server needs UZI_ADMIN_RUN_DEBUG plus an admin_ro (uza_) token, else 403 -> ExitAuth.
+	// An older server ignores the query and answers with its active-runs listing, which
+	// is refused here with a clear error rather than shown as if it were everything.
+	AdminListRunsDebug(ctx context.Context, userID, since string, statuses []string) (apitypes.AdminRunsDebugDTO, error)
+	// AdminRunWriters is GET /api/admin/run-writers (issue #4618): active ci_fix / mr_rework
+	// writers for repoID and branch, plus mrIID's mr_rework writers when mrIID > 0. Needs the
+	// admin run debug prerequisites (403 -> ExitAuth, older server 404 -> ExitNotFound). The
+	// reply is decoded strictly; Complete=false means absence proves nothing.
+	AdminRunWriters(ctx context.Context, repoID, branch string, mrIID int64) (apitypes.RunWritersDTO, error)
 	AdminListWorkers(ctx context.Context) ([]apitypes.AdminWorkerDTO, error)
 	// AdminHealth reads the admin health document (PRD #1484 M3): GET
 	// /api/admin/health, in the admin READ group (RequireUser + RequireAdminRO), so a
@@ -325,6 +385,11 @@ type Client interface {
 	// unknown name is a 404 (exit 4).
 	AdminListEgressProfiles(ctx context.Context) ([]apitypes.EgressProfileDTO, error)
 	AdminGetEgressProfile(ctx context.Context, name string) (apitypes.EgressProfileDTO, error)
+	// AdminListSharedProviders / AdminGetSharedProvider read the admin-shared provider definitions
+	// (PRD #4324): GET /api/admin/providers[/{id}], in the admin READ group (a uza_ token reads
+	// them). READ-ONLY: admin writes are cookie-only. A personal provider id is a 404 (exit 4).
+	AdminListSharedProviders(ctx context.Context) ([]apitypes.AdminSharedProviderDTO, error)
+	AdminGetSharedProvider(ctx context.Context, id string) (apitypes.AdminSharedProviderDTO, error)
 	// AdminJudgeBacklog reads the admin "All users" aggregate backlog (PRD #1184 M5):
 	// GET /api/admin/judge/recommendations. Every user's recommendations deduped by
 	// (category, target), attribution hidden — the reply is an unenveloped
@@ -381,7 +446,12 @@ type Client interface {
 	// sends no meaningful selection (byte-identical to a pre-#1429 create; the server
 	// resolves the effective harness itself, D11), "claude"/"codex" (validated CLIENT-SIDE
 	// before this call) rides as an explicit pin.
-	CreateRun(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness string) (CreatedRunResult, error)
+	//
+	// model and effort are PRD #3250's create-time run choice (`--model`, `--effort`), each ""
+	// when its flag was omitted (the key is then not sent, byte-identical to before) and
+	// otherwise sent verbatim after the CLI's own usage checks. The server checks the model
+	// against the run's harness (422) and the shape of both (400).
+	CreateRun(ctx context.Context, repoID string, issueIID int64, waitOnLimit *bool, mrReworkEnabled *bool, force bool, seed *CreateRunSeed, agentSource string, credOverride *CreateRunCredentialOverride, harness, model, effort string) (CreatedRunResult, error)
 	// CreateTaskRun queues a handoff/task run on a repo (PRD #400 M3). A nil
 	// continuedIssueIID omits the optional existing-issue link:
 	// POST /api/repos/{id}/task-runs {context, base_branch?, open_mr}. The server
@@ -700,6 +770,16 @@ type Client interface {
 	// recommendation is a 409 (exit 5) — both come straight from statusError.
 	FileReviewIssue(ctx context.Context, runID, recID, repoID, title, description string) (ReviewIssueFileResult, error)
 
+	// ListRepoEnv reads a repo's run variables (PRD #4416): GET /api/repos/{id}/env.
+	// A secret's value is never in the response; a plain value is withheld while the
+	// vault is locked. Read-only: the CLI has no write twin.
+	ListRepoEnv(ctx context.Context, repoID string) (apitypes.RunEnvListDTO, error)
+
+	// ListMyEnv reads the caller's user-level run variables, which every repo of theirs
+	// inherits (PRD #4416 M4): GET /api/me/env. Same response and withholding as ListRepoEnv;
+	// read-only, the CLI has no write twin.
+	ListMyEnv(ctx context.Context) (apitypes.RunEnvListDTO, error)
+
 	// GetProjectSyncStatus reads a repo's GitHub Projects v2 sync health (PRD #576
 	// M7): GET /api/repos/{id}/github-project-sync. RequireUser since M7 moved the
 	// route out of the cookie-only group, so a uzc_ Bearer reaches it (issue #428
@@ -709,6 +789,14 @@ type Client interface {
 	// enabled"): both are the not-linked case for a read the CLI treats as normal
 	// output, never an error.
 	GetProjectSyncStatus(ctx context.Context, repoID string) (ProjectSyncStatus, error)
+	// ListIssueTrackerConnections lists the caller's issue tracker connections:
+	// GET /api/issue-trackers/connections (RequireUser, so a CLI bearer reaches it).
+	ListIssueTrackerConnections(ctx context.Context) ([]IssueTrackerConnection, error)
+	// GetIssueTrackerStates reads a linked repo's State mapping and its project's States:
+	// GET /api/repos/{id}/issue-tracker-link/states. A foreign repo is a 404 (exit 4), a repo
+	// that is not linked, or whose project's State field is run by a state machine or cannot be read as a
+	// plain State field, a 409 (exit 5).
+	GetIssueTrackerStates(ctx context.Context, repoID string) (IssueTrackerStates, error)
 	// ResyncProjectSync re-seeds an already-linked board, picking up newly-added
 	// Status options (PRD #576 M7): POST /api/repos/{id}/github-project-sync/resync.
 	// RequireUser (moved with the status read) so the CLI Bearer is accepted. A
@@ -748,8 +836,9 @@ type Client interface {
 	CreateCIFixRun(ctx context.Context, repoID, ref string) (CreatedRunResult, error)
 	// RecoveryArchives returns a run's owner-scoped durable-recovery summary — metadata
 	// ONLY, never raw bytes (PRD #1296 D6/D7): GET /api/runs/{id}/archives. RequireUser
-	// and strict owner-or-404 server-side (an admin viewing a foreign run is refused,
-	// mirroring ListRunInputs), so a uzc_/uza_ CLI token reaches its OWN runs and nobody
+	// and owner-or-404 server-side (an admin viewing a foreign run is refused, mirroring
+	// ListRunInputs, unless the admin run debug predicate holds: an admin_ro token with
+	// UZI_ADMIN_RUN_DEBUG on), so a uzc_ CLI token reaches its OWN runs and nobody
 	// else's. A run with no captures returns a zero-value summary (Supported=false,
 	// Archives=[]), which the run-detail summary renders as an honest "none/unsupported"
 	// rather than a false claim of an available archive.
@@ -778,6 +867,11 @@ type Client interface {
 	// token reaches its OWN holds and nobody else's. `uzi run recovery <run-id>` narrows the
 	// returned list to one run client-side. Holds is always a JSON array (never null).
 	RecoveryHolds(ctx context.Context) (apitypes.RecoveryCustodyHoldsDTO, error)
+	// RecoveryHoldsScoped reads another user's holds (?user=<uuid>) or the holds of one run
+	// (?run=<uuid>) under admin run debug (issue #4198); exactly one of userID and runID must
+	// be non-empty. The response's OwnerID names whose holds they are and is empty from a
+	// server that predates the feature (which ignores the query and answers owner-wide).
+	RecoveryHoldsScoped(ctx context.Context, userID, runID string) (apitypes.RecoveryCustodyHoldsDTO, error)
 	// DiscardRecoveryHold discards ONE exact owner-owned open custody hold (PRD #1349 M5,
 	// D7/D9): DELETE /api/runs/{runID}/recovery-holds/{holdID}?confirm=discard. The
 	// ?confirm=discard field is REQUIRED (the server's only mutating form) and this method
@@ -786,9 +880,15 @@ type Client interface {
 	// absent, or already-settled hold) maps to ExitNotFound; a 200 means the hold was
 	// discarded. Mounted under the same RequireUser /runs group as the archive DELETE.
 	DiscardRecoveryHold(ctx context.Context, runID, holdID string) error
+	// FreshResumePreview and StartFreshResume are the owner's fresh resume read and confirm
+	// (issue #4628). The start's request id is one per confirm action; see StartFreshResume.
+	FreshResumePreview(ctx context.Context, runID string) (apitypes.FreshResumePreviewDTO, error)
+	StartFreshResume(ctx context.Context, runID string, req apitypes.FreshResumeStartRequest) (apitypes.FreshResumeStartDTO, error)
 	// HeldPublications lists a run's held-work publications (issue #2545):
 	// GET /api/runs/{runID}/held-publications. RequireUser and owner-or-404, so a uzc_ CLI token
-	// reaches its OWN runs only. Publications is always a JSON array (never null).
+	// reaches its OWN runs only; an admin_ro (uza_) token may also read a foreign run's list when
+	// the server's admin run debug flag is on (the response is marked admin_debug_read).
+	// Publications is always a JSON array (never null).
 	HeldPublications(ctx context.Context, runID string) (apitypes.HeldPublicationsDTO, error)
 	// ExpireHeldPublications makes every ACKNOWLEDGED held publication of the run due now
 	// (issue #2545): POST /api/runs/{runID}/held-publications/expire. It deletes nothing itself
@@ -876,6 +976,9 @@ type HTTPClient struct {
 	streamReconcile   time.Duration
 	streamBackoffBase time.Duration
 	streamBackoffMax  time.Duration
+	// streamAfter, when set, replaces time.After for the reconnect backoff wait so
+	// a test can observe how often the redial deadline is armed and fire it on cue.
+	streamAfter func(time.Duration) <-chan time.Time
 }
 
 // NewHTTPClient builds the live client from resolved settings.
@@ -1157,6 +1260,21 @@ const ReasonGateRevisionMismatch = "gate_revision_mismatch"
 // message so the cause is visible without --json.
 const ReasonCodexPoolUnavailable = "codex_pool_unavailable"
 
+// Reasons of the two 500s PUT /api/me/model-settings answers beyond a plain internal error
+// (PRD #3264): the write's outcome is unknown, or it is durable but could not be read back.
+const (
+	ReasonSettingsCommitUnknown       = "settings_commit_unknown"
+	ReasonSettingsSavedReadbackFailed = "settings_saved_readback_failed"
+)
+
+// Reasons of PUT /api/me/agent-templates/{id}/model-pins beyond a plain error (PRD #3264 M3): a
+// builtin or global template, and the same two post-write 500s as the model-settings write.
+const (
+	ReasonTemplateNotEditable         = "template_not_editable"
+	ReasonTemplateCommitUnknown       = "template_commit_unknown"
+	ReasonTemplateSavedReadbackFailed = "template_saved_readback_failed"
+)
+
 // Typed owner-reset refusals never authorize rebinding or retrying consent.
 const (
 	ReasonMilestoneReconciliationRequired = "milestone_reconciliation_required"
@@ -1181,6 +1299,23 @@ func statusError(status int, body []byte, retryAfter string) *ExitError {
 		e = Exitf(ExitConflict, "reset consent is stale or conflicts with the current gate; review uzi run get again and make a new explicit decision with its bindings; consent was not retried")
 	case ReasonMilestoneReconciliationNotReady:
 		e = Exitf(ExitConflict, "milestone reset is not ready; request a plan revision to attempt a fresh published checkpoint; if revisions are exhausted, cancel and start a new run")
+	}
+	// The model-settings write's two 500s are worded here, not from the server text, so the
+	// message never implies a rollback the client cannot prove.
+	switch reason {
+	case ReasonSettingsCommitUnknown:
+		e = Exitf(ExitUnreachable, "the save may or may not have been applied; check with `uzi settings get`")
+	case ReasonSettingsSavedReadbackFailed:
+		e = Exitf(ExitUnreachable, "settings saved; reading them back failed")
+	case ReasonTemplateCommitUnknown:
+		e = Exitf(ExitUnreachable, "the save may or may not have been applied; check with `uzi agent-template show`")
+	case ReasonTemplateSavedReadbackFailed:
+		e = Exitf(ExitUnreachable, "template pins saved; reading them back failed")
+	}
+	// A builtin or global template is not an auth-scope problem, so the generic admin-scope hint
+	// of a 403 is replaced by the web-UI pointer.
+	if status == http.StatusForbidden && reason == ReasonTemplateNotEditable {
+		e = Exitf(ExitAuth, "builtin and global templates are edited in the web UI by an admin")
 	}
 	e.Reason = reason
 	if reason == ReasonGateRevisionMismatch {

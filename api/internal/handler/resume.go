@@ -23,6 +23,14 @@ import (
 // (PRD #3989 M3). Only the credential promoter releases that hold.
 var credentialsResetResumeRefusal = workersvc.ErrCredentialsResetHeld.Error()
 
+// The 409 bodies of an owner Resume on a provider hold (PRD #4320 module 5). Neither hold is
+// resumable: provider_destination_not_allowed is re-queued by the promoter once the operator allows
+// the provider's URL again, and provider_binding_stale is final for the run.
+const (
+	providerBindingStaleResumeRefusal = "provider_binding_stale: this run's provider key or provider changed after it was created, so it cannot continue; start a new run, which picks up the current key"
+	providerDestinationResumeRefusal  = "provider_destination_not_allowed: this run's provider URL is no longer allowed by the operator; the run resumes automatically once it is allowed again, or cancel it"
+)
+
 // ResumeRunNow resumes an owner-held pool_wait or paused run, or starts a new
 // worker-recovery episode for recovery_wait/worker_requeue_exhausted. The owner-scoped
 // read returns 404 for foreign/absent runs. Each status-scoped write refuses races
@@ -130,17 +138,41 @@ func (h *Handler) ResumeRunNow(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		default:
-			_, resumeErr = h.q.ResumeWorkerRecoveryEpisode(r.Context(), store.ResumeWorkerRecoveryEpisodeParams{
-				ID: runID, UserID: user.ID, GlobalTimeoutSeconds: int32(h.cfg.RunTimeout.Seconds()),
-			})
+			if sourceEndDeclined(run) {
+				if h.wsvc == nil {
+					resumeErr = pgx.ErrNoRows
+					break
+				}
+				resumeErr = h.wsvc.ResumeSourceEndHold(r.Context(), user.ID, run, int32(h.cfg.RunTimeout.Seconds()))
+				break
+			}
+			// Issue #4628: with fresh resume on, or an outstanding transfer for the owner, the Resume takes the
+			// owner lock first and refuses a pending transfer before it writes the run. Otherwise
+			// (handled=false) the autocommit write below is unchanged.
+			handled := false
+			if h.wsvc != nil {
+				handled, resumeErr = h.wsvc.ResumeWorkerRecoveryFresh(r.Context(), user.ID, run, int32(h.cfg.RunTimeout.Seconds()))
+			}
+			if !handled {
+				_, resumeErr = h.q.ResumeWorkerRecoveryEpisode(r.Context(), store.ResumeWorkerRecoveryEpisodeParams{
+					ID: runID, UserID: user.ID, GlobalTimeoutSeconds: int32(h.cfg.RunTimeout.Seconds()),
+				})
+			}
 		}
 		if resumeErr != nil {
+			if writeFreshResumeInProgress(w, resumeErr) {
+				return
+			}
 			if errors.Is(resumeErr, pgx.ErrNoRows) {
 				// The write is fenced on the same predicate; a park that classified itself active
 				// between the read and the write is the refusal, not a generic changed hold.
 				if run.RecoveryWaitCause.String == "retained_recovery_adoption_failed" {
 					if cur, err := h.q.GetRunByIDForUser(r.Context(), store.GetRunByIDForUserParams{ID: runID, UserID: user.ID}); err == nil && secretRemediationActive(cur) {
 						httpx.Error(w, http.StatusConflict, secretRemediationResumeRefusal(runID))
+						return
+					}
+					if cur, err := h.q.GetRunByIDForUser(r.Context(), store.GetRunByIDForUserParams{ID: runID, UserID: user.ID}); err == nil && sourceEndDeclined(cur) {
+						httpx.Error(w, http.StatusConflict, sourceEndResumeRefusal)
 						return
 					}
 				}
@@ -156,6 +188,9 @@ func (h *Handler) ResumeRunNow(w http.ResponseWriter, r *http.Request) {
 		// run out of pool_wait between the read and this write yields 0 rows → 409 below.
 		rows, err := h.q.PromotePoolWaitRun(r.Context(), store.PromotePoolWaitRunParams{ID: runID, UserID: user.ID})
 		if err != nil {
+			if writeFreshResumeInProgress(w, err) {
+				return
+			}
 			slog.Error("resume run now (pool_wait)", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
 			return
@@ -263,15 +298,50 @@ func (h *Handler) ResumeRunNow(w http.ResponseWriter, r *http.Request) {
 					httpx.Error(w, http.StatusConflict, credentialsResetResumeRefusal)
 					return
 				}
+				// PRD #4320 module 5 (D9): ResumePausedRun refuses both provider holds. A resume would only
+				// be refused again at the next claim, so name the reason and the way out instead.
+				if run.HoldReason.Valid && run.HoldReason.String == "provider_binding_stale" {
+					httpx.Error(w, http.StatusConflict, providerBindingStaleResumeRefusal)
+					return
+				}
+				if run.HoldReason.Valid && run.HoldReason.String == "provider_destination_not_allowed" {
+					httpx.Error(w, http.StatusConflict, providerDestinationResumeRefusal)
+					return
+				}
 				httpx.Error(w, http.StatusConflict, "run is no longer paused")
+				return
+			}
+			if writeFreshResumeInProgress(w, err) {
 				return
 			}
 			slog.Error("resume run now (paused)", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+	case "limit_wait":
+		// PRD #4320 module 5: ONLY a provider gateway-limit park is owner-resumable. It re-queues the
+		// run, resets its gateway streak and clears retry_not_before, so the next gateway park starts
+		// the 1/5/15 minute schedule over. A vendor limit_wait waits for its usage window and
+		// auto-resumes (the sweeper), so it keeps the refusal below.
+		if !run.ModelProviderKeyMode.Valid || !run.RateLimitType.Valid || run.RateLimitType.String != workersvc.RateLimitTypeProviderGatewayLimit {
+			httpx.Error(w, http.StatusConflict, fmt.Sprintf("run is %s", run.Status))
+			return
+		}
+		rows, err := h.q.ResumeProviderGatewayLimitWait(r.Context(), store.ResumeProviderGatewayLimitWaitParams{ID: runID, UserID: user.ID})
+		if err != nil {
+			if writeFreshResumeInProgress(w, err) {
+				return
+			}
+			slog.Error("resume run now (provider gateway limit_wait)", "error", err)
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if rows == 0 {
+			httpx.Error(w, http.StatusConflict, "run is no longer waiting on the provider gateway limit")
+			return
+		}
 	default:
-		// Every other status is either terminal or a park with its own resume (a limit_wait
+		// Every other status is either terminal or a park with its own resume (a vendor limit_wait
 		// auto-resumes; the gates resume on their own input), so there is nothing to resume here.
 		httpx.Error(w, http.StatusConflict, fmt.Sprintf("run is %s", run.Status))
 		return
@@ -311,7 +381,7 @@ func (h *Handler) writeResumedRun(w http.ResponseWriter, r *http.Request, userID
 		httpx.Error(w, http.StatusNotFound, "run not found")
 		return
 	}
-	out := map[string]any{"run": runToDTO(run, h.runPriorityClass(r.Context(), run), h.cfg.RunTimeout, h.runExtensionCapSeconds(r.Context()), h.cfg.RunForgeUnreachableMaxParks, h.clock(), h.cfg.RunMaxRequeues)}
+	out := map[string]any{"run": h.runDTO(r.Context(), run)}
 	if replay {
 		// A repeated identical policy resume (lost response): nothing changed, say so.
 		out["replay"] = true
@@ -333,6 +403,9 @@ type policyResumeBody struct {
 // resumePolicyHold resolves one exact applied policy episode. Every refusal is zero-mutation: the
 // service transaction repeats owner, status, hold reason, episode id and lane predicates.
 func (h *Handler) resumePolicyHold(w http.ResponseWriter, r *http.Request, userID, runID uuid.UUID, raw []byte) {
+	if h.refuseIfFreshResumeActive(w, r, userID, runID) {
+		return
+	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	var body policyResumeBody
 	if err := httpx.DecodeJSONStrictBounded(r, &body, policyResumeBodyLimit); err != nil {
@@ -356,8 +429,14 @@ func (h *Handler) resumePolicyHold(w http.ResponseWriter, r *http.Request, userI
 		httpx.Error(w, http.StatusConflict, "already resumed with different guidance; the new guidance was not recorded")
 	case errors.Is(err, workersvc.ErrPolicyResumeConflict):
 		httpx.Error(w, http.StatusConflict, "policy hold changed or does not match this mode; refresh the run and choose again")
+	case errors.Is(err, workersvc.ErrFollowUpFinalizing):
+		// Issue #4479: the run's worker is finalizing it (its followup_finalize admission is live), so
+		// the guidance follow-up is refused and the whole resume rolled back. Resume without guidance.
+		httpx.ErrorReason(w, http.StatusConflict, "run is finishing; your guidance was not delivered", "follow_up_finalizing")
 	case errors.Is(err, workersvc.ErrRunNotFound):
 		httpx.Error(w, http.StatusNotFound, "run not found")
+	case writeFreshResumeInProgress(w, err):
+		// Issue #4628: a fresh resume transfer owns the run's status; the guard refused the resume write.
 	default:
 		slog.Error("resume policy hold", "run", runID, "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
@@ -376,3 +455,10 @@ func secretRemediationActive(run store.Run) bool {
 func secretRemediationResumeRefusal(runID uuid.UUID) string {
 	return fmt.Sprintf("The retained source is held under an active secret-scan remediation; Resume cannot succeed unchanged. An available recovery archive (uzi run export %s) may omit later work kept on the worker; an operator can recover the retained work from worker storage. Cancel ends the run.", runID)
 }
+
+func sourceEndDeclined(run store.Run) bool {
+	return run.Status == "recovery_wait" && run.RecoveryWaitCause.String == "retained_recovery_adoption_failed" &&
+		run.RecoveryWaitDetail.String == workersvc.RecoveryDetailSourceEndDeclined
+}
+
+const sourceEndResumeRefusal = "The retained source could not end safely. Resume requires the owning worker to register again; a stale heartbeat alone does not release this hold. Ask an operator to recover retained work from worker storage before restarting the worker. Re-registration permits only a new recovery attempt: every retained source still needs its own verified recovery proof. An available recovery archive may omit later retained work. Cancel ends the run."

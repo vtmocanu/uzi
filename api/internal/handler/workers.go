@@ -19,6 +19,7 @@ import (
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/termsafe"
+	"github.com/vtmocanu/uzi/api/internal/workersize"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 	"github.com/vtmocanu/uzi/api/internal/workertmpl"
 )
@@ -105,34 +106,44 @@ func workerDTOFromWorker(w store.Worker, activeRuns int, busy bool, secretLabel,
 		CPVersion:           cpVersion,
 		PinnedWorkerVersion: pinnedWorkerVersion,
 		Signal:              nil,
+		Hibernation:         w.HibernationState,
 		Now:                 now,
 		APIStartedAt:        apiStartedAt,
 	}, workersvc.UpgradeParams{})
 	bindingID, bindingLabel := bindingForMode(w.AnthropicBindMode, w.AnthropicSecretID, secretLabel)
 	return apitypes.WorkerDTO{
-		ManualCordonedAt:      timePtr(w.ManualCordonedAt.Valid, w.ManualCordonedAt.Time),
-		ManualCordonedBy:      uuidPtrValue(w.ManualCordonedBy),
-		ManualCordonedByLabel: textPtrValue(w.ManualCordonedByLabel.Valid, w.ManualCordonedByLabel.String),
-		ManualCordonReason:    textPtrValue(w.ManualCordonReason.Valid, w.ManualCordonReason.String),
-		EffectiveCordoned:     !store.WorkerAcceptsNewIntake(store.Worker{ManualCordonedAt: w.ManualCordonedAt, DrainingSince: w.DrainingSince, MaintenanceFenced: w.MaintenanceFenced, MaintenancePhase: w.MaintenancePhase}),
-		UpgradeStatus:         upgradeStatus,
-		UpgradeDetail:         textPtrValue(upgradeDetail != "", upgradeDetail),
-		UpgradeTarget:         upgradeTarget,
-		AnthropicSecretID:     bindingID,
-		AnthropicSecretLabel:  bindingLabel,
-		AnthropicBindMode:     effectiveBindMode(w.AnthropicBindMode, w.AnthropicSecretID),
-		ID:                    w.ID.String(),
-		Name:                  w.Name,
-		Status:                w.Status,
-		Kind:                  w.Kind,
-		HostedSize:            textPtrValue(w.HostedSize.Valid, w.HostedSize.String),
-		Docker:                boolPtrValue(w.DockerEnabled),
-		Ephemeral:             w.Ephemeral,
-		Capabilities:          w.Capabilities,
-		Busy:                  busy,
-		ActiveRuns:            activeRuns,
-		MaxConcurrentRuns:     intPtrValue(w.MaxConcurrentRuns),
-		MaxCrossCheckSlots:    intPtrValue(w.MaxCrossCheckSlots),
+		ManualCordonedAt:         timePtr(w.ManualCordonedAt.Valid, w.ManualCordonedAt.Time),
+		ManualCordonedBy:         uuidPtrValue(w.ManualCordonedBy),
+		ManualCordonedByLabel:    textPtrValue(w.ManualCordonedByLabel.Valid, w.ManualCordonedByLabel.String),
+		ManualCordonReason:       textPtrValue(w.ManualCordonReason.Valid, w.ManualCordonReason.String),
+		EffectiveCordoned:        !store.WorkerAcceptsNewIntake(store.Worker{ManualCordonedAt: w.ManualCordonedAt, DrainingSince: w.DrainingSince, MaintenanceFenced: w.MaintenanceFenced, MaintenancePhase: w.MaintenancePhase, HibernationState: w.HibernationState}),
+		HibernationState:         hibernationStateWire(w.HibernationState),
+		HibernationReason:        textPtrValue(w.HibernationReason.Valid, w.HibernationReason.String),
+		HibernationBlockedReason: hibernationBlockedReasonDTO(w.HibernationBlockedReason),
+		HibernationBlockedSince:  timePtr(w.HibernationBlockedSince.Valid, w.HibernationBlockedSince.Time),
+		HibernationBlockedAt:     timePtr(w.HibernationBlockedAt.Valid, w.HibernationBlockedAt.Time),
+		HibernationCleanup:       hibernationCleanupDTO(w.CleanupPhase, w.HibernationCleanup, w.HibernationCleanupReason),
+		HibernatedAt:             timePtr(w.HibernatedAt.Valid, w.HibernatedAt.Time),
+		WakeRequestedAt:          timePtr(w.WakeRequestedAt.Valid, w.WakeRequestedAt.Time),
+		WakeError:                textPtrValue(w.WakeError.Valid, w.WakeError.String),
+		UpgradeStatus:            upgradeStatus,
+		UpgradeDetail:            textPtrValue(upgradeDetail != "", upgradeDetail),
+		UpgradeTarget:            upgradeTarget,
+		AnthropicSecretID:        bindingID,
+		AnthropicSecretLabel:     bindingLabel,
+		AnthropicBindMode:        effectiveBindMode(w.AnthropicBindMode, w.AnthropicSecretID),
+		ID:                       w.ID.String(),
+		Name:                     w.Name,
+		Status:                   w.Status,
+		Kind:                     w.Kind,
+		HostedSize:               textPtrValue(w.HostedSize.Valid, w.HostedSize.String),
+		Docker:                   boolPtrValue(w.DockerEnabled),
+		Ephemeral:                w.Ephemeral,
+		Capabilities:             w.Capabilities,
+		Busy:                     busy,
+		ActiveRuns:               activeRuns,
+		MaxConcurrentRuns:        intPtrValue(w.MaxConcurrentRuns),
+		MaxCrossCheckSlots:       intPtrValue(w.MaxCrossCheckSlots),
 		// Seed reported_runs to a non-nil [] (PRD #1390 M2c): the DB overlay only runs on the
 		// list/patch surfaces, so this keeps every OTHER WorkerDTO producer (register, heartbeat,
 		// create, hosted-provision) marshaling an array rather than null.
@@ -166,6 +177,51 @@ func workerDTOFromWorker(w store.Worker, activeRuns int, busy bool, secretLabel,
 	}
 }
 
+// hibernationCleanupDTO projects the cleanup columns; nil when no attempt was made and no
+// outcome is recorded. requested and started both read as "cleaning".
+func hibernationCleanupDTO(phase string, outcome, reason pgtype.Text) *apitypes.HibernationCleanupDTO {
+	if (phase == "" || phase == workersvc.CleanupPhaseNone) && !outcome.Valid {
+		return nil
+	}
+	state := phase
+	switch phase {
+	case workersvc.CleanupPhaseRequested, workersvc.CleanupPhaseStarted:
+		state = "cleaning"
+	case "":
+		state = workersvc.CleanupPhaseNone
+	}
+	return &apitypes.HibernationCleanupDTO{
+		State:         state,
+		Outcome:       textPtrValue(outcome.Valid, outcome.String),
+		CleanupReason: textPtrValue(reason.Valid, reason.String),
+	}
+}
+
+// workerBlockedReasonBytes bounds hibernation_blocked_reason on the wire.
+const workerBlockedReasonBytes = 64
+
+// hibernationBlockedReasonDTO projects the automatic pass's recorded blocker code: the closed
+// workersvc.Blocked* set passes through unchanged, and anything else (a newer api's code) is
+// sanitized, folded to one line and cut to workerBlockedReasonBytes. Null when unset or empty.
+func hibernationBlockedReasonDTO(t pgtype.Text) *string {
+	if !t.Valid {
+		return nil
+	}
+	s := capUTF8(termsafe.CellText(termsafe.SanitizeBounded(t.String, workerBlockedReasonBytes)), workerBlockedReasonBytes)
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// hibernationStateWire maps the column to the wire enum; an empty value reads as "none".
+func hibernationStateWire(state string) string {
+	if state == "" {
+		return "none"
+	}
+	return state
+}
+
 func workerDTOFromRow(w store.ListWorkersByUserRow, cpVersion, pinnedWorkerVersion string, now, apiStartedAt time.Time) apitypes.WorkerDTO {
 	sig := rollSignalFromRow(w)
 	upgradeStatus, upgradeDetail, upgradeTarget := workersvc.ClassifyUpgradeWithTarget(workersvc.UpgradeInput{
@@ -175,21 +231,32 @@ func workerDTOFromRow(w store.ListWorkersByUserRow, cpVersion, pinnedWorkerVersi
 		CPVersion:           cpVersion,
 		PinnedWorkerVersion: pinnedWorkerVersion,
 		Signal:              sig,
+		Hibernation:         w.HibernationState,
 		Now:                 now,
 		APIStartedAt:        apiStartedAt,
 	}, workersvc.UpgradeParams{})
 	rowBindingID, rowBindingLabel := bindingForMode(
 		w.AnthropicBindMode, w.AnthropicSecretID, w.AnthropicSecretLabel.String)
 	return apitypes.WorkerDTO{
-		ManualCordonedAt:      timePtr(w.ManualCordonedAt.Valid, w.ManualCordonedAt.Time),
-		ManualCordonedBy:      uuidPtrValue(w.ManualCordonedBy),
-		ManualCordonedByLabel: textPtrValue(w.ManualCordonedByLabel.Valid, w.ManualCordonedByLabel.String),
-		ManualCordonReason:    textPtrValue(w.ManualCordonReason.Valid, w.ManualCordonReason.String),
-		EffectiveCordoned:     !store.WorkerAcceptsNewIntake(store.Worker{ManualCordonedAt: w.ManualCordonedAt, DrainingSince: w.DrainingSince, MaintenanceFenced: w.MaintenanceFenced, MaintenancePhase: w.MaintenancePhase}),
-		RollPacing:            freshPacingJSON(w.RollPacing, w.RollPacingObservedAt, now),
-		UpgradeStatus:         upgradeStatus,
-		UpgradeDetail:         textPtrValue(upgradeDetail != "", upgradeDetail),
-		UpgradeTarget:         upgradeTarget,
+		ManualCordonedAt:         timePtr(w.ManualCordonedAt.Valid, w.ManualCordonedAt.Time),
+		ManualCordonedBy:         uuidPtrValue(w.ManualCordonedBy),
+		ManualCordonedByLabel:    textPtrValue(w.ManualCordonedByLabel.Valid, w.ManualCordonedByLabel.String),
+		ManualCordonReason:       textPtrValue(w.ManualCordonReason.Valid, w.ManualCordonReason.String),
+		EffectiveCordoned:        !store.WorkerAcceptsNewIntake(store.Worker{ManualCordonedAt: w.ManualCordonedAt, DrainingSince: w.DrainingSince, MaintenanceFenced: w.MaintenanceFenced, MaintenancePhase: w.MaintenancePhase, HibernationState: w.HibernationState}),
+		HibernationState:         hibernationStateWire(w.HibernationState),
+		HibernationReason:        textPtrValue(w.HibernationReason.Valid, w.HibernationReason.String),
+		HibernationBlockedReason: hibernationBlockedReasonDTO(w.HibernationBlockedReason),
+		HibernationBlockedSince:  timePtr(w.HibernationBlockedSince.Valid, w.HibernationBlockedSince.Time),
+		HibernationBlockedAt:     timePtr(w.HibernationBlockedAt.Valid, w.HibernationBlockedAt.Time),
+		HibernationCleanup:       hibernationCleanupDTO(w.CleanupPhase, w.HibernationCleanup, w.HibernationCleanupReason),
+		HibernatedAt:             timePtr(w.HibernatedAt.Valid, w.HibernatedAt.Time),
+		WakeRequestedAt:          timePtr(w.WakeRequestedAt.Valid, w.WakeRequestedAt.Time),
+		WakeError:                textPtrValue(w.WakeError.Valid, w.WakeError.String),
+		RollPacing:               freshPacingJSON(w.RollPacing, w.RollPacingObservedAt, now),
+		RollMarker:               rollMarkerDTO(w.Kind, w.RollMarker, w.RollMarkerObservedAt, now),
+		UpgradeStatus:            upgradeStatus,
+		UpgradeDetail:            textPtrValue(upgradeDetail != "", upgradeDetail),
+		UpgradeTarget:            upgradeTarget,
 		// Blocking diagnostics are meaningful for failed statuses; this list path has the join that
 		// carries them at all.
 		UpgradeBlockingKind:      textPtrValue(upgradeStatus == workersvc.UpgradeStatusCapacityBlocked, workersvc.EffectiveBlockingKind(sig)),
@@ -257,11 +324,27 @@ func ephemeralLeaseExpiry(leaseSince, drainingSince pgtype.Timestamptz, lease ti
 	return &exp
 }
 
+// currentEphemeralLease is the ephemeral_lease admin setting in force now (PRD #4212), never a
+// boot snapshot. A request handler reads it once (a list handler once per request, not per row)
+// and passes it to overlayEphemeralLease. It is display-only, so a nil settings cache or a failed
+// read is logged and answers zero: no expiry is shown rather than the request failing.
+func (h *Handler) currentEphemeralLease(ctx context.Context) time.Duration {
+	if h.settings == nil {
+		return 0
+	}
+	lease, err := h.settings.EphemeralLease(ctx)
+	if err != nil {
+		slog.Error("read ephemeral lease for worker response; showing no lease expiry", "error", err)
+		return 0
+	}
+	return lease
+}
+
 // overlayEphemeralLease sets the DTO's ephemeral_lease_expires_at from the worker's lease
-// columns and the configured lease. A post-step rather than a builder parameter because
-// the lease duration lives on the handler config, not on the row.
-func (h *Handler) overlayEphemeralLease(dto *apitypes.WorkerDTO, leaseSince, drainingSince pgtype.Timestamptz) {
-	dto.EphemeralLeaseExpiresAt = ephemeralLeaseExpiry(leaseSince, drainingSince, h.cfg.EphemeralLease, h.clock())
+// columns and the lease the caller read (currentEphemeralLease). A post-step rather than a
+// builder parameter because the lease duration lives in settings, not on the row.
+func (h *Handler) overlayEphemeralLease(dto *apitypes.WorkerDTO, leaseSince, drainingSince pgtype.Timestamptz, lease time.Duration) {
+	dto.EphemeralLeaseExpiresAt = ephemeralLeaseExpiry(leaseSince, drainingSince, lease, h.clock())
 }
 
 // rollSignalFromRow lifts the LEFT-JOINed roll-health columns into the classifier's
@@ -302,7 +385,10 @@ func rollSignalFromRow(w store.ListWorkersByUserRow) *workersvc.RollSignal {
 		t := w.RollUpgradingSince.Time
 		sig.UpgradingSince = &t
 	}
-	sig.BlockingKind = workersvc.EffectiveBlockingKind(sig)
+	// Stored, not effective: a size_refused / pvc_rejected kind must reach the classifier (it is
+	// what lets a pod-less worker surface its refusal); readers needing capacity still call
+	// EffectiveBlockingKind, which yields only scheduler_capacity.
+	sig.BlockingKind = workersvc.StoredBlockingKind(sig)
 	return sig
 }
 
@@ -341,7 +427,7 @@ func rollSignalFromAdminRow(w store.ListAllWorkersRow) *workersvc.RollSignal {
 		t := w.RollUpgradingSince.Time
 		sig.UpgradingSince = &t
 	}
-	sig.BlockingKind = workersvc.EffectiveBlockingKind(sig)
+	sig.BlockingKind = workersvc.StoredBlockingKind(sig) // see rollSignalFromRow
 	return sig
 }
 
@@ -362,6 +448,7 @@ func rollSignalFromAdminRow(w store.ListAllWorkersRow) *workersvc.RollSignal {
 func workerDTOFromAdminRow(row store.ListAllWorkersRow, cpVersion, pinnedWorkerVersion string, now, apiStartedAt time.Time) apitypes.WorkerDTO {
 	dto := workerDTOFromWorker(row.Worker, int(row.ActiveRuns), row.Busy, "", cpVersion, pinnedWorkerVersion, now, apiStartedAt)
 	dto.RollPacing = freshPacingJSON(row.RollPacing, row.RollPacingObservedAt, now)
+	dto.RollMarker = rollMarkerDTO(row.Worker.Kind, row.RollMarker, row.RollMarkerObservedAt, now)
 	dto.ActiveCrossChecks = int(row.ActiveCrossChecks)
 	sig := rollSignalFromAdminRow(row)
 	if sig == nil {
@@ -374,6 +461,7 @@ func workerDTOFromAdminRow(row store.ListAllWorkersRow, cpVersion, pinnedWorkerV
 		CPVersion:           cpVersion,
 		PinnedWorkerVersion: pinnedWorkerVersion,
 		Signal:              sig,
+		Hibernation:         row.Worker.HibernationState,
 		Now:                 now,
 		APIStartedAt:        apiStartedAt,
 	}, workersvc.UpgradeParams{})
@@ -690,8 +778,9 @@ func (h *Handler) workerDTOWithOverlays(ctx context.Context, row store.ListWorke
 	if count, ok := h.custodyDecisionsByWorker(ctx, ids)[row.ID]; ok {
 		dto.CustodyDecisionsNeeded = &count
 	}
-	h.overlayEphemeralLease(&dto, row.LeaseSince, row.DrainingSince)
+	h.overlayEphemeralLease(&dto, row.LeaseSince, row.DrainingSince, h.currentEphemeralLease(ctx))
 	h.overlayWorkerReports(&dto, row.ID)
+	h.overlayHostedSizeSpec(ctx, &dto)
 	h.overlayReportedRuns(&dto, h.reportedRunsByWorker(ctx, ids), row.ID)
 	overlayRunDisk(&dto, h.runDiskByWorker(ctx, ids), row.ID)
 	return dto
@@ -726,6 +815,8 @@ func (h *Handler) ListWorkers(w http.ResponseWriter, r *http.Request) {
 	reported := h.reportedRunsByWorker(r.Context(), ids)
 	cooldowns := h.workerForgeOriginCooldowns(r.Context(), ids)
 	runDisk := h.runDiskByWorker(r.Context(), ids)
+	lease := h.currentEphemeralLease(r.Context())
+	sizeSpecs := h.hostedSizeSpecs(r.Context())
 	for _, row := range rows {
 		dto := workerDTOFromRow(row, h.version, h.cfg.HostedWorkerVersion, h.clock(), h.startedAt)
 		dto.ForgeOriginCooldowns = cooldowns[row.ID]
@@ -733,8 +824,9 @@ func (h *Handler) ListWorkers(w http.ResponseWriter, r *http.Request) {
 		if count, ok := decisions[row.ID]; ok {
 			dto.CustodyDecisionsNeeded = &count
 		}
-		h.overlayEphemeralLease(&dto, row.LeaseSince, row.DrainingSince)
+		h.overlayEphemeralLease(&dto, row.LeaseSince, row.DrainingSince, lease)
 		h.overlayWorkerReports(&dto, row.ID)
+		overlayHostedSizeSpec(&dto, sizeSpecs)
 		h.overlayReportedRuns(&dto, reported, row.ID)
 		overlayRunDisk(&dto, runDisk, row.ID)
 		out = append(out, dto)
@@ -766,14 +858,17 @@ func (h *Handler) AdminListWorkers(w http.ResponseWriter, r *http.Request) {
 	decisions := h.custodyDecisionsByWorker(r.Context(), ids)
 	reported := h.reportedRunsByWorker(r.Context(), ids)
 	runDisk := h.runDiskByWorker(r.Context(), ids)
+	lease := h.currentEphemeralLease(r.Context())
+	sizeSpecs := h.hostedSizeSpecs(r.Context())
 	for _, row := range rows {
 		dto := adminWorkerDTOFromRow(row, h.version, h.cfg.HostedWorkerVersion, h.clock(), h.startedAt, h.cfg.WorkerHeartbeatStale)
 		appendUpgradeBlockers(&dto.WorkerDTO, blockers, row.Worker.ID)
 		if count, ok := decisions[row.Worker.ID]; ok {
 			dto.CustodyDecisionsNeeded = &count
 		}
-		h.overlayEphemeralLease(&dto.WorkerDTO, row.Worker.LeaseSince, row.Worker.DrainingSince)
+		h.overlayEphemeralLease(&dto.WorkerDTO, row.Worker.LeaseSince, row.Worker.DrainingSince, lease)
 		h.overlayWorkerReports(&dto.WorkerDTO, row.Worker.ID)
+		overlayHostedSizeSpec(&dto.WorkerDTO, sizeSpecs)
 		h.overlayReportedRuns(&dto.WorkerDTO, reported, row.Worker.ID)
 		overlayRunDisk(&dto.WorkerDTO, runDisk, row.Worker.ID)
 		out = append(out, dto)
@@ -854,6 +949,14 @@ func (h *Handler) DeleteWorker(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, workersvc.ErrWorkerNotFound):
 			httpx.Error(w, http.StatusNotFound, "worker not found")
+		case errors.Is(err, workersvc.ErrWorkerHibernationCleanupUnsettled):
+			// PRD #4206: the hibernation cache prune keeps the worker's claim fence until its
+			// settlement is confirmed; deleting the row would drop that fence.
+			httpx.Error(w, http.StatusConflict, "this worker is still reclaiming its Docker cache for hibernation; wait for the cleanup to settle before removing it")
+		case errors.Is(err, workersvc.ErrWorkerDeleteRaced):
+			// #4389: both guarded attempts lost a cache prune start/settle race while the worker
+			// stayed present and settled; nothing was deleted and a retry can succeed.
+			httpx.Error(w, http.StatusConflict, "this worker's hibernation cache cleanup changed state while it was being removed; retry the delete")
 		case errors.As(err, &custody):
 			// PRD #1296 M4 (D3): a worker still holding an OPEN custody hold is refused
 			// with a DISTINCT 409 from the active-runs case above — deleting it cascades
@@ -1037,8 +1140,9 @@ func (h *Handler) PatchWorker(w http.ResponseWriter, r *http.Request) {
 	// register/heartbeat/list surfaces: this worker may be active with a live backlog,
 	// and without the overlay its outbox_* fields would read null on this response.
 	dto := workerDTOFromWorker(wkr, 0, false, token.label, h.version, h.cfg.HostedWorkerVersion, h.clock(), h.startedAt)
-	h.overlayEphemeralLease(&dto, wkr.LeaseSince, wkr.DrainingSince)
+	h.overlayEphemeralLease(&dto, wkr.LeaseSince, wkr.DrainingSince, h.currentEphemeralLease(r.Context()))
 	h.overlayWorkerReports(&dto, wkr.ID)
+	h.overlayHostedSizeSpec(r.Context(), &dto)
 	// Reuse the batched query with a one-element id set (PRD #1390 M2c): this worker may hold a
 	// live snapshot, so without the overlay its reported_runs would read [] on this response.
 	reported := h.reportedRunsByWorker(r.Context(), []uuid.UUID{wkr.ID})
@@ -1071,4 +1175,78 @@ func freshPacingJSON(data []byte, receipt pgtype.Timestamptz, now time.Time) jso
 		return nil
 	}
 	return out
+}
+
+// rollMarkerDTO builds the display-only roll-marker summary for a hosted worker. A
+// missing, stale, future-dated or invalid marker reads as state "unknown"; the receipt
+// time is still exposed so an admin can see when it was last observed.
+func rollMarkerDTO(kind string, data []byte, receipt pgtype.Timestamptz, now time.Time) *apitypes.RollMarkerDTO {
+	if kind != "hosted" {
+		return nil
+	}
+	dto := &apitypes.RollMarkerDTO{State: "unknown"}
+	if receipt.Valid && receipt.InfinityModifier == pgtype.Finite {
+		t := receipt.Time
+		dto.ObservedAt = &t
+	}
+	m := workersvc.ParseFreshRollMarker(data, receipt, now)
+	if m == nil {
+		return dto
+	}
+	dto.State = m.State
+	reservation := m.Reservation
+	dto.Reservation = &reservation
+	dto.Blocked = m.Blocked
+	if m.State == "present" {
+		canary, completed := m.Canary, m.Completed
+		dto.Canary, dto.Completed = &canary, &completed
+		if m.TargetVersion != "" {
+			v := m.TargetVersion
+			dto.TargetVersion = &v
+		}
+		if m.CoverageGroup != "" {
+			g := m.CoverageGroup
+			dto.CoverageGroup = &g
+		}
+	}
+	return dto
+}
+
+// hostedSizeSpecs reads the size table once for a response: name to resolved integers. It is
+// display-only (WorkerDTO.HostedSizeSpec), so a read failure is logged and yields no specs
+// rather than failing the worker list.
+func (h *Handler) hostedSizeSpecs(ctx context.Context) map[string]apitypes.WorkerSizeSpec {
+	if h.q == nil {
+		return nil
+	}
+	rows, err := workersize.List(ctx, h.q)
+	if err != nil {
+		slog.Error("worker size specs", "error", err)
+		return nil
+	}
+	specs := make(map[string]apitypes.WorkerSizeSpec, len(rows))
+	for _, row := range rows {
+		specs[row.Name] = specToDTO(rowSpec(row))
+	}
+	return specs
+}
+
+// overlayHostedSizeSpec sets the DTO's hosted_size_spec from a size map; nil when the worker
+// has no size or no row of that name exists.
+func overlayHostedSizeSpec(dto *apitypes.WorkerDTO, specs map[string]apitypes.WorkerSizeSpec) {
+	dto.HostedSizeSpec = nil
+	if dto.HostedSize == nil {
+		return
+	}
+	if spec, ok := specs[*dto.HostedSize]; ok {
+		dto.HostedSizeSpec = &spec
+	}
+}
+
+// overlayHostedSizeSpec is the single-worker form: one size-table read for this response.
+func (h *Handler) overlayHostedSizeSpec(ctx context.Context, dto *apitypes.WorkerDTO) {
+	if dto.HostedSize == nil {
+		return
+	}
+	overlayHostedSizeSpec(dto, h.hostedSizeSpecs(ctx))
 }

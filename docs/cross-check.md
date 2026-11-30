@@ -118,8 +118,13 @@ See [CLI history](./cli.md#cross-check-history) for explicit continuations.
 ## 1. Enable Plan cross-check
 
 In **Settings → Run defaults → Cross-check**, enable **Plan cross-check**.
-It is off by default and requires usable Claude and Codex credentials. The
-setting applies to new eligible runs, not existing runs. On an auto-approved
+It is off by default and requires a usable credential for each family: for
+each of Claude and Codex, a selected, usable [model provider](./providers.md)
+source counts, a selected but unusable source refuses the setting even when
+you also hold that family's vendor credential, and with no source selected the
+vendor credential is checked as before. An owner with a usable Claude source, no
+Codex source and a usable vendor Codex credential can enable it (#4762), but
+their Codex-lead checks, which need a Claude checker, are still refused. The setting applies to new eligible runs, not existing runs. On an auto-approved
 run it covers issue, prompt, self-improvement, CI fix and merge request rework
 plans that reach the auto-approval gate. On a run that is not auto-approved it
 covers issue, prompt and CI fix plans, checked before your review (see
@@ -187,7 +192,10 @@ generation and round, deadline, protocol, vault, credential, checker-slot and
 worker eligibility requirements still apply.
 
 The lead's worker is preferred. Another eligible worker of the same user may
-claim the child after `WORKER_AFFINITY_GRACE` (default 2 minutes). A cordoned
+claim the child after `WORKER_AFFINITY_GRACE` (default 2 minutes), except a Codex
+child that has already been claimed (generation 1 or later): it stays held for the
+worker that last claimed it and fails at its deadline as usual if that worker does
+not return ([ADR-4476](../adr/4476-codex-claim-provenance.md)). A cordoned
 worker may still claim its own pinned child; maintenance fences and worker
 quarantine remain authoritative. An ephemeral worker may check its bound lead
 or the child it was provisioned for, but cannot take another lead's child.
@@ -524,7 +532,7 @@ fail the check.
 - A **search** records the scope path (`.` for the whole checkout) and a match
   count. A truncated count shows as `N+`. For the Codex checker this also
   covers a search that stopped at its time, operation, directory, entry or byte
-  ceiling, or skipped a file over 1 MiB: the matches found so far are kept, the
+  ceiling, or skipped a file that changed while it was being read: the matches found so far are kept, the
   coverage is incomplete, and `0+` is not evidence that the text is absent.
   A Claude-checker search that returns matching lines rather than a count or
   file names records no count unless nothing matched, because its line total
@@ -608,8 +616,110 @@ the run's current attempt has arrived. Before then, or when it never arrives:
   worker's outbox (the API was unreachable) never counts as delivered, even
   after the outbox drains, because a replay can deliver a dropped-message
   marker in its place: a would-be success fails `model_error`.
+- A Codex checker also posts bounded cumulative usage checkpoints (event
+  `codex_usage_checkpoint`) while it holds its claim, so usage observed before
+  a server-side expiry, supersession or cancellation is recorded in run usage
+  (Spend, analytics and the lead's cross-check summary). The recorded usage of
+  an expired or cancelled check is a lower bound: only frames committed before
+  the claim was released count, with no fixed bound on what is missing.
+  Checkpoints are sent only on a healthy, idle message channel once the leg's
+  init frame is delivered, and stay off for the rest of the leg after the
+  channel spills to the outbox.
+- Checkpoint delivery does not change the verdict: an undelivered checkpoint
+  alone never fails a check, while an undelivered init or final usage
+  frame (or a channel breaker trip) still fails the check as described above. If the API rejects a checkpoint (413,
+  or a permanent 400/422) in a batch with a required frame behind it, the
+  checkpoint is replaced by a same-sequence marker so the required frames still
+  deliver. A lone rejected checkpoint with nothing behind it stays undelivered
+  and is retried with backoff until the next frame or close.
+- Known residuals: if the API also permanently rejects that replacement marker,
+  the channel's breaker trips and the check fails even if the required frame
+  alone would have been accepted. A superseded checker may retry a held
+  checkpoint at backoff until it closes; every such write is refused by the
+  claim fence.
+- Mixed versions: an older API ignores checkpoints (no usage is recorded from
+  them), and an older CLI prints them as raw rows. Deploy the API before
+  workers.
+- The run page's usage panel does not fold `codex_usage_checkpoint` events. Its
+  totals come from result frames plus the existing accounting-only frames
+  (`progress_note`, `summary_usage`, `codex_response_usage`) and per-call
+  assistant usage, so a checker cancelled with only checkpoints recorded can
+  show usage in Spend and analytics while its own run page shows no usage
+  panel. Ordinary Codex, CI-fix and Claude runs are unchanged.
 - Activity lands on the checker child run, not the lead. The lead's
   stalled-health warning during a code-check wait is unchanged.
+
+## Checks on a Codex model provider
+
+A Claude lead's plan or code checker runs on your selected, usable Codex
+[model provider](./providers.md#cross-check-on-a-codex-provider) when you have
+one, frozen when the checker is created, with no vendor fallback. A selected
+Codex source that is unusable makes the check unavailable instead of spending
+your vendor Codex credential: the plan takes the human gate and the code stage
+records the checker as unavailable with no verdict. With no Codex source, the
+Codex checker runs on your vendor Codex credential, including for a lead bound
+to a Claude provider and for an owner with a Claude source (#4762); that sends
+the lead's plan and diff to vendor OpenAI even when you selected a Claude
+provider source. Rows that stay refused, and the worker capability this needs,
+are listed on the providers page. Two consequences to know:
+
+- A Claude checker is refused while you have a Claude source or a
+  provider-bound lead, and a Codex lead's check is refused for an owner who has
+  both sources, until the Claude checker lane ships with #4322 M2. An owner with
+  both sources who enables cross-check therefore sees Codex-lead checks end as
+  checker unavailable (the plan goes to the human gate). The same holds for an
+  owner with a Claude source and no Codex source, whose Codex-lead checks need
+  a Claude checker.
+- Gateway models are mapped, so a different checker family does not prove a
+  different model. On an auto-approved run, an unavailable check sends the plan
+  to the human gate. If your Codex gateway maps its model to the same target as
+  your lead, change one side so the models differ: pin the Codex cell under
+  [Settings → Models → Cross-check](./configuration.md#plan-cross-check-model-and-effort-pins)
+  to another key of the Codex provider's model map that maps to a different target, or change the
+  lead's model (a vendor lead: a model whose id differs from the gateway's target; a lead on a Claude
+  provider: another key of its own provider's map with a different target). A Codex cell pinned to a
+  model that is not a key of the Codex provider's model map makes the check unavailable. The Claude
+  cell does not affect this guard.
+
+### The same-model guard
+
+When either side of a check is bound to a provider, the server compares the
+models before delivering any credential:
+
+- **Lead side.** A lead on a provider is identified by the model it requested,
+  resolved through the provider's frozen model map. A vendor lead is identified
+  by the model its CLI reported, else the model it requested. Both come from
+  the lead's reported configuration for the check's own generation and phase
+  (the highest-numbered record).
+- **Checker side.** The checker's resolved model, through its provider's frozen
+  map, and the gateway host. A vendor Codex checker (no Codex source) is its
+  resolved model id alone, with no host.
+- **Comparison.** Exact string equality on model IDs. The same ID is the same
+  model; two provider-bound sides also need the same gateway host to match; with only
+  one provider-bound side (a Claude-provider lead and a vendor Codex checker)
+  the model ID alone decides. If either side cannot be resolved, the check is
+  unavailable. A check with no provider on either side (a vendor Claude lead and
+  a vendor Codex checker) reads nothing extra.
+- **Result.** A match or an unresolved side decides the check unavailable
+  (plan: human gate; code: no verdict), and no credential is delivered. The
+  reason is not shown beyond that; no new gate reason exists.
+
+Accepted limits:
+
+- **Aliases.** A vendor alias is not an exact match for a mapped ID. A vendor
+  lead that requested `opus` and reported nothing else can pass as independent
+  of a checker whose target equals that alias's canonical ID. Different names do
+  not prove independence, and uzi keeps no alias catalog.
+- **Case and hosts.** IDs compare case-sensitively. Two gateways on different
+  hosts always count as different models, even for the same model ID.
+- **Best-effort evidence.** The lead's configuration record is reported by the
+  worker and is best-effort. A missing record fails the check closed
+  (unavailable). A later record that was dropped leaves the guard judging an
+  earlier one, and a truncation record (the worker's per-phase entry budget ran
+out, so the last record carries the latest known values) is used as it stands. A
+  resumed generation with no plan-phase record is unavailable at the plan
+  stage, and the code stage sees only the generation that submitted the code.
+  The records come from your own worker and are trusted like the claim itself.
 
 ## Rolling out Codex-lead checks
 
@@ -830,8 +940,10 @@ unavailable check is recorded and publication goes ahead; no result blocks it.
 In **Settings → Run defaults → Cross-check**, enable **Code cross-check ·
 Advisory before publication**. The line under it reads "Adds the other model
 family's findings to the merge request; never blocks it". It is off by
-default, independent of **Plan cross-check**, and needs usable Claude and
-Codex credentials (otherwise the server refuses it). The toggle is
+default, independent of **Plan cross-check**, and needs a usable credential
+for each family under the same rule as
+[Plan cross-check](#1-enable-plan-cross-check) (otherwise the server
+refuses it with a 409). The toggle is
 `PUT /api/me/cross-check` with `{"code": true}` or `{"code": false}`; omitted
 fields keep their value. The response warns when no online worker of yours
 can check code on both model families, which needs `cross_check_code_v1`
@@ -841,7 +953,7 @@ Each run takes the setting when it is created, so changing it does not affect
 runs already created. It applies to issue, prompt, self-improvement, CI fix,
 merge request rework and task runs, whether auto-approved or human-gated. An
 interactive task is checked once, when it finalises, not at each park for a
-follow-up. The **Code** row of the pin grid in Run defaults holds independent
+follow-up. The Code rows of the **Settings → Models → Cross-check** grid hold independent
 model and effort pins for each checker family, beside the Plan row (see
 [pins](./configuration.md#plan-cross-check-model-and-effort-pins)).
 
@@ -863,7 +975,10 @@ model and effort pins for each checker family, beside the Plan row (see
    "not reported". One `report_cross_check_dispositions` call may list several
    finding IDs, still one entry per ID with its own disposition and reason;
    entries may share the same explanation. The repair is not checked again;
-   there is no second check.
+   there is no second check. When every finding is a minor verification caveat
+   (its title starts exactly with `Coverage uncertainty:`), there is nothing
+   for the lead to fix, so no repair turn runs: the check is finalized at
+   once and each caveat shows as "not reported".
 
 `CODE_CROSS_CHECK_TIMEOUT` (default `30m`, at most `2h`; see
 [Configuration](./configuration.md#cross-check-settings)) is the checker's
@@ -1004,8 +1119,8 @@ the route is cookie-only, so the CLI cannot write them.
   guidance: additional checks for this repository; it cannot remove the
   required checks, change the output format or the read-only rules". It adds
   checks; it cannot loosen the required ones.
-- **Give the checker this repository's CLAUDE.md** lets the checker see the
-  repository's conventions. For a new check, the worker freshly fetches the
+- **Give the cross-checkers this repository's CLAUDE.md** lets the checkers see
+  the repository's conventions. For a new code check, the worker freshly fetches the
   configured default branch (or uses worker-owned default-branch discovery)
   and freezes its tip as **`repo_instructions_commit`**. It reads the root
   `CLAUDE.md` at that commit. The diff's **base commit** remains the merge base
@@ -1016,6 +1131,10 @@ the route is cookie-only, so the CLI cannot write them.
   as fenced advisory data; a `CLAUDE.md` change in the diff is review
   evidence, not instruction. This consent is separate from the lead's
   **Repo instructions** setting (see [Skills](./skills.md#repo-instructions-opt-in-default-off)).
+
+The code-check paragraphs here and below describe code checks. The same toggle
+also reaches plan checks, which behave differently; see [Plan
+checks](#plan-checks-and-repository-instructions).
 
 Guidance, the instructions toggle, text and instruction commit are frozen into
 the check when it is created; later edits affect new checks only. Forking from
@@ -1061,6 +1180,59 @@ invocation or repair rerun. Finalize independently imports work with its existin
 guards and separate 50-minute boundary; it is not a snapshot retry. Storage
 settlement can outlast an allowance; see [Checkpoint budgets](./configuration.md#checkpoints-two-tiers-prd-122-m8-prd-267).
 These source/test boundaries do not establish hosted acceptance.
+
+#### Plan checks and repository instructions
+
+The same **Give the cross-checkers this repository's CLAUDE.md** toggle also
+gates the plan cross-checker, a third recipient. The plan checker gets the text
+only when both the lead's **Repo instructions** setting and this toggle are on.
+The API reads both in one statement when the checker child is **claimed** and
+sends the result as `plan_repo_instructions_enabled` on that claim. Code claims
+never carry it, and the code-check wire format, pinning and freezing are
+unchanged. There is no migration.
+
+- **Consent timing differs.** A plan check reads consent when its checker child
+  is claimed, so changing a toggle can affect a plan check that is already
+  waiting to be claimed. A code check freezes consent when the check is created.
+- **Source.** The worker reads the root `CLAUDE.md` from its bare repository at
+  the plan candidate's frozen `base_commit`, before the checkout exists. It
+  uses the same git-plumbing reader as the code check: symlinks are followed
+  only inside the commit tree (at most 8 hops, never outside the repository or
+  into `.git/`), the target must be a regular file, a file over 64 KiB is
+  dropped, never truncated, and import lines are stripped. It never reads the
+  worktree or the filesystem.
+- **Framing.** The text is in the checker's data prompt inside a nonce fence,
+  described as the root `CLAUDE.md` recorded in the plan candidate's frozen
+  `base_commit`, not necessarily the bytes the lead read, and untrusted and
+  advisory. A short worker-authored preface names the only genuine fences;
+  lookalikes in the text are data.
+- **Trust caveat.** On a resumed or successor run, `base_commit` is the
+  branch's own previously pushed tip, so its `CLAUDE.md` may come from an
+  earlier attempt and is not part of the planning diff. Unlike a code check,
+  a plan check does not guarantee that the run could not write the instructions
+  it is checked against.
+- **When nothing is supplied** the data prompt carries an explicit status:
+  `disabled` (consent off, or an older API without the field), `absent`,
+  `refused` (an escaping, broken, looping or non-blob link, or a non-regular root entry such as a directory or submodule), `too_large`, or
+  `unknown` (a read error, a missing commit, or the read budget expired).
+- **Read budget.** The checker waits for the read at most the shortest of 15
+  seconds, the claim deadline and its remaining model time; a late result is
+  discarded. The read counts against the checker's model time.
+- **Run status line.** With consent on, the checker child run (not the lead) shows one line,
+  `plan cross-check repository instructions read: <status>`. It reports the
+  read, not delivery: a later checkout failure can follow a `supplied` line. If
+  the base commit is unavailable the line says `unknown`, and the existing
+  exact-checkout requirement then fails the check with no model call.
+- **Unchanged.** Briefs, tool permissions and the file-read helper are
+  unchanged; a direct read of a symlinked `CLAUDE.md` in the checkout is still
+  denied.
+
+Rollout: an older worker on a newer API delivers nothing (the field is inert in
+its candidate JSON); a newer worker on an older API reports `disabled`. The
+always-present field counts toward the checker claim size limit (2 MiB for
+legacy plan claims, 64 MiB for validated `semantic_v1`); a legacy plan claim
+within about 40 bytes of 2 MiB is now refused cleanly. See the [dated ADR
+amendment](../adr/0246-trusted-repo-instructions.md#plan-cross-checker-issue-4519-2026-11-24).
 
 ### Snapshot cleanup
 

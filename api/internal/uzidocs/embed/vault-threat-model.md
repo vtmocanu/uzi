@@ -28,9 +28,11 @@ records browser re-unlock and its rollback boundary. Users should start at
 
 ## What the vault protects — and what it does not
 
-- **Protected mode**: the user's `user_secrets` rows — three kinds today
+- **Protected mode**: the user's `user_secrets` rows — four kinds today
   (`anthropic_token`, `openai_api_key`, `codex_auth`; the latter two share one
-  default slot per user, separate from the Anthropic token's own default) —
+  default slot per user, separate from the Anthropic token's own default; and
+  `anthropic_compatible_key`, a provider-bound gateway key that is never a
+  default, never auto-eligible and never sent to Anthropic) —
   plus the per-account Codex login material in `codex_provider_account`. They
   are sealed with a per-user 256-bit DEK under normal operation. The DEK is
   stored wrapped under the password KEK: `secretbox(KEK, DEK)` where
@@ -57,6 +59,19 @@ records browser re-unlock and its rollback boundary. Users should start at
   and unprotected personal credentials. An operator can still recover the bot
   PAT; its blast radius is bounded by
   PRD #5's least-privilege checks (a Developer-role bot on protected repos).
+- **Not protected (by design)**: an **organization key** for an admin-shared
+  provider definition (`credential_mode = operator_key`,
+  [Organization key (staged)](./providers.md#organization-key-staged),
+  `model_provider_operator_keys`). It belongs to the instance, not to a user, so
+  it has no user DEK or password KEK: it is sealed with `UZI_SECRET_KEY` (the
+  instance secretbox) with additional authenticated data bound to the
+  definition's id, which stops a ciphertext copied to another definition from
+  opening. An admin or operator who holds `UZI_SECRET_KEY` and database access
+  can decrypt it. No route or CLI reveals it; the admin Test path is the only
+  place the API process decrypts it, and it clears the plaintext copies it
+  controls, not the Go strings the HTTP decoder and request builder make.
+  Rotating `UZI_SECRET_KEY` makes it unreadable; there is no re-encrypt path,
+  so the admin must set it again. In this release no user or run can reach it.
 
 ## OIDC-only users: the vault passphrase (PRD #45)
 
@@ -329,6 +344,24 @@ unlock without soliciting or reading the secret. See
    ciphertext was sealed without the id and would stop opening — so it needs a
    re-seal migration of its own. This residual sits inside the DB-write threat
    model, which is already outside the passive-read model the vault was built for.
+9. **A provider key is bound to its provider by an unsealed pointer.** An
+   `anthropic_compatible_key` row names its provider through
+   `user_secrets.provider_id`, and the provider's `base_url` lives unsealed in
+   `model_provider_revisions`. A database-write adversary could re-point
+   `provider_id` (with its `provider_scope_id`) at another provider the same
+   user may use, that is one of their own or an admin-shared definition
+   ([ADR-4324](../adr/4324-admin-shared-providers.md)), or rewrite the
+   provider's `base_url`, and so redirect where the key is sent. Binding the
+   provider id into the AAD would not close this: the URL is unsealed, so the
+   adversary can change the destination without touching the ciphertext. The
+   api limits the destination to the operator allowlist at save time; a
+   database-write adversary is outside that check, which is the same threat
+   model as residual 8. The api fixes a shared definition's `base_url` and auth
+   style at creation and its admin edit cannot change them, but that is an api
+   rule, not a database one: a database-write adversary who rewrites a shared
+   revision's `base_url` redirects every user's key attached to it, not one
+   user's. Each user's key stays sealed under that user's own `(user, kind)`
+   AAD, and the admin never holds it.
 
 ## Hosted worker join tokens (PRD #58)
 

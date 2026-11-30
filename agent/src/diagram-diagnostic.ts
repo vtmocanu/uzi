@@ -1,13 +1,13 @@
 import { selectCodexBinding } from "./codex/select.js";
 import type { Logger } from "./log.js";
 import { isValidModel } from "./models.js";
-import { makeTextRedactor } from "./redact.js";
+import { makeTextRedactor, providerKeyForms } from "./redact.js";
 import { CODEX_PR_DESCRIPTION_MODEL } from "./codex/pr-description-model.js";
 
 interface Claim {
   run_id: string;
   summary_model?: string | null;
-  secrets: { anthropic_oauth_token?: string; codex?: unknown };
+  secrets: { anthropic_oauth_token?: string; codex?: unknown; provider?: { credential: string } };
 }
 
 export function diagramIdentity(claim: Claim, extraSecrets: string[] = []): { harness: string; editor_model: string } {
@@ -21,9 +21,10 @@ export function diagramIdentity(claim: Claim, extraSecrets: string[] = []): { ha
   }
   const selected = claim.summary_model?.trim() ?? "";
   const model = codex ? CODEX_PR_DESCRIPTION_MODEL : isValidModel(selected) ? selected : "haiku";
-  const secrets = [claim.secrets.anthropic_oauth_token, ...extraSecrets];
+  // PRD #4320: a provider claim's gateway key is redacted from the identity label like the OAuth token.
+  const secrets = [claim.secrets.anthropic_oauth_token, ...(claim.secrets.provider?.credential ? providerKeyForms(claim.secrets.provider.credential) : []), ...extraSecrets];
   if (claim.secrets.codex && typeof claim.secrets.codex === "object") {
-    secrets.push(...Object.values(claim.secrets.codex).filter((v): v is string => typeof v === "string"));
+    for (const v of Object.values(claim.secrets.codex)) if (typeof v === "string") secrets.push(v);
   }
   const safe = Buffer.byteLength(model, "utf8") <= 100 && !/[\s\p{Cc}\p{Cf}\uFFFD]/u.test(model) &&
     makeTextRedactor(secrets)(model) === model && !secrets.some((secret) => secret && model.includes(secret)) && !/(?:glpat-|github_pat_|gh[pousr]_|sk-|xox[baprs]-)/i.test(model);

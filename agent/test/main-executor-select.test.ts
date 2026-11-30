@@ -13,7 +13,7 @@ import { ownedSummaryFactories, summaryOwnership } from "../src/codex/summary-ow
 import type { SummaryRunner } from "../src/summary-runner.js";
 import { buildChatExecutor, buildRunExecutor, type BuildRunExecutorDeps } from "../src/main.js";
 import { ChatExecutor } from "../src/chat-executor.js";
-import type { ClaimCodexSecrets } from "../src/protocol.js";
+import type { ClaimProviderBinding, ClaimCodexSecrets } from "../src/protocol.js";
 
 // PRD #1429 M6 — the harness-neutral e2e stub seam (`agent/src/main.ts`).
 //
@@ -39,6 +39,44 @@ const VALID_SUBSCRIPTION_CODEX: ClaimCodexSecrets = {
   chatgpt_account_id: "fixture-account-DO-NOT-USE",
   chatgpt_plan_type: null,
 };
+
+const claudeProvider: ClaimProviderBinding = Object.freeze({
+  provider_id: "fixture-provider", revision: 1, engine: "claude", protocol: "anthropic_messages",
+  base_url: "https://gateway.example.test", auth_style: "bearer",
+  credential: ["fixture", "provider", "credential"].join("-"), model_map: { haiku: { model: "corp-haiku" } },
+});
+
+describe("provider factory selection", () => {
+  it("Claude provider alone selects SDK", () => {
+    assert.ok(buildRunExecutor("provider-claude", undefined, baseDeps(), { provider: claudeProvider }).executor instanceof SdkExecutor);
+  });
+
+  for (const executorKind of ["sdk", "stub"] as const) {
+    for (const codex of [undefined, VALID_SUBSCRIPTION_CODEX]) {
+      it(`Code provider dispatch for ${executorKind}, vendor block=${!!codex}`, async () => {
+        const provider: ClaimProviderBinding = { ...claudeProvider, engine: "codex", protocol: "openai_responses",
+          auth_style: "bearer", model_map: { default: { model: "corp-code" } } };
+        const result = buildRunExecutor("provider-code", codex, baseDeps({ executorKind }), { provider });
+        if (codex !== undefined) {
+          assert.ok(result.executor instanceof FailClosedExecutor);
+          assert.equal(result.homeDir, undefined);
+          await assert.rejects(result.executor.run({} as never), /provider_lane_unsupported/);
+        } else {
+          assert.ok(result.executor instanceof (executorKind === "stub" ? StubExecutor : CodexExecutor));
+        }
+      });
+    }
+    it(`Claude provider plus vendor Codex refuses before ${executorKind}`, () => {
+      assert.ok(buildRunExecutor("provider-mismatch", VALID_SUBSCRIPTION_CODEX,
+        baseDeps({ executorKind }), { provider: claudeProvider }).executor instanceof FailClosedExecutor);
+    });
+    it(`unknown runtime provider engine refuses before ${executorKind}`, () => {
+      const provider = { ...claudeProvider, engine: "future" } as unknown as ClaimProviderBinding;
+      assert.ok(buildRunExecutor("provider-unknown", undefined,
+        baseDeps({ executorKind }), { provider }).executor instanceof FailClosedExecutor);
+    });
+  }
+});
 
 const SDK_HOME_ROOT = path.join(os.tmpdir(), "uzi-main-executor-select-test");
 
@@ -95,6 +133,11 @@ it("2833 forwards shared advice factory to Codex summary runner while stub stays
   assert.equal(builds[0]!.runId, "run-summary");
   assert.equal(builds[0]!.binding.authMode, "subscription");
   assert.equal(builds[0]!.refresh, "deny");
+  assert.equal(await executor.summaryRunner.generateIntentSummary({
+    claim: { run_id: "run-summary", secrets: { codex: { ...rawCodex, access_token: "fixture-other-access" } } },
+    token: "", model: "unused", issueTitle: "Wrong binding", issueBody: "Must stay refused",
+  }), null);
+  assert.equal(builds.length, 1, "a different binding cannot borrow the owned factory's initial authority");
 });
 
 describe("buildRunExecutor — the stub-before-codex reorder (PRD #1429 M6)", () => {

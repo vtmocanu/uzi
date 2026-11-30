@@ -7,6 +7,7 @@ import type { AdviceRequest, AdviceUsageSnapshot } from "../src/harness.js";
 import type { OutgoingMessage } from "../src/protocol.js";
 
 import { ReviewRunner, parseTaskReview, fallbackTaskReview, buildReviewPrompt, hasProviderCostForEveryModel } from "../src/review-runner.js";
+import { providerKeyForms } from "../src/redact.js";
 import { CODEX_TASK_REVIEW_MODEL } from "../src/codex/task-review-model.js";
 import { Outbox } from "../src/outbox.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
@@ -14,6 +15,7 @@ import type { GitCache } from "../src/git.js";
 import { RequestError, type WorkerClient } from "../src/client.js";
 import type { ClaimResponse, StateAck, StateRequest, TaskReviewRequest } from "../src/protocol.js";
 import { nullLogger } from "./helpers.js";
+import { secretRecordingLogger } from "./runner-harness.js";
 import { testOwnedPassHomeRoot } from "./teardown-fixtures.js";
 
 const PASS_HOME_ROOT = testOwnedPassHomeRoot();
@@ -353,6 +355,72 @@ describe("ReviewRunner", () => {
     assert.equal(calls.states.at(-1)?.body.claim_generation, 4, "the failed report carries the claim generation");
   });
 
+  // PRD #4320: a provider-bound review registers its gateway key with the worker log for the claim
+  // and evicts it afterwards. Assembled at runtime: no provider-token-shaped literal in source.
+  it("registers a provider claim's gateway key with the logger and evicts it when the review ends", async () => {
+    const key = ["gw", "key", "do-not-scan", "6262", "abcdefgh"].join("-");
+    const { client } = fakeClient();
+    const { git } = fakeGit("diff\n");
+    const { logger, added, removed } = secretRecordingLogger();
+    const runner = new ReviewRunner(client, git, logger, { homeRoot: PASS_HOME_ROOT, queryFn: forbiddenQueryFn() });
+    const provider = {
+      provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+      auth_style: "bearer", credential: key, model_map: { sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku" } },
+    };
+    await runner.execute(reviewClaim({ review_target_run_id: null, secrets: { forge_pat: "pat", anthropic_oauth_token: "", provider } as never }));
+    assert.deepEqual(added, [key]);
+    assert.deepEqual(removed, [key]);
+  });
+
+  // The posted review is the sink that holds the invariant: a prep-phase error that echoes the
+  // provider key must not reach postTaskReview. Assembled at runtime from fragments.
+  it("redacts the provider key from a prep-failure review before posting it", async () => {
+    const key = ["Hd6y", "Nc/3", "uV+9", "&pB1", "<z5>", "eT8m"].join("");
+    const { client, calls } = fakeClient();
+    const { git } = fakeGit("diff\n");
+    git.ensureClone = (async () => { throw new Error(`clone refused for header ${key}`); }) as typeof git.ensureClone;
+    const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn: forbiddenQueryFn() });
+    const provider = {
+      provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+      auth_style: "bearer", credential: key, model_map: { sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku" } },
+    };
+    await runner.execute(reviewClaim({ secrets: { forge_pat: "pat", anthropic_oauth_token: "", provider } as never }));
+    assert.ok(calls.review, "a failed review was still posted");
+    assert.match(calls.review!.review.summary, /^Review could not be produced: clone refused for header /);
+    const posted = JSON.stringify(calls.review!.review);
+    for (const f of providerKeyForms(key)) assert.ok(!posted.includes(f), `form leaked: ${f}`);
+    assert.ok(!posted.includes("Hd6y") && !posted.includes("eT8m"), "no key fragment leaked");
+  });
+
+  // The 500-char cap on an error-derived summary must not cut through the key: the key is redacted
+  // BEFORE the cap, so no readable prefix (8+ chars) of it survives in the posted review.
+  // The "model call failure" site is covered by the model pass sanitizing the error first (so this
+  // case does not isolate boundedClaimError there); the "prep failure" site isolates it.
+  for (const site of ["prep failure", "model call failure (model pass sanitizes first)"] as const) {
+    it(`a provider key straddling the 500-char cap leaks no prefix (${site})`, async () => {
+      const key = ["Hd6y", "Nc/3", "uV+9", "&pB1", "<z5>", "eT8m"].join("");
+      const prefix = site === "prep failure" ? "Review could not be produced: " : "The reviewer model call did not complete: ";
+      const message = "x".repeat(490 - prefix.length) + key;
+      assert.ok(`${prefix}${message}`.slice(0, 500).includes(key.slice(0, 10)) && !`${prefix}${message}`.slice(0, 500).includes(key), "fixture straddles the cut");
+      const { client, calls } = fakeClient();
+      const { git } = fakeGit("diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n");
+      let queryFn = forbiddenQueryFn();
+      if (site === "prep failure") git.ensureClone = (async () => { throw new Error(message); }) as typeof git.ensureClone;
+      // eslint-disable-next-line require-yield
+      else queryFn = (async function* () { throw new Error(message); }) as unknown as SdkQueryFn;
+      const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn });
+      const provider = {
+        provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+        auth_style: "bearer", credential: key, model_map: { sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku" } },
+      };
+      await runner.execute(reviewClaim({ secrets: { forge_pat: "pat", anthropic_oauth_token: "", provider } as never }));
+      assert.ok(calls.review, "a failed review was still posted");
+      const posted = JSON.stringify(calls.review!.review);
+      assert.ok(calls.review!.review.summary.startsWith(prefix), calls.review!.review.summary);
+      for (let n = 8; n <= key.length; n++) assert.ok(!posted.includes(key.slice(0, n)), `key prefix of length ${n} leaked`);
+    });
+  }
+
   // Lane-acceptance: a capability worker's review run is ACCEPTED by a generation-fencing api.
   // Reverting the threading routes the mutating reports to `refused` (409) and reddens this.
   it("a capability worker's review run is ACCEPTED (not 409) by a generation-fencing api (PRD #1247 M2)", async () => {
@@ -522,6 +590,24 @@ describe("ReviewRunner", () => {
     assert.equal(gitCalls.pushBranch, 0);
   });
 
+  for (const capability of [undefined, null, 42, {}, ""]) {
+    it(`malformed subscription capability ${JSON.stringify(capability)} lands deterministic fallback`, async () => {
+      const { client, calls } = fakeClient();
+      let modelCalls = 0;
+      const queryFn: SdkQueryFn = (() => { modelCalls++; throw new Error("unexpected Claude call"); }) as unknown as SdkQueryFn;
+      const codexAdviceHarnessFactory = (async () => { modelCalls++; throw new Error("unexpected Codex call"); }) as never;
+      const { git } = fakeGit("diff --git a/x b/x\n+one\n");
+      const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn, codexAdviceHarnessFactory });
+      await runner.execute(reviewClaim({ secrets: { forge_pat: "", anthropic_oauth_token: "claude-fallback-forbidden",
+        codex: { auth_mode: "subscription", access_token: "fixture-access", capability,
+          generation: 3, chatgpt_account_id: "fixture-account", chatgpt_plan_type: null } } as never }));
+      assert.equal(modelCalls, 0);
+      assert.equal(calls.review?.review.status, "failed");
+      assert.deepEqual(calls.review?.review.findings, []);
+      assert.equal(calls.states.at(-1)?.body.status, "completed");
+    });
+  }
+
   it("posts status failed and still completes the run when no Anthropic token is present", async () => {
     const { client, calls } = fakeClient();
     const { git } = fakeGit("diff --git a/x b/x\n+one\n");
@@ -597,9 +683,10 @@ describe("ReviewRunner", () => {
     assert.equal(reqModel, "gpt-6-sol", "the built-in review model is gpt-6-sol");
   });
 
-  // #3254: neither task-review pass sends a reasoning effort, and the Claude pass sends no model
-  // (the SDK default). The effective-settings preview relies on both facts.
-  it("the Codex review pass sends a model and no effort", async () => {
+  // #3254 / PRD #1570 M2: a task-review pass sends a reasoning effort only when the claim carries
+  // task_review_effort (never config.default_effort), and the Claude pass sends no model by default
+  // (the SDK default). The effective-settings preview relies on these facts.
+  it("the Codex review pass sends a model and no effort without task_review_effort", async () => {
     const { client } = fakeClient();
     const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
     let seen: { model?: string; effort?: string } | undefined;
@@ -617,7 +704,7 @@ describe("ReviewRunner", () => {
     assert.equal(seen?.effort, undefined, "the Codex review pass must not send an effort");
   });
 
-  it("the Claude review pass sends no model and no effort", async () => {
+  it("the Claude review pass sends no model and no effort without task_review_effort, even with config.default_effort", async () => {
     const { client, calls } = fakeClient();
     const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
     let options: Record<string, unknown> | undefined;
@@ -632,6 +719,152 @@ describe("ReviewRunner", () => {
     assert.ok(options, "the Claude pass must have called the query");
     assert.equal(options.model, undefined, "the Claude review pass must send no model");
     assert.equal(options.effort, undefined, "the Claude review pass must send no effort");
+  });
+
+  // PRD #1570 regression: an owner-configured review model rides claim.task_review_model.
+  it("a Claude review claim carrying task_review_model passes it to the query (PRD #1570)", async () => {
+    const { client, calls } = fakeClient();
+    const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
+    let options: Record<string, unknown> | undefined;
+    const queryFn = (async function* (args: { options?: Record<string, unknown> }) {
+      options = args.options;
+      yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: goodModelJson }] } };
+      yield { type: "result", subtype: "success", is_error: false };
+    }) as unknown as SdkQueryFn;
+    const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn });
+    await runner.execute(reviewClaim({ task_review_model: "claude-opus-4-1", config: { default_model: "haiku", default_effort: "high" } as never }));
+    assert.equal(calls.review?.review.status, "complete");
+    assert.equal(options?.model, "claude-opus-4-1");
+    assert.equal(options?.effort, undefined, "no effort is sent");
+  });
+
+  it("a Codex review claim carrying task_review_model passes it to the advice request (PRD #1570)", async () => {
+    const { client } = fakeClient();
+    const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
+    let seen: { model?: string; effort?: string } | undefined;
+    const fakeHarness = {
+      kind: "codex" as const,
+      run: async (req: { model?: string; effort?: string }) => {
+        seen = req;
+        return { text: JSON.stringify({ summary: "codex review", findings: [] }), end: { kind: "terminal", terminal: { outcome: "success" } } };
+      },
+    };
+    const codexAdviceHarnessFactory = (async () => fakeHarness) as never;
+    const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn: forbiddenQueryFn(), codexAdviceHarnessFactory });
+    await runner.execute(reviewClaim({
+      task_review_model: "gpt-6.1-sol",
+      secrets: { forge_pat: "pat", codex: { auth_mode: "api_key", access_token: "codex-tok", capability: "cap-1" } } as never,
+    }));
+    assert.equal(seen?.model, "gpt-6.1-sol");
+    assert.equal(seen?.effort, undefined);
+  });
+
+  // PRD #1570 M2 regression: the server-resolved review effort rides claim.task_review_effort.
+  for (const [label, value, expected] of [
+    ["high", "high", "high"],
+    ["max", "max", "max"],
+    ["an unknown value", "ultra", undefined],
+    ["an empty string", "", undefined],
+  ] as const) {
+    it(`Claude review claim with task_review_effort ${label}: effort ${String(expected)} (PRD #1570 M2)`, async () => {
+      const { client, calls } = fakeClient();
+      const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
+      let options: Record<string, unknown> | undefined;
+      const queryFn = (async function* (args: { options?: Record<string, unknown> }) {
+        options = args.options;
+        yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: goodModelJson }] } };
+        yield { type: "result", subtype: "success", is_error: false };
+      }) as unknown as SdkQueryFn;
+      const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn });
+      await runner.execute(reviewClaim({ task_review_effort: value as never, config: { default_model: "haiku", default_effort: "low" } as never }));
+      assert.equal(calls.review?.review.status, "complete");
+      assert.equal(options?.effort, expected);
+    });
+
+    it(`Codex review claim with task_review_model and task_review_effort ${label}: effort ${String(expected)} (PRD #1570 M2)`, async () => {
+      const { client } = fakeClient();
+      const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
+      let seen: { model?: string; effort?: string } | undefined;
+      const fakeHarness = {
+        kind: "codex" as const,
+        run: async (req: { model?: string; effort?: string }) => {
+          seen = req;
+          return { text: JSON.stringify({ summary: "codex review", findings: [] }), end: { kind: "terminal", terminal: { outcome: "success" } } };
+        },
+      };
+      const codexAdviceHarnessFactory = (async () => fakeHarness) as never;
+      const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn: forbiddenQueryFn(), codexAdviceHarnessFactory });
+      await runner.execute(reviewClaim({
+        task_review_model: "gpt-6.1-sol",
+        task_review_effort: value as never,
+        config: { default_effort: "low" } as never,
+        secrets: { forge_pat: "pat", codex: { auth_mode: "api_key", access_token: "codex-tok", capability: "cap-1" } } as never,
+      }));
+      assert.equal(seen?.model, "gpt-6.1-sol");
+      assert.equal(seen?.effort, expected);
+    });
+  }
+
+  // Compatibility (passes on base by design): legacy config defaults alone change nothing, and a
+  // blank task_review_model counts as absent.
+  for (const blank of [undefined, "", "  "]) {
+    it(`legacy config defaults only (task_review_model ${JSON.stringify(blank)}): no Claude model, gpt-6-sol on Codex, no effort`, async () => {
+      const diff = "diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n";
+      const config = { default_model: "opus", default_effort: "high" } as never;
+      {
+        const { client, calls } = fakeClient();
+        const { git } = fakeGit(diff);
+        let options: Record<string, unknown> | undefined;
+        const queryFn = (async function* (args: { options?: Record<string, unknown> }) {
+          options = args.options;
+          yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: goodModelJson }] } };
+          yield { type: "result", subtype: "success", is_error: false };
+        }) as unknown as SdkQueryFn;
+        await new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn })
+          .execute(reviewClaim({ config, ...(blank === undefined ? {} : { task_review_model: blank }) }));
+        assert.ok(options, "the Claude model pass captured its options");
+        assert.equal(calls.review?.review.status, "complete");
+        assert.equal(options?.model, undefined);
+        assert.equal(options?.effort, undefined);
+      }
+      {
+        const { client } = fakeClient();
+        const { git } = fakeGit(diff);
+        let seen: { model?: string; effort?: string } | undefined;
+        const fakeHarness = { kind: "codex" as const, run: async (req: { model?: string; effort?: string }) => {
+          seen = req;
+          return { text: JSON.stringify({ summary: "r", findings: [] }), end: { kind: "terminal", terminal: { outcome: "success" } } };
+        } };
+        const codexAdviceHarnessFactory = (async () => fakeHarness) as never;
+        await new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn: forbiddenQueryFn(), codexAdviceHarnessFactory })
+          .execute(reviewClaim({ config, ...(blank === undefined ? {} : { task_review_model: blank }),
+            secrets: { forge_pat: "pat", codex: { auth_mode: "api_key", access_token: "codex-tok", capability: "cap-1" } } as never }));
+        assert.equal(seen?.model, "gpt-6-sol");
+        assert.equal(seen?.effort, undefined);
+      }
+    });
+  }
+
+  it("a provider-bound Claude review whose task_review_model the map does not resolve posts a failed review (PRD #1570)", async () => {
+    const { client, calls } = fakeClient();
+    const { git } = fakeGit("diff --git a/poller.ts b/poller.ts\n@@ -1 +1 @@\n-old\n+new\n");
+    let queried = false;
+    const queryFn = (async function* () {
+      queried = true;
+      yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: goodModelJson }] } };
+      yield { type: "result", subtype: "success", is_error: false };
+    }) as unknown as SdkQueryFn;
+    const key = ["Hd6y", "Nc/3", "uV+9", "&pB1", "<z5>", "eT8m"].join("");
+    const provider = {
+      provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+      auth_style: "bearer", credential: key, model_map: { sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku" } },
+    };
+    const runner = new ReviewRunner(client, git, nullLogger(), { homeRoot: PASS_HOME_ROOT, queryFn });
+    await runner.execute(reviewClaim({ task_review_model: "claude-opus-4-1", secrets: { forge_pat: "pat", anthropic_oauth_token: "", provider } as never }));
+    assert.equal(queried, false, "the unresolved model must fail before the query runs");
+    assert.equal(calls.review?.review.status, "failed");
+    assert.match(calls.review!.review.summary, /provider_model_unmapped/);
+    assert.equal(calls.states.at(-1)?.body.status, "completed");
   });
 
   // PRD #1429 M3: the control — an ordinary Claude claim (no codex block) must never touch
@@ -818,7 +1051,7 @@ describe("ReviewRunner terminal journaling (PRD #1391 Run B M3b, D6)", () => {
 
 it("stale initial subscription review releases its operation scope and active registration", async () => {
   const { ActiveRunRegistry } = await import("../src/active-run-registry.js");
-  const { acquireCodexOperationScope } = await import("../src/codex-operation-scope.js");
+  const { acquireCodexOperationScope, codexOperationAuthorityIdentity } = await import("../src/codex-operation-scope.js");
   let retained = 0;
   const client = {
     hasFeature: () => true, codexOperationNegotiation: 1,
@@ -827,11 +1060,12 @@ it("stale initial subscription review releases its operation scope and active re
   } as unknown as WorkerClient;
   const activeRuns = new ActiveRunRegistry();
   const claim = { run_id: "review-stale", claim_generation: 7, review_target_run_id: "target",
-    branch: "topic", secrets: { codex: { auth_mode: "subscription" } } } as ClaimResponse;
+    branch: "topic", secrets: { codex: { auth_mode: "subscription", capability: "review-stale-capability" } } } as ClaimResponse;
   await new ReviewRunner(client, {} as never, nullLogger(), { activeRuns }).execute(claim);
   assert.equal(retained, 0, "stale review must release its operation flight");
   assert.equal(activeRuns.size, 0, "stale review must clear its active registration");
-  const next = acquireCodexOperationScope(client, claim.run_id, 7);
+  const next = acquireCodexOperationScope(client, claim.run_id, 7, {}, undefined, undefined, undefined,
+    codexOperationAuthorityIdentity(claim.secrets.codex!.capability));
   try {
     assert.doesNotThrow(() => next.bind(async () => () => true), "reacquisition must get a fresh scope");
   } finally { next.close(); }

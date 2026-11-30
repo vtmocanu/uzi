@@ -47,7 +47,7 @@ func setRepoDefault(f *crFix, repoID uuid.UUID, value any) {
 func (f *crFix) createIssueRun(t *testing.T, iid int64, seed *SeededPlan) uuid.UUID {
 	t.Helper()
 	seedEligibleIssue(t, f.env, f.repo, iid)
-	run, err := f.svc.CreateRun(f.env.ctx, f.user, f.repo, iid, "desc", nil, nil, false, seed, nil, nil, nil)
+	run, err := f.svc.CreateRun(f.env.ctx, f.user, f.repo, iid, "desc", nil, nil, false, seed, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("CreateRun(%d): %v", iid, err)
 	}
@@ -108,7 +108,7 @@ func TestAgentSourceRequestClaimGateLiveDB(t *testing.T) {
 		{"default", func(*crFix) {}, nil},
 		{"capability_aware off", func(f *crFix) { f.svc.capabilitySettings = fakeCapabilitySettings{on: false} }, nil},
 		{"old worker reporting every other protocol capability", func(*crFix) {}, []string{
-			capability.CompletionInterlockV1, capability.CIConfigGuardV1, capability.CodexHarnessV1, capability.CodexRuntimeV2,
+			capability.CompletionInterlockV1, capability.CIConfigGuardV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3,
 			capability.RecoveryArchiveV1, capability.CrossCheckV1, capability.JobRunnerV1, capability.GateRevisionV1,
 		}},
 	} {

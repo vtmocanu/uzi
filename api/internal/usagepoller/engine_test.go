@@ -84,6 +84,24 @@ func (f *fakeStore) ListAnthropicTokensToPoll(context.Context) ([]store.ListAnth
 	}
 	return out, nil
 }
+
+// ListAnthropicTokensToPollForUser mirrors the owner-scoped query: one user's enabled
+// tokens, with the same notify/revision/generation projection as the factory listing.
+func (f *fakeStore) ListAnthropicTokensToPollForUser(_ context.Context, userID uuid.UUID) ([]store.ListAnthropicTokensToPollForUserRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []store.ListAnthropicTokensToPollForUserRow{}
+	for _, r := range f.rows {
+		if r.UserID != userID || f.disabled[r.ID] {
+			continue
+		}
+		r.NotifyEarlyLimitReset = f.notify[r.UserID]
+		r.EnablementRev = f.rev[r.ID]
+		r.AnthropicSuccessGeneration = f.generation[r.ID]
+		out = append(out, store.ListAnthropicTokensToPollForUserRow(r))
+	}
+	return out, nil
+}
 func (f *fakeStore) GetAnthropicTokenToPoll(_ context.Context, arg store.GetAnthropicTokenToPollParams) (store.GetAnthropicTokenToPollRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -494,6 +512,19 @@ func (m *multiTokenStore) ListAnthropicTokensToPoll(context.Context) ([]store.Li
 	for i, r := range m.rows {
 		r.NotifyEarlyLimitReset = m.notify[r.UserID]
 		out[i] = r
+	}
+	return out, nil
+}
+func (m *multiTokenStore) ListAnthropicTokensToPollForUser(_ context.Context, userID uuid.UUID) ([]store.ListAnthropicTokensToPollForUserRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []store.ListAnthropicTokensToPollForUserRow{}
+	for _, r := range m.rows {
+		if r.UserID != userID {
+			continue
+		}
+		r.NotifyEarlyLimitReset = m.notify[r.UserID]
+		out = append(out, store.ListAnthropicTokensToPollForUserRow(r))
 	}
 	return out, nil
 }
@@ -1129,5 +1160,32 @@ func TestPollFailureIsLogged(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("log %q missing %q", out, want)
 		}
+	}
+}
+
+// TestUpsertReturnsWrittenInstant (PRD #4123 M3): upsert reports the exact synced_at it wrote,
+// truncated to microseconds (the column's precision), and a fence-refused write reports none.
+func TestUpsertReturnsWrittenInstant(t *testing.T) {
+	user := uuid.New()
+	st := newFakeStore(user)
+	e, clk := newEngine(t, st, &fakeOpener{}, &fakeClient{}, false)
+	clk.set(time.Date(2026, 7, 15, 12, 0, 0, 123456789, time.UTC))
+
+	written, at, err := e.upsert(context.Background(), user, user, 0, reading(10, 50, anthropic.SourceUsageEndpoint))
+	if err != nil || !written {
+		t.Fatalf("upsert = (%v, %v), want written", written, err)
+	}
+	want := time.Date(2026, 7, 15, 12, 0, 0, 123456000, time.UTC)
+	if !at.Equal(want) {
+		t.Fatalf("returned instant = %v, want %v", at, want)
+	}
+	if got := st.upserts[user].SyncedAt.Time; !got.Equal(at) {
+		t.Fatalf("persisted synced_at = %v, returned %v", got, at)
+	}
+
+	st.disabled[user] = true
+	written, at, err = e.upsert(context.Background(), user, user, 0, reading(10, 50, anthropic.SourceUsageEndpoint))
+	if err != nil || written || !at.IsZero() {
+		t.Fatalf("fenced upsert = (%v, %v, %v), want not written, zero instant", written, at, err)
 	}
 }

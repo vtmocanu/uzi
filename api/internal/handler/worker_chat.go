@@ -15,6 +15,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -94,6 +95,9 @@ func (h *Handler) WorkerChatListRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]workerRunListItemDTO, 0, len(rows))
 	for _, row := range rows {
+		if row.Kind == runkind.EvalTrial {
+			continue
+		}
 		out = append(out, workerRunListItemDTO{
 			ID:            row.ID.String(),
 			Kind:          row.Kind,
@@ -332,6 +336,8 @@ func (h *Handler) WorkerCreateProposal(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusConflict, "the chat has ended; cannot add a proposal")
 		case errors.Is(err, workersvc.ErrRepoNotFound):
 			httpx.Error(w, http.StatusNotFound, "repo not found for this worker's user")
+		case errors.Is(err, workersvc.ErrRepoNeverEnabled):
+			writeNeverEnabled(w, err)
 		case errors.Is(err, workersvc.ErrProposalCapReached):
 			httpx.Error(w, http.StatusConflict, "too many pending proposals for this chat; resolve some first")
 		default:

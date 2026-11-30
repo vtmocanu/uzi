@@ -13,7 +13,7 @@ import { FakeApi } from "./fake-api.js";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { makeClaim, nullLogger, testGitCacheOptions } from "./helpers.js";
 import { WorkerClient } from "../src/client.js";
-import { GitCache } from "../src/git.js";
+import { GitCache, type GitCacheOptions } from "../src/git.js";
 import { defaultGitleaksShim } from "./gitleaks-shim.js";
 import {
   type Executor,
@@ -59,36 +59,58 @@ export function installHarness(
 ): void {
   // issue #2213: a runner flow over a planted unreadable process latches the worker-wide quarantine.
   resetResidueQuarantineAfterEach();
-  beforeEach(async (t) => {
-    api = new FakeApi(TOKEN);
-    baseUrl = await api.listen();
-    fx = makeFixture({}, { testName: t.fullName ?? t.name });
-    git = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions({ gitleaksBin: defaultGitleaksShim() }));
-    homeDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "uzi-runnerhome-"));
-    client = new WorkerClient(baseUrl, TOKEN, "0.1.0-test", nullLogger(), {
-      sleep: async () => {},
-      terminalRetrySchedule: [1, 1],
-      ...clientOptions,
-    });
-  });
+  beforeEach(async (t) => { await setUpHarness(t, clientOptions); });
 
   afterEach(async () => {
     // Node runs afterEach before t.after. Join test-owned flights while their API and paths
     // still exist; a t.after join alone can otherwise recreate a fixture after its removal.
+    await tearDownHarness(beforeCleanup);
+  });
+}
+
+/** The per-test setup installHarness registers as beforeEach; exported so one test can tear down and rebuild a fresh scene. */
+export async function setUpHarness(
+  t: { fullName?: string; name: string },
+  clientOptions: { httpTimeoutMs?: number; fetch?: typeof fetch } = {},
+): Promise<void> {
+  api = new FakeApi(TOKEN);
+  baseUrl = await api.listen();
+  fx = makeFixture({}, { testName: t.fullName ?? t.name });
+  git = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions({ gitleaksBin: defaultGitleaksShim() }));
+  homeDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "uzi-runnerhome-"));
+  client = new WorkerClient(baseUrl, TOKEN, "0.1.0-test", nullLogger(), {
+    sleep: async () => {},
+    terminalRetrySchedule: [1, 1],
+    ...clientOptions,
+  });
+}
+
+/** The per-test teardown installHarness registers as afterEach. */
+export async function tearDownHarness(beforeCleanup?: () => Promise<void>): Promise<void> {
+  try {
+    if (beforeCleanup) await beforeCleanup();
+  } finally {
     try {
-      if (beforeCleanup) await beforeCleanup();
+      await api.close();
     } finally {
       try {
-        await api.close();
+        fx.cleanup();
       } finally {
-        try {
-          fx.cleanup();
-        } finally {
-          fs.rmSync(homeDir, { recursive: true, force: true });
-        }
+        fs.rmSync(homeDir, { recursive: true, force: true });
       }
     }
-  });
+  }
+}
+
+/**
+ * A brand new GitCache over the same data dir with its own options (e.g. process nonce): no
+ * in-process refusal state of the GitCache survives. The WorkerClient (and anything installed on
+ * it), the fake api and module-level state persist, so this is not a full process restart.
+ */
+export function restartGitCache(opts: GitCacheOptions = {}): GitCache {
+  git = new GitCache(fx.dataDir, nullLogger(), undefined,
+    testGitCacheOptions({ gitleaksBin: defaultGitleaksShim(), ...opts }));
+  return git;
 }
 
 // PRD #51 M3 (b): the run's working tree is the RUNNER CLONE under runner/, not a

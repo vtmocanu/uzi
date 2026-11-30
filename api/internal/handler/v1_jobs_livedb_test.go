@@ -19,6 +19,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 	"github.com/vtmocanu/uzi/api/internal/producttoken"
+	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
@@ -382,6 +383,46 @@ func TestV1JobsCreateLiveDB(t *testing.T) {
 		e.exec(`UPDATE products SET allowed_job_types = '{}' WHERE id = $1`, product)
 		e.want(e.call(http.MethodPost, "/api/v1/jobs", pTok.token, v1MinimalJob), http.StatusForbidden, "job_type_not_allowed")
 		e.exec(`UPDATE products SET allowed_job_types = '{research}' WHERE id = $1`, product)
+	})
+
+	t.Run("an owner whose provider source cannot serve a run is refused with the typed 409 and nothing is created", func(t *testing.T) {
+		// Issue #4541 and PRD #4322 M1b: a job under a provider source is provider-bound when the
+		// source is usable (TestV1JobsProviderSourceLiveDB); a source that cannot serve a run (a bare
+		// provider row has no revision) is the typed provider_source_unusable 409, never a logged 500
+		// and never a silent vendor fallback.
+		provUser, provTok := e.user()
+		e.selectProvider(provUser)
+		e.want(e.call(http.MethodPost, "/api/v1/jobs", provTok, v1MinimalJob), http.StatusConflict, "provider_source_unusable")
+		if n := e.jobCount(provTok); n != 0 {
+			t.Fatalf("job runs = %d, want 0", n)
+		}
+		var origins int
+		if err := e.pool.QueryRow(context.Background(),
+			`SELECT count(*) FROM job_origins o JOIN runs r ON r.id = o.run_id WHERE r.user_id = $1`, provUser).Scan(&origins); err != nil {
+			t.Fatal(err)
+		}
+		if origins != 0 {
+			t.Fatalf("job origins = %d, want 0", origins)
+		}
+	})
+}
+
+// selectProvider makes the user's Claude source a model provider of their own (a bare provider row
+// is enough: any non-NULL users.claude_provider_id is a set source).
+func (e *v1JobsEnv) selectProvider(user uuid.UUID) {
+	e.t.Helper()
+	ctx := context.Background()
+	p, err := e.h.q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: user, Name: "p-" + uuid.NewString()[:8], Engine: "claude"})
+	if err != nil {
+		e.t.Fatalf("insert provider: %v", err)
+	}
+	e.exec(`UPDATE users SET claude_provider_id = $2, claude_provider_scope_id = id WHERE id = $1`, user, p.ID)
+	// Registered after the user's cleanup, so it runs first: a selected provider cannot be deleted
+	// (RESTRICT).
+	e.t.Cleanup(func() {
+		if _, err := e.pool.Exec(ctx, `UPDATE users SET claude_provider_id = NULL, claude_provider_scope_id = NULL WHERE id = $1`, user); err != nil {
+			e.t.Errorf("clear the Claude source in cleanup: %v", err)
+		}
 	})
 }
 
