@@ -102,6 +102,50 @@ func waitForSettled(t *testing.T, pool *pgxpool.Pool, id uuid.UUID) (reason *str
 	}
 }
 
+// isolateForeignClaims keeps the durable claim (Redeliverer.Pass and the store's
+// ClaimPendingSlackNotifications are global, oldest-first and limited) away from every other
+// user's pending rows. It locks them FOR UPDATE on a separate transaction so the claim's FOR UPDATE
+// SKIP LOCKED skips them, and leaves the owner's rows free. The returned release rolls the
+// transaction back; it is idempotent and also registered with t.Cleanup. The lock query uses SKIP
+// LOCKED itself, so a row another session holds never blocks this helper, and a context bounds it.
+func isolateForeignClaims(t *testing.T, pool *pgxpool.Pool, owner uuid.UUID) (release func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin isolation tx: %v", err)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer rollbackCancel()
+			if err := tx.Rollback(rollbackCtx); err != nil {
+				t.Errorf("isolation rollback: %v", err)
+			}
+		})
+	}
+	t.Cleanup(release)
+	rows, err := tx.Query(ctx, `SELECT id FROM notifications
+WHERE user_id <> $1 AND slack_render IS NOT NULL AND slack_delivered_at IS NULL FOR UPDATE SKIP LOCKED`, owner)
+	if err != nil {
+		t.Fatalf("lock foreign pending rows: %v", err)
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatalf("scan locked foreign row: %v", err)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("lock foreign pending rows: %v", err)
+	}
+	return release
+}
+
 // TestSlackAutomationOffRedeliveryLiveDB proves the durable Slack path honours an owner's
 // automation=off preference end to end (PRD #4849 Example 3), against real notifysvc, a real
 // Redeliverer and a real slacksvc.Notifier on a live database: a halt notification is settled
@@ -147,6 +191,9 @@ func TestSlackAutomationOffRedeliveryLiveDB(t *testing.T) {
 	}
 	claimOne := func(t *testing.T) []store.ClaimPendingSlackNotificationsRow {
 		t.Helper()
+		// Other users' pending rows are locked for the duration of the claim, so it can only
+		// select (and bump the attempts of) this test's own rows.
+		defer isolateForeignClaims(t, pool, owner)()
 		rows, err := q.ClaimPendingSlackNotifications(ctx, store.ClaimPendingSlackNotificationsParams{
 			RetryAfterSecs: int32(notifysvc.SlackRetryAfter / time.Second), MaxAttempts: notifysvc.MaxSlackAttempts, Lim: 1,
 		})
@@ -175,8 +222,9 @@ func TestSlackAutomationOffRedeliveryLiveDB(t *testing.T) {
 		t.Fatalf("live halt notification posted %d DMs with automation off, want 0", n)
 	}
 
-	// (2) A lone stale control row, older than anything else in the database: the claim must
-	// select exactly it, which shows the claim query and the fixture ordering work, then settle it.
+	// (2) A lone stale control row, the oldest of this test's pending rows (every other user's
+	// pending rows are locked out of the claim): the claim must select exactly it, which shows the
+	// claim query and the fixture ordering work, then settle it.
 	control := insertDurable(t, "ci_autofix_halted", "1990-01-01")
 	rows := claimOne(t)
 	if len(rows) != 1 || rows[0].ID != control {
@@ -191,7 +239,13 @@ func TestSlackAutomationOffRedeliveryLiveDB(t *testing.T) {
 	fixture := insertDurable(t, "ci_autofix_halted", "1990-01-02")
 	poster2 := &prefsRedeliveryPoster{}
 	rec2 := startPrefsNotifier(t, q, poster2)
+	// The settled live row and the control row are made stale first: a claim that stopped
+	// filtering on slack_delivered_at would then hand them to the Slacker, so the assertion below
+	// can fail. Other users' pending rows are locked out of the pass.
+	makeStale(t, liveRow.ID, control)
+	releaseIsolation := isolateForeignClaims(t, pool, owner)
 	published, err := notifysvc.NewRedeliverer(q, rec2, nil).Pass(ctx)
+	releaseIsolation()
 	if err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
@@ -209,8 +263,8 @@ func TestSlackAutomationOffRedeliveryLiveDB(t *testing.T) {
 	}
 
 	// (4) Settled rows are never claimed again, however stale their last attempt. All three are
-	// the oldest candidates in the database, so a claim that dropped the delivered filter would
-	// return one of them.
+	// the only unlocked candidates, so a claim that dropped the delivered filter would return one
+	// of them.
 	makeStale(t, liveRow.ID, control, fixture)
 	for _, r := range claimOne(t) {
 		if r.ID == liveRow.ID || r.ID == control || r.ID == fixture {

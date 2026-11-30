@@ -120,11 +120,19 @@ func decodeSlackPrefsBody(t *testing.T, rec *httptest.ResponseRecorder) apitypes
 func TestSlackPrefsRequireAUser(t *testing.T) {
 	db := &fakePrefsDB{}
 	h := &Handler{q: store.New(db)}
-	for name, fn := range map[string]http.HandlerFunc{"GET": h.GetMySlackPrefs, "PUT": h.PutMySlackPrefs} {
+	cases := []struct {
+		name   string
+		fn     http.HandlerFunc
+		method string
+	}{
+		{"GET", h.GetMySlackPrefs, http.MethodGet},
+		{"PUT", h.PutMySlackPrefs, http.MethodPut},
+	}
+	for _, tc := range cases {
 		rec := httptest.NewRecorder()
-		fn(rec, httptest.NewRequest(http.MethodPut, "/api/me/slack/prefs", strings.NewReader(`{"progress":"card_only"}`)))
+		tc.fn(rec, httptest.NewRequest(tc.method, "/api/me/slack/prefs", strings.NewReader(`{"progress":"card_only"}`)))
 		if rec.Code != http.StatusUnauthorized {
-			t.Errorf("%s without a user = %d, want 401", name, rec.Code)
+			t.Errorf("%s without a user = %d, want 401", tc.name, rec.Code)
 		}
 	}
 	if len(db.upserts) != 0 {
@@ -257,6 +265,29 @@ func TestPutMySlackPrefsRefusesReadOnlyAdminToken(t *testing.T) {
 	}
 	if len(db.upserts) != 0 {
 		t.Fatalf("a refused admin_ro PUT reached the store: %v", db.upserts)
+	}
+}
+
+// The read-only refusal comes before the body is decoded or validated, so an invalid body from a
+// read-only token is still a 403 and never a 400.
+func TestPutMySlackPrefsReadOnlyAdminTokenRefusedBeforeDecoding(t *testing.T) {
+	for name, body := range map[string]string{
+		"invalid value": `{"outcome":"bogus"}`,
+		"not json":      `nope`,
+		"empty body":    ``,
+		"unknown field": `{"progress":"card_only","extra":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &fakePrefsDB{}
+			h := &Handler{q: store.New(db)}
+			rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), clitoken.ScopeAdminRO)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("admin_ro PUT with body %q = %d, want 403; body=%s", body, rec.Code, rec.Body.String())
+			}
+			if len(db.upserts) != 0 {
+				t.Fatalf("a refused admin_ro PUT reached the store: %v", db.upserts)
+			}
+		})
 	}
 }
 
