@@ -197,20 +197,25 @@ func (s *Service) ConfigurePublicationPolicy(ctx context.Context, owner, repo uu
 }
 
 type publicationObservation struct {
-	scope      store.GetEvalPublicationScopeRow
-	repository forge.DraftRepository
-	targetHead string
-	reason     string
+	scope          store.GetEvalPublicationScopeRow
+	policyRevision int64
+	repository     forge.DraftRepository
+	targetHead     string
+	reason         string
 }
 
 // Observe outside the admission transaction. The owner lock protects policy
 // resolution, and a locked scope read checks that this observation still applies.
 func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID, requested string) (publicationObservation, error) {
+	policy, err := readPublicationPolicy(ctx, s.q, owner, repo)
+	if err != nil {
+		return publicationObservation{}, err
+	}
 	scope, err := s.q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: owner, RepoID: repo})
 	if err != nil {
 		return publicationObservation{}, mapNotFound(err)
 	}
-	observed := publicationObservation{scope: scope}
+	observed := publicationObservation{scope: scope, policyRevision: policy.Revision}
 	switch {
 	case requested == publishLocal:
 		observed.reason = "local_requested"
@@ -222,6 +227,8 @@ func (s *Service) observePublication(ctx context.Context, owner, repo uuid.UUID,
 		observed.reason = "connection_unverified"
 	case scope.ForgeOrigin == "" || scope.ForgeProjectID <= 0:
 		observed.reason = "draft_unavailable"
+	case requested == "" && !policy.DraftPREnabled:
+		observed.reason = "repository_opted_out"
 	default:
 		code, err := s.forges.CodeHostForRepo(ctx, owner, repo)
 		if err != nil {
@@ -270,7 +277,7 @@ func (s *Service) observeDraftTargetHead(ctx context.Context, owner, repo uuid.U
 	return head, nil
 }
 
-func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.UUID, requested, base string, implicit bool, maxTrials int32, observed publicationObservation) (*PublicationDisclosure, error) {
+func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.UUID, base string, implicit bool, maxTrials int32, observed publicationObservation) (*PublicationDisclosure, error) {
 	scope, err := q.GetEvalPublicationScope(ctx, store.GetEvalPublicationScopeParams{OwnerUserID: owner, RepoID: repo})
 	if err != nil {
 		return nil, mapNotFound(err)
@@ -282,15 +289,14 @@ func resolvePublication(ctx context.Context, q *store.Queries, owner, repo uuid.
 	if err != nil {
 		return nil, err
 	}
+	if policy.Revision != observed.policyRevision {
+		return nil, ErrAdmissionChanged
+	}
 	disclosure := &PublicationDisclosure{
 		Mode: publishLocal, Reason: observed.reason, RepoID: repo, Repository: scope.PathWithNamespace,
 		PolicyRevision: policy.Revision, ImplicitBase: implicit,
 	}
 	if observed.reason != "" {
-		return disclosure, nil
-	}
-	if requested == "" && !policy.DraftPREnabled {
-		disclosure.Reason = "repository_opted_out"
 		return disclosure, nil
 	}
 	disclosure.Mode = publishDraftPR
@@ -329,7 +335,7 @@ func freezePublication(ctx context.Context, q *store.Queries, row store.Eval, di
 
 func refreshPublicationAdmission(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval, admission storedAdmission, observed publicationObservation) (store.Eval, bool, error) {
 	previous := admission.Publication
-	next, err := resolvePublication(ctx, q, row.OwnerUserID, row.RepoID, admission.RequestedPublication, row.BaseSha, previous.ImplicitBase, row.MaxTrials, observed)
+	next, err := resolvePublication(ctx, q, row.OwnerUserID, row.RepoID, row.BaseSha, previous.ImplicitBase, row.MaxTrials, observed)
 	if err != nil {
 		return store.Eval{}, false, err
 	}

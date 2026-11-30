@@ -47,7 +47,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	}
 	var issue forge.Issue
 	var base string
-	if req.BaseSHA == "" && observed.repository.TargetRef != "" {
+	if req.BaseSHA == "" && observed.reason == "" {
 		issue, err = s.openIssue(ctx, ownerID, repo, req.IssueIID)
 		if err == nil {
 			base, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
@@ -145,7 +145,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err != nil {
 		return View{}, err
 	}
-	summary.Publication, err = resolvePublication(ctx, q, ownerID, repo.ID, req.Publish, base, req.BaseSHA == "", summary.MaxTrials, observed)
+	summary.Publication, err = resolvePublication(ctx, q, ownerID, repo.ID, base, req.BaseSHA == "", summary.MaxTrials, observed)
 	if err != nil {
 		return View{}, err
 	}
@@ -261,7 +261,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			if err != nil {
 				return View{}, err
 			}
-			if prior.Publication.ImplicitBase && observed.repository.TargetRef != "" &&
+			if prior.Publication.ImplicitBase && observed.reason == "" &&
 				(prior.Publication.TargetRef != observed.repository.TargetRef || prior.Publication.Repository != observed.repository.Path) {
 				observed.targetHead, err = s.observeDraftTargetHead(ctx, ownerID, repo.ID, observed)
 				if err != nil {

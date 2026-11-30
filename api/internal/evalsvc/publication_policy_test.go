@@ -25,7 +25,15 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
-func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
+type admissionFixture struct {
+	pool              *pgxpool.Pool
+	owner, conn, repo uuid.UUID
+	forgeURL          string
+	exec              func(string, ...any)
+}
+
+func newPublicationAdmissionFixture(t *testing.T) admissionFixture {
+	t.Helper()
 	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("UZI_TEST_DATABASE_URL is unset")
@@ -56,6 +64,14 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	exec(`INSERT INTO user_secrets (user_id,kind,label,ciphertext,sealed_with,is_default)
 		VALUES ($1,'anthropic_token','eval credential',$2,'master',true)`, owner, []byte{1})
 
+	return admissionFixture{pool: pool, owner: owner, conn: conn, repo: repo, forgeURL: forgeURL, exec: exec}
+}
+
+func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
+	fixture := newPublicationAdmissionFixture(t)
+	pool, owner, conn, repo, exec := fixture.pool, fixture.owner, fixture.conn, fixture.repo, fixture.exec
+	forgeURL := fixture.forgeURL
+	ctx := t.Context()
 	src := &publicationSourceFixture{sourceFixture: sourceFixture{
 		base: strings.Repeat("a", 40), issue: forge.Issue{IID: 9, State: "opened"},
 		draftRepo: forge.DraftRepository{ID: 42, Visibility: forge.RepositoryPrivate, Path: "g/eval", TargetRef: "refs/heads/main"},
@@ -412,7 +428,99 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 
 }
 
-type publicationSourceFixture struct{ sourceFixture }
+func TestPublicationAdmissionImplicitBasePolicyLiveDB(t *testing.T) {
+	fixture := newPublicationAdmissionFixture(t)
+	pool, owner, repo := fixture.pool, fixture.owner, fixture.repo
+	ctx := t.Context()
+	localBase := strings.Repeat("a", 40)
+	draftBase := strings.Repeat("b", 40)
+	draftLookupErr := errors.New("draft branch lookup failed")
+	src := &publicationSourceFixture{sourceFixture: sourceFixture{
+		base: localBase, issue: forge.Issue{IID: 9, State: "opened"},
+		draftRepo: forge.DraftRepository{ID: 42, Visibility: forge.RepositoryPrivate, Path: "g/eval", TargetRef: "refs/heads/main"},
+	}}
+	q := store.New(pool)
+	svc := New(pool, src, workersvc.New(q, nil, workersvc.Params{}))
+	setPolicy := func(revision int64, enabled bool) {
+		t.Helper()
+		if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, revision, enabled, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := CreateRequest{
+		RepoID: repo, IssueIID: 9, IdempotencyKey: uuid.NewString(),
+		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Trials: 1}},
+	}
+	assertAdmission := func(view View, err error, mode, reason, base string, policyRevision int64) {
+		t.Helper()
+		disclosure := view.AdmissionSummary.Publication
+		if err != nil || view.Status != "draft" || disclosure == nil || disclosure.Mode != mode ||
+			disclosure.Reason != reason || disclosure.PolicyRevision != policyRevision || !disclosure.ImplicitBase ||
+			view.AdmissionSummary.BaseSHA != base {
+			t.Fatalf("admission = %+v, disclosure = %+v, err = %v", view, disclosure, err)
+		}
+	}
+
+	// Advance the policy while Create is observing the draft target.
+	src.draftHead = func() (string, error) {
+		setPolicy(0, false)
+		return draftBase, nil
+	}
+	if _, err := svc.Create(ctx, owner, req); !errors.Is(err, ErrAdmissionChanged) {
+		t.Fatalf("Create with stale policy observation: %v", err)
+	}
+	src.draftHead = func() (string, error) { return "", draftLookupErr }
+	local, err := svc.Create(ctx, owner, req)
+	assertAdmission(local, err, publishLocal, "repository_opted_out", localBase, 1)
+
+	override := req
+	override.Publish = "draft-pr"
+	override.IdempotencyKey = uuid.NewString()
+	if _, err := svc.Create(ctx, owner, override); !errors.Is(err, draftLookupErr) {
+		t.Fatalf("explicit override did not use draft lookup: %v", err)
+	}
+	src.draftHead = func() (string, error) { return draftBase, nil }
+	explicit, err := svc.Create(ctx, owner, override)
+	assertAdmission(explicit, err, publishDraftPR, "", draftBase, 1)
+
+	setPolicy(1, true)
+	src.draftHead = func() (string, error) {
+		setPolicy(2, false)
+		return draftBase, nil
+	}
+	if _, err := svc.Confirm(ctx, owner, local.ID, local.Revision); !errors.Is(err, ErrAdmissionChanged) {
+		t.Fatalf("Confirm with stale policy observation: %v", err)
+	}
+	setPolicy(3, true)
+	src.draftHead = func() (string, error) { return draftBase, nil }
+	draft, err := svc.Confirm(ctx, owner, local.ID, local.Revision)
+	assertAdmission(draft, err, publishDraftPR, "", draftBase, 4)
+	if draft.Revision != local.Revision+1 || draft.AdmissionSummary.Publication.BaseSHA != draftBase {
+		t.Fatalf("opt-in refresh revision or draft base: %+v", draft)
+	}
+	var trialCount int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM eval_trials WHERE eval_id=$1 AND base_sha=$2 AND run_id IS NULL",
+		draft.ID, draftBase).Scan(&trialCount); err != nil || trialCount != 2 {
+		t.Fatalf("opt-in trial bases: count = %d, err = %v", trialCount, err)
+	}
+
+	setPolicy(4, false)
+	src.draftRepo.TargetRef = "refs/heads/next"
+	src.draftHead = func() (string, error) { return "", draftLookupErr }
+	refreshed, err := svc.Confirm(ctx, owner, draft.ID, draft.Revision)
+	assertAdmission(refreshed, err, publishLocal, "repository_opted_out", draftBase, 5)
+	if refreshed.Revision != draft.Revision+1 {
+		t.Fatalf("opt-out refresh revision = %d", refreshed.Revision)
+	}
+	if _, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: draft.ID, OwnerUserID: owner}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("opt-out retained draft settings: %v", err)
+	}
+}
+
+type publicationSourceFixture struct {
+	sourceFixture
+	draftHead func() (string, error)
+}
 
 func (f *publicationSourceFixture) CodeHostForRepo(context.Context, uuid.UUID, uuid.UUID) (forge.CodeHost, error) {
 	return f, nil
@@ -421,6 +529,9 @@ func (f *publicationSourceFixture) CodeHostForRepo(context.Context, uuid.UUID, u
 func (f *publicationSourceFixture) LookupDraftTargetHead(_ context.Context, repo forge.DraftRepository) (string, error) {
 	if repo != f.draftRepo {
 		return "", forge.ErrDraftEvidence
+	}
+	if f.draftHead != nil {
+		return f.draftHead()
 	}
 	return f.base, f.baseErr
 }
