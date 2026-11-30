@@ -1,6 +1,6 @@
 # PRD #4811: Eval draft PRs and CI evidence
 
-**Status**: Draft  
+**Status**: Done (2026-11-30)
 **Priority**: Normal  
 **Umbrella**: #4808  
 **Blocked by**: #4809
@@ -185,3 +185,10 @@ reconciliation. Extend `docs/evals.md` and run `task docs:sync`.
 - CI runs on the live target. A private target branch would add a forge write and
   change which existing workflows can run. One batch lets owners review the
   whole comparison while the repo cap bounds retained drafts.
+- Publication uses an eval-specific broker entry point. It leaves generic worker
+  ref operations outside the reserved namespace. Artifacts with unsupported
+  patch formats or incomplete scanner coverage remain local.
+- CI evidence can survive an incomplete refresh as the last verified observation.
+  A positive custody contradiction or an observed base change invalidates it.
+  A closed draft may reopen within the original CI window, so polling does not
+  advance its separate cleanup schedule.
