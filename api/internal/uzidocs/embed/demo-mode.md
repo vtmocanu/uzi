@@ -62,9 +62,16 @@ edit the instance branding while demo mode is on.
   title and favicon base also use the stock defaults. POWERED BY text and
   logos are hidden in every placement.
 - **License credit**: the optional build-time MIT author credit is hidden.
+- **Runtime web modules**: module entries in the sidebar and the command
+  menu are hidden, as are headings of sections that hold only modules (the
+  default "Modules" section or a custom one). This covers every configured
+  module. Module page content is never masked; to show modules as they are,
+  turn on **Show modules in demo mode** in the same Demo mode card. That
+  preference is per device, off by default, and available only while demo
+  mode is on. A module's `/m/<id>` URL still opens its page.
 
-Turning demo mode off restores the real branding and any enabled license
-credit immediately. No server branding settings change. See
+Turning demo mode off restores the real branding, any enabled license
+credit and module entries immediately. No server branding settings change. See
 [Branding](branding.md) for the instance-wide settings.
 
 ## Things to know before you screenshot

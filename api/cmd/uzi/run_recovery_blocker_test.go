@@ -225,3 +225,61 @@ func TestRecoveryBlockerNoHoldsAndCancellation(t *testing.T) {
 		t.Fatalf("cancellation swallowed: out=%q exit=%d", out, code)
 	}
 }
+
+func TestRecoveryPublicationForgeAuthRejectedLine(t *testing.T) {
+	const want = "run " + recoveryHeldRunID + ": The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume."
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name string
+		run  apitypes.RunDTO
+		show bool
+	}{
+		{"auth rejected", apitypes.RunDTO{Status: "recovery_wait", RecoveryWaitPhase: str("publication"), PublicationHoldReason: str("publication_forge_auth_rejected")}, true},
+		{"model required", apitypes.RunDTO{Status: "recovery_wait", RecoveryWaitPhase: str("publication"), PublicationHoldReason: str("publication_model_required")}, false},
+		{"non-publication wait", apitypes.RunDTO{Status: "recovery_wait", RecoveryWaitPhase: str("agent"), PublicationHoldReason: str("publication_forge_auth_rejected")}, false},
+		{"not parked", apitypes.RunDTO{Status: "running", RecoveryWaitPhase: str("publication"), PublicationHoldReason: str("publication_forge_auth_rejected")}, false},
+	}
+	for _, tc := range cases {
+		for _, specific := range []bool{false, true} {
+			fc := &uzicli.FakeClient{
+				RecoveryHoldsResult: apitypes.RecoveryCustodyHoldsDTO{Holds: []apitypes.RecoveryCustodyHoldDTO{
+					{ID: "h1", RunID: recoveryHeldRunID, State: "open", Attention: "source_only"},
+				}},
+				RunByID: map[string]apitypes.RunDTO{recoveryHeldRunID: tc.run},
+			}
+			args := []string{"run", "recovery"}
+			if specific {
+				args = append(args, recoveryHeldRunID)
+			}
+			out, _, code := runCLI(t, fakeEnv(fc), args...)
+			if code != uzicli.ExitOK {
+				t.Fatalf("%s specific=%v exit=%d", tc.name, specific, code)
+			}
+			if got := strings.Count(out, want); (got == 1) != tc.show || got > 1 {
+				t.Errorf("%s specific=%v: line count=%d want shown=%v\n%s", tc.name, specific, got, tc.show, out)
+			}
+			jout, jerr, jcode := runCLI(t, fakeEnv(fc), append(args, "--json")...)
+			if jcode != uzicli.ExitOK {
+				t.Fatalf("%s: JSON exit=%d stderr=%s", tc.name, jcode, jerr)
+			}
+			var data json.RawMessage = []byte(jout)
+			if !specific {
+				var owner struct{ Holds json.RawMessage }
+				if err := json.Unmarshal(data, &owner); err != nil {
+					t.Fatal(err)
+				}
+				data = owner.Holds
+			}
+			var holds []map[string]any
+			if err := json.Unmarshal(data, &holds); err != nil {
+				t.Fatal(err)
+			}
+			if len(holds) != 1 || holds[0]["id"] != "h1" {
+				t.Fatalf("%s: JSON must contain hold h1: %s", tc.name, jout)
+			}
+			if _, found := holds[0]["failure_reason"]; found {
+				t.Errorf("%s: JSON gained failure_reason: %s", tc.name, jout)
+			}
+		}
+	}
+}

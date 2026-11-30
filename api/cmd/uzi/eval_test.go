@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,17 +35,22 @@ func runEvalTest(t *testing.T, handler http.HandlerFunc, tty bool, args ...strin
 }
 
 func TestEvalCreate(t *testing.T) {
-	for _, key := range []string{"", "retry-key"} {
+	for _, key := range []string{"", "retry-key", "old-two-candidate-key"} {
 		t.Run("key="+key, func(t *testing.T) {
 			args := []string{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:provider:model",
 				"--base", strings.Repeat("a", 40), "--spend-threshold", "0"}
 			trials := 1
-			if key != "" {
+			if key == "retry-key" {
 				args = append(args, "--idempotency-key", key, "--effort", "high", "--provider-id", evalTestTrial)
 			} else {
 				trials = 3
 				args = append(args, "--candidate", "b=claude:model", "--trials", "3",
 					"--effort", "a=high", "--provider-id", "a="+evalTestTrial, "--effort", "b=low")
+				if key == "" {
+					args = append(args, "--lead-reviewer", "claude:opus", "--lead-reviewer-effort", "high")
+				} else {
+					args = append(args, "--idempotency-key", key)
+				}
 			}
 			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost || r.URL.Path != "/api/evals" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "Bearer uzc_test" {
@@ -68,6 +75,9 @@ func TestEvalCreate(t *testing.T) {
 					}},
 				}
 				if key == "" {
+					want["lead_reviewer"] = map[string]any{"harness": "claude", "model": "opus", "effort": "high"}
+				}
+				if key != "retry-key" {
 					want["candidates"] = append(want["candidates"].([]any), map[string]any{
 						"label": "b", "harness": "claude", "model": "model", "effort": "low", "trials": float64(3),
 					})
@@ -97,15 +107,65 @@ func TestEvalCreateLegacyEmptyOverrides(t *testing.T) {
 
 func TestEvalConfirmStaleRevision(t *testing.T) {
 	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://lead.example.test","max_runs":2}}}`)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
-		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/confirm" || string(body) != `{"revision":7}` {
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/confirm" || string(body) != `{"revision":7,"confirm_grading":true}` {
 			t.Errorf("confirm request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
 		}
 		w.WriteHeader(http.StatusConflict)
 		_, _ = io.WriteString(w, `{"error":"stale revision","reason":"revision_mismatch"}`)
-	}, false, "confirm", evalTestID, "--revision", "7")
+	}, false, "confirm", evalTestID, "--revision", "7", "--confirm-grading")
 	if code != uzicli.ExitConflict || out != "" || !strings.Contains(stderr, "revision_mismatch") {
 		t.Fatalf("code=%d, stdout=%q, stderr=%q", code, out, stderr)
+	}
+}
+
+func TestEvalConfirmPreviewsBothReviewerDestinations(t *testing.T) {
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://lead.example.test","cross_endpoint":"https://cross.example.test","max_runs":8}}}`)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != `{"revision":7,"confirm_grading":true,"confirm_cross_grading":true}` {
+			t.Errorf("confirmation = %q (%v)", body, err)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}, false, "confirm", evalTestID, "--revision", "7", "--confirm-grading")
+	if code != 0 || !strings.Contains(stderr, "up to 8 grading runs") ||
+		!strings.Contains(stderr, "https://lead.example.test (lead) and https://cross.example.test (cross)") {
+		t.Fatalf("confirm code=%d, preview=%q", code, stderr)
+	}
+}
+
+func TestEvalConfirmPreviewsThePairwiseMaximumBeforeConsent(t *testing.T) {
+	for _, accept := range []bool{false, true} {
+		t.Run(fmt.Sprint(accept), func(t *testing.T) {
+			args := []string{"confirm", evalTestID, "--revision", "7", "--confirm-grading"}
+			if accept {
+				args = append(args, "--confirm-pairwise-grading")
+			}
+			posted := false
+			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://lead.example.test","max_runs":6,"max_pairwise_runs":6}}}`)
+					return
+				}
+				posted = true
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != `{"revision":7,"confirm_grading":true,"confirm_pairwise_grading":true}` {
+					t.Errorf("pairwise confirmation = %q (%v)", body, err)
+				}
+				_, _ = io.WriteString(w, `{}`)
+			}, false, args...)
+			if posted != accept || (code == uzicli.ExitOK) != accept ||
+				!strings.Contains(stderr, "up to 6 pairwise grading runs sending both paired diffs to https://lead.example.test") {
+				t.Fatalf("posted=%v code=%d preview=%q", posted, code, stderr)
+			}
+		})
 	}
 }
 
@@ -203,6 +263,8 @@ func TestEvalRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 	for _, args := range [][]string{
 		{"confirm", evalTestID},
 		{"get", "../me"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--candidate", "b=claude:model"},
+		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--idempotency-key", "retry", "--lead-reviewer", ""},
 		{"patch", evalTestID, "not-a-trial-id"},
 		{"create", "--repo", evalTestRepo, "--issue", "0", "--candidate", "a=codex:model"},
 		{"create", "--repo", evalTestRepo, "--issue", "42", "--candidate", "a=codex:model", "--trials", "2"},
@@ -252,5 +314,80 @@ func TestEvalControlAndReportCommands(t *testing.T) {
 				t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 			}
 		})
+	}
+}
+
+type evalPreviewErrorWriter struct {
+	n      int
+	failAt int
+	err    error
+}
+
+func (w *evalPreviewErrorWriter) Write(p []byte) (int, error) {
+	w.n++
+	if w.n == w.failAt {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestEvalConfirmCannotProceedWhenConsentPreviewCannotBeWritten(t *testing.T) {
+	for _, failAt := range []int{1, 2} {
+		t.Run(fmt.Sprint(failAt), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/evals/"+evalTestID {
+					t.Errorf("unexpected request after preview failure: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://example.test","max_runs":3,"admission_notice":"Reviewer work can wait."}}}`)
+			}))
+			t.Cleanup(server.Close)
+			env := httpEnv(server)
+			writeErr := errors.New("could not write preview")
+			answers := strings.NewReader("yes\n")
+			env.Stdin, env.StdinTTY = answers, true
+			env.Stderr = &evalPreviewErrorWriter{failAt: failAt, err: writeErr}
+			cmd := newEvalConfirmCmd(env, &globalFlags{})
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs([]string{evalTestID, "--revision", "7"})
+			if err := cmd.Execute(); !errors.Is(err, writeErr) {
+				t.Fatalf("confirm error = %v, want %v", err, writeErr)
+			}
+			if answers.Len() != len("yes\n") {
+				t.Fatal("consent was read despite the failed preview")
+			}
+		})
+	}
+}
+
+func TestEvalCreateCrossReviewerProviders(t *testing.T) {
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/me/providers":
+			_, _ = io.WriteString(w, `{"enabled":true,"providers":[{"id":"`+evalTestID+`","name":"lead gateway","engine":"claude"}]}`)
+		case "/api/evals":
+			var req evalCreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode reviewer request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			lead := &evalReviewerRequest{Harness: "claude", Model: "sonnet", ProviderID: evalTestID}
+			cross := &evalReviewerRequest{Model: "gpt-6-sol", Effort: "medium", ProviderID: evalTestTrial}
+			if !reflect.DeepEqual(req.LeadReviewer, lead) || !reflect.DeepEqual(req.CrossReviewer, cross) {
+				t.Errorf("reviewers = %+v and %+v", req.LeadReviewer, req.CrossReviewer)
+			}
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, false, "create", "--repo", evalTestRepo, "--issue", "7",
+		"--candidate", "a=claude:sonnet", "--candidate", "b=codex:gpt-6-sol",
+		"--lead-reviewer", "claude:sonnet", "--lead-reviewer-provider", "lead gateway",
+		"--cross-reviewer", "gpt-6-sol", "--cross-reviewer-provider", evalTestTrial, "--cross-reviewer-effort", "medium")
+	if code != uzicli.ExitOK {
+		t.Fatalf("create exit=%d, stderr=%q", code, stderr)
 	}
 }

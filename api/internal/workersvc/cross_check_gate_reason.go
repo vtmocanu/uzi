@@ -107,7 +107,7 @@ func (s *Service) validatePlanCrossCheckGateReason(ctx context.Context, q Store,
 		// the human gate; a non-pass never auto-approves). Provider is attested only when its source
 		// is unusable, since no child exists at attestation; a usable source has a checker lane, and
 		// a source that vanished is no fact to attest. Only Vendor runs the vendor-resolution check.
-		harness, known := oppositeHarness(lead.Harness)
+		harness, known := OppositeHarness(lead.Harness)
 		if !known {
 			return ErrInvalidState
 		}

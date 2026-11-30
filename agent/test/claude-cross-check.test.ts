@@ -197,6 +197,31 @@ describe("buildClaudeCrossCheckOptions: the checker's confinement", () => {
     } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
   });
 
+  it("grade hooks reject nested .git paths and patterns", async () => {
+    const s = scratch();
+    try {
+      const marker = path.join(s.checkout, "nested", ".git", "marker");
+      fs.mkdirSync(path.dirname(marker), { recursive: true });
+      fs.writeFileSync(marker, "synthetic marker");
+      const grade = buildClaudeCrossCheckOptions({
+        cwd: s.checkout, homeDir: s.home, oauthToken: TOKEN, log: nullLogger(),
+        secretPaths: [], gate: { passed: true }, brief: "grade", grading: true,
+      });
+      const call = (options: SdkOptions, tool: string, input: Record<string, string>) =>
+        decide(options, { tool_name: tool, tool_input: input, cwd: s.checkout });
+      const plan = build(s);
+      for (const [tool, input] of [
+        ["Read", { file_path: marker }],
+        ["Glob", { pattern: "**/.git/marker" }],
+        ["Grep", { pattern: "marker", glob: "**/.git/marker" }],
+      ] as const) {
+        assert.equal(await call(plan, tool, input), "allow");
+        assert.match(await call(grade, tool, input), /pattern must be relative/, tool);
+      }
+      assert.equal(await call(grade, "Read", { file_path: path.join(s.checkout, "a.ts") }), "allow");
+    } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+  });
+
   it("lets Read open only this session's own authenticated SDK spill file under the SDK HOME", async () => {
     const s = scratch();
     try {

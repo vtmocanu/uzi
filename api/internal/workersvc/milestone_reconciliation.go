@@ -309,7 +309,7 @@ func (s *Service) beginClaimMutationWithUsage(ctx context.Context, w store.Worke
 		if err != nil {
 			return fail(err)
 		}
-		if observed.Kind == runkind.EvalTrial {
+		if observed.Kind == runkind.EvalTrial || observed.Kind == runkind.EvalGrade {
 			if current.SnapshotRegisterNonce != w.SnapshotRegisterNonce || !bytes.Equal(current.TokenHash, w.TokenHash) {
 				return fail(ErrStaleClaim)
 			}
@@ -324,6 +324,14 @@ func (s *Service) beginClaimMutationWithUsage(ctx context.Context, w store.Worke
 	}
 	if err != nil {
 		return fail(err)
+	}
+	if appendUsage && r.Kind == runkind.EvalGrade {
+		if g == nil || *g != r.ClaimGeneration {
+			return fail(ErrStaleClaim)
+		}
+		if _, err := readGradeClaim(ctx, q, w, id); err != nil {
+			return fail(ErrStaleClaim)
+		}
 	}
 	reconciled, err := reconciliationExists(ctx, tx, id)
 	if err != nil {

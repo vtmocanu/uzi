@@ -140,7 +140,7 @@ func (e *leadOverlayEnv) seedTry(t *testing.T, o overlayRun) (uuid.UUID, error) 
 		add("target_run_id", completedTarget("codex"))
 		add("report_only", true)
 		add("budget_wall_seconds", 600)
-	case "eval_trial":
+	case "eval_trial", "eval_grade":
 		add("repo_id", e.repo)
 		add("report_only", true)
 	case "chat":

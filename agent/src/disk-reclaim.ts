@@ -6,6 +6,7 @@ import { rmTreePinned } from "./rmtree.js";
 import { isGoWorkClean, removeGoWorkLeaves, type GoWorkRemoval } from "./go-work.js";
 import { dropRunCaches, isNoop, type DropRunCachesOptions, type RunCacheDropResult } from "./run-caches.js";
 import { isLiveModelPassHome } from "./model-pass.js";
+import { isLiveEvalGradeWorkspace } from "./eval-grade.js";
 import { HELPER_SLACK_MS, scanRunProcesses } from "./run-procs.js";
 import { DEFAULT_RECLAIM_MAX_CONSECUTIVE_FAILURES, TERMINAL_RUN_STATUSES, type RunStatusLookup } from "./home-reclaim.js";
 import type { RunDiskLocks } from "./run-disk-locks.js";
@@ -62,7 +63,7 @@ import { asWriter } from "./hibernation-inventory.js";
 const PROCESS_ENDED_PARK_STATUSES: ReadonlySet<string> = new Set(["limit_wait", "recovery_wait", "paused"]);
 
 /** The ephemeral HOMEs `runReadOnlyModelPass` creates under the HOME root (its `homePrefix`es). */
-const MODEL_PASS_HOME_RE = /^uzi-(?:judge|review|summary)-/;
+const MODEL_PASS_HOME_RE = /^uzi-(?:judge|review|summary|eval-grade)-/;
 
 /**
  * The margin {@link modelPassMinAgeMs} adds to the longest model-pass timeout: the abort
@@ -498,7 +499,7 @@ export async function runDiskReclaimPass(deps: DiskReclaimDeps): Promise<DiskRec
     ((home: string, l: Logger, o: { deadlineMs: number }) =>
       removeGoWorkLeaves(home, l, { select: { kind: "all" }, deadline: Date.now() + o.deadlineMs, reason: "disk_reclaim_parked" }));
   const memo = deps.cachesDropped;
-  const isModelPassLive = deps.isModelPassLive ?? isLiveModelPassHome;
+  const isModelPassLive = deps.isModelPassLive ?? ((directory) => isLiveModelPassHome(directory) || isLiveEvalGradeWorkspace(directory));
   const now = deps.now ?? Date.now;
   const modelPassMinAgeMs = deps.modelPassMinAgeMs ?? DEFAULT_MODEL_PASS_MIN_AGE_MS;
   const maxEntries = deps.maxEntries ?? DEFAULT_PASS_MAX_ENTRIES;

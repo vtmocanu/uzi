@@ -185,6 +185,9 @@ func (s *Service) assembleAndFinishRunClaim(ctx context.Context, wkr store.Worke
 // payload's fresh_resume object and turns every assembly refusal in finishRunClaimTx into a refusal of
 // that transfer.
 func (s *Service) assembleAndFinishRunClaimRef(ctx context.Context, wkr store.Worker, run store.Run, recoveryCapable bool, ref *MemoryParkReference, fresh *store.RunFreshResume) (*ClaimPayload, error) {
+	if run.Kind == runkind.EvalGrade {
+		return s.assembleGradeClaim(ctx, wkr, run)
+	}
 	if h := s.claimHooks; h != nil && h.beforeAssembly != nil {
 		h.beforeAssembly(ctx, run)
 	}

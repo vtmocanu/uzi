@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import { WorkerClient } from "../src/client.js";
 import { EVAL_ARTIFACT_LIMIT, EvalTrialError, validateEvalClaim } from "../src/eval-trial.js";
+import { LeadConfigReporter } from "../src/lead-config-report.js";
 import { LimitReachedError } from "../src/limit.js";
 import { GitCache, gitBasicCredential, gitEnv } from "../src/git.js";
 import type { ClaimResponse } from "../src/protocol.js";
@@ -260,12 +261,18 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
 describe("eval worker delivery", () => {
   const requests: Request[] = [];
   let refuseMessages = false;
+  let onArtifactRequest: (() => void) | undefined;
+  let leadConfigResponse: ((call: Request) => Promise<Response>) | undefined;
   installHarness({
     fetch: async (url, init) => {
       const call = new Request(url, init);
       requests.push(call);
       const path = new URL(call.url).pathname;
-      if (path.endsWith("/eval-artifact")) return new Response(null, { status: 204 });
+      if (path.endsWith("/lead-config") && leadConfigResponse) return leadConfigResponse(call);
+      if (path.endsWith("/eval-artifact")) {
+        onArtifactRequest?.();
+        return new Response(null, { status: 204 });
+      }
       if (refuseMessages && path.endsWith("/messages")) return new Response(null, { status: 503 });
       return fetch(url, init);
     },
@@ -387,6 +394,75 @@ describe("eval worker delivery", () => {
       assert.equal(fs.existsSync(bare), false, "the expired waiter must not initialize the cache");
     });
   });
+
+  for (const [alias, resolved, evidence] of [
+    ["sonnet", "claude-sonnet-fixture", "claude_init"],
+    ["gpt-6-sol", "gpt-6-sol-fixture", "codex_thread_response"],
+  ] as const) {
+    test(`eval artifact waits for the delayed ${evidence} observation`, async t => {
+      requests.length = 0;
+      const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+      const claim = trialClaim(base);
+      claim.config = { ...claim.config, default_effort_source: "run_override", default_model: alias };
+      let release!: () => void;
+      const delayed = new Promise<void>(resolve => { release = resolve; });
+      let atFence!: () => void;
+      const fence = new Promise<void>(resolve => { atFence = resolve; });
+      const observations: Array<Record<string, unknown>> = [];
+      const artifactAfterAcknowledgement: boolean[] = [];
+      let acknowledged = false;
+      onArtifactRequest = () => { artifactAfterAcknowledgement.push(acknowledged); };
+      leadConfigResponse = async call => {
+        const row = await call.json() as Record<string, unknown>;
+        if (row.observed_model !== null) {
+          observations.push(row);
+          await delayed;
+          acknowledged = true;
+        }
+        return new Response(null, { status: 204 });
+      };
+      t.after(() => { leadConfigResponse = undefined; onArtifactRequest = undefined; });
+      const awaitPending = LeadConfigReporter.prototype.awaitPending;
+      t.mock.method(LeadConfigReporter.prototype, "awaitPending", async function (this: LeadConfigReporter, signal: AbortSignal) {
+        atFence();
+        await awaitPending.call(this, signal);
+      });
+      const run = runner({
+        async run(ctx) {
+          assert.ok(ctx.leadConfig);
+          const request = {
+            model: alias, modelSource: "run_override", effortMode: "runtime_default", effortSource: "builtin",
+          } as const;
+          const stale = await ctx.leadConfig.enterPhase("implement", request);
+          await ctx.leadConfig.enterPhase("plan", request);
+          const entry = await ctx.leadConfig.enterPhase("implement", request);
+          ctx.leadConfig.observe(stale, {
+            model: "stale", modelEvidence: evidence, effort: null, effortEvidence: null,
+          });
+          ctx.leadConfig.observe(entry, {
+            model: resolved, modelEvidence: evidence, effort: null, effortEvidence: null,
+          });
+          fs.writeFileSync(path.join(ctx.worktreePath, "observed.txt"), "trial work\n");
+          return { branch: ctx.branch };
+        },
+      }, fakeGitlab().gitlab).execute(claim);
+      try {
+        await Promise.race([fence, run.then(() => assert.fail("trial finished before the observation fence"))]);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(requests.some(call => new URL(call.url).pathname.endsWith("/eval-artifact")), false);
+      } finally {
+        release();
+        await run;
+      }
+      assert.deepEqual(artifactAfterAcknowledgement, [true]);
+      assert.equal(observations.length, 1);
+      assert.equal(observations[0]?.claim_generation, 1);
+      assert.equal(observations[0]?.requested_model, alias);
+      assert.equal(observations[0]?.observed_model, resolved);
+      assert.equal(observations[0]?.observed_model_evidence, evidence);
+      assert.equal(requests.filter(call => new URL(call.url).pathname.endsWith("/eval-artifact")).length, 1);
+    });
+  }
 
   for (const outcome of ["direct publish", "artifact", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
     test(`keeps the forge silent on ${outcome}`, async t => {

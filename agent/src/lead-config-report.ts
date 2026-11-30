@@ -187,6 +187,7 @@ export class LeadConfigReporter {
   };
   private queue: QueuedRow[] = [];
   private inFlight = false;
+  private lastQueued?: Promise<void>;
 
   constructor(opts: LeadConfigReporterOptions) {
     this.client = opts.client;
@@ -328,10 +329,22 @@ export class LeadConfigReporter {
 
   // ── delivery ───────────────────────────────────────────────────────────────
 
+  /** Give a finishing eval trial a bounded chance to deliver its final observation. */
+  async awaitPending(signal: AbortSignal): Promise<void> {
+    const pending = this.lastQueued;
+    if (!pending || signal.aborted) return;
+    let stopped!: () => void;
+    const abort = new Promise<void>((resolve) => { stopped = resolve; });
+    signal.addEventListener("abort", stopped, { once: true });
+    try { await Promise.race([pending, abort]); }
+    finally { signal.removeEventListener("abort", stopped); }
+  }
+
   private enqueue(body: LeadConfigReportBody): Promise<void> | undefined {
     if (this.disabled) return undefined;
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
+    this.lastQueued = settled;
     this.queue.push({ body, settled, settle });
     while (this.queue.length > LEAD_CONFIG_QUEUE_MAX) {
       const dropped = this.queue.shift()!;

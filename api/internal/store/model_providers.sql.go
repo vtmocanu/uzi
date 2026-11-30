@@ -1696,6 +1696,12 @@ WHERE rev.provider_id = $1
         SELECT 1 FROM eval_candidates c
          WHERE c.provider_id = rev.provider_id
            AND c.provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM evals e WHERE
+          e.grade_config @> jsonb_build_object('lead_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                             'lead_provider_revision', rev.revision)
+          OR e.grade_config @> jsonb_build_object('cross_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                                'cross_provider_revision', rev.revision))
 `
 
 type PruneModelProviderRevisionsParams struct {
@@ -1703,7 +1709,7 @@ type PruneModelProviderRevisionsParams struct {
 	OwnerUserID uuid.UUID `json:"owner_user_id"`
 }
 
-// Deletes non-current revisions without a run or eval candidate reference (any status).
+// Deletes non-current revisions without a run or frozen eval candidate or reviewer reference (any status).
 // Run this after the edit commits so a run or draft that froze the previous revision
 // under LockModelProviderForShare is visible to this statement.
 func (q *Queries) PruneModelProviderRevisions(ctx context.Context, arg PruneModelProviderRevisionsParams) (int64, error) {
@@ -1729,9 +1735,15 @@ WHERE rev.provider_id = $1
         SELECT 1 FROM eval_candidates c
          WHERE c.provider_id = rev.provider_id
            AND c.provider_revision = rev.revision)
+  AND NOT EXISTS (
+        SELECT 1 FROM evals e WHERE
+          e.grade_config @> jsonb_build_object('lead_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                             'lead_provider_revision', rev.revision)
+          OR e.grade_config @> jsonb_build_object('cross_reviewer', jsonb_build_object('provider', rev.provider_id),
+                                                'cross_provider_revision', rev.revision))
 `
 
-// Applies the same run and eval candidate retention as PruneModelProviderRevisions.
+// Applies the same run, eval candidate and reviewer retention as PruneModelProviderRevisions.
 // Run this after the edit commits.
 // Authorized caller: admin edit.
 func (q *Queries) PruneSharedModelProviderRevisions(ctx context.Context, id uuid.UUID) (int64, error) {

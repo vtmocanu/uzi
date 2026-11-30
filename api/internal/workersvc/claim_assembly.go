@@ -195,6 +195,9 @@ var errForgeOriginClaimRefused = errors.New("forge origin snapshot is unknown or
 // CLAIMING worker, not just the run, because since PRD #104 M3 the credential a
 // run spends can depend on which worker picked it up.
 func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimPayload, error) {
+	if run.Kind == runkind.EvalGrade {
+		return nil, ErrRunNotOwned
+	}
 	evalTrial := run.Kind == runkind.EvalTrial
 	if evalTrial && !slices.Contains(wkr.ProtocolCapabilities, capability.EvalTrialV1) {
 		return nil, errors.New(reasonNoEvalTrialCapableWorker)
@@ -618,6 +621,10 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// ships leadEffortWithTemplate's value as DefaultEffort (nil for the owner's runtime default), so the
 	// value and its source come from one resolver.
 	var defaultModelSource, defaultEffortSource *string
+	if evalTrial {
+		source := string(leadcfg.ModelSourceRunOverride)
+		defaultModelSource, defaultEffortSource = &source, &source
+	}
 	shippedEffort := resolveHarnessEffortPtr(harness, defaultEffort)
 	if frozen != nil {
 		shippedEffort = frozenCandidate.Effort

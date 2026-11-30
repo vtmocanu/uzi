@@ -1629,19 +1629,23 @@ describe("runReadOnlyModelPass on the Codex harness: usage delivered once", () =
 describe("makeCodexAdviceHarness: refresh deny (PRD #2603, the Now summary shares the run's credential)", () => {
   const SUB = { auth_mode: "subscription", access_token: "claim-tok", capability: "run-cap", generation: 3, chatgpt_account_id: "verified-account", chatgpt_plan_type: null };
 
-  async function runWithRefreshRequest(refresh: "deny" | undefined): Promise<{ refreshCalls: number; replied: "error" | "result" | "none" }> {
+  async function runWithRefreshRequest(refresh: "deny" | undefined, releasedEvalGrade = false): Promise<{ releaseCalls: number; refreshCalls: number; replied: "error" | "result" | "none" }> {
     const selection = selectCodexBinding({ codex: SUB });
     if (selection.kind !== "codex") throw new Error("expected a codex binding");
+    let releaseCalls = 0;
     let refreshCalls = 0;
     const client = {
-      releaseCodex: async () => ({ auth_mode: "subscription", access_token: "released-tok", generation: 3, chatgpt_account_id: "verified-account" }),
+      releaseCodex: async () => {
+        releaseCalls++;
+        return { auth_mode: "subscription", access_token: "released-tok", generation: 3, chatgpt_account_id: "verified-account" };
+      },
       refreshCodex: async () => {
         refreshCalls++;
         return { access_token: "refreshed-tok", generation: 4, chatgpt_account_id: "verified-account", outcome: "advanced" };
       },
     };
     const transport = new FakeTransport(authResponder);
-    const bridge = new CodexAdviceCredentialBridge("run-1", client as never, selection.binding);
+    const bridge = new CodexAdviceCredentialBridge("run-1", client as never, selection.binding, releasedEvalGrade);
     const harness = await makeCodexAdviceHarness(
       bridge,
       CODEX_PRODUCTION_PROVIDER,
@@ -1662,15 +1666,19 @@ describe("makeCodexAdviceHarness: refresh deny (PRD #2603, the Now summary share
       /* a poisoned auth owner may also fail the call; the reply below is what is asserted */
     }
     const reply = transport.responses.find((r) => r.requestId === 44)?.response as { error?: unknown; result?: unknown } | undefined;
-    return { refreshCalls, replied: reply === undefined ? "none" : reply.error !== undefined ? "error" : "result" };
+    return { releaseCalls, refreshCalls, replied: reply === undefined ? "none" : reply.error !== undefined ? "error" : "result" };
   }
 
   it("never calls refreshCodex when denied: codex gets an error reply instead of the run's generation advancing", async () => {
-    assert.deepEqual(await runWithRefreshRequest("deny"), { refreshCalls: 0, replied: "error" });
+    assert.deepEqual(await runWithRefreshRequest("deny"), { releaseCalls: 1, refreshCalls: 0, replied: "error" });
   });
 
   it("control: without the deny the same request refreshes through the client", async () => {
-    assert.deepEqual(await runWithRefreshRequest(undefined), { refreshCalls: 1, replied: "result" });
+    assert.deepEqual(await runWithRefreshRequest(undefined), { releaseCalls: 1, refreshCalls: 1, replied: "result" });
+  });
+
+  it("pairwise reuses its claim-fenced credentials and sends no ordinary release or refresh", async () => {
+    assert.deepEqual(await runWithRefreshRequest("deny", true), { releaseCalls: 0, refreshCalls: 0, replied: "error" });
   });
 });
 
@@ -1886,7 +1894,7 @@ it("M3 advice inventory names every worker send sink and model-pass caller", asy
     if (/\b(?:await|return) runReadOnlyModelPass\(/.test(source)) callers.push(path);
   }
   assert.deepEqual(sinks.sort(), ["codex/codex-advice-harness.ts", "codex/codex-executor.ts", "codex/codex-harness.ts", "codex/cross-check.ts"]);
-  assert.deepEqual(callers.sort(), ["judge-runner.ts", "plan-contract-review.ts", "pr-description-eval-cli.ts", "review-runner.ts", "summary-runner.ts"]);
+  assert.deepEqual(callers.sort(), ["eval-grade.ts", "judge-runner.ts", "plan-contract-review.ts", "pr-description-eval-cli.ts", "review-runner.ts", "summary-runner.ts"]);
   const inventory = await fs.readFile(new URL("codex-operation-scope.ts", src), "utf8");
   for (const family of ["JudgeRunner", "ReviewRunner", "SummaryRunner", "NowSummaryController", "CrossCheckRunner", "coverage", "replay", "evaluator", "compaction", "continuations", "retries"]) {
     assert.ok(inventory.includes(family), `inventory omits ${family}`);

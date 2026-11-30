@@ -144,6 +144,9 @@ func (s *lcScene) run(o lcRun) uuid.UUID {
 		extra("pipeline_ref", "agent/issue-"+id.String())
 	case "prompt":
 		extra("repo_id", s.repo)
+	case "eval_trial":
+		extra("repo_id", s.repo)
+		extra("report_only", true)
 	case "task":
 		extra("repo_id", s.repo)
 		extra("branch", "uzi/task/"+id.String())
@@ -519,6 +522,41 @@ func TestRecordRunLeadConfigFenceMatrixLiveDB(t *testing.T) {
 	var h string
 	if err := s.pool.QueryRow(s.ctx, `SELECT harness FROM run_lead_configs WHERE run_id = $1`, cx).Scan(&h); err != nil || h != "codex" {
 		t.Fatalf("harness copied from run: %q %v", h, err)
+	}
+}
+
+func TestEvalTrialLeadObservationFenceLiveDB(t *testing.T) {
+	s := newLCScene(t)
+	for _, tc := range []struct{ harness, alias, resolved, evidence string }{
+		{"claude", "sonnet", "claude-sonnet-fixture", "claude_init"},
+		{"codex", "gpt-6-sol", "gpt-6-sol-fixture", "codex_thread_response"},
+	} {
+		t.Run(tc.harness, func(t *testing.T) {
+			run := s.run(lcRun{kind: "eval_trial", harness: tc.harness, gen: 2})
+			row := s.reqOnly(run, 2, "implement", 1)
+			row.RequestedModel = txt(tc.alias)
+			row.RequestedModelSource = "run_override"
+			row.ObservedModel = txt(tc.resolved)
+			row.ObservedModelEvidence = txt(tc.evidence)
+			for _, invalid := range []struct {
+				phase      string
+				generation int64
+			}{{"plan", 2}, {"implement", 1}} {
+				p := row
+				p.Phase, p.ClaimGeneration = invalid.phase, invalid.generation
+				if _, err := s.q.RecordRunLeadConfig(s.ctx, p); !errors.Is(err, ErrLeadConfigClaimNotCurrent) {
+					t.Fatalf("phase %s, generation %d: %v", p.Phase, p.ClaimGeneration, err)
+				}
+			}
+			if result, err := s.q.RecordRunLeadConfig(s.ctx, row); err != nil || !result.Inserted {
+				t.Fatalf("live trial observation: %+v, %v", result, err)
+			}
+			rows, err := s.q.ListLatestRunLeadConfig(s.ctx, run)
+			if err != nil || len(rows) != 1 || rows[0].RequestedModel != row.RequestedModel ||
+				rows[0].ObservedModel != row.ObservedModel || rows[0].Harness != tc.harness {
+				t.Fatalf("stored trial observation: %+v, %v", rows, err)
+			}
+		})
 	}
 }
 

@@ -23,12 +23,12 @@ func TestOppositeHarness(t *testing.T) {
 		{"gemini", "", false},
 		{"Claude", "", false},
 	} {
-		got, ok := oppositeHarness(tc.lead)
+		got, ok := OppositeHarness(tc.lead)
 		if got != tc.want || ok != tc.ok {
-			t.Errorf("oppositeHarness(%q) = (%q, %v), want (%q, %v)", tc.lead, got, ok, tc.want, tc.ok)
+			t.Errorf("OppositeHarness(%q) = (%q, %v), want (%q, %v)", tc.lead, got, ok, tc.want, tc.ok)
 		}
 		if isCrossCheckLeadHarness(tc.lead) != tc.ok {
-			t.Errorf("isCrossCheckLeadHarness(%q) disagrees with oppositeHarness", tc.lead)
+			t.Errorf("isCrossCheckLeadHarness(%q) disagrees with OppositeHarness", tc.lead)
 		}
 	}
 }

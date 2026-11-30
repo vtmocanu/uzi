@@ -126,6 +126,8 @@ export function deriveCloneKey(id: CloneIdentity): { branch: string; slug: strin
       if (!branch) return undefined;
       return { branch, slug: slugify(branch) };
     }
+    case "eval_grade":
+      return undefined; // The report-only grader owns a disposable export.
     case "job":
       // A job is repo-less: there is no clone, so there is no key to derive (PRD #1908).
       return undefined;
@@ -195,6 +197,9 @@ export const RUN_KIND_PROFILES: Record<RunKind, RunKindProfile> = {
     delivery: "eval_artifact",
     cloneBranch: (_claim, runId) => deriveCloneKey({ kind: "eval_trial", runId }),
   },
+
+  // Eval grades are handled by a dedicated report-only runner.
+  eval_grade: {},
 
   // A cross-check is a repo-backed, report-only child with a private clone.
   cross_check: {
