@@ -1193,7 +1193,6 @@ func run() error {
 	wsvc.SetRepoGuard(pcheck)
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
-	go h.RunEvalPublications(ctx)
 	h.SetWeeklyLimit(weeklyLimits)
 	// External issue tracker connections and the repo link (PRD #4173 M4). The link and
 	// the reconnect rule run in transactions on the pool. An empty allowlist
@@ -1808,6 +1807,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+
+	// Start publication work once startup can reach the shutdown join.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		h.RunEvalPublications(ctx)
+	}()
 
 	// Buffered for both listeners: an unbuffered channel would leak whichever
 	// goroutine lost the race to report its error.
