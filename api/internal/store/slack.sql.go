@@ -2513,8 +2513,8 @@ type SwapSlackRunAnchorParams struct {
 // channel/root and render metadata, and resets everything bound to the old message: the gate
 // (ts, state, generation, revision, close-pending, claim columns), the question anchor and the card check time,
 // and clears the invalidation. Keeps what describes the RUN rather than the message:
-// milestones_notified_completed, limit_paused_at, park_kind and status_ts, and gate_decided_revision
-// (a decision already recorded for a gate revision must survive the move, so the replacement
+// milestones_notified_completed, limit_paused_at, park_kind, park_suppressed_at (PRD #4849) and status_ts,
+// and gate_decided_revision (a decision already recorded for a gate revision must survive the move, so the replacement
 // anchor never re-opens it). answer_submission_receipts is a separate table keyed by run and
 // question and is never touched. gate_state is reset whatever it held (open, the legacy
 // revise_pending and reject_pending); a held claim ('submitting') REFUSES the swap (no row): the

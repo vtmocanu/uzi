@@ -107,6 +107,47 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		wantDTO(t, row, want)
 	})
 
+	// Every class's ON CONFLICT arm must keep the stored value when the class is omitted: start
+	// from all four on a non-default value, then name one class at a time (re-sending its same
+	// non-default value) so every class stays non-default throughout and is checked while
+	// another class is the one named. A conflict arm that read EXCLUDED (the insert-side 'ping'
+	// default) for any class would reset it to ping here.
+	t.Run("each class survives an upsert that names only another class", func(t *testing.T) {
+		u := newUser()
+		row, err := q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{
+			UserID:     u,
+			Outcome:    txt(apitypes.SlackNotifyCardOnly),
+			Progress:   txt(apitypes.SlackNotifyCardOnly),
+			Health:     txt(apitypes.SlackNotifyCardOnly),
+			Automation: txt(apitypes.SlackNotifyOff),
+		})
+		if err != nil {
+			t.Fatalf("seed upsert: %v", err)
+		}
+		want := apitypes.SlackNotifyPrefsDTO{
+			Outcome: apitypes.SlackNotifyCardOnly, Progress: apitypes.SlackNotifyCardOnly,
+			Health: apitypes.SlackNotifyCardOnly, Automation: apitypes.SlackNotifyOff,
+		}
+		wantDTO(t, row, want)
+
+		steps := []struct {
+			name   string
+			params store.UpsertSlackNotifyPrefsParams
+		}{
+			{"outcome", store.UpsertSlackNotifyPrefsParams{UserID: u, Outcome: txt(apitypes.SlackNotifyCardOnly)}},
+			{"progress", store.UpsertSlackNotifyPrefsParams{UserID: u, Progress: txt(apitypes.SlackNotifyCardOnly)}},
+			{"health", store.UpsertSlackNotifyPrefsParams{UserID: u, Health: txt(apitypes.SlackNotifyCardOnly)}},
+			{"automation", store.UpsertSlackNotifyPrefsParams{UserID: u, Automation: txt(apitypes.SlackNotifyOff)}},
+		}
+		for _, s := range steps {
+			row, err = q.UpsertSlackNotifyPrefs(ctx, s.params)
+			if err != nil {
+				t.Fatalf("upsert %s only: %v", s.name, err)
+			}
+			wantDTO(t, row, want) // nothing moves: the named class is re-sent unchanged, the rest are kept
+		}
+	})
+
 	t.Run("CHECK constraints", func(t *testing.T) {
 		u := newUser()
 		checkViolation := func(t *testing.T, what string, err error) {
