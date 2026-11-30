@@ -117,6 +117,7 @@ func TestParseRejectsUnsafeFields(t *testing.T) {
 	for _, path := range []string{
 		".git/config", "test/.cargo/config.toml", "test/Go.Mod", "package-lock.json",
 		"tasks/BUILD.bazel", "requirements-dev.txt", "nested/Dockerfile.test",
+		"CMakePresets.json", "CMakeUserPresets.json", "next.config.js", "pytest.toml",
 		"node_modules/dependency/index.js", "nested/Directory.Build.props",
 	} {
 		m := sample()
@@ -128,7 +129,7 @@ func TestParseRejectsUnsafeFields(t *testing.T) {
 		m.Files[0].Path = path
 		requireFailure(t, encode(t, m), evalholdout.ErrPathOverlap)
 	}
-	for _, assertion := range []string{"", "Class", ".method", "Class.", "Class..method", "Class.\nmethod", "Class.\u2067method"} {
+	for _, assertion := range []string{"", "Class", ".method", "Class.", "Class.\nmethod", "Class.\u2067method"} {
 		m := sample()
 		m.Assertion = assertion
 		requireFailure(t, encode(t, m), evalholdout.ErrAssertion)

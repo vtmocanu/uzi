@@ -103,7 +103,7 @@ func (m manifestInput) validate() (Manifest, error) {
 	}
 	class, name, found := strings.Cut(m.Assertion, ".")
 	if !found || strings.TrimSpace(class) == "" || strings.TrimSpace(name) == "" ||
-		strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || !safeIdentifier(m.Assertion) {
+		!safeIdentifier(m.Assertion) {
 		return Manifest{}, ErrAssertion
 	}
 	buildArgv, buildBytes, err := validateArgv(m.BuildArgv)

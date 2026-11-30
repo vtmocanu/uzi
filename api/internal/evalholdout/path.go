@@ -41,14 +41,14 @@ func configurationPath(part string) bool {
 		return true
 	}
 	switch part {
-	case "dockerfile", "containerfile", "makefile", "gnumakefile", "cmakelists.txt",
+	case "dockerfile", "containerfile", "makefile", "gnumakefile", "cmakelists.txt", "cmakepresets.json", "cmakeuserpresets.json",
 		"meson.build", "meson.options", "meson_options.txt", "configure", "configure.ac", "configure.in",
 		"build", "build.xml", "build.rs", "workspace", "module.bazel", "module.bazel.lock", "taskfile", "justfile",
 		"go.mod", "go.sum", "go.work", "go.work.sum",
 		"package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
 		"pnpm-workspace.yaml", "bun.lock", "bun.lockb", "bunfig.toml", "deno.json", "deno.jsonc", "deno.lock",
 		"pyproject.toml", "setup.py", "setup.cfg", "pipfile", "pipfile.lock", "poetry.lock", "pdm.lock",
-		"uv.lock", "tox.ini", "pytest.ini", "conftest.py", "pip.conf", "environment.yml", "environment.yaml",
+		"uv.lock", "tox.ini", "pytest.ini", "pytest.toml", "conftest.py", "pip.conf", "environment.yml", "environment.yaml",
 		"cargo.toml", "cargo.lock", "rust-toolchain", "rust-toolchain.toml",
 		"pom.xml", "gradlew", "gradlew.bat", "gradle.properties", "gradle.lockfile",
 		"gemfile", "gemfile.lock", "rakefile", "composer.json", "composer.lock",
@@ -66,8 +66,15 @@ func configurationPath(part string) bool {
 			return true
 		}
 	}
+	if strings.HasSuffix(part, ".txt") || strings.HasSuffix(part, ".in") {
+		for _, stem := range []string{"requirements", "constraints"} {
+			if strings.HasPrefix(part, stem+".") || strings.HasPrefix(part, stem+"-") || strings.HasPrefix(part, stem+"_") {
+				return true
+			}
+		}
+	}
 	for _, prefix := range []string{
-		"requirements", "constraints", "dockerfile.", "containerfile.", "tsconfig", "jsconfig",
+		"next.config.", "dockerfile.", "containerfile.", "tsconfig", "jsconfig",
 		"vite.config.", "vitest.config.", "jest.config.", "webpack.config.", "rollup.config.",
 		"babel.config.", "taskfile.", "makefile.",
 	} {
