@@ -91,6 +91,21 @@ func TestSlackNotifyPrefsLiveDB(t *testing.T) {
 		want.Automation = apitypes.SlackNotifyOff
 		wantDTO(t, row, want)
 
+		// A conflict-path update applies each named class (not only progress and automation).
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Health: txt(apitypes.SlackNotifyCardOnly)})
+		if err != nil {
+			t.Fatalf("health upsert: %v", err)
+		}
+		want.Health = apitypes.SlackNotifyCardOnly
+		wantDTO(t, row, want)
+
+		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u, Outcome: txt(apitypes.SlackNotifyCardOnly)})
+		if err != nil {
+			t.Fatalf("outcome upsert: %v", err)
+		}
+		want.Outcome = apitypes.SlackNotifyCardOnly
+		wantDTO(t, row, want)
+
 		// An update that names nothing is a no-op on the values.
 		row, err = q.UpsertSlackNotifyPrefs(ctx, store.UpsertSlackNotifyPrefsParams{UserID: u})
 		if err != nil {
