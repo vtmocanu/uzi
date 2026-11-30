@@ -58,6 +58,21 @@ func TestLauncherOutcome(t *testing.T) {
 	}
 }
 
+func TestLauncherRefusesNonQuiescentBuild(t *testing.T) {
+	l, manifest := fixtureLauncher(t, "build", "pass")
+	l.quiesce = func() bool { return false }
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.run(bytes.NewReader(raw)); got.Kind != setupFailed {
+		t.Fatalf("unexpected outcome: %v", got.Kind)
+	}
+	if entries, err := os.ReadDir(l.scratch); err != nil || len(entries) != 0 {
+		t.Fatalf("scratch touched with active build descendants: %v %v", entries, err)
+	}
+}
+
 func TestLauncherStream(t *testing.T) {
 	l, manifest := fixtureLauncher(t, "build", "fail")
 	raw, err := json.Marshal(manifest)
@@ -129,7 +144,7 @@ func TestLauncherInvalidInput(t *testing.T) {
 
 func fixtureLauncher(t *testing.T, build, test string) (launcher, evalholdout.Manifest) {
 	t.Helper()
-	l := launcher{stage: t.TempDir(), scratch: t.TempDir(), binPath: t.TempDir()}
+	l := launcher{stage: t.TempDir(), scratch: t.TempDir(), binPath: t.TempDir(), quiesce: func() bool { return true }}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +170,7 @@ func TestFixture(t *testing.T) {
 		return
 	}
 	if os.Args[3] == "serve" {
-		l := launcher{stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6]}
+		l := launcher{stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6], quiesce: func() bool { return true }}
 		if l.serve(nil, os.Stdin, os.Stdout) != nil {
 			os.Exit(1)
 		}
@@ -203,10 +218,14 @@ func TestFixture(t *testing.T) {
 		}
 		os.Exit(0)
 	case "replaced-directory":
+		if writeErr := os.WriteFile(path, []byte(xml), 0o600); writeErr != nil {
+			os.Exit(99)
+		}
 		dir := filepath.Dir(path)
 		if os.Rename(dir, dir+"-original") != nil || os.Mkdir(dir, 0o700) != nil { // #nosec G703 -- The test launcher supplies this path inside t.TempDir.
 			os.Exit(99)
 		}
+		os.Exit(0)
 	case "fifo":
 		if unix.Mkfifo(path, 0o600) != nil {
 			os.Exit(99)

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/vtmocanu/uzi/api/internal/evalholdout"
 	"github.com/vtmocanu/uzi/api/internal/holdoutjunit"
@@ -39,16 +40,20 @@ type launcher struct {
 	stage   string
 	scratch string
 	binPath string
+	quiesce func() bool
 }
 
 func main() {
+	if os.Getpid() != 1 {
+		os.Exit(1)
+	}
 	// The test shares the launcher's UID. Keep its processes from opening
 	// the launcher's Docker attach descriptors through /proc or ptrace.
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		os.Exit(1)
 	}
 
-	l := launcher{stage: "/stage", scratch: "/scratch", binPath: executablePath}
+	l := launcher{stage: "/stage", scratch: "/scratch", binPath: executablePath, quiesce: stopBuildDescendants}
 	if err := l.serve(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		os.Exit(1)
 	}
@@ -70,7 +75,7 @@ func (l launcher) run(input io.Reader) outcome {
 	}
 
 	build := l.command(manifest.BuildArgv)
-	if build == nil || build.Run() != nil {
+	if build == nil || build.Run() != nil || l.quiesce == nil || !l.quiesce() {
 		return failure
 	}
 
@@ -86,6 +91,10 @@ func (l launcher) run(input io.Reader) outcome {
 		return failure
 	}
 	defer func() { _ = unix.Close(dirFD) }()
+	var openedDir unix.Stat_t
+	if unix.Fstat(dirFD, &openedDir) != nil {
+		return failure
+	}
 
 	reportPath := filepath.Join(dir, reportName)
 	for i, arg := range manifest.TestArgv[1:] {
@@ -104,10 +113,39 @@ func (l launcher) run(input io.Reader) outcome {
 		return failure
 	}
 
-	return outcome{
-		Kind: testCompleted, ExitCode: &code,
-		DeclaredCase: readCase(dirFD, manifest.Assertion),
+	evidence := readCase(dirFD, manifest.Assertion)
+	var namedDir unix.Stat_t
+	if unix.Lstat(dir, &namedDir) != nil || namedDir.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		namedDir.Dev != openedDir.Dev || namedDir.Ino != openedDir.Ino {
+		evidence = invalidCase
 	}
+	return outcome{Kind: testCompleted, ExitCode: &code, DeclaredCase: evidence}
+}
+
+// PID 1 owns the private container PID namespace and adopts orphaned children.
+// Signal the namespace as a whole so setsid and process-group changes cannot
+// leave a build descendant running when the test's report path is created.
+func stopBuildDescendants() bool {
+	if os.Getpid() != 1 {
+		return false
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := unix.Kill(-1, unix.SIGKILL); err != nil && err != unix.ESRCH {
+			return false
+		}
+		pid, err := unix.Wait4(-1, nil, unix.WNOHANG, nil)
+		if err == unix.ECHILD && unix.Kill(-1, 0) == unix.ESRCH {
+			return true
+		}
+		if err != nil && err != unix.ECHILD && err != unix.EINTR {
+			return false
+		}
+		if pid <= 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return false
 }
 
 func hasReportPlaceholder(argv []string) bool {
