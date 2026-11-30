@@ -427,9 +427,14 @@ func (w *cardWriter) takeRead(now time.Time) (at time.Time, ok bool) {
 	return time.Time{}, true
 }
 
-// rootMemo is the coordinates of a first root Slack accepted. The message is never deleted on an
-// unknown insert outcome: the row may have committed, and a delete would orphan a live anchor.
-type rootMemo struct{ channel, ts string }
+// rootMemo is the coordinates of a first root Slack accepted, with the render metadata of what that
+// message shows (it may be older than the run's current render when the retry comes). The message
+// is never deleted on an unknown insert outcome: the row may have committed, and a delete would
+// orphan a live anchor.
+type rootMemo struct {
+	channel, ts string
+	meta        cardMeta
+}
 
 // rememberFirstRoot memoes a posted first root, bounded by cardMemoMax (one arbitrary eviction per
 // write; an evicted memo only costs a second root on a later retry, the pre-memo behaviour).
@@ -838,13 +843,12 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	}
 	// A memoed first root whose insert reply was lost: the anchor is now there. An exact coordinate
 	// match means the insert committed, so the root is ours and its thread work was never handed
-	// over; a different anchor means ours lost the insert, so ours is an orphan.
+	// over. Any other anchor proves nothing about ours (it may have committed and been swapped
+	// since), so the memo is forgotten and the message is left alone.
 	if memo, ok := w.firstRootMemo(runID); ok && hasAnchor {
 		w.forgetFirstRoot(runID)
 		if anchor.ChannelID == memo.channel && anchor.RootTs == memo.ts {
 			n.afterRootMoved(rc)
-		} else {
-			n.deleteMessage(ctx, memo.channel, memo.ts)
 		}
 	}
 	if hasAnchor && anchor.CardFinalAt.Valid && prio == PriorityTelemetry {
@@ -896,7 +900,7 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 			if memo.channel != channel {
 				w.forgetFirstRoot(runID)
 			} else {
-				return n.bindMemoedRoot(ctx, rc, memo, meta)
+				return n.bindMemoedRoot(ctx, rc, memo)
 			}
 		}
 		_, recorded, st := n.postFirstRootCard(ctx, rc, fallback, blocks, " (card)", meta, dmRef{channel, slackID})
@@ -979,17 +983,20 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 // bindMemoedRoot inserts the anchor for a first root Slack already accepted. An insert that finds
 // an anchor already there fails the pass: the next pass reads that anchor and the memo's adoption
 // rule settles it (exact match: ours committed; otherwise ours is an orphan and is deleted). An
-// insert that fails again keeps the memo and retries.
-func (n *Notifier) bindMemoedRoot(ctx context.Context, rc store.GetSlackRunContextRow, memo rootMemo, meta *cardMeta) cardResult {
+// insert that fails again keeps the memo and retries. The anchor is stamped with the render the
+// message was posted with, never this pass's: the run may have moved on, and a bind that stamped the
+// newer render would record a stale card as current (or final). The pass then runs again at once, so
+// a differing render is edited in.
+func (n *Notifier) bindMemoedRoot(ctx context.Context, rc store.GetSlackRunContextRow, memo rootMemo) cardResult {
 	w := n.cards
 	insert := store.InsertSlackRunAnchorParams{RunID: rc.ID, ChannelID: memo.channel, RootTs: memo.ts}
-	insert.CardFingerprint, insert.CardSeq, insert.CardRenderedStatus, insert.CardFinalAt = meta.params(w.now())
+	insert.CardFingerprint, insert.CardSeq, insert.CardRenderedStatus, insert.CardFinalAt = memo.meta.params(w.now())
 	_, err := n.store.InsertSlackRunAnchor(ctx, insert)
 	switch {
 	case err == nil:
 		w.forgetFirstRoot(rc.ID)
 		n.afterRootMoved(rc)
-		return cardResult{}
+		return cardResult{retry: true, at: w.now()}
 	case errors.Is(err, pgx.ErrNoRows):
 		return cardFail()
 	}
@@ -1038,7 +1045,6 @@ func (n *Notifier) cardEditFailed(err error, prio Priority) cardResult {
 // reply dropped because no anchor existed yet is an accepted edge, PRD #4845 O6).
 func (n *Notifier) afterRootMoved(rc store.GetSlackRunContextRow) {
 	n.enqueueReconcile(rc.ID)
-	n.releaseNudge(rc.ID)
 }
 
 // cardThreadWork enqueues a threadReconcile event when the run's thread has work the card pass
@@ -1098,6 +1104,13 @@ func (n *Notifier) enqueueReconcile(runID uuid.UUID) {
 // closing its gate would mark the card writer into editing or replacing that root. Only an
 // immediate terminal state event renders such an anchor.
 func (n *Notifier) handleReconcile(ctx context.Context, runID uuid.UUID) {
+	n.reconcileThread(ctx, runID)
+	// A health nudge a relink held back goes last, so an approval_idle nudge threads under the gate
+	// the reconcile just re-posted.
+	n.replayHeldNudge(ctx, runID)
+}
+
+func (n *Notifier) reconcileThread(ctx context.Context, runID uuid.UUID) {
 	n.reconcileQueued.Delete(runID)
 	if !n.cardActive() {
 		return

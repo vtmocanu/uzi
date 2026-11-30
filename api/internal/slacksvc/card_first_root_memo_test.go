@@ -88,3 +88,53 @@ func TestCardFirstRootMemoIsDroppedWhenTheDMChanged(t *testing.T) {
 		t.Fatalf("the old message must not be deleted on an ambiguous outcome: %+v", e.fp.deletes)
 	}
 }
+
+// The run changed between the failed insert and the retry: the bound anchor carries the render the
+// message was posted with, so the newer (here final) card is edited in, never stamped over the old one.
+func TestCardFirstRootMemoRetryAfterTheRunChangedRefreshesTheCard(t *testing.T) {
+	e := newWriterCardEnv(t, "running")
+	e.cl.insertErr = errors.New("db down")
+	e.publish("running")
+	e.settle()
+	e.cl.insertErr = nil
+	e.rc().Status = "completed"
+	e.n.PublishState(e.id, "completed")
+	e.clk.advance(cardBackoffMin + time.Second)
+	e.settle()
+	if e.rootPosts() != 1 || e.row() == nil || e.row().RootTs != "ts1" {
+		t.Fatalf("the memoed root must be bound, no second root: posts=%d row=%+v", e.rootPosts(), e.row())
+	}
+	if e.rootEdits() < 1 {
+		t.Fatalf("the stale card must be refreshed: edits=%d", e.rootEdits())
+	}
+	if !e.row().CardFinalAt.Valid || e.row().CardRenderedStatus.String != "completed|" {
+		t.Fatalf("the refreshed card must be recorded as final: %+v", e.row())
+	}
+}
+
+// A memoed root that committed and was swapped since: the memo is forgotten and the message is not
+// deleted (a different anchor does not prove ours never committed).
+func TestCardFirstRootMemoWithAMovedAnchorIsForgottenAndTheMessageKept(t *testing.T) {
+	e := newWriterCardEnv(t, "running")
+	e.cl.insertLostReply = true
+	e.publish("running")
+	e.drain()
+	e.writer()
+	if _, ok := e.n.cards.firstRootMemo(e.id); !ok {
+		t.Fatal("precondition: the failed insert must leave a memo")
+	}
+	moved := *e.row()
+	moved.RootTs = "ts-swapped" // the anchor was swapped since
+	*e.cl.row = moved
+	e.clk.advance(cardBackoffMin + time.Second)
+	e.settle()
+	if _, ok := e.n.cards.firstRootMemo(e.id); ok {
+		t.Fatal("the memo must be forgotten")
+	}
+	if len(e.fp.deletes) != 0 {
+		t.Fatalf("the memoed message must not be deleted: %+v", e.fp.deletes)
+	}
+	if e.rootPosts() != 1 {
+		t.Fatalf("no second root: %d", e.rootPosts())
+	}
+}
