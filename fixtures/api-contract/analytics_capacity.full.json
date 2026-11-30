@@ -90,6 +90,44 @@
       }
     ]
   },
+  "slots": {
+    "time_basis": "x",
+    "history_start": "x",
+    "effective_scope": {
+      "user": "x",
+      "unattributed_selectors": [
+        "x"
+      ],
+      "reason": "x"
+    },
+    "outside_calendar": true,
+    "outside_calendar_samples": 1,
+    "ephemeral_samples": 1,
+    "isolated_lane_samples": 1,
+    "buckets": [
+      {
+        "index": 1,
+        "bucket_slots": 1,
+        "sampled_slots": 1,
+        "samples": 1,
+        "online_slots": 1.5,
+        "online_slots_reason": "x",
+        "ordinary_occupancy": 1.5,
+        "cross_check_lane_active": 1.5,
+        "chat_active": 1.5,
+        "occupancy_reason": "x",
+        "slot_use_pct": 1.5,
+        "slot_use_pct_reason": "x",
+        "stale_or_offline": 1,
+        "excluded": {
+          "unattributed": 1,
+          "unknown_cap": 1,
+          "capacity_unknown_slots": 1,
+          "occupancy_unknown_slots": 1
+        }
+      }
+    ]
+  },
   "not_tracked": [
     {
       "measure": "x",

@@ -112,6 +112,10 @@ func (s *AnalyticsSnapshot) ForceCustomPlans(ctx context.Context) (restore func(
 	}, nil
 }
 
+// DB is the snapshot transaction itself, for a test hook that must run raw SQL on it (the Capacity
+// slots hook, issue #4893). Production code reads through Q.
+func (s *AnalyticsSnapshot) DB() DBTX { return s.tx }
+
 // ClassifyAnalyticsErr maps statement-timeout (SQLSTATE 57014), network timeouts and context
 // deadline expiry to ErrAnalyticsTimeout; any other error is returned unchanged.
 func ClassifyAnalyticsErr(err error) error {
