@@ -58,7 +58,9 @@ const (
 	EvalCreateAmbiguousSameTip
 	EvalCreateForeignTip
 	EvalCreateRefused
-	EvalCreatePreSend // Receive discovery failed before sending an update.
+	EvalCreatePreSend               // Receive discovery failed before sending an update.
+	EvalCreatePreexistingSameTip    // Receive discovery found the intended tip before any update.
+	EvalCreatePreexistingForeignTip // Receive discovery found a foreign tip before any update.
 )
 
 var (
@@ -215,9 +217,9 @@ func SendEvalCreate(ctx context.Context, p *PreparedEvalCreate) (EvalCreateOutco
 	if current, exists := adv.References[p.Ref()]; exists {
 		err := sess.Close()
 		if current == p.tip {
-			return EvalCreateAmbiguousSameTip, err
+			return EvalCreatePreexistingSameTip, err
 		}
-		return EvalCreateForeignTip, errors.Join(ErrEvalForeignTip, err)
+		return EvalCreatePreexistingForeignTip, errors.Join(ErrEvalForeignTip, err)
 	}
 	if adv.References[p.target.String()] != p.live {
 		return EvalCreateRefused, errors.Join(ErrEvalTargetMoved, sess.Close())

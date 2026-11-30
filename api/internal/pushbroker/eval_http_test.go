@@ -312,7 +312,8 @@ func TestEvalSendOutcomes(t *testing.T) {
 		want pushbroker.EvalCreateOutcome
 		err  error
 	}{
-		{"foreign", pushbroker.EvalCreateForeignTip, pushbroker.ErrEvalForeignTip},
+		{"foreign", pushbroker.EvalCreatePreexistingForeignTip, pushbroker.ErrEvalForeignTip},
+		{"already present", pushbroker.EvalCreatePreexistingSameTip, nil},
 		{"refused", pushbroker.EvalCreateRefused, pushbroker.ErrEvalCreateRefused},
 		{"lost acknowledgement", pushbroker.EvalCreateAmbiguousSameTip, nil},
 		{"unknown", pushbroker.EvalCreateUnknown, pushbroker.ErrEvalCreateUnknown},
@@ -340,9 +341,21 @@ func TestEvalSendOutcomes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var priorPreparation *pushbroker.PreparedEvalCreate
+			if tc.name == "already present" {
+				priorPreparation, err = pushbroker.PrepareEvalCreate(ctx, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			switch tc.name {
 			case "foreign":
 				f.git("push", "origin", o.BaseSHA+":"+o.Ref)
+			case "already present":
+				if out, err := pushbroker.SendEvalCreate(ctx, p); out != pushbroker.EvalCreateAcknowledged || err != nil {
+					t.Fatalf("seed ref = %v, %v", out, err)
+				}
+				p = priorPreparation
 			case "refused":
 				installPreReceive(t, f, "#!/bin/sh\nexit 1\n")
 			case "target moved":
@@ -353,9 +366,9 @@ func TestEvalSendOutcomes(t *testing.T) {
 			}
 			wantTip := ""
 			switch tc.want {
-			case pushbroker.EvalCreateForeignTip:
+			case pushbroker.EvalCreatePreexistingForeignTip:
 				wantTip = o.BaseSHA
-			case pushbroker.EvalCreateAmbiguousSameTip:
+			case pushbroker.EvalCreateAmbiguousSameTip, pushbroker.EvalCreatePreexistingSameTip:
 				wantTip = o.NeutralSHA
 			}
 			if got := f.originRef(o.Ref); got != wantTip {

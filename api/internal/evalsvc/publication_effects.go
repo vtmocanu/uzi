@@ -347,6 +347,16 @@ func (e publicationEffect) listDrafts(ctx context.Context) ([]forge.DraftMergeRe
 	})
 }
 
+func (e publicationEffect) listBoundDrafts(ctx context.Context) ([]forge.DraftMergeRequest, error) {
+	reader, ok := e.code.(forge.DraftEvidenceReader)
+	if !ok {
+		return nil, forge.ErrUnsupported
+	}
+	return retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) ([]forge.DraftMergeRequest, error) {
+		return reader.ListMergeRequestsBySourceHeadBound(ctx, e.repo, e.row.SourceRef)
+	})
+}
+
 func (e publicationEffect) getDraft(ctx context.Context, number int64) (forge.DraftMergeRequest, error) {
 	return retryPublicationRead(ctx, publicationReadLimit, func(ctx context.Context) (forge.DraftMergeRequest, error) {
 		return e.code.GetDraftMergeRequest(ctx, e.repo, number)
@@ -381,9 +391,11 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	}, pushbroker.ErrRefExists, pushbroker.ErrInvalidRef, evalartifact.ErrInvalid, evalartifact.ErrTooLarge)
 	switch {
 	case errors.Is(err, pushbroker.ErrRefExists):
-		return publicationNext(pubManual, "ref_already_present"), nil
+		return publicationNext(pubReleased, "ref_already_present"), nil
 	case errors.Is(err, pushbroker.ErrCIConfigGuard):
 		return publicationNext(pubReleased, "ci_config_changed"), nil
+	case !errors.Is(err, evalartifact.ErrInvalid) && !errors.Is(err, evalartifact.ErrTooLarge) && retryablePublicationObservation(err):
+		return publicationWait(pubReserved, "ref_prepare_retry", publicationRetry), nil
 	case err != nil:
 		return publicationNext(pubReleased, "ref_prepare_failed"), nil
 	}
@@ -400,7 +412,12 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	outcome, err := pushbroker.SendEvalCreate(ctx, prepared)
 	switch outcome {
 	case pushbroker.EvalCreatePreSend:
-		return publicationWait(pubReserved, "ref_receive_discovery_retry", publicationRetry), nil
+		if retryablePublicationObservation(err) {
+			return publicationWait(pubReserved, "ref_receive_discovery_retry", publicationRetry), nil
+		}
+		return publicationNext(pubReleased, "ref_create_refused"), nil
+	case pushbroker.EvalCreatePreexistingSameTip, pushbroker.EvalCreatePreexistingForeignTip:
+		return publicationNext(pubReleased, "ref_already_present"), nil
 	case pushbroker.EvalCreateAcknowledged:
 		result := publicationNext(pubRefCreated, "")
 		result.guardedTarget = prepared.LiveTargetTip()
@@ -489,8 +506,17 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	created, err := e.code.CreateDraftMergeRequest(ctx, e.repo, forge.DraftMergeRequestInput{
 		SourceRef: row.SourceRef, TargetRef: row.TargetRef, HeadSHA: row.NeutralSha, PublicationID: row.ID,
 	})
+	if errors.Is(err, forge.ErrDraftEvidenceConflict) {
+		return publicationNext(pubManual, "draft_ack_conflict")
+	}
+	if errors.Is(err, forge.ErrDraftPreSend) {
+		if retryablePublicationObservation(err) {
+			return publicationWait(pubRefCreated, "draft_route_retry", publicationRetry)
+		}
+		return publicationNext(pubManual, "draft_unavailable")
+	}
 	if errors.Is(err, forge.ErrDraftRefused) {
-		after, readErr := e.listDrafts(ctx)
+		after, readErr := e.listBoundDrafts(ctx)
 		if retryablePublicationObservation(readErr) {
 			return publicationWait(pubCleanup, "draft_unavailable", publicationRetry)
 		}
@@ -504,6 +530,9 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	}
 	result := e.reconcileDraft(ctx, created, false)
 	if !result.readUnresolved {
+		if result.stage == pubManual && e.matchesPR(created) && created.State == forge.MRStateOpened {
+			result.pr = created
+		}
 		return result
 	}
 	// Persist a positive create response so reconciliation retains its identity.
@@ -646,7 +675,14 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 			}
 			// The driver can lose the acknowledgment after issuing the close.
 			// Once called, require positive readback before settling custody.
-			_, _ = e.code.CloseMergeRequest(ctx, e.repo, pr)
+			observed, closeErr := e.code.CloseMergeRequest(ctx, e.repo, pr)
+			drift = drift || observed.CloseBaseDrift
+			if e.matchesPR(observed) && samePublicationPR(pr, observed) {
+				drift = drift || publicationCIBaseDrift(row, observed)
+			}
+			if errors.Is(closeErr, forge.ErrDraftPreSend) && retryablePublicationObservation(closeErr) {
+				return publicationWait(pubCleanup, priorReason, publicationRetry)
+			}
 			readback, err := e.getDraft(ctx, pr.IID)
 			if retryablePublicationObservation(err) {
 				return publicationWait(pubCleanup, row.Reason.String, publicationPendingLease)
@@ -669,7 +705,7 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 			return publicationNext(pubManual, "cleanup_draft_changed")
 		}
 	} else {
-		prs, err := e.listDrafts(ctx)
+		prs, err := e.listBoundDrafts(ctx)
 		if retryablePublicationObservation(err) {
 			return publicationCleanupReadRetry(row, send)
 		}

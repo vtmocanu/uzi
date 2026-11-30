@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -11,8 +12,13 @@ var (
 	ErrUnsupported = errors.New("forge: operation unsupported")
 	// ErrDraftRefused means GitHub explicitly rejected draft creation.
 	// Any other create error requires reconciliation before retry or cleanup.
-	ErrDraftRefused  = errors.New("forge: draft pull requests refused")
-	ErrDraftEvidence = errors.New("forge: incomplete or conflicting draft evidence")
+	ErrDraftRefused = errors.New("forge: draft pull requests refused")
+	// ErrDraftPreSend identifies errors before invocation of a draft mutation.
+	ErrDraftPreSend = errors.New("forge: draft mutation not invoked")
+	// ErrDraftEvidenceConflict identifies a positive observation that contradicts
+	// the expected mutation evidence.
+	ErrDraftEvidenceConflict = errors.New("forge: conflicting draft evidence")
+	ErrDraftEvidence         = errors.New("forge: incomplete or conflicting draft evidence")
 )
 
 // DraftRepository carries the immutable repository ID and observed publication scope.
@@ -52,6 +58,8 @@ type DraftMergeRequest struct {
 	Draft, Merged                          bool
 	PublicationID                          uuid.UUID
 	CreatedAt                              time.Time
+	// CloseBaseDrift records base movement observed during CloseMergeRequest.
+	CloseBaseDrift bool
 }
 
 // DraftCheckRun preserves the forge's per-run identity and state. PullRequests
@@ -69,4 +77,11 @@ type DraftCheckPullRequest struct {
 	SourceRepositoryID, TargetRepositoryID int64
 	SourceRef, TargetRef                   string
 	HeadSHA, BaseSHA                       string
+}
+
+// DraftEvidenceReader is the optional repository-node-bound read capability.
+// A successful empty listing or absent ref is scoped to the expected repository.
+type DraftEvidenceReader interface {
+	ListMergeRequestsBySourceHeadBound(ctx context.Context, repo DraftRepository, sourceRef string) ([]DraftMergeRequest, error)
+	ReadDraftRef(ctx context.Context, repo DraftRepository, ref string) (tip string, present bool, err error)
 }

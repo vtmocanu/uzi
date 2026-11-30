@@ -28,7 +28,7 @@ const (
 var draftTestPublication = uuid.MustParse("41d2443b-abf4-4067-a31c-bfd04afac811")
 
 func draftTestRepoJSON(id int64, visibility string) string {
-	return fmt.Sprintf(`{"id":%d,"name":"renamed","full_name":"acme/renamed","default_branch":"main","owner":{"login":"acme"},"visibility":%q,"private":%t}`, id, visibility, visibility != "public")
+	return fmt.Sprintf(`{"id":%d,"node_id":"R_node","name":"renamed","full_name":"acme/renamed","default_branch":"main","owner":{"login":"acme"},"visibility":%q,"private":%t}`, id, visibility, visibility != "public")
 }
 
 func draftTestDriver(t *testing.T, routes map[string]http.HandlerFunc) *github {
@@ -65,21 +65,6 @@ func TestGitHubEvaluationDraftCreateAndClose(t *testing.T) {
 	ctx := context.Background()
 	var posts, closes, reads atomic.Int32
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
-		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, r *http.Request) {
-			posts.Add(1)
-			var body map[string]any
-			want := map[string]any{
-				"title": "Evaluation draft. Do not merge.",
-				"body":  "Evaluation draft. Do not merge.\n\n<!-- uzi-eval-publication: 41d2443b-abf4-4067-a31c-bfd04afac811 -->",
-				"head":  "acme:" + draftTestSource, "head_repo": "renamed", "base": "main", "draft": true,
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); r.Method != http.MethodPost ||
-				err != nil || !reflect.DeepEqual(body, want) || r.Header.Get("Authorization") != "Bearer draft-test-token" {
-				t.Errorf("create request = %s, %v, %v", r.Method, body, err)
-			}
-			w.WriteHeader(http.StatusCreated)
-			_, _ = io.WriteString(w, draftTestPR(9, 7, draftTestSource, "open", "null"))
-		},
 		draftTestRepoPath + "/pulls/9": func(w http.ResponseWriter, r *http.Request) {
 			reads.Add(1)
 			if r.Method != http.MethodGet {
@@ -92,15 +77,32 @@ func TestGitHubEvaluationDraftCreateAndClose(t *testing.T) {
 			_, _ = io.WriteString(w, draftTestPR(9, 7, draftTestSource, state, "null"))
 		},
 		"/api/graphql": func(w http.ResponseWriter, r *http.Request) {
-			closes.Add(1)
 			var body struct {
 				Query     string
 				Variables map[string]string
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); r.Method != http.MethodPost || err != nil ||
-				!strings.Contains(body.Query, "closePullRequest") ||
+				r.Header.Get("Authorization") != "Bearer draft-test-token" {
+				t.Errorf("mutation request = %s, %v", r.Method, err)
+			}
+			if strings.Contains(body.Query, "createPullRequest") {
+				posts.Add(1)
+				want := map[string]string{
+					"repository": "R_node", "headRepository": "R_node",
+					"title": evaluationDraftNotice, "body": evaluationDraftNotice + "\n\n" + draftMarker(draftTestPublication),
+					"head": draftTestSource, "base": "main",
+				}
+				if !reflect.DeepEqual(body.Variables, want) || !strings.Contains(body.Query, "headRepositoryId: $headRepository") ||
+					!strings.Contains(body.Query, "repositoryId: $repository") || !strings.Contains(body.Query, "draft: true") {
+					t.Errorf("create request = %+v", body)
+				}
+				_, _ = io.WriteString(w, draftTestCreateAck(draftTestNodePR(7)))
+				return
+			}
+			closes.Add(1)
+			if !strings.Contains(body.Query, "closePullRequest") ||
 				!reflect.DeepEqual(body.Variables, map[string]string{"pr": "PR_node"}) {
-				t.Errorf("close request = %s, %+v, %v", r.Method, body, err)
+				t.Errorf("close request = %+v", body)
 			}
 			_, _ = io.WriteString(w, `{"data":{"closePullRequest":{"pullRequest":{"id":"PR_node","state":"CLOSED"}}}}`)
 		},
@@ -131,17 +133,17 @@ func TestGitHubEvaluationDraftCreateAndClose(t *testing.T) {
 	}
 }
 
-func TestGitHubEvaluationDraftRejectsReassignedSlug(t *testing.T) {
+func TestGitHubEvaluationDraftRejectsReassignedNumericLookup(t *testing.T) {
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
-		draftTestRepoPath: func(w http.ResponseWriter, _ *http.Request) {
+		"/repositories/7": func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, draftTestRepoJSON(8, "private"))
 		},
-		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, _ *http.Request) {
+		"/api/graphql": func(w http.ResponseWriter, _ *http.Request) {
 			t.Error("made mutation against a different repository")
 			w.WriteHeader(http.StatusInternalServerError)
 		},
 	})
-	if _, err := g.CreateDraftMergeRequest(context.Background(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput()); !errors.Is(err, ErrDraftEvidence) {
+	if _, err := g.CreateDraftMergeRequest(context.Background(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput()); !errors.Is(err, ErrDraftEvidence) || !errors.Is(err, ErrDraftPreSend) {
 		t.Fatalf("create error = %v", err)
 	}
 }
@@ -240,7 +242,7 @@ func TestGitHubEvaluationDraftLabelExistingIDOnly(t *testing.T) {
 }
 
 func TestGitHubEvaluationDraftCreateErrorClassification(t *testing.T) {
-	const refused = `{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"Draft pull requests are not supported in this repository."}]}`
+	const refused = `{"data":{"createPullRequest":null},"errors":[{"type":"UNPROCESSABLE","message":"Draft pull requests are not supported in this repository."}]}`
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -248,16 +250,18 @@ func TestGitHubEvaluationDraftCreateErrorClassification(t *testing.T) {
 		gzip   bool
 		want   error
 	}{
-		{"refused", 422, refused, false, ErrDraftRefused},
+		{"refused", 200, refused, false, ErrDraftRefused},
 		{"other-validation", 422, `{"message":"already exists"}`, false, nil},
+		{"untyped-message", 200, `{"errors":[{"message":"Draft pull requests are not supported in this repository."}]}`, false, ErrDraftEvidence},
+		{"errors-with-ack", 200, strings.TrimSuffix(draftTestCreateAck(draftTestNodePR(7)), "}") + `,"errors":[{"type":"UNPROCESSABLE","message":"Draft pull requests are not supported in this repository."}]}`, false, ErrDraftEvidence},
 		{"oversized-error", 422, refused + strings.Repeat(" ", int(draftErrorBytes)), true, ErrResponseTooLarge},
-		{"oversized-success", 201, `{}` + strings.Repeat(" ", int(objectResponseBytes)), true, ErrResponseTooLarge},
-		{"wrong-result", 201, draftTestPR(9, 8, draftTestSource, "open", "null"), false, ErrDraftEvidence},
+		{"oversized-success", 200, `{}` + strings.Repeat(" ", int(objectResponseBytes)), true, ErrResponseTooLarge},
+		{"wrong-result", 200, draftTestCreateAck(draftTestNodePR(8)), false, ErrDraftEvidenceConflict},
 		{"redirect", 307, `{}`, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := draftTestDriver(t, map[string]http.HandlerFunc{
-				draftTestRepoPath + "/pulls": func(w http.ResponseWriter, _ *http.Request) {
+				"/api/graphql": func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Location", "/api/v3/redirect-target")
 					if tc.gzip {
 						w.Header().Set("Content-Encoding", "gzip")
@@ -277,7 +281,7 @@ func TestGitHubEvaluationDraftCreateErrorClassification(t *testing.T) {
 				},
 			})
 			got, err := g.CreateDraftMergeRequest(context.Background(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput())
-			if err == nil || got != (DraftMergeRequest{}) || (tc.want != nil && !errors.Is(err, tc.want)) ||
+			if err == nil || (got.ID != 0) != (tc.want == ErrDraftEvidenceConflict) || errors.Is(err, ErrDraftPreSend) || (tc.want != nil && !errors.Is(err, tc.want)) ||
 				(tc.want != ErrDraftRefused && errors.Is(err, ErrDraftRefused)) {
 				t.Fatalf("create = %+v, %v, want error %v", got, err, tc.want)
 			}
@@ -453,4 +457,17 @@ func TestGitHubEvaluationGitURLRequiresWritePermission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func draftTestNodePR(headRepo int) string {
+	return fmt.Sprintf(`{"id":"PR_node","fullDatabaseId":"109","number":9,
+		"url":"https://github.com/acme/renamed/pull/9","createdAt":"2026-11-29T18:00:00Z",
+		"body":%q,"state":"OPEN","isDraft":true,"merged":false,"headRefName":%q,"baseRefName":"main",
+		"headRefOid":%q,"baseRefOid":%q,
+		"headRepository":{"id":"R_node","databaseId":%d},"baseRepository":{"id":"R_node","databaseId":7}}`,
+		draftMarker(draftTestPublication), draftTestSource, draftTestHead, draftTestBase, headRepo)
+}
+
+func draftTestCreateAck(pr string) string {
+	return `{"data":{"createPullRequest":{"pullRequest":` + pr + `}}}`
 }

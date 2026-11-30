@@ -31,6 +31,7 @@ var githubRepoSegment = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 
 type githubDraftRepo struct {
 	ID            int64
+	NodeID        string `json:"node_id"`
 	Visibility    RepositoryVisibility
 	Private       *bool
 	Permissions   struct{ Admin, Maintain, Push bool }
@@ -62,7 +63,7 @@ func (g *github) lookupDraftRepository(ctx context.Context, id int64) (githubDra
 		return githubDraftRepo{}, ErrDraftEvidence
 	}
 	var r githubDraftRepo
-	_, err := g.draftREST(ctx, http.MethodGet, "repositories/"+strconv.FormatInt(id, 10), nil, http.StatusOK, objectResponseBytes, &r)
+	_, err := g.draftREST(ctx, "repositories/"+strconv.FormatInt(id, 10), objectResponseBytes, &r)
 	if err != nil {
 		return githubDraftRepo{}, err
 	}
@@ -96,7 +97,7 @@ func (g *github) draftRoute(ctx context.Context, repo DraftRepository) (githubDr
 		return githubDraftRepo{}, ErrDraftEvidence
 	}
 	var routed githubDraftRepo
-	_, err = g.draftREST(ctx, http.MethodGet, "repos/"+r.FullName, nil, http.StatusOK, objectResponseBytes, &routed)
+	_, err = g.draftREST(ctx, "repos/"+r.FullName, objectResponseBytes, &routed)
 	if err != nil {
 		return githubDraftRepo{}, err
 	}
@@ -288,28 +289,16 @@ func (g *github) CreateDraftMergeRequest(ctx context.Context, repo DraftReposito
 	head, headOK := draftBranch(in.SourceRef)
 	base, baseOK := draftBranch(in.TargetRef)
 	if !headOK || !baseOK || head == base || !isCommitSHA(in.HeadSHA) || in.PublicationID == uuid.Nil {
-		return DraftMergeRequest{}, ErrDraftEvidence
+		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, ErrDraftEvidence)
 	}
-	r, err := g.draftRoute(ctx, repo)
+	r, err := g.draftNode(ctx, repo)
 	if err != nil {
-		return DraftMergeRequest{}, err
+		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, err)
 	}
-	payload := map[string]any{
-		"title": evaluationDraftNotice, "body": evaluationDraftNotice + "\n\n" + draftMarker(in.PublicationID),
-		"draft": true, "head": r.Owner.Login + ":" + head, "head_repo": r.Name, "base": base,
+	if repo.TargetRef != "" && in.TargetRef != repo.TargetRef {
+		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, ErrDraftEvidence)
 	}
-	var pr githubDraftPR
-	_, err = g.draftREST(ctx, http.MethodPost, "repos/"+r.FullName+"/pulls", payload, http.StatusCreated, objectResponseBytes, &pr)
-	if err != nil {
-		return DraftMergeRequest{}, err
-	}
-	got, err := pr.evidence(repo)
-	if err != nil || got.SourceRepositoryID != repo.ID || got.SourceRef != in.SourceRef ||
-		got.TargetRef != in.TargetRef || got.HeadSHA != in.HeadSHA || got.PublicationID != in.PublicationID ||
-		!got.Draft || got.State != MRStateOpened {
-		return DraftMergeRequest{}, ErrDraftEvidence
-	}
-	return got, nil
+	return g.createDraftByNode(ctx, repo, r, in, head, base)
 }
 
 func (g *github) GetDraftMergeRequest(ctx context.Context, repo DraftRepository, iid int64) (DraftMergeRequest, error) {
@@ -325,7 +314,7 @@ func (g *github) getDraftAt(ctx context.Context, repo DraftRepository, r githubD
 		return DraftMergeRequest{}, ErrDraftEvidence
 	}
 	var pr githubDraftPR
-	_, err := g.draftREST(ctx, http.MethodGet, draftPullPath(r, iid), nil, http.StatusOK, objectResponseBytes, &pr)
+	_, err := g.draftREST(ctx, draftPullPath(r, iid), objectResponseBytes, &pr)
 	if err != nil {
 		return DraftMergeRequest{}, err
 	}
@@ -390,28 +379,41 @@ func (g *github) ListMergeRequestsBySourceHead(ctx context.Context, repo DraftRe
 func (g *github) CloseMergeRequest(ctx context.Context, repo DraftRepository, expected DraftMergeRequest) (DraftMergeRequest, error) {
 	if !expected.Draft || expected.Merged || expected.State != MRStateOpened ||
 		expected.PublicationID == uuid.Nil || expected.SourceRepositoryID != repo.ID || expected.TargetRepositoryID != repo.ID {
-		return DraftMergeRequest{}, ErrDraftEvidence
+		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, ErrDraftEvidence)
 	}
 	r, err := g.draftRoute(ctx, repo)
 	if err != nil {
-		return DraftMergeRequest{}, err
+		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, err)
 	}
 	current, err := g.getDraftAt(ctx, repo, r, expected.IID)
 	if err != nil {
-		return DraftMergeRequest{}, err
+		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, err)
 	}
-	if !sameDraftEvidence(current, expected) {
-		return DraftMergeRequest{}, ErrDraftEvidence
+	if !sameDraftForClose(current, expected) {
+		return current, errors.Join(ErrDraftPreSend, ErrDraftEvidence, ErrDraftEvidenceConflict)
 	}
-	if err := g.closeDraftByID(ctx, current.NodeID); err != nil {
-		return DraftMergeRequest{}, err
+	current.CloseBaseDrift = current.BaseSHA != expected.BaseSHA
+	closeErr := g.closeDraftByID(ctx, current.NodeID)
+	if errors.Is(closeErr, ErrDraftPreSend) {
+		return current, closeErr
 	}
 	got, err := g.GetDraftMergeRequest(ctx, repo, expected.IID)
-	expected.State = MRStateClosed
-	if err != nil || !sameDraftEvidence(got, expected) {
-		return DraftMergeRequest{}, ErrDraftEvidence
+	if err != nil {
+		return current, errors.Join(closeErr, err)
 	}
-	return got, nil
+	expected.State = MRStateClosed
+	if !sameDraftForClose(got, expected) {
+		got.CloseBaseDrift = current.CloseBaseDrift
+		return got, errors.Join(closeErr, ErrDraftEvidence, ErrDraftEvidenceConflict)
+	}
+	got.CloseBaseDrift = current.CloseBaseDrift || got.BaseSHA != expected.BaseSHA
+	return got, closeErr
+}
+
+func sameDraftForClose(a, b DraftMergeRequest) bool {
+	// A moving base does not change custody of the source or PR.
+	a.BaseSHA, b.BaseSHA = "", ""
+	return sameDraftEvidence(a, b)
 }
 
 func sameDraftEvidence(a, b DraftMergeRequest) bool {
@@ -427,7 +429,7 @@ func githubDraftPages[T any](ctx context.Context, g *github, path string, query 
 	return paginateLimits(func(err error) error { return err }, func(page int) ([]T, int, error) {
 		query.Set("page", strconv.Itoa(page))
 		var rows []T
-		h, err := g.draftREST(ctx, http.MethodGet, path+"?"+query.Encode(), nil, http.StatusOK, draftPageBytes, &rows)
+		h, err := g.draftREST(ctx, path+"?"+query.Encode(), draftPageBytes, &rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -492,21 +494,21 @@ func draftNextPage(h http.Header, current int, knownLast *int) (int, error) {
 	return next, nil
 }
 
-func (g *github) draftREST(ctx context.Context, method, path string, input any, want int, limit int64, out any) (http.Header, error) {
-	req, err := g.client.NewRequest(ctx, method, path, input)
+func (g *github) draftREST(ctx context.Context, path string, limit int64, out any) (http.Header, error) {
+	req, err := g.client.NewRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, g.wrapErr("draft request", err)
 	}
-	return g.draftHTTP(req, want, limit, out)
+	return g.draftHTTP(req, limit, out)
 }
 
-func (g *github) draftHTTP(req *http.Request, want int, limit int64, out any) (http.Header, error) {
+func (g *github) draftHTTP(req *http.Request, limit int64, out any) (http.Header, error) {
 	req.Header.Set("Authorization", "Bearer "+g.token)
 	resp, err := g.ancClient.Do(req)
 	if err != nil {
 		return nil, g.wrapErr("draft request", err)
 	}
-	if resp.StatusCode != want {
+	if resp.StatusCode != http.StatusOK {
 		limit = draftErrorBytes
 	}
 	if declaresContentEncoding(resp.Header) {
@@ -518,13 +520,9 @@ func (g *github) draftHTTP(req *http.Request, want int, limit int64, out any) (h
 	if err != nil {
 		return nil, g.wrapErr("draft response", err)
 	}
-	if resp.StatusCode != want {
+	if resp.StatusCode != http.StatusOK {
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		responseErr := gh.CheckResponse(resp)
-		var githubErr *gh.ErrorResponse
-		if want == http.StatusCreated && errors.As(responseErr, &githubErr) && definiteDraftRefusal(resp.StatusCode, body) {
-			return nil, ErrDraftRefused
-		}
 		if responseErr == nil {
 			responseErr = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 		}
@@ -534,27 +532,4 @@ func (g *github) draftHTTP(req *http.Request, want int, limit int64, out any) (h
 		return nil, g.wrapErr("decode draft response", err)
 	}
 	return resp.Header, nil
-}
-
-func definiteDraftRefusal(status int, body []byte) bool {
-	if status != http.StatusForbidden && status != http.StatusUnprocessableEntity {
-		return false
-	}
-	const refusal = "Draft pull requests are not supported in this repository."
-	var payload struct {
-		Message string
-		Errors  []struct{ Resource, Field, Code, Message string }
-	}
-	if json.Unmarshal(body, &payload) != nil {
-		return false
-	}
-	if payload.Message == refusal && len(payload.Errors) == 0 {
-		return true
-	}
-	if status == http.StatusUnprocessableEntity && len(payload.Errors) == 1 {
-		e := payload.Errors[0]
-		return e.Resource == "PullRequest" && (e.Field == "" || e.Field == "draft") &&
-			e.Code == "custom" && e.Message == refusal
-	}
-	return false
 }

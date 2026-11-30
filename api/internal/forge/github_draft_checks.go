@@ -3,7 +3,6 @@ package forge
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -62,7 +61,7 @@ func (g *github) draftCheckPages(ctx context.Context, path, headSHA string) ([]D
 			TotalCount *int                   `json:"total_count"`
 			CheckRuns  []*githubDraftCheckRun `json:"check_runs"`
 		}
-		h, err := g.draftREST(ctx, http.MethodGet, path+"?"+query.Encode(), nil, http.StatusOK, draftPageBytes, &payload)
+		h, err := g.draftREST(ctx, path+"?"+query.Encode(), draftPageBytes, &payload)
 		if err != nil {
 			return nil, 0, err
 		}

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -177,22 +178,31 @@ func (g *github) closeDraftByID(ctx context.Context, prID string) error {
 }
 
 func (g *github) draftGraphQL(ctx context.Context, query string, variables map[string]string, out any) error {
-	payload, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+	envelope, err := g.draftGraphQLEnvelope(ctx, query, variables, objectResponseBytes)
 	if err != nil {
-		return g.wrapErr("encode evaluation GraphQL request", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.graphqlURL(), bytes.NewReader(payload))
-	if err != nil {
-		return g.wrapErr("build evaluation GraphQL request", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	var envelope graphqlResponse
-	if _, err := g.draftHTTP(req, http.StatusOK, objectResponseBytes, &envelope); err != nil {
 		return err
 	}
 	if len(envelope.Errors) != 0 || json.Unmarshal(envelope.Data, out) != nil {
 		return ErrDraftEvidence
 	}
 	return nil
+}
+
+func (g *github) draftGraphQLEnvelope(ctx context.Context, query string, variables any, limit int64) (graphqlResponse, error) {
+	var envelope graphqlResponse
+	payload, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+	if err != nil {
+		return envelope, errors.Join(ErrDraftPreSend, g.wrapErr("encode evaluation GraphQL request", err))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.graphqlURL(), bytes.NewReader(payload))
+	if err != nil {
+		return envelope, errors.Join(ErrDraftPreSend, g.wrapErr("build evaluation GraphQL request", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return envelope, errors.Join(ErrDraftPreSend, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	_, err = g.draftHTTP(req, limit, &envelope)
+	return envelope, err
 }
