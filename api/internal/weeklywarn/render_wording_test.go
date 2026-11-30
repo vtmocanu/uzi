@@ -93,16 +93,16 @@ func TestRenderRunCountNoun(t *testing.T) {
 			}
 			lines := strings.Split(renderSlack(dm{Pct: 91, Limit: 100, Total: c.total, Runs: runs}).Body, "\n")
 			if len(lines) < 2 || lines[1] != c.want {
-				t.Fatalf("count line = %q, want %q", lines, c.want)
+				t.Fatalf("lines = %q, want line 2 = %q", lines, c.want)
 			}
 		})
 	}
 }
 
-// A run's first copyable fix command wins even when an earlier fix carries only the "command
-// unavailable" marker: the weekly-limit loader emits a label-less set-token fix (unsafe label) followed
-// by the --auto set-token command for a pinned or not_auto run. A run whose only fix is the marker gets
-// the rename hint, and a run with no fix gets no suffix.
+// A later copyable fix command beats an earlier fix that carries only the "command unavailable"
+// marker: for a pinned or not_auto run whose alternative token has a command-unsafe label, the
+// weekly-limit loader emits a set-token fix with no command followed by the --auto set-token command.
+// A run whose only fix is the marker gets the rename hint, and a run with no fix gets no suffix.
 func TestRenderFixCommandPrecedence(t *testing.T) {
 	owner, secret := uuid.New(), uuid.New()
 	key := "anthropic:" + secret.String()
@@ -110,7 +110,7 @@ func TestRenderFixCommandPrecedence(t *testing.T) {
 	hintRun := store.Run{ID: uuid.New(), Status: "running", Harness: "claude", IssueTitle: "hint run"}
 	bareRun := store.Run{ID: uuid.New(), Status: "running", Harness: "claude", IssueTitle: "bare run"}
 	autoCmd := "uzi run set-token " + pinnedRun.ID.String() + " --auto"
-	unavailable := apitypes.WeeklyLimitFixDTO{Kind: "set_token", TargetID: uuid.NewString(), TargetLabel: "x",
+	unavailable := apitypes.WeeklyLimitFixDTO{Kind: "set_token", TargetID: uuid.NewString(), TargetLabel: "a`b",
 		CommandUnavailable: apitypes.WeeklyFixCommandLabel}
 	blocks := fakeBlocks{
 		pinnedRun.ID: {CredentialKey: key, Reason: workersvc.NextClaimPinned, Wait: workersvc.WaitUnknown,
