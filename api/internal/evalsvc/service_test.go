@@ -166,6 +166,7 @@ func TestDraftConfirmAndReadPatchLiveDB(t *testing.T) {
 	req := CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "retry", SpendThresholdUSD: &threshold, Publish: "draft-pr",
 		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}, {Label: "b", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 1}}}
 	legacy := req
+	legacy.Publish = ""
 	legacyJSON := fmt.Sprintf(`{"repo_id":%q,"issue_iid":9,"idempotency_key":"retry","spend_threshold_usd":1.25,"candidates":[{"label":"a","harness":"claude","model":"sonnet","effort":"medium","trials":1},{"label":"b","harness":"claude","model":"sonnet","effort":"medium","trials":1}]}`, repo.String())
 	legacyID := uuid.New()
 	exec(`INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key, issue_iid, issue_title,
