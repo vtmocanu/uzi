@@ -525,13 +525,11 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	if errors.Is(err, forge.ErrDraftEvidenceConflict) {
 		return publicationNext(pubManual, "draft_ack_conflict")
 	}
-	switch classifyPublicationSendFailure(errors.Is(err, forge.ErrDraftPreSend), err) {
-	case publicationPreSendTransient:
+	sendFailure := classifyPublicationSendFailure(errors.Is(err, forge.ErrDraftPreSend), err)
+	if sendFailure == publicationPreSendTransient {
 		return publicationWait(pubRefCreated, "draft_route_retry", publicationRetry)
-	case publicationPreSendDefinitive:
-		return publicationNext(pubManual, "draft_unavailable")
 	}
-	if errors.Is(err, forge.ErrDraftRefused) {
+	if sendFailure == publicationPreSendDefinitive || errors.Is(err, forge.ErrDraftRefused) {
 		after, readErr := e.listBoundDrafts(ctx)
 		if retryablePublicationObservation(readErr) {
 			return publicationWait(pubCleanup, "draft_unavailable", publicationRetry)
@@ -586,7 +584,13 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if ack.ID > 0 {
 		base = ack.BaseSHA
 	}
-	drift := publicationBaseChanged(base, refs[0].BaseSHA) ||
+	// The guarded tip can establish drift even when a lost acknowledgement
+	// left no publish baseline. It cannot establish the base used by the create.
+	comparisonBase := base
+	if comparisonBase == "" {
+		comparisonBase = row.GuardedTargetSha.String
+	}
+	drift := publicationBaseChanged(comparisonBase, refs[0].BaseSHA) ||
 		publicationBaseChanged(row.GuardedTargetSha.String, base)
 	pr, err := e.getDraft(ctx, refs[0].IID)
 	if err != nil || !e.matchesPR(pr) || !samePublicationPR(pr, refs[0]) ||
@@ -599,7 +603,7 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 		result.baseDrift = drift
 		return result
 	}
-	drift = drift || publicationBaseChanged(base, pr.BaseSHA)
+	drift = drift || publicationBaseChanged(comparisonBase, pr.BaseSHA)
 	tip, exists, err := e.tip(ctx)
 	if err != nil || !exists || tip != row.NeutralSha {
 		result := publicationNext(pubManual, "draft_create_ref_unverified")

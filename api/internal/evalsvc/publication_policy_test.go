@@ -545,6 +545,7 @@ type publicationForgeFixture struct {
 	url            string
 	visibility     forge.RepositoryVisibility
 	boundPRs       []forge.DraftMergeRequest
+	listedPR       *forge.DraftMergeRequest
 	closed         int
 	creates        int
 	labelled       int
@@ -615,6 +616,9 @@ func (f *publicationForgeFixture) ListMergeRequestsBySourceHead(_ context.Contex
 	if f.hideOnNextList {
 		f.hideOnNextList = false
 		return nil, nil
+	}
+	if f.listedPR != nil {
+		return []forge.DraftMergeRequest{*f.listedPR}, nil
 	}
 	if f.pr.ID == 0 {
 		return nil, nil
@@ -1279,6 +1283,7 @@ func TestPublicationDraftCreateRetryAndAcknowledgement(t *testing.T) {
 		ack                 bool
 	}{
 		{"pre-send", pubRefCreated, "draft_route_retry", errors.Join(forge.ErrDraftPreSend, transient), false},
+		{"definitive pre-send", pubCleanup, "draft_unavailable", errors.Join(forge.ErrDraftPreSend, forge.ErrDraftEvidence), false},
 		{"ambiguous", pubDraftPending, "draft_create_unacknowledged", transient, false},
 		{"acknowledged with a read error", pubDraftPending, "draft_create_unacknowledged", transient, true},
 	} {
@@ -1454,5 +1459,25 @@ func TestPublicationReconcileDraftRecordsPostSendRefFailure(t *testing.T) {
 	result := effect.reconcileDraft(t.Context(), forge.DraftMergeRequest{}, false)
 	if result.stage != pubManual || result.reason != "draft_create_ref_unverified" || host.creates != 0 {
 		t.Fatalf("post-send readback lost its provenance: %+v, creates=%d", result, host.creates)
+	}
+}
+
+func TestPublicationDraftDriftWithoutCreateBaseline(t *testing.T) {
+	for _, driftAt := range []string{"listing", "detail", "both"} {
+		t.Run(driftAt, func(t *testing.T) {
+			effect, host := newPublicationDraftEffect(t)
+			listed := host.pr
+			if driftAt != "detail" {
+				listed.BaseSHA = strings.Repeat("c", 40)
+			}
+			if driftAt != "listing" {
+				host.pr.BaseSHA = strings.Repeat("d", 40)
+			}
+			host.listedPR = &listed
+			got := effect.reconcileDraft(t.Context(), forge.DraftMergeRequest{}, false)
+			if got.stage != pubPublished || !got.baseDrift || got.base != "" {
+				t.Fatalf("reconciled draft should retain drift without inventing a baseline: %+v", got)
+			}
+		})
 	}
 }
