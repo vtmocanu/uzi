@@ -269,7 +269,7 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 	mustExec(ctx, t, pool, `INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch)
 		VALUES ($1, $2, 1, 'g/r', 'https://forge.example.test/g/r', 'main')`, fx.repoID, connID)
 	// Seed only columns present at migration 00562. Current generated trial
-	// queries also select scan columns introduced by 00565.
+	// queries also select scan columns introduced by 00573.
 	trial := store.EvalTrial{ID: uuid.New(), EvalID: uuid.New(), RunID: pgtype.UUID{Bytes: uuid.New(), Valid: true}}
 	candidateID := uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key, issue_iid,

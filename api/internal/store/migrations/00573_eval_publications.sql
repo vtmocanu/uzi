@@ -149,7 +149,7 @@ LOCK TABLE eval_publications IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM eval_publications WHERE slot IS NOT NULL) THEN
-        RAISE EXCEPTION 'refusing to roll back 00565: eval publication custody remains';
+        RAISE EXCEPTION 'refusing to roll back 00573: eval publication custody remains';
     END IF;
 END;
 $$;

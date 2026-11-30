@@ -248,7 +248,7 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	if !found {
 		t.Fatal("revoked reservation missing from due cleanup")
 	}
-	if err := store.MigrateDownTo(fx.ctx, dsn, 565); err == nil || !strings.Contains(err.Error(), "00566: eval publication custody remains") {
+	if err := store.MigrateDownTo(fx.ctx, dsn, 573); err == nil || !strings.Contains(err.Error(), "00574: eval publication custody remains") {
 		t.Fatalf("Down with occupied custody: %v", err)
 	}
 	assertHistoricalCustody := func(stage string, occupied bool) {
@@ -261,7 +261,7 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 			t.Fatalf("historical custody stage=%q occupied=%v hasBase=%v err=%v", gotStage, gotOccupied, hasBase, err)
 		}
 	}
-	// Goose committed the newer Down steps before the custody guard refused 00566.
+	// Goose committed the newer Down steps before the custody guard refused 00574.
 	assertHistoricalCustody("cleanup_pending", true)
 	if err := store.Migrate(fx.ctx, dsn); err != nil {
 		t.Fatalf("restore current schema before generated queries: %v", err)
@@ -279,7 +279,7 @@ func TestEvalPublicationReadinessAndCustodyLiveDB(t *testing.T) {
 	if err != nil || released.PublishedBaseSha.Valid || !released.CiBaseDrift || released.Reason != row.Reason || released.Slot.Valid {
 		t.Fatalf("release after cleanup drift: %+v, %v", released, err)
 	}
-	if err := store.MigrateDownTo(fx.ctx, dsn, 565); err != nil {
+	if err := store.MigrateDownTo(fx.ctx, dsn, 573); err != nil {
 		t.Fatalf("Down after custody is released: %v", err)
 	}
 	assertHistoricalCustody("released", false)
