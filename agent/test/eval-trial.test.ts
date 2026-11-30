@@ -502,7 +502,7 @@ describe("eval worker delivery", () => {
     });
   });
 
-  for (const outcome of ["direct publish", "artifact", "publication_finding", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
+  for (const outcome of ["direct publish", "artifact", "publication_finding", "publication_timeout", "credential", "credential_path", "scan_error", "limit_wait", "limit_wall", "unacknowledged", "question", "pause", "shutdown", "approval_blocked", "expired"] as const) {
     test(`keeps the forge silent on ${outcome}`, async t => {
       requests.length = 0;
       refuseMessages = outcome === "unacknowledged";
@@ -519,6 +519,21 @@ describe("eval worker delivery", () => {
       });
       if (hasGitleaks && (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding")) {
         restartGitCache({ gitleaksBin: "/usr/local/bin/gitleaks" });
+      }
+      let scanTimeout: AbortSignal | undefined;
+      if (outcome === "publication_timeout") {
+        const executable = path.join(fx.dataDir, "publication-timeout-scanner");
+        fs.writeFileSync(executable, `#!${process.execPath}
+process.stdin.resume();
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+        restartGitCache({ gitleaksBin: executable });
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        t.mock.method(AbortSignal, "timeout", (ms: number) => {
+          if (ms !== 10_000) return timeout(ms);
+          scanTimeout = timeout(250);
+          return scanTimeout;
+        });
       }
       if (outcome === "scan_error") t.mock.method(git, "scanObjectsForRunEnv", async () => ({ trusted: false, reason: "fixture" }));
       const forge = fakeGitlab();
@@ -611,11 +626,15 @@ describe("eval worker delivery", () => {
       const uploads = paths.filter(url => url.endsWith("/eval-artifact"));
       const states = api.states.filter(state => state.runId === claim.run_id).map(state => state.body);
       assert.equal(states.some(state => state.status === "running"), !preflightStop);
-      if (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding") {
+      if (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding" || outcome === "publication_timeout") {
         assert.equal(uploads.length, 1, JSON.stringify(states.at(-1)));
         const upload = requests.find(call => call.url.endsWith("/eval-artifact"))!;
-        if (outcome === "publication_finding") assert.equal(upload.headers.get("X-Eval-Publication-Scan"), null);
-        else if (hasGitleaks) assert.match(upload.headers.get("X-Eval-Publication-Scan") ?? "", /^v1:/);
+        if (outcome === "publication_timeout") {
+          assert.equal(scanTimeout?.reason?.name, "TimeoutError");
+        }
+        if (outcome === "publication_finding" || outcome === "publication_timeout") {
+          assert.equal(upload.headers.get("X-Eval-Publication-Scan"), null);
+        } else if (hasGitleaks) assert.match(upload.headers.get("X-Eval-Publication-Scan") ?? "", /^v1:/);
         assert.ok(states.every(state => state.status === undefined || state.status === "running"));
       } else {
         assert.deepEqual(uploads, []);
