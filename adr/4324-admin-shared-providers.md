@@ -340,7 +340,7 @@ Draft numbers; they are renumbered at merge, so match by name.
 | 00563 (`runs_model_provider_operator_mode`) | replaces `runs_model_provider_key_mode_check` to admit `operator_key`, NOT VALID |
 | 00564 (`validate_runs_model_provider_operator_mode`) | validates it |
 
-Each Down takes `ACCESS EXCLUSIVE` locks before its guard. 00561's refuses while a grant row or an all-users switch exists. 00563's refuses once **any** run is bound with `operator_key`, terminal runs included (the 00481 convention); a run's frozen mode is never rewritten. Run Downs with the API stopped. There is no standalone `CONCURRENTLY` index file: the grants table is new and empty.
+Each Down takes `ACCESS EXCLUSIVE` locks before its guard. 00561's and 00562's refuse while a grant row or an all-users switch exists. 00563's refuses once **any** run is bound with `operator_key`, terminal runs included (the 00481 convention); a run's frozen mode is never rewritten. Run Downs with the API stopped. There is no standalone `CONCURRENTLY` index file: the grants table is new and empty.
 
 ### Rollback (image-only)
 

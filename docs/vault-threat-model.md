@@ -67,13 +67,13 @@ records browser re-unlock and its rollback boundary. Users should start at
   instance secretbox) with additional authenticated data bound to the
   definition's id, which stops a ciphertext copied to another definition from
   opening. An admin or operator who holds `UZI_SECRET_KEY` and database access
-  can decrypt it. No route or CLI reveals it; the admin Test path is the only
-  place the API process decrypts it, and it clears the plaintext copies it
-  controls, not the Go strings the HTTP decoder and request builder make.
-  Rotating `UZI_SECRET_KEY` makes it unreadable; there is no re-encrypt path,
-  so the admin must set it again. Granted recipients' runs also receive it
-  (the claim path is the second place the API process decrypts it), and
-  recipients can copy it: see residual 10 below.
+  can decrypt it. No route or CLI reveals it. The API process decrypts it in exactly two
+  places: the admin Test path, which clears the plaintext copies it controls
+  (not the Go strings the HTTP decoder and request builder make), and the
+  claim path, which delivers it to a granted recipient's run. Rotating
+  `UZI_SECRET_KEY` makes it unreadable; there is no re-encrypt path, so the
+  admin must set it again. Recipients can copy the delivered key: see
+  residual 10 below.
 
 ## OIDC-only users: the vault passphrase (PRD #45)
 
