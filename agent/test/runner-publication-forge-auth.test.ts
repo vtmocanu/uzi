@@ -182,6 +182,14 @@ async function holdAtPush(arrange: (h: Omit<Hold, "r" | "bare">) => void | Promi
 
 const ownershipReads = (runId: string): number => api.ownershipRequests.filter(id => id === runId).length;
 
+/** Record every finalize-record retirement reason (the real retirement still runs). */
+function spyRetirements(reasons: string[]): (r: RunRunner) => void {
+  return r => {
+    const original = (r as unknown as Proto).retireFinalizeRecord!.bind(r);
+    (r as unknown as Proto).retireFinalizeRecord = async (...a) => { reasons.push(String(a[1])); return original(...a); };
+  };
+}
+
 // ---- today's behaviour is unchanged where the hold does not apply --------------------------------------------------
 
 it("without the advertised feature the push rejection fails the run with today's raw text", async () => {
@@ -202,11 +210,13 @@ it("an unenrolled run (no outbox) fails with today's raw text instead of holding
 // ---- the park is sent once and only two proofs confirm it ----------------------------------------------------------
 
 it("an ack without a receipt and an ownership row that is not the hold retains: one POST, bounded reads, no announcement", async () => {
+  const retired: string[] = [];
   const h = await holdAtPush(({ claim }) => {
     api.stateAckWire = (body, run) => body.publication_hold_reason === HOLD
       ? { status: 200, body: { run: { ...run, status: "recovery_wait" } } } : undefined;
     api.ownershipWire.set(claim.run_id, res => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ status: "running", claim_generation: GEN, claim_released: false })); });
-  });
+  }, FEATURES, true, spyRetirements(retired));
+  assert.equal(retired.includes("recovery_park_accepted"), false, "an unconfirmed hold never retires the finalize record");
   assert.equal(parks(h.claim.run_id).length, 1, "the park is never re-sent");
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal(announced(h.claim.run_id), false);
@@ -215,10 +225,13 @@ it("an ack without a receipt and an ownership row that is not the hold retains: 
 });
 
 it("a lost ack after the park committed is confirmed by the strict ownership row", async () => {
+  const retired: string[] = [];
   const h = await holdAtPush(({ claim }) => {
     api.afterPersistState(claim.run_id, b => b.publication_hold_reason === HOLD, "drop");
     api.ownershipWire.set(claim.run_id, ownershipAfterPark(claim.run_id, strictRow()));
-  });
+  }, FEATURES, true, spyRetirements(retired));
+  assert.deepEqual(retired.filter(x => x === "recovery_park_accepted"), ["recovery_park_accepted"],
+    "an ownership-confirmed hold retires the finalize record once");
   assert.equal(parks(h.claim.run_id).length, 1, "no transient re-POST after the lost ack");
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.ok(announced(h.claim.run_id));
@@ -291,7 +304,10 @@ it("a 200 that raced an owner Cancel retains with no announcement", async () => 
 });
 
 it("a confirmed hold ends the flight with the registry entry gone, the clone and the record kept, and no stopped marker", async () => {
-  const h = await holdAtPush(() => { api.stateAckWire = receiptWire(); });
+  const retired: string[] = [];
+  const h = await holdAtPush(() => { api.stateAckWire = receiptWire(); }, FEATURES, true, spyRetirements(retired));
+  assert.deepEqual(retired.filter(x => x === "recovery_park_accepted"), ["recovery_park_accepted"],
+    "a receipt-confirmed hold retires the finalize record once");
   assert.equal(parks(h.claim.run_id).length, 1);
   assert.ok(announced(h.claim.run_id));
   assert.equal(h.registry.has(h.claim.run_id), false);
@@ -366,13 +382,16 @@ for (const when of ["capture", "confirmed"] as const) {
     const r = build(outbox);
     const name = when === "capture" ? "captureRecoveryRestorePoint" : "retireFinalizeRecord";
     const original = proto(r)[name]!.bind(r);
+    let hookRan = 0;
     proto(r)[name] = async (...a) => {
+      hookRan++;
       const flight = (when === "capture" ? a[1] : a[0]) as { terminalWinner?: string };
       assert.equal(flight.terminalWinner, "auth_hold");
       await proto(r).handlePermanentFailure!(claim, flight, "late hook");
       return original(...a);
     };
     try { await r.execute(claim); } finally { await server.close(); }
+    assert.ok(hookRan >= 1, `the ${name} hook ran (${when})`);
     assert.equal(failed(claim.run_id).length, 0, when);
     assert.equal(parks(claim.run_id).length, 1, when);
     assert.equal(outbox.hasPendingTerminal(claim.run_id, GEN), false, when);

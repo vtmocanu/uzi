@@ -163,6 +163,8 @@ it("a Codex deferral raised during the hold's capture keeps the existing deferra
  */
 async function expiredAfterAck(ownership: Record<string, unknown>) {
   const reasons: string[] = [];
+  const retired: string[] = [];
+  const batchers: Array<{ closed: boolean }> = [];
   let readsAfterPark = 0;
   const deadline = manualDeadline("shutdown");
   const realReport = client.reportState;
@@ -182,19 +184,25 @@ async function expiredAfterAck(ownership: Record<string, unknown>) {
         if ((a[1] as StateRequest).publication_hold_reason === HOLD) deadline.fire();
         return ack;
       }) as typeof client.reportState;
+      const retire = (r as unknown as Proto).retireFinalizeRecord!.bind(r);
+      (r as unknown as Proto).retireFinalizeRecord = async (...a) => { retired.push(String(a[1])); return retire(...a); };
+      const handle = (r as unknown as Proto).handleRecoveryExhausted!.bind(r);
+      (r as unknown as Proto).handleRecoveryExhausted = async (...a) => { batchers.push(a[4] as { closed: boolean }); return handle(...a); };
       const original = (r as unknown as Proto).retainForPublicationReconciliation as unknown as (f: unknown, why: string) => void;
       (r as unknown as { retainForPublicationReconciliation: (f: unknown, why: string) => void }).retainForPublicationReconciliation =
         function (this: unknown, f, why) { reasons.push(why); return original.call(r, f, why); };
     }, deadline.armDeadline);
     assert.equal(deadline.fired(), 1, "the boundary deadline fired once, after the ack");
-    return { h, reasons, readsAfterPark };
+    return { h, reasons, readsAfterPark, retired, batchers };
   } finally {
     client.reportState = realReport;
   }
 }
 
 it("a Codex capture scope that expires right after a 200 park ack without a receipt retains: 200 alone is never proof", async () => {
-  const { h, reasons, readsAfterPark } = await expiredAfterAck({ status: "running", claim_generation: GEN, claim_released: false });
+  const { h, reasons, readsAfterPark, retired, batchers } = await expiredAfterAck({ status: "running", claim_generation: GEN, claim_released: false });
+  assert.equal(retired.includes("recovery_park_accepted"), false, "an unconfirmed hold never retires the finalize record");
+  assert.ok(batchers.length >= 1 && batchers.every(b => b.closed), "the batcher is closed on the unconfirmed path too");
   assert.equal(parks(h.claim.run_id).length, 1, "sent once");
   assert.ok(readsAfterPark >= 1, "ownership was consulted: the 200 was not taken as proof");
   assert.ok(reasons.includes("auth_hold_unconfirmed"), `retained as unconfirmed: ${reasons.join(",")}`);
@@ -205,7 +213,7 @@ it("a Codex capture scope that expires right after a 200 park ack without a rece
 });
 
 it("a Codex capture scope that expires after a 200 park ack that ownership then confirms keeps the clone and the hold intent", async () => {
-  const { h, reasons, readsAfterPark } = await expiredAfterAck({
+  const { h, reasons, readsAfterPark, retired, batchers } = await expiredAfterAck({
     status: "recovery_wait", claim_generation: GEN, claim_released: false, recovery_wait_cause: "forge_unreachable",
     recovery_wait_phase: "publication", recovery_retry_not_before: null, publication_hold_reason: HOLD,
     publication_auth_hold_generation: GEN,
@@ -213,8 +221,11 @@ it("a Codex capture scope that expires after a 200 park ack that ownership then 
   assert.equal(parks(h.claim.run_id).length, 1, "sent once");
   assert.ok(readsAfterPark >= 1, "ownership was consulted");
   assert.equal(reasons.includes("auth_hold_unconfirmed"), false, "confirmed, not retained as unconfirmed");
-  // No announcement assertion: the region has already closed the batcher when this continuation runs, so the notice is
-  // dropped with a warning (reported to the lead); the hold itself is confirmed through ownership.
+  // The inner invocation leaves the batcher open for the continuation, which announces and then closes it.
+  assert.ok(announced(h.claim.run_id), "the confirmation status line is delivered");
+  assert.ok(batchers.length >= 1 && batchers.every(b => b.closed), "the batcher is closed after the continuation");
+  assert.deepEqual(retired.filter(x => x === "recovery_park_accepted"), ["recovery_park_accepted"],
+    "an ownership-confirmed hold retires the finalize record once");
   assert.equal(failed(h.claim.run_id).length, 0);
   assert.equal((await h.outbox.loadPublicationRecord(h.claim.run_id, GEN)).kind, "ok", "the intent stays active");
   const config = gitIn(h.bare, ["config", "--list"]);

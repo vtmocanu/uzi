@@ -25693,9 +25693,8 @@ export class RunRunner {
             settled.failure = undefined;
             if (flight.steering.claimFence() !== undefined) throw new StaleClaimError();
             if (flight.steering.isCancelled()) throw new Error("run cancelled");
-            // No authHold arm. A held-capture failure re-enters handleRecoveryExhausted with `deferral ? { kind: deferral } : cause`
-            // and an undefined inner authHold, so it can record progress.failure even when this outer invocation holds.
-            // That failure is consumed here and reported generically: the deferral replaces the hold.
+            // Only a Codex deferral reaches here: the fallback re-enters with `{ kind: deferral }`, so its inner authHold is
+            // undefined and failCapture records progress.failure; the deferral replaces the hold.
             await this.reportGenericFailure(claim, flight, failure.error, failure.options);
             return false;
           }
@@ -25705,12 +25704,18 @@ export class RunRunner {
               // Issue #4838: the capture scope expired around the send. Reconcile through ownership, never re-send.
               // Inline rather than markParkKeep: that closure and its pendingRelease belong to the in-region
               // invocation, which this continuation never shares (it is declared after the early region return).
-              const outcome = await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
-              return this.settlePublicationAuthHold(flight, batcher, outcome, settled, () => {
-                flight.preserveRecoveryClone = true;
-                flight.stoppedSourceKept = true;
-                flight.preserveSession = true;
-              }, runLog);
+              // The inner finally left the batcher open for this arm's announcement; every exit closes it once.
+              try {
+                const outcome = await this.reconcilePublicationAuthHold(flight, this.shutdownSignal.signal);
+                // retainCaptureSource (run before every resume) already latches these flags, so this lambda is defensive.
+                return await this.settlePublicationAuthHold(flight, batcher, outcome, settled, () => {
+                  flight.preserveRecoveryClone = true;
+                  flight.stoppedSourceKept = true;
+                  flight.preserveSession = true;
+                }, runLog);
+              } finally {
+                await batcher.close().catch(() => undefined);
+              }
             }
             if (settled.idleParkRefusal && !settled.idleParkPossiblyApplied) {
               this.captureAuthority(flight, Infinity);
@@ -25749,6 +25754,11 @@ export class RunRunner {
             (this.shutdownDeadlineAt ?? Infinity) - Date.now(), budget?.remainingMs() ?? Infinity)));
           const expiry = remaining > 0 ? AbortSignal.timeout(remaining) : AbortSignal.abort();
           await batcher.close(budget ? AbortSignal.any([expiry, budget.signal]) : expiry).catch(() => undefined);
+        } else if (authHold && flight.steering.claimFence() === undefined && !flight.steering.isCancelled()) {
+          // The inner finally left the batcher open for the hold's continuation; an unwind that never reached its
+          // authHold arm (interruption, stale claim) must still close it.
+          const p = this.captureProgressFor(flight, captureEpisode);
+          if (p.dispositionStarted && !p.parkAcknowledged) await batcher.close().catch(() => undefined);
         }
         throw error;
       });
@@ -26795,7 +26805,11 @@ export class RunRunner {
       // The outer B wrapper still owns a continuation before any park request.
       // Its next credential-free/local-only disposition needs the same open batcher.
       if (!credentialRedispatch && !progress?.failure && !progress?.control && !progress?.idleParkRefusal &&
-          !(opts.heldAuthenticated && !progress?.dispositionStarted))
+          !(opts.heldAuthenticated && !progress?.dispositionStarted) &&
+          // Issue #4838: a hold whose park was sent but not yet acknowledged and whose scope is unwinding with a throw is
+          // settled by the outer continuation's authHold arm, which announces on this batcher and then closes it. A normal
+          // return never reaches that continuation, so it still closes here.
+          !(authHold && propagating && progress?.dispositionStarted && !progress.parkAcknowledged))
         await batcher.close().catch(() => undefined);
     }
   }
