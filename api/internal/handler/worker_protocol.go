@@ -1584,6 +1584,12 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 			httpx.JSON(w, http.StatusConflict, map[string]any{"run": h.workerRunDTO(r.Context(), run), "reason": "stale_revision_source"})
 			return
 		}
+		// Issue #4158: the opt-in retained-handoff fences. Each is its own 409 {run, reason}
+		// with no stale_claim disposition.
+		if reason, ok := workersvc.RepresentRefusalReason(err); ok {
+			httpx.JSON(w, http.StatusConflict, map[string]any{"run": h.workerRunDTO(r.Context(), run), "reason": reason})
+			return
+		}
 		if reason, ok := workersvc.GatePresentationRefusalReason(err); ok {
 			httpx.JSON(w, http.StatusConflict, map[string]any{
 				"run":    h.workerRunDTO(r.Context(), run),

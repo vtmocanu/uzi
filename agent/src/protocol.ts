@@ -2253,6 +2253,11 @@ export interface ClaimResponse extends ClaimMemoryState {
    *  re-presentation sends exactly these instead of a fresh toolchain detection, so a reclaimed
    *  worker never re-sends different requirements and conflicts. */
   resume_gate_presented?: GatePresentedRequirements;
+  /** Issue #4158 (Go: ClaimPayload.ResumeGateRetainable, set only for a worker advertising
+   *  gate_retainable_v1): true only when the server proved the persisted gate re-presents as a plain
+   *  retain from exactly the delivered fields. Absent or false means the worker must not re-present
+   *  the gate through the retained handoff. */
+  resume_gate_retainable?: boolean;
   /** PRD #1798 D9 step 2: the existing PR's description record (Go:
    *  workersvc.ClaimPayload.PrDescription, `json:"pr_description,omitempty"`). Present for a
    *  PR-producing run whose PR already exists (an mr_rework run, a run whose completion recorded
@@ -3222,6 +3227,14 @@ export interface StateRequest {
   superseded_revision_input_ids?: number[];
   /** Guard an awaiting_input write against a concurrent pause; requires a positive generation. */
   require_running?: boolean;
+  /** Issue #4158: opt-in fence for a `running` report (requires claim_generation > 0); the api
+   *  refuses 409 `running_switch_pending` when a credential switch is pending for this generation. */
+  require_no_switch_pending?: boolean;
+  /** Issue #4158: opt-in fence for a same-gate `awaiting_approval` re-present (requires
+   *  claim_generation > 0 and presentation_id); the api refuses 409 `represent_source_not_claimed`
+   *  unless the row is still claimed or awaiting_approval, and 409 `represent_not_retainable`
+   *  unless the report classifies as a retain of the stored gate. */
+  require_claimed_source?: boolean;
   /** Immutable delivered final SHA; sent only with recovery_completed_publication_v1. */
   completion_final_head?: string;
   /** Issue #3120: successful issue publication, negotiated independently of recovery/permits.

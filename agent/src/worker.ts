@@ -1029,6 +1029,9 @@ export class Worker {
           // UNCONDITIONALLY: the new report fields themselves are sent only when the api's register
           // response advertises the gate_revision_v1 feature, so an older api never sees them.
           "gate_revision_v1",
+          // Issue #4158: this image understands the claim field resume_gate_retainable and sends
+          // the opt-in require_no_switch_pending / require_claimed_source state-report fences.
+          "gate_retainable_v1",
           // Issue #1423: this image stamps claim_generation and advice_run_id on its advice POSTs
           // (/review and /task-review). Advertised UNCONDITIONALLY: the api refuses an unstamped
           // advice post only from a worker advertising this, never on credential_switch_v1, which
