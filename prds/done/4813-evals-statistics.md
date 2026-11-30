@@ -57,7 +57,7 @@ Acceptance: examples 1 and 2.
 Non-dominated set; owner weights; composite with dropped-term labelling.
 Acceptance: example 3.
 
-- [x] M2 verified at `c406ebfd4`. The CLI golden and authenticated PostgreSQL tests cover unknown subscription and unreported costs, the trade-off set, and dropped-term weights. LiveDB also verified old and new vectors across commit, owner isolation, stored CLI scope, CSRF and constraints. The focused race tests, API gate, migration checks and security scans passed.
+- [x] M2 verified at `c406ebfd4`. The CLI golden and authenticated PostgreSQL tests cover unknown subscription and unreported costs, the trade-off set, and dropped-term weights. LiveDB also verified old and new vectors across commit, owner isolation, stored CLI scope, CSRF and constraints. The focused race tests, `task check:api`, migration checks and security scans passed.
 
 ### Landing obligations
 - Full `test:api`, `gate:repo` pending exact-head PR CI.
