@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	evalCIRollbackMessage = "refusing to roll back 00575: eval publication CI evidence remains"
+	evalCIRollbackMessage = "refusing to roll back 00583: eval publication CI evidence remains"
 	evalCIWriteDrift      = "UPDATE eval_publications SET ci_base_drift = true"
 	evalCIWritePR         = "UPDATE eval_trial_checks SET observed_pr_id = 42"
 )
@@ -22,7 +22,7 @@ const (
 func evalCIRollbackFixture(t *testing.T) (context.Context, string, *pgxpool.Pool) {
 	t.Helper()
 	ctx, dsn := standIsolatedDB(t, "eval_ci_down_")
-	if err := store.MigrateTo(ctx, dsn, 574); err != nil {
+	if err := store.MigrateTo(ctx, dsn, 582); err != nil {
 		t.Fatal(err)
 	}
 	pool, err := store.OpenPool(ctx, dsn)
@@ -52,7 +52,7 @@ func evalCIRollbackFixture(t *testing.T) (context.Context, string, *pgxpool.Pool
 
 func evalCIApply(t *testing.T, ctx context.Context, dsn string) {
 	t.Helper()
-	if err := store.MigrateTo(ctx, dsn, 575); err != nil {
+	if err := store.MigrateTo(ctx, dsn, 583); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -77,7 +77,7 @@ func requireEvalCIRollbackRefusal(t *testing.T, err error) {
 	t.Helper()
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != evalCIRollbackMessage {
-		t.Fatalf("wrong 00575 Down result: %v", err)
+		t.Fatalf("wrong 00583 Down result: %v", err)
 	}
 }
 
@@ -87,11 +87,11 @@ func TestEvalPublicationCIRollbackCleanLiveDB(t *testing.T) {
 	evalCIApply(t, ctx, dsn)
 	mustExec(ctx, t, pool, `UPDATE eval_publications SET ci_poll_count = 3,
 		ci_deadline_at = now(), ci_next_poll_at = now(), ci_last_polled_at = now()`)
-	if err := store.MigrateDownTo(ctx, dsn, 574); err != nil {
+	if err := store.MigrateDownTo(ctx, dsn, 582); err != nil {
 		t.Fatal(err)
 	}
 	if evalCIRollbackSnapshot(t, ctx, pool) != before {
-		t.Fatal("clean Down did not restore 00574 rows, index state and Goose history")
+		t.Fatal("clean Down did not restore 00582 rows, index state and Goose history")
 	}
 }
 
@@ -111,7 +111,7 @@ func TestEvalPublicationCIRollbackRefusesEvidenceLiveDB(t *testing.T) {
 			evalCIApply(t, ctx, dsn)
 			mustExec(ctx, t, pool, tc.write)
 			before := evalCIRollbackSnapshot(t, ctx, pool)
-			requireEvalCIRollbackRefusal(t, store.MigrateDownTo(ctx, dsn, 574))
+			requireEvalCIRollbackRefusal(t, store.MigrateDownTo(ctx, dsn, 582))
 			if evalCIRollbackSnapshot(t, ctx, pool) != before {
 				t.Fatal("refused Down changed evidence, poll index or Goose history")
 			}
@@ -161,7 +161,7 @@ func TestEvalPublicationCIRollbackWaitsForWriterLiveDB(t *testing.T) {
 			migrationURL.RawQuery = query.Encode()
 
 			result := make(chan error, 1)
-			go func() { result <- store.MigrateDownTo(bounded, migrationURL.String(), 574) }()
+			go func() { result <- store.MigrateDownTo(bounded, migrationURL.String(), 582) }()
 			joined := false
 			defer func() {
 				if !joined {

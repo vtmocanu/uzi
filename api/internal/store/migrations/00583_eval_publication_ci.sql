@@ -36,7 +36,7 @@ BEGIN
     ) OR EXISTS (
         SELECT 1 FROM eval_publications WHERE ci_base_drift
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00575: eval publication CI evidence remains';
+        RAISE EXCEPTION 'refusing to roll back 00583: eval publication CI evidence remains';
     END IF;
 END;
 $$;
