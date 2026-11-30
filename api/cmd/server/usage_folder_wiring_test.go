@@ -181,7 +181,8 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // a drainWG not declared with `var` is rejected; channels are matched by name, so a same-named
 // parameter or local inside a func literal invoked at defer registration is rejected; a factory
 // computing the deferred function that returns its closure indirectly (`f := func() {...}; return
-// f`) is inspected in full and rejected on a close in that closure; and a factory in argument
+// f`), or that has a named result (its own defers could call the returned closure), is inspected
+// in full and rejected on a close in that closure; and a factory in argument
 // position (`defer func(f func()) { f() }(func() func() { return func() { close(done) } }())`) is
 // inspected in full and rejected, though its returned closure only runs at exit. Only the budget is
 // checked for local shadowing: a local redeclaration of the other names matched by spelling
@@ -544,7 +545,8 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	// registersEarly reports whether a defer closes or sends on the channel in what is evaluated
 	// when it is registered: its function expression and arguments. A deferred closure body, and a
 	// closure value passed straight to the deferred call, run at exit and are not inspected; so is a
-	// func literal returned directly by a factory that computes the deferred function. Everything
+	// func literal returned directly by a factory (with no named result) that computes the deferred
+	// function. Everything
 	// else, nested func literals included, is inspected, since it may run at registration.
 	registersEarly := func(ds *ast.DeferStmt) bool {
 		switch f := ast.Unparen(ds.Call.Fun).(type) {
@@ -557,8 +559,20 @@ func shutdownWaitViolations(src, folderVar string) []string {
 				}
 				break
 			}
+			// A directly returned literal is exempt only when the factory has no named result: a
+			// named result holds the returned closure while the factory's own defers run, so they
+			// could call it during registration.
+			named := false
+			if factory.Type.Results != nil {
+				for _, r := range factory.Type.Results.List {
+					named = named || len(r.Names) > 0
+				}
+			}
 			returned := map[*ast.FuncLit]bool{}
 			ast.Inspect(factory.Body, func(n ast.Node) bool {
+				if named {
+					return false
+				}
 				switch x := n.(type) {
 				case *ast.FuncLit:
 					return false
@@ -773,6 +787,7 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"defer registers close":   build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() int { close(done); return 0 }())\nusageFolder.Wait(c)\n}()\n"}),
 		"defer registers late":    build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\ndefer sink(func() int { close(done); return 0 }())\n}()\n"}),
 		"defer returned closure":  build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() func() int { return func() int { close(done); return 0 } }()())\nusageFolder.Wait(c)\n}()\n"}),
+		"defer factory named res": build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() (f func()) { defer func() { f() }(); return func() { close(done) } }()()\nusageFolder.Wait(c)\n}()\n"}),
 		"defer factory closes":    build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() func() { close(done); return func() {} }()()\nusageFolder.Wait(c)\n}()\n"}),
 		"no drainWG decl":         build(map[string]string{"decl": ""}),
 		"budget as named result":  "package main\nfunc run() (usageFolderShutdownBudget time.Duration) {\nvar drainWG sync.WaitGroup\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\nreturn\n}\n",
@@ -835,6 +850,7 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"defer registers late":    "closes or sends on done while registering a defer",
 		"defer returned closure":  "closes or sends on done while registering a defer",
 		"defer factory closes":    "closes or sends on done while registering a defer",
+		"defer factory named res": "closes or sends on done while registering a defer",
 		"no drainWG decl":         "`var drainWG sync.WaitGroup` not found",
 		"budget as named result":  "shadows the package budget",
 		"defer registers send":    "closes or sends on done while registering a defer",
