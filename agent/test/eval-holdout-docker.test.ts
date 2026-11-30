@@ -32,7 +32,10 @@ function packet(value: string | Buffer, stream = 1) {
   return Buffer.concat([header, body]);
 }
 
-function createdEvidence(name: string, { HostConfig, ...Config }: Parameters<HoldoutDockerClient["create"]>[0]["config"]) {
+function createdEvidence(
+  name: string, { HostConfig, ...Config }: Omit<Parameters<HoldoutDockerClient["create"]>[0]["config"], "Env">
+    & { Env: readonly string[] },
+) {
   return {
     Id: containerId,
     Name: "/" + name,
@@ -69,6 +72,9 @@ async function endpoint(t: TestContext, options: {
   readonly missingImage?: boolean;
   readonly seccomp?: string;
   readonly keepAttachOpen?: boolean;
+  readonly imageEnv?: readonly string[];
+  readonly loseCreateAck?: boolean;
+  readonly mismatchedPinnedImage?: boolean;
 } = {}) {
   const events: string[] = [];
   const sockets = new Set<Socket>();
@@ -78,7 +84,7 @@ async function endpoint(t: TestContext, options: {
   let input: Buffer | undefined;
   let exit: (() => void) | undefined;
   const exited = new Promise<void>((done) => { exit = done; });
-  const image = { Id: imageId, RepoDigests: [repoDigest], Config: { Volumes: null } };
+  const image = { Id: imageId, RepoDigests: [repoDigest], Config: { Volumes: null, Env: options.imageEnv } };
   const server = createServer(async (req, res) => {
     const path = req.url?.replace(/^\/v1\.47/, "");
     function json(status: number, value: unknown) {
@@ -90,7 +96,10 @@ async function endpoint(t: TestContext, options: {
     } else if (req.method === "GET" && (path === `/images/${encodeURIComponent(imageId)}/json`
       || path === `/images/${encodeURIComponent(repoDigest)}/json`)) {
       events.push("inspect image");
-      json(options.missingImage ? 404 : 200, image);
+      const inspected = options.mismatchedPinnedImage && path === `/images/${encodeURIComponent(imageId)}/json`
+        ? { ...image, Id: digest }
+        : image;
+      json(options.missingImage ? 404 : 200, inspected);
     } else if (req.method === "GET" && path === "/info") {
       events.push("info");
       json(200, {
@@ -105,7 +114,8 @@ async function endpoint(t: TestContext, options: {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       createSpec = JSON.parse(Buffer.concat(chunks).toString());
-      json(201, { Id: containerId, Warnings: [] });
+      if (options.loseCreateAck) req.socket.destroy();
+      else json(201, { Id: containerId, Warnings: [] });
     } else if (req.method === "POST" && path === `${container}/start`) {
       events.push("start");
       started = true;
@@ -117,7 +127,11 @@ async function endpoint(t: TestContext, options: {
     } else if (req.method === "GET" && path === `${container}/json` && !started && createSpec && name) {
       events.push("inspect created");
       const evidence = createdEvidence(name, createSpec);
-      json(options.inspectStatus ?? 200, options.effective ? options.effective(evidence) : evidence);
+      // Docker retains image defaults whose names are absent from the Create request.
+      const createNames = new Set(createSpec.Env.map((entry) => entry.split("=")[0]));
+      const inherited = (options.imageEnv ?? []).filter((entry) => !createNames.has(entry.split("=")[0]));
+      const merged = { ...evidence, Config: { ...evidence.Config, Env: [...createSpec.Env, ...inherited] } };
+      json(options.inspectStatus ?? 200, options.effective ? options.effective(merged) : merged);
     } else if (req.method === "GET" && path === `${container}/json`) {
       events.push("inspect exit");
       json(200, { State: { Status: "exited", ExitCode: 0, OOMKilled: options.oom ?? false, Error: "" } });
@@ -202,7 +216,7 @@ test("passes reserved create policy and receives attached evidence before accept
   assert.equal(result.cleanup?.kind, "reconcile_container");
   assert.deepEqual(fake.input, payload);
   assert.deepEqual(fake.events, [
-    "inventory", "inspect image", "reserve", "info", "create", "inspect created", attach, "start", "stdin EOF",
+    "inventory", "inspect image", "reserve", "info", "inspect image", "create", "inspect created", attach, "start", "stdin EOF",
     "evidence", "tmpfs teardown", "exit", "wait reply", "inspect exit",
   ]);
   assert.deepEqual(fake.createSpec, {
@@ -225,6 +239,54 @@ test("passes reserved create policy and receives attached evidence before accept
       LogConfig: { Type: "none" },
     },
   });
+});
+
+const imageEnv = ["PATH=/image/bin", "LANG=C.UTF-8", "CREDENTIAL=fixture=secret", "LD_PRELOAD=/image/loader.so"];
+const sanitizedEnv = ["PATH=/usr/local/bin:/usr/bin:/bin", "LANG=", "CREDENTIAL=", "LD_PRELOAD="];
+
+test("blanks merged image defaults before starting the launcher", timeout, async (t) => {
+  const fake = await endpoint(t, {
+    imageEnv,
+    effective: (e) => ({ ...e, Config: { ...e.Config, Env: [...e.Config.Env].reverse() } }),
+  });
+  const result = await createHoldoutRunner(fake.docker)({ ...base, imageDigest: repoDigest });
+  assert.equal(result.verdict, "base_red");
+  assert.deepEqual(fake.createSpec?.Env, sanitizedEnv);
+  assert.deepEqual(fake.input, payload);
+  assert.deepEqual(fake.events.slice(0, 5), ["inspect image", "reserve", "info", "inspect image", "create"]);
+});
+
+const invalidImageEnvs = {
+  "missing assignment": ["LANG"],
+  "invalid name": ["BAD-NAME=fixture"],
+  "oversized name": ["A".repeat(129) + "=fixture"],
+  "too many entries": Array.from({ length: 257 }, (_, i) => `VAR_${i}=fixture`),
+};
+for (const [reason, imageEnv] of Object.entries(invalidImageEnvs)) {
+  test(`refuses image environment metadata with ${reason} before create`, timeout, async (t) => {
+    const fake = await endpoint(t, { imageEnv });
+    const result = await createHoldoutRunner(fake.docker)(base);
+    assert.equal(result.verdict, "base_setup_failed");
+    assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "inspect image"]);
+  });
+}
+
+test("refuses environment metadata from a different image before create", timeout, async (t) => {
+  const fake = await endpoint(t, { mismatchedPinnedImage: true });
+  const result = await createHoldoutRunner(fake.docker)({ ...base, imageDigest: repoDigest });
+  assert.equal(result.verdict, "base_setup_failed");
+  assert.deepEqual(fake.events, ["inspect image", "reserve", "info", "inspect image"]);
+});
+
+test("lost create acknowledgment preserves cleanup without starting", timeout, async (t) => {
+  const fake = await endpoint(t, { imageEnv, loseCreateAck: true });
+  const result = await createHoldoutRunner(fake.docker)(base);
+  assert.ok(fake.name);
+  assert.deepEqual(result, {
+    verdict: "base_setup_failed", cleanup: { kind: "reconcile_container", name: fake.name },
+  });
+  assert.deepEqual(fake.createSpec?.Env, sanitizedEnv);
+  assert.equal(fake.events.at(-1), "create");
 });
 
 test("preserves both fields at the launcher frame size limit", timeout, async (t) => {
@@ -324,6 +386,16 @@ const mismatches: Record<string, (evidence: ReturnType<typeof createdEvidence>) 
   "entrypoint": (e) => ({ ...e, Config: { ...e.Config, Entrypoint: ["/bin/sh"] } }),
   "launcher args": (e) => ({ ...e, Args: ["extra"] }),
   "injected environment": (e) => ({ ...e, Config: { ...e.Config, Env: [...e.Config.Env, "CREDENTIAL=fixture"] } }),
+  "unexpected empty environment entry": (e) => ({ ...e, Config: { ...e.Config, Env: [...e.Config.Env, "EXTRA="] } }),
+  "missing sanitized environment entry": (e) => ({
+    ...e, Config: { ...e.Config, Env: e.Config.Env.filter((entry) => entry !== "LANG=") },
+  }),
+  "duplicate sanitized environment entry": (e) => ({
+    ...e, Config: { ...e.Config, Env: e.Config.Env.map((entry) => entry === "LANG=" ? "CREDENTIAL=" : entry) },
+  }),
+  "nonempty loader override": (e) => ({
+    ...e, Config: { ...e.Config, Env: e.Config.Env.map((entry) => entry === "LD_PRELOAD=" ? imageEnv[3]! : entry) },
+  }),
   "image-declared volume": (e) => ({ ...e, Config: { ...e.Config, Volumes: { "/extra": {} } } }),
   "PID namespace": (e) => ({ ...e, HostConfig: { ...e.HostConfig, PidMode: "host" } }),
   "network": (e) => ({ ...e, HostConfig: { ...e.HostConfig, NetworkMode: "bridge" } }),
@@ -354,13 +426,13 @@ const mismatches: Record<string, (evidence: ReturnType<typeof createdEvidence>) 
 
 for (const [reason, effective] of Object.entries(mismatches)) {
   test(`rejects ${reason} in pre-start inspection and preserves cleanup`, timeout, async (t) => {
-    const fake = await endpoint(t, { effective });
+    const fake = await endpoint(t, { effective, imageEnv });
     const result = await createHoldoutRunner(fake.docker)(base);
     assert.ok(fake.name);
     assert.deepEqual(result, {
       verdict: "base_setup_failed", cleanup: { kind: "reconcile_container", name: fake.name },
     });
-    assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "create", "inspect created"]);
+    assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "inspect image", "create", "inspect created"]);
   });
 }
 
@@ -371,7 +443,7 @@ test("a failed pre-start inspect preserves cleanup without attaching", timeout, 
   assert.deepEqual(result, {
     verdict: "base_setup_failed", cleanup: { kind: "reconcile_container", name: fake.name },
   });
-  assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "create", "inspect created"]);
+  assert.deepEqual(fake.events, ["inventory", "inspect image", "reserve", "info", "inspect image", "create", "inspect created"]);
 });
 
 test("rejects an oversized packet from its header before EOF or exit", timeout, async (t) => {

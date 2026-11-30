@@ -20,6 +20,27 @@ const localImage = z.object({
   Config: z.object({ Volumes: z.record(z.string(), z.unknown()).nullish() }),
 });
 const imageSummary = localImage.pick({ Id: true, RepoDigests: true });
+const maxImageEnvEntries = 256;
+const imageEnvName = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+function sanitizedEnvironment(reply: unknown, imageId: string, path: string): string[] {
+  const image = z.object({
+    Id: z.literal(imageId),
+    Config: z.object({ Env: z.array(z.string()).max(maxImageEnvEntries).nullish() }),
+  }).safeParse(reply);
+  if (!image.success) throw new Error("Invalid Docker image environment metadata");
+
+  // Docker merges defaults by name. An explicit empty value replaces the
+  // image value even for variables consumed before the launcher starts.
+  const names = new Set<string>();
+  for (const entry of image.data.Config.Env ?? []) {
+    const separator = entry.indexOf("=");
+    const name = entry.slice(0, separator);
+    if (separator < 0 || !imageEnvName.test(name)) throw new Error("Invalid Docker image environment name");
+    if (name !== "PATH") names.add(name);
+  }
+  return [path, ...Array.from(names, (name) => name + "=")];
+}
 const containerId = z.string().regex(/^[0-9a-f]{64}$/);
 const emptyList = z.tuple([]).nullish();
 const emptyMap = z.object({}).strict().nullish();
@@ -27,6 +48,7 @@ const defaultMode = z.literal("").optional();
 
 function checkCreatedContainer(
   reply: unknown, id: string, { name, config }: Parameters<HoldoutDockerClient["create"]>[0],
+  expectedEnv: readonly string[],
 ): void {
   const stage = config.HostConfig.Mounts[0];
   const launcher = config.Entrypoint[0];
@@ -45,7 +67,10 @@ function checkCreatedContainer(
       Entrypoint: z.tuple([z.literal(launcher)]),
       Cmd: emptyList,
       WorkingDir: z.literal(config.WorkingDir),
-      Env: z.tuple([z.literal(config.Env[0])]),
+      Env: z.array(z.string()).length(expectedEnv.length).refine((entries) => {
+        const actual = new Set(entries);
+        return expectedEnv.every((entry) => actual.has(entry));
+      }),
       Volumes: emptyMap,
       Healthcheck: z.object({ Test: z.tuple([z.literal("NONE")]) }),
       AttachStdin: z.literal(true),
@@ -259,11 +284,17 @@ export function createHoldoutDockerClient(options: {
       if (spec.seccomp !== "docker-default" || !info.SecurityOptions.includes("name=seccomp,profile=builtin")) {
         throw new Error("Docker built-in seccomp profile is unavailable");
       }
+      const image = await call("GET", `/images/${encodeURIComponent(spec.config.Image)}/json`, signal, 200);
+      const env = sanitizedEnvironment(image, spec.config.Image, spec.config.Env[0]);
       const created = z.object({ Id: containerId, Warnings: z.array(z.string()).nullish() }).parse(
-        await call("POST", `/containers/create?name=${encodeURIComponent(spec.name)}`, signal, 201, spec.config),
+        await call("POST", `/containers/create?name=${encodeURIComponent(spec.name)}`, signal, 201, {
+          ...spec.config, Env: env,
+        }),
       );
       if (created.Warnings?.length) throw new Error("Docker reported create warnings");
-      checkCreatedContainer(await call("GET", "/containers/" + created.Id + "/json", signal, 200), created.Id, spec);
+      checkCreatedContainer(
+        await call("GET", "/containers/" + created.Id + "/json", signal, 200), created.Id, spec, env,
+      );
       signal.throwIfAborted();
       return { id: created.Id };
     },
