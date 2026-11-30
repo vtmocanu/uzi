@@ -79,7 +79,7 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 			{Name: "DOCKER_HOST", Value: dockerHostValue},
 			{Name: "UZI_API_URL", Value: cfg.APIURL},
 			{Name: "UZI_WORKER_TOKEN_FILE", Value: secretPath},
-			{Name: "UZI_POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
+			{Name: "UZI_POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"}}},
 		},
 		SecurityContext: &corev1.SecurityContext{
 			Privileged:               ptr(false),

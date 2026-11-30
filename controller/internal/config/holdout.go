@@ -37,6 +37,9 @@ func loadHoldoutProfile(cfg *Config) error {
 			return errors.New("holdout namespace and evidence cannot share ordinary worker namespaces")
 		}
 	}
+	if !strings.HasPrefix(strings.ToLower(cfg.WorkerAPIURL), "https://") {
+		return errors.New("holdout profile requires the TLS worker API")
+	}
 	if !cfg.WorkerDinDRootless || !holdoutPinnedWorker.MatchString(cfg.WorkerDinDImage) {
 		return errors.New("holdout profile requires the digest-pinned rootless DinD renderer")
 	}

@@ -25,12 +25,18 @@ func TestLoadHoldoutProfileRequiresRootlessAndSeparateNamespaces(t *testing.T) {
 			t.Setenv("UZI_HOLDOUT_EVIDENCE_NAMESPACE", tc.evidence)
 			t.Setenv("UZI_HOLDOUT_WORKER_IMAGE", tc.worker)
 			cfg := Config{WorkerNamespace: "workers", WorkerDockerNamespace: "docker",
-				WorkerDinDImage: image, WorkerDinDRootless: tc.rootless}
+				WorkerDinDImage: image, WorkerDinDRootless: tc.rootless, WorkerAPIURL: "https://api.example"}
 			if err := loadHoldoutProfile(&cfg); (err != nil) != tc.wantError {
 				t.Fatalf("unexpected configuration error: %v", err)
 			}
 			if !tc.wantError && cfg.Holdout.Namespace != tc.namespace {
 				t.Fatalf("unexpected profile: %+v", cfg.Holdout)
+			}
+			if tc.name == "supported" {
+				cfg.WorkerAPIURL = "http://api.example"
+				if err := loadHoldoutProfile(&cfg); err == nil {
+					t.Fatal("plaintext custody profile was allowed")
+				}
 			}
 		})
 	}

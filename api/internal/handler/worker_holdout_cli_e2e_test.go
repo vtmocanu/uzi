@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 type holdoutCLIRouteHarness struct {
 	url    string
+	caFile string
 	queued <-chan *httptest.ResponseRecorder
 	done   <-chan holdoutCLIOutput
 }
@@ -39,7 +41,7 @@ func startHoldoutCLIRouteHarness(t *testing.T, router http.Handler, ownerPath, t
 		t.Fatal("UZI_HOLDOUT_E2E_CLI must name an absolute executable path")
 	}
 	queued := make(chan *httptest.ResponseRecorder, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != ownerPath+"/verify" {
 			router.ServeHTTP(w, r)
 			return
@@ -59,16 +61,20 @@ func startHoldoutCLIRouteHarness(t *testing.T, router http.Handler, ownerPath, t
 		}
 	}))
 	t.Cleanup(server.Close)
+	caFile := filepath.Join(t.TempDir(), "synthetic-api-ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	t.Cleanup(cancel)
 	done := make(chan holdoutCLIOutput, 1)
 	cmd := exec.CommandContext(ctx, binary, "eval", "holdout", "verify", evalID.String(), "--json") //nolint:gosec // Explicit test-built executable and fixed synthetic command.
-	cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + token, "XDG_CONFIG_HOME=" + t.TempDir()}
+	cmd.Env = []string{"UZI_URL=" + server.URL, "UZI_TOKEN=" + token, "SSL_CERT_FILE=" + caFile, "XDG_CONFIG_HOME=" + t.TempDir()}
 	go func() {
 		out, err := cmd.Output()
 		done <- holdoutCLIOutput{stdout: out, err: err}
 	}()
-	return &holdoutCLIRouteHarness{url: server.URL, queued: queued, done: done}
+	return &holdoutCLIRouteHarness{url: server.URL, caFile: caFile, queued: queued, done: done}
 }
 
 func (h *holdoutCLIRouteHarness) obtainQueue(t *testing.T) *httptest.ResponseRecorder {
@@ -102,6 +108,7 @@ func (h *holdoutCLIRouteHarness) runWorker(t *testing.T, attempt, run, worker uu
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"UZI_API_URL=" + h.url,
+		"NODE_EXTRA_CA_CERTS=" + h.caFile,
 		"UZI_POD_UID=" + podUID,
 		"UZI_WORKER_TOKEN_FILE=" + tokenFile,
 		"DOCKER_HOST=unix:///run/dind/docker.sock",

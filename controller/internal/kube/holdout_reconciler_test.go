@@ -204,6 +204,12 @@ func newHoldoutReconcileFixture(t *testing.T, secretStatus int) *holdoutReconcil
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			// Match the API server's defaulting on downward-API field refs.
+			for _, entry := range obj.Spec.Containers[0].Env {
+				if entry.Name == "UZI_POD_UID" {
+					entry.ValueFrom.FieldRef.APIVersion = "v1"
+				}
+			}
 			obj.UID, obj.ResourceVersion = "pod-uid", "10"
 			_, err := f.kube.CoreV1().Pods(obj.Namespace).Create(r.Context(), obj, metav1.CreateOptions{})
 			if err != nil {
