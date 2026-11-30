@@ -161,7 +161,7 @@ func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
 			ctx, pool, q := productLiveDB(t)
 			ids := rollbackOwner(ctx, t, pool)
 			const endpoint = "https://gw.example.com/anthropic"
-			var provider store.ModelProvider
+			var provider store.InsertModelProviderRow
 			var prune func() (int64, error)
 			if !tc.shared {
 				provider = newProvider(ctx, t, q, ids.user, "reviewer-prune")
