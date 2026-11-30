@@ -10104,7 +10104,7 @@ export class GitCache {
       const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
       const neutral = parent === base ? head : (await git(["commit-tree", tree, "-p", base], message, identity)).trim();
 
-      const patch = await bytes(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+      const patch = await bytes(["-c", "diff.suppressBlankEmpty=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--"]);
       if (!patch.exceeded && patch.code !== 0) throw new Error("eval diff failed");
       // The bounded producer stops at overflow. Its size header is the observed lower bound.

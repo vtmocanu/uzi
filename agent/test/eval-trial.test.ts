@@ -96,12 +96,12 @@ test("eval artifact captures Git clean bytes and leaves a CRLF checkout unchange
   const git = (args: string[]) => execFileSync("git", ["-C", repo, ...args], { env: gitEnv() }).toString();
   fs.writeFileSync(path.join(repo, ".gitattributes"), "*.txt text eol=crlf\n");
   const file = path.join(repo, "converted.txt");
-  fs.writeFileSync(file, "first\n");
+  fs.writeFileSync(file, "first\n\n");
   git(["add", ".gitattributes", "converted.txt"]);
   git(["commit", "-qm", "Track CRLF checkout"]);
   fs.unlinkSync(file);
   git(["checkout", "--", "converted.txt"]);
-  assert.equal(fs.readFileSync(file, "utf8"), "first\r\n");
+  assert.equal(fs.readFileSync(file, "utf8"), "first\r\n\r\n");
   const base = git(["rev-parse", "HEAD"]).trim();
   const cache = new GitCache(fixture.dataDir, nullLogger());
 
@@ -109,17 +109,20 @@ test("eval artifact captures Git clean bytes and leaves a CRLF checkout unchange
   assert.ok("patch" in unchanged);
   assert.equal(unchanged.tree, git(["rev-parse", "HEAD^{tree}"]).trim());
   assert.equal(unchanged.patch.length, 0);
+  git(["config", "diff.suppressBlankEmpty", "true"]);
   fs.appendFileSync(file, "second\r\n");
   const changed = await cache.captureEvalArtifact(repo, base, []);
   assert.ok("patch" in changed);
-  assert.equal(git(["show", `${changed.tree}:converted.txt`]), "first\nsecond\n");
+  assert.match(changed.patch.toString(), /\n \n\+second\n/);
+  assert.equal(git(["config", "diff.suppressBlankEmpty"]).trim(), "true");
+  assert.equal(git(["show", `${changed.tree}:converted.txt`]), "first\n\nsecond\n");
   assert.equal(git(["diff", "--cached", "--name-only"]), "");
 
   fs.appendFileSync(path.join(repo, ".gitattributes"), "*.txt filter=fixture\n");
   git(["config", "filter.fixture.smudge", "false"]);
   const unconfigured = await cache.captureEvalArtifact(repo, base, []);
   assert.ok("patch" in unconfigured);
-  assert.equal(git(["show", `${unconfigured.tree}:converted.txt`]), "first\nsecond\n");
+  assert.equal(git(["show", `${unconfigured.tree}:converted.txt`]), "first\n\nsecond\n");
 
   for (const [key, value] of [["clean", "false"], ["process", "false"], ["required", "true"]] as const) {
     git(["config", `filter.fixture.${key}`, value]);
@@ -521,8 +524,27 @@ describe("eval worker delivery", () => {
         eval_trial: { base_sha: base, wall_deadline_at: new Date(Date.now() + (outcome === "expired" ? -1000 : outcome === "limit_wall" ? 3000 : 45_000)).toISOString() },
         secrets: { forge_pat: "", forge_fetch_pat: "fetch-only-fixture" },
       });
-      if (hasGitleaks && (outcome === "artifact" || outcome === "limit_wait" || outcome === "publication_finding")) {
+      if (hasGitleaks && (outcome === "artifact" || outcome === "limit_wait")) {
         restartGitCache({ gitleaksBin: "/usr/local/bin/gitleaks" });
+      }
+      let foundAtUpload = false;
+      if (outcome === "publication_finding") {
+        const executable = path.join(fx.dataDir, "publication-finding-scanner");
+        const marker = path.join(fx.dataDir, "publication-finding-emitted");
+        fs.writeFileSync(executable, `#!${process.execPath}
+let count = 0;
+let chunks = [];
+process.stdin.on("data", chunk => { count += chunk.length; chunks.push(chunk); });
+process.stdin.on("end", () => {
+  const finding = Buffer.concat(chunks).includes("publication-finding-fixture");
+  process.stderr.write("INF scanned ~" + count + " bytes (" + count + " bytes)\\n");
+  process.stdout.write(finding ? '[{"RuleID":"fixture-finding"}]' : "[]");
+  if (finding) require("node:fs").writeFileSync(${JSON.stringify(marker)}, "fixture-finding");
+});
+`, { mode: 0o700 });
+        restartGitCache({ gitleaksBin: executable });
+        observeArtifactUpload = () => { foundAtUpload = fs.existsSync(marker); };
+        t.after(() => { observeArtifactUpload = undefined; });
       }
       let timedOutAtUpload = false;
       if (outcome === "publication_timeout") {
@@ -572,7 +594,7 @@ setInterval(() => {}, 1000);
           }
           fs.writeFileSync(path.join(ctx.worktreePath, "eval.txt"), "trial work\n");
           if (outcome === "publication_finding") {
-            fs.writeFileSync(path.join(ctx.worktreePath, "publication.txt"), `TOKEN=${scannerFixtureToken()}\n`);
+            fs.writeFileSync(path.join(ctx.worktreePath, "publication.txt"), "publication-finding-fixture\n");
           }
           assert.ok(!JSON.stringify(ctx).includes(claim.secrets.forge_fetch_pat!));
           assert.equal(ctx.claimGeneration, 1);
@@ -645,6 +667,9 @@ setInterval(() => {}, 1000);
         const upload = requests.find(call => call.url.endsWith("/eval-artifact"))!;
         if (outcome === "publication_timeout") {
           assert.equal(timedOutAtUpload, true, "the scanner starts and times out before upload");
+        }
+        if (outcome === "publication_finding") {
+          assert.equal(foundAtUpload, true, "the scanner emitted a finding before upload");
         }
         if (outcome === "publication_finding" || outcome === "publication_timeout") {
           assert.equal(upload.headers.get("X-Eval-Publication-Scan"), null);
