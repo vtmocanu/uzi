@@ -63,6 +63,9 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 	row, err := q.LockEvalPublicationIntent(ctx, store.LockEvalPublicationIntentParams{
 		ID: id, Generation: observed.Generation,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrRevisionConflict
+	}
 	if err != nil {
 		return err
 	}

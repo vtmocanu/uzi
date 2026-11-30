@@ -318,6 +318,7 @@ uzi job file get <file-id> [-o <path>]
 uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>] [--publish local|draft-pr]
 uzi eval publication get --repo <repo-id>
 uzi eval publication configure --repo <repo-id> --revision <n> --draft-pr-enabled=<true|false> [--check <app-id:name>]
+uzi eval publication verify-cleanup <publication-id>
 uzi eval confirm <eval-id> --revision <n>
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
@@ -2250,6 +2251,14 @@ choices.
   `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels any active trial.
   For a settled eval, cancellation stops further publication and schedules custody-checked
   cleanup of eligible drafts. `uzi eval delete <eval-id>` removes a draft or finished eval.
+- If repository or forge connection removal returns a 409 listing blocking eval publications,
+  keep the forge connection and run `uzi eval publication verify-cleanup <publication-id>` as
+  the owner for each listed ID. Repository removal lists the complete set of IDs and exact
+  source refs. Forge connection removal lists up to 50 such pairs. Once the listed holds clear,
+  retry the same removal to see any remaining holds. If verification reports that the publication
+  changed or that verification is busy, retry verification. If cleanup remains unverified, keep
+  the connection and give the publication ID and exact source ref to your forge administrator
+  or support.
   Details are available via `uzi docs show evals`.
 
 ### Onboarding & concepts — `uzi docs`

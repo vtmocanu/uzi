@@ -1495,10 +1495,16 @@ message, oldest first with publication ID breaking ties. The response includes
 whether any holds were omitted.
 
 Run the command above as the publication owner for each listed ID. The command
-reads GitHub and works after eval deletion or repository disablement. Once the
-listed holds are cleared, retry the same delete request to see any remaining
-holds. If verification leaves a hold in place, retain the connection and give the
-publication ID and exact source ref to your forge administrator or support.
+reads GitHub and works after eval deletion or repository disablement. Each API
+process admits one cleanup verification at a time across owners. If verification
+returns a temporary HTTP 429 (CLI exit 6), wait briefly and retry the same command.
+Follow the retry hint if one is shown. If verification reports that the publication
+changed during verification, retry the command.
+
+Once the listed holds are cleared, retry the same delete request to see any
+remaining holds. If verification leaves a hold in place, retain the connection
+and give the publication ID and exact source ref to your forge administrator or
+support.
 See [Verify draft cleanup](./evals.md#verify-draft-cleanup).
 
 ## Recovering unpublished work: `uzi run export`

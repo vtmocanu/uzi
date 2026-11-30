@@ -163,3 +163,44 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 		})
 	}
 }
+
+type cleanupGenerationRaceDB struct {
+	*pgxpool.Pool
+	beforeLock func()
+}
+
+func (db cleanupGenerationRaceDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cleanupGenerationRaceTx{Tx: tx, beforeLock: db.beforeLock}, nil
+}
+
+type cleanupGenerationRaceTx struct {
+	pgx.Tx
+	beforeLock func()
+}
+
+func (tx cleanupGenerationRaceTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	if strings.HasPrefix(query, "-- name: LockEvalPublicationIntent ") {
+		tx.beforeLock()
+	}
+	return tx.Tx.QueryRow(ctx, query, args...)
+}
+
+func TestVerifyPublicationCleanupReportsGenerationConflictLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	service := New(cleanupGenerationRaceDB{Pool: f.pool, beforeLock: func() {
+		f.exec(t, "UPDATE eval_publications SET generation=generation+1 WHERE id=$1", f.draft.ID)
+	}}, nil, nil)
+	if err := service.VerifyPublicationCleanup(t.Context(), f.draft.OwnerUserID, f.draft.ID, nil); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale verification generation: %v", err)
+	}
+	row, err := f.q.GetEvalPublicationForOwner(t.Context(), store.GetEvalPublicationForOwnerParams{
+		ID: f.draft.ID, OwnerUserID: f.draft.OwnerUserID,
+	})
+	if err != nil || row.Generation != f.draft.Generation+1 || row.Slot != f.draft.Slot || row.Stage != f.draft.Stage {
+		t.Fatalf("custody after generation conflict: row=%+v err=%v", row, err)
+	}
+}

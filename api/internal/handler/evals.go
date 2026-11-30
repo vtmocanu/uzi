@@ -251,6 +251,8 @@ func (h *Handler) verifyEvalPublicationCleanup(w http.ResponseWriter, r *http.Re
 		httpx.JSON(w, http.StatusOK, map[string]string{"publication_id": id.String(), "stage": "released"})
 	case errors.Is(err, pgx.ErrNoRows):
 		httpx.Error(w, http.StatusNotFound, "eval publication not found")
+	case errors.Is(err, evalsvc.ErrRevisionConflict):
+		httpx.Error(w, http.StatusConflict, "eval publication changed during cleanup verification. Retry verification.")
 	case errors.Is(err, evalsvc.ErrPublicationCleanupBusy):
 		httpx.Error(w, http.StatusTooManyRequests, "eval publication cleanup verification is busy. Retry shortly.")
 	case errors.Is(err, evalsvc.ErrPublicationCleanupUnverified):
