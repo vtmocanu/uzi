@@ -150,6 +150,27 @@ func TestOperatorGrantedClaimDeliversOrgKeyLiveDB(t *testing.T) {
 		if strings.Contains(string(raw), f.d.custody.String()) {
 			t.Fatal("the custody id reached the wire")
 		}
+		// Zero vendor release on the delivered claim itself: the whole secrets object has the forge pair, the
+		// empty vendor token and the provider object, and nothing else (no codex, no run_env).
+		whole, err := json.Marshal(payload.Secrets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var secretKeys map[string]json.RawMessage
+		if err := json.Unmarshal(whole, &secretKeys); err != nil {
+			t.Fatal(err)
+		}
+		var gotSecretKeys []string
+		for k := range secretKeys {
+			gotSecretKeys = append(gotSecretKeys, k)
+		}
+		sort.Strings(gotSecretKeys)
+		if got, want := strings.Join(gotSecretKeys, ","), "anthropic_oauth_token,forge_pat,forge_username,provider"; got != want {
+			t.Fatalf("delivered secrets keys = %s, want %s", got, want)
+		}
+		if tok := string(secretKeys["anthropic_oauth_token"]); tok != `""` {
+			t.Fatalf("delivered anthropic_oauth_token = %s, want the empty string", tok)
+		}
 	})
 	t.Run("chat", func(t *testing.T) {
 		f := newOpClaim(t)
