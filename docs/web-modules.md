@@ -8,6 +8,8 @@ audience: operator
 
 A **module** is a separately built and deployed web feature that appears inside uzi as a native page: it gets uzi's shell, router, theme and session, a sidebar entry, a command-menu entry and a route at `/m/<id>`. You enable modules in deployment configuration (the Helm chart or the compose generator); no web image rebuild is needed. This page is for operators. To build a module, see [web-modules-dev.md](./web-modules-dev.md). Design rationale: `prds/done/4686-runtime-web-modules.md`.
 
+[Demo mode](demo-mode.md) hides module sidebar and command-menu entries unless a user turns on its per-device "Show modules in demo mode" preference; module pages themselves are not masked.
+
 With no modules configured, uzi looks and behaves as before. The host fetches one small, no-cache `GET /modules.json` (a `[]` file) and never loads the federation runtime. One local measurement of a cold `/dashboard` load counted about 36 KB more JavaScript (about 37 KB more transferred) and two more requests than before the feature; that was a single noisy run, not a guarantee.
 
 ## Trust model
