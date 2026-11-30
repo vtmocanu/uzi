@@ -546,7 +546,49 @@ export class ScratchPublicationError extends Error {
 
 // Transport text is private and ephemeral. Only the safe formatter below reads it;
 // the public Error message and abort/residue classifications remain unchanged.
-const retainedGitDiagnostics = new WeakMap<Error, { stderr: string; context: string }>();
+// `exit` is the child's numeric exit code only when it is positively known: numeric, not killed, no signal,
+// no output-limit failure. A signal death (reported as 128 inside a boundary scope) leaves it undefined.
+const retainedGitDiagnostics = new WeakMap<Error, { stderr: string; context: string; exit?: number }>();
+// Only execScoped can prove that a signalled child's boundary joined its process group.
+const joinedBoundarySignalFailures = new WeakSet<Error>();
+
+/** Exit evidence of an exec failure: the numeric code only when nothing says the child was cut short.
+ *  Boundary scopes: the tick spawner reports a signal death as 128 plus `signal` (carried onto the failure by
+ *  execScoped); the Codex supervisor reports its own normalization (`terminalWaitCode` in codex/supervisor/main.go),
+ *  128+signal for a signal death, which is never exactly 128, so only a natural exit 128 reaches the classifier. */
+function knownGitExit(err: unknown): number | undefined {
+  const e = err as { code?: unknown; killed?: unknown; signal?: unknown; outputExceeded?: unknown } | null;
+  if (typeof e !== "object" || e === null) return undefined;
+  return typeof e.code === "number" && e.killed !== true && !e.signal && e.outputExceeded !== true
+    ? e.code : undefined;
+}
+
+// Forge authentication rejection (#4838). Membership is the only signal; it never feeds classifyGitStderr,
+// transient handling, observation, cooldown, health or park counts.
+const forgeAuthRejectedErrors = new WeakSet<Error>();
+
+/** True when this exact error object was positively classified as a forge authentication rejection. */
+export function isForgeAuthRejected(err: unknown): boolean {
+  return err instanceof Error && forgeAuthRejectedErrors.has(err);
+}
+
+const FORGE_AUTH_CHALLENGE_LINE = /^fatal: could not read Username for '([^']*)': terminal prompts disabled$/;
+const FORGE_AUTH_CHALLENGE_ORIGIN = /^https?:\/\/[A-Za-z0-9.\-[\]:]+$/;
+
+/** The origin git challenged for credentials, read only from the retained diagnostic record of a failed git
+ *  child: exit exactly 128 and exactly one stderr line of the exact challenge shape. */
+function forgeAuthChallengeOrigin(error: unknown): string | undefined {
+  const retained = error instanceof Error ? retainedGitDiagnostics.get(error) : undefined;
+  if (retained?.exit !== 128) return undefined;
+  const found: string[] = [];
+  for (const raw of retained.stderr.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const match = FORGE_AUTH_CHALLENGE_LINE.exec(line);
+    if (match) found.push(match[1]!);
+  }
+  if (found.length !== 1 || !FORGE_AUTH_CHALLENGE_ORIGIN.test(found[0]!)) return undefined;
+  try { return new URL(found[0]!).origin; } catch { return undefined; }
+}
 const RETAINED_SUCCESSOR_REASONS = new Set([
   "wrapper_tip_subject", "wrapper_source_subject", "wrapper_leaf_subject", "wrapper_commit_read",
   "wrapper_walk_bound", "wrapper_tip_bound", "wrapper_coverage_leaf_bound", "wrapper_lookalike_bound",
@@ -7325,6 +7367,9 @@ export class GitCache {
     publication?: PublicationCandidate,
     beforePush?: (candidateSha: string, context: PushPublicationContext) => Promise<void>,
     restrictionIdentity?: RemediationRestrictionIdentity,
+    /** Only a run eligible for the publication forge-auth hold sets this: a forge-auth-rejected push error is then
+     *  rethrown before the non-fast-forward handling so a ref name can never preempt the classification. */
+    preserveAuthChallenge?: boolean,
   ): Promise<void> {
     const identity = captureRestrictionIdentity(restrictionIdentity);
     const captured = publication && Object.freeze({ ...publication, floor: Object.freeze({ ...publication.floor }) });
@@ -7347,6 +7392,8 @@ export class GitCache {
       try {
         await this.runGit(barePath, ["push", "origin", `${candidate}:refs/heads/${branch}`], pat, scope, username);
       } catch (error) {
+        await this.markForgeAuthRejected(barePath, error, scope, "push");
+        if (preserveAuthChallenge === true && isForgeAuthRejected(error)) throw error;
         // Stderr only selects a new complete proof; it never establishes movement.
         if (isNonFastForwardRejection(error)) {
           await this.scratchPublicationPreflight(barePath, branch, candidate);
@@ -7355,6 +7402,50 @@ export class GitCache {
         throw error;
       }
     });
+  }
+
+  /** The origin the bare's `origin` remote really talks to, resolved with the worker's own git env and no
+   *  credential. Exactly one non-empty HTTP(S) line is accepted; anything else is undefined (never classified).
+   *  Residue and abort errors propagate; any other resolver failure is undefined. The output is never logged. */
+  private async effectiveRemoteOrigin(barePath: string, mode: "fetch" | "push"): Promise<string | undefined> {
+    let out: string;
+    try {
+      out = await this.runGit(barePath, mode === "push"
+        ? ["remote", "get-url", "--push", "--all", "origin"] : ["remote", "get-url", "origin"]);
+    } catch (cause) {
+      if (cause instanceof RunResidueBlockedError || isAbortLike(cause) || this.boundaryAbortError(cause)) throw cause;
+      return undefined;
+    }
+    const lines = out.split("\n").map(line => line.replace(/\r$/, "")).filter(line => line.trim() !== "");
+    if (lines.length !== 1) return undefined;
+    try {
+      const url = new URL(lines[0]!);
+      return url.protocol === "https:" || url.protocol === "http:" ? url.origin : undefined;
+    } catch { return undefined; }
+  }
+
+  /** Mark `cause` as a forge authentication rejection only when git's challenge origin, the remote git really used
+   *  and the run's credential scope are the same origin. Logs only `{classified, reason}`. */
+  private async markForgeAuthRejected(
+    barePath: string, cause: unknown, scope: string | undefined, mode: "fetch" | "push",
+  ): Promise<boolean> {
+    if (!(cause instanceof Error)) return false;
+    if (cause instanceof RunResidueBlockedError || isAbortLike(cause) || this.boundaryAbortError(cause)) return false;
+    const challenge = forgeAuthChallengeOrigin(cause);
+    if (challenge === undefined) return false;
+    let reason = "origin_mismatch";
+    let classified = false;
+    let scopeOrigin: string | undefined;
+    try { scopeOrigin = scope === undefined ? undefined : new URL(scope).origin; } catch { scopeOrigin = undefined; }
+    if (scopeOrigin === undefined) reason = "no_scope";
+    else if (challenge === scopeOrigin) {
+      const effective = await this.effectiveRemoteOrigin(barePath, mode);
+      if (effective === undefined) reason = "remote_unresolved";
+      else if (effective === challenge) { classified = true; reason = "match"; }
+    }
+    this.log.debug("forge auth classification", { classified, reason });
+    if (classified) forgeAuthRejectedErrors.add(cause);
+    return classified;
   }
 
   private async capturePublicationFloor(barePath: string, ref: string): Promise<PublicationFloor> {
@@ -7510,11 +7601,16 @@ export class GitCache {
         return await this.runGit(barePath, args, pat, scope, username);
       } catch (cause) {
         if (cause instanceof RunResidueBlockedError || isAbortLike(cause) || this.boundaryAbortError(cause)) throw cause;
+        const authRejected = await this.markForgeAuthRejected(barePath, cause, scope, "fetch");
         if (classifyGitStderr(cause) !== "transient") throw cause;
-        throw new ScratchPublicationError("cannot reach remote to verify floor", cause, {
+        const wrapper = new ScratchPublicationError("cannot reach remote to verify floor", cause, {
           kind: "floor_unreachable", step: "floor_refresh", detail: "remote unreachable during floor refresh",
           rawDetail: execDetail(classifyExecFailure(cause)).rawDetail,
         });
+        // defensive: an auth challenge is not a transient stderr class, so this cannot fire today; it keeps the
+        // "wrapper marked only when its cause is" symmetry should the classifier ever overlap.
+        if (authRejected) forgeAuthRejectedErrors.add(wrapper);
+        throw wrapper;
       }
     };
     const observe = async (): Promise<string | null> => {
@@ -7569,9 +7665,11 @@ export class GitCache {
       const abort = this.boundaryAbortError(cause);
       if (abort) throw abort;
       if (cause instanceof ScratchPublicationError) throw cause;
-      throw new ScratchPublicationError("cannot verify fresh remote floor", cause, {
+      const wrapper = new ScratchPublicationError("cannot verify fresh remote floor", cause, {
         kind: "floor_unverified", step: "floor_refresh", ...execDetail(classifyExecFailure(cause)),
       });
+      if (isForgeAuthRejected(cause)) forgeAuthRejectedErrors.add(wrapper);
+      throw wrapper;
     } finally {
       // One local cleanup attempt per proof; failure does not authorize publication.
       await this.runGit(barePath, ["update-ref", "-d", scratchRef]).catch((cause: unknown) => {
@@ -29934,7 +30032,7 @@ try {
       });
     let stdout: { chunks: Buffer[]; oversized: boolean };
     let stderr: { chunks: Buffer[]; oversized: boolean };
-    let terminal: { readonly code: number; readonly softTimedOut?: true };
+    let terminal: { readonly code: number; readonly softTimedOut?: true; readonly signal?: string };
     // A collector can close/error before a timed-out child is fully disposed.
     // Keep the bare lock until the safety owner has verified full-root reap.
     let reportCancellation: Promise<void> | undefined;
@@ -29970,8 +30068,13 @@ try {
           ? `subprocess output exceeded ${cap} bytes`
           : `subprocess exited ${terminal.code}`,
       ) as Error & { code?: number; stdout?: string; stderr?: string; outputExceeded?: boolean;
-        outputStream?: "stdout" | "stderr" };
+        outputStream?: "stdout" | "stderr"; signal?: string };
       failure.code = terminal.code;
+      // A signal death is reported as the numeric 128 by the spawner; carry the signal so it is never read as a git exit.
+      if (terminal.signal) {
+        failure.signal = terminal.signal;
+        joinedBoundarySignalFailures.add(failure);
+      }
       if (stdout.oversized || stderr.oversized) {
         if (epoch) this.retainedCause(failure, "metadata_byte_cap");
         failure.outputExceeded = true;
@@ -30015,9 +30118,11 @@ try {
       const failure = this.transferRetainedCause(err,
         new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`, recoveryDeadlineCause(err)));
       const stderr = (err as { stderr?: unknown })?.stderr;
+      const exit = knownGitExit(err);
       retainedGitDiagnostics.set(failure, {
         stderr: typeof stderr === "string" ? stderr : "",
         context: `${cwd ?? ""}: git ${args.join(" ")}`,
+        ...(exit === undefined ? {} : { exit }),
       });
       throw failure;
     }
@@ -30059,7 +30164,8 @@ try {
         context: `${barePath}: git ${args.join(" ")}`,
       });
       const e = err as { code?: unknown; killed?: unknown; signal?: unknown; syscall?: unknown };
-      const knownExit = typeof e.code === "number" && e.killed !== true && !e.signal;
+      const knownExit = typeof e.code === "number" && e.killed !== true &&
+        (!e.signal || (err instanceof Error && joinedBoundarySignalFailures.has(err)));
       const noStart = typeof e.code === "string" && typeof e.syscall === "string" &&
         e.syscall.startsWith("spawn") && e.killed !== true;
       if (noStart) {

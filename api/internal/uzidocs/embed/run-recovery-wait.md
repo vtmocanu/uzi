@@ -976,11 +976,76 @@ one of these reasons:
 | `publication_source_unavailable` | The recorded head, floor or candidate is not available. |
 | `publication_intent_mismatch` | The recorded intent did not match what this worker can honour. |
 | `publication_custodian_unavailable` | The worker holding the unpublished source is gone; set by the server sweep. |
+| `publication_forge_auth_rejected` | The forge rejected the publication credential. See [Forge auth rejection at publication](#forge-auth-rejection-at-publication). |
 
 A peer worker can take the run only when a broker-confirmed checkpoint tip
 equals the candidate and the original head and floor are its ancestors.
 Otherwise the run is custodian-only, and the server sweep holds it with
 `publication_custodian_unavailable` when the custodian cannot serve it.
+
+### Forge auth rejection at publication
+
+Auth is still permanent: it is never retried automatically. At finalize, the
+three direct publication remote operations (floor-refresh `ls-remote`, fetch and
+push) count an error as a forge auth rejection only when all of these hold: git
+printed exactly one stderr line that is exactly `fatal: could not read Username
+for '<origin>': terminal prompts disabled` (other stderr lines are allowed); git exited naturally with code 128 (no signal, kill or timeout); and
+that origin equals the operation's single effective remote (for push, exactly
+one `get-url --push --all` URL), which is also the credential scope.
+
+An **enrolled** run, when the API advertises `publication_hold_forge_auth_v1`,
+then sends one owner-hold park: `recovery_wait`, cause `forge_unreachable`,
+phase `publication`, `publication_hold_reason=publication_forge_auth_rejected`
+and a NULL retry time. It never re-sends. It treats the hold as confirmed only
+by the ACK's `publication_hold_receipt` (reason and claim generation) or by a
+strict ownership read (at most 3 reads). If a Codex capture scope expires
+after an applied ACK, the worker checks ownership once after joining the
+scope. The saved receipt can confirm the hold if that read fails in transport.
+If the owner already resumed, the worker keeps the work and finalize record
+without announcing another hold. Otherwise, an unconfirmed outcome keeps the work locally
+(clone, session, custody, intent) without reporting the run failed. Unenrolled
+runs, runs without the capability and other errors (workflow scope, a GH013
+secret block, history rewritten, residue, a deadline abort, a 429 or rate limit)
+keep their existing behaviour. The copy shown is "The forge rejected this run's
+credentials. Check or update the token in Settings → Forge, then Resume."
+
+The hold is released only by its owner. A token update (`uzi run set-token`,
+which is refused with 409 while the hold is in place) leaves it until Resume.
+While the run is held, and after Resume until the next claim, the API refuses a
+late same-generation `completed` report or a `failed` report without a stamped
+stop kind. It also refuses late `awaiting_input`, `awaiting_followup` and
+`awaiting_approval` reports, and rate-limit opt-out cannot end the hold. After
+Resume, readoption of the held generation is refused until the next claim.
+
+After you fix the token, **Resume** has two outcomes:
+
+1. Token fixed: the publication-only episode Resume queues runs with the current
+   token and publishes the kept work without model work.
+2. Token still rejected: Resume still queues the run, but the next claim's REST
+   token check fails and the run ends `failed` with fail origin
+   `guardrail_blocked`, through the existing claim-recovery path. Only the fresh,
+   undelivered claim hold is released; the original custody hold, and the work,
+   survive for recovery. If REST accepts the token but git still rejects it, the
+   run holds again.
+
+**Liveness wait.** After Resume the run stays queued and unclaimable while a
+fresh worker heartbeat still lists it at the held claim generation. It proceeds
+when the worker stops listing that generation (the agent ends the held flight
+after confirmation, or on seeing the resumed row, within 3 reads), or when the
+persisted listing ages past the snapshot freshness cutoff. Aging only clears the
+persisted-list blocker: a claimant's current request snapshot must also omit the
+held generation. Snapshot dedupe is not relaxed.
+
+**Mixed-version fleets.** An older API replica lacks these guards. It can
+accept a late `completed` or unstamped `failed` report onto the held
+`recovery_wait` row before Resume, and can readopt the held generation or accept a same-generation report
+after Resume. It also
+answers the new hold reason with 400, which the worker retains. The only
+protection that carries back to v0.86.1 is its `set-token` promote, which leaves
+a `forge_unreachable` run with a NULL retry time in place. Before API rollback,
+cancel each held run and confirm it is terminal, or Resume and confirm its
+next claim has advanced the generation. See the
+[ADR-1392 amendment](../adr/1392-forge-unreachable-preclone-park.md#amendment--2026-11-29-a-forge-auth-rejection-at-publication-is-an-owner-hold-4838).
 
 ### API-origin cooldown
 

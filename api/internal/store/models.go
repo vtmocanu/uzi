@@ -1690,6 +1690,7 @@ type Run struct {
 	FreshHoldVersion                  int64              `json:"fresh_hold_version"`
 	CheckpointTipGeneration           pgtype.Int8        `json:"checkpoint_tip_generation"`
 	CheckpointTipGenerationTip        pgtype.Text        `json:"checkpoint_tip_generation_tip"`
+	PublicationAuthHoldGeneration     pgtype.Int8        `json:"publication_auth_hold_generation"`
 }
 
 type RunCompletionAttempt struct {

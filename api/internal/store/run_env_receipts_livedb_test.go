@@ -20,9 +20,12 @@ import (
 
 func envRunDB(t *testing.T) (*pgxpool.Pool, *Queries) {
 	t.Helper()
-	// The claim reads of the receipts file go through fn_run_env_effective_versions (PRD #4416 M4),
-	// so the database is migrated through the user-scope migration.
-	pool, _ := codexJudgeMigrationDB(t, migrationVersionByName(t, "run_env_user_scope"))
+	// Claim reads use fn_run_env_effective_versions from the user-scope migration.
+	pool, dsn := codexJudgeMigrationDB(t, migrationVersionByName(t, "run_env_user_scope"))
+	// Generated queries may select columns added by later migrations.
+	if err := Migrate(context.Background(), dsn); err != nil {
+		t.Fatalf("Migrate to head: %v", err)
+	}
 	return pool, New(pool)
 }
 

@@ -432,6 +432,7 @@ const CARD_MIRRORED_FIELDS = [
   // PRD #1732 D14: the board projection sends hold_reason on every card, so a run parked
   // on (or released from) credential_disabled flips the card's badge along with its status.
   "hold_reason",
+  "publication_hold_reason",
   // Issue #2004: the whole-run duration anchors the card carries.
   "first_started_at",
   "finished_at",
@@ -498,6 +499,7 @@ function syncCards(runId: string, patch: Partial<Run>): void {
         delete merged.account_cooldown_eligible_at;
         delete merged.codex_admission_class;
         delete merged.codex_admission_eligible_at;
+        delete merged.publication_hold_reason;
         if (merged.queue_reason !== "maintenance") delete merged.queue_reason;
         merged.health_reason = null;
       }

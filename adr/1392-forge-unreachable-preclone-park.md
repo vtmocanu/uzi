@@ -209,7 +209,9 @@ carry the decisions.
 
 After the existing retry schedule, a sustained transient failure at those three
 steps is `publication_forge_unreachable`. Auth errors, history or movement
-proofs, local git errors, aborts and residue stay permanent. For an enrolled run
+proofs, local git errors, aborts and residue stay permanent (a narrow forge auth
+rejection of an enrolled run is the owner hold of the 2026-11-29 amendment
+below). For an enrolled run
 the agent captures source first, then reports `recovery_wait` /
 `forge_unreachable` with `recovery_wait_phase=publication` (a run DTO field).
 Unlike the pre-clone park it never bumps `forge_park_count`, is independent of
@@ -332,3 +334,117 @@ protection is the only blocking finding; and the run has already started once
 - A permanent forge error (401/403/404) and an owner cancel during the retries are
   unaffected — both keep their existing immediate-terminal semantics; only the transient
   case is newly parked.
+
+## Amendment — 2026-11-29: a forge auth rejection at publication is an owner hold (#4838)
+
+(AI-synced 2026-11-29)
+
+Auth stays permanent: it is never retried automatically, and the pre-clone and
+timed publication parks above are unchanged. What changes is the outcome for an
+**enrolled** publication run, which no longer ends `failed` and loses nothing
+but time: it holds for its owner with the work kept. No separate ADR or PRD
+carries this; this amendment does.
+
+### Classification
+
+At finalize the three direct publication remote operations (floor-refresh
+`ls-remote`, fetch and push) classify an error as a forge auth rejection only
+when all of these hold: git printed exactly one stderr line that is exactly
+`fatal: could not read Username for '<origin>': terminal prompts disabled`
+(other stderr lines are allowed); git exited naturally with code 128 (no
+signal, no kill, no timeout); and that origin equals the operation's single
+effective remote (`git remote get-url origin`; for push exactly one
+`get-url --push --all` URL), which also equals the credential scope
+(`agent/src/git.ts`: `forgeAuthChallengeOrigin`, `effectiveRemoteOrigin`,
+`markForgeAuthRejected`). Everything else keeps today's behaviour, including the
+workflow-scope refusal, a GH013 secret block, history rewritten, residue,
+a deadline abort and a 429 or rate limit.
+
+### The hold
+
+When the API advertises `publication_hold_forge_auth_v1`, an enrolled run sends
+ONE owner-hold park: `recovery_wait`, cause `forge_unreachable`, phase
+`publication`, `publication_hold_reason=publication_forge_auth_rejected`, with a
+NULL retry stamp. It never re-sends. It treats the hold as confirmed only by the
+ACK's `publication_hold_receipt {reason, claim_generation}` or by a strict
+ownership read (at most 3 reads; the probe carries `recovery_wait_cause`,
+`recovery_wait_phase`, `publication_hold_reason` and
+`publication_auth_hold_generation`). Otherwise it keeps the work locally (clone,
+session, custody, intent) and does not report `failed`. Unenrolled runs, runs
+without the capability and the excluded errors keep today's behaviour. The park
+preserves the run's health columns and does not touch `forge_park_count`. Code:
+`api/internal/workersvc/publication_park.go`.
+
+### The scoped fence
+
+The forge-auth-hold migration adds
+`runs.publication_auth_hold_generation` and widens the side table's
+`hold_reason` CHECK to six values. The fence P is
+`publication_auth_hold_generation = claim_generation`, scoped to the run row. It
+refuses:
+
+- a late same-generation `failed` report that carries no stamped stop kind,
+  including the `branch_moved` supersede;
+- readoption of that generation, in both readopt statements (these act on the
+  queued row after Resume);
+- a same-generation `completed` report while the auth hold is active and while
+  the run is queued after Resume;
+- a same-generation `awaiting_input`, `awaiting_followup` or
+  `awaiting_approval` report onto the active hold or the queued row after
+  Resume, and a late rate-limit opt-out that would fail the run.
+
+The next claim increments `claim_generation`, which lapses P with no clearing
+write. The fence does not cover other writers: it is not a general lock on the
+run.
+
+The hold is owner-only release. The promote queries leave it; `set-token`
+refuses with `ErrForgeUnreachableHeld` (409); a token update leaves the hold in
+place until the owner Resumes. The Down migration refuses while any side row
+holds the reason or any unfinished run is fenced, because historical values
+cannot be reconstructed after the column and CHECK value are dropped.
+
+### Resume
+
+Resume queues one publication-only episode with the current PAT and no model
+work. Two outcomes:
+
+1. **Token fixed:** the publication-only episode Resume queues runs with the
+   current PAT and publishes the kept work (no model work).
+2. **Token still rejected:** Resume still queues the run; the next claim's REST
+   token check fails and the run ends `failed` with fail origin
+   `guardrail_blocked` through the existing claim-recovery path. Only the fresh,
+   undelivered claim hold is released; the original custody hold and the work
+   survive for recovery. If REST passes but git still rejects, the run holds
+   again. (The amendment's "no longer ends failed" is about the finalize-time
+   rejection, not this claim-time one.)
+
+### Liveness wait
+
+After Resume the row stays queued and unclaimable while a fresh heartbeat lists
+(run, G), G being the held generation: `ClaimRun`'s owning-worker listing
+exclusion and claimant-snapshot exclusion, and
+`ParkFrozenQueuedCustodyExhausted`'s fresh-owner exclusion. It proceeds when the
+worker stops listing G (the agent ends the held flight by park-keep after
+confirmation or on seeing the resumed row, bounded by 3 reads), or when the
+persisted listing ages past `snapshot_fresh_cutoff`. Aging the cutoff only clears
+the persisted-list blocker: a claimant's current request snapshot must also omit
+generation G. Snapshot dedupe is not relaxed.
+
+### Mixed-version residual and rollback floor
+
+An older API replica lacks these report and readoption fences. It can accept a
+late `completed` or unstamped `failed` report onto the held `recovery_wait`
+row before Resume, and can readopt G
+or accept a same-generation report after Resume. It also answers the new reason with 400,
+which the worker retains. The floor for rollback is the conjunct already in
+v0.86.1's `PromoteRecoveryWaitRunNow`: `recovery_wait_cause IS DISTINCT FROM
+'forge_unreachable' OR recovery_retry_not_before IS NOT NULL`, which keeps a
+NULL-stamp `forge_unreachable` hold out of the `set-token` promote. It is the
+only protection an older API provides for this hold. Before rolling back the
+API, cancel the held run and confirm it is terminal, or Resume and confirm its
+next claim has advanced the generation.
+
+### Verification boundary
+
+Hosted rollout acceptance and a mixed-replica run are not claimed. The
+behaviours above are covered by the agent and API tests of #4838 only.

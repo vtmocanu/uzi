@@ -237,7 +237,7 @@ func runRecoveryWithoutOwnHold(ctx context.Context, env Env, gf *globalFlags, c 
 	if archErr != nil || !summary.AdminDebugRead {
 		// Not a confirmed debug read: the owner's own run (or an unreadable one). Any scoped
 		// holds are dropped, so a hold that opened between the two holds reads does not surface.
-		return renderRunRecovery(env, gf, runID, nil, nil, nil, false, false)
+		return renderRunRecovery(env, gf, runID, nil, nil, recoveryNotes{}, false, false)
 	}
 	var forRun []apitypes.RecoveryCustodyHoldDTO
 	if scopedErr == nil {
@@ -265,13 +265,33 @@ func holdsOfRun(holds []apitypes.RecoveryCustodyHoldDTO, runID string) []apitype
 	return out
 }
 
+// recoveryNotes is what the per-run reads add to the recovery views: the failed runs' reasons
+// (also in --json) and the runs parked in a forge-auth-rejected publication hold (human text only).
+//
+// It is keyed by run id for a failure reason; a forge-auth hold is marked under the run id with
+// forgeAuthKeyPrefix, so the plain map shape (nil allowed) stays what the renderers take.
+type recoveryNotes map[string]string
+
+const forgeAuthKeyPrefix = "forge-auth-rejected:"
+
+func (n recoveryNotes) failure(runID string) string { return n[runID] }
+
+func (n recoveryNotes) forgeAuthRejected(runID string) bool { return n[forgeAuthKeyPrefix+runID] != "" }
+
+// isForgeAuthRejectedHold reports a recovery_wait run in the publication phase held because the
+// forge rejected its credentials.
+func isForgeAuthRejectedHold(r apitypes.RunDTO) bool {
+	return r.Status == "recovery_wait" && publicationPhaseOf(r) == publicationPhase &&
+		strOr(r.PublicationHoldReason, "") == pubHoldForgeAuthRejected
+}
+
 // recoveryFailureReasons makes at most one read per distinct relevant run in the
 // already-fetched hold list, with no retries. Each read uses the command context;
 // one unavailable read does not block siblings or change custody. All unavailable
 // reads share one static warning, including 404s: absence is not verified clearance.
 func recoveryFailureReasons(ctx context.Context, env Env, c uzicli.Client,
-	holds []apitypes.RecoveryCustodyHoldDTO, openOnly bool) (map[string]string, error) {
-	reasons := make(map[string]string)
+	holds []apitypes.RecoveryCustodyHoldDTO, openOnly bool) (recoveryNotes, error) {
+	notes := recoveryNotes{}
 	seen := make(map[string]bool)
 	unavailable := 0
 	for _, h := range holds {
@@ -279,38 +299,45 @@ func recoveryFailureReasons(ctx context.Context, env Env, c uzicli.Client,
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return recoveryNotes{}, err
 		}
 		seen[h.RunID] = true
 		run, err := c.GetRun(ctx, h.RunID)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return recoveryNotes{}, ctxErr
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return recoveryNotes{}, err
 		}
 		if err != nil {
 			unavailable++
 			continue
 		}
 		if run.Status == "failed" && run.FailureReason != nil && strings.TrimSpace(*run.FailureReason) != "" {
-			reasons[h.RunID] = *run.FailureReason
+			notes[h.RunID] = *run.FailureReason
+		}
+		if isForgeAuthRejectedHold(run) {
+			notes[forgeAuthKeyPrefix+h.RunID] = pubHoldForgeAuthRejected
 		}
 	}
 	if unavailable > 0 {
 		_, _ = fmt.Fprintf(env.Stderr, "warning: failure reason unavailable for %d held run(s); custody remains as listed, failure status is unverified\n", unavailable)
 	}
-	return reasons, nil
+	return notes, nil
 }
 
 // printRecoveryFailureReasons prints one diagnostic per run even when several holds
 // share it. Human output folds untrusted fields with cellText; JSON retains DTO values.
-func printRecoveryFailureReasons(p *uzicli.Printer, holds []apitypes.RecoveryCustodyHoldDTO, reasons map[string]string) {
+func printRecoveryFailureReasons(p *uzicli.Printer, holds []apitypes.RecoveryCustodyHoldDTO, notes recoveryNotes) {
 	seen := make(map[string]bool)
 	for _, h := range holds {
-		if reason := cellText(reasons[h.RunID]); reason != "" && !seen[h.RunID] {
+		if reason := cellText(notes.failure(h.RunID)); reason != "" && !seen[h.RunID] {
 			p.Printf("run %s: %s\n", cellText(h.RunID), reason)
 			seen[h.RunID] = true
+		}
+		if notes.forgeAuthRejected(h.RunID) && !seen["auth:"+h.RunID] {
+			p.Printf("run %s: %s\n", cellText(h.RunID), pubForgeAuthRejectedCopy)
+			seen["auth:"+h.RunID] = true
 		}
 	}
 }
@@ -320,7 +347,7 @@ func printRecoveryFailureReasons(p *uzicli.Printer, holds []apitypes.RecoveryCus
 //
 // readOnly marks another user's holds (admin run debug): the export and discard hints are
 // suppressed because both stay owner-only.
-func renderOwnerRecovery(env Env, gf *globalFlags, dto apitypes.RecoveryCustodyHoldsDTO, reasons map[string]string, readOnly bool) error {
+func renderOwnerRecovery(env Env, gf *globalFlags, dto apitypes.RecoveryCustodyHoldsDTO, notes recoveryNotes, readOnly bool) error {
 	p := env.printer(gf)
 	if p.Format == uzicli.FormatJSON {
 		if dto.Holds == nil {
@@ -328,7 +355,7 @@ func renderOwnerRecovery(env Env, gf *globalFlags, dto apitypes.RecoveryCustodyH
 		}
 		rows := make([]recoveryOwnerHoldJSON, 0, len(dto.Holds))
 		for _, h := range dto.Holds {
-			rows = append(rows, recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: reasons[h.RunID]})
+			rows = append(rows, recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: notes.failure(h.RunID)})
 		}
 		return p.JSON(struct {
 			// Embed the response to preserve aggregate keys while enriching hold rows.
@@ -385,7 +412,7 @@ func renderOwnerRecovery(env Env, gf *globalFlags, dto apitypes.RecoveryCustodyH
 			p.Printf("run %s hold %s gen %d: %s\n", cellText(h.RunID), cellText(h.ID), h.Generation, copy)
 		}
 	}
-	printRecoveryFailureReasons(p, open, reasons)
+	printRecoveryFailureReasons(p, open, notes)
 	a := dto.Aggregate
 	p.Printf("open_holds: %d  admission_units (admission_counted_holds): %d  custody_hold_limit: %d  decision_needed: %d  blocked_runs: %d\n",
 		a.OpenHolds, a.AdmissionCountedHolds, a.CustodyHoldLimit, a.DecisionNeeded, a.BlockedRuns)
@@ -557,7 +584,7 @@ func unattachedArchives(holds []apitypes.RecoveryCustodyHoldDTO, archives []apit
 // Every hold gets a non-nil captures slice, so the JSON is [] and never null. An archive
 // whose hold_id names no listed hold (including an empty hold_id from a server predating
 // the field) is attached nowhere.
-func holdsWithCaptures(holds []apitypes.RecoveryCustodyHoldDTO, archives []apitypes.RecoveryArchiveDTO, reasons map[string]string) []recoveryHoldJSON {
+func holdsWithCaptures(holds []apitypes.RecoveryCustodyHoldDTO, archives []apitypes.RecoveryArchiveDTO, notes recoveryNotes) []recoveryHoldJSON {
 	out := make([]recoveryHoldJSON, 0, len(holds))
 	for _, h := range holds {
 		caps := []recoveryHoldCapture{}
@@ -567,7 +594,7 @@ func holdsWithCaptures(holds []apitypes.RecoveryCustodyHoldDTO, archives []apity
 			}
 			caps = append(caps, captureJSONOf(a))
 		}
-		out = append(out, recoveryHoldJSON{recoveryOwnerHoldJSON: recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: reasons[h.RunID]}, Captures: caps})
+		out = append(out, recoveryHoldJSON{recoveryOwnerHoldJSON: recoveryOwnerHoldJSON{RecoveryCustodyHoldDTO: h, TerminalRejection: terminalRejectionCopy(h), FailureReason: notes.failure(h.RunID)}, Captures: caps})
 	}
 	return out
 }
@@ -594,7 +621,7 @@ func unattributedCaptures(archives []apitypes.RecoveryArchiveDTO) int {
 // marked admin_debug_read) adds the captures whose hold is not listed; it is never derived from
 // readOnly.
 func renderRunRecovery(env Env, gf *globalFlags, runID string, holds []apitypes.RecoveryCustodyHoldDTO,
-	archives []apitypes.RecoveryArchiveDTO, reasons map[string]string, readOnly, showUnattached bool) error {
+	archives []apitypes.RecoveryArchiveDTO, notes recoveryNotes, readOnly, showUnattached bool) error {
 	p := env.printer(gf)
 	// Captures whose hold is not listed are shown only on an admin run debug read of another
 	// user's run; the owner's own output stays exactly as before #4198.
@@ -614,7 +641,7 @@ func renderRunRecovery(env Env, gf *globalFlags, runID string, holds []apitypes.
 	if p.Format == uzicli.FormatJSON {
 		// Never emit a null slice: an empty result is [] so a consuming agent iterates it.
 		out := make([]any, 0, len(holds)+1)
-		for _, h := range holdsWithCaptures(holds, archives, reasons) {
+		for _, h := range holdsWithCaptures(holds, archives, notes) {
 			out = append(out, h)
 		}
 		if len(unattached) > 0 {
@@ -686,7 +713,7 @@ func renderRunRecovery(env Env, gf *globalFlags, runID string, holds []apitypes.
 			p.Printf("%s\n", line)
 		}
 	}
-	printRecoveryFailureReasons(p, holds, reasons)
+	printRecoveryFailureReasons(p, holds, notes)
 	if err := printUnattachedCaptures(p, gf, unattached); err != nil {
 		return err
 	}

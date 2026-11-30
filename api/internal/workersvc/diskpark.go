@@ -185,6 +185,12 @@ func isDataVolumeFullHeld(run store.Run) bool {
 	return run.Status == "recovery_wait" && run.RecoveryWaitCause.Valid && run.RecoveryWaitCause.String == recoveryCauseDataVolumeFull && !run.RecoveryRetryNotBefore.Valid
 }
 
+// publicationAuthFenced is the run-row fence of a publication_forge_auth_rejected hold: the column
+// equals the current claim generation. The next claim moves claim_generation past it.
+func publicationAuthFenced(run store.Run) bool {
+	return run.PublicationAuthHoldGeneration.Valid && run.PublicationAuthHoldGeneration.Int64 == run.ClaimGeneration
+}
+
 // A stamped worker cancellation still consumes the owner's stop verdict.
 func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 	// Each hold's own typed report retains its required-generation validation and locked
@@ -192,6 +198,21 @@ func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 	if req.State == "recovery_wait" && req.RecoveryCause != nil &&
 		(*req.RecoveryCause == recoveryCauseDataVolumeFull || *req.RecoveryCause == recoveryCauseAnthropicSpendLimit) {
 		return false
+	}
+	// Issue #4838: keep the active publication auth hold and its queued state after
+	// Resume until the next claim advances the generation.
+	if publicationAuthFenced(run) {
+		if req.State == "failed" && (run.Status == "queued" || !run.StopKind.Valid || run.StopKind.String == "") {
+			return true
+		}
+		activeHold := run.Status == "recovery_wait" && run.RecoveryWaitCause.String == "forge_unreachable" &&
+			run.RecoveryWaitPhase.String == publicationPhase && !run.RecoveryRetryNotBefore.Valid
+		if activeHold || run.Status == "queued" {
+			switch req.State {
+			case "awaiting_input", "awaiting_followup", "awaiting_approval", "completed":
+				return true
+			}
+		}
 	}
 	return isOwnerNullHold(run) && req.State != "cancelled" &&
 		(req.State != "failed" || !run.StopKind.Valid || run.StopKind.String == "")

@@ -543,6 +543,13 @@ func protocolFeatures(activeSnapshotEnabled, heldPublicationEnabled, publication
 		// registering the same capability, and the claim SQL fences policy-held runs to workers
 		// that registered it.
 		{capability.ProviderPolicyHoldV1},
+		// Issue #4838: this api accepts publication_hold_reason "publication_forge_auth_rejected" on a
+		// publication park report, stamps the same-generation fence, answers the applied hold with a
+		// publication_hold_receipt {reason, claim_generation} on the ACK, and serves recovery_wait_cause,
+		// recovery_wait_phase, publication_hold_reason and publication_auth_hold_generation on the
+		// worker ownership probe. Advertised UNCONDITIONALLY: a worker reports the new reason ONLY
+		// after seeing this token, because an older api answers an unknown hold reason 400.
+		{workersvc.PublicationHoldForgeAuthFeature},
 	}
 	if publicationResumeEnabled {
 		// Issue #1324: this api accepts NEW publication intents. Omitted when
@@ -1592,6 +1599,12 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 			httpx.ErrorReason(w, http.StatusConflict, err.Error(), "repo_agent_source_conflict")
 			return
 		}
+		// Issue #4838: a publication_forge_auth_rejected hold needs the transactional park; with no
+		// transaction beginner nothing was written, so the worker may retry or fail the run itself.
+		if errors.Is(err, workersvc.ErrPublicationHoldUnavailable) {
+			httpx.ErrorReason(w, http.StatusServiceUnavailable, "publication hold unavailable", "publication_hold_unavailable")
+			return
+		}
 		// PRD #1392 M1: the two forge-park precedence refusals are 409 with a {run, reason}
 		// body — the worker dispatches on `reason` (stale_claim stops silently; custody_unsettled
 		// falls to today's failed path). recovery_retry_not_before rides on the run (RunDTO), not
@@ -1804,6 +1817,10 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 	}
 	if result.CompletedPublicationReceipt != nil {
 		ack["completed_publication_receipt"] = result.CompletedPublicationReceipt
+	}
+	if result.PublicationHoldReceipt != nil {
+		// Issue #4838: present only on the applied publication_forge_auth_rejected park.
+		ack["publication_hold_receipt"] = result.PublicationHoldReceipt
 	}
 	if result.CompletedPublicationReason != "" {
 		ack["completed_publication_reason"] = result.CompletedPublicationReason
@@ -2162,7 +2179,7 @@ func (h *Handler) WorkerRunOwnership(w http.ResponseWriter, r *http.Request) {
 		h.workerCodeSnapshotCleanup(w, r, wkr, runID)
 		return
 	}
-	status, recoveryRetryNotBefore, claimGeneration, holdReason, claimReleased, gateRevision, cancellationRequested, err := h.wsvc.RunOwnership(r.Context(), wkr, runID)
+	own, err := h.wsvc.RunOwnership(r.Context(), wkr, runID)
 	if err != nil {
 		if errors.Is(err, workersvc.ErrRunNotOwned) {
 			httpx.Error(w, http.StatusNotFound, "run not found for this worker")
@@ -2180,7 +2197,7 @@ func (h *Handler) WorkerRunOwnership(w http.ResponseWriter, r *http.Request) {
 	// PRD #1391 Run B M4: claim_generation rides the same probe (additive) so the run-lane claim
 	// router can proceed ONLY on a claimed/running row AT the claim's generation, and end the
 	// attempt (no report) on a terminal status or a DIFFERENT generation.
-	guarded, err := h.wsvc.RunInventoryGuard(r.Context(), wkr, runID, claimGeneration)
+	guarded, err := h.wsvc.RunInventoryGuard(r.Context(), wkr, runID, own.ClaimGeneration)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -2190,10 +2207,18 @@ func (h *Handler) WorkerRunOwnership(w http.ResponseWriter, r *http.Request) {
 	// cancel input; it carries no generation or status filter of its own, so the worker acts
 	// on it only with a claimed/running status, its own claim_generation and
 	// claim_released=false from this same body. Always present, false when unknown.
-	body := map[string]any{"status": status, "claim_generation": claimGeneration, "inventory_guarded": guarded, "hold_reason": holdReason, "claim_released": claimReleased, "gate_revision": gateRevision, "cancellation_requested": cancellationRequested}
-	if recoveryRetryNotBefore != nil || status == "recovery_wait" {
-		body["recovery_retry_not_before"] = recoveryRetryNotBefore
+	body := map[string]any{"status": own.Status, "claim_generation": own.ClaimGeneration, "inventory_guarded": guarded, "hold_reason": own.HoldReason, "claim_released": own.ClaimReleased, "gate_revision": own.GateRevision, "cancellation_requested": own.CancellationRequested}
+	if own.RecoveryRetryNotBefore != nil || own.Status == "recovery_wait" {
+		body["recovery_retry_not_before"] = own.RecoveryRetryNotBefore
 	}
+	// Issue #4838: the park cause and phase, the active publication hold reason and the
+	// same-generation auth-hold fence, all from the one ownership row, so a worker that lost the ACK
+	// of a publication_forge_auth_rejected park reconciles it from a single read. Explicit null when
+	// absent.
+	body["recovery_wait_cause"] = own.RecoveryWaitCause
+	body["recovery_wait_phase"] = own.RecoveryWaitPhase
+	body["publication_hold_reason"] = own.PublicationHoldReason
+	body["publication_auth_hold_generation"] = own.PublicationAuthHoldGeneration
 	httpx.JSON(w, http.StatusOK, body)
 }
 
