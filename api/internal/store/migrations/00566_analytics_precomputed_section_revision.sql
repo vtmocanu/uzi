@@ -10,8 +10,9 @@ SET LOCAL lock_timeout = '5s';
 -- recorded failures", exactly like a missing row; the status read reports 0 and NULL for both.
 -- publish_revision reads 0 when the row is absent. A failure write names the revision its attempt
 -- read, and the single statement writes only while the row's current revision still equals it, so a
--- publish (or a users/repos invalidation after it, which leaves the section row alone) cannot be
--- followed by a stale failure count.
+-- publish by a replica running this code (or a users/repos invalidation after it, which leaves the
+-- section row alone) cannot be followed by a stale failure count. An older replica's publish does
+-- not advance the revision correctly; see ACCEPTED ROLLOUT RISK below.
 --
 -- Schema: add publish_revision (bigint NOT NULL DEFAULT 0, a constant default, so no table rewrite;
 -- existing rows read revision 0 and keep failure_count and last_failure_at), relax the CHECK to

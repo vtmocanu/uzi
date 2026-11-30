@@ -836,8 +836,10 @@ covers Spend, Reliability, Capacity, Quality and Flow, and is controlled by
     keeps the previous set.
   - A successful publish upserts the section's failure row, resetting failures
     to 0 and advancing its publish revision, rather than deleting it. A failed
-    build attempt records its failure only if no publish has happened since the
-    attempt read the section's status: the stored revision must still match.
+    build attempt records its failure only if the stored revision still matches
+    the one the attempt read, so a publish by an up-to-date replica since that
+    read skips it (during a rolling upgrade an older replica's publish may not
+    advance the revision; see below).
     A stale failure from an older attempt (after another replica published) is
     skipped, so it does not delay rebuilds or keep admin all-time reads
     pending. A skipped write is logged at Info and adds no local backoff.
