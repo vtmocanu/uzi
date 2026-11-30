@@ -576,7 +576,10 @@ func (h *Handler) PrivilegeCheck(w http.ResponseWriter, r *http.Request) {
 // DeleteConnection removes a connection (cascading its repos, board columns, and
 // cached issues via FK).
 func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
-	user, ok := mw.UserFromContext(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), evalRemovalBudget)
+	defer cancel()
+	r = r.WithContext(ctx)
+	user, ok := mw.UserFromContext(ctx)
 	if !ok {
 		httpx.Error(w, http.StatusUnauthorized, "authentication required")
 		return
@@ -592,6 +595,9 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 	// nothing and 404s below.
 	salvage, err := h.q.CountLiveSalvageForConnection(r.Context(), store.CountLiveSalvageForConnectionParams{ConnectionID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count salvage refs for connection delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -605,6 +611,9 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 	// destroy the credential the retention delete needs. Refuse with a 409 naming the held refs.
 	held, err := h.q.CountLiveHeldPublicationsForConnection(r.Context(), store.CountLiveHeldPublicationsForConnectionParams{ConnectionID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count held refs for connection delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -617,6 +626,9 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 	// forge and needs the connection's credential to retire it. Refuse with a 409 naming the refs.
 	terminal, err := h.q.CountLiveTerminalPreservationsForConnection(r.Context(), store.CountLiveTerminalPreservationsForConnectionParams{ConnectionID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count terminal refs for connection delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -627,6 +639,9 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 	}
 	prerequisites, err := h.q.CountLivePrerequisiteClosuresForConnection(r.Context(), store.CountLivePrerequisiteClosuresForConnectionParams{ConnectionID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count prerequisite closures for connection delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -652,6 +667,9 @@ func (h *Handler) DeleteConnection(w http.ResponseWriter, r *http.Request) {
 		return q.DeleteForgeConnectionForUser(r.Context(), store.DeleteForgeConnectionForUserParams{ID: id, UserID: user.ID})
 	})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		if writeEvalPublicationRemovalConflict(w, err) {
 			return
 		}
@@ -1012,7 +1030,10 @@ func (h *Handler) SetRepoEnabled(w http.ResponseWriter, r *http.Request) {
 // status code, the predicate is the atomic guard. 204 on success, mirroring
 // DeleteConnection.
 func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
-	user, ok := mw.UserFromContext(r.Context())
+	ctx, cancel := context.WithTimeout(r.Context(), evalRemovalBudget)
+	defer cancel()
+	r = r.WithContext(ctx)
+	user, ok := mw.UserFromContext(ctx)
 	if !ok {
 		httpx.Error(w, http.StatusUnauthorized, "authentication required")
 		return
@@ -1023,6 +1044,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	row, err := h.q.GetRepoForUser(r.Context(), store.GetRepoForUserParams{ID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			httpx.Error(w, http.StatusNotFound, "repo not found")
 			return
@@ -1037,6 +1061,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	active, err := h.q.CountActiveRunsForRepo(r.Context(), id)
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count active runs for delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1055,6 +1082,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	// captures and require an explicit discard decision, never inherit a generic cleanup.
 	custody, err := h.q.CountOpenCustodyHoldsForRepo(r.Context(), id)
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count custody holds for delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1072,6 +1102,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	// copies expire or a pending copy ends without being kept.
 	salvage, err := h.q.CountLiveSalvageForRepo(r.Context(), store.CountLiveSalvageForRepoParams{RepoID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count salvage refs for repo delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1083,6 +1116,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	// Issue #2545: the same guard for a live held-work publication ref of one of the repo's runs.
 	held, err := h.q.CountLiveHeldPublicationsForRepo(r.Context(), store.CountLiveHeldPublicationsForRepoParams{RepoID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count held refs for repo delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1094,6 +1130,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	// Issue #4007: the same guard for a pointer-bearing terminal preservation ref of one of the repo's runs.
 	terminal, err := h.q.CountLiveTerminalPreservationsForRepo(r.Context(), store.CountLiveTerminalPreservationsForRepoParams{RepoID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count terminal refs for repo delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1104,6 +1143,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 	}
 	prerequisites, err := h.q.CountLivePrerequisiteClosuresForRepo(r.Context(), store.CountLivePrerequisiteClosuresForRepoParams{RepoID: id, UserID: user.ID})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		slog.Error("count prerequisite closures for repo delete", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
@@ -1141,6 +1183,9 @@ func (h *Handler) DeleteRepo(w http.ResponseWriter, r *http.Request) {
 		return q.DeleteRepoForUser(r.Context(), store.DeleteRepoForUserParams{ID: id, UserID: user.ID})
 	})
 	if err != nil {
+		if writeEvalRemovalTimeout(w, ctx, err) {
+			return
+		}
 		if writeEvalPublicationRemovalConflict(w, err) {
 			return
 		}
@@ -1790,6 +1835,21 @@ func writeEvalPublicationRemovalConflict(w http.ResponseWriter, err error) bool 
 	return true
 }
 
+const (
+	evalRemovalBudget    = 10 * time.Second
+	evalRemovalOwnerWait = 2 * time.Second
+)
+
+var errEvalRemovalOwnerBusy = errors.New("eval publication owner lock busy")
+
+func writeEvalRemovalTimeout(w http.ResponseWriter, ctx context.Context, err error) bool {
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, errEvalRemovalOwnerBusy) {
+		return false
+	}
+	httpx.Error(w, http.StatusServiceUnavailable, "repository or connection removal is busy; retry shortly")
+	return true
+}
+
 // Serialize with eval settlement before the delete query locks cross-check lead rows.
 func (h *Handler) withEvalRemovalFence(ctx context.Context, owner uuid.UUID, remove func(*store.Queries) (int64, error)) (int64, error) {
 	begin := h.pool.BeginTx
@@ -1800,9 +1860,23 @@ func (h *Handler) withEvalRemovalFence(ctx context.Context, owner uuid.UUID, rem
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
 	q := h.q.WithTx(tx)
-	if err := q.LockEvalOwner(ctx, owner); err != nil {
+	lockCtx, cancel := context.WithTimeout(ctx, evalRemovalOwnerWait)
+	err = q.LockEvalOwner(lockCtx, owner)
+	lockExpired := errors.Is(lockCtx.Err(), context.DeadlineExceeded)
+	cancel()
+	if lockExpired {
+		return 0, errEvalRemovalOwnerBusy
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	count, err := remove(q)

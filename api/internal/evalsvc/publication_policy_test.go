@@ -540,6 +540,8 @@ type publicationForgeFixture struct {
 	forge.CodeHost
 	pr             forge.DraftMergeRequest
 	url            string
+	visibility     forge.RepositoryVisibility
+	boundPRs       []forge.DraftMergeRequest
 	closed         int
 	creates        int
 	labelled       int
@@ -552,6 +554,26 @@ type publicationForgeFixture struct {
 	route          func(forge.DraftRepository, string) error
 	create         func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error)
 	close          func(forge.DraftRepository, forge.DraftMergeRequest) error
+}
+
+func (f *publicationForgeFixture) ResolveDraftRepository(_ context.Context, id int64) (forge.DraftRepository, error) {
+	visibility := f.visibility
+	if visibility == "" {
+		visibility = forge.RepositoryPrivate
+	}
+	return forge.DraftRepository{ID: id, Visibility: visibility}, nil
+}
+
+func (f *publicationForgeFixture) ListMergeRequestsBySourceHeadBound(ctx context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
+	prs, err := f.ListMergeRequestsBySourceHead(ctx, repo, ref)
+	if err == nil && f.boundPRs != nil {
+		return f.boundPRs, nil
+	}
+	return prs, err
+}
+
+func (f *publicationForgeFixture) ReadDraftRef(ctx context.Context, _ forge.DraftRepository, ref string) (string, bool, error) {
+	return pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{CloneURL: f.url}, ref)
 }
 
 func (f *publicationForgeFixture) ResolveEvalGitURL(_ context.Context, repo forge.DraftRepository, origin string) (string, error) {
@@ -1240,6 +1262,180 @@ func TestPublicationReplicaRevocationBeforeSendLiveDB(t *testing.T) {
 			if !revoked.AuthorityRevokedAt.Valid || revoked.Generation <= pending.Generation ||
 				revoked.Stage != pubDraftPending || revoked.Slot != pending.Slot {
 				t.Fatalf("revocation did not preserve fenced custody: %+v", revoked)
+			}
+		})
+	}
+}
+
+func TestPublicationDraftCreateRetryAndAcknowledgement(t *testing.T) {
+	transient := errors.New("fixture transport unavailable")
+	for _, tc := range []struct {
+		name, stage, reason string
+		createErr           error
+		ack                 bool
+	}{
+		{"pre-send", pubRefCreated, "draft_route_retry", errors.Join(forge.ErrDraftPreSend, transient), false},
+		{"ambiguous", pubDraftPending, "draft_create_unacknowledged", transient, false},
+		{"acknowledged with a read error", pubDraftPending, "draft_create_unacknowledged", transient, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			effect, host := newPublicationDraftEffect(t)
+			pr := host.pr
+			host.pr = forge.DraftMergeRequest{}
+			host.create = func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+				if tc.ack {
+					return pr, tc.createErr
+				}
+				return forge.DraftMergeRequest{}, tc.createErr
+			}
+			result := effect.createDraft(t.Context())
+			if result.stage != tc.stage || result.reason != tc.reason || host.creates != 1 {
+				t.Fatalf("create outcome=%+v, attempts=%d", result, host.creates)
+			}
+			if !tc.ack {
+				if result.pr.ID != 0 || result.base != "" {
+					t.Fatalf("unacknowledged create acquired evidence: %+v", result)
+				}
+				if tc.stage == pubDraftPending {
+					result = effect.reconcileDraft(t.Context(), forge.DraftMergeRequest{}, false)
+					if result.stage != pubManual || result.reason != tc.reason || host.creates != 1 {
+						t.Fatalf("ambiguous create reconciliation=%+v, attempts=%d", result, host.creates)
+					}
+				}
+				return
+			}
+			if result.pr != pr || result.base != pr.BaseSHA {
+				t.Fatalf("pending create lost its acknowledged identity or base: %+v", result)
+			}
+			effect.row.PrID = positiveID(result.pr.ID)
+			effect.row.PrNumber = positiveID(result.pr.IID)
+			effect.row.PrNodeID = pgconv.Text(result.pr.NodeID)
+			effect.row.PublishedBaseSha = pgconv.Text(result.base)
+			host.pr = pr
+			host.pr.NodeID = "replacement"
+			result = effect.reconcileDraft(t.Context(), forge.DraftMergeRequest{}, false)
+			if result.stage != pubManual || result.reason != "draft_ack_conflict" || host.creates != 1 || host.labelled != 0 {
+				t.Fatalf("reconciliation accepted a replacement draft: %+v, attempts=%d, labels=%d", result, host.creates, host.labelled)
+			}
+		})
+	}
+}
+
+func TestPublicationDraftClosePreSendAmbiguousAndConflict(t *testing.T) {
+	transient := errors.New("fixture transport unavailable")
+	for _, tc := range []struct {
+		name, stage, reason string
+		closeErr            error
+	}{
+		{"pre-send", pubCleanup, "review_ended", errors.Join(forge.ErrDraftPreSend, transient)},
+		{"ambiguous", pubCleanup, closePending + "review_ended", transient},
+		{"conflicting evidence", pubManual, "cleanup_draft_changed", errors.Join(forge.ErrDraftEvidence, forge.ErrDraftEvidenceConflict)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			effect, host := newPublicationDraftEffect(t)
+			effect.row.Stage = pubCleanup
+			effect.row.Reason = pgconv.Text(closePending + "review_ended")
+			effect.row.PrID = positiveID(host.pr.ID)
+			effect.row.PrNumber = positiveID(host.pr.IID)
+			effect.row.PrNodeID = pgconv.Text(host.pr.NodeID)
+			host.close = func(forge.DraftRepository, forge.DraftMergeRequest) error { return tc.closeErr }
+			result := effect.cleanup(t.Context(), true)
+			if result.stage != tc.stage || result.reason != tc.reason || result.cleanupVerified || host.closed != 1 {
+				t.Fatalf("close outcome=%+v, attempts=%d", result, host.closed)
+			}
+			if tc.name == "ambiguous" {
+				result = effect.cleanup(t.Context(), false)
+				if result.stage != pubManual || result.reason != "cleanup_close_unverified" || host.closed != 1 {
+					t.Fatalf("ambiguous close reconciliation=%+v, attempts=%d", result, host.closed)
+				}
+			}
+		})
+	}
+}
+
+func newPublicationDraftEffect(t *testing.T) (publicationEffect, *publicationForgeFixture) {
+	t.Helper()
+	id := uuid.New()
+	base := strings.Repeat("b", 40)
+	row := store.EvalPublication{
+		ID: id, ForgeProjectID: 42, Stage: pubDraftPending,
+		BaseSha: base, GuardedTargetSha: pgconv.Text(base), NeutralSha: strings.Repeat("a", 40),
+		SourceRef: "refs/heads/uzi/eval/" + id.String() + "/" + strings.Repeat("1", 32),
+		TargetRef: "refs/heads/main",
+	}
+	git := newPublicationGitFixture(t, row, false)
+	host := &publicationForgeFixture{url: git.url, pr: forge.DraftMergeRequest{
+		ID: 101, IID: 7, NodeID: "draft-node", CreatedAt: time.Now(),
+		SourceRepositoryID: row.ForgeProjectID, TargetRepositoryID: row.ForgeProjectID,
+		SourceRef: row.SourceRef, TargetRef: row.TargetRef, HeadSHA: row.NeutralSha, BaseSHA: row.BaseSha,
+		PublicationID: row.ID, Draft: true, State: forge.MRStateOpened,
+	}}
+	return publicationEffect{
+		row: row, code: host, repo: forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryPrivate},
+		remote: pushbroker.ListRefsOptions{CloneURL: git.url},
+	}, host
+}
+
+func TestPublicationDraftManualReadbackKeepsAcknowledgement(t *testing.T) {
+	effect, host := newPublicationDraftEffect(t)
+	ack := host.pr
+	host.pr = forge.DraftMergeRequest{}
+	host.create = func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+		return ack, nil
+	}
+	host.beforeList = func(attempt int) error {
+		if attempt > 1 {
+			return forge.ErrDraftEvidence
+		}
+		return nil
+	}
+	result := effect.createDraft(t.Context())
+	if result.stage != pubManual || result.pr != ack || host.labelled != 0 {
+		t.Fatalf("manual readback lost custody identity or labelled a draft: %+v, labels=%d", result, host.labelled)
+	}
+}
+
+func TestPublicationContradictoryDraftAcknowledgementCannotAdoptAnother(t *testing.T) {
+	effect, host := newPublicationDraftEffect(t)
+	replacement := host.pr
+	host.pr = forge.DraftMergeRequest{}
+	host.create = func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+		host.pr = replacement
+		conflict := replacement
+		conflict.SourceRepositoryID++
+		return conflict, errors.Join(forge.ErrDraftEvidence, forge.ErrDraftEvidenceConflict)
+	}
+	result := effect.createDraft(t.Context())
+	if result.stage != pubManual || result.reason != "draft_ack_conflict" || result.pr.ID != 0 || host.labelled != 0 {
+		t.Fatalf("contradictory acknowledgement adopted another draft: %+v, labels=%d", result, host.labelled)
+	}
+}
+
+func TestPublicationDraftRetryRechecksBothTips(t *testing.T) {
+	for _, moveSource := range []bool{false, true} {
+		name := "guarded target moved"
+		want := pubCleanup
+		if moveSource {
+			name, want = "source moved", pubManual
+		}
+		t.Run(name, func(t *testing.T) {
+			effect, host := newPublicationDraftEffect(t)
+			git := newPublicationGitFixture(t, effect.row, false)
+			host.pr = forge.DraftMergeRequest{}
+			host.url, effect.remote.CloneURL = git.url, git.url
+			host.create = func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+				return forge.DraftMergeRequest{}, errors.Join(forge.ErrDraftPreSend, errors.New("fixture route unavailable"))
+			}
+			if first := effect.createDraft(t.Context()); first.stage != pubRefCreated || host.creates != 1 {
+				t.Fatalf("pre-send failure did not return to ref_created: %+v, creates=%d", first, host.creates)
+			}
+			if moveSource {
+				git.tip.Store(strings.Repeat("c", 40))
+			} else {
+				git.targetTip.Store(strings.Repeat("c", 40))
+			}
+			if next := effect.createDraft(t.Context()); next.stage != want || host.creates != 1 {
+				t.Fatalf("a changed tip did not prevent the next attempt: %+v, creates=%d", next, host.creates)
 			}
 		})
 	}

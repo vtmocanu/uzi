@@ -107,6 +107,24 @@ func retryablePublicationObservation(err error) bool {
 	return true
 }
 
+type publicationSendFailure uint8
+
+const (
+	publicationPossiblySent publicationSendFailure = iota
+	publicationPreSendTransient
+	publicationPreSendDefinitive
+)
+
+func classifyPublicationSendFailure(provenPreSend bool, err error) publicationSendFailure {
+	if !provenPreSend {
+		return publicationPossiblySent
+	}
+	if retryablePublicationObservation(err) {
+		return publicationPreSendTransient
+	}
+	return publicationPreSendDefinitive
+}
+
 func (r publicationRuntime) process(ctx context.Context, row store.EvalPublication) error {
 	next, send, err := r.advance(ctx, row, false)
 	if err != nil || !send {
@@ -412,7 +430,7 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	outcome, err := pushbroker.SendEvalCreate(ctx, prepared)
 	switch outcome {
 	case pushbroker.EvalCreatePreSend:
-		if retryablePublicationObservation(err) {
+		if classifyPublicationSendFailure(true, err) == publicationPreSendTransient {
 			return publicationWait(pubReserved, "ref_receive_discovery_retry", publicationRetry), nil
 		}
 		return publicationNext(pubReleased, "ref_create_refused"), nil
@@ -509,10 +527,10 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	if errors.Is(err, forge.ErrDraftEvidenceConflict) {
 		return publicationNext(pubManual, "draft_ack_conflict")
 	}
-	if errors.Is(err, forge.ErrDraftPreSend) {
-		if retryablePublicationObservation(err) {
-			return publicationWait(pubRefCreated, "draft_route_retry", publicationRetry)
-		}
+	switch classifyPublicationSendFailure(errors.Is(err, forge.ErrDraftPreSend), err) {
+	case publicationPreSendTransient:
+		return publicationWait(pubRefCreated, "draft_route_retry", publicationRetry)
+	case publicationPreSendDefinitive:
 		return publicationNext(pubManual, "draft_unavailable")
 	}
 	if errors.Is(err, forge.ErrDraftRefused) {
@@ -525,7 +543,7 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 		}
 		return publicationNext(pubManual, "draft_refusal_unverified")
 	}
-	if err != nil {
+	if err != nil && (!e.matchesPR(created) || created.State != forge.MRStateOpened) {
 		created = forge.DraftMergeRequest{}
 	}
 	result := e.reconcileDraft(ctx, created, false)
@@ -680,7 +698,10 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 			if e.matchesPR(observed) && samePublicationPR(pr, observed) {
 				drift = drift || publicationCIBaseDrift(row, observed)
 			}
-			if errors.Is(closeErr, forge.ErrDraftPreSend) && retryablePublicationObservation(closeErr) {
+			if errors.Is(closeErr, forge.ErrDraftEvidenceConflict) {
+				return publicationNext(pubManual, "cleanup_draft_changed")
+			}
+			if classifyPublicationSendFailure(errors.Is(closeErr, forge.ErrDraftPreSend), closeErr) == publicationPreSendTransient {
 				return publicationWait(pubCleanup, priorReason, publicationRetry)
 			}
 			readback, err := e.getDraft(ctx, pr.IID)

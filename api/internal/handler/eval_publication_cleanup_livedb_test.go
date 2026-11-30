@@ -18,6 +18,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge/forgetest"
 	"github.com/vtmocanu/uzi/api/internal/forgesvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 )
 
 const (
@@ -29,6 +30,8 @@ const (
 type cleanupReadbackForge struct {
 	*forgetest.Recorder
 	cloneURL  string
+	token     string
+	sourceRef string
 	projectID int64
 	resolves  int
 }
@@ -41,14 +44,38 @@ func (f *cleanupReadbackForge) ResolveEvalGitURL(_ context.Context, repo forge.D
 	return f.cloneURL, nil
 }
 
+func (f *cleanupReadbackForge) ResolveDraftRepository(_ context.Context, id int64) (forge.DraftRepository, error) {
+	if id != f.projectID {
+		return forge.DraftRepository{}, errors.New("unexpected cleanup repository")
+	}
+	return forge.DraftRepository{ID: id, Visibility: forge.RepositoryPrivate}, nil
+}
+
+func (f *cleanupReadbackForge) ListMergeRequestsBySourceHeadBound(ctx context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
+	return f.ListMergeRequestsBySourceHead(ctx, repo, ref)
+}
+
+func (f *cleanupReadbackForge) ReadDraftRef(ctx context.Context, repo forge.DraftRepository, ref string) (string, bool, error) {
+	if repo.ID != f.projectID || ref != f.sourceRef {
+		return "", false, errors.New("unexpected bound cleanup ref")
+	}
+	return pushbroker.ReadEvalTip(ctx, pushbroker.ListRefsOptions{
+		CloneURL: f.cloneURL, Username: "x-access-token", PAT: f.token,
+	}, ref)
+}
+
 type cleanupReadbackDrafts struct {
 	forgetest.BaseFake
-	pr forge.DraftMergeRequest
+	pr    forge.DraftMergeRequest
+	known bool
 }
 
 func (f *cleanupReadbackDrafts) ListMergeRequestsBySourceHead(_ context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
 	if repo.ID != f.pr.SourceRepositoryID || ref != f.pr.SourceRef {
 		return nil, errors.New("unexpected cleanup listing scope")
+	}
+	if f.known {
+		return []forge.DraftMergeRequest{f.pr}, nil
 	}
 	return nil, nil
 }
@@ -83,7 +110,7 @@ func TestEvalPublicationCleanupLiveDB(t *testing.T) {
 			const target = "refs/heads/main"
 			cleanupForgeToken := uuid.NewString()
 
-			drafts := &cleanupReadbackDrafts{pr: forge.DraftMergeRequest{
+			drafts := &cleanupReadbackDrafts{known: tc.knownDraft, pr: forge.DraftMergeRequest{
 				ID: 101, IID: 4, NodeID: "cleanup-node", CreatedAt: time.Now(),
 				PublicationID: publication, SourceRepositoryID: projectID, TargetRepositoryID: projectID,
 				SourceRef: source, TargetRef: target, HeadSHA: cleanupNeutralSHA, BaseSHA: cleanupBaseSHA,
@@ -112,7 +139,7 @@ func TestEvalPublicationCleanupLiveDB(t *testing.T) {
 				_ = enc.Flush()
 			}))
 			t.Cleanup(server.Close)
-			code := &cleanupReadbackForge{Recorder: forgetest.NewRecorder(drafts), cloneURL: server.URL, projectID: projectID}
+			code := &cleanupReadbackForge{Recorder: forgetest.NewRecorder(drafts), cloneURL: server.URL, projectID: projectID, token: cleanupForgeToken, sourceRef: source}
 			builds := 0
 			forges := forgesvc.NewWithForgeBuilder(fixture.q, fixture.box, time.Second, nil,
 				func(kind forge.Type, origin, token string, _ time.Duration) (forge.Forge, error) {
@@ -220,9 +247,14 @@ func TestEvalPublicationCleanupLiveDB(t *testing.T) {
 			if !tc.knownDraft {
 				// Both readbacks are negative, but an unresolved create can still arrive.
 				request(http.MethodPost, verifyPath, ownerJWT, http.StatusConflict)
-				if calls := code.Calls(); len(calls) != 1 || !strings.HasPrefix(calls[0], "ListMergeRequestsBySourceHead(") ||
-					code.resolves != 1 || gitReads.Load() != 1 {
-					t.Fatalf("unresolved readback: calls=%v resolves=%d Git reads=%d", calls, code.resolves, gitReads.Load())
+				calls := code.Calls()
+				if tc.stage == "manual_cleanup" {
+					if len(calls) != 1 || !strings.HasPrefix(calls[0], "ListMergeRequestsBySourceHead(") ||
+						code.resolves != 1 || gitReads.Load() != 0 {
+						t.Fatalf("unresolved readback: calls=%v resolves=%d Git reads=%d", calls, code.resolves, gitReads.Load())
+					}
+				} else if len(calls) != 0 || code.resolves != 0 || gitReads.Load() != 0 {
+					t.Fatalf("pending send reached forge reads: calls=%v resolves=%d Git reads=%d", calls, code.resolves, gitReads.Load())
 				}
 				assertBlocked()
 				return
@@ -239,8 +271,10 @@ func TestEvalPublicationCleanupLiveDB(t *testing.T) {
 				t.Fatalf("cleanup receipt = %s, decode error = %v", rec.Body, err)
 			}
 			calls := code.Calls()
-			if len(calls) != 2 || !strings.HasPrefix(calls[0], "GetDraftMergeRequest(") ||
-				!strings.HasPrefix(calls[1], "GetDraftMergeRequest(") || code.resolves != 2 || gitReads.Load() != 2 {
+			if len(calls) != 4 || !strings.HasPrefix(calls[0], "GetDraftMergeRequest(") ||
+				!strings.HasPrefix(calls[1], "ListMergeRequestsBySourceHead(") ||
+				!strings.HasPrefix(calls[2], "GetDraftMergeRequest(") ||
+				!strings.HasPrefix(calls[3], "ListMergeRequestsBySourceHead(") || code.resolves != 2 || gitReads.Load() != 2 {
 				t.Fatalf("closed-draft readback: calls=%v resolves=%d Git reads=%d", calls, code.resolves, gitReads.Load())
 			}
 

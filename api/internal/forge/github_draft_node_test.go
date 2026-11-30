@@ -66,32 +66,54 @@ func TestGitHubNodeBoundDraftEvidence(t *testing.T) {
 }
 
 func TestGitHubCloseReturnsBaseDriftAfterLostAcknowledgement(t *testing.T) {
-	var closed atomic.Bool
 	const drift = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	g := draftTestDriver(t, map[string]http.HandlerFunc{
-		draftTestRepoPath + "/pulls/9": func(w http.ResponseWriter, _ *http.Request) {
-			state := "open"
-			if closed.Load() {
-				state = "closed"
+	for _, tc := range []struct {
+		name, beforeClose, afterClose, state, wantState string
+	}{
+		{"closed-with-drift", drift, drift, "closed", MRStateClosed},
+		{"closed-after-round-trip", drift, draftTestBase, "closed", MRStateClosed},
+		{"open-after-round-trip", drift, draftTestBase, "open", MRStateOpened},
+		{"open-with-drift-on-readback", draftTestBase, drift, "open", MRStateOpened},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads, mutations atomic.Int32
+			g := draftTestDriver(t, map[string]http.HandlerFunc{
+				draftTestRepoPath + "/pulls/9": func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet {
+						t.Errorf("unexpected method %s", r.Method)
+					}
+					state, base := "open", draftTestBase
+					switch reads.Add(1) {
+					case 2:
+						base = tc.beforeClose
+					case 3:
+						state, base = tc.state, tc.afterClose
+					}
+					_, _ = io.WriteString(w, strings.ReplaceAll(draftTestPR(9, 7, draftTestSource, state, "null"), draftTestBase, base))
+				},
+				"/api/graphql": func(w http.ResponseWriter, _ *http.Request) {
+					mutations.Add(1)
+					w.WriteHeader(http.StatusBadGateway)
+				},
+			})
+			ctx := t.Context()
+			repo, err := g.ResolveDraftRepository(ctx, 7)
+			if err != nil {
+				t.Fatal(err)
 			}
-			_, _ = io.WriteString(w, strings.ReplaceAll(draftTestPR(9, 7, draftTestSource, state, "null"), draftTestBase, drift))
-		},
-		"/api/graphql": func(w http.ResponseWriter, _ *http.Request) {
-			closed.Store(true)
-			w.WriteHeader(http.StatusBadGateway)
-		},
-	})
-	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate}
-	var pr githubDraftPR
-	if err := json.Unmarshal([]byte(draftTestPR(9, 7, draftTestSource, "open", "null")), &pr); err != nil {
-		t.Fatal(err)
-	}
-	expected, err := pr.evidence(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := g.CloseMergeRequest(t.Context(), repo, expected)
-	if err == nil || errors.Is(err, ErrDraftPreSend) || got.BaseSHA != drift || got.State != MRStateClosed {
-		t.Fatalf("close = %+v, %v", got, err)
+			expected, err := g.GetDraftMergeRequest(ctx, repo, 9)
+			if err != nil || expected.BaseSHA != draftTestBase {
+				t.Fatalf("initial draft = %+v, %v", expected, err)
+			}
+			got, err := g.CloseMergeRequest(ctx, repo, expected)
+			if err == nil || errors.Is(err, ErrDraftPreSend) || errors.Is(err, ErrDraftEvidenceConflict) ||
+				!got.CloseBaseDrift || got.BaseSHA != tc.afterClose || got.State != tc.wantState ||
+				reads.Load() != 3 || mutations.Load() != 1 {
+				t.Fatalf("close = %+v, %v, reads = %d, mutations = %d", got, err, reads.Load(), mutations.Load())
+			}
+			if tc.wantState == MRStateOpened && !errors.Is(err, ErrDraftEvidence) {
+				t.Fatalf("open readback = %v, want ErrDraftEvidence", err)
+			}
+		})
 	}
 }

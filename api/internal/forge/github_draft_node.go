@@ -106,7 +106,7 @@ func (g *github) createDraftByNode(ctx context.Context, repo DraftRepository, r 
 		return got, errors.Join(ErrDraftEvidence, ErrDraftEvidenceConflict)
 	}
 	if len(envelope.Errors) != 0 {
-		return DraftMergeRequest{}, ErrDraftEvidence
+		return got, ErrDraftEvidence
 	}
 	return got, nil
 }

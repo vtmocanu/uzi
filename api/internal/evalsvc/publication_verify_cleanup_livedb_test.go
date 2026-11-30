@@ -61,7 +61,7 @@ func TestVerifyPublicationCleanupSettlesDriftAtomicallyLiveDB(t *testing.T) {
 	}
 	git := newPublicationGitFixture(t, f.draft, false)
 	git.tip.Store("")
-	f.code.cloneURL = git.url
+	f.code.url = git.url
 	f.code.pr.State = forge.MRStateClosed
 	f.code.pr.BaseSHA = strings.Repeat("c", 40)
 
@@ -135,7 +135,7 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 			f.exec(t, "UPDATE eval_publications SET stage='manual_cleanup' WHERE id=$1", f.draft.ID)
 			prior := f.currentDraft(t)
 			git := newPublicationGitFixture(t, f.draft, false)
-			f.code.cloneURL = git.url
+			f.code.url = git.url
 			if name == "open retargeted draft" {
 				f.code.pr.TargetRef = "refs/heads/other"
 			} else {
@@ -148,7 +148,7 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 			row, err := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
 				ID: f.draft.ID, OwnerUserID: f.draft.OwnerUserID,
 			})
-			if err != nil || row.Stage != prior.Stage || row.Slot != prior.Slot || row.Generation != prior.Generation+1 ||
+			if err != nil || row.Stage != prior.Stage || row.Slot != prior.Slot || row.Generation != prior.Generation ||
 				!row.CiBaseDrift || row.CleanupVerified || row.NextAttemptAt != prior.NextAttemptAt {
 				t.Fatalf("observed drift changed custody or was lost: row=%+v err=%v", row, err)
 			}
@@ -170,7 +170,7 @@ type cleanupGenerationRaceDB struct {
 }
 
 func (db cleanupGenerationRaceDB) Begin(ctx context.Context) (pgx.Tx, error) {
-	tx, err := db.Pool.Begin(ctx)
+	tx, err := db.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return nil, err
 	}
@@ -202,5 +202,179 @@ func TestVerifyPublicationCleanupReportsGenerationConflictLiveDB(t *testing.T) {
 	})
 	if err != nil || row.Generation != f.draft.Generation+1 || row.Slot != f.draft.Slot || row.Stage != f.draft.Stage {
 		t.Fatalf("custody after generation conflict: row=%+v err=%v", row, err)
+	}
+}
+
+func TestVerifyPublicationCleanupLostAcknowledgementLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, reason string
+		change              func(publicationCIFixture, *publicationGitFixture)
+		release             bool
+	}{
+		{"unique closed draft", pubManual, "draft_create_unacknowledged", nil, true},
+		{"current numeric visibility", pubManual, "draft_create_unacknowledged", func(f publicationCIFixture, _ *publicationGitFixture) {
+			f.code.visibility = forge.RepositoryPublic
+			f.code.route = func(repo forge.DraftRepository, origin string) error {
+				if repo != (forge.DraftRepository{ID: f.draft.ForgeProjectID, Visibility: forge.RepositoryPublic}) || origin != f.draft.ForgeOrigin {
+					return forge.ErrDraftEvidence
+				}
+				return nil
+			}
+		}, true},
+		{"empty listing", pubManual, "draft_create_unacknowledged", func(f publicationCIFixture, _ *publicationGitFixture) {
+			f.code.boundPRs = []forge.DraftMergeRequest{}
+		}, false},
+		{"multiple drafts", pubManual, "draft_create_unacknowledged", func(f publicationCIFixture, _ *publicationGitFixture) {
+			other := f.code.pr
+			other.ID++
+			other.IID++
+			other.NodeID = "other"
+			f.code.boundPRs = []forge.DraftMergeRequest{f.code.pr, other}
+		}, false},
+		{"readback identity differs", pubManual, "draft_identity_unverified", func(f publicationCIFixture, _ *publicationGitFixture) {
+			f.code.boundPRs = []forge.DraftMergeRequest{f.code.pr}
+			f.code.pr.NodeID = "replacement"
+		}, false},
+		{"foreign publication marker", pubManual, "draft_create_unacknowledged", func(f publicationCIFixture, _ *publicationGitFixture) {
+			f.code.pr.PublicationID = uuid.New()
+		}, false},
+		{"still open", pubManual, "draft_create_unacknowledged", func(f publicationCIFixture, _ *publicationGitFixture) {
+			f.code.pr.State = forge.MRStateOpened
+		}, false},
+		{"ref still present", pubManual, "draft_ref_unverified", func(f publicationCIFixture, git *publicationGitFixture) {
+			git.tip.Store(f.draft.NeutralSha)
+		}, false},
+		{"pending create", pubDraftPending, "draft_create_unacknowledged", nil, false},
+		{"unrelated reason", pubManual, "cleanup_ref_unverified", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPublicationCIFixture(t, time.Minute)
+			f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3, guarded_target_sha=base_sha,
+				pr_id=NULL, pr_number=NULL, pr_node_id=NULL, published_base_sha=NULL WHERE id=$1`, f.draft.ID, tc.stage, tc.reason)
+			before := f.currentDraft(t)
+			git := newPublicationGitFixture(t, before, false)
+			git.tip.Store("")
+			f.code.url = git.url
+			f.code.pr.State = forge.MRStateClosed
+			if tc.change != nil {
+				tc.change(f, git)
+			}
+			ctx := t.Context()
+			err := f.svc.VerifyPublicationCleanup(ctx, before.OwnerUserID, before.ID, f.runtime.credential)
+			row, readErr := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+				ID: before.ID, OwnerUserID: before.OwnerUserID,
+			})
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.release {
+				if err != nil || row.Stage != pubReleased || row.Slot.Valid || !row.CleanupVerified ||
+					row.Generation != before.Generation+1 || row.PrID.Valid || row.PrNumber.Valid || row.PrNodeID.Valid {
+					t.Fatalf("lost acknowledgement was not settled: row=%+v err=%v", row, err)
+				}
+			} else if !errors.Is(err, ErrPublicationCleanupUnverified) || row != before {
+				t.Fatalf("unverified evidence changed custody: row=%+v err=%v", row, err)
+			}
+			if f.code.closed != 0 || git.deleteAttempts.Load() != 0 {
+				t.Fatalf("verification wrote to forge: closes=%d deletes=%d", f.code.closed, git.deleteAttempts.Load())
+			}
+		})
+	}
+}
+
+func TestVerifyPublicationCleanupPreservesPendingDeleteGenerationLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	f.runtime.tickCI(ctx)
+	beforeCheck := f.check(t)
+	if beforeCheck.State != "passed" || !beforeCheck.CheckRunID.Valid {
+		t.Fatalf("initial evidence: %+v", beforeCheck)
+	}
+	f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3, cleanup_verified=true, authority_revoked_at=clock_timestamp()
+		WHERE id=$1`, f.draft.ID, pubCleanup, "review_ended")
+	ready := f.currentDraft(t)
+	git := newPublicationGitFixture(t, ready, true)
+	git.tip.Store(ready.NeutralSha)
+	f.code.url = git.url
+	f.code.pr.State = forge.MRStateClosed
+	before, send, err := f.runtime.advance(ctx, ready, false)
+	if err != nil || !send || before.Reason.String != deletePending+"review_ended" {
+		t.Fatalf("commit delete permit: row=%+v send=%v err=%v", before, send, err)
+	}
+	f.code.pr.BaseSHA = strings.Repeat("c", 40)
+
+	readRow := func() store.EvalPublication {
+		row, err := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+			ID: before.ID, OwnerUserID: before.OwnerUserID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	failure := errors.New("fixture settlement failure")
+	service := New(failingCleanupSettlementDB{Pool: f.pool, settle: func(ctx context.Context, tx pgx.Tx) error {
+		q := store.New(tx)
+		row, err := q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+			ID: before.ID, OwnerUserID: before.OwnerUserID,
+		})
+		want := before
+		want.CiBaseDrift = true
+		if err != nil || row != want {
+			t.Fatalf("staged invalidation changed pending delete: row=%+v err=%v", row, err)
+		}
+		if outside, check := readRow(), f.check(t); outside != before || check != beforeCheck {
+			t.Fatalf("another transaction observed staged invalidation: row=%+v check=%+v", outside, check)
+		}
+		if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{
+			PublicationID: before.ID, Invalidate: true,
+		}); err != nil {
+			return err
+		}
+		return failure
+	}}, nil, nil)
+	if err := service.VerifyPublicationCleanup(ctx, before.OwnerUserID, before.ID, f.runtime.credential); !errors.Is(err, failure) {
+		t.Fatalf("settlement did not reach injected failure: %v", err)
+	}
+	if row, check := readRow(), f.check(t); row != before || check != beforeCheck {
+		t.Fatalf("failed settlement changed custody or checks: row=%+v check=%+v", row, check)
+	}
+	if err := f.svc.VerifyPublicationCleanup(ctx, before.OwnerUserID, before.ID, f.runtime.credential); !errors.Is(err, ErrPublicationCleanupUnverified) {
+		t.Fatalf("present ref should preserve pending delete: %v", err)
+	}
+	want := before
+	want.CiBaseDrift = true
+	if row, check := readRow(), f.check(t); row != want || check.State != "no_evidence" || check.CheckRunID.Valid {
+		t.Fatalf("invalidation changed pending delete or retained evidence: row=%+v check=%+v", row, check)
+	}
+	// Resume the invocation that committed the permit. A later observer cannot send.
+	row, send, err := f.runtime.advance(ctx, before, true)
+	if err != nil || send || row.Stage != pubReleased || row.Generation != before.Generation+1 || row.Slot.Valid ||
+		f.code.closed != 0 || git.deleteAttempts.Load() != 1 || git.tip.Load() != "" {
+		t.Fatalf("pending delete send: row=%+v send=%v closes=%d deletes=%d err=%v",
+			row, send, f.code.closed, git.deleteAttempts.Load(), err)
+	}
+	if _, send, err := f.runtime.advance(ctx, before, false); err != nil || send || git.deleteAttempts.Load() != 1 {
+		t.Fatalf("stale observer retried delete: send=%v deletes=%d err=%v", send, git.deleteAttempts.Load(), err)
+	}
+}
+
+func TestVerifyPublicationCleanupRetainsPendingAcknowledgementLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	f.exec(t, `UPDATE eval_publications SET stage=$2, guarded_target_sha=base_sha,
+		reason='draft_create_unacknowledged' WHERE id=$1`, f.draft.ID, pubDraftPending)
+	before := f.currentDraft(t)
+	git := newPublicationGitFixture(t, before, false)
+	git.tip.Store("")
+	f.code.url = git.url
+	f.code.pr.State = forge.MRStateClosed
+
+	ctx := t.Context()
+	err := f.svc.VerifyPublicationCleanup(ctx, before.OwnerUserID, before.ID, f.runtime.credential)
+	row, readErr := f.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+		ID: before.ID, OwnerUserID: before.OwnerUserID,
+	})
+	if readErr != nil || !errors.Is(err, ErrPublicationCleanupUnverified) || row != before {
+		t.Fatalf("verification displaced the pending create acknowledgement: row=%+v err=%v readErr=%v", row, err, readErr)
 	}
 }

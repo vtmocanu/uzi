@@ -42,6 +42,27 @@ func (q *Queries) DeferEvalPublicationCI(ctx context.Context, arg DeferEvalPubli
 	return err
 }
 
+const invalidateEvalPublicationCI = `-- name: InvalidateEvalPublicationCI :one
+UPDATE eval_publications
+SET ci_base_drift = ci_base_drift OR $1::boolean
+    OR COALESCE(reason = 'publication_base_drift', false)
+WHERE id = $2 AND generation = $3
+RETURNING ci_base_drift
+`
+
+type InvalidateEvalPublicationCIParams struct {
+	BaseDrift  bool      `json:"base_drift"`
+	ID         uuid.UUID `json:"id"`
+	Generation int64     `json:"generation"`
+}
+
+func (q *Queries) InvalidateEvalPublicationCI(ctx context.Context, arg InvalidateEvalPublicationCIParams) (bool, error) {
+	row := q.db.QueryRow(ctx, invalidateEvalPublicationCI, arg.BaseDrift, arg.ID, arg.Generation)
+	var ci_base_drift bool
+	err := row.Scan(&ci_base_drift)
+	return ci_base_drift, err
+}
+
 const listDueEvalPublicationCI = `-- name: ListDueEvalPublicationCI :many
 SELECT p.id, p.eval_id, p.trial_id, p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision, p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha, p.tree_sha, p.neutral_sha, p.source_ref, p.target_ref, p.review_lifetime_seconds, p.slot, p.generation, p.stage, p.authority_revoked_at, p.next_attempt_at, p.created_at, p.review_expires_at, p.pr_number, p.pr_url, p.guarded_target_sha, p.published_base_sha, p.reason, p.repository_visibility, p.pr_id, p.pr_node_id, p.cleanup_verified, p.ci_deadline_at, p.ci_next_poll_at, p.ci_last_polled_at, p.ci_poll_count, p.ci_base_drift FROM eval_publications p
 WHERE p.stage = 'published'

@@ -1501,8 +1501,13 @@ returns a temporary HTTP 429 (CLI exit 6), wait briefly and retry the same comma
 Follow the retry hint if one is shown. If verification reports that the publication
 changed during verification, retry the command.
 
+Verification can clear a hold after a lost draft acknowledgement when GitHub
+confirms one matching closed, unmerged draft and the source ref is absent from
+the same repository. Verification uses the repository’s current visibility.
+
 Once the listed holds are cleared, retry the same delete request to see any
-remaining holds. If verification leaves a hold in place, retain the connection
+remaining holds. If removal returns a temporary HTTP 503, wait briefly and
+retry. If verification leaves a hold in place, retain the connection
 and give the publication ID and exact source ref to your forge administrator or
 support.
 See [Verify draft cleanup](./evals.md#verify-draft-cleanup).

@@ -10,7 +10,6 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
-	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -39,6 +38,9 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 		defer cancel()
 		_ = tx.Rollback(rollbackCtx)
 	}()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
 	q := s.q.WithTx(tx)
 	if err := q.LockEvalOwner(ctx, owner); err != nil {
 		return err
@@ -69,6 +71,9 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 	if err != nil {
 		return err
 	}
+	if row.Stage == pubDraftPending || row.Stage == pubRefPending || row.Stage == pubReserved || row.Stage == pubRefCreated {
+		return ErrPublicationCleanupUnverified
+	}
 	conn, err := q.GetForgeConnectionForUser(ctx, store.GetForgeConnectionForUserParams{ID: row.ConnectionID, UserID: owner})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrPublicationCleanupUnverified
@@ -84,35 +89,41 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 	deadline, _ := ctx.Deadline()
 	readCtx, stopReads := context.WithDeadline(ctx, deadline.Add(-time.Second))
 	defer stopReads()
-	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: forge.RepositoryVisibility(row.RepositoryVisibility.String)}
+	currentRepo, err := code.ResolveDraftRepository(readCtx, row.ForgeProjectID)
+	if err != nil || currentRepo.ID != row.ForgeProjectID {
+		return ErrPublicationCleanupUnverified
+	}
+	repo := forge.DraftRepository{ID: row.ForgeProjectID, Visibility: currentRepo.Visibility}
 	clone, err := resolvePublicationGitURL(readCtx, resolver, repo, row.ForgeOrigin)
 	if err != nil || clone == "" {
 		return ErrPublicationCleanupUnverified
 	}
-	effect := publicationEffect{
-		row: row, code: code, repo: repo,
-		remote: pushbroker.ListRefsOptions{CloneURL: clone, Username: "x-access-token", PAT: token},
-	}
+	effect := publicationEffect{row: row, code: code, repo: repo}
 	proof := effect.verifyCleanupReadback(readCtx)
 	if !proof.cleanupVerified && !proof.baseDrift && !proof.invalidateCI {
 		return ErrPublicationCleanupUnverified
 	}
-	params := store.AdvanceEvalPublicationIntentParams{
-		ID: id, Generation: row.Generation, NextStage: row.Stage, Reason: row.Reason,
-		NextAttemptAt: row.NextAttemptAt, BaseDrift: proof.baseDrift,
-	}
+	drift := row.CiBaseDrift
 	if proof.cleanupVerified {
-		params.NextStage = pubReleased
-		params.Reason = pgconv.TextOrNull("cleanup_verified")
-		params.NextAttemptAt = publicationTime(time.Now())
-		params.CleanupVerified = true
-	}
-	next, err := q.AdvanceEvalPublicationIntent(ctx, params)
-	if err != nil {
-		return err
+		next, err := q.AdvanceEvalPublicationIntent(ctx, store.AdvanceEvalPublicationIntentParams{
+			ID: id, Generation: row.Generation, NextStage: pubReleased,
+			Reason: pgconv.TextOrNull("cleanup_verified"), NextAttemptAt: publicationTime(time.Now()),
+			BaseDrift: proof.baseDrift, CleanupVerified: true,
+		})
+		if err != nil {
+			return err
+		}
+		drift = next.CiBaseDrift
+	} else {
+		drift, err = q.InvalidateEvalPublicationCI(ctx, store.InvalidateEvalPublicationCIParams{
+			ID: id, Generation: row.Generation, BaseDrift: proof.baseDrift,
+		})
+		if err != nil {
+			return err
+		}
 	}
 	if err := q.SettleEvalPublicationChecks(ctx, store.SettleEvalPublicationChecksParams{
-		PublicationID: id, Invalidate: next.CiBaseDrift || proof.invalidateCI,
+		PublicationID: id, Invalidate: drift || proof.invalidateCI,
 	}); err != nil {
 		return err
 	}
@@ -127,6 +138,7 @@ func (s *Service) VerifyPublicationCleanup(ctx context.Context, owner, id uuid.U
 
 func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof publicationResult) {
 	row := e.row
+	confirmedPR := false
 	if row.PrNumber.Valid || row.PrID.Valid || row.PrNodeID.Valid {
 		if !row.PrNumber.Valid || !row.PrID.Valid || !row.PrNodeID.Valid {
 			return proof
@@ -141,18 +153,52 @@ func (e publicationEffect) verifyCleanupReadback(ctx context.Context) (proof pub
 		if !matchesStoredPublicationPR(row, pr) || !exact || pr.State != forge.MRStateClosed {
 			return proof
 		}
+		prs, err := e.listBoundDrafts(ctx)
+		if err != nil || len(prs) != 1 || !e.matchesPR(prs[0]) ||
+			!samePublicationPR(pr, prs[0]) || prs[0].State != forge.MRStateClosed {
+			return proof
+		}
+		confirmedPR = true
 	} else {
-		prs, err := e.listDrafts(ctx)
-		if err != nil || len(prs) != 0 {
+		prs, err := e.listBoundDrafts(ctx)
+		if err != nil {
+			return proof
+		}
+		switch {
+		case len(prs) == 0 && row.CleanupVerified:
+			// The automatic cleanup already proved there was no draft.
+		case len(prs) == 1 && row.Stage == pubManual && row.GuardedTargetSha.Valid && lostDraftAcknowledgement(row.Reason.String):
+			candidate := prs[0]
+			if !e.matchesPR(candidate) || candidate.State != forge.MRStateClosed {
+				return proof
+			}
+			pr, err := e.getDraft(ctx, candidate.IID)
+			if err != nil || !e.matchesPR(pr) || !samePublicationPR(pr, candidate) || pr.State != forge.MRStateClosed {
+				return proof
+			}
+			confirmedPR = true
+		default:
 			return proof
 		}
 	}
-	tip, exists, err := e.tip(ctx)
+	reader, ok := e.code.(forge.DraftEvidenceReader)
+	if !ok {
+		return proof
+	}
+	tip, exists, err := reader.ReadDraftRef(ctx, e.repo, row.SourceRef)
 	if err != nil || ctx.Err() != nil {
 		return proof
 	}
 	proof.invalidateCI = proof.invalidateCI || exists && tip != row.NeutralSha
-	// An empty listing cannot settle a create that may still arrive.
-	proof.cleanupVerified = !exists && (row.PrNumber.Valid || row.CleanupVerified)
+	proof.cleanupVerified = !exists && (confirmedPR || row.CleanupVerified)
 	return proof
+}
+
+func lostDraftAcknowledgement(reason string) bool {
+	switch reason {
+	case "draft_create_unacknowledged", "draft_identity_unverified", "draft_ref_unverified":
+		return true
+	default:
+		return false
+	}
 }

@@ -16,15 +16,13 @@ import (
 )
 
 type publicationCIForge struct {
-	forgetest.BaseFake
-	pr               forge.DraftMergeRequest
+	publicationForgeFixture
 	runs             []forge.DraftCheckRun
 	lists, reads     int
 	listErr, readErr error
 	beforeRead       func(context.Context)
 	beforeList       func(context.Context)
 	expectedSHA      string
-	cloneURL         string
 }
 
 func (f *publicationCIForge) ListDraftCheckRuns(ctx context.Context, _ forge.DraftRepository, sha string) ([]forge.DraftCheckRun, error) {
@@ -47,10 +45,6 @@ func (f *publicationCIForge) GetDraftMergeRequest(ctx context.Context, _ forge.D
 		f.beforeRead(ctx)
 	}
 	return f.pr, f.readErr
-}
-
-func (f *publicationCIForge) ResolveEvalGitURL(context.Context, forge.DraftRepository, string) (string, error) {
-	return f.cloneURL, nil
 }
 
 type publicationCIFixture struct {
@@ -118,11 +112,12 @@ func newPublicationCIFixture(t *testing.T, draftAge time.Duration) publicationCI
 			t.Error(err)
 		}
 	})
-	code := &publicationCIForge{expectedSHA: head, pr: forge.DraftMergeRequest{
+	pr := forge.DraftMergeRequest{
 		ID: 100, IID: 4, NodeID: "node", PublicationID: id, Draft: true, State: forge.MRStateOpened,
 		SourceRepositoryID: projectID, TargetRepositoryID: projectID, SourceRef: draft.SourceRef,
 		TargetRef: draft.TargetRef, HeadSHA: head, BaseSHA: base, CreatedAt: prCreated,
-	}, runs: []forge.DraftCheckRun{{
+	}
+	code := &publicationCIForge{expectedSHA: head, publicationForgeFixture: publicationForgeFixture{CodeHost: &forgetest.BaseFake{}, pr: pr}, runs: []forge.DraftCheckRun{{
 		ID: 99, AppID: 7, Name: "unit", HeadSHA: head, Status: "completed", Conclusion: "success",
 		PullRequests: []forge.DraftCheckPullRequest{{
 			ID: 100, IID: 4, SourceRepositoryID: projectID, TargetRepositoryID: projectID,
@@ -484,7 +479,7 @@ func TestPublicationCICleanupMovedTipLiveDB(t *testing.T) {
 	}
 	git := newPublicationGitFixture(t, f.draft, false)
 	git.tip.Store(strings.Repeat("e", 40))
-	f.code.cloneURL = git.url
+	f.code.url = git.url
 	f.exec(t, `UPDATE eval_publications SET stage='cleanup_pending' WHERE id=$1`, f.draft.ID)
 	row, _, err := f.runtime.advance(ctx, f.currentDraft(t), false)
 	if err != nil || row.Stage != pubManual || row.Reason.String != "cleanup_ref_unverified" || !row.Slot.Valid ||
@@ -557,6 +552,7 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	free := newPublicationCIFixture(t, time.Minute)
 	ctx := t.Context()
 	blocked.exec(t, `UPDATE eval_publications SET ci_next_poll_at=NULL, ci_deadline_at=NULL WHERE id=$1`, blocked.draft.ID)
+	now := time.Now().Truncate(time.Microsecond)
 	blocked.exec(t, `INSERT INTO eval_publications (
 		eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision,
 		forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha,
@@ -566,8 +562,13 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	SELECT p.eval_id, gen_random_uuid(), p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision,
 		p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha,
 		p.tree_sha, p.neutral_sha, left(p.source_ref, -1) || n, p.target_ref, p.review_lifetime_seconds, n, 'published',
-		p.repository_visibility, p.review_expires_at, clock_timestamp() + interval '1 hour', '2000-01-01T00:00:00Z'
-	FROM eval_publications p CROSS JOIN generate_series(2, 6) n WHERE p.id=$1`, blocked.draft.ID)
+		p.repository_visibility, p.review_expires_at, $2::timestamptz + CASE n
+			WHEN 2 THEN interval '44 seconds'
+			WHEN 3 THEN interval '45 seconds'
+			WHEN 4 THEN interval '46 seconds'
+			ELSE interval '1 hour'
+		END, '2000-01-01T00:00:00Z'
+	FROM eval_publications p CROSS JOIN generate_series(2, 6) n WHERE p.id=$1`, blocked.draft.ID, now)
 	t.Cleanup(func() {
 		_, err := blocked.pool.Exec(context.Background(),
 			`DELETE FROM eval_publications WHERE eval_id=$1 AND id<>$2`, blocked.evalID, blocked.draft.ID)
@@ -577,6 +578,7 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	})
 	free.exec(t, `UPDATE eval_publications SET ci_deadline_at=clock_timestamp() + interval '4 seconds' WHERE id=$1`, free.draft.ID)
 	runtime := free.runtime
+	runtime.ciClock = func() time.Time { return now }
 	lock, err := blocked.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -599,16 +601,26 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	ticks := make(chan time.Time)
 	close(ticks)
 	runtime.runCIOnTicks(ctx, ticks)
-	legacy := blocked.currentDraft(t)
-	if legacy.CiDeadlineAt.Valid || !legacy.CiNextPollAt.Valid || legacy.CiPollCount != blocked.draft.CiPollCount ||
-		legacy.Generation != blocked.draft.Generation {
-		t.Fatalf("legacy deferral changed evidence or lost the schedule: %+v", legacy)
-	}
-	var deferred int
-	if err := blocked.pool.QueryRow(ctx, `SELECT count(*) FROM eval_publications
-	WHERE eval_id=$1 AND ci_next_poll_at>now() + interval '5 seconds' AND ci_poll_count=0
-	AND generation=CASE WHEN id=$2 THEN $3 ELSE 1 END`, blocked.evalID, blocked.draft.ID, blocked.draft.Generation).Scan(&deferred); err != nil || deferred != 6 {
-		t.Fatalf("deferred publications=%d, want 6: %v", deferred, err)
+	// Deferral consumes ten seconds and must leave more than 35 seconds for a
+	// subsequent full batch. The legacy row stays due for schedule recovery.
+	for _, before := range due {
+		after, err := blocked.q.GetEvalPublicationForOwner(ctx, store.GetEvalPublicationForOwnerParams{
+			ID: before.ID, OwnerUserID: before.OwnerUserID,
+		})
+		want := before
+		if before.Slot.Int32 >= 4 {
+			want.CiNextPollAt = publicationTime(now.Add(10 * time.Second))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.CiNextPollAt.Valid != want.CiNextPollAt.Valid || !after.CiNextPollAt.Time.Equal(want.CiNextPollAt.Time) {
+			t.Errorf("slot %d next poll after contention: got %v, want %v", before.Slot.Int32, after.CiNextPollAt, want.CiNextPollAt)
+		}
+		after.CiNextPollAt = want.CiNextPollAt
+		if after != want {
+			t.Errorf("slot %d deferral changed publication or CI evidence: %+v", before.Slot.Int32, after)
+		}
 	}
 	if got := free.check(t); free.code.reads != 1 || got.State != "passed" || !got.ObservedAt.Valid {
 		t.Fatalf("independent owner did not receive timely evidence: %+v, reads=%d", got, free.code.reads)

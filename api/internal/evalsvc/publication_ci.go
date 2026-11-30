@@ -84,11 +84,16 @@ func (r publicationRuntime) pollDueCI(ctx context.Context, exclude []uuid.UUID) 
 		cancel()
 		if errors.Is(err, errPublicationCIOwnerBusy) {
 			contended = true
+			deferred := r.ciNow().Add(2 * publicationPoll)
+			pollBudget := publicationPoll + publicationCIBatchLimit*publicationCIPollLimit
+			if !row.CiDeadlineAt.Valid || !deferred.Add(pollBudget).Before(row.CiDeadlineAt.Time) {
+				continue
+			}
 			scheduleCtx, cancel := context.WithTimeout(ctx, publicationCILockWait)
 			err = r.q.DeferEvalPublicationCI(scheduleCtx, store.DeferEvalPublicationCIParams{
 				ID: row.ID, Generation: row.Generation, PriorDeadline: row.CiDeadlineAt,
 				PriorNextPoll: row.CiNextPollAt, PriorPollCount: row.CiPollCount,
-				DeferredUntil: publicationTime(time.Now().Add(2 * publicationPoll)),
+				DeferredUntil: publicationTime(deferred),
 			})
 			cancel()
 		}

@@ -77,6 +77,13 @@ SET state = @state,
     observed_base_sha = sqlc.narg(observed_base_sha)
 WHERE publication_id = @publication_id AND app_id = @app_id AND check_name = @check_name;
 
+-- name: InvalidateEvalPublicationCI :one
+UPDATE eval_publications
+SET ci_base_drift = ci_base_drift OR sqlc.arg(base_drift)::boolean
+    OR COALESCE(reason = 'publication_base_drift', false)
+WHERE id = @id AND generation = @generation
+RETURNING ci_base_drift;
+
 -- name: SettleEvalPublicationChecks :exec
 UPDATE eval_trial_checks
 SET state = 'no_evidence', check_run_id = NULL

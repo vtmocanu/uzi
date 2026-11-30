@@ -148,6 +148,106 @@ func TestGitHubEvaluationDraftRejectsReassignedNumericLookup(t *testing.T) {
 	}
 }
 
+func TestGitHubEvaluationDraftCreateStaysIDBoundAfterSlugReassignment(t *testing.T) {
+	var reassigned atomic.Bool
+	var mutations atomic.Int32
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		draftTestRepoPath: func(w http.ResponseWriter, _ *http.Request) {
+			// The first slug read proves scope. Subsequent reads see its new owner.
+			if reassigned.Swap(true) {
+				_, _ = io.WriteString(w, strings.Replace(draftTestRepoJSON(8, "private"), "R_node", "R_other", 1))
+				return
+			}
+			_, _ = io.WriteString(w, draftTestRepoJSON(7, "private"))
+		},
+		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("create used the reassigned slug")
+			w.WriteHeader(http.StatusInternalServerError)
+		},
+		"/api/graphql": func(w http.ResponseWriter, r *http.Request) {
+			mutations.Add(1)
+			var body struct {
+				Query     string
+				Variables map[string]string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !reassigned.Load() ||
+				!strings.Contains(body.Query, "createPullRequest") ||
+				body.Variables["repository"] != "R_node" || body.Variables["headRepository"] != "R_node" {
+				t.Errorf("create after slug proof = %+v, %v", body, err)
+			}
+			_, _ = io.WriteString(w, draftTestCreateAck(draftTestNodePR(7)))
+		},
+	})
+	ctx := t.Context()
+	repo, err := g.ResolveDraftRepository(ctx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := g.CreateDraftMergeRequest(ctx, repo, draftTestInput())
+	if err != nil || got.IID != 9 || got.SourceRepositoryID != 7 || got.TargetRepositoryID != 7 {
+		t.Fatalf("create after slug reassignment = %+v, %v", got, err)
+	}
+	if _, err := g.CreateDraftMergeRequest(ctx, repo, draftTestInput()); !errors.Is(err, ErrDraftPreSend) || !errors.Is(err, ErrDraftEvidence) || mutations.Load() != 1 {
+		t.Fatalf("create with known slug reassignment = %v, mutations = %d", err, mutations.Load())
+	}
+}
+
+func TestGitHubEvaluationDraftVisibilityChangePreventsMutation(t *testing.T) {
+	for _, changedRoute := range []string{"/repositories/7", draftTestRepoPath} {
+		t.Run(strings.TrimPrefix(changedRoute, "/"), func(t *testing.T) {
+			var changed atomic.Bool
+			unexpectedWrite := func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected write %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			g := draftTestDriver(t, map[string]http.HandlerFunc{
+				changedRoute: func(w http.ResponseWriter, _ *http.Request) {
+					visibility := "private"
+					if changed.Load() {
+						visibility = "public"
+					}
+					_, _ = io.WriteString(w, draftTestRepoJSON(7, visibility))
+				},
+				draftTestRepoPath + "/pulls/9": func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet {
+						unexpectedWrite(w, r)
+						return
+					}
+					_, _ = io.WriteString(w, draftTestPR(9, 7, draftTestSource, "open", "null"))
+				},
+				draftTestRepoPath + "/labels": func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet {
+						unexpectedWrite(w, r)
+						return
+					}
+					_, _ = io.WriteString(w, `[{"name":"uzi-eval","node_id":"label_old","color":"123456"}]`)
+				},
+				draftTestRepoPath + "/pulls": unexpectedWrite,
+				"/api/graphql":               unexpectedWrite,
+			})
+			ctx := t.Context()
+			repo, err := g.ResolveDraftRepository(ctx, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, err := g.GetDraftMergeRequest(ctx, repo, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed.Store(true)
+			if _, err := g.CreateDraftMergeRequest(ctx, repo, draftTestInput()); !errors.Is(err, ErrDraftPreSend) || !errors.Is(err, ErrDraftEvidence) {
+				t.Errorf("create after visibility change = %v", err)
+			}
+			if _, err := g.CloseMergeRequest(ctx, repo, pr); !errors.Is(err, ErrDraftPreSend) || !errors.Is(err, ErrDraftEvidence) {
+				t.Errorf("close after visibility change = %v", err)
+			}
+			if err := g.AddEvaluationLabel(ctx, repo, pr); !errors.Is(err, ErrDraftEvidence) {
+				t.Errorf("label after visibility change = %v", err)
+			}
+		})
+	}
+}
+
 func TestGitHubEvaluationDraftCompleteExactHeadSearch(t *testing.T) {
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
 		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +381,8 @@ func TestGitHubEvaluationDraftCreateErrorClassification(t *testing.T) {
 				},
 			})
 			got, err := g.CreateDraftMergeRequest(context.Background(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, draftTestInput())
-			if err == nil || (got.ID != 0) != (tc.want == ErrDraftEvidenceConflict) || errors.Is(err, ErrDraftPreSend) || (tc.want != nil && !errors.Is(err, tc.want)) ||
+			wantEvidence := tc.name == "errors-with-ack" || tc.want == ErrDraftEvidenceConflict
+			if err == nil || (got.ID != 0) != wantEvidence || errors.Is(err, ErrDraftPreSend) || (tc.want != nil && !errors.Is(err, tc.want)) ||
 				(tc.want != ErrDraftRefused && errors.Is(err, ErrDraftRefused)) {
 				t.Fatalf("create = %+v, %v, want error %v", got, err, tc.want)
 			}
@@ -419,7 +520,7 @@ func TestGitHubListLabelsRejectsOversizedLaterPage(t *testing.T) {
 
 func TestGitHubEvaluationCreateRejectsUnconsentedPath(t *testing.T) {
 	g := draftTestDriver(t, map[string]http.HandlerFunc{
-		draftTestRepoPath + "/pulls": func(w http.ResponseWriter, _ *http.Request) {
+		"/api/graphql": func(w http.ResponseWriter, _ *http.Request) {
 			t.Error("create reached new repository path")
 			w.WriteHeader(http.StatusInternalServerError)
 		},

@@ -291,11 +291,11 @@ func (g *github) CreateDraftMergeRequest(ctx context.Context, repo DraftReposito
 	if !headOK || !baseOK || head == base || !isCommitSHA(in.HeadSHA) || in.PublicationID == uuid.Nil {
 		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, ErrDraftEvidence)
 	}
-	r, err := g.draftNode(ctx, repo)
+	r, err := g.draftRoute(ctx, repo)
 	if err != nil {
 		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, err)
 	}
-	if repo.TargetRef != "" && in.TargetRef != repo.TargetRef {
+	if !validDraftNodeID(r.NodeID) || (repo.TargetRef != "" && in.TargetRef != repo.TargetRef) {
 		return DraftMergeRequest{}, errors.Join(ErrDraftPreSend, ErrDraftEvidence)
 	}
 	return g.createDraftByNode(ctx, repo, r, in, head, base)
@@ -400,6 +400,10 @@ func (g *github) CloseMergeRequest(ctx context.Context, repo DraftRepository, ex
 	got, err := g.GetDraftMergeRequest(ctx, repo, expected.IID)
 	if err != nil {
 		return current, errors.Join(closeErr, err)
+	}
+	if sameDraftForClose(got, expected) {
+		got.CloseBaseDrift = current.CloseBaseDrift || got.BaseSHA != expected.BaseSHA
+		return got, errors.Join(closeErr, ErrDraftEvidence)
 	}
 	expected.State = MRStateClosed
 	if !sameDraftForClose(got, expected) {
