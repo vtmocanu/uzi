@@ -68,6 +68,7 @@ func TestEvalHoldoutSetRejectsOversizedFile(t *testing.T) {
 func TestEvalHoldoutVerify(t *testing.T) {
 	const path = "/api/evals/" + evalTestID + "/holdout"
 	const response = `{"verification":"pending","version":2,"revision":3,"files":[{"content":"private test source"}]}`
+	const result = `{"verification":"red","version":2,"revision":3}`
 	for _, mode := range []string{"POST metadata", "GET fallback"} {
 		t.Run(mode, func(t *testing.T) {
 			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
@@ -80,14 +81,14 @@ func TestEvalHoldoutVerify(t *testing.T) {
 					if mode == "POST metadata" {
 						_, _ = io.WriteString(w, response)
 					}
-				case r.Method == http.MethodGet && r.URL.Path == path && mode == "GET fallback":
-					_, _ = io.WriteString(w, response)
+				case r.Method == http.MethodGet && r.URL.Path == path:
+					_, _ = io.WriteString(w, result)
 				default:
 					t.Errorf("unexpected verification request: %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(http.StatusMethodNotAllowed)
 				}
 			}, false, "holdout", "verify", evalTestID, "--json")
-			if code != uzicli.ExitOK || !strings.Contains(out, `"verification": "pending"`) ||
+			if code != uzicli.ExitOK || !strings.Contains(out, `"verification": "red"`) ||
 				!strings.Contains(out, `"version": 2`) || !strings.Contains(out, `"revision": 3`) ||
 				strings.Contains(out+stderr, "private test source") {
 				t.Errorf("exit = %d, expected public holdout metadata only", code)

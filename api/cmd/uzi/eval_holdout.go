@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -49,18 +51,13 @@ func newEvalHoldoutCmd(env Env, gf *globalFlags) *cobra.Command {
 }
 
 func verifyEvalHoldout(cmd *cobra.Command, env Env, gf *globalFlags, path string) error {
-	body, err := evalHTTP(cmd.Context(), env, gf, http.MethodPost, path+"/verify", nil, false, true)
+	ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
+	defer cancel()
+	body, err := evalHTTP(ctx, env, gf, http.MethodPost, path+"/verify", nil, false, true)
 	if err != nil {
 		return err
 	}
 	// The API can accept the verification request with an empty response.
-	if len(bytes.TrimSpace(body)) == 0 {
-		body, err = evalHTTP(cmd.Context(), env, gf, http.MethodGet, path, nil, false, true)
-		if err != nil {
-			return err
-		}
-	}
-
 	// Print only the public holdout metadata fields.
 	var out struct {
 		Version      int32  `json:"version"`
@@ -70,8 +67,33 @@ func verifyEvalHoldout(cmd *cobra.Command, env Env, gf *globalFlags, path string
 		BaseSHA      string `json:"base_sha"`
 		Verification string `json:"verification"`
 	}
-	if json.Unmarshal(body, &out) != nil || out.Verification == "" {
-		return uzicli.Exitf(uzicli.ExitGeneric, "malformed holdout verification response")
+	initialVersion := int32(0)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if len(bytes.TrimSpace(body)) != 0 {
+			if json.Unmarshal(body, &out) != nil || out.Verification == "" {
+				return uzicli.Exitf(uzicli.ExitGeneric, "malformed holdout verification response")
+			}
+			if initialVersion == 0 {
+				initialVersion = out.Version
+			}
+			if initialVersion != out.Version {
+				return uzicli.Exitf(uzicli.ExitGeneric, "holdout changed during verification")
+			}
+			if out.Verification != "pending" && out.Verification != "active" {
+				break
+			}
+		}
+		body, err = evalHTTP(ctx, env, gf, http.MethodGet, path, nil, false, true)
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return uzicli.Exitf(uzicli.ExitGeneric, "holdout verification did not finish")
+		case <-ticker.C:
+		}
 	}
 	p := env.printer(gf)
 	if p.Format == uzicli.FormatJSON {
