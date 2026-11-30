@@ -2139,7 +2139,9 @@ type SetSlackRunLimitPauseSuppressedParams struct {
 // park_suppressed_at = @at, the park episode whose reply was not posted. One statement on purpose,
 // so the pause marker and the suppression marker commit atomically: a crash can never leave a
 // marker that says the reply was suppressed without the pause it belongs to, nor the reverse.
-// The later resume line compares park_suppressed_at with the pause's episode to stay silent too, and ClearSlackRunLimitPause
+// A later delivery of the same park compares park_suppressed_at with the run's status_since (the
+// episode, by equality, never as a boolean) and skips the already-handled pause reply. The resume
+// line follows its own class and the owner's current preference, and ClearSlackRunLimitPause
 // consumes the pause as usual. SwapSlackRunAnchor resets only the columns it lists, so this
 // marker survives an anchor swap along with limit_paused_at and park_kind.
 func (q *Queries) SetSlackRunLimitPauseSuppressed(ctx context.Context, arg SetSlackRunLimitPauseSuppressedParams) (SlackRunMessage, error) {

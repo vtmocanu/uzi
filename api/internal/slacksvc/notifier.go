@@ -219,6 +219,9 @@ type Notifier struct {
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
 	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
 	verifier *DeliveryVerifier
+	// prefs reads the owner's notification preferences and records what they held back (PRD #4849).
+	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
+	prefs NotifyPrefsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
 	// cardSource is the run card source (SetRunCardSource); nil keeps today's root rendering.
