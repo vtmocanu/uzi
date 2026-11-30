@@ -35,10 +35,11 @@ type liveStore struct {
 	deliveryFn    func(call int) (pgtype.Text, error)
 	deliveryCalls int
 
-	insertRace bool // another writer inserts the anchor first
-	swapRace   bool // another writer swaps the anchor first
-	swapErr    error
-	user       store.User
+	insertRace      bool // another writer inserts the anchor first
+	insertLostReply bool // the next insert commits, then returns an error
+	swapRace        bool // another writer swaps the anchor first
+	swapErr         error
+	user            store.User
 
 	writes    []fencedWrite // every fenced write attempted, with the coordinates it carried
 	forceMiss string        // a fenced write of this name matches no row
@@ -97,6 +98,10 @@ func (l *liveStore) InsertSlackRunAnchor(_ context.Context, a store.InsertSlackR
 	}
 	r := store.SlackRunMessage{RunID: a.RunID, ChannelID: a.ChannelID, RootTs: a.RootTs}
 	l.row = &r
+	if l.insertLostReply { // the row committed, the reply was lost
+		l.insertLostReply = false
+		return store.SlackRunMessage{}, errors.New("connection reset after commit")
+	}
 	return r, nil
 }
 

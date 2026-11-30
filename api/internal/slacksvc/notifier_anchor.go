@@ -220,6 +220,10 @@ func (n *Notifier) postFirstRootCard(ctx context.Context, rc store.GetSlackRunCo
 	n.rememberRoot(rc, res.Channel, ts, fallback, blocks)
 	if err != nil {
 		n.logf("record anchor"+what, err)
+		if meta != nil {
+			// The card writer retries this run and binds the root it already posted.
+			n.cards.rememberFirstRoot(rc.ID, rootMemo{res.Channel, ts})
+		}
 		return store.SlackRunMessage{RunID: rc.ID, ChannelID: res.Channel, RootTs: ts}, false, stepOK
 	}
 	return saved, true, stepOK

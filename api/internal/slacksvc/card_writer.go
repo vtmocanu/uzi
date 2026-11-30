@@ -271,6 +271,9 @@ type cardWriter struct {
 	// gateClose is, per run, the failed gate closes in a row and when the close may next be tried.
 	// It is kept apart from the run's dirty entry, so a backed-off close never delays another mark.
 	gateClose map[uuid.UUID]gateCloseState
+	// firstRoots is, per run, a first root Slack accepted whose anchor insert failed with an
+	// unknown outcome. A retry binds it instead of posting a second root (see rootMemo).
+	firstRoots map[uuid.UUID]rootMemo
 	// fingerprint is cardFingerprint; a test replaces it.
 	fingerprint func(string, []slack.Block) string
 
@@ -294,6 +297,7 @@ func newCardWriter(n *Notifier) *cardWriter {
 		undeliverable: make(map[uuid.UUID]time.Time),
 		linkGen:       make(map[uuid.UUID]uint64),
 		gateClose:     make(map[uuid.UUID]gateCloseState),
+		firstRoots:    make(map[uuid.UUID]rootMemo),
 		fingerprint:   cardFingerprint,
 	}
 }
@@ -421,6 +425,37 @@ func (w *cardWriter) takeRead(now time.Time) (at time.Time, ok bool) {
 	}
 	w.reads = append(w.reads, now)
 	return time.Time{}, true
+}
+
+// rootMemo is the coordinates of a first root Slack accepted. The message is never deleted on an
+// unknown insert outcome: the row may have committed, and a delete would orphan a live anchor.
+type rootMemo struct{ channel, ts string }
+
+// rememberFirstRoot memoes a posted first root, bounded by cardMemoMax (one arbitrary eviction per
+// write; an evicted memo only costs a second root on a later retry, the pre-memo behaviour).
+func (w *cardWriter) rememberFirstRoot(runID uuid.UUID, m rootMemo) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.firstRoots[runID]; !ok && len(w.firstRoots) >= cardMemoMax {
+		for id := range w.firstRoots {
+			delete(w.firstRoots, id)
+			break
+		}
+	}
+	w.firstRoots[runID] = m
+}
+
+func (w *cardWriter) firstRootMemo(runID uuid.UUID) (rootMemo, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	m, ok := w.firstRoots[runID]
+	return m, ok
+}
+
+func (w *cardWriter) forgetFirstRoot(runID uuid.UUID) {
+	w.mu.Lock()
+	delete(w.firstRoots, runID)
+	w.mu.Unlock()
 }
 
 // undeliverableUntil reports until when the owner is memoed undeliverable, if they are.
@@ -801,6 +836,17 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 		n.logf("card: load anchor", err)
 		return cardFail()
 	}
+	// A memoed first root whose insert reply was lost: the anchor is now there. An exact coordinate
+	// match means the insert committed, so the root is ours and its thread work was never handed
+	// over; a different anchor means ours lost the insert, so ours is an orphan.
+	if memo, ok := w.firstRootMemo(runID); ok && hasAnchor {
+		w.forgetFirstRoot(runID)
+		if anchor.ChannelID == memo.channel && anchor.RootTs == memo.ts {
+			n.afterRootMoved(rc)
+		} else {
+			n.deleteMessage(ctx, memo.channel, memo.ts)
+		}
+	}
 	if hasAnchor && anchor.CardFinalAt.Valid && prio == PriorityTelemetry {
 		w.forgetLastWrite(runID) // the final card is out: telemetry no longer changes it
 		return cardResult{}
@@ -843,12 +889,22 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 
 	switch {
 	case !hasAnchor:
+		if memo, ok := w.firstRootMemo(runID); ok {
+			// Slack accepted this root earlier and only its anchor insert failed. Bind it, on the
+			// same verified DM, instead of posting a second root; any other DM drops the memo (the
+			// old message stays: its insert outcome was unknown).
+			if memo.channel != channel {
+				w.forgetFirstRoot(runID)
+			} else {
+				return n.bindMemoedRoot(ctx, rc, memo, meta)
+			}
+		}
 		_, recorded, st := n.postFirstRootCard(ctx, rc, fallback, blocks, " (card)", meta, dmRef{channel, slackID})
 		if st != stepOK {
 			return cardFail()
 		}
 		if !recorded {
-			return cardResult{} // posted but not recorded: a retry would post a second root
+			return cardFail() // posted, anchor insert failed: the memo binds it on the retry
 		}
 		n.afterRootMoved(rc)
 		return cardResult{}
@@ -918,6 +974,27 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	}
 	n.cardThreadWork(ctx, rc, current)
 	return cardResult{}
+}
+
+// bindMemoedRoot inserts the anchor for a first root Slack already accepted. An insert that finds
+// an anchor already there fails the pass: the next pass reads that anchor and the memo's adoption
+// rule settles it (exact match: ours committed; otherwise ours is an orphan and is deleted). An
+// insert that fails again keeps the memo and retries.
+func (n *Notifier) bindMemoedRoot(ctx context.Context, rc store.GetSlackRunContextRow, memo rootMemo, meta *cardMeta) cardResult {
+	w := n.cards
+	insert := store.InsertSlackRunAnchorParams{RunID: rc.ID, ChannelID: memo.channel, RootTs: memo.ts}
+	insert.CardFingerprint, insert.CardSeq, insert.CardRenderedStatus, insert.CardFinalAt = meta.params(w.now())
+	_, err := n.store.InsertSlackRunAnchor(ctx, insert)
+	switch {
+	case err == nil:
+		w.forgetFirstRoot(rc.ID)
+		n.afterRootMoved(rc)
+		return cardResult{}
+	case errors.Is(err, pgx.ErrNoRows):
+		return cardFail()
+	}
+	n.logf("record anchor (card, retry)", err)
+	return cardFail()
 }
 
 // cardRecordFailed ends a pass whose bookkeeping write failed. No row means the anchor moved
