@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -82,7 +83,7 @@ func TestReserveHoldoutPlacementLiveDB(t *testing.T) {
 		execHoldoutPlacement(t, ctx, pool, `INSERT INTO eval_holdouts
 			(eval_id,version,bundle_digest,image_digest,base_sha,ciphertext)
 			VALUES ($1,1,$2,$3,$4,$5)`, row.ID, strings.Repeat("b", 64), image, base, []byte{1})
-		if err := svc.RequestHoldoutVerification(ctx, owner, row.ID); !errors.Is(err, ErrHoldoutUnavailable) {
+		if _, err := svc.RequestHoldoutVerification(ctx, owner, row.ID); err != nil {
 			t.Fatalf("request verification: %v", err)
 		}
 		var id uuid.UUID
@@ -230,6 +231,33 @@ func TestReserveHoldoutPlacementLiveDB(t *testing.T) {
 		}
 		refuse(t, id, HoldoutPlacementProfile, ErrStateConflict)
 		countRuns(t, 3)
+	})
+
+	t.Run("parent and run row contention returns a retryable refusal", func(t *testing.T) {
+		_, id := newAttempt(t)
+		contention := func(sql string, lockID uuid.UUID) {
+			t.Helper()
+			locked, err := pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = locked.Rollback(context.Background()) }()
+			if _, err := locked.Exec(t.Context(), sql, lockID); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			_, err = svc.ReserveHoldoutPlacement(ctx, id, HoldoutPlacementProfile)
+			if !errors.Is(err, ErrHoldoutPlacementBusy) {
+				t.Fatalf("expected retryable reservation result with a contended row, got %v", err)
+			}
+		}
+		contention(`SELECT id FROM repos WHERE id=$1 FOR UPDATE`, repo)
+		placement, err := svc.ReserveHoldoutPlacement(t.Context(), id, HoldoutPlacementProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contention(`SELECT id FROM runs WHERE id=$1 FOR UPDATE`, placement.RunID)
 	})
 }
 

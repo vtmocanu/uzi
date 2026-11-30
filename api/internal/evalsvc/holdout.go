@@ -1,9 +1,9 @@
 package evalsvc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -46,7 +46,7 @@ func (s *Service) GetHoldout(ctx context.Context, owner, id uuid.UUID) (HoldoutM
 		COALESCE(latest.verification, 'unverified'), COALESCE(latest.reason, ''), latest.elapsed_ms
 		FROM evals e JOIN eval_holdouts h ON h.eval_id=e.id
 		LEFT JOIN LATERAL (
-			SELECT CASE WHEN a.state='pending' AND a.deadline_at <= statement_timestamp()
+			SELECT CASE WHEN a.state IN ('pending','active') AND a.deadline_at <= statement_timestamp()
 			            THEN 'expired' ELSE COALESCE(r.verdict,a.state) END AS verification,
 			       r.reason, r.elapsed_ms
 			FROM eval_holdout_attempts a LEFT JOIN eval_holdout_results r
@@ -93,17 +93,17 @@ func (s *Service) holdoutDraft(ctx context.Context, tx pgx.Tx, owner, id uuid.UU
 }
 
 func (s *Service) PutHoldout(ctx context.Context, owner, id uuid.UUID, body io.Reader, box *secretbox.Box) (HoldoutMetadata, error) {
-	manifest, err := evalholdout.Parse(body)
+	var input bytes.Buffer
+	manifest, err := evalholdout.Parse(io.TeeReader(body, &input))
 	if err != nil {
 		return HoldoutMetadata{}, err
 	}
 	if box == nil {
 		return HoldoutMetadata{}, ErrHoldoutUnavailable
 	}
-	plain, err := json.Marshal(manifest)
-	if err != nil {
-		return HoldoutMetadata{}, err
-	}
+	// Seal the bounded validated wire bytes. Re-encoding can expand escaped
+	// text past the transport cap and make an accepted bundle unreleasable.
+	plain := input.Bytes()
 	digest := fmt.Sprintf("%x", sha256.Sum256(plain))
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -162,49 +162,65 @@ func (s *Service) PutHoldout(ctx context.Context, owner, id uuid.UUID, body io.R
 	return out, tx.Commit(ctx)
 }
 
-// RequestHoldoutVerification records one short-lived intent. The controller
-// integration must be installed before any run or worker identity is issued.
-func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid.UUID) error {
+// RequestHoldoutVerification binds the receipt polling coordinates in the
+// same transaction as the queued intent. A repeated request can follow the
+// current attempt while it is still pending or active.
+func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid.UUID) (HoldoutMetadata, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return err
+		return HoldoutMetadata{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := s.holdoutDraft(ctx, tx, owner, id); err != nil {
-		return err
-	}
-	var version int32
-	var image string
-	err = tx.QueryRow(ctx, `SELECT version,image_digest FROM (SELECT version,image_digest,ciphertext FROM eval_holdouts
-		WHERE eval_id=$1 ORDER BY version DESC LIMIT 1) latest WHERE ciphertext IS NOT NULL`, id).Scan(&version, &image)
+	row, err := s.holdoutDraft(ctx, tx, owner, id)
 	if err != nil {
-		return mapNotFound(err)
+		return HoldoutMetadata{}, err
 	}
-	if err := checkHoldoutImage(ctx, tx, image); err != nil {
-		return err
+	out := HoldoutMetadata{Revision: row.Revision}
+	err = tx.QueryRow(ctx, `SELECT version,image_digest,bundle_digest,base_sha FROM (
+		SELECT version,image_digest,bundle_digest,base_sha,ciphertext FROM eval_holdouts
+		WHERE eval_id=$1 ORDER BY version DESC LIMIT 1
+	) latest WHERE ciphertext IS NOT NULL`, id).
+		Scan(&out.Version, &out.ImageDigest, &out.BundleDigest, &out.BaseSHA)
+	if err != nil {
+		return HoldoutMetadata{}, mapNotFound(err)
+	}
+	if err := checkHoldoutImage(ctx, tx, out.ImageDigest); err != nil {
+		return HoldoutMetadata{}, err
+	}
+	err = tx.QueryRow(ctx, `SELECT state FROM eval_holdout_attempts
+		WHERE eval_id=$1 AND version=$2 AND state IN ('pending','active')
+		  AND deadline_at > clock_timestamp()`, id, out.Version).Scan(&out.Verification)
+	if err == nil {
+		return out, tx.Commit(ctx)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return HoldoutMetadata{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts SET state='revoked'
-		WHERE eval_id=$1 AND state='pending' AND deadline_at <= statement_timestamp()`, id); err != nil {
-		return err
+		WHERE eval_id=$1 AND state IN ('pending','active') AND deadline_at <= clock_timestamp()`, id); err != nil {
+		return HoldoutMetadata{}, err
 	}
 	pending, err := holdoutTeardownPending(ctx, tx, id)
 	if err != nil {
-		return err
+		return HoldoutMetadata{}, err
 	}
 	if pending {
-		return ErrHoldoutTeardown
+		if err := tx.Commit(ctx); err != nil {
+			return HoldoutMetadata{}, err
+		}
+		return HoldoutMetadata{}, ErrHoldoutTeardown
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
-		VALUES ($1,$2,'pending',statement_timestamp()+interval '180 seconds',
+		VALUES ($1,$2,'pending',clock_timestamp()+interval '300 seconds',
 		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=''),0),
-		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0))
-		ON CONFLICT DO NOTHING`, id, version, image); err != nil {
-		return err
+		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0))`, id, out.Version, out.ImageDigest); err != nil {
+		return HoldoutMetadata{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return HoldoutMetadata{}, err
 	}
-	return ErrHoldoutUnavailable
+	out.Verification = "pending"
+	return out, nil
 }
 
 // Read while holding the eval lock, which serializes holdout admission.

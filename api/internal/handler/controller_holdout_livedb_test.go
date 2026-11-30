@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,12 +25,16 @@ func TestControllerHoldoutPlacementLiveDB(t *testing.T) {
 	repo := cliSeedOwnedRepo(t, pool, owner)
 	id, attempt := uuid.New(), uuid.New()
 	image := "sha256:" + strings.ReplaceAll(id.String()+uuid.NewString(), "-", "")
+	var originalSetting string
+	if err := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key='eval_holdouts_enabled'`).Scan(&originalSetting); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_attempts WHERE eval_id=$1`, id)
 		cliMustExec(t, pool, `DELETE FROM evals WHERE id=$1`, id)
 		cliMustExec(t, pool, `DELETE FROM runs WHERE user_id=$1`, owner)
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
-		cliMustExec(t, pool, `UPDATE app_settings SET value='false' WHERE key='eval_holdouts_enabled'`)
+		cliMustExec(t, pool, `UPDATE app_settings SET value=$1 WHERE key='eval_holdouts_enabled'`, originalSetting)
 	})
 	cliMustExec(t, pool, `UPDATE app_settings SET value='true' WHERE key='eval_holdouts_enabled'`)
 	cliMustExec(t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,
@@ -85,4 +90,27 @@ func TestControllerHoldoutPlacementLiveDB(t *testing.T) {
 	if err := json.Unmarshal(res.Body.Bytes(), &work); err != nil || len(work) != 1 || work[0].AttemptID != attempt || !work[0].Stop {
 		t.Fatalf("disabled controller work did not retain cleanup: %+v, err %v", work, err)
 	}
+
+	// More unresolved cleanup items than fit on one page must not hide the
+	// remaining items, even when the earlier items cannot be retired.
+	var orphanIDs []uuid.UUID
+	for i := 1; i <= 33; i++ {
+		orphanIDs = append(orphanIDs, uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012x", i)))
+	}
+	t.Cleanup(func() {
+		cliMustExec(t, pool, `DELETE FROM eval_holdout_attempts WHERE id=ANY($1::uuid[])`, orphanIDs)
+	})
+	cliMustExec(t, pool, `INSERT INTO eval_holdout_attempts (id,eval_id,version,run_id,state,deadline_at)
+		SELECT id,gen_random_uuid(),1,gen_random_uuid(),'revoked',now() FROM unnest($1::uuid[]) AS id`, orphanIDs)
+	res = call(http.MethodGet, workPath, testControllerToken, evalsvc.HoldoutPlacementProfile, http.StatusOK)
+	if err := json.Unmarshal(res.Body.Bytes(), &work); err != nil || len(work) != 32 || work[31].AttemptID != orphanIDs[31] {
+		t.Fatalf("unexpected first cleanup page, length %d, err %v", len(work), err)
+	}
+	res = call(http.MethodGet, workPath+"?after="+orphanIDs[31].String(), testControllerToken,
+		evalsvc.HoldoutPlacementProfile, http.StatusOK)
+	if err := json.Unmarshal(res.Body.Bytes(), &work); err != nil || len(work) != 2 || !work[0].Stop || !work[1].Stop ||
+		work[0].AttemptID != orphanIDs[32] || work[1].AttemptID != attempt {
+		t.Fatalf("unexpected later cleanup page %+v, err %v", work, err)
+	}
+
 }

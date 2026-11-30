@@ -1284,6 +1284,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountAnalyticsRoutes(r)
 
 		h.mountWorkerRoutes(r, proposalLimiter)
+		h.mountHoldoutWorkerRoutes(r)
 		h.mountControllerRoutes(r)
 		h.mountFetcherRoutes(r)
 	})
@@ -1319,6 +1320,7 @@ func (h *Handler) WorkerRoutes(proposalLimiter *mw.Limiter) http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		h.mountWorkerRoutes(r, proposalLimiter)
+		h.mountHoldoutWorkerRoutes(r)
 		h.mountControllerRoutes(r)
 		h.mountFetcherRoutes(r)
 	})

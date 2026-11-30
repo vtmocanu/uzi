@@ -21,6 +21,7 @@ import (
 func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	h, _, pool := cliLiveDB(t)
 	h.evalSvc = evalsvc.New(pool, nil, nil)
+	h.cfg.WorkerHostingEnabled = true
 	lim := mw.NewLimiter(100, time.Minute, nil)
 	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
 	ctx := context.Background()
@@ -32,6 +33,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 		issue_body,issue_digest,base_sha,max_trials,admission_summary)
 		VALUES ($1,$2,$3,$4,42,'test','',repeat('1',64),repeat('2',40),1,'{}')`, id, owner, repo, id.String())
 	adminJWT := cliMintJWT(t, pool, admin)
+	ownerJWT := cliMintJWT(t, pool, owner)
 	adminToken := cliMintToken(t, pool, admin, "admin_ro")
 	ownerToken := cliMintToken(t, pool, owner, "user")
 	path := "/api/evals/" + id.String() + "/holdout"
@@ -81,8 +83,18 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	foreignToken := cliMintToken(t, pool, cliSeedUser(t, pool, false), "user")
 	expect(bearerReqBody(router, http.MethodPut, path, foreignToken, manifest), http.StatusNotFound, "")
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, strings.Repeat(" ", evalholdout.MaxBundleBytes+1)), http.StatusRequestEntityTooLarge, "holdout_too_large")
-	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusOK, `"revision":2`)
+	ownerWriteWithoutCSRF := httptest.NewRequest(http.MethodPut, path, strings.NewReader(manifest))
+	ownerWriteWithoutCSRF.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: ownerJWT}) //nolint:gosec // Test request cookie.
+	ownerWriteResult := httptest.NewRecorder()
+	router.ServeHTTP(ownerWriteResult, ownerWriteWithoutCSRF)
+	expect(ownerWriteResult, http.StatusForbidden, "")
+	expect(cookieReq(t, router, http.MethodPut, path, ownerJWT, manifest), http.StatusOK, `"revision":2`)
 	expect(bearerReq(router, http.MethodGet, path, foreignToken), http.StatusNotFound, "")
+	expect(bearerReq(router, http.MethodGet, path, adminToken), http.StatusNotFound, "")
+	enable("false")
+	expect(bearerReqBody(router, http.MethodPost, strings.TrimSuffix(path, "/holdout")+"/confirm", ownerToken,
+		`{"revision":2}`), http.StatusConflict, "holdout_admission_unavailable")
+	enable("true")
 	var ciphertext []byte
 	var bundleDigest string
 	if err := pool.QueryRow(ctx, `SELECT ciphertext,bundle_digest FROM eval_holdouts WHERE eval_id=$1 AND version=1`, id).
@@ -99,7 +111,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 		t.Fatal("ciphertext opened under a different version")
 	}
 
-	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusServiceUnavailable, "holdout_verifier_unavailable")
+	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusAccepted, `"verification":"pending"`)
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"pending"`)
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusOK, `"revision":3`)
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"unverified"`)
@@ -125,7 +137,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	}
 	verify := func() {
 		t.Helper()
-		expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusServiceUnavailable, "holdout_verifier_unavailable")
+		expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusAccepted, `"verification":"pending"`)
 	}
 
 	verify()

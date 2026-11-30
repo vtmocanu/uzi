@@ -17,7 +17,7 @@ type HoldoutControllerWork struct {
 // ListHoldoutControllerWork discovers pending placement and teardown work.
 // Discovery confers no authority to create resources. Placement admission
 // rechecks policy and parent custody under the lifecycle locks.
-func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string) ([]HoldoutControllerWork, error) {
+func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string, after uuid.UUID) ([]HoldoutControllerWork, error) {
 	if profile != HoldoutPlacementProfile {
 		return nil, ErrHoldoutUnavailable
 	}
@@ -33,23 +33,20 @@ func (s *Service) ListHoldoutControllerWork(ctx context.Context, profile string)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `WITH work AS (
-		SELECT a.id, a.created_at, true AS stop
+	rows, err := tx.Query(ctx, `SELECT a.id, (a.run_id IS NOT NULL AND (
+			a.state IN ('finished','revoked') OR a.delete_requested OR e.id IS NULL
+			OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean)) AS stop
 		FROM eval_holdout_attempts a LEFT JOIN evals e ON e.id=a.eval_id
-		WHERE a.run_id IS NOT NULL AND a.teardown_confirmed_at IS NULL
-		  AND (a.state IN ('finished','revoked') OR a.delete_requested OR e.id IS NULL
-		       OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean)
-		UNION ALL
-		SELECT a.id, a.created_at, false
-		FROM eval_holdout_attempts a JOIN evals e ON e.id=a.eval_id
-		JOIN eval_holdouts h ON h.eval_id=a.eval_id AND h.version=a.version
-		JOIN eval_holdout_images i ON i.digest=h.image_digest
-		WHERE $1::boolean AND e.status='draft' AND h.ciphertext IS NOT NULL
-		  AND a.state='pending' AND NOT a.delete_requested AND a.teardown_confirmed_at IS NULL
-		  AND a.deadline_at > statement_timestamp()
-		  AND (a.run_id IS NOT NULL OR NOT fn_instance_intake_paused())
-	)
-	SELECT id, stop FROM work ORDER BY stop DESC, created_at, id LIMIT $2`, enabled, maintenanceBatchSize)
+		LEFT JOIN eval_holdouts h ON h.eval_id=a.eval_id AND h.version=a.version
+		LEFT JOIN eval_holdout_images i ON i.digest=h.image_digest
+		WHERE a.id > $2 AND a.teardown_confirmed_at IS NULL
+		  AND (a.run_id IS NOT NULL OR a.state='pending')
+		  AND ((a.run_id IS NOT NULL AND (a.state IN ('finished','revoked') OR a.delete_requested
+		          OR e.id IS NULL OR a.deadline_at <= statement_timestamp() OR NOT $1::boolean))
+		       OR ($1::boolean AND e.status='draft' AND h.ciphertext IS NOT NULL AND i.digest IS NOT NULL
+		          AND a.state='pending' AND NOT a.delete_requested AND a.deadline_at > statement_timestamp()
+		          AND (a.run_id IS NOT NULL OR NOT fn_instance_intake_paused())))
+		ORDER BY a.id LIMIT $3`, enabled, after, maintenanceBatchSize)
 	if err != nil {
 		return nil, err
 	}

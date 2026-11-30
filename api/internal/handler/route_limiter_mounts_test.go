@@ -830,6 +830,14 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/findings/done", noLimiter},
 	{"DELETE", "/api/findings/{id}/disposition", noLimiter},
 	{"POST", "/api/controller/status", noLimiter},
+	// The holdout controller uses fleet authority and workers use an exact
+	// attempt-bound identity. Neither surface carries a per-user limiter.
+	{"GET", "/api/controller/holdouts", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/reserve", noLimiter},
+	{"GET", "/api/holdout-worker/{attemptID}/bundle", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/claim", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/launch", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/result", noLimiter},
 	// Controller cordon control-write (PRD #422 M4): a fleet-scoped controller-only
 	// route behind RequireController, not a per-user credential, so no per-user
 	// limiter — like the poll and status routes above.

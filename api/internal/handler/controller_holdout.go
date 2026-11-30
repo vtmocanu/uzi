@@ -3,6 +3,8 @@ package handler
 import (
 	"net/http"
 
+	"github.com/google/uuid"
+
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 )
@@ -24,7 +26,16 @@ func (h *Handler) controllerHoldoutWork(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	work, err := h.evalSvc.ListHoldoutControllerWork(r.Context(), profile)
+	after := uuid.Nil
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		var err error
+		after, err = uuid.Parse(raw)
+		if err != nil || after.String() != raw {
+			httpx.Error(w, http.StatusBadRequest, "invalid holdout work cursor")
+			return
+		}
+	}
+	work, err := h.evalSvc.ListHoldoutControllerWork(r.Context(), profile, after)
 	if err != nil {
 		writeHoldoutError(w, err)
 		return

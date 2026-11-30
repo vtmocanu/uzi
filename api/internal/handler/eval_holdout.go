@@ -58,11 +58,16 @@ func (h *Handler) verifyEvalHoldout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := mw.UserFromContext(r.Context())
-	if err := h.evalSvc.RequestHoldoutVerification(r.Context(), user.ID, id); err != nil {
+	if !h.cfg.WorkerHostingEnabled {
+		writeHoldoutError(w, evalsvc.ErrHoldoutUnavailable)
+		return
+	}
+	out, err := h.evalSvc.RequestHoldoutVerification(r.Context(), user.ID, id)
+	if err != nil {
 		writeHoldoutError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusAccepted)
+	httpx.JSON(w, http.StatusAccepted, out)
 }
 
 func (h *Handler) listHoldoutImages(w http.ResponseWriter, r *http.Request) {
@@ -108,6 +113,8 @@ func writeHoldoutError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusServiceUnavailable, "holdout verification is unavailable", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutImageDenied), errors.Is(err, evalsvc.ErrHoldoutTeardown):
 		httpx.ErrorReason(w, http.StatusConflict, "holdout policy prevents this operation", err.Error())
+	case errors.Is(err, evalsvc.ErrHoldoutPlacementBusy):
+		httpx.ErrorReason(w, http.StatusConflict, "holdout placement is busy", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutIntakePaused):
 		httpx.ErrorReason(w, http.StatusConflict, "instance intake is paused", err.Error())
 	case errors.Is(err, evalsvc.ErrNotFound), errors.Is(err, evalsvc.ErrInvalidRequest),

@@ -7,13 +7,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 )
 
 const HoldoutPlacementProfile = "eval_holdout_v1"
 
-var ErrHoldoutIntakePaused = errors.New("instance_intake_paused")
+var (
+	ErrHoldoutIntakePaused  = errors.New("instance_intake_paused")
+	ErrHoldoutPlacementBusy = errors.New("holdout_placement_busy")
+)
 
 // HoldoutPlacement is the durable desired placement for one pending attempt.
 type HoldoutPlacement struct {
@@ -111,9 +115,9 @@ func (s *Service) reserveHoldoutPlacement(ctx context.Context, tx pgx.Tx, attemp
 
 	var ownedRepo uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT r.id FROM repos r JOIN forge_connections c ON c.id=r.connection_id
-		WHERE r.id=$1 AND c.user_id=$2 FOR SHARE OF r,c`, out.RepoID, out.OwnerID).Scan(&ownedRepo)
+		WHERE r.id=$1 AND c.user_id=$2 FOR SHARE OF r,c NOWAIT`, out.RepoID, out.OwnerID).Scan(&ownedRepo)
 	if err != nil {
-		return out, mapNotFound(err)
+		return out, holdoutPlacementLockError(mapNotFound(err))
 	}
 
 	switch {
@@ -121,13 +125,13 @@ func (s *Service) reserveHoldoutPlacement(ctx context.Context, tx pgx.Tx, attemp
 		var queuedRun uuid.UUID
 		err = tx.QueryRow(ctx, `SELECT id FROM runs
 			WHERE id=$1 AND user_id=$2 AND repo_id=$3 AND kind=$4 AND issue_iid IS NULL
-			  AND status='queued' AND worker_id IS NULL AND claim_generation=0 FOR SHARE`,
+			  AND status='queued' AND worker_id IS NULL AND claim_generation=0 FOR SHARE NOWAIT`,
 			*runID, out.OwnerID, out.RepoID, runkind.EvalHoldout).Scan(&queuedRun)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return out, ErrStateConflict
 		}
 		if err != nil {
-			return out, err
+			return out, holdoutPlacementLockError(err)
 		}
 		out.RunID, out.WorkerID = *runID, *workerID
 	case runID == nil && workerID == nil:
@@ -181,4 +185,15 @@ func checkHoldoutFreshIntake(ctx context.Context, tx pgx.Tx) error {
 		return ErrHoldoutIntakePaused
 	}
 	return nil
+}
+
+// Parent deletes take locks on runs and sources before cascading to evals.
+// Lifecycle operations already hold the eval lock, so they use NOWAIT at
+// the reverse seam and roll back promptly rather than wait in a deadlock.
+func holdoutPlacementLockError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return ErrHoldoutPlacementBusy
+	}
+	return err
 }

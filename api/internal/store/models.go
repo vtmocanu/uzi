@@ -561,6 +561,11 @@ type EvalHoldoutAttempt struct {
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	TeardownConfirmedAt pgtype.Timestamptz `json:"teardown_confirmed_at"`
 	DeleteRequested     bool               `json:"delete_requested"`
+	JoinTokenHash       []byte             `json:"join_token_hash"`
+	PreparedImageDigest pgtype.Text        `json:"prepared_image_digest"`
+	ProfileVerifiedAt   pgtype.Timestamptz `json:"profile_verified_at"`
+	BundleReleasedAt    pgtype.Timestamptz `json:"bundle_released_at"`
+	LaunchReservedAt    pgtype.Timestamptz `json:"launch_reserved_at"`
 }
 
 type EvalHoldoutImage struct {
