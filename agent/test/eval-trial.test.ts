@@ -622,27 +622,29 @@ process.stdin.on("end", () => {
       }
       let timedOutAtUpload = false;
       if (outcome === "publication_timeout") {
-        const executable = path.join(fx.dataDir, "publication-timeout-scanner");
-        const marker = "publication-scanner-started";
-        fs.writeFileSync(executable, `#!${process.execPath}
-require("node:fs").writeFileSync(${JSON.stringify(path.join(fx.dataDir, marker))}, "");
-process.stdin.resume();
-setInterval(() => {}, 1000);
-`, { mode: 0o700 });
-        restartGitCache({ gitleaksBin: executable });
-        const deadline = new AbortController();
-        observeArtifactUpload = () => { timedOutAtUpload = deadline.signal.aborted; };
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 10_000 ? 50 : ms));
+        let scannerSignal: AbortSignal | undefined;
+        observeArtifactUpload = () => {
+          timedOutAtUpload = scannerSignal?.aborted === true && scannerSignal.reason?.name === "TimeoutError";
+        };
         t.after(() => { observeArtifactUpload = undefined; });
-        const scan = git.scanEvalPublication.bind(git);
-        t.mock.method(git, "scanEvalPublication", async (inputs: Parameters<typeof scan>[0], signal: AbortSignal) => {
-          const watcher = fs.watch(fx.dataDir, (_event, name) => {
-            if (name === marker) deadline.abort(new DOMException("Scan deadline elapsed", "TimeoutError"));
-          });
-          try {
-            return await scan(inputs, AbortSignal.any([signal, deadline.signal]));
-          } finally {
-            watcher.close();
+        t.mock.method(git, "scanEvalPublication", async (_inputs: unknown, signal: AbortSignal) => {
+          scannerSignal = signal;
+          // A hanging scanner waits for the caller's signal. Bound the test
+          // independently so removal of the runner's timeout fails promptly.
+          if (!signal.aborted) {
+            await new Promise<void>(resolve => {
+              const stop = () => {
+                clearTimeout(watchdog);
+                signal.removeEventListener("abort", stop);
+                resolve();
+              };
+              const watchdog = setTimeout(stop, 1_000);
+              signal.addEventListener("abort", stop, { once: true });
+            });
           }
+          return false;
         });
       }
       if (outcome === "scan_error") t.mock.method(git, "scanObjectsForRunEnv", async () => ({ trusted: false, reason: "fixture" }));
