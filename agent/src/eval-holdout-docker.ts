@@ -1,0 +1,224 @@
+import { request } from "node:http";
+import type { RequestOptions } from "node:http";
+import type { Duplex } from "node:stream";
+import { finished } from "node:stream/promises";
+import { z } from "zod";
+import type { HoldoutDockerClient } from "./eval-holdout-runner.js";
+
+type LauncherOutcome = Awaited<ReturnType<HoldoutDockerClient["startAndWait"]>>;
+
+// Pin an API version that supports recursive read-only bind mounts.
+const api = "/v1.47";
+const maxResponseBytes = 4 * 1024 ** 2;
+const maxManifestBytes = 2 * 1024 ** 2;
+const maxFrameBytes = 66;
+const setupFailed = { kind: "setup_failed" } as const;
+const sha256 = /^sha256:[0-9a-f]{64}$/;
+const localImage = z.object({
+  Id: z.string().regex(sha256),
+  RepoDigests: z.array(z.string()).nullable(),
+  Config: z.object({ Volumes: z.record(z.string(), z.unknown()).nullish() }),
+});
+const imageSummary = localImage.pick({ Id: true, RepoDigests: true });
+
+async function readJson(response: AsyncIterable<Buffer>): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of response) {
+    size += chunk.length;
+    if (size > maxResponseBytes) throw new Error("Docker response exceeds limit");
+    chunks.push(chunk);
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+}
+
+async function readLauncherFrame(stream: Duplex): Promise<LauncherOutcome> {
+  const header = Buffer.alloc(8);
+  const frame = Buffer.alloc(maxFrameBytes);
+  let headerSize = 0;
+  let frameSize = 0;
+  let remaining = 0;
+  for await (const chunk of stream as AsyncIterable<Buffer>) {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (remaining === 0) {
+        const size = Math.min(header.length - headerSize, chunk.length - offset);
+        chunk.copy(header, headerSize, offset, offset + size);
+        headerSize += size;
+        offset += size;
+        if (headerSize < header.length) continue;
+        remaining = header.readUInt32BE(4);
+        if (header.readUInt32BE(0) !== 0x01000000 || remaining === 0
+          || remaining > maxFrameBytes - frameSize) {
+          throw new Error("Invalid Docker launcher output stream");
+        }
+        headerSize = 0;
+      }
+      const size = Math.min(remaining, chunk.length - offset);
+      chunk.copy(frame, frameSize, offset, offset + size);
+      frameSize += size;
+      offset += size;
+      remaining -= size;
+    }
+  }
+  if (headerSize !== 0 || remaining !== 0) throw new Error("Truncated Docker launcher output");
+
+  // The Go launcher emits a compact JSON object with this exact field order.
+  // Matching its wire form also rejects duplicate keys and extra lines.
+  const line = frame.toString("latin1", 0, frameSize);
+  if (line === '{"kind":"setup_failed"}\n') return setupFailed;
+  const match = /^\{"kind":"test_completed","exitCode":(0|[1-9][0-9]{0,2}),"declaredCase":"(passed|failed|invalid)"\}\n/.exec(line);
+  const exitCode = Number(match?.[1]);
+  const declaredCase = match?.[2];
+  if (match?.[0] !== line || exitCode > 255
+    || (declaredCase !== "passed" && declaredCase !== "failed" && declaredCase !== "invalid")) {
+    throw new Error("Invalid launcher frame");
+  }
+  return { kind: "test_completed", exitCode, declaredCase };
+}
+
+/** Connect to the trusted private Docker daemon; the owner supplies pod-scoped reservation. */
+export function createHoldoutDockerClient(options: {
+  readonly socketPath: string;
+  readonly reserveLaunch: HoldoutDockerClient["reserveLaunch"];
+}): HoldoutDockerClient {
+  const { socketPath, reserveLaunch } = options;
+
+  function call(
+    method: string, path: string, signal: AbortSignal, status: number, body?: object, allowMissing = false,
+  ): Promise<unknown> {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const headers = payload === undefined ? undefined : {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+    };
+    return new Promise((resolve, reject) => {
+      const req = request({ socketPath, path: api + path, method, signal, headers, agent: false }, (res) => {
+        if (res.statusCode === 404 && allowMissing) {
+          res.destroy();
+          resolve(null);
+        } else if (res.statusCode !== status) {
+          res.destroy();
+          reject(new Error("Unexpected Docker response status"));
+        } else if (status === 204) {
+          res.resume();
+          resolve(undefined);
+        } else {
+          void readJson(res).then(resolve, reject);
+        }
+      });
+      req.once("error", reject);
+      req.end(payload);
+    });
+  }
+
+  function attach(path: string, signal: AbortSignal): Promise<Duplex> {
+    const requestOptions: RequestOptions = {
+      socketPath, path: api + path, method: "POST", signal, agent: false,
+      headers: { Connection: "Upgrade", Upgrade: "tcp", "Content-Length": 0 },
+    };
+    return new Promise((resolve, reject) => {
+      const req = request(requestOptions, (res) => {
+        res.destroy();
+        reject(new Error("Docker attach did not upgrade"));
+      });
+      req.once("error", reject);
+      req.once("upgrade", (res, socket, head) => {
+        if (res.statusCode !== 101 || res.headers.upgrade?.toLowerCase() !== "tcp") {
+          socket.destroy();
+          reject(new Error("Invalid Docker attach upgrade"));
+          return;
+        }
+        if (head.length > 0) socket.unshift(head);
+        resolve(socket);
+      });
+      req.end();
+    });
+  }
+
+  return {
+    reserveLaunch,
+
+    async inspectLocalImage(reference, signal) {
+      let lookup = reference;
+      if (sha256.test(reference)) {
+        const inventory = z.array(imageSummary).parse(
+          await call("GET", "/images/json?digests=1", signal, 200),
+        );
+        const matches = new Set(inventory
+          .filter((image) => image.RepoDigests?.some((digest) => digest.endsWith(`@${reference}`)))
+          .map((image) => image.Id));
+        if (matches.size !== 1) return null;
+        lookup = [...matches][0]!;
+      }
+      const reply = await call("GET", `/images/${encodeURIComponent(lookup)}/json`, signal, 200, undefined, true);
+      if (reply === null) return null;
+      const image = localImage.parse(reply);
+      if (sha256.test(reference) && image.Id !== lookup) return null;
+      const repoDigests = image.RepoDigests ?? [];
+      if (!repoDigests.some((digest) => sha256.test(reference)
+        ? digest.endsWith(`@${reference}`)
+        : digest === reference)) return null;
+      return { id: image.Id, repoDigests, volumes: Object.keys(image.Config.Volumes ?? {}) };
+    },
+
+    async create(spec, signal) {
+      const info = z.object({ SecurityOptions: z.array(z.string()) }).parse(
+        await call("GET", "/info", signal, 200),
+      );
+      if (spec.seccomp !== "docker-default" || !info.SecurityOptions.includes("name=seccomp,profile=builtin")) {
+        throw new Error("Docker built-in seccomp profile is unavailable");
+      }
+      const created = z.object({ Id: z.string(), Warnings: z.array(z.string()).nullish() }).parse(
+        await call("POST", `/containers/create?name=${encodeURIComponent(spec.name)}`, signal, 201, spec.config),
+      );
+      if (created.Warnings?.length) throw new Error("Docker reported create warnings");
+      return { id: created.Id };
+    },
+
+    async startAndWait(id, launcherInput, signal) {
+      if (!/^[0-9a-f]{64}$/.test(id) || launcherInput.length === 0 || launcherInput.length > maxManifestBytes) {
+        return setupFailed;
+      }
+      const path = `/containers/${id}`;
+      const operation = new AbortController();
+      const operationSignal = AbortSignal.any([signal, operation.signal]);
+      let stream: Duplex | undefined;
+      const abort = () => stream?.destroy(new Error("Docker attach aborted"));
+      try {
+        stream = await attach(`${path}/attach?stream=1&stdin=1&stdout=1&stderr=1&logs=0`, operationSignal);
+        const attached = stream;
+        operationSignal.throwIfAborted();
+        operationSignal.addEventListener("abort", abort, { once: true });
+        const [outcome] = await Promise.all([
+          readLauncherFrame(attached),
+          (async () => {
+            await call("POST", `${path}/start`, operationSignal, 204);
+            operationSignal.throwIfAborted();
+            // Half-close the hijacked socket to deliver EOF while retaining stdout.
+            if (!attached.writable) throw new Error("Docker attach input closed before write");
+            const inputFinished = finished(attached, { readable: false, signal: operationSignal, cleanup: true });
+            attached.end(launcherInput);
+            await inputFinished;
+            z.object({ StatusCode: z.literal(0), Error: z.null().optional() }).parse(
+              await call("POST", `${path}/wait?condition=not-running`, operationSignal, 200),
+            );
+          })(),
+        ]);
+        z.object({
+          State: z.object({
+            Status: z.literal("exited"), ExitCode: z.literal(0), OOMKilled: z.literal(false), Error: z.literal(""),
+          }),
+        }).parse(await call("GET", `${path}/json`, operationSignal, 200));
+        operationSignal.throwIfAborted();
+        return outcome;
+      } catch {
+        return setupFailed;
+      } finally {
+        operationSignal.removeEventListener("abort", abort);
+        operation.abort();
+        stream?.destroy();
+      }
+    },
+  };
+}

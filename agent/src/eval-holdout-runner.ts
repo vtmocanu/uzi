@@ -4,6 +4,7 @@ const holdoutStagePath = "/var/lib/uzi-holdout/stage";
 const GiB = 1024 ** 3;
 const scratchBytes = 512 * 1024 ** 2;
 const deadlineMs = 180_000;
+const maxManifestBytes = 2 * 1024 ** 2;
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
 
 interface OuterLimitsEvidence {
@@ -31,6 +32,12 @@ interface HoldoutCreateRequest {
     readonly Entrypoint: readonly ["/usr/local/bin/uzi-holdout-launcher"];
     readonly Cmd: readonly [];
     readonly Healthcheck: { readonly Test: readonly ["NONE"] };
+    readonly AttachStdin: true;
+    readonly AttachStdout: true;
+    readonly AttachStderr: true;
+    readonly OpenStdin: true;
+    readonly StdinOnce: true;
+    readonly Tty: false;
     readonly WorkingDir: "/stage";
     readonly Env: readonly ["PATH=/usr/local/bin:/usr/bin:/bin"];
     readonly HostConfig: {
@@ -42,6 +49,8 @@ interface HoldoutCreateRequest {
         readonly BindOptions: { readonly Propagation: "rprivate"; readonly ReadOnlyForceRecursive: true };
       }];
       readonly Tmpfs: Readonly<Record<"/scratch", string>>;
+      readonly Init: false;
+      readonly AutoRemove: false;
       readonly NetworkMode: "none";
       readonly IpcMode: "none";
       readonly PidMode: "";
@@ -78,11 +87,20 @@ export interface HoldoutDockerClient {
    * Start this container and return only the trusted launcher's typed evidence.
    * Container death, OOM and launcher protocol failures are setup failures.
    */
-  startAndWait(id: string, signal: AbortSignal): Promise<LauncherOutcome>;
+  startAndWait(id: string, launcherInput: Buffer, signal: AbortSignal): Promise<LauncherOutcome>;
 }
 
 interface HoldoutBaseInput {
-  readonly imageDigest: string;
+  // Validated manifest metadata. The stager consumes the overlays separately.
+  readonly manifest: {
+    readonly version: 1;
+    readonly image_digest: string;
+    readonly build_argv: readonly string[];
+    readonly test_argv: readonly string[];
+    readonly assertion: string;
+  };
+  // Optional repository-qualified local lookup of the same manifest digest.
+  readonly imageDigest?: string;
   // Prepared by the trusted stager, which enforces tree size and ownership.
   readonly stagePath: string;
   readonly outerLimits: OuterLimitsEvidence;
@@ -132,6 +150,12 @@ function createRequest(name: string, imageId: string, stagePath: string): Holdou
       Entrypoint: ["/usr/local/bin/uzi-holdout-launcher"],
       Cmd: [],
       Healthcheck: { Test: ["NONE"] },
+      AttachStdin: true,
+      AttachStdout: true,
+      AttachStderr: true,
+      OpenStdin: true,
+      StdinOnce: true,
+      Tty: false,
       WorkingDir: "/stage",
       Env: ["PATH=/usr/local/bin:/usr/bin:/bin"],
       HostConfig: {
@@ -143,6 +167,8 @@ function createRequest(name: string, imageId: string, stagePath: string): Holdou
           BindOptions: { Propagation: "rprivate", ReadOnlyForceRecursive: true },
         }],
         Tmpfs: { "/scratch": `rw,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=${scratchBytes}` },
+        Init: false,
+        AutoRemove: false,
         NetworkMode: "none",
         IpcMode: "none",
         PidMode: "",
@@ -165,9 +191,10 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
     if (reserved) return { verdict: setupFailed, cleanup: null };
     reserved = true;
 
-    const { imageDigest, stagePath, outerLimits } = input;
+    const { manifest, stagePath, outerLimits } = input;
+    const imageDigest = input.imageDigest ?? manifest.image_digest;
     const digest = imageDigest.slice(imageDigest.lastIndexOf("@") + 1);
-    if (!digestPattern.test(digest) || (imageDigest !== digest && !/^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$/.test(imageDigest)) || stagePath !== holdoutStagePath || !limitsEnforced(outerLimits)) {
+    if (digest !== manifest.image_digest || !digestPattern.test(digest) || (imageDigest !== digest && !/^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$/.test(imageDigest)) || stagePath !== holdoutStagePath || !limitsEnforced(outerLimits)) {
       return { verdict: setupFailed, cleanup: null };
     }
 
@@ -179,6 +206,15 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
     async function launch(): Promise<BaseVerdict> {
       try {
         signal.throwIfAborted();
+        const launcherInput = Buffer.from(JSON.stringify({
+          version: manifest.version,
+          image_digest: digest,
+          build_argv: manifest.build_argv,
+          test_argv: manifest.test_argv,
+          assertion: manifest.assertion,
+          files: [],
+        }));
+        if (launcherInput.length > maxManifestBytes) return setupFailed;
         const image = await docker.inspectLocalImage(imageDigest, signal);
         signal.throwIfAborted();
         if (!image || !digestPattern.test(image.id) || image.volumes.length !== 0
@@ -195,7 +231,7 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
         const container = await docker.create(createRequest(name, image.id, stagePath), signal);
         signal.throwIfAborted();
         if (!/^[0-9a-f]{64}$/.test(container.id)) return setupFailed;
-        const outcome = await docker.startAndWait(container.id, signal);
+        const outcome = await docker.startAndWait(container.id, launcherInput, signal);
         signal.throwIfAborted();
         return classify(outcome);
       } catch {

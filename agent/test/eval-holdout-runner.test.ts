@@ -8,7 +8,16 @@ const digest = `sha256:${"a".repeat(64)}`;
 const imageDigest = `registry.example/offline/test@${digest}`;
 const image = { id: `sha256:${"b".repeat(64)}`, repoDigests: [imageDigest], volumes: [] };
 const container = { id: "c".repeat(64) };
+const manifest = {
+  version: 1,
+  image_digest: digest,
+  build_argv: ["build"],
+  test_argv: ["test", "{UZI_JUNIT_PATH}"],
+  assertion: "suite.case",
+  files: [{ path: "sentinel.txt", content: "stage-only contents" }],
+} as const;
 const input = {
+  manifest,
   imageDigest,
   stagePath: "/var/lib/uzi-holdout/stage",
   outerLimits: { cpuMillis: 1000, memoryBytes: 2_147_483_648, pids: 128 },
@@ -47,10 +56,10 @@ function fakeDocker(overrides: Partial<HoldoutDockerClient> = {}) {
       requests.push(request);
       return overrides.create ? overrides.create(request, signal) : container;
     },
-    async startAndWait(id, signal) {
+    async startAndWait(id, launcherInput, signal) {
       calls.push("start");
       assert.equal(id, container.id);
-      return overrides.startAndWait ? overrides.startAndWait(id, signal) : red;
+      return overrides.startAndWait ? overrides.startAndWait(id, launcherInput, signal) : red;
     },
   };
   return { docker, calls, requests };
@@ -81,6 +90,12 @@ test("creates with the fixed policy and locally inspected immutable image ID", a
       Entrypoint: ["/usr/local/bin/uzi-holdout-launcher"],
       Cmd: [],
       Healthcheck: { Test: ["NONE"] },
+      AttachStdin: true,
+      AttachStdout: true,
+      AttachStderr: true,
+      OpenStdin: true,
+      StdinOnce: true,
+      Tty: false,
       WorkingDir: "/stage",
       Env: ["PATH=/usr/local/bin:/usr/bin:/bin"],
       HostConfig: {
@@ -92,6 +107,8 @@ test("creates with the fixed policy and locally inspected immutable image ID", a
           BindOptions: { Propagation: "rprivate", ReadOnlyForceRecursive: true },
         }],
         Tmpfs: { "/scratch": "rw,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=536870912" },
+        Init: false,
+        AutoRemove: false,
         NetworkMode: "none",
         IpcMode: "none",
         PidMode: "",
@@ -266,7 +283,7 @@ test("the 180-second deadline aborts an in-flight launcher and returns cleanup i
   const entered = deferred<AbortSignal>();
   const reply = deferred<Outcome>();
   const { docker, requests } = fakeDocker({
-    startAndWait(_id, signal) {
+    startAndWait(_id, _launcherInput, signal) {
       entered.resolve(signal);
       return reply.promise;
     },
@@ -282,4 +299,27 @@ test("the 180-second deadline aborts an in-flight launcher and returns cleanup i
     cleanup: { kind: "reconcile_container", name: requests[0]?.name },
   });
   reply.resolve(red);
+});
+
+test("sends only bounded execution metadata to the launcher", async () => {
+  const { docker, calls } = fakeDocker({
+    async startAndWait(_id, payload) {
+      assert.deepEqual(JSON.parse(payload.toString("utf8")), { ...manifest, files: [] });
+      return red;
+    },
+  });
+  assert.equal((await createHoldoutRunner(docker)(input)).verdict, "base_red");
+  calls.length = 0;
+  assert.deepEqual(await createHoldoutRunner(docker)({
+    ...input, manifest: { ...manifest, assertion: "é".repeat(1024 ** 2) },
+  }), setupFailed);
+  assert.deepEqual(calls, []);
+});
+
+test("refuses a lookup digest different from the manifest digest", async () => {
+  const { docker, calls } = fakeDocker();
+  assert.deepEqual(await createHoldoutRunner(docker)({
+    ...input, imageDigest: `sha256:${"d".repeat(64)}`,
+  }), setupFailed);
+  assert.deepEqual(calls, []);
 });
