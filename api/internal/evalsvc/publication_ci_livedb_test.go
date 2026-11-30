@@ -627,6 +627,52 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	}
 }
 
+func TestPublicationCIPollsPastTwoContendedBatchesLiveDB(t *testing.T) {
+	ctx := t.Context()
+	free := newPublicationCIFixture(t, time.Minute)
+	now := time.Now().Truncate(time.Microsecond)
+	free.exec(t, `UPDATE eval_publications SET ci_deadline_at=$2 WHERE id=$1`, free.draft.ID, now.Add(15*time.Second))
+	for _, due := range []time.Time{time.Unix(1, 0), time.Unix(2, 0)} {
+		blocked := newPublicationCIFixture(t, time.Minute)
+		blocked.exec(t, `UPDATE eval_publications SET ci_deadline_at=$2, ci_next_poll_at=$3 WHERE id=$1`,
+			blocked.draft.ID, now.Add(10*time.Second), due)
+		blocked.exec(t, `INSERT INTO eval_publications (
+			eval_id, trial_id, owner_user_id, repo_id, connection_id, eval_revision, policy_revision,
+			forge_origin, forge_project_id, artifact_receipt_id, artifact_digest, base_sha, original_head_sha,
+			tree_sha, neutral_sha, source_ref, target_ref, review_lifetime_seconds, slot, stage,
+			repository_visibility, review_expires_at, ci_deadline_at, ci_next_poll_at
+		)
+		SELECT p.eval_id, gen_random_uuid(), p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision,
+			p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha,
+			p.tree_sha, p.neutral_sha, left(p.source_ref, -1) || n, p.target_ref, p.review_lifetime_seconds, n, 'published',
+			p.repository_visibility, p.review_expires_at, p.ci_deadline_at, p.ci_next_poll_at
+		FROM eval_publications p CROSS JOIN generate_series(2, 6) n WHERE p.id=$1`, blocked.draft.ID)
+		t.Cleanup(func() {
+			if _, err := blocked.pool.Exec(context.Background(),
+				`DELETE FROM eval_publications WHERE eval_id=$1 AND id<>$2`, blocked.evalID, blocked.draft.ID); err != nil {
+				t.Error(err)
+			}
+		})
+		lock, err := blocked.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lock.Rollback(ctx) }()
+		if err := blocked.q.WithTx(lock).LockEvalOwner(ctx, blocked.draft.OwnerUserID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reconstruct the runtime on each tick to exercise restart-independent selection.
+	for tick := range 3 {
+		runtime := free.runtime
+		runtime.ciClock = func() time.Time { return now.Add(time.Duration(tick) * publicationPoll) }
+		runtime.tickCI(ctx)
+	}
+	if got := free.check(t); free.code.reads != 1 || got.State != "passed" {
+		t.Fatalf("contended rows prevented timely CI poll: reads=%d state=%s", free.code.reads, got.State)
+	}
+}
+
 func TestPublicationCIStaleDeferralLosesToReplicaLiveDB(t *testing.T) {
 	f := newPublicationCIFixture(t, time.Minute)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

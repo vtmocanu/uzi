@@ -23,6 +23,14 @@ RETURNING *;
 SELECT p.* FROM eval_publications p
 WHERE p.stage = 'published'
   AND p.id <> ALL(COALESCE(sqlc.narg(excluded)::uuid[], '{}'::uuid[]))
+  -- The second pass skips owners currently holding the lock class from
+  -- LockEvalOwner. This is a scheduling hint; each poll still takes the lock.
+  AND (NOT sqlc.arg(skip_busy_owners)::boolean OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_locks l
+      WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 1970955638
+        AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+        AND l.objid::bigint = (hashtext(p.owner_user_id::text)::bigint & 4294967295)
+  ))
   AND (
     p.ci_next_poll_at <= @due_at OR (
         p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (

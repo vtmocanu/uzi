@@ -57,8 +57,8 @@ func (r publicationRuntime) runCIOnTicks(ctx context.Context, ticks <-chan time.
 }
 
 func (r publicationRuntime) tickCI(ctx context.Context) {
-	// A contended batch may fill every slot. Give other owners an immediate
-	// bounded turn even if a writer holds the rows we tried to defer.
+	// Keep the first pass in deadline order. If contention fills that batch,
+	// give other owners a bounded turn even when busy rows must stay eligible.
 	if attempted := r.pollDueCI(ctx, nil); len(attempted) > 0 && ctx.Err() == nil {
 		r.pollDueCI(ctx, attempted)
 	}
@@ -67,7 +67,8 @@ func (r publicationRuntime) tickCI(ctx context.Context) {
 func (r publicationRuntime) pollDueCI(ctx context.Context, exclude []uuid.UUID) []uuid.UUID {
 	listCtx, cancel := context.WithTimeout(ctx, publicationPoll)
 	rows, err := r.q.ListDueEvalPublicationCI(listCtx, store.ListDueEvalPublicationCIParams{
-		DueAt: publicationTime(time.Now()), BatchLimit: publicationCIBatchLimit, Excluded: exclude,
+		DueAt: publicationTime(time.Now()), BatchLimit: publicationCIBatchLimit,
+		Excluded: exclude, SkipBusyOwners: len(exclude) > 0,
 	})
 	cancel()
 	if err != nil {

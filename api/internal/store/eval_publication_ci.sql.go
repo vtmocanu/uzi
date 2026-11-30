@@ -67,8 +67,16 @@ const listDueEvalPublicationCI = `-- name: ListDueEvalPublicationCI :many
 SELECT p.id, p.eval_id, p.trial_id, p.owner_user_id, p.repo_id, p.connection_id, p.eval_revision, p.policy_revision, p.forge_origin, p.forge_project_id, p.artifact_receipt_id, p.artifact_digest, p.base_sha, p.original_head_sha, p.tree_sha, p.neutral_sha, p.source_ref, p.target_ref, p.review_lifetime_seconds, p.slot, p.generation, p.stage, p.authority_revoked_at, p.next_attempt_at, p.created_at, p.review_expires_at, p.pr_number, p.pr_url, p.guarded_target_sha, p.published_base_sha, p.reason, p.repository_visibility, p.pr_id, p.pr_node_id, p.cleanup_verified, p.ci_deadline_at, p.ci_next_poll_at, p.ci_last_polled_at, p.ci_poll_count, p.ci_base_drift FROM eval_publications p
 WHERE p.stage = 'published'
   AND p.id <> ALL(COALESCE($1::uuid[], '{}'::uuid[]))
+  -- The second pass skips owners currently holding the lock class from
+  -- LockEvalOwner. This is a scheduling hint; each poll still takes the lock.
+  AND (NOT $2::boolean OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_locks l
+      WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 1970955638
+        AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+        AND l.objid::bigint = (hashtext(p.owner_user_id::text)::bigint & 4294967295)
+  ))
   AND (
-    p.ci_next_poll_at <= $2 OR (
+    p.ci_next_poll_at <= $3 OR (
         p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
             SELECT 1 FROM eval_publication_settings s
             WHERE s.eval_id = p.eval_id AND s.eval_revision = p.eval_revision
@@ -77,17 +85,23 @@ WHERE p.stage = 'published'
     )
 )
 ORDER BY p.ci_next_poll_at NULLS FIRST, p.id
-LIMIT $3::int
+LIMIT $4::int
 `
 
 type ListDueEvalPublicationCIParams struct {
-	Excluded   []uuid.UUID        `json:"excluded"`
-	DueAt      pgtype.Timestamptz `json:"due_at"`
-	BatchLimit int32              `json:"batch_limit"`
+	Excluded       []uuid.UUID        `json:"excluded"`
+	SkipBusyOwners bool               `json:"skip_busy_owners"`
+	DueAt          pgtype.Timestamptz `json:"due_at"`
+	BatchLimit     int32              `json:"batch_limit"`
 }
 
 func (q *Queries) ListDueEvalPublicationCI(ctx context.Context, arg ListDueEvalPublicationCIParams) ([]EvalPublication, error) {
-	rows, err := q.db.Query(ctx, listDueEvalPublicationCI, arg.Excluded, arg.DueAt, arg.BatchLimit)
+	rows, err := q.db.Query(ctx, listDueEvalPublicationCI,
+		arg.Excluded,
+		arg.SkipBusyOwners,
+		arg.DueAt,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
