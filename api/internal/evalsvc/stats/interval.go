@@ -60,7 +60,7 @@ func Bootstrap(differences []float64, seed [32]byte) Paired {
 	}
 	const draws = 2000
 	samples := make([]float64, draws)
-	rng := rand.New(rand.NewChaCha8(seed)) //nolint:gosec // G404: bootstrapping requires reproducible draws for the published seed.
+	rng := rand.New(rand.NewChaCha8(seed)) //nolint:gosec // G404: bootstrapping requires reproducible draws from the eval IDs.
 	for i := range samples {
 		var resampled float64
 		for range differences {

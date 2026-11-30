@@ -52,3 +52,21 @@ func TestEvalCompareCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestEvalCompareSingleLine(t *testing.T) {
+	const response = `{"pass_rate_difference_status":"insufficient\ndata\tfrom API"}`
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, response)
+	}
+	code, out, stderr := runEvalTest(t, handler, false, "compare", evalTestID)
+	if code != uzicli.ExitOK || out != "Pass-rate difference  insufficient data from API\n" {
+		t.Fatalf("comparison text escaped its line: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	code, out, stderr = runEvalTest(t, handler, false, "compare", evalTestID, "--json")
+	var raw struct {
+		Status string `json:"pass_rate_difference_status"`
+	}
+	if code != uzicli.ExitOK || json.Unmarshal([]byte(out), &raw) != nil || raw.Status != "insufficient\ndata\tfrom API" {
+		t.Fatalf("comparison JSON changed: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+}
