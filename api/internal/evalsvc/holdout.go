@@ -179,8 +179,11 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 	if teardownPending {
 		return ErrHoldoutTeardown
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at)
-		VALUES ($1,$2,'pending',statement_timestamp()+interval '180 seconds') ON CONFLICT DO NOTHING`, id, version); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
+		VALUES ($1,$2,'pending',statement_timestamp()+interval '180 seconds',
+		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=''),0),
+		        COALESCE((SELECT generation FROM eval_holdout_policy_generations WHERE policy_key=$3),0))
+		ON CONFLICT DO NOTHING`, id, version, image); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

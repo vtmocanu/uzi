@@ -339,6 +339,13 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for key, value := range req.Settings {
+		if key == evalsvc.HoldoutsEnabledKey {
+			if err := evalsvc.WriteHoldoutsEnabled(ctx, tx, actor.ID, value); err != nil {
+				writeHoldoutError(w, err)
+				return
+			}
+			continue
+		}
 		// Secret keys are sealed here (never stored in the clear); non-secret keys
 		// pass through verbatim. Single write-side seam — see settings.ValueForStorage.
 		toStore, sealErr := settings.ValueForStorage(h.box, key, value)
@@ -356,12 +363,6 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			// be logged, and nothing in app_settings should be assumed loggable.
 			slog.Error("update settings: upsert failed", "error", err)
 			httpx.Error(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-	if req.Settings[evalsvc.HoldoutsEnabledKey] == "false" {
-		if err := evalsvc.RevokeAllHoldoutAttempts(ctx, tx); err != nil {
-			writeHoldoutError(w, err)
 			return
 		}
 	}

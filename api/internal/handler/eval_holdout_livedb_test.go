@@ -112,14 +112,42 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE evals SET confirmed_at=now(),status='running' WHERE id=$1`, id); err == nil {
 		t.Fatal("legacy confirmation write bypassed the M1 fence")
 	}
-	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusServiceUnavailable, "holdout_verifier_unavailable")
+	type policyGenerations struct{ instance, image int64 }
+	attemptGenerations := func() policyGenerations {
+		t.Helper()
+		var g policyGenerations
+		if err := pool.QueryRow(ctx, `SELECT instance_generation,image_generation
+			FROM eval_holdout_attempts WHERE eval_id=$1 AND state='pending'`, id).
+			Scan(&g.instance, &g.image); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	verify := func() {
+		t.Helper()
+		expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusServiceUnavailable, "holdout_verifier_unavailable")
+	}
+
+	verify()
+	before := attemptGenerations()
 	expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
 	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusConflict, "holdout_image_not_allowed")
 	expect(cookieReq(t, router, http.MethodPut, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
-	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusServiceUnavailable, "holdout_verifier_unavailable")
+	verify()
+	afterImage := attemptGenerations()
+	if want := (policyGenerations{before.instance, before.image + 1}); afterImage != want {
+		t.Fatalf("after image re-add, got generations %+v, want %+v", afterImage, want)
+	}
 	enable("false")
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
+	enable("true")
+	verify()
+	if got, want := attemptGenerations(), (policyGenerations{afterImage.instance + 1, afterImage.image}); got != want {
+		t.Fatalf("after re-enable, got generations %+v, want %+v", got, want)
+	}
+
+	enable("false")
 
 	// A repository cascade removes the bundle but retains bound teardown coordinates.
 	bound := uuid.New()

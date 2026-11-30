@@ -555,6 +555,8 @@ type EvalHoldoutAttempt struct {
 	ClaimGeneration     pgtype.Int8        `json:"claim_generation"`
 	PodUid              pgtype.Text        `json:"pod_uid"`
 	State               string             `json:"state"`
+	InstanceGeneration  int64              `json:"instance_generation"`
+	ImageGeneration     int64              `json:"image_generation"`
 	DeadlineAt          pgtype.Timestamptz `json:"deadline_at"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	TeardownConfirmedAt pgtype.Timestamptz `json:"teardown_confirmed_at"`
@@ -565,6 +567,11 @@ type EvalHoldoutImage struct {
 	Digest  string             `json:"digest"`
 	AddedBy pgtype.UUID        `json:"added_by"`
 	AddedAt pgtype.Timestamptz `json:"added_at"`
+}
+
+type EvalHoldoutPolicyGeneration struct {
+	PolicyKey  string `json:"policy_key"`
+	Generation int64  `json:"generation"`
 }
 
 type EvalHoldoutResult struct {

@@ -5,6 +5,13 @@ SET LOCAL transaction_timeout = '30s';
 INSERT INTO app_settings (key, value) VALUES ('eval_holdouts_enabled', 'false')
 ON CONFLICT (key) DO NOTHING;
 
+-- Generation rows are independent of allowlist membership and are retained
+-- after re-enable or re-add. The empty key denotes instance-wide revocation.
+CREATE TABLE eval_holdout_policy_generations (
+    policy_key text PRIMARY KEY CHECK (policy_key = '' OR policy_key ~ '^sha256:[0-9a-f]{64}$'),
+    generation bigint NOT NULL CHECK (generation > 0)
+);
+
 CREATE TABLE eval_holdout_images (
     digest text PRIMARY KEY CHECK (digest ~ '^sha256:[0-9a-f]{64}$'),
     added_by uuid REFERENCES users(id) ON DELETE SET NULL,
@@ -36,6 +43,8 @@ CREATE TABLE eval_holdout_attempts (
     claim_generation bigint CHECK (claim_generation > 0),
     pod_uid text CHECK (pod_uid <> ''),
     state text NOT NULL CHECK (state IN ('pending', 'active', 'finished', 'revoked')),
+    instance_generation bigint NOT NULL DEFAULT 0 CHECK (instance_generation >= 0),
+    image_generation bigint NOT NULL DEFAULT 0 CHECK (image_generation >= 0),
     deadline_at timestamptz NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     teardown_confirmed_at timestamptz,
@@ -97,7 +106,7 @@ CREATE TRIGGER eval_holdout_parent_delete_fence
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 SET LOCAL transaction_timeout = '30s';
-LOCK TABLE evals, eval_holdouts, eval_holdout_attempts, eval_holdout_results, eval_holdout_images IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE evals, eval_holdouts, eval_holdout_attempts, eval_holdout_results, eval_holdout_images, eval_holdout_policy_generations IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$
 BEGIN
@@ -115,4 +124,5 @@ DROP TABLE eval_holdout_results;
 DROP TABLE eval_holdout_attempts;
 DROP TABLE eval_holdouts;
 DROP TABLE eval_holdout_images;
+DROP TABLE eval_holdout_policy_generations;
 DELETE FROM app_settings WHERE key = 'eval_holdouts_enabled';

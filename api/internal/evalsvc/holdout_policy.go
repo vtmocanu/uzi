@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -43,6 +44,9 @@ func SetHoldoutImage(ctx context.Context, db DB, actor uuid.UUID, digest string,
 		if _, err := tx.Exec(ctx, `DELETE FROM eval_holdout_images WHERE digest=$1`, digest); err != nil {
 			return err
 		}
+		if err := advanceHoldoutPolicyGeneration(ctx, tx, digest); err != nil {
+			return err
+		}
 		err = revokeHoldoutAttempts(ctx, tx, nil, &digest)
 	}
 	if err != nil {
@@ -60,9 +64,25 @@ func checkHoldoutImage(ctx context.Context, tx pgx.Tx, digest string) error {
 	return err
 }
 
-// RevokeAllHoldoutAttempts is called in the settings writer's transaction
-// while it holds SettingsMutationLockKey exclusively.
-func RevokeAllHoldoutAttempts(ctx context.Context, tx pgx.Tx) error {
+// WriteHoldoutsEnabled stores the switch and revocation intent in the caller's
+// settings transaction. The caller holds SettingsMutationLockKey exclusively.
+func WriteHoldoutsEnabled(ctx context.Context, tx pgx.Tx, actor uuid.UUID, value string) error {
+	if value != "true" && value != "false" {
+		return ErrInvalidRequest
+	}
+	if _, err := store.New(tx).UpsertAppSetting(ctx, store.UpsertAppSettingParams{
+		Key:       HoldoutsEnabledKey,
+		Value:     value,
+		UpdatedBy: pgconv.UUID(actor),
+	}); err != nil {
+		return err
+	}
+	if value == "true" {
+		return nil
+	}
+	if err := advanceHoldoutPolicyGeneration(ctx, tx, ""); err != nil {
+		return err
+	}
 	return revokeHoldoutAttempts(ctx, tx, nil, nil)
 }
 
@@ -74,5 +94,13 @@ func revokeHoldoutAttempts(ctx context.Context, tx pgx.Tx, evalID *uuid.UUID, im
 		      AND h.image_digest=$2
 		  ))
 		  AND a.state IN ('pending','active','finished')`, evalID, image)
+	return err
+}
+
+// The exclusive settings lock also serializes changes for policy keys whose
+// generation row or allowlist entry does not exist yet.
+func advanceHoldoutPolicyGeneration(ctx context.Context, tx pgx.Tx, key string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO eval_holdout_policy_generations(policy_key,generation) VALUES ($1,1)
+		ON CONFLICT (policy_key) DO UPDATE SET generation=eval_holdout_policy_generations.generation+1`, key)
 	return err
 }
