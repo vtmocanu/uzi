@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -64,10 +65,25 @@ func TestHoldoutSeedCopiesOnlyStoppedImageStore(t *testing.T) {
 			t.Fatalf("runtime state %s reached the private daemon root", name)
 		}
 	}
-	for _, bound := range []struct{ bytes, files string }{{"512", "100"}, {"1048576", "1"}} {
+	// Cutting at a tar block boundary can produce a valid-looking partial
+	// stream. The bootstrap has to measure bytes before any extraction.
+	tar := exec.CommandContext(t.Context(), "tar", "--one-file-system", "--format=pax", "--numeric-owner",
+		"--acls", "--xattrs", "--xattrs-include=*", "-C", source, "-cf", "-", "image/vfs", "vfs") //nolint:gosec // Synthetic private directories.
+	data, err := tar.Output()
+	if err != nil || len(data) <= 512 {
+		t.Fatalf("create synthetic transfer: %v", err)
+	}
+	truncated := strconv.Itoa(len(data) - 512)
+	for _, bound := range []struct{ bytes, files string }{{"512", "100"}, {truncated, "100"}, {"1048576", "1"}} {
 		if _, err := run(t, source, bound.bytes, bound.files); err == nil {
 			t.Fatal("over-budget seed was permitted")
 		}
+	}
+	if err := os.WriteFile(filepath.Join(source, "vfs/dir/layer/with\nnewline"), []byte("one entry"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, source, "1048576", "8"); err != nil {
+		t.Fatalf("embedded filename newline changed entry count: %v", err)
 	}
 	if _, err := run(t, t.TempDir(), "1048576", "100"); err == nil {
 		t.Fatal("missing seed was permitted")

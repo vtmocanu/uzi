@@ -24,6 +24,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-20"
     helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
   labels:
     pod-security.kubernetes.io/enforce: privileged
     pod-security.kubernetes.io/audit: restricted
@@ -36,6 +37,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-20"
     helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
   labels:
     pod-security.kubernetes.io/enforce: restricted
 ---
@@ -51,6 +53,9 @@ kind: Role
 metadata:
   name: {{ include "uzi.fullname" . }}-holdout-resources
   namespace: {{ $holdout.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 rules:
   - apiGroups: [""]
     resources: ["pods", "secrets"]
@@ -61,6 +66,9 @@ kind: RoleBinding
 metadata:
   name: {{ include "uzi.fullname" . }}-holdout-resources
   namespace: {{ $holdout.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -75,6 +83,9 @@ kind: Role
 metadata:
   name: {{ include "uzi.fullname" . }}-holdout-evidence
   namespace: {{ $holdout.evidenceNamespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
@@ -85,6 +96,9 @@ kind: RoleBinding
 metadata:
   name: {{ include "uzi.fullname" . }}-holdout-evidence
   namespace: {{ $holdout.evidenceNamespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

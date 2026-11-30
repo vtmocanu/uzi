@@ -25,17 +25,21 @@ export PATH=/usr/bin:/bin
 umask 077
 source=$1 destination=$2 max_bytes=$3 max_entries=$4 daemon_user=$5
 if [ -L "$source/image" ] || [ -L "$source/image/vfs" ] || [ -L "$source/vfs" ] || \
-   [ ! -d "$source/image/vfs" ] || [ ! -d "$source/vfs/dir" ]; then
+   [ -L "$source/vfs/dir" ] || [ ! -d "$source/image/vfs" ] || [ ! -d "$source/vfs/dir" ]; then
   exit 1
 fi
-entries=$(find "$source/image/vfs" "$source/vfs" -xdev -print | head -n "$((max_entries + 1))" | wc -l)
+entries=$(find "$source/image/vfs" "$source/vfs" -xdev -print0 |
+  tr -cd '\000' | head -c "$((max_entries + 1))" | wc -c)
 [ "$entries" -le "$max_entries" ]
+archive=$(mktemp "$destination/.holdout-image.XXXXXX")
+trap 'rm -f "$archive"' EXIT
+tar --one-file-system --format=pax --numeric-owner --acls --xattrs --xattrs-include='*' \
+  -C "$source" -cf - image/vfs vfs | head -c "$((max_bytes + 1))" > "$archive"
+[ "$(wc -c < "$archive")" -le "$max_bytes" ]
 mkdir -m 0700 "$destination/engine"
 mkdir -m 0700 "$destination/engine/image"
-tar --one-file-system --format=pax --numeric-owner --acls --xattrs --xattrs-include='*' \
-  -C "$source" -cf - image/vfs vfs | head -c "$max_bytes" | \
-  tar --numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' \
-    -C "$destination/engine" -xf -
+tar --numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' \
+  -C "$destination/engine" -xf "$archive"
 chown "$daemon_user" "$destination/engine" "$destination/engine/image"
 `
 
@@ -62,7 +66,7 @@ func holdoutSeedContainer(workerImage string) corev1.Container {
 			},
 		},
 		VolumeMounts: []corev1.VolumeMount{
-			{Name: holdoutSeedVolume, MountPath: holdoutSeedMount, ReadOnly: true},
+			{Name: holdoutSeedVolume, MountPath: holdoutSeedMount, ReadOnly: true, RecursiveReadOnly: ptr(corev1.RecursiveReadOnlyEnabled)},
 			{Name: dindDataVolume, MountPath: holdoutSeedDataMount},
 		},
 		Resources: corev1.ResourceRequirements{

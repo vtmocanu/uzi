@@ -205,7 +205,7 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 		{worker, []corev1.VolumeMount{stage, {Name: "holdout-acquisition", MountPath: "/var/lib/uzi-holdout/acquisition"},
 			readOnlySocket, {Name: "holdout-join", MountPath: "/run/secrets", ReadOnly: true}}},
 		{seed, []corev1.VolumeMount{
-			{Name: holdoutSeedVolume, MountPath: holdoutSeedMount, ReadOnly: true},
+			{Name: holdoutSeedVolume, MountPath: holdoutSeedMount, ReadOnly: true, RecursiveReadOnly: ptr(corev1.RecursiveReadOnlyEnabled)},
 			{Name: dindDataVolume, MountPath: holdoutSeedDataMount},
 		}},
 		{helper, []corev1.VolumeMount{socket}},
