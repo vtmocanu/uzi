@@ -151,6 +151,7 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // shutdownWaitViolations checks, from source, that func run drains the usage folder at shutdown
 // as a reachable, bounded step. The top-level statement list of run must contain, in order:
 //
+//  0. var drainWG ... (the drain setup; a label on it is allowed)
 //  1. drainWG.Wait()
 //  2. <ctx>, <cancel> := context.WithTimeout(<anything>, usageFolderShutdownBudget)
 //  3. go func() { defer close(<ch>); <first non-defer statement> }() where that statement is
@@ -182,7 +183,9 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // computing the deferred function that returns its closure indirectly (`f := func() {...}; return
 // f`) is inspected in full and rejected on a close in that closure; and a factory in argument
 // position (`defer func(f func()) { f() }(func() func() { return func() { close(done) } }())`) is
-// inspected in full and rejected, though its returned closure only runs at exit.
+// inspected in full and rejected, though its returned closure only runs at exit. Only the budget is
+// checked for local shadowing: a local redeclaration of the other names matched by spelling
+// (close, make, context, drainWG, lifecycle) is not detected.
 func shutdownWaitViolations(src, folderVar string) []string {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", src, 0)
@@ -601,6 +604,8 @@ func shutdownWaitViolations(src, folderVar string) []string {
 				case *ast.FuncLit:
 					return false
 				case *ast.DeferStmt:
+					// registersEarly never flags `defer close(<ch>)` (its Fun and argument are
+					// bare names); excluding the initial defer is defensive.
 					if x != body.List[0] && registersEarly(x) {
 						early = true
 					}
@@ -770,7 +775,13 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"defer returned closure":  build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() func() int { return func() int { close(done); return 0 } }()())\nusageFolder.Wait(c)\n}()\n"}),
 		"defer factory closes":    build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() func() { close(done); return func() {} }()()\nusageFolder.Wait(c)\n}()\n"}),
 		"no drainWG decl":         build(map[string]string{"decl": ""}),
-		"wait in other function":  "package main\nfunc other() {\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\n}\nfunc run() error { return nil }\n",
+		"budget as named result":  "package main\nfunc run() (usageFolderShutdownBudget time.Duration) {\nvar drainWG sync.WaitGroup\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\nreturn\n}\n",
+		"defer registers send":    build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() int { done <- struct{}{}; return 0 }())\nusageFolder.Wait(c)\n}()\n"}),
+		// Conservative rejections recorded as limits in the shutdownWaitViolations comment.
+		"limit same-named param": build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func(done chan struct{}) int { close(done); return 0 }(make(chan struct{})))\nusageFolder.Wait(c)\n}()\n"}),
+		"limit indirect factory": build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() func() { f := func() { close(done) }; return f }()()\nusageFolder.Wait(c)\n}()\n"}),
+		"limit arg factory":      build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func(f func()) { f() }(func() func() { return func() { close(done) } }())\nusageFolder.Wait(c)\n}()\n"}),
+		"wait in other function": "package main\nfunc other() {\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\n}\nfunc run() error { return nil }\n",
 	}
 	// The reason each fixture must be rejected for, so none passes by tripping an earlier check.
 	want := map[string]string{
@@ -825,6 +836,11 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"defer returned closure":  "closes or sends on done while registering a defer",
 		"defer factory closes":    "closes or sends on done while registering a defer",
 		"no drainWG decl":         "`var drainWG sync.WaitGroup` not found",
+		"budget as named result":  "shadows the package budget",
+		"defer registers send":    "closes or sends on done while registering a defer",
+		"limit same-named param":  "closes or sends on done while registering a defer",
+		"limit indirect factory":  "closes or sends on done while registering a defer",
+		"limit arg factory":       "closes or sends on done while registering a defer",
 	}
 	for name, src := range bad {
 		got := strings.Join(shutdownWaitViolations(src, "usageFolder"), "; ")
