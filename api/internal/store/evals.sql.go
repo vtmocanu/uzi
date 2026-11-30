@@ -738,16 +738,15 @@ SELECT p.id, p.repo_id, p.issue_iid, p.issue_digest, p.base_sha, p.created_at, p
        CASE
            WHEN c.candidate_count <> 2 THEN 'requires_two_candidates'
            WHEN c.valid_count <> 2 THEN 'frozen_candidate_unavailable'
-           WHEN c.hashes[1] = c.hashes[2] THEN 'identical_candidates'
+           WHEN c.first_hash = c.last_hash THEN 'identical_candidates'
            WHEN grading.hash IS NULL THEN 'grading_unavailable'
            ELSE ''
        END::text AS exclusion
 FROM parents p
 CROSS JOIN LATERAL (
     SELECT count(*) AS candidate_count, count(v.hash) AS valid_count,
-           array_agg(v.hash ORDER BY v.hash COLLATE "C") AS hashes,
-           jsonb_agg(jsonb_build_object('id', ec.id, 'label', ec.label, 'fingerprint', v.hash)
-                     ORDER BY ec.label) AS candidates
+           min(v.hash COLLATE "C") AS first_hash, max(v.hash COLLATE "C") AS last_hash,
+           jsonb_agg(jsonb_build_object('id', ec.id, 'label', ec.label, 'fingerprint', v.hash)) AS candidates
     FROM eval_candidates ec
     CROSS JOIN LATERAL (
         SELECT p.trial_settings -> 'candidates' -> ec.label AS cfg
@@ -779,8 +778,8 @@ CROSS JOIN LATERAL (
 ) grading
 CROSS JOIN LATERAL (
     SELECT CASE WHEN c.candidate_count = 2 AND c.valid_count = 2
-                     AND c.hashes[1] <> c.hashes[2] AND grading.hash IS NOT NULL
-        THEN encode(sha256(convert_to(jsonb_build_array(c.hashes[1], c.hashes[2], grading.hash)::text, 'UTF8')), 'hex')
+                     AND c.first_hash <> c.last_hash AND grading.hash IS NOT NULL
+        THEN encode(sha256(convert_to(jsonb_build_array(c.first_hash, c.last_hash, grading.hash)::text, 'UTF8')), 'hex')
         END AS fingerprint
 ) identity
 WHERE $1::text IS NULL OR identity.fingerprint = $1::text

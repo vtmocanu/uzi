@@ -148,7 +148,7 @@ func (s *Service) Compare(ctx context.Context, owner uuid.UUID, ids []uuid.UUID,
 		selected = append(selected, e.ID)
 	}
 	if len(selected) == 0 {
-		return comparison, nil
+		return compareIssues(comparison, matching, selected)
 	}
 	rows, err := q.ListEvalComparisonTrials(ctx, store.ListEvalComparisonTrialsParams{OwnerID: owner, Ids: selected})
 	if err != nil {

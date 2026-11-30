@@ -13,7 +13,7 @@ import (
 
 func TestEvalCompareCommand(t *testing.T) {
 	const descriptive = `{"pass_rate_difference_status":"insufficient data","candidates":[{"label":"a","fingerprint":"one","passes":2,"n":3,"pass_rate":0.66666667,"pass_interval":{"lower":0.2077,"upper":0.9385}},{"label":"b","fingerprint":"two","passes":3,"n":3,"pass_rate":1,"pass_interval":{"lower":0.4385,"upper":1}}]}`
-	const separated = `{"quality":{"n":5,"mean":1,"interval":{"lower":0.5,"upper":1.5},"better_candidate":"a"}}`
+	const separated = `{"candidates":[{"label":"a"},{"label":"b"}],"quality":{"n":5,"mean":1,"interval":{"lower":0.5,"upper":1.5},"better_candidate":"a"}}`
 	fingerprint := strings.Repeat("b", 64)
 	for _, tc := range []struct {
 		name, key, value, response, want string
@@ -28,7 +28,7 @@ func TestEvalCompareCommand(t *testing.T) {
 		},
 		{
 			"metric winner", "fingerprint", fingerprint, separated,
-			"Quality  better candidate a (5 paired issues, mean difference 1, 95% bootstrap 0.5 to 1.5)\n",
+			"Quality  better candidate a (5 paired issues, mean difference (a minus b) 1, 95% bootstrap 0.5 to 1.5)\n",
 			[]string{"--fingerprint", strings.ToUpper(fingerprint)},
 		},
 	} {

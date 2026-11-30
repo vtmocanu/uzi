@@ -2,6 +2,8 @@ package evalsvc
 
 import (
 	"encoding/json"
+	"errors"
+	"math/big"
 	"slices"
 
 	"github.com/google/uuid"
@@ -29,12 +31,12 @@ type comparisonSide struct {
 }
 
 type comparisonMean struct {
-	sum float64
+	sum big.Rat
 	n   int
 }
 
-func (m *comparisonMean) add(value float64) {
-	m.sum += value
+func (m *comparisonMean) add(value *big.Rat) {
+	m.sum.Add(&m.sum, value)
 	m.n++
 }
 
@@ -186,14 +188,18 @@ func (s *comparisonSide) addTrial(row store.ListEvalComparisonTrialsRow, cross b
 	countGradedTrial(&s.count, trial, verdict)
 
 	if row.ActiveMs.Valid {
-		s.active.add(float64(row.ActiveMs.Int64))
+		s.active.add(big.NewRat(row.ActiveMs.Int64, 1))
 	}
 	if row.CostStatus.String == "metered" && row.CostUsd.Valid {
-		cost, err := row.CostUsd.Float64Value()
+		raw, err := row.CostUsd.MarshalJSON()
 		if err != nil {
 			return err
 		}
-		s.cost.add(cost.Float64)
+		cost, ok := new(big.Rat).SetString(string(raw))
+		if !ok {
+			return errors.New("invalid metered trial cost")
+		}
+		s.cost.add(cost)
 	}
 	if trial.Status != "completed" || trial.PatchSize == nil || *trial.PatchSize <= 0 {
 		return nil
@@ -202,43 +208,46 @@ func (s *comparisonSide) addTrial(row store.ListEvalComparisonTrialsRow, cross b
 	if row.LeadVerdict == "" {
 		return nil
 	}
-	quality, ok, err := comparisonQuality(row.LeadScores)
+	quality, err := comparisonQuality(row.LeadScores)
 	if err != nil {
 		return err
 	}
-	if ok && (verdict == "pass" || verdict == "fail") {
+	if quality != nil && (verdict == "pass" || verdict == "fail") {
 		s.quality.add(quality)
-	} else if !ok {
+	} else if quality == nil {
 		s.noQuality = append(s.noQuality, row.ID)
 	}
 	return nil
 }
 
-func comparisonQuality(raw []byte) (float64, bool, error) {
+func comparisonQuality(raw []byte) (*big.Rat, error) {
 	var scores [6]*int
 	if err := json.Unmarshal(raw, &scores); err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	var sum int
 	for _, score := range scores {
 		if score == nil || *score < 1 || *score > 5 {
-			return 0, false, nil
+			return nil, nil
 		}
 		sum += *score
 	}
-	return float64(sum) / float64(len(scores)), true, nil
+	return big.NewRat(int64(sum), int64(len(scores))), nil
 }
 
 func appendPairedDifference(differences []float64, a, b comparisonMean) []float64 {
 	if a.n == 0 || b.n == 0 {
 		return differences
 	}
-	return append(differences, a.sum/float64(a.n)-b.sum/float64(b.n))
+	aMean := new(big.Rat).Quo(&a.sum, big.NewRat(int64(a.n), 1))
+	bMean := new(big.Rat).Quo(&b.sum, big.NewRat(int64(b.n), 1))
+	difference, _ := aMean.Sub(aMean, bMean).Float64()
+	return append(differences, difference)
 }
 
 func (c *Comparison) metric(differences []float64, seed [32]byte, higherIsBetter bool) ComparisonMetric {
 	metric := ComparisonMetric{Paired: stats.Bootstrap(differences, seed), Status: "insufficient data"}
-	if metric.Paired.Separated() {
+	if metric.Separated() {
 		metric.Status = "separated"
 		better := 1
 		if (*metric.Mean > 0) == higherIsBetter {

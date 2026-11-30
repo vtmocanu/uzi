@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
+	"github.com/vtmocanu/uzi/api/internal/termsafe"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
 
@@ -77,13 +78,13 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 		return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval comparison response")
 	}
 	if view.Fingerprint != "" {
-		p.Printf("Fingerprint %s\n", view.Fingerprint)
+		p.Printf("Fingerprint %s\n", termsafe.CellText(view.Fingerprint))
 	}
 	for _, candidate := range view.Candidates {
 		if candidate.Fingerprint == "" {
 			continue
 		}
-		p.Printf("%s  %d/%d passes", candidate.Label, candidate.Passes, candidate.N)
+		p.Printf("%s  %d/%d passes", termsafe.CellText(candidate.Label), candidate.Passes, candidate.N)
 		if candidate.PassInterval != nil && candidate.PassRate != nil {
 			p.Printf(" (%.1f%%, 95%% Wilson %.1f%% to %.1f%%)", *candidate.PassRate*100,
 				candidate.PassInterval.Lower*100, candidate.PassInterval.Upper*100)
@@ -93,14 +94,14 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 			p.Printf("  Infrastructure failure %s\n", id)
 		}
 		for _, trial := range candidate.StoppedTrials {
-			p.Printf("  Stopped trial %s  %s\n", trial.ID, trial.Reason)
+			p.Printf("  Stopped trial %s  %s\n", trial.ID, termsafe.CellText(trial.Reason))
 		}
 		for _, id := range candidate.QualityExcludedTrials {
 			p.Printf("  Quality excluded %s\n", id)
 		}
 	}
 	if view.PassRateDifferenceStatus != "" {
-		p.Printf("Pass-rate difference  %s\n", view.PassRateDifferenceStatus)
+		p.Printf("Pass-rate difference  %s\n", termsafe.CellText(view.PassRateDifferenceStatus))
 	}
 	for _, item := range []struct {
 		name   string
@@ -112,20 +113,24 @@ func renderEvalComparison(p *uzicli.Printer, body []byte) error {
 		difference := ""
 		if metric.Mean != nil {
 			difference = fmt.Sprintf(", mean difference %.4g", *metric.Mean)
+			a, b := termsafe.CellText(view.Candidates[0].Label), termsafe.CellText(view.Candidates[1].Label)
+			if a != "" && b != "" {
+				difference = fmt.Sprintf(", mean difference (%s minus %s) %.4g", a, b, *metric.Mean)
+			}
 		}
 		if metric.Interval != nil {
 			difference += fmt.Sprintf(", 95%% bootstrap %.4g to %.4g", metric.Interval.Lower, metric.Interval.Upper)
 		}
-		decision := metric.Status
+		decision := termsafe.CellText(metric.Status)
 		if metric.BetterCandidate != "" {
-			decision = "better candidate " + metric.BetterCandidate
+			decision = "better candidate " + termsafe.CellText(metric.BetterCandidate)
 		}
 		if decision != "" {
 			p.Printf("%s  %s (%d paired issues%s)\n", item.name, decision, metric.N, difference)
 		}
 	}
 	for _, excluded := range view.ExcludedEvals {
-		p.Printf("Excluded eval %s  %s\n", excluded.EvalID, excluded.Reason)
+		p.Printf("Excluded eval %s  %s\n", excluded.EvalID, termsafe.CellText(excluded.Reason))
 	}
 	return nil
 }

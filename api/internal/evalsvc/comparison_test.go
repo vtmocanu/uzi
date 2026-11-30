@@ -298,7 +298,33 @@ func TestCompareDiscoveryPlanLiveDB(t *testing.T) {
 	}
 	gradeLifecycleExec(t, f, `UPDATE evals SET trial_settings=trial_settings #- '{candidates,a,effort}' WHERE id=$1`, anchor)
 	missing, err := f.svc.Compare(ctx, owner, []uuid.UUID{anchor}, "")
-	if err != nil || len(missing.ExcludedEvals) != 1 || missing.ExcludedEvals[0].Reason != "frozen_candidate_unavailable" {
+	if err != nil || len(missing.ExcludedEvals) != 1 || missing.ExcludedEvals[0].Reason != "frozen_candidate_unavailable" ||
+		missing.Quality.Status != "insufficient data" || missing.CostUSD.Status != "insufficient data" || missing.ActiveMS.Status != "insufficient data" {
 		t.Fatalf("missing frozen effort: %+v (%v)", missing.ExcludedEvals, err)
+	}
+}
+
+func TestCompareEqualDecimalCosts(t *testing.T) {
+	var left, right comparisonSide
+	for _, pair := range [][2]string{{"0.10", "0.15"}, {"0.20", "0.15"}} {
+		for i, s := range []*comparisonSide{&left, &right} {
+			var cost pgtype.Numeric
+			if err := cost.Scan(pair[i]); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.addTrial(store.ListEvalComparisonTrialsRow{
+				Status: "failed", CostStatus: pgtype.Text{String: "metered", Valid: true}, CostUsd: cost,
+			}, false, "completed"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var differences []float64
+	for range 3 {
+		differences = appendPairedDifference(differences, left.cost, right.cost)
+	}
+	metric := (&Comparison{}).metric(differences, [32]byte{}, false)
+	if metric.Mean == nil || *metric.Mean != 0 || metric.Status != "insufficient data" || metric.BetterCandidate != "" {
+		t.Fatalf("equal decimal means should tie: %+v", metric)
 	}
 }
