@@ -351,7 +351,7 @@ it("outer checker uses real Read broker, actual HTTP verdict delivery and journa
 });
 }
 
-for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "timeout", "cancel", "lost-ack", "lost-terminal-ack", "cancel-probe", "timeout-probe", "finding-schema"] as const) {
+for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "timeout", "cancel", "lost-ack", "lost-terminal-ack", "cancel-probe", "timeout-probe", "finding-schema", "refused-abort"] as const) {
  it("outer checker fails closed or abandons: " + mode, async () => {
   const root = await fs.mkdtemp(path.join(path.resolve(import.meta.dirname, "../../.uzi/scratch"), "checker-failure-"));
   const states: string[] = [];
@@ -367,6 +367,8 @@ for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "
    reportState: async (_id: string, body: any) => {
     states.push(body.status);
     if (states.length === 2 && mode === "cancel-probe") cancel.abort();
+    // Issue #4897: the abort lands during the custody recheck after a 409 refusal, not before the failure.
+    if (states.length === 3 && mode === "refused-abort") cancel.abort();
     if (states.length === 2 && mode === "timeout-probe") await new Promise((resolve) => setTimeout(resolve, 2000));
     if (mode === "lost-terminal-ack" && body.status === "completed") throw new Error("terminal ACK lost");
     return mode === "stale-running" || (mode === "stale-verdict" && states.length >= 3) ? { staleClaim: true } : { applied: true };
@@ -382,6 +384,8 @@ for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "
      throw new RequestError("POST", "/cross-check-verdict", 409, '{"reason":"cross_check_refused"}');
     }
     if (mode === "delivery" && value.verdict !== "failed") throw new Error("delivery failed");
+    if (mode === "refused-abort" && value.verdict !== "failed") throw new RequestError("POST", "/cross-check-verdict", 409,
+      '{"reason":"cross_check_refused"}');
    },
   } as unknown as WorkerClient;
   const git = {
@@ -432,6 +436,14 @@ for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "
      assert.equal(decisions.at(-1).verdict, "failed");
      assert.equal(decisions.at(-1).reason_class, mode === "timeout" || mode === "timeout-probe" ? "model_timeout"
       : mode === "malformed" || mode === "finding-schema" ? "malformed" : "model_error");
+    }
+    if (mode === "refused-abort") {
+     // local_abort is sampled at catch entry: an abort during the custody recheck does not relabel the failure.
+     const incomplete = recorded.lines.filter((l: any) => l.msg === "cross-check execution incomplete");
+     assert.equal(incomplete.length, 1);
+     assert.equal((incomplete[0] as any).local_abort, false);
+     assert.equal((incomplete[0] as any).error_name, "RequestError");
+     assert.equal((incomplete[0] as any).http_status, 409);
     }
     if (mode === "cancel") {
      // Issue #4897: a worker-side abort is recorded as local_abort and never as a persisted diagnostic field.
