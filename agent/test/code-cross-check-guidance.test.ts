@@ -69,9 +69,10 @@ test("every code contract rejects deleted instructions and DATA-only copies", ()
 test("both families wire the same code brief and DATA prompt, with owner precedence and M2 coverage intact", () => {
   const claude = readFileSync(new URL("../src/claude-cross-check.ts", import.meta.url), "utf8");
   const codex = readFileSync(new URL("../src/codex/cross-check.ts", import.meta.url), "utf8");
-  assert.match(claude, /brief: code \? codeCrossCheckBriefWithGuidance\("Read, Grep and Glob", codeGuidanceOf\(claim\)\)/);
-  assert.match(codex, /codeCrossCheckBriefWithGuidance\("Read and Search", codeGuidanceOf\(claim\)\)/);
-  for (const source of [claude, codex]) assert.match(source, /const prompt = crossCheckPrompt\(claim\)/);
+  assert.match(claude, /brief: grading \? EVAL_GRADE_BRIEF : code \? codeCrossCheckBriefWithGuidance\("Read, Grep and Glob", codeGuidanceOf\(claim\)\)/);
+  assert.match(codex, /developerInstructions: grading \? EVAL_GRADE_BRIEF : claim\.cross_check\?\.stage === "code"\s+\? codeCrossCheckBriefWithGuidance\("Read and Search", codeGuidanceOf\(claim\)\)/);
+  assert.match(claude, /const prompt = gradePrompt \?\? crossCheckPrompt\(claim\)/);
+  assert.match(codex, /const prompt = grade\?\.prompt \?\? crossCheckPrompt\(claim\)/);
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
     const brief = codeCrossCheckBrief(tools);
     const guided = codeCrossCheckBriefWithGuidance(tools, "OWNER-ADDITION");
