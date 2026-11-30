@@ -775,6 +775,21 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			payload.CheckpointAttestedSource = textPtr(projection.CheckpointAttestedSource)
 			payload.CheckpointWriteUnresolved = &projection.CheckpointWriteUnresolved
 		}
+		// Issue #4158: the final resume_gate_retainable, recomputed from the LOCKED row against the
+		// payload being delivered. Only the live pgx transaction can read the presentation
+		// revision under the lock; any other transaction fails closed to false. Drift between the
+		// assembly snapshot and this row, or an unreadable proof, is false and never refuses the claim.
+		if payload != nil && payload.ResumeGateRetainable != nil {
+			final := false
+			if live, ok := q.(pgxClaimFinishTx); ok {
+				var rerr error
+				if final, rerr = gateRetainable(ctx, live.Queries, locked, payload); rerr != nil {
+					slog.Warn("workersvc: final gate retainable derivation", "run_id", locked.ID, "error", rerr)
+					final = false
+				}
+			}
+			payload.ResumeGateRetainable = &final
+		}
 		// Issue #3396: measure the final payload, after every projection above, so a claim
 		// that would exceed the worker's read cap fails here with a clear reason instead of
 		// being delivered and refused. The exact-claim identity checks above already ran

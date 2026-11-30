@@ -878,13 +878,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		// explicit owner reconciliation. A valid candidate, including [], replaces the execution
 		// list for gate presentation only; approved executing claims use the frozen list above.
 		// Missing or invalid candidate data must not present frozen definitions as the gate.
-		milestones = nil
-		if len(run.MilestonesCandidate) > 0 {
-			if cand, cerr := DecodeMilestones(run.MilestonesCandidate); cerr != nil {
-				slog.Error("workersvc: decode run milestone candidate", "run_id", run.ID, "error", cerr)
-			} else if _, valid := validateMilestones(cand); valid {
-				milestones = cand
-			}
+		var cerr error
+		if milestones, cerr = gateCandidateMilestones(run); cerr != nil {
+			slog.Error("workersvc: decode run milestone candidate", "run_id", run.ID, "error", cerr)
 		}
 		if seq, err := s.q.LatestPlanSeqForRun(ctx, run.ID); err != nil {
 			slog.Warn("workersvc: latest plan seq for resume", "run_id", run.ID, "error", err)
@@ -1319,6 +1315,9 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			}
 		}
 	}
+	// Issue #4158: after the semantic enrollment read above, so the derivation sees the final
+	// payload and makes no second enrollment query.
+	s.provisionalGateRetainable(ctx, wkr, run, payload)
 	if !isolated {
 		payload.ForgeOriginReservation = s.forgeOriginReservation(ctx, wkr, run)
 		payload.ForgeAPIOriginReservation = s.forgeApiOriginReservation(ctx, wkr, run)

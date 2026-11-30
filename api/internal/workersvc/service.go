@@ -909,6 +909,7 @@ type Store interface {
 	// PRD #1795 M1: plan-gate revision allocation, all run inside SetState's awaiting_approval
 	// transaction under the run-row lock.
 	RunGatePresentationExists(ctx context.Context, arg store.RunGatePresentationExistsParams) (bool, error)
+	GetRunGatePresentationRevision(ctx context.Context, arg store.GetRunGatePresentationRevisionParams) (int64, error)
 	PublishRunGatePresentation(ctx context.Context, arg store.PublishRunGatePresentationParams) (int64, error)
 	InsertRunGatePresentation(ctx context.Context, arg store.InsertRunGatePresentationParams) error
 	AdoptRunGatePresentation(ctx context.Context, arg store.AdoptRunGatePresentationParams) (int64, error)
@@ -4424,6 +4425,13 @@ type StateRequest struct {
 	SupersededRevisionInputIDs []int64                         `json:"superseded_revision_input_ids,omitempty"`
 	// RequireRunning fences a question write against a flight that has already parked.
 	RequireRunning bool `json:"require_running,omitempty"`
+	// RequireNoSwitchPending (issue #4158, gate_retainable_v1) fences a `running` report against a
+	// credential switch pending for the reported claim: 409 running_switch_pending, nothing written.
+	RequireNoSwitchPending bool `json:"require_no_switch_pending,omitempty"`
+	// RequireClaimedSource (issue #4158, gate_retainable_v1) fences a same-gate awaiting_approval
+	// re-present to a locked row still claimed or awaiting_approval, and to a plain retain of the
+	// stored gate: 409 represent_source_not_claimed or represent_not_retainable, nothing written.
+	RequireClaimedSource bool `json:"require_claimed_source,omitempty"`
 	// CompletionFinalHead is the durably delivered final SHA, negotiated separately from permits.
 	CompletionFinalHead *string `json:"completion_final_head,omitempty"`
 	State               string  `json:"status"` // running|awaiting_approval|awaiting_input|awaiting_followup|limit_wait|recovery_wait|paused|pause_failed|credential_switch|credential_switch_failed|credential_switch_held|credential_switch_hold_settled|credential_switch_uncertain|codex_switch_stopped|clarification_settled|completed|failed
@@ -4887,6 +4895,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if req.RequireRunning && (req.State != "awaiting_input" || req.ClaimGeneration == nil || *req.ClaimGeneration <= 0) {
 		return store.Run{}, false, fmt.Errorf("%w: require_running requires awaiting_input and positive claim_generation", ErrInvalidState)
 	}
+	if err := validateGateRetainableShape(req); err != nil {
+		return store.Run{}, false, err
+	}
 	// PRD #1392 M1: validate the TYPED recovery cause against the server enum BEFORE any state
 	// SQL, so an unknown non-nil value is a loud 400 (ErrInvalidState) rather than a
 	// constraint violation at the park write. Absent (nil) is fine (an ordinary report or a
@@ -5329,6 +5340,16 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				return locked, false, ErrRunWallExpired
 			}
 		}
+		// Issue #4158: the opt-in retained-handoff fences, after every existing no-write refusal
+		// and before any write of the running or awaiting_approval arm. Each is its own sentinel
+		// (never an ErrGatePresentation* wrap), so no refusal accounting runs and the deferred
+		// rollback leaves nothing committed.
+		if req.RequireNoSwitchPending && PendingCredentialSwitchSignal(locked) != nil {
+			return locked, false, ErrRunningSwitchPending
+		}
+		if req.RequireClaimedSource && locked.Status != "claimed" && locked.Status != "awaiting_approval" {
+			return locked, false, ErrRepresentSourceNotClaimed
+		}
 		// Locked and current: the arms below mutate through the tx, and the lock is held
 		// until the post-mutation commit, so no ClaimRun/release can interleave. Use the
 		// freshly-locked snapshot for the arm's own reads of the run row.
@@ -5644,6 +5665,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		if txq, ok := q.(*store.Queries); ok {
 			semanticPresentation, err = semanticGateReport(ctx, txq, owned, req)
 			if err != nil {
+				if req.RequireClaimedSource {
+					return owned, false, ErrRepresentNotRetainable
+				}
 				return owned, false, err
 			}
 		}
@@ -5654,6 +5678,12 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			bindGatedAwaitingApproval(owned, req, semanticPresentation != nil, &approvalParams)
 		}
 		decision := gateDecision{class: gateClassUntracked}
+		if req.RequireClaimedSource && (!owned.GatePresentationID.Valid || req.PresentationID == nil ||
+			uuid.UUID(owned.GatePresentationID.Bytes) != *req.PresentationID) {
+			// Issue #4158: only the stored current id can re-present. An id-less, unseen or
+			// historical id would otherwise publish a new gate or be counted as a refusal.
+			return owned, false, ErrRepresentNotRetainable
+		}
 		if gateTracked && fenceTx != nil {
 			var witnessWorker *uuid.UUID
 			if req.GateCheckpointWitness != nil {
@@ -5663,29 +5693,21 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				id := wkr.ID
 				witnessWorker = &id
 			}
-			decision, err = classifyGateReport(ctx, q, owned, req, gateReportFields{
-				semantic:          semanticPresentation,
-				checkpointWitness: req.GateCheckpointWitness,
-				witnessWorkerID:   witnessWorker,
-				witnessClaimGeneration: func() *int64 {
-					if witnessWorker != nil {
-						return req.ClaimGeneration
-					}
-					return nil
-				}(),
-				planMd:             approvalParams.PlanMd,
-				milestones:         approvalParams.MilestonesCandidate,
-				milestonesReported: req.Milestones != nil,
-				// approvalParams, not the pre-bind inferred values: for a gated run
-				// bindGatedAwaitingApproval rewrote them, and SetRunAwaitingApproval writes
-				// those, so the presented payload must describe the same requirements.
-				caps:      approvalParams.InferredCapabilities,
-				tools:     approvalParams.InferredTools,
-				sizeClass: approvalParams.SizeClass,
-			})
+			decision, err = classifyGateReport(ctx, q, owned, req, gateReportFieldsFromApproval(approvalParams, req, semanticPresentation, witnessWorker))
 			if err != nil {
+				if req.RequireClaimedSource {
+					return owned, false, ErrRepresentNotRetainable
+				}
 				return store.Run{}, false, err
 			}
+		}
+		if req.RequireClaimedSource && (decision.refusal != nil || decision.class != gateClassRetain) {
+			// Issue #4158: a flagged re-present can only retain. Placed before the
+			// ExpectedGateRevision block, the refusal accounting, ResetRunGateRefusals,
+			// SetRunAwaitingApproval and applyGateDecision, so every other outcome (a conflict,
+			// a historical or adoption refusal, a publish, a declined or skipped
+			// classification) writes nothing.
+			return owned, false, ErrRepresentNotRetainable
 		}
 		if req.ExpectedGateRevision != nil && decision.class == gateClassDeclined {
 			return owned, false, nil

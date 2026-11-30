@@ -284,6 +284,12 @@ type ClaimPayload struct {
 	ResumeGateRevision       int64                      `json:"resume_gate_revision,omitempty"`
 	ResumeGatePresentationID *uuid.UUID                 `json:"resume_gate_presentation_id,omitempty"`
 	ResumeGatePresented      *GatePresentedRequirements `json:"resume_gate_presented,omitempty"`
+	// ResumeGateRetainable (issue #4158) is set only for a worker advertising gate_retainable_v1.
+	// True means the server proved this gate resume re-presents as a plain retain of exactly the
+	// delivered plan_md, milestones and presentation id; false (or absent from an older worker's
+	// claim) means the worker must not take the retained same-gate handoff. The assembly value is
+	// provisional: finishRunClaimTx recomputes it from the locked row.
+	ResumeGateRetainable *bool `json:"resume_gate_retainable,omitempty"`
 	// PlanSource is where PlanMd came from (runs.plan_source, PRD #209): 'agent' for a
 	// worker-authored plan (or a pre-#209 run), 'seeded' for a plan supplied at create
 	// time over the API. The worker needs it to disambiguate the two plan_approved

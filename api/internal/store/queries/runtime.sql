@@ -3545,6 +3545,12 @@ SELECT EXISTS (
     WHERE run_id = @run_id AND presentation_id = @presentation_id
 )::boolean AS present;
 
+-- name: GetRunGatePresentationRevision :one
+-- The revision a presentation id was published at (issue #4158): the primary-key read the
+-- claim's resume_gate_retainable derivation uses to bind the delivered id to the stored gate.
+SELECT revision FROM run_gate_presentations
+WHERE run_id = @run_id AND presentation_id = @presentation_id;
+
 -- name: PublishRunGatePresentation :one
 -- A NEW presentation: allocate gate_revision + 1, bind the presentation id (NULL for an
 -- id-less old-worker report), store the immutable presented snapshot and its digest, and reset
