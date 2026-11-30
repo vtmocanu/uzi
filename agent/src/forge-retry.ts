@@ -71,6 +71,33 @@ export class PublicationForgeUnreachableError extends Error {
 }
 
 /**
+ * A finalize publication git hop (floor refresh or push) was refused for authentication: git challenged for
+ * credentials at the run's own forge origin (#4838). The message is fixed and public; `cause` is the original
+ * error and `rawDetail` the thrower's redacted, bounded text for logs only.
+ */
+export class PublicationForgeAuthRejectedError extends Error {
+  readonly code = "publication_forge_auth_rejected";
+  readonly step: "floor_refresh" | "push";
+  readonly rawDetail?: string;
+  constructor(step: "floor_refresh" | "push", cause: unknown, rawDetail?: string) {
+    super(`publication_forge_auth_rejected: ${step}`, { cause });
+    this.name = "PublicationForgeAuthRejectedError";
+    this.step = step;
+    if (rawDetail !== undefined) this.rawDetail = rawDetail;
+  }
+}
+
+/** The API cannot be asked to park for forge auth right now (feature, token or generation missing, or the
+ *  API refused transactional parking). Nothing was written; the caller retains the run's work. */
+export class PublicationAuthHoldUnavailableError extends Error {
+  readonly code = "publication_hold_unavailable";
+  constructor(reason: string, cause?: unknown) {
+    super(`publication_hold_unavailable: ${reason}`, { cause });
+    this.name = "PublicationAuthHoldUnavailableError";
+  }
+}
+
+/**
  * PERMANENT stderr/message patterns, checked FIRST — a hit means "fail fast, never
  * retry" (D9). Case-insensitive. Note git's generic `Could not read from remote
  * repository` trailer is deliberately absent: it also trails an auth/permission

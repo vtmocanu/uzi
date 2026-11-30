@@ -162,6 +162,8 @@ type latestRunDTO struct {
 	// null otherwise. Non-sensitive like Health/StopKind, so it rides the
 	// shared card unconditionally: the board badge reads it to render a wall park as needing the owner.
 	HoldReason *string `json:"hold_reason"`
+	// PublicationHoldReason describes an active publication hold to its owner.
+	PublicationHoldReason string `json:"publication_hold_reason,omitempty"`
 	// DeadlineAt is the server-computed wall-clock deadline a running run will be stopped
 	// at (PRD #1170 D9), null when the run has no wall deadline (not running, chat/judge/
 	// interactive, or no started_at). Non-sensitive like HealthSince, so it rides the
@@ -203,6 +205,12 @@ type latestRunDTO struct {
 	FirstStartedAt *time.Time `json:"first_started_at"`
 	// FinishedAt is when the run reached a terminal status, null while it is live.
 	FinishedAt *time.Time `json:"finished_at"`
+}
+
+func (r *latestRunDTO) overlayPublicationHoldReason(reason string) {
+	if r.IsMine {
+		r.PublicationHoldReason = reason
+	}
 }
 
 // mapLatestRun builds the card's run summary from the shared run + owner + worker
@@ -712,6 +720,7 @@ func assembleCards(issues []store.Issue, runRows []store.ListLatestRunsForRepoRo
 			rr.StartedAt, rr.FirstStartedAt, rr.FinishedAt, rr.BudgetWallSeconds, rr.BudgetPausedSeconds, rr.BudgetExtensionSeconds, rr.BudgetFinalizeSeconds, rr.Interactive,
 			rr.OwnerName, rr.WorkerName, rr.RunCount, rr.CreatedAt, rr.UpdatedAt, viewerID, globalTimeout, rr.FailOrigin)
 		dto.AutoApproveBlockedReasons = nonNilStrings(rr.AutoApproveBlockedReasons)
+		dto.overlayPublicationHoldReason(rr.PublicationHoldReason)
 		dto.overlayQueueAdmission(rr.QueueReason, rr.CodexAdmissionClass, rr.CodexAdmissionEligibleAt)
 		dto.overlayAccountCooldown(rr.AccountCooldownClass, rr.AccountCooldownEligibleAt)
 		dto.IsRevising = revising[rr.ID] // nil map ⇒ false (issue #750)
@@ -1221,6 +1230,7 @@ func (h *Handler) MoveIssue(w http.ResponseWriter, r *http.Request) {
 			lr.StartedAt, lr.FirstStartedAt, lr.FinishedAt, lr.BudgetWallSeconds, lr.BudgetPausedSeconds, lr.BudgetExtensionSeconds, lr.BudgetFinalizeSeconds, lr.Interactive,
 			lr.OwnerName, lr.WorkerName, lr.RunCount, lr.CreatedAt, lr.UpdatedAt, repo.UserID, h.cfg.RunTimeout, lr.FailOrigin)
 		card.LatestRun.AutoApproveBlockedReasons = nonNilStrings(lr.AutoApproveBlockedReasons)
+		card.LatestRun.overlayPublicationHoldReason(lr.PublicationHoldReason)
 		card.LatestRun.overlayQueueAdmission(lr.QueueReason, lr.CodexAdmissionClass, lr.CodexAdmissionEligibleAt)
 		card.LatestRun.overlayAccountCooldown(lr.AccountCooldownClass, lr.AccountCooldownEligibleAt)
 		h.setLatestRunRevising(r.Context(), card.LatestRun, lr.ID) // issue #750
@@ -1348,6 +1358,7 @@ func (h *Handler) PromoteIssue(w http.ResponseWriter, r *http.Request) {
 			lr.StartedAt, lr.FirstStartedAt, lr.FinishedAt, lr.BudgetWallSeconds, lr.BudgetPausedSeconds, lr.BudgetExtensionSeconds, lr.BudgetFinalizeSeconds, lr.Interactive,
 			lr.OwnerName, lr.WorkerName, lr.RunCount, lr.CreatedAt, lr.UpdatedAt, repo.UserID, h.cfg.RunTimeout, lr.FailOrigin)
 		card.LatestRun.AutoApproveBlockedReasons = nonNilStrings(lr.AutoApproveBlockedReasons)
+		card.LatestRun.overlayPublicationHoldReason(lr.PublicationHoldReason)
 		card.LatestRun.overlayQueueAdmission(lr.QueueReason, lr.CodexAdmissionClass, lr.CodexAdmissionEligibleAt)
 		card.LatestRun.overlayAccountCooldown(lr.AccountCooldownClass, lr.AccountCooldownEligibleAt)
 		h.setLatestRunRevising(r.Context(), card.LatestRun, lr.ID) // issue #750

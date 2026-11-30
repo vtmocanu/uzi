@@ -110,6 +110,8 @@ func publicationHoldSentence(reason string) string {
 		return "the unpublished work is not available"
 	case "publication_intent_mismatch":
 		return "the publication record did not match"
+	case "publication_forge_auth_rejected":
+		return "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume."
 	case "":
 		return "no hold reason was reported"
 	}

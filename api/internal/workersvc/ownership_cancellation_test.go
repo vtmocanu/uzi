@@ -19,7 +19,8 @@ func TestRunOwnershipExplicitFalseSignal(t *testing.T) {
 	run := store.Run{ID: uuid.New(), Kind: "issue", Status: "running", ClaimGeneration: 5,
 		StopKind: pgtype.Text{String: "cancelled", Valid: true}}
 	s := New(&fakeStore{runOwned: run}, nil, testParams())
-	status, _, gen, _, _, _, cancelled, err := s.RunOwnership(context.Background(), store.Worker{ID: uuid.New()}, run.ID)
+	own, err := s.RunOwnership(context.Background(), store.Worker{ID: uuid.New()}, run.ID)
+	status, gen, cancelled := own.Status, own.ClaimGeneration, own.CancellationRequested
 	if err != nil || status != "running" || gen != 5 || cancelled {
 		t.Fatalf("RunOwnership = %q, %d, cancellationRequested=%v, %v; want running, 5, false, nil", status, gen, cancelled, err)
 	}
@@ -51,7 +52,8 @@ func TestRunOwnershipQuerySignalAndRefusals(t *testing.T) {
 		tc.wkr.ID = uuid.New()
 		fs := &fakeStore{runOwned: tc.run, runOwnedErr: tc.err, cancellationRequested: tc.requested}
 		s := New(fs, nil, testParams())
-		_, _, _, _, _, _, got, err := s.RunOwnership(context.Background(), tc.wkr, id)
+		own, err := s.RunOwnership(context.Background(), tc.wkr, id)
+		got := own.CancellationRequested
 		switch {
 		case fs.ownershipParams == nil:
 			t.Errorf("%s: GetRunOwnershipByWorker was not called", name)

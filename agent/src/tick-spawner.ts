@@ -407,7 +407,7 @@ export class TickSpawner {
     };
     let groupFailure: unknown;
     let rejectPrimary!: (error: Error) => void;
-    const primary = new Promise<{ code: number }>((resolve, reject) => {
+    const primary = new Promise<{ code: number; signal?: string }>((resolve, reject) => {
       rejectPrimary = reject;
       // Settlement is the whole GROUP: wait (bounded) for any member that outlived the leader.
       // Started once, from whichever of 'error' / 'exit' comes first; a spawn failure has no group.
@@ -443,19 +443,19 @@ export class TickSpawner {
         exitedFlag = true;
         resolveExit();
         if (timedOut) reject(new Error("tick subprocess timed out"));
-        else resolve({ code: code ?? (sig ? 128 : 1) });
+        else resolve({ code: code ?? (sig ? 128 : 1), ...(sig ? { signal: sig } : {}) });
         startGroupWait();
       });
     });
-    const completed = (async (): Promise<{ code: number }> => {
-      let terminal: { code: number } | undefined;
+    const completed = (async (): Promise<{ code: number; signal?: string }> => {
+      let terminal: { code: number; signal?: string } | undefined;
       let failure: unknown;
       try { terminal = await primary; } catch (error) { failure = error; }
       await groupGone;
       if (tracked.survived) throw new Error("tick subprocess process group survived cleanup");
       if (groupFailure !== undefined) throw groupFailure;
       if (failure !== undefined) throw failure;
-      return tracked.signalled ? { code: terminal!.code || -1 } : terminal!;
+      return tracked.signalled ? { ...terminal!, code: terminal!.code || -1 } : terminal!;
     })();
     completed.catch(() => undefined);
     let cancelPromise: Promise<void> | undefined;

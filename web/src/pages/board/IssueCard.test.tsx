@@ -82,6 +82,22 @@ function renderCard(
   );
 }
 
+it.each([
+  ["publication_forge_auth_rejected", true, true],
+  ["publication_source_unavailable", true, false],
+  ["publication_forge_auth_rejected", false, false],
+] as const)("shows forge token guidance only for the owner's auth hold (%s, mine=%s)", (reason, isMine, show) => {
+  const now = new Date().toISOString();
+  renderCard({ latest_run: {
+    id: "held-run", status: "recovery_wait", publication_hold_reason: reason, is_mine: isMine,
+    mr_iid: null, mr_web_url: null, mr_state: null, failure_reason: null, stop_kind: null, stop_reason: null,
+    owner_name: "Demo", worker_name: null, run_count: 1, created_at: now, updated_at: now,
+    health: "ok", health_reason: null, health_since: null,
+  } });
+  const guidance = screen.queryByText("The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume.");
+  expect(guidance !== null).toBe(show);
+});
+
 // PRD #1650 D3a: once automatic CI fixing halts on the card's branch, fixing CI is up
 // to the user, and the card says so with an "Autofix stopped" marker. The accessible name
 // starts with the visible text (WCAG 2.5.3), and the copy never promises a Fix CI button:

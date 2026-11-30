@@ -11,6 +11,7 @@ import {
   shadowSignal,
 } from "../../lib/runBadge";
 import { runDurationLabel } from "../../lib/runDuration";
+import { publicationHoldCopy } from "../../lib/forgeCooldown";
 import { boundedChips } from "../../lib/labelChips";
 import { highlightSegments } from "../../lib/boardCards";
 import { Badge, Button, cx } from "../../components/ui";
@@ -439,6 +440,9 @@ export function IssueCard({
         {card.ci_autofix_halted && <AutofixHaltedMarker attempts={card.ci_autofix_attempts ?? 0} />}
         {card.pipeline && <FixCiButton pipeline={card.pipeline} busy={fixCiBusy} onClick={onFixCi} />}
       </div>
+      {run?.status === "recovery_wait" && run.is_mine && run.publication_hold_reason === "publication_forge_auth_rejected" && (
+        <p className="mt-2 text-xs text-muted">{publicationHoldCopy(run.publication_hold_reason)}</p>
+      )}
       {/* Label chips (PRD #102 M4). Deliberately their OWN row below the badges and
           in the quiet border/muted treatment the issue view already uses, so they
           never compete with the run/pipeline badges for the eye — those stay the

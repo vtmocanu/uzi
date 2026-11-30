@@ -130,6 +130,7 @@ it.each([
   ["publication_model_required", "Publishing needs model work, which a publication-only resume never does."],
   ["publication_source_unavailable", "The unpublished work is not available."],
   ["publication_intent_mismatch", "The publication record did not match."],
+  ["publication_forge_auth_rejected", "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume."],
 ] as const)("owner hold %s shows its fixed blocker and Resume/Cancel for the owner", async (reason, sentence) => {
   render(view(held(reason), true));
   expect(screen.getByText(sentence)).toBeTruthy();
@@ -141,10 +142,13 @@ it.each([
   await waitFor(() => expect(submit).toHaveBeenCalledWith("cancel", "", undefined, undefined, false));
 });
 const KEPT_LINE = /The work is kept on its worker\. Publication resumes without running the model again\./;
-it("shows the kept-on-worker line for a timed wait and a retry-exhausted hold", () => {
+it("shows the kept-on-worker line for a timed wait, a retry-exhausted hold and a forge-auth-rejected hold", () => {
   const { unmount } = render(view(timed(), true));
   expect(screen.getByText(KEPT_LINE)).toBeTruthy();
   unmount();
+  const auth = render(view(held("publication_forge_auth_rejected"), true));
+  expect(screen.getByText(KEPT_LINE)).toBeTruthy();
+  auth.unmount();
   render(view(held("publication_retry_exhausted"), true));
   expect(screen.getByText(KEPT_LINE)).toBeTruthy();
 });
