@@ -83,20 +83,20 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		if !hasUpdate {
 			return unknown, nil
 		}
-		// An absent bypass list is NOT an unreadable ruleset. GitHub returns
+		// An absent bypass list is NOT the same as an empty one. GitHub returns
 		// bypass_actors only to a caller with write access to the ruleset, and an
 		// installation token holds none, so every App credential sees the field
-		// omitted. Treating absence as evidence of a bypass would block every App
-		// run on every protected branch.
-		// The safety argument is the direction of the error, not the effective-rules
-		// call: falling through reports the App as unable to push or merge, so an
-		// App that really is a bypass actor is UNDER-reported and uzi takes the PR
-		// route it does not strictly need. Being wrong here costs extra work, never
-		// a bypassed restriction. Do not "fix" this into an optimistic default.
+		// omitted. The previous reading treated that omission as "protected, and
+		// nobody can bypass", which reports Can* all false — and BlocksRun passes
+		// on exactly that shape. So the unknown case did not cost extra work; it
+		// CLEARED the guard. The guard's job is to fail closed: an unreadable
+		// bypass list is unverified, and unverified is not safe. A deployment that
+		// wants to accept the risk records it explicitly, per repo, rather than
+		// having the driver decide on its behalf.
 		// A bypass list that IS returned is honoured below, so an App granted
 		// bypass is still reported accurately.
 		if trimmed := bytes.TrimSpace(ruleset.BypassActors); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			return BranchProtection{Protected: true}, nil
+			return unknown, nil
 		}
 		var actors []struct {
 			ID   *int64 `json:"actor_id"`

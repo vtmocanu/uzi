@@ -310,11 +310,22 @@ func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, 
 		if s.box == nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: secret box unavailable")
 		}
-		pat, err := forgecred.Open(s.box, conn.TokenCiphertext)
+		// The stored value is key material for an App connection and a token for a
+		// PAT, and everything downstream of here (PreparePrereqCreate → Basic auth)
+		// needs a TOKEN. Handing the decrypted envelope straight through sent the
+		// App's PEM private key to the git transport as if it were a PAT password.
+		// Resolving here gives both kinds the same shape: the broker only ever sees
+		// a usable token, and a PAT short-circuits to itself.
+		plaintext, err := forgecred.Open(s.box, conn.TokenCiphertext)
 		if err != nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: credential unavailable")
 		}
-		b.pat = string(pat)
+		token, _, err := forge.ResolveGitCredentialWithExpiry(
+			ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext), 20*time.Second)
+		if err != nil {
+			return prerequisiteBinding{}, errors.New("prerequisite: credential could not be resolved")
+		}
+		b.pat = token
 	}
 	return b, nil
 }
