@@ -230,6 +230,20 @@ stale pod receive no bundle, and the capability defaults off.
 - #4815 remains pending and unverified. The real hosted node, runtime and daemon still
   need to demonstrate effective limits, isolation, and positive removal of the pod,
   volumes and join material before enablement.
+- The controller ships as the ConfigMap reader. It reads `evidence.json` from
+  `evidence-<pod-name>` in the trusted evidence namespace. No deployed producer
+  ships in M1. Deploying a trusted producer for node, runtime and teardown evidence and passing #4815 are
+  prerequisites to enablement. Bundle release and launch reservation use a
+  30-second custody fence measured from the profile observation. Hosted
+  acceptance targets observation age at controller read of at most 10 seconds
+  and a controller revisit and submission interval under 20 seconds. Measure
+  actual evidence age at bundle release and launch under intended load.
+- A Pod UID can survive a daemon restart, so the matching UID and a fresh
+  timestamp establish a point-in-time observation. In #4815, force a daemon
+  exit within the same Pod. Verify how the producer supersedes the prior
+  observation and how the controller establishes process stop and volume
+  removal for that exact Pod before releasing custody. Decide whether stronger
+  daemon-incarnation fencing is needed before enablement.
 
 ### M2. Check frozen trial artifacts and report results
 

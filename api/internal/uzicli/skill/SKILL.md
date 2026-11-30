@@ -323,6 +323,9 @@ uzi eval report <eval-id>
 uzi eval patch <eval-id> <trial-id>
 uzi eval cancel <eval-id>
 uzi eval delete <eval-id>
+uzi eval holdout set <eval-id> <manifest-path>
+uzi eval holdout verify <eval-id> [--json]
+uzi admin holdout-image list [--json]
 uzi admin users
 uzi admin runs [--all [--user <uuid|email>] [--since <rfc3339>] [--status <s[,s]>]] [--json]
 uzi admin run-writers --repo <uuid> --branch <ref> [--mr <iid>]   # active ci_fix/mr_rework writers, all owners; needs UZI_ADMIN_RUN_DEBUG + admin_ro token; exits 1 when the answer is incomplete (absence unknown)
@@ -2240,7 +2243,14 @@ choices.
   (per-trial outcome, failure reason, timing and cost, per-candidate pass counts, and pairwise reviewer preferences) and
   `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
   `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
-  `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.
+  `uzi eval delete <eval-id>` removes a draft or finished eval.
+- `uzi eval holdout set <eval-id> <manifest-path>` attaches or replaces a private JSON
+  manifest on an owned draft. The image digest must be approved. `uzi eval holdout verify
+  <eval-id> [--json]` requests pinned-base verification and follows the exact attempt. A red
+  receipt confirms the declared failure on the base. An attached draft stays blocked from
+  confirmation. The hosted preview defaults off and requires #4815 before enablement.
+- `uzi admin holdout-image list [--json]` lists approved digests using an `admin_ro` token.
+  See `uzi docs show evals` for the manifest and hosted prerequisites.
 
 ### Onboarding & concepts — `uzi docs`
 
