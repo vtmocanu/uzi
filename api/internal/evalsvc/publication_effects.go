@@ -699,7 +699,7 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 				drift = drift || publicationCIBaseDrift(row, observed)
 			}
 			if errors.Is(closeErr, forge.ErrDraftEvidenceConflict) {
-				invalidate = invalidate || matchesStoredPublicationPR(row, observed)
+				invalidate = invalidate || (matchesStoredPublicationPR(row, observed) && !e.matchesPR(observed))
 				return publicationNext(pubManual, "cleanup_draft_changed")
 			}
 			if classifyPublicationSendFailure(errors.Is(closeErr, forge.ErrDraftPreSend), closeErr) == publicationPreSendTransient {

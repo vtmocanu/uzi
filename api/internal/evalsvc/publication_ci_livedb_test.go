@@ -727,28 +727,40 @@ func TestPublicationCIPollSurvivesEarlierDeferralLiveDB(t *testing.T) {
 }
 
 func TestPublicationCICloseConflictInvalidatesEvidenceLiveDB(t *testing.T) {
-	f := newPublicationCIFixture(t, time.Minute)
-	ctx := t.Context()
-	f.runtime.tickCI(ctx)
-	if check := f.check(t); check.State != "passed" || !check.CheckRunID.Valid {
-		t.Fatalf("initial CI evidence: %+v", check)
-	}
-	f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3 WHERE id=$1`, f.draft.ID, pubCleanup, closePending+"review_ended")
-	pending := f.currentDraft(t)
-	git := newPublicationGitFixture(t, pending, false)
-	f.code.url = git.url
-	f.code.closeObserved = f.code.pr
-	f.code.closeObserved.HeadSHA = strings.Repeat("c", 40)
-	f.code.close = func(forge.DraftRepository, forge.DraftMergeRequest) error {
-		return errors.Join(forge.ErrDraftPreSend, forge.ErrDraftEvidence, forge.ErrDraftEvidenceConflict)
-	}
-	row, send, err := f.runtime.advance(ctx, pending, true)
-	if err != nil || send || row.Stage != pubManual || row.Reason.String != "cleanup_draft_changed" ||
-		row.Slot != pending.Slot || f.code.closed != 1 || git.deleteAttempts.Load() != 0 {
-		t.Fatalf("close conflict lost custody: row=%+v send=%v closes=%d deletes=%d err=%v",
-			row, send, f.code.closed, git.deleteAttempts.Load(), err)
-	}
-	if check := f.check(t); check.State != "no_evidence" || check.CheckRunID.Valid {
-		t.Fatalf("close conflict retained CI evidence: %+v", check)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*forge.DraftMergeRequest)
+		want   string
+		graded bool
+	}{
+		{"head moved", func(pr *forge.DraftMergeRequest) { pr.HeadSHA = strings.Repeat("c", 40) }, "no_evidence", false},
+		{"owner closed draft", func(pr *forge.DraftMergeRequest) { pr.State = forge.MRStateClosed }, "passed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPublicationCIFixture(t, time.Minute)
+			ctx := t.Context()
+			f.runtime.tickCI(ctx)
+			if check := f.check(t); check.State != "passed" || !check.CheckRunID.Valid {
+				t.Fatalf("initial CI evidence: %+v", check)
+			}
+			f.exec(t, `UPDATE eval_publications SET stage=$2, reason=$3 WHERE id=$1`, f.draft.ID, pubCleanup, closePending+"review_ended")
+			pending := f.currentDraft(t)
+			git := newPublicationGitFixture(t, pending, false)
+			f.code.url = git.url
+			f.code.closeObserved = f.code.pr
+			tc.mutate(&f.code.closeObserved)
+			f.code.close = func(forge.DraftRepository, forge.DraftMergeRequest) error {
+				return errors.Join(forge.ErrDraftPreSend, forge.ErrDraftEvidence, forge.ErrDraftEvidenceConflict)
+			}
+			row, send, err := f.runtime.advance(ctx, pending, true)
+			if err != nil || send || row.Stage != pubManual || row.Reason.String != "cleanup_draft_changed" ||
+				row.Slot != pending.Slot || f.code.closed != 1 || git.deleteAttempts.Load() != 0 {
+				t.Fatalf("close conflict lost custody: row=%+v send=%v closes=%d deletes=%d err=%v",
+					row, send, f.code.closed, git.deleteAttempts.Load(), err)
+			}
+			if check := f.check(t); check.State != tc.want || check.CheckRunID.Valid != tc.graded {
+				t.Fatalf("close conflict CI evidence: %+v, want %s", check, tc.want)
+			}
+		})
 	}
 }

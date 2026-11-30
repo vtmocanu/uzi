@@ -1441,3 +1441,15 @@ func TestPublicationDraftRetryRechecksBothTips(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationReconcileDraftRecordsPostSendRefFailure(t *testing.T) {
+	effect, host := newPublicationDraftEffect(t)
+	git := newPublicationGitFixture(t, effect.row, false)
+	git.tip.Store("")
+	effect.remote.CloneURL = git.url
+	host.pr.State = forge.MRStateClosed
+	result := effect.reconcileDraft(t.Context(), forge.DraftMergeRequest{}, false)
+	if result.stage != pubManual || result.reason != "draft_create_ref_unverified" || host.creates != 0 {
+		t.Fatalf("post-send readback lost its provenance: %+v, creates=%d", result, host.creates)
+	}
+}
