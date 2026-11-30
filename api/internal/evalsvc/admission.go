@@ -251,13 +251,24 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
+	issueChecked := false
 	if pre.Status == "draft" && pre.Revision == revision {
-		repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
-		if err != nil {
+		var attached bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM eval_holdouts WHERE eval_id=$1)`, id).
+			Scan(&attached); err != nil {
 			return View{}, err
 		}
-		if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
-			return View{}, err
+		// Attached drafts are ineligible in M1. The locked check below
+		// remains authoritative, including after concurrent attachment.
+		if !attached {
+			repo, err := getOwnedRepo(ctx, s.q, ownerID, pre.RepoID)
+			if err != nil {
+				return View{}, err
+			}
+			if _, err := s.openIssue(ctx, ownerID, repo, pre.IssueIid); err != nil {
+				return View{}, err
+			}
+			issueChecked = true
 		}
 	}
 	tx, err := s.db.Begin(ctx)
@@ -283,12 +294,21 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		return View{}, ErrRevisionConflict
 	}
 	if row.Status == "draft" {
-		var attached bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM eval_holdouts WHERE eval_id=$1)`, id).Scan(&attached); err != nil {
+		var attached, deleting bool
+		if err := tx.QueryRow(ctx, `SELECT
+			EXISTS(SELECT 1 FROM eval_holdouts WHERE eval_id=$1),
+			EXISTS(SELECT 1 FROM eval_holdout_attempts WHERE eval_id=$1 AND delete_requested)`, id).
+			Scan(&attached, &deleting); err != nil {
 			return View{}, err
+		}
+		if deleting {
+			return View{}, ErrHoldoutTeardown
 		}
 		if attached {
 			return View{}, ErrHoldoutConfirm
+		}
+		if !issueChecked {
+			return View{}, ErrAdmissionChanged
 		}
 	}
 	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {

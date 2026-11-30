@@ -117,6 +117,19 @@ func (s *Service) PutHoldout(ctx context.Context, owner, id uuid.UUID, body io.R
 	if err := checkHoldoutImage(ctx, tx, manifest.ImageDigest); err != nil {
 		return HoldoutMetadata{}, err
 	}
+	pending, err := holdoutTeardownPending(ctx, tx, id)
+	if err != nil {
+		return HoldoutMetadata{}, err
+	}
+	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
+		return HoldoutMetadata{}, err
+	}
+	if pending {
+		if err := tx.Commit(ctx); err != nil {
+			return HoldoutMetadata{}, err
+		}
+		return HoldoutMetadata{}, ErrHoldoutTeardown
+	}
 	out := HoldoutMetadata{
 		BundleDigest: digest, ImageDigest: manifest.ImageDigest, BaseSHA: row.BaseSha,
 		Verification: "unverified",
@@ -127,9 +140,6 @@ func (s *Service) PutHoldout(ctx context.Context, owner, id uuid.UUID, body io.R
 	aad := []byte(fmt.Sprintf("eval_holdout|%s|%s|%d|%s", owner, id, out.Version, digest))
 	ciphertext, err := box.SealWithAAD(plain, aad)
 	if err != nil {
-		return HoldoutMetadata{}, err
-	}
-	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
 		return HoldoutMetadata{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE eval_holdouts SET ciphertext=NULL WHERE eval_id=$1 AND ciphertext IS NOT NULL`, id); err != nil {
@@ -171,12 +181,11 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 		WHERE eval_id=$1 AND state='pending' AND deadline_at <= statement_timestamp()`, id); err != nil {
 		return err
 	}
-	var teardownPending bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM eval_holdout_attempts
-		WHERE eval_id=$1 AND run_id IS NOT NULL AND teardown_confirmed_at IS NULL)`, id).Scan(&teardownPending); err != nil {
+	pending, err := holdoutTeardownPending(ctx, tx, id)
+	if err != nil {
 		return err
 	}
-	if teardownPending {
+	if pending {
 		return ErrHoldoutTeardown
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
@@ -190,6 +199,14 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 		return err
 	}
 	return ErrHoldoutUnavailable
+}
+
+// Read while holding the eval lock, which serializes holdout admission.
+func holdoutTeardownPending(ctx context.Context, tx pgx.Tx, id uuid.UUID) (bool, error) {
+	var pending bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM eval_holdout_attempts
+		WHERE eval_id=$1 AND run_id IS NOT NULL AND teardown_confirmed_at IS NULL)`, id).Scan(&pending)
+	return pending, err
 }
 
 func (s *Service) expireHoldoutCiphertext(ctx context.Context) error {

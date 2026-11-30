@@ -151,6 +151,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	}
 
 	enable("false")
+	enable("true")
 
 	// A repository cascade removes the bundle but retains bound teardown coordinates.
 	bound := uuid.New()
@@ -159,8 +160,27 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	})
 	cliMustExec(t, pool, `INSERT INTO eval_holdout_attempts
 		(id,eval_id,version,run_id,worker_id,pod_uid,claim_generation,state,deadline_at)
-		VALUES ($1,$2,2,$3,$4,'test-pod-uid',1,'active',now()+interval '1 minute')`,
+		VALUES ($1,$2,2,$3,$4,'test-pod-uid',1,'finished',now()+interval '1 minute')`,
 		bound, id, uuid.New(), uuid.New())
+	cliMustExec(t, pool, `INSERT INTO eval_holdout_results (attempt_id,verdict,elapsed_ms)
+		VALUES ($1,'red',37)`, bound)
+	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"elapsed_ms":37`)
+	evalPath := strings.TrimSuffix(path, "/holdout")
+	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_teardown_pending")
+	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"revision":3`)
+	expect(bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusConflict, "holdout_teardown_pending")
+	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_teardown_pending")
+
+	confirm, retry := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		confirm <- bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken, `{"revision":3}`)
+	}()
+	go func() {
+		retry <- bearerReq(router, http.MethodPost, path+"/verify", ownerToken)
+	}()
+	expect(<-confirm, http.StatusConflict, "holdout_teardown_pending")
+	expect(<-retry, http.StatusConflict, "holdout_teardown_pending")
+
 	cliMustExec(t, pool, `DELETE FROM repos WHERE id=$1`, repo)
 	var revoked, teardown bool
 	if err := pool.QueryRow(ctx, `SELECT state='revoked',delete_requested AND teardown_confirmed_at IS NULL
