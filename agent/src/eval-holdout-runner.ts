@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, normalize } from "node:path/posix";
+const holdoutStagePath = "/var/lib/uzi-holdout/stage";
 
 const GiB = 1024 ** 3;
 const scratchBytes = 512 * 1024 ** 2;
@@ -65,6 +65,8 @@ type LauncherOutcome =
     };
 
 export interface HoldoutDockerClient {
+  /** Persist a pod-scoped one-shot reservation shared across launcher instances. */
+  reserveLaunch(signal: AbortSignal): Promise<boolean>;
   /**
    * Resolve a digest from local image metadata only. For a bare digest, find
    * its repository digest in the local inventory rather than treating it as an image ID.
@@ -165,8 +167,7 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
 
     const { imageDigest, stagePath, outerLimits } = input;
     const digest = imageDigest.slice(imageDigest.lastIndexOf("@") + 1);
-    if (!digestPattern.test(digest) || (imageDigest !== digest && !/^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$/.test(imageDigest)) || !isAbsolute(stagePath) || stagePath === "/"
-      || normalize(stagePath) !== stagePath || stagePath.includes("\0") || !limitsEnforced(outerLimits)) {
+    if (!digestPattern.test(digest) || (imageDigest !== digest && !/^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$/.test(imageDigest)) || stagePath !== holdoutStagePath || !limitsEnforced(outerLimits)) {
       return { verdict: setupFailed, cleanup: null };
     }
 
@@ -187,6 +188,8 @@ export function createHoldoutRunner(docker: HoldoutDockerClient) {
           return setupFailed;
         }
 
+        if (!(await docker.reserveLaunch(signal))) return setupFailed;
+        signal.throwIfAborted();
         const name = `uzi-holdout-${randomUUID()}`;
         cleanup = { kind: "reconcile_container", name };
         const container = await docker.create(createRequest(name, image.id, stagePath), signal);

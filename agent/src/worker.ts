@@ -1627,6 +1627,9 @@ export class Worker {
         const claim = crossCheckLane
           ? await this.client.claimCrossCheck(this.buildActiveSnapshot(), signal, this.config.httpTimeoutMs)
           : await this.client.claimRun(this.buildActiveSnapshot(), signal, this.config.httpTimeoutMs);
+        if (claim?.kind === "eval_holdout") {
+          throw new Error("eval_holdout requires a dedicated claim lane");
+        }
         if (claim && crossCheckLane && claim.kind !== "cross_check") {
           this.log.error("cross-check lane returned a non-cross-check claim; refusing to execute",
             { run_id: claim.run_id, kind: claim.kind });

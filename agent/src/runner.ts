@@ -6176,6 +6176,7 @@ export class RunRunner {
   }
 
   async execute(claim: ClaimResponse): Promise<void> {
+    if (claim.kind === "eval_holdout") throw new Error("eval_holdout requires a dedicated claim lane");
     validateEvalClaim(claim);
     validateCIRepairClaim({ ...claim, config: claim.config ?? undefined }, claim.claim_generation);
     const runId = claim.run_id;

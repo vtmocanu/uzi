@@ -10,7 +10,7 @@ const image = { id: `sha256:${"b".repeat(64)}`, repoDigests: [imageDigest], volu
 const container = { id: "c".repeat(64) };
 const input = {
   imageDigest,
-  stagePath: "/private/attempt/stage",
+  stagePath: "/var/lib/uzi-holdout/stage",
   outerLimits: { cpuMillis: 1000, memoryBytes: 2_147_483_648, pids: 128 },
 };
 const red = { kind: "test_completed", declaredCase: "failed", exitCode: 1 } as const;
@@ -30,7 +30,14 @@ function deferred<T>() {
 function fakeDocker(overrides: Partial<HoldoutDockerClient> = {}) {
   const calls: string[] = [];
   const requests: Parameters<HoldoutDockerClient["create"]>[0][] = [];
+  let reserved = false;
   const docker: HoldoutDockerClient = {
+    async reserveLaunch(signal) {
+      signal.throwIfAborted();
+      if (reserved) return false;
+      reserved = true;
+      return true;
+    },
     async inspectLocalImage(reference, signal) {
       calls.push("inspect");
       return overrides.inspectLocalImage ? overrides.inspectLocalImage(reference, signal) : image;
@@ -79,7 +86,7 @@ test("creates with the fixed policy and locally inspected immutable image ID", a
       HostConfig: {
         Mounts: [{
           Type: "bind",
-          Source: "/private/attempt/stage",
+          Source: "/var/lib/uzi-holdout/stage",
           Target: "/stage",
           ReadOnly: true,
           BindOptions: { Propagation: "rprivate", ReadOnlyForceRecursive: true },
@@ -110,6 +117,7 @@ test("rejects a tag and a non-normalized stage before contacting Docker", async 
     { ...input, imageDigest: "registry.example/offline/test:latest" },
     { ...input, stagePath: "/private/attempt/../stage" },
     { ...input, stagePath: "/" },
+    { ...input, stagePath: "/run/dind" },
   ]) {
     const { docker, calls } = fakeDocker();
     assert.deepEqual(await createHoldoutRunner(docker)(candidate), setupFailed);
@@ -175,6 +183,13 @@ test("reserves once before any asynchronous launch step", async () => {
   assert.equal((await first).verdict, "base_red");
   assert.deepEqual(await run(input), setupFailed);
   assert.deepEqual(calls, ["inspect", "create", "start"]);
+});
+
+test("two runners for the same pod share the launch reservation", async () => {
+  const { docker, requests } = fakeDocker();
+  const results = await Promise.all([createHoldoutRunner(docker)(input), createHoldoutRunner(docker)(input)]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(results.map((result) => result.verdict).sort(), ["base_red", "base_setup_failed"]);
 });
 
 test("pre-abort consumes the reservation without contacting Docker", async () => {
