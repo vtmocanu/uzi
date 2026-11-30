@@ -850,6 +850,21 @@ func (q *Queries) GetRunReviewForTarget(ctx context.Context, targetRunID uuid.UU
 	return i, err
 }
 
+const judgeOutcomeExistsForTarget = `-- name: JudgeOutcomeExistsForTarget :one
+SELECT EXISTS (SELECT 1 FROM runs WHERE kind = 'judge' AND target_run_id = $1::uuid)
+    OR EXISTS (SELECT 1 FROM judge_skips WHERE target_run_id = $1::uuid) AS exists
+`
+
+// Issue #4868: whether any judge outcome exists for a target: a judge run (active or terminal) or a
+// recorded skip. The reject fan-out replay reads it under LockRunForJudge's lock, in a fresh
+// statement, so a replay never creates a second judge or overwrites an earlier skip.
+func (q *Queries) JudgeOutcomeExistsForTarget(ctx context.Context, runID uuid.UUID) (pgtype.Bool, error) {
+	row := q.db.QueryRow(ctx, judgeOutcomeExistsForTarget, runID)
+	var exists pgtype.Bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const lastJudgeEnqueuedAt = `-- name: LastJudgeEnqueuedAt :one
 SELECT MAX(created_at)::timestamptz FROM runs
 WHERE kind = 'judge' AND user_id = $1

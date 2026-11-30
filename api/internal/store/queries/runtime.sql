@@ -6869,6 +6869,12 @@ WHERE runs.id = @id
 -- stamped 'plan_rejected' in the same statement as the status/failure_reason write
 -- (PRD #33 Decision 3), so this failed run is recognised as a deliberate stop
 -- regardless of the failure_reason text.
+--
+-- Issue #4868: the same statement also writes the run_reject_fanouts marker (the durable proof
+-- that this reject committed and its terminal fan-out is owed), so a lost COMMIT reply or an API
+-- crash after the commit can replay the fan-out from the row. An ON CONFLICT DO UPDATE counts as
+-- an affected row, so the count is still the number of rejected runs (0 or 1). @now is the API
+-- clock the sweep cutoffs use; absent, the database clock stands in.
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE runs.id = @id AND runs.user_id = @user_id
@@ -6896,7 +6902,7 @@ WITH candidates AS MATERIALIZED (
     SELECT DISTINCT mapping.run_id
     FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
-)
+), rejected AS (
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'failed', status_since = now(), stop_kind = 'plan_rejected',
     -- PRD #69 M7a: trusted failure class, overlapping stop_kind deliberately (see 00126).
@@ -6917,7 +6923,52 @@ WHERE runs.id = @id AND runs.user_id = @user_id
   -- the run (0 rows; the caller re-reads and answers gate_revision_mismatch).
   AND (sqlc.narg('expected_gate_revision')::bigint IS NULL
        OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
-  AND runs.id IN (SELECT run_id FROM eligible_candidates);
+  AND runs.id IN (SELECT run_id FROM eligible_candidates)
+RETURNING runs.id
+)
+INSERT INTO run_reject_fanouts (run_id, created_at)
+SELECT id, COALESCE(sqlc.narg('now')::timestamptz, now()) FROM rejected
+ON CONFLICT (run_id) DO UPDATE SET created_at = EXCLUDED.created_at;
+
+-- name: LeaseRejectFanOut :one
+-- Issue #4868: lease one run_reject_fanouts marker for a fan-out runner. The lease is granted when
+-- the marker was never leased, or its backoff has expired: lease_secs doubling per earlier attempt
+-- up to 2^6 (2 min to 128 min at a 2 min base), so a crashed or cut runner is retried, not hot-looped.
+-- The returned token (the new attempts value) fences every later write of the runner, and owed says
+-- the run still shows the committed server-side reject (failed, plan_rejected). A concurrent second
+-- lease finds the row already leased and gets no row.
+UPDATE run_reject_fanouts f
+SET leased_at = sqlc.arg(now)::timestamptz, attempts = f.attempts + 1
+WHERE f.run_id = sqlc.arg(run_id)
+  AND (f.leased_at IS NULL
+       OR f.leased_at <= sqlc.arg(now)::timestamptz - (sqlc.arg(lease_secs)::float8 * power(2, LEAST(f.attempts - 1, 6))) * interval '1 second')
+RETURNING f.attempts AS token,
+    EXISTS (SELECT 1 FROM runs r WHERE r.id = f.run_id AND r.status = 'failed'
+            AND r.stop_kind = 'plan_rejected' AND r.fail_origin = 'plan_rejected') AS owed;
+
+-- name: ListDueRejectFanOuts :many
+-- Issue #4868: the markers the sweep replays: never leased and at least idle_secs old (so the live
+-- writer is not raced), or leased with the backoff expired (the same rule as LeaseRejectFanOut).
+-- Oldest activity first; the page is bounded.
+SELECT f.run_id
+FROM run_reject_fanouts f
+WHERE (f.leased_at IS NULL AND f.created_at <= sqlc.arg(now)::timestamptz - sqlc.arg(idle_secs)::float8 * interval '1 second')
+   OR (f.leased_at IS NOT NULL
+       AND f.leased_at <= sqlc.arg(now)::timestamptz - (sqlc.arg(lease_secs)::float8 * power(2, LEAST(f.attempts - 1, 6))) * interval '1 second')
+ORDER BY COALESCE(f.leased_at, f.created_at), f.run_id
+LIMIT 100;
+
+-- name: ClaimRejectFanOutBroadcast :execrows
+-- Issue #4868: claim the one live failed broadcast of a marker, fenced on the lease token. One row
+-- means this runner owns the broadcast and the notify kick; none means another runner already
+-- stamped it or the lease moved on.
+UPDATE run_reject_fanouts SET broadcast_at = sqlc.arg(now)::timestamptz
+WHERE run_id = sqlc.arg(run_id) AND attempts = sqlc.arg(token) AND broadcast_at IS NULL;
+
+-- name: DeleteRejectFanOut :execrows
+-- Issue #4868: remove a completed (or not owed) marker, fenced on the lease token so a runner whose
+-- lease was taken over cannot delete the new owner's marker.
+DELETE FROM run_reject_fanouts WHERE run_id = sqlc.arg(run_id) AND attempts = sqlc.arg(token);
 
 -- name: UpdateRunLastSeq :execrows
 -- Advance the message high-water mark (never regresses) AND bump last_activity_at

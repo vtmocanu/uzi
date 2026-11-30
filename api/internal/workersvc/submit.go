@@ -552,6 +552,7 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 				rows, err = s.q.RejectRunServerSide(ctx, store.RejectRunServerSideParams{
 					ID: runID, UserID: userID, FailureReason: pgconv.TextOrNull(reason),
 					ExpectedGateRevision: pgconv.Int8Ptr(opts.ExpectedGateRevision),
+					Now:                  pgconv.Time(s.now()),
 				})
 				if err == nil && rows == 0 {
 					// PRD #1795 M2: the reject failed nothing, so never fall through to the
@@ -674,7 +675,18 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 // notify, judge enqueue, scope-settle and checkpoint settle. It runs only after the terminal
 // write committed, on the service that owns the broadcaster and lifecycle callbacks. Every step
 // is best-effort and never fails the operator's action.
+//
+// The reject (status failed) runs from its run_reject_fanouts marker when a transaction beginner is
+// wired (issue #4868, runRejectFanOut), so a lost COMMIT reply or an API crash replays the effects
+// instead of dropping them. The cancel, and a reject with no beginner (the fake-store unit tests),
+// keep the direct fan-out below.
 func (s *Service) serverSideTerminalFanOut(ctx context.Context, runID uuid.UUID, status string, run store.Run) {
+	if status == "failed" && s.txBeginner != nil {
+		if _, err := s.runRejectFanOut(ctx, runID); err != nil {
+			slog.Warn("server-side reject fan-out", "run", runID, "error", err)
+		}
+		return
+	}
 	if s.bcast != nil {
 		s.bcast.PublishState(runID, status)
 	}

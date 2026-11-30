@@ -11,7 +11,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -332,68 +331,102 @@ func TestGateClaimEveryCommitErrorIsUncertainLiveDB(t *testing.T) {
 					if got := f.gcInputs(run); len(got[c.kind]) != 1 || got[c.kind][0] != claim {
 						t.Fatalf("inputs = %v", got)
 					}
+					return
+				}
+				// A server-side reject committed too: its marker is the proof the fan-out is owed.
+				// Consume it (the replay a reconcile or the sweep would run) so it leaks into no
+				// later sweep.
+				f.svc.SetTxBeginner(f.pool)
+				var markers int
+				if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM run_reject_fanouts WHERE run_id = $1`, run).Scan(&markers); err != nil || markers != 1 {
+					t.Fatalf("markers after the uncertain commit = %d (%v), want 1", markers, err)
+				}
+				if done, err := f.svc.runRejectFanOut(f.ctx, run); !done || err != nil {
+					t.Fatalf("replay = (%v, %v), want (true, nil)", done, err)
+				}
+				if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM run_reject_fanouts WHERE run_id = $1`, run).Scan(&markers); err != nil || markers != 0 {
+					t.Fatalf("markers after the replay = %d (%v), want 0", markers, err)
+				}
+				if got := bc.seen(); len(got) != 1 || got[0] != "failed" {
+					t.Fatalf("replay broadcasts = %v, want one failed", got)
 				}
 			})
 		}
 	}
 }
 
-// failScopeStore fails the scope-settle step of the server-side reject fan-out, recording each
-// call and the run status a separate connection saw at that moment.
-type failScopeStore struct {
-	*store.Queries
-	pool  *pgxpool.Pool
-	mu    sync.Mutex
-	calls []scopeSettleCall
-}
-
+// scopeSettleCall is one scope-settle statement the fault interceptor saw, with the run status a
+// separate connection read at that moment.
 type scopeSettleCall struct {
 	run         uuid.UUID
 	disposition string
 	statusSeen  string
 }
 
-func (s *failScopeStore) SettleScopeInputDisposition(ctx context.Context, arg store.SettleScopeInputDispositionParams) (int64, error) {
-	var status string
-	if err := s.pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, arg.RunID).Scan(&status); err != nil {
-		status = "read error: " + err.Error()
-	}
-	s.mu.Lock()
-	s.calls = append(s.calls, scopeSettleCall{run: arg.RunID, disposition: arg.Disposition.String, statusSeen: status})
-	s.mu.Unlock()
-	return 0, errors.New("scope settle unavailable")
-}
-
+// The server-side reject's fan-out runs after COMMIT, from its run_reject_fanouts marker (issue
+// #4868). A failing scope-settle step never fails the committed reject, sends the one broadcast, and
+// keeps the marker; once the fault is gone a replay settles the scope and deletes the marker, with
+// no second broadcast.
 func TestGateClaimServerSideRejectFanOutRunsAfterCommitLiveDB(t *testing.T) {
-	f := newGateFix(t, 3)
+	f := newRFFix(t)
 	f.staleWorker()
 	run := f.gatedRun()
-	f.exec(`UPDATE runs SET scope_ceiling = 1 WHERE id = $1`, run)
+	f.seedScope(run)
 	f.gcAnchor(run, "g1", "open", 1, 1)
 	claim := f.gcClaim(run, "g1", 1, "reject", "open")
 
-	fs := &failScopeStore{Queries: f.q, pool: f.pool}
-	svc := New(fs, newBox(t), testParams())
-	svc.SetTxBeginner(f.pool)
-	bc := &gateBcast{}
-	svc.SetBroadcaster(bc)
-	ra := f.gcAnchorRow(run)
-	res, err := svc.SubmitInputWithOptions(f.ctx, f.userID, run, "reject_plan", "no", nil, SubmitInputOptions{
-		Precondition: SlackGatePrecondition(ra.ChannelID, ra.RootTs, "g1", 1, claim), ClientRef: claim,
-	})
+	var mu sync.Mutex
+	var calls []scopeSettleCall
+	remove := f.icpt.add(&interceptFault{name: "SettleScopeInputDisposition", before: func(ctx context.Context, args []any) error {
+		call := scopeSettleCall{}
+		for _, a := range args {
+			switch v := a.(type) {
+			case uuid.UUID:
+				call.run = v
+			case pgtype.Text:
+				call.disposition = v.String
+			}
+		}
+		if err := f.pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, call.run).Scan(&call.statusSeen); err != nil {
+			call.statusSeen = "read error: " + err.Error()
+		}
+		mu.Lock()
+		calls = append(calls, call)
+		mu.Unlock()
+		return errors.New("scope settle unavailable")
+	}})
+	res, err := f.gcSubmit(run, "reject_plan", claim, "g1", 1)
 	if err != nil || !res.ServerSide {
 		t.Fatalf("a failing fan-out step must not fail the committed reject: %+v, %v", res, err)
 	}
-	if got := bc.seen(); len(got) != 1 || got[0] != "failed" {
-		t.Fatalf("fan-out broadcasts = %v, want one failed on the outer service", got)
+	if got := f.bc.count(run, "failed"); got != 1 {
+		t.Fatalf("fan-out broadcasts = %d, want one failed on the outer service", got)
 	}
 	if r := f.row(run); r.status != "failed" {
 		t.Fatalf("run = %+v", r)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if len(fs.calls) != 1 || fs.calls[0].run != run || fs.calls[0].disposition != "declined" || fs.calls[0].statusSeen != "failed" {
-		t.Fatalf("scope settle must run once after commit with declined: %+v", fs.calls)
+	mu.Lock()
+	if len(calls) != 1 || calls[0].run != run || calls[0].disposition != "declined" || calls[0].statusSeen != "failed" {
+		t.Fatalf("scope settle must run once after commit with declined: %+v", calls)
+	}
+	mu.Unlock()
+	if m := f.marker(run); !m.exists || !m.broadcast {
+		t.Fatalf("marker = %+v, want kept with the broadcast stamped", m)
+	}
+
+	remove()
+	f.advance(121 * time.Second)
+	if done, err := f.svc.runRejectFanOut(f.ctx, run); !done || err != nil {
+		t.Fatalf("replay = (%v, %v), want (true, nil)", done, err)
+	}
+	if d := f.scopeDisposition(run); d == nil || *d != "declined" {
+		t.Fatalf("scope after the replay = %v, want declined", d)
+	}
+	if m := f.marker(run); m.exists {
+		t.Fatalf("marker = %+v, want deleted", m)
+	}
+	if got := f.bc.count(run, "failed"); got != 1 {
+		t.Fatalf("broadcasts after the replay = %d, want still 1", got)
 	}
 }
 

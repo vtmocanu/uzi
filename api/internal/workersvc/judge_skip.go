@@ -122,7 +122,13 @@ func judgeProviderSkipReasonFor(err error) (string, bool) {
 // statement uses its pre-wait snapshot, which is fine: the reads that must be fresh are those
 // LATER statements, and they must never be folded into the lock statement. No fencing argument
 // relies on lock-before-read order inside the lock statement.
-func (s *Service) lockJudgeTargetForCreate(ctx context.Context, q Store, targetRunID uuid.UUID) error {
+//
+// requireNoPriorOutcome (the reject fan-out replay, issue #4868) adds a fresh statement after the
+// lock and before the skip delete: when any judge run or skip record already exists for the target
+// it returns errJudgePriorOutcome and the create does nothing, so an overlapping replay cannot
+// create a second judge after the first one turned terminal. A target that is gone returns
+// errJudgeTargetGone. RerunJudge passes false: a deliberate re-judge is unchanged.
+func (s *Service) lockJudgeTargetForCreate(ctx context.Context, q Store, targetRunID uuid.UUID, requireNoPriorOutcome bool) error {
 	level, err := q.CurrentTransactionIsolation(ctx)
 	if err != nil {
 		return err
@@ -134,7 +140,19 @@ func (s *Service) lockJudgeTargetForCreate(ctx context.Context, q Store, targetR
 		s.judgeBeforeLockHook(ctx)
 	}
 	if _, err := q.LockRunForJudge(ctx, targetRunID); err != nil {
+		if requireNoPriorOutcome && errors.Is(err, pgx.ErrNoRows) {
+			return errJudgeTargetGone
+		}
 		return err
+	}
+	if requireNoPriorOutcome {
+		exists, err := q.JudgeOutcomeExistsForTarget(ctx, targetRunID)
+		if err != nil {
+			return err
+		}
+		if exists.Bool {
+			return errJudgePriorOutcome
+		}
 	}
 	return q.DeleteJudgeSkipForTarget(ctx, targetRunID)
 }
@@ -152,8 +170,20 @@ type txOptionsBeginner interface {
 // lock the target (no row means the run is gone), then insert unless any judge run of the
 // target exists (RecordJudgeSkip's NOT EXISTS).
 func (s *Service) recordJudgeSkip(ctx context.Context, targetRunID uuid.UUID, harness Harness, reason string) {
+	_, _ = s.recordJudgeSkipTx(ctx, targetRunID, harness, reason, false)
+}
+
+// recordJudgeSkipTx is recordJudgeSkip reporting what it did: the rows RecordJudgeSkip wrote and
+// the first failure (already logged). A gone target and a skipped write report (0, nil).
+//
+// With replay (the reject fan-out replay, issue #4868) it also refuses to overwrite: after the
+// target lock it reads JudgeOutcomeExistsForTarget as a fresh statement and writes nothing when a
+// judge run or an earlier skip exists, so the RecordJudgeSkip upsert never replaces an earlier
+// skip's reason and created_at. judgeSkipBeforeLockHook (a test seam, nil in production) runs
+// before the lock in that form.
+func (s *Service) recordJudgeSkipTx(ctx context.Context, targetRunID uuid.UUID, harness Harness, reason string, replay bool) (int64, error) {
 	if s.txBeginner == nil {
-		return
+		return 0, nil
 	}
 	var tx pgx.Tx
 	var err error
@@ -164,32 +194,52 @@ func (s *Service) recordJudgeSkip(ctx context.Context, targetRunID uuid.UUID, ha
 	}
 	if err != nil {
 		slog.Warn("judge skip: begin", "run", targetRunID, "error", err)
-		return
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	qtx := store.New(tx)
 	level, err := qtx.CurrentTransactionIsolation(ctx)
 	if err != nil || level != "read committed" {
 		slog.Warn("judge skip: transaction is not READ COMMITTED, recording nothing", "run", targetRunID, "level", level, "error", err)
-		return
+		if err == nil {
+			err = errJudgeCreateIsolation
+		}
+		return 0, err
+	}
+	if replay && s.judgeSkipBeforeLockHook != nil {
+		s.judgeSkipBeforeLockHook(ctx)
 	}
 	if _, err := qtx.LockRunForJudge(ctx, targetRunID); err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("judge skip: lock target", "run", targetRunID, "error", err)
+			return 0, err
 		}
-		return // the target run is gone: nothing to explain
+		return 0, nil // the target run is gone: nothing to explain
 	}
-	if _, err := qtx.RecordJudgeSkip(ctx, store.RecordJudgeSkipParams{
+	if replay {
+		exists, err := qtx.JudgeOutcomeExistsForTarget(ctx, targetRunID)
+		if err != nil {
+			slog.Warn("judge skip: read prior outcome", "run", targetRunID, "error", err)
+			return 0, err
+		}
+		if exists.Bool {
+			return 0, nil // an earlier outcome stands; never overwrite it
+		}
+	}
+	rows, err := qtx.RecordJudgeSkip(ctx, store.RecordJudgeSkipParams{
 		TargetRunID: targetRunID,
 		Harness:     string(harness),
 		Reason:      reason,
-	}); err != nil {
+	})
+	if err != nil {
 		slog.Warn("judge skip: record", "run", targetRunID, "error", err)
-		return
+		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		slog.Warn("judge skip: commit", "run", targetRunID, "error", err)
+		return 0, err
 	}
+	return rows, nil
 }
 
 // judgeSkipForTarget reads the recorded skip of a target, or (nil, nil) when there is none.

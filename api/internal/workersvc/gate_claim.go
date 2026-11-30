@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -299,6 +300,12 @@ type GateReconcileResult struct {
 //  5. COMMIT. A COMMIT error wraps ErrCommitUncertain; the call is idempotent, so the caller
 //     retries on a later event.
 //
+// After a successful COMMIT it also replays the run's owed server-side reject fan-out, if a
+// run_reject_fanouts marker exists (issue #4868): a reject whose writer lost its COMMIT reply
+// leaves the run failed with the marker as proof, and this is where a Slack-driven reject
+// recovers. The replay is best-effort and never changes the result; a marker already leased by a
+// live writer is left to it.
+//
 // The writer's SlackGatePrecondition takes the same row lock, so a write and a reconcile end in
 // exactly one of: the write committed first and is found, or the reconcile restored first and
 // the late writer is refused.
@@ -348,6 +355,11 @@ func (s *Service) ReconcileSlackGateClaim(ctx context.Context, runID, claimID uu
 	if err := commitGateTx(ctx, tx, true); err != nil {
 		return GateReconcileResult{}, err
 	}
+	// Committed: replay an owed server-side reject fan-out (issue #4868). Best-effort, on the outer
+	// service that owns the broadcaster and lifecycle callbacks.
+	if _, ferr := s.runRejectFanOut(ctx, runID); ferr != nil {
+		slog.Warn("gate reconcile: reject fan-out replay", "run", runID, "error", ferr)
+	}
 	return res, nil
 }
 
@@ -381,8 +393,9 @@ func (s *Service) reconcileUnlanded(ctx context.Context, tx pgx.Tx, q *store.Que
 		return res, err
 	}
 	// A server-side reject (no live poller) writes no input row: it moves the run straight to a
-	// terminal status at the claimed revision. Its own writer settles the claim right after COMMIT,
-	// so a young reject claim on such a run is left to that writer (Pending) instead of being
+	// terminal status at the claimed revision. Its own writer settles the claim right after COMMIT
+	// and runs its terminal fan-out from the run_reject_fanouts marker (a lost COMMIT reply is replayed
+	// by ReconcileSlackGateClaim itself and by the sweep), so a young reject claim on such a run is left to that writer (Pending) instead of being
 	// cleared under it, which would show "no longer open" instead of "Plan rejected". Once the
 	// claim is 30 s old it is cleared as any moved-on gate. Without a client_ref input the
 	// reconciler never settles: a terminal run is "moved on".

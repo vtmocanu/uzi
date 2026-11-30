@@ -553,10 +553,11 @@ func (s *Service) Sweep(ctx context.Context) (SweepResult, error) {
 	// main.go. Best-effort and non-terminal: a failure is logged and never aborts run
 	// recovery, matching detectRunHealth/autoStopWedgedRuns above.
 	//
-	// It stays at the TAIL of Sweep (PRD #1590 M4 review): it can make a network call per
-	// deferring account (identity discovery, bounded by its own timeout), and the detector and
-	// auto-stop above decide on the `now` captured at the top of the tick, so running it
-	// earlier would age that `now` by the survivor's network time. A lease it reaps into
+	// It stays at the TAIL of Sweep (PRD #1590 M4 review) apart from the reject fan-out replay
+	// (issue #4868), the very last step, which is bounded by its own hard deadline: it can make a
+	// network call per deferring account (identity discovery, bounded by its own timeout), and the
+	// detector and auto-stop above decide on the `now` captured at the top of the tick, so running
+	// it earlier would age that `now` by the survivor's network time. A lease it reaps into
 	// quarantine has its queued runs parked by the park pass on the NEXT tick.
 	if n, cerr := s.SweepUnresolvedCodexRefresh(ctx); cerr != nil {
 		slog.Error("sweeper: codex refresh survivor failed", "error", cerr)
@@ -587,6 +588,13 @@ func (s *Service) Sweep(ctx context.Context) (SweepResult, error) {
 	if perr != nil {
 		slog.Error("sweeper: promote codex account available failed", "error", perr)
 	}
+
+	// Server-side reject fan-out replay (issue #4868): the last step of Sweep. A committed reject
+	// whose writer lost its COMMIT reply or crashed owes its terminal fan-out; every due marker is
+	// replayed here, whichever surface (web, CLI, Slack) rejected. Log-and-continue, and bounded by
+	// Service.rejectFanOutPassBudget as a hard deadline for the whole pass (list read included), so
+	// it adds at most about that budget to the tick. See replayDueRejectFanOuts.
+	res.RejectFanOutsReplayed = s.replayDueRejectFanOuts(ctx)
 
 	return res, nil
 }

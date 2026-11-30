@@ -1994,6 +1994,14 @@ type RunPublicationResume struct {
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
+type RunRejectFanout struct {
+	RunID       uuid.UUID          `json:"run_id"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	LeasedAt    pgtype.Timestamptz `json:"leased_at"`
+	Attempts    int32              `json:"attempts"`
+	BroadcastAt pgtype.Timestamptz `json:"broadcast_at"`
+}
+
 type RunReview struct {
 	ID          uuid.UUID          `json:"id"`
 	TargetRunID uuid.UUID          `json:"target_run_id"`

@@ -1584,6 +1584,15 @@ func (f *fakeStore) DeleteJudgeSkipForTarget(context.Context, uuid.UUID) error {
 func (f *fakeStore) RecordJudgeSkip(context.Context, store.RecordJudgeSkipParams) (int64, error) {
 	return 1, nil
 }
+func (f *fakeStore) JudgeOutcomeExistsForTarget(context.Context, uuid.UUID) (pgtype.Bool, error) {
+	return pgtype.Bool{}, nil
+}
+func (f *fakeStore) ListDueRejectFanOuts(context.Context, store.ListDueRejectFanOutsParams) ([]uuid.UUID, error) {
+	return nil, nil
+}
+func (f *fakeStore) ClaimRejectFanOutBroadcast(context.Context, store.ClaimRejectFanOutBroadcastParams) (int64, error) {
+	return 0, nil
+}
 func (f *fakeStore) GetJudgeSkipForTarget(context.Context, uuid.UUID) (store.JudgeSkip, error) {
 	return store.JudgeSkip{}, pgx.ErrNoRows
 }

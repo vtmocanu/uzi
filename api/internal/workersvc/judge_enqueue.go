@@ -154,25 +154,72 @@ func (s *Service) maybeEnqueueJudgeByID(ctx context.Context, runID uuid.UUID) {
 // The one-active-judge-per-target unique index is the final guard: a duplicate raises 23505,
 // treated as "already being judged", and records nothing.
 func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
+	_ = s.enqueueJudgeOutcome(ctx, run, judgeOpts{})
+}
+
+// judgeOutcome is what one run of the judge gate decided, for the reject fan-out replay
+// (issue #4868). The zero value is judgeRetry on purpose: only the closed set of outcomes below
+// that mean "nothing more is owed" is done, every other result keeps the replay marker.
+type judgeOutcome int
+
+const (
+	// judgeRetry: the gate could not decide or a write failed or may not have landed; replay later.
+	judgeRetry judgeOutcome = iota
+	// judgeDone: nothing more is owed: an intentional policy skip (gates 0-5), a judge already
+	// active or an earlier outcome on record, a skip recorded (or not written because an outcome
+	// exists), the target gone, or a terminal-consumer-gate identity refusal (not retryable).
+	judgeDone
+	// judgeEnqueued: this call created the judge run.
+	judgeEnqueued
+)
+
+// judgeOpts selects the replay form of the gate (issue #4868). With replay the create and the
+// skip writer serialize on the target's judge lock and refuse when any judge run or skip record
+// already exists, so a replay never creates a second judge or overwrites an earlier skip. The
+// automatic terminal hooks and RerunJudge keep their own behaviour (replay false).
+type judgeOpts struct {
+	replay bool
+}
+
+// errJudgePriorOutcome and errJudgeTargetGone are returned by lockJudgeTargetForCreate under
+// requireNoPriorOutcome (the replay create): a judge run or skip record already exists, or the
+// target run is gone. Both mean the replay owes nothing.
+var (
+	errJudgePriorOutcome = errors.New("judge: an outcome already exists for the target")
+	errJudgeTargetGone   = errors.New("judge: the target run is gone")
+)
+
+// enqueueJudgeOutcome is maybeEnqueueJudge returning its outcome. ctx.Err() is checked first
+// for the result: any outcome other than enqueued is a retry once the context is done, because a
+// cut statement cannot prove what it left behind.
+func (s *Service) enqueueJudgeOutcome(ctx context.Context, run store.Run, opts judgeOpts) judgeOutcome {
+	out := s.enqueueJudgeGate(ctx, run, opts)
+	if out != judgeEnqueued && ctx.Err() != nil {
+		return judgeRetry
+	}
+	return out
+}
+
+func (s *Service) enqueueJudgeGate(ctx context.Context, run store.Run, opts judgeOpts) judgeOutcome {
 	// Gate 0: only completed/failed are judged. cancelled and non-terminal never are.
 	if run.Status != "completed" && run.Status != "failed" {
-		return
+		return judgeDone
 	}
 	// Gate 1: eligible kind allowlist — never judge/self_improve/chat (no recursion).
 	if !runkind.JudgeEligible(run.Kind) {
-		return
+		return judgeDone
 	}
 	// Gate 2: global kill-switch. No settings wired ⇒ feature off (tests / dormant).
 	if s.settings == nil {
-		return
+		return judgeDone
 	}
 	enabled, err := s.settings.JudgeEnabled(ctx)
 	if err != nil {
 		slog.Warn("judge enqueue: read judge_enabled", "run", run.ID, "error", err)
-		return
+		return judgeRetry
 	}
 	if !enabled {
-		return
+		return judgeDone
 	}
 	// Gate 3: owner opted in (users.judge_enabled) — UNLESS the admin has enforced the
 	// judge for every run (PRD #69), in which case the per-user opt-in is bypassed. The
@@ -182,15 +229,19 @@ func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
 	owner, err := s.q.GetUserByID(ctx, run.UserID)
 	if err != nil {
 		slog.Warn("judge enqueue: load owner", "run", run.ID, "error", err)
-		return
+		return judgeRetry
 	}
-	enforceAll, err := s.settings.JudgeEnforceAll(ctx)
-	if err != nil {
-		slog.Warn("judge enqueue: read judge_enforce_all", "run", run.ID, "error", err)
+	enforceAll, enforceErr := s.settings.JudgeEnforceAll(ctx)
+	if enforceErr != nil {
+		slog.Warn("judge enqueue: read judge_enforce_all", "run", run.ID, "error", enforceErr)
 		enforceAll = false
 	}
 	if !enforceAll && !owner.JudgeEnabled {
-		return
+		if enforceErr != nil {
+			// The enforce read failed for an owner who has not opted in: the answer is unknown, not "no".
+			return judgeRetry
+		}
+		return judgeDone
 	}
 	// The judge's harness (PRD #3257): the owner's "Judge runs on" choice, else the harness of
 	// the run being judged. Resolved from the owner row read above; a failed read already
@@ -246,7 +297,7 @@ func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
 			(run.IterationCount == 0 && preStartInfraFailOrigins[run.FailOrigin.String])) {
 		slog.Debug("judge enqueue: server-derived / worker-reported infra / environment-caused publish / pre-start infra failure, skipping judge (failure surfaced by the failed-run broadcast on the same transition)",
 			"run", run.ID, "fail_origin", run.FailOrigin.String)
-		return
+		return judgeDone
 	}
 	// Gate 5: per-user spend guards (PRD #69 M5, Decision 9). Count-based, best-effort,
 	// applied in EVERY mode (a runaway loop is a footgun even for an opted-in user). On
@@ -258,7 +309,7 @@ func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
 	// never silently disable judging; the generous defaults keep the guard to genuine
 	// runaways.
 	if !s.judgeSpendGuardsAllow(ctx, run) {
-		return
+		return judgeDone
 	}
 	// Usability of the JUDGE's harness (PRD #1429 M3, D4; PRD #3257) is not pre-checked here. The
 	// judge harness is passed to createRunResolved below as an EXPLICIT selection, keyed on the
@@ -281,10 +332,10 @@ func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
 	// instead of inserting a stranded row.
 	if s.judgeCreateLacksTx() {
 		slog.Warn("judge enqueue: no transaction beginner wired, no judge created and no skip recorded", "run", run.ID, "error", errJudgeCreateRequiresTx)
-		return
+		return judgeRetry
 	}
 	judge, err := s.createRunResolved(ctx, run.UserID, &judgeHarness, func(q Store, resolved resolvedHarness) (store.Run, error) {
-		if err := s.lockJudgeTargetForCreate(ctx, q, run.ID); err != nil {
+		if err := s.lockJudgeTargetForCreate(ctx, q, run.ID, opts.replay); err != nil {
 			return store.Run{}, err
 		}
 		// Issue #4488: the target must still exist in the repository whose gate was taken.
@@ -313,25 +364,28 @@ func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return // a judge run is already active for this target — expected, not an error
+			return judgeDone // a judge run is already active for this target — expected, not an error
+		}
+		if errors.Is(err, errJudgePriorOutcome) || errors.Is(err, errJudgeTargetGone) || errors.Is(err, ErrTerminalConsumerGateIdentity) {
+			// Replay only (the first two) or a gate identity refusal (not retryable): nothing is owed.
+			return judgeDone
 		}
 		if errors.Is(err, errJudgeCreateIsolation) {
 			slog.Warn("judge enqueue: judge creation is not READ COMMITTED, no judge created and no skip recorded", "run", run.ID)
-			return
+			return judgeRetry
 		}
 		if reason, ok := judgeProviderSkipReasonFor(err); ok {
 			// PRD #4322 M1a, #4574 M1: a provider-bound judge (Claude or Codex) was refused (source
 			// unusable, Claude model unmapped); not a failure, and (PRD #1429 D4) the refusal needs a visible reason. The create rolled back;
 			// the reason is recorded in its own transaction.
 			slog.Info("judge enqueue: provider judge refused, no judge created", "run", run.ID, "reason", reason, "error", err)
-			s.recordJudgeSkip(ctx, run.ID, judgeHarness, reason)
-			return
+			return judgeSkipResult(s.recordJudgeSkipTx(ctx, run.ID, judgeHarness, reason, opts.replay))
 		}
 		if errors.Is(err, ErrJudgePolicyChanged) {
 			// The policy moved under the create (a lock-bypassing writer): refused with no vendor
 			// fallback, and no skip is recorded since nothing about the owner's setup is unusable.
 			slog.Warn("judge enqueue: judge policy changed during creation, no judge created and no skip recorded", "run", run.ID, "error", err)
-			return
+			return judgeRetry
 		}
 		if reason, ok := judgeSkipReasonFor(err); ok {
 			// Legible harness-specific skip (PRD #1429 D4: "no derived run created" without a
@@ -341,19 +395,29 @@ func (s *Service) maybeEnqueueJudge(ctx context.Context, run store.Run) {
 			// reason in its own transaction, best-effort.
 			slog.Info("judge enqueue: judge harness has no usable credential, skipping judge",
 				"run", run.ID, "harness", judgeHarness, "reason", reason)
-			s.recordJudgeSkip(ctx, run.ID, judgeHarness, reason)
-			return
+			return judgeSkipResult(s.recordJudgeSkipTx(ctx, run.ID, judgeHarness, reason, opts.replay))
 		}
 		if errors.Is(err, ErrTerminalConsumerGateBusy) {
 			// Issue #4488: the repository's consumer gate stayed busy for the whole bounded wait.
 			// Nothing was created and this fire-once hook does not retry (ADR-4007 T3 residual limit).
 			slog.Warn("judge enqueue: terminal consumer gate busy, no judge created", "run", run.ID, "error", err)
-			return
+			return judgeRetry
 		}
 		slog.Warn("judge enqueue: create judge run", "run", run.ID, "error", err)
-		return
+		return judgeRetry
 	}
 	logRunCreated(judge)
+	return judgeEnqueued
+}
+
+// judgeSkipResult maps a skip write to the replay outcome: recorded, or not written because an
+// outcome exists or the target is gone, is done; any error (begin, isolation, lock, outcome read,
+// write or commit) is a retry.
+func judgeSkipResult(_ int64, err error) judgeOutcome {
+	if err != nil {
+		return judgeRetry
+	}
+	return judgeDone
 }
 
 // maybeEnqueueTaskReview auto-creates a diff-review run for a just-completed task that was

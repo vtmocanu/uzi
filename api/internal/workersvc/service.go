@@ -765,6 +765,13 @@ type Store interface {
 	DeleteJudgeSkipForTarget(ctx context.Context, targetRunID uuid.UUID) error
 	RecordJudgeSkip(ctx context.Context, arg store.RecordJudgeSkipParams) (int64, error)
 	GetJudgeSkipForTarget(ctx context.Context, targetRunID uuid.UUID) (store.JudgeSkip, error)
+	// JudgeOutcomeExistsForTarget reports a judge run or a recorded skip for a target (issue #4868):
+	// the reject fan-out replay's guard against a second judge or a skip overwrite.
+	JudgeOutcomeExistsForTarget(ctx context.Context, runID uuid.UUID) (pgtype.Bool, error)
+	// Reject fan-out marker reads/writes that run on the service's own querier (issue #4868);
+	// the lease and the delete run on their own transactions (reject_fanout.go).
+	ListDueRejectFanOuts(ctx context.Context, arg store.ListDueRejectFanOutsParams) ([]uuid.UUID, error)
+	ClaimRejectFanOutBroadcast(ctx context.Context, arg store.ClaimRejectFanOutBroadcastParams) (int64, error)
 	// Per-user judge spend guards (PRD #69 M5 Decision 9, Gate 5). Read-only count
 	// queries feeding the cooldown and daily-budget backstops in maybeEnqueueJudge.
 	// LastJudgeEnqueuedAt returns a NULLABLE timestamp (NULL ⇒ user never judged).
@@ -2374,6 +2381,16 @@ type Service struct {
 	// set in New, a test shrinks them).
 	retentionPassBudget     time.Duration
 	retentionSweepOpTimeout time.Duration
+	// rejectFanOutPassBudget is the hard deadline of one sweep reject fan-out replay pass (list read
+	// and every item); rejectFanOutOpTimeout caps one started item (issue #4868; set in New, a test
+	// shrinks them). The remaining fields are test-only seams, nil in production: see reject_fanout.go.
+	rejectFanOutPassBudget     time.Duration
+	rejectFanOutOpTimeout      time.Duration
+	rejectFanOutAfterLeaseHook func(ctx context.Context, runID uuid.UUID)
+	rejectFanOutDeleteTx       TxBeginner
+	// judgeSkipBeforeLockHook runs in the replay skip transaction before it takes the target lock
+	// (issue #4868). Nil in production.
+	judgeSkipBeforeLockHook func(ctx context.Context)
 	// retentionArmCursor rotates which forge-calling arm the retention pass starts with, one arm
 	// per pass (retentionArmOrder).
 	retentionArmCursor atomic.Uint32
@@ -2644,6 +2661,8 @@ func New(q Store, box *secretbox.Box, p Params) *Service {
 		checkpointSupersessionCooling: checkpointSupersessionCooling,
 		retentionPassBudget:           retentionPassBudget,
 		retentionSweepOpTimeout:       retentionSweepOpTimeout,
+		rejectFanOutPassBudget:        rejectFanOutPassBudget,
+		rejectFanOutOpTimeout:         rejectFanOutOpTimeout,
 	}
 }
 
@@ -9548,6 +9567,10 @@ type SweepResult struct {
 	// stays retained per D3). Normally 0, and 0 when the retention is non-positive (the sweep
 	// disables the pass).
 	RecoveryExpired int64
+	// RejectFanOutsReplayed is the number of server-side reject fan-outs this pass replayed to
+	// completion (issue #4868): committed rejects whose terminal fan-out a lost COMMIT reply or an API
+	// crash left owed. Normally 0.
+	RejectFanOutsReplayed int64
 }
 
 // -------------------------------------------------------------------------

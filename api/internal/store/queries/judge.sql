@@ -282,6 +282,13 @@ WHERE NOT EXISTS (
 ON CONFLICT (target_run_id) DO UPDATE
 SET harness = EXCLUDED.harness, reason = EXCLUDED.reason, created_at = now();
 
+-- name: JudgeOutcomeExistsForTarget :one
+-- Issue #4868: whether any judge outcome exists for a target: a judge run (active or terminal) or a
+-- recorded skip. The reject fan-out replay reads it under LockRunForJudge's lock, in a fresh
+-- statement, so a replay never creates a second judge or overwrites an earlier skip.
+SELECT EXISTS (SELECT 1 FROM runs WHERE kind = 'judge' AND target_run_id = @run_id::uuid)
+    OR EXISTS (SELECT 1 FROM judge_skips WHERE target_run_id = @run_id::uuid) AS exists;
+
 -- name: DeleteJudgeSkipForTarget :exec
 -- Issue #3257: creating a judge for a target clears its skip record, in the creating
 -- transaction (so a rolled-back create keeps the record).

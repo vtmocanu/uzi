@@ -21,8 +21,10 @@ import (
 //   - CreateStopVerdictInput        reject_plan with a live poller (UPDATE CTE; cancel/stop stay NULL)
 //   - CreateRunReviseInputIfUnderCap revise_plan (UPDATE CTE)
 //
-// RejectRunServerSide (a reject with no live poller) writes no row but carries the same
-// expected-revision predicate, so a stale reject cannot fail the run.
+// RejectRunServerSide (a reject with no live poller) writes no verdict row but carries the same
+// expected-revision predicate, so a stale reject cannot fail the run. It writes the
+// run_reject_fanouts marker in the same statement (issue #4868), the proof that its terminal
+// fan-out is owed.
 
 // ErrExpectedGateRevisionNotApplicable answers an expected_gate_revision on a kind that is not
 // a plan-gate verdict (400): only approve_plan, reject_plan and revise_plan act on a gate.
