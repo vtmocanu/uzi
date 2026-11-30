@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -235,7 +236,8 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	var receipt evalsvc.HoldoutMetadata
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &receipt) != nil ||
 		receipt.AttemptID == nil || *receipt.AttemptID != attempt || receipt.Version != queued.Version || receipt.Revision != queued.Revision ||
-		receipt.BaseSHA != strings.Repeat("2", 40) || receipt.BaseSHA != queued.BaseSHA || receipt.BundleDigest == "" ||
+		receipt.BaseSHA != strings.Repeat("2", 40) || receipt.BaseSHA != queued.BaseSHA ||
+		receipt.BundleDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(manifest))) ||
 		receipt.BundleDigest != queued.BundleDigest || receipt.ImageDigest != digest || receipt.ImageDigest != queued.ImageDigest ||
 		receipt.Verification != "red" || receipt.ElapsedMS == nil || (cli == nil && *receipt.ElapsedMS != 23) ||
 		strings.Contains(rec.Body.String(), "Fixture.Red") || strings.Contains(rec.Body.String(), "private") ||
@@ -244,5 +246,10 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	}
 	if cli != nil {
 		cli.wantReceipt(t, receipt)
+	}
+	confirmPath := strings.TrimSuffix(ownerPath, "/holdout") + "/confirm"
+	rec = bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, fmt.Sprintf(`{"revision":%d}`, receipt.Revision))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "holdout_admission_unavailable") {
+		t.Fatal("verified attached draft admitted with holdouts enabled")
 	}
 }
