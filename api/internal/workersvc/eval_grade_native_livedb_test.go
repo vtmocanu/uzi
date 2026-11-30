@@ -41,7 +41,7 @@ func seedNativeGrade(t *testing.T, f *cdFix, harness string) (runID, aliasID uui
 
 func seedNativeGradeLedger(t *testing.T, e codexTestEnv, owner, repo, runID uuid.UUID, binding gradeVendorPin) {
 	t.Helper()
-	pin, err := json.Marshal(binding)
+	pin, err := json.Marshal(binding) //nolint:gosec // The pin contains a fixture UUID, auth mode and revision.
 	if err != nil {
 		t.Fatal(err)
 	}
