@@ -26,7 +26,7 @@ func validDraftNodeID(id string) bool {
 const draftNodePRFields = `
 	id fullDatabaseId number url createdAt body state isDraft merged
 	headRefName baseRefName headRefOid baseRefOid
-	headRepository { id databaseId } baseRepository { id databaseId }
+	headRepository { id fullDatabaseId } baseRepository { id fullDatabaseId }
 `
 
 type githubDraftNodePR struct {
@@ -40,8 +40,16 @@ type githubDraftNodePR struct {
 }
 
 type githubDraftNodeIdentity struct {
-	ID         string
-	DatabaseID int64
+	ID             string
+	FullDatabaseID json.Number
+}
+
+func (n githubDraftNodeIdentity) databaseID() int64 {
+	id, err := n.FullDatabaseID.Int64()
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
 }
 
 func (p githubDraftNodePR) evidence() (DraftMergeRequest, error) {
@@ -51,6 +59,10 @@ func (p githubDraftNodePR) evidence() (DraftMergeRequest, error) {
 		(p.State == "MERGED") != *p.Merged {
 		return DraftMergeRequest{}, ErrDraftEvidence
 	}
+	sourceID, targetID := p.HeadRepository.databaseID(), p.BaseRepository.databaseID()
+	if sourceID == 0 || targetID == 0 {
+		return DraftMergeRequest{}, ErrDraftEvidence
+	}
 	state := strings.ToLower(p.State)
 	if state == "merged" {
 		state = "closed"
@@ -58,10 +70,10 @@ func (p githubDraftNodePR) evidence() (DraftMergeRequest, error) {
 	row := githubDraftPR{
 		ID: id, Number: p.Number, NodeID: p.ID, HTMLURL: p.URL, State: state,
 		Draft: p.IsDraft, Merged: p.Merged, CreatedAt: p.CreatedAt, Body: &p.Body,
-		Head: &githubDraftSide{Ref: p.HeadRefName, SHA: p.HeadRefOid, Repo: &struct{ ID int64 }{p.HeadRepository.DatabaseID}},
-		Base: &githubDraftSide{Ref: p.BaseRefName, SHA: p.BaseRefOid, Repo: &struct{ ID int64 }{p.BaseRepository.DatabaseID}},
+		Head: &githubDraftSide{Ref: p.HeadRefName, SHA: p.HeadRefOid, Repo: &struct{ ID int64 }{sourceID}},
+		Base: &githubDraftSide{Ref: p.BaseRefName, SHA: p.BaseRefOid, Repo: &struct{ ID int64 }{targetID}},
 	}
-	return row.evidence(DraftRepository{ID: p.BaseRepository.DatabaseID})
+	return row.evidence(DraftRepository{ID: targetID})
 }
 
 func (g *github) createDraftByNode(ctx context.Context, repo DraftRepository, r githubDraftRepo, in DraftMergeRequestInput, head, base string) (DraftMergeRequest, error) {
@@ -120,7 +132,7 @@ func definitiveDraftGraphQLRefusal(errs []graphqlError) bool {
 		e.Message == "Draft pull requests are not supported in this repository."
 }
 
-const draftRepositoryNodeFields = `id databaseId nameWithOwner visibility defaultBranchRef { name }`
+const draftRepositoryNodeFields = `id fullDatabaseId nameWithOwner visibility defaultBranchRef { name }`
 
 type githubDraftRepositoryNode struct {
 	githubDraftNodeIdentity
@@ -129,7 +141,7 @@ type githubDraftRepositoryNode struct {
 }
 
 func (n *githubDraftRepositoryNode) matches(repo DraftRepository, r githubDraftRepo) bool {
-	return n != nil && n.ID == r.NodeID && n.DatabaseID == repo.ID &&
+	return n != nil && n.ID == r.NodeID && n.databaseID() == repo.ID &&
 		strings.EqualFold(n.Visibility, string(repo.Visibility)) &&
 		(repo.Path == "" || n.NameWithOwner == repo.Path) &&
 		(repo.TargetRef == "" || n.DefaultBranchRef != nil && "refs/heads/"+n.DefaultBranchRef.Name == repo.TargetRef)

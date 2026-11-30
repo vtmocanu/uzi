@@ -565,7 +565,7 @@ func draftTestNodePR(headRepo int) string {
 		"url":"https://github.com/acme/renamed/pull/9","createdAt":"2026-11-29T18:00:00Z",
 		"body":%q,"state":"OPEN","isDraft":true,"merged":false,"headRefName":%q,"baseRefName":"main",
 		"headRefOid":%q,"baseRefOid":%q,
-		"headRepository":{"id":"R_node","databaseId":%d},"baseRepository":{"id":"R_node","databaseId":7}}`,
+		"headRepository":{"id":"R_node","fullDatabaseId":"%d"},"baseRepository":{"id":"R_node","fullDatabaseId":"7"}}`,
 		draftMarker(draftTestPublication), draftTestSource, draftTestHead, draftTestBase, headRepo)
 }
 

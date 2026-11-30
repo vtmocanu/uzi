@@ -12,7 +12,7 @@ import (
 )
 
 func TestGitHubNodeBoundDraftEvidence(t *testing.T) {
-	const repoFields = `"id":"R_node","databaseId":7,"nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`
+	const repoFields = `"id":"R_node","fullDatabaseId":"7","nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`
 	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate, Path: "acme/renamed", TargetRef: "refs/heads/main"}
 	tests := []struct {
 		name, field              string
@@ -66,8 +66,8 @@ func TestGitHubNodeBoundDraftEvidence(t *testing.T) {
 }
 
 func TestGitHubNodeBoundDraftEvidenceRejectsSlugReassignment(t *testing.T) {
-	const originalNode = `"id":"R_node","databaseId":7,"nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`
-	replacementNode := strings.NewReplacer("R_node", "R_other", `"databaseId":7`, `"databaseId":8`).Replace(originalNode)
+	const originalNode = `"id":"R_node","fullDatabaseId":"7","nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`
+	replacementNode := strings.NewReplacer("R_node", "R_other", `"fullDatabaseId":"7"`, `"fullDatabaseId":"8"`).Replace(originalNode)
 	// Cleanup uses numeric scope without pinning a mutable repository path.
 	repo := DraftRepository{ID: 7, Visibility: RepositoryPrivate}
 	sourceRef := draftTestInput().SourceRef
@@ -199,4 +199,54 @@ func TestGitHubCloseReturnsBaseDriftAfterLostAcknowledgement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitHubDraftRepositoryEvidencePreservesLargeID(t *testing.T) {
+	const id = 2147483648
+	const repoFields = `"id":"R_node","fullDatabaseId":"2147483648","nameWithOwner":"acme/renamed","visibility":"PRIVATE","defaultBranchRef":{"name":"main"}`
+	prJSON := strings.ReplaceAll(draftTestNodePR(7), `"fullDatabaseId":"7"`, `"fullDatabaseId":"2147483648"`)
+	rest := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, draftTestRepoJSON(id, "private"))
+	}
+	g := draftTestDriver(t, map[string]http.HandlerFunc{
+		"/repositories/2147483648": rest,
+		draftTestRepoPath:          rest,
+		"/api/graphql": func(w http.ResponseWriter, r *http.Request) {
+			var request struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				return
+			}
+			if strings.Contains(request.Query, "databaseId") {
+				t.Error("query requested the 32-bit repository ID")
+			}
+			switch {
+			case strings.Contains(request.Query, "createPullRequest"):
+				_, _ = io.WriteString(w, draftTestCreateAck(prJSON))
+			case strings.Contains(request.Query, "pullRequests("):
+				_, _ = fmt.Fprintf(w, `{"data":{"node":{%s,"pullRequests":{"nodes":[%s],"pageInfo":{"hasNextPage":false}}}}}`, repoFields, prJSON)
+			default:
+				_, _ = fmt.Fprintf(w, `{"data":{"node":{%s,"ref":null}}}`, repoFields)
+			}
+		},
+	})
+	repo := DraftRepository{ID: id, Visibility: RepositoryPrivate}
+	in := draftTestInput()
+	t.Run("create", func(t *testing.T) {
+		pr, err := g.CreateDraftMergeRequest(t.Context(), repo, in)
+		if err != nil || pr.SourceRepositoryID != id || pr.TargetRepositoryID != id {
+			t.Fatalf("create evidence = %+v, %v", pr, err)
+		}
+	})
+	t.Run("list", func(t *testing.T) {
+		prs, err := g.ListMergeRequestsBySourceHeadBound(t.Context(), repo, in.SourceRef)
+		if err != nil || len(prs) != 1 || prs[0].SourceRepositoryID != id || prs[0].TargetRepositoryID != id {
+			t.Fatalf("listing evidence = %+v, %v", prs, err)
+		}
+	})
+	t.Run("ref", func(t *testing.T) {
+		if _, present, err := g.ReadDraftRef(t.Context(), repo, in.SourceRef); err != nil || present {
+			t.Fatalf("ref evidence = %v, %v", present, err)
+		}
+	})
 }
