@@ -161,6 +161,14 @@ func sameEpisode(a, b pgtype.Timestamptz) bool {
 	return a.Valid == b.Valid && (!a.Valid || a.Time.Equal(b.Time))
 }
 
+// holdsNudge reports whether a health nudge is held for the run.
+func (n *Notifier) holdsNudge(runID uuid.UUID) bool {
+	n.nudgeMu.Lock()
+	defer n.nudgeMu.Unlock()
+	_, ok := n.pendingNudges[runID]
+	return ok
+}
+
 // replayHeldNudge re-drives the nudge kept for the run, once, from the drain after its thread was
 // reconciled. A root that is still not the verified DM's holds it again.
 func (n *Notifier) replayHeldNudge(ctx context.Context, runID uuid.UUID) {

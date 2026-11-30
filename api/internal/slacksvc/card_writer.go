@@ -982,7 +982,7 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 
 // bindMemoedRoot inserts the anchor for a first root Slack already accepted. An insert that finds
 // an anchor already there fails the pass: the next pass reads that anchor and the memo's adoption
-// rule settles it (exact match: ours committed; otherwise ours is an orphan and is deleted). An
+// rule settles it (exact match: ours committed; any other anchor proves nothing about ours, so the memo is forgotten and the message is never deleted). An
 // insert that fails again keeps the memo and retries. The anchor is stamped with the render the
 // message was posted with, never this pass's: the run may have moved on, and a bind that stamped the
 // newer render would record a stale card as current (or final). The pass then runs again at once, so
@@ -1057,6 +1057,10 @@ func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunConte
 	gateOpen := anchor.GateTs.Valid && anchor.GateTs.String != ""
 	need := false
 	switch {
+	case n.holdsNudge(rc.ID):
+		// A health nudge a relink held back is replayed by the reconcile, which a full queue may
+		// have refused: this pass runs again after that refusal and asks once more.
+		need = true
 	case anchor.GateClosePending:
 		need = true
 	case n.claimer != nil && anchor.GateState.String == gateStateSubmitting && anchor.GateClaimedAt.Valid &&

@@ -128,3 +128,32 @@ func TestCardHealthNudgeApprovalIdleThreadsUnderTheRepostedGate(t *testing.T) {
 		t.Fatalf("the nudge must thread under the re-posted gate, got %d: %+v", got, e.fp.blocks)
 	}
 }
+
+// The drain queue is full when the replacement lands, so the reconcile is refused and only the card
+// is re-marked: the held nudge must still be replayed once the queue drains, with no further run event.
+func TestCardHealthNudgeSurvivesAFullReconcileQueue(t *testing.T) {
+	e := newWriterCardEnv(t, "running")
+	e.steady("running")
+	e.rc().Health = "stalled"
+	e.cl.slackID = "U2"
+	e.n.handleHealth(context.Background(), healthEvent{runID: e.id, health: "stalled", reason: "quiet", nudge: true})
+	for filled := false; !filled; {
+		select {
+		case e.n.ch <- stateEvent{runID: uuid.New(), status: "running"}:
+		default:
+			filled = true
+		}
+	}
+	e.writer() // replaces the root; its reconcile is refused by the full queue
+	for len(e.n.ch) > 0 {
+		<-e.n.ch // the queue drains
+	}
+	e.clk.advance(cardQueueRetry + time.Second)
+	e.settle()
+	if e.row().ChannelID != "D2" {
+		t.Fatalf("the replacement must have completed: %+v", e.row())
+	}
+	if got := e.threadPostsUnder(e.row().RootTs); got != 1 {
+		t.Fatalf("want exactly one nudge once the queue drains, got %d: %+v", got, e.fp.blocks)
+	}
+}
