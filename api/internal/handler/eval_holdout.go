@@ -124,6 +124,8 @@ func writeHoldoutError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusConflict, "holdout policy prevents this operation", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutReupload):
 		httpx.ErrorReason(w, http.StatusConflict, "upload the holdout manifest again", err.Error())
+	case errors.Is(err, evalsvc.ErrHoldoutAttemptsExhausted):
+		httpx.ErrorReason(w, http.StatusConflict, "holdout verification attempt limit reached for this version", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutPlacementBusy):
 		httpx.ErrorReason(w, http.StatusConflict, "holdout placement is busy", err.Error())
 	case errors.Is(err, evalsvc.ErrHoldoutIntakePaused):

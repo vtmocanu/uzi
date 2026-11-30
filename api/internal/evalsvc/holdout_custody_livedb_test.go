@@ -204,6 +204,9 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 			t.Fatalf("competing launch reservations: %v, %v", first, second)
 		}
 		wantError(t, svc.FinishHoldoutVerification(ctx, stale, red), ErrStateConflict)
+		exec(t, `UPDATE eval_holdout_attempts SET bundle_validated_at=NULL WHERE id=$1`, id.AttemptID)
+		wantError(t, svc.FinishHoldoutVerification(ctx, id, red), ErrStateConflict)
+		exec(t, `UPDATE eval_holdout_attempts SET bundle_validated_at=bundle_released_at WHERE id=$1`, id.AttemptID)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, HoldoutVerificationResult{Verdict: "pass"}), ErrInvalidRequest)
 		wantError(t, svc.FinishHoldoutVerification(ctx, id, HoldoutVerificationResult{Verdict: "green", ElapsedMS: 180001}), ErrInvalidRequest)
 		// Execution can outlast the preparation attestation, but the

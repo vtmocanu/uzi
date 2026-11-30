@@ -115,12 +115,14 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"pending"`)
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusOK, `"revision":3`)
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"unverified"`)
+	var oldAttempt uuid.UUID
 	var oldRevoked, oldRetired bool
-	if err := pool.QueryRow(ctx, `SELECT a.state='revoked',h.ciphertext IS NULL FROM eval_holdouts h
+	if err := pool.QueryRow(ctx, `SELECT a.id,a.state='revoked',h.ciphertext IS NULL FROM eval_holdouts h
 		JOIN eval_holdout_attempts a USING (eval_id,version) WHERE h.eval_id=$1 AND h.version=1`, id).
-		Scan(&oldRevoked, &oldRetired); err != nil || !oldRevoked || !oldRetired {
+		Scan(&oldAttempt, &oldRevoked, &oldRetired); err != nil || !oldRevoked || !oldRetired {
 		t.Fatalf("replacement did not revoke attempt and retire ciphertext, err=%v", err)
 	}
+	expect(bearerReq(router, http.MethodGet, path+"?attempt="+oldAttempt.String(), ownerToken), http.StatusNotFound, "")
 	if _, err := pool.Exec(ctx, `UPDATE evals SET confirmed_at=now(),status='running' WHERE id=$1`, id); err == nil {
 		t.Fatal("legacy confirmation write bypassed the M1 fence")
 	}
@@ -141,7 +143,11 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	}
 
 	verify()
-	for range 2 {
+	for cycle := range 2 {
+		if cycle > 0 {
+			expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusOK, `"version":3`)
+			verify()
+		}
 		before := attemptGenerations()
 		expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
 		expect(cookieReq(t, router, http.MethodDelete, images+"/"+digest, adminJWT, ""), http.StatusNoContent, "")
@@ -172,7 +178,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	})
 	cliMustExec(t, pool, `INSERT INTO eval_holdout_attempts
 		(id,eval_id,version,run_id,worker_id,pod_uid,claim_generation,state,deadline_at)
-		VALUES ($1,$2,2,$3,$4,'test-pod-uid',1,'finished',now()+interval '1 minute')`,
+		VALUES ($1,$2,3,$3,$4,'test-pod-uid',1,'finished',now()+interval '1 minute')`,
 		bound, id, uuid.New(), uuid.New())
 	cliMustExec(t, pool, `INSERT INTO eval_holdout_results (attempt_id,verdict,elapsed_ms)
 		VALUES ($1,'red',37)`, bound)
@@ -180,14 +186,14 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	evalPath := strings.TrimSuffix(path, "/holdout")
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_teardown_pending")
 	retained := bearerReq(router, http.MethodGet, path, ownerToken)
-	expect(retained, http.StatusOK, `"revision":3`)
+	expect(retained, http.StatusOK, `"revision":4`)
 	expect(retained, http.StatusOK, `"elapsed_ms":37`)
 	expect(bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusConflict, "holdout_teardown_pending")
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_teardown_pending")
 
 	confirm, retry := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		confirm <- bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken, `{"revision":3}`)
+		confirm <- bearerReqBody(router, http.MethodPost, evalPath+"/confirm", ownerToken, `{"revision":4}`)
 	}()
 	go func() {
 		retry <- bearerReq(router, http.MethodPost, path+"/verify", ownerToken)

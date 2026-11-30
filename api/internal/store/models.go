@@ -537,13 +537,14 @@ type EvalGrading struct {
 }
 
 type EvalHoldout struct {
-	EvalID       uuid.UUID          `json:"eval_id"`
-	Version      int32              `json:"version"`
-	BundleDigest string             `json:"bundle_digest"`
-	ImageDigest  string             `json:"image_digest"`
-	BaseSha      string             `json:"base_sha"`
-	Ciphertext   []byte             `json:"ciphertext"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	EvalID               uuid.UUID          `json:"eval_id"`
+	Version              int32              `json:"version"`
+	BundleDigest         string             `json:"bundle_digest"`
+	ImageDigest          string             `json:"image_digest"`
+	BaseSha              string             `json:"base_sha"`
+	Ciphertext           []byte             `json:"ciphertext"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	VerificationAttempts int32              `json:"verification_attempts"`
 }
 
 type EvalHoldoutAttempt struct {

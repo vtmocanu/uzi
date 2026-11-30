@@ -52,7 +52,9 @@ func newEvalHoldoutCmd(env Env, gf *globalFlags) *cobra.Command {
 }
 
 func verifyEvalHoldout(cmd *cobra.Command, env Env, gf *globalFlags, path string) error {
-	ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
+	// Queue and preparation have five minutes. A successful launch can then
+	// reserve 185 more seconds for execution and settlement.
+	ctx, cancel := context.WithTimeout(cmd.Context(), 9*time.Minute)
 	defer cancel()
 	body, err := evalHTTP(ctx, env, gf, http.MethodPost, path+"/verify", nil, false, true)
 	if err != nil {

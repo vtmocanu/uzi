@@ -179,7 +179,7 @@ func (s *Service) FinishHoldoutVerification(ctx context.Context, id HoldoutCusto
 	var finished uuid.UUID
 	err = tx.QueryRow(ctx, `WITH finished AS (
 		UPDATE eval_holdout_attempts a SET state='finished'
-		WHERE id=$1 AND (launch_reserved_at IS NOT NULL OR $5::boolean)`+holdoutResultTimeFence+`
+		WHERE id=$1 AND ((launch_reserved_at IS NOT NULL AND bundle_validated_at IS NOT NULL) OR $5::boolean)`+holdoutResultTimeFence+`
 		RETURNING id
 	)
 	INSERT INTO eval_holdout_results (attempt_id,verdict,reason,elapsed_ms)

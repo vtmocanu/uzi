@@ -20,14 +20,17 @@ import (
 
 const HoldoutsEnabledKey = "eval_holdouts_enabled"
 
+const holdoutVerificationAttemptLimit = 3
+
 var (
-	ErrHoldoutDisabled    = errors.New("holdouts_disabled")
-	ErrHoldoutImageDenied = errors.New("holdout_image_not_allowed")
-	ErrHoldoutUnavailable = errors.New("holdout_verifier_unavailable")
-	ErrHoldoutConfirm     = errors.New("holdout_admission_unavailable")
-	ErrHoldoutTeardown    = errors.New("holdout_teardown_pending")
-	ErrHoldoutReupload    = errors.New("holdout_reupload_required")
-	holdoutImagePattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	ErrHoldoutDisabled          = errors.New("holdouts_disabled")
+	ErrHoldoutImageDenied       = errors.New("holdout_image_not_allowed")
+	ErrHoldoutUnavailable       = errors.New("holdout_verifier_unavailable")
+	ErrHoldoutConfirm           = errors.New("holdout_admission_unavailable")
+	ErrHoldoutTeardown          = errors.New("holdout_teardown_pending")
+	ErrHoldoutReupload          = errors.New("holdout_reupload_required")
+	ErrHoldoutAttemptsExhausted = errors.New("holdout_verification_attempts_exhausted")
+	holdoutImagePattern         = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 type HoldoutMetadata struct {
@@ -62,6 +65,7 @@ func (s *Service) GetHoldoutAttempt(ctx context.Context, owner, id, attempt uuid
 			ORDER BY a.created_at DESC,a.id DESC LIMIT 1
 		) latest ON true
 		WHERE e.id=$1 AND e.owner_user_id=$2
+		  AND h.version=(SELECT max(version) FROM eval_holdouts WHERE eval_id=e.id)
 		  AND ($3='00000000-0000-0000-0000-000000000000'::uuid OR latest.id IS NOT NULL)
 		ORDER BY h.version DESC LIMIT 1`, id, owner, attempt).
 		Scan(&out.AttemptID, &out.Version, &out.Revision, &out.BundleDigest, &out.ImageDigest, &out.BaseSHA, &out.Verification, &out.Reason, &out.ElapsedMS)
@@ -222,6 +226,22 @@ func (s *Service) RequestHoldoutVerification(ctx context.Context, owner, id uuid
 			return HoldoutMetadata{}, err
 		}
 		return HoldoutMetadata{}, ErrHoldoutTeardown
+	}
+	// Charge only new intents. The attachment keeps the count after attempt
+	// rows are pruned, and a failed insert rolls back the charge.
+	charged, err := tx.Exec(ctx, `UPDATE eval_holdouts
+		SET verification_attempts=verification_attempts+1
+		WHERE eval_id=$1 AND version=$2 AND verification_attempts < $3`,
+		id, out.Version, holdoutVerificationAttemptLimit)
+	if err != nil {
+		return HoldoutMetadata{}, err
+	}
+	if charged.RowsAffected() == 0 {
+		// Preserve any expiry revocation performed above.
+		if err := tx.Commit(ctx); err != nil {
+			return HoldoutMetadata{}, err
+		}
+		return HoldoutMetadata{}, ErrHoldoutAttemptsExhausted
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO eval_holdout_attempts (eval_id,version,state,deadline_at,instance_generation,image_generation)
 		VALUES ($1,$2,'pending',clock_timestamp()+interval '300 seconds',
