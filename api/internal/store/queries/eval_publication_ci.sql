@@ -21,7 +21,9 @@ RETURNING *;
 
 -- name: ListDueEvalPublicationCI :many
 SELECT p.* FROM eval_publications p
-WHERE p.stage = 'published' AND (
+WHERE p.stage = 'published'
+  AND p.id <> ALL(COALESCE(sqlc.narg(excluded)::uuid[], '{}'::uuid[]))
+  AND (
     p.ci_next_poll_at <= @due_at OR (
         p.ci_next_poll_at IS NULL AND p.ci_deadline_at IS NULL AND p.review_expires_at IS NOT NULL AND EXISTS (
             SELECT 1 FROM eval_publication_settings s

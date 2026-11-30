@@ -539,7 +539,8 @@ func TestPublicationCITimelyDriftAfterListTimeoutLiveDB(t *testing.T) {
 	}
 	row := f.currentDraft(t)
 	if got := f.check(t); !readCompleted || !row.CiBaseDrift || row.CiNextPollAt.Valid ||
-		got.State != "no_evidence" || got.CheckRunID.Valid || got.ObservedBaseSha.String != f.code.pr.BaseSHA {
+		got.State != "no_evidence" || got.CheckRunID.Valid || got.ObservedBaseSha.String != f.code.pr.BaseSHA ||
+		!got.ObservedAt.Time.Before(observed.CiDeadlineAt.Time) {
 		t.Fatalf("lost timely drift: row=%+v check=%+v", row, got)
 	}
 	f.code.pr = original
@@ -584,10 +585,20 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	if err := blocked.q.WithTx(lock).LockEvalOwner(ctx, blocked.worker.UserID); err != nil {
 		t.Fatal(err)
 	}
-	runtime.tickCI(ctx)
-	if free.code.reads != 0 {
-		t.Fatal("free publication did not start behind the six blocked publications")
+	due, err := blocked.q.ListDueEvalPublicationCI(ctx, store.ListDueEvalPublicationCIParams{
+		DueAt: publicationTime(time.Now()), BatchLimit: 6,
+	})
+	if err != nil || len(due) != 6 {
+		t.Fatalf("initial due batch=%d err=%v", len(due), err)
 	}
+	for _, row := range due {
+		if row.OwnerUserID != blocked.draft.OwnerUserID {
+			t.Fatalf("free publication appears in first batch: %+v", row)
+		}
+	}
+	ticks := make(chan time.Time)
+	close(ticks)
+	runtime.runCIOnTicks(ctx, ticks)
 	legacy := blocked.currentDraft(t)
 	if legacy.CiDeadlineAt.Valid || !legacy.CiNextPollAt.Valid || legacy.CiPollCount != blocked.draft.CiPollCount ||
 		legacy.Generation != blocked.draft.Generation {
@@ -599,7 +610,6 @@ func TestPublicationCIBusyOwnerDefersWholeBatchLiveDB(t *testing.T) {
 	AND generation=CASE WHEN id=$2 THEN $3 ELSE 1 END`, blocked.evalID, blocked.draft.ID, blocked.draft.Generation).Scan(&deferred); err != nil || deferred != 6 {
 		t.Fatalf("deferred publications=%d, want 6: %v", deferred, err)
 	}
-	runtime.tickCI(ctx)
 	if got := free.check(t); free.code.reads != 1 || got.State != "passed" || !got.ObservedAt.Valid {
 		t.Fatalf("independent owner did not receive timely evidence: %+v, reads=%d", got, free.code.reads)
 	}
@@ -625,7 +635,7 @@ func TestPublicationCIStaleDeferralLosesToReplicaLiveDB(t *testing.T) {
 	}
 	next := publicationTime(time.Now().Truncate(time.Microsecond).Add(time.Minute))
 	if err := savePublicationCIPoll(ctx, q, f.draft, publicationCISnapshot{
-		pr: f.code.pr, runs: f.code.runs, prRead: true, complete: true,
+		pr: f.code.pr, runs: f.code.runs, prRead: true, complete: true, observedAt: next.Time.Add(-time.Minute),
 	}, next.Time.Add(-time.Minute), true); err != nil {
 		t.Fatal(err)
 	}
@@ -673,5 +683,31 @@ func TestPublicationCIStaleDeferralLosesToReplicaLiveDB(t *testing.T) {
 	if row.Generation != f.draft.Generation || row.CiPollCount != f.draft.CiPollCount+1 ||
 		!row.CiNextPollAt.Valid || row.CiNextPollAt.Time.Equal(next.Time) || f.check(t).State != "passed" {
 		t.Fatalf("stale deferral overrode the successful poll: %+v", row)
+	}
+}
+
+func TestPublicationCIPollSurvivesEarlierDeferralLiveDB(t *testing.T) {
+	f := newPublicationCIFixture(t, time.Minute)
+	ctx := t.Context()
+	f.runtime.tickCI(ctx)
+	f.exec(t, `UPDATE eval_publications SET ci_next_poll_at=now(),
+		ci_deadline_at=clock_timestamp() + interval '5 seconds' WHERE id=$1`, f.draft.ID)
+	observed := f.currentDraft(t)
+	deferred := publicationTime(observed.CiDeadlineAt.Time.Add(time.Minute))
+	if err := f.q.DeferEvalPublicationCI(ctx, store.DeferEvalPublicationCIParams{
+		ID: observed.ID, Generation: observed.Generation, PriorDeadline: observed.CiDeadlineAt,
+		PriorNextPoll: observed.CiNextPollAt, PriorPollCount: observed.CiPollCount, DeferredUntil: deferred,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row := f.currentDraft(t); !row.CiNextPollAt.Time.Equal(deferred.Time) {
+		t.Fatalf("deferral did not reach the row: %+v", row)
+	}
+	f.code.pr.BaseSHA = strings.Repeat("c", 40)
+	if err := f.runtime.pollCI(ctx, observed); err != nil {
+		t.Fatal(err)
+	}
+	if row := f.currentDraft(t); !row.CiBaseDrift || row.CiNextPollAt.Valid || f.check(t).State != "no_evidence" {
+		t.Fatalf("deferral displaced an already admitted observation: %+v", row)
 	}
 }

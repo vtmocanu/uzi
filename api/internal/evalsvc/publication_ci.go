@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	publicationCIBatchLimit     = 6
 	publicationCIWindow         = time.Hour
 	publicationCIReadLimit      = 3 * time.Second
 	publicationCIPollLimit      = 5 * time.Second
@@ -56,24 +57,34 @@ func (r publicationRuntime) runCIOnTicks(ctx context.Context, ticks <-chan time.
 }
 
 func (r publicationRuntime) tickCI(ctx context.Context) {
+	// A contended batch may fill every slot. Give other owners an immediate
+	// bounded turn even if a writer holds the rows we tried to defer.
+	if attempted := r.pollDueCI(ctx, nil); len(attempted) > 0 && ctx.Err() == nil {
+		r.pollDueCI(ctx, attempted)
+	}
+}
+
+func (r publicationRuntime) pollDueCI(ctx context.Context, exclude []uuid.UUID) []uuid.UUID {
 	listCtx, cancel := context.WithTimeout(ctx, publicationPoll)
 	rows, err := r.q.ListDueEvalPublicationCI(listCtx, store.ListDueEvalPublicationCIParams{
-		DueAt: publicationTime(time.Now()), BatchLimit: 6,
+		DueAt: publicationTime(time.Now()), BatchLimit: publicationCIBatchLimit, Excluded: exclude,
 	})
 	cancel()
 	if err != nil {
 		slog.Warn("list due eval publication CI", "error", err)
-		return
+		return nil
 	}
+	var contended bool
 	for _, row := range rows {
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		itemCtx, cancel := context.WithTimeout(ctx, publicationCIPollLimit)
 		err := r.pollCI(itemCtx, row)
 		cancel()
 		if errors.Is(err, errPublicationCIOwnerBusy) {
-			scheduleCtx, cancel := context.WithTimeout(ctx, publicationCIPersistReserve)
+			contended = true
+			scheduleCtx, cancel := context.WithTimeout(ctx, publicationCILockWait)
 			err = r.q.DeferEvalPublicationCI(scheduleCtx, store.DeferEvalPublicationCIParams{
 				ID: row.ID, Generation: row.Generation, PriorDeadline: row.CiDeadlineAt,
 				PriorNextPoll: row.CiNextPollAt, PriorPollCount: row.CiPollCount,
@@ -85,6 +96,14 @@ func (r publicationRuntime) tickCI(ctx context.Context) {
 			slog.Warn("poll eval publication CI", "publication_id", row.ID, "error", err)
 		}
 	}
+	if !contended || len(rows) < publicationCIBatchLimit {
+		return nil
+	}
+	attempted := make([]uuid.UUID, 0, len(rows))
+	for _, row := range rows {
+		attempted = append(attempted, row.ID)
+	}
+	return attempted
 }
 
 func (r publicationRuntime) ciNow() time.Time {
@@ -137,7 +156,7 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 	}
 	now := r.ciNow()
 	if row.Stage != pubPublished || row.CiDeadlineAt != observed.CiDeadlineAt ||
-		row.CiNextPollAt != observed.CiNextPollAt || row.CiPollCount != observed.CiPollCount {
+		row.CiPollCount != observed.CiPollCount {
 		return nil
 	}
 	if !row.CiDeadlineAt.Valid && row.ReviewExpiresAt.Valid {
@@ -155,7 +174,13 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 		}
 		now = r.ciNow()
 	}
-	if !row.CiNextPollAt.Valid || !row.CiDeadlineAt.Valid || now.Before(row.CiNextPollAt.Time) {
+	// A contention-only deferral does not invalidate a poll already admitted
+	// from the old due schedule. Real polls advance the count under this lock.
+	due := observed.CiNextPollAt
+	if !due.Valid {
+		due = row.CiNextPollAt
+	}
+	if !row.CiNextPollAt.Valid || !row.CiDeadlineAt.Valid || !due.Valid || now.Before(due.Time) {
 		return tx.Commit(ctx)
 	}
 	authorized, err := publicationAuthorized(ctx, q, scope, eval, row)
@@ -186,10 +211,11 @@ func (r publicationRuntime) pollCI(ctx context.Context, observed store.EvalPubli
 }
 
 type publicationCISnapshot struct {
-	pr       forge.DraftMergeRequest
-	runs     []forge.DraftCheckRun
-	prRead   bool
-	complete bool
+	pr         forge.DraftMergeRequest
+	runs       []forge.DraftCheckRun
+	prRead     bool
+	observedAt time.Time
+	complete   bool
 }
 
 func (r publicationRuntime) readPublicationCI(ctx context.Context, row store.EvalPublication, code forge.CodeHost) publicationCISnapshot {
@@ -210,10 +236,11 @@ func (r publicationRuntime) readPublicationCI(ctx context.Context, row store.Eva
 	complete := listErr == nil && time.Now().Before(listDeadline) && len(runs) <= publicationCICheckRunLimit
 	cancelList()
 	pr, readErr := code.GetDraftMergeRequest(readCtx, repo, row.PrNumber.Int64)
-	if readErr != nil || readCtx.Err() != nil || !time.Now().Before(deadline) || !r.ciNow().Before(row.CiDeadlineAt.Time) {
+	readAt := r.ciNow()
+	if readErr != nil || readCtx.Err() != nil || !time.Now().Before(deadline) || !readAt.Before(row.CiDeadlineAt.Time) {
 		return publicationCISnapshot{}
 	}
-	return publicationCISnapshot{pr: pr, runs: runs, prRead: true, complete: complete}
+	return publicationCISnapshot{pr: pr, runs: runs, prRead: true, complete: complete, observedAt: readAt}
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -261,7 +288,7 @@ func savePublicationCIPoll(ctx context.Context, q *store.Queries, row store.Eval
 	valid := exact && pr.State == forge.MRStateOpened && snapshot.complete
 	contradicted := snapshot.prRead && (!exact || (!closed && pr.State != forge.MRStateOpened))
 	if contradicted || valid {
-		if err := recordPublicationCIObservations(ctx, q, row.ID, snapshot, now, valid); err != nil {
+		if err := recordPublicationCIObservations(ctx, q, row.ID, snapshot, snapshot.observedAt, valid); err != nil {
 			return err
 		}
 	}
