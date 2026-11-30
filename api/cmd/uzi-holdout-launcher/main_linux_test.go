@@ -61,7 +61,7 @@ func TestLauncherOutcome(t *testing.T) {
 
 func TestLauncherRefusesNonQuiescentBuild(t *testing.T) {
 	l, manifest := fixtureLauncher(t, "build", "pass")
-	l.quiesce = func() bool { return false }
+	l.namespace.kill = func(int, unix.Signal) error { return unix.EPERM }
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -188,9 +188,17 @@ func TestLauncherInvalidInput(t *testing.T) {
 	}
 }
 
+func quiescentNamespace() namespaceOps {
+	return namespaceOps{
+		pid:  1,
+		kill: func(int, unix.Signal) error { return unix.ESRCH },
+		wait: func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return -1, unix.ECHILD },
+	}
+}
+
 func fixtureLauncher(t *testing.T, build, test string) (launcher, evalholdout.Manifest) {
 	t.Helper()
-	l := launcher{stage: t.TempDir(), scratch: t.TempDir(), binPath: t.TempDir(), quiesce: func() bool { return true }}
+	l := launcher{stage: t.TempDir(), scratch: t.TempDir(), binPath: t.TempDir(), namespace: quiescentNamespace()}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +224,7 @@ func TestFixture(t *testing.T) {
 		return
 	}
 	if os.Args[3] == "serve" {
-		l := launcher{stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6], quiesce: func() bool { return true }}
+		l := launcher{stage: os.Args[4], scratch: os.Args[5], binPath: os.Args[6], namespace: quiescentNamespace()}
 		if l.serve(nil, os.Stdin, os.Stdout) != nil {
 			os.Exit(1)
 		}

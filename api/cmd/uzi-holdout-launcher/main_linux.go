@@ -37,10 +37,16 @@ type outcome struct {
 }
 
 type launcher struct {
-	stage   string
-	scratch string
-	binPath string
-	quiesce func() bool
+	stage     string
+	scratch   string
+	binPath   string
+	namespace namespaceOps
+}
+
+type namespaceOps struct {
+	pid  int
+	kill func(int, unix.Signal) error
+	wait func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error)
 }
 
 func main() {
@@ -55,7 +61,7 @@ func main() {
 
 	l := launcher{
 		stage: "/stage", scratch: "/scratch", binPath: executablePath,
-		quiesce: func() bool { return stopBuildDescendants(os.Getpid(), unix.Kill, unix.Wait4) },
+		namespace: namespaceOps{pid: os.Getpid(), kill: unix.Kill, wait: unix.Wait4},
 	}
 	if err := l.serve(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		os.Exit(1)
@@ -78,7 +84,8 @@ func (l launcher) run(input io.Reader) outcome {
 	}
 
 	build := l.command(manifest.BuildArgv)
-	if build == nil || build.Run() != nil || l.quiesce == nil || !l.quiesce() {
+	if build == nil || build.Run() != nil ||
+		!stopBuildDescendants(l.namespace.pid, l.namespace.kill, l.namespace.wait) {
 		return failure
 	}
 
