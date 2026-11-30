@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/vtmocanu/uzi/api/internal/evalartifact"
@@ -213,7 +214,10 @@ func TestAcquireShallowGitHistory(t *testing.T) {
 	fixtureGit(t, dir, "", "init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template=")
 	var commits []string
 	var parent string
-	for i := range 34 {
+	for i := range 35 {
+		if i == 34 {
+			parent = "" // Hidden tip on a history independent of main.
+		}
 		blob := strings.TrimSpace(string(fixtureGit(t, dir, fmt.Sprintf("version %d\n", i), "hash-object", "-w", "--stdin")))
 		tree := strings.TrimSpace(string(fixtureGit(t, dir, "100644 blob "+blob+"\tfixture.txt\n", "mktree")))
 		body := fmt.Sprintf("tree %s\n%sauthor Test <test@example.test> 1 +0000\ncommitter Test <test@example.test> 1 +0000\n\nfixture\n", tree, parent)
@@ -222,24 +226,34 @@ func TestAcquireShallowGitHistory(t *testing.T) {
 		parent = "parent " + id + "\n"
 	}
 
+	fixtureGit(t, dir, "", "update-ref", "refs/heads/hidden", commits[34])
+	fixtureGit(t, dir, "", "config", "uploadpack.hideRefs", "refs/heads/hidden")
+
 	for _, tc := range []struct {
 		name         string
 		pin, head    int
 		entries      uint32
 		reachable    bool
+		tip          bool
+		posts        int32
 		omitBoundary bool
 		want         status
 	}{
-		{"advertised pin with history", 33, 33, 3, false, false, success},
-		{"undeclared missing parent", 33, 33, 3, false, true, ingestFailed},
-		{"advanced HEAD at depth boundary", 2, 33, 100, false, false, success},
-		{"advanced HEAD beyond depth boundary", 1, 33, 100, false, false, ingestFailed},
-		{"reachable SHA capability", 1, 33, 3, true, false, success},
-		{"pack entry bound", 2, 33, 3, false, false, fetchFailed},
+		{"advertised pin with history", 33, 33, 3, false, false, 1, false, success},
+		{"undeclared missing parent", 33, 33, 3, false, false, 1, true, ingestFailed},
+		{"advanced HEAD at depth boundary", 2, 33, 100, false, false, 1, false, success},
+		{"advanced HEAD beyond depth boundary", 1, 33, 100, false, false, 1, false, ingestFailed},
+		{"reachable SHA capability", 1, 33, 3, true, false, 1, false, success},
+		{"hidden tip outside HEAD history", 34, 33, 3, false, true, 1, false, success},
+		{"refused tip with pin in advanced HEAD history", 2, 33, 100, false, true, 2, false, success},
+		{"refused tip with pin beyond fallback depth", 1, 33, 100, false, true, 2, false, ingestFailed},
+		{"pack entry bound", 2, 33, 3, false, false, 1, false, fetchFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixtureGit(t, dir, "", "update-ref", "refs/heads/main", commits[tc.head])
 			fixtureGit(t, dir, "", "config", "uploadpack.allowReachableSHA1InWant", fmt.Sprint(tc.reachable))
+			fixtureGit(t, dir, "", "config", "uploadpack.allowTipSHA1InWant", fmt.Sprint(tc.tip))
+			var posts atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.RequestURI() {
 				case "GET /info/refs?service=git-upload-pack":
@@ -253,9 +267,28 @@ func TestAcquireShallowGitHistory(t *testing.T) {
 					_, _ = io.WriteString(w, "001e# service=git-upload-pack\n0000")
 					_, _ = w.Write(out)
 				case "POST /git-upload-pack":
+					step := posts.Add(1)
 					w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+					// Stateless Git can accept an ancestor even with tip-only
+					// capabilities. Move main during the first POST so Git itself
+					// refuses the now-unreachable pin, then restore advertised HEAD.
+					refuse := tc.posts == 2 && step == 1
+					if refuse {
+						if err := git(r.Context(), dir, nil, "update-ref", "refs/heads/main", commits[34]).Run(); err != nil {
+							t.Errorf("move fixture HEAD: %v", err)
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+					}
 					out, err := git(r.Context(), dir, r.Body, "upload-pack", "--stateless-rpc", ".").Output()
-					if err != nil {
+					if refuse {
+						if restoreErr := git(r.Context(), dir, nil, "update-ref", "refs/heads/main", commits[tc.head]).Run(); restoreErr != nil {
+							t.Errorf("restore fixture HEAD: %v", restoreErr)
+						}
+						if err == nil || !bytes.Contains(out, []byte("ERR upload-pack: not our ref "+commits[tc.pin])) {
+							t.Errorf("expected Git to refuse the exact pin, got %q (%v)", out, err)
+						}
+					} else if err != nil {
 						t.Errorf("serve Git fixture: %v", err)
 						w.WriteHeader(http.StatusInternalServerError)
 						return
@@ -280,6 +313,9 @@ func TestAcquireShallowGitHistory(t *testing.T) {
 			})
 			if got != tc.want {
 				t.Fatalf("acquire status %d, want %d", got, tc.want)
+			}
+			if count := posts.Load(); count != tc.posts {
+				t.Fatalf("upload-pack POSTs = %d, want %d", count, tc.posts)
 			}
 			if got != success {
 				if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {

@@ -221,3 +221,71 @@ func TestFetchHoldoutPackCancelsBodyRead(t *testing.T) {
 		t.Fatalf("got result=%t and %v, want context cancellation", got != nil, err)
 	}
 }
+
+func TestFetchHoldoutPackTipFallback(t *testing.T) {
+	pin, pack, limits := holdoutFixturePack(t)
+	head := strings.Repeat("1", 40)
+	const tipCaps = "side-band-64k shallow allow-tip-sha1-in-want"
+	advert := holdoutFixtureAdvertisement(head, tipCaps)
+	refusal := holdoutFixtureLine("ERR upload-pack: not our ref " + pin)
+	result := "00000008NAK\n" + holdoutFixtureLine("\x01"+string(pack)) + "0000"
+	exact := int64(len(advert) + len(refusal) + len(result))
+	for _, tc := range []struct {
+		name, capabilities, firstResponse string
+		budget                            int64
+		cancelFirst                       bool
+		posts                             int32
+		want                              error
+	}{
+		{"shared budget exact", tipCaps, refusal, exact, false, 2, nil},
+		{"refusal counts against budget", tipCaps, refusal, exact - 1, false, 2, errHoldoutFetchBytes},
+		{"wrong refused SHA", tipCaps, holdoutFixtureLine("ERR upload-pack: not our ref " + head), exact, false, 1, errHoldoutFetchProtocol},
+		{"truncated refusal", tipCaps, refusal[:len(refusal)-1], exact, false, 1, errHoldoutFetchProtocol},
+		{"refusal with trailing data", tipCaps, refusal + "x", exact, false, 1, errHoldoutFetchProtocol},
+		{"canceled response", tipCaps, "", exact, true, 1, context.Canceled},
+		{"reachable capability", tipCaps + " allow-reachable-sha1-in-want", refusal, exact, false, 1, errHoldoutWantRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var posts atomic.Int32
+			server, roots := holdoutFixtureServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+					_, _ = io.WriteString(w, holdoutFixtureAdvertisement(head, tc.capabilities))
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+				data, err := io.ReadAll(r.Body)
+				step := posts.Add(1)
+				want, depth, response := pin, "1", tc.firstResponse
+				if step == 2 {
+					want, depth, response = head, "32", result
+				}
+				expected := holdoutFixtureLine("want "+want+" side-band-64k shallow\n") +
+					holdoutFixtureLine("deepen "+depth+"\n") + "00000009done\n"
+				if err != nil || string(data) != expected {
+					t.Errorf("unexpected upload-pack request %d: %q (%v)", step, data, err)
+				}
+				if tc.cancelFirst {
+					w.(http.Flusher).Flush()
+					cancel()
+					<-r.Context().Done()
+					return
+				}
+				_, _ = io.WriteString(w, response)
+			})
+			got, err := FetchHoldoutPack(ctx, server.URL, "", pin, roots, tc.budget, limits)
+			if tc.want == nil {
+				if err != nil || got == nil || !bytes.Equal(got.Pack, pack) {
+					t.Fatalf("fetch did not return the fallback pack: %v", err)
+				}
+			} else if got != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("got result=%t and %v, want %v", got != nil, err, tc.want)
+			}
+			if count := posts.Load(); count != tc.posts {
+				t.Errorf("upload-pack POSTs = %d, want %d", count, tc.posts)
+			}
+		})
+	}
+}
