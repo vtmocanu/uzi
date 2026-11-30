@@ -61,7 +61,7 @@ records browser re-unlock and its rollback boundary. Users should start at
   PRD #5's least-privilege checks (a Developer-role bot on protected repos).
 - **Not protected (by design)**: an **organization key** for an admin-shared
   provider definition (`credential_mode = operator_key`,
-  [Organization key (staged)](./providers.md#organization-key-staged),
+  [Organization key](./providers.md#organization-key),
   `model_provider_operator_keys`). It belongs to the instance, not to a user, so
   it has no user DEK or password KEK: it is sealed with `UZI_SECRET_KEY` (the
   instance secretbox) with additional authenticated data bound to the
@@ -71,7 +71,9 @@ records browser re-unlock and its rollback boundary. Users should start at
   place the API process decrypts it, and it clears the plaintext copies it
   controls, not the Go strings the HTTP decoder and request builder make.
   Rotating `UZI_SECRET_KEY` makes it unreadable; there is no re-encrypt path,
-  so the admin must set it again. In this release no user or run can reach it.
+  so the admin must set it again. Granted recipients' runs also receive it
+  (the claim path is the second place the API process decrypts it), and
+  recipients can copy it: see residual 10 below.
 
 ## OIDC-only users: the vault passphrase (PRD #45)
 
@@ -362,6 +364,27 @@ unlock without soliciting or reading the secret. See
    revision's `base_url` redirects every user's key attached to it, not one
    user's. Each user's key stays sealed under that user's own `(user, kind)`
    AAD, and the admin never holds it.
+10. **An organization key is spent by every recipient, and a copy cannot be
+    taken back.** A user an admin grants an organization-funded definition
+    ([Organization key](./providers.md#organization-key)), and code in that
+    user's runs, receive the key in the run's provider credential and can copy
+    it. Revoking a grant, switching all users off, disabling the key or deleting
+    it stops the key reaching later claims at each run's next claim; a claim
+    already delivered keeps it until the run ends, and a copy already taken is
+    revoked only by rotating the key at the gateway. Accepted by the owner
+    (PRD #4540 D4); use gateway-side spend limits. A redirecting gateway can
+    resend a selecting user's request body to the redirect destination, and can
+    send the key to another path on the same host (or to another host under
+    `x_api_key`); bearer auth is recommended, not required, and the allowlist
+    controls where requests start, not where redirects go (D6). A job started
+    with a product job token for a granted user may spend the key as that user's
+    delegated authority (D9). One gateway key is a shared identity, so
+    gateway-side stored requests, logs or batches may expose recipients' work to
+    one another. The key's recipients are trusted for this; uzi does not
+    provide per-user isolation at the gateway. Recipients are the users an admin
+    named (or all users, when switched on): the database-write adversary of
+    residuals 8 and 9 can also add a grant, so the grant table is inside the same
+    threat model.
 
 ## Hosted worker join tokens (PRD #58)
 
