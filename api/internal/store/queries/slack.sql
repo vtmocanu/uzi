@@ -718,7 +718,8 @@ RETURNING *;
 -- so the notifier posts a fresh one. Resets gate_ts, gate_state, gate_close_pending,
 -- gate_generation, gate_revision and the claim columns; never touches gate_decided_revision, so a
 -- decided gate is not re-posted. Bound to the closed gate (gate_ts + gate_generation, NULL-safe),
--- the caller's anchor and a live delivery, and only while the close is pending.
+-- the caller's anchor and a live delivery, and only while the close is pending and no claim holds
+-- the anchor (a held claim is reconciled first, never wiped).
 UPDATE slack_run_messages
 SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
     gate_generation = NULL, gate_revision = NULL,
@@ -727,6 +728,7 @@ SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
 WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
   AND gate_close_pending
+  AND gate_state IS DISTINCT FROM 'submitting'
   AND gate_ts = @expected_gate_ts
   AND gate_generation IS NOT DISTINCT FROM sqlc.narg('expected_gate_generation')::int
 RETURNING *;

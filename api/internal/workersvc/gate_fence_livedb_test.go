@@ -1,6 +1,7 @@
 package workersvc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -237,6 +239,50 @@ func TestGateClaimPostWriteMatchingNoRowRollsBackLiveDB(t *testing.T) {
 			}
 		})
 	}
+
+	// The semantic approval commits through its own branch (admitApproval's presentation != nil
+	// path): a hook that matches no row rolls it back too, leaving no input and the run unchanged.
+	t.Run("semantic approval", func(t *testing.T) {
+		sf, gate, sel := semanticOverrideReplayFixture(t, false)
+		run, rev := sf.run, gate.Approval.PresentationRevision
+		ch, root := "D-"+run.String(), "root-"+run.String()
+		q := sf.e.q
+		if _, err := q.InsertSlackRunAnchor(sf.e.ctx, store.InsertSlackRunAnchorParams{RunID: run, ChannelID: ch, RootTs: root}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.SetSlackRunGateGenUnclaimed(sf.e.ctx, store.SetSlackRunGateGenUnclaimedParams{
+			RunID: run, ChannelID: ch, RootTs: root, GateTs: pgtype.Text{String: "g1", Valid: true}, GateState: pgtype.Text{String: "open", Valid: true},
+			GateGeneration: pgtype.Int4{Int32: 1, Valid: true}, GateRevision: pgtype.Int8{Int64: rev, Valid: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		claim := uuid.New()
+		if _, err := q.ClaimSlackRunGate(sf.e.ctx, store.ClaimSlackRunGateParams{
+			Kind: "approve", ClaimID: claim, RunID: run, GateTs: "g1", GateRevision: rev, Allowed: []string{"open"}, ChannelID: ch, RootTs: root,
+		}); err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		before := semanticRevisionSnapshot(t, sf)
+		_, err := sf.svc.SubmitInputWithOptions(sf.e.ctx, sf.e.userID, run, "approve_plan", "", sel, SubmitInputOptions{
+			ExpectedGateRevision: &rev, SemanticApproval: &gate.Approval, OverrideCapabilities: true, ClientRef: claim,
+			Precondition: SlackGatePrecondition(ch, root, "g1", rev, claim),
+			PostWrite:    SlackGatePostWrite(uuid.New()), // matches no held claim
+		})
+		if !errors.Is(err, ErrGateClaimLost) {
+			t.Fatalf("err = %v, want ErrGateClaimLost", err)
+		}
+		var inputs int
+		if err := sf.e.pool.QueryRow(sf.e.ctx, "SELECT count(*) FROM run_user_inputs WHERE run_id=$1", run).Scan(&inputs); err != nil || inputs != 0 {
+			t.Fatalf("a rolled-back semantic approval left %d inputs (err %v)", inputs, err)
+		}
+		if !bytes.Equal(before, semanticRevisionSnapshot(t, sf)) {
+			t.Fatal("the rolled-back semantic approval changed persisted run/input/planning state")
+		}
+		m, err := q.GetSlackRunMessage(sf.e.ctx, run)
+		if err != nil || m.GateState.String != "submitting" || gfDecided(m) != -1 {
+			t.Fatalf("anchor = %+v (err %v), want the claim untouched and no decided revision", m, err)
+		}
+	})
 }
 
 // (h3) An ordinary (web or CLI) approval never runs the hook and never records a decided revision.

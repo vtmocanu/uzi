@@ -481,7 +481,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	if rc.Status != "awaiting_input" {
 		// The run left awaiting_input: whatever settled the question (a cancel, a requeue, the
 		// deadline, another surface), the card no longer takes an answer. Nothing is attributed.
-		n.syncQuestionCard(ctx, rc.ID, *anchor, rc.Status, "")
+		n.syncQuestionCard(ctx, rc.ID, rc.UserID, *anchor, rc.Status, "")
 		return stepOK
 	}
 	raw, err := n.store.GetLatestRunQuestion(ctx, rc.ID)
@@ -502,11 +502,11 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 	if anchor.QuestionID.Valid && anchor.QuestionID.String == q.QuestionID {
 		// Already on screen in this thread: a re-park, not a new question. Bring the card up to
 		// date only if it was edited away from what the database now says.
-		n.syncQuestionCard(ctx, rc.ID, *anchor, rc.Status, q.QuestionID)
+		n.syncQuestionCard(ctx, rc.ID, rc.UserID, *anchor, rc.Status, q.QuestionID)
 		return stepOK
 	}
 	// A different question: the previous card (if any) is closed first.
-	n.syncQuestionCard(ctx, rc.ID, *anchor, rc.Status, q.QuestionID)
+	n.syncQuestionCard(ctx, rc.ID, rc.UserID, *anchor, rc.Status, q.QuestionID)
 
 	blocks, fallback, state := questionThreadBlocks(rc.ID, q, base), "The run needs your answer", openState(q)
 	switch receipt, rerr := n.store.GetAnswerSubmissionReceipt(ctx, store.GetAnswerSubmissionReceiptParams{RunID: rc.ID, QuestionID: q.QuestionID}); {
@@ -600,23 +600,40 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			// Redundant re-broadcast of a plan version already gated — never spam. It is still a
 			// state event for the run, so an old stuck claim is reconciled on it (PRD #4847
 			// decision 14); a young one is left to its live writer.
-			if n.claimer != nil && newGateDecider(n.claimer, n.store, n.poster, n.logger).claimIsStale(*anchor) {
-				n.reconcileGate(ctx, *anchor)
+			if n.claimer != nil && n.gateDecider().claimIsStale(*anchor) {
+				n.reconcileGate(ctx, rc.UserID, *anchor)
 			}
-			return stepOK
+			if !gateOpen || !anchor.GateClosePending {
+				return stepOK
+			}
+			// The run is back at awaiting_approval on a gate whose close was marked pending (PRD
+			// #4845): repair that close first.
+			reset, st := n.repairPendingClose(ctx, rc, anchor, base)
+			if !reset {
+				return st
+			}
+			// The closed card could not be edited back and the gate was reset for a repost, so this
+			// plan version has no card now: fall through to the fresh-gate path below.
+			storedGen = 0
+			gateOpen = false
 		}
 
 		// A genuinely new plan version. A claim on the prior card is reconciled first (PRD #4847
 		// decision 13): the re-card write below is refused while a claim holds the anchor, so a
 		// claimed card is never overwritten while its verdict may be in flight.
 		if anchor.GateState.String == gateStateSubmitting {
-			*anchor = n.reconcileGate(ctx, *anchor)
+			*anchor = n.reconcileGate(ctx, rc.UserID, *anchor)
 			if anchor.GateState.String == gateStateSubmitting {
 				// Still held (a young claim, or the lookup failed): nothing is posted that the
 				// write below would have to refuse; a later state event retries.
 				return stepOK
 			}
 			gateOpen = anchor.GateTs.Valid && anchor.GateTs.String != ""
+		}
+		// A verdict already recorded for this gate revision (the reconcile above may just have
+		// settled it) is not asked for again: no fresh card for a decided gate.
+		if gateDecidedFor(*anchor, rc.GateRevision) {
+			return stepOK
 		}
 
 		// Slack gate parity (Decision 10): the plan itself now rides the thread, posted
@@ -639,32 +656,11 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 				return stepOK
 			}
 		}
-		// Only the persisted reason describes this gate; a cleared reason after
-		// human revision must not imply checker unavailability.
-		crossCheckReason, requestedSource := "", ""
-		if run, rerr := n.store.GetRunByID(ctx, rc.ID); rerr != nil {
-			n.logf("load gate cross-check reason", rerr)
-		} else {
-			requestedSource = run.AgentSourceRequested.String
-			if (run.PlanCrossCheckRequired || run.PlanCrossCheckGated) && run.PlanCrossCheckGateReason.Valid {
-				crossCheckReason = run.PlanCrossCheckGateReason.String
-				if run.PlanCrossCheckGated && crossCheckReason == "worker_unsupported" {
-					crossCheckReason = "unavailable, not supported on this worker"
-				}
-				// The sub-code is meaningful only for this reason; gateCrossCheckReason
-				// sanitises the combined text.
-				if crossCheckReason == "planning_diff_refused" && run.PlanCrossCheckDiffRefusal.Valid {
-					crossCheckReason += " (" + run.PlanCrossCheckDiffRefusal.String + ")"
-				}
-			}
-			if crossCheckReason == "" && run.PlanCrossCheckGated {
-				crossCheckReason = n.gatedCrossCheckLine(ctx, run)
-			}
-		}
+		gateCard := n.openGateBlocks(ctx, rc, base)
 		var ts string
 		st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
 			var e error
-			ts, e = n.poster.PostBlocks(ctx, ch, anchor.RootTs, "Plan ready for review in uzi", gateBlocks(rc.ID, base, rc.RepoAgentNames, rc.RepoAgentFolder, requestedSource, crossCheckReason))
+			ts, e = n.poster.PostBlocks(ctx, ch, anchor.RootTs, "Plan ready for review in uzi", gateCard)
 			return e
 		})
 		if st != stepOK {
@@ -695,9 +691,12 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			// or the anchor itself moved (PRD #4845). The card just posted is a stray, retired here;
 			// the prior card is left untouched, as the anchor still names it. No retry in this event.
 			n.logf("record gate", err)
-			if uerr := n.poster.UpdateBlocks(ctx, anchor.ChannelID, ts, "Plan gate superseded",
-				gateResolvedBlocks(gateRecardSupersededText)); uerr != nil {
-				n.logf("supersede unrecorded gate", uerr)
+			// Retired only while the card is not the anchor's, in the verified DM.
+			if res := n.editVerifiedCard(ctx, rc, editOp{
+				Kind: editStray, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, TS: ts,
+				Fallback: "Plan gate superseded", Blocks: gateResolvedBlocks(gateRecardSupersededText),
+			}); res.Err != nil && res.Outcome != editSkipped {
+				n.logf("supersede unrecorded gate", res.Err)
 			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				return stepStop
@@ -708,9 +707,12 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		// pure-Slack revise flow already cleared gate_ts, so this fires mainly for a web-UI-driven
 		// or timed-out revise).
 		if gateOpen {
-			if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, anchor.GateTs.String, "Plan gate superseded",
-				gateResolvedBlocks(gateRecardSupersededText)); err != nil {
-				n.logf("supersede prior gate", err)
+			// Retired only while the anchor names the new card, in the verified DM.
+			if res := n.editVerifiedCard(ctx, rc, editOp{
+				Kind: editPrior, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, TS: anchor.GateTs.String, OtherTS: ts,
+				Fallback: "Plan gate superseded", Blocks: gateResolvedBlocks(gateRecardSupersededText),
+			}); res.Err != nil && res.Outcome != editSkipped {
+				n.logf("supersede prior gate", res.Err)
 			}
 		}
 		n.markCard(rc.ID, PriorityDecision)
@@ -720,14 +722,14 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 	if anchor.GateState.String == gateStateSubmitting {
 		// A claimed decision is reconciled, never closed over: the run may have left the gate
 		// BECAUSE that decision landed, and the card should say which.
-		*anchor = n.reconcileGate(ctx, *anchor)
+		*anchor = n.reconcileGate(ctx, rc.UserID, *anchor)
 		if anchor.GateState.String == gateStateSubmitting {
 			return stepOK
 		}
 		gateOpen = anchor.GateTs.Valid && anchor.GateTs.String != ""
 	}
 	if gateOpen {
-		return n.closeGate(ctx, rc, anchor, render)
+		return n.closeGate(ctx, rc, anchor)
 	}
 	return stepOK
 }
@@ -744,39 +746,52 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 // The clear is bound to the gate this call closes (ts and generation), so a newer card stamped
 // meanwhile survives it. Both the pending mark and the clear are refused while a Slack gate claim
 // holds the anchor (PRD #4847): a claimed decision is reconciled first, never closed over.
-func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
+func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage) step {
 	if !n.cardActive() {
-		return n.closeGateUncarded(ctx, rc, anchor, render)
+		return n.closeGateUncarded(ctx, rc, anchor)
 	}
 	closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
 	if n.cards.gateCloseWaiting(rc.ID, n.cards.now()) {
 		return stepOK // backing off after a failed close; the wake armed with it comes back
 	}
+	// The mark must write: the edit below is justified by it. No row means the gate moved on, a
+	// claim holds it, or the anchor moved; any other error makes no edit and retries soon.
 	if _, err := n.cardStore.SetSlackGateClosePendingIf(ctx, store.SetSlackGateClosePendingIfParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
 		ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return stepStop // the gate moved on, a claim holds it, or the anchor moved: nothing of ours to close
+			return stepStop // nothing of ours to close
 		}
 		n.logf("mark gate close pending", err)
+		n.markCardAfter(rc.ID, PriorityDecision, n.cards.now().Add(cardQueueRetry))
+		return stepOK
 	}
-	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
-		return n.poster.UpdateBlocks(WithSlackPriority(ctx, PriorityDecision), ch, closedTs.String, "Plan gate closed",
-			gateResolvedBlocks("Plan already handled — this gate is closed."))
+	res := n.editVerifiedCard(ctx, rc, editOp{
+		Kind: editClose, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, TS: closedTs.String, Generation: closedGen,
+		Fallback: "Plan gate closed", Blocks: gateResolvedBlocks("Plan already handled — this gate is closed."),
 	})
-	if st != stepOK {
-		return st
-	}
-	if err != nil {
-		n.logf("close gate", err)
-		if !permanentEditError(err) {
-			// Keep the gate: the close is retried, paced by the admission budget's next token. The
-			// retry time lives apart from the card's dirty entry, so other marks are served at once.
-			at := n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision))
-			n.WakeAt(rc.ID, at, gateCloseWakePrefix+at.UTC().Format(time.RFC3339Nano))
-			return stepOK
+	switch {
+	case res.Outcome == editSkipped && errors.Is(res.Err, ErrSlackBudgetDenied), res.Outcome == editRetryable:
+		if res.Err != nil {
+			n.logf("close gate", res.Err)
 		}
+		// Keep the gate and the pending mark: the close is retried, paced by the admission budget's
+		// next token. The retry time lives apart from the card's dirty entry, so other marks are
+		// served at once.
+		at := n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision))
+		n.WakeAt(rc.ID, at, gateCloseWakePrefix+at.UTC().Format(time.RFC3339Nano))
+		return stepOK
+	case res.Outcome == editSkipped:
+		// Nothing was sent (the owner is undeliverable or unproven, the DM is not the anchor's, or
+		// the anchor no longer wants this edit): the gate is not cleared, and a mismatch asks the
+		// card writer to replace the root.
+		if res.Verdict == VerdictMismatch {
+			n.markCard(rc.ID, PriorityStatus)
+		}
+		return stepOK
+	case res.Outcome == editPermanent:
+		n.logf("close gate", res.Err)
 	}
 	n.cards.gateCloseDone(rc.ID)
 	if _, err := n.store.ClearSlackRunGateIf(ctx, store.ClearSlackRunGateIfParams{
@@ -790,11 +805,106 @@ func (n *Notifier) closeGate(ctx context.Context, rc store.GetSlackRunContextRow
 	return stepOK
 }
 
+// repairPendingClose repairs a gate whose close was marked pending but whose run is back at
+// awaiting_approval on that same gate (PRD #4845). A gate whose revision was already decided stays
+// closed and only loses its pending flag. Otherwise the card is edited back to the open gate:
+// delivered clears the flag; a skipped or retryable edit keeps it for a later pass; a permanent
+// failure resets the gate so a fresh card is posted, which is what reset reports.
+func (n *Notifier) repairPendingClose(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, base string) (reset bool, st step) {
+	closedTs, closedGen := anchor.GateTs, anchor.GateGeneration
+	clearFlag := func() step {
+		if _, err := n.cardStore.ClearSlackGateClosePendingIf(ctx, store.ClearSlackGateClosePendingIfParams{
+			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
+		}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			n.logf("clear gate close pending", err)
+		}
+		return stepOK
+	}
+	if gateDecidedFor(*anchor, rc.GateRevision) {
+		return false, clearFlag()
+	}
+	res := n.editVerifiedCard(ctx, rc, editOp{
+		Kind: editClose, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, TS: closedTs.String, Generation: closedGen,
+		Fallback: "Plan ready for review in uzi", Blocks: n.openGateBlocks(ctx, rc, base),
+	})
+	switch {
+	case res.Outcome == editDelivered:
+		return false, clearFlag()
+	case res.Outcome == editPermanent:
+		n.logf("reopen gate card", res.Err)
+		row, err := n.cardStore.ResetSlackGateForRepost(ctx, store.ResetSlackGateForRepostParams{
+			RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
+			ExpectedGateTs: closedTs, ExpectedGateGeneration: closedGen,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, stepStop
+			}
+			n.logf("reset gate for repost", err)
+			return false, stepOK
+		}
+		*anchor = row
+		return true, stepOK
+	case res.Outcome == editRetryable, res.Outcome == editSkipped && errors.Is(res.Err, ErrSlackBudgetDenied):
+		if res.Err != nil {
+			n.logf("reopen gate card", res.Err)
+		}
+		at := n.cards.gateCloseRetryAt(rc.ID, n.nextAdmission(PriorityDecision))
+		n.WakeAt(rc.ID, at, gateCloseWakePrefix+at.UTC().Format(time.RFC3339Nano))
+	}
+	// Skipped or retryable: the flag stays, and the sweep and the writer's thread check retry it.
+	return false, stepOK
+}
+
+// gateDecidedFor reports whether the anchor already records a verdict for the gate revision.
+func gateDecidedFor(anchor store.SlackRunMessage, revision int64) bool {
+	return anchor.GateDecidedRevision.Valid && anchor.GateDecidedRevision.Int64 >= revision
+}
+
+// openGateBlocks renders the open gate card for rc. Only the persisted reason describes the gate; a
+// cleared reason after human revision must not imply checker unavailability.
+func (n *Notifier) openGateBlocks(ctx context.Context, rc store.GetSlackRunContextRow, base string) []slack.Block {
+	crossCheckReason, requestedSource := "", ""
+	if run, rerr := n.store.GetRunByID(ctx, rc.ID); rerr != nil {
+		n.logf("load gate cross-check reason", rerr)
+	} else {
+		requestedSource = run.AgentSourceRequested.String
+		if (run.PlanCrossCheckRequired || run.PlanCrossCheckGated) && run.PlanCrossCheckGateReason.Valid {
+			crossCheckReason = run.PlanCrossCheckGateReason.String
+			if run.PlanCrossCheckGated && crossCheckReason == "worker_unsupported" {
+				crossCheckReason = "unavailable, not supported on this worker"
+			}
+			// The sub-code is meaningful only for this reason; gateCrossCheckReason
+			// sanitises the combined text.
+			if crossCheckReason == "planning_diff_refused" && run.PlanCrossCheckDiffRefusal.Valid {
+				crossCheckReason += " (" + run.PlanCrossCheckDiffRefusal.String + ")"
+			}
+		}
+		if crossCheckReason == "" && run.PlanCrossCheckGated {
+			crossCheckReason = n.gatedCrossCheckLine(ctx, run)
+		}
+	}
+	return gateBlocks(rc.ID, base, rc.RepoAgentNames, rc.RepoAgentFolder, requestedSource, crossCheckReason)
+}
+
+// gateDecider builds the shared decision flow over the notifier's collaborators, for reconciling a
+// claim: the notifier edits cards through the same verifier as every other writer.
+func (n *Notifier) gateDecider() *gateDecider {
+	return newGateDecider(n.claimer, n.store, n.poster, n.verifier, n.logger)
+}
+
+// editVerifiedCard is editVerified for a card of rc's run: the owner and run come from rc.
+func (n *Notifier) editVerifiedCard(ctx context.Context, rc store.GetSlackRunContextRow, op editOp) editResult {
+	op.RunID, op.OwnerID = rc.ID, rc.UserID
+	return editVerified(ctx, n.verifier, n.store, n.poster, op)
+}
+
 // closeGateUncarded is closeGate without the live card. It clears first, fenced on the gate_ts
 // and gate_state this event observed and on the caller's anchor, and edits the card only when the
 // clear wrote: a claim taken or a settle landed since the anchor was read refuses the clear (no
 // row), and a close edit on that card would overwrite the claimant's card text (PRD #4847).
-func (n *Notifier) closeGateUncarded(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block)) step {
+func (n *Notifier) closeGateUncarded(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage) step {
 	closedTs := anchor.GateTs
 	if _, err := n.store.ClearSlackRunGateObserved(ctx, store.ClearSlackRunGateObservedParams{
 		RunID: rc.ID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs, GateTs: anchor.GateTs, GateState: anchor.GateState,
@@ -805,26 +915,23 @@ func (n *Notifier) closeGateUncarded(ctx context.Context, rc store.GetSlackRunCo
 		n.logf("clear gate", err)
 		return stepOK
 	}
-	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
-		return n.poster.UpdateBlocks(ctx, ch, closedTs.String, "Plan gate closed",
-			gateResolvedBlocks("Plan already handled — this gate is closed."))
-	})
-	if st != stepOK {
-		return st
-	}
-	if err != nil {
-		n.logf("close gate", err)
+	// The gate is already cleared, so the edit's predicate is that the anchor no longer names it.
+	if res := n.editVerifiedCard(ctx, rc, editOp{
+		Kind: editAfterClear, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs, TS: closedTs.String,
+		Fallback: "Plan gate closed", Blocks: gateResolvedBlocks("Plan already handled — this gate is closed."),
+	}); res.Err != nil {
+		n.logf("close gate", res.Err)
 	}
 	return stepOK
 }
 
 // reconcileGate reconciles the anchor's gate claim now and returns the anchor as it stands
 // afterwards (the input anchor when it cannot be re-read or there is no claimer).
-func (n *Notifier) reconcileGate(ctx context.Context, anchor store.SlackRunMessage) store.SlackRunMessage {
+func (n *Notifier) reconcileGate(ctx context.Context, ownerID uuid.UUID, anchor store.SlackRunMessage) store.SlackRunMessage {
 	if n.claimer == nil {
 		return anchor
 	}
-	newGateDecider(n.claimer, n.store, n.poster, n.logger).reconcile(ctx, anchor)
+	n.gateDecider().reconcile(ctx, ownerID, anchor)
 	fresh, err := n.store.GetSlackRunMessage(ctx, anchor.RunID)
 	if err != nil {
 		n.logf("re-read anchor after reconcile", err)
@@ -1712,11 +1819,17 @@ func submittedState(r store.AnswerSubmissionReceipt) string {
 // priority order: closed (the run is not awaiting input, or its open question is not the
 // card's), then submitted (a receipt exists for the card's question), else open. It reads the
 // anchor's card, never a caller's belief, and echoes only a receipt's option label, never free
-// text. openQID is the run's open question id ("" when unknown or not awaiting input).
-func (n *Notifier) syncQuestionCard(ctx context.Context, runID uuid.UUID, anchor store.SlackRunMessage, status, openQID string) {
+// text. openQID is the run's open question id ("" when unknown or not awaiting input). The edit
+// goes through the delivery verifier at decision priority, only while the anchor still names this
+// question card (editQuestion).
+//
+// It returns the state the card is known to show afterwards: the memo's state when the memo already
+// shows it, the state it just edited the card to, or "" when the card's state is unknown (no card,
+// a read failure, or an edit that did not reach Slack).
+func (n *Notifier) syncQuestionCard(ctx context.Context, runID, ownerID uuid.UUID, anchor store.SlackRunMessage, status, openQID string) string {
 	ts := strings.TrimSpace(anchor.QuestionTs.String)
 	if !anchor.QuestionID.Valid || anchor.QuestionID.String == "" || ts == "" {
-		return
+		return ""
 	}
 	memo, known := n.qcards[runID]
 	known = known && memo.ts == ts
@@ -1741,22 +1854,29 @@ func (n *Notifier) syncQuestionCard(ctx context.Context, runID uuid.UUID, anchor
 			// open again: one idempotent chat.update.
 			var ok bool
 			if blocks, state, ok = n.openQuestionBlocks(ctx, runID, anchor.QuestionID.String); !ok {
-				return
+				return ""
 			}
 			fallback = "The run needs your answer"
 		default:
 			n.logf("question card receipt", err)
-			return
+			return ""
 		}
 	}
 	if known && memo.state == state {
-		return
+		return state
 	}
-	if err := n.poster.UpdateBlocks(ctx, anchor.ChannelID, ts, fallback, blocks); err != nil {
-		n.logf("edit question card", err)
-		return
+	res := editVerified(ctx, n.verifier, n.store, n.poster, editOp{
+		Kind: editQuestion, RunID: runID, OwnerID: ownerID, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
+		TS: ts, QuestionID: anchor.QuestionID.String, Fallback: fallback, Blocks: blocks,
+	})
+	if res.Outcome != editDelivered {
+		if res.Err != nil {
+			n.logf("edit question card", res.Err)
+		}
+		return ""
 	}
 	n.rememberQuestionCard(runID, ts, state)
+	return state
 }
 
 // openQuestionBlocks re-renders the open card for questionID from the stored payload and
@@ -1781,7 +1901,14 @@ func (n *Notifier) openQuestionBlocks(ctx context.Context, runID uuid.UUID, ques
 // accepted by a surface that is not the card itself (a button, the modal or a thread reply), or
 // a press found the question already answered. It re-reads the run and the anchor and syncs the
 // card, so the card shows "Answer submitted" (and the option label of a button press).
-func (n *Notifier) handleQuestionCardUpdate(ctx context.Context, runID uuid.UUID) {
+//
+// The request's notice slot is resolved on every way out: delivered when the card (the request's
+// own message, or after a relink the replacement card of the same question) is known to show
+// submitted or closed, not delivered otherwise, so the person is told another way.
+func (n *Notifier) handleQuestionCardUpdate(ctx context.Context, req QuestionCardRequest) {
+	delivered := false
+	defer func() { req.Slot.resolve(delivered) }()
+	runID := req.RunID
 	anchor, err := n.store.GetSlackRunMessage(ctx, runID)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -1794,5 +1921,7 @@ func (n *Notifier) handleQuestionCardUpdate(ctx context.Context, runID uuid.UUID
 		n.logf("question card run", err)
 		return
 	}
-	n.syncQuestionCard(ctx, runID, anchor, run.Status, run.OpenQuestionID.String)
+	state := n.syncQuestionCard(ctx, runID, run.UserID, anchor, run.Status, run.OpenQuestionID.String)
+	delivered = req.QuestionID != "" && anchor.QuestionID.Valid && anchor.QuestionID.String == req.QuestionID &&
+		(state == "closed" || strings.HasPrefix(state, "submitted:"))
 }

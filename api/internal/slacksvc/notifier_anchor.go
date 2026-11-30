@@ -110,12 +110,21 @@ func (n *Notifier) sendAnchoredCard(ctx context.Context, rc store.GetSlackRunCon
 // Mismatch and retries.
 func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunContextRow, old store.SlackRunMessage,
 	render func() (string, []slack.Block), meta *cardMeta, want dmRef) (store.SlackRunMessage, bool) {
-	if _, err := n.store.InvalidateSlackRunDelivery(ctx, store.InvalidateSlackRunDeliveryParams{
+	invalidated, err := n.store.InvalidateSlackRunDelivery(ctx, store.InvalidateSlackRunDeliveryParams{
 		RunID: old.RunID, ChannelID: old.ChannelID, RootTs: old.RootTs,
-	}); err != nil {
+	})
+	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("invalidate delivery", err)
 		}
+		return store.SlackRunMessage{}, false
+	}
+	// A claim holding the invalidated anchor is reconciled before anything is posted: the swap
+	// refuses a submitting anchor, and a verdict that already committed must be settled (keeping
+	// its decided revision), not discarded with the old root. The old card is not edited (its
+	// delivery is gone); a claim that is still held, or a lookup that failed, stops here and a
+	// later event retries.
+	if invalidated.GateState.String == gateStateSubmitting && !n.reconcileInvalidated(ctx, invalidated) {
 		return store.SlackRunMessage{}, false
 	}
 
@@ -150,6 +159,27 @@ func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunCo
 		fn(old.RunID, old, swapped)
 	}
 	return swapped, true
+}
+
+// reconcileInvalidated reconciles the gate claim an invalidated anchor holds, without editing the
+// old card, and reports whether the anchor is free of it now.
+func (n *Notifier) reconcileInvalidated(ctx context.Context, anchor store.SlackRunMessage) bool {
+	id, ok := claimIDOf(anchor)
+	if !ok || n.claimer == nil {
+		return false
+	}
+	wctx, cancel := writeContext(ctx)
+	defer cancel()
+	if _, err := n.claimer.ReconcileGateClaim(wctx, anchor.RunID, id); err != nil {
+		n.logf("reconcile claim on invalidated anchor", err)
+		return false
+	}
+	fresh, err := n.store.GetSlackRunMessage(ctx, anchor.RunID)
+	if err != nil {
+		n.logf("re-read invalidated anchor", err)
+		return false
+	}
+	return fresh.GateState.String != gateStateSubmitting
 }
 
 // postFirstRoot posts a run's first root to the owner's verified DM and records it (the legacy,

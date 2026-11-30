@@ -1692,6 +1692,7 @@ SET gate_ts = NULL, gate_state = NULL, gate_close_pending = false,
 WHERE run_id = $1
   AND channel_id = $2 AND root_ts = $3 AND delivery_invalidated_at IS NULL
   AND gate_close_pending
+  AND gate_state IS DISTINCT FROM 'submitting'
   AND gate_ts = $4
   AND gate_generation IS NOT DISTINCT FROM $5::int
 RETURNING run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending
@@ -1709,7 +1710,8 @@ type ResetSlackGateForRepostParams struct {
 // so the notifier posts a fresh one. Resets gate_ts, gate_state, gate_close_pending,
 // gate_generation, gate_revision and the claim columns; never touches gate_decided_revision, so a
 // decided gate is not re-posted. Bound to the closed gate (gate_ts + gate_generation, NULL-safe),
-// the caller's anchor and a live delivery, and only while the close is pending.
+// the caller's anchor and a live delivery, and only while the close is pending and no claim holds
+// the anchor (a held claim is reconciled first, never wiped).
 func (q *Queries) ResetSlackGateForRepost(ctx context.Context, arg ResetSlackGateForRepostParams) (SlackRunMessage, error) {
 	row := q.db.QueryRow(ctx, resetSlackGateForRepost,
 		arg.RunID,

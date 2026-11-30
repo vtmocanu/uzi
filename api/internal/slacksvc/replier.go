@@ -46,6 +46,8 @@ type ReplierStore interface {
 	// GetSlackRunMessage re-reads a run's anchor by run id: the gate decision flow classifies a
 	// lost claim from it.
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// GetSlackDeliveryForUser feeds the delivery verifier the gate card edits go through.
+	GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
 	// InsertSlackChatAnchor records the DM anchor for a Slack-originated chat (PRD
 	// #191 M2): root_ts is the user's opening message, status_ts the bot's status
 	// message (Decision 2).
@@ -114,12 +116,39 @@ type Replier struct {
 
 	// onDecision: see SetOnDecision.
 	onDecision func(runID uuid.UUID)
+
+	// noticeOffer hands an async notice to the process-lifetime notice worker (SetNoticeOffer).
+	noticeOffer NoticeOffer
+}
+
+// QuestionCardRequest asks the notifier to refresh a run's question card after an answer was
+// accepted from a surface that is not the card itself. QuestionID and QuestionTS name the card
+// the answer was bound to ("" = a refresh that carries no notice). Slot, when set, is resolved by
+// the notifier with whether the card edit reached Slack, and sends the person a notice when it did
+// not.
+type QuestionCardRequest struct {
+	RunID      uuid.UUID
+	QuestionID string
+	QuestionTS string
+	Slot       *noticeSlot
 }
 
 // QuestionCardPublisher is the slice of *Notifier the replier uses after an accepted answer.
 type QuestionCardPublisher interface {
-	PublishQuestionCard(runID uuid.UUID)
+	PublishQuestionCard(req QuestionCardRequest)
 }
+
+// SetDeliveryVerifier shares the process's delivery verifier with the legacy-reply card edits.
+// Call once at startup.
+func (r *Replier) SetDeliveryVerifier(v *DeliveryVerifier) {
+	if v != nil {
+		r.decider.verifier = v
+	}
+}
+
+// SetNoticeOffer wires the async notice worker the answer notice is handed to. Call once at
+// startup; without it a notice that is wanted is dropped with a warning.
+func (r *Replier) SetNoticeOffer(o NoticeOffer) { r.noticeOffer = o }
 
 // SetQuestionCardPublisher wires the post-answer card refresh; nil disables it.
 func (r *Replier) SetQuestionCardPublisher(p QuestionCardPublisher) { r.cards = p }
@@ -161,7 +190,7 @@ func NewReplier(s ReplierStore, svc PlanGateSubmitter, poster Poster, logger *sl
 		logger = slog.Default()
 	}
 	return &Replier{
-		store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, logger),
+		store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, nil, logger),
 		limiter: NewLimiter(), told: make(map[string]time.Time),
 	}
 }
@@ -433,7 +462,16 @@ func (r *Replier) answer(ctx context.Context, m MessageReply, userID uuid.UUID, 
 		r.decided(anchor.RunID)
 		r.ack(ctx, m)
 		if r.cards != nil {
-			r.cards.PublishQuestionCard(anchor.RunID)
+			// A thread reply has no ACK to wait for, so the slot starts ackDone.
+			slackID := strings.TrimSpace(m.SlackUserID)
+			slot := newNoticeSlot(func(nctx context.Context) {
+				if err := postVerifiedNotice(nctx, r.store, r.svc, r.poster, slackID, userID, anchor.RunID, anchor.ChannelID, answerSubmittedText("")); err != nil {
+					r.logf("post answer notice", err)
+				}
+			}, true, r.noticeOffer)
+			r.cards.PublishQuestionCard(QuestionCardRequest{
+				RunID: anchor.RunID, QuestionID: anchor.QuestionID.String, QuestionTS: anchor.QuestionTs.String, Slot: slot,
+			})
 		}
 	case errors.Is(err, ErrAnswerCardReplaced):
 		r.ephemeral(ctx, m, "This card was replaced, answer in the newer thread.")
@@ -500,6 +538,10 @@ func (r *Replier) legacyGateReply(ctx context.Context, m MessageReply, userID uu
 	case gateLanded:
 		r.decided(anchor.RunID)
 		r.ack(ctx, m)
+		if res.Fallback != "" {
+			// The card edit did not reach Slack: the author is told on the reply's own channel.
+			r.ephemeral(ctx, m, res.Fallback)
+		}
 	case gateUncertain:
 		nctx, cancel := writeContext(ctx)
 		defer cancel()

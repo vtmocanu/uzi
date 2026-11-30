@@ -408,7 +408,7 @@ func TestGateModalUncertainThenReconcileSettles(t *testing.T) {
 		a.GateClaimedAt = pgtype.Timestamptz{Time: a.GateClaimedAt.Time.Add(-2 * gateClaimStaleAfter), Valid: true}
 	})
 	e.g.decider.now = e.m.decider.now
-	e.g.decider.reconcile(context.Background(), e.cl.Anchor())
+	e.g.decider.reconcile(context.Background(), e.user.ID, e.cl.Anchor())
 	if e.cl.settled != 1 || e.cl.Anchor().GateTs.Valid || len(e.fp.updateBlocks) != 1 || !strings.Contains(e.fp.updateBlocks[0].sectionText, "Revising") {
 		t.Fatalf("reconciliation settles by the input found: settled=%d edits=%+v", e.cl.settled, e.fp.updateBlocks)
 	}

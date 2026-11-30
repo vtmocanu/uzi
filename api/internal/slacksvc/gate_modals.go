@@ -140,6 +140,25 @@ type GateModals struct {
 	poster  Poster
 	decider *gateDecider
 	logger  *slog.Logger
+
+	// onDecision is told, without blocking, when a submission landed a verdict (PRD #4845: the
+	// card writer refreshes the root). Nil = nobody listens.
+	onDecision func(runID uuid.UUID)
+	// slots holds the notice of a landed verdict whose card edit did not reach Slack, until the
+	// transport reports the ACK went out (AfterResponse).
+	slots slotRegistry
+}
+
+// SetOnDecision registers the listener told after a submission landed a verdict. Call once at
+// startup; the listener must not block.
+func (m *GateModals) SetOnDecision(fn func(runID uuid.UUID)) { m.onDecision = fn }
+
+// SetDeliveryVerifier shares the process's delivery verifier with the gate card edits. Call once
+// at startup.
+func (m *GateModals) SetDeliveryVerifier(v *DeliveryVerifier) {
+	if v != nil {
+		m.decider.verifier = v
+	}
 }
 
 // NewGateModals builds the handler.
@@ -147,13 +166,20 @@ func NewGateModals(s GateStore, svc PlanGateSubmitter, poster Poster, logger *sl
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &GateModals{store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, logger)}
+	return &GateModals{store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, nil, logger)}
 }
 
 var (
 	_ ViewHandler         = (*GateModals)(nil)
 	_ LateRefusalNotifier = (*GateModals)(nil)
+	_ AfterResponder      = (*GateModals)(nil)
 )
+
+// AfterResponse implements AfterResponder: the submission's ACK went out, so a notice for a landed
+// verdict whose card edit did not deliver may now be sent. It runs even when the handler panicked.
+func (m *GateModals) AfterResponse(_ context.Context, v ViewSubmission, offer NoticeOffer) {
+	m.slots.take(v).afterResponse(offer)
+}
 
 func (m *GateModals) logf(what string, err error) {
 	m.logger.Warn("slack gate modals: "+what+" failed (best-effort)", "error", Redact(err.Error()))
@@ -236,7 +262,7 @@ func (m *GateModals) submission(ctx context.Context, v ViewSubmission, kind, fie
 	}
 	if run.Status != "awaiting_approval" && anchor.GateState.String == gateStateSubmitting {
 		// A run that left the gate with a claim still held: recover the claim before refusing.
-		m.decider.reconcile(ctx, anchor)
+		m.decider.reconcile(ctx, user.ID, anchor)
 	}
 	dm, err := m.poster.OpenDM(ctx, slackID)
 	if err != nil {
@@ -269,6 +295,21 @@ func (m *GateModals) submission(ctx context.Context, v ViewSubmission, kind, fie
 	})
 	switch res.Outcome {
 	case gateLanded:
+		if m.onDecision != nil {
+			m.onDecision(runID)
+		}
+		if res.Fallback != "" {
+			// The card edit did not reach Slack. The modal closes with the ACK, so the notice waits
+			// for it (AfterResponse) and goes through the async worker, re-verified at send time.
+			text, ownerID, channelID := res.Fallback, user.ID, anchor.ChannelID
+			slot := newNoticeSlot(func(nctx context.Context) {
+				if err := postVerifiedNotice(nctx, m.store, m.svc, m.poster, slackID, ownerID, runID, channelID, text); err != nil {
+					m.logf("post verdict notice", err)
+				}
+			}, false, nil)
+			m.slots.put(v, slot)
+			slot.resolve(false)
+		}
 		return ViewResponse{}
 	case gateUncertain:
 		// Close the modal and tell the user, after re-verifying the actor and the DM. The work's

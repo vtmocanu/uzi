@@ -34,6 +34,9 @@ const gateClaimStaleAfter = 30 * time.Second
 // User-facing outcomes of a gate decision.
 const (
 	gatePlanReplacedText = "This plan was replaced. Open the newer one in the thread"
+	// gateCardReplacedText is for a decision on a card whose delivery was invalidated (the owner's
+	// Slack DM changed): the plan itself is not necessarily replaced, the card is.
+	gateCardReplacedText = "This card was replaced. Use the new card in your Slack DM."
 	gateSendingText      = "A decision is being sent"
 	gateDecidedText      = "A decision was already sent for this plan. Wait for the revised plan."
 	gateHandledText      = "Already handled"
@@ -95,6 +98,10 @@ const (
 type gateResult struct {
 	Outcome gateOutcome
 	Notice  string
+	// Fallback is, for gateLanded, the card's end text when the settle wrote but the card edit did
+	// not reach Slack: the handler tells the person another way. Empty when the edit was delivered
+	// or the settle did not write (whoever settled the claim owns the card's edit).
+	Fallback string
 }
 
 // gateDecision is one decision request. Anchor is the anchor the caller verified: its gate_ts
@@ -110,6 +117,8 @@ type gateDecision struct {
 
 type gateAnchorReader interface {
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// GetSlackDeliveryForUser feeds the default delivery verifier every card edit goes through.
+	GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
 }
 
 // gateDecider runs the shared flow for the handler that owns it.
@@ -119,13 +128,20 @@ type gateDecider struct {
 	poster  Poster
 	logger  *slog.Logger
 	now     func() time.Time
+	// verifier gates every card edit on the owner's current verified DM (PRD #4845).
+	verifier *DeliveryVerifier
 }
 
-func newGateDecider(claimer GateClaimer, anchors gateAnchorReader, poster Poster, logger *slog.Logger) *gateDecider {
+// newGateDecider builds the shared decision flow. A nil verifier gets a private one over anchors
+// and poster; handlers share the process verifier through their SetDeliveryVerifier.
+func newGateDecider(claimer GateClaimer, anchors gateAnchorReader, poster Poster, verifier *DeliveryVerifier, logger *slog.Logger) *gateDecider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &gateDecider{claimer: claimer, anchors: anchors, poster: poster, logger: logger, now: time.Now}
+	if verifier == nil && anchors != nil && poster != nil {
+		verifier = NewDeliveryVerifier(anchors, poster, logger)
+	}
+	return &gateDecider{claimer: claimer, anchors: anchors, poster: poster, logger: logger, now: time.Now, verifier: verifier}
 }
 
 func (d *gateDecider) logf(what string, err error) {
@@ -141,17 +157,26 @@ func anchorRevision(anchor store.SlackRunMessage) int64 {
 	return 0
 }
 
-// editCard edits the gate card at anchor.GateTs to a button-free state. It is best-effort and a
-// no-op without a gate_ts. Callers invoke it only after a fenced write that reported wrote.
-func (d *gateDecider) editCard(ctx context.Context, anchor store.SlackRunMessage, text string) {
-	if !anchor.GateTs.Valid || anchor.GateTs.String == "" || d.poster == nil {
-		return
+// editCard edits the claimed card at anchor.GateTs to a button-free state through the delivery
+// verifier and reports whether the edit reached Slack. kind selects the predicate on the anchor as
+// it stands now (see editKind); the target ts is the operation's, never the fresh row's. It is a
+// no-op, reported as not delivered, without a gate_ts.
+func (d *gateDecider) editCard(ctx context.Context, ownerID uuid.UUID, kind editKind, anchor store.SlackRunMessage, claimID uuid.UUID, text string) bool {
+	if !anchor.GateTs.Valid || anchor.GateTs.String == "" {
+		return false
 	}
 	wctx, cancel := writeContext(ctx)
 	defer cancel()
-	if err := d.poster.UpdateBlocks(wctx, anchor.ChannelID, anchor.GateTs.String, text, gateResolvedBlocks(text)); err != nil {
-		d.logf("edit gate card", err)
+	res := editVerified(wctx, d.verifier, d.anchors, d.poster, editOp{
+		Kind: kind, RunID: anchor.RunID, OwnerID: ownerID, ChannelID: anchor.ChannelID, RootTS: anchor.RootTs,
+		TS: anchor.GateTs.String, Fallback: text, Blocks: gateResolvedBlocks(text), ClaimID: claimID,
+	})
+	if res.Outcome != editDelivered {
+		d.logger.Warn("slack gate decision: card edit not delivered (best-effort)",
+			"outcome", int(res.Outcome), "verdict", int(res.Verdict))
+		return false
 	}
+	return true
 }
 
 // claimIDOf returns the anchor's claim id, false when it holds none.
@@ -173,7 +198,7 @@ func (d *gateDecider) claimIsStale(anchor store.SlackRunMessage) bool {
 
 // reconcile reconciles the anchor's claim now and edits the claimed card for the outcomes that
 // changed it. A restored claim edits nothing: the card still carries its buttons.
-func (d *gateDecider) reconcile(ctx context.Context, anchor store.SlackRunMessage) {
+func (d *gateDecider) reconcile(ctx context.Context, ownerID uuid.UUID, anchor store.SlackRunMessage) {
 	id, ok := claimIDOf(anchor)
 	if !ok || d.claimer == nil {
 		return
@@ -191,9 +216,9 @@ func (d *gateDecider) reconcile(ctx context.Context, anchor store.SlackRunMessag
 		if kind == "" {
 			kind = res.ClaimKind
 		}
-		d.editCard(ctx, anchor, gateEndText(kind))
+		d.editCard(ctx, ownerID, editAfterClear, anchor, id, gateEndText(kind))
 	case GateReconcileCleared:
-		d.editCard(ctx, anchor, gateNoLongerOpenText)
+		d.editCard(ctx, ownerID, editAfterClear, anchor, id, gateNoLongerOpenText)
 	}
 }
 
@@ -205,7 +230,7 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	// A claim left behind by a crashed or timed-out writer is reconciled on the next press once
 	// it is old enough that it cannot belong to a live request.
 	if d.claimIsStale(anchor) {
-		d.reconcile(ctx, anchor)
+		d.reconcile(ctx, dec.UserID, anchor)
 	}
 
 	claimID := uuid.New()
@@ -218,10 +243,10 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	ccancel()
 	if err != nil {
 		d.logf("claim gate", err)
-		return gateResult{gateFailed, gateFailedText(dec.Kind)}
+		return gateResult{Outcome: gateFailed, Notice: gateFailedText(dec.Kind)}
 	}
 	if !won {
-		return gateResult{gateLost, d.loserText(ctx, anchor.RunID, anchor.GateTs.String, rev)}
+		return gateResult{Outcome: gateLost, Notice: d.loserText(ctx, anchor.RunID, anchor.GateTs.String, rev)}
 	}
 
 	sctx, scancel := writeContext(ctx)
@@ -234,8 +259,7 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	scancel()
 	switch {
 	case err == nil:
-		d.settle(ctx, anchor, claimID, dec.Kind)
-		return gateResult{Outcome: gateLanded}
+		return gateResult{Outcome: gateLanded, Fallback: d.settle(ctx, dec.UserID, anchor, claimID, dec.Kind)}
 	case errors.Is(err, ErrGateCommitUncertain) || !errors.Is(err, ErrGateNotWritten):
 		// COMMIT failed, or the error is unclassified (a deadline, a transport error): the verdict
 		// may exist. The claim stays and reconciliation decides by the claim id.
@@ -244,9 +268,9 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	case errors.Is(err, ErrGateRevisionMismatch):
 		// The gate is superseded, so the claim is not restored: reconciliation clears it once the
 		// gate has moved on.
-		return gateResult{gateSuperseded, gateSupersededText}
+		return gateResult{Outcome: gateSuperseded, Notice: gateSupersededText}
 	case errors.Is(err, ErrGateClaimLost):
-		return gateResult{gateRefused, gateHandledText}
+		return gateResult{Outcome: gateRefused, Notice: gateHandledText}
 	}
 
 	// Nothing was written: release the claim.
@@ -255,34 +279,41 @@ func (d *gateDecider) decide(ctx context.Context, dec gateDecision) gateResult {
 	case errors.Is(err, ErrGateDeliveryInvalidated):
 		// The card's delivery was invalidated under the claim (PRD #4845): nothing was written and
 		// the claim is restored above, so the decision can be made on the replacement card.
-		return gateResult{gateRefused, gatePlanReplacedText}
+		return gateResult{Outcome: gateRefused, Notice: gatePlanReplacedText}
 	case errors.Is(err, ErrReviseCapReached):
 		if wrote {
-			d.editCard(ctx, anchor, gateCapCardText)
+			d.editCard(ctx, dec.UserID, editStillOpen, anchor, uuid.Nil, gateCapCardText)
 		}
-		return gateResult{gateRefused, gateCapNoticeText}
+		return gateResult{Outcome: gateRefused, Notice: gateCapNoticeText}
 	case errors.Is(err, ErrSelectionRejected):
-		return gateResult{gateRefused, gateRosterText}
+		return gateResult{Outcome: gateRefused, Notice: gateRosterText}
 	case errors.Is(err, ErrPlanRevisionPending):
-		return gateResult{gateRefused, gateRevPendingText}
+		return gateResult{Outcome: gateRefused, Notice: gateRevPendingText}
 	}
 	d.logf("submit gate verdict", err)
-	return gateResult{gateRefused, gateFailedText(dec.Kind)}
+	return gateResult{Outcome: gateRefused, Notice: gateFailedText(dec.Kind)}
 }
 
-// settle records the landed verdict and edits the claimed card, only when the settle wrote.
-func (d *gateDecider) settle(ctx context.Context, anchor store.SlackRunMessage, claimID uuid.UUID, kind string) {
+// settle records the landed verdict and edits the claimed card, only when the settle wrote. It
+// returns the card's end text when the settle wrote but the edit did not reach Slack, so the
+// handler can tell the person another way ("" otherwise).
+func (d *gateDecider) settle(ctx context.Context, ownerID uuid.UUID, anchor store.SlackRunMessage, claimID uuid.UUID, kind string) string {
 	wctx, cancel := writeContext(ctx)
 	defer cancel()
 	_, wrote, err := d.claimer.SettleGateClaim(wctx, anchor.RunID, claimID)
 	if err != nil {
 		// The verdict landed; the claim stays and the next press or state event reconciles it.
 		d.logf("settle gate claim", err)
-		return
+		return ""
 	}
-	if wrote {
-		d.editCard(ctx, anchor, gateEndText(kind))
+	if !wrote {
+		return ""
 	}
+	text := gateEndText(kind)
+	if d.editCard(ctx, ownerID, editAfterClear, anchor, claimID, text) {
+		return ""
+	}
+	return text
 }
 
 // restore releases a claim whose verdict provably did not land and reports whether it wrote.
@@ -311,7 +342,7 @@ func (d *gateDecider) loserText(ctx context.Context, runID uuid.UUID, gateTS str
 	decided := anchor.GateDecidedRevision.Valid && anchor.GateDecidedRevision.Int64 >= rev
 	switch {
 	case anchor.DeliveryInvalidatedAt.Valid:
-		return gatePlanReplacedText
+		return gateCardReplacedText
 	case anchor.GateTs.Valid && (anchor.GateTs.String != gateTS || anchorRevision(anchor) != rev):
 		return gatePlanReplacedText
 	case anchor.GateTs.Valid && anchor.GateState.String == gateStateSubmitting:

@@ -489,12 +489,14 @@ func run() error {
 	// outbound run call re-resolves the owner's DM right before it is made, through one cache.
 	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackGate.SetDeliveryVerifier(slackDelivery)
 
 	// Reply-from-Slack handler (PRD #25 M5): inbound message.im thread replies →
 	// reasoned reject during a reject-pending gate, follow_up on a live run, a nudge
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackReplier.SetDeliveryVerifier(slackDelivery)
 
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
 	// (question actions, modal opens, view submissions; PRD #4847).
@@ -550,6 +552,12 @@ func run() error {
 		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
 		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
 	slackQuestions.SetModalOpener(slackInteractive)
+	// A card edit that did not reach Slack (a denied budget, an owner whose DM moved) is told to the
+	// person another way: gate modals through their ACK, answers through the async notice worker
+	// the Interactive owns (PRD #4845 x #4847), and every gate card edit re-verifies the owner's DM.
+	slackGateModals.SetDeliveryVerifier(slackDelivery)
+	slackQuestions.SetNoticeOffer(slackInteractive.NoticeOffer())
+	slackReplier.SetNoticeOffer(slackInteractive.NoticeOffer())
 	// Request changes and Reject open modals instead of entering a pending reply state (PRD
 	// #4847 module 3); the gatekeeper draws on the shared flood window and opens them through
 	// the Interactive that routes their submissions.
@@ -770,6 +778,8 @@ func run() error {
 	// run for the card writer. All three are non-blocking.
 	slackGate.SetOnDecision(slackNotifier.MarkDecision)
 	slackReplier.SetOnDecision(slackNotifier.MarkDecision)
+	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
+	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
 	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
 
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).

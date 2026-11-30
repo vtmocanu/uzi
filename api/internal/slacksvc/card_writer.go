@@ -80,6 +80,11 @@ type CardStore interface {
 	RecordSlackCardRender(ctx context.Context, arg store.RecordSlackCardRenderParams) (store.SlackRunMessage, error)
 	RecordSlackCardCheck(ctx context.Context, arg store.RecordSlackCardCheckParams) (store.SlackRunMessage, error)
 	SetSlackGateClosePendingIf(ctx context.Context, arg store.SetSlackGateClosePendingIfParams) (store.SlackRunMessage, error)
+	// ClearSlackGateClosePendingIf clears only the pending flag of the gate a close was marked for;
+	// ResetSlackGateForRepost clears a pending-close gate that can no longer be edited back to open.
+	// pgx.ErrNoRows = the gate moved on, the flag is clear, or the anchor moved.
+	ClearSlackGateClosePendingIf(ctx context.Context, arg store.ClearSlackGateClosePendingIfParams) (store.SlackRunMessage, error)
+	ResetSlackGateForRepost(ctx context.Context, arg store.ResetSlackGateForRepostParams) (store.SlackRunMessage, error)
 	ListSlackCardRunsForUser(ctx context.Context, arg store.ListSlackCardRunsForUserParams) ([]uuid.UUID, error)
 	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
 }
@@ -960,12 +965,18 @@ func (n *Notifier) afterRootMoved(rc store.GetSlackRunContextRow) {
 
 // cardThreadWork enqueues a threadReconcile event when the run's thread has work the card pass
 // can see: a missing decision (the gate or question the state calls for is not the anchor's), a
-// pending gate close, or a gate card left open after the run left awaiting_approval.
+// pending gate close, a gate claim older than gateClaimStaleAfter (a crashed writer's, for the
+// reconciler; only with a claimer wired), or a gate card left open after the run left
+// awaiting_approval. It is the Go twin of the needs_thread arm of ClaimSlackCardSweep, which it
+// mirrors: a NULL stored revision reads as 0, and a revision already decided is not asked for again.
 func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunContextRow, anchor store.SlackRunMessage) {
 	gateOpen := anchor.GateTs.Valid && anchor.GateTs.String != ""
 	need := false
 	switch {
 	case anchor.GateClosePending:
+		need = true
+	case n.claimer != nil && anchor.GateState.String == gateStateSubmitting && anchor.GateClaimedAt.Valid &&
+		n.cards.now().Sub(anchor.GateClaimedAt.Time) >= gateClaimStaleAfter:
 		need = true
 	case gateOpen && rc.Status != "awaiting_approval":
 		need = true
@@ -979,7 +990,7 @@ func (n *Notifier) cardThreadWork(ctx context.Context, rc store.GetSlackRunConte
 		if anchor.GateGeneration.Valid {
 			stored = int64(anchor.GateGeneration.Int32)
 		}
-		need = count > stored || gateRevisionAdvanced(rc, anchor)
+		need = (count > stored || gateRevisionAdvanced(rc, anchor)) && !gateDecidedFor(anchor, rc.GateRevision)
 	case rc.Status == "awaiting_input":
 		need = rc.LatestQuestionID != "" && (!anchor.QuestionID.Valid || anchor.QuestionID.String != rc.LatestQuestionID)
 	}

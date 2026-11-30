@@ -23,7 +23,7 @@ type decisionEnv struct {
 func newDecisionEnv(anchor func(uuid.UUID) store.SlackRunMessage) *decisionEnv {
 	e := &decisionEnv{runID: uuid.New(), fp: &fakePoster{}}
 	e.cl = newFakeClaimer(anchor(e.runID))
-	e.d = newGateDecider(e.cl, &fakeGateStore{cl: e.cl}, e.fp, nil)
+	e.d = newGateDecider(e.cl, &fakeGateStore{cl: e.cl}, e.fp, nil, nil)
 	return e
 }
 

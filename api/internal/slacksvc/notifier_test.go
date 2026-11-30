@@ -259,6 +259,9 @@ func (f *fakeNotifStore) SetSlackRunGateGenUnclaimed(_ context.Context, arg stor
 	if f.gateGenErr != nil {
 		return store.SlackRunMessage{}, f.gateGenErr
 	}
+	// A landed write moves the stored anchor, so the delivery re-read the retire edits make sees
+	// the new card (PRD #4845 M2).
+	f.msg.GateTs, f.msg.GateState, f.msg.GateGeneration, f.msg.GateRevision = arg.GateTs, arg.GateState, arg.GateGeneration, arg.GateRevision
 	return store.SlackRunMessage{RunID: arg.RunID, GateTs: arg.GateTs, GateState: arg.GateState, GateGeneration: arg.GateGeneration}, nil
 }
 func (f *fakeNotifStore) CountRunPlanMessages(context.Context, uuid.UUID) (int64, error) {

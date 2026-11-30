@@ -229,6 +229,13 @@ func TestSlackGateCloseFencesLiveDB(t *testing.T) {
 			_, err = q.run(fx, id, "g1", gen)
 			sgrWantRefused(t, err, "an invalidated delivery")
 			mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET delivery_invalidated_at = NULL WHERE run_id = $1`, id)
+			if q.name == "ResetSlackGateForRepost" {
+				// A held claim is reconciled first, never wiped: the repost reset refuses a submitting anchor.
+				mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_state = 'submitting', gate_claim_kind = 'approve', gate_claim_prior_state = 'open', gate_claimed_at = now(), gate_claim_id = gen_random_uuid() WHERE run_id = $1`, id)
+				_, err = q.run(fx, id, "g1", gen)
+				sgrWantRefused(t, err, "an anchor a claim holds (submitting)")
+				mustExec(fx.ctx, t, fx.pool, `UPDATE slack_run_messages SET gate_state = 'open', gate_claim_kind = NULL, gate_claim_prior_state = NULL, gate_claimed_at = NULL, gate_claim_id = NULL WHERE run_id = $1`, id)
+			}
 			if m := sgrStored(t, fx, id); !m.GateClosePending || m.GateTs.String != "g1" {
 				t.Fatalf("refused calls changed the anchor: %+v", m)
 			}
