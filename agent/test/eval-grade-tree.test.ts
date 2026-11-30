@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { reconstructEvalGradeTree } from "../src/eval-grade-tree.js";
 import { ClaudeCrossCheck } from "../src/claude-cross-check.js";
 import { WorkerClient } from "../src/client.js";
-import { runEvalGrade } from "../src/eval-grade.js";
+import { isLiveEvalGradeWorkspace, runEvalGrade } from "../src/eval-grade.js";
 import type { AdviceRequest } from "../src/harness.js";
 import type { CodexAdviceHarnessBuildParams } from "../src/codex/codex-executor.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
@@ -109,6 +109,8 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
       type: "user", message: { role: "user", content: prompt },
       parent_tool_use_id: null,
     });
+    const workspace = path.dirname(options!.cwd!);
+    assert.equal(isLiveEvalGradeWorkspace(path.relative(process.cwd(), workspace)), true);
     assert.equal(await fs.readFile(path.join(options!.cwd!, "README.md"), "utf8"), "Graded tree\n");
     assert.deepEqual(await fs.readdir(options!.cwd!), ["README.md"]);
     assert.equal(options!.env!.ANTHROPIC_BASE_URL, provider ? "https://gateway.example.test" : undefined);
@@ -416,4 +418,38 @@ test("pairwise input and result preserve UTF-8 and original rubric-version limit
   for (const version of ["1.0", "1e0", "1.0000000000000001", '1e0,"rubric_version":1', '1,"rubric_version":1']) {
     assert.throws(() => validatePairwiseResult(`{"rubric_version":${version},"preference":"X"}`), /malformed/);
   }
+});
+
+test("a grader workspace stays protected when native checker cleanup is unconfirmed", async t => {
+  t.after(resetResidueQuarantineForTests);
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  await fs.writeFile(path.join(fixture.originPath, "README.md"), "Change with uncertain cleanup\n");
+  git("add", "README.md");
+  const treeSha = git("write-tree").toString().trim();
+  const diff = git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha);
+  let workspace: string | undefined;
+  const deadline = Date.now() + 10_000;
+  const claim = {
+    kind: "eval_grade", run_id: "cleanup-test", repo: { clone_url: fixture.originPath }, claim_generation: 1,
+    secrets: { forge_pat: "", anthropic_oauth_token: "fixture-credential" },
+    eval_grade: { harness: "claude", mode: "single", wall_deadline_at: new Date(deadline).toISOString() },
+  } as EvalGradeClaim;
+  await assert.rejects(runEvalGrade(claim, {
+    client: {
+      fetchEvalGradeInput: async () => decodeEvalGradeInput({
+        base_sha: baseSha, tree_sha: treeSha, patch: diff.toString("base64"), prompt: "Frozen fixture",
+      }),
+      postEvalGradeResult: async () => assert.fail("unconfirmed cleanup must not submit a result"),
+    },
+    claude: { runGrade: async (_claim, _prompt, checkout) => {
+      workspace = path.dirname(checkout);
+      throw new Error("fixture cleanup failure");
+    } },
+    codex: { runGrade: async () => assert.fail("unexpected Codex dispatch") },
+    git: cache, homeRoot: directory, signal: new AbortController().signal, deadline,
+    log: nullLogger(), postUsage: async () => {},
+  }), /quarantined/);
+  assert.ok(workspace);
+  assert.equal(isLiveEvalGradeWorkspace(path.relative(process.cwd(), workspace)), true);
+  assert.deepEqual(await fs.readdir(workspace), ["home", "tree"]);
 });

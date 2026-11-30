@@ -22,7 +22,7 @@ const MAX_GRADE_MS = 10 * 60_000;
 const liveGradeWorkspaces = new Set<string>();
 
 export function isLiveEvalGradeWorkspace(directory: string): boolean {
-  return liveGradeWorkspaces.has(directory);
+  return liveGradeWorkspaces.has(path.resolve(directory));
 }
 
 class PairwiseUsageDeliveryError extends Error {
@@ -82,12 +82,16 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOpti
   await fs.mkdir(options.homeRoot, { recursive: true });
   const directory = await fs.mkdtemp(path.resolve(options.homeRoot, "uzi-eval-grade-"));
   liveGradeWorkspaces.add(directory);
+  if (input.mode === "pairwise") {
+    await runPairwiseGrade(claim, options, input, directory, repoUrl, generation, deadline, signal);
+  } else {
+    await runSingleGrade(claim, options, input, checker, directory, repoUrl, generation, deadline, signal);
+  }
+}
+
+async function removeGradeWorkspace(directory: string): Promise<void> {
   try {
-    if (input.mode === "pairwise") {
-      await runPairwiseGrade(claim, options, input, directory, repoUrl, generation, deadline, signal);
-    } else {
-      await runSingleGrade(claim, options, input, checker, directory, repoUrl, generation, deadline, signal);
-    }
+    await rmHomeTree(directory);
   } finally {
     liveGradeWorkspaces.delete(directory);
   }
@@ -136,7 +140,7 @@ async function runSingleGrade(claim: EvalGradeClaim, options: EvalGradeOptions, 
     result = error instanceof EvalGradeArtifactMismatch ? unknown("artifact_mismatch")
       : error instanceof InvalidEvalGradeResult ? "{}" : unknown("reviewer_unavailable");
   } finally {
-    if (safeToRemove) await rmHomeTree(directory);
+    if (safeToRemove) await removeGradeWorkspace(directory);
   }
   await options.client.postEvalGradeResult(id, generation, result, signal);
 }
@@ -163,7 +167,7 @@ async function runPairwiseGrade(claim: EvalGradeClaim, options: EvalGradeOptions
     result = error instanceof EvalGradeArtifactMismatch ? unknown("artifact_mismatch", "pairwise")
       : error instanceof InvalidEvalGradeResult ? "{}" : unknown("reviewer_unavailable", "pairwise");
   } finally {
-    await rmHomeTree(directory);
+    await removeGradeWorkspace(directory);
   }
   await options.client.postEvalGradeResult(claim.run_id, generation, result, signal);
 }

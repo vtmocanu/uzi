@@ -164,23 +164,6 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		WHERE eval_id=$1 AND status='not_started' AND failure_reason IS NULL`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO eval_preferences
-		(eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, skip_reason)
-		SELECT p.eval_id, p.ordinal, p.reviewer, p.comparison_order, p.x_trial_id, p.y_trial_id,
-		    CASE
-		        WHEN x.id IS NULL OR y.id IS NULL THEN 'missing_trial'
-		        WHEN x.status <> 'completed' OR y.status <> 'completed'
-		            OR COALESCE(x.patch_size, 0) = 0 OR COALESCE(y.patch_size, 0) = 0 THEN 'trial_failed'
-		        WHEN EXISTS (SELECT 1 FROM eval_gradings g WHERE g.eval_id=p.eval_id AND g.mode='single'
-		            AND g.trial_id IN (x.id,y.id) AND g.result->>'verdict'='unknown') THEN 'trial_ungraded'
-		        ELSE 'cancelled'
-		    END
-		FROM eval_expected_preferences p
-		LEFT JOIN eval_trials x ON x.id=p.x_trial_id
-		LEFT JOIN eval_trials y ON y.id=p.y_trial_id WHERE p.eval_id=$1
-		ON CONFLICT (eval_id, ordinal, reviewer, comparison_order) DO NOTHING`, id); err != nil {
-		return err
-	}
 
 	for _, run := range runs {
 		if run.Kind == runkind.EvalGrade {
@@ -193,6 +176,32 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 			return err
 		}
 	}
+	if _, err := tx.Exec(ctx, `INSERT INTO eval_preferences
+		(eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, skip_reason)
+		SELECT p.eval_id, p.ordinal, p.reviewer, p.comparison_order, p.x_trial_id, p.y_trial_id,
+		    CASE
+		        WHEN x.id IS NULL OR y.id IS NULL THEN 'missing_trial'
+		        WHEN x.status <> 'completed' OR y.status <> 'completed'
+		            OR COALESCE(x.patch_size, 0) = 0 OR COALESCE(y.patch_size, 0) = 0 THEN 'trial_failed'
+		        WHEN EXISTS (
+		            SELECT 1 FROM (VALUES (x.id), (y.id)) AS trial(id)
+		            CROSS JOIN (VALUES ('lead'), ('cross')) AS role(name)
+		            WHERE (role.name='lead' OR EXISTS (
+		                SELECT 1 FROM evals e WHERE e.id=p.eval_id AND e.grade_config ? 'cross_reviewer'
+		            )) AND NOT EXISTS (
+		                SELECT 1 FROM eval_gradings g WHERE g.eval_id=p.eval_id AND g.mode='single'
+		                  AND g.trial_id=trial.id AND g.reviewer=role.name AND g.result->>'verdict' IN ('pass','fail')
+		            )
+		        ) THEN 'trial_ungraded'
+		        ELSE 'cancelled'
+		    END
+		FROM eval_expected_preferences p
+		LEFT JOIN eval_trials x ON x.id=p.x_trial_id
+		LEFT JOIN eval_trials y ON y.id=p.y_trial_id WHERE p.eval_id=$1
+		ON CONFLICT (eval_id, ordinal, reviewer, comparison_order) DO NOTHING`, id); err != nil {
+		return err
+	}
+
 	if err := trimRetainedArtifacts(ctx, tx, owner); err != nil {
 		return err
 	}

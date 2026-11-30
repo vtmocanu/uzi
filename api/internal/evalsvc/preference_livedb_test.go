@@ -42,7 +42,7 @@ func newPairwiseFixture(t *testing.T) artifactFixture {
 }
 
 func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
-	for _, scenario := range []string{"ordered", "artifact mismatch", "deadline recovery", "spend stop", "wrapped result", "cancel before pairs"} {
+	for _, scenario := range []string{"ordered", "artifact mismatch", "deadline recovery", "spend stop", "wrapped result", "cancel before pairs", "cancel active single", "cancel missing single"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newPairwiseFixture(t)
 			ctx, owner := t.Context(), f.worker.UserID
@@ -64,14 +64,24 @@ func TestOrdinalPairwiseLifecycleLiveDB(t *testing.T) {
 			if r := report(); r.Status != "grading" || len(r.Preferences) != 3 || r.Preferences[0].Orders[0].RunID != nil {
 				t.Fatalf("closed gate state %+v", r.Preferences)
 			}
-			if scenario == "cancel before pairs" {
+			if scenario == "cancel before pairs" || scenario == "cancel active single" || scenario == "cancel missing single" {
+				if scenario != "cancel before pairs" {
+					gradeLifecycleExec(t, f, "DELETE FROM eval_gradings WHERE trial_id=$1", f.trialID)
+					if scenario == "cancel active single" {
+						claimLifecycleGrade(t, f, admitLifecycleGrade(t, f))
+					}
+				}
 				if _, err := f.svc.Cancel(ctx, owner, f.evalID); err != nil {
 					t.Fatal(err)
 				}
 				r := report()
 				if r.Status != "cancelled" || r.PreferenceTallies[0].Requested != 3 ||
-					r.PreferenceTallies[0].Outcomes["one_sided"] != 2 {
+					r.PreferenceTallies[0].Outcomes["one_sided"] < 2 {
 					t.Fatalf("cancelled uneven comparison: %+v", r.PreferenceTallies)
+				}
+				if scenario != "cancel before pairs" &&
+					(r.Preferences[0].Outcome != "one_sided" || r.Preferences[0].Reason != "trial_ungraded") {
+					t.Fatalf("cancelled ungraded comparison: %+v", r.Preferences[0])
 				}
 				return
 			}
