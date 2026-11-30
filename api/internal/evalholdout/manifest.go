@@ -101,9 +101,8 @@ func (m manifestInput) validate() (Manifest, error) {
 	if !imageDigestPattern.MatchString(m.ImageDigest) {
 		return Manifest{}, ErrImageDigest
 	}
-	class, name, found := strings.Cut(m.Assertion, ".")
-	if !found || strings.TrimSpace(class) == "" || strings.TrimSpace(name) == "" ||
-		!safeIdentifier(m.Assertion) {
+	assertion := strings.TrimSpace(m.Assertion)
+	if len(assertion) < 3 || !strings.Contains(assertion[1:len(assertion)-1], ".") || !safeIdentifier(m.Assertion) {
 		return Manifest{}, ErrAssertion
 	}
 	buildArgv, buildBytes, err := validateArgv(m.BuildArgv)

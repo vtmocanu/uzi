@@ -66,7 +66,7 @@ func configurationPath(part string) bool {
 			return true
 		}
 	}
-	if strings.HasSuffix(part, ".txt") || strings.HasSuffix(part, ".in") {
+	if !strings.HasSuffix(part, "_test.go") {
 		for _, stem := range []string{"requirements", "constraints"} {
 			if strings.HasPrefix(part, stem+".") || strings.HasPrefix(part, stem+"-") || strings.HasPrefix(part, stem+"_") {
 				return true

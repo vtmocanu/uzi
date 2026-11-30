@@ -14,6 +14,19 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/evalholdout"
 )
 
+func TestParsePreservesExactAssertionAndAllowsTestSource(t *testing.T) {
+	for _, assertion := range []string{".Class.method", "Class..method", "Class.method."} {
+		m := sample()
+		m.Assertion = assertion
+		m.Files[0].Path = "suite/requirements_test.go"
+		m.Files[1].Path = "suite/constraints_test.go"
+		got, err := evalholdout.Parse(strings.NewReader(string(encode(t, m))))
+		if err != nil || got.Assertion != assertion {
+			t.Fatalf("parse assertion %q: got %q, %v", assertion, got.Assertion, err)
+		}
+	}
+}
+
 func sample() evalholdout.Manifest {
 	return evalholdout.Manifest{
 		Version:     1,
@@ -117,7 +130,7 @@ func TestParseRejectsUnsafeFields(t *testing.T) {
 	for _, path := range []string{
 		".git/config", "test/.cargo/config.toml", "test/Go.Mod", "package-lock.json",
 		"tasks/BUILD.bazel", "requirements-dev.txt", "nested/Dockerfile.test",
-		"CMakePresets.json", "CMakeUserPresets.json", "next.config.js", "pytest.toml",
+		"CMakePresets.json", "CMakeUserPresets.json", "next.config.js", "pytest.toml", "requirements.pip",
 		"node_modules/dependency/index.js", "nested/Directory.Build.props",
 	} {
 		m := sample()
