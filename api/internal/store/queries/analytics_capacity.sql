@@ -494,13 +494,16 @@ ORDER BY a.email ASC, a.user_id ASC, a.id ASC;
 -- establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
 -- the occupancy mean always cover the same grid points. history_start and the outside count are
 -- separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
--- first qualifying index entry). The owner statement writes the owner bound of history_start as a
--- row comparison on (user_id, bucket_start): with a plain user_id equality the planner read
--- worker_capacity_samples_bucket_start_idx and filtered by owner, walking the fleet history before
--- a late owner's first row, and the plan guard (analytics_capacity_slots_plan_livedb_test.go) saw
--- it on worker_capacity_samples_user_idx with the row comparison. The outside count keeps the plain
--- user_id equality: the planner prices a row comparison from its leading column alone and
--- overestimates it. The all-scope statement reads the bucket_start index.
+-- first qualifying index entry). The owner statement withholds a plain bucket_start bound from
+-- the planner on those two subqueries: history_start is a row comparison on (user_id, bucket_start)
+-- with ORDER BY user_id, bucket_start, and the outside count carries user_id = u and
+-- (user_id, bucket_start) < (u, outside_before), while the plain bucket_start < outside_before
+-- line exists only in the all-scope statement. With a plain bucket_start bound the planner read
+-- worker_capacity_samples_bucket_start_idx and filtered by owner: history_start for a late owner,
+-- and the count when outside_before sat mid-table. The plan guard
+-- (analytics_capacity_slots_plan_livedb_test.go) asserts the owner's two reads on
+-- worker_capacity_samples_user_idx (history_start without a Sort) on its seeds. The all-scope
+-- statement reads the bucket_start index.
 -- Every instant comes from the parameters.
 WITH
 bk AS (
@@ -560,8 +563,9 @@ scope AS (
             LIMIT 1)::timestamptz AS history_start,
            (SELECT count(*)
             FROM worker_capacity_samples s
-            WHERE s.bucket_start < @now::timestamptz AND s.bucket_start < @outside_before::timestamptz
+            WHERE s.bucket_start < @now::timestamptz
               AND s.user_id = @user_id::uuid  -- owner-only
+              AND (s.user_id, s.bucket_start) < (@user_id::uuid, @outside_before::timestamptz)  -- owner-only
            )::bigint AS outside_calendar_samples
 )
 SELECT COALESCE(bk.ord, 0)::int AS idx,
@@ -596,13 +600,16 @@ ORDER BY idx;
 -- establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
 -- the occupancy mean always cover the same grid points. history_start and the outside count are
 -- separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
--- first qualifying index entry). The owner statement writes the owner bound of history_start as a
--- row comparison on (user_id, bucket_start): with a plain user_id equality the planner read
--- worker_capacity_samples_bucket_start_idx and filtered by owner, walking the fleet history before
--- a late owner's first row, and the plan guard (analytics_capacity_slots_plan_livedb_test.go) saw
--- it on worker_capacity_samples_user_idx with the row comparison. The outside count keeps the plain
--- user_id equality: the planner prices a row comparison from its leading column alone and
--- overestimates it. The all-scope statement reads the bucket_start index.
+-- first qualifying index entry). The owner statement withholds a plain bucket_start bound from
+-- the planner on those two subqueries: history_start is a row comparison on (user_id, bucket_start)
+-- with ORDER BY user_id, bucket_start, and the outside count carries user_id = u and
+-- (user_id, bucket_start) < (u, outside_before), while the plain bucket_start < outside_before
+-- line exists only in the all-scope statement. With a plain bucket_start bound the planner read
+-- worker_capacity_samples_bucket_start_idx and filtered by owner: history_start for a late owner,
+-- and the count when outside_before sat mid-table. The plan guard
+-- (analytics_capacity_slots_plan_livedb_test.go) asserts the owner's two reads on
+-- worker_capacity_samples_user_idx (history_start without a Sort) on its seeds. The all-scope
+-- statement reads the bucket_start index.
 -- Every instant comes from the parameters.
 WITH
 bk AS (
@@ -659,7 +666,8 @@ scope AS (
             LIMIT 1)::timestamptz AS history_start,
            (SELECT count(*)
             FROM worker_capacity_samples s
-            WHERE s.bucket_start < @now::timestamptz AND s.bucket_start < @outside_before::timestamptz
+            WHERE s.bucket_start < @now::timestamptz
+              AND s.bucket_start < @outside_before::timestamptz  -- all-only
            )::bigint AS outside_calendar_samples
 )
 SELECT COALESCE(bk.ord, 0)::int AS idx,

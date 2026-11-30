@@ -177,12 +177,12 @@ func taggedLinesWith(block, tag string) []string {
 }
 
 // TestAnalyticsCapacitySlotsStatementsDoNotDrift: the sampled-slots pair is kept textually
-// identical except for the five lines tagged owner-only (the user equality of the sample scan, the
+// identical except for the six lines tagged owner-only (the user equality of the sample scan, the
 // two row-comparison bounds and the user-first ORDER BY of the history_start subquery, and the user
-// equality of the outside-calendar count) and the one all-only ORDER BY. The row-comparison form of
-// history_start is what keeps it on worker_capacity_samples_user_idx (a plain user_id equality let
-// the planner choose the bucket_start index and filter by owner), and the outside count keeps the
-// plain equality, so the exact lines are pinned.
+// equality and the row-comparison upper bound of the outside-calendar count) and the two all-only
+// lines (the history_start ORDER BY and the count's plain outside_before bound). The owner
+// statement carries no plain bucket_start < outside_before line, which would hand the planner a
+// bound for the bucket_start index, so the exact lines are pinned.
 func TestAnalyticsCapacitySlotsStatementsDoNotDrift(t *testing.T) {
 	blocks := capacitySQLBlocks(t)
 	owner, all := blocks["AnalyticsOwnerCapacitySlots"], blocks["AnalyticsAllCapacitySlots"]
@@ -204,16 +204,20 @@ func TestAnalyticsCapacitySlotsStatementsDoNotDrift(t *testing.T) {
 		"AND (s.user_id, s.bucket_start) < (@user_id::uuid, @now::timestamptz)  -- owner-only",
 		"ORDER BY s.user_id, s.bucket_start  -- owner-only",
 		"AND s.user_id = @user_id::uuid  -- owner-only",
+		"AND (s.user_id, s.bucket_start) < (@user_id::uuid, @outside_before::timestamptz)  -- owner-only",
 	}
 	if got := taggedLinesWith(owner, "-- owner-only"); !reflect.DeepEqual(got, wantOwnerOnly) {
-		t.Errorf("owner slots statement owner-only lines (%d):\n got  %q\n want %q (5)", len(got), got, wantOwnerOnly)
+		t.Errorf("owner slots statement owner-only lines (%d):\n got  %q\n want %q (6)", len(got), got, wantOwnerOnly)
 	}
 	if got := taggedLinesWith(owner, "-- all-only"); len(got) != 0 {
 		t.Errorf("owner slots statement carries all-only lines: %q", got)
 	}
-	wantAllOnly := []string{"ORDER BY s.bucket_start  -- all-only"}
+	wantAllOnly := []string{
+		"ORDER BY s.bucket_start  -- all-only",
+		"AND s.bucket_start < @outside_before::timestamptz  -- all-only",
+	}
 	if got := taggedLinesWith(all, "-- all-only"); !reflect.DeepEqual(got, wantAllOnly) {
-		t.Errorf("all slots statement all-only lines (%d):\n got  %q\n want %q (1)", len(got), got, wantAllOnly)
+		t.Errorf("all slots statement all-only lines (%d):\n got  %q\n want %q (2)", len(got), got, wantAllOnly)
 	}
 	if got := taggedLinesWith(all, "-- owner-only"); len(got) != 0 {
 		t.Errorf("all slots statement carries owner-only lines: %q", got)

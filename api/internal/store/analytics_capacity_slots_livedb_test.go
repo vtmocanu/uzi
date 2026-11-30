@@ -456,7 +456,11 @@ func TestAnalyticsCapacitySlotsFutureOnlySamplesLiveDB(t *testing.T) {
 	t.Run("owner", func(t *testing.T) {
 		ctx, pool, u := slotsSharedOwner(t, "future-u")
 		other := seedCapUser(ctx, t, pool, "slots-future-v-"+uuid.NewString()+"@e2e")
-		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, other) })
+		t.Cleanup(func() {
+			if _, err := pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, other); err != nil {
+				t.Errorf("delete user %s: %v", other, err)
+			}
+		})
 		futureOnly(ctx, t, pool, u)
 		// Another user's visible sample: it must not leak into the owner's history_start or outside count.
 		insertSlotSample(ctx, t, pool, slotSample{Worker: uuid.New(), User: other, At: slotsDay(1), Cap: slotsCap(4), Ordinary: 1})
