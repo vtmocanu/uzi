@@ -74,3 +74,38 @@ func TestHoldoutControllerClientRefusesUnsupportedResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestHoldoutWorkPagination(t *testing.T) {
+	const after = "11111111-2222-3333-4444-555555555555"
+	const next = "11111111-2222-3333-4444-555555555556"
+	for _, tc := range []struct {
+		name string
+		ids  []string
+		ok   bool
+	}{
+		{"next page", []string{next}, true},
+		{"repeated cursor", []string{after}, false},
+		{"unordered", []string{next, after}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := provisionClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.RequestURI() != "/api/controller/holdouts?after="+after {
+					t.Error("unexpected pagination request")
+				}
+				work := make([]HoldoutWork, 0, len(tc.ids))
+				for _, id := range tc.ids {
+					work = append(work, HoldoutWork{AttemptID: id, Stop: true})
+				}
+				_ = json.NewEncoder(w).Encode(work)
+			})
+			work, err := c.HoldoutWork(t.Context(), after)
+			if tc.ok {
+				if err != nil || len(work) != 1 || work[0] != (HoldoutWork{AttemptID: next, Stop: true}) {
+					t.Fatalf("unexpected next page %v, err %v", work, err)
+				}
+			} else if err == nil || work != nil {
+				t.Fatalf("accepted invalid page %v", work)
+			}
+		})
+	}
+}

@@ -46,7 +46,7 @@ func (c *Client) HoldoutWork(ctx context.Context, after string) ([]HoldoutWork, 
 		path += "?after=" + after
 	}
 	var work []HoldoutWork
-	if err := c.holdoutRequest(ctx, http.MethodGet, path, &work); err != nil {
+	if err := c.holdoutRequest(ctx, http.MethodGet, path, nil, &work, false); err != nil {
 		return nil, err
 	}
 	if work == nil || len(work) > 32 {
@@ -66,7 +66,7 @@ func (c *Client) ReserveHoldout(ctx context.Context, attemptID string) (HoldoutP
 		return HoldoutPlacement{}, errors.New("invalid holdout attempt identity")
 	}
 	var placed HoldoutPlacement
-	err := c.holdoutRequest(ctx, http.MethodPost, "/holdouts/"+attemptID+"/reserve", &placed)
+	err := c.holdoutRequest(ctx, http.MethodPost, "/holdouts/"+attemptID+"/reserve", nil, &placed, false)
 	if err != nil {
 		return HoldoutPlacement{}, err
 	}
@@ -80,16 +80,31 @@ func (c *Client) ReserveHoldout(ctx context.Context, attemptID string) (HoldoutP
 }
 
 // The capability header is sent only on the dedicated authenticated protocol.
-// No response body is read on protocol or custody refusal.
-func (c *Client) holdoutRequest(ctx context.Context, method, path string, value any) error {
-	const maxResponse = 16 << 10
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+"/api/controller"+path, nil)
+// Error responses are classified using their status and headers.
+func (c *Client) holdoutRequest(ctx context.Context, method, path string, payload, value any, provision bool) error {
+	const maxBody = 16 << 10
+	var requestBody io.Reader
+	if payload != nil {
+		body, err := json.Marshal(payload)
+		if err != nil || len(body) > maxBody {
+			return errors.New("invalid or oversized holdout controller request")
+		}
+		requestBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+"/api/controller"+path, requestBody)
 	if err != nil {
 		return errors.New("build holdout controller request")
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-Uzi-Holdout-Profile", holdoutProfile)
 	req.Header.Set("Accept-Encoding", "identity")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+		req.GetBody = nil
+	}
+	if provision {
+		req.Header.Set("Cache-Control", "no-store")
+	}
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := client.Do(req)
@@ -97,14 +112,23 @@ func (c *Client) holdoutRequest(ctx context.Context, method, path string, value 
 		return errors.New("send holdout controller request")
 	}
 	defer func() { _ = res.Body.Close() }()
+	noStore := res.Header.Get("Cache-Control") == "no-store"
 	if res.StatusCode == http.StatusNotFound {
+		// The provision handler sets no-store after accepting the capability
+		// and before looking up the attempt or provision.
+		if provision && noStore {
+			return ErrHoldoutProvisionNotFound
+		}
 		return ErrHoldoutProtocolUnavailable
 	}
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("holdout controller API returned %d", res.StatusCode)
+		return &HoldoutHTTPError{StatusCode: res.StatusCode}
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
-	if err != nil || len(body) > maxResponse {
+	if provision && !noStore {
+		return errors.New("holdout provision response missing no-store")
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
 		return errors.New("holdout controller response exceeded bounds")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -116,4 +140,13 @@ func (c *Client) holdoutRequest(ctx context.Context, method, path string, value 
 		return errors.New("extra data in holdout controller response")
 	}
 	return nil
+}
+
+// HoldoutHTTPError carries only the status code of a rejected request.
+type HoldoutHTTPError struct {
+	StatusCode int
+}
+
+func (e *HoldoutHTTPError) Error() string {
+	return fmt.Sprintf("holdout controller API returned %d", e.StatusCode)
 }
