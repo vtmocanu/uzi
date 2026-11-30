@@ -326,3 +326,120 @@ func TestComputeBoundsAllWindowEarliest1700(t *testing.T) {
 	}
 	checkTiling(t, b, loc)
 }
+
+// Issue #4892: LocalDayStarts is the day grid SQL buckets merge days against.
+func TestLocalDayStartsEqualsDayBucketStarts(t *testing.T) {
+	cases := []struct {
+		zone string
+		now  time.Time
+	}{
+		{"UTC", utc(2026, 11, 20, 12, 0)},
+		{"America/New_York", utc(2026, 3, 12, 15, 30)}, // spring forward 2026-03-08 inside 7d and 30d
+		{"America/New_York", utc(2026, 11, 5, 15, 30)}, // fall back 2026-11-01
+		{"America/New_York", utc(2026, 12, 20, 3, 0)},  // inside the 90d window of the fall back
+		{"Pacific/Apia", utc(2012, 1, 5, 12, 0)},       // skipped 2011-12-30
+		{"Pacific/Apia", utc(2012, 3, 20, 12, 0)},
+	}
+	for _, c := range cases {
+		loc := zone(t, c.zone)
+		for _, w := range []Window{Window7d, Window30d, Window90d} {
+			b, err := ComputeBounds(c.now, loc, w, nil)
+			if err != nil {
+				t.Fatalf("%s %s: ComputeBounds: %v", c.zone, w, err)
+			}
+			got, err := LocalDayStarts(b, loc)
+			if err != nil {
+				t.Fatalf("%s %s: LocalDayStarts: %v", c.zone, w, err)
+			}
+			if len(got) != len(b.BucketStarts) {
+				t.Errorf("%s %s now=%s: %d day starts, want %d", c.zone, w, c.now.Format(time.RFC3339), len(got), len(b.BucketStarts))
+				continue
+			}
+			for i := range got {
+				if !got[i].Equal(b.BucketStarts[i]) {
+					t.Errorf("%s %s now=%s: day start %d = %s, want %s", c.zone, w, c.now.Format(time.RFC3339), i, got[i].UTC().Format(time.RFC3339), b.BucketStarts[i].UTC().Format(time.RFC3339))
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestLocalDayStartsSkippedDateIsOmitted(t *testing.T) {
+	apia := zone(t, "Pacific/Apia")
+	b, err := ComputeBounds(utc(2012, 1, 5, 12, 0), apia, Window30d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := LocalDayStarts(b, apia)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The window starts 2011-12-07 and 2011-12-30 does not exist locally: 30 dates, 29 starts.
+	if len(got) != 29 {
+		t.Fatalf("%d day starts, want 29 (the skipped date is omitted)", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if !got[i-1].Before(got[i]) {
+			t.Fatalf("day starts not strictly ascending at %d: %s then %s", i, got[i-1], got[i])
+		}
+	}
+}
+
+func TestLocalDayStartsEmptyAllWindowIsNonNilEmpty(t *testing.T) {
+	now := utc(2026, 11, 20, 12, 0)
+	b, err := ComputeBounds(now, time.UTC, WindowAll, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.From.Equal(b.Now) {
+		t.Fatalf("calibration: empty all-window From = %s, want Now", b.From)
+	}
+	got, err := LocalDayStarts(b, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Fatalf("got %#v, want a non-nil empty slice", got)
+	}
+}
+
+func TestLocalDayStartsWeeklyAllWindowIsDailyGridFromFrom(t *testing.T) {
+	now := utc(2026, 11, 20, 12, 0)
+	earliest := utc(2024, 3, 6, 9, 0) // a Wednesday: the history starts on the Monday before
+	for _, name := range []string{"UTC", "America/New_York"} {
+		loc := zone(t, name)
+		b, err := ComputeBounds(now, loc, WindowAll, &earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := LocalDayStarts(b, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) <= len(b.BucketStarts) {
+			t.Fatalf("%s: %d day starts for %d weekly buckets, want a finer grid", name, len(got), len(b.BucketStarts))
+		}
+		if !got[0].Equal(b.From) {
+			t.Errorf("%s: first day start %s, want From %s", name, got[0], b.From)
+		}
+		for i, s := range got {
+			if !s.Before(b.Now) {
+				t.Errorf("%s: day start %d = %s is not before Now", name, i, s)
+			}
+			if i > 0 && !got[i-1].Before(s) {
+				t.Errorf("%s: day starts not strictly ascending at %d", name, i)
+			}
+		}
+		// Every bucket start is a day start.
+		set := map[time.Time]bool{}
+		for _, s := range got {
+			set[s.UTC()] = true
+		}
+		for i, s := range b.BucketStarts {
+			if !set[s.UTC()] {
+				t.Errorf("%s: bucket start %d = %s is not on the day grid", name, i, s)
+			}
+		}
+	}
+}
