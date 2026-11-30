@@ -137,7 +137,11 @@ func (g *github) LookupDraftTargetHead(ctx context.Context, repo DraftRepository
 // lookups used for draft writes, and to the driver's actual API origin.
 func (g *github) ResolveEvalGitURL(ctx context.Context, repo DraftRepository, apiOrigin string) (string, error) {
 	api, err := url.Parse(g.client.BaseURL())
-	if err != nil || !strings.EqualFold(api.Scheme+"://"+api.Host, apiOrigin) || api.Scheme != "https" {
+	if err != nil || api.Scheme != "https" {
+		return "", ErrDraftEvidence
+	}
+	apiHost := strings.TrimSuffix(strings.ToLower(api.Host), ":443")
+	if !strings.EqualFold("https://"+apiHost, apiOrigin) {
 		return "", ErrDraftEvidence
 	}
 	r, err := g.draftRoute(ctx, repo)
@@ -152,14 +156,14 @@ func (g *github) ResolveEvalGitURL(ctx context.Context, repo DraftRepository, ap
 		web.RawQuery != "" || web.ForceQuery || web.Fragment != "" || web.Path != "/"+r.FullName {
 		return "", ErrDraftEvidence
 	}
-	wantHost := strings.ToLower(api.Host)
+	wantHost := apiHost
 	switch {
 	case wantHost == "api.github.com":
 		wantHost = "github.com"
 	case isGHECloudAPIHost(api):
 		wantHost = strings.TrimPrefix(wantHost, "api.")
 	}
-	if !strings.EqualFold(web.Host, wantHost) {
+	if !strings.EqualFold(strings.TrimSuffix(web.Host, ":443"), wantHost) {
 		return "", ErrDraftEvidence
 	}
 	web.Path += ".git"

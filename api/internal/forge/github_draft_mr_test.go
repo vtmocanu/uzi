@@ -572,3 +572,30 @@ func draftTestNodePR(headRepo int) string {
 func draftTestCreateAck(pr string) string {
 	return `{"data":{"createPullRequest":{"pullRequest":` + pr + `}}}`
 }
+
+func TestGitHubEnterpriseCloudEvalGitURLNormalizesDefaultPort(t *testing.T) {
+	for _, tc := range []struct {
+		api, web, want string
+	}{
+		{"https://api.tenant.ghe.com:443", "https://tenant.ghe.com", "https://tenant.ghe.com/acme/renamed.git"},
+		{"https://api.tenant.ghe.com", "https://tenant.ghe.com:443", "https://tenant.ghe.com:443/acme/renamed.git"},
+		{"https://api.tenant.ghe.com:444", "https://tenant.ghe.com", ""},
+		{"https://api.tenant.ghe.com", "https://tenant.ghe.com:444", ""},
+	} {
+		t.Run(tc.api+" "+tc.web, func(t *testing.T) {
+			g, err := newGitHub(tc.api, "fixture", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.ancClient = &http.Client{Transport: ciRoundTripper(func(req *http.Request) (*http.Response, error) {
+				doc := strings.TrimSuffix(draftTestRepoJSON(7, "private"), "}") +
+					fmt.Sprintf(`,"permissions":{"push":true},"html_url":%q}`, tc.web+"/acme/renamed")
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(doc)), Request: req}, nil
+			})}
+			got, err := g.ResolveEvalGitURL(t.Context(), DraftRepository{ID: 7, Visibility: RepositoryPrivate}, "https://api.tenant.ghe.com")
+			if got != tc.want || ((err != nil) != (tc.want == "")) {
+				t.Fatalf("Git URL=%q error=%v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
