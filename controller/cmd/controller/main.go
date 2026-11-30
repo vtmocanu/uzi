@@ -286,7 +286,7 @@ func main() {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runHoldoutReconcile(ctx, cfg.PollInterval, holdouts, log)
+			runHoldoutReconcile(ctx, cfg.PollInterval, holdouts.Reconcile, log)
 		}()
 		defer func() {
 			stop()
@@ -297,20 +297,46 @@ func main() {
 	log.Info("controller stopping")
 }
 
-func runHoldoutReconcile(ctx context.Context, interval time.Duration, holdouts *kube.HoldoutReconciler, log *slog.Logger) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func runHoldoutReconcile(ctx context.Context, interval time.Duration, reconcile func(context.Context, string) (string, error), log *slog.Logger) {
+	const maxPause = 5 * time.Second
+	const initialBackoff = time.Second
+	sweepPause := min(interval, maxPause)
+	if sweepPause <= 0 {
+		sweepPause = maxPause
+	}
+	backoff := initialBackoff
 	var cursor string
 	for ctx.Err() == nil {
-		next, err := holdouts.Reconcile(ctx, cursor)
+		next, err := reconcile(ctx, cursor)
 		if err != nil && ctx.Err() == nil {
-			log.Warn("holdout reconcile did not complete")
+			if next > cursor {
+				log.Warn("holdout work page completed with item errors")
+			} else {
+				log.Warn("holdout reconcile failed without cursor progress")
+			}
 		}
-		cursor = next
+		if next > cursor {
+			// An item error still advances the page. Retry that item next sweep.
+			cursor = next
+			backoff = initialBackoff
+			continue
+		}
+
+		pause := backoff
+		if next == "" && err == nil {
+			cursor = ""
+			pause = sweepPause
+			backoff = initialBackoff
+		} else {
+			// A failed listing or non-advancing cursor retries from the last page.
+			backoff = min(2*backoff, maxPause)
+		}
+		timer := time.NewTimer(pause)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

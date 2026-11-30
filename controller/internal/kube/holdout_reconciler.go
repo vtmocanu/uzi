@@ -117,12 +117,9 @@ func (r *HoldoutReconciler) reconcileOne(ctx context.Context, item apiclient.Hol
 		return errors.New("holdout provision is outside the dedicated namespace")
 	}
 	if item.Stop && !p.Stopping {
-		p, err = r.api.StopHoldoutProvision(ctx, p.AttemptID, p.Revision)
+		p, err = r.stopProvision(ctx, p)
 		if err != nil {
 			return err
-		}
-		if !p.Stopping {
-			return errors.New("holdout stop was not committed")
 		}
 	}
 	if p.Secret == apiclient.HoldoutCreateOutstanding || (!p.Stopping && p.Secret == apiclient.HoldoutCreateUnissued) {
@@ -147,7 +144,7 @@ func (r *HoldoutReconciler) reconcileOne(ctx context.Context, item apiclient.Hol
 		}
 		if lost {
 			// API authority must be revoked before lifecycle cleanup.
-			_, err := r.api.StopHoldoutProvision(ctx, p.AttemptID, p.Revision)
+			_, err := r.stopProvision(ctx, p)
 			return err
 		}
 	}
@@ -159,16 +156,20 @@ func (r *HoldoutReconciler) reconcileOne(ctx context.Context, item apiclient.Hol
 	if p.Stopping {
 		return r.acknowledge(ctx, p, progress)
 	}
-	if progress.PodUID == "" || p.Bound || p.NodeName == "" {
+	if progress.PodUID == "" || p.NodeName == "" {
 		return nil
 	}
 
 	e, err := lifecycle.ObservePreparedHoldout(ctx, p.AttemptID, p.ImageDigest, r.evidence)
+	p = store.provision
+	if errors.Is(err, errHoldoutDaemonLost) {
+		_, err := r.stopProvision(ctx, p)
+		return err
+	}
 	if err != nil {
 		// Pending node, Pod or runtime observations confer no authority.
 		return nil
 	}
-	p = store.provision
 	_, err = r.api.BindHoldoutPod(ctx, p.AttemptID, p.Revision, apiclient.HoldoutProfileEvidence{
 		PodUID: string(e.Identity.UID), NodeName: e.Identity.NodeName, ObservedAt: e.ObservedAt,
 		ImageDigest: e.ImageDigest, LocalImageID: e.LocalImageID, Rootless: e.Rootless, Preloaded: e.Preloaded,
@@ -176,6 +177,14 @@ func (r *HoldoutReconciler) reconcileOne(ctx context.Context, item apiclient.Hol
 		CPUMillis: e.CPUMillis, MemoryBytes: e.MemoryBytes, PIDs: e.PIDs, ScratchBytes: e.ScratchBytes, StageBytes: e.StageBytes,
 	})
 	return err
+}
+
+func (r *HoldoutReconciler) stopProvision(ctx context.Context, p apiclient.HoldoutProvision) (apiclient.HoldoutProvision, error) {
+	stopped, err := r.api.StopHoldoutProvision(ctx, p.AttemptID, p.Revision)
+	if err == nil && !stopped.Stopping {
+		err = errors.New("holdout stop was not committed")
+	}
+	return stopped, err
 }
 
 func (r *HoldoutReconciler) podSpec(p apiclient.HoldoutProvision) HoldoutPodSpec {
@@ -270,7 +279,7 @@ func (r *HoldoutReconciler) workloadLost(ctx context.Context, p apiclient.Holdou
 	}
 	return string(pod.UID) != p.PodUID || (p.NodeName != "" && pod.Spec.NodeName != p.NodeName) ||
 		pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded ||
-		!holdoutPodShapeMatches(expected, pod), nil
+		!holdoutPodShapeMatches(expected, pod) || holdoutDaemonLost(pod), nil
 }
 
 func (r *HoldoutReconciler) acknowledge(ctx context.Context, p apiclient.HoldoutProvision, progress HoldoutProgress) error {

@@ -12,6 +12,17 @@ import (
 
 var holdoutDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
+var errHoldoutDaemonLost = errors.New("holdout daemon was lost")
+
+func holdoutDaemonLost(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.InitContainerStatuses {
+		if status.Name == dindContainerName {
+			return status.RestartCount > 0 || status.State.Terminated != nil || status.LastTerminationState.Terminated != nil
+		}
+	}
+	return false
+}
+
 // HoldoutRuntimeEvidence is returned by a trusted node/runtime control-plane
 // source. A worker advertisement or assertion cannot implement this authority.
 type HoldoutRuntimeEvidence struct {
@@ -47,20 +58,29 @@ func (l HoldoutLifecycle) ObservePreparedHoldout(ctx context.Context, attemptID,
 		return HoldoutRuntimeEvidence{}, errors.New("holdout pod reservation is unavailable")
 	}
 	identity := HoldoutPodIdentity{Namespace: intent.Namespace, Name: expected.Name, UID: intent.PodUID, NodeName: intent.NodeName}
-	verifyPod := func() bool {
+	verifyPod := func() error {
 		pod, err := l.Client.CoreV1().Pods(identity.Namespace).Get(ctx, identity.Name, metav1.GetOptions{})
-		return err == nil && pod != nil && pod.UID == identity.UID && pod.Spec.NodeName == identity.NodeName &&
-			pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning && holdoutPodShapeMatches(expected, pod)
+		if err != nil || pod == nil || pod.UID != identity.UID || pod.Spec.NodeName != identity.NodeName ||
+			!holdoutPodShapeMatches(expected, pod) {
+			return errors.New("holdout pod evidence is stale")
+		}
+		if holdoutDaemonLost(pod) {
+			return errHoldoutDaemonLost
+		}
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+			return errors.New("holdout pod evidence is stale")
+		}
+		return nil
 	}
-	if !verifyPod() {
-		return HoldoutRuntimeEvidence{}, errors.New("holdout pod evidence is stale")
+	if err := verifyPod(); err != nil {
+		return HoldoutRuntimeEvidence{}, err
 	}
 	evidence, err := source.ObserveHoldoutRuntime(ctx, identity, imageDigest)
+	if verifyErr := verifyPod(); verifyErr != nil {
+		return HoldoutRuntimeEvidence{}, verifyErr
+	}
 	if err != nil || !holdoutEvidenceSufficient(time.Now(), identity, imageDigest, evidence) {
 		return HoldoutRuntimeEvidence{}, errors.New("holdout runtime evidence is insufficient")
-	}
-	if !verifyPod() {
-		return HoldoutRuntimeEvidence{}, errors.New("holdout pod evidence is stale")
 	}
 	return evidence, nil
 }

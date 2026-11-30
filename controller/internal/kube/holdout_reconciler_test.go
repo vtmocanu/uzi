@@ -15,8 +15,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/vtmocanu/uzi/controller/internal/apiclient"
 )
@@ -102,7 +104,11 @@ func (a *holdoutReconcileAPI) BindHoldoutPod(_ context.Context, attempt string, 
 	if a.bindDenied || a.p.Stopping {
 		return a.p, apiclient.ErrHoldoutProvisionConflict
 	}
-	a.update(attempt, revision)
+	if !a.p.Bound {
+		a.update(attempt, revision)
+	} else if a.p.AttemptID != attempt || a.p.Revision != revision {
+		a.t.Fatalf("unexpected refresh CAS %s/%d", attempt, revision)
+	}
 	if e.PodUID != a.p.PodUID || e.NodeName != a.p.NodeName || e.ImageDigest != a.p.ImageDigest || e.ObservedAt.IsZero() {
 		a.t.Fatalf("unexpected binding evidence %+v", e)
 	}
@@ -301,6 +307,14 @@ func TestHoldoutReconcilerPrepareBindTearDown(t *testing.T) {
 	if !f.api.p.Bound {
 		t.Fatal("prepared Pod did not bind")
 	}
+	revision := f.api.p.Revision
+	refreshed := e
+	refreshed.ObservedAt = time.Now()
+	f.evidence(t, refreshed, false, false)
+	f.pass(t)
+	if !f.api.lastEvidence.ObservedAt.Equal(refreshed.ObservedAt) || !f.api.p.Bound || f.api.p.Revision != revision {
+		t.Fatal("bound Pod did not refresh using current trusted evidence")
+	}
 	// Simulate loss after binding. The first pass must revoke authority.
 	if err := pods.Delete(t.Context(), name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
@@ -321,6 +335,78 @@ func TestHoldoutReconcilerPrepareBindTearDown(t *testing.T) {
 	f.pass(t) // positively observes cleanup
 	if !f.api.p.Stopped || f.secretPosts.Load() != 1 || f.podPosts.Load() != 1 || f.api.reservations != 1 {
 		t.Fatal("expected exactly one reservation, Secret, and Pod followed by cleanup")
+	}
+}
+
+func TestHoldoutReconcilerDaemonLossRevokes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		read   int
+		status corev1.ContainerStatus
+	}{
+		{"workload read sees restarted daemon", 1, corev1.ContainerStatus{
+			RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}},
+		{"first evidence read sees terminated daemon", 3, corev1.ContainerStatus{
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		}},
+		{"second evidence read sees prior termination", 4, corev1.ContainerStatus{
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHoldoutReconcileFixture(t, http.StatusCreated)
+			f.pass(t) // create Secret
+			f.pass(t) // create Pod
+			p := f.api.p
+			pods := f.kube.CoreV1().Pods(p.Namespace)
+			name := holdoutNamePrefix + p.AttemptID
+			pod, err := pods.Get(t.Context(), name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pod.Spec.NodeName, pod.Status.Phase = "node-a", corev1.PodRunning
+			pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+				Name:  pod.Spec.InitContainers[0].Name,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+			}}
+			if _, err := pods.Update(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			f.pass(t) // persist assignment
+			e := HoldoutRuntimeEvidence{
+				Identity:   HoldoutPodIdentity{Namespace: p.Namespace, Name: name, UID: pod.UID, NodeName: "node-a"},
+				ObservedAt: time.Now(), ImageDigest: p.ImageDigest, LocalImageID: p.ImageDigest,
+				Rootless: true, Preloaded: true, OuterCgroupEnforced: true, CgroupControlsHidden: true,
+				CPUMillis: 1000, MemoryBytes: 1024, PIDs: 128, ScratchBytes: 1024, StageBytes: 1024,
+			}
+			f.evidence(t, e, false, false)
+			f.pass(t) // bind with the seed termination present
+			if !f.api.p.Bound {
+				t.Fatal("completed seed prevented binding")
+			}
+
+			reads := 0
+			f.kube.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads < tc.read {
+					return false, nil, nil
+				}
+				lost := pod.DeepCopy()
+				status := tc.status
+				status.Name = dindContainerName
+				lost.Status.InitContainerStatuses = append(lost.Status.InitContainerStatuses, status)
+				return true, lost, nil
+			})
+			f.api.lastEvidence = apiclient.HoldoutProfileEvidence{}
+			f.pass(t)
+			if !f.api.p.Stopping || f.api.p.ProcessStopped || f.api.p.Stopped || !f.api.lastEvidence.ObservedAt.IsZero() {
+				t.Fatal("daemon loss must revoke the provision without refreshing custody or claiming teardown")
+			}
+			if reads != tc.read {
+				t.Fatalf("daemon loss took %d Pod reads, want %d", reads, tc.read)
+			}
+		})
 	}
 }
 
