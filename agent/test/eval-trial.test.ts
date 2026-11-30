@@ -261,6 +261,7 @@ test("eval artifact upload retries identical bytes and sends size-only oversize"
 describe("eval worker delivery", () => {
   const requests: Request[] = [];
   let refuseMessages = false;
+  let onArtifactRequest: (() => void) | undefined;
   let leadConfigResponse: ((call: Request) => Promise<Response>) | undefined;
   installHarness({
     fetch: async (url, init) => {
@@ -268,7 +269,10 @@ describe("eval worker delivery", () => {
       requests.push(call);
       const path = new URL(call.url).pathname;
       if (path.endsWith("/lead-config") && leadConfigResponse) return leadConfigResponse(call);
-      if (path.endsWith("/eval-artifact")) return new Response(null, { status: 204 });
+      if (path.endsWith("/eval-artifact")) {
+        onArtifactRequest?.();
+        return new Response(null, { status: 204 });
+      }
       if (refuseMessages && path.endsWith("/messages")) return new Response(null, { status: 503 });
       return fetch(url, init);
     },
@@ -405,15 +409,19 @@ describe("eval worker delivery", () => {
       let atFence!: () => void;
       const fence = new Promise<void>(resolve => { atFence = resolve; });
       const observations: Array<Record<string, unknown>> = [];
+      const artifactAfterAcknowledgement: boolean[] = [];
+      let acknowledged = false;
+      onArtifactRequest = () => { artifactAfterAcknowledgement.push(acknowledged); };
       leadConfigResponse = async call => {
         const row = await call.json() as Record<string, unknown>;
         if (row.observed_model !== null) {
           observations.push(row);
           await delayed;
+          acknowledged = true;
         }
         return new Response(null, { status: 204 });
       };
-      t.after(() => { leadConfigResponse = undefined; });
+      t.after(() => { leadConfigResponse = undefined; onArtifactRequest = undefined; });
       const awaitPending = LeadConfigReporter.prototype.awaitPending;
       t.mock.method(LeadConfigReporter.prototype, "awaitPending", async function (this: LeadConfigReporter, signal: AbortSignal) {
         atFence();
@@ -422,10 +430,13 @@ describe("eval worker delivery", () => {
       const run = runner({
         async run(ctx) {
           assert.ok(ctx.leadConfig);
-          const entry = await ctx.leadConfig.enterPhase("implement", {
+          const request = {
             model: alias, modelSource: "run_override", effortMode: "runtime_default", effortSource: "builtin",
-          });
-          ctx.leadConfig.observe({ ...entry, entry: entry.entry - 1 }, {
+          } as const;
+          const stale = await ctx.leadConfig.enterPhase("implement", request);
+          await ctx.leadConfig.enterPhase("plan", request);
+          const entry = await ctx.leadConfig.enterPhase("implement", request);
+          ctx.leadConfig.observe(stale, {
             model: "stale", modelEvidence: evidence, effort: null, effortEvidence: null,
           });
           ctx.leadConfig.observe(entry, {
@@ -443,6 +454,7 @@ describe("eval worker delivery", () => {
         release();
         await run;
       }
+      assert.deepEqual(artifactAfterAcknowledgement, [true]);
       assert.equal(observations.length, 1);
       assert.equal(observations[0]?.claim_generation, 1);
       assert.equal(observations[0]?.requested_model, alias);
