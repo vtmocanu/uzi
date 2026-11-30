@@ -121,14 +121,20 @@ func (s *Service) PutHoldout(ctx context.Context, owner, id uuid.UUID, body io.R
 	if err != nil {
 		return HoldoutMetadata{}, err
 	}
-	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
-		return HoldoutMetadata{}, err
-	}
 	if pending {
+		// Finished attempts already deny custody. Keep their verification
+		// evidence visible until the replacement actually changes the bundle.
+		if _, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts SET state='revoked'
+			WHERE eval_id=$1 AND state IN ('pending','active')`, id); err != nil {
+			return HoldoutMetadata{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return HoldoutMetadata{}, err
 		}
 		return HoldoutMetadata{}, ErrHoldoutTeardown
+	}
+	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
+		return HoldoutMetadata{}, err
 	}
 	out := HoldoutMetadata{
 		BundleDigest: digest, ImageDigest: manifest.ImageDigest, BaseSHA: row.BaseSha,

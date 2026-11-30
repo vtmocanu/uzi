@@ -167,7 +167,9 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"elapsed_ms":37`)
 	evalPath := strings.TrimSuffix(path, "/holdout")
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_teardown_pending")
-	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"revision":3`)
+	retained := bearerReq(router, http.MethodGet, path, ownerToken)
+	expect(retained, http.StatusOK, `"revision":3`)
+	expect(retained, http.StatusOK, `"elapsed_ms":37`)
 	expect(bearerReq(router, http.MethodDelete, evalPath, ownerToken), http.StatusConflict, "holdout_teardown_pending")
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusConflict, "holdout_teardown_pending")
 
@@ -181,6 +183,9 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	expect(<-confirm, http.StatusConflict, "holdout_teardown_pending")
 	expect(<-retry, http.StatusConflict, "holdout_teardown_pending")
 
+	// Exercise the independent cascade fence without a preexisting delete
+	// marker from the owner-facing case above.
+	cliMustExec(t, pool, `UPDATE eval_holdout_attempts SET state='finished',delete_requested=false WHERE id=$1`, bound)
 	cliMustExec(t, pool, `DELETE FROM repos WHERE id=$1`, repo)
 	var revoked, teardown bool
 	if err := pool.QueryRow(ctx, `SELECT state='revoked',delete_requested AND teardown_confirmed_at IS NULL
