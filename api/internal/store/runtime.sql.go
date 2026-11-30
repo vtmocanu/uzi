@@ -10015,6 +10015,28 @@ func (q *Queries) GetRunUsageTotal(ctx context.Context, runID uuid.UUID) (GetRun
 	return i, err
 }
 
+const getRunWorkerRef = `-- name: GetRunWorkerRef :one
+SELECT worker_id FROM runs WHERE id = $1 AND user_id = $2
+`
+
+type GetRunWorkerRefParams struct {
+	ID     uuid.UUID `json:"id"`
+	UserID uuid.UUID `json:"user_id"`
+}
+
+// PRD #4846: the owner-scoped, UNLOCKED read of a run's worker_id (NULL when the run holds no
+// worker). It exists only to ORDER the locks of the Slack card's Cancel transaction (worker row
+// first, then the run row: the canonical worker -> run order documented at GetWorkerForUpdate).
+// It is never the decision read: the caller re-reads the run under its FOR UPDATE lock and, when
+// the locked row's worker_id is not the one observed here, rolls back and retries once in a new
+// transaction. No row (an absent run, or another owner's) is pgx.ErrNoRows.
+func (q *Queries) GetRunWorkerRef(ctx context.Context, arg GetRunWorkerRefParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getRunWorkerRef, arg.ID, arg.UserID)
+	var worker_id pgtype.UUID
+	err := row.Scan(&worker_id)
+	return worker_id, err
+}
+
 const getUnconsumedCompletionPermit = `-- name: GetUnconsumedCompletionPermit :one
 SELECT id, run_id, contract_revision, branch, head, issued_by_worker_id, audit, finding_ids, issued_at, consumed_at FROM run_completion_permits
 WHERE run_id = $1 AND contract_revision = $2 AND head = $3

@@ -419,11 +419,12 @@ func TestHandleInteractiveNonLanedActionsStayInline(t *testing.T) {
 	}
 }
 
-// Every gate id except the URL button, and every question id, is laned.
+// Every gate id except the URL button, every question id and every card control id is laned.
 func TestIsLanedAction(t *testing.T) {
 	laned := []string{
 		ActionGateApprove, ActionGateApproveRepo, ActionGateApproveOwn, ActionGateReject,
 		ActionGateRejectNoReason, ActionGateRequestChanges, ActionQuestionAnswer,
+		ActionCardCancel, ActionCardExtend,
 	}
 	for i := 0; i < 5; i++ {
 		laned = append(laned, fmt.Sprintf("slack_q_option_%d", i))
@@ -433,7 +434,7 @@ func TestIsLanedAction(t *testing.T) {
 			t.Errorf("%s must be laned", id)
 		}
 	}
-	for _, id := range []string{ActionGateOpen, ActionLinkConfirm, ActionChatRunStart, "slack_q_option_5", ""} {
+	for _, id := range []string{ActionGateOpen, ActionLinkConfirm, ActionChatRunStart, "slack_q_option_5", "slack_card_", "slack_card_cancel_", "slack_card_Cancel", ""} {
 		if isLanedAction(id) {
 			t.Errorf("%s must stay inline", id)
 		}
@@ -450,7 +451,7 @@ func TestHandleInteractiveNoActionDeliveredTwice(t *testing.T) {
 		counts[a.ActionID]++
 		mu.Unlock()
 	}))
-	ids := []string{ActionGateApprove, ActionLinkConfirm, "slack_q_option_2", ActionGateOpen, ActionQuestionAnswer, ActionGateRejectNoReason}
+	ids := []string{ActionGateApprove, ActionLinkConfirm, "slack_q_option_2", ActionGateOpen, ActionQuestionAnswer, ActionGateRejectNoReason, ActionCardCancel}
 	handleInteractive(context.Background(), &fakeAcker{}, d, req("e1"), pressCB("U1", ids...))
 	eventually(t, "lane drained", func() bool { return lanesIdle(d) })
 	mu.Lock()

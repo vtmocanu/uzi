@@ -41,7 +41,7 @@ type fakeChatActionSubmitter struct {
 	startedRun uuid.UUID
 	startErr   error
 
-	cancels   []endCall
+	cancels   []cancelCall
 	cancelErr error
 
 	ends         []endCall
@@ -56,6 +56,14 @@ type fakeChatActionSubmitter struct {
 
 type endCall struct {
 	userID, runID uuid.UUID
+}
+
+// cancelCall records CancelRunFromCard with the reason and anchor the caller passed: the chat
+// card passes "" and nil, the live run card (CardActions) a reason and the pressed card's anchor.
+type cancelCall struct {
+	userID, runID uuid.UUID
+	reason        string
+	anchor        *CardAnchor
 }
 
 type confirmCall struct{ userID, runID, propID uuid.UUID }
@@ -78,8 +86,8 @@ func (f *fakeChatActionSubmitter) StartRunFromCard(_ context.Context, userID uui
 	f.starts = append(f.starts, startCall{userID, repoPath, issueIID})
 	return f.startedRun, f.startErr
 }
-func (f *fakeChatActionSubmitter) CancelRunFromCard(_ context.Context, userID, runID uuid.UUID) error {
-	f.cancels = append(f.cancels, endCall{userID, runID})
+func (f *fakeChatActionSubmitter) CancelRunFromCard(_ context.Context, userID, runID uuid.UUID, reason string, anchor *CardAnchor) error {
+	f.cancels = append(f.cancels, cancelCall{userID, runID, reason, anchor})
 	return f.cancelErr
 }
 func (f *fakeChatActionSubmitter) EndChat(_ context.Context, userID, runID uuid.UUID) error {
@@ -482,7 +490,7 @@ func TestChatActionStartRun(t *testing.T) {
 
 // A refused Start (a gate reason) surfaces the user-safe message and leaves the card.
 func TestChatActionStartRunRefused(t *testing.T) {
-	sub := &fakeChatActionSubmitter{startErr: errors.New("This issue has no PRD link — add a prds/*.md link before starting a run.")}
+	sub := &fakeChatActionSubmitter{startErr: userSafeErr("This issue has no PRD link — add a prds/*.md link before starting a run.")}
 	fp := &fakePoster{}
 	c := NewChatActions(&fakeChatActionStore{user: store.User{ID: uuid.New()}}, sub, fp, fixedBase, nil)
 
@@ -535,6 +543,11 @@ func TestChatActionCancelRun(t *testing.T) {
 	if len(sub.cancels) != 1 || sub.cancels[0].runID != runID || sub.cancels[0].userID != user.ID {
 		t.Fatalf("cancel mis-routed: %+v", sub.cancels)
 	}
+	// The chat card keeps its unlocked path: no reason and no anchor (the live run card's Cancel
+	// is the only caller that passes either).
+	if sub.cancels[0].reason != "" || sub.cancels[0].anchor != nil {
+		t.Fatalf("the chat cancel must pass reason \"\" and a nil anchor, got %+v", sub.cancels[0])
+	}
 	if len(fp.updateBlocks) != 1 || len(fp.updateBlocks[0].actionIDs) != 0 {
 		t.Fatalf("card should be edited button-free on cancel, got %+v", fp.updateBlocks)
 	}
@@ -546,7 +559,7 @@ func TestChatActionCancelRun(t *testing.T) {
 // A refused Cancel (a foreign/terminal run) surfaces the user-safe message as an
 // ephemeral and leaves the card pressable.
 func TestChatActionCancelRunRefused(t *testing.T) {
-	sub := &fakeChatActionSubmitter{cancelErr: errors.New("That run has already finished.")}
+	sub := &fakeChatActionSubmitter{cancelErr: userSafeErr("That run has already finished.")}
 	fp := &fakePoster{}
 	c := NewChatActions(&fakeChatActionStore{user: store.User{ID: uuid.New()}}, sub, fp, fixedBase, nil)
 

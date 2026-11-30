@@ -166,6 +166,9 @@ func cardBlocks(v cardView, base string, nonce func() string) (blocks []slack.Bl
 		blocks = append(blocks, terminalBlocks(v)...)
 	} else {
 		blocks = append(blocks, liveBlocks(v, nonce)...)
+		if actions := cardActionBlock(v); actions != nil {
+			blocks = append(blocks, actions)
+		}
 	}
 	if foot := cardFooter(v, base); foot != "" {
 		blocks = append(blocks, slack.NewContextBlock("card_footer", mrkdwnText(foot)))
@@ -261,6 +264,25 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 		blocks = append(blocks, planBlocks(v, nonce)...)
 	}
 	return blocks
+}
+
+// cardActionBlock is the card's action row (PRD #4846), the last block before the footer of a live
+// card, or nil when the controls offer nothing. A final card never carries one. Its values and
+// confirm dialog are fixed app-authored text: nothing from the run reaches it but the run id.
+func cardActionBlock(v cardView) slack.Block {
+	if v.Terminal || !v.Controls.Cancel {
+		return nil
+	}
+	cancel := slack.NewButtonBlockElement(ActionCardCancel, encodeCardCancelValue(v.Controls.CancelRunID),
+		slack.NewTextBlockObject(slack.PlainTextType, "Cancel run", false, false))
+	cancel.Style = slack.StyleDanger
+	cancel.Confirm = slack.NewConfirmationBlockObject(
+		slack.NewTextBlockObject(slack.PlainTextType, "Cancel this run?", false, false),
+		slack.NewTextBlockObject(slack.PlainTextType, "An open PR stays open. Work not yet pushed or captured may be lost.", false, false),
+		slack.NewTextBlockObject(slack.PlainTextType, "Cancel run", false, false),
+		slack.NewTextBlockObject(slack.PlainTextType, "Keep running", false, false),
+	).WithStyle(slack.StyleDanger)
+	return slack.NewActionBlock("card_actions", cancel)
 }
 
 // showPlan reports whether the plan belongs on this state of the card: any non-terminal state

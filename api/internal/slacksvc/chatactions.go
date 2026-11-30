@@ -89,7 +89,8 @@ type ChatActionStore interface {
 
 // ChatActionSubmitter is the run service slice the chat cards drive (PRD #191 M4): the
 // lifted composite proposal ops, ownership-scoped by userID. The adapter in main
-// satisfies it over *workersvc.Service, keeping slacksvc free of a workersvc import.
+// satisfies it over *workersvc.Service and translates the service's errors into the
+// slacksvc sentinels and user-safe messages below.
 type ChatActionSubmitter interface {
 	// ConfirmProposalForUser files the proposed issue on the forge via the user's own
 	// connection (claim-first, so a double-click files exactly one). Translated errors:
@@ -105,8 +106,10 @@ type ChatActionSubmitter interface {
 	// CancelRunFromCard cancels a live run from the chat cancel card (PRD #322) via the
 	// owner-only SubmitInput(cancel). run_id is untrusted → re-resolved server-side. On
 	// refusal it returns an error whose MESSAGE is user-safe (built from the run sentinels
-	// in main, mirroring StartRunFromCard), so ChatActions can surface it.
-	CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID) error
+	// in main, mirroring StartRunFromCard), so ChatActions can surface it. The chat card
+	// passes reason "" and a nil anchor (its unlocked path); the live run card's Cancel
+	// (CardActions, PRD #4846) passes a reason and the anchor of the card pressed.
+	CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, anchor *CardAnchor) error
 	// EndChat ends a live chat (PRD #191 M6). Translated: ErrChatEnded (already
 	// terminal), ErrChatGone (not yours / gone).
 	EndChat(ctx context.Context, userID, runID uuid.UUID) error
@@ -365,7 +368,7 @@ func (c *ChatActions) startRun(ctx context.Context, a BlockAction, userID uuid.U
 // user-safe reason from the adapter. The run_id is untrusted — SubmitInput re-resolves
 // ownership + terminality, so a forged value cancels nothing the presser can't cancel.
 func (c *ChatActions) cancelRun(ctx context.Context, a BlockAction, userID, runID uuid.UUID) {
-	if err := c.svc.CancelRunFromCard(ctx, userID, runID); err != nil {
+	if err := c.svc.CancelRunFromCard(ctx, userID, runID, "", nil); err != nil {
 		c.ephemeral(ctx, a, err.Error())
 		return
 	}

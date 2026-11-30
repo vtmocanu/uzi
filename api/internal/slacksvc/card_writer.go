@@ -34,6 +34,10 @@ import (
 //   - Limits: a denied or failed run keeps its entry with a not-before time (the budget's next
 //     token, a 429's Retry-After, or a backoff of 30 s doubling to 5 min). Nothing sleeps on a
 //     limit and nothing here blocks the notifier drain.
+//   - Forced redraw (PRD #4846): a press on a card control marks the run with MarkDecisionForced,
+//     and the next pass edits the card even when its render equals the recorded fingerprint. The
+//     force stays on the entry through every retry and is dropped only by a pass whose edit was
+//     recorded and that no later forced mark overtook (cardWriter.finish).
 //   - Hand-off: after a root is created or replaced the writer enqueues a reconcile (PRD
 //     D32), so the drain re-posts only the open gate, question or pending close into the new
 //     thread (park, publication and terminal replies dropped before the root exists are the
@@ -144,6 +148,19 @@ func (n *Notifier) markCardAfter(runID uuid.UUID, prio Priority, at time.Time) {
 // gate or answered a question from Slack. It never blocks.
 func (n *Notifier) MarkDecision(runID uuid.UUID) { n.markCard(runID, PriorityDecision) }
 
+// MarkDecisionForced is MarkDecision for a press on the card itself (PRD #4846): the owner pressed
+// a control, so the message on screen may differ from what Slack was last told even when the
+// render equals the recorded fingerprint (an edit Slack accepted whose bookkeeping was lost, or a
+// stale card the press proved stale). The next pass edits the card instead of recording a check,
+// and the force stays on the entry until an edit was recorded (see cardWriter.finish). It never
+// blocks, and is a no-op while the card is off or for a run kind that never gets a card.
+func (n *Notifier) MarkDecisionForced(runID uuid.UUID) {
+	if !n.cardActive() {
+		return
+	}
+	n.cards.markEntry(runID, PriorityDecision, true)
+}
+
 // WakeAt arms a one-shot immediate mark for runID at t, keyed by an identity the caller supplies
 // (a deadline value, say). A key that is armed or already consumed is not armed again.
 func (n *Notifier) WakeAt(runID uuid.UUID, t time.Time, key string) {
@@ -229,6 +246,12 @@ type cardMark struct {
 	// holdUntil is a not-before that survives a mark landing mid-write (a retry the caller paced).
 	holdUntil time.Time
 	fails     int
+	// force makes the next pass edit the card even when its render equals the recorded fingerprint
+	// (MarkDecisionForced). forceGen is the gen of the newest forced mark: a pass that was picked at
+	// gen g clears the force only when its edit was recorded and forceGen <= g, so a forced mark
+	// that landed mid-pass is served by the next pass. Every other exit keeps the force.
+	force    bool
+	forceGen uint64
 }
 
 // gateCloseWakePrefix keys the WakeAt that retries a gate close; its wake marks at decision priority.
@@ -310,7 +333,12 @@ func (w *cardWriter) signal() {
 }
 
 // mark records a mark; a mark of a higher priority than the entry's makes it due at once.
-func (w *cardWriter) mark(runID uuid.UUID, prio Priority) {
+func (w *cardWriter) mark(runID uuid.UUID, prio Priority) { w.markEntry(runID, prio, false) }
+
+// markEntry is mark, and with force it also pins the entry to an edit: forceGen is the gen this
+// mark bumped the entry to, taken under the same lock, so finish can tell a force that was already
+// served by the pass in flight from one that landed after it was picked.
+func (w *cardWriter) markEntry(runID uuid.UUID, prio Priority, force bool) {
 	w.mu.Lock()
 	if _, ex := w.excluded[runID]; ex {
 		w.mu.Unlock()
@@ -327,6 +355,9 @@ func (w *cardWriter) mark(runID uuid.UUID, prio Priority) {
 		// A higher priority may be admitted where the entry's last attempt was denied.
 		e.prio = prio
 		e.notBefore, e.fails = time.Time{}, 0
+	}
+	if force {
+		e.force, e.forceGen = true, e.gen
 	}
 	w.mu.Unlock()
 	w.signal()
@@ -565,11 +596,13 @@ func (w *cardWriter) forgetLastWrite(runID uuid.UUID) {
 }
 
 // cardResult is how one run's pass ended: done, or retry at a time (zero with backoff: the
-// failure backoff).
+// failure backoff). edited is set only by a pass that edited the card and recorded the render; it
+// is what lets finish drop a forced mark's force.
 type cardResult struct {
 	retry   bool
 	at      time.Time
 	backoff bool
+	edited  bool
 }
 
 func cardFail() cardResult { return cardResult{retry: true, backoff: true} }
@@ -583,8 +616,9 @@ func backoffFor(fails int) time.Duration {
 }
 
 // pick selects the next due entry: highest priority, then the oldest last write. next is the
-// earliest time an entry not yet due becomes due.
-func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen uint64, found bool, next time.Time) {
+// earliest time an entry not yet due becomes due. force is the entry's force at the pick: the
+// pass it starts must edit the card whatever the fingerprint says.
+func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen uint64, force, found bool, next time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var bestLast time.Time
@@ -611,15 +645,21 @@ func (w *cardWriter) pick(now time.Time) (runID uuid.UUID, prio Priority, gen ui
 			lw = now // never written (or forgotten) counts as just written: it must not win every tie
 		}
 		if !found || e.prio > prio || (e.prio == prio && lw.Before(bestLast)) {
-			runID, prio, gen, found, bestLast = id, e.prio, e.gen, true, lw
+			runID, prio, gen, force, found, bestLast = id, e.prio, e.gen, e.force, true, lw
 		}
 	}
 	if found {
 		w.dirty[runID].pend = 0 // from here on, pend holds only the marks this serve did not see
 	}
-	return runID, prio, gen, found, next
+	return runID, prio, gen, force, found, next
 }
 
+// finish settles the entry after a pass that was picked at gen. A pass that ended without a retry
+// drops the entry when no mark landed meanwhile (its force goes with it: the pass had nothing to
+// edit, or posted a fresh root); otherwise the entry stays for the marks that landed. The force is
+// cleared only by a pass whose edit was recorded (res.edited) and only when no forced mark landed
+// after the pick (forceGen <= gen). Every retry (a backoff, a 429, a denied admission, the
+// undeliverable memo) keeps it, so the retry edits too.
 func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -633,6 +673,9 @@ func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now tim
 		} else { // a mark landed mid-write: the entry stays, ready now, at the strength of those marks only
 			e.notBefore, e.fails = time.Time{}, 0
 			e.prio, e.pend = e.pend, 0
+			if res.edited && e.forceGen <= gen {
+				e.force = false
+			}
 		}
 		return
 	}
@@ -652,14 +695,14 @@ func (w *cardWriter) finish(runID uuid.UUID, gen uint64, res cardResult, now tim
 func (w *cardWriter) pass(ctx context.Context) (processed bool, next time.Time) {
 	now := w.now()
 	wakeNext := w.promoteWakes(now)
-	runID, prio, gen, found, next := w.pick(now)
+	runID, prio, gen, force, found, next := w.pick(now)
 	if !wakeNext.IsZero() && (next.IsZero() || wakeNext.Before(next)) {
 		next = wakeNext
 	}
 	if !found {
 		return false, next
 	}
-	res := w.n.writeCard(ctx, runID, prio)
+	res := w.n.writeCard(ctx, runID, prio, force)
 	w.finish(runID, gen, res, w.now())
 	return true, next
 }
@@ -774,8 +817,9 @@ func (w *cardWriter) renderCard(v cardView, base string) (blocks []slack.Block, 
 }
 
 // writeCard serves one run's mark: it reads the run, renders its card and makes the one write the
-// anchor needs (see the file comment). prio is the strongest priority of the marks it serves.
-func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority) cardResult {
+// anchor needs (see the file comment). prio is the strongest priority of the marks it serves. With
+// force the equal-fingerprint shortcut is skipped: a card on a live anchor is always edited.
+func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority, force bool) cardResult {
 	w := n.cards
 	src := n.runCardSource()
 	if src == nil || n.cardStore == nil {
@@ -875,6 +919,7 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	pp := n.publicationParkOf(ctx, rc)
 	base, _ := n.baseURL(ctx)
 	view := projectCard(dto, rc, pp, readAt)
+	view.Controls = cardControlsOf(rc, dto, readAt, cardControlConfig{runTimeout: n.runTimeout, runWallCeiling: n.runWallCeiling})
 	blocks, fallback, fp := w.renderCard(view, base)
 	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
 	render := func() (string, []slack.Block) { return fallback, blocks }
@@ -922,10 +967,12 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 		return cardResult{}
 	}
 
-	// A live anchor on the verified DM: an equal fingerprint makes no call.
+	// A live anchor on the verified DM: an equal fingerprint makes no call, unless a press forced the
+	// pass (the message on screen may not be the one the fingerprint says Slack holds).
 	var current store.SlackRunMessage
+	edited := false
 	// An empty fingerprint (a render that could not be hashed) never matches: the card is written.
-	if fp != "" && anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
+	if !force && fp != "" && anchor.CardFingerprint.Valid && anchor.CardFingerprint.String == fp {
 		row, err := n.cardStore.RecordSlackCardCheck(ctx, store.RecordSlackCardCheckParams{
 			CardSeq: pgtype.Int8{Int64: meta.seq, Valid: true}, CardRenderedStatus: pgconv.Text(meta.status), Final: meta.final,
 			RunID: runID, ChannelID: anchor.ChannelID, RootTs: anchor.RootTs,
@@ -971,13 +1018,14 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 			return n.cardRecordFailed("record card render", err)
 		}
 		current = row
+		edited = true
 	}
 	w.setLastWrite(runID, w.now())
 	if meta.final {
 		w.forgetLastWrite(runID)
 	}
 	n.cardThreadWork(ctx, rc, current)
-	return cardResult{}
+	return cardResult{edited: edited}
 }
 
 // bindMemoedRoot inserts the anchor for a first root Slack already accepted. An insert that finds

@@ -28,6 +28,15 @@ package workersvc
 //     roster validation, milestone/contract/budget freeze, enqueue and override.
 //     Its caller owns the transaction and checks pending revisions after locking.
 //
+//   - submitInputForRun cancel (the Slack card's Cancel, submitCardCancel) uses q for
+//     hasLivePoller and RunHasPendingOutcomeLease, CancelRunServerSide and
+//     CreateStopVerdictInput, and p and now for the heartbeat staleness test. Its caller owns
+//     the transaction, holds the worker, run, anchor and users row locks, and runs the
+//     captured server-side fan-out (fanOutSink) on the outer service after COMMIT. The
+//     discard branch (cancelPendingOutcomeRun, which has its own transaction and fan-out) is
+//     never reached from the card: submitCardCancel passes inner options that carry only
+//     fanOutSink, so a pending outcome is ErrOutcomePendingConfirmationRequired.
+//
 // Trackers retain their own guarded identity. Job generation, promoter queues,
 // sweeper cursors, atomics and locks are fresh zero values, never copied.
 // No transaction opener, connection acquirer, background runner, broadcaster or

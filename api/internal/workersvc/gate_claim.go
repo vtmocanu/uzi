@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
@@ -20,6 +21,9 @@ import (
 // Precondition (SlackGatePrecondition) and the claim id as ClientRef, and finally settles,
 // restores or clears the claim. The write path and the reconciler both lock the anchor row, so
 // a late writer whose claim was restored or replaced is refused with no input written.
+//
+// The same file holds the live run card's Cancel (PRD #4846): submitClaimedGate routes a `cancel`
+// that carries SubmitInputOptions.CardAnchor to submitCardCancel, which runs in runLockedCardTx.
 
 var (
 	// ErrGateClaimLost is what SlackGatePrecondition returns when the anchor no longer holds
@@ -31,11 +35,15 @@ var (
 	// on is gone, so nothing was written and the claim stays restorable.
 	ErrGateDeliveryInvalidated = errors.New("the gate card's delivery was invalidated")
 	// ErrGateClaimNotApplicable refuses Precondition/ClientRef on any kind but approve_plan,
-	// reject_plan and revise_plan.
-	ErrGateClaimNotApplicable = errors.New("a gate claim applies only to approve_plan, reject_plan and revise_plan")
+	// reject_plan and revise_plan, and CardAnchor on any kind but a plain `cancel` (a card
+	// cancel carries no Precondition, ClientRef, PostWrite, ExpectedGateRevision,
+	// Reconciliation, DiscardPendingOutcome, OverrideCapabilities or agent selection, so a
+	// `cancel` that carries Precondition or ClientRef instead of a CardAnchor is refused too).
+	ErrGateClaimNotApplicable = errors.New("a gate claim applies only to approve_plan, reject_plan and revise_plan, and a card anchor only to cancel")
 	// ErrGateTxNotStarted wraps a failure of the claimed gate transaction's setup (BEGIN, the
-	// SET LOCAL timeouts, or the initial run lock) before anything was written. It is a
-	// definite not-written outcome, unlike an error from COMMIT.
+	// SET LOCAL timeouts, a lock taken before the row locks, or the worker and run row locks)
+	// before anything was written. It is a definite not-written outcome, unlike an error from
+	// COMMIT.
 	ErrGateTxNotStarted = errors.New("the gate transaction did not start")
 )
 
@@ -133,11 +141,13 @@ func commitGateTx(ctx context.Context, tx pgx.Tx, claimed bool) error {
 	return err
 }
 
-// submitClaimedGate is the Slack gate path of submitInput (opts.Precondition or opts.ClientRef
-// set). approve_plan rides admitApproval; reject_plan and revise_plan ride one run-locked
-// transaction. A unique violation on the client_ref index means this claim's verdict already
+// submitClaimedGate is the Slack path of submitInput (opts.Precondition, opts.ClientRef or
+// opts.CardAnchor set). approve_plan rides admitApproval; reject_plan and revise_plan ride one
+// run-locked transaction; `cancel` rides the live run card's transaction (submitCardCancel) and only
+// with a CardAnchor. A unique violation on the client_ref index means this claim's verdict already
 // landed (an earlier attempt committed); it is answered from a new transaction as success with
-// SubmitInputResult.AlreadyLanded set.
+// SubmitInputResult.AlreadyLanded set. Every other kind, a CardAnchor on a gate verdict, and a
+// card cancel carrying any other claim option are ErrGateClaimNotApplicable.
 func (s *Service) submitClaimedGate(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *AgentSelection, opts SubmitInputOptions) (SubmitInputResult, error) {
 	var (
 		res SubmitInputResult
@@ -145,12 +155,24 @@ func (s *Service) submitClaimedGate(ctx context.Context, userID, runID uuid.UUID
 	)
 	switch kind {
 	case "approve_plan":
+		if opts.CardAnchor != nil {
+			return SubmitInputResult{}, ErrGateClaimNotApplicable
+		}
 		res, err = s.admitApproval(ctx, userID, runID, body, sel, opts)
 	case "reject_plan", "revise_plan":
+		if opts.CardAnchor != nil {
+			return SubmitInputResult{}, ErrGateClaimNotApplicable
+		}
 		if sel != nil {
 			return SubmitInputResult{}, fmt.Errorf("%w: an agent selection is only valid when approving a plan", ErrInvalidSelection)
 		}
 		res, err = s.submitClaimedVerdict(ctx, userID, runID, kind, body, opts)
+	case "cancel":
+		if !isPlainCardCancel(sel, opts) {
+			return SubmitInputResult{}, ErrGateClaimNotApplicable
+		}
+		// The card cancel has no client_ref, so the unique-violation answer below never applies.
+		return s.submitCardCancel(ctx, userID, runID, body, opts)
 	default:
 		return SubmitInputResult{}, ErrGateClaimNotApplicable
 	}
@@ -160,10 +182,193 @@ func (s *Service) submitClaimedGate(ctx context.Context, userID, runID uuid.UUID
 	return res, err
 }
 
+// isPlainCardCancel reports whether (sel, opts) are exactly a live run card Cancel: a CardAnchor and
+// no other bypass or claim option. Everything else a cancel can carry (the pending-outcome discard,
+// a client_ref, an expected gate revision, a post-write hook, another precondition, a reconciliation,
+// the capability override, an approval-only digest or semantic approval, an agent selection) belongs
+// to another path, so the card never silently drops one.
+func isPlainCardCancel(sel *AgentSelection, opts SubmitInputOptions) bool {
+	return opts.CardAnchor != nil && sel == nil &&
+		!opts.DiscardPendingOutcome && !opts.OverrideCapabilities &&
+		opts.ClientRef == uuid.Nil && opts.ExpectedGateRevision == nil &&
+		opts.PostWrite == nil && opts.Precondition == nil && opts.Reconciliation == nil &&
+		opts.SemanticApproval == nil && opts.ExpectedResetStateDigest == ""
+}
+
+// submitCardCancel writes the live run card's Cancel (PRD #4846) in ONE run-locked card
+// transaction (runLockedCardTx with the worker lock, no settings lock). Under the worker, run,
+// anchor and users locks it requires the anchor to still name the card (SlackCardPrecondition:
+// ErrCardAnchorMoved), the presser to still be the owner's confirmed, active, notify-on Slack link
+// (LockSlackActorForShare: ErrRunNotFound when it is not) and the run not to be an eval trial
+// (ErrEvalInputNotAllowed), then runs the unchanged cancel branch of submitInputForRun on the
+// tx-bound facade. That branch refuses a pending terminal outcome
+// (ErrOutcomePendingConfirmationRequired: the inner options never carry DiscardPendingOutcome),
+// cancels a run without a live poller server-side, and stamps stop_kind and stop_reason plus one
+// cancel input for a run with a live poller. The server-side terminal fan-out is captured through
+// fanOutSink and runs on the OUTER service only after COMMIT succeeded; any other result skips it.
+// body is the cancel reason.
+func (s *Service) submitCardCancel(ctx context.Context, userID, runID uuid.UUID, body string, opts SubmitInputOptions) (SubmitInputResult, error) {
+	anchor := *opts.CardAnchor
+	precondition := SlackCardPrecondition(anchor.ChannelID, anchor.RootTS)
+	var (
+		res    SubmitInputResult
+		fanOut func(*Service)
+	)
+	err := s.runLockedCardTx(ctx, userID, runID, true, nil, func(ctx context.Context, _ pgx.Tx, q *store.Queries, run store.Run) error {
+		fanOut = nil
+		if err := precondition(ctx, q, run); err != nil {
+			return err
+		}
+		// The users row is the LAST row lock (worker, run, anchor, users): it is held FOR SHARE to
+		// COMMIT, so a link revocation either committed before this statement (no row) or waits.
+		_, err := q.LockSlackActorForShare(ctx, store.LockSlackActorForShareParams{
+			OwnerID: userID, PresserSlackID: pgconv.TextOrNull(anchor.PresserSlackID),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRunNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if run.Kind == runkind.EvalTrial {
+			return ErrEvalInputNotAllowed
+		}
+		inner := SubmitInputOptions{fanOutSink: &fanOut}
+		r, err := s.boundClaimControlService(q).submitInputForRun(ctx, userID, runID, run, "cancel", body, nil, inner)
+		if err != nil {
+			return err
+		}
+		res = r
+		return nil
+	})
+	if err != nil {
+		return SubmitInputResult{}, err
+	}
+	// Committed: from here the cancel is a success whatever the fan-out does.
+	if fanOut != nil {
+		fanOut(s)
+	}
+	return res, nil
+}
+
+// runLockedCardTx runs fn in ONE READ COMMITTED transaction (lock_timeout 2s, statement_timeout 5s)
+// that takes its row locks in the canonical order, so a Slack card press decides on the same
+// committed state it writes under (PRD #4846 D16). Inside the transaction:
+//
+//  1. BEGIN, READ COMMITTED, setClaimedGateTimeouts;
+//  2. beforeRowLocks, when set, before any row lock (a Slack card Extend passes
+//     store.LockSettingsAdmission here; Cancel passes nil and takes no settings lock). A failure is
+//     ErrGateTxNotStarted;
+//  3. when lockWorker is set: GetRunWorkerRef (an owner-scoped read used ONLY to order the locks;
+//     no row is ErrRunNotFound), then GetWorkerForUpdate on the observed worker (no row counts as
+//     "moved");
+//  4. GetRunByIDForUpdate, the one decision read (no row is ErrRunNotFound; another owner's run and
+//     a cross_check run are ErrRunNotFound too);
+//  5. when lockWorker is set and the locked run's worker is not the observed one (or the observed
+//     worker row was gone): the transaction is rolled back and the WHOLE sequence repeats ONCE in a
+//     NEW transaction. The locks are never re-taken inside the same transaction, which would invert
+//     worker -> run; a second mismatch is ErrCardRetry;
+//  6. fn, then COMMIT through commitGateTx: every COMMIT error wraps ErrCommitUncertain.
+//
+// A failure of steps 1 to 4 is ErrGateTxNotStarted (a definite not-written outcome; the cause, a
+// pgconn.PgError such as 55P03 or 40P01 included, stays reachable through errors.As). An error from
+// fn is returned as is. fn runs at most once, only on the attempt whose locks matched. The caller
+// runs any post-commit fan-out on the outer service after this returns nil.
+func (s *Service) runLockedCardTx(ctx context.Context, userID, runID uuid.UUID, lockWorker bool,
+	beforeRowLocks func(ctx context.Context, tx pgx.Tx) error,
+	fn func(ctx context.Context, tx pgx.Tx, q *store.Queries, run store.Run) error,
+) error {
+	beginner := s.txBeginner
+	if beginner == nil {
+		beginner, _ = s.q.(TxBeginner)
+	}
+	if beginner == nil {
+		return errors.New("card submission requires transaction support")
+	}
+	attempts := 1
+	if lockWorker {
+		attempts = 2
+	}
+	for range attempts {
+		moved, err := runLockedCardTxOnce(ctx, beginner, userID, runID, lockWorker, beforeRowLocks, fn)
+		if err != nil || !moved {
+			return err
+		}
+	}
+	return ErrCardRetry
+}
+
+// runLockedCardTxOnce is one transaction of runLockedCardTx. It reports moved=true, having written
+// nothing and rolled back, when lockWorker is set and the run's worker changed between the unlocked
+// worker read and the run lock.
+func runLockedCardTxOnce(ctx context.Context, beginner TxBeginner, userID, runID uuid.UUID, lockWorker bool,
+	beforeRowLocks func(ctx context.Context, tx pgx.Tx) error,
+	fn func(ctx context.Context, tx pgx.Tx, q *store.Queries, run store.Run) error,
+) (moved bool, err error) {
+	opener := &Service{txBeginner: beginner}
+	tx, err := opener.beginReadCommitted(ctx)
+	if err != nil {
+		return false, gateTxNotStarted(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := setClaimedGateTimeouts(ctx, tx); err != nil {
+		return false, gateTxNotStarted(err)
+	}
+	if beforeRowLocks != nil {
+		if err := beforeRowLocks(ctx, tx); err != nil {
+			return false, gateTxNotStarted(err)
+		}
+	}
+	q := store.New(tx)
+	var observed pgtype.UUID
+	workerGone := false
+	if lockWorker {
+		observed, err = q.GetRunWorkerRef(ctx, store.GetRunWorkerRefParams{ID: runID, UserID: userID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrRunNotFound
+		}
+		if err != nil {
+			return false, gateTxNotStarted(err)
+		}
+		if observed.Valid {
+			// The worker row is locked BEFORE the run row (workers, then runs, then users: the
+			// order every lease writer and the stale-worker passes use), so a lease or overflow
+			// writer either committed before the run is read below or waits for our COMMIT.
+			if _, err := q.GetWorkerForUpdate(ctx, uuid.UUID(observed.Bytes)); errors.Is(err, pgx.ErrNoRows) {
+				workerGone = true
+			} else if err != nil {
+				return false, gateTxNotStarted(err)
+			}
+		}
+	}
+	run, err := q.GetRunByIDForUpdate(ctx, runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrRunNotFound
+	}
+	if err != nil {
+		return false, gateTxNotStarted(err)
+	}
+	if run.UserID != userID || run.Kind == runkind.CrossCheck {
+		return false, ErrRunNotFound
+	}
+	if lockWorker && (workerGone || run.WorkerID.Valid != observed.Valid || (observed.Valid && run.WorkerID.Bytes != observed.Bytes)) {
+		return true, nil
+	}
+	if err := fn(ctx, tx, q, run); err != nil {
+		return false, err
+	}
+	if err := commitGateTx(ctx, tx, true); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // submitClaimedVerdict writes a reject_plan or revise_plan verdict in ONE read-committed,
 // run-locked transaction (lock order: run, then the anchor inside Precondition). The server-side
 // reject fan-out runs on the OUTER service only after COMMIT succeeded; any other result skips
-// it. The tx-bound service has no broadcaster, so the fan-out must not run there.
+// it. The tx-bound service has no broadcaster, so the fan-out must not run there. The live run
+// card's Cancel is not a gate verdict: it has its own transaction (runLockedCardTx), which also
+// locks the run's worker first.
 func (s *Service) submitClaimedVerdict(ctx context.Context, userID, runID uuid.UUID, kind, body string, opts SubmitInputOptions) (SubmitInputResult, error) {
 	beginner := s.txBeginner
 	if beginner == nil {

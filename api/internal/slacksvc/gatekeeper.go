@@ -34,9 +34,8 @@ type GateStore interface {
 // PlanGateSubmitter is the slice of the run service the gatekeeper drives: read a
 // run (ownership-scoped, for the stale-click status check), submit a reject
 // steering input, and submit an approve carrying the agent SOURCE. *workersvc.Service
-// satisfies it through a thin adapter in main, keeping slacksvc free of a workersvc
-// import — SubmitApproval takes the source as a plain string, and the adapter builds
-// the workersvc.AgentSelection.
+// satisfies it through a thin adapter in main — SubmitApproval takes the source as a
+// plain string, and the adapter builds the workersvc.AgentSelection.
 type PlanGateSubmitter interface {
 	// GateClaimer is the claim seam every gate verdict goes through (PRD #4847 module 3): the
 	// handlers claim the anchor, write the verdict with SubmitClaimedGate and settle or restore
@@ -100,7 +99,7 @@ type PlanGateSubmitter interface {
 	// ownership, terminality, and the chat-vs-issue kind server-side. On refusal it
 	// returns an error whose MESSAGE is user-safe (built from the run sentinels in main,
 	// mirroring StartRunFromCard/CancelRunFromCard), so the replier surfaces a helpful
-	// line without importing workersvc.
+	// line from the adapter's copy.
 	SteerRunFromCard(ctx context.Context, userID, runID uuid.UUID, message string) error
 }
 

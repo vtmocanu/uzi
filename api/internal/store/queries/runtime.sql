@@ -698,6 +698,15 @@ RETURNING *;
 -- name: GetRunByIDForUser :one
 SELECT * FROM runs WHERE id = @id AND user_id = @user_id;
 
+-- name: GetRunWorkerRef :one
+-- PRD #4846: the owner-scoped, UNLOCKED read of a run's worker_id (NULL when the run holds no
+-- worker). It exists only to ORDER the locks of the Slack card's Cancel transaction (worker row
+-- first, then the run row: the canonical worker -> run order documented at GetWorkerForUpdate).
+-- It is never the decision read: the caller re-reads the run under its FOR UPDATE lock and, when
+-- the locked row's worker_id is not the one observed here, rolls back and retries once in a new
+-- transaction. No row (an absent run, or another owner's) is pgx.ErrNoRows.
+SELECT worker_id FROM runs WHERE id = @id AND user_id = @user_id;
+
 -- name: RunPriorityClass :one
 -- Pure scalar eval of fn_run_priority_class (PRD #320 D8) for a single run whose
 -- row is already in hand: the display class from the SAME SQL function ClaimRun's

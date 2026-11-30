@@ -21,8 +21,9 @@ import (
 // to a bounded per-Slack-user lane:
 //
 //   - block actions whose id is a gate action (isGateAction, never the URL button
-//     slack_gate_open) or a question action (isQuestionAction) run on the pressing
-//     user's lane, AFTER the ACK;
+//     slack_gate_open), a question action (isQuestionAction) or a card control action
+//     (isCardAction: Cancel run on the live run card) run on the pressing user's lane,
+//     AFTER the ACK;
 //   - a view_submission is admitted to its user's lane only when that lane is idle
 //     and a lane slot is free, and its ACK is the lane worker's ViewResponse (or a
 //     guard's empty ACK at received_at+2.5 s, or the inline busy refusal);
@@ -99,9 +100,9 @@ func isQuestionAction(actionID string) bool {
 }
 
 // isLanedAction reports whether a block action runs on its user's lane rather than
-// inline: a gate button (except the URL button) or a question button.
+// inline: a gate button (except the URL button), a question button or a card control.
 func isLanedAction(actionID string) bool {
-	return isGateAction(actionID) || isQuestionAction(actionID)
+	return isGateAction(actionID) || isQuestionAction(actionID) || isCardAction(actionID)
 }
 
 // ViewSubmission is one modal submission, resolved from a Socket Mode envelope.
@@ -220,7 +221,8 @@ type Interactive struct {
 	Notices EphemeralPoster
 	// Limiter is the per-Slack-user flood window shared with the Replier. Laned
 	// handlers of module 2/3 draw on it for question actions, modal opens and
-	// submissions; the transport applies it to every view_submission.
+	// submissions, and CardActions for card control presses; the transport applies
+	// it to every view_submission.
 	Limiter *Limiter
 
 	clk *interactiveClock // nil = real clock; tests inject

@@ -94,6 +94,19 @@ type SubmitInputOptions struct {
 	// either and keep the unchanged paths.
 	Precondition func(ctx context.Context, q *store.Queries, run store.Run) error
 	ClientRef    uuid.UUID
+	// CardAnchor is the Slack live run card's Cancel seam (PRD #4846): the card message a press
+	// was made on and the Slack member who pressed it. It is legal on `cancel` ONLY (every other
+	// kind is ErrGateClaimNotApplicable) and excludes Precondition, ClientRef, PostWrite,
+	// ExpectedGateRevision, Reconciliation, DiscardPendingOutcome, OverrideCapabilities and a
+	// selection (each is ErrGateClaimNotApplicable). It moves the cancel onto the card's
+	// transaction (runLockedCardTx: READ COMMITTED, lock_timeout 2s, statement_timeout 5s; row
+	// locks worker, run, anchor, users, with the settings advisory lock never taken). Under those
+	// locks it requires the anchor to still name the card (ErrCardAnchorMoved) and the presser to
+	// still be the owner's confirmed, active, notify-on Slack link (ErrRunNotFound), then runs the
+	// unchanged cancel branch, so a run with a pending terminal outcome is
+	// ErrOutcomePendingConfirmationRequired and is never discarded from the card. Every error
+	// COMMIT returns wraps ErrCommitUncertain. Web, CLI, chat and automatic stop never set it.
+	CardAnchor *CardAnchor
 	// PostWrite is the claimed path's post-write hook (PRD #4845): it runs on the tx-bound queries
 	// after the verdict (and any server-side reject) was written and immediately BEFORE COMMIT, on
 	// every commit branch of the claimed transaction. A non-nil error rolls the transaction back
@@ -105,9 +118,10 @@ type SubmitInputOptions struct {
 	fanOutSink *func(outer *Service)
 }
 
-// claimedGate reports whether the options select the transactional Slack gate path.
+// claimedGate reports whether the options select the transactional Slack path (the plan-gate
+// claim seam or the live run card's Cancel seam).
 func (o SubmitInputOptions) claimedGate() bool {
-	return o.Precondition != nil || o.ClientRef != uuid.Nil
+	return o.Precondition != nil || o.ClientRef != uuid.Nil || o.CardAnchor != nil
 }
 
 // clientRefParam is the nullable client_ref the verdict INSERTs take.

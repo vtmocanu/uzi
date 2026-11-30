@@ -139,9 +139,9 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 | 💤 Stalled | 🔁 Looping | ⏰ Near timeout |
 | ⏳ Waiting for a worker | ⏸️ Awaiting approval | 🔒 Vault locked |
 
-- **Live run card**: the run's first DM (the root message) is a read-only
-  card that uzi edits in place as the run progresses; edits never send a new
-  notification, so it stays quiet while the thread carries the alerts. It
+- **Live run card**: the run's first DM (the root message) is a card that uzi
+  edits in place as the run progresses; edits never send a new notification,
+  so it stays quiet while the thread carries the alerts. It
   shows the same run state the web page does: status, a progress bar and
   percent, the current milestone and phase, the model-written
   [Now](./run-activity.md#now-summary) note (when your Now setting is on),
@@ -154,10 +154,37 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   `cost unavailable`, and a run with no usage yet shows nothing, never `$0`.
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
-  so each viewer sees them in their own timezone. The card has no buttons:
-  the plan, gate card, question, milestone lines, health nudges and final
-  reply stay in the thread and remain the only places you can act. When the
-  run ends the card shows the final state.
+  so each viewer sees them in their own timezone. The card carries
+  owner-only controls (currently **Cancel run**, see **Card controls**
+  below); the plan, gate card, question, milestone lines, health nudges and
+  final reply stay in the thread, where you approve, answer and steer. When
+  the run ends the card shows the final state, without buttons.
+- **Card controls**: every card of a run that has not finished ends with a
+  **Cancel run** button, the last row before the `Updated … · Open in uzi`
+  footer. A final card has no buttons.
+  - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
+    dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
+    or captured may be lost.* Its buttons are **Cancel run** and **Keep
+    running**; nothing happens until you confirm.
+  - **What a confirmed cancel does.** The run is cancelled through the same
+    server path as the web and CLI, with the stop reason `cancelled from
+    Slack`. An open PR stays open. You get a message only you can see,
+    **Cancel sent; the card updates when the run stops.** If the run's worker
+    is live, the cancel is delivered to the worker, so the card changes when the
+    run actually stops rather than at the press.
+  - **Owner only, and only from the current card.** The press must come from
+    the run's owner, in their own DM with uzi, on the run's current card. A
+    forwarded copy, an old card replaced after a Slack relink, or a press from
+    anyone else gets **That run isn't yours, or it no longer exists.** An old
+    or replaced card in your own DM gets **This card is no longer current. Use
+    the latest card for this run in your DM with uzi.** A Slack relink, unlink,
+    deactivation, or turning DMs off makes the button refuse.
+  - **Refusals** are shown only to you: **That run has already finished.**;
+    **This run has a result waiting on its worker; resolve it in uzi.**
+    (nothing is discarded); **Couldn't check that run, try again.**; and for
+    an eval trial, **Eval trials are controlled through their eval; cancel the
+    eval in uzi.**
+  - Card presses share the **Interactive rate limit** below.
 - **Delivery rules for the card and thread**: Slack delivery requires an
   *active* uzi account, so a deactivated owner gets no Slack messages and any
   notices still pending for them are settled. Every send re-checks your
@@ -296,10 +323,11 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     run you answered doesn't move, open it in uzi and answer there.
 - **Steering a live run**: reply in the thread outside a gate and it's
   submitted as a follow-up instruction, with a ✅ reaction as the ack.
-- **Interactive rate limit**: thread replies, question buttons and the
-  question, feedback and reject forms (opening and submitting them) share one
-  limit of 20 per minute per Slack user. Only presses that open a form,
-  question buttons and form submissions count; **Approve** and the legacy **Reject without reason**
+- **Interactive rate limit**: thread replies, question buttons, run-card
+  button presses and the question, feedback and reject forms (opening and
+  submitting them) share one limit of 20 per minute per Slack user. Only
+  presses that open a form, question buttons, card button presses and form
+  submissions count; **Approve** and the legacy **Reject without reason**
   button do not. Over the limit, a press or a thread reply is ignored without a
   reply, and a form submission shows **Too many requests, try again in a
   minute** on the form; nothing is sent.
@@ -335,7 +363,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   directive"** and its context line shows how many of the plan's milestones
   actually shipped (e.g. `3 of 7 milestones`). This is **surface-only** —
   Slack shows the outcome after the fact, but you can't set a scope ceiling
-  or stop a run from Slack itself; use the CLI or web run view.
+  or stop a run at its completed milestones from Slack itself; use the CLI or
+  web run view. (The card's **Cancel run** is different: it ends the run.)
 - For a [Plan cross-check](./cross-check.md) park, the plan-gate card
   includes `Plan cross-check: <reason>` (for example, changes requested,
   blocked or timed out), with bounded, sanitized reason text. Checker

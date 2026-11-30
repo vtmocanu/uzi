@@ -89,6 +89,10 @@ type cardView struct {
 	// re-renders byte-identically. Zero drops the footer's Updated token.
 	Updated time.Time
 
+	// Controls is what the action row offers (cardControlsOf). The writer sets it right after
+	// projectCard; the zero value renders no action row.
+	Controls cardControls
+
 	// planFallback renders the plan as a rich_text bullet list instead of a plan block (the
 	// writer sets it after Slack answered invalid_blocks for a plan).
 	planFallback bool

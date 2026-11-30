@@ -238,7 +238,7 @@ An agent drives it fully headless with a Bearer token in `UZI_TOKEN`: no browser
 
 ## And more
 
-- **[Chat](docs/chat.md) and [Slack](docs/slack.md)**: a conversational surface in the web app or a Slack DM, and run notifications you can approve, reject, or steer from Slack.
+- **[Chat](docs/chat.md) and [Slack](docs/slack.md)**: a conversational surface in the web app or a Slack DM, and run notifications you can approve, reject, steer, or cancel from Slack.
 - **[Handoff](docs/handoff.md)**: a lighter lane that pushes your local working tree to a branch and starts a run with no issue and no plan gate.
 - **[Findings](docs/findings.md)**: incidental bugs a run spots outside its task, deduped and filed on your say-so.
 - **The worker fleet**: load balancing across workers, [ephemeral workers](docs/hosted-workers.md) for one-off capabilities, and on-demand [devbox](https://www.jetify.com/devbox) tools ([worker docs](docs/worker-tools.md)).
