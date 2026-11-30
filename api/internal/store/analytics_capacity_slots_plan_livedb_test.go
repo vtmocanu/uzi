@@ -28,15 +28,22 @@ import (
 //     bucket_start < outside_before line) read worker_capacity_samples through
 //     worker_capacity_samples_user_idx (an Index Scan, an Index Only Scan, or a Bitmap Heap Scan
 //     over a Bitmap Index Scan of that index) on every seed, with a bucket_start upper bound in the
-//     Index Cond. With a plain bucket_start bound the planner served history_start of a late owner,
-//     and the count when outside_before sat mid-table, through
-//     worker_capacity_samples_bucket_start_idx with user_id as a Filter, reading the fleet rows
-//     before the owner's: the late-owner and mid-table seeds are those shapes and are the ones the
-//     guard must fail on under the old text.
+//     Index Cond. Both subqueries keep the plain bucket_start < now line. Under a plain user_id
+//     equality, history_start (a min(bucket_start), ordered by bucket_start) was served by
+//     worker_capacity_samples_bucket_start_idx with user_id as a Filter for a late owner, walking
+//     the fleet rows before the owner's; and with a second plain bucket_start < outside_before
+//     line the count was served the same way when outside_before sat mid-table. The late-owner seed
+//     is the first shape and the mid-table seed (and the uniform calendars from day 1) the second;
+//     the guard must fail on them under the old text. DBA note: on PG 18.7 the count's row
+//     comparison filters but does not stop the user_idx scan at outside_before, so the count costs
+//     the owner's own index entries up to now, not the entries below outside_before.
 //   - The owner grid-point scan is the one read relaxed to either index (still bounded by a
-//     bucket_start condition), on the seeds where every row of the calendar range is the owner's
-//     (late-owner, mid-table) or the range is the last 28% of the table (day-3 calendar); it is not
-//     what these subqueries changed. Only the outside count logs estimated against actual rows.
+//     bucket_start condition), and only where it is true that bucket_start_idx is a fair choice for
+//     it: on the late-owner seed, where the rows of the calendar range belong to the owner alone
+//     (the seed checks it), and on the uniform day-3 calendar, where the range is the last 28% of
+//     the table. On the mid-table seed, where the owner holds about 20% of the calendar range, the
+//     owner grid-point scan is asserted on user_idx. The grid-point scan is not what these
+//     subqueries changed. Only the outside count logs estimated against actual rows.
 //   - ALL-USERS statement: the grid-point scan, history_start and the count read an index whose
 //     leading column is bucket_start (worker_capacity_samples_bucket_start_idx); only the grid-point
 //     scan and the count may instead be a sequential scan, and only where the run does not disable
@@ -49,8 +56,8 @@ import (
 // Three seeds: a uniform fleet explained with sequential scans disabled (proves the index paths
 // exist and carry the bounds), and a late-owner fleet and a mid-table-owner fleet explained WITHOUT
 // any enable_* override after ANALYZE only (no VACUUM, autovacuum off, so the visibility map stays
-// unset), the shapes on which the plain bucket_start bound chose the bucket_start index and
-// filtered by owner.
+// unset), the shapes on which the plain-equality history_start and the plain outside_before bound
+// chose the bucket_start index and filtered by owner.
 
 // slotsPlanNode is one node of an EXPLAIN (FORMAT JSON) plan, with the condition fields the
 // guard reads.
@@ -409,8 +416,9 @@ func slotsJoinTypes(n slotsPlanNode, into []string) []string {
 }
 
 // slotsSeedRange inserts one sample per user, per each of four workers, per grid point in
-// [from, to] taken every step points, interleaved by grid point. A seventh of the samples are stale
-// and an eleventh unattributed.
+// [from, to] that is a multiple of step (so the points are the multiples of step at or after
+// from), interleaved by grid point. A seventh of the samples are stale and an eleventh
+// unattributed.
 func slotsSeedRange(ctx context.Context, t *testing.T, pool *pgxpool.Pool, users []uuid.UUID, from, to, step int) {
 	t.Helper()
 	firsts := make([]int, len(users))
@@ -549,8 +557,8 @@ func TestAnalyticsCapacitySlotsPlanGuardLiveDB(t *testing.T) {
 
 	// A late owner on a large fleet: the other users' rows fill the early part of the grid and the
 	// owner's rows, a fifth of the table, sit only at its end. Statistics came from ANALYZE alone,
-	// and no enable_* setting is changed, so the planner chooses for itself. With a plain
-	// bucket_start bound the owner's history_start was read through
+	// and no enable_* setting is changed, so the planner chooses for itself. Under a plain user_id
+	// equality the owner's history_start (a min(bucket_start)) was read through
 	// worker_capacity_samples_bucket_start_idx with user_id as a Filter, walking every earlier row
 	// of the fleet.
 	t.Run("late owner, ANALYZE only, planner's own choice", func(t *testing.T) {
@@ -573,14 +581,20 @@ func TestAnalyticsCapacitySlotsPlanGuardLiveDB(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM worker_capacity_samples WHERE user_id = $1 AND bucket_start < $2`, owner, starts[0]).Scan(&outside); err != nil || outside == 0 {
 			t.Fatalf("calibration: the owner has %d samples before outside_before (err %v), want a non-empty range", outside, err)
 		}
-		slotsCheckOwnerAndAll(ctx, t, pool, "late owner", owner, now, starts, ends)
+		// The relaxed grid-point scan below is only fair because the calendar range holds the owner's rows
+		// alone (the other users' rows end at grid point 3,999): check it.
+		var foreign int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM worker_capacity_samples WHERE user_id <> $1 AND bucket_start >= $2 AND bucket_start < $3`, owner, starts[0], now).Scan(&foreign); err != nil || foreign != 0 {
+			t.Fatalf("calibration: %d other-user samples in the calendar range (err %v), want none", foreign, err)
+		}
+		slotsCheckOwnerAndAll(ctx, t, pool, "late owner", owner, now, starts, ends, true)
 	})
 
 	// A mid-table owner: four fleet users fill days 0 to 60 and the owner, 14% of the table, starts on
-	// day 20 and runs to day 60. outside_before is the owner's first sample (day 20, a third of the
-	// way into the table), so the owner has no rows below it but a plain bucket_start bound handed
-	// bucket_start_idx a third of the fleet to read and filter by owner. Samples are every 15
-	// minutes to keep the seed small.
+	// day 20 and runs to day 60 (20% of the rows in the calendar range). outside_before is the owner's
+	// first sample (day 20, a third by time and 28.6% of the rows), so the owner has no rows below it
+	// but a plain bucket_start < outside_before line handed bucket_start_idx that share of the fleet
+	// to read and filter by owner. Samples are every 15 minutes to keep the seed small.
 	t.Run("owner mid-table, outside_before at the owner's first sample", func(t *testing.T) {
 		ctx, pool := slotsDB(t)
 		owner := seedCapUser(ctx, t, pool, "slots-mid-owner@e2e")
@@ -596,15 +610,17 @@ func TestAnalyticsCapacitySlotsPlanGuardLiveDB(t *testing.T) {
 
 		now := slotsAt(17280 + 100)
 		starts, ends := slotsCalendar(20, 1, 41)
-		slotsCheckOwnerAndAll(ctx, t, pool, "mid-table owner", owner, now, starts, ends)
+		// The owner grid-point scan is asserted on user_idx here (no looseGrid).
+		slotsCheckOwnerAndAll(ctx, t, pool, "mid-table owner", owner, now, starts, ends, false)
 	})
 }
 
 // slotsCheckOwnerAndAll explains both statements without any enable_* override and checks them. The
-// owner's grid-point scan is relaxed (every row of the calendar range is the owner's in these
-// seeds); its history_start and outside count must read user_idx. The all-users statement keeps a
-// sequential scan open for the grid-point scan and the count: they read most of the history.
-func slotsCheckOwnerAndAll(ctx context.Context, t *testing.T, pool *pgxpool.Pool, name string, owner uuid.UUID, now time.Time, starts, ends []time.Time) {
+// owner's history_start and outside count must read user_idx; its grid-point scan too unless
+// looseGrid is set (only for a seed whose calendar range holds the owner's rows alone). The
+// all-users statement keeps a sequential scan open for the grid-point scan and the count: they read
+// most of the history.
+func slotsCheckOwnerAndAll(ctx context.Context, t *testing.T, pool *pgxpool.Pool, name string, owner uuid.UUID, now time.Time, starts, ends []time.Time, looseGrid bool) {
 	t.Helper()
 	ownerArgs, allArgs := slotsStatementCalls(owner, now, starts, ends, starts[0])
 	for _, c := range []struct {
@@ -613,7 +629,7 @@ func slotsCheckOwnerAndAll(ctx context.Context, t *testing.T, pool *pgxpool.Pool
 		args  []any
 		shape slotsShape
 	}{
-		{"AnalyticsOwnerCapacitySlots", store.AnalyticsOwnerCapacitySlotsSQL, ownerArgs, slotsShape{owner: true, looseGrid: true}},
+		{"AnalyticsOwnerCapacitySlots", store.AnalyticsOwnerCapacitySlotsSQL, ownerArgs, slotsShape{owner: true, looseGrid: looseGrid}},
 		{"AnalyticsAllCapacitySlots", store.AnalyticsAllCapacitySlotsSQL, allArgs, slotsShape{plainScanOK: true}},
 	} {
 		plan, outline := slotsExplain(ctx, t, pool, c.sql, c.args, false)
