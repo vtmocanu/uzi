@@ -37,20 +37,26 @@ type HoldoutPlacement struct {
 	DeadlineAt  time.Time `json:"deadline_at"`
 }
 
-func (c *Client) HoldoutWork(ctx context.Context) ([]HoldoutWork, error) {
+func (c *Client) HoldoutWork(ctx context.Context, after string) ([]HoldoutWork, error) {
+	path := "/holdouts"
+	if after != "" {
+		if !holdoutUUID.MatchString(after) {
+			return nil, errors.New("invalid holdout work cursor")
+		}
+		path += "?after=" + after
+	}
 	var work []HoldoutWork
-	if err := c.holdoutRequest(ctx, http.MethodGet, "/holdouts", &work); err != nil {
+	if err := c.holdoutRequest(ctx, http.MethodGet, path, &work); err != nil {
 		return nil, err
 	}
 	if work == nil || len(work) > 32 {
 		return nil, errors.New("invalid holdout work list")
 	}
-	seen := make(map[string]struct{}, len(work))
 	for _, item := range work {
-		if _, exists := seen[item.AttemptID]; exists || !holdoutUUID.MatchString(item.AttemptID) {
-			return nil, errors.New("invalid holdout work identity")
+		if item.AttemptID <= after || !holdoutUUID.MatchString(item.AttemptID) {
+			return nil, errors.New("invalid holdout work identity or order")
 		}
-		seen[item.AttemptID] = struct{}{}
+		after = item.AttemptID
 	}
 	return work, nil
 }

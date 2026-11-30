@@ -34,7 +34,7 @@ func TestHoldoutControllerClient(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	c := New(server.URL, "synthetic-controller-identity", time.Second, nil, nil)
-	work, err := c.HoldoutWork(t.Context())
+	work, err := c.HoldoutWork(t.Context(), "")
 	if err != nil || len(work) != 1 || work[0] != (HoldoutWork{AttemptID: id}) {
 		t.Fatalf("unexpected work %+v, err %v", work, err)
 	}
@@ -67,7 +67,7 @@ func TestHoldoutControllerClientRefusesUnsupportedResponses(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 			c := New(server.URL, "synthetic-controller-identity", time.Second, nil, nil)
-			work, err := c.HoldoutWork(t.Context())
+			work, err := c.HoldoutWork(t.Context(), "")
 			if work != nil || err == nil || (tc.status == http.StatusNotFound && !errors.Is(err, ErrHoldoutProtocolUnavailable)) {
 				t.Fatalf("unexpected work %+v, err %v", work, err)
 			}
