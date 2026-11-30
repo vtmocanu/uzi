@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { api, client, fakeGitlab, fx, git, installHarness, runner, runnerWith } from "./runner-harness.js";
+import { api, client, fakeGitlab, fx, git, homeDir, installHarness, runner, runnerWith } from "./runner-harness.js";
 import { GateExecutor, feed, freshClaim, gates, newApi, row, send, statuses, until } from "./gate-revision-harness.js";
 import { providerFixture } from "./plan-revision-provider-fixture.js";
-import { recordingLogger, waitForTestEvent } from "./helpers.js";
+import { nullLogger, recordingLogger, waitForTestEvent } from "./helpers.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import type { Executor, RunContext } from "../src/executor.js";
 import { WorkerMemoryRuntime } from "../src/worker-memory-runtime.js";
-import { nullLogger } from "./helpers.js";
+import { RetainedRecoveryStop } from "../src/runner.js";
+import { SteeringChannel } from "../src/steering.js";
 import { performance } from "node:perf_hooks";
 
 installHarness();
@@ -242,22 +245,37 @@ for (const harness of ["claude", "codex"] as const) {
 // Issue #4158 m1: a retained reclaim of a human-gated cross-check run whose plan is unapproved.
 // The api refuses `running` for such a run (the row stays `claimed`), while retained recovery
 // requires the row to be `running` at the reclaimed generation, so every claim stops with the
-// retained-recovery stop and the run never re-presents its gate. The tests below assert the
+// retained-recovery stop and the run never re-presents its gate. The red tests below assert the
 // forward-progress outcome and stay `todo` until the handoff that fixes it lands.
 const TODO_4158 = { todo: "issue #4158: enabled by the m3 handoff" } as const;
 const GATED_PLAN = "# Gated plan R";
 const MAX_CLAIMS = 3;
-const MEMORY_FIELDS = { memory_episode: 3, memory_policy: { version: 1 as const, max_interventions: 2 }, memory_intervention_count: 2 };
+const TERMINAL_STATUSES = ["failed", "completed", "cancelled"];
+const MEMORY_POLICY = { version: 1 as const, max_interventions: 2 };
+const OLD_TOKEN = "token-before-the-v1-release-4158";
+const SWITCHED_TOKEN = "token-switched-by-the-v1-release-4158";
 
-/** Runs past the gate through the real runner gate and records the implementation turn. */
+/** Runs past the gate through the real runner gate and records the implementation turn and its credential. */
 class ImplementingExecutor extends GateExecutor {
   implemented = 0;
+  readonly tokens: string[] = [];
   override async run(ctx: RunContext): Promise<{ branch: string }> {
     const out = await super.run(ctx);
-    // The implementation turn starts: the SDK executor reports `running` through onSessionId.
+    // The implementation turn starts: the runner's onSessionId latches the session id and reports `running`
+    // (best effort, not awaited), as the SDK executor does at its first session event after the approve.
     ctx.onSessionId?.("00000000-0000-4000-8000-000000004158");
+    this.tokens.push(ctx.credential?.().token ?? ctx.oauthToken ?? "");
     this.implemented++;
     return out;
+  }
+}
+
+/** A gate executor whose first flight leaves uncommitted work and a session behind, like a flight that was mid-work. */
+class WorkingGateExecutor extends GateExecutor {
+  override async run(ctx: RunContext): Promise<{ branch: string }> {
+    fs.writeFileSync(path.join(ctx.worktreePath, "ONLY_COPY.txt"), "work that only the retained clone holds");
+    fs.writeFileSync(path.join(homeDir, "session-proof"), "original session");
+    return super.run(ctx);
   }
 }
 
@@ -271,36 +289,71 @@ async function retainedJournalOf(first: ClaimResponse) {
   return retained;
 }
 
-/** The first flight: a claude gated cross-check run reaches its human gate, then ends at an awaited
- *  barrier leaving a guarded retained source. Asserts the preconditions of the first flight. */
-async function firstFlightAtGate(): Promise<ReclaimClaims> {
-  newApi();
-  api.modelCrossCheckRunningRule = true;
-  const first = freshClaim(1, { plan_cross_check_gated: true, inventory_guarded: true });
+/** The first flight of a gated cross-check run: runs `executor`, which persists the human gate, then ends the claim once the
+ *  gate is persisted and the flight is parked in its gate wait. A graceful shutdown would remove the clone and clear the
+ *  journal (the shutdown arm of executeClaim), which is not the state a retained reclaim starts from; the claim ends with
+ *  the retained stop instead (the flight lost its claim), which keeps the clone, HOME and journal and reports no status. */
+async function retainedStopAtGate(t: TestContext, first: ClaimResponse, gate: Executor, options: Record<string, unknown> = {}): Promise<ReclaimClaims> {
   const id = first.run_id;
-  const end = barrier();
-  const executor: Executor = { run: async ctx => {
-    // The human gate stays open (never awaited) until the test ends the flight at its barrier.
-    ctx.gatePlan!(GATED_PLAN).catch(() => undefined);
-    await end.promise;
-    throw new Error("the first flight ends at its barrier");
-  } };
-  const flight = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, nullLogger());
+  let lose!: () => void;
+  const lost = new Promise<never>((_resolve, reject) => { lose = () => reject(new RetainedRecoveryStop()); });
+  lost.catch(() => undefined);
+  const executor: Executor = { run: ctx => Promise.race([gate.run(ctx), lost]) };
+  // Every human gate wait (plain, resumed or revision recovery) parks in SteeringChannel.waitGateEvent.
+  let gateWaits = 0;
+  const proto = SteeringChannel.prototype as unknown as { waitGateEvent: (...args: unknown[]) => unknown };
+  const wait = proto.waitGateEvent;
+  t.mock.method(proto, "waitGateEvent", function (this: SteeringChannel, ...args: unknown[]) {
+    gateWaits++;
+    return wait.apply(this, args);
+  });
+  const flight = runnerWith(() => ({ executor, homeDir }), fakeGitlab().gitlab, undefined, nullLogger(), { ...CHECKER_TIMING, ...options });
   const done = flight.execute(first);
   try {
     assert.ok(await until(() => gates(id).length === 1), "barrier: the first flight persisted its human gate");
-    const gate = api.gateOf(id);
-    assert.ok(gate.revision > 0 && gate.presentationId !== null, "the persisted gate has a revision and a presentation id");
+    assert.ok(await until(() => gateWaits >= 1), "barrier: the flight is parked in its gate wait");
+    const persisted = api.gateOf(id);
+    assert.ok(persisted.revision > 0 && persisted.presentationId !== null, "the persisted gate has a revision and a presentation id");
     assert.deepEqual(api.crossCheckRunningRefusals, [], "the first flight's running report was accepted (no stored plan yet)");
-    // The flight is parked in its gate wait: the steering poll has run again after the gate was persisted.
-    end.release();
+    lose();
+    await waitForTestEvent(done, "the first flight ended at its retained stop");
   } finally {
-    end.release();
+    lose();
+    flight.shutdown();
+    await done.catch(() => undefined);
   }
-  await done;
+  assert.equal(statuses(id).some(s => TERMINAL_STATUSES.includes(s)), false,
+    `the lost claim reports no terminal status before the requeue (reported ${JSON.stringify(statuses(id))})`);
   await retainedJournalOf(first);
   return { first, id, revision: api.gateOf(id).revision, presentation: api.gateOf(id).presentationId! };
 }
+
+/** The checker's reply to a plan submission, shaped as gated-plan-cross-check.test.ts shapes it: the candidate it read,
+ *  approved. The first flight then presents the ordinary human gate (gated_pass) and no checker verdict approves anything. */
+function checkerApproves(runId: string, body: Record<string, unknown>) {
+  const { stage: _stage, claim_generation: _generation, round = 1, ...candidate } = body;
+  const digest = "b".repeat(64);
+  return { result: "candidate", round, checker_run_id: "22222222-2222-4222-8222-222222222222", candidate_digest: digest,
+    candidate_generation: 1, candidate: { ...candidate, plan_md: GATED_PLAN, milestones: [{ title: "canonical", done: false }],
+      required_capabilities: [], required_tools: [], size_class: "s", base_commit: body.base_commit, planning_diff: body.planning_diff },
+    verdict: "approve", reason_class: "approve", findings: null, automatic_revision_limit: 2, automatic_rounds_enabled: true,
+    deadline_at: new Date(Date.now() + 60_000).toISOString(),
+    lead_last_seq: Math.max(0, ...api.messages(runId).map(m => m.seq)), claim_generation: 1, plan_cross_check_settled: true,
+    gate_revision: 0, current_plan_sha256: createHash("sha256").update("").digest("hex") };
+}
+
+/** A gated cross-check first claim (the lane stays gated on every generation) whose checker approves, so the first
+ *  flight reaches a stable human gate. */
+function gatedClaim(overrides: Partial<ClaimResponse> = {}): ClaimResponse {
+  newApi();
+  api.modelCrossCheckRunningRule = true;
+  api.checkedTransport = true;
+  api.usageHandler = () => ({ status: 200, body: {} });
+  api.crossCheckHandler = ({ runId, body }) => ({ status: 200, body: checkerApproves(runId, body) });
+  return freshClaim(1, { kind: "issue", auto_approve: false, plan_cross_check_gated: true, inventory_guarded: true, ...overrides });
+}
+
+const CHECKER_TIMING = { planCrossCheckTiming: { preparationMs: 100, backoffMs: [1, 2] as const, requestMs: 100, pollMs: 5 } };
 
 /** The claim the server re-offers at `generation` for an unapproved gated run (resume_phase awaiting_approval). */
 function reofferedClaim(c: ReclaimClaims, generation: number, extra: Partial<ClaimResponse> = {}): ClaimResponse {
@@ -312,34 +365,53 @@ function reofferedClaim(c: ReclaimClaims, generation: number, extra: Partial<Cla
   }, generation);
 }
 
-/** Drives up to MAX_CLAIMS reclaims (requeueing after each stop) and asserts the shared forward-progress outcome:
- *  (a) the same-revision gate is re-presented with the persisted presentation id, (b) a bound approve applies,
- *  (c) `running` is accepted, (d) the executor runs past the gate (an implementation turn). */
-async function assertForwardProgress(c: ReclaimClaims, extra: Partial<ClaimResponse> = {}): Promise<void> {
+/** Per-claim statuses: the state reports the claim at `generation` made. */
+function statusesOfClaim(id: string, generation: number): string[] {
+  return api.states.filter(s => s.runId === id && s.body.claim_generation === generation).map(s => s.body.status);
+}
+
+/** Drives up to MAX_CLAIMS reclaims (requeueing after each stop). Each claim that ends without re-presenting the gate must
+ *  have stopped at requireRetainedOwnership: its last ownership read returned `claimed` and the retained stop followed.
+ *  Then asserts the shared forward-progress outcome: (a) the same-revision gate is re-presented with the persisted
+ *  presentation id, (b) a bound approve applies, (c) `running` is accepted, (d) the executor runs past the gate. */
+async function assertForwardProgress(t: TestContext, c: ReclaimClaims, opts: { extra?: Partial<ClaimResponse>; token?: string; flight?: Record<string, unknown> } = {}): Promise<void> {
   const { id } = c;
   const trace: string[] = [];
   const refusalsBefore = api.crossCheckRunningRefusals.length;
+  const reads: { generation: number; status: string }[] = [];
+  let currentGeneration = 0;
+  const target = client as unknown as { getRunOwnership: (...args: unknown[]) => Promise<{ status: string }> };
+  const realOwnership = target.getRunOwnership.bind(client);
+  t.mock.method(target, "getRunOwnership", async (...args: unknown[]) => {
+    const own = await realOwnership(...args);
+    if (args[0] === id) reads.push({ generation: currentGeneration, status: own.status });
+    return own;
+  });
   const executor = new ImplementingExecutor([GATED_PLAN], { resumesAtGate: true });
-  let live: { flight: ReturnType<typeof runner>; done: Promise<void>; finished: () => boolean } | undefined;
+  let live: { flight: ReturnType<typeof runner>; done: Promise<void> } | undefined;
   let represented = false;
   try {
     for (let generation = 2; generation <= MAX_CLAIMS + 1 && !represented; generation++) {
+      currentGeneration = generation;
       const before = gates(id).length;
       const rec = recordingLogger();
-      const flight = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, rec.logger);
+      const flight = runnerWith(() => ({ executor, homeDir }), fakeGitlab().gitlab, undefined, rec.logger, { ...CHECKER_TIMING, ...opts.flight });
       let ended = false;
-      const done = flight.execute(reofferedClaim(c, generation, extra)).finally(() => { ended = true; });
-      live = { flight, done, finished: () => ended };
+      const done = flight.execute(reofferedClaim(c, generation, opts.extra)).finally(() => { ended = true; });
+      live = { flight, done };
       represented = await until(() => gates(id).length > before || ended, 15_000) && gates(id).length > before;
-      if (!represented) {
-        await done;
-        const stop = rec.lines.filter(l => /retained recovery stopped/.test(String((l as { msg?: unknown }).msg)));
-        trace.push(`claim ${generation}: ended with no re-presented gate; reported statuses=${JSON.stringify(api.states.filter(s => s.runId === id).map(s => s.body.status))}; retained-stop log lines=${stop.length}; running refusals=${api.crossCheckRunningRefusals.length - refusalsBefore}`);
-      }
+      if (represented) break;
+      await done;
+      const stopLines = rec.lines.filter(l => /retained recovery stopped/.test(String((l as { msg?: unknown }).msg))).length;
+      const own = reads.filter(r => r.generation === generation);
+      trace.push(`claim ${generation}: ended with no re-presented gate; statuses=${JSON.stringify(statusesOfClaim(id, generation))}; ownership reads=${JSON.stringify(own.map(r => r.status))}; retained-stop log lines=${stopLines}; running refusals=${api.crossCheckRunningRefusals.length - refusalsBefore}`);
+      // Pin the stop location: requireRetainedOwnership read the row as `claimed` and the retained stop followed.
+      assert.equal(own.at(-1)?.status, "claimed", `claim ${generation}: its last ownership read returned claimed (${trace.at(-1)})`);
+      assert.ok(stopLines >= 1, `claim ${generation}: the retained stop followed that read (${trace.at(-1)})`);
+      assert.equal(statusesOfClaim(id, generation).some(s => TERMINAL_STATUSES.includes(s)), false, "a retained stop reports no terminal status");
     }
-    // Preconditions on the reclaim route: the api refused the reclaim's first running with status `claimed`.
     assert.ok(api.crossCheckRunningRefusals.slice(refusalsBefore).some(r => r.runId === id && r.status === "claimed"),
-      `precondition: the reclaim's running report was refused while the row was claimed (represented=${represented}; refusals=${JSON.stringify(api.crossCheckRunningRefusals)}; states=${JSON.stringify(api.states.filter(s => s.runId === id).map(s => s.body.status))}; trace=${trace.join(" | ")})`);
+      `precondition: the reclaim's running report was refused while the row was claimed (trace=${trace.join(" | ")})`);
     assert.ok(represented, `forward progress (a): no claim re-presented the gate within ${MAX_CLAIMS} claims (diagnostic trace: ${trace.join(" | ")})`);
     const regate = gates(id).at(-1)!;
     assert.equal(regate.presentation_id, c.presentation, "(a) re-present carries the persisted presentation id");
@@ -352,80 +424,172 @@ async function assertForwardProgress(c: ReclaimClaims, extra: Partial<ClaimRespo
     assert.ok(await until(() => statuses(id).lastIndexOf("running") > statuses(id).lastIndexOf("awaiting_approval")),
       "(c) running reported after the approve");
     assert.equal(api.crossCheckRunningRefusals.length, refusalsAtApprove, "(c) the post-approve running was accepted, not refused");
+    if (opts.token !== undefined) assert.deepEqual(executor.tokens, [opts.token], "(d) the implementation turn runs on the credential the claim carries");
   } finally {
     live?.flight.shutdown();
     await live?.done.catch(() => undefined);
   }
 }
 
-/** The first flight under a real WorkerMemoryRuntime whose persisted allowance is exhausted: an idle gate is persisted,
- *  then the executor's memory capture raises the worker's memory hold (the same seam the exhausted-allowance parks use),
- *  which ends the flight with its source retained while the run row is still awaiting_approval (so the hold cannot
- *  re-confirm a running row: authority is lost). The first flight is unmarked as cross-check gated (a gated first flight
- *  would run the plan check, which needs reconciliation receipts this fixture does not model); the reclaim claims carry
- *  the gated lane. */
-async function firstFlightAtMemoryHold(): Promise<ReclaimClaims> {
-  newApi();
+const MEMORY_SETTINGS = { enabled: true as const, reserveBytes: 100, hysteresisBytes: 100, sampleMs: 2, responseBudgetMs: 200, rearmMs: 10, maxInterventions: 2 };
+
+/** A real WorkerMemoryRuntime over a scripted sampler; `pressure(bytes)` moves the sampled usage. */
+async function memoryFixture() {
   api.memoryRegisterNonce = "original-memory-registration";
   api.setRegisterProtocolFeatures(["worker_memory_pressure_v1", "claim_generation_fence", "gate_revision_v1"]);
   await client.register("memory-fixture", "base");
-  api.modelCrossCheckRunningRule = true;
-  let sampleId = 0;
-  const memory = new WorkerMemoryRuntime(
-    { enabled: true, reserveBytes: 100, hysteresisBytes: 100, sampleMs: 2, responseBudgetMs: 200, rearmMs: 10, maxInterventions: 2 },
-    client, nullLogger(), { reader: { sample: () => {
-      const time = performance.now();
-      return { available: true, sampleId: ++sampleId, startedAtMs: time, completedAtMs: time, currentBytes: 0, limitBytes: 1000,
-        stat: { anon: 1, shmem: 0, slab_unreclaimable: 0, unevictable: 0, inactive_file: 0 },
-        pressure: { some: { avg10: 0, avg60: 0, avg300: 0, total: 0 }, full: { avg10: 0, avg60: 0, avg300: 0, total: 0 } } };
-    } } });
-  const first = freshClaim(1, { inventory_guarded: true, ...MEMORY_FIELDS });
-  const id = first.run_id;
+  let usage = 0, sampleId = 0;
+  const memory = new WorkerMemoryRuntime(MEMORY_SETTINGS, client, nullLogger(), { reader: { sample: () => {
+    const time = performance.now();
+    return { available: true, sampleId: ++sampleId, startedAtMs: time, completedAtMs: time, currentBytes: usage, limitBytes: 1000,
+      stat: { anon: 1, shmem: 0, slab_unreclaimable: 0, unevictable: 0, inactive_file: 0 },
+      pressure: { some: { avg10: 0, avg60: 0, avg300: 0, total: 0 }, full: { avg10: 0, avg60: 0, avg300: 0, total: 0 } } };
+  } } });
   const monitoring = memory.run();
-  const stop = async () => { await memory.stop(); await monitoring; };
-  let holdRaised: unknown;
-  const executor: Executor = { run: async ctx => {
-    const gate = ctx.gatePlan!(GATED_PLAN);
-    gate.catch(() => undefined);
-    assert.ok(await until(() => gates(id).length === 1), "barrier: the idle human gate is persisted");
-    try { ctx.capturedMemory!(); } catch (error) { holdRaised = error; throw error; }
-    throw new Error("the exhausted allowance must raise the memory hold");
-  } };
-  const flight = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, undefined,
-    { memoryRuntime: memory, codexBoundaryDeadlineMs: 2000 });
-  try {
-    await Promise.race([flight.execute(first), delay(10_000).then(() => { throw new Error("the first flight did not end"); })]);
-  } finally {
-    flight.shutdown();
-    await stop();
-  }
-  assert.ok(holdRaised, "barrier: the memory hold ended the first flight");
-  assert.ok(api.gateOf(id).revision > 0 && api.gateOf(id).presentationId !== null);
-  await retainedJournalOf(first);
-  return { first, id, revision: api.gateOf(id).revision, presentation: api.gateOf(id).presentationId! };
+  return { memory, pressure: (bytes: number) => { usage = bytes; }, stop: async () => { await memory.stop(); await monitoring; } };
 }
 
+/** A snapshot of the worker-memory flight state, taken when the runner retires the flight's memory context. */
+interface RetireSnapshot { ended: boolean | undefined; hold: boolean; running: boolean | undefined; resumeReady: boolean | undefined; context: boolean }
+
 describe("issue #4158 m1: retained reclaim of an unapproved cross-check gated run makes forward progress", () => {
-  it("ordinary retained route: the gate is re-presented, a bound approve applies and the run implements", TODO_4158, async () => {
-    const c = await firstFlightAtGate();
-    await assertForwardProgress(c);
+  it("ordinary retained route: the gate is re-presented, a bound approve applies and the run implements", TODO_4158, async t => {
+    const c = await retainedStopAtGate(t, gatedClaim(), new GateExecutor([GATED_PLAN]));
+    await assertForwardProgress(t, c);
   });
 
-  it("memory authority loss: a hold at an idle gate (no memory receipt) then reclaim re-presents the gate and implements", TODO_4158, async () => {
-    const c = await firstFlightAtMemoryHold();
-    // Route: the hold lost its running authority at the awaiting_approval row, so no accepted park was posted
-    // and the retained journal carries no memory park (the ordinary retained route, not a memory receipt).
-    assert.equal(api.states.some(s => s.runId === c.id && s.body.recovery_cause === "worker_memory_pressure"), false,
-      "route: no memory park was reported");
-    assert.equal((await retainedJournalOf(c.first)).journal.memoryPark, undefined, "route: ordinary retained journal, no memory receipt");
-    await assertForwardProgress(c, { ...MEMORY_FIELDS, plan_cross_check_gated: true });
+  it("memory capture refused at an idle gate (no running memory authority) then reclaim re-presents the gate and implements", TODO_4158, async t => {
+    // newApi (inside gatedClaim) resets the negotiated features, so the memory registration follows it.
+    const first = gatedClaim({ memory_episode: 3, memory_policy: MEMORY_POLICY, memory_intervention_count: 0 });
+    const id = first.run_id;
+    const fixture = await memoryFixture();
+    const retired: RetireSnapshot[] = [];
+    let stopped: unknown;
+    try {
+      const executor: Executor = { run: async ctx => {
+        const gate = ctx.gatePlan!(GATED_PLAN);
+        gate.catch(() => undefined);
+        assert.ok(await until(() => gates(id).length === 1), "barrier: the idle human gate is persisted");
+        // The real seam: at an idle gate the row is awaiting_approval, so this flight holds no running memory authority
+        // (no context, not running, not resume-ready) and captureWorkerMemory refuses the capture with the retained stop.
+        try { ctx.capturedMemory!(); } catch (error) { stopped = error; throw error; }
+        throw new Error("the capture at an idle gate must be refused");
+      } };
+      const flight = runnerWith(() => ({ executor, homeDir }), fakeGitlab().gitlab, undefined, nullLogger(),
+        { ...CHECKER_TIMING, memoryRuntime: fixture.memory, codexBoundaryDeadlineMs: 2000 });
+      const internals = flight as unknown as { retireWorkerMemory: (f: { workerMemory?: Record<string, unknown> }, ...rest: unknown[]) => unknown };
+      const retire = internals.retireWorkerMemory.bind(flight);
+      t.mock.method(internals, "retireWorkerMemory", (f: { workerMemory?: Record<string, unknown> }, ...rest: unknown[]) => {
+        const m = f.workerMemory;
+        retired.push({ ended: m?.ended as boolean | undefined, hold: m?.hold !== undefined, running: m?.running as boolean | undefined,
+          resumeReady: m?.resumeReady as boolean | undefined, context: m?.context !== undefined });
+        return retire(f, ...rest);
+      });
+      try {
+        await waitForTestEvent(flight.execute(first), "the first flight ended at the refused capture");
+      } finally { flight.shutdown(); }
+      assert.ok(stopped instanceof RetainedRecoveryStop, `barrier: the capture was refused with the retained stop (${String(stopped)}; statuses=${JSON.stringify(statuses(id))}; ${JSON.stringify(api.states.filter(s => s.runId === id).map(s => s.body.failure_reason))})`);
+      // The stop came from the idle-gate branch of captureWorkerMemory, not from a memory hold.
+      assert.ok(retired.some(r => r.ended === true && !r.hold && r.running === false && !r.resumeReady && !r.context),
+        `route: the capture ended the memory flight with no hold and no authority (${JSON.stringify(retired)})`);
+      assert.equal(retired.some(r => r.hold), false, "route: no memory hold was ever set");
+      assert.equal(api.states.some(s => s.runId === id && s.body.recovery_cause === "worker_memory_pressure"), false, "route: no memory park was reported");
+      assert.equal((await retainedJournalOf(first)).journal.memoryPark, undefined, "route: ordinary retained journal, no memory receipt");
+      const c: ReclaimClaims = { first, id, revision: api.gateOf(id).revision, presentation: api.gateOf(id).presentationId! };
+      await assertForwardProgress(t, c, { flight: { ...CHECKER_TIMING, memoryRuntime: fixture.memory, codexBoundaryDeadlineMs: 2000 } });
+    } finally { await fixture.stop(); }
   });
 
-  it("historical v1-release state: an older-generation credential switch stamp does not stall the retained reclaim", TODO_4158, async () => {
-    const c = await firstFlightAtGate();
-    // Seeded directly, not produced by the legacy release path: the stamp a v1 release left for generation 1
-    // still rides every inputs poll while the run is reclaimed at generation 2.
-    api.signalForeignCredentialSwitch(c.id, 1);
-    await assertForwardProgress(c);
+  // GUARD coverage (not a red test): a genuine memory hold raised while the flight holds running memory authority during a
+  // human revision turn at the gate. Pressure on a guarded command of the revision turn spends the last allowance
+  // and the hold is parked, with the row still awaiting_approval, because it is a human-revision hold. The reclaim must
+  // not implement and must not apply the pending revise.
+  it("guard: a memory hold during a human revision turn at the gate leaves the reclaim without an implementation turn or an applied revise", async t => {
+    const first = gatedClaim({ memory_episode: 3, memory_policy: MEMORY_POLICY, memory_intervention_count: 1 });
+    const id = first.run_id;
+    const fixture = await memoryFixture();
+    try {
+      const reservations: unknown[] = [];
+      let used = 1;
+      client.reserveMemoryIntervention = async request => {
+        reservations.push(request);
+        used++;
+        return { ...request, admitted: true, authorizing: true, allowance: { limit: 2, used, remaining: 2 - used } };
+      };
+      client.reportMemoryInterventionOutcome = async request => ({ ...request, policy: MEMORY_POLICY, admitted: true, authorizing: false,
+        allowance: { limit: 2, used, remaining: 2 - used } });
+      let held: { workerMemory?: { hold?: { humanRevision: boolean } } } | undefined;
+      const begin = fixture.memory.begin.bind(fixture.memory);
+      t.mock.method(fixture.memory, "begin", (...args: Parameters<typeof begin>) => {
+        const context = begin(...args);
+        held = context.flight as typeof held;
+        return context;
+      });
+      git.worktreeStatus = async () => [];
+      let reviseId = -1;
+      const executor: Executor = { run: async ctx => {
+        // The memory context is begun while the flight is running (allowance 1 of 2 spent).
+        const captured = ctx.capturedMemory!()!;
+        const verdict = ctx.gatePlan!(GATED_PLAN);
+        assert.ok(await until(() => gates(id).length === 1), "barrier: the human gate is persisted");
+        api.setOwnershipStatus(id, "awaiting_approval", 1);
+        const [revise] = send(id, row("revise_plan", "tighten the plan", { gate_binding: "bound", gate_revision: api.gateOf(id).revision }));
+        reviseId = revise!.id;
+        assert.equal((await verdict).kind, "revise", "the human revise reached the executor");
+        // The revision turn runs a guarded command, then memory pressure hits it.
+        const entry = captured.commands.register(captured.context, {
+          source: "codex-model-command", toolId: "revision-tool", attemptId: "revision-attempt", command: "inert fixture",
+          root: { pid: 10, startTime: "10" },
+          observe: async () => { const time = performance.now(); return { available: true, complete: true, startedAtMs: time, completedAtMs: time,
+            rows: [{ pid: 10, startTime: "10", rssBytes: 100 }] }; },
+          cancel: async () => undefined, drain: async () => ({ confirmed: true }),
+        });
+        fixture.pressure(950);
+        await captured.commands.watchOutcome(entry);
+        throw new Error("the revision turn is stopped by the memory hold");
+      } };
+      const flight = runnerWith(() => ({ executor, homeDir }), fakeGitlab().gitlab, undefined, nullLogger(),
+        { ...CHECKER_TIMING, memoryRuntime: fixture.memory, codexBoundaryDeadlineMs: 2000 });
+      try {
+        await waitForTestEvent(flight.execute(first), "the first flight ended at the memory hold");
+      } finally { flight.shutdown(); }
+      // The hold was genuinely raised and parked.
+      assert.equal(reservations.length, 1, "one intervention was spent");
+      assert.equal(held?.workerMemory?.hold?.humanRevision, true, "a memory hold was set for the human revision turn");
+      const parks = api.states.filter(s => s.runId === id && s.body.recovery_cause === "worker_memory_pressure");
+      assert.equal(parks.length, 1, "the hold was parked once");
+      assert.deepEqual(statuses(id).slice(-2), ["awaiting_approval", "recovery_wait"], "parked from the awaiting_approval row");
+      assert.ok(api.isAcked(id, reviseId), "the revise reached the flight");
+      assert.equal(api.isApplied(id, reviseId), false, "the revise is still pending");
+      // The reclaim.
+      const c: ReclaimClaims = { first, id, revision: api.gateOf(id).revision, presentation: api.gateOf(id).presentationId! };
+      const reclaimExecutor = new ImplementingExecutor([GATED_PLAN], { resumesAtGate: true });
+      const before = gates(id).length;
+      const reclaim = runnerWith(() => ({ executor: reclaimExecutor, homeDir }), fakeGitlab().gitlab, undefined, nullLogger(),
+        { ...CHECKER_TIMING, memoryRuntime: fixture.memory, codexBoundaryDeadlineMs: 2000 });
+      let ended = false;
+      const done = reclaim.execute(reofferedClaim(c, 2, { memory_intervention_count: 2 })).finally(() => { ended = true; });
+      try {
+        await until(() => ended || gates(id).length > before, 5000);
+      } finally { reclaim.shutdown(); await done.catch(() => undefined); }
+      assert.equal(reclaimExecutor.implemented, 0, "no implementation turn ran on the reclaim");
+      assert.equal(api.isApplied(id, reviseId), false, "the pending revise stays unapplied");
+    } finally { await fixture.stop(); }
+  });
+
+  it("historical v1-release state: the switched credential and a retained work clone do not stall the reclaim", TODO_4158, async t => {
+    // Persisted post-v1-release state, seeded directly (the legacy release producer is not invoked):
+    //  - server: the stamp the release kept at generation 1 is not visible to a generation 2 claim (the api signals a
+    //    switch only for the claim's current generation), so it has no fake counterpart; its observable result is the
+    //    credential override the generation 2 claim carries (the switched secret).
+    //  - worker: the retained clone holds uncommitted work and the HOME session is kept (the release's retained state).
+    const first = gatedClaim({ secrets: { forge_pat: "fixture-forge-pat-000000", anthropic_oauth_token: OLD_TOKEN } });
+    const c = await retainedStopAtGate(t, first, new WorkingGateExecutor([GATED_PLAN]));
+    const retained = await retainedJournalOf(first);
+    assert.equal(fs.readFileSync(path.join(retained.journal.clonePath, "ONLY_COPY.txt"), "utf8"), "work that only the retained clone holds");
+    assert.equal(fs.readFileSync(path.join(homeDir, "session-proof"), "utf8"), "original session", "the HOME session is kept");
+    const switched = { secrets: { ...first.secrets, anthropic_oauth_token: SWITCHED_TOKEN } };
+    assert.notEqual(switched.secrets.anthropic_oauth_token, first.secrets.anthropic_oauth_token, "the generation 2 claim carries a different credential");
+    await assertForwardProgress(t, c, { extra: switched, token: SWITCHED_TOKEN });
   });
 });
