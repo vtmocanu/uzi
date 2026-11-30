@@ -210,7 +210,7 @@ func TestOperatorProviderRecipientQueriesLiveDB(t *testing.T) {
 	_, err = q.GetProviderKeyForUpdate(ctx, store.GetProviderKeyForUpdateParams{UserID: user, ProviderID: pgUUID(op.ID)})
 	notFound("GetProviderKeyForUpdate", err)
 
-	// The runs mode CHECK admits 'operator_key' from PRD #4540 M2 (00563): a run can freeze an organization
+	// The runs mode CHECK admits 'operator_key' from PRD #4540 M2 (00579): a run can freeze an organization
 	// binding, and any other mode is still refused.
 	conn, repo := uuid.New(), uuid.New()
 	mustExec(ctx, t, pool, `INSERT INTO forge_connections(id,user_id,forge_type,base_url,bot_username,bot_forge_user_id,token_ciphertext) VALUES($1,$2,'github','https://example.com','bot',1,'x')`, conn, user)

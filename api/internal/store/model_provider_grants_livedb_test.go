@@ -36,30 +36,30 @@ func grantsInsertOperatorDef(ctx context.Context, t *testing.T, pool *pgxpool.Po
 // succeeds when neither does.
 func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 	const (
-		sGrant    = "refusing to roll back 00561: recipient grant(s) exist"
-		sAllUsers = "refusing to roll back 00561: all-users organization definition(s) exist"
-		sValidate = "refusing to roll back 00562: all-users organization definition(s) exist"
-		sValGrant = "refusing to roll back 00562: recipient grant(s) exist"
+		sGrant    = "refusing to roll back 00577: recipient grant(s) exist"
+		sAllUsers = "refusing to roll back 00577: all-users organization definition(s) exist"
+		sValidate = "refusing to roll back 00578: all-users organization definition(s) exist"
+		sValGrant = "refusing to roll back 00578: recipient grant(s) exist"
 	)
 	cases := []struct {
 		name, migrate string
 		fixture       func(ctx context.Context, t *testing.T, pool *pgxpool.Pool)
 		sentinel      string
 	}{
-		{"00561 with a grant", grantsMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+		{"00577 with a grant", grantsMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 			def := grantsInsertOperatorDef(ctx, t, pool, "g560")
 			user, _ := newProductUser(ctx, t, pool)
 			mustExec(ctx, t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, def, user)
 		}, sGrant},
-		{"00561 with all-users on", grantsMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+		{"00577 with all-users on", grantsMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 			def := grantsInsertOperatorDef(ctx, t, pool, "a560")
 			mustExec(ctx, t, pool, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, def)
 		}, sAllUsers},
-		{"00562 with all-users on", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+		{"00578 with all-users on", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 			def := grantsInsertOperatorDef(ctx, t, pool, "a561")
 			mustExec(ctx, t, pool, `UPDATE model_providers SET operator_all_users = true WHERE id = $1`, def)
 		}, sValidate},
-		{"00562 with a named grant only", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+		{"00578 with a named grant only", grantsValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 			def := grantsInsertOperatorDef(ctx, t, pool, "g561")
 			user, _ := newProductUser(ctx, t, pool)
 			mustExec(ctx, t, pool, `INSERT INTO model_provider_grants (provider_id, user_id) VALUES ($1, $2)`, def, user)
@@ -122,8 +122,8 @@ func TestModelProviderGrantsDownGuardsLiveDB(t *testing.T) {
 	})
 }
 
-// TestModelProviderGrantsMigrationShapeLiveDB: the all-users check is added NOT VALID by 00561 and
-// validated by 00562, the Downs lock every table the guard reads (parents first) before it runs, and
+// TestModelProviderGrantsMigrationShapeLiveDB: the all-users check is added NOT VALID by 00577 and
+// validated by 00578, the Downs lock every table the guard reads (parents first) before it runs, and
 // neither file opts out of goose's transaction.
 func TestModelProviderGrantsMigrationShapeLiveDB(t *testing.T) {
 	add, validate := operatorMigration(t, grantsMigration), operatorMigration(t, grantsValidateMigration)
@@ -133,7 +133,7 @@ func TestModelProviderGrantsMigrationShapeLiveDB(t *testing.T) {
 	ctx, _, pool := sharedDB(t, "grants_shape_", add.version)
 	const q = `SELECT convalidated FROM pg_constraint WHERE conrelid = 'model_providers'::regclass AND conname = 'model_providers_operator_all_users_check'`
 	if scalar[bool](ctx, t, pool, q) {
-		t.Error("00561 added the all-users check already validated; it must be NOT VALID")
+		t.Error("00577 added the all-users check already validated; it must be NOT VALID")
 	}
 	_, _, head := sharedDB(t, "grants_shape_head_", 0)
 	if !scalar[bool](ctx, t, head, q) {

@@ -55,8 +55,8 @@ func TestRunsOperatorModeDownGuardsLiveDB(t *testing.T) {
 		m        opMigration
 		sentinel string
 	}{
-		{"the validation Down", validate, "refusing to roll back 00564: run(s) are still bound to an organization-funded provider; delete them explicitly before downgrading"},
-		{"the widening Down", add, "refusing to roll back 00563: run(s) are still bound to an organization-funded provider; delete them explicitly before downgrading"},
+		{"the validation Down", validate, "refusing to roll back 00580: run(s) are still bound to an organization-funded provider; delete them explicitly before downgrading"},
+		{"the widening Down", add, "refusing to roll back 00579: run(s) are still bound to an organization-funded provider; delete them explicitly before downgrading"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, dsn, pool := sharedDB(t, "runs_opmode_down_", c.m.version)
@@ -103,14 +103,14 @@ func TestRunsOperatorModeDownGuardsLiveDB(t *testing.T) {
 	}
 }
 
-// TestRunsOperatorModeMigrationShapeLiveDB: 00563 adds the widened CHECK NOT VALID and 00564 validates it;
+// TestRunsOperatorModeMigrationShapeLiveDB: 00579 adds the widened CHECK NOT VALID and 00580 validates it;
 // the all-or-none binding CHECK is untouched; each Down locks runs, ACCESS EXCLUSIVE, before its guard; and
 // neither file opts out of goose's transaction.
 func TestRunsOperatorModeMigrationShapeLiveDB(t *testing.T) {
 	add, validate := operatorMigration(t, runsOperatorModeMigration), operatorMigration(t, runsOperatorModeValidateMigration)
 	ctx, _, pool := sharedDB(t, "runs_opmode_shape_", add.version)
 	if modeCheckValidated(ctx, t, pool) {
-		t.Error("00563 added the widened mode CHECK already validated; it must be NOT VALID")
+		t.Error("00579 added the widened mode CHECK already validated; it must be NOT VALID")
 	}
 	const bindingCheck = `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_model_provider_binding_check'`
 	binding := scalar[string](ctx, t, pool, bindingCheck)
@@ -119,7 +119,7 @@ func TestRunsOperatorModeMigrationShapeLiveDB(t *testing.T) {
 		t.Errorf("the all-or-none binding CHECK changed: %s -> %s", binding, got)
 	}
 	if !modeCheckValidated(ctx, t, vpool) {
-		t.Error("00564 left the widened mode CHECK NOT VALID")
+		t.Error("00580 left the widened mode CHECK NOT VALID")
 	}
 	if def := scalar[string](ctx, t, vpool, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = $1`, runsModeCheck); !strings.Contains(def, "operator_key") || !strings.Contains(def, "user_key") {
 		t.Errorf("the mode CHECK = %s, want it to admit user_key and operator_key", def)

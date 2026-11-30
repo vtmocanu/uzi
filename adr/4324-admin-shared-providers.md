@@ -329,18 +329,18 @@ Every existing order, M1's included, stands unchanged. M2 adds these (U = per-us
 
 The writer invariant is that every grant, all-users, key, edit, retire and delete write takes the definition row first (`FOR NO KEY UPDATE`, or `FOR UPDATE` for delete). Two writers are exempt: a user-delete cascade of grants (which also cascades that user's runs) and revision prune (`PruneSharedModelProviderRevisions`), a separate statement after the edit commit that deletes only revisions no run references; the retained revision `FOR KEY SHARE OF r NOWAIT` covers the prune-first order. The select lock cannot be the key-attach lock, because one lock cannot both exclude operator definitions (key attach) and admit them (select). A locking statement's own predicate is evaluated on its pre-wait snapshot, so the freeze re-reads grant and key facts in a separate statement after the lock. The recipient paths take U before D and the admin paths take D without U, as before, so no cycle exists. The cost is hot-row MultiXact traffic on the definition row (many `FOR SHARE` holders against `FOR NO KEY UPDATE`), accepted at the expected scale; a `grant_epoch` column was rejected as an extra moving part.
 
-### Migrations 00561-00564
+### Migrations 00577-00580
 
 Draft numbers; they are renumbered at merge, so match by name.
 
 | File | Does |
 |---|---|
-| 00561 (`model_provider_grants`) | adds `operator_all_users` and its NOT VALID CHECK, creates the grants table and its `user_id` index |
-| 00562 (`validate_model_provider_grants_all_users`) | validates the all-users CHECK |
-| 00563 (`runs_model_provider_operator_mode`) | replaces `runs_model_provider_key_mode_check` to admit `operator_key`, NOT VALID |
-| 00564 (`validate_runs_model_provider_operator_mode`) | validates it |
+| 00577 (`model_provider_grants`) | adds `operator_all_users` and its NOT VALID CHECK, creates the grants table and its `user_id` index |
+| 00578 (`validate_model_provider_grants_all_users`) | validates the all-users CHECK |
+| 00579 (`runs_model_provider_operator_mode`) | replaces `runs_model_provider_key_mode_check` to admit `operator_key`, NOT VALID |
+| 00580 (`validate_runs_model_provider_operator_mode`) | validates it |
 
-Each Down takes `ACCESS EXCLUSIVE` locks before its guard. 00561's and 00562's refuse while a grant row or an all-users switch exists. 00563's refuses once **any** run is bound with `operator_key`, terminal runs included (the 00481 convention); a run's frozen mode is never rewritten. Run Downs with the API stopped. There is no standalone `CONCURRENTLY` index file: the grants table is new and empty.
+Each Down takes `ACCESS EXCLUSIVE` locks before its guard. 00577's and 00578's refuse while a grant row or an all-users switch exists. 00579's refuses once **any** run is bound with `operator_key`, terminal runs included (the 00481 convention); a run's frozen mode is never rewritten. Run Downs with the API stopped. There is no standalone `CONCURRENTLY` index file: the grants table is new and empty.
 
 ### Rollback (image-only)
 
