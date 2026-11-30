@@ -761,6 +761,7 @@ func TestQueuedReasonNoCodexProviderCheckerCapableWorkerLiveDB(t *testing.T) {
 	}
 	// check returns the health projection and reason exactly as queuedReason consumes them.
 	check := func() (*healthEligibilityResult, string) {
+		t.Helper()
 		now := time.Now()
 		rows, lerr := f.env.q.ListActiveRunsForHealth(ctx, CodexCuratedModels())
 		if lerr != nil {
@@ -782,6 +783,11 @@ func TestQueuedReasonNoCodexProviderCheckerCapableWorkerLiveDB(t *testing.T) {
 		th := thWithLimit(testCustodyLimit)
 		counts, perr := svc.workerEligibilityForHealth(ctx, now, f.runID, svc.capabilityAwareOn(ctx))
 		proj := &healthEligibilityResult{counts: counts, err: perr}
+		// Assert the projection before reading a reason from it: an errored projection must fail here,
+		// not surface later as a reason mismatch.
+		if proj.err != nil {
+			t.Fatalf("eligibility projection errored: %v", proj.err)
+		}
 		reason := svc.queuedReasonWithEligibility(ctx, now, r, th, proj)
 		if direct := svc.queuedReason(ctx, now, r, th); direct != reason {
 			t.Fatalf("queuedReason = %q, but the shared projection gave %q", direct, reason)
