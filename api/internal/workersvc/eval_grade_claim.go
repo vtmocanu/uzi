@@ -91,12 +91,16 @@ func RetryEvalGradeProviderFence(ctx context.Context, fence func() error) error 
 
 func (s *Service) assembleGradeClaim(ctx context.Context, worker store.Worker, run store.Run) (*ClaimPayload, error) {
 	payload, err := s.readGradePayload(ctx, worker, run)
-	if err == nil || !providerBoundRun(run) {
-		return payload, err
+	if err == nil {
+		return payload, nil
 	}
-	_, refused := isProviderClaimRefusal(err)
-	if !refused && !errors.Is(err, ErrProviderBindingStale) && !errors.Is(err, ErrProviderLaneUnsupported) &&
-		!errors.Is(err, errCredentialUnavailable) && !errors.Is(err, errVaultLocked) && !errors.Is(err, ErrEvalGradeProviderBusy) {
+	unavailable := errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, errCredentialUnavailable) || errors.Is(err, errVaultLocked)
+	if providerBoundRun(run) {
+		_, refused := isProviderClaimRefusal(err)
+		unavailable = unavailable || refused || errors.Is(err, ErrProviderBindingStale) ||
+			errors.Is(err, ErrProviderLaneUnsupported) || errors.Is(err, ErrEvalGradeProviderBusy)
+	}
+	if !unavailable {
 		return nil, err
 	}
 	if markErr := s.failUnavailableGradeClaim(ctx, worker, run); markErr != nil {
@@ -126,11 +130,15 @@ func (s *Service) failUnavailableGradeClaim(ctx context.Context, worker store.Wo
 	if _, err := readGradeClaim(ctx, q, worker, run.ID); err != nil {
 		return err
 	}
-	if _, err := q.FailClaimAssemblyExact(ctx, store.FailClaimAssemblyExactParams{
+	n, err := q.FailClaimAssemblyExact(ctx, store.FailClaimAssemblyExactParams{
 		ID: run.ID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: run.ClaimGeneration,
 		FailureReason: pgconv.Text("reviewer_unavailable"), FailOrigin: pgconv.Text("credential_unavailable"),
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	if n != 1 {
+		return errClaimRecoveryStale
 	}
 	return tx.Commit(ctx)
 }
@@ -246,7 +254,7 @@ func (s *Service) gradeProviderBinding(ctx context.Context, worker store.Worker,
 func (s *Service) bindGradeVendor(ctx context.Context, worker store.Worker, run store.Run, row store.GetClaimedEvalGradeRow, payload *ClaimPayload) error {
 	readers, ok := s.q.(evalVendorCredentialReader)
 	if !ok {
-		return ErrNoCredentialForHarness
+		return errors.New("eval grade vendor credential reader unavailable")
 	}
 	switch run.Harness {
 	case harnessClaude:
@@ -254,10 +262,16 @@ func (s *Service) bindGradeVendor(ctx context.Context, worker store.Worker, run 
 			return err
 		}
 		token, err := secretopen.OpenByIDOfKind(ctx, s.q, s.vlt, s.box, run.UserID, uuid.UUID(run.CredentialOverrideSecretID.Bytes), store.KindAnthropicToken)
-		if err != nil {
+		switch {
+		case err == nil:
+			payload.Secrets.AnthropicOAuthToken = string(token)
+		case errors.Is(err, secretopen.ErrNoSecret), errors.Is(err, secretopen.ErrUndecryptable):
 			return errCredentialUnavailable
+		case errors.Is(err, secretopen.ErrVaultLocked):
+			return errVaultLocked
+		default:
+			return err
 		}
-		payload.Secrets.AnthropicOAuthToken = string(token)
 	case harnessCodex:
 		q, ok := s.codexStore()
 		if !ok {
