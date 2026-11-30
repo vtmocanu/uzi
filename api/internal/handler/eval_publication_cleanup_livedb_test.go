@@ -22,7 +22,6 @@ import (
 
 const (
 	cleanupForgeOrigin = "https://api.github.com"
-	cleanupForgeToken  = "eval-cleanup-fixture"
 	cleanupBaseSHA     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	cleanupNeutralSHA  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
@@ -82,6 +81,7 @@ func TestEvalPublicationCleanupLiveDB(t *testing.T) {
 			projectID := int64(481100000000) + int64(publication.ID())
 			source := "refs/heads/uzi/eval/" + evalID.String() + "/" + strings.Repeat("c", 32)
 			const target = "refs/heads/main"
+			cleanupForgeToken := uuid.NewString()
 
 			drafts := &cleanupReadbackDrafts{pr: forge.DraftMergeRequest{
 				ID: 101, IID: 4, NodeID: "cleanup-node", CreatedAt: time.Now(),
@@ -282,11 +282,12 @@ func TestConnectionDeletionBatchesEvalPublicationHoldsLiveDB(t *testing.T) {
 
 	// Reverse the ID order across creation times. The first two records share
 	// a creation time and use ascending IDs to exercise the tie breaker.
-	ids := make([]uuid.UUID, 51)
+	ids := make([]uuid.UUID, 0, 51)
 	prefix := uuid.New()
-	for i := range ids {
-		ids[i] = prefix
-		ids[i][15] = byte(len(ids) - i)
+	for suffix := byte(51); suffix > 0; suffix-- {
+		id := prefix
+		id[15] = suffix
+		ids = append(ids, id)
 	}
 	ids[0], ids[1] = ids[1], ids[0]
 	projectBase := int64(481200000000) + int64(prefix.ID())*100

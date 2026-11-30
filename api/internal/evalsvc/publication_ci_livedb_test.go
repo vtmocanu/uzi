@@ -654,7 +654,7 @@ func TestPublicationCIStaleDeferralLosesToReplicaLiveDB(t *testing.T) {
 	}()
 	defer func() {
 		cancel()
-		<-result
+		_ = <-result // Join after cancellation on an assertion failure.
 	}()
 	for {
 		var waiting bool

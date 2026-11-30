@@ -2,7 +2,7 @@ package evalsvc
 
 import (
 	"net/http"
-	"net/http/cgi"
+	"net/http/cgi" //nolint:gosec // G504: test-only CGI host for git http-backend on a fixed modern Go toolchain; httpoxy (CVE-2016-5386) affects Go < 1.6.3 only.
 	"net/http/httptest"
 	"os"
 	"os/exec"

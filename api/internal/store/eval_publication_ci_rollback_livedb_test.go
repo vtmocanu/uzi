@@ -167,7 +167,7 @@ func TestEvalPublicationCIRollbackWaitsForWriterLiveDB(t *testing.T) {
 				if !joined {
 					cancel()
 					_ = writer.Rollback(ctx)
-					<-result
+					_ = <-result // Join the canceled migration on an assertion failure.
 				}
 			}()
 
@@ -179,13 +179,13 @@ func TestEvalPublicationCIRollbackWaitsForWriterLiveDB(t *testing.T) {
 				var waiting bool
 				err := pool.QueryRow(bounded, `SELECT EXISTS (
 					SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-					WHERE a.application_name = $1 AND $2::int = ANY(pg_blocking_pids(a.pid))
+					WHERE a.application_name = $1 AND $2::bigint = ANY(pg_blocking_pids(a.pid))
 						AND l.relation = $3::text::regclass AND l.mode = 'AccessExclusiveLock' AND NOT l.granted
 						AND ($3 = 'eval_publications' OR EXISTS (
 							SELECT 1 FROM pg_locks parent WHERE parent.pid = a.pid
 								AND parent.relation = 'eval_publications'::regclass
 								AND parent.mode = 'AccessExclusiveLock' AND parent.granted))
-				)`, marker, int32(writerPID), tc.table).Scan(&waiting)
+				)`, marker, int64(writerPID), tc.table).Scan(&waiting)
 				if err != nil {
 					t.Fatal(err)
 				}
