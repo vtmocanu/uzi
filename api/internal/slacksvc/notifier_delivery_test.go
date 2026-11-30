@@ -128,11 +128,17 @@ func (l *liveStore) SwapSlackRunAnchor(_ context.Context, a store.SwapSlackRunAn
 	if l.swapRace || l.row == nil || l.row.ChannelID != a.OldChannelID || l.row.RootTs != a.OldRootTs || !l.row.DeliveryInvalidatedAt.Valid {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
-	// Keeps what describes the run (milestones, park marker, status_ts); resets the rest.
+	// SwapSlackRunAnchor refuses an anchor a claim holds ('submitting'): the caller reconciles the
+	// claim first so a committed verdict is settled, not discarded.
+	if l.row.GateState.String == gateStateSubmitting {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	// Keeps what describes the run (milestones, park marker, status_ts) and the decided revision;
+	// resets the rest (the gate, claim columns and question), and never touches the answer receipts.
 	n := store.SlackRunMessage{
 		RunID: a.RunID, ChannelID: a.NewChannelID, RootTs: a.NewRootTs,
 		MilestonesNotifiedCompleted: l.row.MilestonesNotifiedCompleted, LimitPausedAt: l.row.LimitPausedAt,
-		ParkKind: l.row.ParkKind, StatusTs: l.row.StatusTs,
+		ParkKind: l.row.ParkKind, StatusTs: l.row.StatusTs, GateDecidedRevision: l.row.GateDecidedRevision,
 		CardFingerprint: a.CardFingerprint, CardSeq: a.CardSeq, CardRenderedStatus: a.CardRenderedStatus, CardFinalAt: a.CardFinalAt,
 	}
 	l.row = &n
@@ -145,12 +151,19 @@ func (l *liveStore) SetSlackRunGateGenUnclaimed(_ context.Context, a store.SetSl
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r := l.row
+	// A claim holds the anchor: a re-card can never overwrite a claim whose verdict may be in flight.
+	if r.GateState.String == gateStateSubmitting {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	// An equal generation is admitted with a higher revision; a NULL stored or incoming revision
+	// reads as 0 (the SQL's COALESCE on both sides), so a legacy card is re-carded by revision 1.
 	newer := !r.GateGeneration.Valid || r.GateGeneration.Int32 < a.GateGeneration.Int32 ||
-		(r.GateGeneration.Int32 == a.GateGeneration.Int32 && r.GateRevision.Valid && a.GateRevision.Valid && a.GateRevision.Int64 > r.GateRevision.Int64)
+		(r.GateGeneration.Int32 == a.GateGeneration.Int32 && a.GateRevision.Int64 > r.GateRevision.Int64)
 	if !newer {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r.GateTs, r.GateState, r.GateGeneration, r.GateRevision, r.GateClosePending = a.GateTs, a.GateState, a.GateGeneration, a.GateRevision, false
+	r.GateClaimKind, r.GateClaimPriorState, r.GateClaimedAt, r.GateClaimID = pgtype.Text{}, pgtype.Text{}, pgtype.Timestamptz{}, pgtype.UUID{}
 	l.gens++
 	return *r, nil
 }
@@ -161,10 +174,12 @@ func (l *liveStore) ClearSlackRunGateIf(_ context.Context, a store.ClearSlackRun
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r := l.row
-	if r.GateTs != a.ExpectedGateTs || r.GateGeneration != a.ExpectedGateGeneration {
+	// ClearSlackRunGateIf is refused while a claim holds the anchor.
+	if r.GateState.String == gateStateSubmitting || r.GateTs != a.ExpectedGateTs || r.GateGeneration != a.ExpectedGateGeneration {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r.GateTs, r.GateState, r.GateClosePending = pgtype.Text{}, pgtype.Text{}, false
+	r.GateClaimKind, r.GateClaimPriorState, r.GateClaimedAt, r.GateClaimID = pgtype.Text{}, pgtype.Text{}, pgtype.Timestamptz{}, pgtype.UUID{}
 	return *r, nil
 }
 
@@ -459,60 +474,66 @@ func TestRelinkWhileAwaitingInputRepostsQuestionInNewThread(t *testing.T) {
 	}
 }
 
-// A stale Approve after a Reject whose instruction edit failed: the card still shows its
-// buttons but the gate is reject-pending, so the Approve is refused with the reject instruction.
+// A stale Approve on a gate left pending by a legacy Reject or Request-changes press (the card
+// still shows its buttons): the shared claim loses, the press writes nothing and is refused with
+// the pending state's own instruction, and the gate stays pending. Fresh presses no longer write
+// these states (they open modals), so the pending states are seeded as an older deploy left them.
 func TestStaleApproveAfterFailedRejectPendingEditIsRefusedWithInstruction(t *testing.T) {
-	e := newLiveEnv(t, "awaiting_approval")
-	e.withPlan()
-	e.state("awaiting_approval")
-	gateTs := e.ls.row.GateTs.String
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
-	g := NewGatekeeper(e.ls, sub, e.fp, nil)
+	for _, tc := range []struct{ name, state, instruction string }{
+		{"legacy reject pending", gateStateRejectPending, gateRejectReplyText},
+		{"legacy revise pending", gateStateRevisePending, gateReviseReplyText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLiveEnv(t, "awaiting_approval")
+			e.withPlan()
+			e.state("awaiting_approval")
+			gateTs := e.ls.row.GateTs.String
+			e.ls.row.GateState = txt(tc.state)
+			sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
+			g := NewGatekeeper(e.ls, sub, e.fp, nil)
+			edits := len(e.fp.updateBlocks)
 
-	e.fp.updateErr = errors.New("slack down")
-	rej := gateAction(ActionGateReject, e.rc.ID)
-	rej.MessageTS = gateTs
-	g.HandleBlockAction(context.Background(), rej)
-	if e.ls.row.GateState.String != gateStateRejectPending {
-		t.Fatalf("Reject must have moved the gate to reject-pending: %+v", e.ls.row)
-	}
-	// The failed edit fell back to an ephemeral carrying the instruction.
-	if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, gateRejectReplyText) {
-		t.Fatalf("a failed instruction edit must fall back to an ephemeral: %+v", e.fp.ephemerals)
+			app := gateAction(ActionGateApprove, e.rc.ID)
+			app.MessageTS = gateTs
+			g.HandleBlockAction(context.Background(), app)
+
+			assertNoLegacyGateVerdict(t, sub)
+			if len(sub.cl.submits) != 0 || len(sub.cl.landed) != 0 {
+				t.Fatalf("a stale Approve on a %s gate must write nothing: %+v", tc.state, sub.cl.submits)
+			}
+			if len(sub.cl.claims) != 1 || sub.cl.claims[0].Kind != GateClaimApprove {
+				t.Fatalf("the Approve must have competed for the claim and lost: %+v", sub.cl.claims)
+			}
+			if len(e.fp.ephemerals) != 1 || !strings.Contains(e.fp.ephemerals[0].text, tc.instruction) {
+				t.Fatalf("refusal must carry the instruction %q: %+v", tc.instruction, e.fp.ephemerals)
+			}
+			if e.ls.row.GateState.String != tc.state || e.ls.row.GateClaimID.Valid || len(e.fp.updateBlocks) != edits {
+				t.Fatalf("the refused press must leave the gate %s and its card alone: %+v", tc.state, e.ls.row)
+			}
+		})
 	}
 
-	e.fp.updateErr = nil
-	before := len(e.fp.ephemerals)
-	app := gateAction(ActionGateApprove, e.rc.ID)
-	app.MessageTS = gateTs
-	g.HandleBlockAction(context.Background(), app)
-	if len(sub.approvals) != 0 {
-		t.Fatalf("a stale Approve on a reject-pending gate must be refused: %+v", sub.approvals)
-	}
-	if len(e.fp.ephemerals) != before+1 || !strings.Contains(e.fp.ephemerals[before].text, gateRejectReplyText) {
-		t.Fatalf("refusal must carry the reject instruction: %+v", e.fp.ephemerals[before:])
-	}
-	if e.ls.row.GateState.String != gateStateRejectPending {
-		t.Fatalf("the refused press must leave the gate reject-pending: %+v", e.ls.row)
-	}
+	// A legacy reject reply whose card edit fails still lands the rejection: the reasoned reject
+	// is claimed from reject_pending, submitted and settled, and the author gets the end text as an
+	// ephemeral instead of the edit.
+	t.Run("legacy reject reply with a failing edit lands and tells the author", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
+		r, reply := rejectPendingReply(t, e, sub)
+		e.fp.updateErr = errors.New("slack down")
+		r.HandleMessage(context.Background(), reply)
 
-	// Request-changes pending refuses with its own instruction.
-	e2 := newLiveEnv(t, "awaiting_approval")
-	e2.withPlan()
-	e2.state("awaiting_approval")
-	g2 := NewGatekeeper(e2.ls, sub, e2.fp, nil)
-	rc := gateAction(ActionGateRequestChanges, e2.rc.ID)
-	rc.MessageTS = e2.ls.row.GateTs.String
-	g2.HandleBlockAction(context.Background(), rc)
-	app2 := gateAction(ActionGateApprove, e2.rc.ID)
-	app2.MessageTS = rc.MessageTS
-	g2.HandleBlockAction(context.Background(), app2)
-	if len(sub.approvals) != 0 {
-		t.Fatalf("a stale Approve on a revise-pending gate must be refused: %+v", sub.approvals)
-	}
-	if last := e2.fp.ephemerals[len(e2.fp.ephemerals)-1]; !strings.Contains(last.text, gateReviseReplyText) {
-		t.Fatalf("refusal must carry the revise instruction: %+v", e2.fp.ephemerals)
-	}
+		if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimReject || sub.cl.submits[0].Body != "not this plan" || sub.cl.settled != 1 {
+			t.Fatalf("the reasoned reject must land and settle: submits %+v settled %d", sub.cl.submits, sub.cl.settled)
+		}
+		assertNoLegacyGateVerdict(t, sub)
+		if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan rejected") || last.channel != "D1" {
+			t.Fatalf("a failed card edit must fall back to an ephemeral: %+v", e.fp.ephemerals)
+		}
+		if e.ls.row.GateTs.Valid || e.ls.row.GateDecidedRevision.Int64 != 3 {
+			t.Fatalf("the gate must be settled with revision 3 decided: %+v", e.ls.row)
+		}
+	})
 }
 
 // ---- Behaviour.
@@ -902,90 +923,250 @@ func TestCheckIsMatchOnlyForLiveSameChannelAnchor(t *testing.T) {
 	}
 }
 
-// ---- Inbound: resolve clears are bound to the pressed gate; edits fall back to an ephemeral.
+// ---- Inbound: settles are bound to the claim; edits fall back to an ephemeral.
 
-// A newer gate card stamped while an Approve is in flight survives the resolve-clear.
+// A newer gate card cannot be stamped while an Approve is in flight, and one stamped after the
+// claim was restored survives the old claim's settle and clear.
 func TestResolveClearDoesNotWipeANewerGate(t *testing.T) {
-	e := newLiveEnv(t, "awaiting_approval")
-	e.withPlan()
-	e.state("awaiting_approval")
-	pressedTs := e.ls.row.GateTs.String
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
-	sub.onSubmit = func() { // the notifier re-cards a newer plan while the approve is being submitted
-		e.ls.row.GateTs = txt("newer-gate")
-		e.ls.row.GateGeneration = pgtype.Int4{Int32: 2, Valid: true}
+	// recard moves the run to a newer plan revision and drives the production re-card path.
+	recard := func(e *liveEnv) {
+		e.ls.rc.GateRevision, e.ls.planCount = 4, 2
+		e.state("awaiting_approval")
 	}
-	g := NewGatekeeper(e.ls, sub, e.fp, nil)
-	a := gateAction(ActionGateApprove, e.rc.ID)
-	a.MessageTS = pressedTs
-	g.HandleBlockAction(context.Background(), a)
 
-	if e.ls.row.GateTs.String != "newer-gate" {
-		t.Fatalf("the newer gate was wiped by the old gate's clear: %+v", e.ls.row)
-	}
-	if len(e.ls.gateCleared) != 1 || e.ls.gateCleared[0].ExpectedGateTs.String != pressedTs || e.ls.gateCleared[0].ExpectedGateGeneration.Int32 != 1 {
-		t.Fatalf("clear not bound to the pressed gate and generation: %+v", e.ls.gateCleared)
-	}
+	t.Run("a re-card during submission is refused while the claim is held", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		e.withPlan()
+		e.state("awaiting_approval")
+		pressedTs := e.ls.row.GateTs.String
+		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
+		e.n.SetGateClaimer(sub.cl)
+		var during struct {
+			posts    int
+			gateTs   string
+			state    string
+			recarded bool
+		}
+		sub.onSubmit = func() { // the notifier sees a newer plan revision while the approve is being written
+			m := e.mark()
+			recard(e)
+			during.posts = len(e.fp.blocks) - m.blocks
+			during.gateTs, during.state = e.ls.row.GateTs.String, e.ls.row.GateState.String
+			during.recarded = e.ls.gens > 1
+		}
+		g := NewGatekeeper(e.ls, sub, e.fp, nil)
+		a := gateAction(ActionGateApprove, e.rc.ID)
+		a.MessageTS = pressedTs
+		g.HandleBlockAction(context.Background(), a)
+
+		if during.posts != 0 || during.recarded || during.gateTs != pressedTs || during.state != gateStateSubmitting {
+			t.Fatalf("the re-card must be refused while the claim is held: %+v", during)
+		}
+		if len(sub.cl.submits) != 1 || sub.cl.settled != 1 || e.ls.row.GateTs.Valid || e.ls.row.GateDecidedRevision.Int64 != 3 {
+			t.Fatalf("the approval settles revision 3: submits %+v row %+v", sub.cl.submits, e.ls.row)
+		}
+		// Control: once settled, the newer revision is carded and survives.
+		recard(e)
+		if e.ls.row.GateTs.String == "" || e.ls.row.GateRevision.Int64 != 4 || e.ls.row.GateState.String != gateStateOpen {
+			t.Fatalf("control: the newer gate must be carded after the settle: %+v", e.ls.row)
+		}
+	})
+
+	t.Run("a claim restored before a newer gate cannot settle or clear it", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		e.withPlan()
+		e.state("awaiting_approval")
+		cl := newLiveClaimer(e.ls)
+		e.n.SetGateClaimer(cl)
+		old := *e.ls.row
+		claimID := uuid.New()
+		if _, won, err := cl.ClaimGate(context.Background(), GateClaimRequest{
+			RunID: e.rc.ID, GateTS: old.GateTs.String, GateRevision: 3, ChannelID: old.ChannelID, RootTS: old.RootTs,
+			Kind: GateClaimApprove, Allowed: []string{gateStateOpen}, ClaimID: claimID,
+		}); err != nil || !won {
+			t.Fatalf("claim: won=%v err=%v", won, err)
+		}
+		gens := e.ls.gens
+		recard(e) // refused while held
+		if e.ls.gens != gens || e.ls.row.GateTs.String != old.GateTs.String {
+			t.Fatalf("a held claim must refuse the re-card: %+v", e.ls.row)
+		}
+		if _, wrote, err := cl.RestoreGateClaim(context.Background(), e.rc.ID, claimID); err != nil || !wrote {
+			t.Fatalf("restore: wrote=%v err=%v", wrote, err)
+		}
+		recard(e)
+		newer := *e.ls.row
+		if newer.GateTs.String == old.GateTs.String || newer.GateRevision.Int64 != 4 {
+			t.Fatalf("the restored gate must be re-carded by the newer revision: %+v", newer)
+		}
+		// The old claim's late settle and clear are fenced on its claim id and match nothing.
+		if _, wrote, _ := cl.SettleGateClaim(context.Background(), e.rc.ID, claimID); wrote {
+			t.Fatal("a late settle by the old claim id wrote")
+		}
+		if _, wrote, _ := cl.ClearGateClaim(context.Background(), e.rc.ID, claimID); wrote {
+			t.Fatal("a late clear by the old claim id wrote")
+		}
+		if *e.ls.row != newer || e.ls.row.GateDecidedRevision.Valid {
+			t.Fatalf("the newer gate must be intact with nothing decided: %+v", e.ls.row)
+		}
+	})
 }
 
-// A legacy anchor with a NULL generation clears (NULL matches NULL).
+// A legacy anchor with a NULL generation and revision claims at revision 0 with no expected
+// revision, settles, and a NULL-generation gate clears (NULL matches NULL).
 func TestResolveClearLegacyNullGeneration(t *testing.T) {
-	e := newLiveEnv(t, "awaiting_approval")
-	e.ls.row = &store.SlackRunMessage{
-		RunID: e.rc.ID, ChannelID: "D1", RootTs: "root1",
-		GateTs: txt("gts"), GateState: txt(gateStateOpen),
+	legacy := func(e *liveEnv) {
+		e.ls.row = &store.SlackRunMessage{
+			RunID: e.rc.ID, ChannelID: "D1", RootTs: "root1",
+			GateTs: txt("gts"), GateState: txt(gateStateOpen),
+		}
 	}
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
-	g := NewGatekeeper(e.ls, sub, e.fp, nil)
-	g.HandleBlockAction(context.Background(), gateAction(ActionGateApprove, e.rc.ID))
+	t.Run("approve claims at revision 0 and settles", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		legacy(e)
+		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
+		g := NewGatekeeper(e.ls, sub, e.fp, nil)
+		g.HandleBlockAction(context.Background(), gateAction(ActionGateApprove, e.rc.ID))
 
-	if len(sub.approvals) != 1 || e.ls.row.GateTs.Valid {
-		t.Fatalf("legacy gate must approve and clear: approvals=%+v row=%+v", sub.approvals, e.ls.row)
-	}
-	if e.ls.gateCleared[0].ExpectedGateGeneration.Valid {
-		t.Fatalf("a NULL generation must be sent as NULL: %+v", e.ls.gateCleared[0])
-	}
+		if len(sub.cl.claims) != 1 || sub.cl.claims[0].GateRevision != 0 {
+			t.Fatalf("a legacy card must claim at revision 0: %+v", sub.cl.claims)
+		}
+		if len(sub.cl.submits) != 1 || sub.cl.submits[0].ExpectedGateRevision != nil || sub.cl.settled != 1 {
+			t.Fatalf("a legacy verdict carries no expected revision and settles: %+v settled %d", sub.cl.submits, sub.cl.settled)
+		}
+		assertNoLegacyGateVerdict(t, sub)
+		if e.ls.row.GateTs.Valid || e.ls.row.GateGeneration.Valid {
+			t.Fatalf("the legacy gate must be cleared: %+v", e.ls.row)
+		}
+	})
+	t.Run("a claim on a legacy gate clears by claim id", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		legacy(e)
+		cl := newLiveClaimer(e.ls)
+		claimID := uuid.New()
+		if _, won, err := cl.ClaimGate(context.Background(), GateClaimRequest{
+			RunID: e.rc.ID, GateTS: "gts", ChannelID: "D1", RootTS: "root1", Kind: GateClaimApprove,
+			Allowed: []string{gateStateOpen}, ClaimID: claimID,
+		}); err != nil || !won {
+			t.Fatalf("claim: won=%v err=%v", won, err)
+		}
+		if _, wrote, err := cl.ClearGateClaim(context.Background(), e.rc.ID, claimID); err != nil || !wrote {
+			t.Fatalf("clear: wrote=%v err=%v", wrote, err)
+		}
+		if e.ls.row.GateTs.Valid || e.ls.row.GateClaimID.Valid || e.ls.row.GateDecidedRevision.Valid {
+			t.Fatalf("a clear drops the gate and records no decision: %+v", e.ls.row)
+		}
+	})
+	t.Run("the notifier's close of a NULL-generation gate clears it", func(t *testing.T) {
+		e := newLiveEnv(t, "awaiting_approval")
+		legacy(e)
+		e.state("running")
+		if len(e.ls.gateSet) != 1 || e.ls.row.GateTs.Valid {
+			t.Fatalf("the legacy gate must clear (NULL matches NULL): %+v / %+v", e.ls.gateSet, e.ls.row)
+		}
+	})
 }
 
 // The DB transition already happened, so a card edit that cannot be made falls back to an
-// ephemeral with the same text, and the clear still runs.
+// ephemeral with the same text; the settle still ran. A delivered edit sends no fallback, and an
+// actor who no longer resolves is refused before anything is claimed.
 func TestResolveEditFallsBackToEphemeralWhenOwnerUndeliverableOrEditFails(t *testing.T) {
+	approve := func(t *testing.T, e *liveEnv, st GateStore, hook func(c *fakeClaimer)) (*fakeSubmitter, int) {
+		t.Helper()
+		ts := e.ls.row.GateTs.String
+		sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
+		if hook != nil {
+			sub.cl.afterSubmit = func(c *fakeClaimer, _ GateSubmitRequest) { hook(c) }
+		}
+		edits := len(e.fp.updateBlocks)
+		g := NewGatekeeper(st, sub, e.fp, nil)
+		a := gateAction(ActionGateApprove, e.rc.ID)
+		a.MessageTS = ts
+		g.HandleBlockAction(context.Background(), a)
+		return sub, edits
+	}
+	armed := func() *liveEnv {
+		e := newLiveEnv(t, "awaiting_approval")
+		e.withPlan()
+		e.state("awaiting_approval")
+		return e
+	}
+
 	for _, tc := range []struct {
-		name  string
-		setup func(e *liveEnv)
+		name     string
+		setup    func(e *liveEnv)
+		hook     func(e *liveEnv) func(c *fakeClaimer)
+		wantEdit bool
 	}{
-		{"edit error", func(e *liveEnv) { e.fp.updateErr = errors.New("slack down") }},
-		{"owner opted out", func(e *liveEnv) { e.ls.slackID = "" }},
-		{"owner relinked", func(e *liveEnv) { e.relink("U2") }},
+		{name: "edit error", setup: func(e *liveEnv) { e.fp.updateErr = errors.New("slack down") }, wantEdit: true},
+		{name: "owner opted out", setup: func(e *liveEnv) { e.ls.slackID = "" }},
+		{name: "owner relinked", setup: func(e *liveEnv) { e.relink("U2") }},
+		{name: "same DM invalidated after the settle", hook: func(e *liveEnv) func(c *fakeClaimer) {
+			return func(*fakeClaimer) { e.ls.row.DeliveryInvalidatedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true} }
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newLiveEnv(t, "awaiting_approval")
-			e.withPlan()
-			e.state("awaiting_approval")
-			ts := e.ls.row.GateTs.String
-			tc.setup(e)
-			edits := len(e.fp.updateBlocks)
-			sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
-			g := NewGatekeeper(e.ls, sub, e.fp, nil)
-			a := gateAction(ActionGateApprove, e.rc.ID)
-			a.MessageTS = ts
-			g.HandleBlockAction(context.Background(), a)
-
-			if len(sub.approvals) != 1 {
-				t.Fatalf("the approval must be recorded: %+v", sub.approvals)
+			e := armed()
+			if tc.setup != nil {
+				tc.setup(e)
 			}
-			last := e.fp.ephemerals[len(e.fp.ephemerals)-1]
-			if !strings.Contains(last.text, "Plan approved") {
+			var hook func(c *fakeClaimer)
+			if tc.hook != nil {
+				hook = tc.hook(e)
+			}
+			sub, edits := approve(t, e, e.ls, hook)
+
+			if len(sub.cl.submits) != 1 || sub.cl.settled != 1 {
+				t.Fatalf("the approval must be recorded and settled: %+v settled %d", sub.cl.submits, sub.cl.settled)
+			}
+			if last := e.fp.ephemerals[len(e.fp.ephemerals)-1]; !strings.Contains(last.text, "Plan approved") {
 				t.Fatalf("fallback ephemeral missing: %+v", e.fp.ephemerals)
 			}
-			if tc.name != "edit error" && len(e.fp.updateBlocks) != edits {
-				t.Fatalf("no card edit may be attempted: %+v", e.fp.updateBlocks[edits:])
+			if got := len(e.fp.updateBlocks) - edits; tc.wantEdit != (got == 1) || (!tc.wantEdit && got != 0) {
+				t.Fatalf("card edits attempted = %d, want an attempt = %v: %+v", got, tc.wantEdit, e.fp.updateBlocks[edits:])
 			}
-			if len(e.ls.gateCleared) != 1 {
-				t.Fatalf("the clear must run after the edit attempt: %+v", e.ls.gateCleared)
+			if e.ls.row.GateTs.Valid || e.ls.row.GateClaimID.Valid {
+				t.Fatalf("the settle must clear the gate and the claim: %+v", e.ls.row)
 			}
 		})
 	}
+
+	t.Run("a delivered edit sends no fallback", func(t *testing.T) {
+		e := armed()
+		sub, edits := approve(t, e, e.ls, nil)
+		if len(sub.cl.submits) != 1 || sub.cl.settled != 1 {
+			t.Fatalf("the approval must be recorded: %+v", sub.cl.submits)
+		}
+		if len(e.fp.updateBlocks) != edits+1 || len(e.fp.updateBlocks[edits].actionIDs) != 0 {
+			t.Fatalf("the settle must edit the card button-free: %+v", e.fp.updateBlocks[edits:])
+		}
+		if len(e.fp.ephemerals) != 0 {
+			t.Fatalf("a delivered edit sends no ephemeral: %+v", e.fp.ephemerals)
+		}
+	})
+
+	t.Run("a deactivated actor claims and sends nothing", func(t *testing.T) {
+		e := armed()
+		sub, edits := approve(t, e, noActorStore{e.ls}, nil)
+		if len(sub.cl.claims) != 0 || len(sub.cl.submits) != 0 || len(e.fp.updateBlocks) != edits {
+			t.Fatalf("an unresolvable actor must claim, write and edit nothing: %+v %+v", sub.cl.claims, sub.cl.submits)
+		}
+		for _, eph := range e.fp.ephemerals {
+			if strings.Contains(eph.text, "Plan approved") {
+				t.Fatalf("no verdict text for an actor who decided nothing: %+v", e.fp.ephemerals)
+			}
+		}
+		if e.ls.row.GateState.String != gateStateOpen {
+			t.Fatalf("the gate must stay open: %+v", e.ls.row)
+		}
+	})
+}
+
+// noActorStore resolves no confirmed user for any Slack id: the actor was deactivated or unlinked.
+type noActorStore struct{ *liveStore }
+
+func (noActorStore) GetConfirmedUserBySlackID(context.Context, pgtype.Text) (store.User, error) {
+	return store.User{}, pgx.ErrNoRows
 }
 
 // The replier ignores a thread under an invalidated anchor, like a thread under no run.
@@ -1010,32 +1191,60 @@ func TestReplierIgnoresInvalidatedAnchor(t *testing.T) {
 }
 
 // Preservation (label: already green before the verifier): of two competing Reject /
-// Request-changes presses on one open gate, exactly one wins.
+// Request-changes submissions on one open gate, exactly one wins. Both modals are bound to the
+// same card; whichever claims first writes, the other is refused by the claim and writes nothing.
 func TestPreservationCompetingRejectAndRequestChangesOneWinner(t *testing.T) {
-	e := newLiveEnv(t, "awaiting_approval")
-	e.withPlan()
-	e.state("awaiting_approval")
-	ts := e.ls.row.GateTs.String
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
-	g := NewGatekeeper(e.ls, sub, e.fp, nil)
-
-	rej := gateAction(ActionGateReject, e.rc.ID)
-	rej.MessageTS = ts
-	rc := gateAction(ActionGateRequestChanges, e.rc.ID)
-	rc.MessageTS = ts
-	g.HandleBlockAction(context.Background(), rej)
-	g.HandleBlockAction(context.Background(), rc)
-
-	if e.ls.row.GateState.String != gateStateRejectPending {
-		t.Fatalf("the first press must win: %+v", e.ls.row)
-	}
-	pending := 0
-	for _, c := range e.ls.gateSetIf {
-		if c.GateState.String == gateStateRevisePending {
-			pending++
+	t.Run("overlapping modals on a shared anchor", func(t *testing.T) {
+		e := newModalEnv(t, revisionAt(2))
+		e.sub.currentGateRevision = 2
+		reviseMeta, rejectMeta := e.open(t), e.open(t)
+		var loser ViewResponse
+		e.cl.beforeSubmit = func(*fakeClaimer, GateSubmitRequest) {
+			e.cl.beforeSubmit = nil
+			loser = e.submit(CallbackReject, rejectMeta, rejectValues("because"))
 		}
-	}
-	if pending != 0 {
-		t.Fatalf("the loser must not have moved the gate: %+v", e.ls.gateSetIf)
-	}
+		winner := e.submit(CallbackRevise, reviseMeta, reviseValues("change it", ""))
+
+		if !winner.isEmpty() {
+			t.Fatalf("the first claim must win: %+v", winner)
+		}
+		wantFieldError(t, loser, blockRejectInput, gateSendingText)
+		if len(e.cl.submits) != 1 || e.cl.submits[0].Kind != GateClaimRevise {
+			t.Fatalf("exactly one verdict may be written, the first claim's: %+v", e.cl.submits)
+		}
+		assertNoLegacyGateVerdict(t, e.sub)
+		// After the winner settled, the loser's retry is refused as decided.
+		wantFieldError(t, e.submit(CallbackReject, rejectMeta, rejectValues("because")), blockRejectInput, gateDecidedText)
+		if len(e.cl.submits) != 1 {
+			t.Fatalf("a decided revision is never written twice: %+v", e.cl.submits)
+		}
+	})
+
+	// A first claim released by a transient failure leaves the gate claimable; a relink then
+	// invalidates the card's delivery, and the second submission is refused by the claim's fence:
+	// nothing is claimed and nothing is written.
+	t.Run("a relink after a released claim refuses the second submission", func(t *testing.T) {
+		e := newModalEnv(t, revisionAt(2))
+		e.sub.currentGateRevision = 2
+		meta := e.open(t)
+		e.cl.submitErr = notWritten(errors.New("transient"))
+		first := e.submit(CallbackRevise, meta, reviseValues("change it", ""))
+		wantFieldError(t, first, blockReviseInput, gateFailedText(GateClaimRevise))
+		if a := e.cl.Anchor(); a.GateState.String != gateStateOpen || a.GateClaimID.Valid || e.cl.restored != 1 {
+			t.Fatalf("the failed write must release the claim and leave the gate open: %+v restored %d", a, e.cl.restored)
+		}
+		submits := len(e.cl.submits)
+
+		e.cl.submitErr = nil
+		e.cl.mutate(func(a *store.SlackRunMessage) { a.DeliveryInvalidatedAt = pgtype.Timestamptz{Valid: true} })
+		second := e.submit(CallbackReject, meta, rejectValues("because"))
+
+		wantFieldError(t, second, blockRejectInput, gateCardReplacedText)
+		if a := e.cl.Anchor(); a.GateState.String != gateStateOpen || a.GateClaimID.Valid {
+			t.Fatalf("the invalidated fence must refuse the claim: %+v", a)
+		}
+		if len(e.cl.submits) != submits || len(e.cl.landed) != 0 {
+			t.Fatalf("nothing may be submitted on an invalidated card: %+v", e.cl.submits)
+		}
+	})
 }

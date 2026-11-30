@@ -330,14 +330,15 @@ func TestDeniedGateEditFallsBackToEphemeral(t *testing.T) {
 	e.state("awaiting_approval")
 	ts := e.ls.row.GateTs.String
 	e.fp.updateErr = fmt.Errorf("edit: %w", ErrSlackBudgetDenied)
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
+	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
 	g := NewGatekeeper(e.ls, sub, e.fp, nil)
 	a := gateAction(ActionGateApprove, e.rc.ID)
 	a.MessageTS = ts
 	g.HandleBlockAction(context.Background(), a)
-	if len(sub.approvals) != 1 {
-		t.Fatalf("approval must still be recorded: %+v", sub.approvals)
+	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimApprove || sub.cl.settled != 1 {
+		t.Fatalf("approval must still be claimed, submitted and settled: %+v settled %d", sub.cl.submits, sub.cl.settled)
 	}
+	assertNoLegacyGateVerdict(t, sub)
 	last := e.fp.ephemerals[len(e.fp.ephemerals)-1]
 	if !strings.Contains(last.text, "Plan approved") {
 		t.Fatalf("a budget-denied gate edit must send the ephemeral: %+v", e.fp.ephemerals)
@@ -434,22 +435,44 @@ func TestPostMessage429DoesNotPoisonChatUpdate(t *testing.T) {
 }
 
 // budgetEditPoster is a Poster whose edits go through the production poster's real admission
-// budget, and everything else through the recording fake.
+// budget, and everything else through the recording fake. It records each edit attempt with the
+// target ts and the budget priority it was issued at.
 type budgetEditPoster struct {
 	*fakePoster
-	real *slackPoster
+	real     *slackPoster
+	attempts []budgetAttempt
+}
+
+type budgetAttempt struct {
+	ts   string
+	prio Priority
 }
 
 func (p *budgetEditPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, b []slack.Block) error {
+	p.attempts = append(p.attempts, budgetAttempt{ts: ts, prio: slackPriority(ctx)})
 	return p.real.UpdateBlocks(ctx, ch, ts, fb, b)
+}
+
+func budgetPosterOver(t *testing.T, b *SlackBudget) (*budgetEditPoster, *atomic.Int64) {
+	t.Helper()
+	real, calls := posterAgainst(t, okSlack, b)
+	return &budgetEditPoster{fakePoster: &fakePoster{}, real: real}, calls
 }
 
 func exhaustedBudgetPoster(t *testing.T) (*budgetEditPoster, *atomic.Int64) {
 	t.Helper()
 	b, _ := newTestBudget()
 	drainTo(t, b, 0)
-	real, calls := posterAgainst(t, okSlack, b)
-	return &budgetEditPoster{fakePoster: &fakePoster{}, real: real}, calls
+	return budgetPosterOver(t, b)
+}
+
+// assertDecisionAttempts fails unless the poster saw exactly one edit attempt, at ts and decision
+// priority.
+func assertDecisionAttempts(t *testing.T, bp *budgetEditPoster, ts string) {
+	t.Helper()
+	if len(bp.attempts) != 1 || bp.attempts[0].ts != ts || bp.attempts[0].prio != PriorityDecision {
+		t.Fatalf("want one admission for %s at decision priority, got %+v", ts, bp.attempts)
+	}
 }
 
 // The gatekeeper's and replier's ephemeral fallbacks, driven by ErrSlackBudgetDenied from a really
@@ -459,15 +482,17 @@ func TestGatekeeperEphemeralFallbackOnExhaustedBudget(t *testing.T) {
 	e.withPlan()
 	e.state("awaiting_approval")
 	bp, calls := exhaustedBudgetPoster(t)
-	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID)}
+	sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
 	g := NewGatekeeper(e.ls, sub, bp, nil)
 	a := gateAction(ActionGateApprove, e.rc.ID)
 	a.MessageTS = e.ls.row.GateTs.String
 	g.HandleBlockAction(context.Background(), a)
-	if len(sub.approvals) != 1 {
-		t.Fatalf("the approval must still be recorded: %+v", sub.approvals)
+	if len(sub.cl.submits) != 1 || sub.cl.submits[0].Kind != GateClaimApprove || sub.cl.settled != 1 {
+		t.Fatalf("the approval must still be claimed, submitted and settled: submits %+v settled %d", sub.cl.submits, sub.cl.settled)
 	}
-	if calls.Load() != 0 {
+	assertNoLegacyGateVerdict(t, sub)
+	assertDecisionAttempts(t, bp, a.MessageTS)
+	if calls.Load() != 0 || len(bp.updateBlocks) != 0 {
 		t.Fatal("the denied edit reached Slack")
 	}
 	if len(bp.ephemerals) == 0 || !strings.Contains(bp.ephemerals[len(bp.ephemerals)-1].text, "Plan approved") {
@@ -475,17 +500,55 @@ func TestGatekeeperEphemeralFallbackOnExhaustedBudget(t *testing.T) {
 	}
 }
 
+// A decision edit is admitted at decision priority whatever priority its caller's context carries:
+// with 1 to 9 tokens left a telemetry-priority call is denied, yet the press's edit is delivered
+// through the same real budget and nothing falls back.
+func TestGatekeeperDecisionEditIsAdmittedWhileTelemetryIsDenied(t *testing.T) {
+	for _, left := range []int{1, 5, 9} {
+		t.Run(fmt.Sprintf("%d tokens left", left), func(t *testing.T) {
+			e := newLiveEnv(t, "awaiting_approval")
+			e.withPlan()
+			e.state("awaiting_approval")
+			b, _ := newTestBudget()
+			drainTo(t, b, left)
+			bp, calls := budgetPosterOver(t, b)
+			if err := bp.real.UpdateBlocks(WithSlackPriority(context.Background(), PriorityTelemetry), "D1", "x", "x", nil); !errors.Is(err, ErrSlackBudgetDenied) {
+				t.Fatalf("control: a telemetry call with %d tokens left must be denied, got %v", left, err)
+			}
+			sub := &fakeSubmitter{run: awaitingRun(e.rc.ID, e.rc.UserID), cl: newLiveClaimer(e.ls)}
+			g := NewGatekeeper(e.ls, sub, bp, nil)
+			a := gateAction(ActionGateApprove, e.rc.ID)
+			a.MessageTS = e.ls.row.GateTs.String
+			g.HandleBlockAction(WithSlackPriority(context.Background(), PriorityTelemetry), a)
+
+			if len(sub.cl.submits) != 1 {
+				t.Fatalf("the approval must be submitted: %+v", sub.cl.submits)
+			}
+			assertDecisionAttempts(t, bp, a.MessageTS)
+			if calls.Load() != 1 {
+				t.Fatalf("the decision edit must reach Slack once, calls = %d", calls.Load())
+			}
+			if len(bp.ephemerals) != 0 {
+				t.Fatalf("a delivered edit sends no fallback: %+v", bp.ephemerals)
+			}
+		})
+	}
+}
+
 func TestReplierEphemeralFallbackOnExhaustedBudget(t *testing.T) {
 	runID, user := uuid.New(), store.User{ID: uuid.New()}
 	fs := &fakeReplierStore{user: user, anchor: anchorRow(runID, gateStateRejectPending)}
 	sub := &fakeSubmitter{run: awaitingRun(runID, user.ID)}
+	cl := fs.wireClaims(sub)
 	bp, calls := exhaustedBudgetPoster(t)
 	r := NewReplier(fs, sub, bp, nil)
 	r.HandleMessage(context.Background(), reply("wrong approach"))
-	if len(sub.submitted) != 1 || sub.submitted[0].kind != "reject_plan" {
-		t.Fatalf("the rejection must still be submitted: %+v", sub.submitted)
+	if len(cl.submits) != 1 || cl.submits[0].Kind != GateClaimReject || cl.settled != 1 {
+		t.Fatalf("the rejection must still be claimed, submitted and settled: submits %+v settled %d", cl.submits, cl.settled)
 	}
-	if calls.Load() != 0 {
+	assertNoLegacyGateVerdict(t, sub)
+	assertDecisionAttempts(t, bp, "gate1")
+	if calls.Load() != 0 || len(bp.updateBlocks) != 0 {
 		t.Fatal("the denied edit reached Slack")
 	}
 	if len(bp.ephemerals) == 0 || !strings.Contains(bp.ephemerals[len(bp.ephemerals)-1].text, "Plan rejected") {

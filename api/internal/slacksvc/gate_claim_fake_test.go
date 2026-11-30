@@ -22,7 +22,10 @@ import (
 type fakeClaimer struct {
 	mu     sync.Mutex
 	anchor store.SlackRunMessage
-	now    func() time.Time
+	// live, when set, replaces anchor: the claimer operates on a liveStore's current row, so the
+	// notifier's writes (a re-card, a swap) and the claimer's see one anchor.
+	live *liveStore
+	now  func() time.Time
 
 	claims  []GateClaimRequest
 	submits []GateSubmitRequest
@@ -37,6 +40,9 @@ type fakeClaimer struct {
 	landedAfterErr bool
 	// serverRevision models the service's expected-revision check when > 0.
 	serverRevision int64
+	// beforeClaim runs at the start of ClaimGate, before the compare-and-set: an interleaving point
+	// for a writer that acts between a handler's anchor read and its claim.
+	beforeClaim func(c *fakeClaimer, req GateClaimRequest)
 	// beforeSubmit runs at the start of SubmitClaimedGate, before the fence check: an
 	// interleaving point for race tests.
 	beforeSubmit func(c *fakeClaimer, req GateSubmitRequest)
@@ -56,36 +62,52 @@ func newFakeClaimer(anchor store.SlackRunMessage) *fakeClaimer {
 	return &fakeClaimer{anchor: anchor, now: time.Now, landed: map[uuid.UUID]string{}}
 }
 
+// newLiveClaimer is a claimer over ls's current anchor row (it follows a swap to a new row).
+func newLiveClaimer(ls *liveStore) *fakeClaimer {
+	return &fakeClaimer{live: ls, now: time.Now, landed: map[uuid.UUID]string{}}
+}
+
+// cur is the anchor the claimer reads and writes.
+func (c *fakeClaimer) cur() *store.SlackRunMessage {
+	if c.live != nil {
+		return c.live.row
+	}
+	return &c.anchor
+}
+
 // Anchor is the current anchor row.
 func (c *fakeClaimer) Anchor() store.SlackRunMessage {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.anchor
+	return *c.cur()
 }
 
 func (c *fakeClaimer) mutate(f func(*store.SlackRunMessage)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	f(&c.anchor)
+	f(c.cur())
 }
 
 func (c *fakeClaimer) holds(id uuid.UUID) bool {
-	return c.anchor.GateState.String == gateStateSubmitting && c.anchor.GateClaimID.Valid && uuid.UUID(c.anchor.GateClaimID.Bytes) == id
+	return c.cur().GateState.String == gateStateSubmitting && c.cur().GateClaimID.Valid && uuid.UUID(c.cur().GateClaimID.Bytes) == id
 }
 
 func (c *fakeClaimer) clearClaim() {
-	c.anchor.GateClaimKind, c.anchor.GateClaimPriorState = pgtype.Text{}, pgtype.Text{}
-	c.anchor.GateClaimedAt, c.anchor.GateClaimID = pgtype.Timestamptz{}, pgtype.UUID{}
+	c.cur().GateClaimKind, c.cur().GateClaimPriorState = pgtype.Text{}, pgtype.Text{}
+	c.cur().GateClaimedAt, c.cur().GateClaimID = pgtype.Timestamptz{}, pgtype.UUID{}
 }
 
 func (c *fakeClaimer) ClaimGate(_ context.Context, req GateClaimRequest) (store.SlackRunMessage, bool, error) {
+	if c.beforeClaim != nil {
+		c.beforeClaim(c, req)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.claims = append(c.claims, req)
 	if c.claimErr != nil {
 		return store.SlackRunMessage{}, false, c.claimErr
 	}
-	a := c.anchor
+	a := *c.cur()
 	allowed := false
 	for _, s := range req.Allowed {
 		allowed = allowed || s == a.GateState.String
@@ -101,12 +123,12 @@ func (c *fakeClaimer) ClaimGate(_ context.Context, req GateClaimRequest) (store.
 		(a.GateDecidedRevision.Valid && rev <= a.GateDecidedRevision.Int64) {
 		return store.SlackRunMessage{}, false, nil
 	}
-	c.anchor.GateClaimPriorState = a.GateState
-	c.anchor.GateState = pgtype.Text{String: gateStateSubmitting, Valid: true}
-	c.anchor.GateClaimKind = pgtype.Text{String: req.Kind, Valid: true}
-	c.anchor.GateClaimID = pgtype.UUID{Bytes: req.ClaimID, Valid: true}
-	c.anchor.GateClaimedAt = pgtype.Timestamptz{Time: c.now(), Valid: true}
-	return c.anchor, true, nil
+	c.cur().GateClaimPriorState = a.GateState
+	c.cur().GateState = pgtype.Text{String: gateStateSubmitting, Valid: true}
+	c.cur().GateClaimKind = pgtype.Text{String: req.Kind, Valid: true}
+	c.cur().GateClaimID = pgtype.UUID{Bytes: req.ClaimID, Valid: true}
+	c.cur().GateClaimedAt = pgtype.Timestamptz{Time: c.now(), Valid: true}
+	return *c.cur(), true, nil
 }
 
 func inputKindOf(kind string) string { return kind + "_plan" }
@@ -130,7 +152,7 @@ func (c *fakeClaimer) submit(req GateSubmitRequest) error {
 		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateClaimLost)
 	}
 	// SlackGatePrecondition: a held claim on an invalidated delivery writes nothing.
-	if c.anchor.DeliveryInvalidatedAt.Valid {
+	if c.cur().DeliveryInvalidatedAt.Valid {
 		return fmt.Errorf("%w: %w", ErrGateNotWritten, ErrGateDeliveryInvalidated)
 	}
 	if c.serverRevision > 0 && req.ExpectedGateRevision != nil && *req.ExpectedGateRevision != c.serverRevision {
@@ -139,13 +161,13 @@ func (c *fakeClaimer) submit(req GateSubmitRequest) error {
 	if c.submitErr != nil {
 		if c.landedAfterErr {
 			c.landed[req.ClaimID] = inputKindOf(req.Kind)
-			c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
+			c.cur().GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(*c.cur()), Valid: true}
 		}
 		return c.submitErr
 	}
 	c.landed[req.ClaimID] = inputKindOf(req.Kind)
 	// SlackGatePostWrite: the decided revision is recorded in the verdict's own transaction.
-	c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
+	c.cur().GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(*c.cur()), Valid: true}
 	return nil
 }
 
@@ -158,12 +180,12 @@ func (c *fakeClaimer) SettleGateClaim(_ context.Context, _, claimID uuid.UUID) (
 	if !c.holds(claimID) {
 		return store.SlackRunMessage{}, false, nil
 	}
-	c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
-	c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
-	c.anchor.GateClosePending = false
+	c.cur().GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(*c.cur()), Valid: true}
+	c.cur().GateTs, c.cur().GateState = pgtype.Text{}, pgtype.Text{}
+	c.cur().GateClosePending = false
 	c.clearClaim()
 	c.settled++
-	return c.anchor, true, nil
+	return *c.cur(), true, nil
 }
 
 func (c *fakeClaimer) RestoreGateClaim(_ context.Context, _, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
@@ -175,10 +197,10 @@ func (c *fakeClaimer) RestoreGateClaim(_ context.Context, _, claimID uuid.UUID) 
 	if !c.holds(claimID) {
 		return store.SlackRunMessage{}, false, nil
 	}
-	c.anchor.GateState = c.anchor.GateClaimPriorState
+	c.cur().GateState = c.cur().GateClaimPriorState
 	c.clearClaim()
 	c.restored++
-	return c.anchor, true, nil
+	return *c.cur(), true, nil
 }
 
 func (c *fakeClaimer) ClearGateClaim(_ context.Context, _, claimID uuid.UUID) (store.SlackRunMessage, bool, error) {
@@ -187,11 +209,11 @@ func (c *fakeClaimer) ClearGateClaim(_ context.Context, _, claimID uuid.UUID) (s
 	if !c.holds(claimID) {
 		return store.SlackRunMessage{}, false, nil
 	}
-	c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
-	c.anchor.GateClosePending = false
+	c.cur().GateTs, c.cur().GateState = pgtype.Text{}, pgtype.Text{}
+	c.cur().GateClosePending = false
 	c.clearClaim()
 	c.cleared++
-	return c.anchor, true, nil
+	return *c.cur(), true, nil
 }
 
 // ReconcileGateClaim is the default reconciliation for a run still at the gate: an input written
@@ -215,29 +237,29 @@ func (c *fakeClaimer) reconcileAt(_ context.Context, _, claimID uuid.UUID, await
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.holds(claimID) {
-		return GateReconcileResult{Outcome: GateReconcileNoClaim, Row: c.anchor}, nil
+		return GateReconcileResult{Outcome: GateReconcileNoClaim, Row: *c.cur()}, nil
 	}
-	claimKind := c.anchor.GateClaimKind.String
+	claimKind := c.cur().GateClaimKind.String
 	if in, ok := c.landed[claimID]; ok {
-		c.anchor.GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(c.anchor), Valid: true}
-		c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
+		c.cur().GateDecidedRevision = pgtype.Int8{Int64: anchorRevision(*c.cur()), Valid: true}
+		c.cur().GateTs, c.cur().GateState = pgtype.Text{}, pgtype.Text{}
 		c.clearClaim()
 		c.settled++
-		return GateReconcileResult{Outcome: GateReconcileSettled, Row: c.anchor, ClaimKind: claimKind, InputKind: in}, nil
+		return GateReconcileResult{Outcome: GateReconcileSettled, Row: *c.cur(), ClaimKind: claimKind, InputKind: in}, nil
 	}
-	if c.now().Sub(c.anchor.GateClaimedAt.Time) < gateClaimStaleAfter {
-		return GateReconcileResult{Outcome: GateReconcilePending, Row: c.anchor, ClaimKind: claimKind}, nil
+	if c.now().Sub(c.cur().GateClaimedAt.Time) < gateClaimStaleAfter {
+		return GateReconcileResult{Outcome: GateReconcilePending, Row: *c.cur(), ClaimKind: claimKind}, nil
 	}
 	if !awaiting {
-		c.anchor.GateTs, c.anchor.GateState = pgtype.Text{}, pgtype.Text{}
+		c.cur().GateTs, c.cur().GateState = pgtype.Text{}, pgtype.Text{}
 		c.clearClaim()
 		c.cleared++
-		return GateReconcileResult{Outcome: GateReconcileCleared, Row: c.anchor, ClaimKind: claimKind}, nil
+		return GateReconcileResult{Outcome: GateReconcileCleared, Row: *c.cur(), ClaimKind: claimKind}, nil
 	}
-	c.anchor.GateState = c.anchor.GateClaimPriorState
+	c.cur().GateState = c.cur().GateClaimPriorState
 	c.clearClaim()
 	c.restored++
-	return GateReconcileResult{Outcome: GateReconcileRestored, Row: c.anchor, ClaimKind: claimKind}, nil
+	return GateReconcileResult{Outcome: GateReconcileRestored, Row: *c.cur(), ClaimKind: claimKind}, nil
 }
 
 var _ GateClaimer = (*fakeClaimer)(nil)

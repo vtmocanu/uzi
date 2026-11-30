@@ -341,7 +341,7 @@ func TestGateModalVersusLegacyReply(t *testing.T) {
 	// A modal opened before the deploy flipped the card, then submitted against a legacy
 	// revise_pending anchor: claims {open} only.
 	resp := e.submit(CallbackRevise, e.open(t), reviseValues("modal feedback", ""))
-	wantFieldError(t, resp, "feedback", gateHandledText)
+	wantFieldError(t, resp, "feedback", gateReviseReplyText)
 	r.HandleMessage(context.Background(), reply("reply feedback"))
 	if len(e.cl.submits) != 1 || e.cl.submits[0].Body != "reply feedback" {
 		t.Fatalf("only the legacy reply lands: %+v", e.cl.submits)

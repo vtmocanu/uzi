@@ -76,7 +76,9 @@ func (c *cardLive) SetSlackGateClosePendingIf(_ context.Context, a store.SetSlac
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r := c.row
-	if r.GateTs != a.ExpectedGateTs || r.GateGeneration != a.ExpectedGateGeneration {
+	// SetSlackGateClosePendingIf is refused while a claim holds the anchor: a close and a claim
+	// exclude each other.
+	if r.GateState.String == gateStateSubmitting || r.GateTs != a.ExpectedGateTs || r.GateGeneration != a.ExpectedGateGeneration {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
 	r.GateClosePending = true

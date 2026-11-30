@@ -225,7 +225,11 @@ func (f *fakeNotifStore) InvalidateSlackRunDelivery(_ context.Context, arg store
 }
 func (f *fakeNotifStore) SwapSlackRunAnchor(_ context.Context, arg store.SwapSlackRunAnchorParams) (store.SlackRunMessage, error) {
 	f.swapped = append(f.swapped, arg)
-	f.msg = store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.NewChannelID, RootTs: arg.NewRootTs}
+	// The SQL refuses an anchor a claim holds ('submitting') and keeps the decided revision.
+	if f.msg.GateState.String == gateStateSubmitting {
+		return store.SlackRunMessage{}, pgx.ErrNoRows
+	}
+	f.msg = store.SlackRunMessage{RunID: arg.RunID, ChannelID: arg.NewChannelID, RootTs: arg.NewRootTs, GateDecidedRevision: f.msg.GateDecidedRevision}
 	return f.msg, nil
 }
 func (f *fakeNotifStore) ClearSlackRunGateUnclaimed(_ context.Context, runID uuid.UUID) (store.SlackRunMessage, error) {
