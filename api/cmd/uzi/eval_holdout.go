@@ -66,34 +66,40 @@ func verifyEvalHoldout(cmd *cobra.Command, env Env, gf *globalFlags, path string
 		ImageDigest  string `json:"image_digest"`
 		BaseSHA      string `json:"base_sha"`
 		Verification string `json:"verification"`
+		Reason       string `json:"reason,omitempty"`
 	}
-	initialVersion := int32(0)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		if len(bytes.TrimSpace(body)) != 0 {
-			if json.Unmarshal(body, &out) != nil || out.Verification == "" {
-				return uzicli.Exitf(uzicli.ExitGeneric, "malformed holdout verification response")
-			}
-			if initialVersion == 0 {
-				initialVersion = out.Version
-			}
-			if initialVersion != out.Version {
-				return uzicli.Exitf(uzicli.ExitGeneric, "holdout changed during verification")
-			}
-			if out.Verification != "pending" && out.Verification != "active" {
-				break
-			}
-		}
+	if len(bytes.TrimSpace(body)) == 0 || json.Unmarshal(body, &out) != nil || out.Version < 1 || out.Revision < 1 {
+		return uzicli.Exitf(uzicli.ExitGeneric, "missing holdout verification coordinates")
+	}
+	version, revision := out.Version, out.Revision
+	for out.Verification == "pending" || out.Verification == "active" {
 		body, err = evalHTTP(ctx, env, gf, http.MethodGet, path, nil, false, true)
 		if err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return uzicli.Exitf(uzicli.ExitGeneric, "holdout verification did not finish")
-		case <-ticker.C:
+		out.Verification, out.Reason, out.Version, out.Revision = "", "", 0, 0
+		if json.Unmarshal(body, &out) != nil || out.Version != version || out.Revision != revision {
+			return uzicli.Exitf(uzicli.ExitGeneric, "holdout changed during verification")
 		}
+		if out.Verification == "pending" || out.Verification == "active" {
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return uzicli.Exitf(uzicli.ExitGeneric, "holdout verification did not finish")
+			case <-timer.C:
+			}
+		}
+	}
+	switch out.Verification {
+	case "red", "green":
+	case "ungradable":
+		if out.Reason == "base_setup_failed" {
+			return uzicli.Exitf(uzicli.ExitGeneric, "base_setup_failed: choose an approved image with the base's offline prerequisites")
+		}
+		return uzicli.Exitf(uzicli.ExitGeneric, "holdout verification was ungradable")
+	default:
+		return uzicli.Exitf(uzicli.ExitGeneric, "holdout verification did not produce a result")
 	}
 	p := env.printer(gf)
 	if p.Format == uzicli.FormatJSON {

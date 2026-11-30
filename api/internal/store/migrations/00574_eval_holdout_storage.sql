@@ -78,9 +78,36 @@ CREATE TRIGGER eval_holdout_confirmation_fence
     WHEN (OLD.confirmed_at IS NULL AND NEW.confirmed_at IS NOT NULL)
     EXECUTE FUNCTION fence_eval_holdout_confirmation();
 
+-- +goose StatementBegin
+CREATE FUNCTION fence_eval_holdout_parent_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM eval_holdout_attempts
+    WHERE eval_id = OLD.id AND (run_id IS NULL OR teardown_confirmed_at IS NOT NULL);
+    UPDATE eval_holdout_attempts
+    SET state = 'revoked', delete_requested = true
+    WHERE eval_id = OLD.id;
+    RETURN OLD;
+END;
+$$;
+-- +goose StatementEnd
+CREATE TRIGGER eval_holdout_parent_delete_fence
+    BEFORE DELETE ON evals FOR EACH ROW
+    EXECUTE FUNCTION fence_eval_holdout_parent_delete();
+
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 SET LOCAL transaction_timeout = '30s';
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM eval_holdouts) OR EXISTS (SELECT 1 FROM eval_holdout_attempts) THEN
+        RAISE EXCEPTION 'cannot remove holdout storage while attachments or attempts remain';
+    END IF;
+END;
+$$;
+-- +goose StatementEnd
+DROP TRIGGER eval_holdout_parent_delete_fence ON evals;
+DROP FUNCTION fence_eval_holdout_parent_delete();
 DROP TRIGGER eval_holdout_confirmation_fence ON evals;
 DROP FUNCTION fence_eval_holdout_confirmation();
 DROP TABLE eval_holdout_results;

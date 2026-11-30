@@ -68,8 +68,11 @@ func RevokeAllHoldoutAttempts(ctx context.Context, tx pgx.Tx) error {
 
 func revokeHoldoutAttempts(ctx context.Context, tx pgx.Tx, evalID *uuid.UUID, image *string) error {
 	_, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts a SET state='revoked'
-		FROM eval_holdouts h WHERE a.eval_id=h.eval_id AND a.version=h.version
-		AND ($1::uuid IS NULL OR h.eval_id=$1) AND ($2::text IS NULL OR h.image_digest=$2)
-		AND a.state IN ('pending','active','finished')`, evalID, image)
+		WHERE ($1::uuid IS NULL OR a.eval_id=$1)
+		  AND ($2::text IS NULL OR EXISTS (
+		      SELECT 1 FROM eval_holdouts h WHERE a.eval_id=h.eval_id AND a.version=h.version
+		      AND h.image_digest=$2
+		  ))
+		  AND a.state IN ('pending','active','finished')`, evalID, image)
 	return err
 }

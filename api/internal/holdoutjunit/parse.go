@@ -99,9 +99,12 @@ func Parse(report io.Reader, declared string) (Evidence, error) {
 					evidence = Passed
 				}
 			}
+			if parent == "testcase" && name == "error" {
+				return "", ErrInvalidReport
+			}
 			if parent == "testcase" && selected {
 				switch name {
-				case "skipped", "error":
+				case "skipped":
 					return "", ErrInvalidReport
 				case "failure":
 					evidence = Failed

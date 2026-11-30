@@ -120,4 +120,25 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusServiceUnavailable, "holdout_verifier_unavailable")
 	enable("false")
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"revoked"`)
+
+	// A repository cascade removes the bundle but retains bound teardown coordinates.
+	bound := uuid.New()
+	t.Cleanup(func() {
+		cliMustExec(t, pool, `DELETE FROM eval_holdout_attempts WHERE eval_id=$1`, id)
+	})
+	cliMustExec(t, pool, `INSERT INTO eval_holdout_attempts
+		(id,eval_id,version,run_id,worker_id,pod_uid,claim_generation,state,deadline_at)
+		VALUES ($1,$2,2,$3,$4,'test-pod-uid',1,'active',now()+interval '1 minute')`,
+		bound, id, uuid.New(), uuid.New())
+	cliMustExec(t, pool, `DELETE FROM repos WHERE id=$1`, repo)
+	var revoked, teardown bool
+	if err := pool.QueryRow(ctx, `SELECT state='revoked',delete_requested AND teardown_confirmed_at IS NULL
+		FROM eval_holdout_attempts WHERE id=$1`, bound).Scan(&revoked, &teardown); err != nil || !revoked || !teardown {
+		t.Fatalf("cascade lost the holdout teardown obligation, err=%v", err)
+	}
+	var remaining int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_holdout_attempts WHERE eval_id=$1`, id).
+		Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("unbound holdout intents survived the cascade: %d, err=%v", remaining, err)
+	}
 }

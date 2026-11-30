@@ -69,7 +69,7 @@ func TestEvalHoldoutVerify(t *testing.T) {
 	const path = "/api/evals/" + evalTestID + "/holdout"
 	const response = `{"verification":"pending","version":2,"revision":3,"files":[{"content":"private test source"}]}`
 	const result = `{"verification":"red","version":2,"revision":3}`
-	for _, mode := range []string{"POST metadata", "GET fallback"} {
+	for _, mode := range []string{"POST metadata", "empty response"} {
 		t.Run(mode, func(t *testing.T) {
 			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer uzc_test" || r.ContentLength != 0 {
@@ -88,12 +88,37 @@ func TestEvalHoldoutVerify(t *testing.T) {
 					w.WriteHeader(http.StatusMethodNotAllowed)
 				}
 			}, false, "holdout", "verify", evalTestID, "--json")
+			if mode == "empty response" {
+				if code == uzicli.ExitOK || !strings.Contains(stderr, "missing holdout verification coordinates") {
+					t.Errorf("exit = %d, expected refusal without coordinates", code)
+				}
+				return
+			}
 			if code != uzicli.ExitOK || !strings.Contains(out, `"verification": "red"`) ||
 				!strings.Contains(out, `"version": 2`) || !strings.Contains(out, `"revision": 3`) ||
 				strings.Contains(out+stderr, "private test source") {
 				t.Errorf("exit = %d, expected public holdout metadata only", code)
 			}
 		})
+	}
+}
+
+func TestEvalHoldoutVerifyRejectsStaleOrRevokedResult(t *testing.T) {
+	for _, result := range []string{
+		`{"verification":"revoked","version":2,"revision":3}`,
+		`{"verification":"red","version":3,"revision":4}`,
+	} {
+		code, _, _ := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, `{"verification":"pending","version":2,"revision":3}`)
+				return
+			}
+			_, _ = io.WriteString(w, result)
+		}, false, "holdout", "verify", evalTestID, "--json")
+		if code == uzicli.ExitOK {
+			t.Fatal("verification accepted a revoked or replacement result")
+		}
 	}
 }
 

@@ -4951,6 +4951,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, err
 	}
 
+	if owned.Kind == runkind.EvalHoldout {
+		return store.Run{}, false, ErrInvalidState
+	}
 	if owned.Kind == runkind.EvalTrial {
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}

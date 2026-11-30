@@ -36,20 +36,26 @@ type HoldoutMetadata struct {
 	ImageDigest  string `json:"image_digest"`
 	BaseSHA      string `json:"base_sha"`
 	Verification string `json:"verification"`
+	Reason       string `json:"reason,omitempty"`
+	ElapsedMS    *int32 `json:"elapsed_ms,omitempty"`
 }
 
 func (s *Service) GetHoldout(ctx context.Context, owner, id uuid.UUID) (HoldoutMetadata, error) {
 	var out HoldoutMetadata
 	err := s.db.QueryRow(ctx, `SELECT h.version, e.revision, h.bundle_digest, h.image_digest, h.base_sha,
-		COALESCE((SELECT CASE WHEN a.state='pending' AND a.deadline_at <= statement_timestamp()
-		                     THEN 'expired' ELSE COALESCE(r.verdict,a.state) END
-		          FROM eval_holdout_attempts a LEFT JOIN eval_holdout_results r
-		            ON r.attempt_id=a.id AND a.state='finished'
-		          WHERE a.eval_id=h.eval_id AND a.version=h.version ORDER BY a.created_at DESC,a.id DESC LIMIT 1),
-		         'unverified')
+		COALESCE(latest.verification, 'unverified'), COALESCE(latest.reason, ''), latest.elapsed_ms
 		FROM evals e JOIN eval_holdouts h ON h.eval_id=e.id
+		LEFT JOIN LATERAL (
+			SELECT CASE WHEN a.state='pending' AND a.deadline_at <= statement_timestamp()
+			            THEN 'expired' ELSE COALESCE(r.verdict,a.state) END AS verification,
+			       r.reason, r.elapsed_ms
+			FROM eval_holdout_attempts a LEFT JOIN eval_holdout_results r
+			  ON r.attempt_id=a.id AND a.state='finished'
+			WHERE a.eval_id=h.eval_id AND a.version=h.version
+			ORDER BY a.created_at DESC,a.id DESC LIMIT 1
+		) latest ON true
 		WHERE e.id=$1 AND e.owner_user_id=$2 ORDER BY h.version DESC LIMIT 1`, id, owner).
-		Scan(&out.Version, &out.Revision, &out.BundleDigest, &out.ImageDigest, &out.BaseSHA, &out.Verification)
+		Scan(&out.Version, &out.Revision, &out.BundleDigest, &out.ImageDigest, &out.BaseSHA, &out.Verification, &out.Reason, &out.ElapsedMS)
 	return out, mapNotFound(err)
 }
 
