@@ -282,6 +282,15 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 	if row.Revision != revision {
 		return View{}, ErrRevisionConflict
 	}
+	if row.Status == "draft" {
+		var attached bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM eval_holdouts WHERE eval_id=$1)`, id).Scan(&attached); err != nil {
+			return View{}, err
+		}
+		if attached {
+			return View{}, ErrHoldoutConfirm
+		}
+	}
 	if err := s.checkGradingConsent(ctx, q, row, confirmGrading, confirmCrossGrading, len(confirmPairwise) > 0 && confirmPairwise[0]); err != nil {
 		return View{}, err
 	}

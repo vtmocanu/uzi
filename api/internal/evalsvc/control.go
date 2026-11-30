@@ -155,6 +155,10 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		}
 	}
 
+	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
+		return err
+	}
+
 	var finished pgtype.Timestamptz
 	if err := tx.QueryRow(ctx, `UPDATE evals SET status='cancelled',finished_at=clock_timestamp()
 		WHERE id=$1 RETURNING finished_at`, id).Scan(&finished); err != nil {
@@ -247,8 +251,31 @@ func (s *Service) Delete(ctx context.Context, owner, id uuid.UUID) error {
 	if err := q.LockEvalOwner(ctx, owner); err != nil {
 		return err
 	}
-	if _, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner}); err != nil {
+	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner})
+	if err != nil {
 		return mapNotFound(err)
+	}
+	switch row.Status {
+	case "draft", "completed", "cancelled", "failed":
+	default:
+		return ErrStateConflict
+	}
+	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE eval_holdout_attempts SET delete_requested=true
+		WHERE eval_id=$1 AND run_id IS NOT NULL AND teardown_confirmed_at IS NULL`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return ErrHoldoutTeardown
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM eval_holdout_attempts WHERE eval_id=$1`, id); err != nil {
+		return err
 	}
 	count, err := q.DeleteEvalForOwner(ctx, store.DeleteEvalForOwnerParams{ID: id, OwnerUserID: owner})
 	if err != nil {

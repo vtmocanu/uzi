@@ -24,6 +24,9 @@ func (h *Handler) mountEvalRoutes(r chi.Router) {
 		r.Delete("/evals/{id}", h.deleteEval)
 		r.Get("/evals/{id}", h.getEval)
 		r.Post("/evals/{id}/confirm", h.confirmEval)
+		r.Get("/evals/{id}/holdout", h.getEvalHoldout)
+		r.Put("/evals/{id}/holdout", h.putEvalHoldout)
+		r.Post("/evals/{id}/holdout/verify", h.verifyEvalHoldout)
 		r.Get("/evals/{id}/trials/{trial}/patch", h.getEvalPatch)
 	})
 }
@@ -170,6 +173,10 @@ func writeEvalError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusConflict, "idempotency key was already used for a different request", evalsvc.ErrIdempotencyConflict.Error())
 	case errors.Is(err, evalsvc.ErrStateConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval operation conflicts with its current state", "eval_state_conflict")
+	case errors.Is(err, evalsvc.ErrHoldoutTeardown):
+		httpx.ErrorReason(w, http.StatusConflict, "holdout cleanup is pending", evalsvc.ErrHoldoutTeardown.Error())
+	case errors.Is(err, evalsvc.ErrHoldoutConfirm):
+		httpx.ErrorReason(w, http.StatusConflict, "holdout evals cannot start yet", evalsvc.ErrHoldoutConfirm.Error())
 	case errors.Is(err, evalsvc.ErrRevisionConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval revision no longer matches", evalsvc.ErrRevisionConflict.Error())
 	case errors.Is(err, evalsvc.ErrAdmissionChanged):

@@ -433,6 +433,7 @@ var wantRouteMounts = []routeMount{
 	// call → noLimiter, like the agent-source GET beside it.
 	{"GET", "/api/admin/release-check", noLimiter},
 	{"GET", "/api/admin/settings", noLimiter},
+	{"GET", "/api/admin/holdout-images", noLimiter},
 	{"GET", "/api/admin/maintenance", noLimiter},
 	// PRD #4213 M2: the sizes editor. Local reads and writes (no token spend, no forge call).
 	{"GET", "/api/admin/worker-sizes", noLimiter},
@@ -604,6 +605,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/evals", noLimiter},
 	{"GET", "/api/evals/{id}", noLimiter},
 	{"POST", "/api/evals/{id}/confirm", noLimiter},
+	{"GET", "/api/evals/{id}/holdout", noLimiter},
+	{"PUT", "/api/evals/{id}/holdout", noLimiter},
+	{"POST", "/api/evals/{id}/holdout/verify", noLimiter},
 	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
 	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
 	{"GET", "/api/evals", noLimiter},
@@ -1128,6 +1132,8 @@ var wantRouteMounts = []routeMount{
 	// (set_via='admin', ON CONFLICT DO NOTHING), no forge call and no token spend → noLimiter.
 	{"PUT", "/api/admin/judge/recommendations/disposition", noLimiter},
 	{"PUT", "/api/admin/settings", noLimiter},
+	{"PUT", "/api/admin/holdout-images/{digest}", noLimiter},
+	{"DELETE", "/api/admin/holdout-images/{digest}", noLimiter},
 	{"PUT", "/api/admin/maintenance", noLimiter},
 	// PRD #4205: admin hibernate/wake — cookie-only admin DB state transitions
 	// (wsvc.HibernateWorker/WakeWorker), no forge/kube call and no token spend; the controller

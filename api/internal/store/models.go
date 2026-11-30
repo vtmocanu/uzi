@@ -536,6 +536,46 @@ type EvalGrading struct {
 	ComparisonOrder           int32              `json:"comparison_order"`
 }
 
+type EvalHoldout struct {
+	EvalID       uuid.UUID          `json:"eval_id"`
+	Version      int32              `json:"version"`
+	BundleDigest string             `json:"bundle_digest"`
+	ImageDigest  string             `json:"image_digest"`
+	BaseSha      string             `json:"base_sha"`
+	Ciphertext   []byte             `json:"ciphertext"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
+type EvalHoldoutAttempt struct {
+	ID                  uuid.UUID          `json:"id"`
+	EvalID              uuid.UUID          `json:"eval_id"`
+	Version             int32              `json:"version"`
+	RunID               pgtype.UUID        `json:"run_id"`
+	WorkerID            pgtype.UUID        `json:"worker_id"`
+	ClaimGeneration     pgtype.Int8        `json:"claim_generation"`
+	PodUid              pgtype.Text        `json:"pod_uid"`
+	State               string             `json:"state"`
+	DeadlineAt          pgtype.Timestamptz `json:"deadline_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	TeardownConfirmedAt pgtype.Timestamptz `json:"teardown_confirmed_at"`
+	DeleteRequested     bool               `json:"delete_requested"`
+}
+
+type EvalHoldoutImage struct {
+	Digest  string             `json:"digest"`
+	AddedBy pgtype.UUID        `json:"added_by"`
+	AddedAt pgtype.Timestamptz `json:"added_at"`
+}
+
+type EvalHoldoutResult struct {
+	AttemptID uuid.UUID          `json:"attempt_id"`
+	Verdict   string             `json:"verdict"`
+	Reason    pgtype.Text        `json:"reason"`
+	TreeSha   pgtype.Text        `json:"tree_sha"`
+	ElapsedMs int32              `json:"elapsed_ms"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
 type EvalPreference struct {
 	EvalID          uuid.UUID   `json:"eval_id"`
 	Ordinal         int32       `json:"ordinal"`

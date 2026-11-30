@@ -33,6 +33,7 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			r.Get("/users", h.ListUsers)
 			// Instance settings (PRD #19): the configurable forge labels today.
 			r.Get("/settings", h.GetSettings)
+			r.Get("/holdout-images", h.listHoldoutImages)
 			// Instance maintenance (PRD #3454): pause state plus the drain readout.
 			r.Get("/maintenance", h.AdminGetMaintenance)
 			r.Get("/docker-allowlist-repos", h.AdminListDockerAllowlistRepos)
@@ -197,6 +198,8 @@ func (h *Handler) mountAdminRoutes(r chi.Router, forgeLimiter, authLimiter *mw.L
 			// RequireAdmin, target from the path, never the body.
 			r.Put("/users/{id}/ci-autofix", h.SetUserCIAutofixEnabled)
 			r.Put("/settings", h.UpdateSettings)
+			r.Put("/holdout-images/{digest}", h.setHoldoutImage)
+			r.Delete("/holdout-images/{digest}", h.setHoldoutImage)
 			// Hosted worker sizes (PRD #4213 M2): edit and reset an existing size. Cookie-only
 			// (a uza_ Bearer 401s before the handler, CSRF applies); the actor is the session
 			// user. Refused 409 until a fresh controller report advertises admin-size support.
