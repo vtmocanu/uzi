@@ -50,7 +50,7 @@ func TestRenderReasonWordingPerNextClaimReason(t *testing.T) {
 				Runs: []runLine{{ID: id, Title: "t", Reason: c.reason, Wait: workersvc.WaitUnknown}}})
 			want := "\n• `" + id.String()[:8] + "` t - " + c.want
 			if !strings.HasSuffix(r.Body, want) {
-				t.Fatalf("reason %q: body ends %q, want suffix %q", c.reason, r.Body[strings.LastIndex(r.Body, "\n"):], want)
+				t.Fatalf("reason %q: body = %q, want suffix %q", c.reason, r.Body, want)
 			}
 		})
 	}
@@ -106,9 +106,12 @@ func TestRenderRunCountNoun(t *testing.T) {
 func TestRenderFixCommandPrecedence(t *testing.T) {
 	owner, secret := uuid.New(), uuid.New()
 	key := "anthropic:" + secret.String()
-	pinnedRun := store.Run{ID: uuid.New(), Status: "running", Harness: "claude", IssueTitle: "pinned run"}
-	hintRun := store.Run{ID: uuid.New(), Status: "running", Harness: "claude", IssueTitle: "hint run"}
-	bareRun := store.Run{ID: uuid.New(), Status: "running", Harness: "claude", IssueTitle: "bare run"}
+	// Fixed ids with distinct 8-character prefixes, so runLineFor can never pick another run's line.
+	// Each run is parked at the limit with no stored reset, the shape for which the loader's
+	// PreviewWait answers WaitUnknown, matching the blocks' Wait below.
+	pinnedRun := store.Run{ID: uuid.MustParse("11111111-0000-4000-8000-000000000001"), Status: "limit_wait", Harness: "claude", IssueTitle: "pinned run"}
+	hintRun := store.Run{ID: uuid.MustParse("22222222-0000-4000-8000-000000000002"), Status: "limit_wait", Harness: "claude", IssueTitle: "hint run"}
+	bareRun := store.Run{ID: uuid.MustParse("33333333-0000-4000-8000-000000000003"), Status: "limit_wait", Harness: "claude", IssueTitle: "bare run"}
 	autoCmd := "uzi run set-token " + pinnedRun.ID.String() + " --auto"
 	unavailable := apitypes.WeeklyLimitFixDTO{Kind: "set_token", TargetID: uuid.NewString(), TargetLabel: "a`b",
 		CommandUnavailable: apitypes.WeeklyFixCommandLabel}
