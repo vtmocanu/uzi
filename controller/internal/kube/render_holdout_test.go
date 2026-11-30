@@ -16,6 +16,7 @@ func holdoutRenderInput() (HoldoutPodSpec, RenderConfig) {
 		WorkerID:       "8310c85b-4b7a-45b3-89bf-af6c5f8759dc",
 		JoinSecretName: "attempt-join",
 		WorkerImage:    "worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ImageDigest:    "sha256:" + strings.Repeat("c", 64),
 		WorkerCommand:  []string{"/usr/local/bin/holdout-worker"},
 	}, RenderConfig{
 		DockerNamespace:    "docker-workers",
@@ -100,6 +101,12 @@ func TestRenderHoldoutPodAttemptIdentityAndLifecycle(t *testing.T) {
 		t.Fatal("replacement attempt must have a new Pod name and attempt label")
 	}
 
+	badDigest := attempt
+	badDigest.ImageDigest = "../other"
+	if invalid, err := RenderHoldoutPod(badDigest, cfg); invalid != nil || err == nil {
+		t.Fatal("invalid suite digest must be refused before selecting a node path")
+	}
+
 	attempt.AttemptID = "../invalid"
 	if invalid, err := RenderHoldoutPod(attempt, cfg); invalid != nil || err == nil {
 		t.Fatal("invalid attempt identity must be refused")
@@ -112,14 +119,20 @@ func TestRenderHoldoutPodContainerConstraints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pod.Spec.Containers) != 1 || len(pod.Spec.InitContainers) != 2 {
-		t.Fatal("expected one one-shot worker and two native sidecars")
+	if len(pod.Spec.Containers) != 1 || len(pod.Spec.InitContainers) != 3 {
+		t.Fatal("expected one one-shot worker, one preload init, and two native sidecars")
 	}
 	worker := pod.Spec.Containers[0]
-	helper, daemon := pod.Spec.InitContainers[0], pod.Spec.InitContainers[1]
+	seed, helper, daemon := pod.Spec.InitContainers[0], pod.Spec.InitContainers[1], pod.Spec.InitContainers[2]
 	if worker.RestartPolicy != nil || worker.Image != attempt.WorkerImage ||
 		!slices.Equal(worker.Command, attempt.WorkerCommand) {
 		t.Fatal("worker must use the trusted one-shot entrypoint and Pod restart policy")
+	}
+	if seed.Name != "holdout-image-seed" || seed.RestartPolicy != nil ||
+		seed.SecurityContext == nil || seed.SecurityContext.Privileged == nil ||
+		*seed.SecurityContext.Privileged || seed.SecurityContext.AllowPrivilegeEscalation == nil ||
+		*seed.SecurityContext.AllowPrivilegeEscalation {
+		t.Fatal("image seed must run once without privileged mode")
 	}
 	for _, sidecar := range []corev1.Container{helper, daemon} {
 		if sidecar.RestartPolicy == nil || *sidecar.RestartPolicy != corev1.ContainerRestartPolicyAlways ||
@@ -151,6 +164,11 @@ func TestRenderHoldoutPodContainerConstraints(t *testing.T) {
 		strings.Count(strings.Join(daemon.Args, " "), "--host") != 1 {
 		t.Fatalf("expected explicit Unix-only listener, got %q", daemon.Args)
 	}
+	if !slices.Contains(daemon.Args, "--storage-driver=vfs") ||
+		!slices.Contains(daemon.Args, "--feature=containerd-snapshotter=false") ||
+		!strings.Contains(daemon.StartupProbe.Exec.Command[2], `"$UZI_HOLDOUT_IMAGE"`) {
+		t.Fatal("daemon must use the prepared VFS store and require the exact local digest before starting the worker")
+	}
 	if !slices.Contains(worker.Env, corev1.EnvVar{Name: "DOCKER_HOST", Value: "unix:///run/dind/docker.sock"}) {
 		t.Fatal("worker must target the private socket")
 	}
@@ -167,9 +185,9 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := pod.Spec.Containers[0]
-	helper, daemon := pod.Spec.InitContainers[0], pod.Spec.InitContainers[1]
+	seed, helper, daemon := pod.Spec.InitContainers[0], pod.Spec.InitContainers[1], pod.Spec.InitContainers[2]
 	stage := corev1.VolumeMount{Name: "holdout-stage", MountPath: "/var/lib/uzi-holdout/stage"}
-	for _, c := range []corev1.Container{worker, helper, daemon} {
+	for _, c := range []corev1.Container{worker, seed, helper, daemon} {
 		if c.ImagePullPolicy != corev1.PullNever {
 			t.Fatal("holdout profile permits runtime Kubernetes image pulls")
 		}
@@ -186,6 +204,10 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 	}{
 		{worker, []corev1.VolumeMount{stage, {Name: "holdout-acquisition", MountPath: "/var/lib/uzi-holdout/acquisition"},
 			readOnlySocket, {Name: "holdout-join", MountPath: "/run/secrets", ReadOnly: true}}},
+		{seed, []corev1.VolumeMount{
+			{Name: holdoutSeedVolume, MountPath: holdoutSeedMount, ReadOnly: true},
+			{Name: dindDataVolume, MountPath: holdoutSeedDataMount},
+		}},
 		{helper, []corev1.VolumeMount{socket}},
 		{daemon, []corev1.VolumeMount{readOnlyStage, socket, {Name: "dind-data", MountPath: "/home/rootless/.local/share/docker"}}},
 	} {
@@ -197,8 +219,13 @@ func TestRenderHoldoutPodVolumeIsolation(t *testing.T) {
 	for _, volume := range pod.Spec.Volumes {
 		volumes[volume.Name] = volume.VolumeSource
 	}
-	if len(pod.Spec.Volumes) != 5 || volumes["dind-sock"].EmptyDir == nil || volumes["dind-data"].EmptyDir == nil {
+	if len(pod.Spec.Volumes) != 6 || volumes["dind-sock"].EmptyDir == nil || volumes["dind-data"].EmptyDir == nil {
 		t.Fatal("socket and daemon data must be per-Pod emptyDirs")
+	}
+	host := volumes[holdoutSeedVolume].HostPath
+	if host == nil || host.Type == nil || *host.Type != corev1.HostPathDirectory ||
+		host.Path != holdoutSeedRoot+"/"+strings.Repeat("c", 64) {
+		t.Fatalf("preload must use the existing directory of the exact approved digest: %+v", host)
 	}
 	staging := volumes["holdout-stage"].EmptyDir
 	if staging == nil || staging.Medium != corev1.StorageMediumMemory || staging.SizeLimit == nil ||

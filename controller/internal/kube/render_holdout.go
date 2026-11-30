@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 
@@ -27,6 +28,8 @@ const (
 	holdoutDeadline          = int64(600)
 )
 
+var holdoutSuiteDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 var holdoutPinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$`)
 
 // HoldoutPodSpec is resolved by the controller for one provisioned attempt.
@@ -37,6 +40,7 @@ type HoldoutPodSpec struct {
 	WorkerID       string
 	JoinSecretName string
 	WorkerImage    string
+	ImageDigest    string
 	WorkerCommand  []string
 	WorkerArgs     []string
 }
@@ -65,6 +69,11 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 	if !holdoutPinnedImage.MatchString(attempt.WorkerImage) || len(attempt.WorkerCommand) == 0 || attempt.WorkerCommand[0] == "" {
 		return nil, errors.New("holdout requires a trusted worker image and one-shot command")
 	}
+
+	if !holdoutSuiteDigest.MatchString(attempt.ImageDigest) {
+		return nil, errors.New("holdout requires an exact suite image digest")
+	}
+	seedPath := path.Join(holdoutSeedRoot, attempt.ImageDigest[len("sha256:"):])
 
 	stage := corev1.VolumeMount{Name: holdoutStageVolume, MountPath: HoldoutStagePath}
 	socket := corev1.VolumeMount{Name: dindSocketVolume, MountPath: dindSocketDir}
@@ -132,10 +141,14 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 	// setup and skips its default TCP listener. Use a daemon-owned child of
 	// the fsGroup-writable data volume as the Docker data root.
 	daemon.Args = append([]string{"dockerd", "--host=" + dockerHostValue,
-		"--data-root=" + dindDataDir + "/engine", "--log-driver=none"}, daemon.Args...)
+		"--data-root=" + dindDataDir + "/engine", "--storage-driver=vfs",
+		"--feature=containerd-snapshotter=false", "--log-driver=none"}, daemon.Args...)
+	daemon.Env = append(daemon.Env, corev1.EnvVar{Name: "UZI_HOLDOUT_IMAGE", Value: attempt.ImageDigest})
 	// The daemon can answer its own probe before the socket helper has made
 	// the inode accessible to the worker's distinct UID.
-	daemon.StartupProbe.Exec.Command[2] += ` && [ "$(stat -c %a ` + dindSocketPath + `)" = 666 ]`
+	daemon.StartupProbe.Exec.Command[2] += ` && [ "$(stat -c %a ` + dindSocketPath + `)" = 666 ] &&
+docker -H unix://` + dindSocketPath + ` image ls --digests --format '{{.Digest}}' |
+  grep -Fx -- "$UZI_HOLDOUT_IMAGE" >/dev/null`
 
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -161,9 +174,12 @@ func RenderHoldoutPod(attempt HoldoutPodSpec, cfg RenderConfig) (*corev1.Pod, er
 			Tolerations:                   slices.Clone(cfg.Tolerations),
 			PriorityClassName:             cfg.PriorityClassName,
 			Affinity:                      dockerNodeAntiAffinity(protocol.DesiredWorker{Docker: true}),
-			InitContainers:                []corev1.Container{helper, daemon},
+			InitContainers:                []corev1.Container{holdoutSeedContainer(attempt.WorkerImage), helper, daemon},
 			Containers:                    []corev1.Container{worker},
 			Volumes: []corev1.Volume{
+				{Name: holdoutSeedVolume, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+					Path: seedPath, Type: ptr(corev1.HostPathDirectory),
+				}}},
 				{Name: dindSocketVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 				{Name: dindDataVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 					SizeLimit: ptr(resource.MustParse("4Gi")),

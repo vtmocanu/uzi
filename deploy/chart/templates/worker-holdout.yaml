@@ -1,4 +1,4 @@
-{{- if .Values.workers.holdouts.enabled }}
+{{- if .Values.workers.holdouts.workerImage }}
 {{- $holdout := .Values.workers.holdouts }}
 {{- if not (and .Values.workers.enabled .Values.workers.controller.enabled .Values.workers.docker.enabled .Values.workers.docker.rootless) }}
 {{- fail "holdout hosting requires hosted workers, a controller and the rootless Docker tier" }}
@@ -8,6 +8,9 @@
 {{- end }}
 {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$" $holdout.workerImage) }}
 {{- fail "workers.holdouts.workerImage must be pinned by digest" }}
+{{- end }}
+{{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$" (include "uzi.workerDinDImage" . | trim)) }}
+{{- fail "holdout hosting requires a digest-pinned rootless Docker sidecar" }}
 {{- end }}
 {{- if or (eq $holdout.namespace $holdout.evidenceNamespace)
           (has $holdout.namespace (list .Release.Namespace .Values.workers.namespace .Values.workers.docker.namespace .Values.workers.isolatedLane.namespace))
@@ -96,6 +99,9 @@ kind: NetworkPolicy
 metadata:
   name: {{ include "uzi.fullname" . }}-holdout-egress
   namespace: {{ $holdout.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]

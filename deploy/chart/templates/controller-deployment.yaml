@@ -104,7 +104,7 @@ spec:
           # something an HTTP check on a port it does not open would notice. Its
           # liveness signal is the fleet reconciling, i.e. workers coming online.
           env:
-            {{- if .Values.workers.holdouts.enabled }}
+            {{- if .Values.workers.holdouts.workerImage }}
             - name: UZI_HOLDOUT_NAMESPACE
               value: {{ .Values.workers.holdouts.namespace | quote }}
             - name: UZI_HOLDOUT_EVIDENCE_NAMESPACE

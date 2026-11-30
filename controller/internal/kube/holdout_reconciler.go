@@ -113,7 +113,7 @@ func (r *HoldoutReconciler) reconcileOne(ctx context.Context, item apiclient.Hol
 	if p.Stopped {
 		return nil
 	}
-	if p.Namespace != r.lifecycle.Config.DockerNamespace && !(p.Namespace == "" && p.Stopping) {
+	if p.Namespace != r.lifecycle.Config.DockerNamespace && (p.Namespace != "" || !p.Stopping) {
 		return errors.New("holdout provision is outside the dedicated namespace")
 	}
 	if item.Stop && !p.Stopping {
@@ -182,6 +182,7 @@ func (r *HoldoutReconciler) podSpec(p apiclient.HoldoutProvision) HoldoutPodSpec
 	return HoldoutPodSpec{
 		AttemptID: p.AttemptID, WorkerID: p.WorkerID, JoinSecretName: holdoutSecretName(p.AttemptID),
 		WorkerImage:   r.workerImage,
+		ImageDigest:   p.ImageDigest,
 		WorkerCommand: []string{"node", "--import", "tsx", "/app/src/eval-holdout-worker.ts"},
 		WorkerArgs:    []string{p.AttemptID, p.RunID, p.WorkerID, p.ImageDigest},
 	}
@@ -318,14 +319,14 @@ func (s *holdoutAPIIntentStore) LoadHoldoutIntent(ctx context.Context, attemptID
 		return HoldoutIntent{}, errors.New("unknown holdout Pod create state")
 	}
 	return HoldoutIntent{
-		Spec: s.spec, Namespace: p.Namespace, JoinSecretUID: types.UID(p.SecretUID), Revision: uint64(p.Revision),
+		Spec: s.spec, Namespace: p.Namespace, JoinSecretUID: types.UID(p.SecretUID), Revision: p.Revision,
 		Create: create, StopRequested: p.Stopping, PodUID: types.UID(p.PodUID), NodeName: p.NodeName, Stopped: p.ProcessStopped,
 	}, nil
 }
 
 func (s *holdoutAPIIntentStore) SwapHoldoutIntent(ctx context.Context, next HoldoutIntent) (bool, error) {
 	p := s.provision
-	if next.Revision != uint64(p.Revision) {
+	if next.Revision != p.Revision {
 		return false, nil
 	}
 	var committed apiclient.HoldoutProvision

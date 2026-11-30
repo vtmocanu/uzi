@@ -1212,10 +1212,10 @@ workers:
     # images); takes effect at the next worker startup.
     retireScratchReclaim: true
     deletionCanaryWorkerId: ""
-  # Dedicated holdout plumbing. Runtime admission also needs the API admin
-  # switch, an approved preloaded digest and current node evidence.
+  # A pinned workerImage installs the dedicated holdout profile. The API
+  # setting controls admission. Keep the profile installed and pinned while
+  # custody drains, with the instance switch off.
   holdouts:
-    enabled: false
     namespace: uzi-holdout-workers
     evidenceNamespace: uzi-holdout-evidence
     workerImage: ""

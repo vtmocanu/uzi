@@ -258,8 +258,8 @@ func TestHoldoutLifecycleRefusesModifiedPodShape(t *testing.T) {
 		modify func(*corev1.Pod)
 	}{
 		{"rootful daemon", func(p *corev1.Pod) {
-			p.Spec.InitContainers[1].SecurityContext.RunAsUser = ptr(int64(0))
-			p.Spec.InitContainers[1].SecurityContext.RunAsNonRoot = ptr(false)
+			p.Spec.InitContainers[2].SecurityContext.RunAsUser = ptr(int64(0))
+			p.Spec.InitContainers[2].SecurityContext.RunAsNonRoot = ptr(false)
 		}},
 		{"node profile", func(p *corev1.Pod) {
 			p.Spec.NodeSelector = map[string]string{"profile": "different"}

@@ -103,7 +103,7 @@ spec:
           port: {{ include "uzi.workerAPIPort" . }}
     {{- end }}
 
-    {{- if .Values.workers.holdouts.enabled }}
+    {{- if .Values.workers.holdouts.workerImage }}
     - from:
         - namespaceSelector:
             matchLabels:

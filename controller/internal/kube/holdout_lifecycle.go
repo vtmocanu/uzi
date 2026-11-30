@@ -34,7 +34,7 @@ type HoldoutIntent struct {
 	Spec          HoldoutPodSpec
 	Namespace     string
 	JoinSecretUID types.UID
-	Revision      uint64
+	Revision      int64
 
 	Create        HoldoutCreateOutcome
 	StopRequested bool
