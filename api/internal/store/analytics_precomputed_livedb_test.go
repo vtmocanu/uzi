@@ -2374,11 +2374,16 @@ func TestAnalyticsPrecomputeFailureFenceLiveDB(t *testing.T) {
 					e.seedRevision(t, apSection, tc.seed)
 				}
 				r := e.sectionStatus(t, apSection, "a").PublishRevision
+				base := apNow().Add(-time.Hour)
 				for want := int32(1); want <= 2; want++ {
-					if rec := e.recordFailure(t, apSection, apNow(), &r); !rec {
+					at := base.Add(time.Duration(want) * time.Minute)
+					if rec := e.recordFailure(t, apSection, at, &r); !rec {
 						t.Fatalf("failure %d was skipped with no intervening publish", want)
 					}
 					rowIs(t, e, want, tc.seed)
+					if st := e.sectionStatus(t, apSection, "a"); st.FailureCount != want || !st.LastFailureAt.Equal(at) {
+						t.Fatalf("status after failure %d = (count %d, last %v), want count %d at %v", want, st.FailureCount, st.LastFailureAt, want, at)
+					}
 				}
 			})
 		}

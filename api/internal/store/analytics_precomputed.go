@@ -36,9 +36,10 @@ import (
 //     single-statement status sees the old generation with the old count and revision, or the new
 //     generation with no failure and the next revision, never a mix. A failure write is fenced: it
 //     names the revision its attempt read and writes only while the row still carries it, in one
-//     statement pinned to READ COMMITTED (a publish after the read makes it a skip, never a stale
-//     count, even if an invalidation follows the publish; an invalidation alone leaves the
-//     revision unchanged). Lock order is state row, then docs, then the section row (which a
+//     statement pinned to READ COMMITTED (a publish by this code after the read advances the revision
+//     and makes it a skip, never a stale count, even if an invalidation follows the publish; an
+//     invalidation alone leaves the revision unchanged; an older replica's publish during a roll
+//     may leave or reset the revision, the accepted rollout risk below). Lock order is state row, then docs, then the section row (which a
 //     publish now always takes); the 00559 trigger never touches the section table. A failure record
 //     only reads the state row (no row lock), so it never waits on a deleter; it may wait on a
 //     publisher's uncommitted write of its own section row, and a publisher's upsert may wait for one
