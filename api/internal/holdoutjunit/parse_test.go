@@ -80,6 +80,13 @@ func TestParseRejectsInvalidEvidence(t *testing.T) {
 	}
 }
 
+func TestParseRejectsErrorInAnotherCase(t *testing.T) {
+	report := `<testsuite><testcase classname="suite.Case" name="test"><failure/></testcase><testcase classname="suite.Case" name="other"><error/></testcase></testsuite>`
+	if _, err := holdoutjunit.Parse(strings.NewReader(report), "suite.Case.test"); err != holdoutjunit.ErrInvalidReport {
+		t.Fatalf("got %v, want invalid report", err)
+	}
+}
+
 func TestParseBoundsActualBytes(t *testing.T) {
 	const limit = 64 * 1024
 	padding := limit - len(report)

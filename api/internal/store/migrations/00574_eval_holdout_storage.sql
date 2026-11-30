@@ -97,6 +97,7 @@ CREATE TRIGGER eval_holdout_parent_delete_fence
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 SET LOCAL transaction_timeout = '30s';
+LOCK TABLE evals, eval_holdouts, eval_holdout_attempts, eval_holdout_results, eval_holdout_images IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$
 BEGIN
