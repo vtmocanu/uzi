@@ -288,7 +288,13 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	runtime.credential = func(store.ForgeConnection) (forge.CodeHost, string, error) {
 		return revokedHost, "fixture", nil
 	}
-	heldAfterReenable, send, err := runtime.advance(ctx, revoked, true)
+	revokedGit.uploadErrors.Store(3)
+	waiting, send, err := runtime.advance(ctx, revoked, false)
+	if err != nil || send || waiting.Stage != pubRefPending || waiting.Slot != revoked.Slot ||
+		!waiting.NextAttemptAt.Time.After(time.Now()) || revokedGit.uploadErrors.Load() != 0 {
+		t.Fatalf("exhausted ref reads: %+v, send=%v, err=%v", waiting, send, err)
+	}
+	heldAfterReenable, send, err := runtime.advance(ctx, waiting, true)
 	if err != nil || send || heldAfterReenable.Stage != pubManual || heldAfterReenable.Reason.String != "ref_same_tip_unacknowledged" ||
 		!heldAfterReenable.AuthorityRevokedAt.Valid || heldAfterReenable.Slot != revoked.Slot ||
 		heldAfterReenable.Generation <= revoked.Generation || revokedGit.deletes.Load() != 0 ||
@@ -304,6 +310,7 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 		slot int32
 	}{
 		{publicationRefusalCase, 3},
+		{publicationCloseRollbackCase, 4},
 		{publicationLostResponsesCase, 4},
 		{publicationRenamedRecoveryCase, 4},
 		{publicationUnknownDeleteCase, 4},
@@ -324,6 +331,9 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 				}
 			})
 		})
+		if tc.name == publicationCloseRollbackCase {
+			exec(`DELETE FROM eval_publications WHERE id=$1`, intent.ID)
+		}
 		exec(`UPDATE evals SET status='completed', finished_at=now() WHERE id=$1`, eval.ID)
 	}
 	if _, err := svc.ConfigurePublicationPolicy(ctx, owner, repo, 5, false, nil); err != nil {
@@ -384,15 +394,16 @@ func TestPublicationAdmissionAndRevocationLiveDB(t *testing.T) {
 	if err != nil || send || cleanup.Stage != pubCleanup || cleanup.PrID.Int64 != host.pr.ID || credentialLoads != 1 || !cleanup.Slot.Valid {
 		t.Fatalf("disabled repo reconciliation: %q, %v, loads=%d, err=%v", cleanup.Stage, cleanup.Reason, credentialLoads, err)
 	}
-	verified, send, err := runtime.advance(ctx, cleanup, false)
-	if err != nil || send || !verified.CleanupVerified || verified.Stage != pubCleanup || host.closed != 1 || credentialLoads != 2 {
+	err = runtime.process(ctx, cleanup)
+	verified := loadIntent(t, optedOutOverride.ID)
+	if err != nil || !verified.CleanupVerified || verified.Stage != pubCleanup || host.closed != 1 || credentialLoads != 3 {
 		t.Fatalf("disabled repo cleanup: %q, %v, closed=%d, loads=%d, err=%v", verified.Stage, verified.Reason, host.closed, credentialLoads, err)
 	}
 
 	detached := loadIntent(t, override.ID)
 	exec(`DELETE FROM forge_connections WHERE id=$1`, conn)
 	held, send, err := runtime.advance(ctx, detached, false)
-	if err != nil || send || held.Stage != pubManual || !held.Slot.Valid || credentialLoads != 2 {
+	if err != nil || send || held.Stage != pubManual || !held.Slot.Valid || credentialLoads != 3 {
 		t.Fatalf("detached custody: %q, %v, loads=%d, err=%v", held.Stage, held.Reason, credentialLoads, err)
 	}
 
@@ -423,6 +434,7 @@ type publicationForgeFixture struct {
 	beforeList     func(int) error
 	readErrors     int
 	expected       *forge.DraftMergeRequest
+	labelRoute     forge.DraftRepository
 	route          func(forge.DraftRepository, string) error
 	create         func(forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error)
 	close          func(forge.DraftRepository, forge.DraftMergeRequest) error
@@ -443,7 +455,7 @@ func (f *publicationForgeFixture) CreateDraftMergeRequest(_ context.Context, rep
 }
 
 func (f *publicationForgeFixture) AddEvaluationLabel(_ context.Context, repo forge.DraftRepository, pr forge.DraftMergeRequest) error {
-	if f.expected != nil && (repo.ID != f.expected.TargetRepositoryID || pr != *f.expected) {
+	if f.expected != nil && (repo != f.labelRoute || pr != *f.expected) {
 		return forge.ErrDraftEvidence
 	}
 	f.labelled++
@@ -491,6 +503,7 @@ func (f *publicationForgeFixture) CloseMergeRequest(_ context.Context, repo forg
 }
 
 const (
+	publicationCloseRollbackCase    = "ambiguous close with rolled-back result is not replayed"
 	publicationRefusalCase          = "definitive draft refusal"
 	publicationLostResponsesCase    = "lost draft create and expiry close responses after route change"
 	publicationRenamedRecoveryCase  = "lost draft create after consented route changes"
@@ -509,6 +522,7 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 	createRoute := stableRoute
 	createRoute.Path, createRoute.TargetRef = "g/moved", intent.TargetRef
 	routeChanged := false
+	routeErrors := 0
 	lostCreate := scenario == publicationLostResponsesCase || scenario == publicationRenamedRecoveryCase
 	foreign := strings.Repeat("9", 40)
 	lostResponse := errors.New("fixture response lost")
@@ -521,6 +535,10 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		PublicationID: intent.ID, Draft: true, State: forge.MRStateOpened,
 	}
 	host := &publicationForgeFixture{url: git.url, route: func(repo forge.DraftRepository, origin string) error {
+		if routeErrors > 0 {
+			routeErrors--
+			return errors.New("fixture route unavailable")
+		}
 		if origin != intent.ForgeOrigin || (repo != stableRoute && (routeChanged || repo != createRoute)) {
 			return forge.ErrDraftEvidence
 		}
@@ -541,15 +559,21 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 		}
 		return host.pr, nil
 	}
+	var cancelClose context.CancelFunc
 	host.close = func(repo forge.DraftRepository, pr forge.DraftMergeRequest) error {
 		if repo != stableRoute || pr != expectedPR {
 			t.Fatalf("close routed to %+v for draft %+v, want %+v", repo, pr, expectedPR)
 		}
+		if cancelClose != nil {
+			cancelClose()
+			return lostResponse
+		}
 		host.pr.State = forge.MRStateClosed
-		host.readErrors = 1
+		host.readErrors = 3
 		return lostResponse
 	}
 	host.expected = &expectedPR
+	host.labelRoute = createRoute
 	if scenario == publicationRefusalCase {
 		git.uploadErrors.Store(1)
 		git.discoveryErrors.Store(1)
@@ -619,6 +643,11 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 			if scenario == publicationRenamedRecoveryCase {
 				routeChanged = true
 			}
+			host.readErrors = 3
+			row = advance(row, pubDraftPending, false)
+			if !row.NextAttemptAt.Time.After(time.Now()) || host.readErrors != 0 || host.creates != 1 {
+				t.Fatalf("exhausted draft reads: %+v, reads remaining=%d, creates=%d", row, host.readErrors, host.creates)
+			}
 			row = advance(row, pubPublished, false)
 			if row.PublishedBaseSha.Valid {
 				t.Fatalf("lost create invented an acknowledged base: %+v", row.PublishedBaseSha)
@@ -641,6 +670,50 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 
 	if scenario == publicationRefusalCase {
 		git.uploadErrors.Store(1)
+	}
+	if scenario != publicationRefusalCase {
+		beginClose := func(row store.EvalPublication) store.EvalPublication {
+			t.Helper()
+			pending, send, err := runtime.advance(ctx, row, false)
+			if err != nil || !send || pending.Reason.String != closePending+row.Reason.String || host.closed != 0 {
+				t.Fatalf("commit close attempt: %+v, send=%v, closes=%d, err=%v", pending, send, host.closed, err)
+			}
+			return pending
+		}
+		priorReason := row.Reason.String
+		pending := beginClose(row)
+		if scenario == publicationLostResponsesCase {
+			host.readErrors = 3
+			retry, send, err := runtime.advance(ctx, pending, true)
+			if err != nil || send || retry.Stage != pubCleanup || retry.Reason.String != priorReason ||
+				!retry.NextAttemptAt.Time.After(time.Now()) || host.closed != 0 || host.readErrors != 0 {
+				t.Fatalf("pre-close PR read exhaustion: %+v, send=%v, closes=%d, err=%v", retry, send, host.closed, err)
+			}
+			pending = beginClose(retry)
+		}
+		if scenario == publicationCloseRollbackCase {
+			sendCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cancelClose = cancel
+			if _, _, err := runtime.advance(sendCtx, pending, true); err == nil || host.closed != 1 {
+				t.Fatalf("close must run before transaction failure: closes=%d, err=%v", host.closed, err)
+			}
+			persisted := load()
+			if persisted.Generation != pending.Generation || persisted.Reason.String != pending.Reason.String {
+				t.Fatalf("close attempt marker changed after rollback: %+v", persisted)
+			}
+			held := advance(persisted, pubManual, false)
+			if held.Reason.String != "cleanup_close_unverified" || host.closed != 1 || git.deleteAttempts.Load() != 0 {
+				t.Fatalf("ambiguous close replayed or lost custody: %+v, closes=%d, deletes=%d", held, host.closed, git.deleteAttempts.Load())
+			}
+			return
+		}
+		next, send, err := runtime.advance(ctx, pending, true)
+		if err != nil || send || next.Stage != pubCleanup || next.Reason.String != pending.Reason.String ||
+			next.CleanupVerified || !next.NextAttemptAt.Time.After(time.Now()) || host.closed != 1 || host.readErrors != 0 {
+			t.Fatalf("exhausted post-close read: %+v, send=%v, closes=%d, err=%v", next, send, host.closed, err)
+		}
+		row = next
 	}
 	verified := advance(row, pubCleanup, true)
 	if git.deletes.Load() != 0 || git.tip.Load() != intent.NeutralSha || host.creates != 1 {
@@ -670,6 +743,19 @@ func testPublicationRuntimeRecovery(t *testing.T, runtime publicationRuntime, in
 	}
 	if scenario == publicationUnknownDeleteCase {
 		git.unknownDelete.Store(true)
+	}
+	if scenario == publicationLostResponsesCase {
+		pending, send, err := runtime.advance(ctx, verified, false)
+		if err != nil || !send || pending.Reason.String != deletePending+verified.Reason.String {
+			t.Fatalf("commit delete attempt: %+v, send=%v, err=%v", pending, send, err)
+		}
+		routeErrors = 3
+		retry, send, err := runtime.advance(ctx, pending, true)
+		if err != nil || send || retry.Stage != pubCleanup || retry.Reason.String != verified.Reason.String ||
+			!retry.NextAttemptAt.Time.After(time.Now()) || git.deleteAttempts.Load() != 0 || routeErrors != 0 {
+			t.Fatalf("pre-delete routing exhaustion: %+v, send=%v, deletes=%d, err=%v", retry, send, git.deleteAttempts.Load(), err)
+		}
+		verified = retry
 	}
 	if err := runtime.process(ctx, verified); err != nil {
 		t.Fatal(err)
@@ -720,7 +806,7 @@ func newPublicationGitFixture(t *testing.T, row store.EvalPublication, allowDele
 		enc := pktline.NewEncoder(w)
 		if r.Method == http.MethodGet && r.URL.Path == "/info/refs" &&
 			(service == "git-upload-pack" || allowDelete && service == "git-receive-pack") {
-			if service == "git-upload-pack" && f.uploadErrors.CompareAndSwap(1, 0) ||
+			if service == "git-upload-pack" && f.uploadErrors.Load() > 0 && f.uploadErrors.Add(-1) >= 0 ||
 				service == "git-receive-pack" && f.discoveryErrors.CompareAndSwap(1, 0) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return

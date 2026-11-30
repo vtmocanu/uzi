@@ -6,6 +6,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/vtmocanu/uzi/api/internal/evalartifact"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -34,7 +36,7 @@ func TestEvalPublicationWaitsForSiblingSettlementLiveDB(t *testing.T) {
 		forge_origin, forge_project_id, target_ref)
 		SELECT e.id, e.revision, 0, r.connection_id, 'https://api.github.com', r.forge_project_id, 'refs/heads/main'
 		FROM evals e JOIN repos r ON r.id=e.repo_id WHERE e.id=$1`, f.evalID)
-	exec(`UPDATE evals SET max_trials=2, trial_settings='{"version":1}' WHERE id=$1`, f.evalID)
+	exec(`UPDATE evals SET max_trials=5, trial_settings='{"version":1}' WHERE id=$1`, f.evalID)
 	var candidateID uuid.UUID
 	if err := f.pool.QueryRow(ctx, `UPDATE eval_candidates SET trials=2 WHERE eval_id=$1 RETURNING id`,
 		f.evalID).Scan(&candidateID); err != nil {
@@ -45,6 +47,23 @@ func TestEvalPublicationWaitsForSiblingSettlementLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	second, err := f.q.CreateEvalCandidate(ctx, store.CreateEvalCandidateParams{
+		EvalID: f.evalID, Label: "b", Harness: "claude", Model: "sonnet", Effort: "medium", Trials: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTrial := func(ordinal int32) store.EvalTrial {
+		t.Helper()
+		trial, err := f.q.CreateEvalTrial(ctx, store.CreateEvalTrialParams{CandidateID: second.ID, Ordinal: ordinal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return trial
+	}
+	skipped, oversized, pruned := newTrial(1), newTrial(2), newTrial(3)
+	exec(`UPDATE eval_trials SET failure_reason=$2 WHERE id=$1`, skipped.ID, spendThresholdReason)
+
 	_, digest, err := artifact.validate(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -54,12 +73,49 @@ func TestEvalPublicationWaitsForSiblingSettlementLiveDB(t *testing.T) {
 	if err != nil || receipt.ID == uuid.Nil {
 		t.Fatalf("ingest artifact = %+v, %v", receipt, err)
 	}
+	ingestSibling := func(trial store.EvalTrial, upload ArtifactUpload) uuid.UUID {
+		t.Helper()
+		trial, err := f.q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: trial.ID, OwnerUserID: owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := uuid.UUID(trial.RunID.Bytes)
+		exec(`UPDATE runs SET status='running', worker_id=$2, claim_generation=1,
+			claimed_at=now(), started_at=now(), first_started_at=now() WHERE id=$1`, run, f.worker.ID)
+		if _, err := f.q.StampEvalTrialDeadline(ctx, pgconv.UUID(run)); err != nil {
+			t.Fatal(err)
+		}
+		if upload.Outcome != ArtifactDiffTooLarge {
+			upload.PublicationScanProof = fmt.Sprintf("v1:%s:%d:%s", run, upload.ClaimGeneration, digest)
+		}
+		receipt, err := f.svc.IngestArtifact(ctx, f.worker, run, upload)
+		if err != nil || receipt.ID == uuid.Nil {
+			t.Fatalf("ingest sibling artifact = %+v, %v", receipt, err)
+		}
+		return receipt.ID
+	}
+	oversizeReceipt := ingestSibling(oversized, ArtifactUpload{
+		ClaimGeneration: 1, Outcome: ArtifactDiffTooLarge, PackSize: evalartifact.MaxPackBytes + 1,
+	})
+	prunedReceipt := ingestSibling(pruned, artifact)
+	exec(`UPDATE eval_trials SET patch=NULL, neutral_pack=NULL, artifacts_purged_at=now() WHERE id=$1`, pruned.ID)
+	var excludedReady bool
+	if err := f.pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM eval_trials WHERE id=$1 AND artifact_receipt_id=$2
+				AND failure_reason=$3 AND usage_finalized_at IS NOT NULL
+		) AND EXISTS (
+			SELECT 1 FROM eval_trials WHERE id=$4 AND artifact_receipt_id=$5
+				AND publication_scanned_at IS NOT NULL AND artifacts_purged_at IS NOT NULL
+		)`, oversized.ID, oversizeReceipt, ArtifactDiffTooLarge, pruned.ID, prunedReceipt).Scan(&excludedReady); err != nil || !excludedReady {
+		t.Fatalf("oversized and pruned receipts were not persisted as expected: %v", err)
+	}
+
 	sibling, err = f.q.AdmitEvalTrial(ctx, store.AdmitEvalTrialParams{TrialID: sibling.ID, OwnerUserID: owner})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Model a terminal sibling whose usage settlement is still outstanding.
-	// The aggregate grading state represents pending grading until #4810 lands.
+	// Seed the aggregate grading state without starting a grading service.
 	exec(`UPDATE runs SET status='failed', finished_at=now() WHERE id=$1`, sibling.RunID)
 	exec(`UPDATE eval_trials SET status='failed', finished_at=now() WHERE id=$1`, sibling.ID)
 	exec(`UPDATE evals SET status='grading' WHERE id=$1`, f.evalID)

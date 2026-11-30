@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -26,6 +27,7 @@ const (
 	pubCleanup           = "cleanup_pending"
 	pubManual            = "manual_cleanup"
 	pubReleased          = "released"
+	closePending         = "cleanup_close_pending:"
 	deletePending        = "cleanup_delete_pending:"
 	publicationReadLimit = 10 * time.Second
 )
@@ -66,7 +68,7 @@ func retryPublicationRead[T any](ctx context.Context, limit time.Duration, op fu
 		readCtx, cancel := context.WithTimeout(ctx, limit)
 		value, err := op(readCtx)
 		cancel()
-		if err == nil || attempt == 2 || errors.Is(err, forge.ErrDraftEvidence) {
+		if attempt == 2 || !retryablePublicationObservation(err) {
 			return value, err
 		}
 		for _, stop := range terminal {
@@ -85,8 +87,23 @@ func retryPublicationRead[T any](ctx context.Context, limit time.Duration, op fu
 }
 
 func retryablePublicationObservation(err error) bool {
-	return err != nil && !errors.Is(err, forge.ErrDraftEvidence) && !errors.Is(err, forge.ErrUnsupported) &&
-		!errors.Is(err, pushbroker.ErrInvalidRef) && !errors.Is(err, pushbroker.ErrRefAdvertisementTooLarge)
+	if err == nil || errors.Is(err, forge.ErrDraftEvidence) || errors.Is(err, forge.ErrUnsupported) ||
+		errors.Is(err, forge.ErrResponseTooLarge) || errors.Is(err, pushbroker.ErrInvalidRef) ||
+		errors.Is(err, pushbroker.ErrRefAdvertisementTooLarge) || errors.Is(err, transport.ErrRepositoryNotFound) ||
+		errors.Is(err, transport.ErrAuthenticationRequired) || errors.Is(err, transport.ErrAuthorizationFailed) {
+		return false
+	}
+	var classified interface{ Class() forge.ErrorClass }
+	if errors.As(err, &classified) {
+		// The forge currently classifies HTTP 404 as Other.
+		switch forge.Class(err) {
+		case forge.ErrorClassTimeout, forge.ErrorClassNetwork, forge.ErrorClassServerError, forge.ErrorClassRateLimited:
+			return true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (r publicationRuntime) process(ctx context.Context, row store.EvalPublication) error {
@@ -253,6 +270,9 @@ func (r publicationRuntime) lockedStep(ctx context.Context, q *store.Queries, ob
 	if err != nil || clone == "" {
 		if retryablePublicationObservation(err) {
 			stage := row.Stage
+			if stage == pubCleanup {
+				return publicationCleanupReadRetry(row, send), row, nil
+			}
 			if send && authorized && stage == pubRefPending {
 				stage = pubReserved
 			}
@@ -369,6 +389,9 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 	// pack fetch and reconstruction. The prepared request is tied to this URL.
 	resolver := e.code.(evalGitResolver)
 	clone, err := resolvePublicationGitURL(ctx, resolver, e.repo, row.ForgeOrigin)
+	if retryablePublicationObservation(err) {
+		return publicationWait(pubReserved, row.Reason.String, publicationRetry), nil
+	}
 	if err != nil || clone != e.remote.CloneURL {
 		return publicationNext(pubReleased, "repository_evidence_unavailable"), nil
 	}
@@ -393,6 +416,8 @@ func (e publicationEffect) createRef(ctx context.Context, q *store.Queries, ciPa
 func (e publicationEffect) reconcileRef(ctx context.Context) publicationResult {
 	tip, present, err := e.tip(ctx)
 	switch {
+	case retryablePublicationObservation(err):
+		return publicationWait(pubRefPending, e.row.Reason.String, publicationRetry)
 	case err != nil:
 		return publicationNext(pubManual, "ref_evidence_unavailable")
 	case !present:
@@ -465,8 +490,7 @@ func (e publicationEffect) createDraft(ctx context.Context) publicationResult {
 	if !result.readUnresolved {
 		return result
 	}
-	// Allow one delayed readback. Persist a positive create response even if
-	// the immediate reads fail so the next reconciliation has its identity.
+	// Persist a positive create response so reconciliation retains its identity.
 	delayed := publicationWait(pubDraftPending, result.reason, publicationPendingLease)
 	delayed.baseDrift = result.baseDrift
 	if e.matchesPR(created) && created.State == forge.MRStateOpened {
@@ -483,7 +507,12 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	refs, err := e.listDrafts(ctx)
 	if err != nil || len(refs) != 1 || !e.matchesPR(refs[0]) {
 		result := publicationNext(pubManual, "draft_create_unacknowledged")
-		result.readUnresolved = !errors.Is(err, forge.ErrDraftEvidence) && (err != nil || len(refs) == 0)
+		if retryablePublicationObservation(err) {
+			result = publicationWait(pubDraftPending, result.reason, publicationRetry)
+			result.readUnresolved = true
+		} else if err == nil && len(refs) == 0 {
+			result.readUnresolved = true
+		}
 		return result
 	}
 	if ack.ID > 0 && !samePublicationPR(refs[0], ack) {
@@ -501,7 +530,10 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	if err != nil || !e.matchesPR(pr) || !samePublicationPR(pr, refs[0]) ||
 		(pr.State != forge.MRStateOpened && pr.State != forge.MRStateClosed) {
 		result := publicationNext(pubManual, "draft_identity_unverified")
-		result.readUnresolved = err != nil && !errors.Is(err, forge.ErrDraftEvidence)
+		if retryablePublicationObservation(err) {
+			result = publicationWait(pubDraftPending, result.reason, publicationRetry)
+			result.readUnresolved = true
+		}
 		result.baseDrift = drift
 		return result
 	}
@@ -509,7 +541,10 @@ func (e publicationEffect) reconcileDraft(ctx context.Context, ack forge.DraftMe
 	tip, exists, err := e.tip(ctx)
 	if err != nil || !exists || tip != row.NeutralSha {
 		result := publicationNext(pubManual, "draft_ref_unverified")
-		result.readUnresolved = err != nil
+		if retryablePublicationObservation(err) {
+			result = publicationWait(pubDraftPending, result.reason, publicationRetry)
+			result.readUnresolved = true
+		}
 		result.baseDrift = drift
 		return result
 	}
@@ -535,6 +570,16 @@ func publicationBaseChanged(createBase, observedBase string) bool {
 	return createBase != "" && observedBase != "" && createBase != observedBase
 }
 
+// Only the invocation holding the send generation can prove it stopped
+// before mutation. Reconciliation must retain any existing attempt marker.
+func publicationCleanupReadRetry(row store.EvalPublication, send bool) publicationResult {
+	reason := row.Reason.String
+	if send {
+		reason = strings.TrimPrefix(strings.TrimPrefix(reason, closePending), deletePending)
+	}
+	return publicationWait(pubCleanup, reason, publicationRetry)
+}
+
 func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publicationResult) {
 	var drift, invalidate bool
 	defer func() {
@@ -542,10 +587,11 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 		result.invalidateCI = invalidate
 	}()
 	row := e.row
+	priorReason, closeAttempted := strings.CutPrefix(row.Reason.String, closePending)
 	tip, exists, err := e.tip(ctx)
 	invalidate = err == nil && exists && tip != row.NeutralSha
 	if retryablePublicationObservation(err) {
-		return publicationWait(pubCleanup, row.Reason.String, publicationRetry)
+		return publicationCleanupReadRetry(row, send)
 	}
 	if err != nil || invalidate {
 		return publicationNext(pubManual, "cleanup_ref_unverified")
@@ -557,7 +603,7 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 			invalidate = matchesStoredPublicationPR(row, pr) && !e.matchesPR(pr)
 		}
 		if retryablePublicationObservation(err) {
-			return publicationWait(pubCleanup, row.Reason.String, publicationRetry)
+			return publicationCleanupReadRetry(row, send)
 		}
 		if err != nil || !e.matchesPR(pr) || !matchesStoredPublicationPR(row, pr) {
 			return publicationNext(pubManual, "cleanup_draft_changed")
@@ -566,12 +612,33 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 		case pr.State == forge.MRStateClosed:
 			// Includes readback after a close whose acknowledgment was lost.
 		case pr.State == forge.MRStateOpened && !row.CleanupVerified && exists:
-			closed, readback, observed := e.closeDraft(ctx, pr)
-			if observed {
-				drift = drift || publicationCIBaseDrift(row, readback)
-				invalidate = invalidate || (matchesStoredPublicationPR(row, readback) && !e.matchesPR(readback))
+			if !closeAttempted {
+				result := publicationPending(pubCleanup)
+				result.reason = closePending + priorReason
+				return result
 			}
-			if !closed {
+			if !send {
+				return publicationNext(pubManual, "cleanup_close_unverified")
+			}
+			// The driver can lose the acknowledgment after issuing the close.
+			// Once called, require positive readback before settling custody.
+			_, _ = e.code.CloseMergeRequest(ctx, e.repo, pr)
+			readback, err := e.getDraft(ctx, pr.IID)
+			if retryablePublicationObservation(err) {
+				return publicationWait(pubCleanup, row.Reason.String, publicationPendingLease)
+			}
+			if err != nil {
+				return publicationNext(pubManual, "cleanup_close_unverified")
+			}
+			drift = drift || publicationCIBaseDrift(row, readback)
+			invalidate = invalidate || (matchesStoredPublicationPR(row, readback) && !e.matchesPR(readback))
+			if !e.matchesPR(readback) || !samePublicationPR(pr, readback) {
+				return publicationNext(pubManual, "cleanup_close_unverified")
+			}
+			if readback.State == forge.MRStateOpened {
+				return publicationWait(pubCleanup, row.Reason.String, publicationPendingLease)
+			}
+			if readback.State != forge.MRStateClosed {
 				return publicationNext(pubManual, "cleanup_close_unverified")
 			}
 		default:
@@ -580,7 +647,7 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 	} else {
 		prs, err := e.listDrafts(ctx)
 		if retryablePublicationObservation(err) {
-			return publicationWait(pubCleanup, row.Reason.String, publicationRetry)
+			return publicationCleanupReadRetry(row, send)
 		}
 		if err != nil || len(prs) != 0 {
 			return publicationNext(pubManual, "cleanup_draft_absence_unverified")
@@ -588,7 +655,7 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 	}
 	if !row.CleanupVerified {
 		// Commit closure/absence before sending the independent CAS delete.
-		result := publicationNext(pubCleanup, row.Reason.String)
+		result := publicationNext(pubCleanup, priorReason)
 		result.cleanupVerified = true
 		return result
 	}
@@ -606,6 +673,9 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 		}
 		resolver := e.code.(evalGitResolver)
 		clone, err := resolvePublicationGitURL(ctx, resolver, e.repo, row.ForgeOrigin)
+		if retryablePublicationObservation(err) {
+			return publicationCleanupReadRetry(row, send)
+		}
 		if err != nil || clone != e.remote.CloneURL {
 			return publicationNext(pubManual, "repository_evidence_unavailable")
 		}
@@ -621,6 +691,11 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 		switch {
 		case errors.Is(err, pushbroker.ErrEvalDeleteUnknown):
 			return publicationWait(pubCleanup, row.Reason.String, publicationPendingLease)
+		case errors.Is(err, pushbroker.ErrEvalForeignTip):
+			invalidate = true
+			return publicationNext(pubManual, "cleanup_ref_unverified")
+		case retryablePublicationObservation(err):
+			return publicationCleanupReadRetry(row, send)
 		case err != nil:
 			return publicationNext(pubManual, "cleanup_delete_unverified")
 		}
@@ -629,11 +704,4 @@ func (e publicationEffect) cleanup(ctx context.Context, send bool) (result publi
 		reason = "review_ended"
 	}
 	return publicationNext(pubReleased, reason)
-}
-
-func (e publicationEffect) closeDraft(ctx context.Context, pr forge.DraftMergeRequest) (bool, forge.DraftMergeRequest, bool) {
-	// The close may have completed even after an error. Require positive readback.
-	_, _ = e.code.CloseMergeRequest(ctx, e.repo, pr)
-	closed, err := e.getDraft(ctx, pr.IID)
-	return err == nil && e.matchesPR(closed) && samePublicationPR(pr, closed) && closed.State == forge.MRStateClosed, closed, err == nil
 }
