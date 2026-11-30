@@ -1,0 +1,150 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/vtmocanu/uzi/api/internal/evalholdout"
+	"github.com/vtmocanu/uzi/api/internal/uzicli"
+)
+
+func writeHoldoutManifest(t *testing.T, manifest string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "holdout.json")
+	if err := os.WriteFile(path, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestEvalHoldoutSet(t *testing.T) {
+	const secret = "private test source"
+	manifest := "{ \"files\": [{ \"content\": \"" + secret + "\" }] }\n"
+	path := writeHoldoutManifest(t, manifest)
+	for _, tc := range []struct {
+		status int
+		code   int
+	}{
+		{http.StatusOK, uzicli.ExitOK},
+		{http.StatusUnprocessableEntity, uzicli.ExitUsage},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut || r.URL.Path != "/api/evals/"+evalTestID+"/holdout" ||
+					r.Header.Get("Authorization") != "Bearer uzc_test" || r.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("unexpected holdout upload request: %s %s", r.Method, r.URL.Path)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != manifest {
+					t.Error("request did not preserve the manifest bytes")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"error":"`+secret+`","reason":"`+secret+`"}`)
+			}, false, "holdout", "set", evalTestID, path)
+			if code != tc.code || strings.Contains(out+stderr, secret) {
+				t.Errorf("exit = %d, want %d, or output exposed holdout contents", code, tc.code)
+			}
+		})
+	}
+}
+
+func TestEvalHoldoutSetRejectsOversizedFile(t *testing.T) {
+	manifest := "{}" + strings.Repeat(" ", evalholdout.MaxBundleBytes-1)
+	path := writeHoldoutManifest(t, manifest)
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("oversized manifest reached server")
+		w.WriteHeader(http.StatusBadRequest)
+	}, false, "holdout", "set", evalTestID, path)
+	if code != uzicli.ExitUsage || !strings.Contains(stderr, "larger than") {
+		t.Errorf("exit = %d, stderr = %q", code, stderr)
+	}
+}
+
+func TestEvalHoldoutVerify(t *testing.T) {
+	const path = "/api/evals/" + evalTestID + "/holdout"
+	const response = `{"verification":"pending","version":2,"revision":3,"files":[{"content":"private test source"}]}`
+	for _, mode := range []string{"POST metadata", "GET fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer uzc_test" || r.ContentLength != 0 {
+					t.Error("unexpected verification headers or body")
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == path+"/verify":
+					w.WriteHeader(http.StatusAccepted)
+					if mode == "POST metadata" {
+						_, _ = io.WriteString(w, response)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == path && mode == "GET fallback":
+					_, _ = io.WriteString(w, response)
+				default:
+					t.Errorf("unexpected verification request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}, false, "holdout", "verify", evalTestID, "--json")
+			if code != uzicli.ExitOK || !strings.Contains(out, `"verification": "pending"`) ||
+				!strings.Contains(out, `"version": 2`) || !strings.Contains(out, `"revision": 3`) ||
+				strings.Contains(out+stderr, "private test source") {
+				t.Errorf("exit = %d, expected public holdout metadata only", code)
+			}
+		})
+	}
+}
+
+func TestEvalHoldoutVerifyHidesServerErrors(t *testing.T) {
+	const secret = "private test source"
+	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/holdout/verify" {
+			t.Errorf("unexpected verification request: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":"`+secret+`","reason":"`+secret+`"}`)
+	}, false, "holdout", "verify", evalTestID)
+	if code != uzicli.ExitConflict || !strings.Contains(stderr, "HTTP 409") || strings.Contains(out+stderr, secret) {
+		t.Errorf("exit = %d, expected a sanitized HTTP conflict", code)
+	}
+}
+
+func TestAdminHoldoutImageReadOnly(t *testing.T) {
+	const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const adminToken = "uza_test"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/admin/holdout-images" {
+			t.Errorf("unexpected admin request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+adminToken {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, `{"digests":["`+digest+`"]}`)
+	}))
+	t.Cleanup(srv.Close)
+	env := httpEnv(srv)
+	_, _, code := runCLI(t, env, "admin", "holdout-image", "list")
+	if code != uzicli.ExitAuth {
+		t.Fatalf("owner token exit = %d, want %d", code, uzicli.ExitAuth)
+	}
+	env.NewClient = func(uzicli.Settings) uzicli.Client {
+		return &uzicli.HTTPClient{BaseURL: srv.URL, Token: adminToken, HTTP: srv.Client()}
+	}
+	out, stderr, code := runCLI(t, env, "admin", "holdout-image", "list", "--json")
+	if code != uzicli.ExitOK || !strings.Contains(out, `"digests": [`) || !strings.Contains(out, digest) {
+		t.Errorf("exit = %d, stdout = %q, stderr = %q", code, out, stderr)
+	}
+	root := newRootCmd(env)
+	group, _, err := root.Find([]string{"admin", "holdout-image"})
+	if err != nil || group.Name() != "holdout-image" {
+		t.Fatal("missing holdout-image command group")
+	}
+	children := group.Commands()
+	if len(children) != 1 || children[0].Name() != "list" {
+		t.Error("holdout-image must expose only the list command")
+	}
+}
