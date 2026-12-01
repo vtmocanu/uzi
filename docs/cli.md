@@ -4137,7 +4137,7 @@ a later digest feature, is refused by the server. A server that predates the
 route answers 404.
 
 `uzi settings get` ends with a one-line summary, for example `Slack pings: run
-finished ping me · progress ping me · health ping me · automation off`. It is
+finished ping · progress card only · health ping · automation off`. It is
 left out silently when the preferences cannot be read (a server that predates
 the route included), and `--json` does not carry it; use `uzi settings slack
 get --json`.

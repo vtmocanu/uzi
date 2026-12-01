@@ -19,7 +19,7 @@ Acceptance examples:
 
 1. Owner with no saved preferences: a run advances 1/3 → 3/3 milestones and completes. The thread receives exactly the replies it receives today (milestone lines, completion) and the card updates. A golden test over the full event sequence matches the pre-change post list.
 2. Owner sets Progress = Card only. The same run posts no milestone line and no timed-limit pause or resume line; the card shows the milestone count and the park line. A publication hold that needs the owner's Resume still posts its "Needs your attention · publishing held" reply. The completion reply still pings (Outcome = Ping me).
-3. Owner sets Automation = Off. A `ci_autofix_halted` halt posts no DM, its durable row is marked handled-by-preference on the first attempt and again on any redelivery claim, and the redeliverer never posts it; the in-app notification still exists. A notification whose kind the map does not know is posted as today.
+3. Owner sets Automation = Off. A `ci_autofix_halted` halt posts no DM, its durable row is marked handled-by-preference on the first attempt and again on any redelivery claim, and the redeliverer never posts it; its `notifications` row is still written. A notification whose kind the map does not know is posted as today.
 
 ## Out of scope
 
@@ -27,7 +27,7 @@ Acceptance examples:
 - Editing preferences on App Home (#4848 may link to Settings).
 - Channel delivery, per-repo or per-schedule preferences, per-run snooze.
 - Changing what the card shows (#4845) or adding controls (#4846, #4847).
-- The in-app notification inbox (`notifications` table) is unchanged; preferences govern Slack only.
+- The `notifications` table is unchanged (the in-app inbox over it was retired, #1650); preferences govern Slack only.
 
 ## Modules and seams
 
@@ -43,12 +43,12 @@ Acceptance examples:
 | `progress` | `handleMilestone` lines; timed self-resuming `limit_wait` pause lines (`recordLimitPause`); every resume line without a credential switch (`handleLimitResume`, D11); "Publishing paused · forge unreachable" and "Resumed · publishing again" lines | Ping me / Card only | Ping me |
 | `health` | health nudges (`notifier_health.go`: stalled, looping, near timeout, waiting for worker, approval idle) | Ping me / Card only | Ping me |
 | `automation` | kinds `schedule_error` (scheduled run paused, `schedsvc/scheduler.go`), `selfimprove_skipped` (`schedsvc/self_improve.go`), `ci_autofix_halted` (`poller/ci_autofix.go`), `mr_rework_halted` (`poller/mr_review_watch.go`), `judge_review` (`handler/judge_worker.go`) | Ping me / Off (#4850 adds Digest only) | Ping me |
-| `account` | `vault_locked`, `early_limit_reset` (Anthropic and Codex), `weekly_limit_warning`, `guardrail_override_decided`, `guard_role_excluded`, `custody_episode`, `health_episode`, link-confirm and test DMs, and every kind the map does not know | none: always posted | posted |
+| `account` | `vault_locked`, `early_limit_reset` (Anthropic and Codex), `weekly_limit_warning`, `guardrail_override_decided`, `guard_role_excluded`, `custody_episode`, `health_episode`, and every kind the map does not know (link-confirm and test DMs are not in the map at all: see D14) | none: always posted | posted |
 
 - **Out of the map, never suppressed** (D14): root/card posts and replacements, gate-close edits, chat conversation posts, ephemerals, link-confirm and test DMs.
 - **Rule for Card only**: a class is configurable only if the card (#4845) shows the same fact and no action is needed (the same-fact boundary, D19). Anything an owner must act on (`decision`, `attention`) keeps its one actionable message; the extra reminder (approval-idle nudge) is `health`. An advisory reply is `attention` because #4845's final card does not carry the advisory.
 - **Exhaustiveness**: a fixture list beside the map enumerates every `Kind:` passed to `notifysvc.Notification{…}` in the tree; a test fails when a new kind is not in the map. Unknown at runtime = `account` (loud, today's behaviour), never Off.
-- **Card only suppresses the thread post and nothing else**: the card edit still happens, and store markers (`recordLimitPause`, `milestones_notified_completed`, `ClearSlackRunLimitPause`, publication park stamps) advance exactly as if posted, so switching back to Ping me never replays history.
+- **Card only suppresses the thread post and nothing else**: the card edit still happens, and store markers (`recordLimitPause`, `milestones_notified_completed`, `ClearSlackRunLimitPause`, publication park stamps) advance exactly as if posted, so switching back to Ping me never replays suppressed milestone or pause lines (terminal and health events are covered by D9).
 
 ### 2. The kind reaches the notifier on every path
 

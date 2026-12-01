@@ -441,7 +441,7 @@ every class and behaves exactly as uzi did before this choice existed.
 | Class | What it covers | Choices | Default |
 |---|---|---|---|
 | Run finished (`outcome`) | A run's final reply in the thread: completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
-| Progress (`progress`) | Milestone lines; the timed usage-limit pause and resume lines; `Publishing paused · forge unreachable` and the publication resume | Ping me / Card only | Ping me |
+| Progress (`progress`) | Milestone lines; the timed usage-limit pause line; `Publishing paused · forge unreachable`; and the plain `Resumed` line after any pause or hold that did not involve a credential switch (usage-limit clear, publishing again) | Ping me / Card only | Ping me |
 | Health (`health`) | Run health nudges: stalled, looping, near deadline, waiting for a worker, and the approval-idle reminder | Ping me / Card only | Ping me |
 | Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Off | Ping me |
 
@@ -449,8 +449,9 @@ Set it in **Settings → Notifications** (the Slack section, under **Choosing
 what pings you**), or from the CLI with `uzi settings slack get` and `uzi
 settings slack set` ([CLI reference](./cli.md#slack-notification-settings)).
 The controls are disabled while your Slack notify toggle is off, and that
-toggle still overrides everything: with it off, nothing is sent whatever
-you chose here.
+toggle still overrides these choices: with it off, no run or automation
+notification is sent whatever you chose here (the test DM you trigger yourself
+still is).
 
 **Always posted.** No choice turns these off:
 
@@ -473,15 +474,13 @@ the reply had been posted. Switching back to **Ping me** therefore does not
 replay old milestone or pause lines. A completion or health event that uzi
 redelivers on its own after you switch back follows your current choice.
 
-- Card only needs the live card. A run with no card (the card is off, or the
-  run's kind gets none, such as chat, cross-check, judge and self-improvement
-  runs) pings as before.
+- Card only needs the live card. Runs that never get a card (chat,
+  cross-check, judge and self-improvement runs) ping as before.
 - The card is a best-effort refresh of the run's current state, not a log: a
   short pause that ends before the card's next refresh may never appear on it.
 
 **What Automation = Off does.** The notice is not sent to Slack. uzi records it
-as handled by preference and does not retry it; the in-app record still
-exists, so you can read it in uzi.
+as handled by preference and does not retry it.
 
 The same settings are available over the API: `GET /api/me/slack/prefs`
 returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you

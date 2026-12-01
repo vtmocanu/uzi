@@ -35,7 +35,8 @@ func newSettingsSlackCmd(env Env, gf *globalFlags) *cobra.Command {
 		Short: "Show or set which Slack events ping you",
 		Long: "Show or set which Slack events ping you. Each class is either ping (a Slack message\n" +
 			"that notifies you) or card only (the live run card updates quietly); automation can\n" +
-			"also be off. Decisions, holds that need you and account notices always post.",
+			"also be off. Decisions, holds that need you, scope-capped completions, credential\n" +
+			"switches and account notices always post.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
@@ -137,8 +138,10 @@ func slackPrefValues(p apitypes.SlackNotifyPrefsDTO) []string {
 	return []string{p.Outcome, p.Progress, p.Health, p.Automation}
 }
 
-// slackValueWords renders a wire value for people: card_only is "card only". Server text passes
-// crossCheckPlain, so an unknown value from a newer server cannot inject control sequences.
+// slackValueWords renders a wire value for people: card_only is "card only". The Printer
+// (uzicli Printer.Println -> sanitizeArgs) is the primary guard that keeps an unknown value from
+// a newer server from injecting control sequences into text output; crossCheckPlain here is
+// defence in depth.
 func slackValueWords(v string) string {
 	if v == "" {
 		return "unknown"

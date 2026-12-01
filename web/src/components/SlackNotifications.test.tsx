@@ -238,6 +238,27 @@ describe("SlackNotifications ping preferences (PRD #4849)", () => {
     expect(health.disabled).toBe(false);
   });
 
+  it("disables every select while a save is pending, then re-enables them", async () => {
+    let resolveSave: (value: SlackNotifyPrefs) => void = () => {};
+    mockApi.setMySlackPrefs.mockImplementation(
+      () => new Promise<SlackNotifyPrefs>((resolve) => { resolveSave = resolve; }),
+    );
+    renderCard();
+    const names = ["Run finished", "Progress", "Health", "Automation"];
+    const progress = await prefSelect("Progress");
+    fireEvent.change(progress, { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    for (const name of names) {
+      expect((await prefSelect(name)).disabled).toBe(true);
+    }
+    resolveSave(prefs({ progress: "card_only" }));
+    await waitFor(() => expect((screen.getByLabelText("Run finished") as HTMLSelectElement).disabled).toBe(false));
+    for (const name of names) {
+      expect((await prefSelect(name)).disabled).toBe(false);
+    }
+    expect(progress.value).toBe("card_only");
+  });
+
   it("disables the selects while the master notify switch is off", async () => {
     mockApi.getMySlack.mockResolvedValue({ slack: link({ notify: false }) });
     const { container } = renderCard();

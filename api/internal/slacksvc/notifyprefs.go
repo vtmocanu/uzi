@@ -17,7 +17,9 @@ import (
 // "hold it back". Holding a thread post back is never skipping its handler: the post's own op
 // becomes a no-op and everything around it (the verifier and relink handling in sendAnchored, and
 // the markers that follow a delivered post) runs exactly as it would after a delivery, so
-// switching back to Ping me never replays history (PRD D4).
+// switching back to Ping me never replays a held-back milestone, pause or resume line (PRD D4).
+// Terminal replies and health nudges carry no marker: one independently redelivered after the
+// switch follows the current preference (PRD D9).
 
 // NotifyPrefsStore is the slice of the store the notification preferences need. It is not part of
 // NotifierStore: a notifier built without it (WithNotifyPrefs unset) behaves as every owner on
