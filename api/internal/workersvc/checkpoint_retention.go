@@ -49,7 +49,11 @@ const (
 	// interval for up to budget: the agent's shutdown checkpoint sink is one-shot, so a skip
 	// under brief contention would lose a cancelled run's last checkpoint. The budget is a small
 	// share of the agent's whole shutdown publish budget (shutdownPublishTimeoutMs, 15s by
-	// default in agent/src/runner.ts), which also covers its scan and the push itself.
+	// default in agent/src/runner.ts), which also covers its scan and the push itself. The
+	// same shutdown checkpoint may first wait up to livePublishSlotWaitDefault (3s) for the
+	// live upload slot (AcquireLivePublishSlot), so up to 3s for the slot plus this 3s of lock
+	// retry share that 15s; a slot still taken after its wait is answered busy, and the one-shot
+	// sink does not retry it.
 	terminalPublishLockRetryBudget   = 3 * time.Second
 	terminalPublishLockRetryInterval = 200 * time.Millisecond
 )

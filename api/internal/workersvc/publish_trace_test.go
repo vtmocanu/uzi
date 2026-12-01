@@ -26,8 +26,10 @@ import (
 // after admission, one start/fetched/end triple per broker call, and an end with the outcome, all
 // tied by a per-call publish_id. These tests drive the public services over fake stores and
 // stubbed brokers and read the events back through the global slog default (installCapture), so
-// they must not run in parallel. The paths that need a live database (a held or terminal publish
-// that reaches its send, the terminal-run busy lock) are covered by the LiveDB suites.
+// they must not run in parallel. A held or terminal publish that reaches its send phase needs a
+// live database, and nothing covers its events: the LiveDB suites do not read them, so the send
+// attempt's events and the published outcome of those two paths are unasserted. The pure outcome
+// mappers they end with are pinned by TestPublicationOutcomeMapping.
 
 const traceTestTip = "0123456789abcdef0123456789abcdef01234567"
 
@@ -187,10 +189,16 @@ func (f *liveTraceFixture) requireLiveStart(t *testing.T, e captureRecord) {
 	e.requireInt(t, "uploaded_bytes", int64(len(f.pack)))
 }
 
+// traceSleep is how long the stubbed broker call and the stubbed slot freeing take in the timing
+// assertions below. A sleep lasts at least that long, so each is a lower bound a measured field must
+// reach; no upper bound is asserted on a clock a loaded machine can stretch.
+const traceSleep = 30 * time.Millisecond
+
 func TestLivePublishLogsOneBrokerCall(t *testing.T) {
 	logs := installCapture(t)
 	f := newLiveTraceFixture(t, func(_ context.Context, o pushbroker.Options) (pushbroker.Result, error) {
 		o.OnFetched(pushbroker.FetchReport{Duration: 7 * time.Millisecond})
+		time.Sleep(traceSleep)
 		return pushbroker.Result{Disposition: pushbroker.PublishAdvanced}, nil
 	})
 
@@ -215,12 +223,31 @@ func TestLivePublishLogsOneBrokerCall(t *testing.T) {
 	end.requireStr(t, "path", "live")
 	end.requireStr(t, "run_id", f.runID.String())
 	end.requireInt(t, "uploaded_bytes", int64(len(f.pack)))
-	for _, k := range []string{"duration_ms", "broker_ms", "retention_ms"} {
-		if end.int(t, k) < 0 {
-			t.Fatalf("%s = %d, want >= 0", k, end.int(t, k))
-		}
+	// The one stubbed call took traceSleep, and its attempt end event reports that same time.
+	if got := ev[3].int(t, "duration_ms"); got < traceSleep.Milliseconds() {
+		t.Fatalf("attempt duration_ms = %d, want at least the %v the broker call took", got, traceSleep)
 	}
+	requireTimingFields(t, end, traceSleep.Milliseconds(), 0)
 	requireNoSecrets(t, logs)
+}
+
+// requireTimingFields checks a "broker publish end" event's three clocks: broker_ms reaches the
+// least time the broker calls took, retention_ms the least the retention work took, and the two
+// together never exceed the call's own duration_ms. The last one is what keeps broker time out of
+// retention: a stretch counted in both would push their sum past the time that passed.
+func requireTimingFields(t *testing.T, end captureRecord, minBrokerMS, minRetentionMS int64) {
+	t.Helper()
+	broker, retention, duration := end.int(t, "broker_ms"), end.int(t, "retention_ms"), end.int(t, "duration_ms")
+	if broker < minBrokerMS {
+		t.Fatalf("broker_ms = %d, want at least %d", broker, minBrokerMS)
+	}
+	if retention < minRetentionMS {
+		t.Fatalf("retention_ms = %d, want at least %d", retention, minRetentionMS)
+	}
+	if broker+retention > duration {
+		t.Fatalf("broker_ms %d + retention_ms %d = %d exceeds duration_ms %d: a stretch is counted twice",
+			broker, retention, broker+retention, duration)
+	}
 }
 
 // A not_descendant refusal followed by a supersession that frees the branch slot makes a second
@@ -231,12 +258,18 @@ func TestLivePublishLogsTheRetryAsASecondBrokerCall(t *testing.T) {
 	f := newLiveTraceFixture(t, func(_ context.Context, o pushbroker.Options) (pushbroker.Result, error) {
 		calls++
 		o.OnFetched(pushbroker.FetchReport{Duration: time.Duration(calls) * time.Millisecond})
+		time.Sleep(traceSleep)
 		if calls == 1 {
 			return pushbroker.Result{}, pushbroker.ErrNotDescendant
 		}
 		return pushbroker.Result{Disposition: pushbroker.PublishAdvanced}, nil
 	})
-	f.svc.freeCheckpointSlotHook = func(context.Context, store.Run, string) bool { return true }
+	// Freeing the branch slot is retention work and takes as long as a broker call: a broker time
+	// counted as retention (or the reverse) shows in the clocks below.
+	f.svc.freeCheckpointSlotHook = func(context.Context, store.Run, string) bool {
+		time.Sleep(traceSleep)
+		return true
+	}
 
 	res, err := f.publish()
 	if err != nil || !res.Published || calls != 2 {
@@ -259,6 +292,16 @@ func TestLivePublishLogsTheRetryAsASecondBrokerCall(t *testing.T) {
 	ev[6].requireStr(t, "result", "ok")
 	ev[7].requireStr(t, "outcome", "published")
 	ev[7].requireInt(t, "attempts", 2)
+	// Two broker calls and one slot freeing, each at least traceSleep; the whole call at least the sum.
+	for _, i := range []int{3, 6} {
+		if got := ev[i].int(t, "duration_ms"); got < traceSleep.Milliseconds() {
+			t.Fatalf("attempt %d duration_ms = %d, want at least %v", i/3, got, traceSleep)
+		}
+	}
+	requireTimingFields(t, ev[7], 2*traceSleep.Milliseconds(), traceSleep.Milliseconds())
+	if got := ev[7].int(t, "duration_ms"); got < 3*traceSleep.Milliseconds() {
+		t.Fatalf("duration_ms = %d, want at least the 3 x %v the two calls and the slot freeing took", got, traceSleep)
+	}
 }
 
 func TestLivePublishLogsAlreadyCurrent(t *testing.T) {
@@ -396,6 +439,15 @@ func (unavailableRetentionPool) Acquire(context.Context) (*pgxpool.Conn, error) 
 	return nil, errors.New("no database in this test")
 }
 
+// sleepingRetentionPool is an unavailable pool whose Acquire takes delay first, so a settle that
+// reaches the retention lock lasts at least that long.
+type sleepingRetentionPool struct{ delay time.Duration }
+
+func (p *sleepingRetentionPool) Acquire(context.Context) (*pgxpool.Conn, error) {
+	time.Sleep(p.delay)
+	return nil, errors.New("no database in this test")
+}
+
 // The settle a publish owes runs detached, after the publish returned. Its events carry the id of
 // the publish that dispatched it, and only that.
 func TestSettleEventsCarryTheDispatchingPublishID(t *testing.T) {
@@ -405,7 +457,8 @@ func TestSettleEventsCarryTheDispatchingPublishID(t *testing.T) {
 		return pushbroker.Result{Disposition: pushbroker.PublishAdvanced}, nil
 	})
 	f.svc.q = traceSettleStore{f.fs}
-	f.svc.SetRetentionLockPool(unavailableRetentionPool{})
+	pool := &sleepingRetentionPool{} // no delay until the publish is over: only the settle sleeps
+	f.svc.SetRetentionLockPool(pool)
 	f.svc.SetDeleteCheckpointFn(func(context.Context, pushbroker.DeleteOptions) error { return nil })
 	var detached []func()
 	f.svc.SetBackground(func(fn func()) { detached = append(detached, fn) })
@@ -419,6 +472,7 @@ func TestSettleEventsCarryTheDispatchingPublishID(t *testing.T) {
 	ev := requireEvents(t, logs, "broker publish start", "broker attempt start", "broker attempt fetched", "broker attempt end", "broker publish end")
 	publishID := requireOnePublishID(t, ev)
 
+	pool.delay = traceSleep
 	detached[0]()
 
 	ev = requireEvents(t, logs, "broker publish start", "broker attempt start", "broker attempt fetched", "broker attempt end", "broker publish end",
@@ -428,8 +482,9 @@ func TestSettleEventsCarryTheDispatchingPublishID(t *testing.T) {
 		e.requireStr(t, "publish_id", publishID)
 		e.requireStr(t, "run_id", f.runID.String())
 	}
-	if settleEnd.int(t, "duration_ms") < 0 {
-		t.Fatalf("settle duration_ms = %d", settleEnd.int(t, "duration_ms"))
+	// The settle reached the retention lock, which took traceSleep to answer.
+	if got := settleEnd.int(t, "duration_ms"); got < traceSleep.Milliseconds() {
+		t.Fatalf("settle duration_ms = %d, want at least the %v its lock acquire took", got, traceSleep)
 	}
 	requireNoSecrets(t, logs)
 }
@@ -668,4 +723,138 @@ func TestTerminalPublishLogsNothingWhenAdmissionRefuses(t *testing.T) {
 		t.Fatalf("PublishTerminal error = %v, want the unsupported refusal", err)
 	}
 	requireEvents(t, logs)
+}
+
+// A live publish of a run that is already terminal takes the retention-locked path. When it never
+// gets the run's retention lock (both retention slots are taken, so the pool is not even asked, and
+// either its retry budget is spent or its context is done while it waits), the publish is answered
+// as the plain not_descendant skip with no broker call, and its end event names the real cause.
+func TestLivePublishLogsAnUnobtainedRetentionLockAsSkippedBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		ctx    func() context.Context
+	}{
+		{"retry budget spent", 0, context.Background},
+		{"context done while waiting", time.Hour, func() context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := installCapture(t)
+			f := newLiveTraceFixture(t, func(context.Context, pushbroker.Options) (pushbroker.Result, error) {
+				t.Fatal("the broker was called for a publish that never got the retention lock")
+				return pushbroker.Result{}, nil
+			})
+			f.fs.runOwned.Status = "cancelled"
+			f.svc.SetRetentionLockPool(unavailableRetentionPool{})
+			f.svc.SetDeleteCheckpointFn(func(context.Context, pushbroker.DeleteOptions) error { return nil })
+			for i := 0; i < cap(f.svc.retentionSem); i++ {
+				f.svc.retentionSem <- struct{}{}
+			}
+			f.svc.terminalLockRetryBudget = tc.budget
+
+			res, err := f.svc.Publish(tc.ctx(), f.worker, f.runID, traceTestTip, f.pack)
+			if err != nil || res.Published || res.Skipped != "not_descendant" {
+				t.Fatalf("publish = %+v, %v; want the benign not_descendant skip", res, err)
+			}
+
+			ev := requireEvents(t, logs, "broker publish start", "broker publish end")
+			requireOnePublishID(t, ev)
+			ev[1].requireStr(t, "outcome", "skipped:busy")
+			ev[1].requireInt(t, "attempts", 0)
+			ev[1].requireInt(t, "broker_ms", 0)
+			requireNoSecrets(t, logs)
+		})
+	}
+}
+
+// The pure outcome mappers decide published against already_current and the skip and error tokens
+// of the three publication paths. Each path has its own done state, so a held answer in the terminal
+// path's done state (and the reverse) is not a success.
+func TestPublicationOutcomeMapping(t *testing.T) {
+	sent := &publishTrace{sent: true}
+	unsent := &publishTrace{}
+
+	t.Run("held", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			tr   *publishTrace
+			res  HeldPublishResult
+			err  error
+			want string
+		}{
+			{"created after a send", sent, HeldPublishResult{State: "created"}, nil, "published"},
+			{"created without a send", unsent, HeldPublishResult{State: "created"}, nil, "already_current"},
+			{"created on a nil trace", nil, HeldPublishResult{State: "created"}, nil, "already_current"},
+			{"the terminal done state is not a held success", sent, HeldPublishResult{State: "published"}, nil, "error"},
+			{"refused without a reason", unsent, HeldPublishResult{State: "refused"}, nil, "skipped:refused"},
+			{"qualified state", sent, HeldPublishResult{State: "unknown", Reason: HeldReasonForgeUnavailable}, nil, "skipped:forge_unavailable"},
+			{"sent, outcome unknown", sent, HeldPublishResult{State: "unknown"}, nil, "error"},
+			{"unsent, other state", unsent, HeldPublishResult{State: "pending"}, nil, "skipped:pending"},
+			{"refusal", sent, HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonTipMissing}, "skipped:tip_missing"},
+			{"wrapped refusal", sent, HeldPublishResult{}, fmt.Errorf("held: %w", &HeldRefusal{Reason: HeldReasonPackInvalid}), "skipped:pack_invalid"},
+			{"other error", sent, HeldPublishResult{State: "created"}, errors.New("db down"), "error"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := tc.tr.heldOutcome(tc.res, tc.err); got != tc.want {
+					t.Fatalf("heldOutcome(%+v, %v) = %q, want %q", tc.res, tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("terminal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			tr   *publishTrace
+			res  TerminalPublishResult
+			err  error
+			want string
+		}{
+			{"published after a send", sent, TerminalPublishResult{State: "published"}, nil, "published"},
+			{"published without a send", unsent, TerminalPublishResult{State: "published"}, nil, "already_current"},
+			{"published on a nil trace", nil, TerminalPublishResult{State: "published"}, nil, "already_current"},
+			{"the held done state is not a terminal success", sent, TerminalPublishResult{State: "created"}, nil, "error"},
+			{"refused without a reason", unsent, TerminalPublishResult{State: "refused"}, nil, "skipped:refused"},
+			{"qualified state", sent, TerminalPublishResult{State: "unknown", Reason: apitypes.TerminalReasonForgeUnavailable}, nil, "skipped:forge_unavailable"},
+			{"sent, outcome unknown", sent, TerminalPublishResult{State: "unknown"}, nil, "error"},
+			{"refusal", unsent, TerminalPublishResult{}, &TerminalRefusal{Reason: apitypes.TerminalReasonPackInvalid}, "skipped:pack_invalid"},
+			{"wrapped refusal", unsent, TerminalPublishResult{}, fmt.Errorf("terminal: %w", &TerminalRefusal{Reason: apitypes.TerminalReasonTipMissing}), "skipped:tip_missing"},
+			{"other error", sent, TerminalPublishResult{State: "published"}, errors.New("db down"), "error"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := tc.tr.terminalOutcome(tc.res, tc.err); got != tc.want {
+					t.Fatalf("terminalOutcome(%+v, %v) = %q, want %q", tc.res, tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("live", func(t *testing.T) {
+		current := &publishTrace{alreadyCurrent: true}
+		busy := &publishTrace{skipReason: busyReason}
+		for _, tc := range []struct {
+			name string
+			tr   *publishTrace
+			res  PublishResult
+			err  error
+			want string
+		}{
+			{"advanced", unsent, PublishResult{Published: true}, nil, "published"},
+			{"already current", current, PublishResult{Published: true}, nil, "already_current"},
+			{"skip", unsent, PublishResult{Skipped: "workflow_scope"}, nil, "skipped:workflow_scope"},
+			{"busy replaces the skip", busy, PublishResult{Skipped: "not_descendant"}, nil, "skipped:busy"},
+			{"error", unsent, PublishResult{Published: true}, errors.New("db down"), "error"},
+			{"unspecified", unsent, PublishResult{}, nil, "skipped:unspecified"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := tc.tr.liveOutcome(tc.res, tc.err); got != tc.want {
+					t.Fatalf("liveOutcome(%+v, %v) = %q, want %q", tc.res, tc.err, got, tc.want)
+				}
+			})
+		}
+	})
 }

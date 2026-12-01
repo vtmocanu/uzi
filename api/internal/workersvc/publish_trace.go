@@ -34,7 +34,9 @@ import (
 //
 // A log line carries only ids, sizes, durations and fixed tokens. It never carries a credential, a
 // URL, a ref's content or an error's text: results and reasons are mapped to the fixed vocabularies
-// below, and every token passes logToken.
+// below, and every token passes logToken, which bounds its characters and length (the mapping, not
+// logToken, is what keeps it to the vocabulary). retention_ms is measured on the live path only and
+// is 0 on a held or terminal publication.
 //
 // A nil *publishTrace and a nil *brokerAttempt are inert, so code that builds a checkpointPush
 // without a trace logs nothing. A trace is used by one goroutine; the detached settle gets only the
@@ -73,8 +75,10 @@ type publishTrace struct {
 
 	attempts int
 	broker   time.Duration
-	// retention sums the retention bookkeeping: the slot claim and supersession, the attempt
-	// records and the outcome writes. spanDepth lets spans nest without counting a stretch twice.
+	// retention sums the live path's retention bookkeeping: the slot claim and supersession, the
+	// attempt records and the outcome writes. Only the live checkpoint publish opens these spans, so
+	// it stays 0 on a held or terminal publication. spanDepth lets spans nest without counting a
+	// stretch twice.
 	retention  time.Duration
 	spanDepth  int
 	spanOpened time.Time
@@ -248,8 +252,11 @@ func brokerPushResult(res pushbroker.Result, err error) string {
 	return brokerErrClass(err)
 }
 
-// logToken restricts an outcome or reason to a short fixed alphabet, so no value that is not one
-// of the services' own vocabularies can reach a log line through it.
+// logToken limits an outcome or reason to a short character set (lowercase letters, digits, "_"
+// and "-"; any other byte becomes "_") and a maximum length. It does not check membership in a
+// vocabulary: an input outside the services' own fixed tokens still reaches the log line, only
+// reshaped. Callers must therefore pass fixed-vocabulary tokens (a constant, or a reason code the
+// service produced), never text taken from a request, a forge response or an error.
 func logToken(s string) string {
 	const maxLen = 48
 	b := make([]byte, 0, min(len(s), maxLen))

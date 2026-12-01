@@ -2207,6 +2207,12 @@ type Service struct {
 	heldSlotWorkers    map[uuid.UUID]struct{}
 	heldBeforeSendHook func()
 	heldOutcomeHook    func() error
+	// livePublishSlots is the pool of one that admits a live checkpoint upload (issue #4910,
+	// AcquireLivePublishSlot), built like heldSlots; livePublishSlotWait is how long a request waits
+	// for it (set in New from livePublishSlotWaitDefault; a test shrinks it through
+	// SetLivePublishSlotWait).
+	livePublishSlots    chan struct{}
+	livePublishSlotWait time.Duration
 	// freeCheckpointSlotHook, when set, replaces freeCheckpointSlot in a live publish's retry after
 	// a not_descendant refusal (checkpointPush.freeSlot), so a test can take the two-push path
 	// without a retention pool. Nil in production.
@@ -2650,6 +2656,8 @@ func New(q Store, box *secretbox.Box, p Params) *Service {
 		heldDeleteFn:         pushbroker.Delete,
 		heldSlots:            make(chan struct{}, heldPublishMaxConcurrent),
 		heldSlotWorkers:      make(map[uuid.UUID]struct{}, heldPublishMaxConcurrent),
+		livePublishSlots:     make(chan struct{}, livePublishMaxConcurrent),
+		livePublishSlotWait:  livePublishSlotWaitDefault,
 		prerequisite:         newPrerequisiteRuntime(),
 		createRefFn:          pushbroker.CreateRef,
 		listRefTipsFn:        pushbroker.ListRefTips,
