@@ -403,14 +403,29 @@ regardless of the worker.
   reported while each token was active; usage reported on a side channel
   that carries no epoch is not attributed to a token.
 
-  **Known limitation on a cross-check human gate.** If the run is held at a
-  [Plan cross-check](cross-check.md) human gate (a gated check, or a required
-  check that was forced to a human gate), a switch made at that gate, whether
-  by `uzi run approve --token`, the plan-gate picker or `set-token`, can leave
-  the run unable to restart once the worker releases its claim: the api
-  refuses the restarted flight's `running` report unless an applied approval
-  is bound to the gate's current revision. Retiring that release path is
-  tracked in [#4201](https://github.com/vtmocanu/uzi/issues/4201). Cancelling
+  **Cross-check human gate: what is and is not covered.** If the run is held
+  at a [Plan cross-check](cross-check.md) human gate (a gated check, or a
+  required check that was forced to a human gate) and the worker is reclaimed
+  before you approve, a Claude run now gets the same gate back unchanged: the
+  worker re-presents the same plan at the same revision, waits for your
+  approval, and only then restarts, so the run no longer loops waiting for an
+  approval it cannot receive. A pending token switch, a plan revision, an
+  uncertain approval, a pause or a shutdown at that moment stop the worker with
+  your work kept and no failure recorded; the next claim picks the gate up, and
+  you may need to approve again. Rejecting the plan or letting the approval
+  time out fails the run as usual.
+
+  Not covered, and tracked in [#4158](https://github.com/vtmocanu/uzi/issues/4158)
+  (which stays open): serving a token switch or a revision at that restart
+  (a switch made at the gate by `uzi run approve --token`, the plan-gate picker
+  or `set-token` still ends the worker's attempt with your work kept, rather
+  than being applied at that moment), gates that carry semantic planning,
+  have no saved session or a checkpoint witness, workers or api versions
+  without the matching capabilities, and restore-route claims. Those keep the
+  previous behaviour, where the api refuses the restarted flight's `running`
+  report unless an applied approval is bound to the gate's current revision.
+  Retiring that release path is tracked in
+  [#4201](https://github.com/vtmocanu/uzi/issues/4201). Cancelling
   such a run is a separate decision from what happens to work it preserved:
   if it carries retained recovery work or a credential-switch hold, settle
   that through [Recovering unpublished work](run-recovery.md) rather than
