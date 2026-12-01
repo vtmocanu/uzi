@@ -395,30 +395,33 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 ### Supporting failures performance
 
 Measured on PostgreSQL 18.7 with default memory settings (`work_mem` 4 MB,
-`shared_buffers` 128 MB, JIT off as on the request path) against a synthetic
+`shared_buffers` 128 MB) and JIT off as on the request path, against a synthetic
 160,613-run seed (200 users, the largest owning 31,954 runs; 20,466
 `cross_check`, 20,467 `judge` and 2,450 `chat` runs, no eval runs), with fresh
 statistics, one sequential client and no concurrent load. The code before and
-after the change was measured on two copies of the same seeded database.
+after the change was measured on two copies of the same seeded database. These
+figures describe that seed only, not a production database.
 
 - The supporting-failures statement adds 1.7 to 62 ms (median) to a
   Reliability request, depending on scope and filters. A `kind=supporting`
-  request runs only that statement, in about 21 to 48 ms. Its sorts stay in
-  memory (at most about 1.1 MB) with no temporary-file I/O.
-- Owner-scoped requests run it as PostgreSQL's generic plan once the
-  connection's plan cache switches to one, so their supporting step costs
-  about 17 to 23 ms instead of the 2 to 9 ms of a custom plan. The generic plan
-  still reads only that owner's runs.
+  request without a repo filter runs only that statement, in about 21 to 48 ms.
+  On the plans production uses, its sorts stay in memory (at most about 1.1 MB)
+  with no temporary-file I/O.
+- On this seed, owner-scoped requests' supporting step timed like
+  PostgreSQL's generic plan (about 17 to 27 ms) rather than a custom plan
+  (about 2 to 21 ms): without a repo filter about 23 to 27 ms against 9 to
+  21 ms, with one about 17 to 18 ms against 2 to 3 ms. The generic plan used
+  an owner index, so it read only that owner's runs.
 - Through the HTTP handler, all 200 sampled requests across 10 request shapes
-  returned 200; the slowest took 1.35 s against the 8 second deadline, the
+  returned 200; the slowest took 1.35 s against the 8 second budget, the
   same as before the change.
 - The stored all-time build of the five Reliability variants took 14.4 s,
   against 13.8 s before; the whole scheduled pass of all five sections took
   about 5 minutes 47 seconds against its 10 minute budget, almost all of it
   Spend.
-- The total request time does not rise by exactly the supporting step: the
-  unchanged cohort statement varies by more than that between runs at the
-  1 to 1.6 s scale. `latest` is not bounded by the window, so its cost grows
+- The total request time does not rise by exactly the supporting step: at the
+  1 to 1.6 s scale the unchanged cohort statement varied between runs by as
+  much as the supporting step. `latest` is not bounded by the window, so its cost grows
   with the scope's whole history of supporting failures; on this seed it sorts
   about 9,000 rows for all users.
 
