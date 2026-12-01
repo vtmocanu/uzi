@@ -321,7 +321,10 @@ type tzFakeStore struct {
 	fetched  pgtype.Timestamptz
 	forID    pgtype.Text
 
-	gets      int
+	gets int
+	// getErrs fails the GetSlackNotifyContext call with that 1-based number (the leader's own read is
+	// call 1; a waiter's re-read in flightServes is the next).
+	getErrs   map[int]error
 	sets      []store.SetUserSlackTZParams
 	records   []store.RecordSlackTZAttemptParams
 	writeCtxs []error // ctx.Err() seen at each write
@@ -341,6 +344,9 @@ func (s *tzFakeStore) GetSlackNotifyContext(_ context.Context, _ uuid.UUID) (sto
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gets++
+	if err, ok := s.getErrs[s.gets]; ok {
+		return store.GetSlackNotifyContextRow{}, err
+	}
 	if s.noUser {
 		return store.GetSlackNotifyContextRow{}, pgx.ErrNoRows
 	}
@@ -794,6 +800,53 @@ func TestRefreshUserTZWaiterRerunsWhenTheLeaderWasCancelled(t *testing.T) {
 	}
 	if sets, records := st.counts(); sets != 1 || records != 0 || st.tz.String != "Europe/Bucharest" {
 		t.Fatalf("sets %d records %d tz %+v, want only the waiter's answer stored", sets, records, st.tz)
+	}
+}
+
+// A waiter whose own re-read of the link fails cannot tell that the link is unchanged, so it does
+// not take the leader's result: it asks for itself. Its own read then decides: a read that works
+// finds the leader's fresh attempt (no second lookup), one that fails is the waiter's own error and
+// not the leader's success.
+func TestRefreshUserTZWaiterDoesNotTakeTheLeadersResultWhenItsReReadFails(t *testing.T) {
+	boom := errors.New("database unavailable")
+	for _, tc := range []struct {
+		name       string
+		getErrs    map[int]error
+		wantWaiter error
+		wantGets   int
+	}{
+		// call 1 is the leader's read, call 2 the waiter's re-read in flightServes, call 3 the
+		// waiter's own read after it leads a flight of its own.
+		{"its own read then works", map[int]error{2: boom}, nil, 3},
+		{"its own read fails too", map[int]error{2: boom, 3: boom}, boom, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTZUser()
+			st.getErrs = tc.getErrs
+			entered, release := make(chan struct{}), make(chan struct{})
+			p := &tzLooker{}
+			p.fn = func(context.Context, string) (string, error) {
+				if p.lookups.Load() == 1 {
+					close(entered)
+					<-release
+				}
+				return "Europe/Bucharest", nil
+			}
+			n := &Notifier{store: st, poster: p}
+			lerr, werr := tzJoinedWaiter(context.Background(), t, n, uuid.New(), entered, false, false, func() { close(release) })
+			if lerr != nil {
+				t.Fatalf("leader err = %v, want its own fetch to succeed", lerr)
+			}
+			if tc.wantWaiter == nil && werr != nil || tc.wantWaiter != nil && !errors.Is(werr, tc.wantWaiter) {
+				t.Fatalf("waiter err = %v, want %v", werr, tc.wantWaiter)
+			}
+			if st.gets != tc.wantGets {
+				t.Fatalf("reads = %d, want %d (the leader's, the waiter's failed re-read and the waiter's own)", st.gets, tc.wantGets)
+			}
+			if sets, records := st.counts(); p.lookups.Load() != 1 || sets != 1 || records != 0 {
+				t.Fatalf("lookups %d sets %d records %d, want only the leader's fetch", p.lookups.Load(), sets, records)
+			}
+		})
 	}
 }
 

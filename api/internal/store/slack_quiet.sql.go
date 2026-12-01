@@ -245,8 +245,8 @@ type ClaimSlackFlushCandidatesRow struct {
 // skipped, and rows still outstanding wait for a later window's slot. Whether the owner is inside a
 // NEWER window is the caller's check (it needs the owner's zone). Stamps checked_at on every
 // candidate row of the returned owners, through a MATERIALIZED id-ordered FOR UPDATE SKIP LOCKED
-// selection so the stamp never waits on (or deadlocks with) a drain statement: a row another
-// statement holds keeps its old rotation stamp. Owners come out oldest-checked first, then oldest
+// selection so the stamp skips rows another statement holds rather than waiting on them: a row
+// another statement holds keeps its old rotation stamp. Owners come out oldest-checked first, then oldest
 // slot.
 func (q *Queries) ClaimSlackFlushCandidates(ctx context.Context, lim int32) ([]ClaimSlackFlushCandidatesRow, error) {
 	rows, err := q.db.Query(ctx, claimSlackFlushCandidates, lim)

@@ -330,7 +330,10 @@ func (n *Notifier) flightServes(ctx context.Context, f *tzFlight, userID uuid.UU
 	}
 	st := n.tzStore()
 	if !f.read || st == nil {
-		return true // the leader never read a link, and nor would this caller
+		// The leader read no link: it had no store or poster to fetch with, or its own read failed
+		// (f.err says so). There is no fenced link to compare, so the waiter takes the leader's
+		// outcome, including a read error it did not make itself.
+		return true
 	}
 	row, err := st.GetSlackNotifyContext(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {

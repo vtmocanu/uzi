@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/notifysvc"
@@ -51,12 +52,20 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	// An automation notification the owner turned Off posts nothing. This sits after the verdict
 	// check so an owner with no Slack link or no opt-in settles exactly as before, and before the
 	// fences, which only guard a post that is about to go out. Only automation kinds read the
-	// preferences: every other kind always posts.
-	if classOfKind(ev.kind) == classAutomation && n.prefsFor(ctx, ev.userID).holdsBack(classAutomation, false) {
+	// preferences: every other kind is account, which no preference or quiet window holds back.
+	class := classOfKind(ev.kind)
+	view := n.viewFor(ctx, ev.userID)
+	if class == classAutomation && view().prefs.holdsBack(classAutomation, false) {
 		n.settleSuppressed(ctx, ev)
 		return
 	}
 	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
+		return
+	}
+	// Ping me inside a quiet window: the notification waits for the summary instead of posting, and
+	// nothing is posted or settled here (PRD #4850). It sits after the fences because a deferral row
+	// exists only where the post would have gone out.
+	if n.deferNotification(ctx, view, ev, class) {
 		return
 	}
 	if _, err := n.poster.PostBlocks(ctx, channel, "", fallback, blocks); err != nil {
@@ -64,6 +73,63 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 		return
 	}
 	n.markDelivered(ctx, ev)
+}
+
+// deferNotification is the quiet-hours gate of one notification DM (PRD #4850 module 4): it reports
+// whether the DM must not be posted because it waits for the owner's summary. Precedence is the
+// caller's: Off settled it already, and only Ping me reaches here. The account class is never
+// deferred, and neither is a notification outside a window.
+//
+// The row (key notif:<id>, class automation, the kind and run the render carried, never the
+// notifications row, which may be pruned before the drain) is written by DeferSlackItem for a
+// non-durable notification. A durable one goes through DeferSlackNotificationDurable, whose one
+// statement first settles the notification (reason preference_quiet, first writer wins) and lets
+// that settle gate the insert: zero rows means it was already settled or deferred, which holds.
+// What a failed statement means is classifyDeferError's table. A notification with no id cannot be
+// keyed, so it posts as today.
+func (n *Notifier) deferNotification(ctx context.Context, view viewFn, ev notifyEvent, class notifyClass) (hold bool) {
+	if class == classAccount {
+		return false
+	}
+	qs, ok := n.quietStore()
+	if !ok {
+		return false
+	}
+	in, end := view().defers(class, n.now())
+	if !in {
+		return false
+	}
+	id := ev.notificationID
+	if id == uuid.Nil {
+		id = ev.deliveryID
+	}
+	if id == uuid.Nil {
+		return false
+	}
+	it := deferItem{class, keyNotification(id), ev.kind}
+	if ev.deliveryID == uuid.Nil {
+		return n.deferRunItem(ctx, qs, ev.userID, ev.runID, it, end).holds()
+	}
+	rows, err := qs.DeferSlackNotificationDurable(ctx, store.DeferSlackNotificationDurableParams{
+		Reason:         notifysvc.SlackSuppressedReasonQuiet,
+		NotificationID: ev.deliveryID,
+		UserID:         ev.userID,
+		RunID:          pgtype.UUID{Bytes: ev.runID, Valid: ev.runID != uuid.Nil},
+		Class:          it.class.String(),
+		ItemKey:        it.key,
+		Route:          routeQuiet,
+		Kind:           it.kind,
+		WindowEnd:      windowEndOf(end),
+	})
+	v := classifyDeferError(err)
+	if err == nil && len(rows) == 0 {
+		v = deferHeld
+	}
+	n.logDeferVerdict(v, err)
+	if v == deferWritten {
+		n.pruneSettled(ctx, ev)
+	}
+	return v.holds()
 }
 
 // verifiedForNotify resolves (and opens) the owner's DM before anything else. No deliverable
@@ -98,6 +164,11 @@ func (n *Notifier) settle(ctx context.Context, ev notifyEvent, what string, stam
 		n.logf(what, err)
 		return
 	}
+	n.pruneSettled(ctx, ev)
+}
+
+// pruneSettled is the best-effort retention prune that follows a settled durable notification.
+func (n *Notifier) pruneSettled(ctx context.Context, ev notifyEvent) {
 	if _, err := n.store.PruneNotificationsForUser(ctx, store.PruneNotificationsForUserParams{
 		UserID: ev.userID, Keep: n.notificationUserCap, MaxAttempts: notifysvc.MaxSlackAttempts,
 	}); err != nil {

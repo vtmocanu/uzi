@@ -220,6 +220,7 @@ type Notifier struct {
 	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
 	verifier *DeliveryVerifier
 	// prefs reads the owner's notification preferences and records what they held back (PRD #4849).
+	// When it is also a QuietStore it carries the quiet window and the deferral writes (PRD #4850).
 	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
 	prefs NotifyPrefsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
@@ -338,6 +339,11 @@ type notifyEvent struct {
 	// kind is the notifications.kind of the notification (SlackRender.Kind); empty or unknown
 	// classifies as account (classOfKind, PRD #4849).
 	kind string
+	// notificationID and runID are the notifications row's id and run (SlackRender.NotificationID
+	// and RunID; Nil = none). A quiet-hours deferral carries them, so its row never depends on the
+	// notifications row still existing when the summary is drained (PRD #4850).
+	notificationID uuid.UUID
+	runID          uuid.UUID
 }
 
 // healthEvent is a run-health flag change (PRD #47 M4). nudge is set only when the
@@ -403,7 +409,7 @@ func (n *Notifier) PublishNotification(userID uuid.UUID, r notifysvc.SlackRender
 		r.DeliveryID = uuid.Nil
 	}
 	select {
-	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind}:
+	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind, notificationID: r.NotificationID, runID: r.RunID}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping notification", "user", userID.String())
 	}

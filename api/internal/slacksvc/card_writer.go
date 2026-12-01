@@ -51,6 +51,9 @@ const (
 	cardMemoMax = 4096
 	// cardLinkRunsTimeout bounds the store reads of OnLinkConfirmed.
 	cardLinkRunsTimeout = 15 * time.Second
+	// tzLinkRefreshTimeout bounds the time zone fetch OnLinkConfirmed starts (one users.info call
+	// and the write of its outcome).
+	tzLinkRefreshTimeout = 15 * time.Second
 	// cardQueueRetry is how soon a run is looked at again after the drain queue refused one of
 	// its events.
 	cardQueueRetry = 5 * time.Second
@@ -158,16 +161,28 @@ func (n *Notifier) WakeAt(runID uuid.UUID, t time.Time, key string) {
 // run of theirs is marked immediate and the writer gives each its card. It does its own bounded
 // store reads and returns; the Linker calls it off the inbound path.
 func (n *Notifier) OnLinkConfirmed(slackID string) {
-	if !n.cardActive() || slackID == "" {
+	if slackID == "" {
+		return
+	}
+	lookup := n.confirmedUserLookup()
+	if lookup == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cardLinkRunsTimeout)
 	defer cancel()
-	user, err := n.cardStore.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
+	user, err := lookup.GetConfirmedUserBySlackID(ctx, pgconv.Text(slackID))
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("resolve linked user", err)
 		}
+		return
+	}
+	// The member's time zone is fetched for the new link whether or not the live card is on (PRD
+	// #4850 module 1): quiet hours are read in it. The link writers already cleared the cached zone,
+	// so the daily cadence sees a new id and fetches. The fetch has its own bound and runs when this
+	// returns, after the card marks, which are the time-sensitive part.
+	defer n.refreshTZAfterLink(user.ID)
+	if !n.cardActive() {
 		return
 	}
 	n.cards.clearUndeliverable(user.ID)
@@ -191,6 +206,34 @@ func (n *Notifier) OnLinkConfirmed(slackID string) {
 			n.cards.markNow(id, PriorityStatus)
 		}
 		after = ids[len(ids)-1]
+	}
+}
+
+// confirmedUserLookup is the store read that resolves a confirmed Slack id to its user: the card
+// bookkeeping slice when the live card is wired, else the notifier's store when it has the read. Nil
+// when neither does, which leaves OnLinkConfirmed with nothing to do.
+func (n *Notifier) confirmedUserLookup() interface {
+	GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
+} {
+	if n.cardStore != nil {
+		return n.cardStore
+	}
+	if l, ok := n.store.(interface {
+		GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID pgtype.Text) (store.User, error)
+	}); ok {
+		return l
+	}
+	return nil
+}
+
+// refreshTZAfterLink fetches the freshly linked member's Slack time zone under its own bound. Not
+// forced: the link writers cleared the cached zone, so the cadence sees a new id. A failure is
+// logged; the zone falls back to UTC until the next attempt.
+func (n *Notifier) refreshTZAfterLink(userID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), tzLinkRefreshTimeout)
+	defer cancel()
+	if err := n.RefreshUserTZ(ctx, userID, false); err != nil {
+		n.logf("fetch slack time zone after link", err)
 	}
 }
 
@@ -1108,26 +1151,28 @@ func (n *Notifier) enqueueReconcile(runID uuid.UUID) {
 // closing its gate would mark the card writer into editing or replacing that root. Only an
 // immediate terminal state event renders such an anchor.
 func (n *Notifier) handleReconcile(ctx context.Context, runID uuid.UUID) {
-	n.reconcileThread(ctx, runID)
+	view := n.reconcileThread(ctx, runID)
 	// A health nudge a relink held back goes last, so an approval_idle nudge threads under the gate
-	// the reconcile just re-posted.
-	n.replayHeldNudge(ctx, runID)
+	// the reconcile just re-posted. It shares the owner's view the reconcile read.
+	n.replayHeldNudge(ctx, runID, view)
 }
 
-func (n *Notifier) reconcileThread(ctx context.Context, runID uuid.UUID) {
+// reconcileThread re-posts the run's open gate or question and returns the owner's view it read for
+// that (nil when it returned before the run's owner was known).
+func (n *Notifier) reconcileThread(ctx context.Context, runID uuid.UUID) viewFn {
 	n.reconcileQueued.Delete(runID)
 	if !n.cardActive() {
-		return
+		return nil
 	}
 	rc, err := n.store.GetSlackRunContext(ctx, runID)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			n.logf("load run context (reconcile)", err)
 		}
-		return
+		return nil
 	}
 	if cardExcludedKind(rc.Kind) || !n.deliverable(ctx, rc.UserID) {
-		return
+		return nil
 	}
 	anchor, err := n.store.GetSlackRunMessage(ctx, runID)
 	if err != nil {
@@ -1136,18 +1181,22 @@ func (n *Notifier) reconcileThread(ctx context.Context, runID uuid.UUID) {
 		} else {
 			n.logf("load anchor (reconcile)", err)
 		}
-		return
+		return nil
 	}
 	if isTerminalStatus(rc.Status) && !anchor.CardFingerprint.Valid && !anchor.DeliveryInvalidatedAt.Valid {
-		return
+		return nil
 	}
 	base, _ := n.baseURL(ctx)
 	render := func() (string, []slack.Block) {
 		blocks, fallback := rootBlocks(rc, base)
 		return fallback, blocks
 	}
-	if n.handleGate(ctx, rc, &anchor, render, base) != stepOK {
-		return
+	// The recovery obeys quiet hours (PRD #4850): handleGate and handleQuestion consult the owner's
+	// quiet window, read lazily and at most once for this event, before they post a decision.
+	view := n.viewFor(ctx, rc.UserID)
+	if n.handleGate(ctx, rc, &anchor, render, base, view) != stepOK {
+		return view
 	}
-	n.handleQuestion(ctx, rc, &anchor, render, base)
+	n.handleQuestion(ctx, rc, &anchor, render, base, view)
+	return view
 }

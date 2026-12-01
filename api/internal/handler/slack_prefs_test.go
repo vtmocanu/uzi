@@ -341,6 +341,13 @@ func TestPutMySlackPrefsRejectsBadRequests(t *testing.T) {
 		{"empty value", `{"progress":""}`, "progress must be one of"},
 		{"a valid field does not excuse an invalid one", `{"progress":"card_only","automation":"card_only"}`, "automation must be one of"},
 		{"unknown field", `{"progress":"card_only","extra":1}`, "invalid request body"},
+		// tz and tz_source are in the GET response only: Slack is the source of the zone, and a body
+		// that carries either is refused whole, however valid the rest of it is.
+		{"tz is read-only", `{"tz":"Asia/Tokyo"}`, "invalid request body"},
+		{"tz_source is read-only", `{"tz_source":"slack"}`, "invalid request body"},
+		{"tz beside valid quiet hours", `{"quiet_start":"22:00","quiet_end":"08:00","tz":"Europe/Bucharest"}`, "invalid request body"},
+		{"tz_source beside a valid class", `{"progress":"card_only","tz_source":"utc_fallback"}`, "invalid request body"},
+		{"tz echoed back from a GET", `{"outcome":"ping","progress":"ping","health":"ping","automation":"ping","quiet_start":"","quiet_end":"","decisions_respect_quiet":false,"tz":"UTC","tz_source":"utc_fallback"}`, "invalid request body"},
 		{"body user_id is an unknown field", `{"user_id":"` + uuid.NewString() + `","progress":"card_only"}`, "invalid request body"},
 		{"trailing second object", `{"progress":"card_only"}{"outcome":"card_only"}`, "invalid request body"},
 		{"empty object", `{}`, "at least one of"},

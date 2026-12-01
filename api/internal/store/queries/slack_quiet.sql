@@ -392,8 +392,8 @@ WHERE id = @id::uuid AND user_id = @user_id::uuid
 -- skipped, and rows still outstanding wait for a later window's slot. Whether the owner is inside a
 -- NEWER window is the caller's check (it needs the owner's zone). Stamps checked_at on every
 -- candidate row of the returned owners, through a MATERIALIZED id-ordered FOR UPDATE SKIP LOCKED
--- selection so the stamp never waits on (or deadlocks with) a drain statement: a row another
--- statement holds keeps its old rotation stamp. Owners come out oldest-checked first, then oldest
+-- selection so the stamp skips rows another statement holds rather than waiting on them: a row
+-- another statement holds keeps its old rotation stamp. Owners come out oldest-checked first, then oldest
 -- slot.
 WITH cand AS MATERIALIZED (
     SELECT d.id, d.user_id, COALESCE(d.window_end, d.created_at) AS wend, d.checked_at

@@ -79,11 +79,13 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 	}
 
 	base, _ := n.baseURL(ctx)
-	// One preferences read per event, shared by every pass: a re-drive after an anchor swap
-	// decides on the same choice the first pass did.
-	prefs := n.prefsFor(ctx, rc.UserID)
+	// One preferences and quiet-window read per event, shared by every pass: a re-drive after an
+	// anchor swap decides on the same choice the first pass did. The read is made here, whether or
+	// not a pass needs it, as it was before quiet hours existed (PRD #4849: one read per state event).
+	view := n.viewFor(ctx, rc.UserID)
+	view()
 	for pass := 0; pass < maxAnchorPasses; pass++ {
-		if n.handlePass(ctx, rc, base, prefs) != stepMoved {
+		if n.handlePass(ctx, rc, base, view) != stepMoved {
 			return
 		}
 	}
@@ -93,8 +95,9 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 // handlePass drives one state event against the run's anchor as stored now. It reports stepMoved
 // when the anchor was replaced mid-event: the swap reset the gate and question, so the caller
 // drives the event again from the stored state and the gate and question re-post into the new
-// root's thread. prefs are the owner's notification preferences, read once for the whole event.
-func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRow, base string, prefs notifyPrefs) step {
+// root's thread. view is the owner's notification preferences and quiet window, read once for the
+// whole event.
+func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRow, base string, view viewFn) step {
 	// Issue #1324: a publication-phase forge park announces and stamps like a provider hold
 	// (post first, stamp only after a delivered post), under its own park kind.
 	pp := n.publicationParkOf(ctx, rc)
@@ -131,10 +134,12 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			// to the fresh root; the marker is stamped only after it is delivered.
 			tblocks, tfallback, _ := publicationThreadBlocks(rc, *pp, base)
 			// This first-root branch runs only without the live card (the card case returned above),
-			// and Card only needs the card, so held is false here today; the gate is kept so the site
-			// follows the same rule as every other thread post if that ever changes.
-			held := n.holdsBackRun(prefs, classOfParkReply(rc, pp, nil), rc)
-			st, perr := n.sendAnchored(ctx, rc, &anchor, render, heldOp(held, func(ch string) error {
+			// and Card only needs the card, so Card only never holds this line today. A quiet window
+			// can still defer it (PRD #4850), so the line goes through the same gate as every other
+			// thread post and the marker below is given whether it was skipped.
+			pclass := classOfParkReply(rc, pp, nil)
+			info := n.newInfoPost(view, rc, threadDeferItem(rc, pp, pclass), n.holdsBackRun(view().prefs, pclass, rc))
+			st, perr := n.sendAnchored(ctx, rc, &anchor, render, info.op(ctx, func(ch string) error {
 				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
 				return e
 			}))
@@ -144,7 +149,7 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			if perr != nil {
 				n.logf("post thread event", perr)
 			} else if recorded {
-				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp, false); st != stepOK {
+				if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, pp, info.skipped()); st != stepOK {
 					return st
 				}
 			}
@@ -181,7 +186,7 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 			tfallback string
 			tok       bool
 			// tclass is the preference class of the line; a line that is not classified here is
-			// attention, which always posts.
+			// attention, which no preference holds back (a quiet window can defer it).
 			tclass = classAttention
 		)
 		if !holdAnnounced {
@@ -208,16 +213,19 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 				}
 			}
 		}
-		// Card only holds a configurable line back by posting nothing for it; the markers below
-		// advance as they would after a delivery (PRD D4).
-		held := tok && !holdAnnounced && n.holdsBackRun(prefs, tclass, rc)
-		// An episode whose timed park reply Card only already held back is not announced late
-		// because the owner has since switched to Ping me (PRD D-i). The comparison is with
-		// this episode's start, never a flag: the marker of an older, resumed episode is stale.
+		// Card only holds a configurable line back by posting nothing for it, and a quiet window
+		// defers it (PRD #4850); either way the markers below advance as they would after a
+		// delivery (PRD D4), so switching back to Ping me or the window ending replays nothing.
+		held := tok && !holdAnnounced && n.holdsBackRun(view().prefs, tclass, rc)
+		info := n.newInfoPost(view, rc, threadDeferItem(rc, pp, tclass), held)
+		// An episode whose timed park reply Card only (or a quiet window) already held back is not
+		// announced late because the owner has since switched to Ping me or the window ended (PRD
+		// D-i). The comparison is with this episode's start, never a flag: the marker of an older,
+		// resumed episode is stale.
 		replayed := tok && !holdAnnounced && pp == nil && rc.Status == "limit_wait" && tclass == classProgress &&
 			rc.StatusSince.Valid && anchor.ParkSuppressedAt.Valid && anchor.ParkSuppressedAt.Time.Equal(rc.StatusSince.Time)
 		if tok && !holdAnnounced && !replayed {
-			st, perr := n.sendAnchored(ctx, rc, &anchor, render, heldOp(held, func(ch string) error {
+			st, perr := n.sendAnchored(ctx, rc, &anchor, render, info.op(ctx, func(ch string) error {
 				_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, tfallback, tblocks)
 				return e
 			}))
@@ -237,25 +245,27 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 		// Resume-then-progress: consume a PRIOR park's marker before the milestone
 		// line (PRD #1116). Nonprovider parks retain the legacy recordLimitPause
 		// call after handleLimitResume, including when their thread post fails.
-		if st := n.handleLimitResume(ctx, rc, &anchor, render, base, prefs); st != stepOK {
+		if st := n.handleLimitResume(ctx, rc, &anchor, render, base, view); st != stepOK {
 			return st
 		}
 		if !announced {
-			// A timed park whose reply Card only held back is stamped with the episode it held
-			// back (SetSlackRunLimitPauseSuppressed), so a later Ping me does not announce it.
-			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil, held && rc.Status == "limit_wait"); st != stepOK {
+			// A timed park whose reply Card only held back, or a quiet window deferred, is stamped
+			// with the episode it held back (SetSlackRunLimitPauseSuppressed), so a later Ping me
+			// (or the window ending) does not announce it. This marker is written after
+			// handleLimitResume above, exactly as when Card only holds the reply.
+			if st := n.recordLimitPause(ctx, rc, anchor.ChannelID, anchor.RootTs, nil, info.skipped() && rc.Status == "limit_wait"); st != stepOK {
 				return st
 			}
 		}
-		if st := n.handleMilestone(ctx, rc, &anchor, render, prefs); st != stepOK {
+		if st := n.handleMilestone(ctx, rc, &anchor, render, view); st != stepOK {
 			return st
 		}
 	}
 
-	if st := n.handleGate(ctx, rc, &anchor, render, base); st != stepOK {
+	if st := n.handleGate(ctx, rc, &anchor, render, base, view); st != stepOK {
 		return st
 	}
-	return n.handleQuestion(ctx, rc, &anchor, render, base)
+	return n.handleQuestion(ctx, rc, &anchor, render, base, view)
 }
 
 // recordLimitPause stamps the pending park's start onto the run's anchor when this
@@ -330,7 +340,7 @@ func (n *Notifier) recordLimitPause(ctx context.Context, rc store.GetSlackRunCon
 // re-park, pool_wait) it leaves the marker (D3).
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string, prefs notifyPrefs) step {
+func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string, view viewFn) step {
 	if !anchor.LimitPausedAt.Valid {
 		return stepOK
 	}
@@ -354,9 +364,16 @@ func (n *Notifier) handleLimitResume(ctx context.Context, rc store.GetSlackRunCo
 		// the exact #1116 wording.
 		blocks, fallback := resumeThreadBlocks(rc, waited, hasWait, base, anchor.ParkKind.String, switchedTo)
 		// Card only holds a plain resume back (classOfResume); a resume that names a credential
-		// switch always posts. The marker is cleared either way.
-		held := n.holdsBackRun(prefs, classOfResume(switchedTo), rc)
-		st, perr := n.sendAnchored(ctx, rc, anchor, render, heldOp(held, func(ch string) error {
+		// switch is not held back by it. A quiet window defers either one (the plain resume as
+		// progress:<run>, the switch as switch:<run>). The marker is cleared whether the line was
+		// posted, held back or deferred.
+		rclass := classOfResume(switchedTo)
+		item := deferItem{rclass, keyProgress(rc.ID), "resumed"}
+		if switchedTo != "" {
+			item.key = keySwitch(rc.ID)
+		}
+		info := n.newInfoPost(view, rc, item, n.holdsBackRun(view().prefs, rclass, rc))
+		st, perr := n.sendAnchored(ctx, rc, anchor, render, info.op(ctx, func(ch string) error {
 			_, e := n.poster.PostBlocks(ctx, ch, anchor.RootTs, fallback, blocks)
 			return e
 		}))
@@ -525,7 +542,7 @@ func humanWait(d time.Duration) string {
 // for its (run, question) first and renders "Answer submitted" when one exists.
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string) step {
+func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string, view viewFn) step {
 	if rc.Status != "awaiting_input" {
 		// The run left awaiting_input: whatever settled the question (a cancel, a requeue, the
 		// deadline, another surface), the card no longer takes an answer. Nothing is attributed.
@@ -565,6 +582,12 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 		n.logf("read question receipt", rerr)
 		return stepOK // do not post a card whose answer state is unknown; a later event retries
 	}
+	// Quiet hours (PRD #4850): inside a window the owner opted decisions into, the card is deferred
+	// instead of posted. A hold returns without posting or stamping the anchor, so the previous
+	// question's card stays as it is, and every reconcile pass repeats this as a no-write upsert.
+	if n.decisionDeferred(ctx, view, rc, deferItem{classOfQuestion, keyQuestion(rc.ID, q.QuestionID), "question"}) {
+		return stepOK
+	}
 	var ts string
 	st, err := n.sendAnchored(ctx, rc, anchor, render, func(ch string) error {
 		var e error
@@ -593,6 +616,10 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 			return stepStop
 		}
 		n.logf("record question", err)
+	} else {
+		// A card the quiet policy deferred earlier is anchored now: only a write that recorded the
+		// anchor counts (the statement re-checks that a live anchor shows the question).
+		n.markQuestionAnchored(ctx, rc, q.QuestionID)
 	}
 	n.rememberQuestionCard(rc.ID, ts, state)
 	n.markCard(rc.ID, PriorityDecision)
@@ -617,7 +644,7 @@ func (n *Notifier) handleQuestion(ctx context.Context, rc store.GetSlackRunConte
 //     (cross-surface idempotency).
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string) step {
+func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), base string, view viewFn) step {
 	gateOpen := anchor.GateTs.Valid && anchor.GateTs.String != ""
 
 	if rc.Status == "awaiting_approval" {
@@ -681,6 +708,13 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		// A verdict already recorded for this gate revision (the reconcile above may just have
 		// settled it) is not asked for again: no fresh card for a decided gate.
 		if gateDecidedFor(*anchor, rc.GateRevision) {
+			return stepOK
+		}
+		// Quiet hours (PRD #4850): inside a window the owner opted decisions into, the plan and its
+		// card are deferred instead of posted. A hold returns without posting anything or stamping
+		// the anchor, so the previous revision's card stays open (a press on it is refused by the
+		// revision check) and every reconcile pass repeats this as a no-write upsert.
+		if n.decisionDeferred(ctx, view, rc, deferItem{classOfGate, keyGate(rc.ID, rc.GateRevision), "gate"}) {
 			return stepOK
 		}
 
@@ -751,6 +785,9 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 			}
 			return stepOK
 		}
+		// A card the quiet policy deferred earlier is anchored now: only a write that recorded the
+		// anchor counts (the statement re-checks that a live anchor shows the revision).
+		n.markGateAnchored(ctx, rc)
 		// The anchor now names the new card: only now is the prior one retired, button-free (the
 		// pure-Slack revise flow already cleared gate_ts, so this fires mainly for a web-UI-driven
 		// or timed-out revise).
@@ -1268,7 +1305,7 @@ func milestoneCounts(rc store.GetSlackRunContextRow) (done, total int, ok bool) 
 // regressing/equal write, so a slow drain can never re-spam.
 //
 // All best-effort: a failure is logged (redacted) and never affects the run.
-func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), prefs notifyPrefs) step {
+func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunContextRow, anchor *store.SlackRunMessage, render func() (string, []slack.Block), view viewFn) step {
 	done, total, ok := milestoneCounts(rc)
 	if !ok {
 		return stepOK
@@ -1285,10 +1322,11 @@ func (n *Notifier) handleMilestone(ctx context.Context, rc store.GetSlackRunCont
 	if title := inProgressTitle(rc); title != "" {
 		line += " · working " + EscapeMrkdwn(title)
 	}
-	// Card only holds the line back; the count still advances below, so switching back to Ping me
-	// does not replay it.
-	held := n.holdsBackRun(prefs, classOfMilestone, rc)
-	st, perr := n.sendAnchored(ctx, rc, anchor, render, heldOp(held, func(ch string) error {
+	// Card only holds the line back, and a quiet window defers it (progress:<run>); the count still
+	// advances below either way, so switching back to Ping me or the window ending does not replay it.
+	info := n.newInfoPost(view, rc, deferItem{classOfMilestone, keyProgress(rc.ID), "milestone"},
+		n.holdsBackRun(view().prefs, classOfMilestone, rc))
+	st, perr := n.sendAnchored(ctx, rc, anchor, render, info.op(ctx, func(ch string) error {
 		_, e := n.poster.Post(ctx, ch, anchor.RootTs, ScrubSecrets(line))
 		return e
 	}))

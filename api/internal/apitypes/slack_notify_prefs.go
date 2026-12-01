@@ -30,7 +30,7 @@ const (
 
 // SlackNotifyPrefsDTO is the body of GET and PUT /api/me/slack/prefs: the owner's choice for
 // each configurable event class, their quiet hours and the zone those hours are read in. The
-// classes that always post (owner-action holds and account notices) have no field.
+// classes no preference holds back (owner-action holds and account notices) have no field.
 //
 // QuietStart and QuietEnd are "HH:MM" wall-clock times in the owner's zone, both set or both ""
 // (quiet hours off); the window may cross midnight. DecisionsRespectQuiet lets plan and question

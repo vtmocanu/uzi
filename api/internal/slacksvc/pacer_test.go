@@ -517,41 +517,47 @@ func TestPaceRefusesAChannelNotBeforeFurtherThanASecond(t *testing.T) {
 	}
 }
 
-// Concurrent paced calls serialize: a second paced call, to another channel and so with nothing
-// to wait for, does not enter its call while the first is still inside its own, and does once the
-// first has returned. The first call parks on a channel, so nothing here depends on timing for the
-// outcome; the only real-time wait is the bounded look for an entry that must not happen.
+// Concurrent paced calls serialize: while the first call is parked inside its own call the pacer's
+// mutex is held, so a second paced call, to another channel and so with nothing to wait for, cannot
+// enter its call, and does once the first has returned. The first call parks on a channel and the
+// discriminating check is TryLock on the pace mutex while it is parked (a pacer that released the
+// mutex before the call would let it succeed), so nothing here waits on real time for an outcome.
 func TestPaceSerializesConcurrentCalls(t *testing.T) {
 	e := newPaceEnv()
-	entered := make(chan string, 2)
+	var firstInCall atomic.Bool
+	entered := make(chan struct{})
 	release := make(chan struct{})
 	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
+	secondEnteredDuringFirst := make(chan bool, 1)
 	go func() {
 		firstDone <- e.b.paceCall(context.Background(), "D1", PriorityDecision, func() error {
-			entered <- "first"
+			firstInCall.Store(true)
+			close(entered)
 			<-release
+			firstInCall.Store(false)
 			return nil
 		})
 	}()
-	if got := <-entered; got != "first" {
-		t.Fatalf("%q entered first", got)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first paced call never entered its call")
+	}
+	if e.b.paceMu.TryLock() {
+		e.b.paceMu.Unlock()
+		t.Fatal("the pace mutex is free while the first paced call is inside its call")
 	}
 	go func() {
 		secondDone <- e.b.paceCall(context.Background(), "D2", PriorityDecision, func() error {
-			entered <- "second"
+			secondEnteredDuringFirst <- firstInCall.Load()
 			return nil
 		})
 	}()
-	select {
-	case got := <-entered:
-		t.Fatalf("the %s paced call entered its call while the first was still in flight", got)
-	case <-time.After(200 * time.Millisecond):
-	}
 	close(release)
 	select {
-	case got := <-entered:
-		if got != "second" {
-			t.Fatalf("%q entered after the release", got)
+	case during := <-secondEnteredDuringFirst:
+		if during {
+			t.Fatal("the second paced call entered its call while the first was still in flight")
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the second paced call never ran after the first returned")
@@ -566,6 +572,10 @@ func TestPaceSerializesConcurrentCalls(t *testing.T) {
 			t.Fatalf("call %d never returned", i+1)
 		}
 	}
+	if !e.b.paceMu.TryLock() {
+		t.Fatal("the pace mutex is still held after both calls returned")
+	}
+	e.b.paceMu.Unlock()
 }
 
 // A nil budget is unlimited: no pacing, no refusal.
