@@ -242,6 +242,8 @@ uzi admin provider list | get <id|name>
 uzi admin maintenance status [--json]
 uzi settings get
 uzi settings reserve --threshold <1..100|off> [--pause-running[=true|false]]
+uzi settings slack get | set [--outcome ping|card-only] [--progress ping|card-only]
+                         [--health ping|card-only] [--automation ping|off]
 uzi settings codex-mode default|auto
 uzi settings harness-overflow on|off
 uzi settings set <setting> [--harness claude|codex] <value>
@@ -4094,6 +4096,51 @@ can make a preferred comparison zero with measured headroom still unknown.
 The whole object is `null` for a legacy/unrecorded decision or a foreign
 viewer, including an admin viewing another user's run. Generic mutation and
 worker responses also leave it `null`; reads do not trigger a usage lookup.
+
+### Slack notification settings
+
+```sh
+uzi settings slack get
+uzi settings slack set --outcome card-only --progress card-only
+uzi settings slack set --automation off
+uzi settings slack set --outcome ping --progress ping --health ping --automation ping
+uzi settings slack get --json
+```
+
+`uzi settings slack get|set` reads and sets which Slack events ping you, the
+same four choices as **Settings → Notifications → Choosing what pings you**
+(see [Choosing what pings you](./slack.md#choosing-what-pings-you) for what each
+class covers and what always posts). `set` takes one or more of `--outcome`,
+`--progress`, `--health` (each `ping` or `card-only`) and `--automation` (`ping`
+or `off`); a class you omit keeps its stored value. `card_only` is accepted as
+a spelling of `card-only`. An invalid value, or `set` with no flag, is a usage
+error (exit 2) printed before any request.
+
+Both verbs print one line per class, then the line `Always posted: decisions,
+holds that need you, scope-capped completions, credential switches, account
+notices`:
+
+```text
+Run finished (outcome): card only
+Progress: ping me
+Health: ping me
+Automation: off
+Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices
+```
+
+`--json` returns the four stored values as `outcome`, `progress`, `health` and
+`automation` (wire values `ping`, `card_only` and `off`); with nothing saved,
+every class is `ping`. The verbs call `GET` and `PUT /api/me/slack/prefs`,
+which accept a `uzc_` Bearer token; the `PUT` is a partial update and a
+read-only `uza_` admin token is refused with a 403. `digest_only`, reserved for
+a later digest feature, is refused by the server. A server that predates the
+route answers 404.
+
+`uzi settings get` ends with a one-line summary, for example `Slack pings: run
+finished ping me · progress ping me · health ping me · automation off`. It is
+left out silently when the preferences cannot be read (a server that predates
+the route included), and `--json` does not carry it; use `uzi settings slack
+get --json`.
 
 ### Cross-check history
 

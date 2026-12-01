@@ -111,7 +111,8 @@ Open **Settings → Notifications**:
   target.
 - **Send test DM** checks the link end to end without waiting for a real run.
 - The notify toggle is a per-user kill switch, on by default; turn it off to
-  stop DMs without clearing the link.
+  stop DMs without clearing the link. To keep DMs on but quiet down specific
+  kinds of events, see [Choosing what pings you](#choosing-what-pings-you).
 
 If this instance has no Slack configured yet, the card shows an info alert
 saying so instead of a silently-disabled form — notifications can't be
@@ -430,6 +431,64 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   the target. Prune failures are logged without undoing delivery settlement or
   retry exhaustion. There is no historical settled-backlog sweep or unconditional
   cleanup guarantee.
+
+### Choosing what pings you
+
+Each informational notification belongs to one of four classes, and for each
+you choose whether uzi pings you or stays quiet. **Ping me** is the default for
+every class and behaves exactly as uzi did before this choice existed.
+
+| Class | What it covers | Choices | Default |
+|---|---|---|---|
+| Run finished (`outcome`) | A run's final reply in the thread: completed, failed, cancelled, plan rejected | Ping me / Card only | Ping me |
+| Progress (`progress`) | Milestone lines; the timed usage-limit pause and resume lines; `Publishing paused · forge unreachable` and the publication resume | Ping me / Card only | Ping me |
+| Health (`health`) | Run health nudges: stalled, looping, near deadline, waiting for a worker, and the approval-idle reminder | Ping me / Card only | Ping me |
+| Automation (`automation`) | A scheduled run paused, a self-improvement cycle skipped, CI auto-fix halted, MR rework halted, a judge review ready | Ping me / Off | Ping me |
+
+Set it in **Settings → Notifications** (the Slack section, under **Choosing
+what pings you**), or from the CLI with `uzi settings slack get` and `uzi
+settings slack set` ([CLI reference](./cli.md#slack-notification-settings)).
+The controls are disabled while your Slack notify toggle is off, and that
+toggle still overrides everything: with it off, nothing is sent whatever
+you chose here.
+
+**Always posted.** No choice turns these off:
+
+- decisions: the plan approval gate and questions;
+- holds that need you: publication held, iteration limit, provider hold,
+  weekly reserve pause, any pause that waits for **Resume**, and a provider
+  gateway limit with no retry time;
+- a completion narrowed by an operator scope directive;
+- a completion that carries a code cross-check advisory (or whose advisory
+  could not be read);
+- a usage-limit pause that carries the weekly-limit reason and fix;
+- a resume that names a credential switched during the pause;
+- account notices: vault locked, early limit reset, weekly limit warning,
+  guardrail and guard-role notices, custody and health episodes, link
+  confirmation and test DMs, and any notification kind uzi does not know.
+
+**What Card only does.** It skips only the ping. The live card still updates,
+so the run's current state stays visible, and uzi's bookkeeping advances as if
+the reply had been posted. Switching back to **Ping me** therefore does not
+replay old milestone or pause lines. A completion or health event that uzi
+redelivers on its own after you switch back follows your current choice.
+
+- Card only needs the live card. A run with no card (the card is off, or the
+  run's kind gets none, such as chat, cross-check, judge and self-improvement
+  runs) pings as before.
+- The card is a best-effort refresh of the run's current state, not a log: a
+  short pause that ends before the card's next refresh may never appear on it.
+
+**What Automation = Off does.** The notice is not sent to Slack. uzi records it
+as handled by preference and does not retry it; the in-app record still
+exists, so you can read it in uzi.
+
+The same settings are available over the API: `GET /api/me/slack/prefs`
+returns your four choices and `PUT /api/me/slack/prefs` replaces the ones you
+send (omitted classes keep their value). The `PUT` takes a session cookie with
+CSRF or a `uzc_` CLI token; a read-only `uza_` admin token is refused. Values
+are `ping`, `card_only` and `off` as each class allows above; `digest_only` is
+reserved for a later digest feature and is refused.
 
 ## Markdown rendering
 
