@@ -1182,7 +1182,7 @@ func run() error {
 	// usage fold pass stays last. The pass only schedules a background build and returns at once, so
 	// it delays no other pass. Nothing is constructed or registered when the setting is 0.
 	var analyticsPrecompute *analyticsprecompute.Scheduler
-	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses)
+	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses, cfg.HistoryRetention)
 	if analyticsPrecompute != nil {
 		// Registered after the deferred pool.Close, so it runs first (LIFO) on every return, the
 		// early startup-error returns (TLS setup, listener bind) included. It cancels the process

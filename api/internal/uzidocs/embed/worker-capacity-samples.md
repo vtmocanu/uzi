@@ -8,8 +8,9 @@ audience: operator
 
 The API records at most one capacity sample per worker per five-minute bucket
 in the `worker_capacity_samples` table; a bucket the pass does not reach for a
-worker stays empty (a gap) and is never backfilled. The history is for later fleet-utilization
-reporting; there is no read API, UI or CLI for it yet.
+worker stays empty (a gap) and is never backfilled. The Capacity analytics route
+reads this history as its sampled worker slots (see
+[Sampled slots](usage-analytics.md#sampled-slots)); there is no UI or CLI for it yet.
 
 ## What a sample holds
 
