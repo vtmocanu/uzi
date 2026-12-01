@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -118,6 +119,15 @@ func TestGateRetainableDerivation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("false without error: no stored revision row", func(t *testing.T) {
+		run, payload, rd := retainableFixture(t)
+		rd.err = pgx.ErrNoRows
+		got, err := gateRetainable(ctx, rd, run, payload)
+		if got || err != nil {
+			t.Fatalf("gateRetainable = %v, %v, want false, nil", got, err)
+		}
+	})
 
 	for name, mutate := range map[string]func(*gatePresentedPayload){
 		"witness":      func(p *gatePresentedPayload) { p.CheckpointWitness = &apitypes.GateCheckpointWitness{SourceHead: "a"} },
