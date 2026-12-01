@@ -433,6 +433,15 @@ func TestRunLockedCardTxPassesTypedErrorsThrough(t *testing.T) {
 		"invalidated":     ErrCardDeliveryInvalidated,
 		"retry":           ErrCardRetry,
 		"run not found":   ErrRunNotFound,
+		// The card Extend's decisions (ExtendFromCard).
+		"extend stale":          ErrExtendStale,
+		"extend mode changed":   ErrExtendModeChanged,
+		"extend fresh resume":   ErrExtendFreshResume,
+		"card value invalid":    ErrCardValueInvalid,
+		"extend not timed":      ErrExtendNotTimed,
+		"extend disabled":       ErrExtendDisabled,
+		"extension limit":       ErrExtensionLimitReached,
+		"base attestation held": ErrBaseAttestationHeld,
 	} {
 		t.Run(name, func(t *testing.T) {
 			tx, _ := newCardFakeTx()

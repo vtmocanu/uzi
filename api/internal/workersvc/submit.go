@@ -303,27 +303,11 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 	if run.Status == "paused" && run.HoldReason.Valid && run.HoldReason.String == "budget_exhausted" {
 		switch kind {
 		case "extend":
-			secs, err := strconv.Atoi(strings.TrimSpace(body))
-			if err != nil || secs < 60 || secs > math.MaxInt32 {
-				return SubmitInputResult{}, ErrInvalidExtension
-			}
-			capSeconds, err := s.runExtensionCap(ctx)
+			secs, capSeconds, err := s.extendAdmission(ctx, run, body)
 			if err != nil {
 				return SubmitInputResult{}, err
 			}
-			if capSeconds == 0 {
-				return SubmitInputResult{}, ErrExtendDisabled
-			}
-			// The cap is per request. secs > capSeconds can never apply; reporting it here keeps
-			// secs in [60, capSeconds] for the int32 casts below.
-			if secs > capSeconds {
-				return SubmitInputResult{}, s.extendRefusal(run, secs, capSeconds)
-			}
-			// secs beyond the room left under MaxRunWallSeconds can never apply either.
-			if secs > s.extensionRoom(run) {
-				return SubmitInputResult{}, s.extendRefusal(run, secs, capSeconds)
-			}
-			return s.extendAndResumeWallPark(ctx, userID, run, secs, capSeconds)
+			return s.extendAndResumeWallPark(ctx, userID, run, secs, capSeconds, nil, nil)
 		case "stop":
 			// D9: Stop finalizes the completed milestones. Only a milestone ISSUE run with >= 1
 			// completed milestone and its finalize allowance unused can Stop; otherwise 409 naming
@@ -411,32 +395,14 @@ func (s *Service) submitInputForRun(ctx context.Context, userID, runID uuid.UUID
 	// The projected total and deadline are computed BEFORE the CTE from the fetched row, so the
 	// write stays one statement and the CLI needs no read-back. Same accepted TOCTOU as scope.
 	if kind == "extend" {
-		secs, err := strconv.Atoi(strings.TrimSpace(body))
-		if err != nil || secs < 60 || secs > math.MaxInt32 {
-			return SubmitInputResult{}, ErrInvalidExtension
-		}
-		capSeconds, err := s.runExtensionCap(ctx)
+		secs, capSeconds, err := s.extendAdmission(ctx, run, body)
 		if err != nil {
 			return SubmitInputResult{}, err
-		}
-		if capSeconds == 0 {
-			return SubmitInputResult{}, ErrExtendDisabled
-		}
-		// secs is user input. The cap is per request: a request larger than it can never be
-		// applied, so it is reported as a cap violation here. After this, secs ∈ [60,
-		// capSeconds], keeping every int32 cast in submitExtend and the DB arithmetic in range.
-		if secs > capSeconds {
-			return SubmitInputResult{}, s.extendRefusal(run, secs, capSeconds)
-		}
-		// A request beyond the room left under MaxRunWallSeconds can never apply either (the
-		// CTE enforces the same bound atomically; this names it without a write).
-		if secs > s.extensionRoom(run) {
-			return SubmitInputResult{}, s.extendRefusal(run, secs, capSeconds)
 		}
 		// The write is a helper taking secs/capSeconds as plain ints: crossing the function
 		// boundary is what keeps gosec G109 (strconv.Atoi result → int32) from firing at the
 		// casts, the same shape submitScopeCeiling uses for its Atoi-derived ceiling.
-		return s.submitExtend(ctx, run, secs, capSeconds)
+		return s.submitExtend(ctx, run, secs, capSeconds, nil)
 	}
 
 	// A graceful `stop` (PRD #517 M4) is the interactive-run wind-down: unlike cancel/
@@ -1342,7 +1308,13 @@ func (s *Service) submitScopeCeiling(ctx context.Context, run store.Run, ceiling
 // stays one statement and needs no read-back. A 0-row CTE (terminal / untimed kind / over the
 // per-request cap / over the total-time limit) yields pgx.ErrNoRows, mapped to the specific 409
 // by extendRefusalReason over that row.
-func (s *Service) submitExtend(ctx context.Context, run store.Run, secs, capSeconds int) (SubmitInputResult, error) {
+//
+// exp is nil for the web and CLI callers: no expectation is written and the audit body is the
+// one they have always had. The Slack card's Extend passes the state its press was drawn against
+// (extendExpectations); then the statement also matches only a row still in that state, the audit
+// body names the exact seconds and "from Slack", and a 0-row result is ErrExtendStale with no
+// re-read (a re-read after a refusal would answer from a row the press never decided on).
+func (s *Service) submitExtend(ctx context.Context, run store.Run, secs, capSeconds int, exp *extendExpectations) (SubmitInputResult, error) {
 	secs32, cap32 := int32(0), int32(0)
 	if secs >= 0 && secs <= math.MaxInt32 {
 		secs32 = int32(secs)
@@ -1356,17 +1328,30 @@ func (s *Service) submitExtend(ctx context.Context, run store.Run, secs, capSeco
 	// can be stale under concurrent extends; the committed total (newTotal) is the only source of
 	// truth, and the running total is reconstructable from the run row plus these delta rows.
 	auditBody := fmt.Sprintf("extend +%s (max %s per extension)", extendDurationLabel(secs), extendDurationLabel(capSeconds))
-	newTotal, err := s.q.CreateExtendInput(ctx, store.CreateExtendInputParams{
+	params := store.CreateExtendInputParams{
 		ID:                       run.ID,
 		Secs:                     secs32,
 		Cap:                      cap32,
 		BaseWallUpperSeconds:     s.baseWallUpperSeconds(),
 		FinalizeAllowanceSeconds: WallParkFinalizeSeconds,
 		MaxWallSeconds:           MaxRunWallSeconds,
-		Body:                     pgconv.TextOrNull(auditBody),
-	})
+	}
+	if exp != nil {
+		auditBody = cardExtendAuditBody("extend", secs, capSeconds)
+		params.ExpectedExtensionSeconds = pgtype.Int4{Int32: exp.extensionSeconds, Valid: true}
+		params.RequireRunning = pgtype.Bool{Bool: exp.requireRunning, Valid: true}
+		params.ExpectedStartedAt = exp.startedAt
+		params.ExpectedWallSeconds = exp.wallSeconds
+		params.ExpectedPausedSeconds = exp.pausedSeconds
+		params.ExpectedFinalizeSeconds = exp.finalizeSeconds
+	}
+	params.Body = pgconv.TextOrNull(auditBody)
+	newTotal, err := s.q.CreateExtendInput(ctx, params)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			if exp != nil {
+				return SubmitInputResult{}, ErrExtendStale
+			}
 			return SubmitInputResult{}, s.extendRefusal(run, secs, capSeconds)
 		}
 		return SubmitInputResult{}, err
@@ -1387,7 +1372,15 @@ func (s *Service) submitExtend(ctx context.Context, run store.Run, secs, capSeco
 // computed from the POST-update budget row the statement returns (it has banked the overrun and the
 // parked interval into budget_paused_seconds); Resumed is true so the CLI says the run resumed.
 // Callers have already validated secs in [60, capSeconds].
-func (s *Service) extendAndResumeWallPark(ctx context.Context, userID uuid.UUID, run store.Run, secs, capSeconds int) (SubmitInputResult, error) {
+//
+// exp and sink are nil for the web and CLI callers: no expectation is written, the audit body is
+// the one they have always had, a refused statement is worded by wallParkExtendRefusal, and the
+// queued transition is published inline. The Slack card's Extend passes the park it was drawn
+// against (extendExpectations: the audit body names the exact seconds and "from Slack", and a
+// 0-row result is ErrExtendStale with no re-read) and a sink: its service is a transaction-bound
+// facade with no broadcaster, so the publication is handed to the sink and the caller runs it on
+// the real service after COMMIT.
+func (s *Service) extendAndResumeWallPark(ctx context.Context, userID uuid.UUID, run store.Run, secs, capSeconds int, exp *extendExpectations, sink *func(*Service)) (SubmitInputResult, error) {
 	secs32, cap32 := int32(0), int32(0)
 	if secs >= 0 && secs <= math.MaxInt32 {
 		secs32 = int32(secs)
@@ -1396,7 +1389,7 @@ func (s *Service) extendAndResumeWallPark(ctx context.Context, userID uuid.UUID,
 		cap32 = int32(capSeconds)
 	}
 	auditBody := fmt.Sprintf("extend and resume +%s (max %s per extension)", extendDurationLabel(secs), extendDurationLabel(capSeconds))
-	row, err := s.q.ExtendAndResumeWallPark(ctx, store.ExtendAndResumeWallParkParams{
+	params := store.ExtendAndResumeWallParkParams{
 		ID:                       run.ID,
 		UserID:                   userID,
 		Secs:                     secs32,
@@ -1405,20 +1398,36 @@ func (s *Service) extendAndResumeWallPark(ctx context.Context, userID uuid.UUID,
 		FinalizeAllowanceSeconds: WallParkFinalizeSeconds,
 		MaxWallSeconds:           MaxRunWallSeconds,
 		GlobalTimeoutSeconds:     int32(s.p.RunTimeout.Seconds()),
-		Body:                     pgconv.TextOrNull(auditBody),
-	})
+	}
+	if exp != nil {
+		auditBody = cardExtendAuditBody("extend and resume", secs, capSeconds)
+		params.ExpectedExtensionSeconds = pgtype.Int4{Int32: exp.extensionSeconds, Valid: true}
+		params.ExpectedStatusSince = exp.statusSince
+	}
+	params.Body = pgconv.TextOrNull(auditBody)
+	row, err := s.q.ExtendAndResumeWallPark(ctx, params)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			if exp != nil {
+				return SubmitInputResult{}, ErrExtendStale
+			}
 			return SubmitInputResult{}, s.wallParkExtendRefusal(ctx, userID, run, secs, capSeconds)
 		}
 		return SubmitInputResult{}, err
 	}
 	// The run is back to queued; publish the transition through the same fan-out the other
 	// park->queued transitions use, so the web/Slack observers see the resume.
-	if s.bcast != nil {
-		s.bcast.PublishState(run.ID, "queued")
+	publishQueued := func(svc *Service) {
+		if svc.bcast != nil {
+			svc.bcast.PublishState(run.ID, "queued")
+		}
+		svc.notify(run.ID, "queued")
 	}
-	s.notify(run.ID, "queued")
+	if sink != nil {
+		*sink = publishQueued
+	} else {
+		publishQueued(s)
+	}
 	// Deadline comes from the post-update row: the statement banked the overrun and the parked
 	// interval into budget_paused_seconds, which the pre-update run snapshot does not carry.
 	deadline := RunDeadline(row.StartedAt, row.BudgetWallSeconds, row.BudgetPausedSeconds, run.Kind, run.Interactive, "running", s.p.RunTimeout, row.BudgetExtensionSeconds, row.BudgetFinalizeSeconds)
@@ -1523,6 +1532,69 @@ func (s *Service) runExtensionCap(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	return s.healthSettings.RunExtensionCapSeconds(ctx)
+}
+
+// extendAdmission is the admission both `extend` arms of submitInputForRun (the generic one and
+// the budget_exhausted wall park's) run before their write, in this order: the body is a whole
+// number of seconds of at least 60 (ErrInvalidExtension, before the cap is read); the per-request
+// cap is read (a read error is returned as is) and 0 means extending is off (ErrExtendDisabled);
+// a request over the cap (ErrExtensionCapExceeded) and a request over the room left under
+// MaxRunWallSeconds (ErrExtensionLimitReached) are refused through extendRefusal, which words them
+// from run. It returns secs and the cap as plain ints, in [60, cap], so the writes' int32 casts
+// stay in range.
+func (s *Service) extendAdmission(ctx context.Context, run store.Run, body string) (secs, capSeconds int, err error) {
+	secs, err = strconv.Atoi(strings.TrimSpace(body))
+	if err != nil || secs < 60 || secs > math.MaxInt32 {
+		return 0, 0, ErrInvalidExtension
+	}
+	capSeconds, err = s.runExtensionCap(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if capSeconds == 0 {
+		return 0, 0, ErrExtendDisabled
+	}
+	// secs is user input. The cap is per request: a request larger than it can never be applied, so
+	// it is reported as a cap violation here. After this, secs ∈ [60, capSeconds], keeping every
+	// int32 cast in the writes and the DB arithmetic in range.
+	if secs > capSeconds {
+		return 0, 0, s.extendRefusal(run, secs, capSeconds)
+	}
+	// A request beyond the room left under MaxRunWallSeconds can never apply either (the write's
+	// SQL enforces the same bound atomically; this names it without a write).
+	if secs > s.extensionRoom(run) {
+		return 0, 0, s.extendRefusal(run, secs, capSeconds)
+	}
+	return secs, capSeconds, nil
+}
+
+// extendExpectations is the state a Slack card's Extend press was drawn against, handed to
+// submitExtend or extendAndResumeWallPark so the write applies only to a row still in that state.
+// Passing it also marks the write as a card write: its audit body names the exact seconds
+// (cardExtendAuditBody) and a 0-row result is ErrExtendStale. A nil *extendExpectations is the web
+// and CLI behaviour, unchanged.
+type extendExpectations struct {
+	// extensionSeconds is the budget_extension_seconds the card saw.
+	extensionSeconds int32
+	// requireRunning refuses a row that is not running (an active extend).
+	requireRunning bool
+	// startedAt, wallSeconds, pausedSeconds and finalizeSeconds are the inputs of the deadline the
+	// card quoted (an active extend). An invalid value is no constraint; a wallSeconds of -1
+	// expects a NULL budget_wall_seconds.
+	startedAt       pgtype.Timestamptz
+	wallSeconds     pgtype.Int4
+	pausedSeconds   pgtype.Int4
+	finalizeSeconds pgtype.Int4
+	// statusSince is the park's own timestamp (a wall-park extend).
+	statusSince pgtype.Timestamptz
+}
+
+// cardExtendAuditBody is the audit row body of a card Extend: the exact seconds applied, which a
+// whole-minute label would round away (a step of 1559 seconds is room left under the total-time
+// limit, not a whole number of minutes), and where the press came from. The cap keeps the label
+// the web bodies use.
+func cardExtendAuditBody(verb string, secs, capSeconds int) string {
+	return fmt.Sprintf("%s +%s (%ds, from Slack; max %s per extension)", verb, wallLimitLabel(secs), secs, extendDurationLabel(capSeconds))
 }
 
 // baseWallUpperSeconds is the service-side wall reserve for extension admission:

@@ -569,9 +569,25 @@ func TestCardCancelOwnershipLiveDB(t *testing.T) {
 			t.Fatal(err)
 		}
 		beforeChecker, beforeLead := f.snapshot(checker), f.snapshot(lead)
-		_, err := f.press(checker)
-		if !errors.Is(err, ErrRunNotFound) {
+		// Another session holds the checker's worker row. The press must not queue behind it: the
+		// unlocked worker read refuses a cross_check run before any worker lock is taken, so the
+		// answer is ErrRunNotFound at once, not ErrGateTxNotStarted after the 2s lock timeout.
+		held, err := f.pool.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = held.Rollback(context.Background()) })
+		var one int
+		if err := held.QueryRow(f.ctx, `SELECT 1 FROM workers WHERE id = $1 FOR UPDATE`, f.wkr.ID).Scan(&one); err != nil {
+			t.Fatalf("hold the checker's worker row: %v", err)
+		}
+		start := time.Now()
+		_, err = f.press(checker)
+		if !errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrGateTxNotStarted) {
 			t.Fatalf("err = %v, want ErrRunNotFound", err)
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("the press took %v, want it to refuse without waiting on the worker row lock", elapsed)
 		}
 		f.requireUnchanged(checker, beforeChecker)
 		if got := f.snapshot(lead); got != beforeLead {

@@ -45,7 +45,11 @@ type cardTxBounds struct {
 	// these settings, so an aborted block that stays open is bounded by no timer.
 	idle time.Duration
 	// transaction ends the session when the transaction outlives it, on PostgreSQL 17 and later
-	// (transaction_timeout). The server counts it from the statement that sets it.
+	// (transaction_timeout). The server counts it from the statement that sets it. It is set
+	// transaction-locally, so it does not shorten a transaction_timeout that was already armed
+	// when the transaction began (a role, database or server default): that default keeps its own
+	// deadline. The other three bounds and the operation timeout (cardTxOperationTimeout) still
+	// apply.
 	transaction time.Duration
 }
 
@@ -201,6 +205,15 @@ var cardPassThrough = []error{
 	ErrOutcomePendingConfirmationRequired,
 	ErrGateTxNotStarted,
 	ErrCommitUncertain,
+	// The card Extend's decisions (ExtendFromCard).
+	ErrExtendStale,
+	ErrExtendModeChanged,
+	ErrExtendFreshResume,
+	ErrCardValueInvalid,
+	ErrExtendNotTimed,
+	ErrExtendDisabled,
+	ErrExtensionLimitReached,
+	ErrBaseAttestationHeld,
 }
 
 // cardTxError classifies an error raised before COMMIT: a typed error stays as it is, anything else

@@ -277,6 +277,17 @@ func TestGetRunWorkerRefLiveDB(t *testing.T) {
 	if _, err := fx.q.GetRunWorkerRef(fx.ctx, store.GetRunWorkerRefParams{ID: uuid.New(), UserID: fx.userID}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("absent run = %v, want pgx.ErrNoRows", err)
 	}
+	// The owner's own cross_check checker child reads no row either: the kind filter is
+	// LockOwnedRunForCard's, so the card transaction never locks that run's worker before the run lock
+	// refuses it. The lead it checks still reads its worker.
+	checker := fx.lcCheckerOf(withWorker, fx.userID)
+	mustExec(fx.ctx, t, fx.pool, `UPDATE runs SET worker_id = $2 WHERE id = $1`, checker, worker)
+	if _, err := fx.q.GetRunWorkerRef(fx.ctx, store.GetRunWorkerRefParams{ID: checker, UserID: fx.userID}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("the owner's own cross_check run = %v, want pgx.ErrNoRows", err)
+	}
+	if got, err := fx.q.GetRunWorkerRef(fx.ctx, store.GetRunWorkerRefParams{ID: withWorker, UserID: fx.userID}); err != nil || got.Bytes != worker {
+		t.Fatalf("the lead of a cross_check run = %+v, %v; want its worker", got, err)
+	}
 
 	// The read takes no lock: it succeeds while another session holds the run FOR UPDATE.
 	holder := fx.beginTx()

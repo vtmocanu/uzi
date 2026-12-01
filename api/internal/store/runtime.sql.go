@@ -4382,6 +4382,12 @@ WITH extended AS (
       AND GREATEST(COALESCE(budget_wall_seconds, 0), $5::int)::bigint
           + budget_extension_seconds + $3::int
           + GREATEST(budget_finalize_seconds, $6::int) <= $7::bigint
+      AND ($8::int IS NULL OR budget_extension_seconds = $8::int)
+      AND ($9::boolean IS NOT TRUE OR status = 'running')
+      AND ($10::timestamptz IS NULL OR started_at = $10::timestamptz)
+      AND ($11::int IS NULL OR COALESCE(budget_wall_seconds, -1) = $11::int)
+      AND ($12::int IS NULL OR budget_paused_seconds = $12::int)
+      AND ($13::int IS NULL OR budget_finalize_seconds = $13::int)
     RETURNING id, budget_extension_seconds
 ),
 consumed_wall AS (
@@ -4395,13 +4401,19 @@ RETURNING COALESCE((SELECT budget_extension_seconds FROM extended), 0)::int AS b
 `
 
 type CreateExtendInputParams struct {
-	ID                       uuid.UUID   `json:"id"`
-	Body                     pgtype.Text `json:"body"`
-	Secs                     int32       `json:"secs"`
-	Cap                      int32       `json:"cap"`
-	BaseWallUpperSeconds     int32       `json:"base_wall_upper_seconds"`
-	FinalizeAllowanceSeconds int32       `json:"finalize_allowance_seconds"`
-	MaxWallSeconds           int64       `json:"max_wall_seconds"`
+	ID                       uuid.UUID          `json:"id"`
+	Body                     pgtype.Text        `json:"body"`
+	Secs                     int32              `json:"secs"`
+	Cap                      int32              `json:"cap"`
+	BaseWallUpperSeconds     int32              `json:"base_wall_upper_seconds"`
+	FinalizeAllowanceSeconds int32              `json:"finalize_allowance_seconds"`
+	MaxWallSeconds           int64              `json:"max_wall_seconds"`
+	ExpectedExtensionSeconds pgtype.Int4        `json:"expected_extension_seconds"`
+	RequireRunning           pgtype.Bool        `json:"require_running"`
+	ExpectedStartedAt        pgtype.Timestamptz `json:"expected_started_at"`
+	ExpectedWallSeconds      pgtype.Int4        `json:"expected_wall_seconds"`
+	ExpectedPausedSeconds    pgtype.Int4        `json:"expected_paused_seconds"`
+	ExpectedFinalizeSeconds  pgtype.Int4        `json:"expected_finalize_seconds"`
 }
 
 // PRD #1189 M1: grant a run more wall-clock time AND write the kind='extend' audit row in
@@ -4429,6 +4441,16 @@ type CreateExtendInputParams struct {
 // "pending" in `uzi run inputs` forever. The final RETURNING is a scalar over the CTE, COALESCEd
 // and cast so sqlc types it as a plain int32 (the new total); on a refusal the INSERT returns 0
 // rows and yields pgx.ErrNoRows, and the COALESCE default is never actually observed.
+//
+// PRD #4846: the Slack card's Extend writes an EXPECTATION the press was drawn against, so a press
+// replayed after the run moved on matches 0 rows instead of adding time twice. Each expected_*
+// narg is the value the card's token carried; NULL means "no constraint" (the web and CLI callers
+// pass none, so their behaviour is unchanged). expected_extension_seconds is the extension total
+// the card saw, so the same card press applies once; require_running (true) refuses any row that
+// is not 'running'; expected_started_at, expected_wall_seconds, expected_paused_seconds and
+// expected_finalize_seconds pin the inputs of the deadline the card quoted.
+// expected_wall_seconds compares COALESCE(budget_wall_seconds, -1): the column has CHECK > 0, so
+// -1 means "the run has no frozen wall" and an expectation of -1 matches only such a row.
 // PRD #1497 M1 (D18): settle the voided wall request's input too, so ConsumeRunInputs never hands
 // the resumed flight a stale 'wall' abort. An ACKed wall receipt can already have
 // consumed_at set; applied_at stays NULL until delivery or this settlement.
@@ -4441,6 +4463,12 @@ func (q *Queries) CreateExtendInput(ctx context.Context, arg CreateExtendInputPa
 		arg.BaseWallUpperSeconds,
 		arg.FinalizeAllowanceSeconds,
 		arg.MaxWallSeconds,
+		arg.ExpectedExtensionSeconds,
+		arg.RequireRunning,
+		arg.ExpectedStartedAt,
+		arg.ExpectedWallSeconds,
+		arg.ExpectedPausedSeconds,
+		arg.ExpectedFinalizeSeconds,
 	)
 	var budget_extension_seconds int32
 	err := row.Scan(&budget_extension_seconds)
@@ -6416,6 +6444,12 @@ WITH candidates AS MATERIALIZED (
       AND GREATEST(COALESCE(runs.budget_wall_seconds, 0), $5::int)::bigint
           + runs.budget_extension_seconds + $3::int
           + GREATEST(runs.budget_finalize_seconds, $6::int) <= $7::bigint
+      -- PRD #4846: the Slack card's expectation of the park it was drawn against (NULL = no
+      -- constraint, the web/CLI shape). expected_status_since is the park's own timestamp: a run that
+      -- was resumed and parked again carries a later one, so a press replayed against the earlier
+      -- park matches 0 rows.
+      AND ($9::int IS NULL OR runs.budget_extension_seconds = $9::int)
+      AND ($10::timestamptz IS NULL OR runs.status_since = $10::timestamptz)
       AND runs.id IN (SELECT run_id FROM eligible_candidates)
       AND (runs.kind <> 'cross_check' OR EXISTS (
           SELECT 1 FROM locked_checks cc
@@ -6441,7 +6475,7 @@ extend_audit AS (
     -- The audit rows use sqlc.arg('id') for run_id and ` + "`" + `FROM extended` + "`" + ` only for the row count (the
     -- CreateExtendInput shape), so no bare ` + "`" + `id` + "`" + ` collides with run_user_inputs.id in the INSERT scope.
     INSERT INTO run_user_inputs (run_id, kind, body, disposition)
-    SELECT $1, 'extend', $9, 'applied' FROM extended
+    SELECT $1, 'extend', $11, 'applied' FROM extended
 ),
 resume_audit AS (
     INSERT INTO run_user_inputs (run_id, kind, body)
@@ -6452,15 +6486,17 @@ SELECT extended.started_at, extended.budget_wall_seconds, extended.budget_extens
 `
 
 type ExtendAndResumeWallParkParams struct {
-	ID                       uuid.UUID   `json:"id"`
-	UserID                   uuid.UUID   `json:"user_id"`
-	Secs                     int32       `json:"secs"`
-	Cap                      int32       `json:"cap"`
-	BaseWallUpperSeconds     int32       `json:"base_wall_upper_seconds"`
-	FinalizeAllowanceSeconds int32       `json:"finalize_allowance_seconds"`
-	MaxWallSeconds           int64       `json:"max_wall_seconds"`
-	GlobalTimeoutSeconds     int32       `json:"global_timeout_seconds"`
-	Body                     pgtype.Text `json:"body"`
+	ID                       uuid.UUID          `json:"id"`
+	UserID                   uuid.UUID          `json:"user_id"`
+	Secs                     int32              `json:"secs"`
+	Cap                      int32              `json:"cap"`
+	BaseWallUpperSeconds     int32              `json:"base_wall_upper_seconds"`
+	FinalizeAllowanceSeconds int32              `json:"finalize_allowance_seconds"`
+	MaxWallSeconds           int64              `json:"max_wall_seconds"`
+	GlobalTimeoutSeconds     int32              `json:"global_timeout_seconds"`
+	ExpectedExtensionSeconds pgtype.Int4        `json:"expected_extension_seconds"`
+	ExpectedStatusSince      pgtype.Timestamptz `json:"expected_status_since"`
+	Body                     pgtype.Text        `json:"body"`
 }
 
 type ExtendAndResumeWallParkRow struct {
@@ -6493,6 +6529,9 @@ type ExtendAndResumeWallParkRow struct {
 // the per-request cap or the technical wall bound, or a cross_check whose lead plan check is no longer pending and eligible. Returns the
 // POST-update budget row (started_at, budget_wall/extension/finalize/paused seconds) so the caller
 // computes the resumed deadline from the banked values; a refusal returns NO row (pgx.ErrNoRows), never a zero scalar.
+// PRD #4846: the optional expected_extension_seconds / expected_status_since nargs constrain ONLY
+// the `extended` UPDATE (the candidates and lock CTEs are unchanged), so a Slack card press
+// replayed after the run moved matches 0 rows; NULL (web/CLI) is no constraint.
 func (q *Queries) ExtendAndResumeWallPark(ctx context.Context, arg ExtendAndResumeWallParkParams) (ExtendAndResumeWallParkRow, error) {
 	row := q.db.QueryRow(ctx, extendAndResumeWallPark,
 		arg.ID,
@@ -6503,6 +6542,8 @@ func (q *Queries) ExtendAndResumeWallPark(ctx context.Context, arg ExtendAndResu
 		arg.FinalizeAllowanceSeconds,
 		arg.MaxWallSeconds,
 		arg.GlobalTimeoutSeconds,
+		arg.ExpectedExtensionSeconds,
+		arg.ExpectedStatusSince,
 		arg.Body,
 	)
 	var i ExtendAndResumeWallParkRow
@@ -10016,7 +10057,7 @@ func (q *Queries) GetRunUsageTotal(ctx context.Context, runID uuid.UUID) (GetRun
 }
 
 const getRunWorkerRef = `-- name: GetRunWorkerRef :one
-SELECT worker_id FROM runs WHERE id = $1 AND user_id = $2
+SELECT worker_id FROM runs WHERE id = $1 AND user_id = $2 AND kind <> 'cross_check'
 `
 
 type GetRunWorkerRefParams struct {
@@ -10028,8 +10069,10 @@ type GetRunWorkerRefParams struct {
 // worker). It exists only to ORDER the locks of the Slack card's Cancel transaction: worker row
 // first, then the run row (the canonical worker -> run order documented at GetWorkerForUpdate).
 // It is never the decision read: the caller locks the run through LockOwnedRunForCard afterwards
-// and compares the locked row's worker_id with this one. No row (an absent run, or another
-// owner's) is pgx.ErrNoRows.
+// and compares the locked row's worker_id with this one. No row (an absent run, another owner's,
+// or the owner's own cross_check checker child) is pgx.ErrNoRows. The kind filter is the same one
+// LockOwnedRunForCard applies: without it a press naming the owner's own checker run would lock
+// that run's worker FOR UPDATE before the run lock refused it.
 func (q *Queries) GetRunWorkerRef(ctx context.Context, arg GetRunWorkerRefParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, getRunWorkerRef, arg.ID, arg.UserID)
 	var worker_id pgtype.UUID
