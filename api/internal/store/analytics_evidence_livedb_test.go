@@ -1889,10 +1889,13 @@ func (h *evHarness) reliabilityEvidence() {
 		}
 	}
 	if evSupportingOn() {
-		// Every supporting addition (the population scans, the sup- workloads and the
-		// supporting-only request shapes) runs here, after everything the base harness does
-		// before the index step, so the untouched shapes above start from the same cache and
-		// planner state on the candidate as on the base (review NB-1).
+		// The statement-level supporting additions (the population scans, the sup- workloads and
+		// the supporting-only request shapes) run here, so no candidate work precedes the
+		// statement-level baseline above (review NB-1). The request-level rows above already
+		// include the supporting step by design (relRequestOnce times it after the latest
+		// read), so their per-step medians are not base-equivalent: later iterations follow a
+		// supporting read. Planner statistics still differ between two databases, since each
+		// side's ANALYZE samples on its own.
 		sws := evOnly(h.supportingWorkloads())
 		h.logSupportingSettings("rel-base")
 		prevOnPlan := h.onPlan
@@ -2179,9 +2182,9 @@ func evPlanScope(n map[string]any, cte string, inScope bool, out *[]string) {
 		case "Incremental Sort":
 			*out = append(*out, fmt.Sprintf("Incremental Sort key=%v presorted=%v rows=%.0f loops=%.0f full_sort_groups=%v pre_sorted_groups=%v temp_written_blocks=%.0f",
 				n["Sort Key"], n["Presorted Key"], evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), n["Full-sort Groups"], n["Pre-sorted Groups"], evNum(n, "Temp Written Blocks")))
-		case "Unique", "GroupAggregate", "WindowAgg":
+		case "Unique", "WindowAgg":
 			*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f", nodeType, evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
-		case "Aggregate", "HashAggregate":
+		case "Aggregate": // EXPLAIN JSON reports every aggregate as Aggregate with a Strategy
 			// A hashed aggregate over its memory budget spills in batches: HashAgg Batches > 1 and a
 			// non-zero Disk Usage are the signature (both absent on a plain or sorted aggregate).
 			*out = append(*out, fmt.Sprintf("%s strategy=%s rows=%.0f loops=%.0f hashagg_batches=%.0f planned_partitions=%.0f peak_memory_kB=%.0f disk_usage_kB=%.0f",
@@ -2204,7 +2207,12 @@ func evPlanScope(n map[string]any, cte string, inScope bool, out *[]string) {
 // mode is informational only: production builds the admin all-users window=all document under
 // plan_cache_mode = force_custom_plan (api/internal/store/analytics_precomputed.go,
 // AnalyticsPrecomputeSession.RunBuildObserved), so its generic-plan figures are not a production path.
+// The repo-filtered all-users window=all shape is not a production request in either mode: the route
+// refuses a filter on the all-users all-time view (msgAnalyticsAllTimeUnfilteredUTC).
 func evSupportingInformational(name, mode string) string {
+	if name == "sup-admin-all-window-all-repo" {
+		return "not a production request: the all-users window=all view refuses a repo filter (msgAnalyticsAllTimeUnfilteredUTC)"
+	}
 	if name == "sup-admin-all-window-all" && mode == "generic" {
 		return "generic plan is not a production path for the admin all-users window=all document (built under force_custom_plan, analytics_precomputed.go RunBuildObserved)"
 	}
@@ -2212,7 +2220,7 @@ func evSupportingInformational(name, mode string) string {
 }
 
 // logSupportingSettings logs the memory settings the supporting plans' sort and hash spill
-// behaviour depends on, as seen by the pinned EXPLAIN connection, once per phase.
+// behaviour depends on, as seen by the pinned EXPLAIN connection (called for the rel-base phase).
 func (h *evHarness) logSupportingSettings(phase string) {
 	h.t.Helper()
 	var wm, hmm, mpw string
