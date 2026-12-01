@@ -31,7 +31,8 @@ import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBindi
 import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
-import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
+import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, guardedProviderVerdict, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
+import { boundedWalk, FRAME_WALK_LIMITS } from "./bounded-json.js";
 import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
 import {
   buildIsolatedPreToolUse,
@@ -58,7 +59,8 @@ export function checkerSurface(structured: boolean): IsolationSurface {
   return structured ? { ...CHECKER_SURFACE, structuredOutputCarrier: STRUCTURED_OUTPUT_CARRIER } : CHECKER_SURFACE;
 }
 
-/** The verdict is the result frame's structured_output (serialized) when present, else the final result text; anything larger is malformed. */
+/** The verdict is the result frame's structured_output (serialized) when present, else the final result text; anything larger is malformed.
+ *  A provider-bound check sets no outputFormat: its verdict is the raw result text only (providerVerdictText). */
 const MAX_VERDICT_BYTES = 64 * 1024;
 /** A bounded turn budget: a check is a handful of reads, never an open-ended session. */
 const DEFAULT_MAX_TURNS = 60;
@@ -394,6 +396,47 @@ class ActivityMapper {
   }
 }
 
+/** The members of a result frame the D33 frame walk leaves out: `result` is the verdict text (it has its own
+ *  byte cap and scan, providerVerdictText) and `structured_output` is only ever tested for presence. */
+const RESULT_FRAME_UNWALKED: readonly string[] = ["result", "structured_output"];
+
+/**
+ * PRD #4322 D33: whether a provider-bound init or result frame fits FRAME_WALK_LIMITS, answered BEFORE any
+ * projection, cost stripping, redaction or serialisation of it. The walk covers the frame minus the `skip`
+ * members: they are left out of a view of the frame's own members (member references only; no nested value
+ * is read), and a frame with more members than the node budget is refused at the member that passes it.
+ */
+function frameWithinBound(frame: Record<string, unknown>, skip: readonly string[]): boolean {
+  const view: Record<string, unknown> = Object.create(null);
+  let members = 0;
+  for (const key in frame) {
+    if (!Object.hasOwn(frame, key) || skip.includes(key)) continue;
+    if (++members > FRAME_WALK_LIMITS.maxNodes) return false;
+    view[key] = frame[key];
+  }
+  return boundedWalk(view, FRAME_WALK_LIMITS).ok;
+}
+
+/**
+ * PRD #4322 D33 and D34: the verdict text of a SUCCESSFUL provider-bound result frame. The request set no
+ * outputFormat, so the verdict is the raw `result` text. It goes through guardedProviderVerdict (byte cap,
+ * bounded scan, key mask, residual-key check) BEFORE any validator parses it, and the validators and the
+ * returned text are the guarded (masked) one. A present `structured_output` is a frame this request cannot
+ * have earned: it is refused by presence, never stringified.
+ */
+function providerVerdictText(resultFrame: Record<string, unknown>, code: boolean, forms: readonly string[]): string {
+  if (resultFrame["structured_output"] !== undefined) {
+    throw new CrossCheckMalformedError("cross-check provider result carries structured output", "completion_invalid");
+  }
+  const result = resultFrame["result"];
+  // The byte cap is the guard's first step, so an oversized string is refused there as result_cap.
+  if (typeof result !== "string") throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+  const guarded = guardedProviderVerdict(result, code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES, forms);
+  if (code) validateCodeFindings(guarded);
+  else validateVerdict(guarded);
+  return guarded;
+}
+
 /** A timeout never certifies a still-pending reader shutdown. */
 async function boundedCleanup<T>(work: Promise<T>, deadline: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -465,7 +508,9 @@ export class ClaudeCrossCheck {
     }
     const provider = claim.secrets.provider;
     const token = claim.secrets.anthropic_oauth_token?.trim();
-    if (provider && (!grading || provider.engine !== "claude" || token)) {
+    // PRD #4322 M2: a Claude-engine provider binding with no OAuth token is the one provider claim this
+    // lane runs, for a check or a grade; a Codex-engine binding, or one that also carries a token, is refused.
+    if (provider && (provider.engine !== "claude" || token)) {
       if (grading) confirmNativeCleanup?.();
       throw new Error(PROVIDER_LANE_UNSUPPORTED);
     }
@@ -506,10 +551,16 @@ export class ClaudeCrossCheck {
     let readersStopped = false;
     let queryStarted = false;
     // Grading needs the original JSON tokens. The SDK's structured output
-    // has already decoded numbers and discarded duplicate members.
-    const schema = grading ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
-    const surface = checkerSurface(!grading);
-    const budget = grading || code ? new CodeToolBudget(abort, grading ? undefined : STRUCTURED_OUTPUT_CARRIER) : undefined;
+    // has already decoded numbers and discarded duplicate members. A provider-bound check
+    // (PRD #4322 D34) needs them too: its raw result text is scanned and masked before any parse,
+    // which the carrier's decoded value would bypass. With no schema the carrier leaves BOTH surface
+    // call sites (the options surface and the run loop's init check) and the read budget.
+    const schema = grading || provider ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
+    const surface = checkerSurface(schema !== undefined);
+    const budget = grading || code ? new CodeToolBudget(abort, schema !== undefined ? STRUCTURED_OUTPUT_CARRIER : undefined) : undefined;
+    // PRD #4322 D33: the frame bound and the guarded verdict apply to a provider-bound CHECK only; grading
+    // and the vendor path are unchanged.
+    const providerBound = provider !== undefined && !grading;
     const mapper = activity ? new ActivityMapper(activity, checkout, budget) : undefined;
     let usageInit = false;
     let resultPosted = false;
@@ -544,12 +595,19 @@ export class ClaudeCrossCheck {
         if (next.done) { readersStopped = true; break; }
         const msg = next.value;
         signal.throwIfAborted();
+        const frame = asRecord(msg);
+        // PRD #4322 D33: the first thing done with an init or result frame of a provider-bound check, ahead
+        // of the activity mapper, the init check, the projection and the cost stripping. An over-bound frame
+        // is refused here, so none of them reads it.
+        if (providerBound && frame) {
+          const unwalked = isResult(msg) ? RESULT_FRAME_UNWALKED : frame["type"] === "system" && frame["subtype"] === "init" ? [] : undefined;
+          if (unwalked && !frameWithinBound(frame, unwalked)) throw crossCheckExecutionError("provider_frame_bound");
+        }
         // Before the budget latch can throw: a hook-denied call's tool_result must still settle as `limit`.
-        mapper?.observe(asRecord(msg));
+        mapper?.observe(frame);
         budget?.assertWithinBudget();
         const refusal = guardIsolatedFrameRefusal(msg, gate, surface);
         if (refusal) throw new CrossCheckConfinementError(refusal.code);
-        const frame = asRecord(msg);
         budget?.observe(frame);
         if (frame?.["type"] === "system" && frame["subtype"] === "init") {
           // The validated init frame is the first evidence that the model session started.
@@ -598,19 +656,24 @@ export class ClaudeCrossCheck {
           && ERROR_RESULTS.has(resultFrame["subtype"])) throw crossCheckExecutionError("checker_error_result");
         throw new Error("cross-check model error");
       }
-      const structured = resultFrame["structured_output"];
-      const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
-      if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
-        if (grading) throw new InvalidEvalGradeResult();
-        throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
-      }
-      if (grading) {
-        if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
-        completedText = validateEvalGradeResult(text, scrub);
+      if (providerBound) {
+        // D34 and D33: the raw result text, guarded (masked) before any validator, and the guarded text is the verdict.
+        completedText = providerVerdictText(resultFrame, code, protectedValues);
       } else {
-        if (code) validateCodeFindings(text);
-        else validateVerdict(text);
-        completedText = text;
+        const structured = resultFrame["structured_output"];
+        const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
+        if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
+          if (grading) throw new InvalidEvalGradeResult();
+          throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+        }
+        if (grading) {
+          if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
+          completedText = validateEvalGradeResult(text, scrub);
+        } else {
+          if (code) validateCodeFindings(text);
+          else validateVerdict(text);
+          completedText = text;
+        }
       }
       failed = false;
     } catch (err) {
