@@ -30,8 +30,10 @@
   bytes: UZI_BROKER_SCRATCH_DIR (the mount path), UZI_BROKER_SCRATCH_BYTES (the process
   total, floor(sizeLimit / 2)) and UZI_BROKER_SCRATCH_REQUEST_BYTES (one request's budget,
   min(1 GiB, total)). The three are RESERVED: setting any of them in api.config or
-  api.secretEnv fails the render, because a value this template cannot see would bypass the
-  two rules below.
+  api.secretEnv fails the render. A container `env:` entry takes precedence over `envFrom`
+  (which carries api.config), and of two env entries with one name the later wins (this
+  template renders its own after the api.secretEnv range), so an operator value would be
+  silently overridden: the setting would look applied and not be.
 
   Both rules need the byte count, so an unparseable value FAILS the render. That is the
   opposite of the GOMEMLIMIT block further down, which omits its entry and renders anyway:
@@ -45,15 +47,19 @@
        emptyDir's bytes count toward the pod's ephemeral-storage usage, and kubelet evicts
        a pod past its limit. A limit in a spelling the parser does not know fails too, so
        the rule cannot be bypassed by one. An unset limit is not checked.
+       This is the render's floor, not the whole constraint on a limit that is set: the
+       Kubernetes API server also rejects a container whose requests.ephemeral-storage is
+       above its limit, and this template does not check that. A set limit must be at least
+       the larger of sizeLimit + 256Mi and requests.ephemeral-storage (2560Mi by default).
   Only a missing (null) value is "unset". scripts/assert-api-memory-render.sh asserts the
   exact bytes and every refusal above, including the message each one carries.
 */}}
 {{- range $reserved := list "UZI_BROKER_SCRATCH_DIR" "UZI_BROKER_SCRATCH_BYTES" "UZI_BROKER_SCRATCH_REQUEST_BYTES" }}
 {{- if hasKey ($.Values.api.config | default dict) $reserved }}
-{{- fail (printf "Set %s through api.brokerScratch.sizeLimit, not api.config (the chart derives all three UZI_BROKER_SCRATCH_* variables from it and enforces the 256Mi margin and ephemeral-storage rules on them)" $reserved) }}
+{{- fail (printf "Set %s through api.brokerScratch.sizeLimit, not api.config (the chart derives all three UZI_BROKER_SCRATCH_* variables from it; its env entries override api.config, so a value set here would look applied and not be)" $reserved) }}
 {{- end }}
 {{- if hasKey ($.Values.api.secretEnv | default dict) $reserved }}
-{{- fail (printf "Set %s through api.brokerScratch.sizeLimit, not api.secretEnv (the chart derives all three UZI_BROKER_SCRATCH_* variables from it and enforces the 256Mi margin and ephemeral-storage rules on them)" $reserved) }}
+{{- fail (printf "Set %s through api.brokerScratch.sizeLimit, not api.secretEnv (the chart derives all three UZI_BROKER_SCRATCH_* variables from it; its env entries render after api.secretEnv and win, so a value set here would look applied and not be)" $reserved) }}
 {{- end }}
 {{- end }}
 {{- $scratchDir := "/var/lib/uzi/broker-scratch" }}
@@ -82,10 +88,10 @@
 {{- if not (kindIs "invalid" $apiEphLimit) }}
 {{- $apiEphBytes := include "uzi.quantityBytesOrEmpty" $apiEphLimit }}
 {{- if not $apiEphBytes }}
-{{- fail (printf "api.resources.limits.ephemeral-storage %q is not a supported quantity spelling, so it cannot be checked against api.brokerScratch.sizeLimit plus the 256Mi margin. Use a number with an optional binary suffix (Ki Mi Gi Ti Pi Ei), decimal suffix (k M G T P E) or exponent, for example 2304Mi" (toString $apiEphLimit)) }}
+{{- fail (printf "api.resources.limits.ephemeral-storage %q is not a supported quantity spelling, so it cannot be checked against api.brokerScratch.sizeLimit plus the 256Mi margin. Use a number with an optional binary suffix (Ki Mi Gi Ti Pi Ei), decimal suffix (k M G T P E) or exponent, for example 3Gi" (toString $apiEphLimit)) }}
 {{- end }}
 {{- if lt (atoi $apiEphBytes) (add $scratchSize $scratchMargin) }}
-{{- fail (printf "api.resources.limits.ephemeral-storage %s is below api.brokerScratch.sizeLimit plus the 256Mi margin (%d bytes needed). The scratch emptyDir counts toward the pod's ephemeral-storage usage and kubelet evicts the api pod past its limit, so raise the limit or lower sizeLimit" (toString $apiEphLimit) (add $scratchSize $scratchMargin)) }}
+{{- fail (printf "api.resources.limits.ephemeral-storage %s is below api.brokerScratch.sizeLimit plus the 256Mi margin (%d bytes needed). The scratch emptyDir counts toward the pod's ephemeral-storage usage and kubelet evicts the api pod past its limit, so raise the limit or lower sizeLimit. A set limit must also be at least api.resources.requests.ephemeral-storage, which the Kubernetes API server enforces and this chart does not check: use the larger of the two (3Gi with the default sizeLimit and request)" (toString $apiEphLimit) (add $scratchSize $scratchMargin)) }}
 {{- end }}
 {{- end }}
 {{- /*

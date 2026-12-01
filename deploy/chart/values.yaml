@@ -255,10 +255,12 @@ api:
   # api.secretEnv fails the render, whatever the value.
   adminRunDebug:
     enabled: false
-  # Issue #4910: the push broker's scratch space. The checkpoint push broker used to hold
-  # the fetched repository (a depth-1 base snapshot plus the worker's pack) in memory; it
-  # now keeps it in a request-scoped directory on a DISK-backed emptyDir (never
-  # `medium: Memory`), mounted in the api container only at /var/lib/uzi/broker-scratch.
+  # Issue #4910: the push broker's scratch space. The checkpoint push broker's object store
+  # (the fetched depth-1 base snapshot and the worker's pack applied on top of it) used to
+  # be in memory; it now lives in a request-scoped directory on a DISK-backed emptyDir
+  # (never `medium: Memory`), mounted in the api container only at
+  # /var/lib/uzi/broker-scratch. The uploaded pack and the pack parser's per-object index
+  # stay in the api's memory.
   # sizeLimit is that emptyDir's size and the one knob. The chart derives the api's three
   # UZI_BROKER_SCRATCH_* variables from it, so they are reserved: setting one in api.config
   # or api.secretEnv fails the render.
@@ -278,9 +280,11 @@ api:
   #     storage for it.
   #   - The emptyDir counts toward the pod's ephemeral-storage usage, so
   #     resources.requests.ephemeral-storage below must cover sizeLimit plus /tmp (64Mi) and
-  #     container logs, and a resources.limits.ephemeral-storage, when you set
-  #     one, must be at least sizeLimit + 256Mi (the render fails below that, and for a
-  #     spelling it cannot parse). Raise both with sizeLimit.
+  #     container logs. A resources.limits.ephemeral-storage, when you set one, must be at
+  #     least the larger of sizeLimit + 256Mi (the render fails below that, and for a
+  #     spelling it cannot parse) and requests.ephemeral-storage (the Kubernetes API server
+  #     rejects a request above its limit; the render does not check this one). With the
+  #     defaults that is 2560Mi, so 3Gi works. Raise both with sizeLimit.
   # A Kubernetes quantity in a spelling the chart parses (docs/configuration.md); anything
   # else fails the render, because the budget cannot be derived from it.
   brokerScratch:
@@ -293,8 +297,9 @@ api:
       cpu: 100m
       memory: 320Mi
       # Issue #4910: brokerScratch.sizeLimit (2Gi) plus the /tmp emptyDir (64Mi) and
-      # headroom for container logs. Nothing enforces it against sizeLimit:
-      # raise it when you raise sizeLimit.
+      # headroom for container logs. The render checks it against neither sizeLimit nor a
+      # limits.ephemeral-storage you set (the API server rejects a request above its
+      # limit): raise it when you raise sizeLimit, and keep a set limit at or above it.
       ephemeral-storage: 2560Mi
     limits:
       # 512Mi -> 1Gi (PRD #122 M8). On top of that steady state, the M8 checkpoint

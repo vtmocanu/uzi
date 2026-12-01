@@ -1481,9 +1481,10 @@ spelling (it needs `helm` and `yq`; CI runs it through `task render:openshift-ch
 
 The api's checkpoint push broker fetches repository content from the forge (a shallow base
 snapshot per destination ref) and applies the worker's pack on top of it before it publishes.
-That content lives on **disk**, in a private directory the broker creates for each request
-and removes when the request ends (a held-publication or terminal-preservation request keeps
-its directory until after its send), not in the api's memory.
+The broker's object store, that fetched content, lives on **disk**, in a private directory
+the broker creates for each request and removes when the request ends (a held-publication or
+terminal-preservation request keeps its directory until after its send). The uploaded pack
+and the pack parser's per-object index stay in the api's memory.
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -1508,8 +1509,10 @@ variables from it:
 | `512Mi` | `/var/lib/uzi/broker-scratch` | `268435456` | `268435456` |
 
 The three variables are **reserved**: setting any of them in `api.config` or `api.secretEnv`
-fails the render, because a value the chart cannot see would bypass the rules below. The
-chart also fails the render when:
+fails the render. A container `env:` entry takes precedence over `envFrom` (which carries
+`api.config`), and of two entries with one name the later wins (the chart renders its own
+after `api.secretEnv`), so your value would be silently overridden: the setting would look
+applied and not be. The chart also fails the render when:
 
 - **`sizeLimit` leaves less than a 256Mi margin.** The render requires `sizeLimit` minus the
   total budget to be at least `256Mi`. At the 50% budget that means `sizeLimit` of `512Mi` or
@@ -1519,13 +1522,21 @@ chart also fails the render when:
   grammar is the one under "Supported spellings" above (`2Gi`, `2048Mi` and `2147483648`
   work; `2GiB` does not).
 - **`api.resources.limits.ephemeral-storage` is set and is below `sizeLimit` plus `256Mi`**
-  (`2304Mi` with the default `sizeLimit`; `2303Mi` fails). A limit written in an unsupported
-  spelling (`3GiB`) fails the render too, so it cannot bypass the rule. An unset limit is not
-  checked.
+  (the floor is `2304Mi` with the default `sizeLimit`; `2303Mi` fails the render). A limit
+  written in an unsupported spelling (`3GiB`) fails the render too, so it cannot bypass the
+  rule. An unset limit is not checked.
 
 `api.resources.requests.ephemeral-storage` defaults to `2560Mi`: the default `sizeLimit` plus
 the 64Mi `/tmp` volume and headroom for container logs. The chart does not tie the request to
-`sizeLimit`, so raise it when you raise `sizeLimit`.
+`sizeLimit` or to a limit, so raise it when you raise `sizeLimit`.
+
+**A limit you set must be at least the larger of `sizeLimit` plus `256Mi` and
+`api.resources.requests.ephemeral-storage`.** The render enforces only the first. The
+Kubernetes API server enforces the second: it rejects a container whose request is above its
+limit, and the chart does not check that. With the defaults (`2Gi`, request `2560Mi`) the
+larger is `2560Mi`, so `3Gi` is a valid limit. A limit from `2304Mi` up to (not including)
+`2560Mi` passes the render, but the API server rejects the Deployment unless you also lower
+the request to at most that limit.
 
 ### What the budget is, and what it is not
 
