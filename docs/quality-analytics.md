@@ -203,9 +203,19 @@ Merged PRs grouped by how many retained `mr_rework` runs they have.
   `no_merge_history` when no first merge is counted in the window. Like the
   history it reads, it can undercount before tracking began; see the coverage
   and limitations in [PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality).
-- **`run_end_to_merge_seconds`** is still always null with reason
-  `not_tracked`. The merge moment is recorded (PRD #4691), but the run-end to
-  merge duration is not yet computed from it.
+- **`run_end_to_merge_seconds`** is the median (p50) of the gap between a PR's
+  last delivery run ending and its first merge. It is the same figure as
+  [Flow's `run_end_to_merge`](usage-analytics.md#run-end-to-merge) p50, over the
+  same population: the first merges counted in the window, each paired with the
+  latest `finished_at` among the scope's delivery-kind runs on that PR (same
+  repo, harness and kind filters) that finished at or before the merge. Merges
+  with no such run are left out of the median. It is null with reason
+  `no_merge_history` when nothing is measured (no first merge is counted, or
+  none has a run that finished at or before it). The percentile method, the
+  scope rules and the coverage limits are in the Flow section and in
+  [PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality). A stored
+  admin all-users all-time document built before the upgrade can still carry
+  the pre-upgrade null reason for this field until its next build.
 
 ### CI-fix activity
 
@@ -324,7 +334,8 @@ this page repeats only what differs here.
 - A stored admin all-users all-time document built before this field existed
   has no `pr_outcomes` member until the next build: absent means not yet
   computed, never zero. Until that build, the same document still reports
-  `merge_day_activity` as null with reason `not_tracked`.
+  `merge_day_activity` and `run_end_to_merge_seconds` with their pre-upgrade
+  null reason.
 - `limitations` always names `retention_policy_history_unknown`: an earlier,
   possibly shorter or since-disabled retention policy may already have deleted
   close events inside today's horizon, and the database cannot tell.
@@ -365,11 +376,13 @@ scope may see it. Which repos a scope may filter by is the same as for Spend.
 - Rework counts retained runs only. Deleted rework runs and missing links
   lower a PR's group (a PR can fall into `zero`); an unverified link is
   reported and not counted.
-- Run-end-to-merge duration is not tracked (null with `not_tracked`).
-  Merge-day activity and `pr_outcomes` read the recorded merge and close
-  history, so they carry its coverage limits (see
+- Merge-day activity, run-end-to-merge and `pr_outcomes` read the recorded
+  merge and close history, so they carry its coverage limits (see
   [PR outcomes](#pr-outcomes)); `merge_day_activity` is null with
-  `no_merge_history` when no first merge is counted.
+  `no_merge_history` when no first merge is counted, and
+  `run_end_to_merge_seconds` is null with `no_merge_history` when no merge is
+  measured. A merge with no delivery run that finished at or before it is left
+  out of the run-end-to-merge median (Flow reports it as `no_run_end`).
 - Shared external PR detection covers the scoped user's own connections on the
   owner route and an admin-selected user, and every user's on admin all-users.
 - Pending is a live count of any age (as of `generated_at` on the all-time snapshot) and is not tied to the window.

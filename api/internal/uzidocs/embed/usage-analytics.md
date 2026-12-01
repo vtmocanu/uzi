@@ -276,7 +276,8 @@ each bucket, read from the recorded
 figures above (`merged_prs`, `cost_per_merged_pr`, `pr_units` and Flow's
 `delivery_funnel`) are unchanged: they answer "is it merged" from the last
 state uzi saw, while `pr_outcomes` answers "when". The two can disagree, for
-example on a PR that merged before tracking began. Flow has no `pr_outcomes`.
+example on a PR that merged before tracking began. Flow has no `pr_outcomes`;
+it reads the same history for its [run end to merge](#run-end-to-merge).
 
 - **Population.** A PR is the pair (repo, MR number), the identity of the
   history. It is in scope when a delivery-kind run of the response's scope that
@@ -382,7 +383,8 @@ The admin all-users all-time documents (see
 `pr_outcomes` like the live responses, with the horizon taken from the
 document's `generated_at`. A stored document built before the upgrade that added
 the field has no `pr_outcomes` member until the next build publishes: absent
-means "not yet computed", never zero. The Spend variants of one build share one
+means "not yet computed", never zero. The same holds for Flow's
+[`run_end_to_merge`](#run-end-to-merge). The Spend variants of one build share one
 reader result, so the history is read once per build call.
 
 ## Reliability
@@ -836,13 +838,53 @@ Plan response, the funnel and the approval classification share these rules:
   different populations and precedence, and must not be summed or compared as
   one total.
 
+### Run end to merge
+
+Flow carries an optional `run_end_to_merge` object: how long after a PR's last
+delivery run ended it was first merged. It is not one of the creation-cohort
+blocks above, has no `time_basis`, and is not added to them. It reads the
+recorded [merge and close history](pr-history.md) with the same scope, filters
+and coverage limits as [PR outcomes](#pr-outcomes-spend-and-quality) (see
+[Coverage](#coverage) and [PR outcomes limitations](#pr-outcomes-limitations)),
+which this section does not repeat.
+
+- **Population.** The first merges that `pr_outcomes.merged` counts in the
+  window: first merges of the PRs in scope, dated by the forge's time when
+  known and otherwise by the time uzi observed it. Observation-only bootstraps
+  are excluded, as there.
+- **Run end.** For each merge, the latest `finished_at` among the scope's
+  delivery-kind runs on that PR (same repo, harness and kind filters) that
+  finished at or before the merge time. On the owner route and admin
+  `user=<uuid>` only the scoped user's own runs count, on PRs whose repo
+  connection that user owns; admin all-users counts any run. The gap is the
+  merge time minus that run end, in seconds.
+- **Fields.** `p50_seconds` and `p90_seconds` are continuous percentiles
+  (`percentile_cont`, linear interpolation) of the gaps, each `{value,
+  reason}`. `measured` counts merges that have a run end. `no_run_end` counts
+  merges with none: no eligible run finished at or before the merge. It is a
+  count of unmeasured merges, not a zero-second gap. `time_sources` is
+  `{provider, observation_fallback}`, splitting the measured merges by where
+  the merge's time came from.
+- **No data.** When `measured` is 0, both percentiles are null with reason
+  `no_merge_history`; `no_run_end` still counts the merges that were found.
+- **Example.** Merges with gaps of 100, 200 and 1000 seconds give `p50_seconds`
+  200, `p90_seconds` 840 and `measured` 3. A fourth merge with no eligible run
+  adds 1 to `no_run_end` and leaves the percentiles unchanged.
+- **Stored documents.** The field is absent, not zero, from an admin all-users
+  all-time document built before the upgrade, until the next build publishes
+  (see [Stored documents](#stored-documents)). Quality's
+  [`rework.run_end_to_merge_seconds`](quality-analytics.md#rework) is this
+  object's p50 over the same population and filters.
+
 ### Null reasons
 
 Flow's percentile and applicability reasons are a closed set:
 `no_observations` (the population has no valid observation),
 `insufficient_observations` (a creation bucket has fewer than 5, so its
-percentiles are suppressed and its `n` is kept) and `not_applicable` (the kind
-selector excludes the population). A null percentile always carries a reason.
+percentiles are suppressed and its `n` is kept), `not_applicable` (the kind
+selector excludes the population) and `no_merge_history` (used only by
+[`run_end_to_merge`](#run-end-to-merge): no merge is measured). A null
+percentile always carries a reason.
 
 ### Masking
 

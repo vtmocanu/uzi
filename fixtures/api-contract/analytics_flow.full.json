@@ -239,5 +239,21 @@
         }
       }
     ]
+  },
+  "run_end_to_merge": {
+    "p50_seconds": {
+      "value": 1.5,
+      "reason": "x"
+    },
+    "p90_seconds": {
+      "value": 1.5,
+      "reason": "x"
+    },
+    "measured": 1,
+    "no_run_end": 1,
+    "time_sources": {
+      "provider": 1,
+      "observation_fallback": 1
+    }
   }
 }

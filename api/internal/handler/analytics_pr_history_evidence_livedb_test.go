@@ -58,6 +58,11 @@ import (
 //	UZI_PRH_ONLY                  comma list of case-name substrings
 //	UZI_PRH_EXPECT_OUTCOMES=1     candidate only: compare every Spend and Quality pr_outcomes sample to
 //	                              the independent oracle, with and without the heavy PR
+//	UZI_PRH_EXPECT_RUN_END=1      candidate only (PRD 4892 M2): compare every Flow run_end_to_merge sample
+//	                              (all five members) and every Quality rework.run_end_to_merge_seconds
+//	                              sample to the independent run end oracle, with and without the heavy PR;
+//	                              the heavy-repo requests must show measured = 1 and the heavy gap
+//	                              (PRH-ORACLE-RUNEND lines). Usable together with UZI_PRH_EXPECT_OUTCOMES.
 //	UZI_PRH_SEED_ROLLBACK=1       seed only: run everything, assert the invariants, then roll back
 //
 // Seed design (what the comment at each statement repeats where it matters):
@@ -76,7 +81,9 @@ import (
 //     created_at = first observation (the reader's history start).
 //   - One heavy owner (evid-0001@e2e, the seed's largest) holds one heavy PR alone in its own new
 //     repo: 100000 close events alternating with reopens over the last 6 days, a first merge
-//     3 hours before the clock and two delivery runs finishing 3 hours and 1 hour before the merge.
+//     3 hours before the clock and two delivery runs finishing 3 hours and 1 hour before the merge's
+//     observation time. The merge's provider time (its event time) is 30 seconds earlier, so the
+//     heavy PR's run end to merge is 1 hour minus 30 seconds (prhevHeavyRunEndGap).
 
 const (
 	prhevNowRFC        = "2026-11-20T12:00:00Z"
@@ -88,8 +95,12 @@ const (
 	prhevHeavyOwner    = "evid-0001@e2e"
 	prhevHeavyDays     = 6
 	prhevHeavyMergeAgo = 3 * time.Hour
-	prhevMarker        = "recovery-reset-v1"
-	prhevP95Limit      = 4 * time.Second
+	// prhevHeavyRunEndGap is the heavy PR's run end to merge in seconds: its later run finishes 1 hour
+	// before the merge's observation time and the merge's provider time is 30 seconds before that
+	// (prhevHeavyStageSQL).
+	prhevHeavyRunEndGap = 3570.0
+	prhevMarker         = "recovery-reset-v1"
+	prhevP95Limit       = 4 * time.Second
 )
 
 func prhevOpenLog(t *testing.T) func(format string, a ...any) {
@@ -581,6 +592,10 @@ type prhevEnvelope struct {
 		End   time.Time `json:"end"`
 	} `json:"buckets"`
 	PROutcomes json.RawMessage `json:"pr_outcomes"`
+	// RunEndToMerge is Flow's member and Rework Quality's section; both stay raw so a base run never
+	// decodes them.
+	RunEndToMerge json.RawMessage `json:"run_end_to_merge"`
+	Rework        json.RawMessage `json:"rework"`
 }
 
 // prhevValidate decodes body and checks what every sample must carry.
@@ -788,6 +803,233 @@ func prhevCheckHeavyDiff(with, without, heavy prhevWant) error {
 	return nil
 }
 
+// ---- run end to merge oracle (PRD 4892 M2) ------------------------------------------------
+
+// prhevRunEnd is the expected run end to merge of a window: the counted first merges split into the
+// measured ones (a finished delivery run of the scope ended at or before the merge's event time) and
+// the others, the measured ones split by the merge's time source, and the seconds of every measured
+// gap. It is computed here from the SQL-loaded events and run finish times, with no code shared with
+// the reader.
+type prhevRunEnd struct {
+	measured, none, prov, fall int64
+	gaps                       []float64 // sorted ascending
+}
+
+// prhevRunEndOf counts the window's first merges the way the PRD states it: a first merge counts once
+// at its event time unless it is an observation-only bootstrap; its run end is the latest finish of
+// the PR's finished delivery runs that is not after the merge.
+func prhevRunEndOf(events map[prhevPR][]prhevEv, runEnds map[prhevPR][]time.Time, starts, ends []time.Time, skip *prhevPR) prhevRunEnd {
+	var w prhevRunEnd
+	for key, evs := range events {
+		if skip != nil && key == *skip {
+			continue
+		}
+		for _, e := range evs {
+			if !e.firstMerge || (e.bootstrap && e.src == "observation_fallback") {
+				continue
+			}
+			at := e.at()
+			if prhevBucket(starts, ends, at) < 0 {
+				continue
+			}
+			var latest *time.Time
+			for i := range runEnds[key] {
+				if f := runEnds[key][i]; !f.After(at) && (latest == nil || f.After(*latest)) {
+					latest = &runEnds[key][i]
+				}
+			}
+			if latest == nil {
+				w.none++
+				continue
+			}
+			w.measured++
+			if e.src == "provider" {
+				w.prov++
+			} else {
+				w.fall++
+			}
+			w.gaps = append(w.gaps, at.Sub(*latest).Seconds())
+		}
+	}
+	sort.Float64s(w.gaps)
+	return w
+}
+
+// pct is the linear-interpolation percentile p (0..1) of the gaps, nil when none is measured.
+func (r prhevRunEnd) pct(p float64) *float64 {
+	if len(r.gaps) == 0 {
+		return nil
+	}
+	pos := p * float64(len(r.gaps)-1)
+	lo := int(math.Floor(pos))
+	hi := min(lo+1, len(r.gaps)-1)
+	v := r.gaps[lo] + (pos-float64(lo))*(r.gaps[hi]-r.gaps[lo])
+	return &v
+}
+
+// prhevHeavyRunEndDirect is the heavy PR's own contribution, read straight off its rows: its first
+// merge, when the window holds it, is measured against the latest of its runs that ended by then.
+func prhevHeavyRunEndDirect(evs []prhevEv, fins []time.Time, starts, ends []time.Time) prhevRunEnd {
+	var w prhevRunEnd
+	for _, e := range evs {
+		if !e.firstMerge || prhevBucket(starts, ends, e.at()) < 0 {
+			continue
+		}
+		var best time.Time
+		for _, f := range fins {
+			if !f.After(e.at()) && f.After(best) {
+				best = f
+			}
+		}
+		if best.IsZero() {
+			w.none++
+			continue
+		}
+		w.measured++
+		if e.src == "provider" {
+			w.prov++
+		} else {
+			w.fall++
+		}
+		w.gaps = append(w.gaps, e.at().Sub(best).Seconds())
+	}
+	return w
+}
+
+// prhevCheckRunEndHeavyDiff asserts with - without == the heavy PR's own contribution, and that the
+// heavy PR's own gap is the seed's (prhevHeavyRunEndGap) whenever it is measured.
+func prhevCheckRunEndHeavyDiff(with, without, heavy prhevRunEnd) error {
+	for _, f := range []struct {
+		name                 string
+		with, without, heavy int64
+	}{
+		{"measured", with.measured, without.measured, heavy.measured},
+		{"no_run_end", with.none, without.none, heavy.none},
+		{"provider", with.prov, without.prov, heavy.prov},
+		{"observation_fallback", with.fall, without.fall, heavy.fall},
+	} {
+		if d := f.with - f.without; d != f.heavy {
+			return fmt.Errorf("run end %s: with-without = %d, heavy PR's own = %d", f.name, d, f.heavy)
+		}
+	}
+	for _, g := range heavy.gaps {
+		if math.Abs(g-prhevHeavyRunEndGap) > 1e-6 {
+			return fmt.Errorf("heavy PR run end gap = %v s, the seed's is %v s", g, prhevHeavyRunEndGap)
+		}
+	}
+	return nil
+}
+
+// prhevNumber is a nullable number with its reason, as the responses carry it.
+type prhevNumber struct {
+	Value  *float64 `json:"value"`
+	Reason *string  `json:"reason"`
+}
+
+// prhevCheckNumber requires got to be the oracle's percentile v to 1e-6 s with no reason, or, when
+// the oracle has none (nothing measured), null with the reason no_merge_history.
+func prhevCheckNumber(name string, got prhevNumber, v *float64) error {
+	if v == nil {
+		if got.Value != nil || got.Reason == nil || *got.Reason != "no_merge_history" {
+			return fmt.Errorf("%s = %+v, oracle: null with no_merge_history", name, got)
+		}
+		return nil
+	}
+	if got.Value == nil || got.Reason != nil || math.Abs(*got.Value-*v) > 1e-6 {
+		return fmt.Errorf("%s = %+v, oracle %v", name, got, *v)
+	}
+	return nil
+}
+
+// prhevCompareFlowRunEnd checks all five members of Flow's run_end_to_merge against want.
+func prhevCompareFlowRunEnd(raw json.RawMessage, want prhevRunEnd) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return errors.New("run_end_to_merge absent")
+	}
+	var got struct {
+		P50         prhevNumber `json:"p50_seconds"`
+		P90         prhevNumber `json:"p90_seconds"`
+		Measured    int64       `json:"measured"`
+		NoRunEnd    int64       `json:"no_run_end"`
+		TimeSources struct {
+			Provider            int64 `json:"provider"`
+			ObservationFallback int64 `json:"observation_fallback"`
+		} `json:"time_sources"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&got); err != nil {
+		return fmt.Errorf("decode run_end_to_merge: %w", err)
+	}
+	for _, f := range []struct {
+		name      string
+		got, want int64
+	}{
+		{"measured", got.Measured, want.measured},
+		{"no_run_end", got.NoRunEnd, want.none},
+		{"time_sources.provider", got.TimeSources.Provider, want.prov},
+		{"time_sources.observation_fallback", got.TimeSources.ObservationFallback, want.fall},
+	} {
+		if f.got != f.want {
+			return fmt.Errorf("run_end_to_merge.%s = %d, oracle %d", f.name, f.got, f.want)
+		}
+	}
+	if err := prhevCheckNumber("run_end_to_merge.p50_seconds", got.P50, want.pct(0.5)); err != nil {
+		return err
+	}
+	return prhevCheckNumber("run_end_to_merge.p90_seconds", got.P90, want.pct(0.9))
+}
+
+// prhevCompareQualityRunEnd checks Quality's rework.run_end_to_merge_seconds against the oracle p50.
+func prhevCompareQualityRunEnd(raw json.RawMessage, want prhevRunEnd) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return errors.New("rework absent")
+	}
+	var got struct {
+		RunEndToMergeSeconds prhevNumber `json:"run_end_to_merge_seconds"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		return fmt.Errorf("decode rework: %w", err)
+	}
+	return prhevCheckNumber("rework.run_end_to_merge_seconds", got.RunEndToMergeSeconds, want.pct(0.5))
+}
+
+// TestPRHistoryRunEndOracleSelfCheck pins the run end oracle's own arithmetic on the PRD example
+// (gaps of 100 s, 200 s and 1000 s give p50 200 and p90 840), without a database: a wrong oracle
+// would otherwise agree with a wrong reader.
+func TestPRHistoryRunEndOracleSelfCheck(t *testing.T) {
+	day := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	starts, ends := []time.Time{day}, []time.Time{day.AddDate(0, 0, 30)}
+	repo := uuid.New()
+	events := map[prhevPR][]prhevEv{}
+	runEnds := map[prhevPR][]time.Time{}
+	for i, gap := range []time.Duration{100 * time.Second, 200 * time.Second, 1000 * time.Second} {
+		k := prhevPR{repo, int64(i + 1)}
+		at := day.Add(time.Duration(i+1) * time.Hour)
+		events[k] = []prhevEv{{id: int64(i + 1), firstMerge: true, toState: "merged", src: "provider", provAt: &at, obsAt: at.Add(time.Minute)}}
+		runEnds[k] = []time.Time{at.Add(-gap), at.Add(-gap - time.Hour), at.Add(time.Minute)} // only the first counts
+	}
+	none := prhevPR{repo, 9} // an observation-timed merge whose only run ended after it
+	nAt := day.Add(9 * time.Hour)
+	events[none] = []prhevEv{{id: 9, firstMerge: true, toState: "merged", src: "observation_fallback", obsAt: nAt}}
+	runEnds[none] = []time.Time{nAt.Add(time.Second)}
+
+	w := prhevRunEndOf(events, runEnds, starts, ends, nil)
+	if w.measured != 3 || w.none != 1 || w.prov != 3 || w.fall != 0 {
+		t.Fatalf("oracle counts = %+v", w)
+	}
+	if p50, p90 := w.pct(0.5), w.pct(0.9); p50 == nil || p90 == nil || *p50 != 200 || math.Abs(*p90-840) > 1e-9 {
+		t.Fatalf("oracle p50 %v p90 %v, want 200 and 840", p50, p90)
+	}
+	skip := prhevPR{repo, 3}
+	if wo := prhevRunEndOf(events, runEnds, starts, ends, &skip); wo.measured != 2 || w.measured-wo.measured != prhevHeavyRunEndDirect(events[skip], runEnds[skip], starts, ends).measured {
+		t.Fatalf("without PR 3: %+v", wo)
+	}
+	if empty := prhevRunEndOf(map[prhevPR][]prhevEv{}, nil, starts, ends, nil); empty.pct(0.5) != nil || empty.pct(0.9) != nil {
+		t.Fatal("an empty oracle has percentiles")
+	}
+}
+
 // The response's pr_outcomes member, values only.
 type prhevOutcomes struct {
 	HistoryStart *time.Time `json:"history_start"`
@@ -880,19 +1122,22 @@ func prhevCompareOutcomes(raw json.RawMessage, want prhevWant, wantStart *time.T
 // reads, and the earliest first observation among them.
 type prhevScope struct {
 	events map[prhevPR][]prhevEv
-	start  *time.Time
-	rows   int
+	// runEnds is the finish time of every finished delivery run of the scope, per PR.
+	runEnds map[prhevPR][]time.Time
+	start   *time.Time
+	rows    int
+	runRows int
 }
 
 // prhevLoadScope reads the scope with its own statements: the PR set first (distinct pairs of
 // delivery runs, with the connection owner matching the user on the owner scope), then their
 // heads and events.
 func prhevLoadScope(ctx context.Context, c *pgx.Conn, owner, repo uuid.UUID) (prhevScope, error) {
-	scope := `SELECT DISTINCT r.repo_id, r.mr_iid FROM runs r`
+	from := ` FROM runs r`
 	args := []any{runkind.Delivery()}
 	cond := ` WHERE r.mr_iid IS NOT NULL AND r.kind = ANY($1::text[])`
 	if owner != uuid.Nil {
-		scope += ` JOIN repos rp ON rp.id = r.repo_id JOIN forge_connections fc ON fc.id = rp.connection_id`
+		from += ` JOIN repos rp ON rp.id = r.repo_id JOIN forge_connections fc ON fc.id = rp.connection_id`
 		args = append(args, owner)
 		cond += ` AND r.user_id = $2 AND fc.user_id = $2`
 	}
@@ -900,9 +1145,9 @@ func prhevLoadScope(ctx context.Context, c *pgx.Conn, owner, repo uuid.UUID) (pr
 		args = append(args, repo)
 		cond += ` AND r.repo_id = $` + strconv.Itoa(len(args))
 	}
-	scope += cond
+	scope := `SELECT DISTINCT r.repo_id, r.mr_iid` + from + cond
 
-	out := prhevScope{events: map[prhevPR][]prhevEv{}}
+	out := prhevScope{events: map[prhevPR][]prhevEv{}, runEnds: map[prhevPR][]time.Time{}}
 	hrows, err := c.Query(ctx, `SELECT min(h.created_at) FROM pr_history_heads h JOIN (`+scope+`) s ON s.repo_id = h.repo_id AND s.mr_iid = h.mr_iid`, args...)
 	if err != nil {
 		return out, fmt.Errorf("scope heads: %w", err)
@@ -935,7 +1180,27 @@ func prhevLoadScope(ctx context.Context, c *pgx.Conn, owner, repo uuid.UUID) (pr
 		out.events[k] = append(out.events[k], e)
 		out.rows++
 	}
-	return out, erows.Err()
+	if err := erows.Err(); err != nil {
+		return out, err
+	}
+
+	// The run ends: the finish time of every finished delivery run of the scope (the same filters as
+	// the PR set), kept per PR for the run end oracle.
+	rrows, err := c.Query(ctx, `SELECT r.repo_id, r.mr_iid, r.finished_at`+from+cond+` AND r.finished_at IS NOT NULL`, args...)
+	if err != nil {
+		return out, fmt.Errorf("scope runs: %w", err)
+	}
+	defer rrows.Close()
+	for rrows.Next() {
+		var k prhevPR
+		var fin time.Time
+		if err := rrows.Scan(&k.repo, &k.mr, &fin); err != nil {
+			return out, fmt.Errorf("scope runs scan: %w", err)
+		}
+		out.runEnds[k] = append(out.runEnds[k], fin)
+		out.runRows++
+	}
+	return out, rrows.Err()
 }
 
 // ---- measurement ------------------------------------------------------------------------
@@ -1033,6 +1298,7 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 	}
 	n, warm := prhevEnvInt("UZI_PRH_N", 25), prhevEnvInt("UZI_PRH_WARM", 2)
 	expect := os.Getenv("UZI_PRH_EXPECT_OUTCOMES") == "1"
+	expectRunEnd := os.Getenv("UZI_PRH_EXPECT_RUN_END") == "1"
 
 	dbc, err := pgx.Connect(ctx, dsn)
 	if err != nil {
@@ -1049,7 +1315,7 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 	if heavy.user != owner {
 		t.Fatalf("heavy repo belongs to %s, want %s", heavy.user, owner)
 	}
-	log("PRH-RUN label=%s fingerprint_ok=true expect_outcomes=%v n=%d warm=%d heavy_user=%s heavy_repo=%s", label, expect, n, warm, owner, heavy.repo)
+	log("PRH-RUN label=%s fingerprint_ok=true expect_outcomes=%v expect_run_end=%v n=%d warm=%d heavy_user=%s heavy_repo=%s", label, expect, expectRunEnd, n, warm, owner, heavy.repo)
 
 	f := newAnFixture(t, 2026)
 	f.now = prhevNow(t)
@@ -1077,7 +1343,7 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 		if len(sc.events[hk]) == 0 {
 			t.Fatalf("oracle scope %s does not contain the heavy PR", key)
 		}
-		log("PRH-ORACLE-SCOPE label=%s scope=%s prs=%d event_rows=%d load_ms=%.0f", label, key, len(sc.events), sc.rows, prhevMs(time.Since(started)))
+		log("PRH-ORACLE-SCOPE label=%s scope=%s prs=%d event_rows=%d run_rows=%d load_ms=%.0f", label, key, len(sc.events), sc.rows, sc.runRows, prhevMs(time.Since(started)))
 		scopes[key] = &sc
 		return &sc
 	}
@@ -1092,10 +1358,12 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 			}
 		}
 		oracleOn := expect && (c.section == "spend" || c.section == "quality")
+		runEndOn := expectRunEnd && (c.section == "flow" || c.section == "quality")
 
 		// Untimed probe: the bucket bounds, and the oracle for them.
 		_, code, body := s.do(c)
 		var want, without prhevWant
+		var wantRE, withoutRE prhevRunEnd
 		var wantStart *time.Time
 		var boundsKey string
 		if code != http.StatusOK {
@@ -1105,6 +1373,23 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 		} else {
 			starts, ends := env.bounds()
 			boundsKey = fmt.Sprint(starts, ends)
+			if runEndOn {
+				sc := loadScope(c)
+				hk := prhevPR{heavy.repo, heavy.mr}
+				wantRE = prhevRunEndOf(sc.events, sc.runEnds, starts, ends, nil)
+				withoutRE = prhevRunEndOf(sc.events, sc.runEnds, starts, ends, &hk)
+				if err := prhevCheckRunEndHeavyDiff(wantRE, withoutRE, prhevHeavyRunEndDirect(sc.events[hk], sc.runEnds[hk], starts, ends)); err != nil {
+					fail("heavy PR run end contribution: %v", err)
+				}
+				if c.scope == "owner-repo" {
+					// The heavy repo holds the heavy PR alone: its one first merge is measured against its
+					// later run.
+					if p50, p90 := wantRE.pct(0.5), wantRE.pct(0.9); wantRE.measured != 1 || wantRE.none != 0 || p50 == nil || p90 == nil ||
+						math.Abs(*p50-prhevHeavyRunEndGap) > 1e-6 || math.Abs(*p90-prhevHeavyRunEndGap) > 1e-6 {
+						fail("heavy repo run end oracle = %+v, want measured 1 and the %v s gap", wantRE, prhevHeavyRunEndGap)
+					}
+				}
+			}
 			if oracleOn {
 				sc := loadScope(c)
 				hk := prhevPR{heavy.repo, heavy.mr}
@@ -1130,6 +1415,17 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 					problem = "bucket bounds differ from the probe's"
 				} else if oracleOn {
 					if err := prhevCompareOutcomes(env.PROutcomes, want, wantStart); err != nil {
+						problem = err.Error()
+					}
+				}
+				if problem == "" && runEndOn {
+					var err error
+					if c.section == "flow" {
+						err = prhevCompareFlowRunEnd(env.RunEndToMerge, wantRE)
+					} else {
+						err = prhevCompareQualityRunEnd(env.Rework, wantRE)
+					}
+					if err != nil {
 						problem = err.Error()
 					}
 				}
@@ -1167,8 +1463,17 @@ func TestAnalyticsPRHistoryReadsEvidenceLiveDB(t *testing.T) {
 		for _, m := range fails {
 			log("PRH-FAIL %s case=%s %s", label, c.name, m)
 		}
-		// A later milestone adds Flow run_end_to_merge checks here (p50, p90, measured, no_run_end,
-		// time_sources against the heavy PR's two runs), behind its own environment flag.
+		if runEndOn {
+			p50, p90 := -1.0, -1.0 // -1 prints for "none measured"
+			if v := wantRE.pct(0.5); v != nil {
+				p50 = *v
+			}
+			if v := wantRE.pct(0.9); v != nil {
+				p90 = *v
+			}
+			log("PRH-ORACLE-RUNEND %s case=%s measured=%d no_run_end=%d provider=%d observation_fallback=%d p50_s=%.6f p90_s=%.6f without_heavy_measured=%d",
+				label, c.name, wantRE.measured, wantRE.none, wantRE.prov, wantRE.fall, p50, p90, withoutRE.measured)
+		}
 	}
 	verdict := "PASS"
 	if failedCases > 0 {

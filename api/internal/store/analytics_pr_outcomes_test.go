@@ -111,7 +111,8 @@ const analyticsPROutcomesDocLiteral = `{
     {"index": 0, "merged": 3, "merged_provider": 2, "merged_fallback": 1, "closed": 1, "closed_provider": 1, "closed_fallback": 0, "bootstrap_merged": 0, "bootstrap_closed": 2},
     {"index": 1, "merged": 0, "merged_provider": 0, "merged_fallback": 0, "closed": 0, "closed_provider": 0, "closed_fallback": 0, "bootstrap_merged": 1, "bootstrap_closed": 0}
   ],
-  "merge_days": 2
+  "merge_days": 2,
+  "run_end": {"measured": 2, "no_run_end": 1, "p50": 200.5, "p90": 840, "provider": 1, "observation_fallback": 1}
 }`
 
 func TestDecodeAnalyticsPROutcomesDoc(t *testing.T) {
@@ -126,6 +127,14 @@ func TestDecodeAnalyticsPROutcomesDoc(t *testing.T) {
 	if doc.Buckets[0] != want {
 		t.Errorf("bucket 0 = %+v, want %+v", doc.Buckets[0], want)
 	}
+	p50, p90 := 200.5, 840.0
+	if re := doc.RunEnd; re.Measured != 2 || re.NoRunEnd != 1 || re.P50 == nil || *re.P50 != p50 || re.P90 == nil || *re.P90 != p90 || re.Provider != 1 || re.ObservationFallback != 1 {
+		t.Errorf("run_end = %+v", re)
+	}
+	emptyRunEnd, err := store.DecodeAnalyticsPROutcomesDoc([]byte(`{"history_start": null, "buckets": [], "merge_days": 0, "run_end": {"measured": 0, "no_run_end": 0, "p50": null, "p90": null, "provider": 0, "observation_fallback": 0}}`))
+	if err != nil || emptyRunEnd.RunEnd.P50 != nil || emptyRunEnd.RunEnd.P90 != nil {
+		t.Errorf("null run_end percentiles must decode to nil: %+v %v", emptyRunEnd, err)
+	}
 	nullStart, err := store.DecodeAnalyticsPROutcomesDoc([]byte(`{"history_start": null, "buckets": [], "merge_days": 0}`))
 	if err != nil || nullStart.HistoryStart != nil {
 		t.Errorf("a null history_start must decode to nil: %+v %v", nullStart, err)
@@ -134,9 +143,11 @@ func TestDecodeAnalyticsPROutcomesDoc(t *testing.T) {
 
 func TestDecodeAnalyticsPROutcomesDocRejectsUnknownKeyAndTrailingData(t *testing.T) {
 	withUnknownTop := strings.Replace(analyticsPROutcomesDocLiteral, `"merge_days": 2`, `"merge_days": 2, "extra": 1`, 1)
+	withUnknownRunEnd := strings.Replace(analyticsPROutcomesDocLiteral, `"measured": 2,`, `"measured": 2, "p99": 1,`, 1)
 	withUnknownBucket := strings.Replace(analyticsPROutcomesDocLiteral, `"index": 1,`, `"index": 1, "run_end": 5,`, 1)
 	for name, raw := range map[string]string{
 		"unknown top-level key": withUnknownTop,
+		"unknown run_end key":   withUnknownRunEnd,
 		"unknown bucket key":    withUnknownBucket,
 		"trailing data":         analyticsPROutcomesDocLiteral + ` {}`,
 		"trailing garbage":      analyticsPROutcomesDocLiteral + `x`,

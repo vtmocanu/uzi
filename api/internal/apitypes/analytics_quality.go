@@ -64,8 +64,10 @@ type AnalyticsQualityReworkDTO struct {
 	// MergeDayActivity is the first merges counted in the window divided by the local days with at
 	// least one merge, from the recorded PR history (issue #4892); null with reason
 	// "no_merge_history" when no merge is counted (a stored all-time document built before the
-	// upgrade still carries "not_tracked" until the next build). RunEndToMergeSeconds is still always null with
-	// reason "not_tracked" until the run-end-to-merge measure lands.
+	// upgrade still carries "not_tracked" until the next build). RunEndToMergeSeconds is the p50
+	// of the seconds from a PR's last delivery run end to its first merge (the same value as
+	// Flow's run_end_to_merge.p50_seconds), null with reason "no_merge_history" when no merge in
+	// the window has a run end (issue #4892).
 	MergeDayActivity     AnalyticsNullableNumberDTO `json:"merge_day_activity"`
 	RunEndToMergeSeconds AnalyticsNullableNumberDTO `json:"run_end_to_merge_seconds"`
 }

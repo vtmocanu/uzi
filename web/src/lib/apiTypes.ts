@@ -7575,7 +7575,7 @@ export interface AnalyticsQualityReworkDTO extends AnalyticsQualitySectionDTO {
   retention: string;
   /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted (a stored all-time document built before the upgrade still carries "not_tracked" until the next build). */
   merge_day_activity: AnalyticsNullableNumberDTO;
-  /** Still always null with reason "not_tracked" until the run-end-to-merge measure lands. */
+  /** The p50 of the seconds from a PR's last delivery run end to its first merge (Flow's run_end_to_merge.p50_seconds); null with reason "no_merge_history" when no merge in the window has a run end (a stored all-time document built before the upgrade still carries "not_tracked" until the next build). */
   run_end_to_merge_seconds: AnalyticsNullableNumberDTO;
 }
 
@@ -7973,4 +7973,15 @@ export interface AnalyticsFlowDTO extends AnalyticsEnvelopeDTO {
   delivery_funnel: AnalyticsFlowFunnelDTO;
   approval: AnalyticsFlowApprovalDTO;
   issue_elapsed: AnalyticsFlowElapsedDTO;
+  /** Run end to merge of the PRs first merged in the window; absent in a stored all-time document built before the upgrade (never zero). */
+  run_end_to_merge?: AnalyticsFlowRunEndToMergeDTO;
+}
+
+/** Seconds from a PR's latest delivery run end (at or before the merge) to its first merge. Percentiles are null with reason "no_merge_history" exactly when measured is 0; measured + no_run_end is the number of counted first merges. */
+export interface AnalyticsFlowRunEndToMergeDTO {
+  p50_seconds: AnalyticsNullableNumberDTO;
+  p90_seconds: AnalyticsNullableNumberDTO;
+  measured: number;
+  no_run_end: number;
+  time_sources: AnalyticsPRTimeSourcesDTO;
 }

@@ -15,8 +15,10 @@ forge connection, and an older or tied observation all leave history unchanged
 Quality responses carry per-bucket PR merge and close counts as `pr_outcomes`
 (see [Usage analytics: PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality)
 and [Quality analytics](quality-analytics.md#pr-outcomes)), and Quality's
-`rework.merge_day_activity` is computed from it. No page or `uzi` command reads
-it. The forge's timestamps are not refetched once a watcher stops watching a PR,
+`rework.merge_day_activity` and `rework.run_end_to_merge_seconds` are computed
+from it, as is Flow's `run_end_to_merge`
+(see [Run end to merge](usage-analytics.md#run-end-to-merge)). No page or `uzi`
+command reads it. The forge's timestamps are not refetched once a watcher stops watching a PR,
 so history that was not captured when the watcher saw it cannot be
 reconstructed.
 

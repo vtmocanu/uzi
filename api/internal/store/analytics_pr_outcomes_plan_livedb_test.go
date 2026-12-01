@@ -26,7 +26,9 @@ import (
 //   - the rows the runs nodes examine stay within the scope's run count, so no run is read twice;
 //   - the per-PR event lookup is an index probe on pr_history_events_pr_idx that runs exactly
 //     once per ELIGIBLE PR (in scope and head observed at or after the window start), not once
-//     per in-scope PR: the window prefilter on the heads is what keeps the count down.
+//     per in-scope PR: the window prefilter on the heads is what keeps the count down;
+//   - the run end to merge reads the materialized run rows (CTE sr), never the runs table again:
+//     the re CTE is scanned once and the runs bounds above still hold with it in the statement.
 
 // proPlanNode is the subset of EXPLAIN (ANALYZE, FORMAT JSON) these tests read. InitPlans and
 // SubPlans appear as ordinary children in "Plans".
@@ -238,6 +240,31 @@ func proCheckEventProbe(t *testing.T, label string, root *proPlanNode, eligible 
 	}
 }
 
+// proCTEScans returns every CTE Scan node of the named CTE.
+func proCTEScans(n *proPlanNode, name string, into []*proPlanNode) []*proPlanNode {
+	if n.NodeType == "CTE Scan" && n.CTEName == name {
+		into = append(into, n)
+	}
+	for i := range n.Plans {
+		into = proCTEScans(&n.Plans[i], name, into)
+	}
+	return into
+}
+
+// proCheckRunEnd requires the run end to merge to read the already materialized run rows: the
+// re CTE is scanned exactly once, in one loop, and sr is scanned at least twice (the PR set and
+// re) while the callers' runs-node checks prove the runs table itself is still read once.
+func proCheckRunEnd(t *testing.T, label string, root *proPlanNode) {
+	t.Helper()
+	re := proCTEScans(root, "re", nil)
+	if len(re) != 1 || re[0].ActualLoops != 1 {
+		t.Errorf("%s: want exactly one single-loop scan of the run end CTE re, got %d:\n%s", label, len(re), proRender(root, 0))
+	}
+	if sr := proCTEScans(root, "sr", nil); len(sr) < 2 {
+		t.Errorf("%s: the materialized run rows sr are scanned %d times, want the PR set and the run end (at least 2):\n%s", label, len(sr), proRender(root, 0))
+	}
+}
+
 func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 	ctx, pool := capPrivateDB(t)
 	// 220 PRs of the owner (200 with a head, 120 of those observed inside the window; 20 with no
@@ -283,6 +310,7 @@ func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 			t.Errorf("runs nodes examined %.0f rows, want at most the owner's %d runs:\n%s", got, seeded.OwnerRuns, proRender(root, 0))
 		}
 		proCheckEventProbe(t, "owner", root, seeded.OwnerEligible)
+		proCheckRunEnd(t, "owner", root)
 		t.Logf("owner plan:\n%s", proRender(root, 0))
 	})
 
@@ -305,6 +333,7 @@ func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 			t.Errorf("runs nodes examined %.0f rows, want at most the table's %d:\n%s", got, seeded.TotalRuns, proRender(root, 0))
 		}
 		proCheckEventProbe(t, "all", root, seeded.AllEligible)
+		proCheckRunEnd(t, "all", root)
 		t.Logf("all plan:\n%s", proRender(root, 0))
 	})
 }

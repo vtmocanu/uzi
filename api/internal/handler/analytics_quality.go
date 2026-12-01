@@ -32,12 +32,8 @@ const (
 	qualityTimeBasisJudge      = "target_created_at"
 
 	qualityWindowNotApplied = "not_applied"
-	qualityReasonNotTracked = "not_tracked"
-	// qualityReasonNoMergeHistory is the reason of merge_day_activity when no first merge is
-	// counted in the window (issue #4892).
-	qualityReasonNoMergeHistory = "no_merge_history"
-	qualityRetention            = "retained_runs_only"
-	qualityJudgeSelection       = "retained_target_properties"
+	qualityRetention        = "retained_runs_only"
+	qualityJudgeSelection   = "retained_target_properties"
 )
 
 // qualityJudgeLimitations are the selection limits the judge denominator cannot remove: it is
@@ -274,17 +270,11 @@ func qualityCoverage(complete, eligible int64) apitypes.AnalyticsNullableNumberD
 	return apitypes.AnalyticsNullableNumberDTO{Value: &v}
 }
 
-func qualityNotTracked() apitypes.AnalyticsNullableNumberDTO {
-	reason := qualityReasonNotTracked
-	return apitypes.AnalyticsNullableNumberDTO{Reason: &reason}
-}
-
 // qualityMergeDayActivity is the counted first merges divided by the local days holding at least
 // one of them, null with reason no_merge_history when no merge is counted (issue #4892).
 func qualityMergeDayActivity(pr prOutcomesResult) apitypes.AnalyticsNullableNumberDTO {
 	if pr.merges <= 0 || pr.mergeDays <= 0 {
-		reason := qualityReasonNoMergeHistory
-		return apitypes.AnalyticsNullableNumberDTO{Reason: &reason}
+		return prNoMergeHistory()
 	}
 	v := float64(pr.merges) / float64(pr.mergeDays)
 	return apitypes.AnalyticsNullableNumberDTO{Value: &v}
@@ -312,7 +302,7 @@ func mapAnalyticsQuality(req analyticsRequest, b analytics.Bounds, doc store.Ana
 		SharedDetectionUnavailable: rw.SharedDetectionUnavailable,
 		Retention:                  qualityRetention,
 		MergeDayActivity:           qualityMergeDayActivity(pr),
-		RunEndToMergeSeconds:       qualityNotTracked(),
+		RunEndToMergeSeconds:       prRunEndSeconds(pr.runEnd.Measured, pr.runEnd.P50),
 	}
 	for _, bk := range rw.Buckets {
 		out.Rework.Buckets = append(out.Rework.Buckets, apitypes.AnalyticsQualityReworkBucketDTO{

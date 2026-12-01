@@ -277,6 +277,14 @@ func TestAnalyticsPROutcomesReaderLiveDB(t *testing.T) {
 		if doc.MergeDays != days {
 			t.Errorf("%s: merge_days = %d, want %d", label, doc.MergeDays, days)
 		}
+		// No run of this fixture has a finish time, so every counted merge is unmeasured.
+		var merges int64
+		for _, b := range doc.Buckets {
+			merges += b.Merged
+		}
+		if re := doc.RunEnd; re.Measured != 0 || re.NoRunEnd != merges || re.P50 != nil || re.P90 != nil || re.Provider != 0 || re.ObservationFallback != 0 {
+			t.Errorf("%s: run_end = %+v, want %d merges, none measured", label, re, merges)
+		}
 	}
 
 	doc := proCall{Owner: a.User, Bounds: bounds}.run(ctx, t, f.q)
@@ -334,5 +342,99 @@ func TestAnalyticsPROutcomesEmptyScopeLiveDB(t *testing.T) {
 	proExpect(t, "empty", doc, 7, nil)
 	if doc.HistoryStart != nil || doc.MergeDays != 0 {
 		t.Errorf("empty scope: %+v", doc)
+	}
+}
+
+// TestAnalyticsPROutcomesRunEndReaderLiveDB: the run end to merge member of both statements. Each
+// merge is measured against the latest finish of the scope's delivery runs on its PR that ended at
+// or before the merge's event time; the percentiles are computed separately over those gaps.
+func TestAnalyticsPROutcomesRunEndReaderLiveDB(t *testing.T) {
+	f := newSpendFixture(t)
+	ctx := f.ctx
+	a, b := f.owner("prre-a"), f.owner("prre-b")
+	rA, _ := f.repo(a, "prre-a")
+	rA2, _ := f.repo(a, "prre-a2")
+	bounds := f.bounds(spendCall{Owner: a.User, Now: spendNow})
+	merge := func(repo uuid.UUID, mr int64, at time.Time, forge bool) {
+		created := at.Add(-time.Hour)
+		ev := proEvent{From: "opened", To: "merged", Observed: at, FirstMerge: true}
+		if forge {
+			ev.Provider, ev.Observed = at, at.Add(5*time.Minute)
+		}
+		proSeed(ctx, t, f.pool, repo, mr, created, "merged", proEvent{To: "opened", Observed: created, Bootstrap: true}, ev)
+	}
+	runEnding := func(owner, repo uuid.UUID, mr int64, kind string, finished time.Time) {
+		f.run(spendRun{Owner: owner, Repo: repo, MR: mr, Kind: kind, At: finished.Add(-time.Hour), Finished: finished})
+	}
+	// Gaps of 100 s, 200 s and 1000 s (forge-timed), plus 60 s on an observation-timed merge.
+	day := func(k int) time.Time { return spendDay(k, 10) }
+	merge(rA, 1, day(3), true)
+	runEnding(a.User, rA, 1, "", day(3).Add(-100*time.Second))
+	merge(rA, 2, day(4), true)
+	runEnding(a.User, rA, 2, "", day(4).Add(-200*time.Second))
+	merge(rA, 3, day(5), true)
+	runEnding(a.User, rA, 3, "", day(5).Add(-1000*time.Second))
+	merge(rA2, 4, day(6), false)
+	runEnding(a.User, rA2, 4, runkind.Task, day(6).Add(-60*time.Second))
+	// The latest run that ended before the merge counts, not the earliest; a run that ended after
+	// the merge is ignored.
+	merge(rA, 5, day(7), true)
+	runEnding(a.User, rA, 5, "", day(7).Add(-3*time.Hour))
+	runEnding(a.User, rA, 5, "", day(7).Add(-time.Hour))
+	runEnding(a.User, rA, 5, "", day(7).Add(time.Hour)) // after the merge: ignored
+	// PR 6 has no run at all, so it is not in the PR set and is not counted; PR 7 has only a run
+	// that finished after the merge: unmeasured.
+	merge(rA, 6, day(8), true)
+	merge(rA, 7, day(9), true)
+	runEnding(a.User, rA, 7, "", day(9).Add(time.Minute))
+	// A run with no finish time, and a supporting-kind run (not a delivery kind): unmeasured.
+	merge(rA, 8, day(10), true)
+	f.run(spendRun{Owner: a.User, Repo: rA, MR: 8, At: day(10).Add(-2 * time.Hour)})
+	f.run(spendRun{Owner: a.User, Repo: rA, MR: 9, At: day(11).Add(-2 * time.Hour)})
+	merge(rA, 9, day(11), true)
+	// An eval trial is a supporting kind with a repo and an MR: it finished before the merge but is
+	// not a delivery run, so it neither measures PR 9 nor puts a PR in scope on its own.
+	mustExec(ctx, t, f.pool,
+		`INSERT INTO runs (id, user_id, repo_id, issue_title, issue_description, status, kind, created_at, finished_at,
+		                   status_since, harness, mr_iid, report_only)
+		 VALUES (gen_random_uuid(), $1, $2, 't', 'd', 'completed', 'eval_trial', $3, $4, $3, 'claude', 9, true)`,
+		a.User, rA, day(11).Add(-90*time.Minute), day(11).Add(-time.Minute))
+	// User B's run on A's PR 3, ending 10 s before the merge, must not move A's owner scope (it is
+	// another user's run), and an all-scope request sees it.
+	runEnding(b.User, rA, 3, "", day(5).Add(-10*time.Second))
+	proAssertNoEventAfterHead(ctx, t, f.pool, rA, rA2)
+
+	// PR 5 measures 3600 s (the later of its two earlier runs); PR 9 is unmeasured and its eval
+	// trial run is ignored. A percentile is checked to 1e-6 s.
+	want := func(label string, doc store.AnalyticsPROutcomesDoc, measured, none, provider, fallback int64, p50, p90 float64) {
+		t.Helper()
+		re := doc.RunEnd
+		if re.Measured != measured || re.NoRunEnd != none || re.Provider != provider || re.ObservationFallback != fallback {
+			t.Errorf("%s: run_end = %+v, want measured %d none %d provider %d fallback %d", label, re, measured, none, provider, fallback)
+		}
+		if re.P50 == nil || re.P90 == nil {
+			t.Errorf("%s: percentiles %v %v, want %v %v", label, re.P50, re.P90, p50, p90)
+			return
+		}
+		if diff := *re.P50 - p50; diff > 1e-6 || diff < -1e-6 {
+			t.Errorf("%s: p50 = %v, want %v", label, *re.P50, p50)
+		}
+		if diff := *re.P90 - p90; diff > 1e-6 || diff < -1e-6 {
+			t.Errorf("%s: p90 = %v, want %v", label, *re.P90, p90)
+		}
+	}
+	// Gaps 60, 100, 200, 1000, 3600 sorted: p50 = 200; p90 interpolates at 3.6 between 1000 and 3600.
+	owner := proCall{Owner: a.User, Bounds: bounds}.run(ctx, t, f.q)
+	want("owner", owner, 5, 3, 4, 1, 200, 1000+0.6*2600)
+	// The repo filter drops PR 4 (the second repo): gaps 100, 200, 1000, 3600.
+	want("owner, repo filter", proCall{Owner: a.User, Repo: rA, Bounds: bounds}.run(ctx, t, f.q), 4, 3, 4, 0, 600, 1000+0.7*2600)
+	// The all-scope statement (on this test's repo, since the database is shared) also sees B's run
+	// 10 s before PR 3's merge: gaps 10, 100, 200, 3600, so p50 = 150 and p90 interpolates at 2.7
+	// between 200 and 3600.
+	want("all, repo filter", proCall{Repo: rA, Bounds: bounds}.run(ctx, t, f.q), 4, 3, 4, 0, 150, 200+0.7*3400)
+	// Owner B sees nothing: no PR of its scope is on its connection.
+	none := proCall{Owner: b.User, Bounds: bounds}.run(ctx, t, f.q).RunEnd
+	if none.Measured != 0 || none.NoRunEnd != 0 || none.P50 != nil || none.P90 != nil {
+		t.Errorf("owner B: run_end = %+v, want empty", none)
 	}
 }

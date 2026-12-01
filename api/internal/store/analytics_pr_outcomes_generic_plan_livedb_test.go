@@ -17,13 +17,13 @@ import (
 // reaches a generic plan (plan_cache_mode = force_generic_plan here) after five executions of one
 // prepared statement, and a generic plan plans without the parameter values. The statements are
 // built from MATERIALIZED CTEs read a fixed number of times; this test fails when a plan reads
-// one of the CTEs that carry the PR set, the heads, the event lookup, the merges or the closes
+// one of the CTEs that carry the PR set, the heads, the event lookup, the merges, the run ends or the closes
 // once per outer row (a CTE Scan whose own node, or any ancestor of it, ran more than once), the
 // shape that turned the Flow receipt CTEs into a per-run rescan (see
 // TestAnalyticsFlowGenericPlanShapeLiveDB).
 
 // proGuardedCTEs are the CTEs whose scans must run once.
-var proGuardedCTEs = []string{"sr", "prs", "hd", "ev", "mg", "cl"}
+var proGuardedCTEs = []string{"sr", "prs", "hd", "ev", "mg", "re", "cl"}
 
 // proCTERescans returns one line per scan of a guarded CTE that sits under a node (itself
 // included) that ran more than once, and the number of scans seen per CTE (so the caller can

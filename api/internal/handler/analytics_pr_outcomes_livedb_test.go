@@ -100,6 +100,35 @@ func prRun(f *anFixture, user, repo uuid.UUID, mr int64, at time.Time, harness s
 	return id
 }
 
+// prRunEnding seeds a finished delivery run of user on (repo, mr) that ended at finished.
+func prRunEnding(f *anFixture, user, repo uuid.UUID, mr int64, finished time.Time, harness string) uuid.UUID {
+	f.t.Helper()
+	id := anSeedFlowRun(f.t, f.pool, anFlowRun{user: user, repo: repo, status: "completed", at: finished.Add(-time.Hour), finished: finished})
+	cliMustExec(f.t, f.pool, `UPDATE runs SET mr_iid = $2, mr_state = 'opened' WHERE id = $1`, id, mr)
+	if harness != "" {
+		cliMustExec(f.t, f.pool, `UPDATE runs SET harness = $2 WHERE id = $1`, id, harness)
+	}
+	return id
+}
+
+// prRunUnfinished seeds a delivery run of user on (repo, mr) with no finish time.
+func prRunUnfinished(f *anFixture, user, repo uuid.UUID, mr int64, at time.Time) {
+	f.t.Helper()
+	id := anSeedFlowRun(f.t, f.pool, anFlowRun{user: user, repo: repo, status: "running", at: at})
+	cliMustExec(f.t, f.pool, `UPDATE runs SET mr_iid = $2, mr_state = 'opened' WHERE id = $1`, id, mr)
+}
+
+// prEvalTrialEnding seeds a run of a kind that is not a delivery kind (an eval trial) on (repo, mr)
+// that ended at finished.
+func prEvalTrialEnding(f *anFixture, user, repo uuid.UUID, mr int64, finished time.Time) {
+	f.t.Helper()
+	cliMustExec(f.t, f.pool,
+		`INSERT INTO runs (id, user_id, repo_id, issue_title, issue_description, status, kind, created_at, finished_at,
+		                   status_since, harness, mr_iid, report_only)
+		 VALUES (gen_random_uuid(), $1, $2, 't', 'd', 'completed', 'eval_trial', $4, $4, $4, 'claude', $3, true)`,
+		user, repo, mr, finished)
+}
+
 func prOpened(at time.Time) prEv { return prEv{to: "opened", observed: at, bootstrap: true} }
 
 // prMergeProvider is a first merge with a forge time, observed shortly after.
@@ -673,9 +702,8 @@ func TestAnalyticsPROutcomesMergeDayActivityLiveDB(t *testing.T) {
 	if v := q.Rework.MergeDayActivity; v.Value == nil || *v.Value != 1.5 || v.Reason != nil {
 		t.Fatalf("3 merges over 2 days: merge_day_activity = %+v, want 1.5", v)
 	}
-	if v := q.Rework.RunEndToMergeSeconds; v.Value != nil || v.Reason == nil || *v.Reason != "not_tracked" {
-		t.Fatalf("run_end_to_merge_seconds = %+v, want still not_tracked", v)
-	}
+	// Each run ended on day 0 at 03:00 (prRun); the merges are 30 h, 36 h and 78 h later.
+	prWantSeconds(t, "run_end_to_merge_seconds", q.Rework.RunEndToMergeSeconds, 36*3600)
 	if v := prGetQuality(f, empty, "/api/analytics/quality?window=7d").Rework.MergeDayActivity; v.Value != nil || v.Reason == nil || *v.Reason != "no_merge_history" {
 		t.Fatalf("no history: merge_day_activity = %+v", v)
 	}
@@ -742,4 +770,194 @@ func TestNewWiresHistoryRetentionIntoAnalyticsLiveDB(t *testing.T) {
 	if h := New(pool, h0.q, cfg, h0.box, nil, h0.wsvc, nil, hub.New(), h0.settings); h.analyticsDeps == nil || h.analyticsDeps.historyRetention != 0 {
 		t.Fatalf("retention off: analyticsDeps = %+v", h.analyticsDeps)
 	}
+}
+
+// prGetFlowRunEnd fetches Flow and returns its run_end_to_merge member, which a live response always carries.
+func prGetFlowRunEnd(f *anFixture, caller uuid.UUID, path string) *apitypes.AnalyticsFlowRunEndToMergeDTO {
+	f.t.Helper()
+	dto := anDecodeFlow(f.t, f.cookie(caller, path))
+	if dto.RunEndToMerge == nil {
+		f.t.Fatalf("%s: response has no run_end_to_merge", path)
+	}
+	return dto.RunEndToMerge
+}
+
+// prWantSeconds requires a measure to be the value want (to a micro-second) and carry no reason.
+func prWantSeconds(t *testing.T, label string, v apitypes.AnalyticsNullableNumberDTO, want float64) {
+	t.Helper()
+	if v.Value == nil || v.Reason != nil || *v.Value-want > 1e-6 || want-*v.Value > 1e-6 {
+		t.Fatalf("%s = %+v, want %v with no reason", label, v, want)
+	}
+}
+
+// prWantNoMergeHistory requires a measure to be null with the reason no_merge_history.
+func prWantNoMergeHistory(t *testing.T, label string, v apitypes.AnalyticsNullableNumberDTO) {
+	t.Helper()
+	if v.Value != nil || v.Reason == nil || *v.Reason != "no_merge_history" {
+		t.Fatalf("%s = %+v, want null with no_merge_history", label, v)
+	}
+}
+
+// prWantRunEnd requires the counts of a Flow run_end_to_merge member.
+func prWantRunEnd(t *testing.T, label string, re *apitypes.AnalyticsFlowRunEndToMergeDTO, measured, none, provider, fallback int64) {
+	t.Helper()
+	if re.Measured != measured || re.NoRunEnd != none || re.TimeSources.Provider != provider || re.TimeSources.ObservationFallback != fallback {
+		t.Fatalf("%s: run_end_to_merge = %+v, want measured %d, no_run_end %d, time sources %d/%d", label, *re, measured, none, provider, fallback)
+	}
+}
+
+// PRD example 4: three PRs first merged in the window, their delivery runs ending 100 s, 200 s and
+// 1000 s before the merge. Flow reports p50 200 s, p90 840 s (each percentile computed on its own)
+// and measured 3; Quality carries the p50. A fourth PR whose only run ended after its merge is
+// counted as no_run_end and leaves the percentiles alone.
+func TestAnalyticsRunEndToMergeExampleLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2087)
+	a := f.user(false)
+	repo, _ := f.repoOwnedBy(a, "re1")
+	first := prAt(f, 0, 1, 0)
+	for i, gap := range []time.Duration{100 * time.Second, 200 * time.Second, 1000 * time.Second} {
+		mr := int64(2000 + i)
+		merge := prAt(f, 1+i, 10, 0)
+		prRunEnding(f, a, repo, mr, merge.Add(-gap), "")
+		prSeed(f, repo, mr, first, "merged", prOpened(first), prMergeProvider(merge))
+	}
+	prRunEnding(f, a, repo, 2003, prAt(f, 4, 11, 0), "") // finished after the merge below
+	prSeed(f, repo, 2003, first, "merged", prOpened(first), prMergeObserved(prAt(f, 4, 10, 0)))
+	prAssertNoEventAfterHead(f, repo)
+
+	re := prGetFlowRunEnd(f, a, "/api/analytics/flow?window=7d")
+	prWantRunEnd(t, "example", re, 3, 1, 3, 0)
+	prWantSeconds(t, "p50", re.P50Seconds, 200)
+	prWantSeconds(t, "p90", re.P90Seconds, 840)
+	prWantSeconds(t, "quality run_end_to_merge_seconds", prGetQuality(f, a, "/api/analytics/quality?window=7d").Rework.RunEndToMergeSeconds, 200)
+}
+
+// Only the latest run that ended at or before the merge counts, and a run that ended exactly at the
+// merge counts as a gap of zero seconds (a value, not a missing run end).
+func TestAnalyticsRunEndToMergeLatestEligibleRunLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2088)
+	a := f.user(false)
+	repo, _ := f.repoOwnedBy(a, "re2")
+	first := prAt(f, 0, 1, 0)
+	merge := prAt(f, 2, 10, 0)
+	prRunEnding(f, a, repo, 2100, merge.Add(-3*time.Hour), "")
+	prRunEnding(f, a, repo, 2100, merge.Add(-time.Hour), "")
+	prSeed(f, repo, 2100, first, "merged", prOpened(first), prMergeProvider(merge))
+	prAssertNoEventAfterHead(f, repo)
+
+	re := prGetFlowRunEnd(f, a, "/api/analytics/flow?window=7d")
+	prWantRunEnd(t, "latest run", re, 1, 0, 1, 0)
+	prWantSeconds(t, "p50", re.P50Seconds, 3600)
+	prWantSeconds(t, "p90", re.P90Seconds, 3600)
+
+	// A second PR whose run ended exactly at the merge: gaps 3600 and 0.
+	merge2 := prAt(f, 3, 10, 0)
+	prRunEnding(f, a, repo, 2101, merge2, "")
+	prSeed(f, repo, 2101, first, "merged", prOpened(first), prMergeProvider(merge2))
+	prAssertNoEventAfterHead(f, repo)
+	re = prGetFlowRunEnd(f, a, "/api/analytics/flow?window=7d")
+	prWantRunEnd(t, "run ending at the merge", re, 2, 0, 2, 0)
+	prWantSeconds(t, "p50", re.P50Seconds, 1800)
+	prWantSeconds(t, "p90", re.P90Seconds, 3240)
+	prWantSeconds(t, "quality", prGetQuality(f, a, "/api/analytics/quality?window=7d").Rework.RunEndToMergeSeconds, 1800)
+}
+
+// The run-end filters: another user's run, a run of a kind that is not a delivery kind and a run
+// that ended after the merge are ignored; the harness and repo filters apply to the runs; a PR no
+// run of the scope references is not counted at all; owner B's later run on A's PR does not move
+// A's view while the all-users view takes it.
+func TestAnalyticsRunEndToMergeFiltersLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2089)
+	admin, a, b := f.user(true), f.user(false), f.user(false)
+	connA := f.conn(a)
+	repoA, _ := f.repoOn(connA, "re3a")
+	repoA2, _ := f.repoOn(connA, "re3a2")
+	first := prAt(f, 0, 1, 0)
+	mergeAt := func(day int) time.Time { return prAt(f, day, 10, 0) }
+	seedMerged := func(repo uuid.UUID, mr int64, merge time.Time) {
+		prSeed(f, repo, mr, first, "merged", prOpened(first), prMergeProvider(merge))
+	}
+
+	// PR 1: A's run 100 s before the merge. B's later run (10 s before), an eval trial (5 s before)
+	// and a run that ended after the merge must all be ignored in A's view.
+	prRunEnding(f, a, repoA, 3001, mergeAt(1).Add(-100*time.Second), "")
+	prRunEnding(f, b, repoA, 3001, mergeAt(1).Add(-10*time.Second), "")
+	prEvalTrialEnding(f, a, repoA, 3001, mergeAt(1).Add(-5*time.Second))
+	prRunEnding(f, a, repoA, 3001, mergeAt(1).Add(time.Hour), "")
+	seedMerged(repoA, 3001, mergeAt(1))
+	// PR 2 (second repo): a claude run 50 s and a codex run 300 s before the merge.
+	prRunEnding(f, a, repoA2, 3002, mergeAt(2).Add(-50*time.Second), "claude")
+	prRunEnding(f, a, repoA2, 3002, mergeAt(2).Add(-300*time.Second), "codex")
+	seedMerged(repoA2, 3002, mergeAt(2))
+	// PR 3: only an unfinished run. PR 4: only a run that ended after the merge. Both count as
+	// no_run_end.
+	prRunUnfinished(f, a, repoA, 3003, prAt(f, 0, 2, 0))
+	seedMerged(repoA, 3003, mergeAt(3))
+	prRunEnding(f, a, repoA, 3004, mergeAt(4).Add(time.Minute), "")
+	seedMerged(repoA, 3004, mergeAt(4))
+	// PR 5: only B's run references it, 20 s before the merge. A has no run on it and B owns no
+	// connection, so it is in neither owner's scope; only the all-users view counts it.
+	prRunEnding(f, b, repoA, 3005, mergeAt(5).Add(-20*time.Second), "")
+	seedMerged(repoA, 3005, mergeAt(5))
+	prAssertNoEventAfterHead(f, repoA, repoA2)
+
+	owner := "/api/analytics/flow?window=7d"
+	re := prGetFlowRunEnd(f, a, owner)
+	prWantRunEnd(t, "A", re, 2, 2, 2, 0)
+	prWantSeconds(t, "A p50", re.P50Seconds, 75)
+	prWantSeconds(t, "A p90", re.P90Seconds, 95)
+
+	// The harness filter keeps only the codex run of PR 2: PRs whose runs all fail it leave the
+	// scope, they are not counted as unmeasured.
+	re = prGetFlowRunEnd(f, a, owner+"&harness=codex")
+	prWantRunEnd(t, "A codex", re, 1, 0, 1, 0)
+	prWantSeconds(t, "A codex p50", re.P50Seconds, 300)
+	prWantSeconds(t, "A codex p90", re.P90Seconds, 300)
+	// The repo filter: the second repo has only PR 2 (its latest run is the claude one); the first
+	// has PR 1 measured and two unmeasured.
+	re = prGetFlowRunEnd(f, a, owner+"&repo="+repoA2.String())
+	prWantRunEnd(t, "A repo 2", re, 1, 0, 1, 0)
+	prWantSeconds(t, "A repo 2 p50", re.P50Seconds, 50)
+	re = prGetFlowRunEnd(f, a, owner+"&repo="+repoA.String())
+	prWantRunEnd(t, "A repo 1", re, 1, 2, 1, 0)
+	prWantSeconds(t, "A repo 1 p50", re.P50Seconds, 100)
+
+	// B owns no connection that observed anything.
+	re = prGetFlowRunEnd(f, b, owner)
+	prWantRunEnd(t, "B", re, 0, 0, 0, 0)
+	prWantNoMergeHistory(t, "B p50", re.P50Seconds)
+
+	// All users: B's later run takes PR 1 (10 s), PR 5 joins (20 s) and PR 2 keeps 50 s.
+	re = prGetFlowRunEnd(f, admin, "/api/admin/analytics/flow?window=7d")
+	prWantRunEnd(t, "all users", re, 3, 2, 3, 0)
+	prWantSeconds(t, "all users p50", re.P50Seconds, 20)
+	prWantSeconds(t, "all users p90", re.P90Seconds, 44)
+	// An admin selecting user=A reads what A's owner route reads.
+	sel := prGetFlowRunEnd(f, admin, "/api/admin/analytics/flow?window=7d&user="+a.String())
+	prWantRunEnd(t, "admin user=A", sel, 2, 2, 2, 0)
+	prWantSeconds(t, "admin user=A p50", sel.P50Seconds, 75)
+}
+
+// With nothing measured both percentiles are null with the reason no_merge_history, in Flow and in
+// Quality, whether the scope has unmeasured merges or no history at all; the counts stay numbers.
+func TestAnalyticsRunEndToMergeNothingMeasuredLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2090)
+	a, empty := f.user(false), f.user(false)
+	repo, _ := f.repoOwnedBy(a, "re4")
+	first := prAt(f, 0, 1, 0)
+	prRunUnfinished(f, a, repo, 4001, prAt(f, 0, 2, 0))
+	prSeed(f, repo, 4001, first, "merged", prOpened(first), prMergeProvider(prAt(f, 2, 10, 0)))
+	prAssertNoEventAfterHead(f, repo)
+
+	re := prGetFlowRunEnd(f, a, "/api/analytics/flow?window=7d")
+	prWantRunEnd(t, "unmeasured", re, 0, 1, 0, 0)
+	prWantNoMergeHistory(t, "p50", re.P50Seconds)
+	prWantNoMergeHistory(t, "p90", re.P90Seconds)
+	prWantNoMergeHistory(t, "quality", prGetQuality(f, a, "/api/analytics/quality?window=7d").Rework.RunEndToMergeSeconds)
+
+	re = prGetFlowRunEnd(f, empty, "/api/analytics/flow?window=7d")
+	prWantRunEnd(t, "no history", re, 0, 0, 0, 0)
+	prWantNoMergeHistory(t, "p50", re.P50Seconds)
+	prWantNoMergeHistory(t, "p90", re.P90Seconds)
+	prWantNoMergeHistory(t, "quality", prGetQuality(f, empty, "/api/analytics/quality?window=7d").Rework.RunEndToMergeSeconds)
 }

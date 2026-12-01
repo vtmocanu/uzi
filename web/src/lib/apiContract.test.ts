@@ -87,6 +87,7 @@ import type {
   AnalyticsFlowElapsedCellDTO,
   AnalyticsFlowElapsedDTO,
   AnalyticsFlowDTO,
+  AnalyticsFlowRunEndToMergeDTO,
 } from "./apiTypes";
 import analyticsReliabilityFull from "../../../fixtures/api-contract/analytics_reliability.full.json";
 import analyticsReliabilityZero from "../../../fixtures/api-contract/analytics_reliability.zero.json";
@@ -3133,6 +3134,10 @@ describe("analytics flow contract (issue #4729)", () => {
   const _elapsed: never = null as unknown as AnalyticsKeyDiff<AnalyticsFlowElapsedDTO, ElapsedFull>;
   const _bin: never = null as unknown as AnalyticsKeyDiff<AnalyticsFlowHistogramBinDTO, ElapsedFull["histogram"][number]>;
   const _elapsedCell: never = null as unknown as AnalyticsKeyDiff<AnalyticsFlowElapsedCellDTO, ElapsedFull["buckets"][number]>;
+  // Issue #4892: run_end_to_merge is optional on the type (absent in a stored document built before
+  // the upgrade) and present in the full fixture, so the key diff runs on the member itself.
+  const _runEnd: never = null as unknown as AnalyticsKeyDiff<AnalyticsFlowRunEndToMergeDTO, Full["run_end_to_merge"]>;
+  const _runEndSources: never = null as unknown as AnalyticsKeyDiff<AnalyticsFlowRunEndToMergeDTO["time_sources"], Full["run_end_to_merge"]["time_sources"]>;
 
   // Exactly which fields of each DTO admit null.
   type NullKeys<T> = { [K in keyof T]-?: null extends T[K] ? K : never }[keyof T];
@@ -3147,6 +3152,10 @@ describe("analytics flow contract (issue #4729)", () => {
   const _nFirst: never = null as unknown as NullKeys<AnalyticsFlowFirstStartDTO>;
   const _nPlan: never = null as unknown as NullKeys<AnalyticsFlowPlanResponseDTO>;
   const _nElapsedCell: never = null as unknown as NullKeys<AnalyticsFlowElapsedCellDTO>;
+  // run_end_to_merge is omitempty (absent, never null); its percentiles are nullable numbers whose
+  // value and reason are present-as-null inside, and its counts never null.
+  const _nRunEnd: never = null as unknown as NullKeys<AnalyticsFlowRunEndToMergeDTO>;
+  const _runEndOptional: Record<never, never> extends Pick<AnalyticsFlowDTO, "run_end_to_merge"> ? true : never = true;
   const _nWaiting: never = null as unknown as NullKeys<AnalyticsFlowWaitingDTO>;
   const _nActivity: never = null as unknown as NullKeys<AnalyticsFlowActivityDTO> | NullKeys<AnalyticsFlowCreatedDTO> | NullKeys<AnalyticsFlowFinishedDTO>;
   const _nCells: never = null as unknown as
@@ -3167,9 +3176,9 @@ describe("analytics flow contract (issue #4729)", () => {
   void [
     _top, _filters, _waiting, _waitState, _activity, _created, _createdCell, _finished, _counts, _finishedCell, _first,
     _plan, _unknown, _responseReasons, _funnel, _stages, _planning, _outcomes, _disclosure, _prUnits, _prCell, _approval,
-    _approvalUnknown, _approvalReasons, _elapsed, _bin, _elapsedCell,
+    _approvalUnknown, _approvalReasons, _elapsed, _bin, _elapsedCell, _runEnd, _runEndSources,
     _nTop, _nFilters, _nWaitState, _nFunnel, _nApproval, _nElapsed, _nBin, _nFirst, _nPlan, _nElapsedCell, _nWaiting,
-    _nActivity, _nCells, _nCounts,
+    _nActivity, _nCells, _nCounts, _nRunEnd, _runEndOptional,
   ];
 
   it("accepts the full fixture", () => {
@@ -3188,6 +3197,13 @@ describe("analytics flow contract (issue #4729)", () => {
     expect(full.approval.unknown.reasons.no_evidence).toBe(1);
     expect(full.issue_elapsed.histogram[0].upper_seconds).toBe(1.5);
     expect(full.issue_elapsed.buckets[0].partial).toBe(true);
+    expect(full.run_end_to_merge).toEqual({
+      p50_seconds: { value: 1.5, reason: "x" },
+      p90_seconds: { value: 1.5, reason: "x" },
+      measured: 1,
+      no_run_end: 1,
+      time_sources: { provider: 1, observation_fallback: 1 },
+    });
   });
 
   it("accepts the zero fixture: lists null, nullable scalars null", () => {
@@ -3207,6 +3223,7 @@ describe("analytics flow contract (issue #4729)", () => {
     expect(zero.issue_elapsed.buckets).toBeNull();
     expect(zero.history_start).toBeNull();
     expect(zero.waiting_now.total).toBe(0);
+    expect("run_end_to_merge" in zero).toBe(false);
   });
 });
 

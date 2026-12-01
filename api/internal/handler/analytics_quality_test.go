@@ -299,8 +299,8 @@ func TestMapAnalyticsQualityEmptyDocHasNoNilSlices(t *testing.T) {
 	if r := dto.Rework.MergeDayActivity.Reason; r == nil || *r != "no_merge_history" {
 		t.Fatalf("merge_day_activity reason = %v, want no_merge_history", r)
 	}
-	if r := dto.Rework.RunEndToMergeSeconds.Reason; r == nil || *r != "not_tracked" {
-		t.Fatalf("run_end_to_merge_seconds reason = %v, want not_tracked", r)
+	if r := dto.Rework.RunEndToMergeSeconds.Reason; r == nil || *r != "no_merge_history" {
+		t.Fatalf("run_end_to_merge_seconds reason = %v, want no_merge_history", r)
 	}
 	if dto.Rework.Retention != "retained_runs_only" || dto.Judge.Selection != "retained_target_properties" ||
 		dto.CrossCheck.Plan.Undated.Window != "not_applied" || dto.CrossCheck.Pending.Window != "not_applied" {

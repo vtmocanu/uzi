@@ -55,14 +55,21 @@ var prOutcomesLimitations = []string{
 	"retention_policy_history_unknown",
 }
 
+// prReasonNoMergeHistory is the reason of a Quality or Flow measure over the counted first
+// merges (merge_day_activity, run_end_to_merge) when no merge is counted, or none is measured.
+const prReasonNoMergeHistory = "no_merge_history"
+
 // prOutcomesResult is the PR outcomes of one request: the DTO plus the counts the Quality
-// merge-day activity needs. dto is never mutated after it is built, because the stored build
-// shares one result across the Spend variants (analyticsDeps.prOutcomesMemo).
+// merge-day activity and the run end to merge need. Neither dto nor runEnd is mutated after it
+// is built, because the stored build shares one result across the Spend, Quality and Flow
+// variants (analyticsDeps.prOutcomesMemo).
 type prOutcomesResult struct {
 	dto *apitypes.AnalyticsPROutcomesDTO
 	// merges is the number of counted first merges in the window and mergeDays the number of
 	// local days holding at least one of them.
 	merges, mergeDays int64
+	// runEnd is the run end to merge of those merges, as the statement computed it.
+	runEnd store.AnalyticsPROutcomesRunEnd
 }
 
 // analyticsPROutcomesStatement is the one PR outcomes statement a request runs: owner-shaped
@@ -233,10 +240,61 @@ func buildPROutcomes(doc store.AnalyticsPROutcomesDoc, b analytics.Bounds, horiz
 	if merges > 0 && doc.MergeDays <= 0 {
 		return prOutcomesResult{}, errors.New("analytics: PR outcomes document counts merges but no merge day")
 	}
+	if err := checkPRRunEnd(doc.RunEnd, merges); err != nil {
+		return prOutcomesResult{}, err
+	}
 	if out.MergedTimeSources.ObservationFallback > 0 || out.ClosedTimeSources.ObservationFallback > 0 {
 		out.Limitations = append(out.Limitations, prLimitationObservationFallback)
 	}
-	return prOutcomesResult{dto: out, merges: merges, mergeDays: doc.MergeDays}, nil
+	return prOutcomesResult{dto: out, merges: merges, mergeDays: doc.MergeDays, runEnd: doc.RunEnd}, nil
+}
+
+// checkPRRunEnd rejects a run end document that contradicts the merge count: every counted merge
+// is measured or not, the measured ones split by time source, and the percentiles exist exactly
+// when something is measured. A wrong value is an error, never shown.
+func checkPRRunEnd(re store.AnalyticsPROutcomesRunEnd, merges int64) error {
+	switch {
+	case re.Measured < 0 || re.NoRunEnd < 0:
+		return errors.New("analytics: PR outcomes run end has a negative count")
+	case re.Measured+re.NoRunEnd != merges:
+		return fmt.Errorf("analytics: PR outcomes run end covers %d merges, the buckets count %d", re.Measured+re.NoRunEnd, merges)
+	case re.Provider+re.ObservationFallback != re.Measured:
+		return fmt.Errorf("analytics: PR outcomes run end splits %d measured merges by time source into %d", re.Measured, re.Provider+re.ObservationFallback)
+	case re.Measured > 0 && (re.P50 == nil || re.P90 == nil), re.Measured == 0 && (re.P50 != nil || re.P90 != nil):
+		return errors.New("analytics: PR outcomes run end percentiles do not match its measured count")
+	}
+	return nil
+}
+
+// prNoMergeHistory is a null measure with reason no_merge_history.
+func prNoMergeHistory() apitypes.AnalyticsNullableNumberDTO {
+	reason := prReasonNoMergeHistory
+	return apitypes.AnalyticsNullableNumberDTO{Reason: &reason}
+}
+
+// prRunEndSeconds is one run end to merge percentile: the value when something is measured, else
+// null with reason no_merge_history. The value is copied so a result shared through the memo is
+// never aliased by a response.
+func prRunEndSeconds(measured int64, v *float64) apitypes.AnalyticsNullableNumberDTO {
+	if measured <= 0 || v == nil {
+		return prNoMergeHistory()
+	}
+	c := *v
+	return apitypes.AnalyticsNullableNumberDTO{Value: &c}
+}
+
+// flowRunEndToMerge maps the run end to merge of the PR outcomes into the Flow DTO.
+func flowRunEndToMerge(pr prOutcomesResult) *apitypes.AnalyticsFlowRunEndToMergeDTO {
+	re := pr.runEnd
+	return &apitypes.AnalyticsFlowRunEndToMergeDTO{
+		P50Seconds: prRunEndSeconds(re.Measured, re.P50),
+		P90Seconds: prRunEndSeconds(re.Measured, re.P90),
+		Measured:   re.Measured,
+		NoRunEnd:   re.NoRunEnd,
+		TimeSources: apitypes.AnalyticsPRTimeSourcesDTO{
+			Provider: re.Provider, ObservationFallback: re.ObservationFallback,
+		},
+	}
 }
 
 // mergedCoverage is the coverage of the merged series of the bucket [s, e) given the history

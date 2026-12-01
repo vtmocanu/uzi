@@ -36,6 +36,8 @@ func prDoc(x *time.Time, mergeDays int64, buckets ...store.AnalyticsPROutcomesBu
 	doc := store.AnalyticsPROutcomesDoc{MergeDays: mergeDays, Buckets: buckets}
 	for i := range doc.Buckets {
 		doc.Buckets[i].Index = i
+		// Every counted merge is unmeasured unless a test sets doc.RunEnd itself.
+		doc.RunEnd.NoRunEnd += doc.Buckets[i].Merged
 	}
 	if x != nil {
 		s := x.UTC().Format("2006-01-02T15:04:05.000000Z")
@@ -384,14 +386,84 @@ func TestQualityMergeDayActivityMapping(t *testing.T) {
 			t.Fatalf("no merges = %+v, want null with no_merge_history", n)
 		}
 	}
-	// run_end_to_merge_seconds stays not tracked in this change.
+	// Nothing measured: run_end_to_merge_seconds is null with no_merge_history, never not_tracked.
 	req := mustParseAnalytics(t, "window=7d", false, analytics.SectionQuality, uuid.New())
 	b := mustQualityBounds(t)
 	dto := mapAnalyticsQuality(req, b, store.AnalyticsQualityDoc{}, prOutcomesResult{merges: 6, mergeDays: 4})
 	if m := dto.Rework.MergeDayActivity; m.Value == nil || *m.Value != 1.5 {
 		t.Fatalf("merge_day_activity = %+v", m)
 	}
-	if r := dto.Rework.RunEndToMergeSeconds; r.Value != nil || r.Reason == nil || *r.Reason != "not_tracked" {
+	if r := dto.Rework.RunEndToMergeSeconds; r.Value != nil || r.Reason == nil || *r.Reason != "no_merge_history" {
 		t.Fatalf("run_end_to_merge_seconds = %+v", r)
+	}
+	// Measured: the Quality value is the p50 and not the p90.
+	p50, p90 := 200.0, 840.0
+	dto = mapAnalyticsQuality(req, b, store.AnalyticsQualityDoc{}, prOutcomesResult{
+		merges: 4, mergeDays: 1,
+		runEnd: store.AnalyticsPROutcomesRunEnd{Measured: 3, NoRunEnd: 1, P50: &p50, P90: &p90, Provider: 3},
+	})
+	if r := dto.Rework.RunEndToMergeSeconds; r.Value == nil || *r.Value != 200 || r.Reason != nil {
+		t.Fatalf("run_end_to_merge_seconds = %+v, want 200 with no reason", r)
+	}
+}
+
+// The run end to merge of the PR outcomes maps into the Flow DTO, with both percentiles null and
+// the reason no_merge_history exactly when nothing is measured, and a response never aliases the
+// memoized result.
+func TestFlowRunEndToMergeMapping(t *testing.T) {
+	p50, p90 := 200.0, 840.0
+	res := prOutcomesResult{runEnd: store.AnalyticsPROutcomesRunEnd{
+		Measured: 3, NoRunEnd: 1, P50: &p50, P90: &p90, Provider: 2, ObservationFallback: 1,
+	}}
+	got := flowRunEndToMerge(res)
+	if got.Measured != 3 || got.NoRunEnd != 1 || got.TimeSources.Provider != 2 || got.TimeSources.ObservationFallback != 1 {
+		t.Fatalf("counts = %+v", got)
+	}
+	if v := got.P50Seconds; v.Value == nil || *v.Value != 200 || v.Reason != nil {
+		t.Fatalf("p50 = %+v", v)
+	}
+	if v := got.P90Seconds; v.Value == nil || *v.Value != 840 || v.Reason != nil {
+		t.Fatalf("p90 = %+v", v)
+	}
+	*got.P50Seconds.Value = -1
+	if p50 != 200 {
+		t.Fatal("the response aliases the shared result")
+	}
+
+	none := flowRunEndToMerge(prOutcomesResult{runEnd: store.AnalyticsPROutcomesRunEnd{NoRunEnd: 2}})
+	for name, v := range map[string]apitypes.AnalyticsNullableNumberDTO{"p50": none.P50Seconds, "p90": none.P90Seconds} {
+		if v.Value != nil || v.Reason == nil || *v.Reason != "no_merge_history" {
+			t.Fatalf("%s with nothing measured = %+v", name, v)
+		}
+	}
+	if none.Measured != 0 || none.NoRunEnd != 2 {
+		t.Fatalf("counts = %+v", none)
+	}
+}
+
+// A run end document that contradicts the merge count is an error, never a wrong value.
+func TestPROutcomesRejectsContradictoryRunEnd(t *testing.T) {
+	x := prDay(1)
+	p := 10.0
+	merged := store.AnalyticsPROutcomesBucket{Merged: 2, MergedProvider: 2}
+	good := store.AnalyticsPROutcomesRunEnd{Measured: 2, P50: &p, P90: &p, Provider: 2}
+	for name, re := range map[string]store.AnalyticsPROutcomesRunEnd{
+		"counts miss a merge":       {Measured: 1, P50: &p, P90: &p, Provider: 1},
+		"split misses a measured":   {Measured: 2, P50: &p, P90: &p, Provider: 1},
+		"measured without p50":      {Measured: 2, P90: &p, Provider: 2},
+		"measured without p90":      {Measured: 2, P50: &p, Provider: 2},
+		"percentile with none":      {NoRunEnd: 2, P50: &p},
+		"negative unmeasured count": {Measured: 3, NoRunEnd: -1, P50: &p, P90: &p, Provider: 3},
+	} {
+		doc := prDoc(&x, 1, merged)
+		doc.RunEnd = re
+		if _, err := buildPROutcomes(doc, prDayBounds(1), nil); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+	doc := prDoc(&x, 1, merged)
+	doc.RunEnd = good
+	if _, err := buildPROutcomes(doc, prDayBounds(1), nil); err != nil {
+		t.Errorf("a consistent run end is fine: %v", err)
 	}
 }

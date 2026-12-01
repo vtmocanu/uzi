@@ -62,6 +62,12 @@ mg AS MATERIALIZED (
     FROM ev v
     WHERE v.first_merge AND NOT v.obs_bootstrap AND v.bidx IS NOT NULL
 ),
+re AS MATERIALIZED (
+    SELECT m.repo_id, m.mr_iid, m.ev_at, m.time_source, max(s.finished_at) AS run_end
+    FROM mg m
+    LEFT JOIN sr s ON s.repo_id = m.repo_id AND s.mr_iid = m.mr_iid AND s.finished_at <= m.ev_at
+    GROUP BY m.repo_id, m.mr_iid, m.ev_at, m.time_source
+),
 cl AS MATERIALIZED (
     SELECT DISTINCT ON (v.repo_id, v.mr_iid, v.bidx) v.repo_id, v.mr_iid, v.bidx, v.ev_at, v.time_source
     FROM ev v
@@ -101,7 +107,15 @@ SELECT jsonb_build_object(
             'bootstrap_merged', COALESCE(c.bootstrap_merged, 0),
             'bootstrap_closed', COALESCE(c.bootstrap_closed, 0)) ORDER BY bk.idx)
         FROM bk LEFT JOIN cnt c ON c.bidx = bk.idx), '[]'::jsonb),
-    'merge_days', (SELECT count(DISTINCT width_bucket(m.ev_at, $1::timestamptz[])) FROM mg m)
+    'merge_days', (SELECT count(DISTINCT width_bucket(m.ev_at, $1::timestamptz[])) FROM mg m),
+    'run_end', (SELECT jsonb_build_object(
+            'measured', count(r.run_end),
+            'no_run_end', count(*) FILTER (WHERE r.run_end IS NULL),
+            'p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (r.ev_at - r.run_end))::float8),
+            'p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM (r.ev_at - r.run_end))::float8),
+            'provider', count(r.run_end) FILTER (WHERE r.time_source = 'provider'),
+            'observation_fallback', count(r.run_end) FILTER (WHERE r.time_source = 'observation_fallback'))
+        FROM re r)
 )::jsonb
 `
 
@@ -134,6 +148,15 @@ type AnalyticsAllPROutcomesParams struct {
 // merge counts once, ever (unique index). A close counts at most once per PR per bucket, with the
 // time source of the earliest close of that bucket. An observation-only bootstrap (first seen in
 // that state, no provider time) is counted apart and never as a merge or a close.
+//
+// Run end to merge: for each counted first merge, re is the latest finished_at of the scope's
+// delivery runs on that PR (the same sr rows that define the PR set, so the same scope, repo,
+// harness and kind filters) that finished at or before the merge's event time. A merge with no
+// such run is counted as no_run_end. The run_end document member reports the measured and
+// unmeasured counts, the p50 and p90 of the seconds from run end to merge (each its own
+// percentile over the same values, null when nothing is measured) and the measured merges split
+// by the merge's time source. re reads the sr rows already materialized for the PR set, so the
+// runs table is still read once.
 //
 // Window prefilter: it lives only inside ev, never on hd (hd also carries the PRs whose heads are
 // older than the window, so the first observation time stays the minimum over the whole scope).
@@ -210,6 +233,12 @@ mg AS MATERIALIZED (
     FROM ev v
     WHERE v.first_merge AND NOT v.obs_bootstrap AND v.bidx IS NOT NULL
 ),
+re AS MATERIALIZED (
+    SELECT m.repo_id, m.mr_iid, m.ev_at, m.time_source, max(s.finished_at) AS run_end
+    FROM mg m
+    LEFT JOIN sr s ON s.repo_id = m.repo_id AND s.mr_iid = m.mr_iid AND s.finished_at <= m.ev_at
+    GROUP BY m.repo_id, m.mr_iid, m.ev_at, m.time_source
+),
 cl AS MATERIALIZED (
     SELECT DISTINCT ON (v.repo_id, v.mr_iid, v.bidx) v.repo_id, v.mr_iid, v.bidx, v.ev_at, v.time_source
     FROM ev v
@@ -249,7 +278,15 @@ SELECT jsonb_build_object(
             'bootstrap_merged', COALESCE(c.bootstrap_merged, 0),
             'bootstrap_closed', COALESCE(c.bootstrap_closed, 0)) ORDER BY bk.idx)
         FROM bk LEFT JOIN cnt c ON c.bidx = bk.idx), '[]'::jsonb),
-    'merge_days', (SELECT count(DISTINCT width_bucket(m.ev_at, $1::timestamptz[])) FROM mg m)
+    'merge_days', (SELECT count(DISTINCT width_bucket(m.ev_at, $1::timestamptz[])) FROM mg m),
+    'run_end', (SELECT jsonb_build_object(
+            'measured', count(r.run_end),
+            'no_run_end', count(*) FILTER (WHERE r.run_end IS NULL),
+            'p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (r.ev_at - r.run_end))::float8),
+            'p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM (r.ev_at - r.run_end))::float8),
+            'provider', count(r.run_end) FILTER (WHERE r.time_source = 'provider'),
+            'observation_fallback', count(r.run_end) FILTER (WHERE r.time_source = 'observation_fallback'))
+        FROM re r)
 )::jsonb
 `
 
@@ -283,6 +320,15 @@ type AnalyticsOwnerPROutcomesParams struct {
 // merge counts once, ever (unique index). A close counts at most once per PR per bucket, with the
 // time source of the earliest close of that bucket. An observation-only bootstrap (first seen in
 // that state, no provider time) is counted apart and never as a merge or a close.
+//
+// Run end to merge: for each counted first merge, re is the latest finished_at of the scope's
+// delivery runs on that PR (the same sr rows that define the PR set, so the same scope, repo,
+// harness and kind filters) that finished at or before the merge's event time. A merge with no
+// such run is counted as no_run_end. The run_end document member reports the measured and
+// unmeasured counts, the p50 and p90 of the seconds from run end to merge (each its own
+// percentile over the same values, null when nothing is measured) and the measured merges split
+// by the merge's time source. re reads the sr rows already materialized for the PR set, so the
+// runs table is still read once.
 //
 // Window prefilter: it lives only inside ev, never on hd (hd also carries the PRs whose heads are
 // older than the window, so the first observation time stays the minimum over the whole scope).
