@@ -9,7 +9,10 @@ import { PassThrough, Readable } from "node:stream";
 import { getEventListeners } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
-import { GitCache, PLANNING_REFUSAL_TOKENS, classifyPlanningCaptureError, gitEnv } from "../src/git.js";
+import {
+  GitCache, PLANNING_REFUSAL_TOKENS, classifyPlanningCaptureError, gitEnv, parsePlanningCaptureTiming,
+  type PlanningTimingSink,
+} from "../src/git.js";
 import type { BoundaryProcessHandle, BoundaryProcessRequest } from "../src/harness.js";
 import { TickSpawner } from "../src/tick-spawner.js";
 import { RUNNER_UID, runnerPath, runnerTmpdir, uidSplitActive } from "../src/runner-uid.js";
@@ -65,6 +68,16 @@ async function assertRefused(pending: Promise<unknown>, refusal: string, diagnos
   const got = await refusalOf(pending);
   assert.deepEqual({ refusal: got.refusal, diagnostic: got.diagnostic }, { refusal, diagnostic });
 }
+// Tee a handle's stderr through a PassThrough so the transport still receives every byte
+// while the test records the raw helper stderr (Node warnings included).
+function teeStderr(handle: BoundaryProcessHandle, record: (chunk: Buffer) => void): BoundaryProcessHandle {
+  const source = handle.stderr;
+  if (!source) return handle;
+  const out = new PassThrough();
+  source.on("data", (chunk: Buffer) => record(chunk));
+  source.pipe(out);
+  return { stdin: handle.stdin, stdout: handle.stdout, stderr: out, completed: handle.completed, cancel: () => handle.cancel() };
+}
 // TickSpawner enters cwd before runnerCommand switches identity. Launch from the
 // worker cwd, then enter the private clone inside the trusted Node capture helper.
 function captureSpawnRequest(request: BoundaryProcessRequest): BoundaryProcessRequest {
@@ -95,12 +108,14 @@ async function fixture(options: {
   gitTimeoutMs?: number;
   // Stage the seed with `git add -f` so files matching the seed's own .gitignore are committed.
   forceAdd?: boolean;
+  // Receives every raw stderr chunk of the capture helper (the transport still gets all bytes).
+  onStderr?: (chunk: Buffer) => void;
 } = {}): Promise<{
   cache: GitCache; clone: string; bare: string; protectedRoot: string; base: string; data: string; tmp: string;
   git: (...args: string[]) => Promise<string>;
   bareGit: (...args: string[]) => Promise<string>;
   looseBareObjects: () => Promise<void>;
-  capture: (signal?: AbortSignal) => Promise<Buffer>;
+  capture: (signal?: AbortSignal, timing?: PlanningTimingSink) => Promise<Buffer>;
   dispose: () => Promise<void>;
 }> {
   const data = await fixtureIO.temporaryDirectory("planning-fixture-");
@@ -197,8 +212,12 @@ async function fixture(options: {
           await nativeFs.rmdir(stage);
         }
       },
-      capture: async (signal = new AbortController().signal) => {
+      capture: async (signal = new AbortController().signal, timing) => {
         const owner = new TickSpawner({ signal, killGraceMs: options.killGraceMs ?? 100 });
+        const ownerSpawn = async (request: BoundaryProcessRequest): Promise<BoundaryProcessHandle> => {
+          const handle = await owner.spawn(request);
+          return options.onStderr ? teeStderr(handle, options.onStderr) : handle;
+        };
         const privateTmp = options.sandbox
           ? await fixtureIO.temporaryDirectory("planning-command-") : undefined;
         try {
@@ -238,7 +257,7 @@ for (const denied of [${JSON.stringify(path.join(bare, "config"))}, ${JSON.strin
               });
             }
             const spawnRequest = options.privateTmp ? { ...request, env: { ...request.env, TMPDIR: tmp } } : request;
-            if (!options.meter && !options.hook) return owner.spawn(captureSpawnRequest(spawnRequest));
+            if (!options.meter && !options.hook) return ownerSpawn(captureSpawnRequest(spawnRequest));
             // Instrument only the trusted inline capture program, preserving its argv and body.
             const argv = [...spawnRequest.argv];
             assert.equal(argv[1], "-e");
@@ -279,8 +298,8 @@ meterCp.spawn = function(...args) {
 };
 process.on("exit", () => meterFs.writeFileSync(${JSON.stringify(metricPath)}, JSON.stringify(readMetrics)));
 ` : "") + argv[2];
-            return owner.spawn(captureSpawnRequest({ ...spawnRequest, argv }));
-          }, signal, () => cache.capturePlanningDiff(clone, base, bare));
+            return ownerSpawn(captureSpawnRequest({ ...spawnRequest, argv }));
+          }, signal, () => cache.capturePlanningDiff(clone, base, bare, timing));
         } finally {
           await owner.settled();
           assert.deepEqual(owner.survivors(), []);
@@ -1445,16 +1464,19 @@ timerCp.spawn = function(...args) {
   return p;
 };
 `;
-    const f = await fixture({ hook });
+    // The transport message carries only the refusal line, so the warning is looked for in the
+    // helper's whole raw stderr, recorded by teeing the pipe the transport still reads in full.
+    const raw: Buffer[] = [];
+    const f = await fixture({ hook, onStderr: chunk => raw.push(chunk) });
     try {
       const got = await refusalOf(f.capture());
       const held = JSON.parse(await fs.readFile(path.join(f.data, "timer-held"), "utf8")) as string[];
       assert.ok(held.includes("init"), "held the helper's first command, git init: " + JSON.stringify(held));
-      assert.deepEqual({
-        refusal: got.refusal,
-        diagnostic: got.diagnostic,
-        timeoutWarning: /TimeoutNegativeWarning/.test(got.message),
-      }, { refusal: "diff_failed", diagnostic: "git_deadline", timeoutWarning: false });
+      const stderr = Buffer.concat(raw).toString();
+      assert.match(stderr, /^UZI-PLANNING-REFUSAL git_deadline\n/, "the helper stderr was recorded");
+      assert.doesNotMatch(stderr, /TimeoutNegativeWarning/);
+      assert.deepEqual({ refusal: got.refusal, diagnostic: got.diagnostic },
+        { refusal: "diff_failed", diagnostic: "git_deadline" });
     } finally { await f.dispose(); }
   });
 
@@ -2309,5 +2331,473 @@ for (let i = 0; i < 50000; i++) {
       t.diagnostic("synthetic 50k capture alone took " + (Date.now() - started) + " ms");
       assert.equal(captured.length, 0);
     } finally { await f.dispose(); }
+  });
+});
+
+// Measurement-only phase timing of PLANNING_CAPTURE_HELPER (#4911): the parser, the transport
+// plumbing and the real helper. No timing value changes a classification or the captured bytes.
+describe("Planning capture timing frame (#4911)", () => {
+  const PREFIX = "bounded runner process failed: ";
+  const FRAME = "UZI-PLANNING-TIMING base=1 index=2 walk=30 ignore=10 compare=4 patch=5 total=60 entries=7 dirs=2 source_bytes=99";
+  const FRAME_TIMING = { base: 1, index: 2, walk: 30, ignore: 10, compare: 4, patch: 5, total: 60, entries: 7, dirs: 2, source_bytes: 99 };
+  const REFUSAL = "UZI-PLANNING-REFUSAL untracked_path_cap";
+  const REFUSAL_CLASS = { refusal: "too_many_untracked", diagnostic: "untracked_path_cap" };
+  const SENT = "SENTINEL-4911";
+  const STALE = (): PlanningTimingSink => ({ timing: { total: 999999 } });
+  const emptySink = (sink: PlanningTimingSink): boolean => !("timing" in sink);
+
+  describe("parsePlanningCaptureTiming", () => {
+    it("accepts a valid frame in both outcomes and returns a plain object", () => {
+      const success = parsePlanningCaptureTiming(FRAME + "\n", "success");
+      assert.deepEqual(success, FRAME_TIMING);
+      assert.equal(Object.getPrototypeOf(success), Object.prototype);
+      assert.deepEqual(parsePlanningCaptureTiming(REFUSAL + "\n" + FRAME + "\nError: x\n    at y", "refusal"), FRAME_TIMING);
+      assert.deepEqual(parsePlanningCaptureTiming("UZI-PLANNING-TIMING total=0 entries=0 dirs=0 source_bytes=0\n", "success"),
+        { total: 0, entries: 0, dirs: 0, source_bytes: 0 });
+    });
+
+    it("reads nothing past the frame", () => {
+      const other = "UZI-PLANNING-TIMING total=1 entries=1 dirs=1 source_bytes=1";
+      assert.deepEqual(parsePlanningCaptureTiming(FRAME + "\n" + other + "\n", "success"), FRAME_TIMING);
+      assert.deepEqual(parsePlanningCaptureTiming(REFUSAL + "\n" + FRAME + "\n" + other + "\n", "refusal"), FRAME_TIMING);
+    });
+
+    const oversize = "UZI-PLANNING-TIMING " + ["base", "index", "walk", "ignore", "compare", "patch", "total", "entries", "dirs", "source_bytes"]
+      .map(key => key + "=9007199254740991").join(" ");
+    const rejected: Array<[string, string]> = [
+      ["unknown key", "UZI-PLANNING-TIMING foo=1"],
+      ["duplicate key", "UZI-PLANNING-TIMING total=1 total=2"],
+      ["fraction", "UZI-PLANNING-TIMING total=1.5"],
+      ["exponent", "UZI-PLANNING-TIMING total=1e3"],
+      ["negative", "UZI-PLANNING-TIMING total=-1"],
+      ["leading zero", "UZI-PLANNING-TIMING total=01"],
+      ["unsafe integer", "UZI-PLANNING-TIMING total=9007199254740992"],
+      ["oversize line", oversize],
+      ["extra token", "UZI-PLANNING-TIMING total=1 extra"],
+      ["trailing space", "UZI-PLANNING-TIMING total=1 "],
+      ["tab", "UZI-PLANNING-TIMING total=1\tentries=2"],
+      ["no keys", "UZI-PLANNING-TIMING"],
+      ["wrong tag", "UZI-PLANNING-TIMINGS total=1"],
+    ];
+    it("keeps the oversize case otherwise valid, so only the 256-byte bound rejects it", () => {
+      assert.ok(Buffer.byteLength(oversize) > 256);
+      // The same ten keys with short values are valid, so the byte bound alone rejects the long form.
+      const shortForm = parsePlanningCaptureTiming(oversize.replaceAll("=9007199254740991", "=1") + "\n", "success");
+      assert.equal(Object.keys(shortForm ?? {}).length, 10);
+    });
+    for (const [label, line] of rejected) {
+      it("rejects " + label + " and keeps the refusal classified from its first line alone", () => {
+        assert.equal(parsePlanningCaptureTiming(line + "\n", "success"), undefined);
+        const stderr = REFUSAL + "\n" + line + "\nError: stack\n";
+        assert.equal(parsePlanningCaptureTiming(stderr, "refusal"), undefined);
+        assert.deepEqual(classifyPlanningCaptureError(PREFIX + stderr), classifyPlanningCaptureError(PREFIX + REFUSAL));
+        assert.deepEqual(classifyPlanningCaptureError(PREFIX + stderr), REFUSAL_CLASS);
+      });
+    }
+
+    it("rejects a truncated frame, an empty second line and a missing frame", () => {
+      assert.equal(parsePlanningCaptureTiming(FRAME, "success"), undefined);
+      assert.equal(parsePlanningCaptureTiming(REFUSAL + "\n" + FRAME, "refusal"), undefined);
+      assert.equal(parsePlanningCaptureTiming(REFUSAL + "\n\n" + FRAME + "\n", "refusal"), undefined);
+      assert.equal(parsePlanningCaptureTiming(REFUSAL + "\n", "refusal"), undefined);
+      assert.equal(parsePlanningCaptureTiming(REFUSAL, "refusal"), undefined);
+      assert.equal(parsePlanningCaptureTiming("", "success"), undefined);
+      assert.equal(parsePlanningCaptureTiming("", "refusal"), undefined);
+    });
+
+    it("never reads a frame as the first line of a refusal, or behind an invalid refusal line", () => {
+      assert.equal(parsePlanningCaptureTiming(FRAME + "\n", "refusal"), undefined);
+      assert.equal(parsePlanningCaptureTiming(FRAME + "\n" + FRAME + "\n", "refusal"), undefined);
+      for (const bad of ["UZI-PLANNING-REFUSAL secret_detected", "UZI-PLANNING-REFUSAL untracked_path_cap extra",
+        "UZI-PLANNING-REFUSAL constructor", "x UZI-PLANNING-REFUSAL untracked_path_cap", "node: bad option"]) {
+        assert.equal(parsePlanningCaptureTiming(bad + "\n" + FRAME + "\n", "refusal"), undefined, bad);
+        assert.deepEqual(classifyPlanningCaptureError(PREFIX + bad + "\n" + FRAME + "\n"),
+          classifyPlanningCaptureError(PREFIX + bad));
+      }
+      // A valid errno token is a valid refusal line.
+      assert.deepEqual(parsePlanningCaptureTiming("UZI-PLANNING-REFUSAL errno:EACCES\n" + FRAME + "\n", "refusal"), FRAME_TIMING);
+    });
+  });
+
+  describe("transport", () => {
+    let argvPromise: Promise<readonly string[]> | undefined;
+    // The real helper argv exactly as capturePlanningDiff hands it to the transport.
+    function helperArgv(): Promise<readonly string[]> {
+      argvPromise ??= (async () => {
+        const root = await nativeFs.mkdtemp(path.join(os.tmpdir(), "pt-argv-"));
+        try {
+          const cache = new GitCache(root, nullLogger());
+          let seen: readonly string[] | undefined;
+          (cache as unknown as { readBoundedPlanningOutput: (cwd: string, argv: readonly string[]) => Promise<Buffer> })
+            .readBoundedPlanningOutput = async (_cwd, argv) => { seen = argv; return Buffer.alloc(0); };
+          await cache.capturePlanningDiff(path.join(root, "runner", "repo", "issue-1"), "a".repeat(40),
+            path.join(root, "repos", "repo.git"));
+          assert.ok(seen, "capturePlanningDiff did not reach the transport");
+          return seen;
+        } finally { await nativeFs.rm(root, { recursive: true, force: true }); }
+      })();
+      return argvPromise;
+    }
+    async function planning(handle: BoundaryProcessHandle, sink?: PlanningTimingSink, timeoutMs = 2000): Promise<Buffer> {
+      const argv = await helperArgv();
+      return git.withBoundaryProcessSpawner(async () => handle, new AbortController().signal,
+        () => git.readBoundedPlanningOutput(process.cwd(), argv, timeoutMs, sink));
+    }
+    const stderrOf = (text: string | Buffer): Readable => pipe(Buffer.isBuffer(text) ? text : Buffer.from(text));
+    const failed = (text: string, code = 1, extra: Partial<BoundaryProcessHandle> = {}): BoundaryProcessHandle =>
+      fake(pipe(Buffer.from("partial")), { stderr: stderrOf(text), completed: Promise.resolve({ code }), ...extra });
+    async function rejection(pending: Promise<unknown>): Promise<Error> {
+      try { await pending; } catch (error) { return error as Error; }
+      return assert.fail("expected a rejection");
+    }
+    const transcript = (error: Error): string =>
+      JSON.stringify([error.message, error.stack, error.cause === undefined ? "" : String((error.cause as Error).message ?? error.cause)]);
+
+    it("uses the argv the transport recognizes as the planning helper", async () => {
+      const argv = await helperArgv();
+      assert.equal(argv[0], process.execPath);
+      assert.equal(argv[1], "-e");
+    });
+
+    it("reports a success frame and leaves stdout unchanged", async () => {
+      const sink = STALE();
+      const out = await planning(fake(pipe(Buffer.from("PATCH")), { stderr: stderrOf(FRAME + "\n") }), sink);
+      assert.equal(out.toString(), "PATCH");
+      assert.deepEqual(sink.timing, FRAME_TIMING);
+      // A success without a frame is still a success, with an empty sink.
+      const none = STALE();
+      assert.equal((await planning(fake(pipe(Buffer.from("PATCH"))), none)).toString(), "PATCH");
+      assert.ok(emptySink(none));
+    });
+
+    it("reports a refusal frame and keeps the classification", async () => {
+      const sink = STALE();
+      const error = await rejection(planning(failed(REFUSAL + "\n" + FRAME + "\nError: x\n    at y"), sink));
+      assert.deepEqual(classifyPlanningCaptureError(error.message), REFUSAL_CLASS);
+      assert.equal(error.message, PREFIX + REFUSAL);
+      assert.deepEqual(sink.timing, FRAME_TIMING);
+      // Without a sink the same error is raised.
+      const bare = await rejection(planning(failed(REFUSAL + "\n" + FRAME + "\nError: x")));
+      assert.equal(bare.message, PREFIX + REFUSAL);
+    });
+
+    for (const withSink of [false, true]) {
+      it("never lets stderr after the validated lines reach the error " + (withSink ? "with" : "without") + " a sink", async () => {
+        const make = (text: string): [Promise<unknown>, PlanningTimingSink | undefined] => {
+          const sink = withSink ? STALE() : undefined;
+          return [planning(failed(text), sink), sink];
+        };
+        const later = "UZI-PLANNING-REFUSAL secret_detected " + SENT + "\nstack " + SENT;
+        for (const text of [
+          REFUSAL + "\n" + FRAME + "\n" + later,                          // sentinel after the frame
+          REFUSAL + "\n" + FRAME + " " + SENT + "\n" + later,             // sentinel inside the timing line
+          REFUSAL + "\nUZI-PLANNING-TIMING total=1 " + SENT + "=2\n" + later,
+          "UZI-PLANNING-REFUSAL bogus " + SENT + "\n" + FRAME + "\n" + later,
+          "node: " + SENT + "\n" + FRAME + "\n",
+        ]) {
+          const [pending, sink] = make(text);
+          const error = await rejection(pending);
+          assert.doesNotMatch(transcript(error), new RegExp(SENT), JSON.stringify(text));
+          assert.equal(error.cause, undefined);
+          if (sink && !text.startsWith(REFUSAL + "\n" + FRAME + "\n")) assert.ok(emptySink(sink), JSON.stringify(text));
+        }
+      });
+    }
+
+    it("keeps a sentinel out of the cleanup-failed cause and drops the timing", async () => {
+      for (const withSink of [false, true]) {
+        const sink = withSink ? STALE() : undefined;
+        const error = await rejection(planning(failed(REFUSAL + "\n" + FRAME + "\nstack " + SENT, 1,
+          { cancel: async () => { throw new Error("owner refused reap"); } }), sink));
+        assert.deepEqual(classifyPlanningCaptureError(error.message), { refusal: "diff_failed", diagnostic: "cleanup_failed" });
+        assert.doesNotMatch(transcript(error), new RegExp(SENT));
+        assert.ok(error.cause instanceof Error);
+        assert.equal((error.cause as Error).message, PREFIX + REFUSAL);
+        if (sink) assert.ok(emptySink(sink));
+      }
+    });
+
+    it("drops a malformed frame but keeps the classification", async () => {
+      const sink = STALE();
+      const error = await rejection(planning(failed(REFUSAL + "\nUZI-PLANNING-TIMING bogus=1 total=2\nstack"), sink));
+      assert.deepEqual(classifyPlanningCaptureError(error.message), REFUSAL_CLASS);
+      assert.ok(emptySink(sink));
+      const success = STALE();
+      assert.equal((await planning(fake(pipe(Buffer.from("PATCH")), { stderr: stderrOf("UZI-PLANNING-TIMING bogus=1\n") }), success)).toString(), "PATCH");
+      assert.ok(emptySink(success));
+    });
+
+    it("never reports timing for a soft timeout, a signalled child or an outer timeout", async () => {
+      const soft = STALE();
+      const softError = await rejection(planning(failed(REFUSAL + "\n" + FRAME + "\n", -1,
+        { completed: Promise.resolve({ code: -1, softTimedOut: true }) }), soft));
+      assert.deepEqual(classifyPlanningCaptureError(softError.message), REFUSAL_CLASS);
+      assert.ok(emptySink(soft));
+
+      const killed = STALE();
+      const killedError = await rejection(planning(failed(REFUSAL + "\n" + FRAME + "\n", 1,
+        { completed: Promise.resolve({ code: 1, signal: "SIGKILL" }) }), killed));
+      assert.deepEqual(classifyPlanningCaptureError(killedError.message), REFUSAL_CLASS);
+      assert.ok(emptySink(killed));
+
+      const signalled = STALE();
+      assert.equal((await planning(fake(pipe(Buffer.from("PATCH")), { stderr: stderrOf(FRAME + "\n"),
+        completed: Promise.resolve({ code: 0, signal: "SIGTERM" }) }), signalled)).toString(), "PATCH");
+      assert.ok(emptySink(signalled));
+
+      const outer = STALE();
+      const completed = deferred<{ code: number }>();
+      const timeout = await rejection(planning(fake(pipe(), { stderr: stderrOf(REFUSAL + "\n" + FRAME + "\n"), completed: completed.promise,
+        cancel: async () => { completed.resolve({ code: 143 }); } }), outer, 50));
+      assert.deepEqual(classifyPlanningCaptureError(timeout.message), { refusal: "diff_failed", diagnostic: "timeout" });
+      assert.ok(emptySink(outer));
+    });
+
+    it("refuses a frame ahead of a rejecting cancel as cleanup_failed with an empty sink", async () => {
+      const sink = STALE();
+      const error = await rejection(planning(failed(REFUSAL + "\n" + FRAME + "\n", 1,
+        { cancel: async () => { throw new Error("owner refused reap"); } }), sink));
+      assert.deepEqual(classifyPlanningCaptureError(error.message), { refusal: "diff_failed", diagnostic: "cleanup_failed" });
+      assert.ok(emptySink(sink));
+    });
+
+    it("applies the 512 KiB stderr cap around a valid frame", async () => {
+      const head = REFUSAL + "\n" + FRAME + "\n";
+      const over = STALE();
+      const overError = await rejection(planning(failed(head + "x".repeat(cap + 1 - head.length)), over));
+      assert.deepEqual(classifyPlanningCaptureError(overError.message), { refusal: "diff_too_large", diagnostic: "output_cap" });
+      assert.ok(emptySink(over));
+      const under = STALE();
+      const underError = await rejection(planning(failed(head + "x".repeat(cap - head.length - 1)), under));
+      assert.deepEqual(classifyPlanningCaptureError(underError.message), REFUSAL_CLASS);
+      assert.deepEqual(under.timing, FRAME_TIMING);
+      const exact = STALE();
+      await rejection(planning(failed(head + "x".repeat(cap - head.length)), exact));
+      assert.deepEqual(exact.timing, FRAME_TIMING);
+    });
+
+    it("leaves a generic (non-helper) argv byte-identical and ignores the sink", async () => {
+      const text = REFUSAL + "\n" + FRAME + "\nstack " + SENT;
+      for (const sink of [undefined, STALE()]) {
+        const handle = (): BoundaryProcessHandle => failed(text);
+        const error = await rejection(git.withBoundaryProcessSpawner(async () => handle(), new AbortController().signal,
+          () => git.readBoundedPlanningOutput(process.cwd(), [process.execPath], 2000, sink)));
+        assert.equal(error.message, PREFIX + text);
+        // The generic path never touches the sink beyond clearing it at entry.
+        if (sink) assert.ok(emptySink(sink));
+        const stale = STALE();
+        const out = await git.withBoundaryProcessSpawner(async () => fake(pipe(Buffer.from("PATCH")), { stderr: stderrOf(FRAME + "\n") }),
+          new AbortController().signal, () => git.readBoundedPlanningOutput(process.cwd(), [process.execPath], 2000, stale));
+        assert.equal(out.toString(), "PATCH");
+        assert.ok(emptySink(stale));
+      }
+    });
+
+    it("empties a caller's stale sink on every pre-spawn failure", async () => {
+      const sink = STALE();
+      await assert.rejects(git.capturePlanningDiff("/not/a/clone", "HEAD", undefined, sink), /planning clone must be/);
+      assert.ok(emptySink(sink));
+      const root = await nativeFs.mkdtemp(path.join(os.tmpdir(), "pt-prespawn-"));
+      try {
+        const cache = new GitCache(root, nullLogger());
+        const clone = path.join(root, "runner", "repo", "issue-1");
+        const stale = STALE();
+        await assert.rejects(cache.capturePlanningDiff(clone, "HEAD", path.join(root, "repos", "repo.git"), stale), /immutable 40-hex/);
+        assert.ok(emptySink(stale));
+        const noBoundary = STALE();
+        await assert.rejects(cache.readBoundedPlanningOutput(process.cwd(), [process.execPath], 2000, noBoundary), /trusted boundary/);
+        assert.ok(emptySink(noBoundary));
+      } finally { await nativeFs.rm(root, { recursive: true, force: true }); }
+    });
+  });
+
+  describe("real helper", { skip: process.platform !== "linux" && "Linux /proc capture required" }, () => {
+    const WALL_KEYS = ["base", "index", "walk", "ignore", "compare", "total", "entries", "dirs", "source_bytes"] as const;
+    const diffOf = (f: { git: (...args: string[]) => Promise<string> }): Promise<string> =>
+      f.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--", "tracked");
+    const sleepHook = (ms: number): string =>
+      `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms});`;
+
+    it("reports every phase and counter on a clean capture without changing the bytes", async () => {
+      const f = await fixture();
+      try {
+        const sink: PlanningTimingSink = STALE();
+        const withSink = await f.capture(undefined, sink);
+        assert.deepEqual(withSink, await f.capture());
+        const timing = sink.timing;
+        assert.ok(timing);
+        for (const key of WALL_KEYS) assert.ok(Number.isSafeInteger(timing[key]) && timing[key]! >= 0, key);
+        assert.equal(timing.patch, undefined, "a clean clone never reaches the patch phase");
+        assert.ok(timing.ignore! <= timing.walk!);
+        assert.ok(timing.total! >= timing.base! + timing.index! + timing.walk! + timing.compare!);
+      } finally { await f.dispose(); }
+    });
+
+    it("counts entries, directories and source bytes exactly, and times a patch", async () => {
+      const f = await fixture({ seed: async seed => {
+        await fs.mkdir(path.join(seed, "sub"));
+        await fs.writeFile(path.join(seed, "sub", "f"), "subfile\n");
+      } });
+      try {
+        await fs.writeFile(path.join(f.clone, "tracked"), "changed content\n");
+        await fs.mkdir(path.join(f.clone, "u"));
+        await fs.writeFile(path.join(f.clone, "u", "g"), "untracked\n");
+        const sink: PlanningTimingSink = {};
+        const patch = (await f.capture(undefined, sink)).toString();
+        assert.match(patch, /-base\n\+changed content/);
+        assert.match(patch, /\+untracked/);
+        const timing = sink.timing;
+        assert.ok(timing);
+        // Root lists .git, tracked, deleted, .gitignore, sub, u; sub lists f; u lists g.
+        assert.equal(timing.entries, 8);
+        assert.equal(timing.dirs, 3);
+        assert.ok(timing.patch !== undefined);
+        // Commit and tree bytes of the authenticated base, read as object sizes from the bare.
+        const sizeOf = async (oid: string): Promise<number> => Number((await f.bareGit("cat-file", "-s", oid)).trim());
+        let base = await sizeOf(f.base) + await sizeOf((await f.bareGit("rev-parse", f.base + "^{tree}")).trim());
+        for (const line of (await f.bareGit("ls-tree", "-r", "-t", f.base)).split("\n")) {
+          const match = /^\d+ tree ([0-9a-f]{40})\t/.exec(line);
+          if (match) base += await sizeOf(match[1]!);
+        }
+        // Every candidate is read once: tracked (changed), deleted, .gitignore, sub/f and u/g.
+        const candidates = Buffer.byteLength("changed content\n") + Buffer.byteLength("delete me\n")
+          + Buffer.byteLength("ignored\nignored-dir/\n") + Buffer.byteLength("subfile\n") + Buffer.byteLength("untracked\n");
+        // Only the changed file needs its before-image from the bare.
+        const beforeImage = await sizeOf((await f.bareGit("rev-parse", f.base + ":tracked")).trim());
+        assert.equal(timing.source_bytes, base + candidates + beforeImage);
+      } finally { await f.dispose(); }
+    });
+
+    it("measures elapsed total beyond the phases, including cleanup", async () => {
+      const hook = `
+const lagFs = require("node:fs"), lagPath = require("node:path"), lagRm = lagFs.rmSync;
+lagFs.rmSync = function(target, ...rest) {
+  if (typeof target === "string" && lagPath.basename(target).startsWith("uzi-planning-")) { ${sleepHook(300)} }
+  return lagRm.call(this, target, ...rest);
+};
+`;
+      const f = await fixture({ hook });
+      try {
+        await fs.writeFile(path.join(f.clone, "tracked"), "slow cleanup\n");
+        const sink: PlanningTimingSink = {};
+        await f.capture(undefined, sink);
+        const t = sink.timing;
+        assert.ok(t && t.patch !== undefined);
+        assert.ok(t.total! >= t.base! + t.index! + t.walk! + t.compare! + t.patch! + 250,
+          "total " + t.total + " vs phases " + JSON.stringify(t));
+      } finally { await f.dispose(); }
+    });
+
+    it("keeps the partial time of the phase a refusal interrupted", async () => {
+      const hook = `
+const lagCp = require("node:child_process"), lagSpawn = lagCp.spawn;
+lagCp.spawn = function(...args) {
+  if (args[1].includes("check-ignore")) { ${sleepHook(200)} }
+  return lagSpawn.apply(this, args);
+};
+`;
+      const f = await fixture({ hook });
+      try {
+        for (let i = 0; i < 201; i++) await fs.writeFile(path.join(f.clone, "untracked-" + i), "x\n");
+        const sink: PlanningTimingSink = STALE();
+        await assertRefused(f.capture(undefined, sink), "too_many_untracked", "untracked_path_cap");
+        const t = sink.timing;
+        assert.ok(t);
+        assert.ok(t.ignore! >= 150, "ignore " + t.ignore);
+        assert.ok(t.walk! >= t.ignore!);
+        assert.equal(t.compare, undefined);
+        assert.equal(t.patch, undefined);
+        assert.ok(t.total! >= t.walk!);
+      } finally { await f.dispose(); }
+    });
+
+    it("reports a refusal raised inside the compare phase", async () => {
+      const f = await fixture({ limits: { sourceAllowance: 1 } });
+      try {
+        await fs.writeFile(path.join(f.clone, "new-binary"), Buffer.alloc(2));
+        const sink: PlanningTimingSink = {};
+        await assertRefused(f.capture(undefined, sink), "diff_too_large", "total_source_cap");
+        assert.ok(sink.timing);
+        assert.ok(sink.timing.compare !== undefined);
+        assert.equal(sink.timing.patch, undefined);
+      } finally { await f.dispose(); }
+    });
+
+    describe("helper cleanup failure", () => {
+      const hook = `
+const lagFs = require("node:fs"), lagPath = require("node:path"), lagRm = lagFs.rmSync;
+lagFs.rmSync = function(target, ...rest) {
+  if (typeof target === "string" && lagPath.basename(target).startsWith("uzi-planning-")) throw Object.assign(new Error("rm refused"), { code: "EIO" });
+  return lagRm.call(this, target, ...rest);
+};
+`;
+      it("keeps a refusal's classification and reports no timing", async () => {
+        const f = await fixture({ hook, privateTmp: true });
+        try {
+          await fs.symlink("tracked", path.join(f.clone, "link"));
+          const sink: PlanningTimingSink = STALE();
+          await assertRefused(f.capture(undefined, sink), "unsupported_entry", "unsupported_symlink");
+          assert.ok(emptySink(sink));
+        } finally { await f.dispose(); }
+      });
+      it("rejects a success whose cleanup failed, unclassified and without timing", async () => {
+        const f = await fixture({ hook, privateTmp: true });
+        try {
+          const sink: PlanningTimingSink = STALE();
+          await assertRefused(f.capture(undefined, sink), "diff_failed", "unclassified");
+          assert.ok(emptySink(sink));
+        } finally { await f.dispose(); }
+      });
+    });
+
+    it("still emits the refusal line and frame when the error's stack getter throws", async () => {
+      const hook = `
+const lagFs = require("node:fs");
+lagFs.mkdtempSync = function() {
+  const error = new Error("boom");
+  Object.defineProperty(error, "stack", { get() { throw new Error("stack getter"); } });
+  error.refusal = "unsafe_root";
+  throw error;
+};
+`;
+      const raw: Buffer[] = [];
+      const f = await fixture({ hook, onStderr: chunk => raw.push(chunk) });
+      try {
+        const sink: PlanningTimingSink = STALE();
+        await assertRefused(f.capture(undefined, sink), "diff_failed", "unsafe_root");
+        assert.match(Buffer.concat(raw).toString(), /^UZI-PLANNING-REFUSAL unsafe_root\nUZI-PLANNING-TIMING [^\n]+\n/);
+        assert.ok(sink.timing);
+        assert.deepEqual(Object.keys(sink.timing).sort(), ["dirs", "entries", "source_bytes", "total"]);
+      } finally { await f.dispose(); }
+    });
+
+    describe("malformed timing through the capture path", () => {
+      const hook = `
+const lagWrite = process.stderr.write.bind(process.stderr);
+process.stderr.write = function(chunk, ...rest) {
+  if (typeof chunk === "string") chunk = chunk.replace("UZI-PLANNING-TIMING ", "UZI-PLANNING-TIMING bogus=1 ");
+  return lagWrite(chunk, ...rest);
+};
+`;
+      it("keeps a refusal's classification and reports no timing", async () => {
+        const f = await fixture({ hook });
+        try {
+          await fs.symlink("tracked", path.join(f.clone, "link"));
+          const sink: PlanningTimingSink = STALE();
+          await assertRefused(f.capture(undefined, sink), "unsupported_entry", "unsupported_symlink");
+          assert.ok(emptySink(sink));
+        } finally { await f.dispose(); }
+      });
+      it("keeps a success's bytes and reports no timing", async () => {
+        const f = await fixture({ hook });
+        try {
+          await fs.writeFile(path.join(f.clone, "tracked"), "mangled frame edit\n");
+          const expected = await diffOf(f);
+          const sink: PlanningTimingSink = STALE();
+          assert.equal((await f.capture(undefined, sink)).toString(), expected);
+          assert.ok(emptySink(sink));
+        } finally { await f.dispose(); }
+      });
+    });
   });
 });
