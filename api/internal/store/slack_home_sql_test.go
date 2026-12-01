@@ -64,6 +64,23 @@ func firstDifference(a, b string) int {
 	return n
 }
 
+// The Home links only into its own owner's live threads. The LiveDB test
+// (TestListSlackHomeAnchorsLiveDB) proves the behaviour; this pins the two predicates in the default
+// gate, which skips LiveDB tests.
+func TestListSlackHomeAnchorsKeepsItsOwnerAndLiveFilters(t *testing.T) {
+	for _, want := range []string{
+		"JOIN runs r ON r.id = m.run_id",
+		"WHERE r.user_id = $1",
+		"AND m.run_id = ANY($2::uuid[])",
+		"AND m.delivery_invalidated_at IS NULL",
+		"ORDER BY m.run_id",
+	} {
+		if !strings.Contains(listSlackHomeAnchors, want) {
+			t.Errorf("ListSlackHomeAnchors lost %q", want)
+		}
+	}
+}
+
 func TestOpenDecisionQueriesCarryTheListedKindFilter(t *testing.T) {
 	for name, sql := range map[string]string{
 		"ListRunsForUser":               listRunsForUser,

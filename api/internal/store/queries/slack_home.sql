@@ -154,3 +154,29 @@ SELECT c.slack_user_id, c.user_id, c.link_generation, c.publish_seq, c.prev_chec
 FROM claimed c
 JOIN advanced a ON a.slack_user_id = c.slack_user_id
 ORDER BY c.prev_checked_at NULLS FIRST, c.slack_user_id;
+
+-- name: GetRunOwnerForSlackHome :one
+-- A run's owner and kind, for the Home publisher (PRD #4848): a notifier change mark is a run id,
+-- and this read resolves it to the one Home to refresh. The caller then drops a run whose kind the
+-- Runs page never lists (runkind.Listed), so a meta-run's change never repaints a Home. Not scoped
+-- to an owner on purpose: the owner is the answer. No row (pgx.ErrNoRows) = the run no longer
+-- exists, so the mark is stale and there is nothing to refresh.
+SELECT id, user_id, kind
+FROM runs
+WHERE id = @id;
+
+-- name: ListSlackHomeAnchors :many
+-- The live DM anchors of the given runs, for the Home's thread links (PRD #4848, D8). The Home only
+-- links into its OWN owner's threads, so the owner filter (runs.user_id) is the point of the query:
+-- a run id that belongs to another user yields no anchor whatever the caller passes. An invalidated
+-- anchor (delivery_invalidated_at set: the owner's verified DM is no longer the anchor's, until
+-- SwapSlackRunAnchor installs a fresh root) is left out, and the Home falls back to the web link. A
+-- run that was never notified has no slack_run_messages row and is simply absent. run_id is the
+-- primary key, so each run appears at most once; ORDER BY run_id makes the order deterministic.
+SELECT m.run_id, m.channel_id, m.root_ts
+FROM slack_run_messages m
+JOIN runs r ON r.id = m.run_id
+WHERE r.user_id = @user_id
+  AND m.run_id = ANY(@run_ids::uuid[])
+  AND m.delivery_invalidated_at IS NULL
+ORDER BY m.run_id;
