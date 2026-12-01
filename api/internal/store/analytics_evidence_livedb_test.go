@@ -140,14 +140,23 @@ import (
 //     are not compared. The expansion fails closed: an application function that is not LANGUAGE sql
 //     is followed through pg_depend and reported as unanalysable, an unresolved call, a relation of
 //     another schema than the current one and pg_catalog, and an uncovered materialized view are
-//     errors. The pin connection sets lc_messages = C and every connection that renders compared
-//     text sets extra_float_digits = 3.
+//     errors. The schema record digests ONE fixed set in every phase: the union of the dependency
+//     closures of every phase's statements (the statements of the rel-base and rel-idx bodies plus
+//     the static supporting and request-only statements of the sup-base body), computed once before
+//     the first phase entry, so the records of different phases (sup-base against this run's own
+//     rel-base, rel-final against the reference) compare equal; each phase keeps its own closure
+//     for the completeness failures, which also fail when it reaches a view or function outside the
+//     union. The pin connection sets lc_messages = C (SET lc_messages needs a superuser, or
+//     GRANT SET ON PARAMETER lc_messages, which the throwaway postgres POSTGRES_USER of the harness
+//     database provides) and every connection that renders compared text sets extra_float_digits = 3.
 //   - Gate: each phase is announced (beginPhase) before its body and its writes; an EXPLAIN, timing or
 //     request started before enterPhase passed the phase's gate is counted as a violation that
-//     fails the run, so moving a phase entry after its body fails. A paired or stats-only run also
-//     needs the connected role to be a superuser or a pg_read_all_stats member (quiescence reads
-//     other sessions' xids), and every pinned table's pg_stats must list one row per analyzable
-//     column.
+//     fails the run, so moving a phase entry after its body fails. The history-start reads
+//     (evRelHistory, run while the workloads are built, before the rel-base gate) are plain
+//     uncounted reads that cannot change statistics. A paired or stats-only run also asserts
+//     autovacuum = off (and no autovacuum or autoanalyze of a covered table), and every pinned
+//     table's pg_stats must list one row per analyzable column (an empty table: none, or the rows an
+//     earlier ANALYZE left, which ANALYZE of an empty table does not delete).
 //   - Diagnostics only (never compared or gating, not part of STATS-RECORD): STATS-DIAG with an md5
 //     of all pg_settings, and BTREE-DIAG lines (pageinspect bt_metap level and fastlevel per btree
 //     index, from an extension created WITH SCHEMA uzi_test_harness after the phase's records are
@@ -523,6 +532,9 @@ type evHarness struct {
 	gate       evGate
 	phaseStmts map[string][]evStmt
 	ownBase    []evStatsRecord
+	// schemaClo is the closure the schema record digests in every phase (the union of all the
+	// phases' closures), computed once by the first phase entry; nil until then.
+	schemaClo *evClosure
 	// Test hooks (nil in production): afterPin runs after a pin and before the records are
 	// collected, beforeSupBase before the sup-base records are collected, refFor stands in for the
 	// reference log, collectFault makes one record's collection fail, and tap receives every line

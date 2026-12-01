@@ -467,16 +467,53 @@ func evOIDArray(oids []int64) string {
 	return "ARRAY[" + strings.Join(parts, ",") + "]::oid[]"
 }
 
+// evUnionSQLs is the statement set the schema record's closure is computed from: every statement of
+// every phase (perPhase, visited in phase-name order) followed by the extra statements, each text
+// once. The order is deterministic, so two sides that run the same statements digest the same set.
+func evUnionSQLs(perPhase map[string][]string, extra []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(sqls []string) {
+		for _, s := range sqls {
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	for _, p := range slices.Sorted(maps.Keys(perPhase)) {
+		add(perPhase[p])
+	}
+	add(extra)
+	return out
+}
+
+// evOIDsWithin reports whether every oid of sub is in super.
+func evOIDsWithin(sub, super []int64) bool {
+	for _, o := range sub {
+		if !slices.Contains(super, o) {
+			return false
+		}
+	}
+	return true
+}
+
 // evCheckStatsRows holds a pinned table's pg_stats rows to its analyzable columns, so a row hidden
 // by privileges or row security cannot compare "none" with "none": an analyzed table with rows has
-// one pg_stats column entry per non-dropped column, an empty table none.
+// one pg_stats column entry per non-dropped column. An empty table has none, or the full set an
+// earlier ANALYZE left behind: ANALYZE of a table with no rows does not delete the old pg_statistic
+// rows, so either is a visible state, and the pg_stats digests compare whichever it is.
 func evCheckStatsRows(table string, statsColumns, columns, rows int64) error {
-	want := columns
+	ok := statsColumns == columns
 	if rows == 0 {
-		want = 0
+		ok = ok || statsColumns == 0
 	}
-	if statsColumns != want {
-		return fmt.Errorf("%s: pg_stats lists %d columns after the pin, the table has %d analyzable columns and %d rows (expected %d): a hidden or missing statistics row", table, statsColumns, columns, rows, want)
+	if !ok {
+		want := fmt.Sprintf("%d", columns)
+		if rows == 0 {
+			want = fmt.Sprintf("0 or %d", columns)
+		}
+		return fmt.Errorf("%s: pg_stats lists %d columns after the pin, the table has %d analyzable columns and %d rows (expected %s): a hidden or missing statistics row", table, statsColumns, columns, rows, want)
 	}
 	return nil
 }
@@ -1410,6 +1447,37 @@ func TestEvidenceStatsCheckOIDArray(t *testing.T) {
 	}
 }
 
+func TestEvidenceStatsCheckUnionSQLs(t *testing.T) {
+	t.Parallel()
+	perPhase := map[string][]string{
+		"rel-idx":  {"b", "c"},
+		"rel-base": {"a", "b"},
+		"sup-base": nil,
+	}
+	got := evUnionSQLs(perPhase, []string{"d", "a"})
+	if want := []string{"a", "b", "c", "d"}; !slices.Equal(got, want) {
+		t.Errorf("evUnionSQLs = %v, want %v (phase-name order, each text once, extras last)", got, want)
+	}
+	if got := evUnionSQLs(nil, nil); len(got) != 0 {
+		t.Errorf("evUnionSQLs of nothing = %v, want none", got)
+	}
+	for _, c := range []struct {
+		name       string
+		sub, super []int64
+		want       bool
+	}{
+		{"empty within anything", nil, []int64{1}, true},
+		{"subset", []int64{2}, []int64{1, 2, 3}, true},
+		{"equal", []int64{1, 2}, []int64{2, 1}, true},
+		{"an oid outside", []int64{2, 9}, []int64{1, 2, 3}, false},
+		{"anything within empty", []int64{1}, nil, false},
+	} {
+		if got := evOIDsWithin(c.sub, c.super); got != c.want {
+			t.Errorf("%s: evOIDsWithin(%v, %v) = %v, want %v", c.name, c.sub, c.super, got, c.want)
+		}
+	}
+}
+
 func TestEvidenceStatsCheckStatsRows(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -1421,7 +1489,9 @@ func TestEvidenceStatsCheckStatsRows(t *testing.T) {
 		{"all rows hidden", 0, 12, 500, true},
 		{"one column missing", 11, 12, 500, true},
 		{"empty table has none", 0, 12, 0, false},
-		{"empty table with stale rows", 3, 12, 0, true},
+		{"empty table keeps the old full set", 12, 12, 0, false},
+		{"empty table with a partial old set", 3, 12, 0, true},
+		{"table with rows and no statistics", 0, 12, 1, true},
 	} {
 		if err := evCheckStatsRows("runs", c.statsColumns, c.cols, c.rows); (err != nil) != c.wantErr {
 			t.Errorf("%s: err = %v, want error %v", c.name, err, c.wantErr)

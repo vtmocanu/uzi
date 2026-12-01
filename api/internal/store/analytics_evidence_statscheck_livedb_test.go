@@ -70,22 +70,22 @@ func (h *evHarness) validateStatsRef() error {
 
 // assertQuiescent proves nothing but the harness connection can have written: no other backend of
 // this database holds a transaction id or snapshot, and no replication slot or prepared
-// transaction exists. Backends without a database (walsenders) are counted too. In a paired or
-// stats-only run the connected role must be a superuser or a member of pg_read_all_stats, because
-// pg_stat_activity otherwise shows other roles' sessions without their xid and xmin and the check
-// would pass blind.
+// transaction exists. Of the backends of no database only walsenders are counted (a background
+// worker such as the logical replication launcher can briefly hold a backend_xmin and is not a
+// writer). PostgreSQL 18 shows backend_xid and backend_xmin of every session to every role, so no
+// role check is made. In a paired or stats-only run autovacuum must also be off.
 func (h *evHarness) assertQuiescent(when string) error {
 	if h.requireQuiet {
-		var visible bool
-		if err := h.evQuery(`SELECT coalesce((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false) OR pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')`, &visible); err != nil {
+		var av string
+		if err := h.evQuery(`SHOW autovacuum`, &av); err != nil {
 			return fmt.Errorf("quiescence %s: %w", when, err)
 		}
-		if !visible {
-			return fmt.Errorf("quiescence %s: the connected role is neither a superuser nor a member of pg_read_all_stats, so pg_stat_activity hides the xids and snapshots of other roles' sessions", when)
+		if av != "off" {
+			return fmt.Errorf("quiescence %s: autovacuum = %s, a paired or stats-only run needs the database started with autovacuum off", when, av)
 		}
 	}
 	var busy, slots, prepared int64
-	err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE (datname = current_database() OR datname IS NULL) AND pid <> pg_backend_pid()
+	err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE (datname = current_database() OR backend_type = 'walsender') AND pid <> pg_backend_pid()
 	                         AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)),
 	                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts)`, &busy, &slots, &prepared)
 	if err != nil {
@@ -128,8 +128,9 @@ func (h *evHarness) pinConnection() (*evPin, error) {
 	// Registered after the close, so it runs first: a failed run still gives the overrides back.
 	h.t.Cleanup(func() { h.resetOverrides(context.Background(), false) })
 	// lc_messages = 'C' keeps the ANALYZE VERBOSE line the pin parses in English whatever the
-	// server's locale; extra_float_digits = 3 makes every float the connection renders into
-	// compared text exact.
+	// server's locale; it needs a superuser or GRANT SET ON PARAMETER lc_messages, which the
+	// throwaway postgres POSTGRES_USER provides (the SET fails the pin otherwise).
+	// extra_float_digits = 3 makes every float the connection renders into compared text exact.
 	for _, set := range []string{`SET statement_timeout = 0`, `SET lc_messages = 'C'`, `SET extra_float_digits = 3`} {
 		if _, err := c.Exec(h.ctx, set, pgx.QueryExecModeSimpleProtocol); err != nil {
 			return nil, fmt.Errorf("pin connection %s: %w", set, err)
@@ -358,10 +359,11 @@ const evIndexRecordSQL = `SELECT jsonb_build_object(
      FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = c.relname::text)
 )::text FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.oid = to_regclass(@LIT@)`
 
-// evSchemaRecordSQL digests the views and functions of a phase's dependency closure (the expanded
-// views and the application functions the statements and those views call: definition, volatility,
-// cost), by name in a deterministic order, so an unrelated migration function cannot fail a phase.
-// @VIEWS@ and @FUNCS@ are the closure's oid[] expressions (evOIDArray).
+// evSchemaRecordSQL digests the views and functions of the dependency closure (the expanded views
+// and the application functions the statements and those views call: definition, volatility, cost),
+// by name in a deterministic order, so an unrelated migration function cannot fail a phase. The
+// closure is the same in every phase (schemaClosure). @VIEWS@ and @FUNCS@ are the closure's oid[]
+// expressions (evOIDArray).
 const evSchemaRecordSQL = `SELECT jsonb_build_object(
  'views_rows', (SELECT count(*) FROM pg_class c WHERE c.oid = ANY(@VIEWS@))::text,
  'views_md5', (SELECT coalesce(md5(string_agg(c.relname::text || ':' || c.relkind::text || ':' || pg_get_viewdef(c.oid, true), E'\n' ORDER BY c.relname)), 'none')
@@ -432,7 +434,9 @@ func (h *evHarness) tableRecord(table string) (map[string]string, error) {
 func (h *evHarness) snapshotSettings() (map[string]string, error) {
 	var js string
 	err := store.RunAnalyticsSnapshot(h.ctx, h.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
-		// The same float rendering as the harness connection, so the settings text is comparable.
+		// Kept for parity with the harness connection's rendering of the other records; pg_settings
+		// renders real-valued settings with %g whatever extra_float_digits is, so this SET does
+		// not change the settings text compared here.
 		if _, err := s.DB().Exec(ctx, `SET LOCAL extra_float_digits = 3`); err != nil {
 			return err
 		}
@@ -448,10 +452,40 @@ func (h *evHarness) snapshotSettings() (map[string]string, error) {
 	return m, nil
 }
 
-// collectStats reads every record of a phase, with the dependency closure of the phase's
-// statements the schema record covers.
+// collectStats reads every record of a phase, with the schema record of the one fixed closure
+// every phase digests (schemaClosure).
 func (h *evHarness) collectStats(phase string) []evStatsRecord {
-	return h.collectStatsWith(phase, h.expandDependencies(h.phaseSQLs(phase)))
+	return h.collectStatsWith(phase, h.schemaClosure())
+}
+
+// evSupBaseSQLs are the statements of the sup-base body that are known before it is built: the
+// supporting-failures statements and the request-only statements around them. The sup-base
+// workloads are built (and read from the database) only after the rel-base body, so the union
+// takes these texts as constants; enterPhase fails a phase whose closure leaves the union.
+func evSupBaseSQLs() []string {
+	return []string{
+		store.AnalyticsOwnerSupportingFailuresSQL, store.AnalyticsAllSupportingFailuresSQL,
+		store.AnalyticsTimezoneNamesSQL, store.AnalyticsUserExistsSQL,
+		store.AnalyticsRepoExistsSQL, store.AnalyticsOwnerRepoAccessibleSQL,
+	}
+}
+
+// schemaClosure is the closure the schema record digests in EVERY phase: the union of the
+// dependency closures of every phase's statements, computed once (by the first phase entry, before
+// its pin) and reused. A record built from each phase's own closure would differ between phases
+// (rel-base reaches run_outcome_classes, run_usage_model_totals and fn_outcome_kind, sup-base none,
+// rel-final no statement) and so could not be compared across them. Each phase still keeps its own
+// closure for the completeness failures.
+func (h *evHarness) schemaClosure() evClosure {
+	if h.schemaClo == nil {
+		perPhase := map[string][]string{}
+		for p := range h.phaseStmts {
+			perPhase[p] = h.phaseSQLs(p)
+		}
+		clo := h.expandDependencies(evUnionSQLs(perPhase, evSupBaseSQLs()))
+		h.schemaClo = &clo
+	}
+	return *h.schemaClo
 }
 
 // collectStatsWith reads every record of a phase. A record that cannot be read is recorded with
@@ -894,6 +928,8 @@ func (h *evHarness) enterPhase(phase string) error {
 	if err := h.gate.announced(phase); err != nil {
 		return h.statsFail(phase, err.Error())
 	}
+	// The schema record's closure is fixed by the first phase entry, before any pin.
+	sch := h.schemaClosure()
 	if phase == "sup-base" {
 		if h.beforeSupBase != nil {
 			if err := h.beforeSupBase(); err != nil {
@@ -910,14 +946,25 @@ func (h *evHarness) enterPhase(phase string) error {
 			}
 		}
 	}
-	// The closure comes first: the schema record digests exactly the views and functions in it.
+	// The phase's own closure serves the completeness failures; the schema record digests the one
+	// fixed union closure, so it compares equal across phases (and sides).
 	clo := h.expandDependencies(h.phaseSQLs(phase))
-	recs := h.collectStatsWith(phase, clo)
+	recs := h.collectStatsWith(phase, sch)
 	for _, r := range recs {
 		h.logf("%s", evRecordLine(r))
 	}
 	h.logStatsDiag(phase, recs)
 	c, fails := h.phaseCompleteness(phase, recs, clo)
+	// The union is what the schema record digested: a failure of its expansion not already named
+	// by the phase's own, or a phase reaching a view or function outside it, is a failure.
+	for _, f := range sch.fails {
+		if !slices.Contains(fails, f) {
+			fails = append(fails, "schema closure: "+f)
+		}
+	}
+	if !evOIDsWithin(clo.views, sch.views) || !evOIDsWithin(clo.funcs, sch.funcs) {
+		fails = append(fails, "the phase's statements reach a view or function outside the schema record's closure")
+	}
 	h.logf("%s", evCompleteLine(c))
 	refFails, paired := h.compareToReference(phase, recs)
 	fails = append(fails, refFails...)
@@ -1158,7 +1205,7 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			var tap []string
 			h.t = t
 			h.tap = &tap
-			h.gate, h.ownBase, h.phaseStmts = evGate{}, nil, nil
+			h.gate, h.ownBase, h.phaseStmts, h.schemaClo = evGate{}, nil, nil, nil
 			h.afterPin, h.beforeSupBase, h.refFor, h.collectFault, h.covered = nil, nil, nil, nil, nil
 			if sc.setup != nil {
 				sc.setup(h, refs)
