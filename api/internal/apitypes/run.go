@@ -514,6 +514,8 @@ type RunDTO struct {
 	// 'provider_destination_not_allowed' / 'provider_binding_stale' while a provider-bound run's next claim was
 	// refused (PRD #4320: the operator no longer allows its URL, which re-queues by itself once allowed again;
 	// or its provider or key changed after creation, which is final; Resume is refused for both),
+	// 'provider_not_granted' while an issue, task or chat run bound to an organization-funded key lost its grant
+	// (PRD #4540: never auto-promoted; the owner Resumes once an admin restores access, or cancels),
 	// 'credential_switch_settling' while the worker is still finishing its own operations on a run whose
 	// token switch could not be proven settled (Resume is refused until it finishes; Cancel works),
 	// 'credential_switch_unsettled' once it finished them, processes not proven stopped (Resume is open) (issue
@@ -1518,6 +1520,8 @@ type RunSummaryItemDTO struct {
 	// 'provider_destination_not_allowed' / 'provider_binding_stale' while a provider-bound run's next claim was
 	// refused (PRD #4320: the operator no longer allows its URL, which re-queues by itself once allowed again;
 	// or its provider or key changed after creation, which is final; Resume is refused for both),
+	// 'provider_not_granted' while an issue, task or chat run bound to an organization-funded key lost its grant
+	// (PRD #4540: never auto-promoted; the owner Resumes once an admin restores access, or cancels),
 	// 'credential_switch_settling' while the worker is still finishing its own operations on a run whose
 	// token switch could not be proven settled (Resume is refused until it finishes; Cancel works),
 	// 'credential_switch_unsettled' once it finished them, processes not proven stopped (Resume is open) (issue

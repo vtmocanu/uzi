@@ -351,11 +351,12 @@ it("outer checker uses real Read broker, actual HTTP verdict delivery and journa
 });
 }
 
-for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "timeout", "cancel", "lost-ack", "lost-terminal-ack", "cancel-probe", "timeout-probe", "finding-schema"] as const) {
+for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "timeout", "cancel", "lost-ack", "lost-terminal-ack", "cancel-probe", "timeout-probe", "finding-schema", "refused-abort"] as const) {
  it("outer checker fails closed or abandons: " + mode, async () => {
   const root = await fs.mkdtemp(path.join(path.resolve(import.meta.dirname, "../../.uzi/scratch"), "checker-failure-"));
   const states: string[] = [];
   const decisions: any[] = [];
+  const posted: any[] = [];
   let modelCalls = 0;
   let clones = 0;
   let removals = 0;
@@ -366,12 +367,14 @@ for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "
    reportState: async (_id: string, body: any) => {
     states.push(body.status);
     if (states.length === 2 && mode === "cancel-probe") cancel.abort();
+    // Issue #4897: the abort lands during the custody recheck after a 409 refusal, not before the failure.
+    if (states.length === 3 && mode === "refused-abort") cancel.abort();
     if (states.length === 2 && mode === "timeout-probe") await new Promise((resolve) => setTimeout(resolve, 2000));
     if (mode === "lost-terminal-ack" && body.status === "completed") throw new Error("terminal ACK lost");
     return mode === "stale-running" || (mode === "stale-verdict" && states.length >= 3) ? { staleClaim: true } : { applied: true };
    },
    getInputs: async () => ({ inputs: [] }),
-   postMessages: async () => {},
+   postMessages: async (_id: string, batch: any[]) => { posted.push(...batch); },
    reportCrossCheckVerdict: async (_id: string, _generation: number, value: any) => {
     decisions.push(value);
     if (mode === "stale-verdict") throw new RequestError("POST", "/cross-check-verdict", 409,
@@ -381,6 +384,8 @@ for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "
      throw new RequestError("POST", "/cross-check-verdict", 409, '{"reason":"cross_check_refused"}');
     }
     if (mode === "delivery" && value.verdict !== "failed") throw new Error("delivery failed");
+    if (mode === "refused-abort" && value.verdict !== "failed") throw new RequestError("POST", "/cross-check-verdict", 409,
+      '{"reason":"cross_check_refused"}');
    },
   } as unknown as WorkerClient;
   const git = {
@@ -432,6 +437,24 @@ for (const mode of ["stale-running", "stale-verdict", "malformed", "delivery", "
      assert.equal(decisions.at(-1).reason_class, mode === "timeout" || mode === "timeout-probe" ? "model_timeout"
       : mode === "malformed" || mode === "finding-schema" ? "malformed" : "model_error");
     }
+    if (mode === "refused-abort") {
+     // local_abort is sampled at catch entry: an abort during the custody recheck does not relabel the failure.
+     const incomplete = recorded.lines.filter((l: any) => l.msg === "cross-check execution incomplete");
+     assert.equal(incomplete.length, 1);
+     assert.equal((incomplete[0] as any).local_abort, false);
+     assert.equal((incomplete[0] as any).error_name, "RequestError");
+     assert.equal((incomplete[0] as any).http_status, 409);
+    }
+    if (mode === "cancel") {
+     // Issue #4897: a worker-side abort is recorded as local_abort and never as a persisted diagnostic field.
+     const incomplete = recorded.lines.filter((l: any) => l.msg === "cross-check execution incomplete");
+     assert.equal(incomplete.length, 1);
+     assert.equal((incomplete[0] as any).local_abort, true);
+     for (const p of posted.map((m) => m.payload).filter((p) => p.event === "cross_check_diagnostic")) {
+      assert.deepEqual(p, exactDiagnostic("plan", "codex", "unknown_execution_error"));
+      assert.equal("local_abort" in p, false);
+     }
+    }
    }
   } finally { await fs.rm(root, { recursive: true, force: true }); }
  });
@@ -447,8 +470,12 @@ const diagnosticRunnerModes = [
 ] as const;
 
 for (const stage of ["plan", "code"] as const) {
- for (const mode of diagnosticRunnerModes) {
-  it("malformed diagnostic runner " + stage + " " + mode, async () => {
+ for (const mode of diagnosticRunnerModes) for (const extras of [false, true]) {
+  // Compatibility rows (typed and returned-invalid verdicts) pass on the base revision too; their
+  // candidate-only identity extras live in a separate "malformed identity extras" test.
+  const compat = mode.startsWith("typed ") || mode.startsWith("returned ");
+  if (extras && !compat) continue;
+  it((extras ? "malformed identity extras " : "malformed diagnostic runner ") + stage + " " + mode, async () => {
    const root = await fs.mkdtemp(path.join(path.resolve(import.meta.dirname, "../../.uzi/scratch"), "malformed-diagnostic-"));
    const recorded = recordingLogger();
    const sentinel = "SENTINEL-malformed-provider-output-3432";
@@ -520,26 +547,46 @@ for (const stage of ["plan", "code"] as const) {
      { status: "running", claim_generation: 7 },
      { status: "failed", failure_reason: "The cross-check did not complete.", claim_generation: 7 },
     ]);
+    const typed = mode === "typed explicit" || mode === "typed structured retries" || mode === "typed unannotated";
+    const returned = mode === "returned invalid JSON" || mode === "returned invalid keys";
+    const modelThrown = !typed && !returned;
+    const codeFindings = returned && stage === "code";
+    // Issue #4897: an error the model threw before any verdict parsed is an execution failure, never malformed.
     assert.deepEqual(decisions, [stage === "plan"
-     ? { verdict: "failed", reason_class: "malformed", summary: "The cross-check did not complete.", items: [] }
-     : { outcome: "failed", reason_class: "malformed", findings: [] }]);
+     ? { verdict: "failed", reason_class: modelThrown ? "model_error" : "malformed", summary: "The cross-check did not complete.", items: [] }
+     : { outcome: "failed", reason_class: modelThrown ? "model_error" : "malformed", findings: [] }]);
     const serialized = JSON.stringify({ logs: recorded.lines, messages, decisions, states });
     for (const forbidden of [sentinel, classSentinel]) {
      assert.equal(serialized.includes(forbidden), false, "diagnostics must not expose " + forbidden);
     }
-    const typed = mode === "typed explicit" || mode === "typed structured retries" || mode === "typed unannotated";
-    const codeFindings = (mode === "returned invalid JSON" || mode === "returned invalid keys") && stage === "code";
-    const errorName = mode === "exact SyntaxError" || (mode === "returned invalid JSON" && stage === "plan") ? "SyntaxError"
-     : mode === "exact TypeError" ? "TypeError"
-     : mode === "exact RangeError" ? "RangeError"
-     : mode === "exact Error" || mode === "plain JSON error" || mode === "returned invalid keys" ? "Error" : "unknown";
-    const warnings = recorded.lines.filter((line) => (line as { level?: string }).level === "warn");
-    assert.deepEqual(warnings, [{
+    const warnings = recorded.lines.filter((line) => (line as { level?: string }).level === "warn") as Record<string, unknown>[];
+    assert.equal(warnings.length, 1);
+    const persisted = messages.map((m) => (m as { payload: unknown }).payload)
+     .filter((p) => (p as { event?: string }).event === "cross_check_diagnostic");
+    if (modelThrown) {
+     const fixedName = mode === "exact SyntaxError" ? "SyntaxError" : mode === "exact TypeError" ? "TypeError"
+      : mode === "exact RangeError" ? "RangeError" : mode === "exact Error" || mode === "plain JSON error" ? "Error" : "other";
+     assert.deepEqual(persisted, [exactDiagnostic(stage, "codex", "unknown_execution_error")]);
+     assert.deepEqual(warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check",
+      ...exactDiagnostic(stage, "codex", "unknown_execution_error"), error_name: fixedName, local_abort: false }]);
+     return;
+    }
+    // Compat rows: the fields the previous implementation also logged come first.
+    const baseHasName = !typed && !codeFindings;
+    const baseName = mode === "returned invalid JSON" && stage === "plan" ? "SyntaxError" : "Error";
+    const baseExpected = {
      level: "warn", msg: "cross-check verdict malformed", run_id: "check", stage,
      subreason: mode === "typed explicit" ? "finding_schema" : mode === "typed structured retries" ? "structured_output_retries" : typed ? "unknown"
       : codeFindings ? "code_findings" : "unclassified_error",
-     ...(!typed && !codeFindings ? { error_name: errorName } : {}),
-    }]);
+     ...(baseHasName ? { error_name: baseName } : {}),
+    };
+    const warning = warnings[0]!;
+    const baseKeys = ["level", "msg", "run_id", "stage", "subreason", ...(baseHasName ? ["error_name"] : [])];
+    assert.deepEqual(Object.fromEntries(baseKeys.map((k) => [k, warning[k]])), baseExpected);
+    if (!extras) return;
+    // Candidate-only: the safe identity extras, and no persisted execution diagnostic for a malformed verdict.
+    assert.deepEqual(warning, { ...baseExpected, error_name: baseHasName ? baseName : "CrossCheckMalformedError", local_abort: false });
+    assert.deepEqual(persisted, []);
    } finally { await fs.rm(root, { recursive: true, force: true }); }
   });
  }
@@ -586,6 +633,7 @@ for (const family of ["codex", "claude"] as const) {
    assert.equal(original.subreason, "invalid_json");
    assert.deepEqual(recorded.lines.filter((line: any) => line.level === "warn"), [{
     level: "warn", msg: "cross-check verdict malformed", run_id: "check", stage: "plan", subreason: "invalid_json",
+    error_name: "CrossCheckMalformedError", local_abort: false,
     ...(family === "codex" ? { final_text_bytes: Buffer.byteLength(text, "utf8"),
      final_text_empty: false, final_text_starts_with_code_fence: true } : {}),
    }]);
@@ -1121,7 +1169,8 @@ for (const stage of ["plan", "code"] as const) {
      assert.deepEqual(r.diagnostics, []);
      assert.equal(r.decisions.at(-1).reason_class, "malformed");
      assert.deepEqual(r.logs.filter((line: any) => line.msg === "cross-check verdict malformed"), [{
-      level: "warn", msg: "cross-check verdict malformed", run_id: "check", stage, subreason: "structured_output_retries" }]);
+      level: "warn", msg: "cross-check verdict malformed", run_id: "check", stage, subreason: "structured_output_retries",
+      error_name: "CrossCheckMalformedError", local_abort: false }]);
      return;
     }
     assertDiagnostic(r, stage, "claude", typeof is_error === "boolean" ? "checker_error_result" : "unknown_execution_error");
@@ -1155,7 +1204,7 @@ for (const mode of ["transient", "fatal", "no-progress"] as const) {
   else {
    assert.deepEqual(r.messages, []);
    assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check",
-    ...exactDiagnostic("plan", "codex", "provider_error") }]);
+    ...exactDiagnostic("plan", "codex", "provider_error"), error_name: "Error", local_abort: false }]);
    assert.equal(r.terminals[0].fence, 14, "failed delivery does not reopen the original batcher");
   }
  });
@@ -1202,7 +1251,7 @@ it("diagnostic fixture request body enforces the byte limit", async () => {
 
 async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "codex", options: {
  model?: (client: WorkerClient, log: Logger) => Checker;
- failureAt?: "usage" | "probe" | "verdict" | "terminal" | "terminal-selected" | "ambiguous";
+ failureAt?: "startup" | "usage" | "probe" | "verdict" | "terminal" | "terminal-selected" | "ambiguous";
  error?: unknown;
  post?: (messages: any[], index: number) => void;
  authenticatedMessages?: boolean;
@@ -1250,7 +1299,8 @@ async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "c
  const client = {
   reportState: async (_id: string, body: any) => {
    if (body.status === "running") {
-    if (++running === 2 && options.failureAt === "probe") fail();
+    if (++running === 1 && options.failureAt === "startup") fail();
+    if (running === 2 && options.failureAt === "probe") fail();
     return { applied: true };
    }
    terminals.push({ ...body, fence: (await outbox.readTerminalJournal(c.run_id, 7))?.messagesThroughSeq ?? body.messages_through_seq });
@@ -1317,7 +1367,7 @@ async function diagnosticScenario(stage: "plan" | "code", harness: "claude" | "c
    ...(harness === "codex" ? { model } : { claudeModel: model }),
   }).execute(c);
   if (handlerErrors.length) throw new AggregateError(handlerErrors, "authenticated message handler assertions failed");
-  assert.equal(instances.size, 1, "only the original batcher emitted");
+  assert.equal(instances.size, options.failureAt === "startup" ? 0 : 1, "only the original batcher emitted");
   assert.deepEqual(closes, [...instances], "the original batcher closed exactly once");
   assert.equal(rearm.size, 0);
   return { messages, decisions, terminals, logs: recorded.lines,
@@ -1338,10 +1388,11 @@ function exactDiagnostic(stage: "plan" | "code", harness: "claude" | "codex", co
  return { event: "cross_check_diagnostic", stage, harness, reason_class: "model_error", code, text: diagnosticPairs[code] };
 }
 function assertDiagnostic(r: Awaited<ReturnType<typeof diagnosticScenario>>, stage: "plan" | "code",
- harness: "claude" | "codex", code: DiagnosticCode, open = true) {
+ harness: "claude" | "codex", code: DiagnosticCode, open = true,
+ identity: Record<string, unknown> = { error_name: "Error", local_abort: false }) {
  const payload = exactDiagnostic(stage, harness, code);
  assert.deepEqual(r.diagnostics, open ? [payload] : []);
- assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check", ...payload }]);
+ assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check", ...payload, ...identity }]);
  if (open) {
   const diagnostic = r.messages.find(m => m.payload.event === "cross_check_diagnostic")!;
   assert.equal(diagnostic.kind, "status");
@@ -1367,10 +1418,9 @@ for (const stage of ["plan", "code"] as const) for (const harness of ["claude", 
  for (const failureAt of ["usage", "probe", "verdict", "terminal", "terminal-selected", "ambiguous"] as const) {
   it("M1 closed batcher " + stage + " " + harness + " " + failureAt, async () => {
    const r = await diagnosticScenario(stage, harness, { failureAt });
-   // Code retains its existing malformed precedence after verdict validation starts.
-   if (stage === "code" && failureAt !== "usage") {
-    assert.deepEqual(r.diagnostics, []); assert.deepEqual(r.warnings, []);
-   } else assertDiagnostic(r, stage, harness, "unknown_execution_error", false);
+   if (failureAt !== "terminal" && failureAt !== "terminal-selected") assert.equal(r.decisions.at(-1).reason_class, "model_error");
+   // The usage failure surfaces as the runner's own "usage frames were not delivered" Error, not the 503.
+   assertDiagnostic(r, stage, harness, "unknown_execution_error", false, { error_name: "Error", local_abort: false });
    assert.deepEqual(r.messages.map(m => m.seq), failureAt === "usage" ? [] : [11, 12, 13, 14]);
    assert.ok(r.terminals.every(t => t.fence === 14));
    if (failureAt === "terminal" || failureAt === "terminal-selected") {
@@ -1382,8 +1432,6 @@ for (const stage of ["plan", "code"] as const) for (const harness of ["claude", 
     failureAt === "terminal-selected" ? ["completed", "completed"] : failureAt === "terminal" ? ["completed", "failed"] : ["failed"]);
    if (failureAt === "terminal-selected") {
     assert.deepEqual(r.terminals[0], r.terminals[1], "the existing terminal winner keeps its body and fence");
-   } else if (failureAt !== "terminal") {
-    assert.equal(r.decisions.at(-1).reason_class, stage === "code" && failureAt !== "usage" ? "malformed" : "model_error");
    }
   });
  }
@@ -1395,16 +1443,130 @@ it("M1 unknown throws cannot brand themselves or leak arbitrary data", async () 
  const values: unknown[] = [undefined, null, 42, data, new Error(data),
   Object.assign(new Error(data), { name: data, code: "provider_error", reason_class: "model_error", cause: known }),
   Object.create(Object.getPrototypeOf(known)), { constructor: { name: "CrossCheckExecutionError" }, code: "provider_error" },
-  Object.defineProperty({}, "code", { get() { throw new Error("must not inspect"); } })];
+  Object.defineProperty({}, "code", { get() { throw new Error("must not inspect"); } }),
+  Object.create(Error.prototype)];
+ // Identity is the fixed literal for the exact prototype only: Errors are "Error", everything else "other".
+ const expectedName = (value: unknown) => typeof value === "object" && value !== null
+  && Object.getPrototypeOf(value) === Error.prototype ? "Error" : "other";
  for (const stage of ["plan", "code"] as const) for (const harness of ["claude", "codex"] as const) for (const value of values) {
   assert.deepEqual(crossCheckDiagnostic(value, stage, harness), exactDiagnostic(stage, harness, "unknown_execution_error"));
   const r = await diagnosticScenario(stage, harness, { error: value });
-  assertDiagnostic(r, stage, harness, "unknown_execution_error");
-  assert.equal(JSON.stringify(r).includes(data), false);
+  assertDiagnostic(r, stage, harness, "unknown_execution_error", true, { error_name: expectedName(value), local_abort: false });
+  const serialized = JSON.stringify(r);
+  assert.equal(serialized.includes(data), false);
+  assert.equal(serialized.includes("error_code"), false, "a spoofed code never reaches the identity");
  }
  Object.assign(known, { message: data, name: data, stack: data, cause: data, code: "transport_ended" });
  assert.deepEqual(crossCheckDiagnostic(known, "plan", "codex"), exactDiagnostic("plan", "codex", "provider_error"));
  assert.ok(Object.isFrozen(crossCheckDiagnostic(known, "plan", "codex")));
+});
+
+// ---- Issue #4897: classification and safe error identity ----
+const sentinel4897 = "SENTINEL-issue-4897-provider-text";
+const confinementBody = '{"detail":"JSON confinement ' + sentinel4897 + '"}';
+
+for (const stage of ["plan", "code"] as const) {
+ it("startup state-report failure stays checker_unavailable even when its text mentions JSON " + stage, async () => {
+  const r = await diagnosticScenario(stage, "codex", { failureAt: "startup", error: new Error("unexpected JSON from server " + sentinel4897) });
+  assert.equal(r.decisions.at(-1).reason_class, "checker_unavailable");
+  assert.equal(r.logs.some((l: any) => l.msg === "cross-check verdict malformed" || l.msg === "cross-check execution incomplete"), false);
+  assert.equal(JSON.stringify(r).includes(sentinel4897), false);
+ });
+ for (const failureAt of ["probe", "verdict"] as const) {
+  for (const kind of ["request", "plain"] as const) {
+   it("post-parse " + failureAt + " failure is a model error " + stage + " " + kind, async () => {
+    const error = kind === "request" ? new RequestError("POST", "/x", 502, confinementBody)
+     : new Error("probe failed: confinement " + sentinel4897);
+    const r = await diagnosticScenario(stage, "codex", { failureAt, error });
+    assert.equal(r.decisions.at(-1).reason_class, "model_error");
+    assert.deepEqual(r.diagnostics, []);
+    assertDiagnostic(r, stage, "codex", "unknown_execution_error", false, kind === "request"
+     ? { error_name: "RequestError", local_abort: false, http_status: 502 } : { error_name: "Error", local_abort: false });
+    assert.equal(r.logs.some((l: any) => l.msg === "cross-check confinement refused" || l.msg === "cross-check verdict malformed"), false);
+    assert.equal(JSON.stringify(r).includes(sentinel4897), false);
+   });
+  }
+ }
+}
+
+async function runnerThrows(stage: "plan" | "code", run: () => unknown) {
+ const root = await fs.mkdtemp(path.join(path.resolve(import.meta.dirname, "../../.uzi/scratch"), "identity-"));
+ const recorded = recordingLogger();
+ const messages: any[] = [], decisions: any[] = [];
+ const c = { ...claim(), claim_generation: 7 };
+ if (stage === "code") c.cross_check = { ...c.cross_check!, stage: "code", round: 1, head_commit: "b".repeat(40),
+  candidate_digest: "c".repeat(64), code_context: { task: "Inspect committed code" }, guidance_snapshot: "" };
+ const client = {
+  reportState: async () => ({ applied: true }),
+  getInputs: async () => ({ inputs: [] }),
+  postMessages: async (_id: string, batch: unknown[]) => { messages.push(...batch); },
+  reportCrossCheckVerdict: async (_i: string, _g: number, body: unknown) => { decisions.push(body); },
+  reportCodeCrossCheckVerdict: async (_i: string, _g: number, body: unknown) => { decisions.push(body); },
+  getCodeSnapshotCleanup: async () => ({ row_present: false }),
+ } as unknown as WorkerClient;
+ const git = { ensureClone: async () => "/bare", existingBarePathFor: async () => "/bare",
+  runnerCloneAtCommit: async () => "/checkout", readBare: async () => ({ text: "patch", truncated: false }),
+  removeRunnerClone: async () => {} } as unknown as GitCache;
+ try {
+  await new CrossCheckRunner(client, git, recorded.logger, { homeRoot: root, pollMs: 1, modelTimeoutMs: 1000,
+   model: { run: async (_c, _co, _h, _s, _u, cleanup) => { cleanup?.(); return await (run() as Promise<string>); } },
+  }).execute(c);
+ } finally { await fs.rm(root, { recursive: true, force: true }); }
+ const warnings = recorded.lines.filter((l: any) => l.level === "warn") as any[];
+ const diagnostics = messages.map((m) => m.payload).filter((p) => p.event === "cross_check_diagnostic");
+ return { warnings, diagnostics, decisions, serialized: JSON.stringify({ logs: recorded.lines, messages, decisions }) };
+}
+
+for (const stage of ["plan", "code"] as const) {
+ it("confinement-wording controls " + stage, async () => {
+  if (stage === "plan") {
+   // Short enough that V8 quotes the whole reply in the SyntaxError message (it truncates longer
+   // input), so the confinement wording reaches the message and only the parse-window guard keeps
+   // this a malformed verdict.
+   const a = await runnerThrows(stage, async () => "confinement");
+   assert.equal(a.decisions[0].reason_class, "malformed");
+   assert.equal(a.warnings[0].subreason, "unclassified_error");
+   assert.equal(a.warnings[0].error_name, "SyntaxError");
+  }
+  const b = await runnerThrows(stage, async () => { throw new Error("cross-check cleanup unconfirmed"); });
+  assert.equal(b.decisions[0].reason_class, "confinement_failed");
+  const c = await runnerThrows(stage, async () => { throw new Error("upstream confinement note " + sentinel4897); });
+  assert.equal(c.decisions[0].reason_class, "confinement_failed");
+  assert.equal(c.serialized.includes(sentinel4897), false);
+ });
+
+ for (const [name, make, expected, absent] of [
+  ["error code from cause", () => Object.assign(new TypeError("x " + sentinel4897), { cause: { code: "ECONNRESET" } }),
+   { error_name: "TypeError", local_abort: false, error_code: "ECONNRESET" }, sentinel4897],
+  ["sentinel-named RequestError subclass", () => new (class SentinelRequestFailure extends RequestError {})("GET", "/x", 500, sentinel4897),
+   { error_name: "other", local_abort: false }, "SentinelRequestFailure"],
+  ["out-of-range status", () => new RequestError("GET", "/x", 999, sentinel4897),
+   { error_name: "RequestError", local_abort: false }, "999"],
+  ["sentinel code", () => Object.assign(new Error("x"), { code: sentinel4897 }),
+   { error_name: "Error", local_abort: false }, sentinel4897],
+ ] as const) {
+  it("runner identity " + stage + " " + name, async () => {
+   const r = await runnerThrows(stage, async () => { throw make(); });
+   assert.equal(r.decisions[0].reason_class, "model_error");
+   assert.deepEqual(r.diagnostics, [exactDiagnostic(stage, "codex", "unknown_execution_error")]);
+   assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check execution incomplete", run_id: "check",
+    ...exactDiagnostic(stage, "codex", "unknown_execution_error"), ...expected }]);
+   assert.equal(r.serialized.includes(absent), false);
+  });
+ }
+}
+
+it("tampered CrossCheckMalformedError details are dropped from the plan warning", async () => {
+ const r = await runnerThrows("plan", async () => {
+  const error = new CrossCheckMalformedError("x " + sentinel4897, "invalid_json");
+  Object.assign(error, { subreason: sentinel4897, finalTextShape: { final_text_bytes: sentinel4897, final_text_empty: false, final_text_starts_with_code_fence: false } });
+  throw error;
+ });
+ assert.equal(r.decisions[0].reason_class, "malformed");
+ assert.deepEqual(r.diagnostics, []);
+ assert.deepEqual(r.warnings, [{ level: "warn", msg: "cross-check verdict malformed", run_id: "check", stage: "plan",
+  subreason: "unknown", error_name: "CrossCheckMalformedError", local_abort: false }]);
+ assert.equal(r.serialized.includes(sentinel4897), false);
 });
 
 const sdkInit = { type: "system", subtype: "init", session_id: "s", model: "sonnet",

@@ -2290,6 +2290,21 @@ type Service struct {
 	codexSelectHook            func(ctx context.Context)
 	codexSelectLockedHook      func(ctx context.Context)
 	codexSelectBeforeFenceHook func(ctx context.Context, picked uuid.UUID)
+	// freezeAfterReadHook is a test-only seam in freezeProviderSource (PRD #4540 D25): it runs after the
+	// freeze's first source read, so the transaction already has its snapshot, and before the definition-row
+	// lock and the grant re-read. A test commits a named-grant revoke here to prove the freeze reads the
+	// grant on a fresh READ COMMITTED snapshot.
+	freezeAfterReadHook func(ctx context.Context)
+	// operatorGrantCheckHook is a test-only seam in assembleOperatorBinding (PRD #4540 R9): it runs after the
+	// preliminary identity reads and immediately before the one-statement grant read, so a test can commit a
+	// revoke, a rotation or an all-users change at exactly the split-read point. Nil in production.
+	operatorGrantCheckHook func(ctx context.Context)
+	// inheritAfterSecretLockHook is the test-only seam of inheritOperatorBinding (PRD #4540 R9, D25): it runs
+	// after the per-user secret lock (so the transaction has already taken a snapshot, which a stricter
+	// isolation would keep) and BEFORE the definition-row lock. A test commits a named-grant revoke here to
+	// prove the grant is read on a fresh READ COMMITTED snapshot.
+	// Nil in production.
+	inheritAfterSecretLockHook func(ctx context.Context)
 	// createBeforeCommitHook is a test-only seam in createRunAtomic: it runs with the created run
 	// inserted in the open transaction, right before that transaction's COMMIT, on every
 	// transactional create path. Nil in production.
@@ -4851,7 +4866,7 @@ func (s *Service) terminalMessageFence(ctx context.Context, q Store, runID uuid.
 // "already terminal" as success and learns it was cancelled), per the M2 wire
 // contract.
 func (s *Service) SetState(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest) (run store.Run, applied bool, err error) {
-	return s.setState(ctx, wkr, runID, req, nil, nil)
+	return s.setState(ctx, wkr, runID, req, nil, nil, nil)
 }
 
 // SetStateReport is SetState plus the plan-gate revision (PRD #1795 M1) an applied
@@ -4860,16 +4875,16 @@ func (s *Service) SetState(ctx context.Context, wkr store.Worker, runID uuid.UUI
 // commit. 0 when the report allocated nothing (every other state, a declined report, a chat or
 // judge run, or a refusal).
 func (s *Service) SetStateReport(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest) (run store.Run, applied bool, gateRevision int64, err error) {
-	run, applied, err = s.setState(ctx, wkr, runID, req, &gateRevision, nil)
+	run, applied, err = s.setState(ctx, wkr, runID, req, &gateRevision, nil, nil)
 	return run, applied, gateRevision, err
 }
 
-func (s *Service) setState(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest, gateRevisionOut *int64, reconciliationOut **LeadReconciliation) (run store.Run, applied bool, err error) {
-	return s.setStateWithTx(ctx, wkr, runID, req, gateRevisionOut, reconciliationOut, nil)
+func (s *Service) setState(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest, gateRevisionOut *int64, reconciliationOut **LeadReconciliation, holdReceiptOut **PublicationHoldReceipt) (run store.Run, applied bool, err error) {
+	return s.setStateWithTx(ctx, wkr, runID, req, gateRevisionOut, reconciliationOut, holdReceiptOut, nil)
 }
 
 // setStateWithTx receives the actual parent transaction only from the claim-locked facade.
-func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest, gateRevisionOut *int64, reconciliationOut **LeadReconciliation, parentTx pgx.Tx) (run store.Run, applied bool, err error) {
+func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uuid.UUID, req StateRequest, gateRevisionOut *int64, reconciliationOut **LeadReconciliation, holdReceiptOut **PublicationHoldReceipt, parentTx pgx.Tx) (run store.Run, applied bool, err error) {
 	if req.State == stateCodexSwitchStopped {
 		return s.stopCodexSwitch(ctx, wkr, runID, req)
 	}
@@ -5009,7 +5024,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		}
 		locked.bcast = nil
 		locked.lifecycle = nil
-		current, applied, err := locked.setStateWithTx(ctx, wkr, runID, req, nil, nil, tx)
+		current, applied, err := locked.setStateWithTx(ctx, wkr, runID, req, nil, nil, nil, tx)
 		if err != nil {
 			return current, false, err
 		}
@@ -5981,11 +5996,16 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			// cancel, failForgeUnsettleable returns no row at all, and `owned` is
 			// unlocked. Both a timed park and a cap hold re-read as recovery_wait and leave it pending.
 			if s.txBeginner == nil {
+				// Issue #4838: the auth hold stamps a fence and keeps health in the park transaction;
+				// the degraded failed path would end the run it is meant to hold. Refuse, writing nothing.
+				if req.PublicationHoldReason != nil && *req.PublicationHoldReason == publicationHoldForgeAuthRejected {
+					return owned, false, ErrPublicationHoldUnavailable
+				}
 				rows, err = s.failForgeUnsettleable(ctx, wkr, runID, owned.Harness, req, sessionID)
 				break
 			}
 			var frun store.Run
-			frun, rows, err = s.parkForgeUnreachable(ctx, wkr, owned, req, sessionID)
+			frun, rows, err = s.parkForgeUnreachable(ctx, wkr, owned, req, sessionID, holdReceiptOut)
 			if err != nil {
 				// stale_claim / custody_unsettled: carry the run so the handler can render the
 				// 409 {run, reason} body; nothing was committed.
@@ -6141,6 +6161,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			rows, err = q.SupersedeRunByWorker(ctx, store.SupersedeRunByWorkerParams{
 				StopReason: branchMovedStopReason(req.FailureReason),
 				ID:         runID, WorkerID: pgconv.UUID(wkr.ID),
+				// Issue #4838: an unstamped branch_moved report must not end a
+				// publication_forge_auth_rejected hold; same fence as SetRunFailed below.
+				RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
 			})
 		default:
 			// PRD #69 M7a: stamp the TRUSTED failure class. The worker-reported origin is
@@ -6170,6 +6193,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				// fence, so the per-query generation guard is redundant. An unstamped report or
 				// generation-zero chat skips that lock and retains the legacy nil guard.
 				ClaimGeneration: pgtype.Int8{},
+				// Issue #4838: a late same-generation failed report must not end a
+				// publication_forge_auth_rejected hold; the statement matches no row under the fence.
+				RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
 			})
 		}
 	default:
@@ -7066,6 +7092,25 @@ func (s *Service) ListMemoryForRun(ctx context.Context, wkr store.Worker, runID 
 	})
 }
 
+// RunOwnershipInfo is the read-only ownership probe of RunOwnership: every field comes from the
+// one GetRunOwnershipByWorker row.
+type RunOwnershipInfo struct {
+	Status                 string
+	RecoveryRetryNotBefore *time.Time
+	ClaimGeneration        int64
+	HoldReason             *string
+	ClaimReleased          bool
+	GateRevision           int64
+	CancellationRequested  bool
+	// Issue #4838: the park cause and phase, the side row's active hold reason, and the
+	// same-generation auth-hold fence, so a worker that lost the ACK of a
+	// publication_forge_auth_rejected park can reconcile it. Nil when absent.
+	RecoveryWaitCause             *string
+	RecoveryWaitPhase             *string
+	PublicationHoldReason         *string
+	PublicationAuthHoldGeneration *int64
+}
+
 // RunOwnership returns the current status of a run this worker owns plus, when the run is
 // parked in recovery_wait, its recovery_retry_not_before stamp — or ErrRunNotOwned when the
 // worker does not own it (reclaimed / never owned). Read-only; the interactive park-skip path
@@ -7074,18 +7119,25 @@ func (s *Service) ListMemoryForRun(ctx context.Context, wkr store.Worker, runID 
 // outcome after a transport failure — so a reconciled park can still quote its retry time. The
 // stamp is nil for a run that is not recovery-parked.
 //
-// cancellationRequested (issue #3860) is the read-only signal for the worker's held-seam
+// CancellationRequested (issue #3860) is the read-only signal for the worker's held-seam
 // cancel: true only when the run is stamped stop_kind='cancelled' and a cancel input is still
 // deliverable (GetRunOwnershipByWorker, a required Store query).
-func (s *Service) RunOwnership(ctx context.Context, wkr store.Worker, runID uuid.UUID) (status string, recoveryRetryNotBefore *time.Time, claimGeneration int64, holdReason *string, claimReleased bool, gateRevision int64, cancellationRequested bool, err error) {
-	run, cancellationRequested, err := s.runOwnershipRead(ctx, runID, wkr)
+func (s *Service) RunOwnership(ctx context.Context, wkr store.Worker, runID uuid.UUID) (RunOwnershipInfo, error) {
+	row, err := s.runOwnershipRead(ctx, runID, wkr)
 	if err != nil {
-		return "", nil, 0, nil, false, 0, false, err
+		return RunOwnershipInfo{}, err
 	}
-	var retry *time.Time
+	run := row.Run
+	info := RunOwnershipInfo{
+		Status:                run.Status,
+		ClaimGeneration:       run.ClaimGeneration,
+		ClaimReleased:         run.ClaimReleasedAt.Valid,
+		GateRevision:          run.GateRevision,
+		CancellationRequested: row.CancellationRequested,
+	}
 	if run.RecoveryRetryNotBefore.Valid {
 		t := run.RecoveryRetryNotBefore.Time
-		retry = &t
+		info.RecoveryRetryNotBefore = &t
 	}
 	// PRD #1391 Run B M4: the run's current claim_generation rides the ownership probe
 	// (additive), so the run-lane claim router can proceed ONLY on a claimed/running row AT
@@ -7095,21 +7147,38 @@ func (s *Service) RunOwnership(ctx context.Context, wkr store.Worker, runID uuid
 	// hold or released claim after a lost ACK. All fields come from this same read.
 	if run.HoldReason.Valid {
 		reason := run.HoldReason.String
-		holdReason = WorkerVisibleHoldReason(&reason)
+		info.HoldReason = WorkerVisibleHoldReason(&reason)
 	}
-	return run.Status, retry, run.ClaimGeneration, holdReason, run.ClaimReleasedAt.Valid, run.GateRevision, cancellationRequested, nil
+	if run.RecoveryWaitCause.Valid {
+		v := run.RecoveryWaitCause.String
+		info.RecoveryWaitCause = &v
+	}
+	if run.RecoveryWaitPhase.Valid {
+		v := run.RecoveryWaitPhase.String
+		info.RecoveryWaitPhase = &v
+	}
+	if row.PublicationHoldReason != "" {
+		v := row.PublicationHoldReason
+		info.PublicationHoldReason = &v
+	}
+	if run.PublicationAuthHoldGeneration.Valid {
+		v := run.PublicationAuthHoldGeneration.Int64
+		info.PublicationAuthHoldGeneration = &v
+	}
+	return info, nil
 }
 
 // runOwnershipRead is RunOwnership's read: the required GetRunOwnershipByWorker query (issue
-// #3937), whose row carries the run and its cancellation signal, under the shared Go-side
-// ownership verdict.
-func (s *Service) runOwnershipRead(ctx context.Context, runID uuid.UUID, wkr store.Worker) (store.Run, bool, error) {
+// #3937), whose row carries the run, its cancellation signal and the active publication hold
+// reason, under the shared Go-side ownership verdict.
+func (s *Service) runOwnershipRead(ctx context.Context, runID uuid.UUID, wkr store.Worker) (store.GetRunOwnershipByWorkerRow, error) {
 	row, err := s.q.GetRunOwnershipByWorker(ctx, store.GetRunOwnershipByWorkerParams{ID: runID, WorkerID: pgconv.UUID(wkr.ID)})
 	run, err := ownedRunOrRefusal(runID, wkr, row.Run, err)
 	if err != nil {
-		return store.Run{}, false, err
+		return store.GetRunOwnershipByWorkerRow{}, err
 	}
-	return run, row.CancellationRequested, nil
+	row.Run = run
+	return row, nil
 }
 
 func (s *Service) runOwnedByWorker(ctx context.Context, runID uuid.UUID, wkr store.Worker) (store.Run, error) {

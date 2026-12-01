@@ -1101,9 +1101,15 @@ func TestReplierFollowUpFinalizingRefusalIsEphemeral(t *testing.T) {
 
 // The answer goes through SubmitAnswers as a one-element slice in RecordOnly mode with the
 // anchor's own coordinates, and an accepted answer tells the card publisher.
-type fakeCardPublisher struct{ runs []uuid.UUID }
+type fakeCardPublisher struct {
+	runs []uuid.UUID
+	reqs []QuestionCardRequest
+}
 
-func (f *fakeCardPublisher) PublishQuestionCard(id uuid.UUID) { f.runs = append(f.runs, id) }
+func (f *fakeCardPublisher) PublishQuestionCard(req QuestionCardRequest) {
+	f.runs = append(f.runs, req.RunID)
+	f.reqs = append(f.reqs, req)
+}
 
 func TestReplierAnswerSubmitsRecordOnlyWithAnchorCoordinates(t *testing.T) {
 	runID, user := uuid.New(), store.User{ID: uuid.New()}

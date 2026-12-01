@@ -320,6 +320,8 @@ uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-g
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
 uzi eval report <eval-id>
+uzi eval compare (<eval-id>... | --fingerprint <fp>) [--json]
+uzi eval weights set --quality <n> --cost <n> --active-time <n>
 uzi eval patch <eval-id> <trial-id>
 uzi eval cancel <eval-id>
 uzi eval delete <eval-id>
@@ -2241,6 +2243,8 @@ choices.
   `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
   `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
   `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.
+- `uzi eval compare <eval-id>...` or `uzi eval compare --fingerprint <fp>` shows paired statistics and uncertainty for matching configurations. Add `--json` for structured output.
+- `uzi eval weights set --quality <n> --cost <n> --active-time <n>` saves your composite weights. Use values from 0 to 100 in increments of 0.01, with at least one positive value.
 
 ### Onboarding & concepts — `uzi docs`
 

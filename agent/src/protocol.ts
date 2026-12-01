@@ -861,7 +861,8 @@ export interface PublicationResumeEntry {
 export type PublicationHoldReason =
   | "publication_model_required"
   | "publication_source_unavailable"
-  | "publication_intent_mismatch";
+  | "publication_intent_mismatch"
+  | "publication_forge_auth_rejected";
 
 /** Issue #1742: one finalize-pending attempt attested on the register snapshot. */
 export interface FinalizeResumeEntry {
@@ -3672,6 +3673,8 @@ export interface TerminalPreservationResponse {
  * construction. An enumeration would go stale; this cannot.
  */
 export interface StateAck {
+  /** Issue #4838: present only on an APPLIED publication forge-auth park; the strictly parsed receipt. */
+  publicationHoldReceipt?: Readonly<{ reason: string; claim_generation: number }>;
   /** Cause read from the same RunDTO as status; required to confirm a typed idle park. */
   recoveryCause?: string;
   recoveryDetail?: string;
@@ -3914,6 +3917,14 @@ export interface RunOwnershipResponse {
   /** Issue #3860: true only when the server sees `stop_kind = 'cancelled'` plus a deliverable pending
    *  cancel input on the same row. A value absent from an older api means unknown, never a cancel. */
   cancellation_requested?: boolean;
+  /** Issue #4838: the run's parked `recovery_cause`; null when it holds none. Absent (older api) is unknown. */
+  recovery_wait_cause?: string | null;
+  /** Issue #4838: the run's parked `recovery_phase`; null when it holds none. */
+  recovery_wait_phase?: string | null;
+  /** Issue #4838: the typed publication hold reason the row carries; null when none. */
+  publication_hold_reason?: string | null;
+  /** Issue #4838: the claim generation whose forge-auth park an owner Resume must outlive; null when none. */
+  publication_auth_hold_generation?: number | null;
 }
 
 /** PRD #1391 Run B M3 (D3): one missing seq range in a run's message trace, as the message-gaps

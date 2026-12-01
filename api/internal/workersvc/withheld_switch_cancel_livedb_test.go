@@ -168,7 +168,8 @@ func (w withheldSwitch) queueWithheldCancel(t *testing.T) []steeringRow {
 
 func (w withheldSwitch) requireOwnership(t *testing.T, wantCancel bool) {
 	t.Helper()
-	status, _, gen, _, released, _, cancel, err := w.svc.RunOwnership(w.env.ctx, w.leadWorker, w.lead)
+	own, err := w.svc.RunOwnership(w.env.ctx, w.leadWorker, w.lead)
+	status, gen, released, cancel := own.Status, own.ClaimGeneration, own.ClaimReleased, own.CancellationRequested
 	if err != nil || status != "running" || gen != w.gen || released || cancel != wantCancel {
 		t.Fatalf("RunOwnership = status %q gen %d released %v cancellation_requested %v err %v, want running gen %d cancel %v",
 			status, gen, released, cancel, err, w.gen, wantCancel)
@@ -411,7 +412,8 @@ func TestWithheldSwitchCancelContractLiveDB(t *testing.T) {
 			kind != "cancel" || applied {
 			t.Fatalf("rework cancel row = %q applied=%v err=%v, want a queued cancel", kind, applied, err)
 		}
-		status, _, _, _, _, _, cancel, err := w.svc.RunOwnership(w.env.ctx, w.leadWorker, rework)
+		own, err := w.svc.RunOwnership(w.env.ctx, w.leadWorker, rework)
+		status, cancel := own.Status, own.CancellationRequested
 		if err != nil || status != "running" || !cancel {
 			t.Fatalf("rework ownership = %q cancel=%v err=%v, want running with cancellation_requested", status, cancel, err)
 		}

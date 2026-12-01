@@ -675,6 +675,8 @@ func (s *Service) setLimitWaitLocked(ctx context.Context, run store.Run, wkr sto
 			// A late gen-G opt-out cannot fail a run already released (claim_released_at set) or
 			// reclaimed to G+1 by the same worker; matches the SetRunLimitWait fence below.
 			ClaimGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
+			// Like the failed report arm, a late opt-out cannot end a publication auth hold.
+			RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
 		})
 		if err != nil {
 			return rows, err

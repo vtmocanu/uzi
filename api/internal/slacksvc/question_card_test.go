@@ -54,7 +54,7 @@ func (e *cardEnv) cardEdits() []updateBlockCall {
 }
 
 func (e *cardEnv) publish(runID uuid.UUID) {
-	e.n.PublishQuestionCard(runID)
+	e.n.PublishQuestionCard(QuestionCardRequest{RunID: runID})
 	e.n.handleQuestionCardUpdate(context.Background(), <-e.n.qcardCh)
 }
 
@@ -244,7 +244,7 @@ func TestNotifierPublishQuestionCardNeverBlocksWhenFull(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < notifierQueue+5; i++ {
-			e.n.PublishQuestionCard(e.rc.ID)
+			e.n.PublishQuestionCard(QuestionCardRequest{RunID: e.rc.ID})
 		}
 	}()
 	select {

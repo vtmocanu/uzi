@@ -52,6 +52,8 @@ export function publicationHoldCopy(reason: string): string {
       return "The unpublished work is not available.";
     case "publication_intent_mismatch":
       return "The publication record did not match.";
+    case "publication_forge_auth_rejected":
+      return "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume.";
     default:
       return `Unrecognised hold reason: ${stripDisplayCell(reason)}.`;
   }

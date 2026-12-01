@@ -579,6 +579,13 @@ type EvalTrial struct {
 	CostStatus              pgtype.Text        `json:"cost_status"`
 }
 
+type EvalWeight struct {
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+	Quality     int16     `json:"quality"`
+	Cost        int16     `json:"cost"`
+	ActiveTime  int16     `json:"active_time"`
+}
+
 type FindingDisposition struct {
 	ID               uuid.UUID          `json:"id"`
 	UserID           uuid.UUID          `json:"user_id"`
@@ -903,15 +910,21 @@ type MemoryParkRelease struct {
 }
 
 type ModelProvider struct {
-	ID              uuid.UUID          `json:"id"`
-	OwnerUserID     pgtype.UUID        `json:"owner_user_id"`
-	Name            string             `json:"name"`
-	Engine          string             `json:"engine"`
-	CurrentRevision int32              `json:"current_revision"`
-	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	CredentialMode  pgtype.Text        `json:"credential_mode"`
-	ScopeOwnerID    uuid.UUID          `json:"scope_owner_id"`
+	ID               uuid.UUID          `json:"id"`
+	OwnerUserID      pgtype.UUID        `json:"owner_user_id"`
+	Name             string             `json:"name"`
+	Engine           string             `json:"engine"`
+	CurrentRevision  int32              `json:"current_revision"`
+	RetiredAt        pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	CredentialMode   pgtype.Text        `json:"credential_mode"`
+	ScopeOwnerID     uuid.UUID          `json:"scope_owner_id"`
+	OperatorAllUsers bool               `json:"operator_all_users"`
+}
+
+type ModelProviderGrant struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	UserID     uuid.UUID `json:"user_id"`
 }
 
 type ModelProviderKeyTestResult struct {
@@ -1683,6 +1696,7 @@ type Run struct {
 	FreshHoldVersion                  int64              `json:"fresh_hold_version"`
 	CheckpointTipGeneration           pgtype.Int8        `json:"checkpoint_tip_generation"`
 	CheckpointTipGenerationTip        pgtype.Text        `json:"checkpoint_tip_generation_tip"`
+	PublicationAuthHoldGeneration     pgtype.Int8        `json:"publication_auth_hold_generation"`
 }
 
 type RunCompletionAttempt struct {
@@ -2307,6 +2321,13 @@ type SlackRunMessage struct {
 	GateClaimedAt               pgtype.Timestamptz `json:"gate_claimed_at"`
 	GateClaimID                 pgtype.UUID        `json:"gate_claim_id"`
 	GateDecidedRevision         pgtype.Int8        `json:"gate_decided_revision"`
+	CardFingerprint             pgtype.Text        `json:"card_fingerprint"`
+	CardSeq                     pgtype.Int8        `json:"card_seq"`
+	CardRenderedStatus          pgtype.Text        `json:"card_rendered_status"`
+	CardCheckedAt               pgtype.Timestamptz `json:"card_checked_at"`
+	CardFinalAt                 pgtype.Timestamptz `json:"card_final_at"`
+	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
+	GateClosePending            bool               `json:"gate_close_pending"`
 }
 
 type TaskReview struct {

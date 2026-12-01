@@ -58,6 +58,7 @@ const (
 	// source is a model provider (PRD #4320 D8).
 	refusalOverrideProviderSource = "credential_override_provider_source"
 	detailCredentialDisabled      = "credential_disabled" //nolint:gosec // G101: refusal-reason token, not a secret
+	detailNotGranted              = "not_granted"
 )
 
 // refusal is a refusal token with its optional detail ("" = none).
@@ -79,13 +80,24 @@ func (r refusal) ptrs() (token, detail *string) {
 	return token, detail
 }
 
+// providerSourceUnusableRefusal is the provider_source_unusable refusal of err. PRD #4540 D11: a selected
+// organization-funded definition the owner is not (or no longer) granted carries the detail not_granted;
+// every other unusable reason stays the bare token.
+func providerSourceUnusableRefusal(err error) refusal {
+	var unusable *workersvc.ProviderSourceUnusableError
+	if errors.As(err, &unusable) && unusable.Reason == workersvc.SourceUnusableNotGranted {
+		return refusal{refusalProviderSourceUnusable, detailNotGranted}
+	}
+	return refusal{Token: refusalProviderSourceUnusable}
+}
+
 // startRefusal maps the sentinels creation answers to the closed refusal enum. The harness
 // sentinels wrapping ErrNoCredentialForHarness are tested first. ok is false for any other error,
 // which the caller treats as a failure.
 func startRefusal(err error) (refusal, bool) {
 	switch {
 	case errors.Is(err, workersvc.ErrProviderSourceUnusable):
-		return refusal{Token: refusalProviderSourceUnusable}, true
+		return providerSourceUnusableRefusal(err), true
 	case errors.Is(err, workersvc.ErrHarnessCredentialDisabled):
 		return refusal{refusalNoCredentialForHarness, detailCredentialDisabled}, true
 	case errors.Is(err, workersvc.ErrCodexPoolUnavailable):

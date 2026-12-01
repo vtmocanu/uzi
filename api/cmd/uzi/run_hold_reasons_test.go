@@ -128,6 +128,24 @@ func TestRunOverrideNoticeCopy(t *testing.T) {
 	}
 }
 
+func TestHoldRowProviderNotGranted(t *testing.T) {
+	reason := holdProviderNotGranted
+	r := apitypes.RunDTO{ID: "run-1", Status: statusPaused, Kind: "issue", HoldReason: &reason}
+	row := holdRow(r, statusEnteredAt(r))
+	if len(row) != 2 || row[0] != "HOLD" || !strings.HasPrefix(row[1], "provider access revoked · parked ") ||
+		!strings.HasSuffix(row[1], " · "+providerNotGrantedAction(r)) {
+		t.Errorf("HOLD row = %v", row)
+	}
+	want := "held, provider access revoked; ask an admin for access, then Resume; Resume: uzi run resume run-1; Cancel: uzi run cancel run-1"
+	if got := pausedHoldNotice(r); got != want {
+		t.Errorf("notice = %q, want %q", got, want)
+	}
+	r.Status = "queued"
+	if row := holdRow(r, time.Now()); row != nil {
+		t.Errorf("a resumed run must not render the hold, got %v", row)
+	}
+}
+
 func TestHoldRowRunEnvHistoryUnavailable(t *testing.T) {
 	reason := holdRunEnvHistoryUnavailable
 	r := apitypes.RunDTO{ID: "run-1", Status: statusPaused, Kind: "issue", HoldReason: &reason}
@@ -161,10 +179,10 @@ func TestRenderRunDetailInjectedEnv(t *testing.T) {
 // The set drives the default `run wait` stop and the TUI owner band and count: membership is pinned.
 func TestHoldSetStopAndBoardMembership(t *testing.T) {
 	wantWait := map[string]bool{holdBaseAttestation: true, holdCredentialSwitchSettling: true, holdCredentialSwitchUnsettled: true, holdRunOverrideUnavailable: true,
-		holdPhaseSwitchUnavailable: true, holdProviderBindingStale: true, holdRunEnvHistoryUnavailable: true}
+		holdPhaseSwitchUnavailable: true, holdProviderBindingStale: true, holdProviderNotGranted: true, holdRunEnvHistoryUnavailable: true}
 	wantBoard := map[string]bool{holdCredentialDisabled: true, holdCredentialsReset: true, holdProviderUnavailable: true, holdIterationExhausted: true,
 		holdCredentialSwitchSettling: true, holdCredentialSwitchUnsettled: true, holdRunOverrideUnavailable: true,
-		holdPhaseSwitchUnavailable: true, holdProviderDestinationNotAllowed: true, holdProviderBindingStale: true, holdRunEnvHistoryUnavailable: true}
+		holdPhaseSwitchUnavailable: true, holdProviderDestinationNotAllowed: true, holdProviderBindingStale: true, holdProviderNotGranted: true, holdRunEnvHistoryUnavailable: true}
 	for reason := range nonCompletionHolds {
 		reason := reason
 		r := apitypes.RunDTO{ID: "r1", Status: statusPaused, HoldReason: &reason}
@@ -209,7 +227,7 @@ func TestHoldEntryNoticesKeepPreExistingBehavior(t *testing.T) {
 	t.Cleanup(func() { logsPollInterval = orig })
 	for _, reason := range []string{
 		holdCodexPolicy, holdRepoAgentSource, holdRunOverrideUnavailable, holdProviderUnavailable,
-		holdIterationExhausted, holdBaseAttestation, holdCredentialsReset, holdCredentialSwitchUnsettled,
+		holdIterationExhausted, holdBaseAttestation, holdCredentialsReset, holdCredentialSwitchUnsettled, holdProviderNotGranted,
 	} {
 		for _, follow := range []bool{false, true} {
 			name := reason + "/wait"

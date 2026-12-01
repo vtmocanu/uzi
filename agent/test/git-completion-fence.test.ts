@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -932,6 +933,43 @@ describe("authority hooks", () => {
       watchGit(hooked, isDelete, events, Object.assign(new Error("timed out"), { code: "ETIMEDOUT", stdout: "", stderr: "" }));
       await hooked.deleteRecoveryPin(bare, OWED_RUN, 1);
       assert.deepEqual(events, [`bare:recovery-pin-delete-ref:${PIN}:pin=true`, "git:update-ref-d"]);
+      assert.equal(pinExists(), true);
+    });
+
+    it("deleteRefSettled settles a signalled exit after the boundary joined the delete and the ref is gone", async () => {
+      const events: string[] = [];
+      const hooked = hookedWith(events);
+      const spawnGit: Parameters<GitCache["withBoundaryProcessSpawner"]>[0] = async request => {
+        if (isDelete([...request.argv])) {
+          gitIn(bare, ["update-ref", "-d", PIN, sha]);
+          const stdout = new PassThrough(), stderr = new PassThrough();
+          stdout.end(); stderr.end();
+          return { stdin: null, stdout, stderr, completed: Promise.resolve({ code: 128, signal: "SIGTERM" }), cancel: async () => {} };
+        }
+        const child = spawn(request.argv[0]!, request.argv.slice(1), {
+          cwd: request.cwd, env: request.env, stdio: ["pipe", "pipe", "pipe"],
+        });
+        const completed = new Promise<{ code: number }>((resolve) =>
+          child.once("close", code => resolve({ code: code ?? 128 })));
+        return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, completed,
+          cancel: async () => { child.kill(); await completed; } };
+      };
+      const settle: AuthoritySettlement = {
+        settle: async outcome => { events.push(`pin=${pinExists()}:${JSON.stringify(outcome)}`); },
+      };
+      await assert.rejects(hooked.withBoundaryProcessSpawner(spawnGit, new AbortController().signal,
+        () => hooked["deleteRefSettled"](bare, PIN, sha, settle, "delete mismatch")), /subprocess exited 128/);
+      assert.deepEqual(events, ['pin=false:{"ok":true}']);
+      assert.equal(pinExists(), false);
+    });
+
+    it("deleteRefSettled leaves an unjoined signal exit unsettled", async () => {
+      const events: string[] = [];
+      const hooked = hookedWith(events);
+      watchGit(hooked, isDelete, events, Object.assign(new Error("signal"), { code: 128, signal: "SIGTERM" }));
+      const settle: AuthoritySettlement = { settle: async () => { events.push("settled"); } };
+      await assert.rejects(hooked["deleteRefSettled"](bare, PIN, sha, settle, "delete mismatch"), /git update-ref/);
+      assert.deepEqual(events, ["git:update-ref-d"]);
       assert.equal(pinExists(), true);
     });
 

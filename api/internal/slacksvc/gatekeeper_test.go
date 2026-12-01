@@ -80,6 +80,9 @@ type fakeSubmitter struct {
 	submitErr  error
 	approveErr error
 	answerErr  error
+	// onSubmit runs inside SubmitClaimedGate, SubmitApproval and SubmitInput, to model another
+	// writer acting while the press is in flight (PRD #4845).
+	onSubmit func()
 
 	// PRD #191 M2 chat verbs.
 	liveChat        store.Run
@@ -139,6 +142,9 @@ func (f *fakeSubmitter) GetRun(context.Context, uuid.UUID, uuid.UUID) (store.Run
 	return f.run, f.runErr
 }
 func (f *fakeSubmitter) SubmitInput(_ context.Context, userID, runID uuid.UUID, kind, body string, expected *int64) error {
+	if f.onSubmit != nil {
+		f.onSubmit()
+	}
 	f.submitted = append(f.submitted, submittedInput{userID, runID, kind, body, expected})
 	if f.revisionRefused(expected) {
 		return ErrGateRevisionMismatch
@@ -146,6 +152,9 @@ func (f *fakeSubmitter) SubmitInput(_ context.Context, userID, runID uuid.UUID, 
 	return f.submitErr
 }
 func (f *fakeSubmitter) SubmitApproval(_ context.Context, userID, runID uuid.UUID, source string, expected *int64) error {
+	if f.onSubmit != nil {
+		f.onSubmit()
+	}
 	f.approvals = append(f.approvals, submittedApproval{userID, runID, source, expected})
 	if f.revisionRefused(expected) {
 		return ErrGateRevisionMismatch
@@ -848,4 +857,13 @@ func TestGatekeeperRevisionMismatchAnswersSuperseded(t *testing.T) {
 			}
 		})
 	}
+}
+
+func containsID(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }

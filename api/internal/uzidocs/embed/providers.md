@@ -152,7 +152,7 @@ Anthropic for new runs.
 
 Both call `PUT /api/me/providers/claude-source` and accept a Bearer token, since selecting reveals no
 key and cannot move a destination. The selection applies to runs you start afterwards. A selection is refused (409 `provider_source_unusable`)
-unless the provider is yours (or an [admin-shared definition](#admin-shared-providers)), not retired, on the operator's allowlist and has an enabled key of yours.
+unless the provider is yours (or an [admin-shared definition](#admin-shared-providers)), not retired, on the operator's allowlist and has an enabled key of yours. For an [organization-funded definition](#organization-key) you are granted, the key that must be set and enabled is the organization's, not yours; one you are not granted answers 404 like an unknown id.
 
 - **A set source is never skipped.** If it becomes unusable (retired, its URL removed from the
   allowlist, its key missing or disabled), new runs are refused with `provider_source_unusable`.
@@ -217,6 +217,8 @@ pauses as `provider_destination_not_allowed` and resumes by itself once the URL 
 key was replaced, disabled or deleted, the run pauses as `provider_binding_stale`: it cannot
 continue, so cancel it and start a new run, which uses the current key. A job never pauses: a
 removed allowlist entry, or a replaced, disabled or deleted key, fails it with the same reason.
+For an [organization-funded definition](#organization-key), losing your grant also stops the run at its next
+claim, as `provider_not_granted`: an owner hold you Resume after an admin restores access.
 
 ### Gateway rate limits
 
@@ -447,18 +449,17 @@ results.
   Codex credential while it is your selected source.
 - **The accepted redirect risk applies to a shared definition under either auth style** (owner
   decision, 2026-11-20), and the operator allowlist still governs where its URL may point.
-- **Organization key: not yet available to you.** An admin can also define a Claude definition
-  funded by one organization key (see [Organization key (staged)](#organization-key-staged)). In this
-  release such a definition is staged only: it does not appear in your Settings, `uzi provider list`
-  or source selection, you cannot attach a key to it, test it or select it, and no run can use it.
-  Recipient grants, which would let an admin authorize users to spend the organization key, are not
-  yet available.
+- **Organization key: only if your admin granted it to you.** An admin can also define a Claude
+  definition funded by one organization key (see [Organization key](#organization-key)). You see
+  it, and can select it as your Claude source, only when an admin granted you access (or turned on
+  access for all users). Until then it does not appear in your Settings or `uzi provider list`, and
+  asking for it gets the same "not found" as an unknown id. You never attach, test or see that key.
 
 ### Admin: manage shared providers
 
 In the web app, **Admin → Shared providers** (admin only). Create a definition (engine, name, one of
 the allowed base URLs, auth style, model map; a per-user-key definition has no key, and an
-[organization-funded](#organization-key-staged) Claude definition gets its key afterwards), edit its name and model map, retire it,
+[organization-funded](#organization-key) Claude definition gets its key afterwards), edit its name and model map, retire it,
 or delete it. **The engine is chosen at creation**: Claude is the default and Codex the alternative.
 A Codex definition uses `openai_responses` with Bearer auth and needs a `default` model slot. When a
 create request omits the protocol, it defaults to `anthropic_messages` for Claude and
@@ -479,14 +480,14 @@ allowlist is admission control, not confinement to that host (see the Codex warn
 this page). Share only a gateway you trust not to redirect; the create form says so. A mistake here
 exposes every recipient who attached a key, not one user.
 
-### Organization key (staged)
+### Organization key
 
 A **Claude** shared definition can instead be **organization-funded**: its one credential is a key
-the admin sets, not a key each user attaches. In this release this is **staged only**. An admin can
-create such a definition, set its key and verify it with **Test**, but **recipient grants are not yet
-available**: no user can see, attach, test or select an organization-funded definition, and no run can
-bind one. The key is spent only by the admin's own Test. Nothing here changes how per-user-key
-definitions work.
+the admin sets, not a key each user attaches. Only the users an admin explicitly grants can use it,
+and by default nobody can: a new definition has no recipients. A recipient's runs receive the
+organization key in the same way a personal key reaches a run, and never a vendor Anthropic token or
+a personal key. The key is also spent by the admin's own Test. Nothing here changes how per-user-key
+definitions work. This is Claude only; a Codex definition is always per-user-key.
 
 - **Create.** In **Admin → Shared providers**, choose the organization-key option when creating a
   Claude definition (the option is not offered for Codex; the API refuses it with a 400). The
@@ -533,21 +534,140 @@ definitions work.
 - **Audit.** Each key change writes a `provider_audit` line (`admin_key_set`, `admin_key_replace`,
   `admin_key_enable`, `admin_key_disable`, `admin_key_delete`), and each Test admitted past the rate
   limiter (including one that ends `key_unavailable` or `key_read_error` before decrypting) writes one `admin_test` line with the provider id, key id and version, and an outcome
-  (for example `probed_recorded`, `refused_not_allowed` or `changed_before_dial`). No line contains
+  (for example `probed_recorded`, `refused_not_allowed` or `changed_before_dial`). Recipient changes
+  write `admin_grant_add` and `admin_grant_remove` (with the user id), `admin_all_users` (with
+  `enabled` and whether it `changed`) and one aggregate `admin_revoke_recipients` (with
+  `named_grants_removed` and the previous all-users value). A repeat PUT or DELETE of a grant that changes
+  nothing writes no line. No line contains
   the key, a header or a response body. A process crash mid-Test writes no line.
 - **Cap and delete.** Organization-funded definitions count toward the same 50-definition cap as
-  per-user-key ones, retired included. Deleting one is allowed while no user has it selected (none
-  can in this release) and also deletes its key and Test result.
+  per-user-key ones, retired included. Deleting one is refused while any user has it selected, a user
+  whose access was revoked included (`provider_in_use_as_source`); otherwise it also deletes its key,
+  Test result and grants, and a run still bound to it stops at its next claim as
+  `provider_binding_stale`.
+
+#### Recipients (admin)
+
+In **Admin → Shared providers**, an organization-funded row has a recipients panel: an **All users**
+switch, a list of named users with a **Remove** button each, a user picker (**Grant access to a user**)
+and **Revoke all recipients**. A new definition has no recipients, so nobody can use it until you
+grant access. Access is the union of the two groups: a user can use the definition if all users is on
+or they have a named grant, so turning all users off keeps the named grants working. All writes are
+cookie and CSRF admin; the read is available to an admin-read token.
+
+| Control | Route | Effect |
+|---|---|---|
+| List recipients | `GET /api/admin/providers/{id}/grants?cursor=<user_id>&limit=<n>` | `{operator_all_users, named_grant_count, grants: [{user_id}], next_cursor}`, paged by `user_id`. `limit` defaults to 100 and a value below 1 or above 500 is a 400. Items carry no display name; the web page joins them to the user list. |
+| Grant | `PUT /api/admin/providers/{id}/grants/{user_id}` | Grants one user. Idempotent: an existing grant answers 204 even at the cap. An unknown or deleted user is a 404 `user_not_found`; a new grant at the cap of 10,000 named grants per definition is a 409 `provider_grant_cap_reached`. |
+| Remove a grant | `DELETE /api/admin/providers/{id}/grants/{user_id}` | Removes one grant. Idempotent: 204 when none exists, also after the user was deleted. |
+| All users | `PUT /api/admin/providers/{id}/all-users` | Sets `{"enabled": true\|false}`, answering 204. Named grants are not touched. |
+| Revoke all recipients | `POST /api/admin/providers/{id}/revoke-recipients` | Turns all users off and removes every named grant in one transaction; answers `{named_grants_removed}`. Either step alone would leave the other group's access in place. |
+
+A recipient route on a per-user-key definition returns 409 `provider_not_operator_key`, and an
+unknown definition 404. Writes stay allowed on a retired definition, so access can still be removed
+after a retire. Bodies with unknown fields are refused.
+
+#### What a recipient sees
+
+- **The definition.** A granted user sees it in Settings under **Custom providers** with an
+  **Organization key** badge (and a `credential_mode` of `operator_key` in `uzi provider list --json`), selects
+  it with **Use as Claude source** (or `uzi provider use <name|id>`) and needs no key of their own. The row has
+  no key controls, no **Test**, no latest-test result and no Edit, Retire or Delete; it reads "Managed
+  by your admin; your organization provides the key."
+- **Visible is not usable.** A granted user also sees an organization-funded definition that is
+  retired, has no key or has a disabled key, but cannot select it: the row says why ("Your
+  organization has no key for this provider yet. Ask an admin to add one", or that the key is disabled
+  or the provider retired) and the server refuses with `provider_source_unusable`. The key's state
+  shows as **No organization key** or **Organization key disabled**, never a "Set a key" prompt.
+- **Not granted.** A user who is not granted gets the same 404 or empty result as for an unknown id:
+  the definition cannot be listed, read, selected or probed, and its name and URL are not disclosed.
+- **Key routes.** For a granted user, Test, key set, key delete and key enable or disable are refused with a
+  409 `provider_key_managed_by_organization` ("Your organization manages this provider's key"), before
+  any key is read; an ungranted or revoked user gets the unknown-id 404.
+- **After a revoke.** The user's selection stays set, so new runs are refused with
+  `provider_source_unusable` (the effective-settings preview adds the detail `not_granted`); nothing falls back to a vendor token. Settings
+  then shows "Your selected provider is no longer available." with a top-level **Stop using** (the same text for a
+  deleted provider, so it discloses no name or URL), and `uzi provider use --none --engine claude`
+  clears it too. The owner's runs show the provider's name only while the owner is currently
+  granted.
+
+#### Revocation and holds
+
+A revoke or rotation takes effect at a run's **next claim**. A claim already delivered keeps its
+authority until the run ends: cancel a run for an immediate stop. A claim decides twice, once before
+it opens the key (a denial there opens nothing) and again after the open and before delivery (a revoke
+or key change committed in between delivers nothing), so a recipient never receives a key the
+decision refused. A change committed after the final decision applies to the next claim. The checks run in
+this order: the frozen key or revision changed (`provider_binding_stale`), then the grant
+(`provider_not_granted`), then the destination allowlist (`provider_destination_not_allowed`).
+
+- **`provider_not_granted` is an owner hold.** An issue, task or chat run whose owner is no longer
+  granted parks as `paused` with `hold_reason: provider_not_granted`. It is never resumed by
+  itself, and a later re-grant does not resume it or swap its key. Ask an admin for access, then
+  **Resume** (`uzi run resume <id>`); the next claim checks again and parks again, opening nothing, if the grant
+  is still missing. Or cancel it. See [the CLI reference](./cli.md#model-providers-uzi-provider) for how `uzi run get`, `run wait` and `run logs` show it.
+- **A key change is final.** Replacing, disabling or deleting the organization key makes a queued
+  run that was bound to the old key refuse with `provider_binding_stale` and never receive the new key;
+  that hold cannot be resumed (cancel it and start a new run).
+- **Judges and jobs end.** A judge or [job](./jobs.md#jobs-on-a-model-provider) bound to the key is
+  not parked: when the grant is missing or the key changed it fails with the typed reason. A job a
+  granted user starts with a product job token spends the key as that user's delegated authority; it is
+  refused once the user is not granted.
+- **Inherited runs refuse.** A run that inherits its binding (MR rework, chat continuation, task
+  review or then-fix) checks the same things before it is created, in the order identity, grant,
+  destination, and answers 409 `provider_not_granted` when the user is no longer granted. Review and
+  then-fix runs are created by the server, so their refusal is logged and no run is created.
+  A schedule whose fire would inherit such a binding records the skip reason `provider_not_granted`
+  (see [Scheduling](./scheduling.md#fire-outcomes)).
+- **One observation limit.** A run held on a removed allowlist URL is re-queued once the URL is allowed
+  again. If a revoke and a re-grant both land between two checks of that hold, the revoke is not
+  observed and the run is re-queued. It is still safe, because its next claim decides again.
+
+#### Stop access in an incident
+
+| Goal | Do | Effect |
+|---|---|---|
+| Stop everyone | Disable or delete the organization key | Takes effect at each run's next claim; bound runs that have not claimed go `provider_binding_stale`. Available after a retire. |
+| Stop every recipient | **Revoke all recipients** (all users off and every named grant removed in one transaction) | Takes effect at the next claim. Removing only one of the two groups leaves the other group's access. |
+| Stop new use | **Retire** | Stops new selections and fresh runs only; runs already started keep the key. |
+| Take copies back | Rotate the key at the gateway | The only way: recipients, and code in their runs, receive the key and can copy it. |
+
+Each admin control is labelled with its effect.
+
+#### Residual risks and trust
+
+These are accepted by the deploying organization; they are not promises of per-user isolation.
+
+- **Recipients can copy the key.** A granted user, and code in their runs, receives the key. Revoking,
+  disabling or deleting in uzi stops it reaching later claims and cannot take a copy back. Rotate the
+  key at the gateway and set per-key spend limits there. Keeping the key off workers would need a
+  future proxy that is not part of this feature.
+- **Redirects.** A redirecting gateway can resend a selecting user's request body to the redirect
+  destination, can send the key to another path on the same host, and under `x_api_key` can send it to
+  another host. Bearer auth is recommended, not required. The allowlist controls where requests start,
+  not where redirects go; the admin Test refuses redirects.
+- **Product-token jobs** may spend the key as the granted user (see above).
+- **A shared identity at the gateway.** One key serves every recipient, so stored requests, logs or batches at
+  the gateway may expose one recipient's work to another.
+- **Instance custody.** The key is sealed under `UZI_SECRET_KEY`; rotating that invalidates it.
+- **Revocation is at the next claim**, not instant. A delivered claim keeps its key until it ends.
+- **No spend budget in uzi.** Use gateway-side limits.
+
+- **Authorized users only.** Use of the key is restricted to the deploying organization's authorized users.
 - **Boundaries.** The key is sealed under the instance key, not a user vault, so anyone who holds
   `UZI_SECRET_KEY` and database access can decrypt it ([vault threat model](./vault-threat-model.md)).
   Rotating `UZI_SECRET_KEY` makes it unreadable; set it again after a rotation. An image-only rollback
   to an earlier release hides these definitions from that release's checks, so its 50-definition
-  count can let the combined catalogue exceed 50; see
-  [ADR-4324](../adr/4324-admin-shared-providers.md#amended-for-4540-m1-2026-11-27).
+  count can let the combined catalogue exceed 50. Drain or cancel runs bound to an organization key
+  before rolling back: an older image treats such a binding as stale, parking an issue, task or chat run as
+  `provider_binding_stale` (a hold that survives a re-upgrade) and failing a judge or job. A schema
+  rollback is refused once any operator-bound run exists, finished ones included; see
+  [ADR-4324](../adr/4324-admin-shared-providers.md#amended-for-4540-m2-2026-11-29).
 
 `uzi admin provider list` and `uzi admin provider get <id|name>`
 are the read-only terminal view and need an admin-read token; they show each definition's mode and
-whether an organization key is set, never key material. Design and the lock and rollback
+whether an organization key is set, never key material, and `get` also shows whether all users is on and the
+number of named grants. Design and the lock and rollback
 details: [ADR-4324](../adr/4324-admin-shared-providers.md).
 
 ## Gateways behind a private CA
@@ -578,7 +698,10 @@ cannot be edited or tested. **Delete** removes it for good and is web-only.
 
 `uzi provider list` shows NAME, ENGINE, URL, AUTH, MODELS, KEY (`yes`, `no` or `disabled`), TEST
 (`<auth>/<tools>` from the last test, or `-`), RETIRED and MANAGED BY (`you`, or `admin` for an
-[admin-shared definition](#admin-shared-providers)). `<name|id>` matches an id exactly or
+[admin-shared definition](#admin-shared-providers), organization-funded ones included). For an
+[organization-funded definition](#organization-key) you are granted, KEY shows the organization key's
+state: `organization key`, `organization key (disabled)` or `organization key (none)` (the last two mean a
+recipient cannot select it yet). `<name|id>` matches an id exactly or
 a name ignoring case; when an owned and a shared definition have the same name, `use` and `test`
 exit 2 and ask for an id. Refusals print the server's machine-readable `reason` after the message.
 See [the CLI reference](./cli.md#model-providers-uzi-provider).

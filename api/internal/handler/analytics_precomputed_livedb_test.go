@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -180,7 +181,8 @@ func TestAllTimeSpendBuildOneSnapshotLiveDB(t *testing.T) {
 	}
 
 	// The write is visible to a fresh snapshot, so the equality above is not vacuous: the run's
-	// cost changes the bytes AND the merged PR shows up in the breakdown's merged_prs total.
+	// cost changes the bytes AND the merged PR shows up in the deduplicated merged PR denominator
+	// (not the per-row merged_prs sum, which a rank change can collapse; issue #4886).
 	last := len(keys) - 1
 	split, breakdown := apSplitBreakdown(keys[last])
 	err = store.RunAnalyticsSnapshot(context.Background(), f.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
@@ -188,9 +190,7 @@ func TestAllTimeSpendBuildOneSnapshotLiveDB(t *testing.T) {
 		if bytes.Equal(post, pre[last]) {
 			t.Error("a fresh snapshot after the write equals the pre-write bytes: the write changed nothing")
 		}
-		if before, after := apMergedPRs(t, pre[last]), apMergedPRs(t, post); after != before+1 {
-			t.Errorf("merged_prs total: pre-write %d, fresh post-write %d, want the merged PR to add exactly 1", before, after)
-		}
+		apAssertMergedPRDelta(t, pre[last], post)
 		return nil
 	})
 	if err != nil {
@@ -198,24 +198,155 @@ func TestAllTimeSpendBuildOneSnapshotLiveDB(t *testing.T) {
 	}
 }
 
-// apMergedPRs sums merged_prs over a Spend body's breakdown rows.
-func apMergedPRs(t *testing.T, body []byte) int64 {
+func apDecodeSpend(t *testing.T, body []byte) apitypes.AnalyticsSpendDTO {
 	t.Helper()
-	var dto struct {
-		Breakdown struct {
-			Rows []struct {
-				MergedPRs int64 `json:"merged_prs"`
-			} `json:"rows"`
-		} `json:"breakdown"`
-	}
+	var dto apitypes.AnalyticsSpendDTO
 	if err := json.Unmarshal(body, &dto); err != nil {
 		t.Fatalf("decode spend body: %v", err)
 	}
-	var n int64
-	for _, r := range dto.Breakdown.Rows {
-		n += r.MergedPRs
+	return dto
+}
+
+// apMergedPRDenominator is the deduplicated count of merged PRs in a Spend body
+// (cost_per_merged_pr.current.denominator). Unlike the per-row merged_prs figures it is counted
+// once per (repo, PR) before any ranking, so it does not depend on how rows are grouped.
+func apMergedPRDenominator(t *testing.T, body []byte) int64 {
+	t.Helper()
+	return apDecodeSpend(t, body).CostPerMergedPR.Current.Denominator
+}
+
+// apAssertMergedPRDelta asserts the write between pre and post added exactly one merged PR.
+func apAssertMergedPRDelta(t *testing.T, pre, post []byte) {
+	t.Helper()
+	if before, after := apMergedPRDenominator(t, pre), apMergedPRDenominator(t, post); after != before+1 {
+		t.Errorf("merged PR denominator: pre-write %d, fresh post-write %d, want the merged PR to add exactly 1", before, after)
 	}
-	return n
+}
+
+// apSpendDoc computes one variant's live Spend body on its own fresh snapshot at f.now.
+func apSpendDoc(t *testing.T, f *anFixture, key string) []byte {
+	t.Helper()
+	split, breakdown := apSplitBreakdown(key)
+	var body []byte
+	err := store.RunAnalyticsSnapshot(context.Background(), f.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+		body = apLive(t, ctx, s, split, breakdown, f.now)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", key, err)
+	}
+	return body
+}
+
+// apRowOf returns the non-Other breakdown row whose id is id, or nil.
+func apRowOf(dto apitypes.AnalyticsSpendDTO, id uuid.UUID) *apitypes.AnalyticsBreakdownRowDTO {
+	for i := range dto.Breakdown.Rows {
+		r := &dto.Breakdown.Rows[i]
+		if !r.IsOther && r.ID != nil && *r.ID == id.String() {
+			return r
+		}
+	}
+	return nil
+}
+
+// apOtherMergedPRs is the Other row's merged_prs, 0 when there is no Other row.
+func apOtherMergedPRs(dto apitypes.AnalyticsSpendDTO) int64 {
+	for _, r := range dto.Breakdown.Rows {
+		if r.IsOther {
+			return r.MergedPRs
+		}
+	}
+	return 0
+}
+
+// Issue #4886: a per-row merged_prs sum is not the number of merged PRs. A user ranked 50th who
+// shares one merged PR with a user ranked in Other is counted once per row; when a new user pushes
+// the rank-50 user into Other, the two rows collapse into one and the sum falls by one, cancelling
+// a genuinely new merged PR elsewhere. The denominator of cost_per_merged_pr is deduplicated per
+// (repo, PR) before ranking, so it must rise by exactly one.
+// Every seeded user goes through f.user, so fixture cleanup deletes them when t.Cleanup runs
+// normally; a killed process can leave rows behind (in a CI run they live only in a throwaway DB).
+// Mutation caught: summing merged_prs across rows in apAssertMergedPRDelta fails the last step.
+func TestAllTimeSpendMergedPRDeltaRankStraddleLiveDB(t *testing.T) {
+	f := newAnFixture(t, apYear)
+	key := AllTimeSpendKeys()[len(AllTimeSpendKeys())-1]
+	at := f.now.AddDate(0, 0, -3)
+
+	// The rank-1 user cost already in the shared database (window=all reads every year) sets how many runs each seeded user needs so
+	// that every seeded user outranks it. One run costs below 1e6 (numeric(12,6)).
+	doc0 := apDecodeSpend(t, apSpendDoc(t, f, key))
+	var m0 float64
+	for _, r := range doc0.Breakdown.Rows {
+		if r.Rank == 1 {
+			m0 = r.CostUSD
+		}
+	}
+	k := 1 + int(m0/900000)
+
+	seed := func(user, repo uuid.UUID, cost string, n int) []uuid.UUID {
+		ids := make([]uuid.UUID, 0, n)
+		for range n {
+			ids = append(ids, f.run(user, repo, at, cost))
+		}
+		return ids
+	}
+	merge := func(runID uuid.UUID, iid int) {
+		cliMustExec(t, f.pool, `UPDATE runs SET mr_iid = $2, mr_state = 'merged' WHERE id = $1`, runID, iid)
+	}
+
+	// Step 1: 49 users above the rank-50 user B; C costs next to nothing and lands in Other.
+	var aRepo uuid.UUID
+	for i := 1; i <= 49; i++ {
+		u := f.user(false)
+		if i == 1 {
+			aRepo, _ = f.repoOwnedBy(u, "a")
+		}
+		seed(u, aRepo, fmt.Sprintf("%d.000000", 990000+i), k)
+	}
+	b, c := f.user(false), f.user(false)
+	shared, _ := f.repoOwnedBy(b, "shared")
+	bRuns := seed(b, shared, "980000.000000", k)
+	cRuns := seed(c, shared, "1.00", 1)
+
+	doc1 := apDecodeSpend(t, apSpendDoc(t, f, key))
+	if r := apRowOf(doc1, b); r == nil || r.Rank != 50 {
+		t.Fatalf("step 1: user B row = %+v, want rank 50", r)
+	}
+	if r := apRowOf(doc1, c); r != nil {
+		t.Fatalf("step 1: user C has a top-50 row %+v, want it inside Other", r)
+	}
+	o1 := apOtherMergedPRs(doc1)
+
+	// Step 2: one merged PR referenced by both B (rank 50) and C (Other).
+	const sharedPR = 4_886_001
+	merge(bRuns[0], sharedPR)
+	merge(cRuns[0], sharedPR)
+	body2 := apSpendDoc(t, f, key)
+	doc2 := apDecodeSpend(t, body2)
+	rb := apRowOf(doc2, b)
+	if rb == nil || rb.Rank != 50 || rb.MergedPRs != 1 {
+		t.Fatalf("step 2: user B row = %+v, want rank 50 with merged_prs 1", rb)
+	}
+	if got := apOtherMergedPRs(doc2); got != o1+1 {
+		t.Fatalf("step 2: Other merged_prs = %d, want %d", got, o1+1)
+	}
+
+	// Step 3: user L outranks B and has its own merged PR, pushing B into Other next to C.
+	l := f.user(false)
+	lRepo, _ := f.repoOwnedBy(l, "l")
+	lRuns := seed(l, lRepo, "985000.000000", k)
+	merge(lRuns[0], 4_886_002)
+
+	// Step 4: the fresh snapshot has L in the top 50, B in Other, and one more merged PR.
+	post := apSpendDoc(t, f, key)
+	doc3 := apDecodeSpend(t, post)
+	if apRowOf(doc3, l) == nil {
+		t.Fatal("step 4: user L has no top-50 row")
+	}
+	if r := apRowOf(doc3, b); r != nil {
+		t.Fatalf("step 4: user B still has a top-50 row %+v, want it pushed into Other", r)
+	}
+	apAssertMergedPRDelta(t, body2, post)
 }
 
 // A failure at variant 13 returns no documents and an error naming that variant.

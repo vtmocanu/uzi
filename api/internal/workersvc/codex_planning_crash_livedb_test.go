@@ -302,7 +302,8 @@ func TestCodexPlanningCrashCommittedHoldOwnerActionsLiveDB(t *testing.T) {
 	}
 	probe := func(s *Service, id uuid.UUID, want string) {
 		t.Helper()
-		status, _, gen, hold, released, _, _, err := s.RunOwnership(env.ctx, w, id)
+		own, err := s.RunOwnership(env.ctx, w, id)
+		status, gen, hold, released := own.Status, own.ClaimGeneration, own.HoldReason, own.ClaimReleased
 		if err != nil || status != want || gen != 3 || released || hold == nil || *hold != HoldReasonPhaseSwitchUnavailable {
 			t.Fatalf("ownership status=%q generation=%d released=%v hold=%v err=%v, want %s/3/marker", status, gen, released, hold, err, want)
 		}
@@ -357,7 +358,8 @@ func TestCodexPlanningCrashCommittedHoldOwnerActionsLiveDB(t *testing.T) {
 	if err != nil || !res.ServerSide {
 		t.Fatalf("owner cancel serverSide=%v err=%v", res.ServerSide, err)
 	}
-	status, _, _, _, _, _, _, err := newService().RunOwnership(env.ctx, w, cancelID)
+	own, err := newService().RunOwnership(env.ctx, w, cancelID)
+	status := own.Status
 	if err != nil || status != "cancelled" {
 		t.Fatalf("ownership after cancel status=%q err=%v", status, err)
 	}
