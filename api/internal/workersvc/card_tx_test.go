@@ -45,9 +45,23 @@ type cardFakeTx struct {
 	rollbackCtxErr      error
 	rollbackHasDeadline bool
 	rollbackDeadline    time.Time
+	// stmtCtxs is the context each statement was sent on, in order: BEGIN, every Exec and QueryRow
+	// and COMMIT, plus whatever a test adds with at.
+	stmtCtxs []cardStmtCtx
+}
+
+// cardStmtCtx is one statement and the context it was sent on.
+type cardStmtCtx struct {
+	label string
+	ctx   context.Context
 }
 
 func (t *cardFakeTx) record(s string) { *t.log = append(*t.log, s) }
+
+// at remembers the context a statement (or a hook) ran on.
+func (t *cardFakeTx) at(label string, ctx context.Context) {
+	t.stmtCtxs = append(t.stmtCtxs, cardStmtCtx{label: label, ctx: ctx})
+}
 
 func (t *cardFakeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	label := "exec"
@@ -60,6 +74,7 @@ func (t *cardFakeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 		time.Sleep(t.boundsDelay)
 	}
 	t.record(label)
+	t.at(label, ctx)
 	if t.honorCtx {
 		if err := ctx.Err(); err != nil {
 			return pgconn.CommandTag{}, err
@@ -73,15 +88,17 @@ func (t *cardFakeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 	return pgconn.CommandTag{}, nil
 }
 
-func (t *cardFakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+func (t *cardFakeTx) QueryRow(ctx context.Context, sql string, _ ...any) pgx.Row {
 	name := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(sql, "\n", 2)[0], "-- name:"))
 	name = strings.Fields(name)[0]
 	t.record(name)
+	t.at(name, ctx)
 	return cardFakeRow{name: name, err: t.rowErr[name], probe: t.probe}
 }
 
-func (t *cardFakeTx) Commit(context.Context) error {
+func (t *cardFakeTx) Commit(ctx context.Context) error {
 	t.record("commit")
+	t.at("commit", ctx)
 	if t.commitErr != nil {
 		return t.commitErr
 	}
@@ -119,10 +136,11 @@ type cardFakeBeginner struct {
 	err error
 }
 
-func (b cardFakeBeginner) Begin(context.Context) (pgx.Tx, error) {
+func (b cardFakeBeginner) Begin(ctx context.Context) (pgx.Tx, error) {
 	if b.err != nil {
 		return nil, b.err
 	}
+	b.tx.at("begin", ctx)
 	return b.tx, nil
 }
 
@@ -650,26 +668,53 @@ func TestCardTxReleaseIsIdempotentAndSilentAfterCommit(t *testing.T) {
 	})
 }
 
-// Every statement of the press runs on the operation context, which carries the operation deadline
-// and is cancelled when the transaction function returns.
+// Every statement of the press, BEGIN through COMMIT, and every step the transaction hands the
+// operation context to (the before-lock step, the function, the before-commit hook) runs on the
+// operation context: it carries the operation deadline, which the request context here does not, and
+// it is cancelled when the press returns, while the request context is still live. The fake
+// transaction records the context each statement was sent on, so a statement moved onto the request
+// context fails here.
 func TestRunLockedCardTxRunsOnTheOperationContext(t *testing.T) {
 	tx, _ := newCardFakeTx()
+	tx.probe = pgtype.UUID{Bytes: uuid.New(), Valid: true} // the press locks the run's worker too
 	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
-	var fnCtx context.Context
+	s.cardTx.beforeCommit = func(ctx context.Context, _ *store.Queries) error { tx.at("beforeCommit", ctx); return nil }
+	req, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
 	before := time.Now()
-	_, err := runCardTx(s, true, nil, func(ctx context.Context, _ pgx.Tx, _ *store.Queries, _ store.Run) error {
-		fnCtx = ctx
-		dl, ok := ctx.Deadline()
-		if !ok || dl.Before(before.Add(cardTxOperationTimeout-time.Second)) || dl.After(time.Now().Add(cardTxOperationTimeout)) {
-			t.Errorf("operation deadline = %v (%v), want about %v from the start", dl, ok, cardTxOperationTimeout)
-		}
-		return nil
-	})
+	err := s.runLockedCardTx(req, uuid.New(), uuid.New(), emptyCardAnchor, true,
+		func(ctx context.Context, _ pgx.Tx) error { tx.at("beforeRowLocks", ctx); return nil },
+		func(ctx context.Context, _ pgx.Tx, _ *store.Queries, _ store.Run) error { tx.at("fn", ctx); return nil })
+	after := time.Now()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fnCtx == nil || fnCtx.Err() == nil {
-		t.Fatalf("the operation context is still live after the press returned (err %v)", fnCtx)
+
+	var got []string
+	for _, c := range tx.stmtCtxs {
+		got = append(got, c.label)
+	}
+	want := []string{
+		"begin", "isolation", "set_config", "beforeRowLocks",
+		"GetRunWorkerRef", "GetWorkerForUpdate", "LockOwnedRunForCard", "LockSlackRunMessageForUpdate", "LockSlackActorForShare",
+		"fn", "beforeCommit", "commit",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("contexts were recorded for %v, want %v", got, want)
+	}
+	// The operation context is created after before and before after, so its deadline lies in
+	// [before + timeout, after + timeout]; the request context has no deadline at all.
+	lo, hi := before.Add(cardTxOperationTimeout), after.Add(cardTxOperationTimeout)
+	for _, c := range tx.stmtCtxs {
+		if dl, ok := c.ctx.Deadline(); !ok || dl.Before(lo) || dl.After(hi) {
+			t.Errorf("%s ran on a context with deadline %v (set %v), want the operation deadline in [%v, %v]", c.label, dl, ok, lo, hi)
+		}
+		if c.ctx.Err() == nil {
+			t.Errorf("%s ran on a context that is still live after the press returned: not the operation context", c.label)
+		}
+	}
+	if req.Err() != nil {
+		t.Fatalf("the request context ended with the press: %v", req.Err())
 	}
 	if cardTxOperationTimeout != 10*time.Second || cardTxRollbackTimeout != 5*time.Second {
 		t.Fatalf("production timeouts changed: operation %v rollback %v", cardTxOperationTimeout, cardTxRollbackTimeout)

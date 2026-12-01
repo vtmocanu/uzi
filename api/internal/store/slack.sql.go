@@ -1548,15 +1548,20 @@ type LockSlackActorForShareParams struct {
 	PresserSlackID pgtype.Text `json:"presser_slack_id"`
 }
 
-// PRD #4846: the Slack card's write-time owner authorization. It is the UNION of
-// GetConfirmedUserBySlackID (the presser's Slack id is this owner's confirmed, active link) and
+// PRD #4846: the Slack card's write-time owner authorization. It requires both predicates on one
+// row: GetConfirmedUserBySlackID (the presser's Slack id is this owner's confirmed, active link) and
 // GetSlackDeliveryForUser (the owner still receives Slack: notify on), evaluated on the NEWEST users
 // row, and it holds that row FOR SHARE until the caller's COMMIT. It is taken as the LAST row lock
 // of the card transaction (worker -> run -> anchor -> users), so a revocation is either committed
 // before this statement (no row: the press is refused) or waits for the caller's COMMIT.
-// Every revocation (ClearUserSlackLink, SetUserSlackResolvedID, SetUserSlackOverride,
-// SetUserSlackNotify, SetUserActive) is a single-statement UPDATE of the users row, so it needs no
-// ordering of its own. No row means "not this owner's live Slack link".
+// Lock order: the revocations (ClearUserSlackLink, SetUserSlackResolvedID, SetUserSlackOverride,
+// SetUserSlackNotify, SetUserActive) all write the users row, and SetUserActive does so inside a
+// larger transaction (the vault's SetUserActive locks the row FOR UPDATE, updates it and supersedes
+// the user's reset links; the handler's setUserActiveSuperseding updates it and supersedes the
+// links). None of these revocation transactions locks a worker, run or slack_run_messages row, so
+// none can invert the card's worker -> run -> anchor -> users order. A future change that makes one
+// of them lock runs must take those locks before the users row. No row means "not this owner's live
+// Slack link".
 func (q *Queries) LockSlackActorForShare(ctx context.Context, arg LockSlackActorForShareParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, lockSlackActorForShare, arg.OwnerID, arg.PresserSlackID)
 	var id uuid.UUID

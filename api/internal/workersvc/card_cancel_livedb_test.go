@@ -1526,8 +1526,9 @@ func TestCardCancelOnCommittedLiveDB(t *testing.T) {
 
 // A run carrying an open pull request cancelled from the card keeps every merge-request column: the
 // press never touches the PR, and the only forge-side call of the terminal fan-out is the recorded
-// checkpoint-ref delete. That delete is also what proves the fan-out ran on a live context after the
-// press's transaction ended.
+// checkpoint-ref delete. The delete does not show that the fan-out ran on a live context: the
+// retention path runs on retentionBookkeepingCtx, detached from the request. The scope settle does
+// (TestCardCancelSettlesTheScopeInputLiveDB).
 func TestCardCancelOpenPullRequestLiveDB(t *testing.T) {
 	const tip = "3333333333333333333333333333333333333333"
 	seed := func(f *cardFix, live bool) uuid.UUID {
@@ -1577,6 +1578,79 @@ func TestCardCancelOpenPullRequestLiveDB(t *testing.T) {
 		}
 		if calls := deletes(); len(calls) != 0 {
 			t.Fatalf("an enqueued cancel made forge-side calls %+v, want none (the run is not terminal yet)", calls)
+		}
+	})
+}
+
+// cardScopePending is how scopeDispositions reads a scope audit row nobody has settled.
+const cardScopePending = "<pending>"
+
+// scopeDispositions is the disposition of each of run's scope audit rows, oldest first.
+func (f *cardFix) scopeDispositions(run uuid.UUID) []string {
+	f.t.Helper()
+	rows, err := f.pool.Query(f.ctx, `SELECT coalesce(disposition, $2) FROM run_user_inputs WHERE run_id = $1 AND kind = 'scope' ORDER BY id`, run, cardScopePending)
+	if err != nil {
+		f.t.Fatalf("read the scope inputs: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			f.t.Fatalf("scan a scope input: %v", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		f.t.Fatalf("read the scope inputs: %v", err)
+	}
+	return out
+}
+
+// A server-side Cancel from the card settles the run's pending scope input 'declined', as a web cancel
+// does (PRD #634 follow-up). The settle is a write of the terminal fan-out, which runs after the
+// press's transaction has ended: it fails, with only a logged warning and no error to the press, when
+// the context it was given has ended with the transaction, and the audit row would stay pending. So
+// this is what pins that the cancel arm and its fan-out run on a live context. A live-poller press
+// has no fan-out: the worker's own terminal report settles the row later, so it stays pending.
+func TestCardCancelSettlesTheScopeInputLiveDB(t *testing.T) {
+	seed := func(t *testing.T, f *cardFix, live bool) uuid.UUID {
+		t.Helper()
+		run := f.run(live)
+		if _, err := f.q.CreateScopeCeilingInput(f.ctx, store.CreateScopeCeilingInputParams{
+			RunID: run, Body: pgconv.TextOrNull("1"), ScopeCeiling: pgInt4(1),
+		}); err != nil {
+			t.Fatalf("CreateScopeCeilingInput: %v", err)
+		}
+		if got := f.scopeDispositions(run); !reflect.DeepEqual(got, []string{cardScopePending}) {
+			t.Fatalf("scope inputs before the press = %v, want exactly one pending row", got)
+		}
+		return run
+	}
+
+	t.Run("server side", func(t *testing.T) {
+		f := newCardFix(t)
+		run := seed(t, f, false)
+		res, err := f.press(run)
+		if err != nil || !res.ServerSide {
+			t.Fatalf("press = %+v, %v; want a server-side cancel", res, err)
+		}
+		if v := f.view(run); v.status != "cancelled" {
+			t.Fatalf("run = %+v, want cancelled", v)
+		}
+		if got := f.scopeDispositions(run); !reflect.DeepEqual(got, []string{"declined"}) {
+			t.Fatalf("scope inputs after the press = %v, want the one row settled declined", got)
+		}
+	})
+
+	t.Run("live poller", func(t *testing.T) {
+		f := newCardFix(t)
+		run := seed(t, f, true)
+		if res, err := f.press(run); err != nil || res.ServerSide {
+			t.Fatalf("press = %+v, %v; want an enqueued cancel", res, err)
+		}
+		if got := f.scopeDispositions(run); !reflect.DeepEqual(got, []string{cardScopePending}) {
+			t.Fatalf("scope inputs after an enqueued cancel = %v, want the row still pending (the worker settles it)", got)
 		}
 	})
 }

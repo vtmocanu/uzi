@@ -94,7 +94,8 @@ func (s *Service) CancelFromCard(ctx context.Context, userID, runID uuid.UUID, r
 	// sink, and runLockedCardTx cancels its operation context when it returns, which is before the
 	// fan-out runs. The cancel arm therefore runs on armCtx: the request context, which also ends
 	// when the operation context ends while the transaction is open (the AfterFunc below), and which
-	// this function cancels only after the fan-out.
+	// this function cancels only after the fan-out. TestCardCancelSettlesTheScopeInputLiveDB pins it:
+	// the fan-out's scope-input settle fails on an ended context.
 	armCtx, endArm := context.WithCancel(ctx)
 	defer endArm()
 	err := s.runLockedCardTx(ctx, userID, runID, anchor, true, nil,
