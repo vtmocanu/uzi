@@ -417,18 +417,20 @@ regardless of the worker.
     is not served at that moment, and the next claim clears it, so you may
     need to approve again.
   - **Pending plan revision:** not served yet. The worker stops with your work
-    kept, but the api still treats the gate as retainable, so every reclaim
-    re-presents the gate and stops again on the same pending revision, and an
-    approve cannot get past it. The run repeats these stops until the requeue
-    cap parks it in `recovery_wait` for you (that bound is expected but not yet
-    proven by a test). Cancel the run, or wait for the remaining work in
-    [#4158](https://github.com/vtmocanu/uzi/issues/4158); see
+    kept, but the api still treats the gate as retainable, so each later
+    reclaim on the same worker stops again before re-presenting the gate (the
+    run stays claimed), and an approve cannot get past the pending revision.
+    The repeated stops are expected to end in a `recovery_wait` park for you,
+    but that bound is not yet proven by a test. Cancel the run, or wait for the
+    remaining work in [#4158](https://github.com/vtmocanu/uzi/issues/4158); see
     [Recovering from a transient interruption](run-recovery-wait.md) for the
     park and [Recovering unpublished work](run-recovery.md) for kept work.
   - **Uncertain approval or shutdown:** the worker stops with your work kept;
     the next claim picks the gate up, and you may need to approve again.
-  - **Pause:** the worker stops, and there is no next claim until you resume
-    the run (see [run-pause.md](run-pause.md)).
+  - **Pause:** the run is not paused. A pending pause (one carried over from
+    when the run was running, or a system wall pause) stops the worker with
+    your work kept, and is delivered again to each later claim, which stops
+    the same way.
 
   Rejecting the plan, letting the approval time out, a definitive refusal of
   the approval, or a trusted-execution refusal fails the run visibly.
