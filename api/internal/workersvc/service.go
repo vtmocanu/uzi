@@ -2215,6 +2215,9 @@ type Service struct {
 	// terminal holds the terminal-preservation route's broker seams and fault-injection points
 	// (terminal_preservation.go); its zero value uses the pushbroker functions.
 	terminal terminalHooks
+	// cardTx holds the Slack run card transaction's test seams (card_tx.go); its zero value is
+	// production behaviour.
+	cardTx cardTxHooks
 	// runEnvSweep is the retired-version sweeper's owner cursor (run_env_sweep.go).
 	runEnvSweep        runEnvSweepState
 	salvageLeadPending bool

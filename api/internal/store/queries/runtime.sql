@@ -698,6 +698,30 @@ RETURNING *;
 -- name: GetRunByIDForUser :one
 SELECT * FROM runs WHERE id = @id AND user_id = @user_id;
 
+-- name: GetRunWorkerRef :one
+-- PRD #4846: the owner-scoped, UNLOCKED read of a run's worker_id (NULL when the run holds no
+-- worker). It exists only to ORDER the locks of the Slack card's Cancel transaction: worker row
+-- first, then the run row (the canonical worker -> run order documented at GetWorkerForUpdate).
+-- It is never the decision read: the caller locks the run through LockOwnedRunForCard afterwards
+-- and compares the locked row's worker_id with this one. No row (an absent run, or another
+-- owner's) is pgx.ErrNoRows.
+SELECT worker_id FROM runs WHERE id = @id AND user_id = @user_id;
+
+-- name: LockOwnedRunForCard :one
+-- PRD #4846: the Slack card transaction's one decision read. It row-locks the run FOR UPDATE only
+-- when the run is the caller's own and is not a cross_check checker child. The filter (id, user_id,
+-- kind) is evaluated on the snapshot version of the row BEFORE the row-lock step, so a row that
+-- fails it is never locked and no lead run is touched. This differs from GetRunByIDForUpdate,
+-- whose locked_parents CTE locks a cross_check's lead run before any owner check can refuse it,
+-- so a press naming somebody else's checker run would lock that stranger's lead.
+-- A row that passes is locked at its newest version and the filter is rechecked on it. The recheck
+-- cannot change the outcome: no non-test writer updates runs.user_id or runs.kind, so a row that
+-- passed on the snapshot still passes on the newest version. No row (an absent run, another
+-- owner's run, a cross_check run) is pgx.ErrNoRows.
+SELECT * FROM runs
+WHERE id = @id AND user_id = @user_id AND kind <> 'cross_check'
+FOR UPDATE;
+
 -- name: RunPriorityClass :one
 -- Pure scalar eval of fn_run_priority_class (PRD #320 D8) for a single run whose
 -- row is already in hand: the display class from the SAME SQL function ClaimRun's

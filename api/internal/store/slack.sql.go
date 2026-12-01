@@ -1532,6 +1532,38 @@ func (q *Queries) ListUsersForSlackLink(ctx context.Context) ([]ListUsersForSlac
 	return items, nil
 }
 
+const lockSlackActorForShare = `-- name: LockSlackActorForShare :one
+SELECT id
+FROM users
+WHERE id = $1
+  AND slack_resolved_id = $2
+  AND slack_link_confirmed_at IS NOT NULL
+  AND is_active = true
+  AND slack_notify = true
+FOR SHARE
+`
+
+type LockSlackActorForShareParams struct {
+	OwnerID        uuid.UUID   `json:"owner_id"`
+	PresserSlackID pgtype.Text `json:"presser_slack_id"`
+}
+
+// PRD #4846: the Slack card's write-time owner authorization. It is the UNION of
+// GetConfirmedUserBySlackID (the presser's Slack id is this owner's confirmed, active link) and
+// GetSlackDeliveryForUser (the owner still receives Slack: notify on), evaluated on the NEWEST users
+// row, and it holds that row FOR SHARE until the caller's COMMIT. It is taken as the LAST row lock
+// of the card transaction (worker -> run -> anchor -> users), so a revocation is either committed
+// before this statement (no row: the press is refused) or waits for the caller's COMMIT.
+// Every revocation (ClearUserSlackLink, SetUserSlackResolvedID, SetUserSlackOverride,
+// SetUserSlackNotify, SetUserActive) is a single-statement UPDATE of the users row, so it needs no
+// ordering of its own. No row means "not this owner's live Slack link".
+func (q *Queries) LockSlackActorForShare(ctx context.Context, arg LockSlackActorForShareParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockSlackActorForShare, arg.OwnerID, arg.PresserSlackID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const recordSlackCardCheck = `-- name: RecordSlackCardCheck :one
 UPDATE slack_run_messages
 SET card_seq = $1, card_rendered_status = $2, card_checked_at = now(),

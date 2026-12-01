@@ -85,6 +85,25 @@ SELECT slack_resolved_id
 FROM users
 WHERE id = $1 AND is_active = true AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL;
 
+-- name: LockSlackActorForShare :one
+-- PRD #4846: the Slack card's write-time owner authorization. It is the UNION of
+-- GetConfirmedUserBySlackID (the presser's Slack id is this owner's confirmed, active link) and
+-- GetSlackDeliveryForUser (the owner still receives Slack: notify on), evaluated on the NEWEST users
+-- row, and it holds that row FOR SHARE until the caller's COMMIT. It is taken as the LAST row lock
+-- of the card transaction (worker -> run -> anchor -> users), so a revocation is either committed
+-- before this statement (no row: the press is refused) or waits for the caller's COMMIT.
+-- Every revocation (ClearUserSlackLink, SetUserSlackResolvedID, SetUserSlackOverride,
+-- SetUserSlackNotify, SetUserActive) is a single-statement UPDATE of the users row, so it needs no
+-- ordering of its own. No row means "not this owner's live Slack link".
+SELECT id
+FROM users
+WHERE id = @owner_id
+  AND slack_resolved_id = @presser_slack_id
+  AND slack_link_confirmed_at IS NOT NULL
+  AND is_active = true
+  AND slack_notify = true
+FOR SHARE;
+
 -- name: InsertSlackRunAnchor :one
 -- Record a run's DM anchor: the DM channel + root message ts, plus the first card's render
 -- metadata (nullable: a caller that posted without render bookkeeping passes NULLs). INSERT
