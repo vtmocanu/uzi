@@ -3126,7 +3126,8 @@ export interface PublishResponse {
     | "superseded"
     | "tip_missing"
     | "pack_too_large"
-    | "pack_invalid";
+    | "pack_invalid"
+    | "busy";
 }
 
 /**
