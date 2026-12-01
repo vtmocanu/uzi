@@ -701,11 +701,12 @@ export class FakeApi {
   }
   /** Every S2/S3 request this fake answered, in order. */
   readonly handoffRequests: { runId: string; flag: "S2" | "S3"; body: StateRequest; outcome: "applied" | "refused"; reason?: string }[] = [];
-  private readonly handoffRefusals = new Map<string, { flag: "S2" | "S3"; reason?: string; times: number }>();
+  private readonly handoffRefusals = new Map<string, { flag: "S2" | "S3"; reason?: string; times: number; echo?: string }>();
   /** Refuse the next `times` S2/S3 request of the run with a 409 carrying `reason` (omitted = an UNTYPED generic refusal,
    *  like the api's owner-hold or stale-claim answers). */
-  refuseHandoffNext(runId: string, flag: "S2" | "S3", reason?: string, times = 1): void {
-    this.handoffRefusals.set(runId, { flag, ...(reason === undefined ? {} : { reason }), times });
+  refuseHandoffNext(runId: string, flag: "S2" | "S3", reason?: string, times = 1, echo?: string): void {
+    // `echo` makes the unapplied answer carry that run status (the ACK of a refused running that still reads running).
+    this.handoffRefusals.set(runId, { flag, ...(reason === undefined ? {} : { reason }), times, ...(echo === undefined ? {} : { echo }) });
   }
   private readonly handoffOwnership = new Map<string, Record<string, unknown>>();
   /** Override fields of the ownership probe the modelled api adds (claim_released, inventory_guarded, hold_reason, gate_revision). */
@@ -2519,12 +2520,12 @@ export class FakeApi {
       : body.require_no_switch_pending === true ? "S2" as const : body.require_claimed_source === true ? "S3" as const : undefined;
     if (handoffFlag !== undefined) {
       const rowStatus = this.rowStatusByRun.get(runId) ?? "claimed";
-      const refuse = (reason?: string) => {
+      const refuse = (reason?: string, echo?: string) => {
         this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "refused", ...(reason === undefined ? {} : { reason }) });
-        return send(res, 409, { run: { id: runId, status: rowStatus, hold_reason: null }, ...(reason === undefined ? {} : { reason }) });
+        return send(res, 409, { ...(echo === undefined ? {} : { applied: false }), run: { id: runId, status: echo ?? rowStatus, hold_reason: null }, ...(reason === undefined ? {} : { reason }) });
       };
       const forced = this.handoffRefusals.get(runId);
-      if (forced !== undefined && forced.flag === handoffFlag && forced.times > 0) { forced.times--; return refuse(forced.reason); }
+      if (forced !== undefined && forced.flag === handoffFlag && forced.times > 0) { forced.times--; return refuse(forced.reason, forced.echo); }
       if (handoffFlag === "S2" && this.switchPendingRuns.has(runId)) return refuse("switch_pending");
       if (handoffFlag === "S3") {
         const owned = this.ownershipByRun.get(runId);

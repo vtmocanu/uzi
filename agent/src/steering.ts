@@ -366,7 +366,9 @@ const ACTIVE_APPLY_DEADLINE_MS = 60_000;
  *  waiting on it and parked gates reject with this error so the runner can report failure.
  *  The source rows stay unapplied for a later claim to replay. */
 class InputReceiptError extends Error {
-  constructor(message: string) {
+  /** `definitive`: the api refused the APPLIED, so it will never land. Otherwise (a deadline or attempt-bound give-up) the
+   *  outcome is uncertain: the APPLIED may still commit. */
+  constructor(message: string, readonly definitive: boolean) {
     super(message);
     this.name = "InputReceiptError";
   }
@@ -656,13 +658,20 @@ export class SteeringChannel {
       const timer = setTimeout(() => {
         if (this.receiptPending())
           this.failReceipts(new InputReceiptError(
-            `could not confirm ${count} applied operator input(s) within ${this.receiptDeadlineMs} ms`,
+            `could not confirm ${count} applied operator input(s) within ${this.receiptDeadlineMs} ms`, false,
           ));
       }, this.receiptRemainingMs());
       timer.unref?.();
       for (const s of signals) s.addEventListener("abort", onAbort, { once: true });
       this.receiptWaiters.push(waiter);
     });
+  }
+
+  /** Set once any inputs poll of this flight answered without the receipts marker (an api that consumes rows on read).
+   *  A gate approve it routed carries no receipt id and was already consumed server-side: the retained handoff must stop. */
+  private legacyInputsSeen = false;
+  sawLegacyInputs(): boolean {
+    return this.legacyInputsSeen;
   }
 
   /** Why this flight was fenced by a receipt (released | stale), or undefined. */
@@ -812,7 +821,7 @@ export class SteeringChannel {
       // them unapplied. A pending switch still just drops the batch; its own path releases the claim.
       if (this.held.phase !== "ack") {
         const refused = new InputReceiptError(
-          `the applied receipt for ${this.held.ids.length} routed operator input(s) was refused: ${errMessage(err)}`,
+          `the applied receipt for ${this.held.ids.length} routed operator input(s) was refused: ${errMessage(err)}`, true,
         );
         if (reason === "switch_pending" && this.holdActive()) {
           // Hold: latch, keep the batch unapplied (rearm returns it to the ready lane), reject nobody.
@@ -865,7 +874,7 @@ export class SteeringChannel {
     const attempts = ++this.applyFailures;
     if (attempts >= ACTIVE_APPLY_ATTEMPTS || this.receiptOverdue())
       this.failReceipts(new InputReceiptError(
-        `could not confirm ${this.held.ids.length} applied operator input(s) after ${attempts} attempts: ${errMessage(err)}`,
+        `could not confirm ${this.held.ids.length} applied operator input(s) after ${attempts} attempts: ${errMessage(err)}`, false,
       ));
   }
 
@@ -1278,7 +1287,7 @@ export class SteeringChannel {
     }
     if (reason !== undefined || definitiveReceiptError(err)) {
       this.failReceipts(new InputReceiptError(
-        `the applied receipt for ${count} operator input(s) (plan-gate) was refused: ${errMessage(err)}`,
+        `the applied receipt for ${count} operator input(s) (plan-gate) was refused: ${errMessage(err)}`, true,
       ));
       return "stop";
     }
@@ -1286,7 +1295,7 @@ export class SteeringChannel {
     const attempts = ++this.readyFailures;
     if (attempts >= ACTIVE_APPLY_ATTEMPTS || this.now() - (this.ready?.readyAt ?? this.now()) >= this.receiptDeadlineMs) {
       this.failReceipts(new InputReceiptError(
-        `could not confirm ${count} applied operator input(s) (plan-gate) after ${attempts} attempts: ${errMessage(err)}`,
+        `could not confirm ${count} applied operator input(s) (plan-gate) after ${attempts} attempts: ${errMessage(err)}`, false,
       ));
       return "stop";
     }
@@ -1879,6 +1888,7 @@ export class SteeringChannel {
     if (this.fence !== undefined || this.terminalLifecycle.signal.aborted || reply.staleObservation ||
         reply.terminalCancelled || !validBatch(reply.inputs)) return;
     if (!reply.receipts) {
+      this.legacyInputsSeen = true;
       // Legacy GET already consumed this batch. Preserve its normal FIFO routing
       // and metadata; it has no receipt ACK/APPLIED phase to replay it later.
       for (const input of reply.inputs) {
@@ -3276,6 +3286,7 @@ export class SteeringChannel {
           // Issue #1604: rows this claim has not routed yet. A read with none drains the backlog.
           const fresh = inputs.filter((input) => !this.routedIds.has(input.id)).length;
           if (!receipts) {
+            this.legacyInputsSeen = true;
             // Issue #1673: no receipt marker, so an older api pod consumed these on read; nothing
             // replays them. Route them now, in the server's FIFO order, with no ACK or APPLIED.
             for (const input of inputs) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { getEventListeners } from "node:events";
 import { api, client, fakeGitlab, installHarness, runner } from "./runner-harness.js";
 import { feed, freshClaim, gates, newApi, row, send, statuses, until } from "./gate-revision-harness.js";
 import { HOLD_ID, PRESENTATION, REPO_ID, REVISION, handoffRig, listedPhase, offerClaimed, shutdownRigs, wires } from "./retained-handoff-rig.js";
@@ -351,24 +352,36 @@ for (const variant of ["definitive_refusal", "released_fence", "switch_pending",
     assert.equal(api.isApplied(rig.runId, approve!.id), false, "the approve was never durably applied");
     if (variant === "definitive_refusal" || variant === "lost_applied")
       assert.notEqual(failedWith(rig.runId), undefined, "today's visible failed arm reported the run failed");
+    // The arm itself, not only "no turn": a fence ends the flight on the claim fence, a switch takes the credential-switch path.
+    const said = (msg: string, reason?: string): boolean =>
+      (rig.lines as { msg?: string; reason?: string }[]).some(l => l.msg === msg && (reason === undefined || l.reason === reason));
+    if (variant === "released_fence") {
+      assert.equal(said("input receipt fenced this claim; stopping this flight", "released"), true, "ended on the claim fence");
+      assert.equal(failedWith(rig.runId), undefined, "a fence reports nothing terminal");
+    }
+    if (variant === "switch_pending") {
+      assert.equal(said("in-place credential switch: proving the run quiescent"), true, "took the credential-switch path");
+      assert.equal(failedWith(rig.runId), undefined, "a switch never reports failed");
+    }
     release();
     send(rig.runId, row("cancel"));
     await Promise.race([done, new Promise(r => setTimeout(r, 3000))]);
   });
 }
 
-it("11 C1-b (running_refused_after_applied_approval): the server refuses running for a payload mismatch; RECORDS whether a turn starts", async () => {
+it("11 C1-b (running_refused_after_applied_approval): the server refuses running after an applied approval (payload mismatch)", async () => {
+  // The plan's RECORDED pre-existing legacy behaviour (C1-b, recorded and not escalated): the re-presented approve is applied,
+  // the api then refuses every running report (the stored plan no longer equals the gate payload) and the legacy flight
+  // nonetheless proceeds to its single implementation turn. This is today's behaviour on a readopted row, not a handoff effect.
   const { rig, claim } = await readopted();
   const done = rig.runner.execute(claim);
   assert.ok(await until(() => gates(rig.runId).length >= 1), "the legacy path re-presents the gate");
-  // The stored plan no longer equals the presented gate payload: the api's running rule refuses the report whatever the approval.
   api.setStoredPlan(rig.runId, "# a different stored plan");
   const [approve] = send(rig.runId, bound());
-  await Promise.race([done, until(() => rig.sdkStarts.length >= 1, 5000)]);
-  const refusals = api.crossCheckRunningRefusals.filter(r => r.runId === rig.runId).length;
-  console.log("C1-b payload-mismatch RECORD: approve applied =", api.isApplied(rig.runId, approve!.id), "running refusals =", refusals,
-    "implementation turns started =", rig.sdkStarts.length);
-  assert.equal(api.isApplied(rig.runId, approve!.id), true);
+  assert.ok(await until(() => rig.sdkStarts.length >= 1, 5000), "the legacy flight reaches its implementation turn");
+  assert.equal(api.isApplied(rig.runId, approve!.id), true, "the approve was applied");
+  assert.ok(api.crossCheckRunningRefusals.filter(r => r.runId === rig.runId).length >= 1, "the api refused running at least once");
+  assert.equal(rig.sdkStarts.length, 1, "exactly one implementation turn started");
   send(rig.runId, row("cancel"));
   await Promise.race([done, new Promise(r => setTimeout(r, 3000))]);
 });
@@ -468,10 +481,15 @@ it("9: a reset-first row (queued before S3) refuses the presentation and the fli
 it("12: a presentation whose body changes under redaction is never sent: custody stop", async () => {
   const rig = await handoffRig();
   await rig.park();
-  const claim = rig.resume(2, { plan_md: `${"# plan"}\nsecret fixture-forge-pat-000000 inside` });
+  const secretPlan = `${"# plan"}\nsecret fixture-forge-pat-000000 inside`;
+  const claim = rig.resume(2, { plan_md: secretPlan });
+  // The api holds the SAME secret-bearing plan, so it would accept the presentation: only the runner's redaction check withholds it.
+  api.seedGate(rig.runId, { revision: REVISION, presentationId: PRESENTATION, payload: { plan_md: secretPlan, milestones: [{ id: "m1", title: "first cut" }], required_capabilities: ["docker"], required_tools: ["uzi-presented-tool"], size_class: "l" } });
   offerClaimed(rig, 2, claim);
-  await rig.runner.execute(claim);
+  assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
   assert.equal(api.handoffRequests.length, 0, "nothing flagged was sent");
+  assert.equal(wires(rig.runId).filter(w => w.status === "awaiting_approval").length, 0, "no presentation request is on the wire");
+  assert.equal(api.gateRefusals.length, 0, "the api never refused anything: it was never asked");
   assertCustodyStop(rig, "redaction");
 });
 
@@ -537,6 +555,23 @@ const bootstrap: [string, (rig: Rigged, claim: Awaited<ReturnType<Rigged["resume
       return hold;
     }) as never);
   }],
+  ["a register nonce changed across the exact read", (_rig, _claim, t) => {
+    const exact = client.getExactRecoveryHold.bind(client);
+    t.mock.method(client, "getExactRecoveryHold", (async (...args: Parameters<typeof exact>) => {
+      const hold = await exact(...args);
+      api.registerNonce = "nonce-rotated-exact";
+      await client.register("handoff-rig", "test", 1, undefined, ["recovery_held_publication_v2", "credential_switch_in_place_v1", "credential_switch_v1"], undefined, 0);
+      return hold;
+    }) as never);
+  }],
+  ["a newer generation registered across the exact read", (rig, _claim, t) => {
+    const exact = client.getExactRecoveryHold.bind(client);
+    t.mock.method(client, "getExactRecoveryHold", (async (...args: Parameters<typeof exact>) => {
+      const hold = await exact(...args);
+      rig.registry.add(rig.runId, 3);
+      return hold;
+    }) as never);
+  }],
   ["a register nonce changed across the inventory read", (_rig, _claim, t) => {
     const list = client.listRecoveryHolds.bind(client);
     t.mock.method(client, "listRecoveryHolds", (async (...args: Parameters<typeof list>) => {
@@ -554,7 +589,8 @@ for (const [what, setup] of bootstrap) {
     const claim = rig.resume(2);
     offerClaimed(rig, 2, claim);
     setup(rig, claim, t as never);
-    await rig.runner.execute(claim);
+    // A wrongly admitted handoff would wait on its gate: bound the flight so a regression is an assertion failure.
+    assert.equal(await settled(rig.runner.execute(claim), 8000), true, `${what}: the flight ended on today's path (a wrongly admitted handoff waits on its gate)`);
     assertNotAdmitted(rig, what);
     assert.ok(api.holdReads.length >= 1 || what === "a register nonce changed across the inventory read", "the inventory was read (a benign observation)");
   });
@@ -641,7 +677,8 @@ it("16: a presented payload the api holds differently is refused and the flight 
   api.seedGate(rig.runId, { revision: REVISION, presentationId: PRESENTATION, payload: { plan_md: "# another plan", milestones: [{ id: "m1", title: "first cut" }], required_capabilities: ["docker"], required_tools: ["uzi-presented-tool"], size_class: "l" } });
   offerClaimed(rig, 2, claim);
   await rig.runner.execute(claim);
-  assert.deepEqual(api.handoffRequests.length, 0, "the modelled hold route/presentation never reached the flagged send check");
+  assert.deepEqual(api.gateRefusals.map(r => r.runId), [rig.runId], "the api refused the presentation: it WAS sent and its gate classifier refused it");
+  assert.equal(api.handoffRequests.some(r => r.outcome === "applied"), false, "no applied handoff request");
   assertCustodyStop(rig, "payload mismatch");
   assert.equal(statuses(rig.runId).includes("awaiting_approval"), false, "nothing was presented");
 });
@@ -675,4 +712,102 @@ it("16: a lost S2 acknowledgement is answered by the identical retry and the run
   send(rig.runId, bound());
   await rig.runner.execute(claim);
   assert.equal(rig.executor.starts[0]?.implementation, true);
+});
+
+// --- review rework: the wait, the receipt arms, readoption-to-legacy, completion state -----------------------------------
+
+it("8: an S2 refusal whose ACK still echoes running (applied false) never lifts custody or advances the phase", async () => {
+  // The client throws RetainedHandoffSendError on any non-applied handoff ACK, so the runner's running-ACK lift path
+  // (guarded on applied === true) is unreachable for it: the entry must survive with its identity intact.
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  api.refuseHandoffNext(rig.runId, "S2", undefined, 1, "running");
+  const [approve] = send(rig.runId, bound());
+  await rig.runner.execute(claim);
+  assert.equal(api.isApplied(rig.runId, approve!.id), true);
+  assert.deepEqual(api.handoffRequests.map(r => [r.flag, r.outcome]), [["S3", "applied"], ["S2", "refused"]]);
+  assertCustodyStop(rig, "refused running echoing running");
+  assert.equal(client.custody()?.entry(rig.runId)?.entry.holdId, HOLD_ID, "the exact protected entry is unchanged");
+  assert.notEqual(listedPhase(rig), "running", "the registry never listed running");
+});
+
+it("16: the ownership poll leaves no growing set of abort listeners on its signals", async t => {
+  const added = new Set<EventTarget>();
+  const add = EventTarget.prototype.addEventListener;
+  t.mock.method(EventTarget.prototype, "addEventListener", function (this: EventTarget, ...args: Parameters<EventTarget["addEventListener"]>) {
+    if (args[0] === "abort") added.add(this);
+    return add.apply(this, args);
+  });
+  const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 5 } });
+  await new Promise(r => setTimeout(r, 1200));
+  const peak = Math.max(0, ...[...added].map(target => getEventListeners(target, "abort").length));
+  assert.ok(peak <= 8, `an abort signal holds ${peak} listeners after many ownership intervals`);
+  send(rig.runId, row("cancel"));
+  await done;
+});
+
+it("16: a lifecycle already aborted when the gate wait begins is a custody stop, not an unbounded wait", async t => {
+  const rig = await handoffRig({ runner: { planApprovalTimeoutMs: 120_000 } });
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  // Shutdown lands after the S3 response and before the wait attaches its listener (closeParkCharge runs in between).
+  const close = (rig.runner as unknown as { closeParkCharge: (id: string) => void }).closeParkCharge.bind(rig.runner);
+  t.mock.method(rig.runner as unknown as { closeParkCharge: (id: string) => void }, "closeParkCharge", (id: string) => {
+    close(id);
+    rig.runner.shutdown();
+  });
+  assert.equal(await settled(rig.runner.execute(claim), 4000), true, "the flight ended on the aborted lifecycle");
+  assert.deepEqual(api.handoffRequests.map(r => [r.flag, r.outcome]), [["S3", "applied"]]);
+  assert.equal(reportedFailed(rig.runId), false);
+  assert.equal(rig.executor.starts.length, 0);
+});
+
+it("15: an approve whose APPLIED is lost past the receipt deadline is a custody stop (uncertain: it may still commit)", async () => {
+  const rig = await handoffRig({ runner: { steeringReceiptDeadlineMs: 300 } });
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  const done = rig.runner.execute(claim);
+  assert.ok(await until(() => gates(rig.runId).length >= 1), "presented");
+  const release = api.holdNextInputReceipt("applied");
+  send(rig.runId, bound());
+  // The give-up fires at the deadline; the held request is let go afterwards so the flight can finish its teardown.
+  assert.ok(await until(() => (rig.lines as { msg?: string }[]).some(l => l.msg?.startsWith("steering: giving up the applied receipt")), 6000), "the receipt was given up");
+  release();
+  assert.equal(await settled(done, 6000), true, "the flight ended");
+  assertCustodyStop(rig, "receipt deadline");
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no running");
+});
+
+it("15: an approve whose APPLIED the api definitively refuses keeps today's visible failed arm", async () => {
+  const { rig, done } = await presented();
+  api.failInputReceipts("applied", 400, "invalid");
+  send(rig.runId, bound());
+  assert.equal(await settled(done, 6000), true, "the flight ended");
+  assert.notEqual(failedWith(rig.runId), undefined, "the run was reported failed");
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no running");
+  assert.equal(rig.executor.starts.length, 0);
+});
+
+// A consume-on-read approve carries no receipt id and the api already consumed it: steering flags the legacy reply and the wait stops.
+it("13: a legacy (consume-on-read, no receipts) inputs reply during the gate wait is a custody stop, never an applied approval", async () => {
+  const { rig, done } = await presented();
+  api.legacyConsumeOnRead = true;
+  send(rig.runId, bound());
+  assert.equal(await settled(done, 6000), true, "the flight ended");
+  assertCustodyStop(rig, "legacy inputs reply");
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no running");
+});
+
+it("8: the bootstrap's hold-inventory read leaves the completion state benign (readable, the guarded hold bound at G)", async () => {
+  const { rig, done } = await presented();
+  const state = client as unknown as { completionInventoryUnreadable: boolean; completionHolds: Map<string, string | null> };
+  assert.equal(state.completionInventoryUnreadable, false, "the inventory is not marked unreadable");
+  assert.equal(state.completionHolds.get(`${rig.runId}:2`), HOLD_ID, "the observation bound the guarded hold at G, nothing else");
+  assert.deepEqual([...state.completionHolds.keys()].filter(k => k.startsWith(rig.runId)), [`${rig.runId}:2`]);
+  send(rig.runId, row("cancel"));
+  await done;
 });

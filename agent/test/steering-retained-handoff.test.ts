@@ -29,7 +29,7 @@ afterEach(async () => {
   await api.close();
 });
 
-function harness(opts: { humanGated?: boolean; applyOverride?: (real: InputReceipt) => InputReceipt } = {}): SteeringChannel {
+function harness(opts: { humanGated?: boolean; receiptDeadlineMs?: number; applyOverride?: (real: InputReceipt) => InputReceipt } = {}): SteeringChannel {
   const client = new WorkerClient(baseUrl, TOKEN, "0.1.0-test", nullLogger(), {
     sleep: async () => {},
     terminalRetrySchedule: [1, 1, 1],
@@ -39,7 +39,7 @@ function harness(opts: { humanGated?: boolean; applyOverride?: (real: InputRecei
     const apply = client.applyInputs.bind(client);
     client.applyInputs = async (runId, ids, gen) => override(await apply(runId, ids, gen));
   }
-  const ch = new SteeringChannel(client, RUN, 1, nullLogger(), new AbortController(), { claimGeneration: GEN });
+  const ch = new SteeringChannel(client, RUN, 1, nullLogger(), new AbortController(), { claimGeneration: GEN, ...(opts.receiptDeadlineMs === undefined ? {} : { receiptDeadlineMs: opts.receiptDeadlineMs }) });
   ch.setHumanGated(opts.humanGated ?? true);
   channels.push(ch);
   ch.start();
@@ -323,5 +323,42 @@ describe("CredentialSwitchHold.whenLatched", () => {
     assert.equal(await pending(second.whenLatched()), true, "the new hold starts unlatched");
     ch.tripCredentialSwitch(GEN);
     await second.whenLatched();
+  });
+});
+
+describe("InputReceiptError.definitive", () => {
+  const give = async (ch: SteeringChannel): Promise<{ name?: string; definitive?: boolean }> => {
+    const id = await boundApprove(ch);
+    assert.equal(ch.takeHandoffApprove()?.id, id);
+    ch.commitHandoffApprove(id);
+    try { await ch.awaitReceiptSettlement(); } catch (err) { return err as { name?: string; definitive?: boolean }; }
+    assert.fail("the receipt wait should have been given up");
+  };
+
+  it("a server refusal of the APPLIED is definitive", async () => {
+    const ch = harness();
+    api.failInputReceipts("applied", 400, "invalid");
+    const err = await give(ch);
+    assert.equal(err.name, "InputReceiptError");
+    assert.equal(err.definitive, true);
+  });
+
+  it("a deadline give-up (the APPLIED never answered) is not definitive", async () => {
+    const ch = harness({ receiptDeadlineMs: 150 });
+    const release = api.holdNextInputReceipt("applied");
+    const err = await give(ch);
+    release();
+    assert.equal(err.name, "InputReceiptError");
+    assert.equal(err.definitive, false);
+  });
+});
+
+describe("sawLegacyInputs", () => {
+  it("is false on receipt-mode replies and true once a poll answers without the receipts marker", async () => {
+    const ch = harness();
+    await boundApprove(ch);
+    assert.equal(ch.sawLegacyInputs(), false);
+    api.legacyConsumeOnRead = true;
+    await until(() => ch.sawLegacyInputs(), "the legacy reply was observed");
   });
 });

@@ -33158,6 +33158,18 @@ export class RunRunner {
       try {
         await steering.awaitReceiptSettlement(lifecycle());
       } catch (err) {
+        // A DEFINITIVE give-up (the api refused the APPLIED) keeps today's visible failed arm. A non-definitive give-up (a
+        // deadline or attempt bound, InputReceiptError.definitive false) is uncertain: the APPLIED may still commit, so it is a custody stop. Cancel,
+        // a claim fence and shutdown keep precedence over both.
+        // steering aborts its lifecycle BEFORE it rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted.
+        const given = isInputReceiptError(err) ? err
+          : err instanceof Error && err.name === "ReceiptWaitInterrupted" && isInputReceiptError((err as { interruption?: unknown }).interruption)
+            ? (err as { interruption?: unknown }).interruption : undefined;
+        const live = !steering.isCancelled() && steering.claimFence() === undefined && !flight.active?.shuttingDown && !this.shuttingDownGlobal;
+        if (live && given !== undefined) {
+          if ((given as { definitive?: boolean }).definitive !== true) stop("receipt_unconfirmed");
+          throw given;
+        }
         this.retainedLifecycleGuard(flight);
         if (err instanceof Error && err.name === "ReceiptWaitInterrupted") stop("receipt_wait_interrupted");
         throw err;
@@ -33274,6 +33286,8 @@ export class RunRunner {
     const lifecycle = this.retainedLifecycleSignal(flight);
     return new Promise(resolve => {
       const stopRead = new AbortController();
+      // One combined signal for every ownership read (a per-iteration AbortSignal.any would accumulate dependents).
+      const readSignal = AbortSignal.any([lifecycle, stopRead.signal]);
       let over = false;
       let timer: NodeJS.Timeout | undefined;
       let unobserve = (): void => undefined;
@@ -33289,7 +33303,8 @@ export class RunRunner {
       const onAbort = (): void => end("stop");
       const check = (): void => {
         if (over) return;
-        if (steering.isCancelled() || steering.claimFence() !== undefined || hold.latched()) return end("stop");
+        // An already-aborted lifecycle never fires its listener: a shutdown between the S3 response and the attach lands here.
+        if (lifecycle.aborted || steering.sawLegacyInputs() || steering.isCancelled() || steering.claimFence() !== undefined || hold.latched()) return end("stop");
         const event = steering.peekHandoffEvent(revision);
         if (event === undefined) return;
         end(event.kind === "approve" ? "approve" : event.kind === "reject" ? "reject" : "stop");
@@ -33302,16 +33317,18 @@ export class RunRunner {
         timer.unref?.();
       }
       const sleep = (ms: number): Promise<void> => new Promise(done => {
-        const t = setTimeout(done, ms);
+        const onStop = (): void => { clearTimeout(t); done(); };
+        // The listener leaves with the timer, so a long wait holds one listener, not one per interval.
+        const t = setTimeout(() => { stopRead.signal.removeEventListener("abort", onStop); done(); }, ms);
         t.unref?.();
-        stopRead.signal.addEventListener("abort", () => { clearTimeout(t); done(); }, { once: true });
+        stopRead.signal.addEventListener("abort", onStop, { once: true });
       });
       void (async () => {
         while (!over) {
           await sleep(this.handoffOwnershipIntervalMs);
           if (over) return;
           try {
-            const own = await this.getObservedRunOwnership(flight, AbortSignal.any([lifecycle, stopRead.signal]));
+            const own = await this.getObservedRunOwnership(flight, readSignal);
             if (over) return;
             if (own.status !== "awaiting_approval" || own.claim_generation !== generation || own.claim_released === true ||
                 (own.gate_revision !== undefined && own.gate_revision !== revision)) return end("stop");
