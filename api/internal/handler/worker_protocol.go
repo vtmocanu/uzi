@@ -2771,8 +2771,10 @@ func (h *Handler) WorkerListMemory(w http.ResponseWriter, r *http.Request) {
 // that id as requested_run_id and never as run_id.
 //
 // The slot (workersvc.Service.AcquireLivePublishSlot) is a pool of one per api process that a
-// request waits up to the service's livePublishSlotWait (3 s by default) for, or until its client
-// is gone. `defer release()` here keeps it through the body read and PublishAttested's return,
+// request waits up to the service's livePublishSlotWait (3 s by default) for, or until its request
+// context ends. A client that disconnects during the wait ends it early over HTTP/2 only: over
+// HTTP/1.1, which the worker uses, net/http does not watch the connection until the body has been
+// read, so a departed client waits out the 3 s and then fails its read. `defer release()` here keeps it through the body read and PublishAttested's return,
 // including the synchronous tail that outlives its context, and nothing else releases it: a client
 // that cancels while the service call is running does not free the slot. The held and terminal
 // routes have their own pool of four.

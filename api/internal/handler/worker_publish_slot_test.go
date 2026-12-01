@@ -566,6 +566,39 @@ func TestWorkerRunPublishAuthorityAnswersReleaseTheSlot(t *testing.T) {
 	}
 }
 
+// Validation precedes the slot (D3 order, step 1): with the slot taken, a request that fails header
+// or query validation still gets its immediate 400, never a busy skip that would read as benign.
+func TestWorkerRunPublishValidationPrecedesTheSlot(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func() *http.Request
+	}{
+		{"bad tip", func() *http.Request { return publishReq(uuid.New(), "nothex", strings.NewReader("pack")) }},
+		{"bad attested source", func() *http.Request {
+			req := publishReq(uuid.New(), validTip, strings.NewReader("pack"))
+			req.Header["X-Uzi-Checkpoint-Attested-Source"] = []string{"nothex"}
+			return req
+		}},
+		{"bad claim_generation", func() *http.Request {
+			req := publishReq(uuid.New(), validTip, strings.NewReader("pack"))
+			req.URL.RawQuery = "claim_generation=0"
+			return req
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPublishHandler(t, &publishStore{}, newBox(t), func(string) bool { return true }, nil)
+			h.wsvc.SetLivePublishSlotWait(0)
+			holdLiveSlot(t, h)
+			rec := httptest.NewRecorder()
+			h.WorkerRunPublish(rec, tc.build())
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("answer = %d %q, want 400: validation must precede the slot", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 // busy is only "no slot": a request for a run this worker does not own is answered busy, not 404,
 // while the slot is taken, because the authority is never consulted.
 func TestWorkerRunPublishBusyIsNotOwnershipGated(t *testing.T) {

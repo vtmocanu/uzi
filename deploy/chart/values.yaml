@@ -274,7 +274,8 @@ api:
       # taken after a 3 s wait is drained and answered 200 skipped "busy", not queued), and
       # the held-publication and terminal-preservation routes share a pool of 4 slots, one
       # per worker. An admitted upload holds its pack, up to 64 MiB, in memory on top of the
-      # broker's spike, so raise a cap and this limit together. How the single live slot is
+      # broker's spike. Both caps are fixed in code, not chart values; a release that raises
+      # one must raise this limit with it. How the single live slot is
       # shared between runs is a fairness question tracked as #3892.
       #
       # The chart renders the api's GOMEMLIMIT as 90% of this limit (since #4910), so the Go
