@@ -172,9 +172,7 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   card of an eval trial never has either: cancel an eval trial through its
   eval. A card draws its buttons only while its run row agrees with the run
   state the card shows; if the run changed between the two reads that build
-  the card, it has none until its next refresh, about 20 seconds later (one
-  re-read, which never holds back the card's more urgent refreshes: a gate,
-  a question, a pressed button or the run's final state).
+  the card, it has none until its next refresh, about 20 seconds later.
   - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
     dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
     or captured may be lost.* Its buttons are **Cancel run** and **Keep
@@ -219,10 +217,10 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     unchanged: it takes any length up to the maximum.
   - **A press is bound to the card it was drawn from.** If the run's time
     budget changed since the card was drawn (another extension, a later park,
-    a different deadline), or the run is no longer running (starting on a
-    worker, queued, waiting for your approval, answer or follow-up, in a
-    usage-limit, pool or recovery wait, or paused for another reason) or no
-    longer parked at its time limit, the press is refused with **This run's
+    a different deadline), or the run is no longer running (for example
+    queued, waiting for your approval or answer, in a usage-limit, pool or
+    recovery wait, or paused for another reason) or no longer parked at its
+    time limit, the press is refused with **This run's
     time budget changed since this card was drawn; the card is refreshed**
     and the card is redrawn, unless one of the Extend refusals below applies
     first (a run that has finished, is held for a missing base attestation,

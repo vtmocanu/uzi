@@ -182,13 +182,13 @@ const cardAgreeWakePrefix = "card-agree@"
 // more pass after the telemetry floor, unless the run already has one pending (armAgreeRetry), so
 // the card is not left without controls once the two read the same state again. The retry is a
 // wake, not a hold on the run: a hold would delay every later mark of the run, a decision or
-// terminal one included, up to the floor, whereas a wake marks the run at status priority when it
-// is due and never delays a decision or terminal mark, which outranks it (it can serve a pending
-// lower one early). Like any pass that reads, its read restarts the telemetry floor, and a re-read
-// that fails backs off like any failed pass, so a status mark landing in that backoff waits it
-// out (markLocked resets the backoff only for a higher priority). The quiet-run
-// Extend wake (cardControls.ExtendWakeAt, through setExtendWake / clearExtendWake) is armed or
-// dropped here, whatever the pass goes on to write.
+// terminal one included, up to the floor, whereas a wake only marks the run at status priority
+// when it is due (decision and terminal marks outrank it) and can serve a pending lower one
+// early. Like any pass that reads, its read restarts the telemetry floor, and a re-read that
+// fails backs off like any failed pass, which a mark landing while the re-read is in flight, or a
+// status mark landing during the backoff, can wait out. The quiet-run Extend wake
+// (cardControls.ExtendWakeAt, through setExtendWake / clearExtendWake) is armed or dropped here,
+// whatever the pass goes on to write.
 func (n *Notifier) cardControlsOf(ctx context.Context, rc store.GetSlackRunContextRow, row store.Run, haveRow bool, readAt time.Time) cardControls {
 	w := n.cards
 	if rc.Status != "running" {
