@@ -332,7 +332,9 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 					FROM eval_holdout_attempts WHERE id=$3`, lockPID, waiterPID, id.AttemptID).Scan(&ready)
 				if err != nil {
 					cancel()
-					<-done
+					if releaseErr := <-done; releaseErr != nil {
+						t.Logf("release after abort: %v", releaseErr)
+					}
 					t.Fatal(err)
 				}
 				if ready {
@@ -343,7 +345,9 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 					t.Fatalf("release completed before lock commit: %v", releaseErr)
 				case <-ticker.C:
 				case <-ctx.Done():
-					<-done
+					if releaseErr := <-done; releaseErr != nil {
+						t.Logf("release after abort: %v", releaseErr)
+					}
 					t.Fatal(ctx.Err())
 				}
 			}
