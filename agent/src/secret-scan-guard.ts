@@ -8,6 +8,20 @@
 // push carries. scanIsTrustworthy is that proof; the caller fails OPEN (relies on the GH013
 // remote backstop) when it is false, and only acts on findings when it is true.
 
+/**
+ * How a finding's `commit` was decided (issue #4918, diagnostics only). The commit is not always
+ * the commit that introduced the literal, so a surface that names it says which kind it is:
+ *  - `commit_hit`: the exact-value scan found the literal in that commit object itself.
+ *  - `object_history`: the first commit `git log -m --reverse --find-object` lists for the matching
+ *    blob or tree. Not necessarily the introducer: it can be a commit that deletes or merges the object.
+ *  - `scanned_tip`: no history lookup answered (empty log, error, timeout, deadline spent), so the finding
+ *    names the scanned tip and the introducing commit is unknown.
+ *  - `path_change`: the path pass; a commit whose diff lists the path. The introducing commit is unknown.
+ *  - `detector_commit`: gitleaks reported this commit itself.
+ * Decided by provenance where the commit is chosen, never by comparing it to the tip.
+ */
+export type FindingAttribution = "commit_hit" | "object_history" | "scanned_tip" | "path_change" | "detector_commit";
+
 /** One gitleaks finding, narrowed to the fields the finalize path needs. Parsed from
  *  gitleaks' JSON report objects (`File`, `StartLine`, `Commit`, `RuleID`); extra report
  *  fields (Secret, Entropy, Fingerprint, …) are ignored. */
@@ -17,8 +31,13 @@ export interface SecretFinding {
   commit: string;
   ruleId: string;
   /** Set only by the exact-value scan of a run's secret variables ({@link RUN_ENV_RULE_ID}): the variable's
-   *  NAME, never its value. In memory only; the wire and journal forms of a finding do not carry it. */
+   *  NAME, never its value. The name and `attribution` may reach the wire and park evidence only after
+   *  validation (remediation-hold-evidence.ts); never a value, never a path. The journal form of a finding
+   *  carries only object ids. */
   variable?: string;
+  /** How `commit` was decided (see {@link FindingAttribution}). Absent on a finding rehydrated from a
+   *  publication intent, which carries none. */
+  attribution?: FindingAttribution;
 }
 
 /** Cap on the findings parseGitleaksReport materialises from one report. The pre-push decision
@@ -73,11 +92,14 @@ export function parseGitleaksReport(json: string): SecretFinding[] {
     if (el === null || typeof el !== "object") continue;
     const o = el as Record<string, unknown>;
     const startLine = typeof o.StartLine === "number" ? o.StartLine : 0;
+    const commit = typeof o.Commit === "string" ? o.Commit : "";
     out.push({
       file: typeof o.File === "string" ? o.File : "",
       startLine,
-      commit: typeof o.Commit === "string" ? o.Commit : "",
+      commit,
       ruleId: typeof o.RuleID === "string" ? o.RuleID : "",
+      // The detector itself named the commit; a report without one carries no attribution.
+      ...(commit === "" ? {} : { attribution: "detector_commit" as const }),
     });
     // Cap the materialised findings: the caller only needs to know secrets are present and to
     // name a few in the failure_reason, so an adversarial report with millions of findings must

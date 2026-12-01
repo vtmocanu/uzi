@@ -20,7 +20,7 @@
 //     containing a digit whose case/digit class changes on at least 30% of its characters (an upper-to-lower step, the normal CamelCase word start, is not counted). It can
 //     miss a token shape it does not know and can withhold an odd but innocent name; the gitleaks
 //     text scan of the path list is the backstop, not this function.
-import type { SecretFinding } from "./secret-scan-guard.js";
+import type { FindingAttribution, SecretFinding } from "./secret-scan-guard.js";
 
 export interface RenderSecretFindingOpts {
   /** The run's text redactor (`makeTextRedactor`): a path it changes carries a run secret. */
@@ -36,6 +36,44 @@ const RULE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const COMMIT_RE = /^[0-9a-fA-F]{40}$/;
 /** The run-variable name grammar (fixtures/run-env/names.json): the only text a variable finding may show. */
 const VARIABLE_NAME_RE = /^[A-Z_][A-Z0-9_]{0,127}$/;
+
+/** Grammar check only: is this a plausible scanner rule id (not that the id is a known rule)? */
+export function isValidRuleId(value: unknown): value is string {
+  return typeof value === "string" && RULE_ID_RE.test(value);
+}
+
+/** Grammar check only: is this a full 40-hex commit id (either case)? */
+export function isValidCommit40(value: unknown): value is string {
+  return typeof value === "string" && COMMIT_RE.test(value);
+}
+
+/** Grammar check only: does this match the run-variable name grammar? Not a check that the run declares it. */
+export function isValidVariableName(value: unknown): value is string {
+  return typeof value === "string" && VARIABLE_NAME_RE.test(value);
+}
+
+/**
+ * The one canonical qualifier a finding label or hold-evidence record appends for an attribution
+ * whose commit may not be the introducing commit (issue #4918), or `undefined` when the commit is
+ * exactly what the detector reported (`commit_hit`, `detector_commit`) or no attribution is known.
+ * Fixed strings: no value, path or scanner text is ever part of one, and none contains a semicolon
+ * (the finding separator of {@link renderSecretFindings}).
+ */
+export function attributionQualifier(attribution: FindingAttribution | undefined): string | undefined {
+  switch (attribution) {
+    case "object_history":
+      return "commit returned by object-history lookup";
+    case "scanned_tip":
+      return "scanned tip, introducing commit unknown";
+    case "path_change":
+      return "commit changes this path, introducing commit unknown";
+    default:
+      return undefined;
+  }
+}
+
+/** How many findings a rendered list shows before its `and N more` tail. */
+const DEFAULT_SHOWN_FINDINGS = 5;
 // Backslash (so a literal escape-looking name stays distinguishable), C0, DEL, C1, every Unicode
 // format char (Cf: zero-width, bidi marks/overrides/isolates, BOM), U+2028/U+2029 (Zl/Zp) and lone
 // surrogates (Cs).
@@ -159,26 +197,25 @@ function renderPath(path: unknown, opts: RenderSecretFindingOpts): string {
   return JSON.stringify(escapePath(path));
 }
 
-/** One safe label: `<commit12> <path>:<line> (rule <ruleId>)`. */
+/**
+ * One safe label: `<commit12> <path>:<line> (rule <ruleId>[, variable <NAME>][, <qualifier>])`.
+ * The qualifier (see {@link attributionQualifier}) is appended only for a finding whose commit may
+ * not be the introducing one; every other finding renders exactly as before.
+ */
 export function renderSecretFinding(
   f: SecretFinding,
   opts: RenderSecretFindingOpts = {},
 ): string {
-  const commit =
-    typeof f.commit === "string" && COMMIT_RE.test(f.commit)
-      ? f.commit.slice(0, 12)
-      : "[commit withheld]";
-  const rule =
-    typeof f.ruleId === "string" && RULE_ID_RE.test(f.ruleId)
-      ? f.ruleId
-      : "[rule withheld]";
+  const commit = isValidCommit40(f.commit) ? f.commit.slice(0, 12) : "[commit withheld]";
+  const rule = isValidRuleId(f.ruleId) ? f.ruleId : "[rule withheld]";
   const line =
     Number.isSafeInteger(f.startLine) && f.startLine >= 0
       ? String(f.startLine)
       : "?";
   // The exact-value scan of a run's secret variables names the variable (a validated name, never a value).
-  const variable = typeof f.variable === "string" && VARIABLE_NAME_RE.test(f.variable) ? `, variable ${f.variable}` : "";
-  return `${commit} ${renderPath(f.file, opts)}:${line} (rule ${rule}${variable})`;
+  const variable = isValidVariableName(f.variable) ? `, variable ${f.variable}` : "";
+  const qualifier = attributionQualifier(f.attribution);
+  return `${commit} ${renderPath(f.file, opts)}:${line} (rule ${rule}${variable}${qualifier === undefined ? "" : `, ${qualifier}`})`;
 }
 
 /** The distinct, validated rule ids of the findings (first `max`), comma-joined; an invalid id renders `[rule withheld]`. */
@@ -195,12 +232,16 @@ export function renderRuleIds(findings: SecretFinding[], max = 5): string {
 export function renderSecretFindings(
   findings: SecretFinding[],
   opts: RenderSecretFindingOpts = {},
-  max = 5,
+  max = DEFAULT_SHOWN_FINDINGS,
 ): string {
   const shown = findings.slice(0, max).map((f) => renderSecretFinding(f, opts));
   const more = findings.length - shown.length;
   return shown.join("; ") + (more > 0 ? `; and ${more} more` : "");
 }
+
+/** Added to the remediation follow-up when a shown finding names a commit that may not be the introducing one. */
+const QUALIFIED_FINDING_CAVEAT =
+  'A finding marked "introducing commit unknown" or "commit returned by object-history lookup" may name a later commit (one that deletes or merges the literal, or the scanned tip): fix up the earliest unpublished commit that adds the literal, not necessarily the commit shown.';
 
 /**
  * The follow-up prompt for the lead when the pre-exit secret scan flagged commits not yet
@@ -218,6 +259,10 @@ export function buildSecretRemediationFollowUp(
 ): string {
   const midRun = opts.phase === "mid-run";
   const labels = renderSecretFindings(findings, opts);
+  // The caveat is shown only when a SHOWN finding (the ones renderSecretFindings renders) is qualified.
+  const showsQualified = findings
+    .slice(0, DEFAULT_SHOWN_FINDINGS)
+    .some((f) => attributionQualifier(f.attribution) !== undefined);
   const floor =
     opts.floorSha && /^[0-9a-fA-F]{7,40}$/.test(opts.floorSha)
       ? opts.floorSha
@@ -232,6 +277,7 @@ export function buildSecretRemediationFollowUp(
     "Rewrite the flagged literal OUT of the commit that introduced it: edit the file, `git commit --fixup=<commit>`, then `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash " +
       (floor ?? "<the flagged commit's parent>") +
       "`. A later commit that only deletes the line does NOT clear it: the original commit still ships.",
+    ...(showsQualified ? [QUALIFIED_FINDING_CAVEAT] : []),
     floor
       ? `Never rewrite commits at or below ${floor}: they are already published.`
       : "Only rewrite commits that are not published yet.",

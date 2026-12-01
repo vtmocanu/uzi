@@ -51,12 +51,14 @@ describe("parseGitleaksReport", () => {
         startLine: 12,
         commit: "abcdef1234567890",
         ruleId: "generic-api-key",
+        attribution: "detector_commit",
       },
       {
         file: "deploy/secrets.yaml",
         startLine: 7,
         commit: "0011223344556677",
         ruleId: "gitlab-pat",
+        attribution: "detector_commit",
       },
     ] satisfies SecretFinding[]);
   });
@@ -95,8 +97,24 @@ describe("parseGitleaksReport", () => {
       { file: "", startLine: 0, commit: "", ruleId: "" },
       { file: "only-file.txt", startLine: 0, commit: "", ruleId: "" },
       { file: "", startLine: 0, commit: "", ruleId: "" },
-      { file: "last.txt", startLine: 3, commit: "c", ruleId: "r" },
+      { file: "last.txt", startLine: 3, commit: "c", ruleId: "r", attribution: "detector_commit" },
     ] satisfies SecretFinding[]);
+  });
+
+  it("attributes a finding to the detector's commit only when the report names one (issue #4918)", () => {
+    const [named, empty, missing, wrongType] = parseGitleaksReport(
+      JSON.stringify([
+        { File: "a.env", StartLine: 1, Commit: "abcdef1234567890", RuleID: "generic-api-key" },
+        { File: "b.env", StartLine: 2, Commit: "", RuleID: "generic-api-key" },
+        { File: "c.env", StartLine: 3, RuleID: "generic-api-key" },
+        { File: "d.env", StartLine: 4, Commit: 7, RuleID: "generic-api-key" },
+      ]),
+    );
+    assert.equal(named!.attribution, "detector_commit");
+    for (const f of [empty!, missing!, wrongType!]) {
+      assert.equal(f.commit, "");
+      assert.equal("attribution" in f, false, "no attribution without a commit");
+    }
   });
 
   it("caps the materialised findings so an adversarial report cannot balloon memory", () => {

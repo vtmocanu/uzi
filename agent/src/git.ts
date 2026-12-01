@@ -21638,9 +21638,12 @@ export class GitCache {
    * CHECKPOINT_SCAN_MAX_OBJECTS), a `cat-file --batch-check` size total (capped at
    * CHECKPOINT_SCAN_MAX_TOTAL_BYTES) and a streamed `cat-file --batch` read, all under one deadline.
    * Any failure, cap or deadline is `trusted: false` (the caller must not publish); only a boundary
-   * abort propagates, as everywhere on the checkpoint path. A finding carries the commit that
-   * introduced the object (the commit itself for a commit hit; `log --find-object` for a blob or
-   * tree, else the tip) and a path with no key form in it; no matched byte is ever returned or logged.
+   * abort propagates, as everywhere on the checkpoint path. A finding carries a commit and an
+   * `attribution` saying how it was chosen: the commit hit itself (`commit_hit`); else the first commit
+   * `log -m --reverse --find-object` lists for the object (`object_history`, not necessarily the
+   * introducer: it can be a deleting or merge commit); else the scanned tip (`scanned_tip`). A path-pass
+   * finding names a commit that touches the path (`path_change`). It also carries a path with no key form
+   * in it; no matched byte is ever returned or logged.
    * Takes NO bare lock (the publication guards call it while holding it).
    */
   async scanObjectsForLiterals(
@@ -21769,7 +21772,8 @@ export class GitCache {
       }, remaining);
       if (!pathPass.complete) return untrusted("path_scan_incomplete");
       const pathFindings: SecretFinding[] = pathPass.hits.map((h) => ({
-        file: PATH_WITHHELD, startLine: 0, commit: h.commit, ruleId, ...(h.label === undefined ? {} : { variable: h.label }),
+        file: PATH_WITHHELD, startLine: 0, commit: h.commit, ruleId, attribution: "path_change" as const,
+        ...(h.label === undefined ? {} : { variable: h.label }),
       }));
       this.checkCheckpointCooperation();
       seam?.atStage?.("object_pass");
@@ -21876,6 +21880,9 @@ export class GitCache {
       const findings: SecretFinding[] = [];
       for (const hit of hits) {
         let commit = hit.type === "commit" ? hit.oid : range.tip;
+        // How the commit was decided (issue #4918), set where it is chosen: a commit hit, the log's first
+        // commit, or (the default for a blob or tree) the tip because no history lookup answered.
+        let attribution: NonNullable<SecretFinding["attribution"]> = hit.type === "commit" ? "commit_hit" : "scanned_tip";
         // Attribution is best effort and bounded by the scan deadline: once it is spent the finding names the tip.
         const attributionLeftMs = remaining();
         if (hit.type !== "commit" && attributionLeftMs > 0) {
@@ -21884,7 +21891,10 @@ export class GitCache {
               "--no-replace-objects", "log", "-m", "--reverse", "--format=%H", `--find-object=${hit.oid}`, ...revs,
             ]), { env: gitEnv(), timeout: attributionLeftMs, maxBuffer: 1024 * 1024 });
             const first = log.stdout.split("\n").find((l) => SHA40_RE.test(l.trim()));
-            if (first) commit = first.trim();
+            if (first) {
+              commit = first.trim();
+              attribution = "object_history";
+            }
           } catch (err) {
             const abort = this.boundaryAbortError(err);
             if (abort) throw abort;
@@ -21895,8 +21905,8 @@ export class GitCache {
         const file = hasKeyForm(`/${path}/`) ? "[path withheld]" : path;
         // One finding per hit object, or per variable it carries when the scan is labelled.
         const labels = hit.labels.filter((l): l is string => l !== undefined);
-        if (labels.length === 0) findings.push({ file, startLine: 0, commit, ruleId });
-        else for (const variable of labels) findings.push({ file, startLine: 0, commit, ruleId, variable });
+        if (labels.length === 0) findings.push({ file, startLine: 0, commit, ruleId, attribution });
+        else for (const variable of labels) findings.push({ file, startLine: 0, commit, ruleId, variable, attribution });
       }
       return { trusted: true, findings: [...findings, ...pathFindings] };
     } catch (err) {
