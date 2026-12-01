@@ -119,13 +119,16 @@ case "$*" in
          conclusion:(if $st=="busy" or $st=="rerun" then null else $ci end),updated_at:$at},
         {id:202,name:"KinD Smoke",path:".github/workflows/kind-smoke.yml",run_attempt:1,status:"completed",conclusion:$kind,updated_at:$at},
         {id:203,name:"CodeQL",path:"dynamic/github-code-scanning/codeql",run_attempt:1,status:"completed",conclusion:"failure",updated_at:$at} ]
-      | map(. + {head_sha:env.SLOT, pull_requests:[{number:16}]})
+      | map(. + {event:"pull_request", head_sha:env.SLOT, pull_requests:[{number:16}]})
       | if $shape=="no-kind" then map(select(.id!=202))
         elif $shape=="no-attempt" then map(if .id==202 then del(.run_attempt) else . end)
         elif $shape=="no-conclusion" then map(if .id==202 then .conclusion=null else . end)
         elif $shape=="dup-id" then . + [.[] | select(.id==202)]
         elif $shape=="other-pr" then map(if .id==202 then .pull_requests=[{number:99}] else . end)
         elif $shape=="other-head" then map(if .id==202 then .head_sha=env.OLD else . end)
+        elif $shape=="empty-conclusion" then map(if .id==202 then .conclusion="" else . end)
+        elif $shape=="odd-conclusion" then map(if .id==202 then .conclusion="mystery" else . end)
+        elif $shape=="push-event" then map(if .id==202 then .event="push" else . end)
         else . end
       | [{total_count:length,workflow_runs:.}]'
     exit ;;
@@ -236,7 +239,8 @@ for case in idle:same:full:none:IDLE recent:same:full:none:RED green:same:full:n
             busy:same:full:none:BUSY idle:moved:full:none:MOVED idle:gone:full:none:UNKNOWN \
             idle:same:no-kind:none:UNKNOWN idle:same:old-rerun:none:BUSY idle:same:full:relied:RESERVED \
             idle:same:no-attempt:none:UNKNOWN idle:same:no-conclusion:none:UNKNOWN idle:same:dup-id:none:UNKNOWN \
-            idle:same:other-pr:none:UNKNOWN idle:same:other-head:none:UNKNOWN; do
+            idle:same:other-pr:none:UNKNOWN idle:same:other-head:none:UNKNOWN \
+            idle:same:empty-conclusion:none:UNKNOWN idle:same:odd-conclusion:none:UNKNOWN idle:same:push-event:none:UNKNOWN; do
   IFS=: read -r runs pr shape ev want <<< "$case"
   evargs=(); [ "$ev" = none ] || evargs=(--evidence "$WORK/slot-relied")
   : > "$CALLS"

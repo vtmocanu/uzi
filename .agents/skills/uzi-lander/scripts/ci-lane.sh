@@ -330,12 +330,13 @@ slot_state() { # pr head -> {pr,head,state,reason}
     | if ($all|map(.id)|unique|length)!=($all|length)
           or any($all[]; (.id|type=="number" and .>0 and .==floor)|not)
         then ["UNKNOWN","duplicate or invalid run IDs on the granted head"]
-      elif any($all[]; .head_sha!=$head
+      elif any($all[]; .event!="pull_request" or .head_sha!=$head
           or (((.pull_requests // []) | any(.[]; .number==$pr)) | not))
         then ["UNKNOWN","a CI or KinD run is not tied to this PR and head"]
       elif any($all[]; ((.run_attempt|type=="number" and .>=1 and .==floor)|not)
           or (.status|type)!="string"
-          or (.status=="completed" and ((.conclusion|type)!="string"
+          or (.status=="completed" and ((.conclusion|IN("success","failure","timed_out","startup_failure",
+                "cancelled","skipped","neutral","action_required","stale")|not)
               or ((.updated_at|type)!="string") or ((.updated_at|try fromdateiso8601 catch null)==null))))
         then ["UNKNOWN","incomplete run record on the granted head"]
       elif ($latest|length)!=2 then ["UNKNOWN","CI or KinD Smoke missing on the granted head"]
