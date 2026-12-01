@@ -183,8 +183,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     owner-cancel path in the server as the web page and the CLI, with the
     stop reason `cancelled from Slack`; an open PR stays open. If the run's
     worker is actively polling for it (a run with a live poller: running, or
-    waiting at a plan gate or for your answer, on a worker whose heartbeat is
-    fresh), you get a message only you can see, **Cancel sent; the run stops
+    waiting at a plan gate, for your answer or for your follow-up, on a
+    worker whose heartbeat is fresh), you get a message only you can see, **Cancel sent; the run stops
     when its worker sees it.** Any other run (queued, paused, in a usage-limit,
     pool or recovery wait, without a worker, or on a worker that has gone
     quiet) is cancelled on the server and you get no message; the card then shows its final state. A run with a result waiting
@@ -223,8 +223,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     another reason) or no longer parked at its time limit, the press is
     refused with **This run's time budget changed since this card was drawn;
     the card is refreshed** and the card is redrawn, unless one of the
-    Extend refusals below applies first (a run held for a missing base
-    attestation, or one moving to another worker). If a running run has since parked at its time limit, the
+    Extend refusals below applies first (a run that has finished, is held for
+    a missing base attestation, or is moving to another worker). If a running run has since parked at its time limit, the
     press is refused with **This run paused at its time limit; the card now
     offers Extend and resume** and the redrawn card offers **Extend … and
     resume** (unless the run can no longer be extended, for example because
