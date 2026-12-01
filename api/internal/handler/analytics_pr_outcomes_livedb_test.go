@@ -386,6 +386,32 @@ func TestAnalyticsPROutcomesFallbackBeforeProviderCloseLiveDB(t *testing.T) {
 	}
 }
 
+// The earliest close of a bucket is chosen by event time, not by insertion order: a fallback close
+// observed late (inserted first, lower id) and a provider close dated earlier but observed later
+// (inserted after a reopen, higher id) report the provider source. Insertion order alone would pick
+// the fallback.
+func TestAnalyticsPROutcomesEarliestCloseByEventTimeLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2085)
+	a := f.user(false)
+	repo, _ := f.repoOwnedBy(a, "pro-tie")
+	first := prAt(f, 0, 1, 0)
+	prRun(f, a, repo, 810, prAt(f, 0, 2, 0), "")
+	lateProvider := prEv{from: "opened", to: "closed", provider: prAt(f, 1, 9, 50), observed: prAt(f, 1, 10, 10)}
+	prSeed(f, repo, 810, first, "closed", prOpened(first),
+		prCloseObserved(prAt(f, 1, 10, 0)), prReopen(prAt(f, 1, 10, 5)), lateProvider)
+	prAssertNoEventAfterHead(f, repo)
+
+	pr := prGetSpend(f, a, "/api/analytics/spend?window=7d")
+	closed, _ := prSeries(pr, true)
+	prWantInts(t, "closed", closed, []int64{0, 1, 0, 0, 0, 0, 0})
+	if pr.ClosedTimeSources != (apitypes.AnalyticsPRTimeSourcesDTO{Provider: 1, ObservationFallback: 0}) {
+		t.Fatalf("closed_time_sources = %+v, want {1 0}: the earliest close by event time is the provider close", pr.ClosedTimeSources)
+	}
+	if slices.Contains(pr.Limitations, "observation_time_fallback") {
+		t.Fatalf("limitations = %v, want no observation_time_fallback (no counted close used the fallback)", pr.Limitations)
+	}
+}
+
 // B's run on a PR of A's connection gives B no timing; A's own run on it does (positive control in
 // the same fixture).
 func TestAnalyticsPROutcomesCrossOwnerLiveDB(t *testing.T) {

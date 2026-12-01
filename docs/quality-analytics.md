@@ -323,7 +323,8 @@ this page repeats only what differs here.
   reason `retention_trimmed`; neither is shown as zero.
 - A stored admin all-users all-time document built before this field existed
   has no `pr_outcomes` member until the next build: absent means not yet
-  computed, never zero.
+  computed, never zero. Until that build, the same document still reports
+  `merge_day_activity` as null with reason `not_tracked`.
 - `limitations` always names `retention_policy_history_unknown`: an earlier,
   possibly shorter or since-disabled retention policy may already have deleted
   close events inside today's horizon, and the database cannot tell.
