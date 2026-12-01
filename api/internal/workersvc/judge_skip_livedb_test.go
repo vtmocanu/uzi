@@ -498,7 +498,11 @@ func TestJudgeCreateIsolationGuardFailsClosedLiveDB(t *testing.T) {
 	svc.SetTxBeginner(repeatableReadBeginner{pool: env.pool})
 
 	auto := seedJudgeTarget(t, env, userID, repoID, "claude", 9561)
-	svc.maybeEnqueueJudge(env.ctx, auto)
+	// #4868: the isolation refusal is a deterministic misconfiguration, so the replayed reject
+	// fan-out must classify it definitive (finish the marker) rather than retry it forever.
+	if got := svc.judgeEnqueueOutcome(env.ctx, auto, true); got != judgeDefinitiveNoop {
+		t.Fatalf("judgeEnqueueOutcome at REPEATABLE READ = %v, want judgeDefinitiveNoop", got)
+	}
 	noJudgeAnywhere(t, env, auto.ID, "automatic create at REPEATABLE READ")
 	if n := judgeSkipCount(t, env, auto.ID); n != 0 {
 		t.Fatalf("automatic: judge_skips rows = %d, want 0", n)

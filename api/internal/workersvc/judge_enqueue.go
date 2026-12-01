@@ -422,8 +422,8 @@ func judgeSkipOutcome(err error) judgeOutcome {
 }
 
 // judgeCreateDefinitiveFailure reports a judge-create error no retry can change: the target
-// run vanished or moved repository, or the service is misconfigured without a transaction
-// beginner.
+// run vanished or moved repository, or the service is misconfigured (no transaction beginner,
+// or a transaction that is not READ COMMITTED).
 func judgeCreateDefinitiveFailure(err error) bool {
 	return errors.Is(err, ErrTerminalConsumerGateIdentity) ||
 		errors.Is(err, store.ErrTerminalConsumerGateIsolation) ||

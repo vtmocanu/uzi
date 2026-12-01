@@ -170,13 +170,13 @@ type txOptionsBeginner interface {
 }
 
 // recordJudgeSkipMode writes the skip record for an automatic judge that was refused for want
-// of a usable credential. Every failure is logged; with no transaction beginner it does
-// nothing. It runs in its own READ COMMITTED transaction: lock the target (no row means the
-// run is gone), then insert unless any judge run of the target exists (RecordJudgeSkip's NOT
-// EXISTS). It returns nil when the record is written (or, with once, when a decision already
-// existed and the insert-once wrote zero rows), an errJudgeSkipDefinitive wrap when no retry
-// can succeed, else the underlying error; the fire-once callers ignore it. once uses RecordJudgeSkipOnce (first writer wins) for the replayed
-// server-side reject fan-out (#4868).
+// of a usable credential, in its own READ COMMITTED transaction: lock the target (no row means
+// the run is gone), then insert unless any judge run of the target exists (RecordJudgeSkip's
+// NOT EXISTS). It returns nil when the record is written (or, with once, when a decision
+// already existed and the insert-once wrote zero rows); an errJudgeSkipDefinitive wrap when no
+// retry can succeed (no transaction beginner, not READ COMMITTED, target gone); else the
+// underlying error, which is logged. once uses RecordJudgeSkipOnce (first writer wins) for the
+// replayed server-side reject fan-out (#4868).
 func (s *Service) recordJudgeSkipMode(ctx context.Context, targetRunID uuid.UUID, harness Harness, reason string, once bool) error {
 	if s.txBeginner == nil {
 		return fmt.Errorf("%w: no transaction beginner", errJudgeSkipDefinitive)

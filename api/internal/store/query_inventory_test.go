@@ -545,7 +545,7 @@ var queryInventory = []queryPin{
 	{"ListRecommendationsForReview", "judge.sql", "TestJudgeQueriesLiveDB",
 		"direct call, judge_integration_test.go:147"},
 	{"RecordJudgeSkip", "judge.sql", "TestJudgeSkipRecordedOnCredentialRefusalLiveDB",
-		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkip in ../workersvc; the " +
+		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkipMode in ../workersvc; the " +
 			"test asserts the harness/reason row per refusal. Its NOT EXISTS (no row once any judge " +
 			"exists) is pinned by TestJudgeSkipLateWriterLiveDB in the same file"},
 	{"DeleteJudgeSkipForTarget", "judge.sql", "TestJudgeRerunClearsSkipInSameCommitLiveDB",

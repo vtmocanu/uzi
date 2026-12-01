@@ -6938,8 +6938,9 @@ RETURNING broadcast_claimed_at, attempts;
 
 -- name: LockRunForRejectClaim :one
 -- #4868: first statement of the broadcast-claim transaction. A key-share lock on the run row
--- waits only behind a FOR UPDATE row lock: RejectRunServerSide's `FOR UPDATE OF lead` (its
--- locked_parents CTE) or the Slack claim's GetRunByIDForUpdate. A plain UPDATE's FOR NO KEY
+-- waits only behind a FOR UPDATE row lock (or a delete of the run), for example
+-- RejectRunServerSide's `FOR UPDATE OF lead` (its locked_parents CTE) or the Slack claim's
+-- GetRunByIDForUpdate. A plain UPDATE's FOR NO KEY
 -- UPDATE does not block it. The replay never races an uncommitted reject anyway, because
 -- StartRejectFanOutAttempt cannot see an uncommitted marker.
 SELECT id FROM runs WHERE id = @run_id FOR KEY SHARE;
