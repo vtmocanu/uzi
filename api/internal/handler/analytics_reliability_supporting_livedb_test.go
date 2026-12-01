@@ -384,17 +384,20 @@ func TestAnalyticsReliabilitySupportingNeverIncludesDeliveryKindsLiveDB(t *testi
 	if dto.SupportingFailures == nil {
 		t.Fatal("supporting_failures missing from the default response")
 	}
-	var extra []string
+	var extra, leaked []string
 	for _, k := range dto.SupportingFailures.Kinds {
 		if !slices.Contains(supFiveKinds, k.Kind) {
 			extra = append(extra, fmt.Sprintf("%s(finished=%d failed=%d latest=%+v)", k.Kind, k.Finished, k.Failed, k.Latest))
 		}
 		if k.Latest != nil && k.Latest.RunID == issue.String() {
-			t.Fatalf("kind %s reports the failed issue run %s as its latest failure", k.Kind, issue)
+			leaked = append(leaked, k.Kind)
 		}
 	}
 	if len(extra) > 0 {
 		t.Fatalf("supporting_failures lists delivery kinds %s, want only %v", strings.Join(extra, ", "), supFiveKinds)
+	}
+	if len(leaked) > 0 {
+		t.Fatalf("kinds %s report the failed issue run %s as their latest failure", strings.Join(leaked, ", "), issue)
 	}
 	supWantKinds(t, "default", dto, supFiveKinds)
 	supWant(t, "default", dto, "cross_check", 1, 1, &supLatest{cc, "worker_lost", owner, f.now.Add(-5 * time.Hour)})
