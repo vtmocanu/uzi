@@ -341,6 +341,20 @@ func (a *claimedAck) ack(gen int64) StateRequest {
 	}
 }
 
+// acknowledge sends the acknowledgment through the entry the worker's state report reaches
+// (SetStateReportWithReconciliation) and requires what the worker accepts as confirmation: applied,
+// answered with the source revision, and the run returned as awaiting_approval, not as the
+// pre-write `claimed` (or `queued`) row.
+func (a *claimedAck) acknowledge(step string, req StateRequest) {
+	t := a.f.t
+	t.Helper()
+	result, err := a.f.svc.SetStateReportWithReconciliation(a.f.ctx, a.f.wkr, a.run, req)
+	if err != nil || !result.Applied || result.GateRevision != a.revision || result.Run.Status != "awaiting_approval" {
+		t.Fatalf("%s: acknowledgment = (applied %v, revision %d, returned status %q, err %v), want applied at revision %d with the run returned awaiting_approval",
+			step, result.Applied, result.GateRevision, result.Run.Status, err, a.revision)
+	}
+}
+
 // revised is the owed turn's publication: a fresh presentation under the source revision,
 // settling the input.
 func (a *claimedAck) revised() StateRequest {
@@ -403,11 +417,11 @@ func TestPlanRevisionClaimedAcknowledgmentLiveDB(t *testing.T) {
 
 			// The acknowledgment is applied from `claimed`, answered with the source revision, and
 			// leaves the presentation, its requirements, the gate reason and the owed input alone.
-			a.f.mustPublish(a.run, ack, a.revision)
+			a.acknowledge("acknowledgment", ack)
 			a.requireRetained("acknowledgment")
 
 			// A lost ACK: the identical report is applied again with the same properties.
-			a.f.mustPublish(a.run, ack, a.revision)
+			a.acknowledge("replay", ack)
 			a.requireRetained("replay")
 
 			// The owed turn then publishes the revision against the same source: R+1, input settled.
@@ -439,30 +453,41 @@ func TestPlanRevisionClaimedAcknowledgmentFencesLiveDB(t *testing.T) {
 		a := newClaimedAck(t, f, false)
 		a.reclaim()
 		a.f.exec(`UPDATE runs SET status = 'queued' WHERE id = $1`, a.run)
-		a.f.mustPublish(a.run, a.ack(a.gen), a.revision)
+		a.acknowledge("acknowledgment from queued", a.ack(a.gen))
 		a.requireRetained("acknowledgment from queued")
 	})
 
 	// A pause or a cancel takes the run out of the plan gate: the report is declined and writes
-	// nothing, charging no refusal.
-	for _, c := range []struct{ name, status string }{
-		{"same-generation paused", "paused"},
-		{"cancelled", "cancelled"},
+	// nothing, charging no refusal. A server cancel (CancelRunServerSide) stamps stop_kind
+	// 'cancelled' beside the status; setState skips its early admissibility fence for such a row
+	// and declines the report in the gate classification instead, so both cancelled shapes
+	// (with and without stop_kind) are pinned.
+	for _, c := range []struct{ name, status, stopKind string }{
+		{"same-generation paused", "paused", ""},
+		{"cancelled", "cancelled", "cancelled"},
+		{"cancelled without stop_kind", "cancelled", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			a := newClaimedAck(t, f, false)
 			a.reclaim()
-			a.f.exec(`UPDATE runs SET status = $2 WHERE id = $1`, a.run, c.status)
+			a.f.exec(`UPDATE runs SET status = $2, stop_kind = NULLIF($3::text, '') WHERE id = $1`, a.run, c.status, c.stopKind)
+			stopKind := func() string {
+				var got string
+				if err := a.f.pool.QueryRow(a.f.ctx, `SELECT coalesce(stop_kind, '') FROM runs WHERE id = $1`, a.run).Scan(&got); err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
 			before := a.f.row(a.run)
-			if before.status != c.status || before.revision != a.revision || before.generation != a.gen || before.refusals != 0 {
-				t.Fatalf("modelled row: %+v", before)
+			if before.status != c.status || before.revision != a.revision || before.generation != a.gen || before.refusals != 0 || stopKind() != c.stopKind {
+				t.Fatalf("modelled row: %+v stop_kind %q, want stop_kind %q", before, stopKind(), c.stopKind)
 			}
 			_, applied, rev, err := a.f.report(a.run, a.ack(a.gen))
 			if err != nil || applied || rev != 0 {
 				t.Fatalf("declined acknowledgment = (applied %v, rev %d, err %v), want declined with no error", applied, rev, err)
 			}
-			if after := a.f.row(a.run); !reflect.DeepEqual(before, after) {
-				t.Fatalf("declined acknowledgment mutated the run: before %+v after %+v", before, after)
+			if after := a.f.row(a.run); !reflect.DeepEqual(before, after) || stopKind() != c.stopKind {
+				t.Fatalf("declined acknowledgment mutated the run: before %+v after %+v stop_kind %q, want %q", before, after, stopKind(), c.stopKind)
 			}
 			a.requireTargetOwed(c.name)
 		})
