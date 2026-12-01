@@ -4,7 +4,7 @@ package store_test
 
 import (
 	"context"
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // G501/G401: md5 is a content fingerprint for evidence comparison, not a security primitive
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -131,10 +131,23 @@ import (
 //     overrides, an md5 of the pg_stats rows in the earlier PLANNER-STATS formula, an md5 over
 //     every pg_stats column, pg_stats_ext and pg_stats_ext_exprs counts and md5s, a ctid:pk layout
 //     digest and a constraint-definition digest; per index reltuples, relpages, block count, size,
-//     OID rank within its table, definition and expression-stats md5; the expanded views and
-//     functions of the application schema (definition, volatility, cost); the database collation,
-//     locale provider and collation version; and the planner settings read on the harness connection
-//     and again inside store.RunAnalyticsSnapshot. Dates of the last ANALYZE are not compared.
+//     OID rank within its table, definition and expression-stats md5; the views and functions of
+//     the statements' dependency closure (the expanded views and the application functions they
+//     and the statements call: definition, volatility, cost), so an unrelated function cannot fail
+//     a phase; the database collation, locale provider and collation version; and the planner
+//     settings (with extra_float_digits, TimeZone, DateStyle, IntervalStyle and lc_messages) read on
+//     the harness connection and again inside store.RunAnalyticsSnapshot. Dates of the last ANALYZE
+//     are not compared. The expansion fails closed: an application function that is not LANGUAGE sql
+//     is followed through pg_depend and reported as unanalysable, an unresolved call, a relation of
+//     another schema than the current one and pg_catalog, and an uncovered materialized view are
+//     errors. The pin connection sets lc_messages = C and every connection that renders compared
+//     text sets extra_float_digits = 3.
+//   - Gate: each phase is announced (beginPhase) before its body and its writes; an EXPLAIN, timing or
+//     request started before enterPhase passed the phase's gate is counted as a violation that
+//     fails the run, so moving a phase entry after its body fails. A paired or stats-only run also
+//     needs the connected role to be a superuser or a pg_read_all_stats member (quiescence reads
+//     other sessions' xids), and every pinned table's pg_stats must list one row per analyzable
+//     column.
 //   - Diagnostics only (never compared or gating, not part of STATS-RECORD): STATS-DIAG with an md5
 //     of all pg_settings, and BTREE-DIAG lines (pageinspect bt_metap level and fastlevel per btree
 //     index, from an extension created WITH SCHEMA uzi_test_harness after the phase's records are
@@ -502,11 +515,12 @@ type evHarness struct {
 	tree           map[string]string // the export root's .evidence-tree file; nil when absent
 	pin            *evPin
 	covered        []string // nil: evCoveredTables
-	// phase is the phase entered last ("" before the Reliability phase); attempts counts, per
-	// phase, the EXPLAINs, timings and requests started in it, so a failing phase can be shown to
-	// have started none.
-	phase      string
-	attempts   map[string]int
+	// gate tracks the Reliability phase announced last (beginPhase, before anything of the phase
+	// runs) and whether its statistics gate has passed (enterPhase). It counts, per phase, the
+	// EXPLAINs, timings and requests started in it, so a failing phase can be shown to have
+	// started none, and records an attempt made before the phase's gate passed as a violation
+	// that fails reliabilityEvidence.
+	gate       evGate
 	phaseStmts map[string][]evStmt
 	ownBase    []evStatsRecord
 	// Test hooks (nil in production): afterPin runs after a pin and before the records are
@@ -531,14 +545,9 @@ func (h *evHarness) logf(format string, a ...any) {
 	h.t.Log(line)
 }
 
-// attempt counts one EXPLAIN, timing run, request or probe against the phase entered last. A
-// harness built without newEvidenceHarness (the options evidence test) has no map yet.
-func (h *evHarness) attempt() {
-	if h.attempts == nil {
-		h.attempts = map[string]int{}
-	}
-	h.attempts[h.phase]++
-}
+// attempt counts one EXPLAIN, timing run, request or probe against the phase announced last, and
+// records a violation when that phase's statistics gate has not passed.
+func (h *evHarness) attempt() { h.gate.attempt() }
 
 func (h *evHarness) simple(sql string) {
 	h.t.Helper()
@@ -591,7 +600,7 @@ func newEvidenceHarness(t *testing.T) *evHarness {
 		t.Fatalf("now: %v", err)
 	}
 	h := &evHarness{t: t, ctx: ctx, pool: pool, q: store.New(pool), conn: conn, now: now, runs: evEnvInt("UZI_EVIDENCE_RUNS", 20), modes: []string{"custom", "generic"},
-		attempts: map[string]int{}, statsOnly: os.Getenv("UZI_EVIDENCE_STATS_ONLY") == "1"}
+		statsOnly: os.Getenv("UZI_EVIDENCE_STATS_ONLY") == "1"}
 	h.requireQuiet = h.statsOnly || os.Getenv("UZI_EVIDENCE_STATS_REF") != ""
 	if m := os.Getenv("UZI_EVIDENCE_MODES"); m != "" {
 		h.modes = strings.Split(m, ",")
@@ -1618,13 +1627,17 @@ func evLandableStmts() []evLandableWrite {
 	deliv := evSQLTextArray(runkind.Delivery())
 	n := strconv.Itoa(len(workersvc.AllHumanLandableFailOrigins()))
 	at := `TIMESTAMPTZ '` + evNowRFC + `'`
+	patch := `(SELECT string_agg(md5(runs.id::text || g::text), '') FROM generate_series(1, 100) g)`
 	return []evLandableWrite{
 		{sql: `UPDATE runs SET fail_origin = (` + origins + `)[1 + ((` + evHash("id", "o") + ` / 100) % ` + n + `)::int]
 			 WHERE status = 'failed' AND fail_origin = 'agent_failure' AND kind = ANY(` + deliv + `)
 			   AND ` + evHash("id", "o") + ` % 100 < ` + strconv.Itoa(evLandablePct), seqOnly: true},
 		// ~3.2 KB of incompressible text: stored out of line, so it widens nothing in the heap.
-		{sql: `UPDATE runs SET preserved_patch = (SELECT string_agg(md5(runs.id::text || g::text), '') FROM generate_series(1, 100) g)
-			 WHERE status = 'failed' AND fail_origin = ANY(` + origins + `) AND ` + evHash("id", "p") + ` % 100 < 25`, seqOnly: true},
+		// The IS DISTINCT FROM guard keeps a rerun from rewriting the rows with the same value, so the
+		// step leaves no new row versions and is physically idempotent.
+		{sql: `UPDATE runs SET preserved_patch = ` + patch + `
+			 WHERE status = 'failed' AND fail_origin = ANY(` + origins + `) AND ` + evHash("id", "p") + ` % 100 < 25
+			   AND preserved_patch IS DISTINCT FROM ` + patch, seqOnly: true},
 		{sql: `UPDATE runs SET requeue_count = 1 + ((` + evHash("id", "q") + ` / 100) % 3)::int
 			 WHERE kind = ANY(` + deliv + `) AND requeue_count = 0 AND ` + evHash("id", "q") + ` % 100 < 5`, seqOnly: true},
 		{sql: `INSERT INTO recovery_custody_holds (id, user_id, repo_id, run_id, generation, state, original_worker_id, original_worker_identity, created_at, updated_at, released_at)
@@ -2144,7 +2157,7 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 // ---- comparison-only evidence lines (see the header) ----
 
 func evMD5(s string) string {
-	sum := md5.Sum([]byte(s))
+	sum := md5.Sum([]byte(s)) //nolint:gosec // G501/G401: md5 is a content fingerprint for evidence comparison, not a security primitive
 	return hex.EncodeToString(sum[:])
 }
 
@@ -2375,11 +2388,17 @@ func (h *evHarness) plannerStats(phase string) {
 }
 
 // reliabilityEvidence runs the Reliability phases: rel-base, sup-base, rel-idx and rel-final. Each
-// phase starts with enterPhase (analytics_evidence_statscheck_livedb_test.go), which pins and
-// proves the planner statistics before any EXPLAIN, timing or request of the phase runs. It
-// returns the first instrument failure; the caller fails the test with it.
-func (h *evHarness) reliabilityEvidence() error {
+// phase is announced (beginPhase) before anything of it runs and starts with enterPhase
+// (analytics_evidence_statscheck_livedb_test.go), which pins and proves the planner statistics
+// before any EXPLAIN, timing or request of the phase runs; an attempt made while an announced
+// phase has not passed its gate fails the run (evGate). It returns the first instrument failure;
+// the caller fails the test with it.
+func (h *evHarness) reliabilityEvidence() (err error) {
 	h.t.Helper()
+	defer func() {
+		err = errors.Join(err, h.gate.err())
+		h.gate.end()
+	}()
 	if err := h.prepareStatsInputs(); err != nil {
 		return err
 	}
@@ -2449,6 +2468,7 @@ func (h *evHarness) reliabilityEvidence() error {
 		}
 	}
 
+	h.beginPhase("rel-base")
 	if err := h.enterPhase("rel-base"); err != nil {
 		return err
 	}
@@ -2481,6 +2501,7 @@ func (h *evHarness) reliabilityEvidence() error {
 		// read), so their per-step medians are not base-equivalent: later iterations follow a
 		// supporting read. The planner statistics are the same as the baseline's: the phase
 		// entry re-records them without a new pin and fails on any difference.
+		h.beginPhase("sup-base")
 		supAll := h.supportingWorkloads()
 		h.logShapeInventory("sup-base", supAll)
 		sws := evOnly(supAll)
@@ -2531,15 +2552,18 @@ func (h *evHarness) reliabilityEvidence() error {
 	}
 
 	h.logf("\n######## CANDIDATE: %s ########", evTerminalIdxDDL)
+	h.beginPhase("rel-idx")
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
+	// The time is taken before the phase entry: the entry's pin (ANALYZE of every covered table) and
+	// its checks are not the index build.
+	took := time.Since(start)
 	if err := h.enterPhase("rel-idx"); err != nil {
 		return err
 	}
-	took := time.Since(start)
 	var size int64
 	h.scalar(fmt.Sprintf("SELECT pg_relation_size('%s')", evTerminalIdxName), &size)
-	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", took.Round(time.Millisecond), size)
+	h.logf("CREATE INDEX took %s (the phase entry's pin is not included); index size %d bytes", took.Round(time.Millisecond), size)
 	h.indexDefs("INDEX-FINGERPRINT rel-idx")
 	h.plannerStats("rel-idx")
 	h.logDisk("with " + evTerminalIdxName)
@@ -2561,6 +2585,7 @@ func (h *evHarness) reliabilityEvidence() error {
 			}
 		}
 	}
+	h.beginPhase("rel-final")
 	h.simple("DROP INDEX " + evTerminalIdxName)
 	return h.enterPhase("rel-final")
 }

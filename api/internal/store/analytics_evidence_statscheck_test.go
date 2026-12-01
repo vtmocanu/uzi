@@ -304,7 +304,7 @@ func evCTENames(toks []evSQLTok) map[string]bool {
 			continue
 		}
 		prev := toks[i-1]
-		if !(prev.kind == 'i' && (prev.text == "with" || prev.text == "recursive")) && !(prev.kind == 'o' && prev.text == ",") {
+		if (prev.kind != 'i' || (prev.text != "with" && prev.text != "recursive")) && (prev.kind != 'o' || prev.text != ",") {
 			continue
 		}
 		j := i + 1
@@ -364,7 +364,7 @@ func evScanSQL(sql string) (rels, calls []string) {
 				next.funcFrom = true
 			case top.expect:
 				top.expect = false
-				if !(isKw(i+1, "select") || isKw(i+1, "with") || isKw(i+1, "values") || isKw(i+1, "table")) {
+				if !isKw(i+1, "select") && !isKw(i+1, "with") && !isKw(i+1, "values") && !isKw(i+1, "table") {
 					next = frame{inFrom: true, expect: true}
 				}
 			}
@@ -410,16 +410,19 @@ func evScanSQL(sql string) (rels, calls []string) {
 				continue
 			}
 			isCall := isPunct(j, "(")
+			// An alias or CTE name followed by a column list ("AS t(a, b)", "unnest(x) t(a)",
+			// "WITH b(x) AS") is not a call.
+			isAlias := isCall && (cte[name] || (i > 0 && (isKw(i-1, "as") || isPunct(i-1, ")"))))
 			if top.expect {
 				top.expect = false
 				switch {
 				case isCall:
-					callSet[name] = true
+					callSet[evNormalizeRel(name)] = true
 				case !cte[name]:
 					relSet[evNormalizeRel(name)] = true
 				}
-			} else if isCall && !(t.kind == 'i' && evNotFunc[t.text]) {
-				callSet[name] = true
+			} else if isCall && !isAlias && (t.kind != 'i' || !evNotFunc[t.text]) {
+				callSet[evNormalizeRel(name)] = true
 			}
 			i = j - 1
 		}
@@ -429,7 +432,106 @@ func evScanSQL(sql string) (rels, calls []string) {
 
 func evSortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
 
+// evNormalizeRel drops the public schema qualifier of a relation or function name, so
+// "public.fn_outcome_kind" and "fn_outcome_kind" are one name before any catalog lookup.
 func evNormalizeRel(name string) string { return strings.TrimPrefix(name, "public.") }
+
+// evSplitCall splits a normalised call name into its schema qualifier ("" when unqualified) and the
+// function name.
+func evSplitCall(name string) (schema, ident string) {
+	i := strings.LastIndex(name, ".")
+	if i < 0 {
+		return "", name
+	}
+	return name[:i], name[i+1:]
+}
+
+// evSyntaxCalls are the SQL forms that read like a function call but have no pg_proc entry, so a
+// call of one of these names is not an unresolved application function.
+var evSyntaxCalls = map[string]bool{"coalesce": true, "greatest": true, "least": true, "nullif": true, "trim": true,
+	"row": true, "rollup": true, "cube": true, "grouping": true, "sets": true, "system": true, "bernoulli": true,
+	"xmlelement": true, "xmlforest": true, "xmlconcat": true, "xmlparse": true, "xmlpi": true, "xmlroot": true,
+	"xmlserialize": true, "xmlexists": true, "xmltable": true, "json_array": true, "json_scalar": true, "json_serialize": true,
+	"json_exists": true, "json_query": true, "json_value": true, "json_table": true, "json_objectagg": true,
+	"json_arrayagg": true, "merge_action": true, "collation": true, "treat": true}
+
+// evIsSyntaxCall reports whether name is one of evSyntaxCalls.
+func evIsSyntaxCall(name string) bool { return evSyntaxCalls[name] }
+
+// evOIDArray renders oids as a SQL oid[] expression (sorted, unique), the empty array included.
+func evOIDArray(oids []int64) string {
+	parts := make([]string, 0, len(oids))
+	for _, o := range slices.Compact(slices.Sorted(slices.Values(oids))) {
+		parts = append(parts, strconv.FormatInt(o, 10))
+	}
+	return "ARRAY[" + strings.Join(parts, ",") + "]::oid[]"
+}
+
+// evCheckStatsRows holds a pinned table's pg_stats rows to its analyzable columns, so a row hidden
+// by privileges or row security cannot compare "none" with "none": an analyzed table with rows has
+// one pg_stats column entry per non-dropped column, an empty table none.
+func evCheckStatsRows(table string, statsColumns, columns, rows int64) error {
+	want := columns
+	if rows == 0 {
+		want = 0
+	}
+	if statsColumns != want {
+		return fmt.Errorf("%s: pg_stats lists %d columns after the pin, the table has %d analyzable columns and %d rows (expected %d): a hidden or missing statistics row", table, statsColumns, columns, rows, want)
+	}
+	return nil
+}
+
+// evGate is the gate state of the Reliability phases: begin announces a phase before anything of it
+// runs, pass records that its statistics check passed, and attempt counts one EXPLAIN, timing run,
+// request or probe. An attempt made while an announced phase has not passed its gate is a violation,
+// which makes a body that runs before its check (the check moved after the body) fail the run
+// instead of passing on attempt counts alone. No announced phase (the Spend phases) is not gated.
+type evGate struct {
+	phase      string
+	passed     bool
+	attempts   map[string]int
+	violations []string
+}
+
+func (g *evGate) begin(phase string) { g.phase, g.passed = phase, false }
+
+// announced fails when phase is not the announced one: the call site did not announce the phase
+// before its body.
+func (g *evGate) announced(phase string) error {
+	if g.phase != phase {
+		return fmt.Errorf("phase %q entered while %q is announced: the phase was not announced before its body", phase, g.phase)
+	}
+	return nil
+}
+
+// pass marks the gate of phase passed; it fails when phase is not the announced one.
+func (g *evGate) pass(phase string) error {
+	if err := g.announced(phase); err != nil {
+		return err
+	}
+	g.passed = true
+	return nil
+}
+
+func (g *evGate) attempt() {
+	if g.attempts == nil {
+		g.attempts = map[string]int{}
+	}
+	g.attempts[g.phase]++
+	if g.phase != "" && !g.passed {
+		g.violations = append(g.violations, g.phase)
+	}
+}
+
+func (g *evGate) end() { g.phase, g.passed = "", false }
+
+// err reports the attempts made before their phase's gate passed.
+func (g *evGate) err() error {
+	if len(g.violations) == 0 {
+		return nil
+	}
+	return fmt.Errorf("STATS-CHECK GATE: %d EXPLAINs, timings or requests started before the statistics gate of phase %s passed", len(g.violations), g.violations[0])
+}
 
 // evSQLDeps returns the relations a statement reads, sorted and unique: the FROM and JOIN
 // identifiers minus the statement's own CTE names and function calls.
@@ -948,11 +1050,12 @@ func evCompareEvidence(textA, textB, mode string, expect []string) evCompareResu
 		return res
 	}
 	a, b := evParseEvidenceLog(textA), evParseEvidenceLog(textB)
+	expA, expB := expect[0], expect[len(expect)-1]
 	sides := []struct {
 		name string
 		run  *evLogRun
 		exp  string
-	}{{"a", a, expect[0]}, {"b", b, expect[want-1]}}
+	}{{"a", a, expA}, {"b", b, expB}}
 	for _, s := range sides {
 		evCheckSidePrereqs(&res, s.name, s.run, s.exp)
 	}
@@ -1257,6 +1360,150 @@ func TestEvSQLDepsExportedStatements(t *testing.T) {
 	if !slices.Contains(evSQLCalls(store.AnalyticsAllLatestFailureSQL), "fn_outcome_kind") {
 		t.Errorf("the latest-failure statement calls fn_outcome_kind; evSQLCalls = %v", evSQLCalls(store.AnalyticsAllLatestFailureSQL))
 	}
+	// The expansion fails closed on a call it cannot resolve to an application function or a
+	// built-in, so the calls of the real statements are pinned here: a new call must be classified.
+	builtins := []string{"array_agg", "count", "dense_rank", "jsonb_agg", "jsonb_build_object", "min", "round", "row_number", "sum", "to_char", "unnest", "width_bucket"}
+	for name, sql := range stmts {
+		for _, call := range evSQLCalls(sql) {
+			if call != "fn_outcome_kind" && !evIsSyntaxCall(call) && !slices.Contains(builtins, call) {
+				t.Errorf("%s calls %s, which is neither an application function, SQL syntax nor a classified built-in", name, call)
+			}
+		}
+	}
+}
+
+func TestEvSQLDepsCallsAliasesAndQualifiedNames(t *testing.T) {
+	t.Parallel()
+	sql := `WITH b(x) AS (SELECT 1) SELECT public.fn_outcome_kind(r.kind), pg_catalog.count(*) FROM runs r, unnest($1::text[]) AS t(k), generate_series(1, 2) g(n), (SELECT 1) s(x), b JOIN public.users u ON true`
+	want := []string{"fn_outcome_kind", "generate_series", "pg_catalog.count", "unnest"}
+	if got := evSQLCalls(sql); !slices.Equal(got, want) {
+		t.Errorf("calls = %v, want %v (column-list aliases and CTE names are not calls; public. is dropped)", got, want)
+	}
+	if got := evSQLDeps(sql); !slices.Equal(got, []string{"runs", "users"}) {
+		t.Errorf("deps = %v, want [runs users]", got)
+	}
+	for _, c := range []struct{ name, schema, ident string }{
+		{"fn", "", "fn"}, {"other.fn", "other", "fn"}, {"pg_catalog.count", "pg_catalog", "count"},
+	} {
+		if s, i := evSplitCall(c.name); s != c.schema || i != c.ident {
+			t.Errorf("evSplitCall(%q) = %q, %q; want %q, %q", c.name, s, i, c.schema, c.ident)
+		}
+	}
+	if !evIsSyntaxCall("coalesce") || !evIsSyntaxCall("greatest") || evIsSyntaxCall("fn_outcome_kind") {
+		t.Error("coalesce and greatest are SQL syntax, fn_outcome_kind is an application function")
+	}
+}
+
+func TestEvidenceStatsCheckOIDArray(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		in   []int64
+		want string
+	}{
+		{nil, "ARRAY[]::oid[]"},
+		{[]int64{30, 10, 30, 20}, "ARRAY[10,20,30]::oid[]"},
+		{[]int64{4000000000}, "ARRAY[4000000000]::oid[]"},
+	} {
+		if got := evOIDArray(c.in); got != c.want {
+			t.Errorf("evOIDArray(%v) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestEvidenceStatsCheckStatsRows(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name                     string
+		statsColumns, cols, rows int64
+		wantErr                  bool
+	}{
+		{"every column has a row", 12, 12, 500, false},
+		{"all rows hidden", 0, 12, 500, true},
+		{"one column missing", 11, 12, 500, true},
+		{"empty table has none", 0, 12, 0, false},
+		{"empty table with stale rows", 3, 12, 0, true},
+	} {
+		if err := evCheckStatsRows("runs", c.statsColumns, c.cols, c.rows); (err != nil) != c.wantErr {
+			t.Errorf("%s: err = %v, want error %v", c.name, err, c.wantErr)
+		}
+	}
+}
+
+// TestEvidenceStatsCheckGate is the unit proof of the attempt accounting: an EXPLAIN, timing or
+// request started while the announced phase's gate has not passed is a violation, so a phase check
+// moved after its body is caught even though the body's attempts are counted under the right
+// phase.
+func TestEvidenceStatsCheckGate(t *testing.T) {
+	t.Parallel()
+	t.Run("clean order", func(t *testing.T) {
+		t.Parallel()
+		var g evGate
+		g.attempt() // before any phase: the Spend phases are not gated
+		for _, p := range []string{"rel-base", "sup-base", "rel-idx"} {
+			g.begin(p)
+			if err := g.pass(p); err != nil {
+				t.Fatal(err)
+			}
+			g.attempt()
+			g.attempt()
+		}
+		g.begin("rel-final")
+		if err := g.pass("rel-final"); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.err(); err != nil {
+			t.Errorf("clean order reported %v", err)
+		}
+		if g.attempts["rel-base"] != 2 || g.attempts["rel-idx"] != 2 || g.attempts["rel-final"] != 0 {
+			t.Errorf("attempts = %v", g.attempts)
+		}
+	})
+	t.Run("check moved after the body", func(t *testing.T) {
+		t.Parallel()
+		var g evGate
+		g.begin("rel-base")
+		_ = g.pass("rel-base")
+		g.attempt()
+		g.begin("rel-idx") // announced before its body, as the call site does
+		g.attempt()        // the body runs first ...
+		_ = g.pass("rel-idx")
+		err := g.err()
+		if err == nil || !strings.Contains(err.Error(), "rel-idx") {
+			t.Fatalf("a body before its gate must fail naming rel-idx, got %v", err)
+		}
+	})
+	t.Run("attempt between begin and pass", func(t *testing.T) {
+		t.Parallel()
+		var g evGate
+		g.begin("rel-base")
+		_ = g.pass("rel-base")
+		g.begin("sup-base")
+		g.attempt()
+		if g.err() == nil {
+			t.Error("an attempt after begin and before pass must be a violation")
+		}
+		if g.attempts["sup-base"] != 1 {
+			t.Errorf("the attempt must still be counted under sup-base, got %v", g.attempts)
+		}
+	})
+	t.Run("unannounced phase", func(t *testing.T) {
+		t.Parallel()
+		var g evGate
+		g.begin("rel-base")
+		if err := g.pass("rel-idx"); err == nil {
+			t.Error("passing a phase that was not announced must fail")
+		}
+	})
+	t.Run("end clears the gate", func(t *testing.T) {
+		t.Parallel()
+		var g evGate
+		g.begin("rel-final")
+		g.end()
+		g.attempt()
+		if err := g.err(); err != nil {
+			t.Errorf("an attempt after end is outside any phase, got %v", err)
+		}
+	})
 }
 
 func TestEvidenceStatsCheckNeededTarget(t *testing.T) {

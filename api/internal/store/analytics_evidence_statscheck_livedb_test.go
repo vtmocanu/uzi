@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,10 +70,22 @@ func (h *evHarness) validateStatsRef() error {
 
 // assertQuiescent proves nothing but the harness connection can have written: no other backend of
 // this database holds a transaction id or snapshot, and no replication slot or prepared
-// transaction exists.
+// transaction exists. Backends without a database (walsenders) are counted too. In a paired or
+// stats-only run the connected role must be a superuser or a member of pg_read_all_stats, because
+// pg_stat_activity otherwise shows other roles' sessions without their xid and xmin and the check
+// would pass blind.
 func (h *evHarness) assertQuiescent(when string) error {
+	if h.requireQuiet {
+		var visible bool
+		if err := h.evQuery(`SELECT coalesce((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false) OR pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')`, &visible); err != nil {
+			return fmt.Errorf("quiescence %s: %w", when, err)
+		}
+		if !visible {
+			return fmt.Errorf("quiescence %s: the connected role is neither a superuser nor a member of pg_read_all_stats, so pg_stat_activity hides the xids and snapshots of other roles' sessions", when)
+		}
+	}
 	var busy, slots, prepared int64
-	err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+	err := h.evQuery(`SELECT (SELECT count(*) FROM pg_stat_activity WHERE (datname = current_database() OR datname IS NULL) AND pid <> pg_backend_pid()
 	                         AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL)),
 	                        (SELECT count(*) FROM pg_replication_slots), (SELECT count(*) FROM pg_prepared_xacts)`, &busy, &slots, &prepared)
 	if err != nil {
@@ -113,8 +127,13 @@ func (h *evHarness) pinConnection() (*evPin, error) {
 	h.t.Cleanup(func() { _ = c.Close(context.Background()) })
 	// Registered after the close, so it runs first: a failed run still gives the overrides back.
 	h.t.Cleanup(func() { h.resetOverrides(context.Background(), false) })
-	if _, err := c.Exec(h.ctx, `SET statement_timeout = 0`, pgx.QueryExecModeSimpleProtocol); err != nil {
-		return nil, fmt.Errorf("pin connection: %w", err)
+	// lc_messages = 'C' keeps the ANALYZE VERBOSE line the pin parses in English whatever the
+	// server's locale; extra_float_digits = 3 makes every float the connection renders into
+	// compared text exact.
+	for _, set := range []string{`SET statement_timeout = 0`, `SET lc_messages = 'C'`, `SET extra_float_digits = 3`} {
+		if _, err := c.Exec(h.ctx, set, pgx.QueryExecModeSimpleProtocol); err != nil {
+			return nil, fmt.Errorf("pin connection %s: %w", set, err)
+		}
 	}
 	h.pin = p
 	return p, nil
@@ -199,6 +218,14 @@ func (h *evHarness) pinTable(p *evPin, table string) error {
 	}
 	if int64(reltuples) != rows {
 		return fmt.Errorf("%s: pg_class.reltuples = %.0f after the pin, count(*) = %d", table, reltuples, rows)
+	}
+	var statsColumns, columns int64
+	if err := p.scan(h.ctx, `SELECT (SELECT count(DISTINCT s.attname) FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = `+lit+`),
+	 (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = to_regclass(`+lit+`) AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> 'v')`, &statsColumns, &columns); err != nil {
+		return err
+	}
+	if err := evCheckStatsRows(table, statsColumns, columns, rows); err != nil {
+		return err
 	}
 	h.logf("PIN %s rows=%d blocks=%d target=%d scanned=%d/%d sample=%d", table, rows, blocks, eff, info.scanned, info.pages, info.sample)
 	return nil
@@ -308,10 +335,10 @@ const evTableRecordSQL = `SELECT jsonb_build_object(
  'pg_stats_full_md5', (SELECT coalesce(md5(string_agg(s::text, E'\n' ORDER BY s.attname, s.inherited)), 'none')
      FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = @LIT@),
  'pg_stats_ext_rows', (SELECT count(*) FROM pg_stats_ext e WHERE e.schemaname = current_schema() AND e.tablename = @LIT@)::text,
- 'pg_stats_ext_md5', (SELECT coalesce(md5(string_agg(e::text, E'\n' ORDER BY e.statistics_name)), 'none')
+ 'pg_stats_ext_md5', (SELECT coalesce(md5(string_agg(e::text, E'\n' ORDER BY e.statistics_name, e.inherited)), 'none')
      FROM pg_stats_ext e WHERE e.schemaname = current_schema() AND e.tablename = @LIT@),
  'pg_stats_ext_exprs_rows', (SELECT count(*) FROM pg_stats_ext_exprs x WHERE x.schemaname = current_schema() AND x.tablename = @LIT@)::text,
- 'pg_stats_ext_exprs_md5', (SELECT coalesce(md5(string_agg(x::text, E'\n' ORDER BY x.statistics_name, x.expr)), 'none')
+ 'pg_stats_ext_exprs_md5', (SELECT coalesce(md5(string_agg(x::text, E'\n' ORDER BY x.statistics_name, x.expr, x.inherited)), 'none')
      FROM pg_stats_ext_exprs x WHERE x.schemaname = current_schema() AND x.tablename = @LIT@),
  'layout_md5', (SELECT coalesce(md5(string_agg(x.ctid::text || ':' || @PK@, ',' ORDER BY x.ctid)), 'none') FROM @TBL@ x),
  'constraints_md5', (SELECT coalesce(md5(string_agg(conname::text || ':' || pg_get_constraintdef(oid), E'\n' ORDER BY conname)), 'none') FROM pg_constraint WHERE conrelid = c.oid)
@@ -331,18 +358,18 @@ const evIndexRecordSQL = `SELECT jsonb_build_object(
      FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = c.relname::text)
 )::text FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.oid = to_regclass(@LIT@)`
 
-// evSchemaRecordSQL digests the application views and functions (definition, volatility, cost) of
-// the current schema, leaving out extension-owned functions.
+// evSchemaRecordSQL digests the views and functions of a phase's dependency closure (the expanded
+// views and the application functions the statements and those views call: definition, volatility,
+// cost), by name in a deterministic order, so an unrelated migration function cannot fail a phase.
+// @VIEWS@ and @FUNCS@ are the closure's oid[] expressions (evOIDArray).
 const evSchemaRecordSQL = `SELECT jsonb_build_object(
- 'views_rows', (SELECT count(*) FROM pg_class c WHERE c.relnamespace = to_regnamespace(current_schema()) AND c.relkind IN ('v', 'm'))::text,
+ 'views_rows', (SELECT count(*) FROM pg_class c WHERE c.oid = ANY(@VIEWS@))::text,
  'views_md5', (SELECT coalesce(md5(string_agg(c.relname::text || ':' || c.relkind::text || ':' || pg_get_viewdef(c.oid, true), E'\n' ORDER BY c.relname)), 'none')
-     FROM pg_class c WHERE c.relnamespace = to_regnamespace(current_schema()) AND c.relkind IN ('v', 'm')),
- 'functions_rows', (SELECT count(*) FROM pg_proc p WHERE p.pronamespace = to_regnamespace(current_schema()) AND p.prokind = 'f'
-     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'))::text,
+     FROM pg_class c WHERE c.oid = ANY(@VIEWS@)),
+ 'functions_rows', (SELECT count(*) FROM pg_proc p WHERE p.oid = ANY(@FUNCS@))::text,
  'functions_md5', (SELECT coalesce(md5(string_agg(p.proname::text || '(' || pg_get_function_identity_arguments(p.oid) || '):' || p.provolatile::text || ':' || p.procost::text || ':' || p.proparallel::text || ':' || pg_get_functiondef(p.oid),
      E'\n' ORDER BY p.proname, pg_get_function_identity_arguments(p.oid))), 'none')
-     FROM pg_proc p WHERE p.pronamespace = to_regnamespace(current_schema()) AND p.prokind = 'f'
-     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'))
+     FROM pg_proc p WHERE p.oid = ANY(@FUNCS@))
 )::text`
 
 // evDatabaseRecordSQL reads the collation and locale identity of the database; columns a server
@@ -361,7 +388,8 @@ const evDatabaseRecordSQL = `SELECT jsonb_build_object(
 // evSettingsSQL reads the planner-relevant settings as one jsonb object.
 const evSettingsSQL = `SELECT coalesce(jsonb_object_agg(name, setting)::text, '{}') FROM pg_settings
  WHERE category LIKE 'Query Tuning%' OR name LIKE 'jit%' OR name LIKE 'max\_parallel%'
-    OR name IN ('work_mem', 'hash_mem_multiplier', 'max_worker_processes', 'default_statistics_target', 'server_version_num', 'block_size')`
+    OR name IN ('work_mem', 'hash_mem_multiplier', 'max_worker_processes', 'default_statistics_target', 'server_version_num', 'block_size',
+                'extra_float_digits', 'TimeZone', 'DateStyle', 'IntervalStyle', 'lc_messages')`
 
 func (h *evHarness) recordJSON(sql string) (map[string]string, error) {
 	var js string
@@ -404,6 +432,10 @@ func (h *evHarness) tableRecord(table string) (map[string]string, error) {
 func (h *evHarness) snapshotSettings() (map[string]string, error) {
 	var js string
 	err := store.RunAnalyticsSnapshot(h.ctx, h.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+		// The same float rendering as the harness connection, so the settings text is comparable.
+		if _, err := s.DB().Exec(ctx, `SET LOCAL extra_float_digits = 3`); err != nil {
+			return err
+		}
 		return s.DB().QueryRow(ctx, evSettingsSQL).Scan(&js)
 	})
 	if err != nil {
@@ -416,12 +448,24 @@ func (h *evHarness) snapshotSettings() (map[string]string, error) {
 	return m, nil
 }
 
-// collectStats reads every record of a phase. A record that cannot be read is recorded with its
-// error rather than dropped, so it fails the phase check instead of vanishing.
+// collectStats reads every record of a phase, with the dependency closure of the phase's
+// statements the schema record covers.
 func (h *evHarness) collectStats(phase string) []evStatsRecord {
+	return h.collectStatsWith(phase, h.expandDependencies(h.phaseSQLs(phase)))
+}
+
+// collectStatsWith reads every record of a phase. A record that cannot be read is recorded with
+// its error rather than dropped, so it fails the phase check instead of vanishing. The harness
+// connection renders floats with extra_float_digits = 3 while it reads them.
+func (h *evHarness) collectStatsWith(phase string, clo evClosure) []evStatsRecord {
 	var out []evStatsRecord
+	_, setErr := h.conn.Exec(h.ctx, `SET extra_float_digits = 3`, pgx.QueryExecModeSimpleProtocol)
+	defer func() { _, _ = h.conn.Exec(h.ctx, `RESET extra_float_digits`, pgx.QueryExecModeSimpleProtocol) }()
 	add := func(kind, name string, fields map[string]string, err error) {
 		r := evStatsRecord{Phase: phase, Kind: kind, Name: name}
+		if err == nil && setErr != nil {
+			err = fmt.Errorf("SET extra_float_digits: %w", setErr)
+		}
 		if err == nil && h.collectFault != nil {
 			err = h.collectFault(kind, name)
 		}
@@ -445,7 +489,7 @@ func (h *evHarness) collectStats(phase string) []evStatsRecord {
 		f, err := h.recordJSON(strings.ReplaceAll(evIndexRecordSQL, "@LIT@", evQuoteLit(ix)))
 		add(evKindIndex, ix, f, err)
 	}
-	f, err := h.recordJSON(evSchemaRecordSQL)
+	f, err := h.recordJSON(strings.NewReplacer("@VIEWS@", evOIDArray(clo.views), "@FUNCS@", evOIDArray(clo.funcs)).Replace(evSchemaRecordSQL))
 	add(evKindSchema, evKindSchema, f, err)
 	f, err = h.recordJSON(evDatabaseRecordSQL)
 	add(evKindDatabase, evKindDatabase, f, err)
@@ -495,15 +539,96 @@ func (h *evHarness) pgIndexNames(tables []string) ([]string, error) {
 	 WHERE t.relnamespace = to_regnamespace(current_schema()) AND t.relname = ANY(` + evSQLTextArray(tables) + `) ORDER BY 1`)
 }
 
-// expandDependencies holds every relation the statements read to the covered list: views are
-// expanded recursively through pg_depend and pg_rewrite, and the functions the statements and the
-// views call are followed into their bodies when they are SQL functions. It returns the failures.
-func (h *evHarness) expandDependencies(sqls []string) []string {
-	var fails []string
+// evClosure is the catalog closure of a phase's statements: the views (oids) and the application
+// functions (oids) they reach, and the failures of the expansion. The schema record digests
+// exactly these views and functions.
+type evClosure struct {
+	views, funcs []int64
+	fails        []string
+}
+
+// phaseSQLs lists the distinct statements the phase body will run.
+func (h *evHarness) phaseSQLs(phase string) []string {
+	seen := map[string]bool{}
+	var sqls []string
+	for _, st := range h.phaseStmts[phase] {
+		if !seen[st.sql] {
+			seen[st.sql] = true
+			sqls = append(sqls, st.sql)
+		}
+	}
+	return sqls
+}
+
+// evQualifiedRelSQL renders a catalog relation (alias c, its namespace n) in the scanner's name form:
+// bare in the current schema, schema.name elsewhere.
+const evQualifiedRelSQL = `CASE WHEN n.nspname = current_schema() THEN c.relname::text ELSE n.nspname::text || '.' || c.relname::text END`
+
+// resolveCall resolves a call name of a statement or function body to the application functions
+// (oids) it can mean. A built-in or SQL syntax resolves to none. It fails closed: a call that is
+// neither an application function of the current schema, a built-in nor SQL syntax is an error, and
+// so is a call that names another schema than the current one or pg_catalog.
+func (h *evHarness) resolveCall(cur, call string) ([]int64, error) {
+	schema, ident := evSplitCall(call)
+	switch schema {
+	case "", cur:
+	case "pg_catalog", "information_schema":
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("function call %s names schema %s, outside the current schema %s and pg_catalog", call, schema, cur)
+	}
+	oids, err := h.evStrings(`SELECT p.oid::text FROM pg_proc p WHERE p.proname = ` + evQuoteLit(ident) + ` AND p.pronamespace = to_regnamespace(current_schema()) ORDER BY 1`)
+	if err != nil {
+		return nil, fmt.Errorf("function lookup %s: %w", call, err)
+	}
+	if len(oids) > 0 {
+		out := make([]int64, 0, len(oids))
+		for _, o := range oids {
+			n, err := strconv.ParseInt(o, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("function lookup %s: %w", call, err)
+			}
+			out = append(out, n)
+		}
+		return out, nil
+	}
+	if schema == "" {
+		if evIsSyntaxCall(ident) {
+			return nil, nil
+		}
+		var builtin bool
+		if err := h.evQuery(`SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = `+evQuoteLit(ident)+` AND pronamespace = 'pg_catalog'::regnamespace) OR to_regtype(`+evQuoteLit(ident)+`) IS NOT NULL`, &builtin); err != nil {
+			return nil, fmt.Errorf("function lookup %s: %w", call, err)
+		}
+		if builtin {
+			return nil, nil
+		}
+	}
+	return nil, fmt.Errorf("function call %s does not resolve to an application function, a built-in or SQL syntax", call)
+}
+
+// expandDependencies holds every relation the statements read to the covered list and returns the
+// closure it walked. Views are expanded recursively through pg_depend and pg_rewrite, with the
+// functions they call. Every application function reached (a name in the statements or a view or
+// function body that resolves in the current schema) is followed: a LANGUAGE sql function with an
+// old-style body is parsed, any other function is followed through pg_depend (which records the
+// relations and functions of a new-style SQL body) and a function whose body cannot be analysed
+// that way (another language) is an error naming it. A relation outside the current schema that is
+// not in pg_catalog, a materialized view that is not covered, an unresolved application call and a
+// schema-qualified call to another schema are errors too.
+func (h *evHarness) expandDependencies(sqls []string) evClosure {
+	var clo evClosure
+	fail := func(format string, a ...any) { clo.fails = append(clo.fails, fmt.Sprintf(format, a...)) }
 	covered := h.coveredTables()
+	var cur string
+	if err := h.evQuery(`SELECT current_schema()`, &cur); err != nil {
+		fail("current_schema: %v", err)
+		return clo
+	}
 	var rels []string
 	var funcs []int64
 	seenRel, seenFn, seenCall := map[string]bool{}, map[int64]bool{}, map[string]bool{}
+	viewSet, funcSet := map[int64]bool{}, map[int64]bool{}
 	enqueue := func(sql string) {
 		rels = append(rels, evSQLDeps(sql)...)
 		for _, call := range evSQLCalls(sql) {
@@ -511,15 +636,36 @@ func (h *evHarness) expandDependencies(sqls []string) []string {
 				continue
 			}
 			seenCall[call] = true
-			oids, err := h.evStrings(`SELECT p.oid::text FROM pg_proc p WHERE p.proname = ` + evQuoteLit(call) + ` AND p.pronamespace = to_regnamespace(current_schema())`)
+			oids, err := h.resolveCall(cur, call)
 			if err != nil {
-				fails = append(fails, fmt.Sprintf("function lookup %s: %v", call, err))
+				fail("%v", err)
 				continue
 			}
-			for _, o := range oids {
-				var oid int64
-				if _, err := fmt.Sscan(o, &oid); err == nil {
-					funcs = append(funcs, oid)
+			funcs = append(funcs, oids...)
+		}
+	}
+	// refs queues what a catalog object references: relations and functions, any schema.
+	refs := func(what, depSQL string) {
+		names, err := h.evStrings(depSQL)
+		if err != nil {
+			fail("%s dependencies: %v", what, err)
+			return
+		}
+		for _, n := range names {
+			switch kind, rest, _ := strings.Cut(n, "|"); kind {
+			case "rel":
+				rels = append(rels, rest)
+			case "fn":
+				nsp, oid, _ := strings.Cut(rest, "|")
+				id, err := strconv.ParseInt(oid, 10, 64)
+				switch {
+				case err != nil:
+					fail("%s dependencies: bad function oid %q", what, oid)
+				case nsp == "pg_catalog":
+				case nsp != cur:
+					fail("%s calls a function in schema %s, outside the current schema %s and pg_catalog", what, nsp, cur)
+				default:
+					funcs = append(funcs, id)
 				}
 			}
 		}
@@ -535,13 +681,32 @@ func (h *evHarness) expandDependencies(sqls []string) []string {
 				continue
 			}
 			seenFn[oid] = true
-			var src, lang string
-			if err := h.evQuery(fmt.Sprintf(`SELECT p.prosrc, l.lanname::text FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid = %d`, oid), &src, &lang); err != nil {
-				fails = append(fails, fmt.Sprintf("function %d: %v", oid, err))
+			var sig, src, lang, kind string
+			var newBody, extension bool
+			if err := h.evQuery(fmt.Sprintf(`SELECT p.proname::text || '(' || pg_get_function_identity_arguments(p.oid) || ')', p.prosrc, l.lanname::text, p.prokind::text, p.prosqlbody IS NOT NULL,
+			 EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+			 FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid = %d`, oid), &sig, &src, &lang, &kind, &newBody, &extension); err != nil {
+				fail("function %d: %v", oid, err)
 				continue
 			}
-			if lang == "sql" {
+			if extension {
+				continue // an extension's function is not an application object
+			}
+			if kind != "f" {
+				fail("function %s is of kind %q, which the dependency expansion cannot follow", sig, kind)
+				continue
+			}
+			funcSet[oid] = true
+			if lang == "sql" && !newBody {
 				enqueue(src)
+				continue
+			}
+			refs("function "+sig, fmt.Sprintf(`SELECT DISTINCT 'rel|' || `+evQualifiedRelSQL+` FROM pg_depend d JOIN pg_class c ON c.oid = d.refobjid JOIN pg_namespace n ON n.oid = c.relnamespace
+			 WHERE d.classid = 'pg_proc'::regclass AND d.objid = %d AND d.refclassid = 'pg_class'::regclass
+			 UNION SELECT 'fn|' || n.nspname::text || '|' || p.oid::text FROM pg_depend d JOIN pg_proc p ON p.oid = d.refobjid JOIN pg_namespace n ON n.oid = p.pronamespace
+			 WHERE d.classid = 'pg_proc'::regclass AND d.objid = %d AND d.refclassid = 'pg_proc'::regclass AND d.refobjid <> %d ORDER BY 1`, oid, oid, oid))
+			if lang != "sql" {
+				fail("function %s is LANGUAGE %s: its body cannot be analysed, only LANGUAGE sql functions are followed", sig, lang)
 			}
 			continue
 		}
@@ -551,54 +716,50 @@ func (h *evHarness) expandDependencies(sqls []string) []string {
 			continue
 		}
 		seenRel[name] = true
-		var kind string
+		var kind, nsp string
 		var oid int64
-		err := h.evQuery(`SELECT c.relkind::text, c.oid::bigint FROM pg_class c WHERE c.oid = to_regclass(`+evQuoteLit(name)+`)`, &kind, &oid)
+		err := h.evQuery(`SELECT c.relkind::text, c.oid::bigint, n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE c.oid = to_regclass(`+evQuoteLit(pgx.Identifier(strings.Split(name, ".")).Sanitize())+`)`, &kind, &oid, &nsp)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
-			fails = append(fails, fmt.Sprintf("relation %s does not exist", name))
+			fail("relation %s does not exist", name)
 			continue
 		case err != nil:
-			fails = append(fails, fmt.Sprintf("relation %s: %v", name, err))
+			fail("relation %s: %v", name, err)
+			continue
+		}
+		switch {
+		case nsp == "pg_catalog":
+			continue
+		case nsp != cur:
+			fail("relation %s is in schema %s, outside the current schema %s and pg_catalog", name, nsp, cur)
 			continue
 		}
 		switch kind {
-		case "r", "p":
+		case "r", "p", "m":
+			// A materialized view is a stored relation with its own statistics: a base relation here.
 			if !slices.Contains(covered, name) {
-				fails = append(fails, fmt.Sprintf("table %s is read by the phase's statements but is not on the covered list", name))
+				fail("table %s is read by the phase's statements but is not on the covered list", name)
 			}
-		case "v", "m":
-			base, err := h.evStrings(fmt.Sprintf(`SELECT DISTINCT dc.relname::text FROM pg_rewrite r
+		case "v":
+			viewSet[oid] = true
+			refs("view "+name, fmt.Sprintf(`SELECT DISTINCT 'rel|' || `+evQualifiedRelSQL+` FROM pg_rewrite r
 			 JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass
-			 JOIN pg_class dc ON dc.oid = d.refobjid WHERE r.ev_class = %d AND d.refobjid <> r.ev_class AND dc.relnamespace = to_regnamespace(current_schema())`, oid))
-			if err != nil {
-				fails = append(fails, fmt.Sprintf("view %s dependencies: %v", name, err))
-				continue
-			}
-			rels = append(rels, base...)
-			fns, err := h.evStrings(fmt.Sprintf(`SELECT DISTINCT p.oid::text FROM pg_rewrite r
+			 JOIN pg_class c ON c.oid = d.refobjid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE r.ev_class = %d AND d.refobjid <> r.ev_class
+			 UNION SELECT 'fn|' || n.nspname::text || '|' || p.oid::text FROM pg_rewrite r
 			 JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_proc'::regclass
-			 JOIN pg_proc p ON p.oid = d.refobjid WHERE r.ev_class = %d AND p.pronamespace = to_regnamespace(current_schema())`, oid))
-			if err != nil {
-				fails = append(fails, fmt.Sprintf("view %s functions: %v", name, err))
-				continue
-			}
-			for _, o := range fns {
-				var f int64
-				if _, err := fmt.Sscan(o, &f); err == nil {
-					funcs = append(funcs, f)
-				}
-			}
+			 JOIN pg_proc p ON p.oid = d.refobjid JOIN pg_namespace n ON n.oid = p.pronamespace WHERE r.ev_class = %d ORDER BY 1`, oid, oid))
 		default:
-			fails = append(fails, fmt.Sprintf("relation %s has the unexpected kind %q", name, kind))
+			fail("relation %s has the unexpected kind %q", name, kind)
 		}
 	}
-	return fails
+	clo.views, clo.funcs = slices.Sorted(maps.Keys(viewSet)), slices.Sorted(maps.Keys(funcSet))
+	return clo
 }
 
-// phaseCompleteness is step 3 of the phase entry: the statements' dependencies and the records are
+// phaseCompleteness is step 4 of the phase entry: the statements' dependencies and the records are
 // complete. It returns the STATS-COMPLETE content and the failures.
-func (h *evHarness) phaseCompleteness(phase string, recs []evStatsRecord) (evStatsComplete, []string) {
+func (h *evHarness) phaseCompleteness(phase string, recs []evStatsRecord, clo evClosure) (evStatsComplete, []string) {
 	tables := h.coveredTables()
 	idx, err := h.pgIndexNames(tables)
 	var fails []string
@@ -606,20 +767,12 @@ func (h *evHarness) phaseCompleteness(phase string, recs []evStatsRecord) (evSta
 		fails = append(fails, "index list: "+err.Error())
 	}
 	c := evStatsComplete{Phase: phase, Tables: slices.Clone(tables), Indexes: idx}
-	seen := map[string]bool{}
-	var sqls []string
-	for _, st := range h.phaseStmts[phase] {
-		if !seen[st.sql] {
-			seen[st.sql] = true
-			sqls = append(sqls, st.sql)
-		}
-	}
-	fails = append(fails, h.expandDependencies(sqls)...)
+	fails = append(fails, clo.fails...)
 	fails = append(fails, evStaticCompleteness(recs, c)...)
 	return c, fails
 }
 
-// compareToReference is step 4: equality of the records with the reference's. paired is false when
+// compareToReference is step 5: equality of the records with the reference's. paired is false when
 // no reference was given.
 func (h *evHarness) compareToReference(phase string, recs []evStatsRecord) (fails []string, paired bool) {
 	switch {
@@ -725,13 +878,22 @@ func (h *evHarness) statsFail(phase, reason string) error {
 	return fmt.Errorf("STATS-CHECK FAIL phase=%s: %s", phase, reason)
 }
 
+// beginPhase announces a phase before anything of it runs. The call site makes it before the
+// phase's body (and before any write the phase's entry follows), and enterPhase passes the gate it
+// opened: an EXPLAIN, timing or request started between the two is a violation (evGate), so
+// moving enterPhase after the body fails the run.
+func (h *evHarness) beginPhase(phase string) { h.gate.begin(phase) }
+
 // enterPhase is the gate every Reliability phase passes before any EXPLAIN, timing or request of
 // its body runs. Steps in order: 1 pin (sup-base re-records without a pin); 2 the afterPin hook;
 // 3 collect and log the records; 4 dependency and record completeness; 5 equality with the
-// reference (sup-base also with this run's own rel-base records); 6 the plan-only probe (measured
-// runs only). Any failure returns an error after logging STATS-CHECK FAIL.
+// reference (sup-base also with this run's own rel-base records), after which the gate is passed;
+// 6 the plan-only probe (measured runs only). Any failure returns an error after logging
+// STATS-CHECK FAIL, and the gate stays closed.
 func (h *evHarness) enterPhase(phase string) error {
-	h.phase = phase
+	if err := h.gate.announced(phase); err != nil {
+		return h.statsFail(phase, err.Error())
+	}
 	if phase == "sup-base" {
 		if h.beforeSupBase != nil {
 			if err := h.beforeSupBase(); err != nil {
@@ -748,12 +910,14 @@ func (h *evHarness) enterPhase(phase string) error {
 			}
 		}
 	}
-	recs := h.collectStats(phase)
+	// The closure comes first: the schema record digests exactly the views and functions in it.
+	clo := h.expandDependencies(h.phaseSQLs(phase))
+	recs := h.collectStatsWith(phase, clo)
 	for _, r := range recs {
 		h.logf("%s", evRecordLine(r))
 	}
 	h.logStatsDiag(phase, recs)
-	c, fails := h.phaseCompleteness(phase, recs)
+	c, fails := h.phaseCompleteness(phase, recs, clo)
 	h.logf("%s", evCompleteLine(c))
 	refFails, paired := h.compareToReference(phase, recs)
 	fails = append(fails, refFails...)
@@ -768,6 +932,10 @@ func (h *evHarness) enterPhase(phase string) error {
 	h.logf("%s", evStatsCheckLine(phase, len(recs), fails, paired))
 	if len(fails) > 0 {
 		return fmt.Errorf("STATS-CHECK FAIL phase=%s: %s", phase, strings.Join(fails, " | "))
+	}
+	// Equality holds: the phase's gate is passed, and its body (and the probe below) may start.
+	if err := h.gate.pass(phase); err != nil {
+		return h.statsFail(phase, err.Error())
 	}
 	if !h.statsOnly {
 		if err := h.planProbe(phase, recs); err != nil {
@@ -882,6 +1050,13 @@ type evStatsScenario struct {
 // pg_restore_attribute_stats and pg_restore_relation_stats inject the drift.
 func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 	h := newEvidenceHarness(t)
+	// Autovacuum would analyze or vacuum a covered table between a pin and its records and move
+	// the statistics the check compares: the database must run with it off.
+	var autovacuum string
+	h.scalar(`SELECT current_setting('autovacuum')`, &autovacuum)
+	if autovacuum != "off" {
+		t.Fatalf("autovacuum is %q: start the throwaway PostgreSQL with -c autovacuum=off, then rerun", autovacuum)
+	}
 	t.Setenv("UZI_EVIDENCE_SPEND", "0")
 	t.Setenv("UZI_EVIDENCE_RESEED", "1")
 	t.Setenv("UZI_EVIDENCE_ONLY", "rel-owner-30d-harness,rel-admin-all-30d-harness,latest-owner-full,sup-owner-30d")
@@ -925,9 +1100,9 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 	}
 	scenarios := []evStatsScenario{
 		{name: "clean"},
-		{name: "rel-base pg_stats change", failPhase: "rel-base", setup: inject("rel-base", evStatsFaultNullFrac), errContains: "pg_stats"},
-		{name: "rel-base reltuples change", failPhase: "rel-base", setup: inject("rel-base", func(h *evHarness) error { return evStatsFaultRelation(h, "reltuples", "real") }), errContains: "reltuples"},
-		{name: "rel-base relpages change", failPhase: "rel-base", setup: inject("rel-base", func(h *evHarness) error { return evStatsFaultRelation(h, "relpages", "integer") }), errContains: "relpages"},
+		{name: "rel-base pg_stats change", failPhase: "rel-base", setup: inject("rel-base", evStatsFaultNullFrac), errContains: "table/runs field pg_stats_full_md5 differs"},
+		{name: "rel-base reltuples change", failPhase: "rel-base", setup: inject("rel-base", func(h *evHarness) error { return evStatsFaultRelation(h, "reltuples", "real") }), errContains: "table/runs field reltuples differs"},
+		{name: "rel-base relpages change", failPhase: "rel-base", setup: inject("rel-base", func(h *evHarness) error { return evStatsFaultRelation(h, "relpages", "integer") }), errContains: "table/runs field relpages differs"},
 		{name: "rel-base reference record removed", failPhase: "rel-base", errContains: "record extra locally", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
 			h.refFor = func(phase string, local []evStatsRecord) []evStatsRecord {
 				cp := evCopyRecords(local)
@@ -937,7 +1112,7 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 				return cp
 			}
 		}},
-		{name: "rel-base errored reference record", failPhase: "rel-base", errContains: "errored", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
+		{name: "rel-base errored reference record", failPhase: "rel-base", errContains: "reference record table/runs errored", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
 			h.refFor = func(phase string, local []evStatsRecord) []evStatsRecord {
 				cp := evCopyRecords(local)
 				if phase == "rel-base" {
@@ -950,7 +1125,7 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 				return cp
 			}
 		}},
-		{name: "rel-base errored local record", failPhase: "rel-base", errContains: "errored", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
+		{name: "rel-base errored local record", failPhase: "rel-base", errContains: "local record table/runs errored", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
 			h.collectFault = func(kind, name string) error {
 				if kind == evKindTable && name == "runs" {
 					return errors.New("injected collection fault")
@@ -958,19 +1133,19 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 				return nil
 			}
 		}},
-		{name: "rel-base omitted dependency", failPhase: "rel-base", errContains: "run_usage", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
+		{name: "rel-base omitted dependency", failPhase: "rel-base", errContains: "table run_usage is read by the phase's statements but is not on the covered list", setup: func(h *evHarness, _ map[string][]evStatsRecord) {
 			// run_usage is reached only through the run_usage_model_totals view: the omission is
 			// caught by the view expansion, before any EXPLAIN.
 			h.covered = slices.DeleteFunc(slices.Clone(evCoveredTables), func(s string) bool { return s == "run_usage" })
 		}},
-		{name: "rel-idx stats change", failPhase: "rel-idx", setup: inject("rel-idx", evStatsFaultNullFrac), errContains: "pg_stats"},
-		{name: "sup-base drift", failPhase: "sup-base", errContains: "pg_stats", setup: func(h *evHarness, refs map[string][]evStatsRecord) {
+		{name: "rel-idx stats change", failPhase: "rel-idx", setup: inject("rel-idx", evStatsFaultNullFrac), errContains: "table/runs field pg_stats_full_md5 differs"},
+		{name: "sup-base drift", failPhase: "sup-base", errContains: "table/runs field pg_stats_full_md5 differs", setup: func(h *evHarness, refs map[string][]evStatsRecord) {
 			h.beforeSupBase = func() error {
 				refs["sup-base"] = h.collectStats("sup-base")
 				return evStatsFaultNullFrac(h)
 			}
 		}},
-		{name: "rel-final stats change", failPhase: "rel-final", setup: inject("rel-final", evStatsFaultNullFrac), errContains: "pg_stats"},
+		{name: "rel-final stats change", failPhase: "rel-final", setup: inject("rel-final", evStatsFaultNullFrac), errContains: "table/runs field pg_stats_full_md5 differs"},
 	}
 	order := []string{"rel-base", "sup-base", "rel-idx", "rel-final"}
 	// The pin connection's cleanups belong to this test, not to the first scenario's subtest.
@@ -983,7 +1158,7 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			var tap []string
 			h.t = t
 			h.tap = &tap
-			h.attempts, h.phase, h.ownBase, h.phaseStmts = map[string]int{}, "", nil, nil
+			h.gate, h.ownBase, h.phaseStmts = evGate{}, nil, nil
 			h.afterPin, h.beforeSupBase, h.refFor, h.collectFault, h.covered = nil, nil, nil, nil, nil
 			if sc.setup != nil {
 				sc.setup(h, refs)
@@ -1000,12 +1175,15 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			}
 			err := h.reliabilityEvidence()
 			log := strings.Join(tap, "\n")
+			if len(h.gate.violations) != 0 {
+				t.Errorf("EXPLAINs, timings or requests started before their phase's gate passed: %v", h.gate.violations)
+			}
 			if sc.failPhase == "" {
 				if err != nil {
 					t.Fatalf("clean run failed: %v", err)
 				}
 				for _, p := range []string{"rel-base", "sup-base", "rel-idx"} {
-					if h.attempts[p] == 0 {
+					if h.gate.attempts[p] == 0 {
 						t.Errorf("phase %s ran no EXPLAIN, timing or request in a clean run", p)
 					}
 				}
@@ -1024,17 +1202,24 @@ func TestAnalyticsEvidenceStatsCheckLiveDB(t *testing.T) {
 			if !strings.Contains(err.Error(), "STATS-CHECK FAIL phase="+sc.failPhase) || !strings.Contains(err.Error(), sc.errContains) {
 				t.Errorf("error %q does not name phase %s and %q", err, sc.failPhase, sc.errContains)
 			}
+			// The fault must be caught by the comparison, not masquerade as a failing injection,
+			// pin or hook: those errors carry these prefixes.
+			for _, masked := range []string{"afterPin:", "beforeSupBase:", "pin:"} {
+				if strings.Contains(err.Error(), masked) {
+					t.Errorf("the failure is a %q error, not the intended check: %v", masked, err)
+				}
+			}
 			if !strings.Contains(log, "STATS-CHECK FAIL phase="+sc.failPhase) {
 				t.Errorf("no STATS-CHECK FAIL line for %s in the log", sc.failPhase)
 			}
 			if strings.Contains(log, "STATS-CHECK PASS phase="+sc.failPhase) {
 				t.Errorf("a failing phase %s also logged PASS", sc.failPhase)
 			}
-			if n := h.attempts[sc.failPhase]; n != 0 {
+			if n := h.gate.attempts[sc.failPhase]; n != 0 {
 				t.Errorf("phase %s started %d EXPLAINs, timings or requests before its check failed", sc.failPhase, n)
 			}
 			for _, p := range order[:slices.Index(order, sc.failPhase)] {
-				if h.attempts[p] == 0 {
+				if h.gate.attempts[p] == 0 {
 					t.Errorf("earlier phase %s ran nothing", p)
 				}
 			}
