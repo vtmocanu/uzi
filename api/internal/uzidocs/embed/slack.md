@@ -793,6 +793,12 @@ back past the migration that adds it (its `Down` drops the table), check:
 SELECT count(*) FROM slack_home_views WHERE has_run_data;
 ```
 
+Run this final check with every `api` replica stopped: while a Home-capable `api`
+runs, a member can open Home after the count reads 0, and that publish counts
+again. So first let the Homes whose links ended or changed clear, then stop
+`api`, then check the count; if it is not 0, start the Home-capable `api` again
+until it is, and repeat.
+
 The count must be 0. If it is not, those Homes keep the last published run data
 after the rollback, because the table was their only record: an older uzi never
 replaces a Home, so one whose link ends under it stays on screen. A newer uzi

@@ -255,23 +255,25 @@ func TestSlackLinkGenerationLiveDB(t *testing.T) {
 	// microseconds since the epoch, whatever the session time zone.
 	at := time.Date(2026, 1, 2, 3, 4, 5, 123456000, time.UTC)
 	for _, zone := range []string{"UTC", "Pacific/Auckland", "America/St_Johns"} {
-		tx, err := f.pool.Begin(f.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Transaction-local, so the pooled connection's zone is untouched.
-		if _, err := tx.Exec(f.ctx, `SELECT set_config('TimeZone', $1, true)`, zone); err != nil {
-			t.Fatalf("zone %s: %v", zone, err)
-		}
-		var got string
-		err = tx.QueryRow(f.ctx, `SELECT fn_slack_link_generation('USLACK1', $1::timestamptz)`, at).Scan(&got)
-		_ = tx.Rollback(f.ctx)
-		if err != nil {
-			t.Fatalf("zone %s: %v", zone, err)
-		}
-		if want := fmt.Sprintf("USLACK1|%d", at.UnixMicro()); got != want {
-			t.Errorf("zone %s: generation = %q, want %q", zone, got, want)
-		}
+		t.Run(zone, func(t *testing.T) {
+			tx, err := f.pool.Begin(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Released on every path, including a Fatal below, so pool.Close never waits on it.
+			defer func() { _ = tx.Rollback(f.ctx) }()
+			// Transaction-local, so the pooled connection's zone is untouched.
+			if _, err := tx.Exec(f.ctx, `SELECT set_config('TimeZone', $1, true)`, zone); err != nil {
+				t.Fatalf("zone %s: %v", zone, err)
+			}
+			var got string
+			if err := tx.QueryRow(f.ctx, `SELECT fn_slack_link_generation('USLACK1', $1::timestamptz)`, at).Scan(&got); err != nil {
+				t.Fatalf("zone %s: %v", zone, err)
+			}
+			if want := fmt.Sprintf("USLACK1|%d", at.UnixMicro()); got != want {
+				t.Errorf("zone %s: generation = %q, want %q", zone, got, want)
+			}
+		})
 	}
 	var unconfirmed *string
 	if err := f.pool.QueryRow(f.ctx, `SELECT fn_slack_link_generation('USLACK1', NULL)`).Scan(&unconfirmed); err != nil {
