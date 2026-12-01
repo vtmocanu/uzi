@@ -577,8 +577,9 @@ there is one (progress, when a decision started waiting, MR link and finish
 time). Content is minimized and inert, like the live run card: titles,
 repository paths and failure reasons are plain text, scrubbed of known
 credential patterns and cut to length (titles, repository paths and failure
-reasons to 120 characters), so markup, mentions and links in them do not act. Home carries no
-plan or question text, no review comments, no Now note or activity, and no
+reasons to 120 characters), so markup, mentions and links in them do not act.
+Home carries no plan or question text, no review comments, no Now note or
+activity, and no
 tokens or cost per row. An MR link appears only when its URL passes the same
 safety check as the card's PR link.
 
@@ -638,8 +639,9 @@ Before you switch to a different app or workspace, do one of these:
 1. Keep the old bot token configured until no row of the old installation is
    mismatched, meaning every Home whose link ended or changed has been cleared
    (the re-check runs every 5 minutes). Find the old installation's key in the
-   `api` log (the `slacksvc: home installation` line, logged the first time `api`
-   reaches Slack with a bot token and whenever its installation changes), or with
+   `api` log (the `slacksvc: home installation` line, logged once `api` has
+   identified the bot token's installation after each start, and whenever that
+   installation changes), or with
    `SELECT DISTINCT install_key FROM slack_home_views;`, then check that this
    returns 0:
 
@@ -659,8 +661,8 @@ Before you switch to a different app or workspace, do one of these:
    A Home whose last publish had an unknown outcome can keep a row counted for
    up to 24 hours (see [Rolling back uzi](#rolling-back-uzi)).
 
-2. Or remove the old app from the workspace in Slack. Check in Slack that its
-   members no longer see its Home tab: uzi cannot verify this.
+2. Or remove the old app from the workspace in Slack. Check in Slack that the
+   old app is gone and its Home tab no longer opens: uzi cannot verify this.
 
 Then switch the token (step 3). Option 1 clears the Homes whose link already
 ended, but a Home of a user who is still linked is not mismatched: it stays on
@@ -683,7 +685,9 @@ after the rollback, because the table was their only record: an older uzi never
 replaces a Home, so one whose link ends under it stays on screen. A newer uzi
 replaces such a Home only when it next publishes to that Slack member (when
 they open it, or with the link prompt after a link change that names them), or
-when you remove the app. Two things to know about the count:
+you remove the app and Slack drops its Home with it (see
+[Replacing the Slack app](#replacing-the-slack-app)). Two things to know about
+the count:
 
 - A Home whose link is still current legitimately shows its owner's runs, so its
   row stays counted and the re-check does not lower it; it clears only a Home
