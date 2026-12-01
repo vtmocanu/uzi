@@ -26,6 +26,7 @@ import { selectCodexExecutionAuthority } from "./select.js";
 import { codexCustomProviderName } from "./config.js";
 import { ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
+import { guardProviderVerdictText } from "../provider-verdict-guard.js";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
 import { CodexUsageAccountant } from "./token-accounting.js";
 import { launchCodexRoot, launchCodexEffectRoot, CODEX_BIN, SUPERVISOR_BIN, PROVIDER_CHILD_ARGV, type CodexRootHandle } from "./launcher.js";
@@ -42,6 +43,33 @@ export class CrossCheckMalformedError extends Error {
  };
  constructor(message: string, readonly subreason?: CrossCheckMalformedSubreason) {
   super(message);
+ }
+}
+
+/** The content-free shape of a final verdict text: its size, emptiness and whether it opens with a code fence. */
+function finalTextShapeOf(text: string): NonNullable<CrossCheckMalformedError["finalTextShape"]> {
+ return {
+  final_text_bytes: Buffer.byteLength(text, "utf8"),
+  final_text_empty: text.length === 0,
+  final_text_starts_with_code_fence: text.startsWith("```"),
+ };
+}
+
+/**
+ * The provider-bound pre-parse guard (provider-verdict-guard.ts) for both checker engines: returns the
+ * text the verdict validators must parse, the bound key masked, or throws the error each refusal earns.
+ * A byte-cap or bounds violation is `result_cap`; a duplicate member or syntax error, in the original
+ * text or one the mask created, is `invalid_json`; a redaction that exceeded its work budget and a key
+ * still readable in a decoded member name or string value are fixed model errors, each with its own code.
+ */
+export function guardedProviderVerdict(text: string, byteCap: number, forms: readonly string[]): string {
+ const guarded = guardProviderVerdictText(text, byteCap, forms);
+ if (guarded.ok) return guarded.text;
+ switch (guarded.refusal) {
+  case "result_cap": throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
+  case "invalid_json": throw new CrossCheckMalformedError("cross-check invalid verdict JSON", "invalid_json");
+  case "redaction_withheld": throw crossCheckExecutionError("provider_redaction_withheld");
+  case "key_residual": throw crossCheckExecutionError("provider_key_residual");
  }
 }
 
@@ -463,7 +491,8 @@ export class CodexCrossCheck {
    registerToken(binding.capability);
   }
   // Reference-counted against the runner's own registration of the same forms.
-  if (providerAuthority) for (const form of providerKeyForms(providerAuthority.providerBinding.credential)) registerToken(form);
+  const providerForms = providerAuthority ? providerKeyForms(providerAuthority.providerBinding.credential) : [];
+  for (const form of providerForms) registerToken(form);
   const gradeUsage = (payload: Record<string, unknown>) =>
    postUsage(grading ? redactStrings(payload, makeTextRedactor(Array.from(secrets))) : payload);
   const registry = new ExecutionRegistry(newLocalExecutionEpoch(0));
@@ -801,6 +830,16 @@ export class CodexCrossCheck {
       if (authenticatedNotes.has(note)) throw crossCheckExecutionError("no_complete_verdict");
       throw new Error("cross-check terminal turn has no complete verdict");
      }
+     if (!grading && providerAuthority) {
+      // PRD #4322: the provider pre-parse guard runs before either verdict validator, and the text it
+      // returns (the key masked) is what they parse and what this check returns. Grading and vendor checks skip it.
+      const original = verdictText;
+      try { verdictText = guardedProviderVerdict(original, verdictLimit, providerForms); }
+      catch (error) {
+       if (error instanceof CrossCheckMalformedError && claim.cross_check?.stage !== "code") error.finalTextShape = finalTextShapeOf(original);
+       throw error;
+      }
+     }
      if (grading) {
       if (Array.from(secrets).some(secret => verdictText!.includes(secret))) throw new InvalidEvalGradeResult();
       verdictText = validateEvalGradeResult(verdictText, makeTextRedactor(Array.from(secrets)));
@@ -809,11 +848,7 @@ export class CodexCrossCheck {
      } else {
       try { validateVerdict(verdictText); }
       catch (error) {
-       if (error instanceof CrossCheckMalformedError) error.finalTextShape = {
-        final_text_bytes: Buffer.byteLength(verdictText, "utf8"),
-        final_text_empty: verdictText.length === 0,
-        final_text_starts_with_code_fence: verdictText.startsWith("```"),
-       };
+       if (error instanceof CrossCheckMalformedError) error.finalTextShape = finalTextShapeOf(verdictText);
        throw error;
       }
      }

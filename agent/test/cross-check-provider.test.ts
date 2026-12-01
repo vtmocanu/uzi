@@ -4,11 +4,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
 import { PassThrough, Writable } from "node:stream";
-import { CodexCrossCheck, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
+import { CodexCrossCheck, CrossCheckMalformedError, validateCodeFindings, validateVerdict, type CrossCheckModelDeps } from "../src/codex/cross-check.js";
 import { codexCustomProviderName } from "../src/codex/config.js";
 import { captureExtraCa } from "../src/codex/extra-ca.js";
 import { CrossCheckCheckerUnavailableError } from "../src/codex/model-rejection.js";
 import { CrossCheckRunner } from "../src/cross-check-runner.js";
+import { crossCheckDiagnostic } from "../src/cross-check-diagnostic.js";
 import { createLogger, type Logger } from "../src/log.js";
 import { providerKeyForms } from "../src/redact.js";
 import { RequestError, type WorkerClient } from "../src/client.js";
@@ -427,4 +428,168 @@ it("a RequestError 409 stale-claim on the initial report returns silently (the c
     await runnerOf(h, nullLogger(), { run: async () => planText }).execute(providerClaim("plan"));
     assert.equal(h.verdicts.length, 0);
   } finally { await h.cleanup(); }
+});
+
+// ── PRD #4322 M2b: the pre-parse verdict guard on the provider-bound Codex lane ─────────────────────
+// Each pin runs for BOTH stages. The order the guard fixes is observable: a duplicate member in the
+// ORIGINAL text is `malformed` (invalid_json), a key spelled with \u escapes in a unique name or value is
+// the guard's own model_error code, and neither verdict validator ran before either: a verdict shape that
+// is malformed for the validators still yields the guard's answer, and a duplicate the last-wins parse
+// would swallow is still refused.
+describe("provider-bound Codex checker: the pre-parse verdict guard", () => {
+  type Stage = "plan" | "code";
+  const esc = [...KEY].map(c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")).join("");
+  const PCT = FORMS.find(f => f.includes("%2F"))!;
+  const SLASH = FORMS.find(f => f.includes("\\/"))!;
+  /** A verdict with one nested object: `value` is a string member of it, `extraMembers` more members of it. */
+  const textOf = (stage: Stage, o: { value?: string; extraMembers?: string; malformed?: boolean }): string => {
+    const value = o.value ?? "ok";
+    const more = o.extraMembers ?? "";
+    return stage === "plan"
+      ? `{"verdict":"${o.malformed ? "maybe" : "approve"}","summary":"s","items":[{"file":"a.ts","severity":"info","summary":"${value}","rationale":"r"${more}}]}`
+      : `{"findings":[{"id":"F1","severity":"${o.malformed ? "bad" : "minor"}","path":"a.ts","line":1,"title":"${value}","detail":"d"${more}}]}`;
+  };
+  const nestedOf = (stage: Stage, text: string): Record<string, unknown> => {
+    const parsed = JSON.parse(text) as { items?: Array<Record<string, unknown>>; findings?: Array<Record<string, unknown>> };
+    return (stage === "plan" ? parsed.items : parsed.findings)![0]!;
+  };
+  const validate = (stage: Stage, text: string): void => { if (stage === "plan") validateVerdict(text); else validateCodeFindings(text); };
+  /** Raw-text redaction cannot see the key, a JSON decode can: the whole point of the escaped spelling. */
+  const hiddenFromRawRedaction = (text: string): void => {
+    assert.deepEqual(FORMS.filter(f => text.includes(f)), [], "control: the raw text carries no key form");
+    assert.ok(leaks(JSON.parse(text)).length > 0, "control: a JSON decode of the text yields the key");
+  };
+
+  async function drive(stage: Stage, text: string, claim: ClaimResponse = providerClaim(stage)): Promise<{ text?: string; error?: unknown; usage: Record<string, unknown>[] }> {
+    const r = rig(claim, { notes: (emit) => r.terminal(emit, text) });
+    try { return { text: await r.run(), usage: r.usage }; } catch (error) { return { error, usage: r.usage }; }
+  }
+  type Outcome = Awaited<ReturnType<typeof drive>>;
+  const malformed = (o: Outcome, subreason: string): CrossCheckMalformedError => {
+    assert.equal(o.text, undefined, "no verdict text is returned");
+    assert.ok(o.error instanceof CrossCheckMalformedError, "a CrossCheckMalformedError, got " + String(o.error));
+    assert.equal(o.error.subreason, subreason);
+    assert.deepEqual(leaks([o.error.message]), []);
+    return o.error;
+  };
+  const modelError = (o: Outcome, stage: Stage, code: string): void => {
+    assert.equal(o.text, undefined, "no verdict text is returned");
+    assert.ok(o.error instanceof Error && !(o.error instanceof CrossCheckMalformedError), "a worker execution error, not a malformed verdict: " + String(o.error));
+    const diagnostic = crossCheckDiagnostic(o.error, stage, "codex");
+    assert.equal(diagnostic.code, code);
+    assert.equal(diagnostic.reason_class, "model_error");
+    assert.deepEqual(leaks([o.error.message, diagnostic.text]), []);
+    assert.equal(o.usage.at(-1)?.is_error, true, "the check is reported as failed");
+  };
+
+  for (const stage of ["plan", "code"] as const) {
+    describe(stage, () => {
+      it("(a) a literal key in a value, in every form, is returned masked: the check succeeds on the masked text", async () => {
+        const text = textOf(stage, { value: `raw ${KEY} json ${SLASH} pct ${PCT}` });
+        assert.ok(leaks([text]).length > 0, "control: the verdict carries the key");
+        validate(stage, text);
+        const o = await drive(stage, text);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.ok(typeof o.text === "string");
+        assert.deepEqual(leaks([o.text]), [], "the returned text carries no key form");
+        validate(stage, o.text);
+        assert.equal(nestedOf(stage, o.text)[stage === "plan" ? "summary" : "title"], `raw ${MASK} json ${MASK} pct ${MASK}`);
+      });
+
+      it("(b) an earlier duplicate VALUE carrying the key in \\u escapes is malformed invalid_json", async () => {
+        const text = stage === "plan"
+          ? `{"verdict":"approve","summary":"${esc}","summary":"clean","items":[]}`
+          : `{"findings":[{"id":"F1","severity":"minor","path":"a.ts","line":1,"title":"${esc}","title":"clean","detail":"d"}]}`;
+        assert.deepEqual(FORMS.filter(f => text.includes(f)), [], "control: the raw text carries no key form");
+        validate(stage, text); // the last value wins, so a validator-first order accepts this text
+        const error = malformed(await drive(stage, text), "invalid_json");
+        if (stage === "plan") {
+          assert.deepEqual(error.finalTextShape, { final_text_bytes: Buffer.byteLength(text), final_text_empty: false, final_text_starts_with_code_fence: false });
+        } else assert.equal(error.finalTextShape, undefined, "a code verdict carries no final-text shape");
+      });
+
+      for (const [label, members] of [
+        ["literal then \\u-escaped", `,"${KEY}":1,"${esc}":2`],
+        ["\\u-escaped then literal", `,"${esc}":1,"${KEY}":2`],
+        ["\\u-escaped twice", `,"${esc}":1,"${esc}":2`],
+      ] as const) {
+        it(`(c) a nested duplicate NAME, ${label}, is malformed invalid_json`, async () => {
+          const text = textOf(stage, { extraMembers: members });
+          assert.ok(leaks(JSON.parse(text)).length > 0, "control: the decoded name is the key");
+          malformed(await drive(stage, text), "invalid_json");
+        });
+      }
+
+      it("(d) names that collide only after masking are malformed invalid_json", async () => {
+        const text = textOf(stage, { extraMembers: `,"n${KEY}":1,"n${PCT}":2` });
+        assert.deepEqual(Object.keys(nestedOf(stage, text)).filter(k => k.startsWith("n")).length, 2, "control: the original has two distinct names");
+        malformed(await drive(stage, text), "invalid_json");
+      });
+
+      for (const shape of ["well-formed", "malformed"] as const) {
+        it(`(f) a UNIQUE \\u-escaped key in a string VALUE (${shape} shape) is the guard's fixed model_error, and no validator ran`, async () => {
+          const text = textOf(stage, { value: esc, malformed: shape === "malformed" });
+          hiddenFromRawRedaction(text);
+          if (shape === "malformed") assert.throws(() => validate(stage, text), CrossCheckMalformedError, "control: a validator-first order would call this malformed");
+          else validate(stage, text);
+          modelError(await drive(stage, text), stage, "provider_key_residual");
+        });
+
+        it(`(g) a UNIQUE \\u-escaped key in a MEMBER NAME (${shape} shape) is the guard's fixed model_error, and no validator ran`, async () => {
+          const text = textOf(stage, { extraMembers: `,"${esc}":1`, malformed: shape === "malformed" });
+          hiddenFromRawRedaction(text);
+          // The extra member alone makes the shape invalid for either validator: validator-first would say `malformed`.
+          assert.throws(() => validate(stage, text), CrossCheckMalformedError, "control: a validator-first order would call this malformed");
+          modelError(await drive(stage, text), stage, "provider_key_residual");
+        });
+      }
+
+      it("a verdict nested past the verdict bound is malformed result_cap, from the original text", async () => {
+        const deep = "[".repeat(17) + "]".repeat(17);
+        const text = stage === "plan"
+          ? `{"verdict":"approve","summary":"s","items":[],"z":${deep}}`
+          : `{"findings":[],"coverage":${deep}}`;
+        malformed(await drive(stage, text), "result_cap");
+      });
+    });
+  }
+
+  it("a redaction that exceeds its work budget is the guard's fixed withheld model_error, not a delivered text", async () => {
+    const long = "a".repeat(4096);
+    const text = `{"findings":[],"coverage":"${"a".repeat(250_000)}"}`;
+    validateCodeFindings(text); // the vendor path accepts this text
+    modelError(await drive("code", text, claimOf("code", { provider: binding(MAP, { credential: long }) })), "code", "provider_redaction_withheld");
+  });
+
+  describe("a vendor (non-provider) checker is unchanged", () => {
+    const vendorDrive = async (stage: Stage, text: string): Promise<{ text?: string; error?: unknown }> => {
+      const claim = stage === "code"
+        ? claimOf("code", { codex: { auth_mode: "api_key", access_token: "vendor-claim-token-1234", capability: "vendor-capability-1234" } }, ASTRA)
+        : vendorClaim();
+      const r = rig(claim, { notes: (emit) => r.terminal(emit, text) });
+      try { return { text: await r.run() }; } catch (error) { return { error }; }
+    };
+    for (const stage of ["plan", "code"] as const) {
+      it(`${stage}: a \\u-escaped key-looking string is NOT refused when no provider is bound, and the text is returned verbatim`, async () => {
+        const text = textOf(stage, { value: esc });
+        const o = await vendorDrive(stage, text);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.equal(o.text, text);
+      });
+      it(`${stage}: a duplicate member and a literal key-looking string are not refused or masked either`, async () => {
+        const text = stage === "plan"
+          ? `{"verdict":"approve","summary":"a","summary":"${KEY}","items":[]}`
+          : `{"findings":[{"id":"F1","severity":"minor","path":"a.ts","line":1,"title":"${KEY}","title":"t","detail":"d"}]}`;
+        const o = await vendorDrive(stage, text);
+        assert.equal(o.error, undefined, String(o.error));
+        assert.equal(o.text, text);
+      });
+    }
+    it("code: a coverage value nested past the provider's verdict bound is accepted, the validator's own rule", async () => {
+      const text = `{"findings":[],"coverage":${"[".repeat(17) + "]".repeat(17)}}`;
+      const o = await vendorDrive("code", text);
+      assert.equal(o.error, undefined, String(o.error));
+      assert.equal(o.text, text);
+    });
+  });
 });
