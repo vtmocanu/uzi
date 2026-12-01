@@ -4181,7 +4181,10 @@ export class RunRunner {
     opts: RunnerOptions = {},
   ) {
     this.authority = opts.authority;
-    this.client.attachCustodyAuthority(this.custody);
+    // Issue #4158: the production WorkerClient always defines this. The optional call only lets the
+    // many hand-built test stub clients (which never reach the retained handoff) keep constructing a
+    // runner; a stub without it simply carries no custody authority.
+    (this.client as { attachCustodyAuthority?: WorkerClient["attachCustodyAuthority"] }).attachCustodyAuthority?.(this.custody);
     this.handoffOwnershipIntervalMs = Math.max(1, opts.handoffOwnershipIntervalMs ?? 15_000);
     this.steeringReceiptDeadlineMs = opts.steeringReceiptDeadlineMs;
     this.terminalPreservationTestOverride = opts.terminalPreservationTestOverride;
@@ -9790,7 +9793,7 @@ export class RunRunner {
       // exact-generation release before it dares park.
       const released = await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY);
       if (released === "custody_stop") return "stop";
-      if (!released) return "fail";
+      if (released === "fail") return "fail";
       // With proof, send the UNTYPED recovery_wait report; the flight reportState closure it routes
       // through (reportForgeParkAndDispatch) stamps claim_generation unconditionally (PRD #1247 M5b).
       const body: StateRequest = { status: "recovery_wait" };
@@ -9812,7 +9815,7 @@ export class RunRunner {
    * so nothing else would ever release it: a park that leaves it open keeps the worker
    * custody-held forever (recycle skipped, DeleteWorker refused). NO release_evidence: the
    * worker's release endpoint allowlists only publication/forge_no_output, and an older api need
-   * not accept the field; the proof is the echo. A throw or a missing proof returns false, and the
+   * not accept the field; the proof is the echo. A throw or a missing proof returns "fail", and the
    * caller takes today's failed path (never a park that could leak the hold).
    */
   private async releasePreCloneHoldWithProof(
@@ -9820,7 +9823,7 @@ export class RunRunner {
     gen: number | undefined,
     runLog: Logger,
     copy: PreCloneParkCopy,
-  ): Promise<boolean | "custody_stop"> {
+  ): Promise<"released" | "fail" | "custody_stop"> {
     let rel;
     try {
       // issue #2213: deliberately NOT gated on the residue quarantine: a pre-clone park has no source
@@ -9843,7 +9846,7 @@ export class RunRunner {
         run_id: flight.runId,
         error: errMessage(relErr),
       });
-      return false;
+      return "fail";
     }
     const proven =
       gen !== undefined &&
@@ -9859,9 +9862,9 @@ export class RunRunner {
         holds_released: rel.holds_released,
         retained: rel.retained,
       });
-      return false;
+      return "fail";
     }
-    return true;
+    return "released";
   }
 
   /** Recheck higher-priority interruptions throughout the terminal-failure policy. */
@@ -10358,7 +10361,7 @@ export class RunRunner {
     if (!guarded) {
       const released = await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY);
       if (released === "custody_stop") return "stop";
-      if (!released) return "fail";
+      if (released === "fail") return "fail";
     }
     const body: StateRequest = typed
       ? { status: "recovery_wait", recovery_cause: "data_volume_full", claim_generation: claim.claim_generation }
@@ -33128,17 +33131,33 @@ export class RunRunner {
       // 1. Barrier: the replayed backlog must be read before anything is offered.
       // A switch latched by the prologue hold never marks the first read delivered (the pending stamp drains no rows), so the
       // barrier itself must end on the latch, not wait for a delivery that cannot come.
-      const latched = new AbortController();
-      void hold.whenLatched().then(() => latched.abort(new CredentialSwitchSignal()));
+      // awaitInitialDelivery deliberately ignores a PauseNowSignal abort and an AbortSignal.any fires only once, so a disk or owner
+      // pause would leave this wait deaf to a later latch or shutdown. The barrier therefore owns its end signal: it ends on the
+      // latch, on any abort of the lifecycle, the shared cancel, the terminal lifecycle or the worker shutdown, and substitutes
+      // a plain stop for a pause reason (pre-recovery pause, disk and shutdown are custody stops).
+      const ender = new AbortController();
+      const end = (reason: unknown): void => {
+        if (!ender.signal.aborted) ender.abort(reason instanceof Error && !(reason instanceof PauseNowSignal) ? reason : new RetainedRecoveryStop());
+      };
+      void hold.whenLatched().then(() => end(new CredentialSwitchSignal()));
+      const watched = [steering.lifecycleSignal(), flight.cancel.signal, steering.terminalLifecycleSignal(), this.shutdownSignal.signal];
+      const listeners = watched.map(signal => {
+        const fire = (): void => end(signal.reason);
+        if (signal.aborted) fire(); else signal.addEventListener("abort", fire, { once: true });
+        return () => signal.removeEventListener("abort", fire);
+      });
       try {
-        await this.awaitResumedDelivery(runId, steering, batcher, runLog, AbortSignal.any([lifecycle(), latched.signal]));
+        await this.awaitResumedDelivery(runId, steering, batcher, runLog, ender.signal);
       } catch (err) {
         if (err instanceof TransientRecoveryError) stop("delivery_unreadable");
         this.retainedLifecycleGuard(flight);
         throw err;
+      } finally {
+        for (const remove of listeners) remove();
       }
       this.retainedLifecycleGuard(flight);
       if (hold.latched()) stop("switch_latched");
+      if (steering.sawLegacyInputs()) stop("legacy_inputs");
       const pending = steering.peekHandoffEvent(revision);
       if (pending?.kind === "revise" || steering.hasCurrentRevise()) {
         batcher.emit({ kind: "status", agent: "worker", payload: {

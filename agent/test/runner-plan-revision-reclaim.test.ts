@@ -305,6 +305,9 @@ it("1b: the real SDK executor takes the handoff's approve as the gate verdict an
 
 // --- C1: readoption to running before the first running request (the existing route; must stay) ------------------
 
+const settled = (p: Promise<unknown>, ms = 4000): Promise<boolean> =>
+  Promise.race([p.then(() => true, () => true), new Promise<boolean>(r => setTimeout(() => r(false), ms))]);
+
 /** A gate resume whose row was readopted to `running` before the flight's first report. */
 async function readopted(extra: { onSdkStart?: (n: number) => void; runner?: Partial<RunnerOptions> } = {}) {
   const rig = await handoffRig({ sdk: true, ...extra });
@@ -353,14 +356,19 @@ for (const variant of ["definitive_refusal", "released_fence", "switch_pending",
     let release = () => {};
     if (variant === "lost_applied") release = api.holdNextInputReceipt("applied");
     const [approve] = send(rig.runId, bound());
-    await Promise.race([done, new Promise(r => setTimeout(r, 6000))]);
+    const said = (msg: string, reason?: string): boolean =>
+      (rig.lines as { msg?: string; reason?: string }[]).some(l => l.msg === msg && (reason === undefined || l.reason === reason));
+    // Wait for the evidence of the expected arm itself, not a fixed sleep.
+    const evidence = (): boolean =>
+      variant === "released_fence" ? said("input receipt fenced this claim; stopping this flight", "released")
+      : variant === "switch_pending" ? said("in-place credential switch: proving the run quiescent")
+      : failedWith(rig.runId) !== undefined;
+    assert.ok(await until(evidence, 8000), `the expected arm ran (${variant})`);
     assert.equal(rig.sdkStarts.length, 0, `no implementation turn (${variant})`);
     assert.equal(api.isApplied(rig.runId, approve!.id), false, "the approve was never durably applied");
     if (variant === "definitive_refusal" || variant === "lost_applied")
       assert.notEqual(failedWith(rig.runId), undefined, "today's visible failed arm reported the run failed");
     // The arm itself, not only "no turn": a fence ends the flight on the claim fence, a switch takes the credential-switch path.
-    const said = (msg: string, reason?: string): boolean =>
-      (rig.lines as { msg?: string; reason?: string }[]).some(l => l.msg === msg && (reason === undefined || l.reason === reason));
     if (variant === "released_fence") {
       assert.equal(said("input receipt fenced this claim; stopping this flight", "released"), true, "ended on the claim fence");
       assert.equal(failedWith(rig.runId), undefined, "a fence reports nothing terminal");
@@ -371,7 +379,7 @@ for (const variant of ["definitive_refusal", "released_fence", "switch_pending",
     }
     release();
     send(rig.runId, row("cancel"));
-    await Promise.race([done, new Promise(r => setTimeout(r, 3000))]);
+    await settled(done, 3000);
   });
 }
 
@@ -389,14 +397,12 @@ it("11 C1-b (running_refused_after_applied_approval): the server refuses running
   assert.ok(api.crossCheckRunningRefusals.filter(r => r.runId === rig.runId).length >= 1, "the api refused running at least once");
   assert.equal(rig.sdkStarts.length, 1, "exactly one implementation turn started");
   send(rig.runId, row("cancel"));
-  await Promise.race([done, new Promise(r => setTimeout(r, 3000))]);
+  await settled(done, 3000);
 });
 
 // --- the handoff's own paths ----------------------------------------------------------------------------------------
 
 const reportedFailed = (runId: string): boolean => api.states.some(s => s.runId === runId && s.body.status === "failed");
-const settled = (p: Promise<unknown>, ms = 4000): Promise<boolean> =>
-  Promise.race([p.then(() => true, () => true), new Promise<boolean>(r => setTimeout(() => r(false), ms))]);
 
 /** A custody stop: the flight ended with no failed report, no provider start and no recovery, and the guarded hold stays protected. */
 function assertCustodyStop(rig: Awaited<ReturnType<typeof handoffRig>>, what: string): void {
@@ -747,7 +753,9 @@ it("16: the ownership poll leaves no growing set of abort listeners on its signa
     return add.apply(this, args);
   });
   const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 5 } });
-  await new Promise(r => setTimeout(r, 1200));
+  const reads = (): number => api.ownershipRequests.filter(id => id === rig.runId).length;
+  const base = reads();
+  assert.ok(await until(() => reads() >= base + 100, 15_000), "many ownership intervals elapsed");
   const peak = Math.max(0, ...[...added].map(target => getEventListeners(target, "abort").length));
   assert.ok(peak <= 8, `an abort signal holds ${peak} listeners after many ownership intervals`);
   send(rig.runId, row("cancel"));
@@ -837,7 +845,8 @@ function assertNoWrites(rig: Rigged, calls: () => string[], what: string): void 
     `${what}: no park, failed or switch report`);
 }
 const internals = (rig: Rigged) => rig.runner as unknown as {
-  activeRuns: Map<string, { steering: { requestDiskStop(): void; tripCredentialSwitch(generation: number, opId?: string): void } }>;
+  activeRuns: Map<string, { steering: { requestDiskStop(): void; tripCredentialSwitch(generation: number, opId?: string): void;
+    isCancelled(): boolean; hasCurrentRevise(): boolean; markCancelled(): void } }>;
   ownMemoryParks: Map<string, unknown>;
   admitRetainedHandoff(claim: unknown, flight: unknown): Promise<unknown>;
 };
@@ -900,7 +909,7 @@ it("15: a cancel, then a receipt error, is still reported cancelled (cancel keep
   const [approve] = send(rig.runId, bound());
   assert.ok(await until(() => appliedCall(rig.runId, approve!.id)), "the APPLIED is in flight");
   send(rig.runId, row("cancel"));
-  await new Promise(r => setTimeout(r, 150)); // one poll tick routes the cancel
+  assert.ok(await until(() => (internals(rig).activeRuns.get(rig.runId)?.steering.isCancelled() ?? true)), "the poll routed the cancel");
   api.failInputReceipts("applied", 400, "invalid");
   release();
   assert.equal(await settled(done, 6000), true, "the flight ended");
@@ -1046,7 +1055,7 @@ async function approveInFlight(opts: { runner?: Partial<RunnerOptions> } = {}) {
   const [approve] = send(base.rig.runId, bound());
   assert.ok(await until(() => appliedCall(base.rig.runId, approve!.id)), "the APPLIED is in flight");
   const [revise] = send(base.rig.runId, reviseBound());
-  await new Promise(r => setTimeout(r, 150)); // one poll tick routes the revise into the queue
+  assert.ok(await until(() => (internals(base.rig).activeRuns.get(base.rig.runId)?.steering.hasCurrentRevise() ?? true)), "the poll queued the revise");
   return { ...base, release, approve: approve!, revise: revise! };
 }
 
@@ -1102,7 +1111,7 @@ it("6: an active approve with a cancel pending is reported cancelled, never runn
   const [approve] = send(rig.runId, bound());
   assert.ok(await until(() => appliedCall(rig.runId, approve!.id)), "the APPLIED is in flight");
   send(rig.runId, row("cancel"));
-  await new Promise(r => setTimeout(r, 150));
+  assert.ok(await until(() => (internals(rig).activeRuns.get(rig.runId)?.steering.isCancelled() ?? true)), "the poll routed the cancel");
   release();
   assert.equal(await settled(done, 6000), true, "the flight ended");
   assert.equal(failedWith(rig.runId), "run cancelled");
@@ -1336,3 +1345,154 @@ it("13: the admission predicate refuses a restore-route, a restore-predecessor, 
     assert.equal(client.custody()?.isProtected(rig.runId), false, `${what}: nothing installed`);
   }
 });
+
+// ===== Issue #4158 m3c2 rework =====
+
+// --- the barrier hears a latch and a shutdown after a pause-class abort ---------------------------------------------------------
+
+it("1 R1: a disk stop during the barrier does not blind it: a later latch ends the flight as a custody stop", async () => {
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  const hold = api.holdNextInputGet(rig.runId);
+  const done = rig.runner.execute(claim);
+  assert.equal(await settled(hold.entered, 8000), true, "the first inputs read is held");
+  assert.ok(await until(() => client.custody()?.isProtected(rig.runId) === true), "the handoff was admitted and is at its barrier");
+  internals(rig).activeRuns.get(rig.runId)!.steering.requestDiskStop();
+  api.requestCredentialSwitch(rig.runId, 2, "op-r1");
+  hold.release();
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assertCustodyStop(rig, "R1");
+  assert.equal(api.handoffRequests.length, 0, "the gate was never presented");
+});
+
+it("1 R2: a disk stop during an unreadable barrier, then a shutdown, ends the flight as a custody stop", async () => {
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  api.failInputGets(rig.runId, Infinity, 503);
+  const hold = api.holdNextInputGet(rig.runId);
+  const done = rig.runner.execute(claim);
+  assert.equal(await settled(hold.entered, 8000), true, "the first inputs read is held");
+  assert.ok(await until(() => client.custody()?.isProtected(rig.runId) === true), "the handoff was admitted and is at its barrier");
+  // The disk stop ends the poller with the lifecycle, so the unreadable inputs never reach their own give-up.
+  internals(rig).activeRuns.get(rig.runId)!.steering.requestDiskStop();
+  rig.runner.shutdown();
+  hold.release();
+  assert.equal(await settled(done, 8000), true, "the flight ended");
+  assertCustodyStop(rig, "R2");
+  assert.equal(api.handoffRequests.length, 0, "the gate was never presented");
+});
+
+// --- 6: a legacy inputs reply seen at the barrier stops before the gate is presented ------------------------------------
+
+it("6: a legacy (consume-on-read) inputs reply seen at the barrier is a custody stop before S3 is sent", async () => {
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  api.legacyConsumeOnRead = true;
+  assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
+  assertCustodyStop(rig, "legacy reply at the barrier");
+  assert.equal(api.handoffRequests.length, 0, "S3 was never sent");
+});
+
+// --- 8: a latch that rides a report ACK, with no inputs event, ends the gate wait --------------------------------------------
+
+it("8: a switch latch that arrives on the presentation's ACK alone (no inputs event) ends the gate wait as a custody stop", async () => {
+  const rig = await handoffRig({ runner: { planApprovalTimeoutMs: 120_000 } });
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  api.armStateAckCredentialSwitchOnce(rig.runId, 2, "awaiting_approval");
+  assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended on the ACK's latch, well before the owner deadline");
+  assertCustodyStop(rig, "ACK latch");
+  assert.deepEqual(api.handoffRequests.map(r => [r.flag, r.outcome]), [["S3", "applied"]]);
+});
+
+// --- 4 l1 / l2: the pre-recovery mapping never beats a cancel or a claim fence ---------------------------------------------
+
+type Flightish = { handoffUnrecovered?: boolean; retainedLocalCustody?: boolean; steering: { markCancelled(): void; endFencedFlight(reason: string): void } };
+for (const [what, arrange, arm] of [
+  ["a cancel", (f: Flightish) => f.steering.markCancelled(), "handlePausePark"],
+  ["a claim fence", (f: Flightish) => f.steering.endFencedFlight("released"), "handlePausePark"],
+] as const) {
+  it(`4 ${what === "a cancel" ? "l1" : "l2"}: ${what} observed, then a raw PauseNowSignal escaping the unrecovered handoff keeps today's arm, not the custody stop`, async t => {
+    const rig = await handoffRig();
+    await rig.park();
+    const claim = rig.resume(2);
+    offerClaimed(rig, 2, claim);
+    const calls = watchWrites(t, rig);
+    spyOn(t, rig.runner, "retainedSameGateHandoff", (async (_claim: unknown, flight: Flightish) => {
+      flight.handoffUnrecovered = true;
+      flight.retainedLocalCustody = true;
+      arrange(flight);
+      throw new PauseNowSignal();
+    }) as never);
+    assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the flight ended");
+    const custodyStopLogged = (rig.lines as { msg?: string }[]).some(l => l.msg === "retained same-gate handoff: custody stop before recovery");
+    assert.equal(custodyStopLogged, false, `${what} keeps precedence over the custody stop mapping`);
+    assert.equal(arm, "handlePausePark");
+    assert.ok(calls().includes("handlePausePark"), "today's PauseNowSignal arm ran (it is what a cancel or a fence meets without the handoff)");
+  });
+}
+
+// --- 5 (h): a readopted applied:false running ACK of a newer claim never lifts the entry of an earlier custody stop ----------
+
+it("5 (h): a custody stop at G, then a G+1 claim whose first running ACK is a readopted applied:false echoing running, keeps G's entry", async () => {
+  const rig = await handoffRig();
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  api.requestCredentialSwitch(rig.runId, 2, "op-h");
+  assert.equal(await settled(rig.runner.execute(claim), 8000), true, "the first flight stopped on the switch");
+  assertCustodyStop(rig, "custody stop at G");
+  api.clearCredentialSwitch(rig.runId);
+  const next = rig.resume(3);
+  api.setGuardedHold(rig.runId, { holdId: HOLD_ID, repoId: next.repo.id, generation: 3 });
+  api.setOwnershipStatus(rig.runId, "running", 3); // the heartbeat readoption before the first running report
+  api.registerClaim(next);
+  const done = rig.runner.execute(next);
+  assert.ok(await until(() => api.crossCheckRunningRefusals.some(r => r.runId === rig.runId && r.status === "running")),
+    "the first running of G+1 was refused with an echoed running");
+  const entry = client.custody()?.entry(rig.runId)?.entry;
+  assert.equal(entry?.holdId, HOLD_ID, "the custody entry from G survives");
+  assert.equal(entry?.generation, 2, "still protected at G");
+  send(rig.runId, row("cancel"));
+  await settled(done, 6000);
+});
+
+// --- 2: the pre-clone parks send nothing when the custody fence refuses the release ------------------------------------------
+
+type ParkInternals = {
+  handleForgeUnreachableAtClone(err: unknown, claim: unknown, flight: unknown, reportState: unknown, log: unknown, home: unknown): Promise<string>;
+  handleDataVolumeFull(err: unknown, claim: unknown, flight: unknown, reportState: unknown, log: unknown, home: unknown): Promise<string>;
+};
+for (const [what, method, make] of [
+  ["forge park", "handleForgeUnreachableAtClone", () => new (class extends Error { override name = "ForgeUnreachableAtCloneError"; })("forge down")],
+  ["data-volume park", "handleDataVolumeFull", () => new DataVolumeFullError("preflight")],
+] as const) {
+  it(`2: the ${what} returns "stop" and sends no park when the custody fence refuses its pre-clone release`, async () => {
+    const { rig, done } = await presented();
+    const features = client.protocolFeatures;
+    // The older-api shape: an exact-echo release first, no typed park.
+    client.protocolFeatures = [...features.filter(f => f !== "recovery_park_cause"), "recovery_release_exact_echo"];
+    try {
+      const flight = { runId: rig.runId, batcher: { close: async () => undefined }, barePath: undefined, steering: {} };
+      const sent: unknown[] = [];
+      const before = api.custodyRequests.length;
+      const lower = { ...rig.claim, claim_generation: 1, inventory_guarded: false, publication_resume: undefined };
+      const verdict = await (rig.runner as unknown as ParkInternals)[method](make(), lower, flight,
+        async (body: unknown) => { sent.push(body); return {}; }, { warn: () => undefined, info: () => undefined }, undefined);
+      assert.equal(verdict, "stop");
+      assert.deepEqual(sent, [], "no park was reported");
+      assert.equal(api.custodyRequests.length, before, "no release reached the api");
+    } finally {
+      client.protocolFeatures = features;
+    }
+    send(rig.runId, row("cancel"));
+    await done;
+  });
+}

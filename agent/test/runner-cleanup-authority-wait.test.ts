@@ -15,7 +15,8 @@ import type { WorkerClient } from "../src/client.js";
 import { testLockOptions } from "./authority-test-support.js";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { defaultGitleaksShim } from "./gitleaks-shim.js";
-import { nullLogger, testGitCacheOptions } from "./helpers.js";
+import { CustodyAuthority } from "../src/custody-authority.js";
+import { nullLogger, recordingLogger, testGitCacheOptions } from "./helpers.js";
 
 // issue #3404 M2 rework 13 item 3 — the recovery-pin deletion at an authorized cancellation/park cleanup waits for A on
 // shutdown and the independent maintenance budget only. The flight's cancel/lifecycle signals are already
@@ -168,6 +169,7 @@ describe("cancellation/park cleanup waits for A without the flight's aborted sig
     const client = {
       protocolFeatures: ["recovery_release_exact_echo"],
       hasHeldPublicationV2: () => false,
+      attachCustodyAuthority: () => undefined,
       releaseRecoveryCustody: async (runId: string, generation: number) => { released.push([runId, generation]); return ack; },
     };
     const recovery = {
@@ -286,6 +288,38 @@ describe("cancellation/park cleanup waits for A without the flight's aborted sig
       assert.equal(await internals().disposeCredentialFreeOwnerCancel(claim(GEN + 1), cancelledFlight()), "retained");
       assert.equal(pinPresent(bare), true);
       assert.deepEqual(released, []);
+    });
+
+    // Issue #4158: the custody authority's dispatch check, as the real client applies it before any I/O. The stub client here
+    // raises the very refusal the authority raises; a protected lower generation is logged and left to the settler.
+    describe("under a custody authority", () => {
+      const protectAt = (generation: number): CustodyAuthority => {
+        const authority = new CustodyAuthority();
+        authority.protect({ runId: RUN, generation, registrationToken: Symbol("flight"), registerNonce: "n", holdId: "hold-4158", repoId: "repo-1" });
+        const stub = (runner as unknown as { client: { releaseRecoveryCustody: (runId: string, generation: number) => Promise<unknown> } }).client;
+        const inner = stub.releaseRecoveryCustody;
+        stub.releaseRecoveryCustody = async (runId, generation) => { authority.check({ runId, targetGeneration: generation }); return inner(runId, generation); };
+        return authority;
+      };
+
+      it("a release at the protected generation passes", async () => {
+        protectAt(GEN);
+        assert.equal(await internals().disposeCredentialFreeOwnerCancel(claim(), cancelledFlight()), "released");
+        assert.deepEqual(released, [[RUN, GEN]]);
+      });
+
+      it("a release below the protected generation is refused, logged, and left to the settler (retained, nothing sent)", async () => {
+        protectAt(GEN + 1);
+        const { logger, lines } = recordingLogger();
+        const flight = { ...cancelledFlight(), runLog: logger };
+        assert.equal(await internals().disposeCredentialFreeOwnerCancel(claim(), flight), "retained");
+        assert.deepEqual(released, [], "no release was sent");
+        assert.deepEqual(forgotten, []);
+        assert.equal(pinPresent(bare), true, "the pin stays");
+        assert.equal((lines as { level?: string; msg?: string; error?: string }[]).some(l =>
+          l.level === "warn" && l.msg === "owner cancel disposition incomplete; retaining source and journal" && /custody fence/.test(l.error ?? "")), true,
+        "the refusal was logged");
+      });
     });
 
     it("a release acknowledgement with released:false retains the pin", async () => {
