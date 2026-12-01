@@ -254,7 +254,7 @@ func admitRetainedHandoff(owned store.Run, req StateRequest, tracked bool, d gat
 func (s *Service) retainedGateRetainable(ctx context.Context, live pgxClaimFinishTx, locked store.Run, payload *ClaimPayload, workerID uuid.UUID) (ok bool) {
 	if payload == nil || payload.ResumePhase != "awaiting_approval" || payload.PlanApproved ||
 		locked.Status != "claimed" || locked.AutoApprove || locked.Harness != harnessClaude ||
-		!(locked.PlanCrossCheckGated || locked.PlanCrossCheckRequired) ||
+		(!locked.PlanCrossCheckGated && !locked.PlanCrossCheckRequired) ||
 		locked.GateRevision <= 0 || payload.ResumeGateRevision != locked.GateRevision {
 		return false
 	}
