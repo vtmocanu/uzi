@@ -1,6 +1,10 @@
 #!/bin/sh
 # Assert the chart renders the api container's GOMEMLIMIT (issue #4910) as floor(0.9 x
-# api.resources.limits.memory), in plain bytes, and ONLY when that is safe to derive.
+# api.resources.limits.memory), in plain bytes, and ONLY when that is safe to derive. The
+# second half of this script (cases (k) to (o)) asserts the api's disk-backed broker scratch,
+# also issue #4910: the broker-scratch emptyDir and its mount, the three UZI_BROKER_SCRATCH_*
+# variables derived from api.brokerScratch.sizeLimit, the 256Mi margin rule, the
+# api.resources.limits.ephemeral-storage rule and the reserved keys. See "BROKER SCRATCH" below.
 #
 # usage: scripts/assert-api-memory-render.sh [chart-dir]
 #
@@ -21,6 +25,16 @@
 # E) or a decimal exponent e/E in [-9, 18]. Bytes are rounded UP, then capped at 2^62. Any
 # other spelling gets NO derived GOMEMLIMIT and must NEVER fail the render; the operator sets
 # api.config.GOMEMLIMIT. A derived value of 0 is not rendered either.
+#
+# BROKER SCRATCH. Unlike GOMEMLIMIT, the scratch variables are derived with a parser that must
+# FAIL the render when it cannot read api.brokerScratch.sizeLimit (the budget cannot be derived
+# without it), so a refusal is asserted by exit status AND by the exact message text: a render
+# that fails for an unrelated reason must not pass a case. EXPECTED VALUES are literals from
+# exact integer arithmetic done outside the chart: total = floor(sizeLimit / 2), per-request =
+# min(1073741824, total), and the render is refused when sizeLimit - total < 268435456 (256Mi,
+# which is sizeLimit >= 536870911 bytes, 512Mi at a whole Mi) or when a set
+# limits.ephemeral-storage is below sizeLimit + 268435456. Only a missing (null) value is
+# "unset": an empty string is an unsupported spelling.
 #
 # OFFLINE, AND NON-VACUOUS. `helm template` against a temp copy of the chart with the CNPG
 # subchart dependency stripped. Every absence is asserted on a render that provably has an
@@ -128,6 +142,91 @@ expect_gomemlimit() {
     ok "$_label -> $_got"
   else
     bad "$_label rendered GOMEMLIMIT '$_got', expected '$_want'"
+  fi
+}
+
+# env_values <deployment-file> <name>: the value of every env entry of the api container with
+# that name, comma-joined ("ABSENT" when there is none, so a duplicate shows as "a,b").
+env_values() {
+  _v=$(yq "[.spec.template.spec.containers[0].env[] | select(.name == \"$2\") | .value] | join(\",\")" "$1")
+  case "$_v" in
+    ''|'""') echo "ABSENT" ;;
+    *) echo "$_v" ;;
+  esac
+}
+
+# scratch_summary <deployment-file> <want-size>: one line with everything the render says about
+# the broker scratch, for an exact comparison:
+#   size    the broker-scratch volume's emptyDir.sizeLimit ("-" when <want-size> is "-")
+#   keys    the emptyDir's keys, so NO medium (a memory-backed volume) and nothing else
+#   dir/bytes/request   the three UZI_BROKER_SCRATCH_* env values
+#   entries/types       how many of the three entries exist, and that every value is a string
+#   mounts  every mount of the volume in EVERY container and init container
+scratch_summary() {
+  _size=$(yq '[.spec.template.spec.volumes[] | select(.name == "broker-scratch") | .emptyDir.sizeLimit] | join(",")' "$1")
+  { [ -n "$_size" ] && [ "$_size" != '""' ]; } || _size="ABSENT"
+  [ "$2" != "-" ] || _size="-"
+  _keys=$(yq '[.spec.template.spec.volumes[] | select(.name == "broker-scratch") | .emptyDir | keys | join("+")] | join(",")' "$1")
+  _sel='select(.name == "UZI_BROKER_SCRATCH_DIR" or .name == "UZI_BROKER_SCRATCH_BYTES" or .name == "UZI_BROKER_SCRATCH_REQUEST_BYTES")'
+  _entries=$(yq "[.spec.template.spec.containers[0].env[] | $_sel] | length" "$1")
+  _types=$(yq "[.spec.template.spec.containers[0].env[] | $_sel | .value | tag] | unique | join(\",\")" "$1")
+  # shellcheck disable=SC2016 # the single-quoted program is yq's; $c is a yq variable
+  _mounts=$(yq '.spec.template.spec | ([.containers[] | .name as $c | (.volumeMounts // [])[] | select(.name == "broker-scratch") | $c + ":" + .mountPath] + [(.initContainers // [])[] | .name as $c | (.volumeMounts // [])[] | select(.name == "broker-scratch") | $c + ":" + .mountPath]) | join(",")' "$1")
+  echo "size=$_size keys=$_keys dir=$(env_values "$1" UZI_BROKER_SCRATCH_DIR) bytes=$(env_values "$1" UZI_BROKER_SCRATCH_BYTES) request=$(env_values "$1" UZI_BROKER_SCRATCH_REQUEST_BYTES) entries=$_entries types=$_types mounts=$_mounts"
+}
+
+# expect_scratch <label> <want-size> <want-total> <want-request> [helm args...]
+#   <want-size>     the exact rendered emptyDir.sizeLimit, or "-" to skip it
+#   <want-total>    the exact UZI_BROKER_SCRATCH_BYTES
+#   <want-request>  the exact UZI_BROKER_SCRATCH_REQUEST_BYTES
+# The volume is disk-backed (its only key is sizeLimit), mounted at the path in the api
+# container and nowhere else, and the directory variable is the mount path.
+expect_scratch() {
+  _label="$1"; _wsize="$2"; _wtotal="$3"; _wreq="$4"; shift 4
+  if ! render "$WORK/s.yaml" api-deployment.yaml "$@"; then
+    bad "$_label: the render FAILED: $(head -c 300 "$WORK/s.yaml.err")"
+    return 0
+  fi
+  sanity "$_label" "$WORK/s.yaml"
+  _got=$(scratch_summary "$WORK/s.yaml" "$_wsize")
+  _want="size=$_wsize keys=sizeLimit dir=/var/lib/uzi/broker-scratch bytes=$_wtotal request=$_wreq entries=3 types=!!str mounts=api:/var/lib/uzi/broker-scratch"
+  if [ "$_got" = "$_want" ]; then
+    ok "$_label -> $_got"
+  else
+    bad "$_label rendered '$_got', expected '$_want'"
+  fi
+}
+
+# expect_ephemeral <label> <want-request> <want-limit> [helm args...]: the render SUCCEEDS and
+# the api container's requests.ephemeral-storage / limits.ephemeral-storage are exactly these
+# ("ABSENT" for none).
+expect_ephemeral() {
+  _label="$1"; _wreq="$2"; _wlim="$3"; shift 3
+  if ! render "$WORK/e.yaml" api-deployment.yaml "$@"; then
+    bad "$_label: the render FAILED: $(head -c 300 "$WORK/e.yaml.err")"
+    return 0
+  fi
+  sanity "$_label" "$WORK/e.yaml"
+  _got="request=$(yq '.spec.template.spec.containers[0].resources.requests["ephemeral-storage"] // "ABSENT"' "$WORK/e.yaml") limit=$(yq '.spec.template.spec.containers[0].resources.limits["ephemeral-storage"] // "ABSENT"' "$WORK/e.yaml")"
+  if [ "$_got" = "request=$_wreq limit=$_wlim" ]; then
+    ok "$_label -> $_got"
+  else
+    bad "$_label rendered '$_got', expected 'request=$_wreq limit=$_wlim'"
+  fi
+}
+
+# expect_refused <label> <want-message> [helm args...]: the render FAILS, and its error carries
+# <want-message> verbatim, so a render that fails for an unrelated reason does not pass the case.
+expect_refused() {
+  _label="$1"; _msg="$2"; shift 2
+  if render "$WORK/r.yaml" api-deployment.yaml "$@"; then
+    bad "$_label: the render SUCCEEDED, expected it to fail with: $_msg"
+    return 0
+  fi
+  if grep -F -q -- "$_msg" "$WORK/r.yaml.err"; then
+    ok "$_label -> refused: $_msg"
+  else
+    bad "$_label: the render failed WITHOUT the expected message '$_msg': $(head -c 300 "$WORK/r.yaml.err")"
   fi
 }
 
@@ -281,8 +380,140 @@ expect_gomemlimit "(i) api.config and api.secretEnv both set" "secret:gomemlimit
 # --- (j) a different limit changes the derived value (the value is not a constant) --------------
 expect_gomemlimit "(j) limits.memory 2Gi" 1932735283 2Gi --set-string api.resources.limits.memory=2Gi
 
+# =============================== BROKER SCRATCH (issue #4910) ================================
+
+# --- (k) default values: a 2Gi disk-backed emptyDir, mounted only in the api container -----------
+# The totals are 50% of 2Gi = 1073741824, and min(1 GiB, 1073741824) = 1073741824; the request
+# for ephemeral storage is the chart's 2560Mi (2Gi + 512Mi) and no limit is set.
+expect_scratch "(k) default values (sizeLimit 2Gi)" 2Gi 1073741824 1073741824
+expect_ephemeral "(k) default values: requests.ephemeral-storage 2560Mi, no limit" 2560Mi ABSENT
+# The three variables are Deployment env entries, never ConfigMap keys, and no env name repeats.
+if [ "$(yq '[.data | keys | .[] | select(. == "UZI_BROKER_SCRATCH_DIR" or . == "UZI_BROKER_SCRATCH_BYTES" or . == "UZI_BROKER_SCRATCH_REQUEST_BYTES")] | length' "$WORK/cm.yaml")" = "0" ]; then
+  ok "(k) the broker scratch variables are Deployment env entries, not api ConfigMap keys"
+else
+  bad "(k) the api ConfigMap carries a UZI_BROKER_SCRATCH_* key"
+fi
+if [ "$(yq '.spec.template.spec.containers[0].env | ([.[].name] | length) - ([.[].name] | unique | length)' "$WORK/default.yaml")" = "0" ]; then
+  ok "(k) no env name repeats on the api container"
+else
+  bad "(k) an env name repeats on the api container"
+fi
+
+# --- (l) sizeLimit derives the totals: floor(b / 2), and min(1073741824, total) ----------------
+# 4Gi and 3Gi cap the request at 1 GiB; 2049Mi is the first Mi above the cap (total 1074266112
+# > 1073741824) and 2047Mi the last below it (total = request = 1073217536); 1Gi gives
+# request = total. 512Mi has a margin of exactly 256Mi; 536870911 is the smallest byte count
+# that passes (total 268435455, margin 268435456). 1073741825 is odd, so floor(b / 2) drops half
+# a byte. A plain byte count and the other spellings are the same grammar as GOMEMLIMIT's.
+while read -r spelling want_total want_request; do
+  [ -n "$spelling" ] || continue
+  expect_scratch "(l) sizeLimit $spelling" "$spelling" "$want_total" "$want_request" \
+    --set-string "api.brokerScratch.sizeLimit=$spelling"
+done <<'EOF'
+2Gi 1073741824 1073741824
+4Gi 2147483648 1073741824
+3Gi 1610612736 1073741824
+1Gi 536870912 536870912
+2047Mi 1073217536 1073217536
+2049Mi 1074266112 1073741824
+512Mi 268435456 268435456
+536870911 268435455 268435455
+1073741825 536870912 536870912
+2147483648 1073741824 1073741824
+1000M 500000000 500000000
+EOF
+# A typed number (--set gives an int64) renders as its byte count; a values-file number is a
+# float64 that prints as 2.147483648e+09, so it too renders as the byte count ("-" skips the
+# literal there only to keep the assertion on the values, which are exact).
+expect_scratch "(l) --set sizeLimit=2147483648 (int64)" 2147483648 1073741824 1073741824 \
+  --set api.brokerScratch.sizeLimit=2147483648
+printf 'api:\n  brokerScratch:\n    sizeLimit: 2147483648\n' > "$WORK/v-scratch.yaml"
+expect_scratch "(l) values file sizeLimit: 2147483648 (float64)" 2147483648 1073741824 1073741824 \
+  -f "$WORK/v-scratch.yaml"
+# A removed (null) sizeLimit is "unset" and falls back to the 2Gi default.
+expect_scratch "(l) sizeLimit removed (null) falls back to 2Gi" 2Gi 1073741824 1073741824 \
+  --set api.brokerScratch.sizeLimit=null
+expect_scratch "(l) api.brokerScratch removed (null) falls back to 2Gi" 2Gi 1073741824 1073741824 \
+  --set api.brokerScratch=null
+
+# --- (m) a sizeLimit that leaves less than 256Mi, or that cannot be parsed, fails the render ----
+# 511Mi = 535822336 (total 267911168), one byte under the 536870911 boundary (total 268435455,
+# margin 268435455), 0 and 1Mi. The message names the budget and the volume in bytes.
+expect_refused "(m) sizeLimit 511Mi" \
+  "api.brokerScratch.sizeLimit 511Mi leaves less than the 256Mi margin between the broker scratch budget (267911168 bytes, 50% of it) and the volume size (535822336 bytes)" \
+  --set-string api.brokerScratch.sizeLimit=511Mi
+expect_refused "(m) sizeLimit 536870910 (one byte under the boundary)" \
+  "api.brokerScratch.sizeLimit 536870910 leaves less than the 256Mi margin between the broker scratch budget (268435455 bytes, 50% of it) and the volume size (536870910 bytes)" \
+  --set-string api.brokerScratch.sizeLimit=536870910
+expect_refused "(m) sizeLimit 0" \
+  "api.brokerScratch.sizeLimit 0 leaves less than the 256Mi margin between the broker scratch budget (0 bytes, 50% of it) and the volume size (0 bytes)" \
+  --set-string api.brokerScratch.sizeLimit=0
+expect_refused "(m) sizeLimit 1Mi" \
+  "api.brokerScratch.sizeLimit 1Mi leaves less than the 256Mi margin between the broker scratch budget (524288 bytes, 50% of it) and the volume size (1048576 bytes)" \
+  --set-string api.brokerScratch.sizeLimit=1Mi
+# Spellings outside the helper's frozen grammar (the same one GOMEMLIMIT uses), including the
+# empty string (only a MISSING value is unset): the budget cannot be derived, so the render fails
+# and asks for a supported spelling.
+for spelling in 2GiB 2gi .5Gi garbage -2Gi 1e999 1e19 ''; do
+  expect_refused "(m) unsupported sizeLimit '$spelling'" \
+    "api.brokerScratch.sizeLimit \"$spelling\" is not a supported quantity spelling, so the broker scratch budget cannot be derived from it. Use a number with an optional binary suffix" \
+    --set-string "api.brokerScratch.sizeLimit=$spelling"
+done
+
+# --- (n) api.resources.limits.ephemeral-storage, when set, must be >= sizeLimit + 256Mi ---------
+# With the default 2Gi that is 2415919104 bytes: 2304Mi exactly passes and 2303Mi fails, in every
+# spelling (2.25Gi, a plain byte count, a decimal 2500M); 2400M (2400000000) fails. With 4Gi it
+# is 4563402752 = 4352Mi. A limit in a spelling the helper does not know fails too, so it cannot
+# bypass the rule, as does an empty string (only a MISSING limit is unset) and a limit of 0.
+for spelling in 2304Mi 2.25Gi 2415919104 2500M 3Gi; do
+  expect_ephemeral "(n) limits.ephemeral-storage $spelling (sizeLimit 2Gi)" 2560Mi "$spelling" \
+    --set-string "api.resources.limits.ephemeral-storage=$spelling"
+done
+expect_ephemeral "(n) --set limits.ephemeral-storage=2415919104 (int64)" 2560Mi 2415919104 \
+  --set api.resources.limits.ephemeral-storage=2415919104
+expect_ephemeral "(n) limits.ephemeral-storage 4352Mi (sizeLimit 4Gi)" 2560Mi 4352Mi \
+  --set-string api.brokerScratch.sizeLimit=4Gi --set-string api.resources.limits.ephemeral-storage=4352Mi
+while read -r spelling need; do
+  [ -n "$spelling" ] || continue
+  expect_refused "(n) limits.ephemeral-storage $spelling (sizeLimit 2Gi)" \
+    "api.resources.limits.ephemeral-storage $spelling is below api.brokerScratch.sizeLimit plus the 256Mi margin ($need bytes needed)" \
+    --set-string "api.resources.limits.ephemeral-storage=$spelling"
+done <<'EOF'
+2303Mi 2415919104
+2415919103 2415919104
+2400M 2415919104
+2Gi 2415919104
+0 2415919104
+EOF
+expect_refused "(n) --set limits.ephemeral-storage=2415919103 (int64)" \
+  "api.resources.limits.ephemeral-storage 2415919103 is below api.brokerScratch.sizeLimit plus the 256Mi margin (2415919104 bytes needed)" \
+  --set api.resources.limits.ephemeral-storage=2415919103
+expect_refused "(n) limits.ephemeral-storage 4351Mi (sizeLimit 4Gi)" \
+  "api.resources.limits.ephemeral-storage 4351Mi is below api.brokerScratch.sizeLimit plus the 256Mi margin (4563402752 bytes needed)" \
+  --set-string api.brokerScratch.sizeLimit=4Gi --set-string api.resources.limits.ephemeral-storage=4351Mi
+for spelling in 3GiB 3gi .5Gi garbage 1e999 ''; do
+  expect_refused "(n) unsupported limits.ephemeral-storage '$spelling'" \
+    "api.resources.limits.ephemeral-storage \"$spelling\" is not a supported quantity spelling, so it cannot be checked against api.brokerScratch.sizeLimit plus the 256Mi margin" \
+    --set-string "api.resources.limits.ephemeral-storage=$spelling"
+done
+
+# --- (o) the three variables are reserved: any of them in api.config or api.secretEnv fails -----
+# Whatever the value, because a value the render cannot see would bypass the margin and
+# ephemeral-storage rules above.
+for name in UZI_BROKER_SCRATCH_DIR UZI_BROKER_SCRATCH_BYTES UZI_BROKER_SCRATCH_REQUEST_BYTES; do
+  for where in config secretEnv; do
+    expect_refused "(o) api.$where.$name" \
+      "Set $name through api.brokerScratch.sizeLimit, not api.$where" \
+      --set-string "api.$where.$name=anything"
+  done
+done
+expect_refused "(o) api.config.UZI_BROKER_SCRATCH_BYTES with an empty value" \
+  "Set UZI_BROKER_SCRATCH_BYTES through api.brokerScratch.sizeLimit, not api.config" \
+  --set-string "api.config.UZI_BROKER_SCRATCH_BYTES="
+
 if [ "$fail" -ne 0 ]; then
-  echo "FAIL: the api GOMEMLIMIT is NOT rendered as documented" >&2
+  echo "FAIL: the api GOMEMLIMIT or the api broker scratch is NOT rendered as documented" >&2
   exit 1
 fi
 echo "OK: the api GOMEMLIMIT is floor(0.9 x limits.memory) in bytes for every supported spelling, capped at 2^62, absent for an unsupported or absent limit, never fails the render, and never overrides api.config or api.secretEnv"
+echo "OK: the api broker scratch is a disk-backed emptyDir mounted only in the api container, with UZI_BROKER_SCRATCH_{DIR,BYTES,REQUEST_BYTES} derived exactly from api.brokerScratch.sizeLimit; the render fails below the 256Mi margin, for an unparseable sizeLimit or ephemeral-storage limit, for a limit under sizeLimit + 256Mi, and for a reserved key in api.config or api.secretEnv"

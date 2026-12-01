@@ -1477,6 +1477,105 @@ must come from the Secret.
 `task render:api-memory-check` asserts all of the above offline, with exact values per
 spelling (it needs `helm` and `yq`; CI runs it through `task render:openshift-check`).
 
+## API push broker scratch (issue #4910)
+
+The api's checkpoint push broker fetches repository content from the forge (a shallow base
+snapshot per destination ref) and applies the worker's pack on top of it before it publishes.
+That content lives on **disk**, in a private directory the broker creates for each request
+and removes when the request ends (a held-publication or terminal-preservation request keeps
+its directory until after its send), not in the api's memory.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `UZI_BROKER_SCRATCH_DIR` | the OS temp directory (`os.TempDir()`) | A directory the api can write to. The api creates `uzi-pushbroker` (mode `0700`) inside it and refuses to boot unless that is a real directory owned by the api's user with no group or other access, and unless it can take an exclusive lock on it, because two processes must never share a scratch root. At boot it removes the `req-<32 hex>` directories a previous process left behind. |
+| `UZI_BROKER_SCRATCH_BYTES` | `2147483648` (2 GiB) | The process-wide scratch budget, shared by every concurrent request, in plain decimal bytes (no suffix). |
+| `UZI_BROKER_SCRATCH_REQUEST_BYTES` | `1073741824` (1 GiB) | One request's budget, in plain decimal bytes. It must not exceed `UZI_BROKER_SCRATCH_BYTES`: the api refuses to boot otherwise. |
+
+`docker-compose.yml` sets none of them, so a compose api runs on these defaults.
+
+### Helm: `api.brokerScratch.sizeLimit`
+
+The chart has one knob, `api.brokerScratch.sizeLimit` (default `2Gi`). It is the `sizeLimit` of
+a **disk-backed** `emptyDir` (never `medium: Memory`), mounted at
+`/var/lib/uzi/broker-scratch` in the api container only. The chart derives the three
+variables from it:
+
+| `sizeLimit` | `UZI_BROKER_SCRATCH_DIR` | `UZI_BROKER_SCRATCH_BYTES` (50%, rounded down) | `UZI_BROKER_SCRATCH_REQUEST_BYTES` (the smaller of 1 GiB and the total) |
+|---|---|---|---|
+| `2Gi` (default) | `/var/lib/uzi/broker-scratch` | `1073741824` | `1073741824` |
+| `4Gi` | `/var/lib/uzi/broker-scratch` | `2147483648` | `1073741824` |
+| `1Gi` | `/var/lib/uzi/broker-scratch` | `536870912` | `536870912` |
+| `512Mi` | `/var/lib/uzi/broker-scratch` | `268435456` | `268435456` |
+
+The three variables are **reserved**: setting any of them in `api.config` or `api.secretEnv`
+fails the render, because a value the chart cannot see would bypass the rules below. The
+chart also fails the render when:
+
+- **`sizeLimit` leaves less than a 256Mi margin.** The render requires `sizeLimit` minus the
+  total budget to be at least `256Mi`. At the 50% budget that means `sizeLimit` of `512Mi` or
+  more (`511Mi` fails).
+- **`sizeLimit` is not a supported spelling.** The budget cannot be derived from it, so,
+  unlike `GOMEMLIMIT` above, the render fails and asks for a supported spelling. The
+  grammar is the one under "Supported spellings" above (`2Gi`, `2048Mi` and `2147483648`
+  work; `2GiB` does not).
+- **`api.resources.limits.ephemeral-storage` is set and is below `sizeLimit` plus `256Mi`**
+  (`2304Mi` with the default `sizeLimit`; `2303Mi` fails). A limit written in an unsupported
+  spelling (`3GiB`) fails the render too, so it cannot bypass the rule. An unset limit is not
+  checked.
+
+`api.resources.requests.ephemeral-storage` defaults to `2560Mi`: the default `sizeLimit` plus
+the 64Mi `/tmp` volume and headroom for container logs. The chart does not tie the request to
+`sizeLimit`, so raise it when you raise `sizeLimit`.
+
+### What the budget is, and what it is not
+
+**The budget is a margin, not a filesystem-proof bound.** The broker reserves bytes before it
+writes and, after each phase (the fetch and install, and the worker-pack apply), raises a
+request's charge to the allocated size it measures on disk. Allocation that the reservations
+under-count until the next measurement is covered **only by the margin** between the budget
+and `sizeLimit`. That includes filesystem metadata, directory growth and, on XFS, speculative
+preallocation.
+
+- **XFS:** the speculative preallocation of a single fetch near its budget can transiently
+  use up the whole margin. Exceeding the `emptyDir` `sizeLimit` evicts the api pod, and the
+  api is a single replica. This is disclosed, not prevented: on XFS, use a larger
+  `sizeLimit` (the budget follows it), so the margin grows with it.
+- **Node disk:** repository content sits on the node's disk while a request runs, and
+  after an api crash until the next boot reclaims it. Size the node's ephemeral storage for
+  `sizeLimit`, and keep the pod's `ephemeral-storage` request at or above it (the chart
+  enforces `sizeLimit` plus `256Mi` only on a limit you set).
+- **Node-pressure eviction:** kubelet can evict the pod for node disk pressure before
+  any `ENOSPC` reaches the api, and the broker does not control that.
+
+### When the scratch is full: `busy`
+
+A publish that cannot get scratch is **refused before anything is sent to the forge**, and
+answered as a busy skip that the caller retries: the live checkpoint publish answers `200`
+with `{"published": false, "ref": "", "skipped": "busy"}`, and the held-publication and
+terminal-preservation routes answer `429` `busy` with `Retry-After: 5`. This covers:
+
+- a request whose scratch need passes **its per-request budget** (a repository whose base
+  snapshot is larger than the per-request budget gets `busy` on every attempt: retrying does
+  not help, and the chart caps the per-request budget at 1 GiB);
+- a fetched base snapshot that **declares more than 500,000 objects**, which the broker
+  refuses as soon as the pack header arrives, before downloading the rest; and
+- the **process-wide total** being exhausted by other requests, which clears as they finish.
+
+A per-request budget or object-count refusal logs a warning carrying the repository's UUID.
+
+**Degraded mode.** At boot, after it removes what a previous process left, the api scans
+what remains in the scratch directory so it can charge that against the total. If that scan
+fails, the api starts **degraded**: it charges the whole total, and every publication is
+answered `busy` (the same answer as above, so callers see no difference), with
+`scratch_degraded=true` in the api's logs. A background rescan, at most every 60 seconds, ends the degraded mode as soon as
+it succeeds; the api logs an ERROR when it enters and an INFO when it recovers. A scratch
+cleanup the api could not verify is likewise retried in the background, and its bytes stay
+charged until it succeeds.
+
+`task render:api-memory-check` also asserts the render rules above (exact bytes per
+`sizeLimit`, the margin and ephemeral-storage refusals with their messages, and the reserved
+keys).
+
 ## Database connection memory and sizing (issue #4591)
 
 Each api pool connection is one PostgreSQL backend process. pgx caches every parameterised
