@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -46,7 +47,7 @@ func TestWorkerSupportsProviderCodexChecker(t *testing.T) {
 // assembleClaim keeps refusing a provider-bound CLAUDE-harness cross_check even on a worker
 // advertising every capability, while a Codex-harness one gets past the refusal term to the
 // capability check: refused without codex_provider_checker_v1, and (with it) past every refusal and
-// into the claim body, which a nil-embedding store cannot serve (it panics there).
+// into the claim body, proven by GetRunClaimContext returning the errClaimBodyReached sentinel.
 func TestAssembleClaimProviderCrossCheckLane(t *testing.T) {
 	allCaps := store.Worker{ProtocolCapabilities: append(append([]string{
 		capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1,
@@ -64,12 +65,29 @@ func TestAssembleClaimProviderCrossCheckLane(t *testing.T) {
 		t.Fatalf("codex provider cross_check without the checker capability err = %v, want errProviderLaneClaimRefused", err)
 	}
 
-	var reached any
-	func() {
-		defer func() { reached = recover() }()
-		_, _ = (&Service{}).assembleClaim(context.Background(), allCaps, codex)
-	}()
-	if reached == nil {
-		t.Fatal("codex provider cross_check on a capable worker was refused before the claim body")
+	stub := &claimBodySentinelStore{t: t, want: codex.ID}
+	_, err := (&Service{q: stub}).assembleClaim(context.Background(), allCaps, codex)
+	if !errors.Is(err, errClaimBodyReached) {
+		t.Fatalf("codex provider cross_check on a capable worker err = %v, want errClaimBodyReached (refused before the claim body?)", err)
 	}
+}
+
+// errClaimBodyReached is what claimBodySentinelStore.GetRunClaimContext returns. It must not be
+// pgx.ErrNoRows: assembleClaim handles that by querying further on the nil embedded Store.
+var errClaimBodyReached = errors.New("claim body reached")
+
+// claimBodySentinelStore embeds a nil Store and serves only GetRunClaimContext, the first query
+// the claim body issues after every provider-lane refusal.
+type claimBodySentinelStore struct {
+	Store
+	t    *testing.T
+	want uuid.UUID
+}
+
+func (s *claimBodySentinelStore) GetRunClaimContext(_ context.Context, runID uuid.UUID) (store.GetRunClaimContextRow, error) {
+	if runID != s.want {
+		s.t.Errorf("GetRunClaimContext(%s), want %s", runID, s.want)
+		return store.GetRunClaimContextRow{}, errors.New("unexpected run id")
+	}
+	return store.GetRunClaimContextRow{}, errClaimBodyReached
 }

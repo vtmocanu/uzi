@@ -7380,7 +7380,9 @@ export interface AnalyticsReliabilityDTO extends AnalyticsEnvelopeDTO {
 
 // ── Capacity analytics (issue #4731) ─────────────────────────────────────────
 // GET /api/analytics/capacity and GET /api/admin/analytics/capacity. Every slice is
-// non-null on the wire. A null value always travels with a reason from a closed set.
+// non-null on the wire. A null value always travels with a reason from a closed set; the sampled
+// worker slots (issue #4893) add no_samples, no_capacity_samples, no_use_samples, zero_denominator,
+// outside_retention and before_first_sample to it, and worker_samples_not_attributable on its scope.
 
 export interface AnalyticsCapacityFiltersDTO {
   /** The authorized repo filter, null when none was given. */
@@ -7460,6 +7462,11 @@ export interface AnalyticsCapacityUsageWaitDTO {
 }
 
 export interface AnalyticsCapacityNotTrackedDTO {
+  /**
+   * "slot_count" and "utilization" appear only in a stored all-time document built before the
+   * sampled worker slots existed (issue #4893); a current response lists "historical_provider_headroom"
+   * and "parked_duration" only.
+   */
   measure: "historical_provider_headroom" | "slot_count" | "utilization" | "parked_duration";
   /** Always null. */
   value: number | null;
@@ -7516,6 +7523,100 @@ export interface AnalyticsCapacityGaugesDTO {
   codex: AnalyticsCapacityCodexGaugeDTO;
 }
 
+/**
+ * Why a sampled-slots bucket has no value at all (every value null): the bucket has no duration
+ * (`zero_duration_bucket`), is wholly older than the retention horizon (`outside_retention`), is
+ * wholly before the earliest visible sample (`before_first_sample`, which does not say whether that
+ * is pre-tracking or retention), or simply has no sample (`no_samples`).
+ */
+export type AnalyticsCapacitySlotsGapReason =
+  | "zero_duration_bucket"
+  | "outside_retention"
+  | "before_first_sample"
+  | "no_samples";
+
+/**
+ * Which request selectors worker samples cannot be partitioned by, and whose workers the series
+ * covers. user is "all" for an admin response spanning every user, else the user id.
+ */
+export interface AnalyticsCapacitySlotsEffectiveScopeDTO {
+  user: string;
+  /** The carried selectors, in the order repo, harness, kind. Never null. */
+  unattributed_selectors: ("repo" | "harness" | "kind")[];
+  /** "worker_samples_not_attributable" when the list is not empty. */
+  reason: "worker_samples_not_attributable" | null;
+}
+
+/**
+ * What a bucket's means leave out, by cause. unattributed and unknown_cap count online samples
+ * (unattributed: known cap, unknown occupancy, so out of use only; unknown_cap: no recorded cap, so
+ * out of both). capacity_unknown_slots and occupancy_unknown_slots count five-minute grid points a
+ * sample of those kinds kept out of online_slots and out of the occupancy and use measures.
+ */
+export interface AnalyticsCapacitySlotsExcludedDTO {
+  unattributed: number;
+  unknown_cap: number;
+  capacity_unknown_slots: number;
+  occupancy_unknown_slots: number;
+}
+
+/**
+ * The sampled-slot measure of the envelope bucket at index. A capacity sample is an online sample
+ * with a known cap; a use sample is a capacity sample that is also owner-attributed, so its
+ * occupancy counts are known. An online sample with a known cap is either a use sample or an
+ * unattributed one (never both); stale and offline samples are in neither class and add 0 capacity.
+ * A null value always has a reason, and the counters are always the observed values.
+ */
+export interface AnalyticsCapacitySlotsBucketDTO {
+  /** The index of the envelope bucket this entry describes. */
+  index: number;
+  /** Five-minute grid points with start <= g < min(end, now). */
+  bucket_slots: number;
+  /** Grid points with a sample of any freshness in scope; coverage is sampled_slots / bucket_slots. */
+  sampled_slots: number;
+  /** Worker samples in the bucket. */
+  samples: number;
+  /** Mean of the summed caps of the capacity samples over the capacity grid points. */
+  online_slots: number | null;
+  online_slots_reason: AnalyticsCapacitySlotsGapReason | "no_capacity_samples" | null;
+  /** Mean ordinary active runs over the use grid points. */
+  ordinary_occupancy: number | null;
+  /** Mean cross-check-lane active runs over the use grid points; never mixed into ordinary. */
+  cross_check_lane_active: number | null;
+  /** Mean chat active runs over the use grid points; never mixed into ordinary. */
+  chat_active: number | null;
+  /** The one reason the three occupancy means are null. */
+  occupancy_reason: AnalyticsCapacitySlotsGapReason | "no_use_samples" | null;
+  /** 100 times summed ordinary active over summed cap of the same use samples; never clamped. */
+  slot_use_pct: number | null;
+  slot_use_pct_reason: AnalyticsCapacitySlotsGapReason | "no_use_samples" | "zero_denominator" | null;
+  /** Stale and offline samples, which add 0 capacity. */
+  stale_or_offline: number;
+  excluded: AnalyticsCapacitySlotsExcludedDTO;
+}
+
+/**
+ * The sampled worker-slot series of the Capacity response (issue #4893): one entry per envelope
+ * bucket, read from the five-minute worker capacity samples. A worker that never sampled at a point
+ * is a gap the series does not invent. Visibility is half-open: a sample at or after the request
+ * clock is never read. Samples before the first bucket, or of a scope with no runs (no buckets),
+ * are not bucketed; they are counted in outside_calendar_samples.
+ */
+export interface AnalyticsCapacitySlotsDTO {
+  time_basis: "sampled_5m";
+  /** The earliest visible sample in scope (RFC 3339 UTC), null when there is none. */
+  history_start: string | null;
+  effective_scope: AnalyticsCapacitySlotsEffectiveScopeDTO;
+  /** True when outside_calendar_samples is above zero. */
+  outside_calendar: boolean;
+  outside_calendar_samples: number;
+  /** Samples of ephemeral workers, which the series includes. */
+  ephemeral_samples: number;
+  /** Samples of isolated-lane workers, which the series includes. */
+  isolated_lane_samples: number;
+  buckets: AnalyticsCapacitySlotsBucketDTO[];
+}
+
 export interface AnalyticsCapacityDTO extends AnalyticsEnvelopeDTO {
   /** "all" for an admin response spanning every user, else the user id. */
   selected_user: string;
@@ -7524,6 +7625,11 @@ export interface AnalyticsCapacityDTO extends AnalyticsEnvelopeDTO {
   excluded_kind_selected: "chat" | null;
   occupancy: AnalyticsCapacityOccupancyDTO;
   usage_wait: AnalyticsCapacityUsageWaitDTO;
+  /**
+   * The sampled worker slots. Absent (never null) on a stored all-time document built before it
+   * existed: absent means not yet computed.
+   */
+  slots?: AnalyticsCapacitySlotsDTO;
   not_tracked: AnalyticsCapacityNotTrackedDTO[];
   gauges: AnalyticsCapacityGaugesDTO;
 }
