@@ -161,6 +161,12 @@ func (q *QuestionActions) HandleViewSubmission(ctx context.Context, v ViewSubmis
 	return q.answerSubmission(ctx, v)
 }
 
+// AfterResponse implements AfterResponder: the submission's ACK went out, so the notice held for
+// an answer whose card edit did not deliver may now be sent. It runs even when the handler panicked.
+func (q *QuestionActions) AfterResponse(_ context.Context, v ViewSubmission, offer NoticeOffer) {
+	q.slots.take(v).afterResponse(offer)
+}
+
 // NotifyLateRefusal implements LateRefusalNotifier: the transport calls it when this handler's
 // refusal (lost) lost the race with the guard ACK (the modal already closed empty, the field
 // error was dropped). A refusal is definite, so the submitter is told the form wasn't sent and
@@ -259,7 +265,8 @@ func (q *QuestionActions) answerSubmission(ctx context.Context, v ViewSubmission
 	})
 	switch {
 	case err == nil:
-		q.refreshCard(runID)
+		// The modal closes with the ACK, so the notice (when the card edit misses) waits for it.
+		q.answered(ver, "", false, &v)
 		return ViewResponse{}
 	case errors.Is(err, ErrAnswerAlreadySubmitted):
 		q.refreshCard(runID)

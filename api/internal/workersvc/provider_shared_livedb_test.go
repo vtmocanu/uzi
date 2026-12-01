@@ -515,7 +515,7 @@ func TestInaccessibleProviderReferencesFailClosedLiveDB(t *testing.T) {
 		t.Fatalf("inherit err = %v, want provider_binding_stale", err)
 	}
 	// the finisher's locked re-check: stale.
-	if reason, err := pf.svc.lockedProviderRefusal(ctx, q, run); err != nil || reason != holdProviderBindingStale {
+	if reason, err := pf.svc.lockedProviderRefusal(ctx, q, run, payloadBindingOf(run)); err != nil || reason != holdProviderBindingStale {
 		t.Fatalf("locked re-check = (%q, %v), want provider_binding_stale", reason, err)
 	}
 	// hold promotion: stale (the promoter rewrites the hold, never re-queues).
@@ -575,7 +575,7 @@ func TestSharedBindingToAnotherRecipientsKeyIsStaleLiveDB(t *testing.T) {
 	if _, err := pf.svc.inheritProviderBinding(ctx, tx, q, run); !errors.Is(err, ErrProviderBindingStale) {
 		t.Fatalf("inherit err = %v, want provider_binding_stale", err)
 	}
-	if reason, err := pf.svc.lockedProviderRefusal(ctx, q, run); err != nil || reason != holdProviderBindingStale {
+	if reason, err := pf.svc.lockedProviderRefusal(ctx, q, run, payloadBindingOf(run)); err != nil || reason != holdProviderBindingStale {
 		t.Fatalf("locked re-check = (%q, %v), want provider_binding_stale", reason, err)
 	}
 	if reason, err := pf.svc.providerHoldRefusal(ctx, q, run); err != nil || reason != holdProviderBindingStale {
@@ -622,7 +622,7 @@ func TestSharedClaudeDefinitionNeverServesACodexRunLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(pf.env.ctx) }()
-	if reason, err := pf.svc.lockedProviderRefusal(pf.env.ctx, store.New(tx), run); err != nil || reason != holdProviderBindingStale {
+	if reason, err := pf.svc.lockedProviderRefusal(pf.env.ctx, store.New(tx), run, payloadBindingOf(run)); err != nil || reason != holdProviderBindingStale {
 		t.Fatalf("locked re-check = (%q, %v), want provider_binding_stale", reason, err)
 	}
 	if reason, err := pf.svc.providerHoldRefusal(pf.env.ctx, store.New(tx), run); err != nil || reason != holdProviderBindingStale {

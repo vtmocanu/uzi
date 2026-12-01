@@ -7,8 +7,9 @@ import (
 
 // Label is a forge label. Color is optional (used when creating column labels).
 type Label struct {
-	Name  string
-	Color string
+	Name   string
+	Color  string
+	NodeID string `json:"-"` // Opaque forge object ID, when available.
 }
 
 // Issue is a forge issue as uzi caches it. Description is carried so the caller

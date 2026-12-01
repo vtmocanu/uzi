@@ -3,7 +3,7 @@
 **Status**: Accepted, partially (issue #4700). The materialized fold, its freshness protocol, the writers and the `AnalyticsAllSpend` read path are delivered by this change. Re-enabling admin all-users `window=all` was **not adopted**: its must-pass measurement failed (see [Decision](#decision-owner-2026-11-27)).
 **Date**: 2026-11-27
 **Deciders**: lead (plan), coder (implementation and measurement), reviewer, dba (lock analysis and an independent measurement on a different host); owner (decision to keep `window=all` refused).
-**Related**: [ADR-1620](1620-custom-plan-cache-mode.md) (the generic-plan hazard the M4 measurement ran under, and the `run_usage_totals` query-shape rule); [ADR-1184](1184-admin-judge-scope.md) (D1: the owner and all-scope analytics statements stay separate, which is why only the all-scope statement reads the folds). The scoped analytics API and the 400 refusal come from #4684 (`prds/done/4684-scoped-usage-spend-api.md`); the user-facing limit is in [Usage analytics API](../docs/usage-analytics.md#performance-limit).
+**Related**: [ADR-1620](1620-custom-plan-cache-mode.md) (the generic-plan hazard the M4 measurement ran under, and the `run_usage_totals` query-shape rule); [ADR-1184](1184-admin-judge-scope.md) (D1: the owner and all-scope analytics statements stay separate, which is why only the all-scope statement reads the folds). The scoped analytics API and the 400 refusal come from #4684 (`prds/done/4684-scoped-usage-spend-api.md`); the user-facing limit is in [Usage analytics API](../docs/usage-analytics.md#spend-performance-limit).
 **PRD**: none for #4700; the spec lived in the issue body. The measurement context is the #4684 PRD.
 
 ## Decision summary

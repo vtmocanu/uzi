@@ -29,6 +29,9 @@ func TestSubmitClaimedGateWiresPreconditionAndClientRef(t *testing.T) {
 				if opts.Precondition == nil {
 					t.Error("Precondition is nil")
 				}
+				if opts.PostWrite == nil {
+					t.Error("PostWrite is nil: the claimed path must record the decided revision in the verdict's own transaction")
+				}
 				if opts.ClientRef != claimID {
 					t.Errorf("ClientRef = %v, want claim id %v", opts.ClientRef, claimID)
 				}

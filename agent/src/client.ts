@@ -4166,7 +4166,6 @@ export class WorkerClient {
     return { ok: true, body: body as HeldPublicationResponse };
   }
 
-  /** Retry the same frozen upload once on a lost response or server failure. */
   async fetchEvalGradeInput(runId: string, generation: number, signal: AbortSignal) {
     const { response, deadline } = await this.evalGradeRequest("GET", runId, generation, signal);
     return decodeEvalGradeInput(JSON.parse(await readBoundedText(response, EVAL_GRADE_INPUT_LIMIT, true, deadline)));
@@ -4199,7 +4198,8 @@ export class WorkerClient {
     return { response, deadline };
   }
 
-  async uploadEvalArtifact(runId: string, generation: number, artifact: EvalArtifact, signal: AbortSignal): Promise<void> {
+  /** Retry the same frozen upload once on a lost response or server failure. */
+  async uploadEvalArtifact(runId: string, generation: number, artifact: EvalArtifact, signal: AbortSignal, scanProof?: string): Promise<void> {
     const oversized = "patchSize" in artifact;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token}`,
@@ -4216,6 +4216,7 @@ export class WorkerClient {
       headers["X-Eval-Head-Sha"] = artifact.head;
       headers["X-Eval-Tree-Sha"] = artifact.tree;
       headers["X-Eval-Neutral-Sha"] = artifact.neutral;
+      if (scanProof) headers["X-Eval-Publication-Scan"] = scanProof;
     }
     const body = oversized ? undefined : Buffer.concat([artifact.patch, artifact.pack]);
     const url = this.baseUrl + `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-artifact`;

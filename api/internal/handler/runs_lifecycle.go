@@ -566,37 +566,66 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	run, err := h.wsvc.GetRunForViewer(r.Context(), user.ID, user.IsAdmin, id)
+	values, present := r.URL.Query()["reconciliation_before_gate_revision"]
+	dto, _, err := h.RunDetail(r.Context(), user, id, RunDetailOptions{
+		ReconciliationBeforeGateRevision: values,
+		HasReconciliationParam:           present,
+	})
 	if err != nil {
-		if errors.Is(err, workersvc.ErrRunNotFound) {
+		var bad ErrRunDetailBadRequest
+		var internal ErrRunDetailInternal
+		switch {
+		case errors.Is(err, ErrRunNotFound):
 			httpx.Error(w, http.StatusNotFound, "run not found")
-			return
+		case errors.As(err, &bad):
+			httpx.Error(w, http.StatusBadRequest, bad.Msg)
+		case errors.As(err, &internal):
+			httpx.Error(w, http.StatusInternalServerError, internal.Msg)
+		default:
+			httpx.Error(w, http.StatusInternalServerError, "internal error")
 		}
-		slog.Error("get run", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	dto := h.runDTO(r.Context(), run)
-	dto.HarnessDecision = harnessDecisionForViewer(run, user)
-	dto.WeeklyLimit = h.weeklyLimitForViewer(r.Context(), user, []store.Run{run})[run.ID]
-	h.overlayCreatedIssues(r.Context(), run, &dto)
+	writeOwnerRun(w, dto)
+}
+
+// RunDetail reads one run's detail DTO for viewer without an HTTP request: the body GetRun
+// serves, shared with the Slack live run card. It returns ErrRunNotFound, ErrRunDetailBadRequest
+// or ErrRunDetailInternal; GetRun maps each to its status and text.
+func (h *Handler) RunDetail(ctx context.Context, viewer store.User, runID uuid.UUID, opt RunDetailOptions) (apitypes.RunDTO, RunDetailMeta, error) {
+	// The overlays below (queue reasons, account cooldowns, publication intents) read the viewer
+	// from ctx, so bind the explicit viewer for a caller whose ctx carries no user.
+	ctx = mw.ContextWithUser(ctx, viewer)
+	now := h.clock()
+	meta := RunDetailMeta{ReadAt: now}
+	isAdmin := viewer.IsAdmin && !opt.OwnerOnly
+	run, err := h.wsvc.GetRunForViewer(ctx, viewer.ID, isAdmin, runID)
+	if err != nil {
+		if errors.Is(err, workersvc.ErrRunNotFound) {
+			return apitypes.RunDTO{}, meta, ErrRunNotFound
+		}
+		slog.Error("get run", "error", err)
+		return apitypes.RunDTO{}, meta, ErrRunDetailInternal{Msg: "internal error", Cause: err}
+	}
+	dto := h.runDTO(ctx, run)
+	dto.HarnessDecision = harnessDecisionForViewer(run, viewer)
+	dto.WeeklyLimit = h.weeklyLimitForViewer(ctx, viewer, []store.Run{run})[run.ID]
+	h.overlayCreatedIssues(ctx, run, &dto)
 	dto.CapabilityProvenance = workersvc.CapabilityProvenanceForRun(run)
-	if user.ID == run.UserID {
+	if viewer.ID == run.UserID && !opt.ForCard {
 		dto.CompletionPending, err = workersvc.CompletionPending(run)
 		if err != nil {
-			httpx.Error(w, http.StatusInternalServerError, "semantic completion authority unavailable")
-			return
+			return apitypes.RunDTO{}, meta, ErrRunDetailInternal{Msg: "semantic completion authority unavailable", Cause: err}
 		}
 		if presentation, _ := workersvc.SemanticGateBindingFromRun(run); presentation != nil {
-			dto.SemanticGate, err = h.wsvc.SemanticGateForOwner(r.Context(), user.ID, run)
+			dto.SemanticGate, err = h.wsvc.SemanticGateForOwner(ctx, viewer.ID, run)
 			if err != nil {
-				httpx.Error(w, http.StatusInternalServerError, "semantic presentation unavailable")
-				return
+				return apitypes.RunDTO{}, meta, ErrRunDetailInternal{Msg: "semantic presentation unavailable", Cause: err}
 			}
 		}
 		// PRD #1230 D5: the drift detector is advisory; a projection failure omits it and never
 		// blocks the owner's run view.
-		if drift, driftErr := h.wsvc.SemanticDriftForOwner(r.Context(), user.ID, run); driftErr != nil {
+		if drift, driftErr := h.wsvc.SemanticDriftForOwner(ctx, viewer.ID, run); driftErr != nil {
 			slog.Error("semantic drift projection", "run_id", run.ID, "error", driftErr)
 		} else {
 			dto.SemanticDrift = drift
@@ -607,39 +636,37 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var before int64
-		if values, present := r.URL.Query()["reconciliation_before_gate_revision"]; present {
+		if opt.HasReconciliationParam {
+			values := opt.ReconciliationBeforeGateRevision
 			if len(values) != 1 {
-				httpx.Error(w, http.StatusBadRequest, "reconciliation_before_gate_revision must be a positive int64")
-				return
+				return apitypes.RunDTO{}, meta, ErrRunDetailBadRequest{Msg: "reconciliation_before_gate_revision must be a positive int64"}
 			}
 			before, err = strconv.ParseInt(values[0], 10, 64)
 			if err != nil || before <= 0 {
-				httpx.Error(w, http.StatusBadRequest, "reconciliation_before_gate_revision must be a positive int64")
-				return
+				return apitypes.RunDTO{}, meta, ErrRunDetailBadRequest{Msg: "reconciliation_before_gate_revision must be a positive int64"}
 			}
 		}
-		audit, err := h.wsvc.MilestoneReconciliationAuditBefore(r.Context(), user.ID, run.ID, before)
+		audit, err := h.wsvc.MilestoneReconciliationAuditBefore(ctx, viewer.ID, run.ID, before)
 		if err != nil {
 			slog.Error("get milestone reconciliation history", "run_id", run.ID, "error", err)
-			httpx.Error(w, http.StatusInternalServerError, "internal error")
-			return
+			return apitypes.RunDTO{}, meta, ErrRunDetailInternal{Msg: "internal error", Cause: err}
 		}
 		dto.MilestoneReconciliations = audit.Records
 		dto.MilestoneReconciliationsNextBeforeGateRevision = audit.NextBeforeGateRevision
 	}
 	// Issues #750/#2760: the derived is_revising flag (and the Progress it changes), same
 	// unconditional lookup as the lists. A lookup error leaves it false.
-	if revising, err := h.wsvc.PlanRevisingForRuns(r.Context(), []uuid.UUID{run.ID}); err != nil {
+	if revising, err := h.wsvc.PlanRevisingForRuns(ctx, []uuid.UUID{run.ID}); err != nil {
 		slog.Error("plan revising state", "run_id", run.ID, "error", err)
 	} else {
 		applyRevising(&dto, revising[run.ID])
 	}
-	h.overlayPlanCrossCheckSummary(r.Context(), user.ID, run, &dto)
-	h.overlayInjectedEnv(r.Context(), user.ID, run, &dto)
+	h.overlayPlanCrossCheckSummary(ctx, viewer.ID, run, &dto)
+	h.overlayInjectedEnv(ctx, viewer.ID, run, &dto)
 	// The detail read needs the same live presence signal as the run lists. Reuse the
 	// health probes that the list SQL mirrors, after the viewer gate above, so direct
 	// TUI entry and its metadata refresh do not depend on an older board row.
-	if active, activeErr := h.detailCrossCheckActive(r.Context(), run); activeErr != nil {
+	if active, activeErr := h.detailCrossCheckActive(ctx, run); activeErr != nil {
 		slog.Error("get run cross-check state", "run_id", run.ID, "error", activeErr)
 	} else {
 		dto.CrossCheckActive = active
@@ -650,7 +677,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// frame. Best-effort: a lookup error leaves current_activity null rather than failing
 	// the read of an otherwise-fine run.
 	if !apitypes.IsTerminalRunStatus(run.Status) {
-		if activity, err := h.wsvc.CurrentActivityForRuns(r.Context(), []uuid.UUID{run.ID}); err != nil {
+		if activity, err := h.wsvc.CurrentActivityForRuns(ctx, []uuid.UUID{run.ID}); err != nil {
 			slog.Error("current activity", "run_id", run.ID, "error", err)
 		} else {
 			dto.CurrentActivity = activity[run.ID]
@@ -661,7 +688,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// Best-effort: an error is logged and the field stays absent. Owner scoping lives in
 	// MaybeBlockedByRun (the run's owner, not this viewer).
 	if dto.Progress != nil {
-		if blocker, err := h.wsvc.MaybeBlockedByRun(r.Context(), run); err != nil {
+		if blocker, err := h.wsvc.MaybeBlockedByRun(ctx, run); err != nil {
 			slog.Error("maybe blocked by run", "run_id", run.ID, "error", err)
 		} else if blocker != nil {
 			id := blocker.String()
@@ -669,21 +696,25 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// PRD #2603: the model-written Now line, GetRun only (a list read never runs it). Best-effort.
-	h.overlayNowNote(r.Context(), run, &dto)
+	h.overlayNowNote(ctx, run, &dto)
 	// PRD #3244: the lead agent's recorded model and effort, GetRun only. Best-effort.
-	h.overlayLeadConfig(r.Context(), run, &dto)
+	h.overlayLeadConfig(ctx, run, &dto)
 	// PRD #1590 D6: the derived owner action of a run held on its Codex account (null
 	// otherwise). Best-effort, and queried only for such a held run.
-	h.overlayCodexAccountActions(r.Context(), &dto)
-	h.overlayProviderNames(r.Context(), &dto)
+	if !opt.ForCard {
+		h.overlayCodexAccountActions(ctx, &dto)
+	}
+	h.overlayProviderNames(ctx, &dto)
 	// PRD #3454: queue_reason "maintenance" for a queued run the intake pause holds back.
-	h.overlayQueueReasons(r.Context(), &dto)
-	h.overlayRunForgeOriginCooldowns(r.Context(), &dto)
-	h.overlayRunPublicationIntents(r.Context(), &dto)
+	h.overlayQueueReasons(ctx, &dto)
+	if !opt.ForCard {
+		h.overlayRunForgeOriginCooldowns(ctx, &dto)
+	}
+	h.overlayRunPublicationIntents(ctx, &dto)
 	// PRD #1798: the run's PR's published description and last write outcome. runToDTO stays
 	// pure, so this detail-only overlay sets both here. Best-effort: a lookup error leaves both
 	// null rather than failing the read of an otherwise-fine run.
-	if desc, outcome, err := h.wsvc.RunPrDescription(r.Context(), run); err != nil {
+	if desc, outcome, err := h.wsvc.RunPrDescription(ctx, run); err != nil {
 		slog.Error("run pr description", "run_id", run.ID, "error", err)
 	} else {
 		dto.PrDescription = desc
@@ -693,7 +724,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// applied the owner-or-admin read rule, so the block is exactly as visible as the run.
 	// Best-effort: a lookup error leaves job absent rather than failing the run read.
 	if run.Kind == runkind.Job {
-		if detail, err := h.wsvc.RunJobDetail(r.Context(), run); err != nil {
+		if detail, err := h.wsvc.RunJobDetail(ctx, run); err != nil {
 			slog.Error("run job detail", "run_id", run.ID, "error", err)
 		} else {
 			dto.Job = runJobDTO(detail)
@@ -703,8 +734,8 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// milestones_agents and populated ONLY on this run-detail read for a non-terminal run
 	// (D9 — the board/list stay a single now-line). Best-effort: a derivation error leaves
 	// milestones_live null rather than failing the read of an otherwise-fine run.
-	if !apitypes.IsTerminalRunStatus(run.Status) {
-		if lanes, err := h.wsvc.MilestonesLiveForRun(r.Context(), run.ID, dto.Milestones, dto.MilestonesInProgress, h.clock()); err != nil {
+	if !opt.ForCard && !apitypes.IsTerminalRunStatus(run.Status) {
+		if lanes, err := h.wsvc.MilestonesLiveForRun(ctx, run.ID, dto.Milestones, dto.MilestonesInProgress, now); err != nil {
 			slog.Error("milestones live", "run_id", run.ID, "error", err)
 		} else {
 			dto.MilestonesLive = lanes
@@ -717,12 +748,12 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	if run.RepoID.Valid {
 		// Display context follows the run owner's connection, including for an admin
 		// viewer. A deleted or unreadable repo leaves the breadcrumb's Board fallback.
-		if repo, err := h.q.GetRepoForUser(r.Context(), store.GetRepoForUserParams{ID: uuid.UUID(run.RepoID.Bytes), UserID: run.UserID}); err != nil {
+		if repo, err := h.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: uuid.UUID(run.RepoID.Bytes), UserID: run.UserID}); err != nil {
 			slog.Debug("resolve run repo path", "run_id", run.ID, "error", err)
 		} else {
 			dto.RepoPath = repo.PathWithNamespace
 		}
-		if ft, err := h.q.GetForgeTypeForRepo(r.Context(), uuid.UUID(run.RepoID.Bytes)); err != nil {
+		if ft, err := h.q.GetForgeTypeForRepo(ctx, uuid.UUID(run.RepoID.Bytes)); err != nil {
 			slog.Error("resolve run forge type", "run_id", run.ID, "error", err)
 		} else {
 			dto.ForgeType = ft
@@ -732,7 +763,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// pure and carries only worker_id, so the name is resolved here through the service (which owns
 	// the store). Best-effort: a lookup error (or a run with no worker — a server-side park nulled
 	// worker_id) leaves worker_name null rather than failing the read of an otherwise-fine run.
-	if name, err := h.wsvc.WorkerNameForRun(r.Context(), run); err != nil {
+	if name, err := h.wsvc.WorkerNameForRun(ctx, run); err != nil {
 		slog.Error("resolve run worker name", "run_id", run.ID, "error", err)
 	} else {
 		dto.WorkerName = name
@@ -740,15 +771,17 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// PRD #1809 M6 (D8): the run's HOME / cache size from its worker's run_disk report. Best-effort
 	// like the worker name: no fresh report leaves the fields absent, and a lookup error never fails
 	// the read.
-	h.overlayRunDiskSize(r.Context(), run, &dto)
+	if !opt.ForCard {
+		h.overlayRunDiskSize(ctx, run, &dto)
+	}
 	// issue #1418: overlay the capture-aware landing_state on the single-run detail read.
 	// runToDTO seeded it capture-unaware (preserved_patch only); only a human-landable
 	// fail_origin can ever reach needs_landing/unrecoverable, so the extra capture query
 	// runs ONLY then. Best-effort: a lookup error never fails the read of an otherwise-fine
 	// run — landingStateOverlay degrades it safely rather than leaving the seed's definitive
 	// "unrecoverable" (issue #1418).
-	if dto.FailOrigin != nil && workersvc.IsHumanLandableFailOrigin(*dto.FailOrigin) {
-		hasCap, err := h.q.RunHasAvailableCapture(r.Context(), store.RunHasAvailableCaptureParams{RunID: run.ID, UserID: run.UserID})
+	if !opt.ForCard && dto.FailOrigin != nil && workersvc.IsHumanLandableFailOrigin(*dto.FailOrigin) {
+		hasCap, err := h.q.RunHasAvailableCapture(ctx, store.RunHasAvailableCaptureParams{RunID: run.ID, UserID: run.UserID})
 		if err != nil {
 			slog.Error("resolve run available capture", "run_id", run.ID, "error", err)
 		}
@@ -756,7 +789,9 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// PRD #1867 M4: the failed-run checkpoint salvage fields, beside landing_state (which they
 	// leave unchanged). Detail read only, failed runs only; best-effort like the overlay above.
-	h.overlayRunSalvage(r.Context(), run, &dto)
+	if !opt.ForCard {
+		h.overlayRunSalvage(ctx, run, &dto)
+	}
 	// PRD #411: stamp the run's originating forge issue web URL for the run-view #<iid>
 	// link, resolved best-effort from the cached issues row — a join on GetRunByID* would
 	// flip its return type and ripple through ~15 callers (Design Decision 2). Guarded on
@@ -764,7 +799,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// issue_iid. A lookup miss (issue no longer cached) leaves issue_web_url nil, never
 	// failing the read of an otherwise-fine run.
 	if run.RepoID.Valid && run.IssueIid.Valid {
-		if issue, err := h.q.GetIssueByIID(r.Context(), store.GetIssueByIIDParams{
+		if issue, err := h.q.GetIssueByIID(ctx, store.GetIssueByIIDParams{
 			RepoID:        uuid.UUID(run.RepoID.Bytes),
 			ForgeIssueIid: run.IssueIid.Int64,
 		}); err != nil {
@@ -781,11 +816,11 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// issue/prompt/self_improve run, and its MR is open; null otherwise, so the pair never
 	// leaks another user's MR state. Best-effort: a settings or ledger read error leaves
 	// both nil rather than failing the read of an otherwise-fine run.
-	if run.UserID == user.ID && h.settings != nil &&
+	if run.UserID == viewer.ID && h.settings != nil &&
 		(run.Kind == runkind.Issue || run.Kind == runkind.Prompt || run.Kind == runkind.SelfImprove) &&
 		run.Status == "completed" && run.MrState.String == "opened" && run.Branch.Valid {
-		capVal, capErr := h.settings.MrReworkCap(r.Context())
-		led, ledErr := h.q.GetMRReworkLedger(r.Context(), store.GetMRReworkLedgerParams{
+		capVal, capErr := h.settings.MrReworkCap(ctx)
+		led, ledErr := h.q.GetMRReworkLedger(ctx, store.GetMRReworkLedgerParams{
 			RepoID: uuid.UUID(run.RepoID.Bytes),
 			Ref:    run.Branch.String,
 		})
@@ -808,17 +843,17 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// not have. runToDTO already seeded credential_epochs to [] and set the override mode
 	// from the run row. Best-effort like the enrichments below: a lookup error leaves the
 	// journal empty / the label null rather than failing the read of an otherwise-fine run.
-	if epochs, err := h.wsvc.RunCredentialEpochs(r.Context(), run.ID, run.UserID); err != nil {
+	if epochs, err := h.wsvc.RunCredentialEpochs(ctx, run.ID, run.UserID); err != nil {
 		slog.Error("list run credential epochs", "run_id", run.ID, "error", err)
 	} else {
 		// Issue #4201: the in-place switch epochs and the per-epoch usage legs. Best-effort like the
 		// journal itself: a failed read degrades to the base epochs without usage.
-		switches, swErr := h.wsvc.RunCredentialSwitchEpochs(r.Context(), run.ID, run.UserID)
+		switches, swErr := h.wsvc.RunCredentialSwitchEpochs(ctx, run.ID, run.UserID)
 		if swErr != nil {
 			slog.Error("list run credential switch epochs", "run_id", run.ID, "error", swErr)
 			switches = nil
 		}
-		legs, legErr := h.wsvc.RunUsageByCredentialEpoch(r.Context(), run.ID)
+		legs, legErr := h.wsvc.RunUsageByCredentialEpoch(ctx, run.ID)
 		if legErr != nil {
 			slog.Error("list run usage by credential epoch", "run_id", run.ID, "error", legErr)
 			legs = nil
@@ -849,7 +884,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if dto.CredentialOverride != nil && run.CredentialOverrideSecretID.Valid {
-		if meta, err := h.q.GetUserSecretMetaByID(r.Context(), store.GetUserSecretMetaByIDParams{
+		if meta, err := h.q.GetUserSecretMetaByID(ctx, store.GetUserSecretMetaByIDParams{
 			ID:     uuid.UUID(run.CredentialOverrideSecretID.Bytes),
 			UserID: run.UserID,
 		}); err != nil {
@@ -883,7 +918,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// roster the approve validator + worker use (allocation-resolved, lead stripped).
 	// Best-effort: a lookup error leaves own_agents null (the picker degrades to no own
 	// chips) rather than failing the read of an otherwise-fine run.
-	if own, err := h.wsvc.OwnAgentRoster(r.Context(), run.UserID); err != nil {
+	if own, err := h.wsvc.OwnAgentRoster(ctx, run.UserID); err != nil {
 		slog.Error("resolve own agent roster", "run_id", run.ID, "error", err)
 	} else {
 		dto.OwnAgents = own
@@ -891,7 +926,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// Attach the run's usage totals (PRD #40). No row → no usage: leave dto.Usage nil
 	// (a pre-feature run shows nothing). Best-effort like OwnAgents above: a lookup
 	// error must not fail the read of an otherwise-fine run.
-	if u, err := h.wsvc.RunUsageTotal(r.Context(), run.ID); err == nil {
+	if u, err := h.wsvc.RunUsageTotal(ctx, run.ID); err == nil {
 		dto.Usage = &apitypes.UsageDTO{
 			InputTokens:         u.InputTokens,
 			CacheReadTokens:     u.CacheReadTokens,
@@ -908,7 +943,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// Issue #2014 (ADR-2014): the ESTIMATED usage tail of an interrupted Claude session, a separate
 	// figure that is never added to the metered Usage above. nil (no recorded legs) leaves the
 	// field omitted. Best-effort like Usage: a lookup error must not fail the read.
-	if tail, err := h.wsvc.RunUsageTail(r.Context(), run.ID); err != nil {
+	if tail, err := h.wsvc.RunUsageTail(ctx, run.ID); err != nil {
 		slog.Error("get run usage tail", "run_id", run.ID, "error", err)
 	} else if tail != nil {
 		dto.UsageEstimatedTail = tail
@@ -919,7 +954,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 	// FAIL-CLOSED: on a lookup error leave BranchHasActiveRun=true so rm refuses rather than
 	// deletes a branch under uncertainty.
 	if run.Kind == runkind.Task && run.Branch.Valid && run.Branch.String != "" {
-		if stats, err := h.q.TaskBranchRmStats(r.Context(), store.TaskBranchRmStatsParams{
+		if stats, err := h.q.TaskBranchRmStats(ctx, store.TaskBranchRmStatsParams{
 			UserID: run.UserID,
 			Branch: run.Branch,
 		}); err != nil {
@@ -930,7 +965,7 @@ func (h *Handler) GetRun(w http.ResponseWriter, r *http.Request) {
 			dto.BranchHasOpenMr = stats.MrCount > 0
 		}
 	}
-	writeOwnerRun(w, dto)
+	return dto, meta, nil
 }
 
 // maxRunMessagesPage caps the ?limit= page size on ListRunMessages so a single

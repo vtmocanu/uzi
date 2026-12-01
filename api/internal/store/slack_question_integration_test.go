@@ -113,23 +113,23 @@ func TestSetSlackRunQuestionLiveDB(t *testing.T) {
 
 	// No anchor yet: the UPDATE matches nothing and reports no row.
 	if _, err := f.q.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
-		RunID: f.runID, QuestionID: pgT("q-1"), QuestionTs: pgT("1700000100.000200"),
+		RunID: f.runID, ChannelID: "D1", RootTs: "root1", QuestionID: pgT("q-1"), QuestionTs: pgT("1700000100.000200"),
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("no anchor row ⇒ no row updated, got err=%v", err)
 	}
 
-	anchor, err := f.q.UpsertSlackRunMessage(ctx, store.UpsertSlackRunMessageParams{
+	anchor, err := f.q.InsertSlackRunAnchor(ctx, store.InsertSlackRunAnchorParams{
 		RunID: f.runID, ChannelID: "D1", RootTs: "root1",
 	})
 	if err != nil {
-		t.Fatalf("UpsertSlackRunMessage: %v", err)
+		t.Fatalf("InsertSlackRunAnchor: %v", err)
 	}
 	if anchor.QuestionID.Valid || anchor.QuestionTs.Valid {
 		t.Fatalf("a fresh anchor carries no question yet: %+v", anchor)
 	}
 
 	if _, err := f.q.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
-		RunID: f.runID, QuestionID: pgT("q-1"), QuestionTs: pgT("1700000100.000200"),
+		RunID: f.runID, ChannelID: "D1", RootTs: "root1", QuestionID: pgT("q-1"), QuestionTs: pgT("1700000100.000200"),
 	}); err != nil {
 		t.Fatalf("SetSlackRunQuestion: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestSetSlackRunQuestionLiveDB(t *testing.T) {
 	// actually carrying it. A stale ts left behind would make every reply to question 2
 	// look like it followed question 1's card.
 	if _, err := f.q.SetSlackRunQuestion(ctx, store.SetSlackRunQuestionParams{
-		RunID: f.runID, QuestionID: pgT("q-2"), QuestionTs: pgT("1700000200.000300"),
+		RunID: f.runID, ChannelID: "D1", RootTs: "root1", QuestionID: pgT("q-2"), QuestionTs: pgT("1700000200.000300"),
 	}); err != nil {
 		t.Fatalf("SetSlackRunQuestion (second): %v", err)
 	}

@@ -2,7 +2,7 @@
 
 **Issue**: #4845
 **Umbrella**: #4844
-**Status**: Draft
+**Status**: Done (2026-11-29; M1 to M4 implemented and reviewed on `agent/issue-4845`; live Slack rendering checks are the maintainer's, #4851)
 **Priority**: Medium
 **Blocked by**: none (lands before or after #4847; see "Landing with #4847")
 **Design mock**: `prds/mockups/4845-slack-live-run-card.html` (open it in a browser; tabs "Live run card", "All states", "Today vs proposed"; yellow notes name each element's block and data source, the "Annotations" toggle hides them).
@@ -29,7 +29,7 @@ Acceptance examples:
 2. The same run on a subscription credential shows tokens and `subscription`; with `cost_status=unreported` it shows `cost unavailable`; with no usage rows yet it shows no usage segment, never `$0`.
 3. While the run is `awaiting_approval`, the owner relinks Slack to another member. The next refresh posts a fresh card in the new verified DM, re-posts the plan and the gate card in its thread, and stops writing the old message; a press on the old gate card gets "already handled". The same holds while `awaiting_input` (the question card is re-posted). A deactivated owner gets no further Slack calls.
 4. 60 runs are active. Card edits stay within the `chat.update` budget (40 per minute); gate, question and terminal changes are applied before telemetry refreshes; a 429 defers all card edits until its `Retry-After` and then writes each card's latest state once; posting a gate or question never waits for a card edit.
-5. The run completes. The card becomes the final card (`✅ Completed`, milestones, duration, final usage, PR link; partial or scope-capped completion, cancellation with an existing PR and publication holds keep their current labels). Later post-terminal state changes (publication hold, needs landing) still re-render it; telemetry and the sweep no longer touch it.
+5. The run completes. The card becomes the final card (`✅ Completed`, milestones, duration, final usage, PR link; partial or scope-capped completion and cancellation with an existing PR keep their current labels). Later post-terminal state changes (needs landing, a cancelled run's existing PR, status changes published after the terminal state) still re-render it; telemetry and the sweep no longer touch it. A publication hold is never terminal (it parks a running or queued run in `recovery_wait`), so it renders the live park card with its "publishing held" label and is not a final card (D29).
 
 ## Out of scope
 
@@ -90,7 +90,7 @@ Acceptance examples:
 - **Reconcile sweep** every 60 s catches dropped events and restarts:
   - eligible anchors: the run's kind is not chat, `cross_check` child, `judge` or `self_improve`; within those, any of:
     - the run is not terminal (deliverable or invalidated anchors; invalidated ones are replacement recovery);
-    - the anchor was already managed (`card_rendered_at` set), its persisted run is terminal, and `card_final_at` is null: a dropped terminal event or a failed final edit is caught here.
+    - the anchor was already managed (`card_fingerprint` set), its persisted run is terminal, and `card_final_at` is null: a dropped terminal event or a failed final edit is caught here.
 
     Historical terminal anchors that were never carded stay excluded;
   - candidates: the run's `last_seq` is above `card_seq` (the run-message seq last rendered), or its status or health differs from what was rendered, or `card_checked_at` is older than 10 minutes;
@@ -99,7 +99,7 @@ Acceptance examples:
 - **Fingerprint:** sha256 over the fallback and blocks JSON with every `block_id` removed. An equal fingerprint makes no API call. The footer's `Updated` token is the newest data timestamp (max of status-since, current activity `at`, now-note `at` and usage update), never the render time, so an unchanged run re-renders byte-identically.
 - **Root creation and decision posts:**
   - The writer is the only code that creates or replaces a root.
-  - After it creates or swaps an anchor, it enqueues a synthetic state event to the drain, so the existing gate and question paths run there.
+  - After it creates or swaps an anchor, it enqueues a `threadReconcile` event to the drain, so the existing gate and question paths run there (D32).
   - A drain thread write (gate, question, milestone, park, terminal reply) that finds no anchor, or a `VerifiedDM` mismatch, does not post. It marks the run immediate for the writer and returns. The state-derived re-post restores the decision once the writer has an anchor.
   - This covers a gate or question that is the very first Slack event for a run, and an owner who links Slack while the run is `awaiting_approval`.
 - **Thread reconciliation.** A missing decision (`awaiting_approval` with no `gate_ts`, or `awaiting_input` with no `question_ts`) and a pending gate-card close (`gate_close_pending`, set when a close was denied or failed) are thread work, not root work.
@@ -108,8 +108,7 @@ Acceptance examples:
   - The drain runs the existing gate, question or close path for that event and clears `gate_close_pending` on success.
 - **Non-blocking admission inside the drain.** Callers that run in the serial drain (gate-card close in `handleGate`, chat placeholder edits in `chatpost.go`) use `TryAdmit`, which never waits.
   - A denied gate-card close sets `gate_close_pending` and is retried through thread reconciliation.
-  - A denied chat edit is coalesced and retried on the chat's next frame or the next sweep.
-  - Chat edits run at status priority.
+  - Chat edits run at decision priority with no retry map; the chat's next frame re-edits, and a denied chat final edit is logged (D22).
 - **Latency is best effort:** about 20 s for telemetry and immediate for decisions while the budget allows. With more busy runs than 40 edits per minute can serve, telemetry refreshes stretch evenly, decision and terminal edits keep priority, and every card reaches its latest state once capacity returns.
 - **Resource bounds:** the dirty set holds at most one entry per run id; `RunCard` reads per minute are at most admitted writes plus 100; untrusted strings are bounded as in module 3; no goroutine per run; `OpenDM` results are cached per resolved Slack id (invalidated on link change).
 
@@ -128,7 +127,7 @@ Acceptance examples:
   The swap resets `gate_ts`, `gate_state`, `gate_generation` and the stored gate revision. `handleGate` dedupes on generation and revision (`notifier_state.go`), so clearing `gate_ts` alone would suppress re-posting the same plan. It also resets `question_id`, `question_ts`, the card fields and `delivery_invalidated_at`. It keeps `milestones_notified_completed`, `limit_paused_at` and `park_kind`, so old thread lines are not replayed. #4847's answer receipt is keyed by `(run_id, question_id)` in its own table and survives a replacement.
 - **Anchor-moved hook.** A successful swap calls registered `OnAnchorMoved(runID, old, new)` listeners after commit (none in this PRD; #4848 evicts cached permalinks with it).
 - **Re-post the open decision.** Recovery is derived from state, so it also works when the replacement is found by the sweep and when the decision post fails after the root post succeeded. If the run is `awaiting_approval` and the anchor has no `gate_ts`, the existing gate path posts the plan and the gate card again. If the run is `awaiting_input` and the anchor has no `question_ts`, the existing question path posts the question card again. The sweep treats both conditions as candidates.
-- **Final card.** A terminal status renders the final card. After a successful write `card_final_at` is set: telemetry marks and the sweep then ignore the run, while immediate post-terminal events still re-render it. Those events are today's post-terminal root changes: publication park and hold (`notifier_publication.go`), needs landing, and a cancelled run with an existing PR. Each one has a test. Today's terminal thread reply is unchanged.
+- **Final card.** A terminal status renders the final card. After a successful write `card_final_at` is set: telemetry marks and the sweep then ignore the run, while immediate post-terminal events still re-render it. Those events are today's post-terminal root changes: needs landing, a cancelled run with an existing PR, and status changes published after the terminal state (`PublishState`). Each one has a test. A publication park or hold (`publicationParkOf`, `notifier_publication.go`) requires status `recovery_wait` and the park queries move only a running or queued run, so it is never terminal: it renders the live park card with its "publishing held" label and never sets `card_final_at` (D29). Today's terminal thread reply is unchanged.
 - **Upgrade path.** At deploy time the sweep picks up anchors of non-terminal runs and edits them into cards. Terminal runs are never touched.
 
 ### 6. Store
@@ -153,6 +152,28 @@ Acceptance examples:
 
 Tests for a relink while awaiting approval and while awaiting input exist in whichever PRD lands second, in their combined form.
 
+### Implemented on the combined branch
+
+Both PRDs landed on one branch, so the couplings above are implemented, not deferred:
+
+- Question and gate edits go through the verified DM with a fresh anchor re-read per operation, at decision priority. A direct reply falls back to an ephemeral message. A modal verdict or answer gets a verified async notice: at most one queue offer to a bounded notice worker after the ACK attempt; delivery is best-effort (dropped and logged when the notice worker is full).
+- Claims, gate and answer preconditions are fenced against invalidated delivery.
+- A held claim is reconciled before an anchor swap, and the swap refuses a live claim.
+- The decided revision is recorded inside the claimed verdict's transaction and survives a swap.
+- The swap leaves the receipt table untouched and resets `gate_state` (including the legacy pending states) and the claim columns. A held `submitting` claim is never reset by the swap: it is reconciled first, and the swap refuses while it is held, so a committed verdict keeps its decided revision.
+- A claim and a pending gate close exclude each other. The close is bound to the exact gate it closes and is repaired if the run returns to that gate.
+- Sweep recovery treats a NULL revision as zero, skips decided revisions and reconciles stale claims.
+- `SetOnDecision` covers modal verdicts and question actions.
+- Combined relink tests (awaiting approval, awaiting input) exist.
+
+Accepted residuals:
+
+- A card-writer swap between the final anchor re-read and the Slack HTTP call can leave a stale edit on the old message.
+- A crash between the post and the swap leaves an orphan root message.
+- A question-card refresh held only in memory is lost on a crash; a later press gets "Already submitted".
+- A notice is dropped (and logged) when the notice worker is saturated.
+- In the no-live-card (uncarded) mode, a skipped close edit leaves the old card's buttons; a press gets "already handled".
+
 ## Testing decisions
 
 - Goldens for `cardBlocks` (`api/internal/slacksvc/testdata/card_*.json`), one per mock state, including the exact plan JSON. Plus hostile-input cases asserting on emitted text, never counts:
@@ -167,7 +188,7 @@ Tests for a relink while awaiting approval and while awaiting input exist in whi
   - an unchanged fingerprint skips the write;
   - sweep fairness: a failing prefix does not starve later rows;
   - a dropped event is caught by `card_seq`;
-  - a terminal run stops telemetry, but a post-terminal publication hold still re-renders;
+  - a terminal run stops telemetry, but a post-terminal change (needs landing, a cancelled run's PR) still re-renders; a publication hold renders as a live, non-final park card;
   - the plan falls back on `invalid_blocks`;
   - 60 milestones keep the active one in the window;
   - `WakeAt` fires once per key.
@@ -197,7 +218,7 @@ Tests for a relink while awaiting approval and while awaiting input exist in whi
   - `check:changelog-entry`, `check:token-literals`, and `scan:secrets` (this diff handles untrusted text and secrets).
 
   Full `test:api` and the LiveDB sweep stay pending on exact-head PR CI.
-- Live Slack rendering is checked by the maintainer on a real workspace (the acceptance issue linked from #4844): static plan with pending tasks, collapse, date tokens, mobile client.
+- Live Slack rendering is checked by the maintainer on a real workspace (acceptance issue #4851, linked from #4844; D25): static plan with pending tasks, collapse, date tokens, mobile client.
 
 ## Milestones
 
@@ -219,6 +240,7 @@ Tests for a relink while awaiting approval and while awaiting input exist in whi
 
 ### M3: Live card for non-terminal runs
 - Modules 2, 3, 4, the rest of 6, and 7.
+- Module 4's reconcile sweep landed in M4 with the final card (D30).
 - Blocked by: M1, M2.
 - Acceptance:
   - examples 1, 2 and 4;
@@ -227,7 +249,7 @@ Tests for a relink while awaiting approval and while awaiting input exist in whi
   - docs updated.
 
 ### M4: Final card and upgrade of in-flight runs
-- Module 5's final card and upgrade path; the remaining goldens (completed, partial, cancelled with PR, publication held, needs landing, failed).
+- Module 5's final card and upgrade path; the remaining goldens (completed, partial, cancelled with PR, needs landing, failed). Publication held is not a final-card golden: it is the non-final park card golden from M3 (D29).
 - Blocked by: M3.
 - Acceptance:
   - example 5;
@@ -256,3 +278,23 @@ Landing obligations (not milestones):
 | D10 | Model: `observed_model`, else `requested_model` labelled "configured", else harness | `LeadPhaseConfigDTO` carries both; the label says which | `RunDTO.model` (a schedule override) |
 | D11 | Documented plan wire shape (no nested `type`), explicit statuses including `pending` (production precedent, not in the static spec), per-write `block_id` nonce outside the fingerprint, rich_text fallback on `invalid_blocks` | Keeps the native folded plan where Slack accepts it, follows the fresh-`block_id` guidance, and degrades deterministically elsewhere; the maintainer verifies live | A rich_text list only (loses the folded native plan); a content-hash `block_id` (not fresh on telemetry-only updates) |
 | D12 | Usage, cost and model on the owner's own DM card | Maintainer request for this epic; recorded as a content-minimization widening in the docs | Usage on the web only |
+| D13 | Owner O1: card edits are idempotent renders; the fingerprint (sha256 of fallback plus blocks JSON without `block_id`) is recorded only after a successful edit; no pending sentinel, no settle wait | A re-render of the latest state is always safe; an unrecorded fingerprint just re-renders. Accepted edge: a late in-flight edit can leave an older display until the next differing write | A pending sentinel or a settle wait before recording |
+| D14 | Owner O2: fenced writes (`channel_id`, `root_ts`, `delivery_invalidated_at IS NULL`) plus `VerifiedDM` and `is_active`; no `FOR SHARE`, no users predicate in the write | The fence stops a moved or invalidated anchor; row locks add contention for a rare race. Accepted edge: a relink racing one Slack call or write | `FOR SHARE` on users; a users join in each fenced write |
+| D15 | Owner O3: delete a just-posted message only on our own no-row result (lost insert race or lost swap CAS), keep it on a DB error; on `ErrNoRows` skip the synthetic-anchor fallback and every thread post for that event and mark the run immediate | Deleting on an ambiguous DB error could remove the live root. Accepted: at most one orphan message per crash or ambiguous DB error | Delete on any error; continue thread posts after a lost race |
+| D16 | Owner O4: `sendRun` takes an explicit expected destination: the anchor's channel for ordinary writes, the verified DM for the first root and a replacement | Each write states which recipient it is fenced to, so a stale anchor cannot be written through | Re-resolving the destination inside `sendRun` |
+| D17 | Owner O5: one in-`Poster` process-wide `chat.update` token bucket (40 per minute, priority reserves telemetry 10 / status 5 / terminal 2 / decision 1, method-wide `notBefore` on 429), `TryAdmit` only, method-keyed `Admit`; inbound gate edits at decision priority fall back to an ephemeral; linker edits at decision priority without `VerifiedDM` | Every `chat.update` caller shares one budget without any wait or reservation, so nothing blocks the drain or an inbound handler | Blocking `Admit` with waits; reservations; per-caller buckets |
+| D18 | Owner O6: no FIFO of dropped thread replies; mark and drop, decisions return by state-derived re-post | A queue of stale replies adds state and replays noise. Accepted: a park, resume, milestone or terminal reply can be dropped while no verified anchor exists | A persisted or in-memory FIFO of deferred thread posts |
+| D19 | Owner O7: post the plan first, the gate card only if the plan post succeeded, stamp nothing on failure | A gate card without its plan is unreviewable; an unstamped failure is re-posted by thread reconciliation | Posting both and stamping partially |
+| D20 | Owner O8: immediate-mark sources are `PublishState`, `PublishHealth`, gate open and close, question open and close, and link confirm (`OnLinkConfirmed`) | These are the decision and recipient changes the card must reflect at once; telemetry covers the rest | Marking only on state events |
+| D21 | Owner O9: `VerifiedDM` before a durable notice post: undeliverable settles the notice, a transient failure retries it | A deactivated or unlinked owner never receives it; an outage does not lose it | Posting through the stored channel |
+| D22 | Owner O10: chat placeholder edits at decision priority, no retry map; a denied chat final edit is logged | Chat edits are user-facing replies; the next frame re-edits, so a retry map adds state for little gain | Status priority with a coalescing retry map (the module 4 draft) |
+| D23 | Owner O11: an idle card's budget figure refreshes per 10-minute bucket | Keeps budget used roughly current while idle cards stay byte-identical between buckets (Mock deviation) | A per-minute budget refresh; a frozen figure |
+| D24 | Owner O12: the compact terminal layout and short fallback text are pinned in goldens | The final card is permanent; goldens stop silent drift | Unpinned terminal rendering |
+| D25 | Owner O13: live Slack rendering checks belong to the maintainer in #4851; no new acceptance issue | The worker has no real workspace; #4851 already tracks it | Filing a separate acceptance issue |
+| D26 | Gate buttons act only with `gate_state='open'` plus matching `gate_ts`, channel and a non-invalidated anchor; a press on a reject- or revise-pending gate gets that state's instruction, except that "Reject without reason" stays actionable on a reject-pending gate (it completes the pending reject) | A replaced or closed gate card can never approve; the owner learns what the pending state expects; the reject-pending card's own button must still finish the reject it offers | Authorizing by `gate_ts` alone |
+| D27 | One additive migration (draft number, renumbered at landing), including the partial index `slack_run_messages_sweep_work_idx` for the sweep claim | One independently usable migration (see "Landing with #4847"); the index keeps the claim off a full anchor scan | Several migrations; an unindexed sweep |
+| D28 | A `ForCard` read skips the overlays the card never projects (semantic gate and drift, completion-pending, the reset-state digest, the milestone reconciliation audit read, disk, salvage, landing capture, live milestones, Codex actions, forge cooldowns) | The card never reads them, and a failure in one (the audit read returns a 500) must not blank a card | Running the full read for every card write |
+| D29 | A publication hold renders the live, non-final park card ("publishing held") and never sets `card_final_at` | `publicationParkOf` requires `recovery_wait` and the park queries move only running or queued runs, so a hold is never terminal | A final-card golden for publication held (the original module 5 text) |
+| D30 | Milestone split as executed: M3 the live card for non-terminal runs; M4 the reconcile sweep, the final card and the upgrade of in-flight roots | The sweep's terminal predicate and the final card share the `card_final_at` lifecycle, so they land together | Sweep in M3 without the final-card predicate |
+| D31 | Sweep claim uses `SKIP LOCKED`, which excludes a row only while another claim holds its locks; an after-commit re-claim is accepted | The api is a hard singleton and the drain is serial, so a re-claim only repeats an idempotent check | A persisted claim lease |
+| D32 | After the writer creates or swaps a root it hands the drain a `threadReconcile` (open gate, question, pending close), not a full state event | A full state event could replay the original event's terminal or park reply a second time when that event also reached the drain after the root existed. A reconcile restores the decision and never replays a notifying reply | A full synthetic state event (duplicate replies); an anchor-keyed dedupe of state events (new state, with an ordering gap) |

@@ -416,7 +416,7 @@ function viewStates() {
 
   ${stateCard("Completed", "terminal", `${header("✅", "Completed")}
     ${ctx(["5/5 milestones", "1 h 12 min", "🔢 3.1M in · 212k out", "💲 9.80 est.", `🔀 <a href="#">PR #${RUN.pr}</a>`, runLink])}
-    ${anno("One stable final card: outcome, milestones, duration, final usage, publication link. Partial / scope-capped completion, cancelled-with-PR and publication holds keep their existing labels. No buttons. Telemetry and the sweep stop; post-terminal state changes (publication hold, needs landing) still re-render. CI status deferred.")}`)}
+    ${anno("One stable final card: outcome, milestones, duration, final usage, publication link. Partial / scope-capped completion and cancelled-with-PR keep their existing labels. No buttons. Telemetry and the sweep stop; post-terminal changes (needs landing, a cancelled run's PR) still re-render. A publication hold is never terminal: it shows the live park card (publishing held). CI status deferred.")}`)}
 
   ${stateCard("Failed", "terminal", `${header("❌", "Failed")}
     <div class="quote">Push rejected: the branch touches .github/workflows and the worker token lacks workflow scope.</div>

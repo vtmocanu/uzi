@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	gh "github.com/google/go-github/v92/github"
+	"github.com/google/uuid"
 )
 
 func (g *github) ListLabels(ctx context.Context, projectID int64) ([]Label, error) {
@@ -25,23 +26,41 @@ func (g *github) ListLabels(ctx context.Context, projectID int64) ([]Label, erro
 	}
 	out := make([]Label, 0, len(labels))
 	for _, l := range labels {
-		if l == nil {
-			continue
+		if l != nil {
+			out = append(out, Label{Name: l.Name, Color: l.Color, NodeID: l.NodeID})
 		}
-		out = append(out, Label{Name: l.Name, Color: l.Color})
+	}
+	return out, nil
+}
+
+func (g *github) listBoundedLabels(ctx context.Context, repoPath string) ([]Label, error) {
+	labels, err := githubDraftPages[*gh.Label](ctx, g, repoPath+"/labels", url.Values{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Label, 0, len(labels))
+	for _, l := range labels {
+		if l == nil || l.Name == "" {
+			return nil, ErrDraftEvidence
+		}
+		out = append(out, Label{Name: l.Name, Color: l.Color, NodeID: l.NodeID})
 	}
 	return out, nil
 }
 
 // listRepoLabels returns every label on a repo, paginated internally. GitHub
 // (unlike Forgejo) keys label writes by NAME, so the driver needs no name→id
-// resolution — this backs ListLabels and EnsureLabels' missing-set computation.
+// resolution for EnsureLabels' missing-set computation.
 func (g *github) listRepoLabels(ctx context.Context, slug repoSlug) ([]*gh.Label, error) {
 	opt := &gh.ListOptions{PerPage: githubPerPage}
 	wrap := func(e error) error { return g.wrapErr("list labels", e) }
 	return paginate(wrap, func(page int) ([]*gh.Label, int, error) {
 		opt.Page = page
-		labels, resp, err := g.client.Issues.ListLabels(ctx, slug.owner, slug.repo, opt)
+		state := newResponseLimitState(draftPageBytes)
+		labels, resp, err := g.client.Issues.ListLabels(withResponseLimit(ctx, state), slug.owner, slug.repo, opt)
+		if state.overflow.Load() {
+			return nil, 0, state.err()
+		}
 		if err != nil {
 			return nil, 0, err
 		}
@@ -183,4 +202,43 @@ func (g *github) ListIssueLabelEvents(ctx context.Context, projectID, issueIID i
 		}
 		return items, resp.NextPage, nil
 	})
+}
+
+// AddEvaluationLabel applies an existing label by its immutable GraphQL ID.
+// If it is deleted between the list and mutation, GitHub can only reject that
+// ID. The mutation has no path that creates a repository label.
+func (g *github) AddEvaluationLabel(ctx context.Context, repo DraftRepository, expected DraftMergeRequest) error {
+	if !expected.Draft || expected.State != MRStateOpened || expected.Merged ||
+		expected.PublicationID == uuid.Nil || expected.SourceRepositoryID != repo.ID || expected.TargetRepositoryID != repo.ID {
+		return ErrDraftEvidence
+	}
+	r, err := g.draftRoute(ctx, repo)
+	if err != nil {
+		return err
+	}
+	labels, err := g.listBoundedLabels(ctx, "repos/"+r.FullName)
+	if err != nil {
+		return err
+	}
+	var id string
+	for _, label := range labels {
+		if label.Name != evaluationLabel {
+			continue
+		}
+		if id != "" || label.NodeID == "" {
+			return ErrDraftEvidence
+		}
+		id = label.NodeID
+	}
+	if id == "" {
+		return nil
+	}
+	pr, err := g.getDraftAt(ctx, repo, r, expected.IID)
+	if err != nil {
+		return err
+	}
+	if !sameDraftEvidence(pr, expected) {
+		return ErrDraftEvidence
+	}
+	return g.addDraftLabelByID(ctx, pr.NodeID, id)
 }
