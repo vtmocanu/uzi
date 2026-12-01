@@ -10,7 +10,8 @@ uzi can DM you about runs you own: started, needs your approval, needs your
 answer, finished with a merge request, or failed — and you can **Approve**,
 **Reject**, or **Request changes** to a plan gate right from Slack, answer a
 question an agent stopped to ask, reply in the thread to steer a live run, or
-press **Cancel run** on the run's card.
+press **Cancel run** on the run's card — or **Extend**, when the run is close
+to its time limit or parked at it.
 You can also **just message the bot** to open a [chat](./chat.md) — ask what's
 running, why a run failed, or draft an issue or a run — all from the DM.
 The bot is
@@ -156,14 +157,19 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   The milestones appear as a native Slack plan block; a workspace that
   rejects that block gets a plain list instead. Times are Slack date tokens,
   so each viewer sees them in their own timezone. Until the run ends, the
-  card carries an owner-only **Cancel run** button (see **Card controls**
-  below); the plan, gate card, question, milestone lines, health nudges and
-  final reply stay in the thread, where you approve, answer and steer. When
-  the run ends the card shows the final state, without buttons.
-- **Card controls**: every card of a run that has not finished ends with a
-  danger-styled **Cancel run** button, the last row before the
-  `Updated … · Open in uzi` footer. A final card has no buttons, and the card
-  of an eval trial never has one: cancel an eval trial through its eval.
+  card carries an owner-only **Cancel run** button, plus an **Extend** button
+  while the run is close to its time limit or parked at it (see **Card
+  controls** below); the plan, gate card, question, milestone lines, health
+  nudges and final reply stay in the thread, where you approve, answer and
+  steer. When the run ends the card shows the final state, without buttons.
+- **Card controls**: every card of a run that has not finished ends with an
+  action row, the last row before the `Updated … · Open in uzi` footer: a
+  danger-styled **Cancel run** button and, while the run can be extended and
+  is close to its time limit or parked at it, a primary **Extend** button in
+  front of it (`[Extend] [Cancel run]`). A final card has no buttons, and the
+  card of an eval trial never has either: cancel an eval trial through its
+  eval. A card is drawn without buttons when the run changed between the two
+  reads that build it, and gets them back on its next refresh.
   - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
     dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
     or captured may be lost.* Its buttons are **Cancel run** and **Keep
@@ -174,27 +180,73 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     worker is live, you get a message only you can see, **Cancel sent; the run
     stops when its worker sees it.** A run with no live worker is cancelled on
     the server and you get no message; the card then shows its final state.
+  - **When Extend appears.** **Extend** sits next to **Cancel run** on the
+    card of a run that can be extended: while the run is **running** and
+    within **15 minutes of its wall-clock deadline**, and while it is
+    **parked at its time limit** (paused, out of wall-clock budget), where the
+    button reads **Extend … and resume**. A run can be extended when it is a
+    timed kind (not a chat, judge, job, cross-check, eval trial or eval
+    grade), is not interactive, is not held for a missing base attestation,
+    extending is turned on instance-wide (the admin's [Maximum per
+    extension](./admin-settings.md#run-health) is above 0) and at least a
+    minute of room is left under the run's [total-time
+    limit](./run-health.md#how-much-time-a-run-can-have-in-total). A card
+    outside those cases has no **Extend**. The card refreshes itself when the
+    15-minute window opens, even if the run is quiet. If uzi restarts just
+    before that, the button can be missing until the card's periodic
+    reconcile sweep next revisits the run.
+  - **What one Extend press adds.** Exactly one step: the smallest of 1 hour,
+    the admin's maximum per extension and the room left under the run's
+    total-time limit. The button names the step: **Extend 1 h**, **Extend 25
+    min**, **Extend 25 min 59 s**, or **Extend 1 h and resume** on a run
+    parked at its time limit. A press applies exactly that step, to the
+    second and not rounded, and resumes a parked run in the same step. There
+    is no confirm dialog: the press applies at once. The extension is audited
+    like any other, with a row such as `extend +25m 59s (1559s, from Slack;
+    max 16h per extension)`. Extending from the web page and the CLI is
+    unchanged: it takes any length up to the maximum.
+  - **A press is bound to the card it was drawn from.** If the run's time
+    budget changed since the card was drawn (another extension, a later park,
+    a different deadline, or a change of the admin's maximum that alters the
+    step), the press is refused with **This run's time budget changed since
+    this card was drawn; the card is refreshed** and the card is redrawn. If a
+    running run has since parked at its time limit, the press is refused with
+    **This run paused at its time limit; the card now offers Extend and
+    resume** and the redrawn card offers **Extend … and resume**. Nothing is
+    extended by a refused press, and the same card pressed twice extends once.
+    These redraws are paced: at most one forced redraw per run and per owner
+    every 20 seconds, so a burst of stale presses costs at most about three
+    redraws a minute per owner.
+  - **The maximum is read at the press.** The admin's maximum per extension
+    is read fresh when you press, not as it was when the card was drawn.
+    Turning extending off takes effect for the next press at once (see the
+    refusals below), and a change to the maximum that alters the step a card
+    offers makes that card's press stale: it is refused as changed and the
+    card is redrawn.
   - **Owner only, from your own DM, on the current card.** Only the run's
-    owner can cancel it, by pressing the button on the run's current card in
-    their own DM with uzi. Any other press is refused with a message only the
-    presser sees, and nothing is cancelled. A forwarded copy of the card, or a
-    press by anyone else, gets one of the first two messages:
+    owner can cancel or extend it, by pressing the button on the run's current
+    card in their own DM with uzi. Any other press is refused with a message
+    only the presser sees, and nothing is cancelled or extended. A forwarded
+    copy of the card, or a press by anyone else, gets one of the first two
+    messages below; if uzi cannot verify the DM it gets the third, and a store
+    error gets the generic retry line under that button's other refusals:
     - **That run isn't yours, or it no longer exists.** The Slack account that
       pressed is not linked to a confirmed, active uzi account (it was
       unlinked, relinked to another Slack member or deactivated), the run
       belongs to someone else, or the run no longer exists. It is also shown
-      if your Slack link or notification setting changes while the cancel is
+      if your Slack link or notification setting changes while the press is
       being checked.
     - **This card is no longer live. Use the newest run card in your uzi DM.**
       The message pressed is not the run's current card in your verified DM:
       a copy pressed outside your own DM with uzi, an older card (for example
       one left behind by relinking Slack away and back), or your DM can't be
-      delivered to (for example notifications are off).
+      delivered to (for example notifications are off). If uzi cannot verify
+      your DM at all, you get the next message instead.
     - **Couldn't check this card right now — try again in a moment.** uzi
       could not verify your DM; nothing was changed.
     - **That button can't be used. Open the run in uzi.** The button's value
       is not one uzi issued.
-  - **Other refusals** are also shown only to you:
+  - **Other refusals for Cancel run** are also shown only to you:
     - **That run has already finished.**
     - **This run has a result waiting on its worker; resolve it in uzi**
       The run finished on its worker but its result has not reached uzi yet.
@@ -208,8 +260,27 @@ with the bot, so the sender is already `uzi`. Glyph legend:
       cancel from the run's page, which shows the run's current state; when
       the server could not confirm the write, the run may already be
       cancelled.
-  - Card presses share the **Interactive rate limit** below. Gates, questions
-    and steering stay in the thread.
+  - **Other refusals for Extend** are also shown only to you, and nothing is
+    extended:
+    - **Extending runs is turned off on this uzi instance.** An admin set the
+      maximum per extension to 0.
+    - **This run has reached its total time limit, so it can't be extended.**
+      No room is left under the run's total-time limit.
+    - **This run can't be extended. Open it in uzi for its options.** The run
+      is of a kind with no wall-clock time to extend, is an eval or a job, or
+      is held for a missing base attestation.
+    - **This run is moving to another worker; extend it in uzi once that
+      finishes.** The run has a fresh resume in progress.
+    - **That run has already finished.** The run ended before the press
+      reached it.
+    - **Couldn't extend that run right now — try again, or extend it in
+      uzi.** Any other failure. Press again, or extend from the run's page,
+      which shows the run's current time budget; when the server could not
+      confirm the write, the run may already be extended, and the card is
+      refreshed to show which.
+  - Card presses, **Extend** included, share the **Interactive rate limit**
+    below; presses over the limit are dropped without a reply. Gates,
+    questions and steering stay in the thread.
 - **Delivery rules for the card and thread**: Slack delivery requires an
   *active* uzi account, so a deactivated owner gets no Slack messages and any
   notices still pending for them are settled. Every send re-checks your
