@@ -408,10 +408,10 @@ figures describe that seed only, not a production database.
   On the plans production uses, its sorts stay in memory (at most about 1.1 MB)
   with no temporary-file I/O.
 - On this seed, owner-scoped requests' supporting step timed like
-  PostgreSQL's generic plan (about 17 to 27 ms) rather than a custom plan
-  (about 2 to 21 ms): without a repo filter about 23 to 27 ms against 9 to
-  21 ms, with one about 17 to 18 ms against 2 to 3 ms. The generic plan used
-  an owner index, so it read only that owner's runs.
+  PostgreSQL's generic plan (statement medians about 17 to 27 ms) rather than
+  a custom plan (about 2 to 21 ms): without a repo filter about 23 to 27 ms
+  against 9 to 21 ms, with one about 17 to 18 ms against 2 to 3 ms. The
+  generic plan used an owner index, so it read only that owner's runs.
 - Through the HTTP handler, all 200 sampled requests across 10 request shapes
   returned 200; the slowest took 1.35 s against the 8 second budget, the
   same as before the change.
@@ -419,11 +419,12 @@ figures describe that seed only, not a production database.
   against 13.8 s before; the whole scheduled pass of all five sections took
   about 5 minutes 47 seconds against its 10 minute budget, almost all of it
   Spend.
-- The total request time does not rise by exactly the supporting step: at the
-  1 to 1.6 s scale the unchanged cohort statement varied between runs by as
-  much as the supporting step. `latest` is not bounded by the window, so its cost grows
-  with the scope's whole history of supporting failures; on this seed it sorts
-  about 9,000 rows for all users.
+- The total request time does not rise by exactly the supporting step: for
+  owner-scoped all-time requests the unchanged cohort statement varied between
+  runs by about 40 ms, more than their supporting step of about 28 ms.
+  `latest` is not bounded by the window, so its cost grows with the scope's
+  whole history of supporting failures; on this seed it sorts about 9,000 rows
+  for all users.
 
 ## Options
 
