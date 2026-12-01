@@ -549,9 +549,10 @@ func run() error {
 	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
 		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
 	// Live run card controls (PRD #4846): a fifth InboundMux member for the slack_card_* actions.
-	// The Cancel run press is counted against the shared flood window by the interactive
-	// transport (slackLimiter, below), never by this handler, and its card refresh is the
-	// decision mark the run service requests after COMMIT (SetOnDecision, wired with the notifier).
+	// A Cancel run or Extend press is counted against the shared flood window by the interactive
+	// transport (slackLimiter, below), never by this handler. Its card refresh is the decision
+	// mark the run service requests after COMMIT (SetOnDecision), and an Extend refused as stale
+	// asks for one forced redraw (SetOnRefusalRefresh); both are wired with the notifier.
 	slackCards := slacksvc.NewCardActions(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackCards.SetDeliveryVerifier(slackDelivery)
 	slackInteractive := newSlackInbound(
@@ -787,6 +788,7 @@ func run() error {
 	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
 	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
 	slackCards.SetOnDecision(slackNotifier.MarkDecision)
+	slackCards.SetOnRefusalRefresh(slackNotifier.RequestRefusalRefresh)
 	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
 
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
@@ -2266,6 +2268,46 @@ func translateAnswerErr(err error) error {
 	return err
 }
 
+// translateExtendErr maps ExtendFromCard's refusals to the *slacksvc.CardPressError an Extend press
+// shows: the user-safe text (built here, so it can carry user-facing punctuation without tripping
+// ST1005) and the card refresh to ask for. ErrCommitUncertain is checked first: it wraps the
+// underlying commit error, which must never be read as any other outcome, and it asks for one plain
+// mark. A stale or mode-changed press asks for a forced redraw: the service returns those only after
+// its in-transaction ownership and anchor checks, so the card the presser holds is the run's card and
+// is out of date. Every other refusal asks for nothing, and so does anything unrecognised, which
+// takes the retry text.
+func translateExtendErr(err error) *slacksvc.CardPressError {
+	press := func(text string, refresh slacksvc.CardRefresh) *slacksvc.CardPressError {
+		return &slacksvc.CardPressError{Text: text, Refresh: refresh}
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return press(slacksvc.CardExtendRetryText, slacksvc.CardRefreshReconcile)
+	case errors.Is(err, workersvc.ErrExtendStale):
+		return press("This run's time budget changed since this card was drawn; the card is refreshed", slacksvc.CardRefreshForced)
+	case errors.Is(err, workersvc.ErrExtendModeChanged):
+		return press("This run paused at its time limit; the card now offers Extend and resume", slacksvc.CardRefreshForced)
+	case errors.Is(err, workersvc.ErrExtendDisabled):
+		return press("Extending runs is turned off on this uzi instance.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtensionLimitReached):
+		return press("This run has reached its total time limit, so it can't be extended.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtendNotTimed), errors.Is(err, workersvc.ErrEvalInputNotAllowed),
+		errors.Is(err, workersvc.ErrBaseAttestationHeld):
+		return press("This run can't be extended. Open it in uzi for its options.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtendFreshResume):
+		return press("This run is moving to another worker; extend it in uzi once that finishes.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrRunNotFound):
+		return press("That run isn't yours, or it no longer exists.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrRunTerminal):
+		return press("That run has already finished.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
+		return press("This card is no longer live. Use the newest run card in your uzi DM.", slacksvc.CardRefreshNone)
+	}
+	return press(slacksvc.CardExtendRetryText, slacksvc.CardRefreshNone)
+}
+
 // LiveChatForUser adapts the Slack chat opener's Decision 3 refusal to the run
 // service (PRD #191 M2): the newest non-terminal chat run for the user, if any.
 func (g gateSubmitter) LiveChatForUser(ctx context.Context, userID uuid.UUID) (store.Run, bool, error) {
@@ -2487,6 +2529,59 @@ func cancelRunCardMessage(err error) string {
 	}
 }
 
+// ExtendRunFromCard adapts the live run card's Extend button (PRD #4846) to the run service:
+// workersvc.ExtendFromCard under the press's anchor and presser. Every refusal comes back as a
+// *slacksvc.CardPressError carrying its user-safe text and the card refresh it asks for.
+func (g gateSubmitter) ExtendRunFromCard(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, fence *slacksvc.CardFence) error {
+	return extendRunFromCard(ctx, userID, runID, snap, fence, g.svc.ExtendFromCard)
+}
+
+// extendFromCardFunc is workersvc.Service.ExtendFromCard, the seam a test fakes.
+type extendFromCardFunc func(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, anchor workersvc.CardAnchor) (workersvc.SubmitInputResult, error)
+
+// extendRunFromCard routes an Extend press to fromCard with the fence mapped to the service's
+// anchor (the presser's Slack id, the press's channel and message, and the post-commit hook). A nil
+// fence is refused before the service is reached: an extension is only ever written under a card's
+// anchor. Errors become *slacksvc.CardPressError (translateExtendErr); only an unexpected one is
+// logged at error level.
+func extendRunFromCard(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, fence *slacksvc.CardFence, fromCard extendFromCardFunc) error {
+	if fence == nil {
+		return &slacksvc.CardPressError{Text: slacksvc.CardExtendRetryText}
+	}
+	_, err := fromCard(ctx, userID, runID, snap, workersvc.CardAnchor{
+		ChannelID: fence.ChannelID, RootTS: fence.RootTS,
+		PresserSlackID: fence.SlackUserID, OnCommitted: fence.OnCommitted,
+	})
+	if err == nil {
+		return nil
+	}
+	if !isExpectedExtendRefusal(err) {
+		slog.Error("slack extend-run card", "run_id", runID, "error", err)
+	}
+	return translateExtendErr(err)
+}
+
+// isExpectedExtendRefusal reports whether err is one of the typed refusals an Extend press meets in
+// normal operation, which are not worth an error log. An unknown commit outcome, a transaction that
+// did not start and anything unrecognised are logged.
+func isExpectedExtendRefusal(err error) bool {
+	if errors.Is(err, workersvc.ErrCommitUncertain) {
+		return false
+	}
+	for _, target := range []error{
+		workersvc.ErrExtendStale, workersvc.ErrExtendModeChanged, workersvc.ErrExtendDisabled,
+		workersvc.ErrExtensionLimitReached, workersvc.ErrExtendNotTimed, workersvc.ErrBaseAttestationHeld,
+		workersvc.ErrEvalInputNotAllowed, workersvc.ErrExtendFreshResume, workersvc.ErrRunNotFound,
+		workersvc.ErrRunTerminal, workersvc.ErrCardAnchorMoved, workersvc.ErrCardDeliveryInvalidated,
+		workersvc.ErrCardRetry,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // SteerRunFromCard adapts a Slack steer reply to the run service (PRD #322 M4): the
 // owner-only SubmitInput(follow_up) on the pending's TARGET issue run. On refusal it
 // returns an error whose MESSAGE is user-safe (built from the run sentinels, mirroring
@@ -2637,11 +2732,20 @@ type slackCardSource struct {
 }
 
 func (s slackCardSource) RunCard(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
+	dto, readAt, _, err := s.RunCardRow(ctx, ownerID, runID)
+	return dto, readAt, err
+}
+
+// RunCardRow is slacksvc.RunCardRowSource: the same single read, plus the run row the DTO was built
+// from (RunDetailMeta.Run), from which the card draws its Cancel and Extend controls.
+func (s slackCardSource) RunCardRow(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, store.Run, error) {
 	owner, err := s.q.GetUserByID(ctx, ownerID)
 	if err != nil {
-		return apitypes.RunDTO{}, time.Time{}, fmt.Errorf("load run owner: %w", err)
+		return apitypes.RunDTO{}, time.Time{}, store.Run{}, fmt.Errorf("load run owner: %w", err)
 	}
 	owner.IsAdmin = false
 	dto, meta, err := s.h.RunDetail(ctx, owner, runID, handler.RunDetailOptions{OwnerOnly: true, ForCard: true})
-	return dto, meta.ReadAt, err
+	return dto, meta.ReadAt, meta.Run, err
 }
+
+var _ slacksvc.RunCardRowSource = slackCardSource{}

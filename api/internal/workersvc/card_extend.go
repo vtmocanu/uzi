@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/settings"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -44,6 +45,8 @@ const cardExtendWindow = 15*time.Minute + 60*time.Second
 type extensionCapRowsReader interface {
 	RunExtensionCapSecondsFromRows([]store.AppSetting) (int, error)
 }
+
+var _ extensionCapRowsReader = (*settings.Cache)(nil)
 
 // ExtendFromCard extends userID's run from the Slack run card: the Extend button. snap is the
 // state the card was drawn against (DecodeCardExtendValue of the button's value) and anchor names

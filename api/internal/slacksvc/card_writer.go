@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -49,6 +50,12 @@ import (
 //     unless the in-memory sync record proves Slack already shows this render (cardMark.force,
 //     rootRecord). Every state the mechanism keeps is in memory, so a restart forgets it: the forced
 //     pass then edits (the safe direction) and a request pending at the restart is lost.
+//   - Controls and the Extend wake (PRD #4846): the card's action row is drawn from the run row the
+//     pass's own read came from (RunCardRowSource), only while that row agrees with the run context
+//     row; otherwise the card has no action row and the run is marked again after the telemetry
+//     floor (cardControlsOf). A running card whose Extend window has not opened yet arms one wake for
+//     the instant it opens (setExtendWake), on every pass, edit or not; the wake is lost with a
+//     restart, and the reconcile sweep is the only thing that finds such a card again.
 
 const (
 	cardTelemetryFloor = 20 * time.Second
@@ -475,19 +482,65 @@ func (w *cardWriter) hold(runID uuid.UUID, prio Priority, at time.Time) {
 }
 
 func (w *cardWriter) wakeAt(runID uuid.UUID, t time.Time, key string) {
-	k := wakeKey{runID, key}
 	w.mu.Lock()
+	armed := w.wakeAtLocked(runID, t, key)
+	w.mu.Unlock()
+	if armed {
+		w.signal()
+	}
+}
+
+// wakeAtLocked arms the wake unless its key is armed or consumed; the caller holds w.mu and signals
+// the writer when it reports true.
+func (w *cardWriter) wakeAtLocked(runID uuid.UUID, t time.Time, key string) bool {
+	k := wakeKey{runID, key}
 	if _, seen := w.wakeKeys[k]; seen {
-		w.mu.Unlock()
-		return
+		return false
 	}
 	if len(w.wakeKeys) >= cardMemoMax {
 		clear(w.wakeKeys) // loses only the not-re-armed guarantee of old keys
 	}
 	w.wakeKeys[k] = struct{}{}
 	w.wakes = append(w.wakes, wakeEntry{k, t})
+	return true
+}
+
+// setExtendWake arms a running card's quiet-run wake (extendWakePrefix): the run has one pending
+// extend wake at most. Arming a new identity removes the pending unfired wake and forgets its key,
+// so an identity that comes back later arms again; an identity already armed or already fired is
+// left as it is and removes nothing (a fired key stays consumed and is never armed again).
+func (w *cardWriter) setExtendWake(runID uuid.UUID, t time.Time, key string) {
+	w.mu.Lock()
+	if _, seen := w.wakeKeys[wakeKey{runID, key}]; seen {
+		w.mu.Unlock()
+		return
+	}
+	w.dropExtendWakesLocked(runID)
+	w.wakeAtLocked(runID, t, key)
 	w.mu.Unlock()
 	w.signal()
+}
+
+// clearExtendWake removes the run's pending unfired extend wake and forgets its key: a render of a
+// run that is no longer running has nothing to wake for.
+func (w *cardWriter) clearExtendWake(runID uuid.UUID) {
+	w.mu.Lock()
+	w.dropExtendWakesLocked(runID)
+	w.mu.Unlock()
+}
+
+// dropExtendWakesLocked removes every pending extend wake of the run, together with its memo key.
+// Fired wakes are no longer pending, so their consumed keys stay.
+func (w *cardWriter) dropExtendWakesLocked(runID uuid.UUID) {
+	kept := w.wakes[:0]
+	for _, e := range w.wakes {
+		if e.run == runID && strings.HasPrefix(e.key, extendWakePrefix) {
+			delete(w.wakeKeys, e.wakeKey)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	w.wakes = kept
 }
 
 // promoteWakes turns the wakes due at now into immediate marks and returns the earliest one left.
@@ -1112,7 +1165,19 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	if at, ok := w.takeRead(w.now()); !ok {
 		return cardResult{retry: true, at: at}
 	}
-	dto, readAt, err := src.RunCard(ctx, rc.UserID, runID)
+	// One read gives the DTO and, from a source that has it, the run row the DTO was built from.
+	var (
+		dto     apitypes.RunDTO
+		readAt  time.Time
+		row     store.Run
+		haveRow bool
+	)
+	if rs, ok := src.(RunCardRowSource); ok {
+		dto, readAt, row, err = rs.RunCardRow(ctx, rc.UserID, runID)
+		haveRow = err == nil
+	} else {
+		dto, readAt, err = src.RunCard(ctx, rc.UserID, runID)
+	}
 	if err != nil {
 		n.logf("card: read run", err)
 		return cardFail()
@@ -1120,6 +1185,9 @@ func (n *Notifier) writeCard(ctx context.Context, runID uuid.UUID, prio Priority
 	pp := n.publicationParkOf(ctx, rc)
 	base, _ := n.baseURL(ctx)
 	view := projectCard(dto, rc, pp, readAt)
+	// The action row, drawn only while the row the read came from agrees with rc, and the quiet-run
+	// wake; both are decided before any write, so a skipped edit still arms the wake.
+	n.cardControlsOf(ctx, rc, row, haveRow, readAt).applyTo(&view)
 	blocks, fallback, fp := w.renderCard(view, base)
 	meta := &cardMeta{fingerprint: fp, seq: cardSeq, status: rc.Status + "|" + rc.Health, final: view.Terminal}
 	render := func() (string, []slack.Block) { return fallback, blocks }

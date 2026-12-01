@@ -16,6 +16,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
+	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
 
 // PRD #4846 M1: the live run card's Cancel run button. These tests drive CardActions through its
@@ -68,6 +69,10 @@ type fakeCardSubmitter struct {
 	stopping bool
 	err      error
 	commit   func(fence *CardFence)
+
+	extended     []cardExtendCall
+	extendErr    error
+	extendCommit func(fence *CardFence)
 }
 
 func (f *fakeCardSubmitter) CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, fence *CardFence) (bool, error) {
@@ -90,6 +95,39 @@ func (f *fakeCardSubmitter) calls() []cardCancelCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]cardCancelCall(nil), f.recorded...)
+}
+
+// cardExtendCall is one ExtendRunFromCard call as the fake service saw it.
+type cardExtendCall struct {
+	userID, runID uuid.UUID
+	snap          workersvc.CardExtendSnapshot
+	fence         *CardFence
+	ctxErr        error
+}
+
+// ExtendRunFromCard records the call. On success it behaves like the run service: it calls
+// fence.OnCommitted exactly once (the post-COMMIT hook), or runs extendCommit instead when a test
+// needs to interleave the service's own fan-out with it.
+func (f *fakeCardSubmitter) ExtendRunFromCard(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, fence *CardFence) error {
+	f.mu.Lock()
+	f.extended = append(f.extended, cardExtendCall{userID: userID, runID: runID, snap: snap, fence: fence, ctxErr: ctx.Err()})
+	err, commit := f.extendErr, f.extendCommit
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if commit != nil {
+		commit(fence)
+	} else if fence != nil && fence.OnCommitted != nil {
+		fence.OnCommitted()
+	}
+	return nil
+}
+
+func (f *fakeCardSubmitter) extendCalls() []cardExtendCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]cardExtendCall(nil), f.extended...)
 }
 
 type fakeCardVerifier struct {
@@ -124,9 +162,13 @@ type cardActionsEnv struct {
 	user   store.User
 	runID  uuid.UUID
 
-	mu    sync.Mutex
-	marks []uuid.UUID
+	mu       sync.Mutex
+	marks    []uuid.UUID
+	refusals []refusalCall
 }
+
+// refusalCall is one RequestRefusalRefresh the handler asked for.
+type refusalCall struct{ runID, ownerID uuid.UUID }
 
 func newCardActionsEnv() *cardActionsEnv {
 	e := &cardActionsEnv{
@@ -144,7 +186,18 @@ func newCardActionsEnv() *cardActionsEnv {
 		e.marks = append(e.marks, id)
 		e.mu.Unlock()
 	})
+	e.h.SetOnRefusalRefresh(func(runID, ownerID uuid.UUID) {
+		e.mu.Lock()
+		e.refusals = append(e.refusals, refusalCall{runID, ownerID})
+		e.mu.Unlock()
+	})
 	return e
+}
+
+func (e *cardActionsEnv) refusalRequests() []refusalCall {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]refusalCall(nil), e.refusals...)
 }
 
 func (e *cardActionsEnv) decisions() []uuid.UUID {
@@ -180,6 +233,12 @@ func (e *cardActionsEnv) wantNoWrite(t *testing.T) {
 	}
 	if got := len(e.decisions()); got != 0 {
 		t.Fatalf("%d decision marks, want 0", got)
+	}
+	if got := len(e.svc.extendCalls()); got != 0 {
+		t.Fatalf("the run service's extend was called %d times, want 0", got)
+	}
+	if got := len(e.refusalRequests()); got != 0 {
+		t.Fatalf("%d refusal refresh requests, want 0", got)
 	}
 }
 
@@ -350,6 +409,9 @@ func TestCardCancelServiceRefusalIsShownVerbatim(t *testing.T) {
 			if got := len(e.decisions()); got != 0 {
 				t.Fatalf("%d decision marks after a refusal, want 0", got)
 			}
+			if got := e.refusalRequests(); len(got) != 0 {
+				t.Fatalf("%d refusal refresh requests after a Cancel refusal, want 0: %+v", len(got), got)
+			}
 		})
 	}
 }
@@ -362,10 +424,10 @@ func TestCardCancelEmptyRefusalFallsBackToRetry(t *testing.T) {
 	e.wantOnly(t, wantRetry)
 }
 
-// Only the Cancel run action is handled; every other id, the Extend button included, is ignored
-// with no read, no write and no ephemeral.
+// Only the card's own actions are handled; every other id is ignored with no read, no write and no
+// ephemeral.
 func TestCardActionsIgnoresOtherActions(t *testing.T) {
-	for _, id := range []string{ActionCardExtend, ActionGateApprove, ActionChatRunCancel, "slack_q_answer", "slack_card_", ""} {
+	for _, id := range []string{ActionGateApprove, ActionChatRunCancel, "slack_q_answer", "slack_card_", ""} {
 		t.Run(id, func(t *testing.T) {
 			e := newCardActionsEnv()
 			a := e.press()
@@ -642,14 +704,15 @@ func TestCardCancelRefreshIsServedAtDecisionPriority(t *testing.T) {
 
 // ---- the render: the Cancel run button ----
 
-// The button is on every non-terminal card (every run status, every kind but eval_trial), absent
-// from every terminal one, and always the last block before the footer.
+// The Cancel button is on every non-terminal card (every run status, every kind but eval_trial),
+// absent from every terminal one, and always the last block before the footer. These fixtures are
+// far from any deadline, so the row holds that one button.
 func TestCardCancelButtonVisibility(t *testing.T) {
 	render := func(status, kind string) []slack.Block {
 		rc, dto := cardRCUsage(cardRC()), cardDTO()
 		rc.Status, rc.Kind = status, kind
 		dto.Status = status
-		return mustBlocks(projectCard(dto, rc, nil, cardRead))
+		return mustBlocks(withTestControls(projectCard(dto, rc, nil, cardRead), rc, cardTestCap))
 	}
 	for _, status := range apitypes.RunStatuses {
 		blocks := render(status, runkind.Issue)
@@ -681,7 +744,8 @@ func TestCardCancelButtonVisibility(t *testing.T) {
 
 // The button's wording and its confirm dialog are fixed text.
 func TestCardCancelButtonShape(t *testing.T) {
-	blocks := mustBlocks(projectCard(cardDTO(), cardRCUsage(cardRC()), nil, cardRead))
+	rc := cardRCUsage(cardRC())
+	blocks := mustBlocks(withTestControls(projectCard(cardDTO(), rc, nil, cardRead), rc, cardTestCap))
 	btns := actionButtons(blocks)
 	if len(btns) != 1 {
 		t.Fatalf("want one button, got %d", len(btns))

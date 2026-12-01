@@ -261,8 +261,8 @@ func liveBlocks(v cardView, nonce func() string) []slack.Block {
 		blocks = append(blocks, planBlocks(v, nonce)...)
 	}
 	// The action row is the last block before the footer (PRD #4846).
-	if v.CancelValue != "" {
-		blocks = append(blocks, cardActionsBlock(v.CancelValue))
+	if v.CancelValue != "" || v.ExtendValue != "" {
+		blocks = append(blocks, cardActionsBlock(v.CancelValue, v.ExtendValue, v.ExtendLabel))
 	}
 	return blocks
 }

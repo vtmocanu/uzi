@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
-	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -90,10 +89,14 @@ type cardView struct {
 	// re-renders byte-identically. Zero drops the footer's Updated token.
 	Updated time.Time
 
-	// CancelValue is the encoded value of the Cancel run button (encodeCardCancelValue); empty
-	// means the card carries no action row. Set for a non-terminal run whose kind the owner can
-	// cancel from Slack (PRD #4846).
+	// CancelValue is the encoded value of the Cancel run button (encodeCardCancelValue), and
+	// ExtendValue and ExtendLabel the Extend button's value and label; all empty means the card
+	// carries no action row. projectCard leaves them empty: the writer sets them from
+	// cardControlsFor, only when the run row the card was read from agrees with the run context
+	// row (PRD #4846).
 	CancelValue string
+	ExtendValue string
+	ExtendLabel string
 
 	// planFallback renders the plan as a rich_text bullet list instead of a plan block (the
 	// writer sets it after Slack answered invalid_blocks for a plan).
@@ -118,11 +121,6 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 		Status:      rc.Status,
 		Terminal:    apitypes.IsTerminalRunStatus(rc.Status),
 		HealthLabel: healthContextLabel(rc),
-	}
-	// Cancel run (PRD #4846): every non-terminal card, except an eval trial, which its eval owns.
-	// The run context row carries the kind.
-	if !v.Terminal && rc.Kind != runkind.EvalTrial {
-		v.CancelValue = encodeCardCancelValue(rc.ID)
 	}
 	running := rc.Status == "claimed" || rc.Status == "running"
 	progressState := ""

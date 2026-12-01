@@ -23,7 +23,8 @@ import (
 // CardExtendSnapshotFor and CardExtendStepSeconds; the press recomputes the step with
 // CardExtendStepSeconds and compares the snapshot field by field with the locked run
 // (cardExtendSnapshotMatches). Render and press run at different times, so they can disagree, and
-// a press that does is refused as stale.
+// a press that does is refused: ErrExtendStale, or the more specific refusal ExtendFromCard
+// documents (ErrExtendModeChanged, ErrExtensionLimitReached, ErrExtendDisabled).
 
 // ErrCardValueInvalid is what DecodeCardExtendValue returns for a value that is not exactly the
 // canonical encoding of a valid snapshot. Nothing about the press is trusted then.
@@ -79,7 +80,9 @@ type CardExtendSnapshot struct {
 // CardExtendStepSeconds is the step a card's Extend offers and a press re-derives:
 // min(one hour, the instance's per-request cap, the room left under the total-time limit).
 // It is meant for both the renderer and the press; they run at different times, against
-// possibly different rows and caps, and a press whose step differs from the card's is stale.
+// possibly different rows and caps, and a press whose step differs from the card's is refused
+// (ErrExtendStale, or the more specific refusal ExtendFromCard documents: ErrExtendModeChanged,
+// ErrExtensionLimitReached, ErrExtendDisabled).
 func CardExtendStepSeconds(run store.Run, capSeconds int, runTimeout, wallCeiling time.Duration) int {
 	return min(CardExtendMaxSeconds, capSeconds,
 		ExtensionRoomSeconds(run.BudgetWallSeconds, run.BudgetExtensionSeconds, run.BudgetFinalizeSeconds, runTimeout, wallCeiling))

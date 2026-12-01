@@ -205,7 +205,6 @@ func TestCardExtendValueRefusesBadValues(t *testing.T) {
 		"active mode, wall token":      cardValueJSON("active", 600, cardDLWallPark, 3600),
 		"wall_park mode, active token": cardValueJSON("wall_park", 600, cardDLActiveWall, 3600),
 		"padded token":                 cardValueJSON("active", 600, cardDLActiveWall+"==", 3600),
-		"standard-alphabet token":      cardValueJSON("active", 600, strings.ReplaceAll(cardDLActiveWall, "_", "/")+"+", 3600),
 		"non-zero trailing bits":       cardValueJSON("active", 600, cardDLActiveWall[:len(cardDLActiveWall)-1]+"x", 3600),
 		"newline in the token":         cardValueJSON("active", 600, cardDLActiveWall[:10]+`\n`+cardDLActiveWall[10:], 3600),
 		"token not base64":             cardValueJSON("active", 600, "!!!!", 3600),
@@ -231,6 +230,35 @@ func TestCardExtendValueRefusesBadValues(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if run, snap, err := DecodeCardExtendValue(raw); !errors.Is(err, ErrCardValueInvalid) {
 				t.Fatalf("Decode(%q) = %v, %+v, %v; want ErrCardValueInvalid", raw, run, snap, err)
+			}
+		})
+	}
+}
+
+// The token is unpadded URL-safe base64: the standard alphabet's '+' and '/' are refused. A valid
+// token's encoding never contains '-' or '_' (its characters are digits, letters and a few
+// separators), so the fixtures here are tokens whose third byte ('>' and '?') encodes to sextet 62
+// and 63, which the URL-safe alphabet spells '-' and '_' and the standard one '+' and '/'. Each
+// fixture's URL-safe spelling passes the base64 layer (it is refused later, for its tag), and its
+// standard spelling is refused by the base64 layer itself.
+func TestCardExtendValueRefusesTheStandardAlphabet(t *testing.T) {
+	for name, token := range map[string]string{
+		"sextet 62 (- or +)": "1|>|" + cardValueTime + "|7200|30|120",
+		"sextet 63 (_ or /)": "1|?|" + cardValueTime + "|7200|30|120",
+	} {
+		t.Run(name, func(t *testing.T) {
+			urlSafe := b64(token)
+			standard := strings.NewReplacer("-", "+", "_", "/").Replace(urlSafe)
+			if !strings.ContainsAny(urlSafe, "-_") || urlSafe == standard || strings.ContainsAny(standard, "-_") {
+				t.Fatalf("the fixture's encodings do not differ by alphabet: %q vs %q", urlSafe, standard)
+			}
+			_, _, err := DecodeCardExtendValue(cardValueJSON("active", 600, urlSafe, 3600))
+			if !errors.Is(err, ErrCardValueInvalid) || strings.Contains(err.Error(), "illegal base64") {
+				t.Fatalf("the URL-safe spelling must pass the base64 layer and be refused for its tag, got %v", err)
+			}
+			_, _, err = DecodeCardExtendValue(cardValueJSON("active", 600, standard, 3600))
+			if !errors.Is(err, ErrCardValueInvalid) || !strings.Contains(err.Error(), "illegal base64") {
+				t.Fatalf("the standard-alphabet spelling must be refused by the base64 layer, got %v", err)
 			}
 		})
 	}

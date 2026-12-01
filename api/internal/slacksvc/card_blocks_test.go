@@ -25,12 +25,12 @@ const cardBase = "https://uzi.example.com"
 
 func fixedNonce() string { return "n0nce" }
 
-// cardGolden renders the case through projectCard and cardBlocks and compares the marshalled
-// JSON with testdata/card_<name>.json.
+// cardGolden renders the case through projectCard, the card's controls (drawn from a run row that
+// agrees with rc) and cardBlocks and compares the marshalled JSON with testdata/card_<name>.json.
 func cardGolden(t *testing.T, name string, rc store.GetSlackRunContextRow, dto apitypes.RunDTO, pp *publicationPark) {
 	t.Helper()
 	dto.Status = rc.Status // the DTO and the run row describe one run
-	renderGolden(t, name, projectCard(dto, rc, pp, cardRead))
+	renderGolden(t, name, withTestControls(projectCard(dto, rc, pp, cardRead), rc, cardTestCap))
 }
 
 func renderGolden(t *testing.T, name string, v cardView) {
@@ -198,7 +198,8 @@ func TestCardGoldens(t *testing.T) {
 }
 
 func TestCardGoldenPlanFallback(t *testing.T) {
-	v := projectCard(cardDTO(), cardRCUsage(cardRC()), nil, cardRead)
+	rc := cardRCUsage(cardRC())
+	v := withTestControls(projectCard(cardDTO(), rc, nil, cardRead), rc, cardTestCap)
 	v.planFallback = true
 	renderGolden(t, "plan_fallback", v)
 }
