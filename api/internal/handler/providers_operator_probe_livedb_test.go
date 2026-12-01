@@ -24,6 +24,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/config"
 	"github.com/vtmocanu/uzi/api/internal/hub"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/operatorkey"
 	"github.com/vtmocanu/uzi/api/internal/settings"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/vault"
@@ -471,6 +472,287 @@ func TestOperatorKeyTestEvidenceFenceLiveDB(t *testing.T) {
 			t.Error("a rename hid the evidence")
 		}
 	})
+}
+
+// setEvidenceLockWait lowers (or raises) the evidence step's lock bound for one test and restores it.
+func setEvidenceLockWait(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := operatorProbeEvidenceLockWait
+	operatorProbeEvidenceLockWait = d
+	t.Cleanup(func() { operatorProbeEvidenceLockWait = old })
+}
+
+// evidenceHolder is a transaction opened on the test goroutine that holds a lock the Test's evidence step
+// needs. Its rollback is registered with t.Cleanup right away, so it runs before the fixture's own delete
+// of the definition (cleanups run last-in first); a rollback after a commit is a harmless error.
+type evidenceHolder struct {
+	tx  pgx.Tx
+	pid int32
+}
+
+func (s *opFx) openEvidenceHolder(t *testing.T) *evidenceHolder {
+	t.Helper()
+	tx, err := s.f.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	h := &evidenceHolder{tx: tx}
+	if err := tx.QueryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&h.pid); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// lock runs one locking SELECT (one parameter, the definition id) on the holder's transaction.
+func (h *evidenceHolder) lock(t *testing.T, sql, id string) {
+	t.Helper()
+	var one int
+	if err := h.tx.QueryRow(context.Background(), sql, id).Scan(&one); err != nil {
+		t.Fatalf("holder lock %q: %v", sql, err)
+	}
+}
+
+// evidenceSnapshot reads the definition's evidence row by value: every column as one row_to_json text,
+// and probed_at on its own for the newer-than comparison.
+func (s *opFx) evidenceSnapshot(t *testing.T) (row string, probedAt time.Time) {
+	t.Helper()
+	if err := s.f.pool.QueryRow(context.Background(),
+		`SELECT row_to_json(e)::text, e.probed_at FROM model_provider_operator_key_test_results e WHERE e.provider_id = $1`,
+		s.op.ID).Scan(&row, &probedAt); err != nil {
+		t.Fatalf("read the evidence row: %v", err)
+	}
+	return row, probedAt
+}
+
+// testWithin sends one admin Test and returns its response. A Test that is still waiting after the bound
+// fails the subtest: the holder is rolled back first so the request drains.
+func (s *opFx) testWithin(t *testing.T, holder *evidenceHolder, within time.Duration, label string) *httptest.ResponseRecorder {
+	t.Helper()
+	done := blockedRequest(cookieReqPrepared(t, s.f.router, http.MethodPost, testRoute(s.op.ID), s.admin.jwt, ""))
+	select {
+	case rec := <-done:
+		return rec
+	case <-time.After(within):
+		t.Errorf("%s waited past the bound: no answer within %s while the lock was held", label, within)
+		_ = holder.tx.Rollback(context.Background())
+		awaitDone(t, done, label)
+		t.FailNow()
+		return nil
+	}
+}
+
+// awaitEvidenceWaiter polls pg_stat_activity (autocommit, never through the holder) until a backend is
+// waiting on the definition's evidence lock behind the holder. A Test that answers first never waited.
+func (s *opFx) awaitEvidenceWaiter(t *testing.T, holder *evidenceHolder, done chan *httptest.ResponseRecorder) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case rec := <-done:
+			t.Fatalf("the Test never waited on the evidence lock: it answered %d %s while the holder was open", rec.Code, rec.Body.String())
+		default:
+		}
+		var waiting int
+		if err := s.f.pool.QueryRow(context.Background(),
+			`SELECT count(*) FROM pg_stat_activity
+			 WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+			   AND query LIKE '%name: LockOperatorProviderForEvidence%' AND $1 = ANY(pg_blocking_pids(pid))`,
+			holder.pid).Scan(&waiting); err != nil {
+			t.Fatalf("poll pg_stat_activity: %v", err)
+		}
+		if waiting > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = holder.tx.Rollback(context.Background())
+			awaitDone(t, done, "the Test")
+			t.Fatal("the Test never waited on the evidence lock")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// TestOperatorKeyTestEvidenceLockWaitLiveDB: the evidence step waits for a change that is still in flight,
+// but only up to operatorProbeEvidenceLockWait. A lock held past the bound makes the Test answer 409 with
+// nothing recorded and free its admission slot; a holder that ends within the bound is waited for and the
+// tuple is re-checked. Every subtest runs serially: the bound is a package variable and the audit capture
+// swaps the global slog default.
+func TestOperatorKeyTestEvidenceLockWaitLiveDB(t *testing.T) {
+	ctx := context.Background()
+
+	// (a), (b): a lock held past the bound.
+	for _, c := range []struct {
+		name, lockSQL  string
+		definitionFree bool // the timed-out Test must have released the definition lock it took first
+	}{
+		{"definition held past the bound", `SELECT 1 FROM model_providers WHERE id = $1 FOR NO KEY UPDATE`, false},
+		{"key row held past the bound", `SELECT 1 FROM model_provider_operator_keys WHERE provider_id = $1 FOR UPDATE`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newOpFx(t)
+			s.mustPutOrgKey(t, s.op.ID, orgKeyFixture())
+			setEvidenceLockWait(t, 300*time.Millisecond)
+			logs := captureProviderAudit(t)
+
+			// One successful Test first, so an evidence row E0 exists to compare against.
+			if rec := s.adminDo(t, http.MethodPost, testRoute(s.op.ID), ""); rec.Code != http.StatusOK {
+				t.Fatalf("first test = %d %s, want 200", rec.Code, rec.Body.String())
+			}
+			e0, e0At := s.evidenceSnapshot(t)
+			gatewayBefore := len(s.gw.seenAuth())
+			auditBefore := len(auditEvents(logs, "admin_test"))
+
+			holder := s.openEvidenceHolder(t)
+			holder.lock(t, c.lockSQL, s.op.ID)
+
+			// The second request, on the same router, is admitted only if the first one freed its slot.
+			for i, label := range []string{"the Test", "a second Test on the same router"} {
+				rec := s.testWithin(t, holder, 5*time.Second, label)
+				if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), errBusyProbeMessage) {
+					t.Fatalf("%s = %d %s, want 409 %q (a 429 would mean the admission slot was never freed)", label, rec.Code, rec.Body.String(), errBusyProbeMessage)
+				}
+				if got, _ := s.evidenceSnapshot(t); got != e0 {
+					t.Errorf("%s changed the evidence row:\n got %s\nwant %s", label, got, e0)
+				}
+				if n := len(s.gw.seenAuth()) - gatewayBefore; n != 2*(i+1) {
+					t.Errorf("%s: %d new gateway requests in all, want %d", label, n, 2*(i+1))
+				}
+				ev := auditEvents(logs, "admin_test")[auditBefore:]
+				if len(ev) != i+1 || auditField(ev[i], "outcome") != "probed_lock_timeout" ||
+					auditField(ev[i], "auth_result") != "ok" || auditField(ev[i], "tool_result") != "passed" {
+					t.Errorf("%s: new admin_test audit lines = %v, want %d, the last probed_lock_timeout with both verdicts", label, ev, i+1)
+				}
+				if i == 0 && c.definitionFree {
+					var one int
+					if err := s.f.pool.QueryRow(ctx, `SELECT 1 FROM model_providers WHERE id = $1 FOR UPDATE NOWAIT`, s.op.ID).Scan(&one); err != nil {
+						t.Errorf("the timed-out Test still holds the definition lock: %v", err)
+					}
+				}
+			}
+
+			// Once the holder is gone the same Test records.
+			if err := holder.tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			rec := awaitDone(t, blockedRequest(cookieReqPrepared(t, s.f.router, http.MethodPost, testRoute(s.op.ID), s.admin.jwt, "")), "the Test after the holder ended")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("test after the holder ended = %d %s, want 200", rec.Code, rec.Body.String())
+			}
+			if ev := auditEvents(logs, "admin_test")[auditBefore:]; len(ev) != 3 || auditField(ev[2], "outcome") != "probed_recorded" {
+				t.Errorf("new admin_test audit lines = %v, want a third, probed_recorded", ev)
+			}
+			if _, at := s.evidenceSnapshot(t); !at.After(e0At) {
+				t.Errorf("probed_at %s is not newer than the first Test's %s", at, e0At)
+			}
+		})
+	}
+
+	// (c): a holder that ends within the bound is waited for, then the tuple is re-checked.
+	keyReplace := func(t *testing.T, s *opFx, tx pgx.Tx) {
+		t.Helper()
+		q, id := store.New(tx), uuid.MustParse(s.op.ID)
+		if _, err := q.LockSharedModelProviderForEdit(ctx, id); err != nil {
+			t.Fatalf("holder: lock the definition: %v", err)
+		}
+		if _, err := q.LockOperatorProviderKeyForWrite(ctx, id); err != nil {
+			t.Fatalf("holder: lock the key: %v", err)
+		}
+		sealed, err := operatorkey.Seal(s.f.h.box, id, []byte(orgKeyFixture()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.ReplaceOperatorProviderKey(ctx, store.ReplaceOperatorProviderKeyParams{Ciphertext: sealed, SetBy: s.admin.user, ProviderID: id}); err != nil {
+			t.Fatalf("holder: replace the key: %v", err)
+		}
+	}
+	modelMapEdit := func(t *testing.T, s *opFx, tx pgx.Tx) {
+		t.Helper()
+		q, id := store.New(tx), uuid.MustParse(s.op.ID)
+		cur, err := q.LockSharedModelProviderForEdit(ctx, id)
+		if err != nil {
+			t.Fatalf("holder: lock the definition: %v", err)
+		}
+		prev, err := q.GetModelProviderRevision(ctx, store.GetModelProviderRevisionParams{ProviderID: id, Revision: cur.CurrentRevision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := q.BumpSharedModelProviderRevision(ctx, id)
+		if err != nil {
+			t.Fatalf("holder: bump the revision: %v", err)
+		}
+		if err := q.InsertModelProviderRevision(ctx, store.InsertModelProviderRevisionParams{
+			ProviderID: id, Revision: next, Protocol: prev.Protocol, BaseUrl: prev.BaseUrl, AuthStyle: prev.AuthStyle,
+			ModelMap: []byte(`{"opus":{"model":"corp-opus"},"sonnet":{"model":"corp-sonnet"},"haiku":{"model":"h-lockwait"}}`),
+		}); err != nil {
+			t.Fatalf("holder: insert the revision: %v", err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		write  func(t *testing.T, s *opFx, tx pgx.Tx)
+		commit bool
+	}{
+		{"key replace, committed", keyReplace, true},
+		{"key replace, rolled back", keyReplace, false},
+		{"model-map edit, committed", modelMapEdit, true},
+		{"model-map edit, rolled back", modelMapEdit, false},
+	} {
+		t.Run("holder ends within the bound: "+c.name, func(t *testing.T) {
+			s := newOpFx(t)
+			s.mustPutOrgKey(t, s.op.ID, orgKeyFixture())
+			setEvidenceLockWait(t, 10*time.Second)
+			logs := captureProviderAudit(t)
+
+			if rec := s.adminDo(t, http.MethodPost, testRoute(s.op.ID), ""); rec.Code != http.StatusOK {
+				t.Fatalf("first test = %d %s, want 200", rec.Code, rec.Body.String())
+			}
+			e0, e0At := s.evidenceSnapshot(t)
+			gatewayBefore := len(s.gw.seenAuth())
+			auditBefore := len(auditEvents(logs, "admin_test"))
+
+			holder := s.openEvidenceHolder(t)
+			c.write(t, s, holder.tx)
+
+			done := blockedRequest(cookieReqPrepared(t, s.f.router, http.MethodPost, testRoute(s.op.ID), s.admin.jwt, ""))
+			s.awaitEvidenceWaiter(t, holder, done)
+			if got, _ := s.evidenceSnapshot(t); got != e0 {
+				t.Errorf("the waiting Test changed the evidence row:\n got %s\nwant %s", got, e0)
+			}
+
+			var endErr error
+			if c.commit {
+				endErr = holder.tx.Commit(ctx)
+			} else {
+				endErr = holder.tx.Rollback(ctx)
+			}
+			if endErr != nil {
+				t.Fatal(endErr)
+			}
+			rec := awaitDone(t, done, "the Test")
+
+			wantCode, wantOutcome := http.StatusOK, "probed_recorded"
+			if c.commit {
+				wantCode, wantOutcome = http.StatusConflict, "probed_stale"
+			}
+			if rec.Code != wantCode || (c.commit && !strings.Contains(rec.Body.String(), errStaleProbeMessage)) {
+				t.Errorf("test = %d %s, want %d", rec.Code, rec.Body.String(), wantCode)
+			}
+			if ev := auditEvents(logs, "admin_test")[auditBefore:]; len(ev) != 1 || auditField(ev[0], "outcome") != wantOutcome {
+				t.Errorf("new admin_test audit lines = %v, want one with outcome=%s", ev, wantOutcome)
+			}
+			if n := len(s.gw.seenAuth()) - gatewayBefore; n != 2 {
+				t.Errorf("new gateway requests = %d, want the probe's two", n)
+			}
+			got, at := s.evidenceSnapshot(t)
+			switch {
+			case c.commit && got != e0:
+				t.Errorf("a stale Test changed the evidence row:\n got %s\nwant %s", got, e0)
+			case !c.commit && !at.After(e0At):
+				t.Errorf("probed_at %s is not newer than the first Test's %s: nothing was recorded", at, e0At)
+			}
+		})
+	}
 }
 
 // countingServer counts the requests it receives and answers with handler.
