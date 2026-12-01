@@ -39,11 +39,13 @@ const digest = "a".repeat(64);
 const child = "11111111-1111-4111-8111-111111111111";
 function diagnosticLogger() {
   const warnings: { message: string; fields?: Record<string, unknown> }[] = [];
+  const infos: { message: string; fields?: Record<string, unknown> }[] = [];
   const log: Logger = { ...nullLogger(),
     warn: (message, fields) => { warnings.push({ message, fields }); },
+    info: (message, fields) => { infos.push({ message, fields }); },
     child: () => log,
   };
-  return { log, warnings };
+  return { log, warnings, infos };
 }
 const timing = { preparationMs: 100, backoffMs: [1, 2] as const, requestMs: 100, pollMs: 5 };
 
@@ -2025,6 +2027,144 @@ describe("U2 real runner checked gate", () => {
     assert.equal(submitted.base_commit, capturedBase);
     assert.equal(submitted.planning_diff, scanned);
     assert.ok(scanned.includes("planning bytes"));
+  });
+
+  describe("planning capture timing in the worker log (#4911)", () => {
+    const CAPTURED = "plan cross-check: planning diff captured";
+    const REFUSED = "plan cross-check: planning diff refused";
+    // Local copy of the default planning limits; the real ones are restored in finally.
+    const defaultLimits = { sourceAllowance: 128 * 1024 * 1024, indexAllowance: 2 * 1024 * 1024,
+      pathAllowance: 20000, entryAllowance: 30000, directoryAllowance: 2048,
+      ignoreAllowance: 128 * 1024 * 1024, ignorePipeAllowance: 2 * 1024 * 1024,
+      baseDiscoveryEntryCap: 1_200_000, baseDiscoveryPathByteCap: 96 * 1024 * 1024 };
+    const isCount = (value: unknown): boolean => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    const refusedFields = (warnings: { message: string; fields?: Record<string, unknown> }[]) =>
+      warnings.filter((w) => w.message === REFUSED).map((w) => w.fields);
+    async function runLogged(c: ReturnType<typeof claim>, exec: Executor, log: Logger): Promise<void> {
+      await runnerWith(() => ({ executor: exec, homeDir }), fakeGitlab().gitlab, undefined, log,
+        { planCrossCheckTiming: timing, planApprovalTimeoutMs: 4000 }).execute(c);
+    }
+    const rejectAtGate = (runId: string) =>
+      api.onState(runId, (b) => { if (b.status === "awaiting_approval") send(runId, row("reject_plan")); });
+    const writeBinary = async (ctx: RunContext) => { fs.writeFileSync(path.join(ctx.worktreePath, "binary.bin"), Buffer.alloc(2)); };
+    function assertRefusedGate(runId: string) {
+      const gate = gates(runId)[0] as PlanCrossCheckStateRequest;
+      assert.equal(gate.plan_cross_check_gate_reason, "planning_diff_refused");
+      assert.equal(gate.plan_cross_check_diff_refusal, "diff_too_large");
+      assert.equal(api.crossCheckRequests.length, 0);
+    }
+    // The small-budget helper refusal: a clean checkout passes, an untracked 2-byte file exceeds one source byte.
+    async function withSmallSourceBudget(body: () => Promise<void>): Promise<void> {
+      git.setPlanningLimitsForTest({ ...defaultLimits, sourceAllowance: 1 } as Record<string, number>);
+      try { await body(); } finally { git.setPlanningLimitsForTest(defaultLimits as Record<string, number>); }
+    }
+
+    it("logs one captured line with integer timing on a real success", { skip: LINUX_CAPTURE }, async () => {
+      const c = claim();
+      const scan = git.scanPatchForSecrets.bind(git);
+      let scanned = "";
+      git.scanPatchForSecrets = async (diff) => { scanned = diff; return scan(diff); };
+      api.crossCheckHandler = ({ runId, body }) => ({ status: 200, body: answer(runId, body) });
+      const { log, infos } = diagnosticLogger();
+      try {
+        await runLogged(c, checkedExec(async (ctx) => {
+          fs.writeFileSync(path.join(ctx.worktreePath, "planning.txt"), "planning bytes\n");
+        }).exec, log);
+      } finally { git.scanPatchForSecrets = scan; }
+      const EXPECTED_PATCH = "diff --git b/planning.txt b/planning.txt\nnew file mode 100644\nindex 0000000..d36373f\n"
+        + "--- /dev/null\n+++ b/planning.txt\n@@ -0,0 +1 @@\n+planning bytes\n";
+      const submitted = api.crossCheckRequests[0]!.body as unknown as PlanCrossCheckCandidate;
+      assert.equal(submitted.planning_diff, EXPECTED_PATCH);
+      assert.equal(scanned, EXPECTED_PATCH);
+      const captured = infos.filter((i) => i.message === CAPTURED);
+      assert.equal(captured.length, 1);
+      const timingFields = (captured[0]!.fields as { timing: Record<string, unknown> }).timing;
+      assert.ok(isCount(timingFields.total), JSON.stringify(timingFields));
+      assert.deepEqual(Object.keys(captured[0]!.fields!), ["timing"]);
+    });
+
+    it("logs timing on a helper-owned refusal and nothing else", { skip: LINUX_CAPTURE }, async () => {
+      const c = claim();
+      const scan = git.scanPatchForSecrets.bind(git);
+      let scans = 0;
+      git.scanPatchForSecrets = async (diff) => { scans++; return scan(diff); };
+      rejectAtGate(c.run_id);
+      const { log, warnings } = diagnosticLogger();
+      try {
+        await withSmallSourceBudget(() => runLogged(c, checkedExec(writeBinary).exec, log));
+      } finally { git.scanPatchForSecrets = scan; }
+      assertRefusedGate(c.run_id);
+      assert.equal(scans, 0);
+      const refused = refusedFields(warnings);
+      assert.equal(refused.length, 1);
+      const fields = refused[0]!;
+      assert.equal(fields.refusal, "diff_too_large");
+      assert.equal(fields.diagnostic, "total_source_cap");
+      assert.deepEqual(Object.keys(fields).sort(), ["diagnostic", "refusal", "timing"]);
+      assert.ok(isCount((fields.timing as Record<string, unknown>).total), JSON.stringify(fields));
+    });
+
+    it("a malformed helper timing frame leaves the refusal log without timing", { skip: LINUX_CAPTURE }, async () => {
+      const c = claim();
+      const wrap = git.withBoundaryProcessSpawner.bind(git);
+      const mangle = `
+const stderrWrite = process.stderr.write.bind(process.stderr);
+process.stderr.write = (chunk, ...rest) => stderrWrite(String(chunk).includes("UZI-PLANNING-TIMING ")
+  ? String(chunk).replace("UZI-PLANNING-TIMING ", "UZI-PLANNING-TIMING bogus=1 ") : chunk, ...rest);
+`;
+      git.withBoundaryProcessSpawner = ((spawn: (request: { argv: readonly string[] }) => Promise<unknown>, ...rest: unknown[]) =>
+        (wrap as unknown as (...args: unknown[]) => unknown)((request: { argv: readonly string[] }) => {
+          const argv = [...request.argv];
+          assert.equal(argv[1], "-e");
+          argv[2] = mangle + argv[2];
+          return spawn({ ...request, argv });
+        }, ...rest)) as unknown as typeof git.withBoundaryProcessSpawner;
+      rejectAtGate(c.run_id);
+      const { log, warnings } = diagnosticLogger();
+      try {
+        await withSmallSourceBudget(() => runLogged(c, checkedExec(writeBinary).exec, log));
+      } finally { git.withBoundaryProcessSpawner = wrap; }
+      assertRefusedGate(c.run_id);
+      assert.deepEqual(refusedFields(warnings), [{ refusal: "diff_too_large", diagnostic: "total_source_cap" }]);
+    });
+
+    it("timing-looking text in a thrown capture error is never logged", async () => {
+      const c = claim();
+      git.capturePlanningDiff = async () => {
+        throw new Error("bounded runner process failed: UZI-PLANNING-REFUSAL unsupported_symlink\nUZI-PLANNING-TIMING total=5\n");
+      };
+      rejectAtGate(c.run_id);
+      const { log, warnings } = diagnosticLogger();
+      await runLogged(c, checkedExec().exec, log);
+      const gate = gates(c.run_id)[0] as PlanCrossCheckStateRequest;
+      assert.equal(gate.plan_cross_check_gate_reason, "planning_diff_refused");
+      assert.equal(gate.plan_cross_check_diff_refusal, "unsupported_entry");
+      assert.deepEqual(refusedFields(warnings), [{ refusal: "unsupported_entry", diagnostic: "unsupported_symlink" }]);
+    });
+
+    it("an outer timeout refusal carries no timing", async () => {
+      const c = claim();
+      git.capturePlanningDiff = async () => { throw new Error("bounded runner stdout timed out"); };
+      rejectAtGate(c.run_id);
+      const { log, warnings, infos } = diagnosticLogger();
+      await runLogged(c, checkedExec().exec, log);
+      const gate = gates(c.run_id)[0] as PlanCrossCheckStateRequest;
+      assert.equal(gate.plan_cross_check_gate_reason, "planning_diff_refused");
+      assert.deepEqual(refusedFields(warnings), [{ refusal: "diff_failed", diagnostic: "timeout" }]);
+      assert.equal(infos.filter((i) => i.message === CAPTURED).length, 0);
+    });
+
+    it("a legacy capture that returns only bytes logs no captured line and still submits", async () => {
+      const c = claim();
+      const patch = "diff --git legacy\n";
+      git.capturePlanningDiff = async () => Buffer.from(patch);
+      api.crossCheckHandler = ({ runId, body }) => ({ status: 200, body: answer(runId, body) });
+      const { log, infos } = diagnosticLogger();
+      await runLogged(c, checkedExec().exec, log);
+      const submitted = api.crossCheckRequests[0]!.body as unknown as PlanCrossCheckCandidate;
+      assert.equal(submitted.planning_diff, patch);
+      assert.equal(infos.filter((i) => i.message === CAPTURED).length, 0);
+    });
   });
 
   it("real runner APPROVE reaches SDK implementation with server normalization and []", { skip: LINUX_CAPTURE }, async () => {
