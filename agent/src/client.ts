@@ -1579,6 +1579,10 @@ const PUBLICATION_HOLD_REASONS: ReadonlySet<string> = new Set([
 /** Issue #4838: the api can park a run transactionally on a forge authentication rejection. */
 const PUBLICATION_HOLD_FORGE_AUTH_FEATURE = "publication_hold_forge_auth_v1";
 
+/** Issue #4158: ACKs whose 200 body carried an explicit `applied:false`; the retained handoff's
+ *  single send reads this as a refusal (the api's success ack omits the field). */
+const EXPLICIT_UNAPPLIED_ACKS = new WeakSet<StateAck>();
+
 /** Transport for the worker→API control plane (PRD §Worker protocol). */
 export class WorkerClient {
   private registeredWorkerId: string | undefined;
@@ -3747,9 +3751,10 @@ export class WorkerClient {
       throw new RetainedHandoffSendError(`retained handoff report failed: ${err instanceof Error ? err.message : String(err)}`,
         { status: err instanceof RequestError ? err.status : undefined, cause: err });
     }
-    if (!ack.applied)
+    if (!ack.applied || EXPLICIT_UNAPPLIED_ACKS.has(ack))
       throw new RetainedHandoffSendError("retained handoff report refused", { status: 409, reason: ack.reason, ack });
-    if (ack.status === undefined || (ack.runId !== undefined && ack.runId !== runId))
+    // The api's success ack always names the run, so an absent or different id is unreadable.
+    if (ack.status === undefined || ack.runId !== runId)
       throw new RetainedHandoffSendError("retained handoff report answered with an unreadable acknowledgement", { ack });
     return ack;
   }
@@ -3949,6 +3954,7 @@ export class WorkerClient {
               fields.memoryEpisode === memoryPark.binding.memory_episode) {
             Object.defineProperty(ack, "memoryParkAccepted", { value: memoryPark.binding, enumerable: true });
           }
+          if (res.status === 200 && fields.applied === false) EXPLICIT_UNAPPLIED_ACKS.add(ack);
           if (typeof fields.runId === "string" && fields.runId.trim().length > 0)
             ack.runId = fields.runId;
           if (typeof fields.workerId === "string" && fields.workerId.trim().length > 0) {

@@ -146,4 +146,13 @@ describe("retained handoff single send", () => {
     assert.equal(ack.status, "claimed");
     assert.equal(ack.gateRevision, 2);
   });
+  it("a 200 ACK without the run id, or with an explicit applied:false, is a refusal", async () => {
+    for (const body of [{ run: { status: "claimed" } }, { applied: false, run: { id: RUN, status: "claimed" } }, { run: { id: "someone-else", status: "claimed" } }]) {
+      const { c, wires } = await make([{ status: 200, body }]);
+      await assert.rejects(c.reportState(RUN, s2), RetainedHandoffSendError);
+      assert.equal(wires.length, 1);
+    }
+    const { c } = await make([{ status: 200, body: { run: { id: RUN, status: "claimed" } } }]);
+    assert.equal((await c.reportState(RUN, s2)).status, "claimed");
+  });
 });

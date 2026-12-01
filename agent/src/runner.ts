@@ -33127,6 +33127,15 @@ export class RunRunner {
       throw new RetainedRecoveryStop();
     };
     const lifecycle = (): AbortSignal => this.retainedLifecycleSignal(flight);
+    // The identity admission verified is re-proven before every effect and after every await: the claim generation, the run's current
+    // registry token, the client's register nonce and the custody entry this admission installed must all still be the admitted ones.
+    const admittedToken = flight.registrationToken;
+    const admittedNonce = flight.registerNonce;
+    const custodyEntry = this.custody.entry(runId);
+    const intact = (): boolean => custodyEntry !== undefined && this.custody.isCurrent(custodyEntry) && flight.claimGeneration === generation &&
+      admittedToken !== undefined && this.snapshotRegistry?.currentRegistrationToken(runId) === admittedToken &&
+      admittedNonce !== undefined && this.client.registrationNonce() === admittedNonce;
+    const recheck = (why: string): void => { if (!intact()) stop(`${why}_identity_changed`); };
     try {
       // 1. Barrier: the replayed backlog must be read before anything is offered.
       // A switch latched by the prologue hold never marks the first read delivered (the pending stamp drains no rows), so the
@@ -33173,9 +33182,11 @@ export class RunRunner {
       const body = retainedHandoffReport(claim);
       if (body === undefined) stop("report_unbuildable");
       if (!isDeepStrictEqual(redactStrings(body, flight.redactText), body)) stop("report_redaction");
+      recheck("presentation");
       const presented = await flight.reportState(body!, lifecycle());
       if (!(presented.applied === true && presented.status === "awaiting_approval" && presented.gateRevision === revision))
         stop("presentation_unconfirmed");
+      recheck("presented");
       this.closeParkCharge(runId);
       this.openQuestionIds.delete(runId);
       steering.setGateRevision(revision);
@@ -33198,6 +33209,20 @@ export class RunRunner {
         stop("reject_unreadable");
       }
       if (ended !== "approve") stop("gate_wait_ended");
+      recheck("gate_wait");
+      // The wait polls ownership on an interval, so a heartbeat can have readopted the row to running since the last read and an
+      // approve can win the wait before the next poll. One fresh read runs BEFORE the take, so take, check and commit stay synchronous.
+      let reread: RunOwnershipResponse | undefined;
+      try {
+        reread = await this.getObservedRunOwnership(flight, lifecycle());
+      } catch (err) {
+        if (isRunOwnershipLost(err, runId)) throw err;
+        this.retainedLifecycleGuard(flight);
+      }
+      this.retainedLifecycleGuard(flight);
+      if (reread === undefined || reread.status !== "awaiting_approval" || reread.claim_generation !== generation ||
+          reread.claim_released !== false || reread.gate_revision !== revision) stop("approve_ownership_diverged");
+      recheck("approve_read");
       // 4. Approve: take, check and commit in one tick; the verdict acts only on a durable APPLIED.
       const taken = steering.takeHandoffApprove();
       if (taken === undefined || taken.verdict.kind !== "approve") {
@@ -33205,7 +33230,7 @@ export class RunRunner {
         stop("approve_untakable");
       }
       const approve = taken!;
-      if (steering.isCancelled() || steering.claimFence() !== undefined || hold.latched() || steering.hasCurrentRevise()) {
+      if (steering.isCancelled() || steering.claimFence() !== undefined || hold.latched() || steering.hasCurrentRevise() || !intact()) {
         steering.releaseHandoffApprove(approve.id);
         stop("approve_precheck");
       }
@@ -33229,6 +33254,7 @@ export class RunRunner {
         if (err instanceof Error && err.name === "ReceiptWaitInterrupted") stop("receipt_wait_interrupted");
         throw err;
       }
+      recheck("receipt");
       const outcome = steering.handoffApproveOutcome(approve.id);
       this.retainedLifecycleGuard(flight);
       if (outcome !== "active") stop(`approve_${outcome}`);
@@ -33238,9 +33264,13 @@ export class RunRunner {
       this.gateResumes.delete(runId);
       this.settleGateVerdict(flight, approve.verdict, undefined, false);
       if (hold.latched()) stop("switch_latched");
+      recheck("running");
       // S2: running, only after the durable approval.
       const running = await flight.reportState({ status: "running", require_no_switch_pending: true }, lifecycle());
       if (!(running.applied === true && running.status === "running")) stop("running_unconfirmed");
+      // reportState lifted the custody entry on this applied ACK when the exact claim's proofs held; an entry still installed means
+      // the lift was refused, and the flight must not go on into recovery as if the custody had ended.
+      if (this.custody.isCurrent(custodyEntry!)) stop("custody_lift_refused");
       flight.runningAckStatus = "running";
       flight.handoffVerdict = approve.verdict as Extract<PlanVerdict, { kind: "approve" }>;
       flight.handoffUnrecovered = false;

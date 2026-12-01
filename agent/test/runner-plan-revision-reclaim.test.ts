@@ -1496,3 +1496,56 @@ for (const [what, method, make] of [
     await done;
   });
 }
+
+// --- the admitted identity is re-proven for the whole handoff, and the approve is read against a fresh ownership ---------
+
+const REGISTER_FEATURES = ["recovery_held_publication_v2", "credential_switch_in_place_v1", "credential_switch_v1"];
+for (const [what, drift] of [
+  ["the run's registry token is replaced", (rig: Rigged) => { rig.registry.add(rig.runId, 2); }],
+  ["the register nonce rotates", async () => {
+    api.registerNonce = "nonce-rotated-during-wait";
+    await client.register("handoff-rig", "test", 1, undefined, REGISTER_FEATURES, undefined, 0);
+  }],
+] as const) {
+  it(`17: ${what} while the gate is waited on: an approve is a custody stop, never taken, no running`, async () => {
+    const { rig, done } = await presented();
+    await drift(rig);
+    const [approve] = send(rig.runId, bound());
+    assert.equal(await settled(done, 6000), true, "the flight ended");
+    assertCustodyStop(rig, what);
+    assert.equal(api.isApplied(rig.runId, approve!.id), false, "the approve was never committed");
+    assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no S2 on the wire");
+  });
+}
+
+it("17: a refused custody lift on the applied running ACK is a custody stop: no recovery, no provider", async t => {
+  const { rig, done } = await presented();
+  const mocked = t.mock.method(client.custody()!, "liftOnRunningAck", () => false);
+  send(rig.runId, bound());
+  assert.equal(await settled(done, 6000), true, "the flight ended");
+  assert.ok(mocked.mock.callCount() >= 1, "the lift was attempted on the applied running ACK");
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2" && r.outcome === "applied"), true, "the premise: the running report was applied");
+  assert.equal(reportedFailed(rig.runId), false, "no failed report");
+  assert.equal(rig.executor.starts.length, 0, "recovery never ran: no executor start");
+  assert.equal(client.custody()?.isProtected(rig.runId), true, "the custody entry stays installed");
+});
+
+it("18: a row readopted to running after the presentation and an approve before the next poll: custody stop, the approve is never committed", async () => {
+  const { rig, done } = await presented({ runner: { handoffOwnershipIntervalMs: 600_000 } });
+  api.setOwnershipStatus(rig.runId, "running", 2);
+  const [approve] = send(rig.runId, bound());
+  assert.equal(await settled(done, 6000), true, "the flight ended");
+  assertCustodyStop(rig, "readopted");
+  assert.equal(api.isApplied(rig.runId, approve!.id), false, "the approve was never committed");
+  assert.equal(api.handoffRequests.some(r => r.flag === "S2"), false, "no S2 on the wire");
+  assert.ok(rig.lines.some(l => (l as { reason?: string }).reason === "approve_ownership_diverged"), "stopped at the ownership re-read");
+});
+
+it("19: an otherwise-eligible reclaim with no in-place prologue switch hold is not admitted and takes today's path", async () => {
+  const rig = await handoffRig({ runner: { credentialSwitchLedger: undefined } });
+  await rig.park();
+  const claim = rig.resume(2);
+  offerClaimed(rig, 2, claim);
+  await rig.runner.execute(claim);
+  assertNotAdmitted(rig, "no switch hold");
+});
