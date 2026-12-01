@@ -37,6 +37,8 @@ export interface ExecutorStart {
   gateVerdict?: string;
   /** Whether this start is an implementation start (the gate verdict was an approve). */
   implementation: boolean;
+  /** The kind of the replayed gate event the legacy path read before presenting (e.g. a queued revise), if any. */
+  replayed?: string;
 }
 
 export class HandoffExecutor implements Executor {
@@ -54,6 +56,7 @@ export class HandoffExecutor implements Executor {
     }
     if (ctx.takeResumedGateEvent) {
       const pending = await ctx.takeResumedGateEvent(ctx.signal);
+      start.replayed = pending?.kind;
       if (pending?.kind === "cancel") throw new Error("run cancelled");
       if (pending?.kind === "reject") throw new PlanRejectedError(pending.reason);
     }
@@ -135,6 +138,7 @@ export async function handoffRig(opts: { runner?: Partial<RunnerOptions>; retain
       api.setInputClaimGeneration(runId, generation);
       return {
         ...first, claim_generation: generation, plan_md: PLAN, plan_source: "agent", plan_approved: false, milestones: MILESTONES,
+        last_seq: Math.max(0, ...api.messages(runId).map(m => m.seq)),
         resume_phase: "awaiting_approval", resume_plan_at: "2000-01-01T00:00:00.000000Z", session_id: "sess-handoff",
         plan_cross_check_gated: true, auto_approve: false,
         ...api.gateResumeFields(runId), ...extra,

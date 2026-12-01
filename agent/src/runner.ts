@@ -7,7 +7,7 @@ import type { RemediationRestrictionProgress, RetainedAdoptionRefusal } from "./
 import { FreshConfigLockedError, FreshSeedError } from "./git.js";
 import { FreshAbandoned, FreshNoAuthority, FreshUnresolved, abandonFresh, classifyFreshState, commitFreshReceipt, decodeFreshResumeClaim, isFreshPreSeedAck, preemptFresh, produceFreshAttemptId, seedFresh, type FreshAbandonOutcome, type FreshDeps, type FreshResumeClaim } from "./fresh-resume.js";
 import type { FreshResumeState } from "./client.js";
-import { CustodyAuthority } from "./custody-authority.js";
+import { CustodyAuthority, CustodyFenceRefusal } from "./custody-authority.js";
 import { retainedHandoffReport } from "./retained-handoff.js";
 import { freshJournalJson, type FreshJournal } from "./fresh-journal.js";
 import { policyOwnershipGeneration, type CurrentPolicyAuthority } from "./policy-resolve.js";
@@ -6879,6 +6879,22 @@ export class RunRunner {
       if (err instanceof CredentialSwitchSignal && flight.steering?.cancelCommittedUnderWithheldSwitch()) {
         err = new Error("run cancelled");
       }
+      // Issue #4158: while the retained same-gate handoff has not reached its applied running ACK, the gate belongs to the owner
+      // and the flight holds the guarded hold with no recovery, no clone and no provider. An owner pause (now, wall, disk), a
+      // disk or wall stop, a recovery-exhausted capture, a shutdown or a credential switch is then a CUSTODY STOP: no capture,
+      // no park or pause write, no finalize retirement, no switch write. A cancel and a claim fence keep their own arms (and
+      // precedence), and a definitive receipt failure or trusted-execution refusal keeps today's visible failed arm. A raw
+      // AbortError (the lifecycle's abort rethrown by a stop) is the same stop.
+      if (flight.handoffUnrecovered === true && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined &&
+          !(err instanceof RetainedRecoveryStop) &&
+          (err instanceof PauseNowSignal || err instanceof DiskParkSignal || err instanceof DataVolumeFullError ||
+            err instanceof DataVolumeWaitShutdown || err instanceof TransientRecoveryError || err instanceof ServerWallParkedError ||
+            err instanceof CredentialSwitchSignal || flight.active?.shuttingDown === true || this.shuttingDownGlobal ||
+            (err instanceof Error && err.name === "AbortError"))) {
+        runLog.info("retained same-gate handoff: custody stop before recovery", {
+          run_id: runId, cause: err instanceof Error ? err.name : "error" });
+        err = new RetainedRecoveryStop({ cause: err });
+      }
       // Issue #3767: the worker-shutdown interruption (checkpoint, diagnostic, batcher close, no
       // terminal report) is a closure so the spend-limit park handler can run the very same sequence
       // when a shutdown races its park (see handleRecoveryExhausted `onShutdownExit`).
@@ -9772,7 +9788,9 @@ export class RunRunner {
       // Older-api fallback (D7): an older api's park touches NO custody (fact 13), so the worker
       // must first release its own exact-generation hold and require POSITIVE proof of an
       // exact-generation release before it dares park.
-      if (!(await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY))) return "fail";
+      const released = await this.releasePreCloneHoldWithProof(flight, gen, runLog, FORGE_PARK_COPY);
+      if (released === "custody_stop") return "stop";
+      if (!released) return "fail";
       // With proof, send the UNTYPED recovery_wait report; the flight reportState closure it routes
       // through (reportForgeParkAndDispatch) stamps claim_generation unconditionally (PRD #1247 M5b).
       const body: StateRequest = { status: "recovery_wait" };
@@ -9802,13 +9820,25 @@ export class RunRunner {
     gen: number | undefined,
     runLog: Logger,
     copy: PreCloneParkCopy,
-  ): Promise<boolean> {
+  ): Promise<boolean | "custody_stop"> {
     let rel;
     try {
       // issue #2213: deliberately NOT gated on the residue quarantine: a pre-clone park has no source
       // to lose, and holding this custody open would strand the worker custody-held forever.
       rel = await this.client.releaseRecoveryCustody(flight.runId, gen);
     } catch (relErr) {
+      // Issue #4158: the custody authority refused this release (the run's guarded hold is protected at a newer
+      // generation, or the generation is lower or unknown): nothing was sent, so the hold is kept and the flight takes a
+      // custody stop, never the failed path.
+      if (relErr instanceof CustodyFenceRefusal) {
+        runLog.info(`${copy.log}: custody fence refused the release; custody kept, no failed report`, { run_id: flight.runId });
+        flight.preserveRecoveryClone = true;
+        flight.preserveSession = true;
+        flight.retainedLocalCustody = true;
+        flight.keepGuardedInventoryOpen = true;
+        await flight.batcher.close().catch(() => undefined);
+        return "custody_stop";
+      }
       runLog.warn(`${copy.log}: exact release call failed; taking the failed path (no park)`, {
         run_id: flight.runId,
         error: errMessage(relErr),
@@ -10325,8 +10355,10 @@ export class RunRunner {
       guarded,
       detail: err.message,
     });
-    if (!guarded && !(await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY))) {
-      return "fail";
+    if (!guarded) {
+      const released = await this.releasePreCloneHoldWithProof(flight, claim.claim_generation, runLog, DATA_VOLUME_PARK_COPY);
+      if (released === "custody_stop") return "stop";
+      if (!released) return "fail";
     }
     const body: StateRequest = typed
       ? { status: "recovery_wait", recovery_cause: "data_volume_full", claim_generation: claim.claim_generation }
@@ -33094,8 +33126,12 @@ export class RunRunner {
     const lifecycle = (): AbortSignal => this.retainedLifecycleSignal(flight);
     try {
       // 1. Barrier: the replayed backlog must be read before anything is offered.
+      // A switch latched by the prologue hold never marks the first read delivered (the pending stamp drains no rows), so the
+      // barrier itself must end on the latch, not wait for a delivery that cannot come.
+      const latched = new AbortController();
+      void hold.whenLatched().then(() => latched.abort(new CredentialSwitchSignal()));
       try {
-        await this.awaitResumedDelivery(runId, steering, batcher, runLog, lifecycle());
+        await this.awaitResumedDelivery(runId, steering, batcher, runLog, AbortSignal.any([lifecycle(), latched.signal]));
       } catch (err) {
         if (err instanceof TransientRecoveryError) stop("delivery_unreadable");
         this.retainedLifecycleGuard(flight);

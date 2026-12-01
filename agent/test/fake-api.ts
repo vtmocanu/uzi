@@ -724,6 +724,10 @@ export class FakeApi {
     listing?: Record<string, unknown>[]; failList?: number; failExact?: number; undefinedExact?: boolean }): void {
     this.guardedHolds.set(runId, { ...hold, exact: hold.exact ?? {} });
   }
+  /** Every custody write (release, settle, settle-live) that reached the modelled api (opt-in with modelRetainedHandoff). */
+  readonly custodyRequests: { runId: string; kind: "release" | "settle" | "settle-live"; body: Record<string, unknown> }[] = [];
+  /** A modelled release commits server-side as an uncharged reset: the run's row becomes `queued`. */
+  releaseCommitsReset = false;
   /** GET /recovery-holds requests (the inventory and the exact reads) the modelled hold routes answered. */
   readonly holdReads: { runId: string; generation?: number }[] = [];
 
@@ -1993,6 +1997,20 @@ export class FakeApi {
     // routed here. No override ⇒ 200 {status:"running"} (still ours, keep going).
     // PRD 4416 M2: the run-env redact maintenance read; a run holding no secret variables answers protected:false.
     if (req.method === "GET" && /^\/api\/worker\/runs\/[^/]+\/run-env-redact$/.test(p)) return send(res, 200, { protected: false });
+    // Issue #4158 (opt-in, modelRetainedHandoff): the maintenance writes a custody fence must keep off the wire. Each is
+    // recorded; a release answers an exact-generation release, and `releaseCommitsReset` models a release that committed
+    // server-side by resetting the run's row to `queued` (the uncharged reset an already-sent lower-generation leg causes).
+    const custodyWrite = /^\/api\/worker\/runs\/([^/]+)\/(archives\/release|recovery-holds\/([^/]+)\/(settle|settle-live))$/.exec(p);
+    if (req.method === "POST" && custodyWrite && this.modelRetainedHandoff) {
+      const runId = custodyWrite[1]!;
+      const kind = custodyWrite[2] === "archives/release" ? "release" : custodyWrite[4] === "settle" ? "settle" : "settle-live";
+      this.custodyRequests.push({ runId, kind, body: structuredClone(json) });
+      if (kind === "release") {
+        if (this.releaseCommitsReset) this.setOwnershipStatus(runId, "queued", this.ownershipByRun.get(runId)?.generation);
+        return send(res, 200, { run_id: runId, released: true, holds_released: 1, retained: false, generation: json.generation });
+      }
+      return send(res, 200, { run_id: runId, hold_id: custodyWrite[3], outcome: "retained", reason: "not_eligible" });
+    }
     const holdsMatch = /^\/api\/worker\/runs\/([^/]+)\/recovery-holds$/.exec(p);
     if (req.method === "GET" && holdsMatch && this.guardedHolds.has(holdsMatch[1] as string)) {
       const runId = holdsMatch[1] as string;
