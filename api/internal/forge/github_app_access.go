@@ -6,9 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 )
+
+// appUnverified records WHY the App protection read came back unverified. Every
+// unknown return in githubAppBranchProtection means the same thing to the caller
+// (fail closed), but they mean very different things to an operator reading
+// "could not verify push/merge rights": a missing ruleset, an unreadable one, and
+// an unparseable response each need a different fix. Logging the reason turns that
+// message from a guess into a pointer.
+func appUnverified(reason string, attrs ...any) {
+	slog.Warn("forge: App branch protection unverified", append([]any{"reason", reason}, attrs...)...)
+}
 
 // githubAppBranchProtection keeps installation credentials out of the PAT's
 // role-based protection assumptions. A PR requirement alone still permits a
@@ -35,6 +46,7 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		return BranchProtection{WriteRoleCanPush: true, WriteRoleCanMerge: true}, nil
 	}
 	if b.GetName() != branch {
+		appUnverified("branch name mismatch", "want", branch, "got", b.GetName())
 		return unknown, nil
 	}
 
@@ -44,6 +56,7 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		RulesetID int64  `json:"ruleset_id"`
 	}
 	if err := g.githubAppAccessJSON(ctx, base+"rules/branches/"+url.PathEscape(branch), &effective); err != nil {
+		appUnverified("effective rules unreadable", "error", err, "owner", slug.owner, "repo", slug.repo, "branch", branch)
 		return unknown, nil
 	}
 	ids := make(map[int64]struct{})
@@ -57,6 +70,7 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 	}
 	// Bound the number of follow-up calls even for a malformed upstream response.
 	if len(ids) == 0 || len(ids) > 64 {
+		appUnverified("no usable update ruleset", "ids", len(ids), "effective_rules", len(effective))
 		return unknown, nil
 	}
 	for id := range ids {
@@ -71,9 +85,12 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		}
 		path := fmt.Sprintf("%srulesets/%d?includes_parents=true", base, id)
 		if err := g.githubAppAccessJSON(ctx, path, &ruleset); err != nil {
+			appUnverified("ruleset unreadable", "ruleset", id, "error", err)
 			return unknown, nil
 		}
 		if ruleset.ID != id || ruleset.Target != "branch" || ruleset.Enforcement != "active" {
+			appUnverified("ruleset identity or enforcement mismatch", "want_id", id, "got_id", ruleset.ID,
+				"target", ruleset.Target, "enforcement", ruleset.Enforcement)
 			return unknown, nil
 		}
 		hasUpdate := false
@@ -81,6 +98,7 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 			hasUpdate = hasUpdate || rule.Type == "update"
 		}
 		if !hasUpdate {
+			appUnverified("ruleset has no update rule", "ruleset", id)
 			return unknown, nil
 		}
 		// An absent bypass list is NOT the same as an empty one. GitHub returns
@@ -96,6 +114,7 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		// A bypass list that IS returned is honoured below, so an App granted
 		// bypass is still reported accurately.
 		if trimmed := bytes.TrimSpace(ruleset.BypassActors); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			appUnverified("bypass_actors absent or null", "ruleset", id, "raw_len", len(trimmed))
 			return unknown, nil
 		}
 		var actors []struct {
@@ -104,12 +123,14 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 			Mode string `json:"bypass_mode"`
 		}
 		if err := json.Unmarshal(ruleset.BypassActors, &actors); err != nil {
+			appUnverified("bypass_actors unparseable", "ruleset", id, "error", err)
 			return unknown, nil
 		}
 		for _, actor := range actors {
 			switch actor.Type {
 			case "Integration":
 				if actor.ID == nil || *actor.ID <= 0 {
+					appUnverified("Integration bypass actor with no id", "ruleset", id)
 					return unknown, nil
 				}
 				if *actor.ID == appID {
@@ -119,12 +140,14 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 					case "pull_request":
 						return BranchProtection{Protected: true, BotCanMerge: true}, nil
 					default:
+						appUnverified("App bypass mode unrecognized", "ruleset", id, "mode", actor.Mode)
 						return unknown, nil
 					}
 				}
 			case "OrganizationAdmin", "RepositoryRole", "Team", "DeployKey", "User", "EnterpriseOwner", "EnterpriseRole":
 				// Installation tokens are an Integration, not a member, team or key.
 			default:
+				appUnverified("unrecognized bypass actor type", "ruleset", id, "type", actor.Type)
 				return unknown, nil
 			}
 		}
