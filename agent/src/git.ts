@@ -30733,6 +30733,8 @@ try {
       if (cleanup.some((result) => result.status === "rejected")) {
         throw new Error("bounded runner stdout cleanup failed", { cause: error });
       }
+      // Defensive: pendingTiming is only set right before refusalError is thrown, so the identity
+      // check is redundant today; it keeps timing bound to that refusal if the try body grows.
       if (planningTiming && pendingTiming && error === refusalError) planningTiming.timing = pendingTiming;
       throw error;
     } finally {
@@ -35058,7 +35060,7 @@ async function indexEntries(bytes) {
   timingLeave("base");
 
   timingEnter("index");
-  const ixfd =(() => { try { return openFile(gd, "index"); } catch (e) { if (e.code === "ENOENT") return null; throw e; } })();
+  const ixfd = (() => { try { return openFile(gd, "index"); } catch (e) { if (e.code === "ENOENT") return null; throw e; } })();
   let ix = null;
   if (ixfd !== null) {
     try { ix = await read(ixfd, INDEX_LIMIT, "index"); } finally { close(ixfd); }

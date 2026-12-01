@@ -2688,6 +2688,33 @@ lagFs.rmSync = function(target, ...rest) {
       } finally { await f.dispose(); }
     });
 
+    it("keeps compare and patch disjoint across candidates", async () => {
+      // Each changed tracked file spends ~300 ms in its before-image read (compare)
+      // and ~300 ms in its diff (patch). Disjoint phases cannot sum past total; a
+      // phase left open across the other would double-count about 300 ms.
+      const hook = `
+const lagCp = require("node:child_process"), lagSpawn = lagCp.spawn;
+lagCp.spawn = function(...args) {
+  const lagArgs = args[1];
+  if ((lagArgs.includes("cat-file") && lagArgs.includes("blob")) || lagArgs.includes("--no-index") && lagArgs.includes("diff")) { ${sleepHook(300)} }
+  return lagSpawn.apply(this, args);
+};
+`;
+      const f = await fixture({ hook, seed: async seed => { await fs.writeFile(path.join(seed, "tracked-two"), "second\n"); } });
+      try {
+        await fs.writeFile(path.join(f.clone, "tracked"), "changed one\n");
+        await fs.writeFile(path.join(f.clone, "tracked-two"), "changed two\n");
+        const sink: PlanningTimingSink = {};
+        await f.capture(undefined, sink);
+        const t = sink.timing;
+        assert.ok(t && t.compare !== undefined && t.patch !== undefined);
+        assert.ok(t.compare! >= 550, "compare " + JSON.stringify(t));
+        assert.ok(t.patch! >= 550, "patch " + JSON.stringify(t));
+        assert.ok(t.base! + t.index! + t.walk! + t.compare! + t.patch! <= t.total! + 5,
+          "phases overlap: " + JSON.stringify(t));
+      } finally { await f.dispose(); }
+    });
+
     it("keeps the partial time of the phase a refusal interrupted", async () => {
       const hook = `
 const lagCp = require("node:child_process"), lagSpawn = lagCp.spawn;
