@@ -175,7 +175,13 @@ func TestRetainedHandoffReadoptionResidualsLiveDB(t *testing.T) {
 			t.Fatal("the custody hold did not stay open")
 		}
 	})
-	t.Run("d1: an over-budget wall never fails the run without custody evidence", func(t *testing.T) {
+	// d1 is the #4891 residual, pre-existing and not caused by the handoff (the control below shows
+	// an ordinary first-flight gate in the same state behaves identically): an over-budget gated run
+	// whose flight departs is skipped by the missing-from-snapshot requeue/fail writers (both exclude
+	// an over-budget row) and by the wall-park writers (RequestWallParks / ParkRunsAtWall require
+	// status='running'), so it stays awaiting_approval. The owner accepted this as #4891; this test
+	// pins the safety half: never failed, no applied approval, never running, hold kept open.
+	t.Run("d1: an over-budget wall never fails the run without custody evidence (#4891 residual)", func(t *testing.T) {
 		f := newHandoffCNC(t, 3)
 		run, _ := f.gatedPresented(t)
 		claim := f.claimPayload(t, run)
@@ -184,14 +190,37 @@ func TestRetainedHandoffReadoptionResidualsLiveDB(t *testing.T) {
 		f.present(t, run, claim)
 		f.env.exec(`UPDATE runs SET started_at = now() - interval '48 hours' WHERE id = $1`, run)
 		f.omit(t)
-		f.sweep(t) // the wall-clock sweep parks an over-budget run; the heartbeat path alone never fails it
+		f.sweep(t)
 		r := f.noApprovalNoRunning(t, run, g, "over-budget wall")
-		parked := (r.Status == "paused" && r.HoldReason.String == IterationBudgetExhausted) || r.Status == "recovery_wait" || r.Status == "paused"
-		if !parked && r.Status != "queued" {
-			t.Fatalf("over-budget wall: status %q hold %v, want a park (paused/recovery_wait)", r.Status, r.HoldReason)
+		if r.Status != "awaiting_approval" || r.ClaimGeneration != g || r.ClaimReleasedAt.Valid || r.FailOrigin.Valid || r.FinishedAt.Valid {
+			t.Fatalf("over-budget wall: status %q gen %d released %v fail_origin %v finished %v, want awaiting_approval at %d, unreleased, never failed (#4891)",
+				r.Status, r.ClaimGeneration, r.ClaimReleasedAt.Valid, r.FailOrigin, r.FinishedAt.Valid, g)
 		}
 		if f.ownOpenHolds(t, run) == 0 {
 			t.Fatal("the custody hold did not stay open")
+		}
+	})
+	t.Run("d1 control: an ordinary first-flight gate behaves the same (#4891)", func(t *testing.T) {
+		f := newHandoffCNC(t, 3)
+		run := f.seedRun("running", 1)
+		f.env.exec(`UPDATE runs SET worker_id = $2, plan_cross_check_gated = true, auto_approve = false, plan_source = 'agent',
+		        session_id = 'sess-ra', started_at = now() - interval '1 minute', claimed_at = now() WHERE id = $1`, run, f.workerID)
+		f.listAt(t, run, 1, "running")
+		g, id := int64(1), uuid.New()
+		plan, sess, caps, tools := gatePlanA, "sess-ra", []string{}, []string{}
+		ms := []Milestone{{ID: "m1", Title: "First"}}
+		res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, StateRequest{
+			State: "awaiting_approval", ClaimGeneration: &g, PlanMd: &plan, SessionID: &sess, PresentationID: &id,
+			Milestones: &ms, RequiredCapabilities: &caps, RequiredTools: &tools})
+		if err != nil || !res.Applied {
+			t.Fatalf("publish gate = %+v, %v", res, err)
+		}
+		f.env.exec(`UPDATE runs SET status_since = now() - interval '1 hour', started_at = now() - interval '48 hours' WHERE id = $1`, run)
+		f.omit(t)
+		f.sweep(t)
+		if r := f.run(t, run); r.Status != "awaiting_approval" || r.FailOrigin.Valid || r.ClaimReleasedAt.Valid {
+			t.Fatalf("ordinary gate, over budget, departed: status %q fail_origin %v released %v, want the same #4891 state as d1",
+				r.Status, r.FailOrigin, r.ClaimReleasedAt.Valid)
 		}
 	})
 	t.Run("d2: a stale worker never fails the run without custody evidence", func(t *testing.T) {
