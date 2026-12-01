@@ -43,8 +43,8 @@ func TestWorkerSupportsProviderCodexChecker(t *testing.T) {
 
 // A Claude provider cross_check checker needs claude_provider_checker_v1 on top of claude_provider_v1
 // (PRD #4322 M2): the checker term gates kind cross_check only, so it leaks into no other kind, and
-// neither the judge nor the job capability substitutes for it. Eval grading is gated by the judge
-// capability alone (the checker capability is not part of its conjunction).
+// neither the judge nor the job capability substitutes for it. Eval grading needs the judge capability,
+// not the checker one.
 func TestWorkerSupportsProviderClaudeChecker(t *testing.T) {
 	base := []string{capability.ClaudeProviderV1}
 	withChecker := []string{capability.ClaudeProviderV1, capability.ClaudeProviderCheckerV1}
@@ -99,7 +99,10 @@ func TestAssembleClaimProviderCrossCheckLane(t *testing.T) {
 	noClaudeChecker := store.Worker{ProtocolCapabilities: append(append([]string{
 		capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1,
 	}, codexProviderTrio...), capability.CodexProviderJudgeV1, capability.CodexProviderCheckerV1)}
-	if _, err := (&Service{}).assembleClaim(context.Background(), noClaudeChecker, claude); !errors.Is(err, errProviderLaneClaimRefused) {
+	// Every negative case below carries the same sentinel store as its positive control: were its refusal
+	// removed, the claim would reach the body and return errClaimBodyReached, a plain assertion failure,
+	// instead of panicking on a nil store.
+	if _, err := (&Service{q: &claimBodySentinelStore{t: t, want: claude.ID}}).assembleClaim(context.Background(), noClaudeChecker, claude); !errors.Is(err, errProviderLaneClaimRefused) {
 		t.Fatalf("claude provider cross_check without the checker capability err = %v, want errProviderLaneClaimRefused", err)
 	}
 	stubClaude := &claimBodySentinelStore{t: t, want: claude.ID}
@@ -110,14 +113,14 @@ func TestAssembleClaimProviderCrossCheckLane(t *testing.T) {
 	isolated.EgressProfileID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
 	laneWorker := allCaps
 	laneWorker.IsolatedLane = true
-	if _, err := (&Service{}).assembleClaim(context.Background(), laneWorker, isolated); !errors.Is(err, errProviderLaneClaimRefused) {
+	if _, err := (&Service{q: &claimBodySentinelStore{t: t, want: isolated.ID}}).assembleClaim(context.Background(), laneWorker, isolated); !errors.Is(err, errProviderLaneClaimRefused) {
 		t.Fatalf("isolated claude provider cross_check err = %v, want errProviderLaneClaimRefused", err)
 	}
 
 	codex := providerBoundRow(runkind.CrossCheck)
 	codex.Harness = harnessCodex
 	noChecker := store.Worker{ProtocolCapabilities: codexProviderTrio}
-	if _, err := (&Service{}).assembleClaim(context.Background(), noChecker, codex); !errors.Is(err, errProviderLaneClaimRefused) {
+	if _, err := (&Service{q: &claimBodySentinelStore{t: t, want: codex.ID}}).assembleClaim(context.Background(), noChecker, codex); !errors.Is(err, errProviderLaneClaimRefused) {
 		t.Fatalf("codex provider cross_check without the checker capability err = %v, want errProviderLaneClaimRefused", err)
 	}
 

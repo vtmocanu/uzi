@@ -396,7 +396,7 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 	}
 	if errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) ||
 		errors.Is(err, ErrProviderLaneUnsupported) || errors.Is(err, errProviderCreateRequiresTx) || errors.Is(err, ErrProviderSourceUnusable) {
-		// A refused provider selection or frozen provider lead has the same non-pass as a missing
+		// A refused provider selection or an unusable provider source has the same non-pass as a missing
 		// checker credential gives, so the plan fails closed to the human gate, never auto-approves.
 		return store.CrossCheck{}, ErrCrossCheckUnavailable
 	}

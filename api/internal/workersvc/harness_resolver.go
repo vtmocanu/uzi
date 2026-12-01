@@ -1046,8 +1046,9 @@ func (s *Service) createRunAtomic(ctx context.Context, userID uuid.UUID, explici
 			return store.Run{}, resolvedHarness{}, err
 		}
 		if (jobProvider || checkerProvider) && res.ProviderSource == nil {
-			// The lane read saw a Claude source but the resolution carries none: never fall through to a
-			// vendor job or checker under a selected source.
+			// The lane read saw a provider source (the Claude source for a job, the source of the checker's
+			// own engine for a checker: Claude or Codex) but the resolution carries none: never fall through
+			// to a vendor job or checker under a selected source.
 			return store.Run{}, resolvedHarness{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
 		}
 	}

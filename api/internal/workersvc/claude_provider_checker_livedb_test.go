@@ -74,9 +74,16 @@ func (s *smLive) cpcCaps(add []string, remove ...string) {
 // phase, so the same-model guard can read it when either side is provider-bound.
 func (s *smLive) cpcLeadRow(requested string) {
 	s.t.Helper()
+	s.cpcLeadRowAt(1, s.phase(), &requested)
+}
+
+// cpcLeadRowAt inserts the Codex lead's reported config for an explicit generation and phase; a nil
+// requested model is a NULL requested_model.
+func (s *smLive) cpcLeadRowAt(generation int64, phase string, requested *string) {
+	s.t.Helper()
 	s.env.exec(`INSERT INTO run_lead_configs (run_id, claim_generation, phase, phase_entry, seq, harness,
 		requested_model, requested_model_source, requested_effort_mode, requested_effort_source)
-		VALUES ($1,1,$2,1,1,'codex',$3,'builtin','runtime_default','builtin')`, s.lead, s.phase(), requested)
+		VALUES ($1,$2,$3,1,1,'codex',$4,'builtin','runtime_default','builtin')`, s.lead, generation, phase, requested)
 }
 
 // cpcSelectClaude seeds a personal Claude provider whose key is really sealed (a claim can open it) and
@@ -92,12 +99,19 @@ func (s *smLive) cpcSelectClaude() (provider, key uuid.UUID, plain string) {
 // cpcStampCodexLead makes the Codex lead provider-bound on a fresh Codex provider (revision 1 at pvBase).
 func (s *smLive) cpcStampCodexLead() {
 	s.t.Helper()
+	s.cpcStampCodexLeadAt(smLiveCodexMap, 1)
+}
+
+// cpcStampCodexLeadAt makes the Codex lead provider-bound on a fresh Codex provider whose revision 1
+// (at pvBase) carries modelMap, with the lead's binding frozen at revision, which need not exist.
+func (s *smLive) cpcStampCodexLeadAt(modelMap string, revision int32) {
+	s.t.Helper()
 	p, err := s.env.q.InsertModelProvider(s.env.ctx, store.InsertModelProviderParams{OwnerUserID: s.userID, Name: "cpc-codex-" + uuid.NewString()[:8], Engine: harnessCodex})
 	if err != nil {
 		s.t.Fatal(err)
 	}
 	if err := s.env.q.InsertModelProviderRevision(s.env.ctx, store.InsertModelProviderRevisionParams{
-		ProviderID: p.ID, Revision: 1, Protocol: "openai_responses", BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(smLiveCodexMap)}); err != nil {
+		ProviderID: p.ID, Revision: 1, Protocol: "openai_responses", BaseUrl: pvBase, AuthStyle: "bearer", ModelMap: []byte(modelMap)}); err != nil {
 		s.t.Fatal(err)
 	}
 	sealed, err := s.env.box.Seal([]byte("cpc-codex-lead-key-" + uuid.NewString()))
@@ -109,17 +123,24 @@ func (s *smLive) cpcStampCodexLead() {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.stamp(s.lead, p.ID, 1, k.ID)
+	s.stamp(s.lead, p.ID, revision, k.ID)
 }
 
-// cpcSubmit creates the checker through the real SubmitPlanCrossCheck / SubmitCodeCrossCheck.
+// cpcSubmit creates the checker through the real SubmitPlanCrossCheck / SubmitCodeCrossCheck, at the
+// lead's first claim generation.
 func (s *smLive) cpcSubmit() (store.CrossCheck, error) {
+	s.t.Helper()
+	return s.cpcSubmitAt(1)
+}
+
+// cpcSubmitAt is cpcSubmit for the lead's claim generation (the lead's runs.claim_generation must match).
+func (s *smLive) cpcSubmitAt(generation int64) (store.CrossCheck, error) {
 	s.t.Helper()
 	w := wkrRow(s.t, s.env, s.workerID)
 	if s.stage == "code" {
-		return s.svc.SubmitCodeCrossCheck(s.env.ctx, w, s.lead, 1, strings.Repeat("a", 40), strings.Repeat("b", 40))
+		return s.svc.SubmitCodeCrossCheck(s.env.ctx, w, s.lead, generation, strings.Repeat("a", 40), strings.Repeat("b", 40))
 	}
-	return s.svc.SubmitPlanCrossCheck(s.env.ctx, w, s.lead, 1, s.candidate)
+	return s.svc.SubmitPlanCrossCheck(s.env.ctx, w, s.lead, generation, s.candidate)
 }
 
 // cpcWantChild asserts the creation made a Claude child, records it as the fixture's child and returns its row.
@@ -544,19 +565,79 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 		})
 		t.Run(stage+"/a refusal for a stale lead generation decides nothing", func(t *testing.T) {
 			s, key := build(t, stage)
-			revoke["key disabled"](s, key)
-			// The lead moved on to a newer claim generation: the child no longer matches the check's lead
-			// generation, so neither the claim nor the lead-first settlement may decide it.
-			s.env.exec(`UPDATE runs SET claim_generation=2 WHERE id=$1`, s.lead)
+			// ClaimRun selects the child at the lead's generation 1 and assembly succeeds; only then, inside
+			// the afterAssembly hook, the key is revoked AND the lead moves on to generation 2. The finisher's
+			// refusal path is therefore reached, and the lead-generation fence is the only thing between it
+			// and a decision: the lead lock of the settlement (LockPlanCrossCheckLeadForVerdict /
+			// LockCodeCrossCheckLeadForVerdict) and the decide statement both carry
+			// lead.claim_generation = cc.lead_claim_generation.
+			hookRan := false
+			s.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, p *ClaimPayload, err error) {
+				if run.ID != s.child {
+					return
+				}
+				if err != nil || p == nil || p.Secrets.Provider == nil {
+					t.Errorf("assembly must succeed with a provider payload: payload=%v err=%v", p != nil, err)
+				}
+				hookRan = true
+				revoke["key disabled"](s, key)
+				s.env.exec(`UPDATE runs SET claim_generation=2 WHERE id=$1`, s.lead)
+			}}
+			t.Cleanup(func() { s.svc.claimHooks = nil })
 			if p := s.claim(t); p != nil {
 				t.Fatalf("a checker of a superseded lead generation was delivered: %+v", p)
 			}
-			var reason *string
-			if err := s.env.pool.QueryRow(s.env.ctx, `SELECT reason_class FROM cross_checks WHERE checker_run_id = $1`, s.child).Scan(&reason); err != nil {
-				t.Fatal(err)
+			if !hookRan {
+				t.Fatal("the afterAssembly hook never ran for the checker: the stale-generation settlement was never reached")
 			}
-			if reason != nil && *reason == "checker_unavailable" {
-				t.Fatal("a stale-generation refusal decided the check checker_unavailable")
+			// The stale settlement decided nothing and moved nothing: the child is still the step-1 claimed row.
+			child := mustRun(t, s.env, s.child)
+			if child.Status != "claimed" || child.FailOrigin.Valid || child.HoldReason.Valid || child.ClaimGeneration != 1 {
+				t.Fatalf("child status=%s origin=%q hold=%v generation=%d, want the untouched claimed row at generation 1",
+					child.Status, child.FailOrigin.String, child.HoldReason, child.ClaimGeneration)
+			}
+			wantUndecided := func(when string) {
+				t.Helper()
+				var verdict, outcome, reason *string
+				if err := s.env.pool.QueryRow(s.env.ctx, `SELECT verdict, outcome, reason_class FROM cross_checks WHERE checker_run_id = $1`, s.child).Scan(&verdict, &outcome, &reason); err != nil {
+					t.Fatal(err)
+				}
+				// A plan check is pending in verdict, a code check in outcome.
+				pending := verdict
+				if s.stage == "code" {
+					pending = outcome
+				}
+				if reason != nil || pending == nil || *pending != "pending" {
+					t.Fatalf("%s: check verdict=%v outcome=%v reason=%v, want it still pending with no reason", when, verdict, outcome, reason)
+				}
+			}
+			wantUndecided("after the stale-generation claim")
+			if lead := mustRun(t, s.env, s.lead); lead.Status != "running" || lead.ClaimGeneration != 2 {
+				t.Fatalf("lead status=%s generation=%d, want running at generation 2", lead.Status, lead.ClaimGeneration)
+			}
+			// The decide statement's own fence, called as the finisher calls it: refused for the stale lead
+			// generation, and the very same call decides the check once the lead is back at the check's
+			// generation (the positive control that the generation is the only variable).
+			decide := func() error {
+				var err error
+				worker := pgtype.UUID{Bytes: s.workerID, Valid: true}
+				reason := pgtype.Text{String: "checker_unavailable", Valid: true}
+				if s.stage == "code" {
+					_, err = s.env.q.DecideCodeCrossCheck(s.env.ctx, store.DecideCodeCrossCheckParams{
+						ChildID: s.child, WorkerID: worker, ClaimGeneration: child.ClaimGeneration, Outcome: "failed", ReasonClass: reason, Findings: []byte("[]")})
+				} else {
+					_, err = s.env.q.DecidePlanCrossCheck(s.env.ctx, store.DecidePlanCrossCheckParams{
+						ChildID: s.child, WorkerID: worker, ClaimGeneration: child.ClaimGeneration, Verdict: "failed", ReasonClass: reason, Findings: []byte("null")})
+				}
+				return err
+			}
+			if err := decide(); !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("deciding for the superseded lead generation: err = %v, want pgx.ErrNoRows", err)
+			}
+			wantUndecided("after the fenced decide")
+			s.env.exec(`UPDATE runs SET claim_generation=1 WHERE id=$1`, s.lead)
+			if err := decide(); err != nil {
+				t.Fatalf("control: deciding at the check's own lead generation: %v", err)
 			}
 		})
 	}

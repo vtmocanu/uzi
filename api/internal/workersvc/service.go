@@ -2342,6 +2342,10 @@ type Service struct {
 	// the create transaction right after the lane decision, holding the shared secret-mutation lock
 	// and before the creation closure takes the lead row lock. Nil in production.
 	checkerDecidedHook func(ctx context.Context)
+	// anthropicOpenedHook is a test-only seam in openWithAutoRetry (PRD #4322 D25): it runs with the
+	// run's id right after a SUCCESSFUL Anthropic credential open, so a test can prove which runs opened
+	// a vendor credential and in what order against the same-model guard. Nil in production.
+	anthropicOpenedHook func(ctx context.Context, runID uuid.UUID)
 	// claimHooks are the run-lane claim race seams (PRD #1590 M1): a LiveDB test injects a
 	// concurrent account or claim mutation between ClaimRun and assembly, after the Codex mint,
 	// or between assembly and the final exact-claim transaction. Nil in production, so every

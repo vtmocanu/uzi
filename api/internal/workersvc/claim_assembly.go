@@ -86,6 +86,9 @@ func (s *Service) openWithAutoRetry(ctx context.Context, run store.Run, choice s
 			return claimCred{}, secretChoice{}, err
 		}
 	}
+	if s.anthropicOpenedHook != nil {
+		s.anthropicOpenedHook(ctx, run.ID)
+	}
 	return cred, choice, nil
 }
 

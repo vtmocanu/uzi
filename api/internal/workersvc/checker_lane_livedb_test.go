@@ -1169,10 +1169,10 @@ func TestCheckerLaneHeldRowsUnderConcurrentSourceWriteLiveDB(t *testing.T) {
 }
 
 // TestCheckerLaneLeadBindingMismatchIsRefusedLiveDB: createRunAtomic has no lead row, so the create
-// closure re-asserts LeadProviderBound against the locked lead. The decision (Vendor: no source, lead
-// read as vendor) is taken before the lead becomes provider-bound (a lock-bypassing change in the
-// decision hook), and the closure's equality refuses with no child instead of creating a vendor checker
-// for a provider-bound lead.
+// closure re-asserts the lead binding it read before the transaction against the locked lead row. The
+// decision hook changes that binding after the read (a lock-bypassing change: the lead becomes
+// provider-bound), and the closure's equality refuses with no child instead of creating a checker from
+// the stale lead binding.
 func TestCheckerLaneLeadBindingMismatchIsRefusedLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
 		t.Run(stage, func(t *testing.T) {
