@@ -1,0 +1,4773 @@
+{
+  "legacy": [
+    {
+      "step": "milestones/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4900 — Parity: milestones",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4900` · *Parity: milestones*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000001|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "milestones/1-of-3",
+      "channel": "D1",
+      "thread_ts": "ts1",
+      "fallback": "🧩 1/3 · working Add backoff with jitter",
+      "blocks": null
+    },
+    {
+      "step": "milestones/2-of-3",
+      "channel": "D1",
+      "thread_ts": "ts1",
+      "fallback": "🧩 2/3 · working Persist retry attempts",
+      "blocks": null
+    },
+    {
+      "step": "milestones/3-of-3",
+      "channel": "D1",
+      "thread_ts": "ts1",
+      "fallback": "🧩 3/3",
+      "blocks": null
+    },
+    {
+      "step": "usage-limit/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4901 — Parity: usage-limit",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4901` · *Parity: usage-limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "usage-limit/park",
+      "channel": "D1",
+      "thread_ts": "ts5",
+      "fallback": "Paused · usage limit · acme/api#4901",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(five_hour); resumes \u003c!date^1795964400^{time}|15:00 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "usage-limit/park-redelivered",
+      "channel": "D1",
+      "thread_ts": "ts5",
+      "fallback": "Paused · usage limit · acme/api#4901",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(five_hour); resumes \u003c!date^1795964400^{time}|15:00 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "usage-limit/resume",
+      "channel": "D1",
+      "thread_ts": "ts5",
+      "fallback": "Resumed · acme/api#4901",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · usage limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 2h 13m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "credential-switch/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4902 — Parity: credential-switch",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4902` · *Parity: credential-switch*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000003|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "credential-switch/park",
+      "channel": "D1",
+      "thread_ts": "ts9",
+      "fallback": "Paused · usage limit · acme/api#4902",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(five_hour); resumes \u003c!date^1795964400^{time}|15:00 UTC\u003e (pause 2)"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000003|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "credential-switch/resume-on-new-token",
+      "channel": "D1",
+      "thread_ts": "ts9",
+      "fallback": "Resumed · acme/api#4902",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · usage limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 45m (pause 2) · working Add backoff with jitter · now on spare-token"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000003|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-limit/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4903 — Parity: weekly-limit",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4903` · *Parity: weekly-limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000004|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-limit/park",
+      "channel": "D1",
+      "thread_ts": "ts12",
+      "fallback": "Paused · usage limit · acme/api#4903 · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000004 -- spare`",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(seven_day); resumes \u003c!date^1795971600^{time}|17:00 UTC\u003e · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000004 -- spare`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000004|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-limit-no-block/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4904 — Parity: weekly-limit-no-block",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4904` · *Parity: weekly-limit-no-block*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000005|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-limit-no-block/park",
+      "channel": "D1",
+      "thread_ts": "ts14",
+      "fallback": "Paused · usage limit · acme/api#4904",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(seven_day); resumes \u003c!date^1795971600^{time}|17:00 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000005|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-timed/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4905 — Parity: gateway-timed",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4905` · *Parity: gateway-timed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000006|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-timed/park",
+      "channel": "D1",
+      "thread_ts": "ts16",
+      "fallback": "Waiting · provider gateway rate limit · acme/api#4905",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Waiting · provider gateway rate limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "your provider's gateway is rate limiting; retrying \u003c!date^1795955400^{time}|12:30 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000006|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-timed/resume",
+      "channel": "D1",
+      "thread_ts": "ts16",
+      "fallback": "Resumed · acme/api#4905",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · provider gateway limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 30m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000006|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-untimed/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4906 — Parity: gateway-untimed",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4906` · *Parity: gateway-untimed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000007|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-untimed/park",
+      "channel": "D1",
+      "thread_ts": "ts19",
+      "fallback": "Waiting · provider gateway rate limit · acme/api#4906",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Waiting · provider gateway rate limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "your provider's gateway is rate limiting; waiting for you to resume from the run page or `uzi run resume 00000000-0000-4000-8000-000000000007` (pause 4)"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000007|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-untimed/resume",
+      "channel": "D1",
+      "thread_ts": "ts19",
+      "fallback": "Resumed · acme/api#4906",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · provider gateway limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 6h 40m (pause 4)"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000007|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-timed/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4907 — Parity: publication-timed",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4907` · *Parity: publication-timed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000008|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-timed/park",
+      "channel": "D1",
+      "thread_ts": "ts22",
+      "fallback": "Publishing paused · forge unreachable · acme/api#4907",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Publishing paused · forge unreachable*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_publication_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "retrying automatically · next retry \u003c!date^1795960800^{time}|14:00 UTC\u003e · branch `agent/issue-4906`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000008|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-hold/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4908 — Parity: publication-hold",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4908` · *Parity: publication-hold*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000009|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-hold/hold",
+      "channel": "D1",
+      "thread_ts": "ts24",
+      "fallback": "Needs your attention · publishing held · acme/api#4908",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Needs your attention · publishing held*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_publication_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "the forge stayed unreachable for the whole wait · Resume starts a new publication-only attempt (no model work), or Cancel from the run page. · branch `agent/issue-4906`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000009|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-hold/resume",
+      "channel": "D1",
+      "thread_ts": "ts24",
+      "fallback": "Resumed · acme/api#4908",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · publishing again*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 3h 10m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000009|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-first-root/hold-first-event",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Needs your attention · publishing held · acme/api#4909 — Parity: publication-first-root",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Needs your attention · publishing held*\n`acme/api#4909` · *Parity: publication-first-root*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000010|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-first-root/hold-first-event",
+      "channel": "D1",
+      "thread_ts": "ts27",
+      "fallback": "Needs your attention · publishing held · acme/api#4909",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Needs your attention · publishing held*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_publication_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume. · Resume starts a new publication-only attempt (no model work), or Cancel from the run page. · branch `agent/issue-4906`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000010|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "iteration-hold/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4910 — Parity: iteration-hold",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4910` · *Parity: iteration-hold*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000011|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "iteration-hold/hold",
+      "channel": "D1",
+      "thread_ts": "ts29",
+      "fallback": "Iteration limit reached · acme/api#4910",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Iteration limit reached*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_iteration_hold_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "Paused; Resume to request another iteration allowance, or Cancel from the run page. CLI: `uzi run resume 00000000-0000-4000-8000-000000000011` or `uzi run cancel 00000000-0000-4000-8000-000000000011`. Wall time exhausted; add time with `uzi run extend 00000000-0000-4000-8000-000000000011 --by 2h`. Extend adds time only; then Resume."
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_iteration_link_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000011|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "iteration-hold/resume",
+      "channel": "D1",
+      "thread_ts": "ts29",
+      "fallback": "Resumed · acme/api#4910",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 20m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000011|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "provider-hold/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4911 — Parity: provider-hold",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4911` · *Parity: provider-hold*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000012|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "provider-hold/hold",
+      "channel": "D1",
+      "thread_ts": "ts32",
+      "fallback": "Needs your attention · provider unavailable · acme/api#4911",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Needs your attention · provider unavailable*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_provider_hold_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "provider parks: 3 · streak started 2026-11-29T12:00:00Z · Automatic provider retries are on hold. Resume to try again, or Cancel from the run page. · To Stop: set the scope ceiling to completed milestones with `uzi run stop 00000000-0000-4000-8000-000000000012`, then Resume to finalize at that ceiling. · Retained work depends on the worker or a verified recovery capture. · The issue claim remains held."
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_provider_link_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000012|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "provider-hold/resume",
+      "channel": "D1",
+      "thread_ts": "ts32",
+      "fallback": "Resumed · acme/api#4911",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 50m · working Add backoff with jitter"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000012|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-reserve-hold/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4912 — Parity: weekly-reserve-hold",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4912` · *Parity: weekly-reserve-hold*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000013|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-reserve-hold/hold",
+      "channel": "D1",
+      "thread_ts": "ts35",
+      "fallback": "Paused · weekly usage reserve · acme/api#4912 · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000013 -- spare`",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · weekly usage reserve*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_reserve_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "after milestone 1 · usage reached your weekly reserve threshold · resumes when usage drops below it, or override with `uzi run resume 00000000-0000-4000-8000-000000000013` · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000013 -- spare`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000013|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-reserve-hold/resume",
+      "channel": "D1",
+      "thread_ts": "ts35",
+      "fallback": "Resumed · acme/api#4912",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 4h 0m · working Add backoff with jitter"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000013|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "owner-pause/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4913 — Parity: owner-pause",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4913` · *Parity: owner-pause*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000014|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "owner-pause/pause",
+      "channel": "D1",
+      "thread_ts": "ts38",
+      "fallback": "Paused · acme/api#4913",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "‖ *Paused*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_paused_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "after milestone 1 · checkpoint 9f8e7d6 · resume from the run page or `uzi run resume 00000000-0000-4000-8000-000000000014`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000014|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "owner-pause/resume",
+      "channel": "D1",
+      "thread_ts": "ts38",
+      "fallback": "Resumed · acme/api#4913",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 15m · working Add backoff with jitter"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000014|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4914 — Parity: gate",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4914` · *Parity: gate*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "ts41",
+      "fallback": "Plan ready for review",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan*\n1. Classify retryable webhook failures\n2. Back off with jitter in the forge client\n3. Persist retry attempts and show them on the run"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_gate_plan_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open the full plan in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "ts41",
+      "fallback": "Plan ready for review in uzi",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan ready for review.* This repo defines its own agents in `.claude/agents/`. Approve with the repo's agents, or with your own uzi templates.\nRepo agents: `frontend-dev`, `backend-dev`"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_gate",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · repo agents (2)",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_repo",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use the repo's agents?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using the 2 agent(s) the repository defines in .claude/agents/ — not your uzi templates. They are authored by the repo, so their review is not uzi's own.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              },
+              "style": "primary"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · my templates",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_own",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use your agent templates?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using your uzi agent templates.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              }
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Request changes",
+                "emoji": false
+              },
+              "action_id": "slack_gate_request_changes",
+              "value": "00000000-0000-4000-8000-000000000015"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Reject",
+                "emoji": false
+              },
+              "action_id": "slack_gate_reject",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "style": "danger"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Open in uzi",
+                "emoji": false
+              },
+              "action_id": "slack_gate_open",
+              "url": "https://uzi.example/runs/00000000-0000-4000-8000-000000000015",
+              "value": "00000000-0000-4000-8000-000000000015"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/approval-idle-nudge",
+      "channel": "D1",
+      "thread_ts": "ts43",
+      "fallback": "⏸️ This run is still waiting for your approval.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ This run is still waiting for your approval. no response for 25 minutes."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/revised-plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "ts41",
+      "fallback": "Plan ready for review",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan*\n1. Classify retryable webhook failures\n2. Back off with jitter in the forge client\n3. Persist retry attempts and show them on the run\n4. Show the retry history in the CLI"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_gate_plan_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open the full plan in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/revised-plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "ts41",
+      "fallback": "Plan ready for review in uzi",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan ready for review.* This repo defines its own agents in `.claude/agents/`. Approve with the repo's agents, or with your own uzi templates.\nRepo agents: `frontend-dev`, `backend-dev`"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_gate",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · repo agents (2)",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_repo",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use the repo's agents?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using the 2 agent(s) the repository defines in .claude/agents/ — not your uzi templates. They are authored by the repo, so their review is not uzi's own.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              },
+              "style": "primary"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · my templates",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_own",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use your agent templates?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using your uzi agent templates.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              }
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Request changes",
+                "emoji": false
+              },
+              "action_id": "slack_gate_request_changes",
+              "value": "00000000-0000-4000-8000-000000000015"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Reject",
+                "emoji": false
+              },
+              "action_id": "slack_gate_reject",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "style": "danger"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Open in uzi",
+                "emoji": false
+              },
+              "action_id": "slack_gate_open",
+              "url": "https://uzi.example/runs/00000000-0000-4000-8000-000000000015",
+              "value": "00000000-0000-4000-8000-000000000015"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "question/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4915 — Parity: question",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4915` · *Parity: question*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000016|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "question/first-question",
+      "channel": "D1",
+      "thread_ts": "ts47",
+      "fallback": "The run needs your answer",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*The run needs your answer.* Pick an option or press Answer…, or reply in this thread."
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "Storage backend\nWhich store should the cache use?\nSuggested answers (or your own words):\n• Postgres: one more table\n• Redis: a new dependency"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_question_actions",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Postgres",
+                "emoji": false
+              },
+              "action_id": "slack_q_option_0",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-1\",\"index\":0,\"d\":\"219174c94ef33d4b\"}"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Redis",
+                "emoji": false
+              },
+              "action_id": "slack_q_option_1",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-1\",\"index\":1,\"d\":\"219174c94ef33d4b\"}"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Answer…",
+                "emoji": false
+              },
+              "action_id": "slack_q_answer",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-1\",\"d\":\"219174c94ef33d4b\"}",
+              "style": "primary"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_question_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000016|Answer in uzi instead\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "question/second-question",
+      "channel": "D1",
+      "thread_ts": "ts47",
+      "fallback": "The run needs your answer",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*The run needs your answer.* Press Answer…, or reply in this thread."
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "Rollout\nShip behind a flag?"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_question_actions",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Answer…",
+                "emoji": false
+              },
+              "action_id": "slack_q_answer",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-2\",\"d\":\"40abd092374eaa9c\"}",
+              "style": "primary"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_question_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000016|Answer in uzi instead\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4916 — Parity: completed",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4916` · *Parity: completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000017|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed/done",
+      "channel": "D1",
+      "thread_ts": "ts50",
+      "fallback": "Completed · acme/api#4916",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000017|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-scope-capped/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4917 — Parity: completed-scope-capped",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4917` · *Parity: completed-scope-capped*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000018|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-scope-capped/done",
+      "channel": "D1",
+      "thread_ts": "ts52",
+      "fallback": "Completed (scope-capped) · acme/api#4917",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed — narrowed by operator scope directive*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "2 of 3 milestones"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000018|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-advisory/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4918 — Parity: completed-advisory",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4918` · *Parity: completed-advisory*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000019|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-advisory/done",
+      "channel": "D1",
+      "thread_ts": "ts54",
+      "fallback": "Completed · acme/api#4918. Code cross-check incomplete: model timed out. Publication continued.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000019|Open in uzi\u003e"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_code_cross_check_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "Code cross-check incomplete: model timed out. Publication continued."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-advisory-read-error/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4919 — Parity: completed-advisory-read-error",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4919` · *Parity: completed-advisory-read-error*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000020|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-advisory-read-error/done",
+      "channel": "D1",
+      "thread_ts": "ts56",
+      "fallback": "Completed · acme/api#4919",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000020|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "failed/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4920 — Parity: failed",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4920` · *Parity: failed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000021|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "failed/failed",
+      "channel": "D1",
+      "thread_ts": "ts58",
+      "fallback": "Failed · acme/api#4920 — tests failed in &lt;module&gt; &amp; the run timed out",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "❌ *Failed*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "tests failed in &lt;module&gt; &amp; the run timed out"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_failed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000021|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "failed-needs-landing/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4921 — Parity: failed-needs-landing",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4921` · *Parity: failed-needs-landing*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000022|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "failed-needs-landing/failed",
+      "channel": "D1",
+      "thread_ts": "ts60",
+      "fallback": "Failed (needs landing) · acme/api#4921 — branch changes .github/workflows without the workflow scope",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "❌ *Failed — needs landing*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "branch changes .github/workflows without the workflow scope"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_failed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000022|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "cancelled/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4922 — Parity: cancelled",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4922` · *Parity: cancelled*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000023|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "cancelled/cancelled",
+      "channel": "D1",
+      "thread_ts": "ts62",
+      "fallback": "Cancelled · acme/api#4922",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🚫 *Cancelled*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_cancelled_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000023|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "plan-rejected/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4923 — Parity: plan-rejected",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4923` · *Parity: plan-rejected*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000024|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "plan-rejected/rejected",
+      "channel": "D1",
+      "thread_ts": "ts64",
+      "fallback": "Stopped (plan rejected) · acme/api#4923",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🚫 *Stopped (plan rejected)*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_plan_rejected_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000024|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4924 — Parity: health-nudges",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4924` · *Parity: health-nudges*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/stalled",
+      "channel": "D1",
+      "thread_ts": "ts66",
+      "fallback": "💤 This run has gone quiet and may be stuck.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "💤 This run has gone quiet and may be stuck. no tool output for 14 minutes."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/looping-repeating",
+      "channel": "D1",
+      "thread_ts": "ts66",
+      "fallback": "🔁 This run looks like it's repeating the same step.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔁 This run looks like it's repeating the same step. the same Bash call ran 6 times."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/looping-not-saving",
+      "channel": "D1",
+      "thread_ts": "ts66",
+      "fallback": "🔁 This run's updates aren't being saved, so it keeps re-sending them.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔁 This run's updates aren't being saved, so it keeps re-sending them. the agent's updates can't be saved, so it keeps resending them."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/publication-withheld",
+      "channel": "D1",
+      "thread_ts": "ts66",
+      "fallback": "🔒 This run's checkpoint publication is withheld by a secret-scan restriction.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔒 This run's checkpoint publication is withheld by a secret-scan restriction. a secret scan blocked the checkpoint."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-slow/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4925 — Parity: health-slow",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4925` · *Parity: health-slow*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000026|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-slow/near-timeout-with-extend",
+      "channel": "D1",
+      "thread_ts": "ts71",
+      "fallback": "⏰ This run is close to its timeout and will be stopped when it reaches it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏰ This run is close to its timeout and will be stopped when it reaches it. it has used most of its time.\nStops at <!date^1795960800^{time}|14:00 UTC> (0m left). Last checkpoint pushed <age> ago."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000026|Open in uzi\u003e"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_extend",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "Extend: `uzi run extend 00000000-0000-4000-8000-000000000026 --by 2h`"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-slow-no-extend/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4926 — Parity: health-slow-no-extend",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4926` · *Parity: health-slow-no-extend*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000027|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-slow-no-extend/near-timeout-extension-off",
+      "channel": "D1",
+      "thread_ts": "ts73",
+      "fallback": "⏰ This run is close to its timeout and will be stopped when it reaches it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏰ This run is close to its timeout and will be stopped when it reaches it. it has used most of its time.\nStops at <!date^1795960800^{time}|14:00 UTC> (0m left)."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000027|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/start",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Running · acme/api#4927 — Parity: health-waiting",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Running*\n`acme/api#4927` · *Parity: health-waiting*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_run_root_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/waiting-worker",
+      "channel": "D1",
+      "thread_ts": "ts75",
+      "fallback": "⏳ This run is still waiting for a worker to pick it up.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏳ This run is still waiting for a worker to pick it up. no worker has capacity for this repo."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/waiting-verdict-undelivered",
+      "channel": "D1",
+      "thread_ts": "ts75",
+      "fallback": "⏳ You've already responded; this run is waiting on its worker, not on you.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏳ You've already responded; this run is waiting on its worker, not on you. the worker hasn't picked up your response yet."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/waiting-custody-bound",
+      "channel": "D1",
+      "thread_ts": "ts75",
+      "fallback": "⏳ This queued run cannot start.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏳ This queued run cannot start. this run has reached its own custody hold limit; retained holds still protect its work; resolve or discard this run's own retained holds to let it start."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/schedule_error",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Scheduled run paused — A scheduled run was paused because the repo was disconnected. Reconnect the repo or update the schedule to resume it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Scheduled run paused*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> A scheduled run was paused because the repo was disconnected. Reconnect the repo or update the schedule to resume it."
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/selfimprove_skipped",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Self-improvement cycle skipped — No open recommendations to act on.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔧 *Self-improvement cycle skipped*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> No open recommendations to act on."
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/ci_autofix_halted",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "CI auto-fix stopped — uzi stopped fixing CI automatically on agent/issue-4850: it reached the attempt limit. Use Fix CI in uzi to try again yourself.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛑 *CI auto-fix stopped*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> uzi stopped fixing CI automatically on agent/issue-4850: it reached the attempt limit. Use Fix CI in uzi to try again yourself."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://github.com/acme/api/actions/runs/991|Open the pipeline\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/mr_rework_halted",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "MR rework stopped — 3-cycle limit — uzi stopped reworking review comments automatically on agent/issue-4850. To run another cycle, press Rework now on the run page.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✋ *MR rework stopped*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "`3`-cycle limit"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> uzi stopped reworking review comments automatically on agent/issue-4850. To run another cycle, press Rework now on the run page."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000001|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/judge_review",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Run review ready — ✅ Approve, 2 recommendations, improveagent, adjusttemplate — The run met its plan. - Tests cover the new retry path. - One follow-up: document the backoff cap.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔎 *Run review ready*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "✅ *Approve*  ·  2 recommendations  ·  `improve_agent`  ·  `adjust_template`"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> The run met its plan.\n> • Tests cover the new retry path.\n> • One follow-up: document the backoff cap."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/reviews/42|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/vault_locked",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Your vault is locked — 2 queued runs, 1 firing schedule — Queued runs and firing schedules cannot start until you unlock it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔒 *Your vault is locked*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "*2* queued runs  ·  *1* firing schedule"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Queued runs and firing schedules cannot start until you unlock it."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/settings/vault|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/early_limit_reset",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "7-DAY RATE LIMIT RESET EARLY — reset ~2h early, observed &lt;!date^1796040000^{time}|12:00 UTC&gt;, expected &lt;!date^1796047200^{time}|14:00 UTC&gt; — Anthropic reopened your weekly window ahead of schedule.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🚨 *7-DAY RATE LIMIT RESET EARLY*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "reset ~2h early  ·  observed \u003c!date^1796040000^{time}|12:00 UTC\u003e  ·  expected \u003c!date^1796047200^{time}|14:00 UTC\u003e"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Anthropic reopened your weekly window ahead of schedule."
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/weekly_limit_warning",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "WEEKLY LIMIT NEARLY REACHED — resets &lt;!date^1796047200^{time}|14:00 UTC&gt; — **work** is at 88% of its 90% weekly limit. 1 run uses this credential: • `00000000` Parity - waits: `uzi run set-token 00000000 -- spare`",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *WEEKLY LIMIT NEARLY REACHED*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "resets \u003c!date^1796047200^{time}|14:00 UTC\u003e"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> *work* is at 88% of its 90% weekly limit.\n> 1 run uses this credential:\n> • `00000000` Parity - waits: `uzi run set-token 00000000 -- spare`"
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/guardrail_override_decided",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Guardrail override approved — Your request to override the guardrail on acme/api was approved.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Guardrail override approved*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Your request to override the guardrail on acme/api was approved."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/repos|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/guard_role_excluded",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "A guard role was left out of this run — The spec-keeper role was excluded, so specs were not checked.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛡️ *A guard role was left out of this run*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> The spec-keeper role was excluded, so specs were not checked."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/custody_episode",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Unpublished work is blocking your runs — 4 open holds, 4 admission units, 2 blocked runs, uzi run discard &lt;run&gt; --hold &lt;id&gt; — Held work at your limit is stopping new runs from starting.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛑 *Unpublished work is blocking your runs*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "*4* open holds  ·  *4* admission units  ·  *2* blocked runs  ·  `uzi run discard \u003crun\u003e --hold \u003cid\u003e`"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Held work at your limit is stopping new runs from starting."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/workers|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/health_episode",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "uzi found problems that need you — 2 checks in danger — Disk: the worker volume is 96% full Queue: 14 runs are waiting",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛑 *uzi found problems that need you*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "*2* checks in danger"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Disk: the worker volume is 96% full\n> Queue: 14 runs are waiting"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/settings/health|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/unknown_kind",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Something happened — A notification of a kind this notifier has no special case for.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Something happened*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> A notification of a kind this notifier has no special case for."
+          }
+        }
+      ]
+    }
+  ],
+  "card": [
+    {
+      "step": "milestones/1-of-3",
+      "channel": "D1",
+      "thread_ts": "root-milestones",
+      "fallback": "🧩 1/3 · working Add backoff with jitter",
+      "blocks": null
+    },
+    {
+      "step": "milestones/2-of-3",
+      "channel": "D1",
+      "thread_ts": "root-milestones",
+      "fallback": "🧩 2/3 · working Persist retry attempts",
+      "blocks": null
+    },
+    {
+      "step": "milestones/3-of-3",
+      "channel": "D1",
+      "thread_ts": "root-milestones",
+      "fallback": "🧩 3/3",
+      "blocks": null
+    },
+    {
+      "step": "usage-limit/park",
+      "channel": "D1",
+      "thread_ts": "root-usage-limit",
+      "fallback": "Paused · usage limit · acme/api#4901",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(five_hour); resumes \u003c!date^1795964400^{time}|15:00 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "usage-limit/park-redelivered",
+      "channel": "D1",
+      "thread_ts": "root-usage-limit",
+      "fallback": "Paused · usage limit · acme/api#4901",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(five_hour); resumes \u003c!date^1795964400^{time}|15:00 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "usage-limit/resume",
+      "channel": "D1",
+      "thread_ts": "root-usage-limit",
+      "fallback": "Resumed · acme/api#4901",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · usage limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 2h 13m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "credential-switch/park",
+      "channel": "D1",
+      "thread_ts": "root-credential-switch",
+      "fallback": "Paused · usage limit · acme/api#4902",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(five_hour); resumes \u003c!date^1795964400^{time}|15:00 UTC\u003e (pause 2)"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000003|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "credential-switch/resume-on-new-token",
+      "channel": "D1",
+      "thread_ts": "root-credential-switch",
+      "fallback": "Resumed · acme/api#4902",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · usage limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 45m (pause 2) · working Add backoff with jitter · now on spare-token"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000003|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-limit/park",
+      "channel": "D1",
+      "thread_ts": "root-weekly-limit",
+      "fallback": "Paused · usage limit · acme/api#4903 · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000004 -- spare`",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(seven_day); resumes \u003c!date^1795971600^{time}|17:00 UTC\u003e · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000004 -- spare`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000004|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-limit-no-block/park",
+      "channel": "D1",
+      "thread_ts": "root-weekly-limit-no-block",
+      "fallback": "Paused · usage limit · acme/api#4904",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · usage limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "(seven_day); resumes \u003c!date^1795971600^{time}|17:00 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000005|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-timed/park",
+      "channel": "D1",
+      "thread_ts": "root-gateway-timed",
+      "fallback": "Waiting · provider gateway rate limit · acme/api#4905",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Waiting · provider gateway rate limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "your provider's gateway is rate limiting; retrying \u003c!date^1795955400^{time}|12:30 UTC\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000006|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-timed/resume",
+      "channel": "D1",
+      "thread_ts": "root-gateway-timed",
+      "fallback": "Resumed · acme/api#4905",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · provider gateway limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 30m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000006|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-untimed/park",
+      "channel": "D1",
+      "thread_ts": "root-gateway-untimed",
+      "fallback": "Waiting · provider gateway rate limit · acme/api#4906",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Waiting · provider gateway rate limit*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_limit_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "your provider's gateway is rate limiting; waiting for you to resume from the run page or `uzi run resume 00000000-0000-4000-8000-000000000007` (pause 4)"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000007|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gateway-untimed/resume",
+      "channel": "D1",
+      "thread_ts": "root-gateway-untimed",
+      "fallback": "Resumed · acme/api#4906",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · provider gateway limit cleared*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 6h 40m (pause 4)"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000007|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-timed/park",
+      "channel": "D1",
+      "thread_ts": "root-publication-timed",
+      "fallback": "Publishing paused · forge unreachable · acme/api#4907",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Publishing paused · forge unreachable*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_publication_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "retrying automatically · next retry \u003c!date^1795960800^{time}|14:00 UTC\u003e · branch `agent/issue-4906`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000008|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-hold/hold",
+      "channel": "D1",
+      "thread_ts": "root-publication-hold",
+      "fallback": "Needs your attention · publishing held · acme/api#4908",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Needs your attention · publishing held*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_publication_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "the forge stayed unreachable for the whole wait · Resume starts a new publication-only attempt (no model work), or Cancel from the run page. · branch `agent/issue-4906`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000009|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "publication-hold/resume",
+      "channel": "D1",
+      "thread_ts": "root-publication-hold",
+      "fallback": "Resumed · acme/api#4908",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed · publishing again*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 3h 10m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000009|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "iteration-hold/hold",
+      "channel": "D1",
+      "thread_ts": "root-iteration-hold",
+      "fallback": "Iteration limit reached · acme/api#4910",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Iteration limit reached*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_iteration_hold_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "Paused; Resume to request another iteration allowance, or Cancel from the run page. CLI: `uzi run resume 00000000-0000-4000-8000-000000000011` or `uzi run cancel 00000000-0000-4000-8000-000000000011`. Wall time exhausted; add time with `uzi run extend 00000000-0000-4000-8000-000000000011 --by 2h`. Extend adds time only; then Resume."
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_iteration_link_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000011|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "iteration-hold/resume",
+      "channel": "D1",
+      "thread_ts": "root-iteration-hold",
+      "fallback": "Resumed · acme/api#4910",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 20m"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000011|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "provider-hold/hold",
+      "channel": "D1",
+      "thread_ts": "root-provider-hold",
+      "fallback": "Needs your attention · provider unavailable · acme/api#4911",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *Needs your attention · provider unavailable*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_provider_hold_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "provider parks: 3 · streak started 2026-11-29T12:00:00Z · Automatic provider retries are on hold. Resume to try again, or Cancel from the run page. · To Stop: set the scope ceiling to completed milestones with `uzi run stop 00000000-0000-4000-8000-000000000012`, then Resume to finalize at that ceiling. · Retained work depends on the worker or a verified recovery capture. · The issue claim remains held."
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_provider_link_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000012|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "provider-hold/resume",
+      "channel": "D1",
+      "thread_ts": "root-provider-hold",
+      "fallback": "Resumed · acme/api#4911",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 50m · working Add backoff with jitter"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000012|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-reserve-hold/hold",
+      "channel": "D1",
+      "thread_ts": "root-weekly-reserve-hold",
+      "fallback": "Paused · weekly usage reserve · acme/api#4912 · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000013 -- spare`",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Paused · weekly usage reserve*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_reserve_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "after milestone 1 · usage reached your weekly reserve threshold · resumes when usage drops below it, or override with `uzi run resume 00000000-0000-4000-8000-000000000013` · this run can move to spare on its next claim · `uzi run set-token 00000000-0000-4000-8000-000000000013 -- spare`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000013|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "weekly-reserve-hold/resume",
+      "channel": "D1",
+      "thread_ts": "root-weekly-reserve-hold",
+      "fallback": "Resumed · acme/api#4912",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 4h 0m · working Add backoff with jitter"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000013|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "owner-pause/pause",
+      "channel": "D1",
+      "thread_ts": "root-owner-pause",
+      "fallback": "Paused · acme/api#4913",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "‖ *Paused*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_paused_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "after milestone 1 · checkpoint 9f8e7d6 · resume from the run page or `uzi run resume 00000000-0000-4000-8000-000000000014`"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000014|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "owner-pause/resume",
+      "channel": "D1",
+      "thread_ts": "root-owner-pause",
+      "fallback": "Resumed · acme/api#4913",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "▶️ *Resumed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_resume_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "waited 15m · working Add backoff with jitter"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000014|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "root-gate",
+      "fallback": "Plan ready for review",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan*\n1. Classify retryable webhook failures\n2. Back off with jitter in the forge client\n3. Persist retry attempts and show them on the run"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_gate_plan_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open the full plan in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "root-gate",
+      "fallback": "Plan ready for review in uzi",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan ready for review.* This repo defines its own agents in `.claude/agents/`. Approve with the repo's agents, or with your own uzi templates.\nRepo agents: `frontend-dev`, `backend-dev`"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_gate",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · repo agents (2)",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_repo",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use the repo's agents?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using the 2 agent(s) the repository defines in .claude/agents/ — not your uzi templates. They are authored by the repo, so their review is not uzi's own.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              },
+              "style": "primary"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · my templates",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_own",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use your agent templates?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using your uzi agent templates.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              }
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Request changes",
+                "emoji": false
+              },
+              "action_id": "slack_gate_request_changes",
+              "value": "00000000-0000-4000-8000-000000000015"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Reject",
+                "emoji": false
+              },
+              "action_id": "slack_gate_reject",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "style": "danger"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Open in uzi",
+                "emoji": false
+              },
+              "action_id": "slack_gate_open",
+              "url": "https://uzi.example/runs/00000000-0000-4000-8000-000000000015",
+              "value": "00000000-0000-4000-8000-000000000015"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/approval-idle-nudge",
+      "channel": "D1",
+      "thread_ts": "ts27",
+      "fallback": "⏸️ This run is still waiting for your approval.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ This run is still waiting for your approval. no response for 25 minutes."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/revised-plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "root-gate",
+      "fallback": "Plan ready for review",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan*\n1. Classify retryable webhook failures\n2. Back off with jitter in the forge client\n3. Persist retry attempts and show them on the run\n4. Show the retry history in the CLI"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_gate_plan_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000015|Open the full plan in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "gate/revised-plan-and-gate",
+      "channel": "D1",
+      "thread_ts": "root-gate",
+      "fallback": "Plan ready for review in uzi",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Plan ready for review.* This repo defines its own agents in `.claude/agents/`. Approve with the repo's agents, or with your own uzi templates.\nRepo agents: `frontend-dev`, `backend-dev`"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_gate",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · repo agents (2)",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_repo",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use the repo's agents?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using the 2 agent(s) the repository defines in .claude/agents/ — not your uzi templates. They are authored by the repo, so their review is not uzi's own.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              },
+              "style": "primary"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Approve · my templates",
+                "emoji": false
+              },
+              "action_id": "slack_gate_approve_own",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "confirm": {
+                "title": {
+                  "type": "plain_text",
+                  "text": "Use your agent templates?",
+                  "emoji": false
+                },
+                "text": {
+                  "type": "plain_text",
+                  "text": "The run will implement the plan using your uzi agent templates.",
+                  "emoji": false
+                },
+                "confirm": {
+                  "type": "plain_text",
+                  "text": "Approve",
+                  "emoji": false
+                },
+                "deny": {
+                  "type": "plain_text",
+                  "text": "Cancel",
+                  "emoji": false
+                }
+              }
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Request changes",
+                "emoji": false
+              },
+              "action_id": "slack_gate_request_changes",
+              "value": "00000000-0000-4000-8000-000000000015"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Reject",
+                "emoji": false
+              },
+              "action_id": "slack_gate_reject",
+              "value": "00000000-0000-4000-8000-000000000015",
+              "style": "danger"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Open in uzi",
+                "emoji": false
+              },
+              "action_id": "slack_gate_open",
+              "url": "https://uzi.example/runs/00000000-0000-4000-8000-000000000015",
+              "value": "00000000-0000-4000-8000-000000000015"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "question/first-question",
+      "channel": "D1",
+      "thread_ts": "root-question",
+      "fallback": "The run needs your answer",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*The run needs your answer.* Pick an option or press Answer…, or reply in this thread."
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "Storage backend\nWhich store should the cache use?\nSuggested answers (or your own words):\n• Postgres: one more table\n• Redis: a new dependency"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_question_actions",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Postgres",
+                "emoji": false
+              },
+              "action_id": "slack_q_option_0",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-1\",\"index\":0,\"d\":\"219174c94ef33d4b\"}"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Redis",
+                "emoji": false
+              },
+              "action_id": "slack_q_option_1",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-1\",\"index\":1,\"d\":\"219174c94ef33d4b\"}"
+            },
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Answer…",
+                "emoji": false
+              },
+              "action_id": "slack_q_answer",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-1\",\"d\":\"219174c94ef33d4b\"}",
+              "style": "primary"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_question_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000016|Answer in uzi instead\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "question/second-question",
+      "channel": "D1",
+      "thread_ts": "root-question",
+      "fallback": "The run needs your answer",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*The run needs your answer.* Press Answer…, or reply in this thread."
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "Rollout\nShip behind a flag?"
+          }
+        },
+        {
+          "type": "actions",
+          "block_id": "slack_question_actions",
+          "elements": [
+            {
+              "type": "button",
+              "text": {
+                "type": "plain_text",
+                "text": "Answer…",
+                "emoji": false
+              },
+              "action_id": "slack_q_answer",
+              "value": "{\"run_id\":\"00000000-0000-4000-8000-000000000016\",\"question_id\":\"q-2\",\"d\":\"40abd092374eaa9c\"}",
+              "style": "primary"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_question_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "\u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000016|Answer in uzi instead\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed/done",
+      "channel": "D1",
+      "thread_ts": "root-completed",
+      "fallback": "Completed · acme/api#4916",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000017|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-scope-capped/done",
+      "channel": "D1",
+      "thread_ts": "root-completed-scope-capped",
+      "fallback": "Completed (scope-capped) · acme/api#4917",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed — narrowed by operator scope directive*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "2 of 3 milestones"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000018|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-advisory/done",
+      "channel": "D1",
+      "thread_ts": "root-completed-advisory",
+      "fallback": "Completed · acme/api#4918. Code cross-check incomplete: model timed out. Publication continued.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000019|Open in uzi\u003e"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_code_cross_check_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "Code cross-check incomplete: model timed out. Publication continued."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "completed-advisory-read-error/done",
+      "channel": "D1",
+      "thread_ts": "root-completed-advisory-read-error",
+      "fallback": "Completed · acme/api#4919",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Completed*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_completed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔀 \u003chttps://github.com/acme/api/pull/4711|PR #4711\u003e"
+            },
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000020|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "failed/failed",
+      "channel": "D1",
+      "thread_ts": "root-failed",
+      "fallback": "Failed · acme/api#4920 — tests failed in &lt;module&gt; &amp; the run timed out",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "❌ *Failed*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "tests failed in &lt;module&gt; &amp; the run timed out"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_failed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000021|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "failed-needs-landing/failed",
+      "channel": "D1",
+      "thread_ts": "root-failed-needs-landing",
+      "fallback": "Failed (needs landing) · acme/api#4921 — branch changes .github/workflows without the workflow scope",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "❌ *Failed — needs landing*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "branch changes .github/workflows without the workflow scope"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_failed_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000022|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "cancelled/cancelled",
+      "channel": "D1",
+      "thread_ts": "root-cancelled",
+      "fallback": "Cancelled · acme/api#4922",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🚫 *Cancelled*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_cancelled_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000023|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "plan-rejected/rejected",
+      "channel": "D1",
+      "thread_ts": "root-plan-rejected",
+      "fallback": "Stopped (plan rejected) · acme/api#4923",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🚫 *Stopped (plan rejected)*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_thread_plan_rejected_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000024|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/stalled",
+      "channel": "D1",
+      "thread_ts": "root-health-nudges",
+      "fallback": "💤 This run has gone quiet and may be stuck.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "💤 This run has gone quiet and may be stuck. no tool output for 14 minutes."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/looping-repeating",
+      "channel": "D1",
+      "thread_ts": "root-health-nudges",
+      "fallback": "🔁 This run looks like it's repeating the same step.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔁 This run looks like it's repeating the same step. the same Bash call ran 6 times."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/looping-not-saving",
+      "channel": "D1",
+      "thread_ts": "root-health-nudges",
+      "fallback": "🔁 This run's updates aren't being saved, so it keeps re-sending them.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔁 This run's updates aren't being saved, so it keeps re-sending them. the agent's updates can't be saved, so it keeps resending them."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-nudges/publication-withheld",
+      "channel": "D1",
+      "thread_ts": "root-health-nudges",
+      "fallback": "🔒 This run's checkpoint publication is withheld by a secret-scan restriction.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔒 This run's checkpoint publication is withheld by a secret-scan restriction. a secret scan blocked the checkpoint."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000025|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-slow/near-timeout-with-extend",
+      "channel": "D1",
+      "thread_ts": "root-health-slow",
+      "fallback": "⏰ This run is close to its timeout and will be stopped when it reaches it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏰ This run is close to its timeout and will be stopped when it reaches it. it has used most of its time.\nStops at <!date^1795960800^{time}|14:00 UTC> (0m left). Last checkpoint pushed <age> ago."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000026|Open in uzi\u003e"
+            }
+          ]
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_extend",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "Extend: `uzi run extend 00000000-0000-4000-8000-000000000026 --by 2h`"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-slow-no-extend/near-timeout-extension-off",
+      "channel": "D1",
+      "thread_ts": "root-health-slow-no-extend",
+      "fallback": "⏰ This run is close to its timeout and will be stopped when it reaches it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏰ This run is close to its timeout and will be stopped when it reaches it. it has used most of its time.\nStops at <!date^1795960800^{time}|14:00 UTC> (0m left)."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000027|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/waiting-worker",
+      "channel": "D1",
+      "thread_ts": "root-health-waiting",
+      "fallback": "⏳ This run is still waiting for a worker to pick it up.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏳ This run is still waiting for a worker to pick it up. no worker has capacity for this repo."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/waiting-verdict-undelivered",
+      "channel": "D1",
+      "thread_ts": "root-health-waiting",
+      "fallback": "⏳ You've already responded; this run is waiting on its worker, not on you.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏳ You've already responded; this run is waiting on its worker, not on you. the worker hasn't picked up your response yet."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "health-waiting/waiting-custody-bound",
+      "channel": "D1",
+      "thread_ts": "root-health-waiting",
+      "fallback": "⏳ This queued run cannot start.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏳ This queued run cannot start. this run has reached its own custody hold limit; retained holds still protect its work; resolve or discard this run's own retained holds to let it start."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_health_nudge_ctx",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000028|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/schedule_error",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Scheduled run paused — A scheduled run was paused because the repo was disconnected. Reconnect the repo or update the schedule to resume it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⏸️ *Scheduled run paused*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> A scheduled run was paused because the repo was disconnected. Reconnect the repo or update the schedule to resume it."
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/selfimprove_skipped",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Self-improvement cycle skipped — No open recommendations to act on.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔧 *Self-improvement cycle skipped*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> No open recommendations to act on."
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/ci_autofix_halted",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "CI auto-fix stopped — uzi stopped fixing CI automatically on agent/issue-4850: it reached the attempt limit. Use Fix CI in uzi to try again yourself.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛑 *CI auto-fix stopped*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> uzi stopped fixing CI automatically on agent/issue-4850: it reached the attempt limit. Use Fix CI in uzi to try again yourself."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://github.com/acme/api/actions/runs/991|Open the pipeline\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/mr_rework_halted",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "MR rework stopped — 3-cycle limit — uzi stopped reworking review comments automatically on agent/issue-4850. To run another cycle, press Rework now on the run page.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✋ *MR rework stopped*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "`3`-cycle limit"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> uzi stopped reworking review comments automatically on agent/issue-4850. To run another cycle, press Rework now on the run page."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000001|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/judge_review",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Run review ready — ✅ Approve, 2 recommendations, improveagent, adjusttemplate — The run met its plan. - Tests cover the new retry path. - One follow-up: document the backoff cap.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔎 *Run review ready*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "✅ *Approve*  ·  2 recommendations  ·  `improve_agent`  ·  `adjust_template`"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> The run met its plan.\n> • Tests cover the new retry path.\n> • One follow-up: document the backoff cap."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/reviews/42|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/vault_locked",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Your vault is locked — 2 queued runs, 1 firing schedule — Queued runs and firing schedules cannot start until you unlock it.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🔒 *Your vault is locked*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "*2* queued runs  ·  *1* firing schedule"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Queued runs and firing schedules cannot start until you unlock it."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/settings/vault|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/early_limit_reset",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "7-DAY RATE LIMIT RESET EARLY — reset ~2h early, observed &lt;!date^1796040000^{time}|12:00 UTC&gt;, expected &lt;!date^1796047200^{time}|14:00 UTC&gt; — Anthropic reopened your weekly window ahead of schedule.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🚨 *7-DAY RATE LIMIT RESET EARLY*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "reset ~2h early  ·  observed \u003c!date^1796040000^{time}|12:00 UTC\u003e  ·  expected \u003c!date^1796047200^{time}|14:00 UTC\u003e"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Anthropic reopened your weekly window ahead of schedule."
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/weekly_limit_warning",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "WEEKLY LIMIT NEARLY REACHED — resets &lt;!date^1796047200^{time}|14:00 UTC&gt; — **work** is at 88% of its 90% weekly limit. 1 run uses this credential: • `00000000` Parity - waits: `uzi run set-token 00000000 -- spare`",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "⚠️ *WEEKLY LIMIT NEARLY REACHED*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "resets \u003c!date^1796047200^{time}|14:00 UTC\u003e"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> *work* is at 88% of its 90% weekly limit.\n> 1 run uses this credential:\n> • `00000000` Parity - waits: `uzi run set-token 00000000 -- spare`"
+          }
+        }
+      ]
+    },
+    {
+      "step": "notify/guardrail_override_decided",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Guardrail override approved — Your request to override the guardrail on acme/api was approved.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "✅ *Guardrail override approved*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Your request to override the guardrail on acme/api was approved."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/repos|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/guard_role_excluded",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "A guard role was left out of this run — The spec-keeper role was excluded, so specs were not checked.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛡️ *A guard role was left out of this run*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> The spec-keeper role was excluded, so specs were not checked."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/runs/00000000-0000-4000-8000-000000000002|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/custody_episode",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Unpublished work is blocking your runs — 4 open holds, 4 admission units, 2 blocked runs, uzi run discard &lt;run&gt; --hold &lt;id&gt; — Held work at your limit is stopping new runs from starting.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛑 *Unpublished work is blocking your runs*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "*4* open holds  ·  *4* admission units  ·  *2* blocked runs  ·  `uzi run discard \u003crun\u003e --hold \u003cid\u003e`"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Held work at your limit is stopping new runs from starting."
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/workers|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/health_episode",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "uzi found problems that need you — 2 checks in danger — Disk: the worker volume is 96% full Queue: 14 runs are waiting",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "🛑 *uzi found problems that need you*"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_facts",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "*2* checks in danger"
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> Disk: the worker volume is 96% full\n> Queue: 14 runs are waiting"
+          }
+        },
+        {
+          "type": "context",
+          "block_id": "slack_notify_link",
+          "elements": [
+            {
+              "type": "mrkdwn",
+              "text": "🔗 \u003chttps://uzi.example/settings/health|Open in uzi\u003e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step": "notify/unknown_kind",
+      "channel": "D1",
+      "thread_ts": "",
+      "fallback": "Something happened — A notification of a kind this notifier has no special case for.",
+      "blocks": [
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "*Something happened*"
+          }
+        },
+        {
+          "type": "section",
+          "text": {
+            "type": "mrkdwn",
+            "text": "> A notification of a kind this notifier has no special case for."
+          }
+        }
+      ]
+    }
+  ]
+}

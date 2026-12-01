@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -536,7 +537,9 @@ func mapsKeys[V any](m map[string][]V) func(func(string) bool) {
 }
 
 // Acceptance examples 3 and 4: a run with two usage models counts once, under its Primary
-// model; a supporting-only filter says "not applicable" instead of reporting zero rates.
+// model; a supporting-only filter says "not applicable" instead of reporting zero rates. The
+// failed chat run stays out of every delivery figure and is reported in supporting_failures
+// (issue #4898).
 func TestAnalyticsReliabilityPrimaryModelAndSupportingOnlyLiveDB(t *testing.T) {
 	f := newAnFixture(t, 2043)
 	owner := f.user(false)
@@ -545,7 +548,7 @@ func TestAnalyticsReliabilityPrimaryModelAndSupportingOnlyLiveDB(t *testing.T) {
 	f.relRun(relSeed{user: owner, repo: repo, status: "failed", origin: "agent_failure", created: at,
 		models: []relModel{{"m-small", 100}, {"m-big", 500}}})
 	// A failed chat run: a supporting kind, in no figure and never counted as a failure.
-	f.relRun(relSeed{user: owner, kind: runkind.Chat, status: "failed", origin: "agent_failure", created: at})
+	chat := f.relRun(relSeed{user: owner, kind: runkind.Chat, status: "failed", origin: "agent_failure", created: at})
 
 	dto, _ := f.rel(owner, "/api/analytics/reliability")
 	if dto.Totals.Current.Finished != 1 || dto.Totals.Current.Outcomes.Failed != 1 {
@@ -555,10 +558,19 @@ func TestAnalyticsReliabilityPrimaryModelAndSupportingOnlyLiveDB(t *testing.T) {
 		t.Fatalf("breakdown rows = %+v, want exactly one row, m-big, n=1", dto.Breakdown.Rows)
 	}
 
+	// The failed chat run is in no delivery figure, but it is reported in supporting_failures.
+	chatLatest := &supLatest{chat, "agent_failure", owner, at.Add(time.Hour)}
+	supWantKinds(t, "default", dto, []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"})
+	supWant(t, "default", dto, "chat", 1, 1, chatLatest)
+
 	// Per-kind filters keep their meaning: chat alone is supporting-only.
 	for _, kind := range []string{"supporting", "chat"} {
 		rec := f.cookie(owner, "/api/analytics/reliability?kind="+kind)
 		got, raw := decodeReliability(t, rec)
+		supWant(t, "kind="+kind, got, "chat", 1, 1, chatLatest)
+		if kind == "chat" {
+			supWantKinds(t, "kind=chat", got, []string{"chat"})
+		}
 		if got.Applicable || got.Reason == nil || *got.Reason != "supporting_kinds_only" || string(raw["latest_failure"]) != "null" {
 			t.Fatalf("kind=%s: applicable %v reason %v latest %s", kind, got.Applicable, got.Reason, raw["latest_failure"])
 		}
@@ -574,9 +586,13 @@ func TestAnalyticsReliabilityPrimaryModelAndSupportingOnlyLiveDB(t *testing.T) {
 	// kind=delivery is the same as no filter, and kind=issue narrows to the issue run.
 	if d, _ := f.rel(owner, "/api/analytics/reliability?kind=delivery"); d.Totals.Current.Finished != 1 || !d.Applicable {
 		t.Fatalf("kind=delivery totals = %+v", d.Totals.Current)
+	} else {
+		supWantKinds(t, "kind=delivery", d, []string{})
 	}
 	if d, _ := f.rel(owner, "/api/analytics/reliability?kind=job"); d.Totals.Current.Finished != 0 || !d.Applicable {
 		t.Fatalf("kind=job = applicable %v totals %+v, want an applicable empty population", d.Applicable, d.Totals.Current)
+	} else {
+		supWantKinds(t, "kind=job", d, []string{})
 	}
 }
 
@@ -742,15 +758,22 @@ func TestAnalyticsReliabilitySnapshotIsolationLiveDB(t *testing.T) {
 	t.Run("after the cohort read", func(t *testing.T) {
 		f := newAnFixture(t, 2046)
 		owner, repo, oldFailure := seedBase(f)
-		var newID uuid.UUID
-		c := &relCommit{do: func() { newID = newFailure(f, owner, repo) }}
+		// Issue #4898: a supporting failure already in the snapshot, and one committed mid-request.
+		oldSup := f.sup(supSeed{user: owner, repo: repo, target: oldFailure, kind: runkind.CrossCheck, origin: "agent_failure", created: f.now.Add(-9 * time.Hour)})
+		var newID, newSup uuid.UUID
+		c := &relCommit{do: func() {
+			newID = newFailure(f, owner, repo)
+			newSup = supInsert(f.t, f.pool, supSeed{user: owner, repo: repo, target: oldFailure, kind: runkind.CrossCheck, origin: "worker_lost", created: f.now.Add(-90 * time.Minute)})
+		}}
 		f.h.analyticsDeps.afterCohortRead = c.hook()
 		inflight, _ := f.rel(owner, "/api/analytics/reliability")
 		f.h.analyticsDeps.afterCohortRead = nil
 
-		if newID == uuid.Nil {
+		if newID == uuid.Nil || newSup == uuid.Nil {
 			t.Fatal("the after-cohort hook did not fire")
 		}
+		// The supporting statement runs after the hook but on the same snapshot: it lacks the new failure.
+		supWant(t, "in-flight", inflight, "cross_check", 1, 1, &supLatest{oldSup, "agent_failure", owner, f.now.Add(-8 * time.Hour)})
 		if lf := inflight.LatestFailure; lf == nil || lf.RunID != oldFailure.String() {
 			t.Fatalf("in-flight latest_failure = %+v, want the old failure %s (the commit came after the snapshot)", inflight.LatestFailure, oldFailure)
 		}
@@ -761,6 +784,7 @@ func TestAnalyticsReliabilitySnapshotIsolationLiveDB(t *testing.T) {
 		if lf := after.LatestFailure; lf == nil || lf.RunID != newID.String() || lf.Origin != "history_rewritten" {
 			t.Fatalf("follow-up latest_failure = %+v, want the new failure %s", after.LatestFailure, newID)
 		}
+		supWant(t, "follow-up", after, "cross_check", 2, 2, &supLatest{newSup, "worker_lost", owner, f.now.Add(-30 * time.Minute)})
 	})
 }
 
@@ -818,56 +842,70 @@ func (t *countingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 	return t.Tx.Exec(ctx, sql, args...)
 }
 
-// One request is one transaction, one cohort statement and one latest-failure statement, and
-// every statement that takes a kinds filter is handed the Delivery kinds only.
+// One request is one transaction whose statements are a closed set per route: the authorization
+// reads, then the history start, cohort, latest-failure and (issue #4898) supporting-failures
+// statements, each exactly once. Every statement that takes a kinds filter is handed the Delivery
+// kinds only, except the supporting one, which is handed the five supporting kinds in the fixed
+// order. A supporting-only request runs the supporting statement and none of the delivery ones;
+// a delivery-only request runs none of the supporting statement.
 func TestAnalyticsReliabilityStatementCountsLiveDB(t *testing.T) {
 	f := newAnFixture(t, 2048)
 	admin, owner := f.user(true), f.user(false)
 	repo, _ := f.repoOwnedBy(owner, "count")
 	f.relRun(relSeed{user: owner, repo: repo, status: "failed", origin: "agent_failure", created: f.now.Add(-3 * time.Hour)})
 	f.relRun(relSeed{user: owner, kind: runkind.Chat, status: "failed", origin: "agent_failure", created: f.now.Add(-3 * time.Hour)})
+	f.sup(supSeed{user: owner, repo: repo, target: f.supTarget(owner, repo), kind: runkind.CrossCheck, origin: "agent_failure", created: f.now.Add(-3 * time.Hour)})
 	delivery := runkind.Delivery()
 	slices.Sort(delivery)
+	// The first request of a handler also reads the timezone names once (AnalyticsTimezoneNames,
+	// cached afterwards); warm that cache so every counted request is the steady state.
+	f.rel(owner, "/api/analytics/reliability")
+
+	// run sends one request through a counting pool and returns what it saw.
+	run := func(user uuid.UUID, path string) (statements map[string]int, kinds map[string][][]string, begins int32) {
+		cp := &countingPool{pool: f.pool, names: map[string]int{}, kinds: map[string][][]string{}}
+		f.h.analyticsDeps.begin = cp
+		defer func() { f.h.analyticsDeps.begin = f.pool }()
+		f.rel(user, path)
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		return maps.Clone(cp.names), maps.Clone(cp.kinds), cp.begins.Load()
+	}
+	// closed fails on any statement outside want, naming it, and on any count that differs.
+	closed := func(t *testing.T, got, want map[string]int) {
+		t.Helper()
+		if !maps.Equal(got, want) {
+			t.Fatalf("statement counts = %v, want exactly %v", got, want)
+		}
+	}
 
 	for _, c := range []struct {
-		name, path string
-		user       uuid.UUID
-		cohort     string
-		latest     string
-		history    string
+		name, path                          string
+		user                                uuid.UUID
+		auth                                map[string]int // the authorization reads of the route
+		cohort, latest, history, supporting string
 	}{
-		{"owner", "/api/analytics/reliability", owner, "AnalyticsOwnerReliability", "AnalyticsOwnerLatestFailure", "AnalyticsOwnerHistoryStart"},
-		{"admin user=<uuid>", "/api/admin/analytics/reliability?user=" + owner.String(), admin, "AnalyticsOwnerReliability", "AnalyticsOwnerLatestFailure", "AnalyticsOwnerHistoryStart"},
-		{"admin all users", "/api/admin/analytics/reliability", admin, "AnalyticsAllReliability", "AnalyticsAllLatestFailure", "AnalyticsAllHistoryStart"},
+		{"owner", "/api/analytics/reliability", owner, nil,
+			"AnalyticsOwnerReliability", "AnalyticsOwnerLatestFailure", "AnalyticsOwnerHistoryStart", "AnalyticsOwnerSupportingFailures"},
+		{"admin user=<uuid>", "/api/admin/analytics/reliability?user=" + owner.String(), admin, map[string]int{"AnalyticsUserExists": 1},
+			"AnalyticsOwnerReliability", "AnalyticsOwnerLatestFailure", "AnalyticsOwnerHistoryStart", "AnalyticsOwnerSupportingFailures"},
+		{"admin all users", "/api/admin/analytics/reliability", admin, nil,
+			"AnalyticsAllReliability", "AnalyticsAllLatestFailure", "AnalyticsAllHistoryStart", "AnalyticsAllSupportingFailures"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			cp := &countingPool{pool: f.pool, names: map[string]int{}, kinds: map[string][][]string{}}
-			f.h.analyticsDeps.begin = cp
-			defer func() { f.h.analyticsDeps.begin = f.pool }()
-
-			dto, _ := f.rel(c.user, c.path)
-			if dto.Totals.Current.Finished == 0 {
-				t.Fatalf("totals = %+v, want the seeded failure", dto.Totals.Current)
+			// The default kind filter: every delivery statement once and the supporting one once.
+			names, kinds, begins := run(c.user, c.path)
+			if begins != 1 {
+				t.Fatalf("BeginTx = %d, want 1 (one snapshot per request)", begins)
 			}
-			if got := cp.begins.Load(); got != 1 {
-				t.Fatalf("BeginTx = %d, want 1 (one snapshot per request)", got)
-			}
-			cp.mu.Lock()
-			defer cp.mu.Unlock()
-			if cp.names[c.cohort] != 1 || cp.names[c.latest] != 1 || cp.names[c.history] != 1 {
-				t.Fatalf("statement counts = %v, want exactly one each of %s, %s, %s", cp.names, c.cohort, c.latest, c.history)
-			}
-			for name, n := range cp.names {
-				if (strings.Contains(name, "Reliability") || strings.Contains(name, "LatestFailure") || strings.Contains(name, "HistoryStart")) &&
-					name != c.cohort && name != c.latest && name != c.history {
-					t.Fatalf("unexpected statement %s x%d (counts %v)", name, n, cp.names)
-				}
-			}
+			want := map[string]int{c.cohort: 1, c.latest: 1, c.history: 1, c.supporting: 1}
+			maps.Copy(want, c.auth)
+			closed(t, names, want)
 			for _, name := range []string{c.cohort, c.latest, c.history} {
 				// The statements also take string lists that are not kinds (harnesses, origins);
 				// exactly one list must be the Delivery set and none may hold a supporting kind.
 				var hits int
-				for _, list := range cp.kinds[name] {
+				for _, list := range kinds[name] {
 					if slices.Equal(slices.Sorted(slices.Values(list)), delivery) {
 						hits++
 					}
@@ -878,25 +916,48 @@ func TestAnalyticsReliabilityStatementCountsLiveDB(t *testing.T) {
 					}
 				}
 				if hits != 1 {
-					t.Fatalf("%s string-list arguments = %v, want exactly one equal to the Delivery kinds", name, cp.kinds[name])
+					t.Fatalf("%s string-list arguments = %v, want exactly one equal to the Delivery kinds", name, kinds[name])
+				}
+			}
+			// The supporting statement's one string list is the five supporting kinds in the fixed order.
+			if len(kinds[c.supporting]) != 1 || !slices.Equal(kinds[c.supporting][0], supFiveKinds) {
+				t.Fatalf("%s string-list arguments = %v, want exactly %v", c.supporting, kinds[c.supporting], supFiveKinds)
+			}
+
+			// kind=chat is supporting-only: the supporting statement alone, handed just chat.
+			sep := "?"
+			if strings.Contains(c.path, "?") {
+				sep = "&"
+			}
+			names, kinds, begins = run(c.user, c.path+sep+"kind=chat")
+			if begins != 1 {
+				t.Fatalf("kind=chat BeginTx = %d, want 1", begins)
+			}
+			want = map[string]int{c.supporting: 1}
+			maps.Copy(want, c.auth)
+			closed(t, names, want)
+			if len(kinds[c.supporting]) != 1 || !slices.Equal(kinds[c.supporting][0], []string{"chat"}) {
+				t.Fatalf("kind=chat: %s string-list arguments = %v, want exactly [chat]", c.supporting, kinds[c.supporting])
+			}
+
+			// kind=delivery selects no supporting kind: the delivery statements and no supporting one.
+			names, kinds, begins = run(c.user, c.path+sep+"kind=delivery")
+			if begins != 1 {
+				t.Fatalf("kind=delivery BeginTx = %d, want 1", begins)
+			}
+			want = map[string]int{c.cohort: 1, c.latest: 1, c.history: 1}
+			maps.Copy(want, c.auth)
+			closed(t, names, want)
+			for _, name := range []string{c.cohort, c.latest, c.history} {
+				for _, list := range kinds[name] {
+					for _, k := range runkind.Supporting() {
+						if slices.Contains(list, k) {
+							t.Fatalf("kind=delivery: %s was handed the supporting kind %q: %v", name, k, list)
+						}
+					}
 				}
 			}
 		})
-	}
-
-	// A supporting-only request begins one transaction and runs none of the three statements.
-	cp := &countingPool{pool: f.pool, names: map[string]int{}, kinds: map[string][][]string{}}
-	f.h.analyticsDeps.begin = cp
-	defer func() { f.h.analyticsDeps.begin = f.pool }()
-	if dto, _ := f.rel(owner, "/api/analytics/reliability?kind=chat"); dto.Applicable {
-		t.Fatal("kind=chat must not be applicable")
-	}
-	cp.mu.Lock()
-	defer cp.mu.Unlock()
-	for name := range cp.names {
-		if strings.Contains(name, "Reliability") || strings.Contains(name, "LatestFailure") || strings.Contains(name, "HistoryStart") {
-			t.Fatalf("supporting-only request ran %s", name)
-		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -46,6 +48,124 @@ func TestAssertClaimSecretsExclusive(t *testing.T) {
 	pchat, _ := json.Marshal(ChatClaimSecrets{Provider: binding})
 	if !strings.HasPrefix(string(pchat), `{"anthropic_oauth_token":"","provider":{`) {
 		t.Fatalf("provider chat secrets = %s", pchat)
+	}
+}
+
+// providerWireKeys are the keys of the `provider` object a worker receives: the same eight for a
+// per-user-key and an organization-funded (operator_key) binding.
+var providerWireKeys = []string{"auth_style", "base_url", "credential", "engine", "model_map", "protocol", "provider_id", "revision"}
+
+// wantUserKeyWireShape asserts the JSON a worker receives for a provider binding carries exactly the
+// per-user-key keys, with the credential delivered under `credential`, and none of the internal opened
+// facts (key mode, custody id, key_rev), by name or by value.
+func wantUserKeyWireShape(t *testing.T, b *ClaimProviderBinding, custody uuid.UUID) {
+	t.Helper()
+	if b == nil {
+		t.Fatal("no provider binding to serialize")
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(keys))
+	for k := range keys {
+		got = append(got, k)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != strings.Join(providerWireKeys, ",") {
+		t.Fatalf("provider object keys = %v, want %v", got, providerWireKeys)
+	}
+	var cred string
+	if err := json.Unmarshal(keys["credential"], &cred); err != nil || cred != b.Credential || cred == "" {
+		t.Fatalf("the wire credential does not carry the binding's credential (err %v)", err)
+	}
+	for _, internal := range []string{"custody_id", "key_rev", "key_mode", "KeyMode", "CustodyID", "KeyRev"} {
+		if strings.Contains(string(raw), internal) {
+			t.Fatalf("the internal opened fact %q reached the wire", internal)
+		}
+	}
+	if custody != uuid.Nil && strings.Contains(string(raw), custody.String()) {
+		t.Fatal("the custody id reached the wire")
+	}
+}
+
+// PRD #4540 M2 (zero vendor and worker release): the claim an operator-bound run delivers is, byte for
+// byte, the claim a per-user-key run delivers for the same destination and credential. The opened facts
+// ride on ClaimProviderBinding as json:"-" fields the finisher reads and the worker never sees, so a
+// released worker needs no change. Checked on every payload shape that carries the binding (the run lane
+// and the chat lane) with the full encoded payload, not the binding alone.
+func TestOperatorClaimWireShapeIsTheUserKeyShape(t *testing.T) {
+	custody := uuid.New()
+	mk := func(operator bool) *ClaimProviderBinding {
+		b := &ClaimProviderBinding{
+			ProviderID: "11111111-1111-4111-8111-111111111111", Revision: 3, Engine: "claude", Protocol: "anthropic_messages",
+			BaseURL: "https://gw.example.com/anthropic", AuthStyle: "bearer", Credential: "gw-" + "wire-shape-credential",
+			ModelMap: providers.ModelMap{"haiku": {Model: "corp-haiku"}},
+		}
+		if operator {
+			b.KeyMode, b.CustodyID, b.KeyRev = providerKeyModeOperator, custody, 7
+		}
+		return b
+	}
+	run := func(b *ClaimProviderBinding) []byte {
+		raw, err := json.Marshal(ClaimPayload{RunID: "r1", Secrets: ClaimSecrets{ForgeUsername: "bot", ForgePAT: "p", Provider: b}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	chat := func(b *ClaimProviderBinding) []byte {
+		raw, err := json.Marshal(ChatClaimPayload{RunID: "c1", Secrets: ChatClaimSecrets{Provider: b}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for name, enc := range map[string]func(*ClaimProviderBinding) []byte{"run lane": run, "chat lane": chat} {
+		user, org := enc(mk(false)), enc(mk(true))
+		if string(user) != string(org) {
+			t.Errorf("%s: the operator-bound payload differs from the per-user-key payload:\n user %s\n org  %s", name, user, org)
+		}
+		if !strings.Contains(string(org), `"credential":"gw-wire-shape-credential"`) {
+			t.Errorf("%s: the organization credential is not delivered under `credential`", name)
+		}
+		for _, internal := range []string{"custody_id", "key_rev", "key_mode", custody.String()} {
+			if strings.Contains(string(org), internal) {
+				t.Errorf("%s: %q reached the wire of an operator-bound payload", name, internal)
+			}
+		}
+	}
+	wantUserKeyWireShape(t, mk(true), custody)
+	wantUserKeyWireShape(t, mk(false), uuid.Nil)
+	// Zero vendor release: the operator-bound payload's secrets object carries no vendor credential. The
+	// Anthropic token is the empty string and there is no codex or run_env key, so the secrets key set is
+	// exactly the forge pair (run lane only), the empty token and the provider object.
+	wantSecretKeys := map[string][]string{
+		"run lane":  {"anthropic_oauth_token", "forge_pat", "forge_username", "provider"},
+		"chat lane": {"anthropic_oauth_token", "provider"},
+	}
+	for name, enc := range map[string]func(*ClaimProviderBinding) []byte{"run lane": run, "chat lane": chat} {
+		var payload struct {
+			Secrets map[string]json.RawMessage `json:"secrets"`
+		}
+		if err := json.Unmarshal(enc(mk(true)), &payload); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]string, 0, len(payload.Secrets))
+		for k := range payload.Secrets {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(wantSecretKeys[name], ",") {
+			t.Errorf("%s: operator-bound secrets keys = %v, want %v", name, got, wantSecretKeys[name])
+		}
+		if tok := string(payload.Secrets["anthropic_oauth_token"]); tok != `""` {
+			t.Errorf("%s: anthropic_oauth_token = %s, want the empty string (no vendor release)", name, tok)
+		}
 	}
 }
 

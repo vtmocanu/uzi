@@ -84,6 +84,11 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		internalProviderError(w, "get model provider for test", err)
 		return
 	}
+	if isOperatorRow(row) {
+		// No user Test on an organization-funded definition: the admin Test is its only probe (PRD #4540 R7).
+		writeProviderKeyManaged(w)
+		return
+	}
 	if row.RetiredAt.Valid {
 		writeProviderError(w, errProviderRetired)
 		return

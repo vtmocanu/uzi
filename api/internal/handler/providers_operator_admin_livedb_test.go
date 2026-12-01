@@ -528,8 +528,8 @@ func TestOperatorProviderUnreachableLiveDB(t *testing.T) {
 }
 
 // TestOperatorSelectionForcedReadsMissingLiveDB: an organization-funded definition forced (in SQL) as a
-// user's Claude source reads as a missing provider to every path that resolves the source: the schedule
-// preview, run creation and job creation answer a typed refusal and write no run; a lane that refuses
+// user's Claude source, with no grant, reads as not_granted to every path that resolves the source (PRD
+// #4540 D15): the schedule preview, run creation and job creation answer a typed refusal and write no run; a lane that refuses
 // any selected provider (a site-list job) still answers provider_lane_unsupported.
 func TestOperatorSelectionForcedReadsMissingLiveDB(t *testing.T) {
 	t.Run("preview and run creation", func(t *testing.T) {
@@ -540,18 +540,18 @@ func TestOperatorSelectionForcedReadsMissingLiveDB(t *testing.T) {
 		// The preview maps every unusable source to the one public token, so pin the typed reason on the
 		// resolver the preview and run creation share, before that mapping.
 		res, err := workersvc.ResolveProviderSource(f.ctx, f.h.q, f.user, "claude", f.h.cfg.ProviderBaseURLAllowed)
-		if err != nil || res.State != workersvc.ProviderSourceUnusable || res.Reason != workersvc.SourceUnusableProviderMissing || res.ProviderID != op {
-			t.Fatalf("the forced operator source resolves to %+v (%v), want unusable with reason provider_missing for %s", res, err, op)
+		if err != nil || res.State != workersvc.ProviderSourceUnusable || res.Reason != workersvc.SourceUnusableNotGranted || res.ProviderID != op {
+			t.Fatalf("the forced operator source resolves to %+v (%v), want unusable with reason not_granted for %s", res, err, op)
 		}
 		for _, body := range []string{`{"target":"sweep"}`, `{"target":"prompt","harness":"claude"}`} {
 			dto, raw := f.schedulePreview(body)
-			wantRefusal(t, dto, raw, "provider_source_unusable")
+			wantNotGrantedPreview(t, dto, raw)
 		}
 		before := countRowsPool(t, f.pool, `SELECT count(*) FROM runs WHERE user_id = $1`, f.user)
 		_, err = f.create(nil, nil)
 		var unusable *workersvc.ProviderSourceUnusableError
-		if !errors.As(err, &unusable) || unusable.Reason != workersvc.SourceUnusableProviderMissing {
-			t.Fatalf("create with a forced operator source = %v, want a provider_missing refusal", err)
+		if !errors.As(err, &unusable) || unusable.Reason != workersvc.SourceUnusableNotGranted {
+			t.Fatalf("create with a forced operator source = %v, want a not_granted refusal", err)
 		}
 		if n := countRowsPool(t, f.pool, `SELECT count(*) FROM runs WHERE user_id = $1`, f.user); n != before {
 			t.Fatalf("a refused create inserted %d run row(s)", n-before)
@@ -575,8 +575,8 @@ func TestOperatorSelectionForcedReadsMissingLiveDB(t *testing.T) {
 			forceOperatorSource(t, e.pool, user, op)
 			r := e.call(http.MethodPost, "/api/v1/jobs", tok, tc.body())
 			e.want(r, http.StatusConflict, tc.reason)
-			if tc.reason == "provider_source_unusable" && !strings.Contains(string(r.body), "no longer exists") {
-				t.Errorf("%s: body = %s, want the provider reported missing", tc.name, r.body)
+			if tc.reason == "provider_source_unusable" && !strings.Contains(string(r.body), "not shared with you") {
+				t.Errorf("%s: body = %s, want the provider reported as not shared", tc.name, r.body)
 			}
 			if n := e.jobCount(tok); n != 0 {
 				t.Fatalf("%s: job runs = %d, want 0", tc.name, n)

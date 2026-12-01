@@ -164,13 +164,16 @@ func TestMapAnalyticsCapacityFiltersAndExcludedKind(t *testing.T) {
 		plain.UsageWait.TimeBasis != "created_at" || plain.UsageWait.Cohort != "creation" || plain.UsageWait.Basis != "limit_wait_count" {
 		t.Fatalf("labels = %+v / %+v", plain.Occupancy, plain.UsageWait)
 	}
-	if len(plain.NotTracked) != 4 {
-		t.Fatalf("not_tracked = %+v", plain.NotTracked)
-	}
+	// slot_count and utilization left not_tracked when the sampled slots arrived (issue #4893).
+	var notTracked []string
 	for _, n := range plain.NotTracked {
 		if n.Value != nil || n.Reason != "not_tracked" {
 			t.Fatalf("not_tracked entry %+v", n)
 		}
+		notTracked = append(notTracked, n.Measure)
+	}
+	if want := []string{"historical_provider_headroom", "parked_duration"}; !slices.Equal(notTracked, want) {
+		t.Fatalf("not_tracked measures = %v, want %v", notTracked, want)
 	}
 }
 

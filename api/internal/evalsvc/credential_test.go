@@ -62,7 +62,7 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 			exec(`INSERT INTO repos (id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
 				VALUES ($1,$2,42,'g/eval','https://forge.test/g/eval','main',true)`, repo, conn)
 
-			var provider store.ModelProvider
+			var provider struct{ ID uuid.UUID }
 			var providerErr error
 			name := "eval-" + owner.String()[:8]
 			c := Candidate{Label: "a", Harness: tc.engine, Model: "sonnet", Trials: 1}
@@ -70,10 +70,12 @@ func TestProviderDraftBindingLiveDB(t *testing.T) {
 				c.Model = "inherit"
 			}
 			if tc.shared {
-				provider, providerErr = q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Name: name, Engine: tc.engine})
+				row, err := q.InsertSharedModelProvider(ctx, store.InsertSharedModelProviderParams{Name: name, Engine: tc.engine})
+				provider.ID, providerErr = row.ID, err
 				c.ProviderID, c.Model = &provider.ID, "gpt-6.2-sol"
 			} else {
-				provider, providerErr = q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: owner, Name: name, Engine: tc.engine})
+				row, err := q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: owner, Name: name, Engine: tc.engine})
+				provider.ID, providerErr = row.ID, err
 			}
 			if providerErr != nil {
 				t.Fatal(providerErr)

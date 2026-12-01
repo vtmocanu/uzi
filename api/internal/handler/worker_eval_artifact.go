@@ -24,6 +24,7 @@ import (
 )
 
 const evalArtifactBodyLimit = 4 << 20
+const evalPublicationScanProofLimit = 3 + 36 + 1 + 19 + 1 + 64 // v1:<uuid>:<int64>:<sha256>
 
 // Share capacity across listeners and hold it from the first body read through ingest.
 var evalArtifactSlots = make(chan struct{}, 4)
@@ -145,6 +146,10 @@ func decodeEvalArtifactHeaders(h http.Header) (evalsvc.ArtifactUpload, error) {
 			return req, evalsvc.ErrInvalidRequest
 		}
 		req.Outcome = values[0]
+	}
+	// Proof is optional metadata. An unusable header cannot invalidate the local artifact.
+	if values := h.Values("X-Eval-Publication-Scan"); len(values) == 1 && len(values[0]) <= evalPublicationScanProofLimit {
+		req.PublicationScanProof = values[0]
 	}
 	oversized := req.PatchSize > evalartifact.MaxPatchBytes || req.PackSize > evalartifact.MaxPackBytes
 	for _, field := range []struct {

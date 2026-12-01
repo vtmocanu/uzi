@@ -1,11 +1,11 @@
-// Package runkind is the single Go source of truth for the eleven values of
+// Package runkind is the single Go source of truth for the twelve values of
 // runs.kind. It is a leaf package (stdlib imports only, nothing from internal/)
 // so every consumer in api/ can depend on it without creating a cycle.
 //
 // The authoritative set lives in the database: the runs_kind_check CHECK
 // constraint, redefined by the highest-numbered migration under
 // api/internal/store/migrations/ that touches it (today
-// 00562_evals_core.sql). The constants and All() below mirror that
+// 00569_eval_grading.sql). The constants and All() below mirror that
 // constraint in DB CHECK order; runkind_migration_test.go reads the live
 // migration and fails if the two ever drift, in either direction and in order.
 //
@@ -22,7 +22,7 @@
 // validator, not before.
 package runkind
 
-// The eleven run kinds, in DB runs_kind_check order. See package doc for the
+// The twelve run kinds, in DB runs_kind_check order. See package doc for the
 // source of truth.
 const (
 	Issue       = "issue"
@@ -58,8 +58,8 @@ func Delivery() []string {
 }
 
 // Supporting returns the run kinds that support delivery rather than deliver it
-// (issue #4684): judge, cross_check, chat and eval_trial. Together with Delivery it partitions
-// All(). Each call returns a fresh slice.
+// (issue #4684): judge, cross_check, chat, eval_trial and eval_grade. Together with Delivery it
+// partitions All(). Each call returns a fresh slice.
 func Supporting() []string {
 	return []string{Judge, CrossCheck, Chat, EvalTrial, EvalGrade}
 }

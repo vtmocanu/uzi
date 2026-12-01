@@ -807,6 +807,9 @@ func run() error {
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 		slacksvc.WithDeliveryVerifier(slackDelivery),
+		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
+		// post leaves.
+		slacksvc.WithNotifyPrefs(q),
 	)
 	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
 	// run for the card writer. All three are non-blocking.
@@ -1223,7 +1226,7 @@ func run() error {
 	// usage fold pass stays last. The pass only schedules a background build and returns at once, so
 	// it delays no other pass. Nothing is constructed or registered when the setting is 0.
 	var analyticsPrecompute *analyticsprecompute.Scheduler
-	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses)
+	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses, cfg.HistoryRetention)
 	if analyticsPrecompute != nil {
 		// Registered after the deferred pool.Close, so it runs first (LIFO) on every return, the
 		// early startup-error returns (TLS setup, listener bind) included. It cancels the process
@@ -1887,6 +1890,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+
+	// Start publication work once startup can reach the shutdown join.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		h.RunEvalPublications(ctx)
+	}()
 
 	// Buffered for both listeners: an unbuffered channel would leak whichever
 	// goroutine lost the race to report its error.

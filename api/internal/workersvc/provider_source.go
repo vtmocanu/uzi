@@ -45,6 +45,10 @@ var (
 	// ErrProviderDestinationNotAllowed: a copied binding's base URL is no longer on the operator
 	// allowlist. 409 provider_destination_not_allowed.
 	ErrProviderDestinationNotAllowed = errors.New("provider_destination_not_allowed")
+	// ErrProviderNotGranted: a bound organization-funded definition is no longer granted to the run's
+	// owner (PRD #4540 R10): the claim decisions park the run, inherited creation and promotion refuse.
+	// 409 provider_not_granted.
+	ErrProviderNotGranted = errors.New("provider_not_granted")
 	// errProviderCreateRequiresTx: a provider-sourced creation needs the atomic transaction (the
 	// freeze locks and the insert must share one). Fails closed rather than inserting non-atomically.
 	errProviderCreateRequiresTx = errors.New("provider-sourced run creation requires an atomic transaction (no tx beginner wired)")
@@ -62,6 +66,9 @@ const (
 	SourceUnusableKeyMissing      = "key_missing"
 	SourceUnusableKeyDisabled     = "key_disabled"
 	SourceUnusableInvalid         = "provider_invalid"
+	// SourceUnusableNotGranted: the selected definition is organization-funded and the owner is not (or no
+	// longer) granted it (PRD #4540 D11, D15). The resolver reads nothing else about it.
+	SourceUnusableNotGranted = "not_granted"
 )
 
 // ProviderSourceUnusableError carries the nonsecret reason. errors.Is(err, ErrProviderSourceUnusable).
@@ -101,6 +108,12 @@ type providerSource struct {
 	ModelMap    providers.ModelMap
 	KeySecretID uuid.UUID
 	KeyRev      int64
+	// Operator is set for an organization-funded definition (PRD #4540 R7, Claude only): its key is the
+	// custody row (OperatorKeyID, OperatorKeyRev), KeySecretID and KeyRev stay zero, and there is no personal
+	// key. Run binding still refuses it until the freeze and claim learn the mode.
+	Operator       bool
+	OperatorKeyID  uuid.UUID
+	OperatorKeyRev int64
 }
 
 // ProviderSourceState is the three-way answer of the source resolution.
@@ -171,6 +184,11 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	unusable := func(reason string) ProviderSourceResult {
 		return ProviderSourceResult{State: ProviderSourceUnusable, ProviderID: pid, Reason: reason}
 	}
+	if row.NotGranted {
+		// A denied organization-funded selection: the read NULLed every metadata and key column, so this is the
+		// whole answer (no URL, auth style, map or key fact exists to leak).
+		return unusable(SourceUnusableNotGranted)
+	}
 	if !row.CurrentRevision.Valid {
 		return unusable(SourceUnusableProviderMissing)
 	}
@@ -187,11 +205,22 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	if !ok {
 		return unusable(SourceUnusableBaseURL)
 	}
-	if !row.KeySecretID.Valid || !row.KeyKind.Valid || row.KeyKind.String != providerKeyKind(engine) ||
+	operator := row.CredentialMode.Valid && row.CredentialMode.String == providerKeyModeOperator
+	if operator {
+		if engine != providers.EngineClaude {
+			return unusable(SourceUnusableInvalid)
+		}
+		if !row.OperatorKeyID.Valid || !row.OperatorKeyRev.Valid {
+			return unusable(SourceUnusableKeyMissing)
+		}
+		if row.OperatorKeyDisabledAt.Valid {
+			return unusable(SourceUnusableKeyDisabled)
+		}
+	} else if !row.KeySecretID.Valid || !row.KeyKind.Valid || row.KeyKind.String != providerKeyKind(engine) ||
 		!row.KeyProviderID.Valid || uuid.UUID(row.KeyProviderID.Bytes) != pid || !row.KeyEnablementRev.Valid {
 		return unusable(SourceUnusableKeyMissing)
 	}
-	if row.KeyDisabledAt.Valid {
+	if !operator && row.KeyDisabledAt.Valid {
 		return unusable(SourceUnusableKeyDisabled)
 	}
 	if providers.ValidateAuthStyle(row.AuthStyle.String) != nil {
@@ -201,16 +230,21 @@ func EvaluateProviderSource(engine string, row store.GetUserProviderSourceRow, a
 	if err := json.Unmarshal(row.ModelMap, &mm); err != nil || !row.Protocol.Valid || providers.ValidateProfile(engine, row.Protocol.String, row.AuthStyle.String, mm) != nil {
 		return unusable(SourceUnusableInvalid)
 	}
-	return ProviderSourceResult{State: ProviderSourceUsable, ProviderID: pid, Source: providerSource{
-		Engine:      engine,
-		ProviderID:  pid,
-		Revision:    row.CurrentRevision.Int32,
-		BaseURL:     entry,
-		AuthStyle:   row.AuthStyle.String,
-		ModelMap:    mm,
-		KeySecretID: uuid.UUID(row.KeySecretID.Bytes),
-		KeyRev:      row.KeyEnablementRev.Int64,
-	}}
+	src := providerSource{
+		Engine:     engine,
+		ProviderID: pid,
+		Revision:   row.CurrentRevision.Int32,
+		BaseURL:    entry,
+		AuthStyle:  row.AuthStyle.String,
+		ModelMap:   mm,
+	}
+	if operator {
+		src.Operator = true
+		src.OperatorKeyID, src.OperatorKeyRev = uuid.UUID(row.OperatorKeyID.Bytes), row.OperatorKeyRev.Int64
+	} else {
+		src.KeySecretID, src.KeyRev = uuid.UUID(row.KeySecretID.Bytes), row.KeyEnablementRev.Int64
+	}
+	return ProviderSourceResult{State: ProviderSourceUsable, ProviderID: pid, Source: src}
 }
 
 // providerAllow is the service's allowlist matcher (Params mirrors config's operator settings).
@@ -228,21 +262,41 @@ type bindingParams struct {
 	KeyRev     pgtype.Int8
 }
 
-const providerKeyModeUser = "user_key"
+const (
+	providerKeyModeUser = "user_key"
+	// providerKeyModeOperator is the credential mode of an organization-funded definition.
+	providerKeyModeOperator = "operator_key"
+)
 
-// bindingOf is the binding a resolution freezes: all NULL without a provider source.
+// bindingOf is the binding a resolution freezes: all NULL without a provider source. A per-user-key
+// source freezes mode user_key with its key secret id and enablement revision; an organization-funded
+// source freezes mode operator_key with the custody row id (model_provider_key_secret_id, a tagged
+// identity and not a foreign key) and its key_rev (PRD #4540 R8). A source whose identity does not match
+// its mode (an operator source without custody identity, or a user-key source without a key id) is
+// never written as the other mode: its binding is all NULL, which verifyRunBinding then refuses against
+// the run row as errProviderBindingMismatch, so nothing is inserted bound to the wrong authority.
 func bindingOf(res resolvedHarness) bindingParams {
 	if res.ProviderSource == nil {
 		return bindingParams{}
 	}
 	src := res.ProviderSource
-	return bindingParams{
+	b := bindingParams{
 		ProviderID: pgconv.UUID(src.ProviderID),
 		Revision:   pgtype.Int4{Int32: src.Revision, Valid: true},
-		KeyMode:    pgtype.Text{String: providerKeyModeUser, Valid: true},
-		KeySecret:  pgconv.UUID(src.KeySecretID),
-		KeyRev:     pgtype.Int8{Int64: src.KeyRev, Valid: true},
 	}
+	switch {
+	case src.Operator && src.OperatorKeyID != uuid.Nil && src.KeySecretID == uuid.Nil:
+		b.KeyMode = pgtype.Text{String: providerKeyModeOperator, Valid: true}
+		b.KeySecret = pgconv.UUID(src.OperatorKeyID)
+		b.KeyRev = pgtype.Int8{Int64: src.OperatorKeyRev, Valid: true}
+	case !src.Operator && src.KeySecretID != uuid.Nil && src.OperatorKeyID == uuid.Nil:
+		b.KeyMode = pgtype.Text{String: providerKeyModeUser, Valid: true}
+		b.KeySecret = pgconv.UUID(src.KeySecretID)
+		b.KeyRev = pgtype.Int8{Int64: src.KeyRev, Valid: true}
+	default:
+		return bindingParams{}
+	}
+	return b
 }
 
 // bindingOfRun is the binding columns of an existing run row, copied verbatim (inherited mode).
@@ -262,10 +316,11 @@ func (b bindingParams) equalsRun(r store.Run) bool { return b == bindingOfRun(r)
 func providerBoundRun(r store.Run) bool { return r.ModelProviderID.Valid }
 
 // freezeProviderSource re-reads and re-validates the owner's source under the freeze locks: the
-// per-user secret-mutation lock (shared) first, THEN the provider row's share lock, the order every
-// edit takes (edits hold the secret lock, then the provider row), so the two never cycle. A source
-// that turned unusable, or changed, since the pre-lock read is refused or replaced by what is
-// committed now.
+// per-user secret-mutation lock (shared) first, THEN the selected definition's row share lock
+// (LockSelectedProviderForFreeze), the order every edit takes (edits hold the secret lock, then the
+// definition row), so the two never cycle. A source that turned unusable, ungranted or changed since
+// the pre-lock read is refused or replaced by what is committed now; a denied organization-funded
+// selection is ProviderSourceUnusableError with reason not_granted.
 func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *store.Queries, userID uuid.UUID, engines ...Harness) (providerSource, error) {
 	engine := providers.EngineClaude
 	if len(engines) > 0 {
@@ -283,13 +338,21 @@ func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *st
 		// freeze a binding the owner just removed or silently turn this into a vendor run.
 		return providerSource{}, &ProviderSourceUnusableError{Reason: SourceUnusableProviderMissing}
 	}
-	if _, err := q.LockModelProviderForShare(ctx, store.LockModelProviderForShareParams{ID: uuid.UUID(pre.ProviderID.Bytes), OwnerUserID: userID}); err != nil {
+	if s.freezeAfterReadHook != nil {
+		s.freezeAfterReadHook(ctx)
+	}
+	// The freeze lock reads by the selection's identity with no grant term (PRD #4540 R6): a revoke that
+	// committed before this statement still locks the row, and the re-read below refuses it as not_granted.
+	if _, err := q.LockSelectedProviderForFreeze(ctx, store.LockSelectedProviderForFreezeParams{UserID: userID, Engine: engine}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return providerSource{}, &ProviderSourceUnusableError{ProviderID: uuid.UUID(pre.ProviderID.Bytes), Reason: SourceUnusableProviderMissing}
 		}
 		return providerSource{}, fmt.Errorf("provider freeze: lock provider: %w", err)
 	}
-	// Re-read under the lock: the provider row cannot change from here to the end of the tx.
+	// Re-read under the lock, in a separate statement: the definition row cannot be edited, revoked or
+	// retired from here to the end of the tx, and the grant and key facts read now are the committed ones
+	// (a revoke the lock waited for is seen by this statement under READ COMMITTED, which createRunAtomic
+	// and createChatRunBound begin explicitly).
 	row, err := q.GetUserProviderSource(ctx, store.GetUserProviderSourceParams{ID: userID, Engine: engine})
 	if err != nil {
 		return providerSource{}, fmt.Errorf("provider freeze: re-read source: %w", err)
@@ -305,11 +368,24 @@ func (s *Service) freezeProviderSource(ctx context.Context, tx store.DBTX, q *st
 }
 
 // inheritProviderBinding re-validates a source run's binding for an inherited successor, WITHOUT
-// consulting the owner's current source: the revision row still exists, the key row still is the
-// bound anthropic_compatible_key of that provider with the frozen enablement_rev and is enabled,
-// and the revision's URL is still allowlisted. Takes the shared secret-mutation lock first, so a
-// concurrent rotation either precedes it (stale) or follows the successor's commit.
+// consulting the owner's current source. It dispatches on the frozen key mode FIRST (PRD #4540 R6, R8): a
+// user_key binding takes inheritUserKeyBinding, an operator_key binding inheritOperatorBinding, and an unset
+// or unknown mode is stale and reads nothing.
 func (s *Service) inheritProviderBinding(ctx context.Context, tx store.DBTX, q *store.Queries, src store.Run) (providerSource, error) {
+	switch frozenBindingMode(src) {
+	case providerKeyModeUser:
+		return s.inheritUserKeyBinding(ctx, tx, q, src)
+	case providerKeyModeOperator:
+		return s.inheritOperatorBinding(ctx, tx, q, src)
+	}
+	return providerSource{}, fmt.Errorf("%w: the run's provider binding has no usable key mode", ErrProviderBindingStale)
+}
+
+// inheritUserKeyBinding is the per-user-key arm: the revision row still exists, the key row still is the
+// bound anthropic_compatible_key of that provider with the frozen enablement_rev and is enabled, and the
+// revision's URL is still allowlisted. Takes the shared secret-mutation lock first, so a
+// concurrent rotation either precedes it (stale) or follows the successor's commit.
+func (s *Service) inheritUserKeyBinding(ctx context.Context, tx store.DBTX, q *store.Queries, src store.Run) (providerSource, error) {
 	if !src.ModelProviderID.Valid || !src.ModelProviderRevision.Valid || !src.ModelProviderKeySecretID.Valid || !src.ModelProviderKeyRev.Valid {
 		return providerSource{}, errProviderBindingMismatch
 	}
@@ -348,6 +424,79 @@ func (s *Service) inheritProviderBinding(ctx context.Context, tx store.DBTX, q *
 	return providerSource{
 		Engine: src.Harness, ProviderID: pid, Revision: rev.Revision, BaseURL: entry, AuthStyle: rev.AuthStyle, ModelMap: mm,
 		KeySecretID: uuid.UUID(src.ModelProviderKeySecretID.Bytes), KeyRev: src.ModelProviderKeyRev.Int64,
+	}, nil
+}
+
+// inheritOperatorBinding is the organization-funded arm of inheritProviderBinding (PRD #4540 R6, R8, D19).
+// Lock order, the consumer-gate-first order every inherited creation takes: the per-user secret lock
+// (shared), then the definition row FOR SHARE (LockOperatorBindingDefinitionForInherit, held through the
+// successor insert and the commit), then plain reads. A revoke, edit or rotation that already committed is
+// seen by those reads (READ COMMITTED, which createRunAtomic and continueChatBound begin explicitly) and
+// one still in flight is waited for. Refusal precedence, each decision after the one before it: identity
+// (the frozen revision and custody row by identity: a miss, change, disabled key or changed key_rev is
+// ErrProviderBindingStale), then the grant (one statement: not granted is ErrProviderNotGranted, no
+// definition is stale), then the destination allowlist (ErrProviderDestinationNotAllowed). The owner's
+// current source, the per-user key tables and the sealed key are never read.
+func (s *Service) inheritOperatorBinding(ctx context.Context, tx store.DBTX, q *store.Queries, src store.Run) (providerSource, error) {
+	custodyID, keyRev, ok := frozenOperatorKey(src)
+	if !ok {
+		return providerSource{}, fmt.Errorf("%w: the run's organization binding is incomplete or not a Claude binding", ErrProviderBindingStale)
+	}
+	if err := store.LockSecretMutationShared(ctx, tx, src.UserID); err != nil {
+		return providerSource{}, fmt.Errorf("provider inherit: secret lock: %w", err)
+	}
+	if s.inheritAfterSecretLockHook != nil {
+		s.inheritAfterSecretLockHook(ctx)
+	}
+	pid := uuid.UUID(src.ModelProviderID.Bytes)
+	if _, err := q.LockOperatorBindingDefinitionForInherit(ctx, pid); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return providerSource{}, fmt.Errorf("%w: the organization provider no longer exists", ErrProviderBindingStale)
+		}
+		return providerSource{}, fmt.Errorf("provider inherit: lock organization provider: %w", err)
+	}
+	// 1. Identity, by the frozen revision and the custody row; no grant term.
+	var revp *store.GetOperatorBindingRevisionRow
+	rev, err := q.GetOperatorBindingRevision(ctx, store.GetOperatorBindingRevisionParams{ProviderID: pid, Revision: src.ModelProviderRevision.Int32})
+	switch {
+	case err == nil:
+		revp = &rev
+	case !errors.Is(err, pgx.ErrNoRows):
+		return providerSource{}, fmt.Errorf("provider inherit: read organization revision: %w", err)
+	}
+	var custp *store.GetOperatorProviderKeyIdentityRow
+	cust, err := q.GetOperatorProviderKeyIdentity(ctx, pid)
+	switch {
+	case err == nil:
+		custp = &cust
+	case !errors.Is(err, pgx.ErrNoRows):
+		return providerSource{}, fmt.Errorf("provider inherit: read organization key identity: %w", err)
+	}
+	if operatorIdentityStale(src, revp, custp) {
+		return providerSource{}, fmt.Errorf("%w: the organization provider binding changed", ErrProviderBindingStale)
+	}
+	// 2. The grant, in one statement.
+	granted, err := q.GetOperatorBindingGrant(ctx, store.GetOperatorBindingGrantParams{ProviderID: pid, UserID: src.UserID})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return providerSource{}, fmt.Errorf("%w: the organization provider no longer exists", ErrProviderBindingStale)
+	case err != nil:
+		return providerSource{}, fmt.Errorf("provider inherit: read organization grant: %w", err)
+	case !granted:
+		return providerSource{}, ErrProviderNotGranted
+	}
+	// 3. The destination.
+	entry, ok := s.providerAllow(revp.BaseUrl)
+	if !ok {
+		return providerSource{}, ErrProviderDestinationNotAllowed
+	}
+	var mm providers.ModelMap
+	if err := json.Unmarshal(revp.ModelMap, &mm); err != nil {
+		return providerSource{}, errProviderBindingMismatch
+	}
+	return providerSource{
+		Engine: src.Harness, ProviderID: pid, Revision: revp.Revision, BaseURL: entry, AuthStyle: revp.AuthStyle, ModelMap: mm,
+		Operator: true, OperatorKeyID: custodyID, OperatorKeyRev: keyRev,
 	}, nil
 }
 

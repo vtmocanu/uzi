@@ -160,6 +160,7 @@ var skipReasonLabels = map[string]string{ //nolint:gosec // G101: schedule skip-
 	"provider_model_unmapped":             "model is not mapped by the model provider",
 	"provider_binding_stale":              "inherited provider key or URL changed",
 	"provider_destination_not_allowed":    "provider URL is no longer allowed",
+	"provider_not_granted":                "no longer granted the organization model provider",
 	"credential_override_provider_source": "credential override cannot be used with a model provider",
 	// PRD #2865: the ci_watch fire path.
 	"ci_green":              "CI is green",
@@ -201,6 +202,7 @@ var skipReasonHints = map[string]string{
 	"provider_model_unmapped":             "add the model to the provider's model map, or change the schedule's model",
 	"provider_binding_stale":              "start a fresh run; the source run's provider key or URL changed",
 	"provider_destination_not_allowed":    "ask the operator to allow the provider URL, or start a fresh run",
+	"provider_not_granted":                "ask an admin for access to the organization model provider, or start a fresh run",
 	"credential_override_provider_source": "remove the schedule's token override, or clear the provider source for the schedule's engine in Settings",
 }
 

@@ -186,7 +186,7 @@ func TestCodexProviderBindingLockedFenceLiveDB(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reason, err := f.svc.lockedProviderRefusal(f.env.ctx, q, locked)
+			reason, err := f.svc.lockedProviderRefusal(f.env.ctx, q, locked, payloadBindingOf(locked))
 			wantReason := ""
 			if changed {
 				wantReason = holdProviderBindingStale

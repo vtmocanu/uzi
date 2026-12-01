@@ -638,6 +638,29 @@ key a run is refused, never sent on the vendor credential.
 Design record, lock orders and migration failure model:
 [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md).
 
+**Organization-funded keys (PRD #4540).** A shared **Claude** definition may instead be
+`credential_mode = 'operator_key'`: one key, sealed with `UZI_SECRET_KEY` and bound to the provider id
+by AAD, in `model_provider_operator_keys` (custody; no reveal route). Who may use it is explicit and
+default-deny: `model_providers.operator_all_users` plus named rows in `model_provider_grants`
+(admin API `/api/admin/providers/{id}/grants`, `/all-users`, `/revoke-recipients`). Recipient readers
+(`ListVisibleProviders`, `GetVisibleProviderForUse`, the select lock, `ListRunProviderNames` and the
+Claude part of source select) admit an operator definition only for a granted user, so an ungranted
+caller gets the unknown-id 404; the key and user Test routes answer a granted caller 409
+`provider_key_managed_by_organization`. A run freezes `model_provider_key_mode = 'operator_key'`
+with the custody row id and `key_rev`; the claim paths dispatch on the frozen mode before any lookup, so
+a personal-key and an organization-key binding never read each other's table, and nothing falls back to a
+vendor credential. Identity (revision and custody row, by identity) and authority (the grant) are read
+separately: the claim decides before the open (zero opens on a denial) and again after it, before
+delivery, under the definition row `FOR SHARE NOWAIT` with plain grant and custody reads. The grant read
+is **one statement** (`GetOperatorBindingGrant`; a missing grant is `provider_not_granted`). Revocation is therefore at the **next claim**; a delivered claim keeps its
+authority. Those transactions begin READ COMMITTED explicitly, because a named-grant revoke locks the
+definition row without updating it. Refusal is `provider_not_granted`; the selection-based paths
+(preview, create, freeze) report it as `provider_source_unusable` with the cause `not_granted` (the previews
+return it as `refusal_detail`; a create or freeze 409 carries the reason, with the cause named in its message). Lock orders,
+migrations and the M2 rollback: [adr/4324-admin-shared-providers.md](adr/4324-admin-shared-providers.md);
+rationale: [PRD #4540](prds/4540-organization-funded-provider-keys.md); user and incident docs:
+[docs/providers.md](docs/providers.md#organization-key).
+
 ## Claude rate-limit visibility (PRD #53)
 
 A background engine (`api/internal/usagepoller`, the same `Boot()` immediate
@@ -1463,6 +1486,17 @@ chain in the diagram above, with no intervening `running`.
   issue run as `limit_wait` instead (1, 5, 15 minutes, then the owner). See
   [adr/4320-custom-model-providers.md](adr/4320-custom-model-providers.md). Active on workers that
   advertise `claude_provider_v1`; an older worker leaves a provider run queued.
+
+- **claimed → paused (`provider_not_granted`)** (PRD #4540 M2): a run bound to an
+  organization-funded key whose owner is no longer granted it is refused at its next claim (an issue,
+  task or chat run parks; a judge or job fails with the typed reason, and never parks). Unlike
+  `provider_destination_not_allowed` it is not auto-promoted (it is outside the promoter's
+  worklist), and unlike `provider_binding_stale` an owner **Resume** is admitted: the next claim decides
+  again and re-parks, opening nothing, while the grant is missing. When the promoter sees a
+  destination hold whose owner lost the grant it rewrites it to `provider_not_granted`, fenced on run, user
+  and claim generation, so a later re-grant does not continue the run without that Resume. Inherited
+  successors (MR rework, chat continuation, task review and then-fix) refuse with 409 `provider_not_granted`
+  before the run exists. Reason order: stale, then not granted, then destination.
 
 - **running → recovery_wait → queued** (issue #1197): an SDK turn
   that comes back **positively empty** (zero reported turns, no model activity,
@@ -2594,6 +2628,7 @@ uzi's fourth surface is a Slack bot, owned entirely by `api` (`api/internal/slac
 - **App Home: a per-owner projection with a durable revocation ledger** ([PRD #4848](prds/done/4848-slack-app-home.md)). The Home tab is built from reads that already exist, the owner's Runs list and self usage (the web handlers' request-free cores, viewer bound to the owner, `IsAdmin=false`), plus one bounded read of open plan gates and questions so a decision older than the newest 200 runs still shows. It has the live card's allowlist and minimization (plain text, scrubbed, rune-bounded, app-built links only, no plan or question text, no per-row tokens or cost) and adds only the 7-day token and cost aggregate. Slack keeps the last view an app published, so clearing a Home that showed run data after an unlink, deactivation or relink needs a durable record of it. **One publisher goroutine** in `slacksvc` (`api` is a single replica, so one goroutine is one writer and the protocol takes no lock) runs every Home read, ledger write and `views.publish`; every other caller only enqueues. It writes the `slack_home_views` row, keyed by installation (`enterprise|team|app` of the bot token in use) and Slack id, **before** each populated send, in a fence statement that also re-reads the confirmed, active link in the same snapshot; the send follows only after that statement returns a row, so a revocation that committed before the read sends nothing, and one that commits after it can leave that one view on screen until the clear that follows. A row is lowered only by an acknowledged empty view when no populated request can still land, so the ledger over-approximates what Slack shows. **Clears are rechecked against the current link**: link changes (the linker, the override, deactivation) enqueue one, and a re-check at `api` start and every 5 minutes, driven from the table rather than memory, enqueues one for each row whose link no longer matches; every clear re-reads the row and the current link just before it sends, so a clear queued under an old link sends nothing when the current link owns the row. Any Slack identity without a confirmed, active link gets a static link-your-account view with no run data. The re-check claims only the current installation's rows (an `install_key` filter), so a Home in an installation whose token uzi no longer holds is not cleared, and opens delivered for another installation are ignored (see [Replacing the Slack app](docs/slack.md#replacing-the-slack-app)). Sends share one `views.publish` budget (80 per minute, clears admitted ahead of opens and opens ahead of change refreshes); Home reads and populated publishes are spaced 10 seconds per Slack id (the one hash-conflict re-run excepted), as is the best-effort link prompt for an id with nothing to clear; clears, including a clear's link prompt, are not. **Change refreshes**: the notifier's immediate-class card marks (state, health, gate and question transitions, a replaced anchor; never telemetry) also mark the run for the Home (`Notifier.SetHomeMarker`, which only enqueues). The publisher resolves the run to its owner and kind and looks the owner up in a process-local **viewer index** (owners whose populated Home it published or confirmed current on an open since start, at most 1000; a restart forgets it, and revocation never relies on it). It queues one coalesced change job per Slack id, carrying the installation, owner and link generation of its index entry (under another installation it is dropped before any read; if the Slack id's current link is no longer that owner and generation it publishes nothing and is handled as a recheck-clear request), and runs it through the same spaced, fenced, fingerprint-skipping refresh as an open at telemetry priority. **Thread links** (D8): a row links to its run's DM thread only when the owner's `VerifiedDM` is both the Slack id being published to and the channel of the run's live (non-invalidated) anchor, and a permalink for the full anchor triple under the installation is in a bounded cache (1000). Links are computed after the Home read and before the fence. A fill job queued after each refresh (a publish, or one skipped as unchanged) asks `chat.getPermalink` for the missing ones through its own 40-per-minute budget (at most 10 per refresh, one call per scheduling step so a queued clear goes first); an anchor move (`Notifier.OnAnchorMoved`) evicts the run's entries and discards any fill still in flight for it, and an installation change drops the cache.
 - **Inbound rate limits, at two layers.** The Socket Mode receive loop ACKs every envelope before processing (Slack retries an un-ACKed one in ~3s), and a per-Slack-user flood window bounds thread-reply volume. Separately, the two `/me/slack` endpoints that trigger an outbound DM to a caller-supplied Slack id (`PUT .../override`, `POST .../test-dm`) sit behind a dedicated per-user `mw.Limiter` (`SLACK_DM_RATE_LIMIT_MAX`/`_WINDOW`) plus a 30-second per-target DM cooldown in `slacksvc.Linker`, bounding both a DM-spam primitive and a member-id enumeration oracle.
 - **The primary directive is unaffected.** Slack can only approve, reject, request changes to (feeding text back into the same planning session), or otherwise thread-steer a plan gate — a latency/authorization control, not a `main`-write capability. A wrongful approval can at worst produce a branch + MR, same as an approval from the web UI, and every one of the [four guardrail layers](#guardrail-layers-the-primary-directive) is untouched by this integration: Slack never holds a forge credential, never talks to a worker, and never reaches the agent's own context.
+- **Per-class notification preferences are a notifier-side filter, not a new channel** (PRD #4849). An owner's `slack_notify_prefs` row (`GET`/`PUT /api/me/slack/prefs`) sets Ping me or Card only for the outcome, progress and health classes and Ping me or Off for automation. `slacksvc` classifies every post that is in the preference map (`notifyclass.go`) and decides in one place (`notifyprefs.go`) whether it goes out; each post is either classified or deliberately exempt, and root/card posts and replacements, gate-close edits, chat posts, ephemerals and link-confirm and test DMs are never suppressed. Decisions, owner-action holds, scope-capped or advisory-bearing completions and account notices are never held back, an unknown notification kind classifies as an account notice, and a missing or failed preference read posts as before. Card only skips the post but still runs the handler's bookkeeping as if it had been delivered, so switching back to Ping me does not re-post anything by itself (an old completion or health event that is independently redelivered afterwards follows the current choice), and it applies only to runs that have a live card. Off settles a durable automation notification as delivered with a `preference` suppression reason instead of retrying it. The master `slack_notify` toggle and the verified-DM checks run first and are unchanged.
 - **Fails safe when unconfigured.** With Slack disabled (the default) or either token absent, the manager idles and every other surface behaves exactly as before — nothing here is a hard dependency of the run lifecycle.
 
 ## Chat with uzi (the fifth surface)
@@ -2660,6 +2695,9 @@ token's server-enforced scope. See
   retains the authenticated per-user limiter shared by cookies and CLI tokens.
   See [the vault threat model](docs/vault-threat-model.md#cli-unlock-authenticated-guessing-and-key-custody)
   for the accepted guessing surface.
+  PRD #4849 adds `GET`/`PUT /api/me/slack/prefs` to `RequireUser` for `uzi
+  settings slack get|set`; both are own-user only, and the `PUT` also refuses an
+  `admin_ro` token (403), since that token class is read-only.
 - **`scope` is a ceiling, enforced in the middleware, not just at `/api/admin/*`.**
   `RequireAdminRO` is a plain `user.IsAdmin` check; the real control is upstream in
   `RequireUser`, which gives a CLI token whose `scope != 'admin_ro'` a **copy** of

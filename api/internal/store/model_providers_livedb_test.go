@@ -24,7 +24,7 @@ import (
 // over them. Skipped unless UZI_TEST_DATABASE_URL points at a throwaway Postgres; run via
 // e2e/run-store-it.sh.
 
-func newProvider(ctx context.Context, t *testing.T, q *store.Queries, owner uuid.UUID, name string) store.ModelProvider {
+func newProvider(ctx context.Context, t *testing.T, q *store.Queries, owner uuid.UUID, name string) store.InsertModelProviderRow {
 	t.Helper()
 	p, err := q.InsertModelProvider(ctx, store.InsertModelProviderParams{OwnerUserID: owner, Name: name, Engine: "claude"})
 	if err != nil {
@@ -161,7 +161,7 @@ func TestEvalReviewerRevisionSurvivesProviderPruneLiveDB(t *testing.T) {
 			ctx, pool, q := productLiveDB(t)
 			ids := rollbackOwner(ctx, t, pool)
 			const endpoint = "https://gw.example.com/anthropic"
-			var provider store.ModelProvider
+			var provider store.InsertModelProviderRow
 			var prune func() (int64, error)
 			if !tc.shared {
 				provider = newProvider(ctx, t, q, ids.user, "reviewer-prune")
@@ -373,7 +373,7 @@ func TestRunModelProviderBindingChecksLiveDB(t *testing.T) {
 	}
 	// Unknown key mode refused.
 	err = insert(`, model_provider_id, model_provider_revision, model_provider_key_mode, model_provider_key_secret_id, model_provider_key_rev)
-		VALUES ($1, 'j', 'x', 'job', 'research', $2, 1, 'operator_key', $3, 1)`, owner, p.ID, uuid.New())
+		VALUES ($1, 'j', 'x', 'job', 'research', $2, 1, 'unknown_mode', $3, 1)`, owner, p.ID, uuid.New())
 	if code, c := pgCodeC(err); code != "23514" || c != "runs_model_provider_key_mode_check" {
 		t.Errorf("unknown key mode = %v (%s %s)", err, code, c)
 	}
