@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/capability"
@@ -391,5 +392,42 @@ func TestResumeGateRetainableClaimFinishDriftLiveDB(t *testing.T) {
 				t.Fatalf("drift in %s must turn resume_gate_retainable false before delivery", d.name)
 			}
 		})
+	}
+}
+
+// A server-side SQL error inside the final recompute must abort only its savepoint: the claim
+// transaction stays usable, the claim is delivered and committed, and the value is false.
+func TestResumeGateRetainableSavepointIsolatesServerErrorLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	f.registerRetainable(retainableProto()...)
+
+	id := f.newRun("issue")
+	f.mustPublish(id, gateReq(i64(1), uid()), 1)
+	f.exec(`UPDATE runs SET status = 'queued' WHERE id = $1`, id)
+	before := f.row2(id).ClaimGeneration
+	hookRan := false
+	f.svc.claimHooks = &claimTestHooks{inGateRetainable: func(ctx context.Context, sp pgx.Tx) error {
+		hookRan = true
+		_, err := sp.Exec(ctx, `SELECT 1/0`)
+		if err == nil {
+			t.Error("SELECT 1/0 must fail on the server")
+		}
+		return err
+	}}
+	t.Cleanup(func() { f.svc.claimHooks = nil })
+
+	claim, err := f.svc.Claim(f.ctx, f.wkr, nil)
+	if err != nil || claim == nil || claim.RunID != id.String() {
+		t.Fatalf("svc.Claim = %+v, %v, want run %s", claim, err, id)
+	}
+	if !hookRan {
+		t.Fatal("the in-recompute hook never ran")
+	}
+	if retainableValue(t, claim) {
+		t.Fatal("a failed recompute must deliver resume_gate_retainable=false")
+	}
+	row := f.row2(id)
+	if row.Status != "claimed" || row.ClaimGeneration != before+1 {
+		t.Fatalf("run row = status %q generation %d, want claimed at generation %d (committed)", row.Status, row.ClaimGeneration, before+1)
 	}
 }
