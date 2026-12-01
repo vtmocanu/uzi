@@ -1354,7 +1354,7 @@ func (r *hevTally) add(res hevCaseResult) {
 func hevFinalVerdict(r hevTally) string {
 	failed := r.Failed + r.StoredFailed
 	counts := fmt.Sprintf("cases=%d missed=%d workload_failed=%d timeouts=%d workload_not_checked=%d stored_estimate_failed=%d info_errors=%d test_failed=%v",
-		r.Cases, r.Missed, failed, r.Timeouts, r.NotChecked, r.StoredFailed, r.InfoErrors, r.TestFailed)
+		r.Cases, r.Missed, r.Failed, r.Timeouts, r.NotChecked, r.StoredFailed, r.InfoErrors, r.TestFailed)
 	smoke := strings.Join(r.SmokeWhy, "; ")
 	switch {
 	case len(r.SmokeWhy) > 0 && (failed > 0 || r.TestFailed):
@@ -1991,7 +1991,7 @@ func TestHevFinalVerdictFullRunFailures(t *testing.T) {
 	}
 	r := clean
 	r.StoredFailed = 1
-	if v := hevFinalVerdict(r); !strings.Contains(v, "workload_failed=1") || !strings.Contains(v, "stored_estimate_failed=1") {
+	if v := hevFinalVerdict(r); !strings.Contains(v, "workload_failed=0") || !strings.Contains(v, "stored_estimate_failed=1") || !strings.HasPrefix(v, "VERDICT MISS") {
 		t.Errorf("the stored-estimate failure is not counted: %s", v)
 	}
 	// EXPLAIN and Phase B problems are reported but informational.

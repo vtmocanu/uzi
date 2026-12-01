@@ -1129,6 +1129,12 @@ func hevMeasure(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevL
 				log.logf("TIMEOUT %s run=%d elapsed_ms=%.1f the 8 s snapshot deadline was hit (%v)", p.C.Name, i, hevMs(run.Total), err)
 				break
 			}
+			if !gated {
+				// Phase B is informational: a route error is reported, never fails the test.
+				log.infof("%s: run %d: %v", p.C.Name, i, err)
+				workloadFailed = true
+				break
+			}
 			t.Fatalf("%s: run %d: %v", p.C.Name, i, err)
 		}
 		if err := hevCheckRun(p, run); err != nil {
@@ -1569,7 +1575,7 @@ func hevPhaseB(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 				log.infof("phase B: %v", err)
 			}
 			res := hevMeasure(ctx, t, pool, log, p, now, env.Runs, true, false) // always labelled SMOKE: informational
-			log.logf("PHASE-B P8 informational combined p95_ms=%.1f (the PRD bound of %s applies to the gated cases only)", hevMs(res.P95), hevP95Limit)
+			log.logf("PHASE-B P8 informational combined p95_ms=%s (the PRD bound of %s applies to the gated cases only)", hevStatMs(res.Stats.N, res.P95), hevP95Limit)
 			hevLogExplain(ctx, t, pool, log, p)
 		}
 	}
