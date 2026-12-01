@@ -432,6 +432,17 @@ type FakeClient struct {
 	MarginCalls   int
 	LastMarginPts int
 
+	// Slack notification preferences (PRD #4849). SlackPrefs is what GetMySlackPrefs answers and
+	// what SetMySlackPrefs updates; unset, a get answers 404 like a server that predates the route,
+	// and a set starts from the defaults. SlackPrefsErr fails both calls (it wins over the blanket
+	// Err). SlackPrefsGets and SlackPrefsSets count calls (zero proves a refusal before any request)
+	// and LastSlackPrefsUpdate is a copy of the last update sent.
+	SlackPrefs           *apitypes.SlackNotifyPrefsDTO
+	SlackPrefsErr        error
+	SlackPrefsGets       int
+	SlackPrefsSets       int
+	LastSlackPrefsUpdate SlackPrefsUpdate
+
 	// SharedProviders drives AdminListSharedProviders and AdminGetSharedProvider (PRD #4324); an id
 	// not in the list is an ExitNotFound error, like the server's 404. SharedProviderGets counts gets.
 	SharedProviders    []apitypes.AdminSharedProviderDTO
