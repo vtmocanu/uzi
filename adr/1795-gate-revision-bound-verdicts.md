@@ -243,12 +243,13 @@ implementation turn, a recovery attempt or a provider call.
   classifier, which must answer retain with no refusal. The worker's TypeScript builder is pinned
   to the same body by `fixtures/retained-gate-handoff/wire-report.json`.
 - **S3, `require_claimed_source` on the re-presentation.** Admitted only when the source row is
-  `claimed` at the claim's generation, unreleased, held by this worker, and the classifier says
-  retain with no refusal; or when it is the exact lost-ACK retry at `awaiting_approval` for the
-  same generation and presentation (the retry re-runs the awaiting_approval transition: the gate,
-revision and refusal-count reset are unchanged, but `status_since`, `updated_at` and health are
-rewritten, so the approval-idle timing restarts). Anything else
-  is 409 `retained_handoff_refused` with no write and no refusal count. This is what stops a row
+  `claimed` at the claim's generation, unreleased, held by this worker, with the reported session
+  equal to the locked row's session (the gate digest excludes the session), and the classifier
+  says retain with no refusal; or when it is the exact lost-ACK retry at `awaiting_approval` for
+  the same generation, presentation and session (the retry re-runs the awaiting_approval
+  transition: the gate and revision are unchanged and the refusal-count reset is re-applied, but
+  `status_since`, `updated_at` and health are rewritten, so the approval-idle timing restarts).
+  Anything else is 409 `retained_handoff_refused` with no write and no refusal count. This is what stops a row
   that heartbeat readoption already moved to `running` from being re-presented.
 - **S2, `require_no_switch_pending` on `running`.** Inside the existing locked fence, a flagged
   report is refused with 409 `switch_pending` (no write) while a credential-switch signal is
@@ -266,6 +267,14 @@ rewritten, so the approval-idle timing restarts). Anything else
   branch with no field-stripping or degraded resend (the client may re-POST the identical bytes on a transient transport error): no registration evidence, no checkpoint publication, no stripping resend, and the body
   must survive redaction unchanged; a 400, 409, strict-decode error or unknown ACK is a custody
   stop. The registry phases advance only on applied ACKs.
+- **Identity re-check.** Before each effect (S3, approve take and commit, S2) and after each await,
+  the worker re-checks the claim generation, its current registry token, the register nonce and
+  that its custody entry is still installed; when the wait ends on an approve it re-reads ownership
+  (awaiting_approval at G, unreleased, revision N) before taking it. Any mismatch, or an unreadable
+  read, is a custody stop, so a re-registration during the wait (for example after an api roll)
+  also stops. After the applied S2 ACK, an entry that the lift refused to remove is a custody stop.
+  The single send accepts only an ACK naming the exact run and refuses a 200 body saying
+  `applied:false`.
 - **Custody stop.** Revise (revise keeps precedence over a buffered approve), a credential switch,
   an uncertain receipt, a legacy reply without receipts, an ownership change, pause, disk, wall
   or shutdown before recovery, and any refusal or unknown answer to a flagged report end the
