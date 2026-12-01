@@ -2767,3 +2767,32 @@ func TestSlackQuietRetentionLiveDB(t *testing.T) {
 		t.Errorf("a released expired row was not deleted (n=%d)", n)
 	}
 }
+
+// The title a summary prints for a deferred notification: the stored render's title alone, owner
+// scoped, empty when the notification carries no stored render, no row once it was pruned. The
+// payload and the render's body never leave the statement.
+func TestSlackQuietSummaryNotificationTitleLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	u, other := fx.user(t), fx.user(t)
+	title := func(owner, id uuid.UUID) (string, error) {
+		return fx.q.GetSlackSummaryNotificationTitle(fx.ctx, store.GetSlackSummaryNotificationTitleParams{ID: id, UserID: owner})
+	}
+
+	withRender, plain := uuid.New(), uuid.New()
+	fx.exec(t, `INSERT INTO notifications (id, user_id, kind, payload, slack_render) VALUES ($1, $2, 'schedule_error', '{"secret":"payload text"}'::jsonb,
+		'{"title":"Nightly sync failed","body":"body text","link":"https://example.test","link_label":"","emoji":"","facts":[]}'::jsonb)`, withRender, u)
+	fx.exec(t, `INSERT INTO notifications (id, user_id, kind, payload) VALUES ($1, $2, 'schedule_error', '{"secret":"payload text"}'::jsonb)`, plain, u)
+
+	if got, err := title(u, withRender); err != nil || got != "Nightly sync failed" {
+		t.Fatalf("a stored render: %q (%v), want its title and nothing of the body or the payload", got, err)
+	}
+	if got, err := title(u, plain); err != nil || got != "" {
+		t.Fatalf("a notification with no stored render: %q (%v), want an empty title", got, err)
+	}
+	if got, err := title(other, withRender); !errors.Is(err, pgx.ErrNoRows) || got != "" {
+		t.Fatalf("another owner's notification: %q (%v), want no row", got, err)
+	}
+	if got, err := title(u, uuid.New()); !errors.Is(err, pgx.ErrNoRows) || got != "" {
+		t.Fatalf("a pruned notification: %q (%v), want no row", got, err)
+	}
+}

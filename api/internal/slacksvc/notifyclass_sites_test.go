@@ -49,6 +49,7 @@ var exemptSites = map[string]struct {
 }{
 	"notifier_anchor.go:sendRoot":       {1, "the run's root message, which the card owns; never gated"},
 	"notifier_notify.go:handleNotify":   {1, "a notification DM, classified by kind (classOfKind) rather than by thread event"},
+	"flush.go:postSummary":              {1, "the scheduled summary/digest DM"},
 	"chatpost.go:postProposalCard":      {1, "chat: a reply the owner is waiting on"},
 	"chatpost.go:postRunRequestCard":    {1, "chat: a reply the owner is waiting on"},
 	"chatpost.go:postCancelRequestCard": {1, "chat: a reply the owner is waiting on"},

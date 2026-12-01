@@ -289,8 +289,9 @@ func (n *Notifier) handlePass(ctx context.Context, rc store.GetSlackRunContextRo
 // kind posts a resume line. The column has no CHECK, and forge parks without a publication phase
 // stay unrecorded.
 //
-// held (PRD #4849) marks a timed limit_wait park whose thread reply the owner's Card-only
-// preference held back: the marker and park_kind are then written together with
+// held (PRD #4849) marks a timed limit_wait park whose thread reply was not posted on purpose:
+// the callers pass held || deferred (infoPost.skipped), so the owner's Card-only preference and a
+// quiet window (PRD #4850) both count. The marker and park_kind are then written together with
 // park_suppressed_at, the episode held back, in one statement. It has no effect for any other
 // park: a held-back timed publication park is stamped as usual and its late re-post is deduped
 // elsewhere (holdAnnounced on the owner episode), and paused holds are never held back.

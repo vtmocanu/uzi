@@ -130,7 +130,13 @@ SELECT up.id, up.inserted FROM up;
 -- 'preference_quiet'), and that settle gates the insert: the row is inserted when the settle
 -- matched OR the notifications row does not exist. The row can be gone because the redeliverer
 -- prunes the user's rows BEFORE it publishes a notification's last attempt; the DM is then
--- neither posted nor settled by anyone, so it is deferred (nothing is left to settle). Zero rows =
+-- neither posted nor settled by anyone, so it is deferred (nothing is left to settle). A missing
+-- row can equally be a notification that was already delivered and then pruned while a stale
+-- queued event for it was still waiting in the drain: that already-posted DM can then be listed
+-- once in a summary (accepted: the same at-least-once as outside a window, where such a stale
+-- event would post it again). A prune concurrent with this statement can still make the
+-- existence check see the row while the settle finds it gone, which holds (a lost line, never a
+-- duplicate). Zero rows =
 -- nothing inserted: the row exists and was already settled (posted, suppressed or deferred by
 -- someone else; its stored reason is untouched), is another owner's, or a repeated decision or
 -- overflow key wrote nothing. The existence check is on the id alone, so a row that exists but
@@ -542,6 +548,15 @@ ORDER BY d.created_at, d.id;
 -- claimed.
 SELECT * FROM slack_scheduled_sends
 WHERE user_id = @user_id::uuid AND kind = @kind::text AND slot = @slot::text;
+
+-- name: GetSlackSummaryNotificationTitle :one
+-- The stored Slack render title of one of the owner's notifications, for the line a summary
+-- prints for a deferred notification: empty when the notification carries no stored render (only
+-- durable kinds do). Reads the title ALONE, never the payload or the render body. Owner-scoped:
+-- another user's id reads as no row. No row (pgx.ErrNoRows) = the notification was pruned.
+SELECT COALESCE(n.slack_render ->> 'title', '')::text AS title
+FROM notifications n
+WHERE n.id = @id::uuid AND n.user_id = @user_id::uuid;
 
 -- name: MarkSlackSendStarted :execrows
 -- claimed -> sending, committed BEFORE the Slack call, fenced on this boot id; records what the

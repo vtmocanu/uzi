@@ -122,6 +122,7 @@ func (n *Notifier) readView(ctx context.Context, userID uuid.UUID) notifyView {
 		row, err := qs.GetSlackNotifyContext(ctx, userID)
 		switch {
 		case err == nil:
+			n.lazyTZRefresh(userID, row)
 			return viewOfContext(row)
 		case errors.Is(err, pgx.ErrNoRows):
 			return def
@@ -162,7 +163,9 @@ func minutesOf(t pgtype.Time) int { return int(t.Microseconds / int64(time.Minut
 
 // Deferral keys (PRD #4850 module 3). Decisions are exact, informational rows coalesce per run.
 // The "gate:" and "question:" forms are a contract with MarkSlackDecisionAnchored, which builds the
-// same strings from the anchor's state and never parses them.
+// same strings from the gate revision or question id it is called with (never parsing a key) and
+// only checks that a live anchor shows that revision or question, so a key and its arguments can
+// never disagree about what they name.
 
 func keyGate(run uuid.UUID, revision int64) string {
 	return "gate:" + run.String() + ":" + strconv.FormatInt(revision, 10)
@@ -235,7 +238,12 @@ func (v deferVerdict) holds() bool { return v != deferPost }
 //     (serialization failure, deadlock).
 //   - anything else is an unknown outcome and holds: 40003 (statement completion unknown), any other
 //     class 40, a connection lost after the statement was sent, class 08 / 53 / 57 / 58 / XX, and a
-//     context that ended.
+//     context that ended before the pool handed out a connection (the plain context error, which is
+//     not pgconn.SafeToRetry; TestClassifyDeferError pins both context errors to a hold). A context
+//     that ends after the connection was acquired and before the statement is sent is reported by
+//     pgconn as "context already done", which IS safe to retry, so that case posts; the post is made
+//     under the same context, and a request on an ended context is never sent (observed against a
+//     real pool and server; no test covers it).
 func classifyDeferError(err error) deferVerdict {
 	switch {
 	case err == nil:

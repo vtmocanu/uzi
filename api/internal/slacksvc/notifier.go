@@ -244,6 +244,14 @@ type Notifier struct {
 	// claimer reconciles a stuck Slack gate claim before the notifier re-cards or closes the
 	// gate (PRD #4847). Nil (tests, or a deployment that never wires it) skips reconciliation.
 	claimer GateClaimer
+
+	// bootID is this process's id for scheduled sends (WithBootID, PRD #4850): the owner_instance of
+	// every claim it makes. Zero keeps the scheduler off.
+	bootID uuid.UUID
+	// sched is the scheduler Run builds when it is on; the drain reads it for scheduled events.
+	sched *scheduler
+	// lazyTZ holds the owners with a background zone fetch running (lazyTZRefresh).
+	lazyTZ sync.Map
 }
 
 // SetGateClaimer wires the claim seam the notifier reconciles a 'submitting' gate through. Call
@@ -505,10 +513,29 @@ func (n *Notifier) Run(ctx context.Context) {
 		n.cards.run(ctx)
 	}()
 	defer writer.Wait()
+
+	// The scheduler (PRD #4850) is a second goroutine that only selects and enqueues; the work
+	// itself runs in this loop, interleaved with the events above. A nil channel never fires, so a
+	// notifier without a scheduler is unchanged. Claims no live sender holds are resolved before the
+	// first event is handled.
+	var schedCh <-chan schedEvent
+	if n.sched = n.newScheduler(); n.sched != nil {
+		n.sched.recoverAtStart(ctx)
+		schedCh = n.sched.ch
+		var sched sync.WaitGroup
+		sched.Add(1)
+		go func() {
+			defer sched.Done()
+			n.sched.run(ctx)
+		}()
+		defer sched.Wait()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case ev := <-schedCh:
+			n.handleScheduled(ctx, ev)
 		case ev := <-n.ch:
 			n.handle(ctx, ev)
 		case ev := <-n.notifyCh:

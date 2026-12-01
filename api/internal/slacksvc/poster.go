@@ -35,6 +35,10 @@ type ScheduledPoster interface {
 	// ScheduledReady reports, consuming and recording nothing, whether n scheduled posts to channel
 	// at prio would be paced without a refusal now, and when they would be (SlackBudget.ScheduledReady).
 	ScheduledReady(channel string, prio Priority, n int) (bool, time.Time)
+	// ScheduledNotBefore is the earliest instant the next scheduled post to channel may start (zero:
+	// none pending). The scheduler waits it out before it commits to a send, so the in-poster wait
+	// is normally zero (SlackBudget.ScheduledNotBefore).
+	ScheduledNotBefore(channel string) time.Time
 	// PostScheduled posts one top-level Block Kit message to channel under the call-time pacer and
 	// the scheduled transport. A failure is a *SendError (definite or ambiguous); a pacer refusal is
 	// also errors.Is ErrScheduledPaceRefused and made no request.
@@ -223,6 +227,11 @@ func (p *slackPoster) LookupUserByEmail(ctx context.Context, email string) (stri
 // ScheduledReady is SlackBudget.ScheduledReady for this poster's budget.
 func (p *slackPoster) ScheduledReady(channel string, prio Priority, n int) (bool, time.Time) {
 	return p.budget.ScheduledReady(channel, prio, n)
+}
+
+// ScheduledNotBefore is SlackBudget.ScheduledNotBefore for this poster's budget.
+func (p *slackPoster) ScheduledNotBefore(channel string) time.Time {
+	return p.budget.ScheduledNotBefore(channel)
 }
 
 // PostScheduled posts one Block Kit message for the scheduler: always under the pacer, over the

@@ -1168,6 +1168,19 @@ func TestQuietDecisionsWaitOnlyWithTheOptIn(t *testing.T) {
 			t.Fatalf("the card must be anchored with no revision: %+v", q.row())
 		}
 	})
+	// The first allocated revision is 1, and it is deferred like any other: the bound is on revision 0
+	// alone, so a gate at revision 1 inside the window with the opt-in leaves its row and posts nothing.
+	t.Run("a gate at revision 1 inside the window with the opt-in is deferred", func(t *testing.T) {
+		q := newQuietRun(t, parityCard, quietContext(true), quietInside)
+		gateStage(q)
+		q.rc.GateRevision = 1
+		q.fire("awaiting_approval")
+		q.wantThreadPosts(0, "plan and gate of a revision 1 gate inside the window")
+		q.wantRow(fmt.Sprintf("gate:%s:1", q.id), "decision", "gate")
+		if q.row().GateTs.Valid || len(q.ls.gateSetGen) != 0 || len(q.fq.anchored) != 0 {
+			t.Fatalf("a deferred gate must not stamp or mark the anchor: %+v", q.row())
+		}
+	})
 	t.Run("without the opt-in the gate and the question post at once", func(t *testing.T) {
 		q := newQuietRun(t, parityCard, quietContext(false), quietInside)
 		gateStage(q)

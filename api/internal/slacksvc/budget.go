@@ -316,6 +316,22 @@ func (b *SlackBudget) ScheduledReady(channel string, prio Priority, n int) (bool
 	return !at.After(now), at
 }
 
+// ScheduledNotBefore is the earliest instant the next scheduled chat.postMessage to channel may
+// start (the previous scheduled call's return plus one second); zero when none is pending. It reads
+// and records nothing, so the scheduler can wait that instant out before it commits to a send.
+func (b *SlackBudget) ScheduledNotBefore(channel string) time.Time {
+	if b == nil {
+		return time.Time{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	nb, ok := b.chanNotBefore[channel]
+	if !ok || !nb.After(b.now()) {
+		return time.Time{}
+	}
+	return nb
+}
+
 // windowRoomAtLocked is the first instant the rolling log has room for need more calls (now when
 // it already has). The caller holds mu.
 func (b *SlackBudget) windowRoomAtLocked(now time.Time, need int) time.Time {
