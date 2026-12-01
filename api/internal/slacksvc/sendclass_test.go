@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -289,7 +290,7 @@ func TestSendTLSHandshakeFailuresAreDefinite(t *testing.T) {
 		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 		srv.StartTLS()
 		t.Cleanup(srv.Close)
-		p, _ := schedPoster(t, srv.URL) // no scheduledTLS: the test CA is unknown
+		p, _ := schedPoster(t, srv.URL) // the test CA is not trusted
 		_, err := postScheduledOnce(p)
 		if err == nil || !IsDefiniteSendFailure(err) {
 			t.Fatalf("err = %v, want a definite handshake failure", err)
@@ -370,8 +371,24 @@ func TestSendUnrecognisedErrorWithNothingWrittenIsAmbiguous(t *testing.T) {
 	}
 }
 
-// The scheduled transport speaks HTTP/1.1 only: a TLS server that offers h2 still sees 1.1, while
-// the stock test client against the same server is on h2 (so the server really would speak it).
+// trustTestServer lets p's scheduled transport trust srv's certificate and changes nothing else of
+// the TLS config the production transport was built with (so what the test sees is what ships). It
+// returns that config.
+func trustTestServer(t *testing.T, p *slackPoster, srv *httptest.Server) *tls.Config {
+	t.Helper()
+	cfg := p.scheduledClient().Transport.(*http.Transport).TLSClientConfig
+	if cfg == nil {
+		t.Fatal("the scheduled transport has no TLS config")
+	}
+	cfg.RootCAs = x509.NewCertPool()
+	cfg.RootCAs.AddCert(srv.Certificate())
+	return cfg
+}
+
+// The scheduled transport speaks HTTP/1.1 only: a TLS server that offers h2 still sees 1.1 and a
+// request that goes through, because the transport neither offers h2 in ALPN nor can speak it,
+// while the stock test client against the same server is on h2 (so the server really would pick
+// it). The transport keeps the TLS config it ships with; only the test server's CA is added.
 func TestScheduledTransportIsHTTP11Only(t *testing.T) {
 	var proto atomic.Int64
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -395,15 +412,59 @@ func TestScheduledTransportIsHTTP11Only(t *testing.T) {
 		t.Fatalf("control: the server did not negotiate h2 (ProtoMajor %d)", proto.Load())
 	}
 
-	pool := x509.NewCertPool()
-	pool.AddCert(srv.Certificate())
 	p, _ := schedPoster(t, srv.URL)
-	p.scheduledTLS = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	cfg := trustTestServer(t, p, srv)
+	if slices.Contains(cfg.NextProtos, "h2") {
+		t.Fatalf("the scheduled transport offers h2 in ALPN: %v", cfg.NextProtos)
+	}
 	if _, err := postScheduledOnce(p); err != nil {
 		t.Fatal(err)
 	}
 	if proto.Load() != 1 {
 		t.Fatalf("scheduled post arrived as HTTP/%d, want HTTP/1.1", proto.Load())
+	}
+}
+
+// A failure after the request was written stays ambiguous even when its error looks like a
+// pre-write one. The server reads the whole request, then writes bytes that are not a TLS record
+// straight to the socket under the TLS layer, so the client fails with a tls.RecordHeaderError, a type
+// isPreWriteFailure recognises and calls definite while nothing is known to have been written. Only
+// the transport's WroteRequest hook, through the real PostScheduled, makes the outcome ambiguous.
+func TestSendFailureAfterTheWriteIsAmbiguousThroughTheRealHook(t *testing.T) {
+	var bodies atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if len(body) > 0 {
+			bodies.Add(1)
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = conn.(*tls.Conn).NetConn().Write([]byte("this is not a TLS record"))
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(io.Discard, conn) // until the client gives up on the connection
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	p, _ := schedPoster(t, srv.URL)
+	trustTestServer(t, p, srv)
+
+	_, err := postScheduledOnce(p)
+	var rh tls.RecordHeaderError
+	if !errors.As(err, &rh) {
+		t.Fatalf("err = %v, want a TLS record header error", err)
+	}
+	if classifySend(err, false) != SendDefinite {
+		t.Fatalf("control: with nothing written %v must read as a pre-write failure", err)
+	}
+	if IsDefiniteSendFailure(err) {
+		t.Fatalf("a failure after the request was written was classified definite, would be re-sent: %v", err)
+	}
+	if bodies.Load() != 1 {
+		t.Fatalf("server received %d bodies, want exactly 1", bodies.Load())
 	}
 }
 

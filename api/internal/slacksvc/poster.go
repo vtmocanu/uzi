@@ -24,11 +24,9 @@ type slackPoster struct {
 	apiURL   string       // "" = real Slack (set by tests)
 	budget   *SlackBudget // chat.update admission and the chat.postMessage hold/pacer; nil = unlimited
 
-	// schedOnce builds sched, the HTTP client PostScheduled alone uses (newScheduledHTTPClient);
-	// scheduledTLS lets a test trust an httptest server's certificate on it.
-	schedOnce    sync.Once
-	sched        *http.Client
-	scheduledTLS *tls.Config
+	// schedOnce builds sched, the HTTP client PostScheduled alone uses (newScheduledHTTPClient).
+	schedOnce sync.Once
+	sched     *http.Client
 }
 
 // ScheduledPoster is the optional Poster capability the scheduler (quiet-hours summaries, the daily
@@ -264,7 +262,7 @@ func (p *slackPoster) scheduledClient() *http.Client {
 		if p.client != nil {
 			timeout = p.client.Timeout
 		}
-		p.sched = newScheduledHTTPClient(timeout, p.scheduledTLS)
+		p.sched = newScheduledHTTPClient(timeout)
 	})
 	return p.sched
 }
@@ -275,10 +273,13 @@ func (p *slackPoster) scheduledClient() *http.Client {
 // (persistConn.shouldRetryRequest) retries only on a reused connection and only when nothing was
 // written or the request is replayable (GET, HEAD, OPTIONS, TRACE or an Idempotency-Key header); a
 // chat.postMessage POST is not replayable. The transport is a clone of http.DefaultTransport (proxy
-// and timeouts as everywhere else) with HTTP/2 off: an empty, non-nil TLSNextProto is net/http's
-// documented switch. A proxy that answers CONNECT with anything but 200 fails with a
-// proxyConnectError, which classifySend recognises as a pre-write failure.
-func newScheduledHTTPClient(timeout time.Duration, tlsConf *tls.Config) *http.Client {
+// and timeouts as everywhere else) with HTTP/2 off in two places, both needed: an empty, non-nil
+// TLSNextProto is net/http's documented switch (no h2 handler), but the clone keeps the TLS config
+// that http2 configuration gave the default transport, whose NextProtos still offers "h2" in ALPN;
+// a server that picked it would then be spoken to in HTTP/1.1 over an h2 connection. So the TLS
+// config's NextProtos is exactly ["http/1.1"]. A proxy that answers CONNECT with anything but 200
+// fails with a proxyConnectError, which classifySend recognises as a pre-write failure.
+func newScheduledHTTPClient(timeout time.Duration) *http.Client {
 	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = dt.Clone()
@@ -287,9 +288,10 @@ func newScheduledHTTPClient(timeout time.Duration, tlsConf *tls.Config) *http.Cl
 	}
 	tr.ForceAttemptHTTP2 = false
 	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-	if tlsConf != nil {
-		tr.TLSClientConfig = tlsConf.Clone()
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	tr.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
 		if res.StatusCode != http.StatusOK {
 			return &proxyConnectError{status: res.Status}

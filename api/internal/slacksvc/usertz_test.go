@@ -670,6 +670,193 @@ func TestRefreshUserTZIsSingleFlight(t *testing.T) {
 	}
 }
 
+// doneProbeCtx closes probed the first time its Done is asked for. RefreshUserTZ asks only when a
+// caller that found a flight in progress is about to block on it, so a closed probed proves the
+// caller has joined that flight.
+type doneProbeCtx struct {
+	context.Context
+	probed chan struct{}
+	once   sync.Once
+}
+
+func newDoneProbeCtx() *doneProbeCtx {
+	return &doneProbeCtx{Context: context.Background(), probed: make(chan struct{})}
+}
+
+func (c *doneProbeCtx) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.probed) })
+	return c.Context.Done()
+}
+
+func awaitTZ[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+// tzJoinedWaiter runs two RefreshUserTZ calls for one user: the first, under leaderCtx, leads a
+// flight and parks in its lookup (the caller's looker closes entered there); the second is proven
+// to have joined that flight, and then unpark runs. It returns both results.
+func tzJoinedWaiter(leaderCtx context.Context, t *testing.T, n *Notifier, user uuid.UUID, entered <-chan struct{},
+	leaderForce, waiterForce bool, unpark func()) (leaderErr, waiterErr error) {
+	t.Helper()
+	leader, waiter := make(chan error, 1), make(chan error, 1)
+	go func() { leader <- n.RefreshUserTZ(leaderCtx, user, leaderForce) }()
+	awaitTZ(t, entered, "the leader's lookup")
+	wctx := newDoneProbeCtx()
+	go func() { waiter <- n.RefreshUserTZ(wctx, user, waiterForce) }()
+	awaitTZ(t, wctx.probed, "the second caller to join the flight")
+	unpark()
+	return awaitTZ(t, leader, "the leader"), awaitTZ(t, waiter, "the waiter")
+}
+
+// A waiter whose leader fetched for a link that is gone by the time the flight ends does not take
+// the leader's result (which was fenced out and stored nothing): it fetches for the current link.
+func TestRefreshUserTZWaiterRerunsWhenTheLinkChangedUnderTheLeader(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		newID string
+	}{
+		{"relinked to another Slack id", "U2"},
+		{"unlinked and re-confirmed the same id", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTZUser()
+			entered, release := make(chan struct{}), make(chan struct{})
+			p := &tzLooker{}
+			p.fn = func(_ context.Context, id string) (string, error) {
+				if p.lookups.Load() == 1 {
+					close(entered)
+					<-release
+				}
+				return map[string]string{"U1": "Asia/Tokyo", "U2": "Europe/Bucharest"}[id], nil
+			}
+			n := &Notifier{store: st, poster: p}
+			lerr, werr := tzJoinedWaiter(context.Background(), t, n, uuid.New(), entered, false, false, func() {
+				st.relink(tc.newID)
+				close(release)
+			})
+			if lerr != nil || werr != nil {
+				t.Fatalf("leader err %v, waiter err %v", lerr, werr)
+			}
+			wantID := "U1"
+			wantTZ := "Asia/Tokyo"
+			if tc.newID != "" {
+				wantID, wantTZ = tc.newID, "Europe/Bucharest"
+			}
+			if p.lookups.Load() != 2 || p.ids[0] != "U1" || p.ids[1] != wantID {
+				t.Fatalf("lookups %d for %v, want a second one for %s", p.lookups.Load(), p.ids, wantID)
+			}
+			if st.forID.String != wantID || st.tz.String != wantTZ || !st.fetched.Valid {
+				t.Fatalf("the current link was not fetched: for=%+v tz=%+v fetched=%+v", st.forID, st.tz, st.fetched)
+			}
+			if sets, records := st.counts(); sets != 2 || records != 0 {
+				t.Fatalf("sets %d records %d, want the leader's fenced-out write and the waiter's", sets, records)
+			}
+			if got := st.sets[1]; got.ForID != wantID || !got.ConfirmedAt.Time.Equal(st.confirm.Time) {
+				t.Fatalf("the waiter wrote %+v, want the current link", got)
+			}
+		})
+	}
+}
+
+// A leader whose own context ended hands a waiter with a live context no verdict about Slack: the
+// waiter fetches for itself instead of returning the leader's context.Canceled.
+func TestRefreshUserTZWaiterRerunsWhenTheLeaderWasCancelled(t *testing.T) {
+	st := newTZUser()
+	entered := make(chan struct{})
+	p := &tzLooker{}
+	p.fn = func(ctx context.Context, _ string) (string, error) {
+		if p.lookups.Load() == 1 {
+			close(entered)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "Europe/Bucharest", nil
+	}
+	n := &Notifier{store: st, poster: p}
+	leaderCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lerr, werr := tzJoinedWaiter(leaderCtx, t, n, uuid.New(), entered, false, false, cancel)
+	if !errors.Is(lerr, context.Canceled) {
+		t.Fatalf("leader err = %v, want its own cancellation", lerr)
+	}
+	if werr != nil {
+		t.Fatalf("waiter err = %v, want its own fetch to succeed", werr)
+	}
+	if p.lookups.Load() != 2 {
+		t.Fatalf("%d lookups, want the waiter's own after the leader's", p.lookups.Load())
+	}
+	if sets, records := st.counts(); sets != 1 || records != 0 || st.tz.String != "Europe/Bucharest" {
+		t.Fatalf("sets %d records %d tz %+v, want only the waiter's answer stored", sets, records, st.tz)
+	}
+}
+
+// A forced waiter is not served by a flight whose leader did not force (its fetch may have been
+// skipped by the daily cadence, or may predate the trigger); a flight whose leader forced already
+// did what the waiter asked, and an unforced waiter is served by either.
+func TestRefreshUserTZForcedWaiterRerunsOnlyForAnUnforcedLeader(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		leaderForce, waiterForce bool
+		lookups                  int64
+	}{
+		{"forced waiter, unforced leader", false, true, 2},
+		{"unforced waiter, unforced leader", false, false, 1},
+		{"forced waiter, forced leader", true, true, 1},
+		{"unforced waiter, forced leader", true, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTZUser()
+			entered, release := make(chan struct{}), make(chan struct{})
+			p := &tzLooker{}
+			p.fn = func(context.Context, string) (string, error) {
+				if p.lookups.Load() == 1 {
+					close(entered)
+					<-release
+				}
+				return "Europe/Bucharest", nil
+			}
+			n := &Notifier{store: st, poster: p}
+			lerr, werr := tzJoinedWaiter(context.Background(), t, n, uuid.New(), entered, tc.leaderForce, tc.waiterForce,
+				func() { close(release) })
+			if lerr != nil || werr != nil {
+				t.Fatalf("leader err %v, waiter err %v", lerr, werr)
+			}
+			if got := p.lookups.Load(); got != tc.lookups {
+				t.Fatalf("%d lookups, want %d", got, tc.lookups)
+			}
+		})
+	}
+}
+
+// A waiter on a link that did not change shares the leader's failure, and the one attempt it
+// recorded: it does not look the zone up again.
+func TestRefreshUserTZWaiterSharesTheLeadersFailureOnTheSameLink(t *testing.T) {
+	boom := errors.New("slack is down")
+	st := newTZUser()
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := &tzLooker{}
+	p.fn = func(context.Context, string) (string, error) {
+		close(entered)
+		<-release
+		return "", boom
+	}
+	n := &Notifier{store: st, poster: p}
+	lerr, werr := tzJoinedWaiter(context.Background(), t, n, uuid.New(), entered, false, false, func() { close(release) })
+	if !errors.Is(lerr, boom) || !errors.Is(werr, boom) {
+		t.Fatalf("leader err %v, waiter err %v, want both to be the lookup failure", lerr, werr)
+	}
+	if sets, records := st.counts(); p.lookups.Load() != 1 || sets != 0 || records != 1 {
+		t.Fatalf("lookups %d sets %d records %d, want one lookup and one recorded attempt", p.lookups.Load(), sets, records)
+	}
+}
+
 // Flights are per user.
 func TestRefreshUserTZFlightsArePerUser(t *testing.T) {
 	st := newTZUser()

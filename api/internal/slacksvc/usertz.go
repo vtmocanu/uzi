@@ -234,14 +234,39 @@ type tzFlightKey struct {
 	user uuid.UUID
 }
 
+// tzLink is the link a fetch is fenced on: the resolved Slack id and the confirmation instant. The
+// zero value is "no link" (no row, or nothing resolved).
+type tzLink struct {
+	id        string
+	confirmed pgtype.Timestamptz
+}
+
+func tzLinkOf(row store.GetSlackNotifyContextRow) tzLink {
+	return tzLink{id: row.SlackResolvedID.String, confirmed: row.SlackLinkConfirmedAt}
+}
+
+func (a tzLink) same(b tzLink) bool {
+	return a.id == b.id && a.confirmed.Valid == b.confirmed.Valid && a.confirmed.Time.Equal(b.confirmed.Time)
+}
+
+// tzFlight is one fetch in progress. Everything but done is written by the leader before done is
+// closed and read by waiters only after it.
 type tzFlight struct {
 	done chan struct{}
 	err  error
+
+	force    bool   // the leader was called with force
+	read     bool   // the leader read the link (link is what it read)
+	link     tzLink // the link the leader's fetch was fenced on
+	ctxEnded bool   // err is the leader's own context ending
 }
 
 // RefreshUserTZ fetches the user's Slack time zone and persists the outcome. It is single-flight
 // per user: a caller that finds a fetch in progress waits for its result (or for its own context)
-// instead of fetching again.
+// instead of fetching again, and takes that result unless it does not answer the caller: the link
+// the leader read is no longer the current one (a relink, or an unlink and re-confirm, since), the
+// caller forces a fetch the leader did not, or the leader's own context ended it. The caller then
+// leads a fetch of its own (or joins the next flight and asks again).
 //
 // It skips, with no Slack call and a nil error, when the user is not linked or the link is not
 // confirmed, when the store or the poster cannot do the fetch, and, unless force is set, when an
@@ -257,30 +282,64 @@ type tzFlight struct {
 // so a handler whose 5 s bound expired mid-call still records the attempt.
 func (n *Notifier) RefreshUserTZ(ctx context.Context, userID uuid.UUID, force bool) error {
 	key := tzFlightKey{n: n, user: userID}
-	tzFlights.mu.Lock()
-	if f, ok := tzFlights.m[key]; ok {
+	for {
+		tzFlights.mu.Lock()
+		f, ok := tzFlights.m[key]
+		if !ok {
+			f = &tzFlight{done: make(chan struct{}), force: force}
+			tzFlights.m[key] = f
+			tzFlights.mu.Unlock()
+			return n.leadTZFlight(ctx, key, f, userID, force)
+		}
 		tzFlights.mu.Unlock()
 		select {
 		case <-f.done:
-			return f.err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if n.flightServes(ctx, f, userID, force) {
+			return f.err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	f := &tzFlight{done: make(chan struct{})}
-	tzFlights.m[key] = f
-	tzFlights.mu.Unlock()
+}
+
+// leadTZFlight runs the fetch for the flight f this caller registered, then ends the flight.
+func (n *Notifier) leadTZFlight(ctx context.Context, key tzFlightKey, f *tzFlight, userID uuid.UUID, force bool) error {
 	defer func() {
 		tzFlights.mu.Lock()
 		delete(tzFlights.m, key)
 		tzFlights.mu.Unlock()
 		close(f.done)
 	}()
-	f.err = n.refreshUserTZ(ctx, userID, force)
+	f.err = n.refreshUserTZ(ctx, userID, force, f)
+	f.ctxEnded = f.err != nil && ctx.Err() != nil && errors.Is(f.err, ctx.Err())
 	return f.err
 }
 
-func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bool) error {
+// flightServes reports whether the ended flight f answers a waiter that joined it. It does not
+// when the leader's own context ended it (that is the leader's verdict, not Slack's), when the
+// waiter forces a fetch the leader did not, or when the link the leader read differs from the
+// current one: the leader's answer was fetched for, and fenced on, a link that is gone. A link
+// that cannot be read now is not known to match.
+func (n *Notifier) flightServes(ctx context.Context, f *tzFlight, userID uuid.UUID, force bool) bool {
+	if f.ctxEnded || (force && !f.force) {
+		return false
+	}
+	st := n.tzStore()
+	if !f.read || st == nil {
+		return true // the leader never read a link, and nor would this caller
+	}
+	row, err := st.GetSlackNotifyContext(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		row, err = store.GetSlackNotifyContextRow{}, nil
+	}
+	return err == nil && f.link.same(tzLinkOf(row))
+}
+
+func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bool, f *tzFlight) error {
 	st := n.tzStore()
 	looker, _ := n.poster.(userTZLooker)
 	if st == nil || looker == nil {
@@ -288,11 +347,13 @@ func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bo
 	}
 	row, err := st.GetSlackNotifyContext(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
+		f.read = true // the zero link
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read slack time zone context: %w", err)
 	}
+	f.read, f.link = true, tzLinkOf(row)
 	if !row.SlackResolvedID.Valid || row.SlackResolvedID.String == "" || !row.SlackLinkConfirmedAt.Valid {
 		return nil
 	}

@@ -517,33 +517,54 @@ func TestPaceRefusesAChannelNotBeforeFurtherThanASecond(t *testing.T) {
 	}
 }
 
-// Concurrent paced calls serialize: the mutex is held across a whole call, so two goroutines never
-// have a request in flight together, whatever the goroutine topology.
+// Concurrent paced calls serialize: a second paced call, to another channel and so with nothing
+// to wait for, does not enter its call while the first is still inside its own, and does once the
+// first has returned. The first call parks on a channel, so nothing here depends on timing for the
+// outcome; the only real-time wait is the bounded look for an entry that must not happen.
 func TestPaceSerializesConcurrentCalls(t *testing.T) {
 	e := newPaceEnv()
-	var inFlight, peak int
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = e.b.paceCall(context.Background(), fmt.Sprintf("D%d", i), PriorityDecision, func() error {
-				mu.Lock()
-				inFlight++
-				peak = max(peak, inFlight)
-				mu.Unlock()
-				e.c.advance(10 * time.Millisecond)
-				mu.Lock()
-				inFlight--
-				mu.Unlock()
-				return nil
-			})
-		}()
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
+	go func() {
+		firstDone <- e.b.paceCall(context.Background(), "D1", PriorityDecision, func() error {
+			entered <- "first"
+			<-release
+			return nil
+		})
+	}()
+	if got := <-entered; got != "first" {
+		t.Fatalf("%q entered first", got)
 	}
-	wg.Wait()
-	if peak != 1 {
-		t.Fatalf("%d paced calls were in flight together", peak)
+	go func() {
+		secondDone <- e.b.paceCall(context.Background(), "D2", PriorityDecision, func() error {
+			entered <- "second"
+			return nil
+		})
+	}()
+	select {
+	case got := <-entered:
+		t.Fatalf("the %s paced call entered its call while the first was still in flight", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case got := <-entered:
+		if got != "second" {
+			t.Fatalf("%q entered after the release", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second paced call never ran after the first returned")
+	}
+	for i, done := range []chan error{firstDone, secondDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("call %d: %v", i+1, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("call %d never returned", i+1)
+		}
 	}
 }
 
@@ -605,12 +626,15 @@ func (s *pacedSlack) poster(tokenDelay func() time.Duration) *slackPoster {
 }
 
 // Through the real poster and a stub server that records server-side receipt instants on the fake
-// clock: a slow post and then a fast post to the same channel reach the server at least a second
-// after the first one was answered (the pacer stamps at the call's return).
+// clock: consecutive posts to the same channel, two marked PostBlocks and then two PostScheduled,
+// each reach the server exactly a second after the previous one was answered, although the server
+// spends 500ms on each and every token read costs 300ms. Exactly, because the pacer stamps at the
+// call's return and sits immediately before the request, after the token read: a pacer ahead of the
+// token read would put the request the token read's 300ms later than that.
 func TestPosterPacesAtTheCallAgainstTheServersInstants(t *testing.T) {
 	e := newPaceEnv()
 	s := newPacedSlack(t, e, 500*time.Millisecond)
-	p := s.poster(func() time.Duration { return 0 })
+	p := s.poster(func() time.Duration { return 300 * time.Millisecond })
 	ctx := WithScheduledPacing(context.Background())
 	if _, err := p.PostBlocks(ctx, "D1", "", "first", nil); err != nil {
 		t.Fatal(err)
@@ -621,8 +645,11 @@ func TestPosterPacesAtTheCallAgainstTheServersInstants(t *testing.T) {
 	if _, err := p.PostScheduled(ctx, "D1", "third", nil); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := p.PostScheduled(context.Background(), "D1", "fourth", nil); err != nil {
+		t.Fatal(err)
+	}
 	got := s.received()
-	if len(got) != 3 {
+	if len(got) != 4 {
 		t.Fatalf("server received %d posts", len(got))
 	}
 	for i := 1; i < len(got); i++ {
