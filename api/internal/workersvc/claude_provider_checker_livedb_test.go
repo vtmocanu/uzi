@@ -507,13 +507,14 @@ func TestClaudeProviderCheckerPairsLiveDB(t *testing.T) {
 // records one decision event and no synthetic verdict, the code stage decides failed/checker_unavailable
 // with no plan event.
 //
-// Three more rows pin the generation fences between assembly and the finisher as a layered outcome
-// (nothing decided), with the key revoked in all three:
+// Three more rows pin the generation fences between assembly and the finisher, with the key revoked in all
+// three, so that the finisher decides nothing in each:
 //   - a child claim generation superseded after assembly (both stages) is refused first by the
 //     child-generation predicate of the finisher's lead-first lock, so the claim idles before its credential
-//     re-check and decides nothing;
-//   - a stale cross_checks.lead_claim_generation (plan stage only, the one stage whose snapshot row is
-//     mutable) is refused first by the lead-generation predicate of that same lock and decides nothing; a
+//     re-check and the check stays pending (a layered outcome: later fences would refuse it too);
+//   - a stale cross_checks.lead_claim_generation (plan stage only, the one stage whose lead_claim_generation
+//     the schema lets a direct write change) is refused first by the lead-generation predicate of that same
+//     lock and the check stays pending; a
 //     direct DecidePlanCrossCheck call then isolates the decide statement's copy of that predicate, refused
 //     at the stale value and accepted once the generation is restored;
 //   - a lead generation change is settled by the production trigger, which decides the pending check
@@ -699,7 +700,7 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 			// reaching the credential re-check. No single lock predicate is isolated here (the child is
 			// released, the check is no longer pending and the lead generation differs). The child-generation
 			// row above and the plan-only lead-generation row below each falsify one lock predicate alone in
-			// their setup, and the lead row also isolates DecidePlanCrossCheck's copy by a direct call. The revoke
+			// their setup, and the lead-generation row also isolates DecidePlanCrossCheck's copy by a direct call. The revoke
 			// stays to show that even a revoked key yields the trigger's superseded settlement, never the
 			// refusal's checker_unavailable.
 			hookRan := false
@@ -800,8 +801,9 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 		// one value alone.
 		//
 		// Production never reaches this state: a plan check's lead_claim_generation is written once, from a
-		// generation checked under the lead lock, no query updates it, and runs_settle_exited_plan_cross_check
-		// settles the latest round whenever the lead's generation moves. The direct write isolates a
+		// generation checked under the lead lock of a claimed or running, unreleased lead, no query updates it,
+		// and runs_settle_exited_plan_cross_check settles the latest round when the claim_generation of such a
+		// lead changes or the lead leaves claimed/running or is released. The direct write isolates a
 		// predicate that is defense in depth behind that trigger. The code stage has no such row:
 		// enforce_code_cross_check_snapshot refuses any change to lead_claim_generation ("immutable code
 		// cross-check snapshot"), and moving the lead's generation instead fires
