@@ -2917,6 +2917,65 @@ func TestHomeNoBotToken_StaysQuietForAnHourAndKeepsTheRevocationWork(t *testing.
 	}
 }
 
+// The same wait with NOTHING queued: no hook clear and no owner key, so no job reaches the
+// installation bind ahead of the repair pass, and the pass's own no-token branch is the only thing
+// that looks for the token again. It must do so within one homeSweepInterval (mutant: that branch
+// waits 24 hours), and the pass it then runs must clear a row whose link ended while there was no
+// token, the way a hook clear would.
+func TestHomeNoBotToken_NothingQueuedStillRepairsWithinOneIntervalOfTheTokenAppearing(t *testing.T) {
+	e := newHPEnv(t)
+	e.open("U2", "")
+	e.open("U3", "")
+	e.drain()
+	if e.view("U2") != "view" || e.view("U3") != "view" {
+		t.Fatalf("setup: Slack shows %q for U2 and %q for U3", e.view("U2"), e.view("U3"))
+	}
+	claims := e.store.count("ClaimSlackHomeRecheck")
+
+	// The process now runs with no bot token.
+	var mu sync.Mutex
+	token := ""
+	poster := NewPoster(func(context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return token, nil
+	}, nil, e.budget).(*slackPoster)
+	pub, err := newHomePublisher(e.cfg, &hpTokenAPI{hpSlack: e.slack, poster: poster})
+	if err != nil {
+		t.Fatalf("newHomePublisher: %v", err)
+	}
+	e.pub = pub
+
+	// U2's link ended and no hook was told: only a repair pass can find the mismatch.
+	e.store.unlink("U2")
+
+	e.run(2 * time.Minute)
+	if got := e.store.count("ClaimSlackHomeRecheck"); got != claims {
+		t.Errorf("%d repair passes claimed rows with no bot token", got-claims)
+	}
+	if e.view("U2") != "view" {
+		t.Fatalf("Slack shows %q for U2: nothing could have been sent without a token", e.view("U2"))
+	}
+
+	// The token appears: the next pass is due within one interval of the failed one, and clears U2.
+	mu.Lock()
+	token = "tok"
+	mu.Unlock()
+	e.run(homeSweepInterval + time.Second)
+	if got := e.store.count("ClaimSlackHomeRecheck") - claims; got != 1 {
+		t.Errorf("%d repair passes within %v of the token appearing, want 1", got, homeSweepInterval+time.Second)
+	}
+	if e.view("U2") != "link" {
+		t.Errorf("U2's revoked Home shows %q once the token appeared, want the link prompt", e.view("U2"))
+	}
+	if r := e.mustRow("U2"); r.hasRunData {
+		t.Errorf("U2's ledger row still says run data may be shown: %+v", r)
+	}
+	if e.view("U3") != "view" || !e.mustRow("U3").hasRunData {
+		t.Errorf("U3 is still linked, but Slack shows %q and its row is %+v", e.view("U3"), e.mustRow("U3"))
+	}
+}
+
 // An installation error that is not "no token" (a failing settings read, auth.test refusing) is a
 // fault: it still warns and backs off 5 s, doubling.
 func TestHomeInstallUnavailable_OtherErrorsStillWarnAndBackOff(t *testing.T) {

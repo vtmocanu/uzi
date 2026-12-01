@@ -16,8 +16,9 @@ import (
 //
 //   - one budget: the poster spends the *SlackBudget the publisher reads without consuming, so both
 //     hold the one value built once;
-//   - the publisher is built from that poster and the Home source that SetHandler later binds, and
-//     the event handlers carry it as Home beside the replier;
+//   - the publisher is built from that poster, the Home source that SetHandler later binds, the
+//     settings cache's public base URL and the delivery verifier's Reset, and the event handlers
+//     carry it as Home beside the replier;
 //   - the linker's and the handler's link-change hooks both call the publisher;
 //   - the publisher's goroutine, and the first request the server accepts, come after the source has
 //     its run reader and the handler its hook.
@@ -233,10 +234,15 @@ func TestMainWiresSlackHome(t *testing.T) {
 		t.Errorf("slackPoster is %s, want slacksvc.NewPoster(..., slackBudget)", exprStr(poster))
 	}
 
-	// The publisher: from that poster and budget, and the source SetHandler binds below.
+	// The publisher: from that poster and budget, and the source SetHandler binds below. It reads the
+	// public base URL from the settings cache, and resets the delivery verifier's Slack-id-keyed DM
+	// cache when the bot token switches installations (its only reset, so dropping it goes unseen).
 	pubAt, pub := m.define("slackHome")
 	m.wantFields("slacksvc.NewHomePublisher config", m.litArg(pub, "slacksvc.NewHomePublisher", 0, "slacksvc.HomePublisherConfig"),
-		[][2]string{{"Poster", "slackPoster"}, {"Budget", "slackBudget"}, {"Source", "slackHomeSrc"}})
+		[][2]string{
+			{"Poster", "slackPoster"}, {"Budget", "slackBudget"}, {"Source", "slackHomeSrc"},
+			{"BaseURL", "settingsCache.PublicBaseURL"}, {"ResetDelivery", "slackDelivery.Reset"},
+		})
 	if _, src := m.define("slackHomeSrc"); exprStr(src.Fun) != "newSlackHomeSource" {
 		t.Errorf("slackHomeSrc is %s, want newSlackHomeSource(...)", exprStr(src))
 	}

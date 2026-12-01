@@ -515,10 +515,11 @@ func (p *HomePublisher) bind(ctx context.Context) (*homeBind, error) {
 }
 
 // bindFailed logs a failed bind and reports whether it only means no bot token is configured, the
-// default state of a fresh install. That is not a fault: it logs at Debug, and the caller waits a
-// whole homeSweepInterval instead of backing off, because only someone adding the token changes
-// it. It does not look at slack_enabled: a clear is still owed when Slack is disabled but a token
-// is set. Any other bind error is a fault and warns (throttled).
+// default state of a fresh install. That is not a fault: it logs at Debug, and clears, owner keys
+// and the pass wait a whole homeSweepInterval instead of backing off (an open is dropped), because
+// only someone adding the token changes it. It does not look at slack_enabled: a clear is still
+// owed when Slack is disabled but a token is set. Any other bind error is a fault and warns
+// (throttled).
 func (p *HomePublisher) bindFailed(err error) (noToken bool) {
 	if errors.Is(err, ErrSlackBotTokenNotConfigured) {
 		p.log.Debug("slacksvc: home installation unavailable: no bot token configured")
