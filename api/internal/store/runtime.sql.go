@@ -1193,6 +1193,30 @@ func (q *Queries) ClaimAutopilotTerminalComment(ctx context.Context, id uuid.UUI
 	return result.RowsAffected(), nil
 }
 
+const claimRejectFanOutBroadcast = `-- name: ClaimRejectFanOutBroadcast :one
+WITH claimed AS (
+    UPDATE server_side_reject_fanouts f
+    SET broadcast_claimed_at = clock_timestamp()
+    WHERE f.run_id = $1 AND f.broadcast_claimed_at IS NULL
+    RETURNING f.run_id AS claimed_run_id
+), settled AS (
+    UPDATE run_user_inputs SET disposition = 'declined'
+    WHERE run_id IN (SELECT claimed_run_id FROM claimed)
+      AND kind = 'scope' AND disposition IS NULL
+)
+SELECT count(*) FROM claimed
+`
+
+// #4868: claim the one-time broadcast of a server-side reject and settle the pending scope
+// audit row in the same statement, so both land or neither does. Returns 1 for the winner
+// and 0 when the marker is absent or already claimed.
+func (q *Queries) ClaimRejectFanOutBroadcast(ctx context.Context, runID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, claimRejectFanOutBroadcast, runID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const claimRun = `-- name: ClaimRun :one
 WITH checker_template_pins AS MATERIALIZED (
     SELECT owners.user_id,
@@ -6706,6 +6730,19 @@ type FailRunAutoStopParams struct {
 // run's streak was recorded only after runOwnedByWorker succeeded.
 func (q *Queries) FailRunAutoStop(ctx context.Context, arg FailRunAutoStopParams) (int64, error) {
 	result, err := q.db.Exec(ctx, failRunAutoStop, arg.FailureReason, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const finishRejectFanOut = `-- name: FinishRejectFanOut :execrows
+DELETE FROM server_side_reject_fanouts WHERE run_id = $1 AND broadcast_claimed_at IS NOT NULL
+`
+
+// #4868: delete the marker once its broadcast was claimed (the judge decision is checked by the caller).
+func (q *Queries) FinishRejectFanOut(ctx context.Context, runID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, finishRejectFanOut, runID)
 	if err != nil {
 		return 0, err
 	}
@@ -13869,6 +13906,40 @@ func (q *Queries) ListDockerBlockedReposForUser(ctx context.Context, arg ListDoc
 	return items, nil
 }
 
+const listDueServerSideRejectFanOuts = `-- name: ListDueServerSideRejectFanOuts :many
+SELECT run_id, created_at, attempts FROM server_side_reject_fanouts
+WHERE next_attempt_at <= now()
+ORDER BY next_attempt_at, created_at
+LIMIT $1
+`
+
+type ListDueServerSideRejectFanOutsRow struct {
+	RunID     uuid.UUID          `json:"run_id"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	Attempts  int32              `json:"attempts"`
+}
+
+// #4868: markers whose next attempt is due, oldest first.
+func (q *Queries) ListDueServerSideRejectFanOuts(ctx context.Context, lim int32) ([]ListDueServerSideRejectFanOutsRow, error) {
+	rows, err := q.db.Query(ctx, listDueServerSideRejectFanOuts, lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDueServerSideRejectFanOutsRow{}
+	for rows.Next() {
+		var i ListDueServerSideRejectFanOutsRow
+		if err := rows.Scan(&i.RunID, &i.CreatedAt, &i.Attempts); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFollowUpInputsForRun = `-- name: ListFollowUpInputsForRun :many
 SELECT id, run_id, kind, body, consumed_at, created_at, question_id, disposition, consumed_claim_generation, consumed_worker_id, applied_at, gate_binding, gate_revision, included_at, inclusion_reported, client_ref FROM run_user_inputs
 WHERE run_id = $1 AND kind IN ('follow_up', 'scope')
@@ -18944,6 +19015,20 @@ func (q *Queries) LockRunForInputReceipt(ctx context.Context, runID uuid.UUID) (
 	return i, err
 }
 
+const lockRunForRejectClaim = `-- name: LockRunForRejectClaim :one
+SELECT id FROM runs WHERE id = $1 FOR KEY SHARE
+`
+
+// #4868: first statement of the broadcast-claim transaction. A key-share lock on the run row
+// blocks behind an in-flight reject tx holding the row for update, so the claim only runs once
+// the reject committed or rolled back.
+func (q *Queries) LockRunForRejectClaim(ctx context.Context, runID uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockRunForRejectClaim, runID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const lowerLimitWaitRetryNow = `-- name: LowerLimitWaitRetryNow :execrows
 UPDATE runs SET retry_not_before = now(), updated_at = now()
 WHERE id = $1 AND user_id = $2 AND status = 'limit_wait'
@@ -23336,10 +23421,10 @@ func (q *Queries) RegisterWorker(ctx context.Context, arg RegisterWorkerParams) 
 const rejectRunServerSide = `-- name: RejectRunServerSide :execrows
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
-    WHERE runs.id = $2 AND runs.user_id = $3
+    WHERE runs.id = $1 AND runs.user_id = $2
   AND runs.status NOT IN ('completed', 'failed', 'cancelled')
-  AND ($4::bigint IS NULL
-       OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $4::bigint))
+  AND ($3::bigint IS NULL
+       OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $3::bigint))
 ), parent_mapping AS MATERIALIZED (
     SELECT candidates.id AS run_id, parent.id AS parent_id
     FROM candidates
@@ -23361,12 +23446,12 @@ WITH candidates AS MATERIALIZED (
     SELECT DISTINCT mapping.run_id
     FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
-)
+), rejected AS (
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'failed', status_since = now(), stop_kind = 'plan_rejected',
     -- PRD #69 M7a: trusted failure class, overlapping stop_kind deliberately (see 00126).
     fail_origin = 'plan_rejected',
-    failure_reason = $1, move_pending_since = CASE WHEN runs.issue_iid IS NOT NULL THEN now() END, finished_at = now(),
+    failure_reason = $4, move_pending_since = CASE WHEN runs.issue_iid IS NOT NULL THEN now() END, finished_at = now(),
     -- PRD #265 D4: "in progress" is meaningless on a terminal run; clear the snapshot.
     milestones_in_progress = NULL,
     milestones_agents = NULL,
@@ -23376,32 +23461,38 @@ UPDATE runs SET plan_cross_check_gate_reason = NULL,
     -- Exit contract (PRD #47 Decision 3): a terminal run carries no health flag.
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
-WHERE runs.id = $2 AND runs.user_id = $3
+WHERE runs.id = $1 AND runs.user_id = $2
   AND runs.status NOT IN ('completed', 'failed', 'cancelled')
   -- PRD #1795 M2 (D5): a reject sent against a revision the run no longer shows does not fail
   -- the run (0 rows; the caller re-reads and answers gate_revision_mismatch).
-  AND ($4::bigint IS NULL
-       OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $4::bigint))
+  AND ($3::bigint IS NULL
+       OR (runs.status = 'awaiting_approval' AND runs.gate_revision = $3::bigint))
   AND runs.id IN (SELECT run_id FROM eligible_candidates)
+  RETURNING runs.id
+)
+INSERT INTO server_side_reject_fanouts (run_id) SELECT id FROM rejected
 `
 
 type RejectRunServerSideParams struct {
-	FailureReason        pgtype.Text `json:"failure_reason"`
 	ID                   uuid.UUID   `json:"id"`
 	UserID               uuid.UUID   `json:"user_id"`
 	ExpectedGateRevision pgtype.Int8 `json:"expected_gate_revision"`
+	FailureReason        pgtype.Text `json:"failure_reason"`
 }
 
 // Server-side plan rejection → failed → origin restore → stamp. stop_kind is
 // stamped 'plan_rejected' in the same statement as the status/failure_reason write
 // (PRD #33 Decision 3), so this failed run is recognised as a deliberate stop
 // regardless of the failure_reason text.
+// #4868: the same statement inserts a server_side_reject_fanouts marker for every run it
+// failed, so a reject whose COMMIT reply was lost still has its terminal fan-out replayed.
+// The :execrows count is the marker insert's row count (one per rejected run).
 func (q *Queries) RejectRunServerSide(ctx context.Context, arg RejectRunServerSideParams) (int64, error) {
 	result, err := q.db.Exec(ctx, rejectRunServerSide,
-		arg.FailureReason,
 		arg.ID,
 		arg.UserID,
 		arg.ExpectedGateRevision,
+		arg.FailureReason,
 	)
 	if err != nil {
 		return 0, err
@@ -27260,6 +27351,18 @@ func (q *Queries) SelfUsage(ctx context.Context, userID uuid.UUID) (SelfUsageRow
 		&i.RunCount,
 	)
 	return i, err
+}
+
+const serverSideRejectFanOutPending = `-- name: ServerSideRejectFanOutPending :one
+SELECT EXISTS (SELECT 1 FROM server_side_reject_fanouts WHERE run_id = $1)
+`
+
+// #4868: whether a fan-out marker exists for the run (replay assist and tests).
+func (q *Queries) ServerSideRejectFanOutPending(ctx context.Context, runID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, serverSideRejectFanOutPending, runID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const setPendingCodexSwitchTarget = `-- name: SetPendingCodexSwitchTarget :execrows
@@ -31985,6 +32088,35 @@ type StampWorkerCredentialSwitchApplyNonceParams struct {
 func (q *Queries) StampWorkerCredentialSwitchApplyNonce(ctx context.Context, arg StampWorkerCredentialSwitchApplyNonceParams) error {
 	_, err := q.db.Exec(ctx, stampWorkerCredentialSwitchApplyNonce, arg.Nonce, arg.ID)
 	return err
+}
+
+const startRejectFanOutAttempt = `-- name: StartRejectFanOutAttempt :one
+UPDATE server_side_reject_fanouts
+SET attempts = attempts + 1,
+    next_attempt_at = clock_timestamp() + LEAST(interval '30 seconds' * power(2, LEAST(attempts, 5)), interval '10 minutes')
+WHERE run_id = $1 AND ($2::bool OR next_attempt_at <= now())
+RETURNING broadcast_claimed_at, attempts
+`
+
+type StartRejectFanOutAttemptParams struct {
+	RunID uuid.UUID `json:"run_id"`
+	Force bool      `json:"force"`
+}
+
+type StartRejectFanOutAttemptRow struct {
+	BroadcastClaimedAt pgtype.Timestamptz `json:"broadcast_claimed_at"`
+	Attempts           int32              `json:"attempts"`
+}
+
+// #4868: begin one fan-out replay attempt for a committed server-side reject. Bumps the
+// attempt counter and pushes next_attempt_at out (exponential, capped) in the same statement,
+// so a crashed attempt is retried later and concurrent sweeps skip it. force bypasses the due
+// check (inline path, Slack path). No row = already finished or not due.
+func (q *Queries) StartRejectFanOutAttempt(ctx context.Context, arg StartRejectFanOutAttemptParams) (StartRejectFanOutAttemptRow, error) {
+	row := q.db.QueryRow(ctx, startRejectFanOutAttempt, arg.RunID, arg.Force)
+	var i StartRejectFanOutAttemptRow
+	err := row.Scan(&i.BroadcastClaimedAt, &i.Attempts)
+	return i, err
 }
 
 const stopWallPark = `-- name: StopWallPark :one

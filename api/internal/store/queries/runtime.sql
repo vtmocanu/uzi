@@ -6869,6 +6869,9 @@ WHERE runs.id = @id
 -- stamped 'plan_rejected' in the same statement as the status/failure_reason write
 -- (PRD #33 Decision 3), so this failed run is recognised as a deliberate stop
 -- regardless of the failure_reason text.
+-- #4868: the same statement inserts a server_side_reject_fanouts marker for every run it
+-- failed, so a reject whose COMMIT reply was lost still has its terminal fan-out replayed.
+-- The :execrows count is the marker insert's row count (one per rejected run).
 WITH candidates AS MATERIALIZED (
     SELECT runs.id, runs.kind FROM runs
     WHERE runs.id = @id AND runs.user_id = @user_id
@@ -6896,7 +6899,7 @@ WITH candidates AS MATERIALIZED (
     SELECT DISTINCT mapping.run_id
     FROM parent_mapping mapping CROSS JOIN parent_lock_set locks
     WHERE (mapping.parent_id IS NULL OR mapping.parent_id = ANY(locks.ids))
-)
+), rejected AS (
 UPDATE runs SET plan_cross_check_gate_reason = NULL,
     status = 'failed', status_since = now(), stop_kind = 'plan_rejected',
     -- PRD #69 M7a: trusted failure class, overlapping stop_kind deliberately (see 00126).
@@ -6917,7 +6920,58 @@ WHERE runs.id = @id AND runs.user_id = @user_id
   -- the run (0 rows; the caller re-reads and answers gate_revision_mismatch).
   AND (sqlc.narg('expected_gate_revision')::bigint IS NULL
        OR (runs.status = 'awaiting_approval' AND runs.gate_revision = sqlc.narg('expected_gate_revision')::bigint))
-  AND runs.id IN (SELECT run_id FROM eligible_candidates);
+  AND runs.id IN (SELECT run_id FROM eligible_candidates)
+  RETURNING runs.id
+)
+INSERT INTO server_side_reject_fanouts (run_id) SELECT id FROM rejected;
+
+-- name: StartRejectFanOutAttempt :one
+-- #4868: begin one fan-out replay attempt for a committed server-side reject. Bumps the
+-- attempt counter and pushes next_attempt_at out (exponential, capped) in the same statement,
+-- so a crashed attempt is retried later and concurrent sweeps skip it. force bypasses the due
+-- check (inline path, Slack path). No row = already finished or not due.
+UPDATE server_side_reject_fanouts
+SET attempts = attempts + 1,
+    next_attempt_at = clock_timestamp() + LEAST(interval '30 seconds' * power(2, LEAST(attempts, 5)), interval '10 minutes')
+WHERE run_id = @run_id AND (@force::bool OR next_attempt_at <= now())
+RETURNING broadcast_claimed_at, attempts;
+
+-- name: LockRunForRejectClaim :one
+-- #4868: first statement of the broadcast-claim transaction. A key-share lock on the run row
+-- blocks behind an in-flight reject tx holding the row for update, so the claim only runs once
+-- the reject committed or rolled back.
+SELECT id FROM runs WHERE id = @run_id FOR KEY SHARE;
+
+-- name: ClaimRejectFanOutBroadcast :one
+-- #4868: claim the one-time broadcast of a server-side reject and settle the pending scope
+-- audit row in the same statement, so both land or neither does. Returns 1 for the winner
+-- and 0 when the marker is absent or already claimed.
+WITH claimed AS (
+    UPDATE server_side_reject_fanouts f
+    SET broadcast_claimed_at = clock_timestamp()
+    WHERE f.run_id = @run_id AND f.broadcast_claimed_at IS NULL
+    RETURNING f.run_id AS claimed_run_id
+), settled AS (
+    UPDATE run_user_inputs SET disposition = 'declined'
+    WHERE run_id IN (SELECT claimed_run_id FROM claimed)
+      AND kind = 'scope' AND disposition IS NULL
+)
+SELECT count(*) FROM claimed;
+
+-- name: FinishRejectFanOut :execrows
+-- #4868: delete the marker once its broadcast was claimed (the judge decision is checked by the caller).
+DELETE FROM server_side_reject_fanouts WHERE run_id = @run_id AND broadcast_claimed_at IS NOT NULL;
+
+-- name: ListDueServerSideRejectFanOuts :many
+-- #4868: markers whose next attempt is due, oldest first.
+SELECT run_id, created_at, attempts FROM server_side_reject_fanouts
+WHERE next_attempt_at <= now()
+ORDER BY next_attempt_at, created_at
+LIMIT @lim;
+
+-- name: ServerSideRejectFanOutPending :one
+-- #4868: whether a fan-out marker exists for the run (replay assist and tests).
+SELECT EXISTS (SELECT 1 FROM server_side_reject_fanouts WHERE run_id = @run_id);
 
 -- name: UpdateRunLastSeq :execrows
 -- Advance the message high-water mark (never regresses) AND bump last_activity_at
