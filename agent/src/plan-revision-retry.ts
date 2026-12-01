@@ -441,7 +441,7 @@ export class PlanRevisionRecovery {
     const text = kind === "excluded"
       ? `${subject}; this flight cannot acknowledge that plan gate (legacy gate, frozen milestones or worker memory enrollment). This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats.`
       : kind === "refused"
-        ? `${subject}; the api refused the retained plan gate acknowledgment. This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats.`
+        ? `${subject}; the api refused the retained plan gate acknowledgment. This flight stops without starting the revision; check the run's current state; cancel and redispatch if this repeats.`
         : `${subject}; the outcome of the plan gate acknowledgment is unknown and the plan gate may already be shown. This flight stops without starting the revision; cancel and redispatch if this repeats.`;
     try { await this.deps.notice(text); } catch { /* the stop below is the outcome; a notice is best effort */ }
   }

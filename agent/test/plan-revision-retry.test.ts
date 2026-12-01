@@ -638,9 +638,11 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
       else assert.doesNotMatch(text, wording, `a ${kind} stop must not carry the ${other} wording`);
     assert.match(text, /This flight stops without starting the revision; /);
     assert.match(text, /cancel and redispatch if this repeats\.$/);
-    // Only the unconfirmed stop cannot promise a reschedule: the plan gate may already be shown.
-    if (kind === "unconfirmed") assert.doesNotMatch(text, /the server will reschedule or park the run/);
-    else assert.match(text, /the server will reschedule or park the run; cancel and redispatch/);
+    // Only the excluded stop (no write, row still claimed) may promise a reschedule. A refused acknowledgment can meet
+    // a paused or terminal row, and an unconfirmed one may already show the plan gate, so neither promises one.
+    if (kind === "excluded") assert.match(text, /the server will reschedule or park the run; cancel and redispatch/);
+    else assert.doesNotMatch(text, /the server will reschedule or park the run/);
+    if (kind === "refused") assert.match(text, /This flight stops without starting the revision; check the run's current state; cancel and redispatch/);
     return text;
   };
   // The 240-wait tests fail fast, not by spinning, when a wait escapes the proof budget: the sleep seam throws past the cap.
