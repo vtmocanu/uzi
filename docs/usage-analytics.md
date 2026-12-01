@@ -419,9 +419,9 @@ figures describe that seed only, not a production database.
   against 13.8 s before; the whole scheduled pass of all five sections took
   about 5 minutes 47 seconds against its 10 minute budget, almost all of it
   Spend.
-- The total request time does not rise by exactly the supporting step: for
-  owner-scoped all-time requests the unchanged cohort statement varied between
-  runs by about 40 ms, more than their supporting step of about 28 ms.
+- The total request time does not rise by exactly the supporting step,
+  because the unchanged cohort statement's own time also varied between the
+  two measurements, in either direction.
   `latest` is not bounded by the window, so its cost grows with the scope's
   whole history of supporting failures; on this seed it sorts about 9,000 rows
   for all users.
