@@ -283,7 +283,8 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 
 - **Cohort.** Runs are chosen by **creation time**, like Spend: a run belongs
   to the window its `created_at` falls in, whenever it finished. Only delivery
-  kinds count; `chat`, `judge` and `cross_check` are in no delivery figure, see
+  kinds count; the supporting kinds (`cross_check`, `judge`, `chat`,
+  `eval_trial`, `eval_grade`) are in no delivery figure, see
   `supporting_failures`. A run that has not finished (in flight) is in no
   finished figure.
 - **Not applicable.** When the `kind` filter selects only supporting kinds
@@ -362,27 +363,31 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
   - `latest`: the kind's most recent failure over its **lifetime**, not bounded
     by the window, in the same scope and with the same rules as `latest_failure`
     (`failed_at` is the finish time, else the last status time; `origin` is
-    `unknown` when none is recorded; newest first, then by run id). It holds
+    `unknown` when none is recorded; newest first, then by run id, descending). It holds
     `failed_at`, `run_id`, `origin` and `user_id`, and is `null` when the scope
     has no failure of that kind.
 
   None of these numbers enters any delivery figure, and the delivery figures are
-  unchanged. The field is populated whether or not `applicable` is true: with
+  unchanged, and `breakdown` never narrows these counts or `latest`. The field
+  is populated whether or not `applicable` is true: with
   `kind=cross_check` the response is `applicable: false` with
   `supporting_kinds_only`, only `cross_check` in `kinds`, every delivery count
   zero and every delivery rate null. `judge` and `chat` runs carry no repo, so
   with a `repo` filter both report `finished` 0, `failed` 0 and `latest: null`.
   The admin all-users `window=all` response comes from the
   [stored all-time snapshot](#all-time-view-for-all-users-snapshot), which
-  carries the field when built. A stored document built before this field
-  existed omits `supporting_failures` until the next build publishes; an absent
-  field is not the same as `kinds: []`, which means no supporting kind was
-  selected.
+  carries the field when built. A stored document built by a version without
+  this field omits `supporting_failures` until a build by a version with it
+  publishes (during a rolling upgrade an older replica can still publish one);
+  an absent field is not the same as `kinds: []`, which means no supporting
+  kind was selected.
 - **One snapshot.** The cohort, the latest-failure and the supporting-failures
-  statements run in the same `REPEATABLE READ` transaction, so the whole response describes one
-  database state (a not-applicable response runs only the supporting-failures
-  statement, and none when `kinds` is empty). Admission is one request per caller for the `reliability`
-  section, as described in [Admission and timeouts](#admission-and-timeouts). A
+  statements run in the same `REPEATABLE READ` transaction, so the whole
+  response describes one database state. A not-applicable response runs only the
+  supporting-failures statement after the user and repo checks, and a response
+  with `kinds: []` (`kind=delivery` or a delivery kind) runs no
+  supporting-failures statement. Admission is one request per caller for the
+  `reliability` section, as described in [Admission and timeouts](#admission-and-timeouts). A
   stored admin all-users all-time request takes no slot (see
   [All-time view for all users](#all-time-view-for-all-users-snapshot)).
 
