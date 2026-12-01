@@ -305,13 +305,18 @@ classify() {
   fi
 }
 
-# Report-only: a granted slot is IDLE when the PR still points at the granted head, every
-# latest CI and KinD Smoke run on that head is completed, one is red, and the last finished
-# over idle_after seconds ago. Any unread or ambiguous input yields UNKNOWN, never IDLE.
+# Report-only: a granted slot is IDLE when the PR still points at the granted head, no owner
+# relies on it, both CI and KinD Smoke ran on that head, no attempt of either is active, the
+# latest of each is completed with one red, and the last finished over idle_after seconds
+# ago. Any unread or ambiguous input yields UNKNOWN, never IDLE.
 slot_state() { # pr head -> {pr,head,state,reason}
   local live runs now verdict
   out() { jq -cn --argjson pr "$1" --arg head "$2" --arg state "$3" --arg reason "$4" \
     '{pr:$pr,head:$head,state:$state,reason:$reason}'; }
+  if jq -e --argjson pr "$1" --arg head "$2" 'any(.[]; .pr==$pr and .head==$head and .relied_on==true)' \
+      <<< "$evidence" >/dev/null; then
+    out "$1" "$2" RESERVED 'owner relies on this head'; return
+  fi
   live=$(gh api "repos/$repo/pulls/$1" 2>/dev/null | jq -er '.head.sha|select(test("^[0-9a-f]{40}$"))' 2>/dev/null) ||
     { out "$1" "$2" UNKNOWN 'PR head unreadable'; return; }
   [ "$live" = "$2" ] || { out "$1" "$2" MOVED "PR head is now $live"; return; }
@@ -319,15 +324,17 @@ slot_state() { # pr head -> {pr,head,state,reason}
     { out "$1" "$2" UNKNOWN 'head runs unreadable'; return; }
   now=${UZI_LANE_NOW:-$(date -u +%s)}
   verdict=$(jq -cer --argjson now "$now" --argjson after "$idle_after" '
-    [ .[] | select(.path==".github/workflows/ci.yml" or .path==".github/workflows/kind-smoke.yml") ]
-    | group_by(.path) | map(max_by(.id)) as $latest
-    | if ($latest|map(.path)|index(".github/workflows/ci.yml"))==null then ["UNKNOWN","no CI run on the granted head"]
-      elif any($latest[]; .status!="completed") then ["BUSY","a CI or KinD run is active"]
-      elif all($latest[]; .conclusion|IN("failure","timed_out","startup_failure")|not) then ["DONE","no red latest run"]
+    [ .[] | select(.path==".github/workflows/ci.yml" or .path==".github/workflows/kind-smoke.yml") ] as $all
+    | ($all | group_by(.path) | map(max_by(.id))) as $latest
+    | ([$latest[]|"\(.name) run \(.id) attempt \(.run_attempt) \(.conclusion // .status)"]|join(", ")) as $what
+    | if ($latest|length)!=2 then ["UNKNOWN","CI or KinD Smoke missing on the granted head"]
+      elif any($all[]; .status!="completed") then ["BUSY","an attempt is active: " + $what]
+      elif all($latest[]; .conclusion|IN("failure","timed_out","startup_failure")|not) then ["DONE",$what]
       else ($latest | map(.updated_at|fromdateiso8601) | max) as $end
+        | ($end|todateiso8601) as $at
         | if $now-$end >= $after
-          then ["IDLE","red and finished \(($now-$end)/60|floor) min ago: " + ([$latest[]|"\(.name) \(.conclusion)"]|join(", "))]
-          else ["RED","red, finished \(($now-$end)/60|floor) min ago"] end
+          then ["IDLE","red; last finished \($at) (\(($now-$end)/60|floor) min ago): " + $what]
+          else ["RED","red; last finished \($at): " + $what] end
       end' <<< "$runs" 2>/dev/null) || { out "$1" "$2" UNKNOWN 'head runs malformed'; return; }
   out "$1" "$2" "$(jq -r '.[0]' <<< "$verdict")" "$(jq -r '.[1]' <<< "$verdict")"
 }

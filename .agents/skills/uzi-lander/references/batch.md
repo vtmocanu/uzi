@@ -107,12 +107,15 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   alongside main CI with `S/ci-lane.sh grant PR FULL_SHA --owner NAME`, then
   `S/ci-lane.sh release PR` after the slot is no longer needed. Use `list` to see grants.
   Keep the local slot state outside the checkout.
-  `plan` prints `SLOT IDLE` for a grant whose PR is still at the granted head, whose
-  latest CI and KinD Smoke runs there are all completed with one red, and whose last
-  finished over 30 minutes ago (`UZI_CI_IDLE_SECONDS`). It is report-only. Before
-  releasing, recheck the grant, the PR head and the run attempts, and tell the owner.
+  `plan` prints `SLOT IDLE` for a grant whose PR is still at the granted head, that no
+  owner relies on (`relied_on`), where both CI and KinD Smoke ran on that head with no
+  attempt active, the latest of each finished with one red, and the last finished over
+  30 minutes ago (`UZI_CI_IDLE_SECONDS`). It names the run IDs, attempts and finish time.
+  It is report-only. Before releasing, recheck the grant, the PR head and those
+  attempts, and tell the owner.
   Put that PR first in line once a reviewed new head or an approved same-head rerun is
-  ready. `SLOT MOVED` means re-grant the new head first; `SLOT UNKNOWN` means check by hand.
+  ready. `SLOT MOVED` means re-grant the new head first; `SLOT UNKNOWN` means check by
+  hand. A `RESERVED` slot (owner relies on its head) is never an idle candidate.
   Size grants in jobs using the readiness report, including queued demand and
   companion workflows. A push without a slot is allowed. Identify the CI and KinD Smoke
   runs created for its exact head. For a queued run, use
@@ -126,9 +129,12 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   the lane owner may use the low-risk main-CI option below without a per-PR user request
   for a reviewed docs-only PR (no code, script, workflow, migration or generated file),
   merged from a `main` whose latest CI and KinD are green. Allow at most two such
-  unverified merges since the last green main coverage; a replacement Actions run does
-  not reset the count. The PRs must share no files. Pause the pilot on a red or
-  unknown main result until it is green again.
+  unverified merges since the last green main coverage. The PRs must share no files.
+  Keep the count in the lane owner's shared merge-lane record: the green baseline main
+  SHA, then each outstanding PR number, head SHA and merge SHA. Clear the entries only
+  when successful main CI and KinD Smoke cover the latest outstanding merge SHA or a
+  verified descendant; a replacement or rerun Actions run alone does not. Pause the
+  pilot on a red or unknown main result until it is green again.
 - **Low-risk main-CI option**: use only on the user's explicit request, or under the
   docs-only pilot above. Confirm an
   approved, mergeable PR has no migration, trust-boundary change or exact-head CI

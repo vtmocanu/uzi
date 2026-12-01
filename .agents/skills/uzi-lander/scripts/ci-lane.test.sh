@@ -110,13 +110,16 @@ case "$*" in
       rerun) ci=failure; kind=success; at=2026-12-01T10:00:00Z; st=rerun ;;
       *) ci=null; kind=success; at=2026-12-01T10:00:00Z; st=busy ;;
     esac
-    jq -cn --arg ci "$ci" --arg kind "$kind" --arg at "$at" --arg st "$st" '
-      [ {id:200,name:"CI",path:".github/workflows/ci.yml",status:"completed",conclusion:"failure",updated_at:"2026-12-01T09:00:00Z"},
-        {id:201,name:"CI",path:".github/workflows/ci.yml",
+    jq -cn --arg ci "$ci" --arg kind "$kind" --arg at "$at" --arg st "$st" --arg shape "${SLOT_SHAPE:-full}" '
+      [ {id:200,name:"CI",path:".github/workflows/ci.yml",run_attempt:2,
+         status:(if $shape=="old-rerun" then "in_progress" else "completed" end),
+         conclusion:(if $shape=="old-rerun" then null else "failure" end),updated_at:"2026-12-01T09:00:00Z"},
+        {id:201,name:"CI",path:".github/workflows/ci.yml",run_attempt:1,
          status:(if $st=="busy" or $st=="rerun" then "in_progress" else "completed" end),
          conclusion:(if $st=="busy" or $st=="rerun" then null else $ci end),updated_at:$at},
-        {id:202,name:"KinD Smoke",path:".github/workflows/kind-smoke.yml",status:"completed",conclusion:$kind,updated_at:$at},
-        {id:203,name:"CodeQL",path:"dynamic/github-code-scanning/codeql",status:"completed",conclusion:"failure",updated_at:$at} ]
+        {id:202,name:"KinD Smoke",path:".github/workflows/kind-smoke.yml",run_attempt:1,status:"completed",conclusion:$kind,updated_at:$at},
+        {id:203,name:"CodeQL",path:"dynamic/github-code-scanning/codeql",run_attempt:1,status:"completed",conclusion:"failure",updated_at:$at} ]
+      | if $shape=="no-kind" then map(select(.id!=202)) else . end
       | [{total_count:length,workflow_runs:.}]'
     exit ;;
   *'/releases/tags/v1.2.3-rc.1') exit 1 ;;
@@ -221,14 +224,18 @@ jq -es 'map(.id)==[105,106,110,116,118] and all(.[]; .result=="cancelled" and (.
 grep -qF 'NOTIFY pr=16 branch=fix/wrong-head run=106 owner=session-one' "$WORK/notify"
 
 # Report-only idle-slot verdicts for the granted slot 16 at $SLOT.
-for case in idle:same:IDLE recent:same:RED green:same:DONE rerun:same:BUSY busy:same:BUSY idle:moved:MOVED idle:gone:UNKNOWN; do
-  IFS=: read -r runs pr want <<< "$case"
+jq -nc --arg slot "$SLOT" '[{pr:16,head:$slot,relied_on:true}]' > "$WORK/slot-relied"
+for case in idle:same:full:none:IDLE recent:same:full:none:RED green:same:full:none:DONE rerun:same:full:none:BUSY \
+            busy:same:full:none:BUSY idle:moved:full:none:MOVED idle:gone:full:none:UNKNOWN \
+            idle:same:no-kind:none:UNKNOWN idle:same:old-rerun:none:BUSY idle:same:full:relied:RESERVED; do
+  IFS=: read -r runs pr shape ev want <<< "$case"
+  evargs=(); [ "$ev" = none ] || evargs=(--evidence "$WORK/slot-relied")
   : > "$CALLS"
-  SLOT_RUNS=$runs SLOT_PR=$pr UZI_LANE_NOW=1796126400 "$lane" plan --json > "$WORK/slot-plan"
+  SLOT_RUNS=$runs SLOT_PR=$pr SLOT_SHAPE=$shape UZI_LANE_NOW=1796126400 "$lane" plan --json "${evargs[@]}" > "$WORK/slot-plan"
   jq -e --arg want "$want" '[.slot_states[]|select(.pr==16)|.state]==[$want]' "$WORK/slot-plan" >/dev/null ||
-    { echo "FAILED: slot 16 with runs=$runs pr=$pr should be $want" >&2; jq .slot_states "$WORK/slot-plan" >&2; exit 1; }
+    { echo "FAILED: slot 16 with runs=$runs pr=$pr should be $want (shape=$shape evidence=$ev)" >&2; jq .slot_states "$WORK/slot-plan" >&2; exit 1; }
   if grep -q -- 'force-cancel' "$CALLS"; then echo 'FAILED: idle-slot plan cancelled a run' >&2; exit 1; fi
 done
 SLOT_RUNS=idle UZI_LANE_NOW=1796126400 "$lane" plan > "$WORK/slot-human"
-grep -qF "SLOT IDLE #16 $SLOT red and finished 120 min ago: CI failure, KinD Smoke success" "$WORK/slot-human"
+grep -qF "SLOT IDLE #16 $SLOT red; last finished 2026-12-01T10:00:00Z (120 min ago): CI run 201 attempt 1 failure, KinD Smoke run 202 attempt 1 success" "$WORK/slot-human"
 echo 'PASS ci-lane: slot protection, stale runs, main replacements, read retry, force-cancel verification, attempt change and idle slots'
