@@ -1,11 +1,23 @@
 package slacksvc
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	_ "time/tzdata" // embedded zone database: the tests must not depend on the host's zoneinfo
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // Europe/Bucharest in 2026: EET (UTC+2) until Sunday 2026-03-29 03:00 local, which jumps to 04:00
@@ -290,5 +302,455 @@ func TestInQuietUTCFallbackZone(t *testing.T) {
 	in, end := inQuiet(utc(t, "2026-03-29T23:10:00Z"), hm(22, 0), hm(8, 0), loc)
 	if !in || !end.Equal(utc(t, "2026-03-30T08:00:00Z")) {
 		t.Fatalf("inQuiet in UTC = (%v, %s), want a window ending 2026-03-30 08:00 UTC", in, end.UTC())
+	}
+}
+
+// RefreshUserTZ (PRD #4850 module 1): fetch a linked member's Slack time zone, at most once per day
+// per Slack id, fenced on the link it was fetched for, single-flight per user.
+
+// tzFakeStore stands in for the three store statements RefreshUserTZ uses, with the fence the SQL
+// applies: a write lands only while the user's resolved id AND link confirmation instant are still
+// the ones the caller read. The embedded NotifierStore is nil: nothing else may be called.
+type tzFakeStore struct {
+	NotifierStore
+	mu       sync.Mutex
+	noUser   bool
+	resolved pgtype.Text
+	confirm  pgtype.Timestamptz
+	tz       pgtype.Text
+	fetched  pgtype.Timestamptz
+	forID    pgtype.Text
+
+	gets      int
+	sets      []store.SetUserSlackTZParams
+	records   []store.RecordSlackTZAttemptParams
+	writeCtxs []error // ctx.Err() seen at each write
+}
+
+func tzTime(t time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: t, Valid: true} }
+
+// newTZUser is a user linked to Slack member "U1", confirmed a week ago, never fetched.
+func newTZUser() *tzFakeStore {
+	return &tzFakeStore{
+		resolved: pgtype.Text{String: "U1", Valid: true},
+		confirm:  tzTime(time.Now().Add(-7 * 24 * time.Hour).Truncate(time.Microsecond)),
+	}
+}
+
+func (s *tzFakeStore) GetSlackNotifyContext(_ context.Context, _ uuid.UUID) (store.GetSlackNotifyContextRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gets++
+	if s.noUser {
+		return store.GetSlackNotifyContextRow{}, pgx.ErrNoRows
+	}
+	return store.GetSlackNotifyContextRow{
+		SlackTzFetchedAt: s.fetched, SlackTzForID: s.forID,
+		SlackResolvedID: s.resolved, SlackLinkConfirmedAt: s.confirm,
+	}, nil
+}
+
+// fenced is the WHERE of both writes. The caller holds mu.
+func (s *tzFakeStore) fenced(forID string, confirmedAt pgtype.Timestamptz) bool {
+	return s.resolved.Valid && s.resolved.String == forID && s.confirm.Valid && confirmedAt.Valid && s.confirm.Time.Equal(confirmedAt.Time)
+}
+
+func (s *tzFakeStore) SetUserSlackTZ(ctx context.Context, arg store.SetUserSlackTZParams) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sets = append(s.sets, arg)
+	s.writeCtxs = append(s.writeCtxs, ctx.Err())
+	if !s.fenced(arg.ForID, arg.ConfirmedAt) {
+		return 0, nil
+	}
+	s.tz, s.fetched, s.forID = arg.SlackTz, tzTime(time.Now()), pgtype.Text{String: arg.ForID, Valid: true}
+	return 1, nil
+}
+
+func (s *tzFakeStore) RecordSlackTZAttempt(ctx context.Context, arg store.RecordSlackTZAttemptParams) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = append(s.records, arg)
+	s.writeCtxs = append(s.writeCtxs, ctx.Err())
+	if !s.fenced(arg.ForID, arg.ConfirmedAt) {
+		return 0, nil
+	}
+	if !s.forID.Valid || s.forID.String != arg.ForID {
+		s.tz = pgtype.Text{} // a zone fetched for another id is dropped
+	}
+	s.fetched, s.forID = tzTime(time.Now()), pgtype.Text{String: arg.ForID, Valid: true}
+	return 1, nil
+}
+
+// relink changes the link under a fetch in flight: a new confirmation instant (and optionally a
+// new resolved id).
+func (s *tzFakeStore) relink(newID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.confirm = tzTime(time.Now().Truncate(time.Microsecond))
+	if newID != "" {
+		s.resolved = pgtype.Text{String: newID, Valid: true}
+	}
+}
+
+func (s *tzFakeStore) counts() (sets, records int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.sets), len(s.records)
+}
+
+// tzLooker is a Poster whose only working method is LookupUserTZ.
+type tzLooker struct {
+	Poster
+	lookups atomic.Int64
+	ids     []string
+	fn      func(ctx context.Context, slackID string) (string, error)
+}
+
+func (p *tzLooker) LookupUserTZ(ctx context.Context, slackID string) (string, error) {
+	p.lookups.Add(1)
+	p.ids = append(p.ids, slackID)
+	return p.fn(ctx, slackID)
+}
+
+func answerTZ(tz string) func(context.Context, string) (string, error) {
+	return func(context.Context, string) (string, error) { return tz, nil }
+}
+
+func TestRefreshUserTZStoresTheAnswerAsGivenAndFencedOnTheLink(t *testing.T) {
+	for _, tz := range []string{"Europe/Bucharest", "", "Mars/Phobos"} {
+		st := newTZUser()
+		p := &tzLooker{fn: answerTZ(tz)}
+		n := &Notifier{store: st, poster: p}
+		user := uuid.New()
+		if err := n.RefreshUserTZ(context.Background(), user, false); err != nil {
+			t.Fatalf("tz %q: %v", tz, err)
+		}
+		if p.lookups.Load() != 1 || p.ids[0] != "U1" {
+			t.Fatalf("tz %q: lookups %d ids %v", tz, p.lookups.Load(), p.ids)
+		}
+		if len(st.sets) != 1 || len(st.records) != 0 {
+			t.Fatalf("tz %q: sets %d records %d", tz, len(st.sets), len(st.records))
+		}
+		got := st.sets[0]
+		if got.SlackTz != (pgtype.Text{String: tz, Valid: true}) || got.ForID != "U1" || got.ID != user || !got.ConfirmedAt.Time.Equal(st.confirm.Time) {
+			t.Fatalf("tz %q: write %+v", tz, got)
+		}
+		// The attempt is persisted: the same user is not fetched again within the day.
+		if err := n.RefreshUserTZ(context.Background(), user, false); err != nil || p.lookups.Load() != 1 {
+			t.Fatalf("tz %q: a second call fetched again (lookups %d, err %v)", tz, p.lookups.Load(), err)
+		}
+	}
+}
+
+func TestRefreshUserTZCadence(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		fetched pgtype.Timestamptz
+		forID   pgtype.Text
+		force   bool
+		fetch   bool
+	}{
+		{"never attempted", pgtype.Timestamptz{}, pgtype.Text{}, false, true},
+		{"attempt 23h ago for this id", tzTime(now.Add(-23 * time.Hour)), pgtype.Text{String: "U1", Valid: true}, false, false},
+		{"attempt 25h ago for this id", tzTime(now.Add(-25 * time.Hour)), pgtype.Text{String: "U1", Valid: true}, false, true},
+		{"a fresh attempt for another id", tzTime(now.Add(-time.Minute)), pgtype.Text{String: "U0", Valid: true}, false, true},
+		{"a fresh attempt with no id recorded", tzTime(now.Add(-time.Minute)), pgtype.Text{}, false, true},
+		{"force over a fresh attempt for this id", tzTime(now.Add(-time.Minute)), pgtype.Text{String: "U1", Valid: true}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTZUser()
+			st.fetched, st.forID = tc.fetched, tc.forID
+			p := &tzLooker{fn: answerTZ("Europe/Bucharest")}
+			n := &Notifier{store: st, poster: p}
+			if err := n.RefreshUserTZ(context.Background(), uuid.New(), tc.force); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.lookups.Load() == 1; got != tc.fetch {
+				t.Fatalf("fetched=%v, want %v", got, tc.fetch)
+			}
+		})
+	}
+}
+
+func TestRefreshUserTZSkipsAnUnlinkedOrUnconfirmedUser(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*tzFakeStore)
+	}{
+		{"no resolved id", func(s *tzFakeStore) { s.resolved = pgtype.Text{} }},
+		{"empty resolved id", func(s *tzFakeStore) { s.resolved = pgtype.Text{Valid: true} }},
+		{"link not confirmed", func(s *tzFakeStore) { s.confirm = pgtype.Timestamptz{} }},
+		{"no such user", func(s *tzFakeStore) { s.noUser = true }},
+	} {
+		for _, force := range []bool{false, true} {
+			st := newTZUser()
+			tc.mutate(st)
+			p := &tzLooker{fn: answerTZ("Europe/Bucharest")}
+			n := &Notifier{store: st, poster: p}
+			if err := n.RefreshUserTZ(context.Background(), uuid.New(), force); err != nil {
+				t.Fatalf("%s force=%v: %v", tc.name, force, err)
+			}
+			if sets, records := st.counts(); p.lookups.Load() != 0 || sets != 0 || records != 0 {
+				t.Fatalf("%s force=%v: lookups %d sets %d records %d", tc.name, force, p.lookups.Load(), sets, records)
+			}
+		}
+	}
+}
+
+// A failed call stamps the attempt only, keeps the previous zone while it was fetched for the same
+// id, and the next trigger within the day fetches nothing.
+func TestRefreshUserTZFailureRecordsTheAttemptOnly(t *testing.T) {
+	boom := errors.New("slack is down")
+	st := newTZUser()
+	st.tz = pgtype.Text{String: "Europe/Bucharest", Valid: true}
+	st.forID = pgtype.Text{String: "U1", Valid: true}
+	st.fetched = tzTime(time.Now().Add(-48 * time.Hour))
+	p := &tzLooker{fn: func(context.Context, string) (string, error) { return "", boom }}
+	n := &Notifier{store: st, poster: p}
+	user := uuid.New()
+
+	err := n.RefreshUserTZ(context.Background(), user, false)
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the lookup error", err)
+	}
+	if len(st.sets) != 0 || len(st.records) != 1 {
+		t.Fatalf("sets %d records %d, want only the attempt", len(st.sets), len(st.records))
+	}
+	if r := st.records[0]; r.ForID != "U1" || r.ID != user || !r.ConfirmedAt.Time.Equal(st.confirm.Time) {
+		t.Fatalf("record %+v", r)
+	}
+	if st.tz.String != "Europe/Bucharest" {
+		t.Fatalf("the previous zone was lost: %+v", st.tz)
+	}
+	if time.Since(st.fetched.Time) > time.Minute {
+		t.Fatalf("the attempt time was not stamped: %v", st.fetched.Time)
+	}
+	if err := n.RefreshUserTZ(context.Background(), user, false); err != nil || p.lookups.Load() != 1 {
+		t.Fatalf("a failed attempt must hold the next one off for a day (lookups %d, err %v)", p.lookups.Load(), err)
+	}
+
+	// A zone fetched for another id does not survive a failed attempt for the new one.
+	st2 := newTZUser()
+	st2.tz = pgtype.Text{String: "Europe/Bucharest", Valid: true}
+	st2.forID = pgtype.Text{String: "U0", Valid: true}
+	st2.fetched = tzTime(time.Now().Add(-time.Minute))
+	n2 := &Notifier{store: st2, poster: p}
+	if err := n2.RefreshUserTZ(context.Background(), uuid.New(), true); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if st2.tz.Valid || st2.forID.String != "U1" {
+		t.Fatalf("stale zone kept across ids: tz=%+v for=%+v", st2.tz, st2.forID)
+	}
+}
+
+// A caller that went away records nothing (no verdict about Slack); one whose deadline expired
+// during the call still records the attempt, on a write that is not tied to its expired context.
+func TestRefreshUserTZCallerContextEnding(t *testing.T) {
+	st := newTZUser()
+	p := &tzLooker{fn: func(ctx context.Context, _ string) (string, error) { <-ctx.Done(); return "", ctx.Err() }}
+	n := &Notifier{store: st, poster: p}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := n.RefreshUserTZ(canceled, uuid.New(), false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if sets, records := st.counts(); sets != 0 || records != 0 {
+		t.Fatalf("a cancelled caller wrote: sets %d records %d", sets, records)
+	}
+
+	expired, cancel2 := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel2()
+	if err := n.RefreshUserTZ(expired, uuid.New(), false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	if sets, records := st.counts(); sets != 0 || records != 1 {
+		t.Fatalf("an expired deadline must record the attempt: sets %d records %d", sets, records)
+	}
+	if st.writeCtxs[0] != nil {
+		t.Fatalf("the attempt was written on the expired context: %v", st.writeCtxs[0])
+	}
+}
+
+// A relink, or an unlink and re-confirm of the same id, while the call is in flight writes nothing:
+// neither the answer nor the attempt.
+func TestRefreshUserTZFenceMissWritesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		newID  string
+		lookup error
+	}{
+		{"re-confirmed the same id, answer", "", nil},
+		{"relinked to another id, answer", "U2", nil},
+		{"re-confirmed the same id, failure", "", errors.New("down")},
+		{"relinked to another id, failure", "U2", errors.New("down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTZUser()
+			st.tz = pgtype.Text{String: "Asia/Tokyo", Valid: true}
+			st.forID = pgtype.Text{String: "U1", Valid: true}
+			st.fetched = tzTime(time.Now().Add(-48 * time.Hour))
+			wantTZ, wantFetched, wantFor := st.tz, st.fetched, st.forID
+			p := &tzLooker{fn: func(context.Context, string) (string, error) {
+				st.relink(tc.newID)
+				return "Europe/Bucharest", tc.lookup
+			}}
+			n := &Notifier{store: st, poster: p}
+			err := n.RefreshUserTZ(context.Background(), uuid.New(), false)
+			if tc.lookup != nil && !errors.Is(err, tc.lookup) || tc.lookup == nil && err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if st.tz != wantTZ || st.fetched != wantFetched || st.forID != wantFor {
+				t.Fatalf("the fence let a write through: tz=%+v fetched=%+v for=%+v", st.tz, st.fetched, st.forID)
+			}
+			if sets, records := st.counts(); sets+records != 1 {
+				t.Fatalf("expected exactly one (fenced out) write attempt, got sets %d records %d", sets, records)
+			}
+		})
+	}
+}
+
+// Concurrent callers share one fetch: while one is in flight, another waits for it (and for its
+// own context) rather than starting a lookup.
+func TestRefreshUserTZIsSingleFlight(t *testing.T) {
+	st := newTZUser()
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := &tzLooker{}
+	p.fn = func(context.Context, string) (string, error) {
+		if p.lookups.Load() == 1 {
+			close(entered)
+		}
+		<-release
+		return "Europe/Bucharest", nil
+	}
+	n := &Notifier{store: st, poster: p}
+	user := uuid.New()
+
+	first := make(chan error, 1)
+	go func() { first <- n.RefreshUserTZ(context.Background(), user, true) }()
+	<-entered
+
+	// A caller whose context is already done returns that error and starts nothing.
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	second := make(chan error, 1)
+	go func() { second <- n.RefreshUserTZ(done, user, true) }()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second caller did not wait on the in-flight fetch: it started its own lookup")
+	}
+	// A live caller joins the flight (a late arrival would find the attempt recorded instead).
+	third := make(chan error, 1)
+	go func() { third <- n.RefreshUserTZ(context.Background(), user, false) }()
+	for i := 0; i < 200; i++ {
+		runtime.Gosched()
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-third; err != nil {
+		t.Fatal(err)
+	}
+	if got := p.lookups.Load(); got != 1 {
+		t.Fatalf("%d lookups for concurrent callers, want 1", got)
+	}
+	if sets, records := st.counts(); sets != 1 || records != 0 {
+		t.Fatalf("sets %d records %d", sets, records)
+	}
+	// Once the flight is over, the next forced call fetches again (the flight left no residue).
+	if err := n.RefreshUserTZ(context.Background(), user, true); err != nil || p.lookups.Load() != 2 {
+		t.Fatalf("err=%v lookups=%d", err, p.lookups.Load())
+	}
+}
+
+// Flights are per user.
+func TestRefreshUserTZFlightsArePerUser(t *testing.T) {
+	st := newTZUser()
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := &tzLooker{}
+	p.fn = func(context.Context, string) (string, error) {
+		if p.lookups.Load() == 1 {
+			close(entered)
+			<-release
+		}
+		return "Europe/Bucharest", nil
+	}
+	n := &Notifier{store: st, poster: p}
+	first := make(chan error, 1)
+	go func() { first <- n.RefreshUserTZ(context.Background(), uuid.New(), true) }()
+	<-entered
+	if err := n.RefreshUserTZ(context.Background(), uuid.New(), true); err != nil || p.lookups.Load() != 2 {
+		t.Fatalf("another user waited on the flight: err=%v lookups=%d", err, p.lookups.Load())
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Without the store slice or a poster that can look a zone up, RefreshUserTZ does nothing.
+func TestRefreshUserTZNeedsItsCollaborators(t *testing.T) {
+	st := newTZUser()
+	if err := (&Notifier{store: st, poster: &fakePoster{}}).RefreshUserTZ(context.Background(), uuid.New(), true); err != nil {
+		t.Fatal(err)
+	}
+	if st.gets != 0 {
+		t.Fatal("read the store although the poster cannot look a zone up")
+	}
+	p := &tzLooker{fn: answerTZ("Europe/Bucharest")}
+	if err := (&Notifier{store: struct{ NotifierStore }{}, poster: p}).RefreshUserTZ(context.Background(), uuid.New(), true); err != nil || p.lookups.Load() != 0 {
+		t.Fatalf("a store without the zone statements: err=%v lookups=%d", err, p.lookups.Load())
+	}
+}
+
+// The store slice is found on the preferences store when the notifier's store lacks it.
+type tzPrefsStore struct {
+	NotifyPrefsStore
+	*tzFakeStore
+}
+
+func TestRefreshUserTZFindsTheStoreOnThePrefsStore(t *testing.T) {
+	st := newTZUser()
+	p := &tzLooker{fn: answerTZ("Europe/Bucharest")}
+	n := &Notifier{store: struct{ NotifierStore }{}, prefs: tzPrefsStore{tzFakeStore: st}, poster: p}
+	if err := n.RefreshUserTZ(context.Background(), uuid.New(), false); err != nil || p.lookups.Load() != 1 {
+		t.Fatalf("err=%v lookups=%d", err, p.lookups.Load())
+	}
+}
+
+// The production poster's lookup: users.info for the Slack id, the tz field out.
+func TestSlackPosterLookupUserTZ(t *testing.T) {
+	var path, user string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		path, user = r.URL.Path, r.Form.Get("user")
+		w.Header().Set("Content-Type", "application/json")
+		if user == "U404" {
+			_, _ = w.Write([]byte(`{"ok":false,"error":"user_not_found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"user":{"id":"U1","tz":"Europe/Bucharest"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	p := NewPoster(func(context.Context) (string, error) { return "xoxb-test", nil }, srv.Client(), nil).(*slackPoster)
+	p.apiURL = srv.URL
+	tz, err := p.LookupUserTZ(context.Background(), "U1")
+	if err != nil || tz != "Europe/Bucharest" || path != "/users.info" || user != "U1" {
+		t.Fatalf("tz=%q err=%v path=%q user=%q", tz, err, path, user)
+	}
+	if _, err := p.LookupUserTZ(context.Background(), "U404"); err == nil {
+		t.Fatal("an ok:false answer must be an error")
+	}
+	// A poster whose token cannot be read has no zone to report.
+	p.botToken = func(context.Context) (string, error) { return "", errors.New("no token") }
+	if _, err := p.LookupUserTZ(context.Background(), "U1"); err == nil {
+		t.Fatal("expected the token error")
 	}
 }

@@ -1,15 +1,24 @@
 package slacksvc
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // Time zone and quiet-window arithmetic for the Slack quiet hours (PRD #4850 modules 1 and 4).
-// Everything here is pure: a time zone comes in as a name, a clock comes in as an argument, and a
-// result is an instant. The Slack fetch of a member's zone and the notifier's use of these windows
-// live elsewhere.
+// The arithmetic is pure: a time zone comes in as a name, a clock comes in as an argument, and a
+// result is an instant. The one impure part is the bottom of the file: the fetch of a member's zone
+// from Slack (RefreshUserTZ). The notifier's use of these windows lives elsewhere.
 //
 // The quiet window is stored as two wall-clock times (minutes of the day) read in the owner's
 // zone. Wall-clock times are mapped to instants once, here, and the window's end instant is what
@@ -158,4 +167,159 @@ func inQuiet(now time.Time, startMin, endMin int, loc *time.Location) (bool, tim
 		}
 	}
 	return inside, end
+}
+
+// tzRefreshEvery is how long an attempt to fetch a member's zone, successful or not, keeps the next
+// one away for the same Slack id.
+const tzRefreshEvery = 24 * time.Hour
+
+// tzWriteTimeout bounds the write that persists a fetch outcome. The write is detached from the
+// caller's context (see refreshUserTZ), so it needs its own bound.
+const tzWriteTimeout = 5 * time.Second
+
+// userTZLooker is the optional Poster capability that reads a Slack member's time zone
+// (users.info, scope users:read). A Poster without it makes RefreshUserTZ a no-op. It is not part
+// of Poster.
+type userTZLooker interface {
+	// LookupUserTZ returns the "tz" Slack reports for slackID: an IANA name, possibly empty or not
+	// a name this host knows. An error is a failed call (transport, 5xx, ok:false).
+	LookupUserTZ(ctx context.Context, slackID string) (string, error)
+}
+
+var _ userTZLooker = (*slackPoster)(nil)
+
+// LookupUserTZ implements userTZLooker through users.info.
+func (p *slackPoster) LookupUserTZ(ctx context.Context, slackID string) (string, error) {
+	c, err := p.api(ctx)
+	if err != nil {
+		return "", err
+	}
+	u, err := c.GetUserInfoContext(ctx, slackID)
+	if err != nil {
+		return "", err
+	}
+	return u.TZ, nil
+}
+
+// SlackTZStore is the slice of the store the zone fetch needs. *store.Queries satisfies it. It is
+// not part of NotifierStore: RefreshUserTZ finds it on the notifier's store, then on its
+// preferences store (the way the card writer finds CardStore), and does nothing without it.
+type SlackTZStore interface {
+	GetSlackNotifyContext(ctx context.Context, userID uuid.UUID) (store.GetSlackNotifyContextRow, error)
+	SetUserSlackTZ(ctx context.Context, arg store.SetUserSlackTZParams) (int64, error)
+	RecordSlackTZAttempt(ctx context.Context, arg store.RecordSlackTZAttemptParams) (int64, error)
+}
+
+var _ SlackTZStore = (*store.Queries)(nil)
+
+func (n *Notifier) tzStore() SlackTZStore {
+	if s, ok := n.store.(SlackTZStore); ok {
+		return s
+	}
+	if s, ok := n.prefs.(SlackTZStore); ok {
+		return s
+	}
+	return nil
+}
+
+// tzFlights is the in-flight set of RefreshUserTZ calls, one per (notifier, user). Entries live
+// only while a fetch runs, so the map never grows past the fetches in progress.
+var tzFlights = struct {
+	mu sync.Mutex
+	m  map[tzFlightKey]*tzFlight
+}{m: map[tzFlightKey]*tzFlight{}}
+
+type tzFlightKey struct {
+	n    *Notifier
+	user uuid.UUID
+}
+
+type tzFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// RefreshUserTZ fetches the user's Slack time zone and persists the outcome. It is single-flight
+// per user: a caller that finds a fetch in progress waits for its result (or for its own context)
+// instead of fetching again.
+//
+// It skips, with no Slack call and a nil error, when the user is not linked or the link is not
+// confirmed, when the store or the poster cannot do the fetch, and, unless force is set, when an
+// attempt for the CURRENT Slack id is younger than 24 hours (so repeated triggers add no fetches;
+// force is for a trigger that knows the id is new, such as a link confirmation).
+//
+// The Slack id and the link confirmation instant are read BEFORE the call, and both fence the
+// write: a relink, or an unlink and re-confirm of the same id, while the call was in flight writes
+// nothing (the fence miss is not an error). A Slack answer stores its zone as given, possibly empty
+// or not a valid IANA name (EffectiveTZ then falls back to UTC); a failed call stores only the
+// attempt, keeping the previous zone, and returns the lookup error. A caller that went away
+// (context.Canceled) records nothing. The writes are detached from ctx, bounded by tzWriteTimeout,
+// so a handler whose 5 s bound expired mid-call still records the attempt.
+func (n *Notifier) RefreshUserTZ(ctx context.Context, userID uuid.UUID, force bool) error {
+	key := tzFlightKey{n: n, user: userID}
+	tzFlights.mu.Lock()
+	if f, ok := tzFlights.m[key]; ok {
+		tzFlights.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	f := &tzFlight{done: make(chan struct{})}
+	tzFlights.m[key] = f
+	tzFlights.mu.Unlock()
+	defer func() {
+		tzFlights.mu.Lock()
+		delete(tzFlights.m, key)
+		tzFlights.mu.Unlock()
+		close(f.done)
+	}()
+	f.err = n.refreshUserTZ(ctx, userID, force)
+	return f.err
+}
+
+func (n *Notifier) refreshUserTZ(ctx context.Context, userID uuid.UUID, force bool) error {
+	st := n.tzStore()
+	looker, _ := n.poster.(userTZLooker)
+	if st == nil || looker == nil {
+		return nil
+	}
+	row, err := st.GetSlackNotifyContext(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read slack time zone context: %w", err)
+	}
+	if !row.SlackResolvedID.Valid || row.SlackResolvedID.String == "" || !row.SlackLinkConfirmedAt.Valid {
+		return nil
+	}
+	slackID := row.SlackResolvedID.String
+	if !force && row.SlackTzFetchedAt.Valid && row.SlackTzForID.Valid && row.SlackTzForID.String == slackID &&
+		time.Since(row.SlackTzFetchedAt.Time) < tzRefreshEvery {
+		return nil
+	}
+
+	tz, lerr := looker.LookupUserTZ(ctx, slackID)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tzWriteTimeout)
+	defer cancel()
+	if lerr != nil {
+		if errors.Is(lerr, context.Canceled) {
+			return lerr
+		}
+		if _, err := st.RecordSlackTZAttempt(wctx, store.RecordSlackTZAttemptParams{
+			ForID: slackID, ID: userID, ConfirmedAt: row.SlackLinkConfirmedAt,
+		}); err != nil {
+			return errors.Join(fmt.Errorf("slack time zone lookup: %w", lerr), fmt.Errorf("record slack time zone attempt: %w", err))
+		}
+		return fmt.Errorf("slack time zone lookup: %w", lerr)
+	}
+	if _, err := st.SetUserSlackTZ(wctx, store.SetUserSlackTZParams{
+		SlackTz: pgtype.Text{String: tz, Valid: true}, ForID: slackID, ID: userID, ConfirmedAt: row.SlackLinkConfirmedAt,
+	}); err != nil {
+		return fmt.Errorf("store slack time zone: %w", err)
+	}
+	return nil
 }

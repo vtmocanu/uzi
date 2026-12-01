@@ -2,9 +2,14 @@ package slacksvc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -17,8 +22,31 @@ type slackPoster struct {
 	botToken func(context.Context) (string, error)
 	client   *http.Client
 	apiURL   string       // "" = real Slack (set by tests)
-	budget   *SlackBudget // chat.update admission; nil = unlimited
+	budget   *SlackBudget // chat.update admission and the chat.postMessage hold/pacer; nil = unlimited
+
+	// schedOnce builds sched, the HTTP client PostScheduled alone uses (newScheduledHTTPClient);
+	// scheduledTLS lets a test trust an httptest server's certificate on it.
+	schedOnce    sync.Once
+	sched        *http.Client
+	scheduledTLS *tls.Config
 }
+
+// ScheduledPoster is the optional Poster capability the scheduler (quiet-hours summaries, the daily
+// digest, decision re-posts) discovers by type assertion; it is deliberately not part of Poster.
+type ScheduledPoster interface {
+	// ScheduledReady reports, consuming and recording nothing, whether n scheduled posts to channel
+	// at prio would be paced without a refusal now, and when they would be (SlackBudget.ScheduledReady).
+	ScheduledReady(channel string, prio Priority, n int) (bool, time.Time)
+	// PostScheduled posts one top-level Block Kit message to channel under the call-time pacer and
+	// the scheduled transport. A failure is a *SendError (definite or ambiguous); a pacer refusal is
+	// also errors.Is ErrScheduledPaceRefused and made no request.
+	PostScheduled(ctx context.Context, channel, fallback string, blocks []slack.Block) (ts string, err error)
+}
+
+var _ ScheduledPoster = (*slackPoster)(nil)
+
+// scheduledPostTimeout is the deadline of one PostScheduled call (token read, pacing and request).
+const scheduledPostTimeout = 30 * time.Second
 
 // NewPoster builds the production Poster. botToken reads the current bot token;
 // client bounds the outbound calls (SlackHTTPTimeout). budget gates chat.update (Update and
@@ -28,6 +56,11 @@ func NewPoster(botToken func(context.Context) (string, error), client *http.Clie
 }
 
 func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
+	return p.apiWith(ctx, p.client)
+}
+
+// apiWith is api over the given HTTP client (nil = slack-go's default).
+func (p *slackPoster) apiWith(ctx context.Context, hc *http.Client) (*slack.Client, error) {
 	tok, err := p.botToken(ctx)
 	if err != nil {
 		return nil, err
@@ -36,8 +69,8 @@ func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
 		return nil, errors.New("slack: bot token not configured")
 	}
 	opts := []slack.Option{}
-	if p.client != nil {
-		opts = append(opts, slack.OptionHTTPClient(p.client))
+	if hc != nil {
+		opts = append(opts, slack.OptionHTTPClient(hc))
 	}
 	if p.apiURL != "" {
 		base := p.apiURL
@@ -75,7 +108,27 @@ func (p *slackPoster) Post(ctx context.Context, channelID, threadTS, text string
 	if threadTS != "" {
 		opts = append(opts, slack.MsgOptionTS(threadTS))
 	}
-	_, ts, err := c.PostMessageContext(ctx, channelID, opts...)
+	return p.postMessage(ctx, c, channelID, opts)
+}
+
+// postMessage is the one chat.postMessage call of Post and PostBlocks. Its result feeds the
+// method's Retry-After hold (hold-only registration: nothing is gated or counted), and under a
+// context marked by WithScheduledPacing the call runs inside the call-time pacer, which sits here,
+// after api has read the token and built the client, immediately before the Slack request. An
+// unmarked context posts exactly as it always did.
+func (p *slackPoster) postMessage(ctx context.Context, c *slack.Client, channelID string, opts []slack.MsgOption) (string, error) {
+	var ts string
+	send := func() error {
+		var err error
+		_, ts, err = c.PostMessageContext(ctx, channelID, opts...)
+		p.budget.Observe(MethodChatPostMessage, err)
+		return err
+	}
+	if !scheduledPacingMarked(ctx) {
+		err := send()
+		return ts, err
+	}
+	err := p.budget.paceCall(ctx, channelID, slackPriority(ctx), send)
 	return ts, err
 }
 
@@ -103,8 +156,7 @@ func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallb
 	if threadTS != "" {
 		opts = append(opts, slack.MsgOptionTS(threadTS))
 	}
-	_, ts, err := c.PostMessageContext(ctx, channelID, opts...)
-	return ts, err
+	return p.postMessage(ctx, c, channelID, opts)
 }
 
 func (p *slackPoster) UpdateBlocks(ctx context.Context, channelID, ts, fallbackText string, blocks []slack.Block) error {
@@ -168,4 +220,85 @@ func (p *slackPoster) LookupUserByEmail(ctx context.Context, email string) (stri
 		return "", err
 	}
 	return u.ID, nil
+}
+
+// ScheduledReady is SlackBudget.ScheduledReady for this poster's budget.
+func (p *slackPoster) ScheduledReady(channel string, prio Priority, n int) (bool, time.Time) {
+	return p.budget.ScheduledReady(channel, prio, n)
+}
+
+// PostScheduled posts one Block Kit message for the scheduler: always under the pacer, over the
+// scheduled transport (HTTP/1.1 only, redirects not followed), with a 30 s deadline, and with a
+// WroteRequest hook that records whether any request byte may have left the process. Every failure
+// is returned as a *SendError carrying its classification (sendclass.go); nothing is retried here.
+func (p *slackPoster) PostScheduled(ctx context.Context, channel, fallback string, blocks []slack.Block) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, scheduledPostTimeout)
+	defer cancel()
+	c, err := p.apiWith(ctx, p.scheduledClient())
+	if err != nil {
+		// The token could not be read (or is not configured): no request exists.
+		return "", &SendError{Outcome: SendDefinite, Err: err}
+	}
+	var wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) }, // any call, whatever its Err
+	})
+	opts := []slack.MsgOption{slack.MsgOptionText(fallback, false), slack.MsgOptionBlocks(blocks...)}
+	var ts string
+	err = p.budget.paceCall(ctx, channel, slackPriority(ctx), func() error {
+		var perr error
+		_, ts, perr = c.PostMessageContext(ctx, channel, opts...)
+		p.budget.Observe(MethodChatPostMessage, perr)
+		return perr
+	})
+	if err != nil {
+		return "", &SendError{Outcome: classifySend(err, wrote.Load()), Err: err}
+	}
+	return ts, nil
+}
+
+// scheduledClient is the HTTP client PostScheduled uses, built once.
+func (p *slackPoster) scheduledClient() *http.Client {
+	p.schedOnce.Do(func() {
+		var timeout time.Duration
+		if p.client != nil {
+			timeout = p.client.Timeout
+		}
+		p.sched = newScheduledHTTPClient(timeout, p.scheduledTLS)
+	})
+	return p.sched
+}
+
+// newScheduledHTTPClient builds the client for scheduled sends: the production client's timeout,
+// no redirect following (a 3xx comes back as the response, never a second request), and HTTP/1.1
+// only, so HTTP/2's replay rules never apply. net/http's own HTTP/1.1 re-send rule
+// (persistConn.shouldRetryRequest) retries only on a reused connection and only when nothing was
+// written or the request is replayable (GET, HEAD, OPTIONS, TRACE or an Idempotency-Key header); a
+// chat.postMessage POST is not replayable. The transport is a clone of http.DefaultTransport (proxy
+// and timeouts as everywhere else) with HTTP/2 off: an empty, non-nil TLSNextProto is net/http's
+// documented switch. A proxy that answers CONNECT with anything but 200 fails with a
+// proxyConnectError, which classifySend recognises as a pre-write failure.
+func newScheduledHTTPClient(timeout time.Duration, tlsConf *tls.Config) *http.Client {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if tlsConf != nil {
+		tr.TLSClientConfig = tlsConf.Clone()
+	}
+	tr.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+		if res.StatusCode != http.StatusOK {
+			return &proxyConnectError{status: res.Status}
+		}
+		return nil
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }

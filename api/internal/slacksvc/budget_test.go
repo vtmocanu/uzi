@@ -18,6 +18,10 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
+// methodUnregisteredForTest is a Slack method the budget has no registration for, neither a token
+// bucket nor a hold.
+const methodUnregisteredForTest = "chat.pinMessage"
+
 type budgetClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -156,8 +160,13 @@ func TestBudgetIgnoresOtherErrorsAndUnknownMethods(t *testing.T) {
 	if !b.Admit(MethodChatUpdate, PriorityDecision) {
 		t.Fatal("non-429 errors must not deny")
 	}
-	if !b.Admit("chat.postMessage", PriorityTelemetry) {
+	if !b.Admit(methodUnregisteredForTest, PriorityTelemetry) {
 		t.Fatal("unregistered methods are unbudgeted")
+	}
+	// An unregistered method records no hold either: its 429 is dropped.
+	b.Observe(methodUnregisteredForTest, &slack.RateLimitedError{RetryAfter: time.Minute})
+	if ready, _ := b.ScheduledReady("C1", PriorityDecision, 1); !ready {
+		t.Fatal("an unregistered method's 429 must not hold chat.postMessage")
 	}
 	var nilB *SlackBudget
 	if !nilB.Admit(MethodChatUpdate, PriorityTelemetry) {
@@ -574,7 +583,7 @@ func TestBudgetNextAdmit(t *testing.T) {
 	if got := b.NextAdmit(MethodChatUpdate, PriorityDecision).Sub(c.now()); got != time.Minute {
 		t.Fatalf("inside a 429 window the next admission is its end, got %v", got)
 	}
-	if !b.NextAdmit("chat.postMessage", PriorityDecision).IsZero() {
+	if !b.NextAdmit(methodUnregisteredForTest, PriorityDecision).IsZero() {
 		t.Fatal("an unbudgeted method has no admission time")
 	}
 }
