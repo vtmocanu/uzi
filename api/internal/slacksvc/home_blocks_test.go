@@ -993,7 +993,7 @@ func TestHomeHostileMRURLs(t *testing.T) {
 		{"userinfo", "https://user:pw@github.com/acme/api/pull/12", false, false, ""},
 		{"javascript", "javascript:alert(1)", false, false, ""},
 		{"angle brackets", "https://github.com/acme/api/pull/12?a=<b>", false, false, ""},
-		{"a format rune", "https://github.com/acme/api/pull/1?a=x‮y", false, false, ""},
+		{"a format rune", "https://github.com/acme/api/pull/1?a=x\u202ey", false, false, ""},
 	}
 	var runs []apitypes.RunListItemDTO
 	for i, c := range cases {
@@ -1085,7 +1085,7 @@ func TestHomeThreadLinks(t *testing.T) {
 			homeLive(7, 40),
 		},
 	}
-	links := map[uuid.UUID]string{
+	links := map[uuid.UUID]string{ //nolint:gosec // G101: hostile thread-link fixtures (a userinfo URL, a split token) the renderer must reject, not credentials.
 		homeUUID(1): "https://acme.slack.com/archives/D1/p100",
 		homeUUID(2): "https://acme.slack.com/archives/D1/p200",
 		homeUUID(3): "http://acme.slack.com/archives/D1/p300", // not https: the web link

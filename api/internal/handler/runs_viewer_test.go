@@ -137,7 +137,7 @@ func (w *viewerWeeklyLimit) ForRuns(_ context.Context, owner uuid.UUID, runs []s
 	w.owners = append(w.owners, owner)
 	out := make(map[uuid.UUID]*apitypes.WeeklyLimitDTO, len(runs))
 	for _, r := range runs {
-		out[r.ID] = &apitypes.WeeklyLimitDTO{
+		out[r.ID] = &apitypes.WeeklyLimitDTO{ //nolint:gosec // G101: a credential label and key NAME fixture for the overlay parity test, not a credential.
 			CredentialLabel: "work", CredentialKey: "anthropic:work", Harness: "claude",
 			EffectiveLimit: 90, Tier: "notice", Reason: "weekly_limit",
 			FutureRuns: []apitypes.WeeklyLimitFixDTO{}, Fix: []apitypes.WeeklyLimitFixDTO{}, Wait: "waits",

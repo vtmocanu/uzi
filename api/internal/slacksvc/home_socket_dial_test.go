@@ -93,7 +93,10 @@ func (f *fakeSocketServer) run(t *testing.T, messages MessageHandler) (stop func
 	return func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil {
+				t.Errorf("dialSocketMode after its context was cancelled = %v, want nil", err)
+			}
 		case <-time.After(10 * time.Second):
 			t.Error("dialSocketMode did not stop after its context was cancelled")
 		}

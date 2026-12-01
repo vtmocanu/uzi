@@ -240,7 +240,7 @@ func TestPublishHomePopulatedSendsTheExplicitHash(t *testing.T) {
 	if w.UserID != "U1" || w.View.Type != "home" {
 		t.Fatalf("request = user %q type %q, want U1 home", w.UserID, w.View.Type)
 	}
-	if bearer := s.last("views.publish").bearer; bearer != "xoxb-home-a" {
+	if bearer := s.last("views.publish").bearer; bearer != "xoxb-home-a" { //nolint:gosec // G101: a fake bot-token fixture for the per-job token read, not a credential.
 		t.Fatalf("authorization = %q", bearer)
 	}
 }
@@ -675,7 +675,7 @@ func TestInstallClientCachesTheKeyPerTokenDigest(t *testing.T) {
 		_, _ = w.Write([]byte(botsInfoApp))
 	})
 	var mu sync.Mutex
-	token := "xoxb-home-a"
+	token := "xoxb-home-a" //nolint:gosec // G101: a fake bot-token fixture for the per-job token read, not a credential.
 	var reads int
 	p := NewPoster(func(context.Context) (string, error) {
 		mu.Lock()
@@ -706,7 +706,7 @@ func TestInstallClientCachesTheKeyPerTokenDigest(t *testing.T) {
 
 	// A token change re-resolves, and the new key is the new workspace's.
 	mu.Lock()
-	token = "xoxb-home-b"
+	token = "xoxb-home-b" //nolint:gosec // G101: a fake bot-token fixture for the per-job token read, not a credential.
 	mu.Unlock()
 	_, k3, err := p.InstallClient(ctx)
 	if err != nil || k3 != "|T2|A2" {
@@ -717,7 +717,7 @@ func TestInstallClientCachesTheKeyPerTokenDigest(t *testing.T) {
 	}
 	// Back to the first token: its entry is still cached, no new call, and the key is its own.
 	mu.Lock()
-	token = "xoxb-home-a"
+	token = "xoxb-home-a" //nolint:gosec // G101: a fake bot-token fixture for the per-job token read, not a credential.
 	mu.Unlock()
 	_, k4, err := p.InstallClient(ctx)
 	if err != nil || k4 != "E1|T1|A1" || s.count("auth.test") != 2 {
@@ -733,7 +733,7 @@ func TestInstallClientBindsTheJobToOneTokenRead(t *testing.T) {
 	s.reply("bots.info", botsInfoApp)
 	s.reply("views.publish", publishOK)
 	var mu sync.Mutex
-	token := "xoxb-home-a"
+	token := "xoxb-home-a" //nolint:gosec // G101: a fake bot-token fixture for the per-job token read, not a credential.
 	p := NewPoster(func(context.Context) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -746,7 +746,7 @@ func TestInstallClientBindsTheJobToOneTokenRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	token = "xoxb-home-b" // rotated mid-job
+	token = "xoxb-home-b" //nolint:gosec // G101: rotated mid-job; a fake bot-token fixture, not a credential.
 	mu.Unlock()
 	if _, err := p.PublishHomeEmpty(context.Background(), c, "U1", []slack.Block{sectionBlock("x")}); err != nil {
 		t.Fatal(err)

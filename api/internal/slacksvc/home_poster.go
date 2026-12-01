@@ -182,10 +182,10 @@ func (p *slackPoster) publishHome(ctx context.Context, c *homeClient, slackUserI
 	if err != nil {
 		return "", classifyHomePublish(err)
 	}
-	if resp == nil || !resp.SlackResponse.Ok {
+	if resp == nil || !resp.Ok {
 		return "", errors.New("slack views.publish: response not ok")
 	}
-	return resp.View.Hash, nil
+	return resp.Hash, nil
 }
 
 // classifyHomePublish maps a views.publish error onto the three outcomes the publisher branches

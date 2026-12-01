@@ -317,7 +317,7 @@ func (s *hpStore) UpsertSlackHomeViewPopulated(ctx context.Context, arg store.Up
 		seq = 1
 	} else {
 		takeover := r.lastClearAt != nil && !r.lastClearAt.Before(r.latestSendAt)
-		if r.hasRunData && !(r.userID == arg.UserID && r.gen == arg.LinkGeneration) && !takeover {
+		if r.hasRunData && (r.userID != arg.UserID || r.gen != arg.LinkGeneration) && !takeover {
 			s.mu.Unlock()
 			return 0, pgx.ErrNoRows
 		}
@@ -376,7 +376,7 @@ func (s *hpStore) MarkSlackHomeViewCleared(ctx context.Context, arg store.MarkSl
 	r.lastClearAt, r.attempts = &at, 0
 	settled := !r.pending || r.latestSendAt.Before(now.Add(-24*time.Hour))
 	held := r.ambiguousUntil != nil && r.ambiguousUntil.After(now)
-	r.hasRunData = !(settled && !held)
+	r.hasRunData = !settled || held
 	return r.hasRunData, nil
 }
 
