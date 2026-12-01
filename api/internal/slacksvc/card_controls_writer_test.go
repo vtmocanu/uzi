@@ -241,9 +241,44 @@ func TestCardDisagreeingRowDrawsNoControlsAndRetriesOnce(t *testing.T) {
 	if btns[ActionCardExtend] == nil || btns[ActionCardCancel] == nil {
 		t.Fatalf("after the retry the card must carry its controls, got %+v", btns)
 	}
+	// The retry is a plain status refresh: its edit is admitted at status priority, never decision.
+	if len(e.fp.prios) == 0 || e.fp.prios[len(e.fp.prios)-1] != PriorityStatus {
+		t.Fatalf("the retry's edit priorities = %v, want the last at status priority", e.fp.prios)
+	}
 	e.clk.advance(2 * cardTelemetryFloor)
 	if e.writer() != 0 || e.src.reads() != reads+1 {
 		t.Fatalf("a re-read followed the retry: %d reads in all after the disagreement", e.src.reads()-reads)
+	}
+}
+
+// A disagreement that lasts across passes keeps one retry chain per run: a pass that disagrees while
+// the run already has its re-read pending arms no second one, so other marks landing meanwhile cannot
+// multiply the run's reads.
+func TestCardPersistentDisagreementKeepsOneRetry(t *testing.T) {
+	e := newWriterCardEnv(t, "paused")
+	e.enableExtend(cardTestCap)
+	e.parkAtWall(0, time.Date(2026, 11, 29, 14, 20, 0, 0, time.UTC))
+	e.src.rowEdit = func(r *store.Run) { r.Status = "running" } // never agrees
+	w := e.n.cards
+	reads := e.src.reads()
+	for i := range 3 {
+		e.publish("paused") // an independent status mark each time
+		if processed, _ := w.pass(context.Background()); !processed {
+			t.Fatalf("pass %d served nothing", i)
+		}
+		e.clk.advance(5 * time.Second)
+	}
+	if got := e.src.reads() - reads; got != 3 {
+		t.Fatalf("the three marks read the run %d times, want 3", got)
+	}
+	retries := 0
+	for _, wk := range e.pendingWakes() {
+		if wk.run == e.id && strings.HasPrefix(wk.key, cardAgreeWakePrefix) {
+			retries++
+		}
+	}
+	if retries != 1 {
+		t.Fatalf("pending card-agree wakes = %d, want exactly one per run while one is pending", retries)
 	}
 }
 

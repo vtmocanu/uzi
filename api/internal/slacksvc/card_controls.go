@@ -192,7 +192,7 @@ func (n *Notifier) cardControlsOf(ctx context.Context, rc store.GetSlackRunConte
 		return cardControls{}
 	}
 	if !cardRowAgrees(rc, row) {
-		w.wakeAt(rc.ID, readAt.Add(cardTelemetryFloor), cardAgreeWakePrefix+strconv.FormatInt(readAt.UnixMicro(), 10))
+		w.armAgreeRetry(rc.ID, readAt.Add(cardTelemetryFloor), cardAgreeWakePrefix+strconv.FormatInt(readAt.UnixMicro(), 10))
 		return cardControls{}
 	}
 	ctl := cardControlsFor(row, n.cardExtensionCap(ctx), n.runTimeout, n.runWallCeiling, readAt)
