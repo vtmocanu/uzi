@@ -111,7 +111,7 @@ func TestPrerequisiteBindingHandsTheBrokerAMintedInstallationToken(t *testing.T)
 		t.Fatal(err)
 	}
 	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	envelope, err := json.Marshal(map[string]any{ //nolint:gosec // G117: serializes a runtime-generated fixture key.
+	envelope, err := json.Marshal(map[string]any{
 		"auth_type": "github_app", "app_id": "42", "installation_id": 73,
 		"private_key": privateKey, "repositories": []string{"widgets"},
 	})
