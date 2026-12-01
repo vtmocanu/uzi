@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -689,12 +690,18 @@ func TestNotifierPrefsParityGolden(t *testing.T) {
 // firstParityMismatch reports the first differing post of two lists, bounded, or "" when equal.
 func firstParityMismatch(got, want []postRecord) string {
 	const limit = 1500
-	clip := func(rec postRecord) string {
+	full := func(rec postRecord) string {
 		b, _ := parityJSON(rec, false)
-		if len(b) > limit {
-			b = append(b[:limit:limit], "..."...)
-		}
 		return string(b)
+	}
+	// clip shortens only the failure text; records are compared in full, so a change past the
+	// cutoff still reports a mismatch.
+	clip := func(rec postRecord) string {
+		s := full(rec)
+		if len(s) > limit {
+			s = s[:limit] + "..."
+		}
+		return s
 	}
 	for i := 0; i < len(got) || i < len(want); i++ {
 		switch {
@@ -703,11 +710,24 @@ func firstParityMismatch(got, want []postRecord) string {
 		case i >= len(got):
 			return fmt.Sprintf("post %d is missing (%d posts, golden has %d): %s", i, len(got), len(want), clip(want[i]))
 		}
-		if g, w := clip(got[i]), clip(want[i]); g != w {
-			return fmt.Sprintf("post %d differs\n got: %s\nwant: %s", i, g, w)
+		if full(got[i]) != full(want[i]) {
+			return fmt.Sprintf("post %d differs\n got: %s\nwant: %s", i, clip(got[i]), clip(want[i]))
 		}
 	}
 	return ""
+}
+
+// A difference past the failure-text cutoff is still a mismatch (CodeRabbit on PR #4906).
+func TestFirstParityMismatchComparesFullRecords(t *testing.T) {
+	long := strings.Repeat("x", 2000)
+	want := []postRecord{{Step: "s", Fallback: long + "a"}}
+	got := []postRecord{{Step: "s", Fallback: long + "b"}}
+	if msg := firstParityMismatch(got, want); msg == "" {
+		t.Fatal("records differing only past the clip limit compared equal")
+	}
+	if msg := firstParityMismatch(want, want); msg != "" {
+		t.Fatalf("identical records reported a mismatch: %s", msg)
+	}
 }
 
 // Every scripted step posts today, except the steps that name why not; the golden would otherwise
