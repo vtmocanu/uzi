@@ -24,8 +24,15 @@ import (
 // run via ./e2e/run-store-it.sh. Every test name ends LiveDB.
 
 // cpcLeadModel is the vendor Codex lead's requested model. It resolves to no entry of any Claude provider
-// map these tests use, so the same-model guard reads the pair as independent.
+// map these tests use, so the same-model guard reads the pair as independent. Only a vendor lead reports it:
+// it is a slot KEY of smLiveCodexMap, and a provider-bound Codex lead reports a TARGET of its frozen map
+// (cpcProviderLeadTarget), so the same value read from a provider-bound lead is unresolved (PRD #4322 D24).
 const cpcLeadModel = "gpt-6-sol"
+
+// cpcProviderLeadTarget is what a Codex lead stamped by cpcStampCodexLead reports: the target of
+// smLiveCodexMap's gpt-6-sol slot. It is no target of the Claude checker's pvDefaultMap, so the pair reads
+// as independent.
+const cpcProviderLeadTarget = "gw-gpt-6-sol"
 
 // cpcProviderCaps are the worker capabilities a provider-bound Claude checker needs on top of the
 // cross-check fixture's own (the fixture already advertises the plan and code checker protocol).
@@ -74,12 +81,14 @@ func (s *smLive) cpcCaps(add []string, remove ...string) {
 // phase, so the same-model guard can read it when either side is provider-bound.
 func (s *smLive) cpcLeadRow(requested string) {
 	s.t.Helper()
-	s.cpcLeadRowAt(1, s.phase(), &requested)
+	s.cpcLeadRowAt(1, s.phase(), requested)
 }
 
-// cpcLeadRowAt inserts the Codex lead's reported config for an explicit generation and phase; a nil
-// requested model is a NULL requested_model.
-func (s *smLive) cpcLeadRowAt(generation int64, phase string, requested *string) {
+// cpcLeadRowAt inserts the Codex lead's reported config for an explicit generation and phase. A Codex row
+// always carries a model (run_lead_configs_requested_model_check refuses a NULL one and
+// run_lead_configs_requested_model_length_check an empty one), so a lead that reported nothing is a missing
+// row, which a test models by inserting none.
+func (s *smLive) cpcLeadRowAt(generation int64, phase, requested string) {
 	s.t.Helper()
 	s.env.exec(`INSERT INTO run_lead_configs (run_id, claim_generation, phase, phase_entry, seq, harness,
 		requested_model, requested_model_source, requested_effort_mode, requested_effort_source)
@@ -411,7 +420,12 @@ func TestClaudeProviderCheckerPairsLiveDB(t *testing.T) {
 					s.cpcStampCodexLead()
 				}
 				provider, key, plain := s.cpcSelectClaude()
-				s.cpcLeadRow(cpcLeadModel)
+				// A provider-bound Codex lead reports a target of its frozen map, a vendor lead its model id.
+				reported := cpcLeadModel
+				if tc.leadBound {
+					reported = cpcProviderLeadTarget
+				}
+				s.cpcLeadRow(reported)
 				s.cpcCaps(cpcProviderCaps)
 				cc, err := s.cpcSubmit()
 				child := s.cpcWantChild(cc, err)
@@ -430,7 +444,8 @@ func TestClaudeProviderCheckerPairsLiveDB(t *testing.T) {
 			s := newCPCBase(t, stage)
 			s.cpcStampCodexLead()
 			s.env.exec(`UPDATE users SET default_claude_model='opus' WHERE id=$1`, s.userID)
-			s.cpcLeadRow(cpcLeadModel)
+			// The provider-bound lead reports a target of its frozen map; the vendor checker runs opus.
+			s.cpcLeadRow(cpcProviderLeadTarget)
 			cc, err := s.cpcSubmit()
 			s.cpcWantVendorClaude(s.cpcWantChild(cc, err))
 			s.freshRecorder()
@@ -490,7 +505,8 @@ func TestClaudeProviderCheckerPairsLiveDB(t *testing.T) {
 // between assembly and the finisher) the check is decided failed/checker_unavailable lead-first, the child
 // fails as guardrail_blocked, and the stage lands where a Codex provider checker lands: the plan stage
 // records one decision event and no synthetic verdict, the code stage decides failed/checker_unavailable
-// with no plan event. The decision is fenced by the exact lead generation.
+// with no plan event. A lead generation change is settled by the production trigger, which decides the
+// pending check superseded and cancels its child; a refusal arriving after it adds nothing.
 func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 	revoke := map[string]func(s *smLive, key uuid.UUID){
 		"key disabled": func(s *smLive, key uuid.UUID) {
@@ -563,14 +579,19 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 			s.wantDecidedUnavailable(t, s.claim(t))
 			wantStageSink(t, s)
 		})
-		t.Run(stage+"/a refusal for a stale lead generation decides nothing", func(t *testing.T) {
+		t.Run(stage+"/a lead generation change is settled by the trigger and a stale refusal adds nothing", func(t *testing.T) {
 			s, key := build(t, stage)
-			// ClaimRun selects the child at the lead's generation 1 and assembly succeeds; only then, inside
-			// the afterAssembly hook, the key is revoked AND the lead moves on to generation 2. The finisher's
-			// refusal path is therefore reached, and the lead-generation fence is the only thing between it
-			// and a decision: the lead lock of the settlement (LockPlanCrossCheckLeadForVerdict /
-			// LockCodeCrossCheckLeadForVerdict) and the decide statement both carry
-			// lead.claim_generation = cc.lead_claim_generation.
+			// Production settles a lead's generation change in the database: the AFTER UPDATE triggers
+			// runs_settle_exited_plan_cross_check and runs_settle_exited_code_cross_check fire when the
+			// claim_generation of a claimed or running, unreleased lead changes. They mark the latest pending check
+			// interrupted, decide it failed/superseded (timed_out past its deadline) and cancel its child, so such a
+			// lead's generation change leaves no pending check behind. The finisher's own fences (the lead lock
+			// LockPlanCrossCheckLeadForVerdict / LockCodeCrossCheckLeadForVerdict and the decide statements, all on
+			// lead.claim_generation = cc.lead_claim_generation) are defense in depth behind that. ClaimRun selects
+			// the child at the lead's generation 1 and assembly succeeds; only then, inside the afterAssembly hook,
+			// the key is revoked and the lead moves to generation 2, which fires the trigger. The finisher then runs
+			// after assembly with a revoked key against a check that is already settled, and this row pins that its
+			// refusal adds nothing on top of the trigger's settlement.
 			hookRan := false
 			s.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, p *ClaimPayload, err error) {
 				if run.ID != s.child {
@@ -590,55 +611,62 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 			if !hookRan {
 				t.Fatal("the afterAssembly hook never ran for the checker: the stale-generation settlement was never reached")
 			}
-			// The stale settlement decided nothing and moved nothing: the child is still the step-1 claimed row.
-			child := mustRun(t, s.env, s.child)
-			if child.Status != "claimed" || child.FailOrigin.Valid || child.HoldReason.Valid || child.ClaimGeneration != 1 {
-				t.Fatalf("child status=%s origin=%q hold=%v generation=%d, want the untouched claimed row at generation 1",
-					child.Status, child.FailOrigin.String, child.HoldReason, child.ClaimGeneration)
-			}
-			wantUndecided := func(when string) {
+			// The check is decided by the trigger (interrupted, failed/superseded), not by the finisher's refusal,
+			// which would record failed/checker_unavailable and leave interrupted_at unset.
+			wantTriggerSettlement := func(when string) {
 				t.Helper()
-				var verdict, outcome, reason *string
-				if err := s.env.pool.QueryRow(s.env.ctx, `SELECT verdict, outcome, reason_class FROM cross_checks WHERE checker_run_id = $1`, s.child).Scan(&verdict, &outcome, &reason); err != nil {
+				var verdict, outcome, reason string
+				var interrupted bool
+				if err := s.env.pool.QueryRow(s.env.ctx, `SELECT COALESCE(verdict,''), COALESCE(outcome,''), COALESCE(reason_class,''), interrupted_at IS NOT NULL
+					FROM cross_checks WHERE checker_run_id = $1`, s.child).Scan(&verdict, &outcome, &reason, &interrupted); err != nil {
 					t.Fatal(err)
 				}
-				// A plan check is pending in verdict, a code check in outcome.
-				pending := verdict
+				// A plan check is decided in verdict, a code check in outcome.
+				decided := verdict
 				if s.stage == "code" {
-					pending = outcome
+					decided = outcome
 				}
-				if reason != nil || pending == nil || *pending != "pending" {
-					t.Fatalf("%s: check verdict=%v outcome=%v reason=%v, want it still pending with no reason", when, verdict, outcome, reason)
+				if decided != "failed" || reason != "superseded" || !interrupted {
+					t.Fatalf("%s: check verdict=%q outcome=%q reason=%q interrupted=%v, want the trigger's interrupted failed/superseded settlement and never the refusal's checker_unavailable",
+						when, verdict, outcome, reason, interrupted)
 				}
 			}
-			wantUndecided("after the stale-generation claim")
+			wantTriggerSettlement("after the stale-generation claim")
+			// The child is the trigger's cancelled row (claim released, no fail origin, no hold), not the
+			// refusal's failed/guardrail_blocked row.
+			child := mustRun(t, s.env, s.child)
+			if child.Status != "cancelled" || child.FailOrigin.String != "" || child.HoldReason.Valid || !child.ClaimReleasedAt.Valid || child.ClaimGeneration != 1 {
+				t.Fatalf("child status=%s origin=%q hold=%v released=%v generation=%d, want the trigger's cancelled row at generation 1 (not the refusal's failed/guardrail_blocked row)",
+					child.Status, child.FailOrigin.String, child.HoldReason, child.ClaimReleasedAt.Valid, child.ClaimGeneration)
+			}
 			if lead := mustRun(t, s.env, s.lead); lead.Status != "running" || lead.ClaimGeneration != 2 {
 				t.Fatalf("lead status=%s generation=%d, want running at generation 2", lead.Status, lead.ClaimGeneration)
 			}
-			// The decide statement's own fence, called as the finisher calls it: refused for the stale lead
-			// generation, and the very same call decides the check once the lead is back at the check's
-			// generation (the positive control that the generation is the only variable).
-			decide := func() error {
-				var err error
-				worker := pgtype.UUID{Bytes: s.workerID, Valid: true}
-				reason := pgtype.Text{String: "checker_unavailable", Valid: true}
-				if s.stage == "code" {
-					_, err = s.env.q.DecideCodeCrossCheck(s.env.ctx, store.DecideCodeCrossCheckParams{
-						ChildID: s.child, WorkerID: worker, ClaimGeneration: child.ClaimGeneration, Outcome: "failed", ReasonClass: reason, Findings: []byte("[]")})
-				} else {
-					_, err = s.env.q.DecidePlanCrossCheck(s.env.ctx, store.DecidePlanCrossCheckParams{
-						ChildID: s.child, WorkerID: worker, ClaimGeneration: child.ClaimGeneration, Verdict: "failed", ReasonClass: reason, Findings: []byte("null")})
-				}
-				return err
+			// The plan stage's refusal sink records one lead decision event (wantStageSink), so none here shows
+			// that sink never ran; the trigger itself writes no run message. The code stage records none either way.
+			var events int
+			if err := s.env.pool.QueryRow(s.env.ctx, `SELECT count(*) FROM run_messages WHERE run_id=$1 AND kind='cross_check'`, s.lead).Scan(&events); err != nil {
+				t.Fatal(err)
 			}
-			if err := decide(); !errors.Is(err, pgx.ErrNoRows) {
-				t.Fatalf("deciding for the superseded lead generation: err = %v, want pgx.ErrNoRows", err)
+			if events != 0 {
+				t.Fatalf("lead cross_check events = %d, want 0 (a stale refusal records no decision)", events)
 			}
-			wantUndecided("after the fenced decide")
-			s.env.exec(`UPDATE runs SET claim_generation=1 WHERE id=$1`, s.lead)
-			if err := decide(); err != nil {
-				t.Fatalf("control: deciding at the check's own lead generation: %v", err)
+			// The finisher's decide statement, called as the finisher calls it with the child's generation, matches
+			// no row of the settled check, so a refusal cannot overwrite the trigger's settlement.
+			worker := pgtype.UUID{Bytes: s.workerID, Valid: true}
+			unavailable := pgtype.Text{String: "checker_unavailable", Valid: true}
+			var decideErr error
+			if s.stage == "code" {
+				_, decideErr = s.env.q.DecideCodeCrossCheck(s.env.ctx, store.DecideCodeCrossCheckParams{
+					ChildID: s.child, WorkerID: worker, ClaimGeneration: child.ClaimGeneration, Outcome: "failed", ReasonClass: unavailable, Findings: []byte("[]")})
+			} else {
+				_, decideErr = s.env.q.DecidePlanCrossCheck(s.env.ctx, store.DecidePlanCrossCheckParams{
+					ChildID: s.child, WorkerID: worker, ClaimGeneration: child.ClaimGeneration, Verdict: "failed", ReasonClass: unavailable, Findings: []byte("null")})
 			}
+			if !errors.Is(decideErr, pgx.ErrNoRows) {
+				t.Fatalf("deciding the settled check: err = %v, want pgx.ErrNoRows", decideErr)
+			}
+			wantTriggerSettlement("after the refused decide")
 		})
 	}
 }

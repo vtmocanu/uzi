@@ -44,13 +44,15 @@ const (
 
 // smcSpec describes one Codex-lead check. An empty leadMap is a vendor Codex lead, an empty checkerMap a
 // vendor Claude checker, an empty pin no checker model pin. The lead's reported config row is report at the
-// check's generation (1) and phase unless noRow or rows says otherwise; a nil report is a NULL requested_model.
+// check's generation (1) and phase unless noRow or rows says otherwise. A Codex lead always reports a
+// non-empty model (run_lead_configs refuses a NULL or empty requested_model for a Codex row), so a lead
+// that reported nothing is noRow, never an empty report.
 type smcSpec struct {
 	leadMap      string
 	leadRevision int32 // the lead's frozen revision, 0 = 1
 	checkerMap   string
 	pin          string
-	report       *string
+	report       string
 	noRow        bool
 	rows         func(s *smLive) // replaces the report row
 }
@@ -178,7 +180,7 @@ func (s *smLive) smcWantStageSink(t *testing.T) {
 // gpt-6-sol reports m-large, the Claude provider checker on the same host resolves to m-large, and the pair
 // used to be read as m-small against m-large and called independent.
 func TestSameModelGuardCodexProviderLeadLiveDB(t *testing.T) {
-	large, small, gptSol := smStr("m-large"), smStr("m-small"), smStr("gpt-6-sol")
+	large, small, gptSol := "m-large", "m-small", "gpt-6-sol"
 	for _, stage := range []string{"plan", "code"} {
 		for _, tc := range []struct {
 			name string
@@ -192,10 +194,9 @@ func TestSameModelGuardCodexProviderLeadLiveDB(t *testing.T) {
 			{"slot/target collision: the report gpt-6-sol is the default slot's target", smcSpec{leadMap: smCollisionMap, checkerMap: smCollisionCheckerMap, pin: "opus", report: gptSol}, smcSameModel},
 			{"slot/target collision: a checker on the other slot's target is independent", smcSpec{leadMap: smCollisionMap, checkerMap: smCollisionCheckerMap, pin: "sonnet", report: gptSol}, smcDelivered},
 			{"a slot key that is not a target is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", report: gptSol}, smcUnresolved},
-			{"the default key is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", report: smStr("default")}, smcUnresolved},
-			{"a stale value that is no target of the frozen revision is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "sonnet", report: smStr("m-retired")}, smcUnresolved},
-			{"a NULL report is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", report: nil}, smcUnresolved},
-			{"a whitespace report is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", report: smStr("   ")}, smcUnresolved},
+			{"the default key is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", report: "default"}, smcUnresolved},
+			{"a stale value that is no target of the frozen revision is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "sonnet", report: "m-retired"}, smcUnresolved},
+			{"a whitespace report is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", report: "   "}, smcUnresolved},
 			{"a missing lead-config row is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", noRow: true}, smcUnresolved},
 			{"a row of another generation is unresolved", smcSpec{leadMap: smCodexLeadMap, checkerMap: smClaudeCheckerMap, pin: "opus", rows: func(s *smLive) {
 				s.cpcLeadRowAt(2, s.phase(), large)
@@ -259,22 +260,24 @@ func TestSameModelGuardClaudeCheckerPairsLiveDB(t *testing.T) {
 			sp           smcSpec
 			want         smcOutcome
 			providerPair bool // the checker is a Claude provider checker (else a vendor Claude checker)
-			readsRev     bool // the lead is provider-bound, so its frozen revision is read
+			readsRev     bool // the guard reads the lead's frozen revision: a provider-bound lead that reported a row
 		}{
 			// XP/CP on a second map, so the pair is not proven by one fixture alone.
-			{"XP/CP: same host and model is refused", smcSpec{leadMap: smLiveCodexMap, checkerMap: smcGatewayCheckerMap, pin: "opus", report: smStr("gw-gpt-6-sol")}, smcSameModel, true, true},
-			{"XP/CP control: a different resolved model is delivered", smcSpec{leadMap: smLiveCodexMap, checkerMap: smcGatewayCheckerMap, pin: "sonnet", report: smStr("gw-gpt-6-sol")}, smcDelivered, true, true},
+			{"XP/CP: same host and model is refused", smcSpec{leadMap: smLiveCodexMap, checkerMap: smcGatewayCheckerMap, pin: "opus", report: "gw-gpt-6-sol"}, smcSameModel, true, true},
+			{"XP/CP control: a different resolved model is delivered", smcSpec{leadMap: smLiveCodexMap, checkerMap: smcGatewayCheckerMap, pin: "sonnet", report: "gw-gpt-6-sol"}, smcDelivered, true, true},
 			// XV/CP: the vendor lead's id (its reported model) against the provider checker's target.
-			{"XV/CP: the vendor lead's model id equals the checker's target", smcSpec{checkerMap: smcVendorLeadMap, pin: "opus", report: smStr("gpt-6-sol")}, smcSameModel, true, false},
-			{"XV/CP control: a different target is delivered", smcSpec{checkerMap: smcVendorLeadMap, pin: "sonnet", report: smStr("gpt-6-sol")}, smcDelivered, true, false},
-			{"XV/CP: no lead model is unresolved", smcSpec{checkerMap: smcVendorLeadMap, pin: "sonnet", report: nil}, smcUnresolved, true, false},
+			{"XV/CP: the vendor lead's model id equals the checker's target", smcSpec{checkerMap: smcVendorLeadMap, pin: "opus", report: "gpt-6-sol"}, smcSameModel, true, false},
+			{"XV/CP control: a different target is delivered", smcSpec{checkerMap: smcVendorLeadMap, pin: "sonnet", report: "gpt-6-sol"}, smcDelivered, true, false},
+			// A Codex lead cannot report a NULL model (run_lead_configs_requested_model_check), so a vendor lead
+			// with no model is one that has reported nothing: no row, refused before any revision is read.
+			{"XV/CP: a missing lead-config row is unresolved", smcSpec{checkerMap: smcVendorLeadMap, pin: "sonnet", noRow: true}, smcUnresolved, true, false},
 			// XP/CV, the auditor F1 case: the lead on gpt-6-sol reports T while the default slot sends m-small,
 			// and the vendor Claude checker is pinned to T.
-			{"XP/CV F1: the vendor pin equals the lead's reported target", smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: smStr(smcF1Target)}, smcSameModel, false, true},
-			{"XP/CV F1 control: a different pinned vendor model is delivered", smcSpec{leadMap: smcF1Map, pin: "claude-sonnet-5-5", report: smStr(smcF1Target)}, smcDelivered, false, true},
-			{"XP/CV F1: the default slot's target is not the lead's identity", smcSpec{leadMap: smcF1Map, pin: "m-small", report: smStr(smcF1Target)}, smcDelivered, false, true},
-			{"XP/CV: a report that is not a target of the frozen map is unresolved", smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: smStr("gpt-6-sol")}, smcUnresolved, false, true},
-			{"XP/CV: a NULL report is unresolved", smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: nil}, smcUnresolved, false, true},
+			{"XP/CV F1: the vendor pin equals the lead's reported target", smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: smcF1Target}, smcSameModel, false, true},
+			{"XP/CV F1 control: a different pinned vendor model is delivered", smcSpec{leadMap: smcF1Map, pin: "claude-sonnet-5-5", report: smcF1Target}, smcDelivered, false, true},
+			{"XP/CV F1: the default slot's target is not the lead's identity", smcSpec{leadMap: smcF1Map, pin: "m-small", report: smcF1Target}, smcDelivered, false, true},
+			{"XP/CV: a report that is not a target of the frozen map is unresolved", smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: "gpt-6-sol"}, smcUnresolved, false, true},
+			{"XP/CV: a missing lead-config row is unresolved", smcSpec{leadMap: smcF1Map, pin: smcF1Target, noRow: true}, smcUnresolved, false, false},
 		} {
 			t.Run(stage+"/"+tc.name, func(t *testing.T) {
 				s := newSMCCheck(t, stage, tc.sp)
@@ -285,10 +288,10 @@ func TestSameModelGuardClaudeCheckerPairsLiveDB(t *testing.T) {
 						t.Fatalf("delivered checker model = %v, want the pinned %q", p.Config.DefaultModel, tc.sp.pin)
 					}
 				}
-				// Every case has a lead-config row, so a provider-bound lead is always identified through its
-				// frozen revision and a vendor lead never reads one.
+				// A provider-bound lead with a lead-config row is identified through its frozen revision; a vendor
+				// lead has none to read, and a missing row is refused before any revision is read.
 				if got := s.rec.saw(smLiveRevReads); got != tc.readsRev {
-					t.Fatalf("provider revision read = %v, want %v (a vendor lead has no frozen revision)", got, tc.readsRev)
+					t.Fatalf("provider revision read = %v, want %v (a vendor lead or a missing row reads no frozen revision)", got, tc.readsRev)
 				}
 			})
 		}
@@ -313,7 +316,7 @@ func TestSameModelGuardClaudeCheckerPairsLiveDB(t *testing.T) {
 func TestSameModelGuardVendorCheckerOrderLiveDB(t *testing.T) {
 	for _, stage := range []string{"plan", "code"} {
 		t.Run(stage+"/a same-model refusal follows the opened and recorded vendor credential", func(t *testing.T) {
-			s := newSMCCheck(t, stage, smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: smStr(smcF1Target)})
+			s := newSMCCheck(t, stage, smcSpec{leadMap: smcF1Map, pin: smcF1Target, report: smcF1Target})
 			var mu sync.Mutex
 			var opened []uuid.UUID
 			s.svc.anthropicOpenedHook = func(_ context.Context, runID uuid.UUID) {
@@ -361,7 +364,7 @@ func TestSameModelGuardVendorCheckerOrderLiveDB(t *testing.T) {
 			s.smcWantStageSink(t)
 		})
 		t.Run(stage+"/control: an independent vendor checker opens the same credential and is delivered", func(t *testing.T) {
-			s := newSMCCheck(t, stage, smcSpec{leadMap: smcF1Map, pin: "claude-sonnet-5-5", report: smStr(smcF1Target)})
+			s := newSMCCheck(t, stage, smcSpec{leadMap: smcF1Map, pin: "claude-sonnet-5-5", report: smcF1Target})
 			var mu sync.Mutex
 			var opened []uuid.UUID
 			s.svc.anthropicOpenedHook = func(_ context.Context, runID uuid.UUID) {
