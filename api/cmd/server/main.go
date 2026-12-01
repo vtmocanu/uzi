@@ -548,8 +548,14 @@ func run() error {
 	slackGateModals := slacksvc.NewGateModals(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
 		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
+	// Live run card controls (PRD #4846): a fifth InboundMux member for the slack_card_* actions.
+	// The Cancel run press is counted against the shared flood window by the interactive
+	// transport (slackLimiter, below), never by this handler, and its card refresh is the
+	// decision mark the run service requests after COMMIT (SetOnDecision, wired with the notifier).
+	slackCards := slacksvc.NewCardActions(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackCards.SetDeliveryVerifier(slackDelivery)
 	slackInteractive := newSlackInbound(
-		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
+		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions, slackCards},
 		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
 	slackQuestions.SetModalOpener(slackInteractive)
 	// A card edit that did not reach Slack (a denied budget, an owner whose DM moved) is told to the
@@ -780,6 +786,7 @@ func run() error {
 	slackReplier.SetOnDecision(slackNotifier.MarkDecision)
 	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
 	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
+	slackCards.SetOnDecision(slackNotifier.MarkDecision)
 	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
 
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
@@ -2399,34 +2406,82 @@ func (g gateSubmitter) StartRunFromCard(ctx context.Context, userID uuid.UUID, r
 	return uuid.Nil, errors.New(startRunCardMessage(err))
 }
 
-// CancelRunFromCard adapts the Slack cancel-run card (PRD #322): the owner-only
-// SubmitInput(cancel). On refusal it returns an error whose MESSAGE is user-safe (built
-// from the run sentinels, mirroring StartRunFromCard), so slacksvc surfaces a helpful
-// line without importing workersvc. run_id is untrusted → SubmitInput re-resolves it.
-func (g gateSubmitter) CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID) error {
-	_, err := g.svc.SubmitInput(ctx, userID, runID, "cancel", "", nil)
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, workersvc.ErrRunNotFound):
-		return errors.New(cancelRunCardMessage(err))
-	case errors.Is(err, workersvc.ErrRunTerminal):
-		return errors.New(cancelRunCardMessage(err))
-	default:
-		slog.Error("slack cancel-run card", "run_id", runID, "error", err)
-		return errors.New(cancelRunCardMessage(err))
-	}
+// CancelRunFromCard adapts the Slack cancel-run card (PRD #322) and the live run card's
+// Cancel run button (PRD #4846). A nil fence (the chat cancel card) is today's owner-only
+// SubmitInput(cancel); a fence runs the cancel under the card's anchor and the presser's
+// link (workersvc.CancelFromCard) and reports whether the cancel was handed to a live
+// worker. On refusal it returns an error whose MESSAGE is user-safe (built from the run
+// sentinels, mirroring StartRunFromCard), so slacksvc surfaces a helpful line without
+// importing workersvc. run_id is untrusted → the service re-resolves it.
+func (g gateSubmitter) CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, fence *slacksvc.CardFence) (bool, error) {
+	return cancelRunFromCard(ctx, userID, runID, reason, fence, g.svc.SubmitInput, g.svc.CancelFromCard)
 }
 
-// cancelRunCardMessage maps a SubmitInput(cancel) error to a user-safe Slack message,
-// mirroring startRunCardMessage: the string is built here (not a literal in errors.New)
-// so the message can carry user-facing punctuation without tripping ST1005.
+// cancelSubmitFunc is workersvc.Service.SubmitInput and cancelFromCardFunc is
+// workersvc.Service.CancelFromCard: the two entries a cancel can take, the seams a test fakes.
+type (
+	cancelSubmitFunc   func(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *workersvc.AgentSelection) (workersvc.SubmitInputResult, error)
+	cancelFromCardFunc func(ctx context.Context, userID, runID uuid.UUID, reason string, anchor workersvc.CardAnchor) (workersvc.SubmitInputResult, error)
+)
+
+// cancelRunFromCard routes a cancel by its fence. nil fence: submit("cancel", reason), so the
+// chat card (reason "") is byte-identical to the path before the run card existed, and
+// CancelFromCard is never reached. A fence: fromCard with the fence mapped to the service's
+// anchor (the presser's Slack id, the press's channel and message, and the post-commit hook).
+// stopping is true when the cancel awaits the run's live worker, false when it was applied
+// server-side. Errors become user-safe messages; only an unexpected one is logged at error level.
+func cancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, fence *slacksvc.CardFence, submit cancelSubmitFunc, fromCard cancelFromCardFunc) (bool, error) {
+	var (
+		res workersvc.SubmitInputResult
+		err error
+	)
+	if fence == nil {
+		res, err = submit(ctx, userID, runID, "cancel", reason, nil)
+	} else {
+		res, err = fromCard(ctx, userID, runID, reason, workersvc.CardAnchor{
+			ChannelID: fence.ChannelID, RootTS: fence.RootTS,
+			PresserSlackID: fence.SlackUserID, OnCommitted: fence.OnCommitted,
+		})
+	}
+	if err != nil {
+		if !isExpectedCancelRefusal(err) {
+			slog.Error("slack cancel-run card", "run_id", runID, "error", err)
+		}
+		return false, errors.New(cancelRunCardMessage(err))
+	}
+	return !res.ServerSide, nil
+}
+
+// isExpectedCancelRefusal reports whether err is one of the typed refusals a cancel can meet
+// in normal operation (a foreign, finished or moved run, a result waiting on its worker, a
+// card that is no longer the run's, an eval trial), which are not worth an error log.
+func isExpectedCancelRefusal(err error) bool {
+	for _, target := range []error{
+		workersvc.ErrRunNotFound, workersvc.ErrRunTerminal, workersvc.ErrOutcomePendingConfirmationRequired,
+		workersvc.ErrCardAnchorMoved, workersvc.ErrCardDeliveryInvalidated, workersvc.ErrCardRetry,
+		workersvc.ErrEvalInputNotAllowed,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// cancelRunCardMessage maps a cancel error (SubmitInput(cancel) or CancelFromCard) to a
+// user-safe Slack message, mirroring startRunCardMessage: the string is built here (not a
+// literal in errors.New) so the message can carry user-facing punctuation without tripping
+// ST1005. ErrCardRetry (the run moved while it was locked) is retryable and takes the generic line.
 func cancelRunCardMessage(err error) string {
 	switch {
 	case errors.Is(err, workersvc.ErrRunNotFound):
 		return "That run isn't yours, or it no longer exists."
 	case errors.Is(err, workersvc.ErrRunTerminal):
 		return "That run has already finished."
+	case errors.Is(err, workersvc.ErrOutcomePendingConfirmationRequired):
+		return "This run has a result waiting on its worker; resolve it in uzi"
+	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
+		return "This card is no longer live. Use the newest run card in your uzi DM."
 	default:
 		return "Couldn't cancel that run right now — try again, or cancel it in uzi."
 	}

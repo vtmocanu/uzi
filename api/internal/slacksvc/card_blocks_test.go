@@ -15,6 +15,7 @@ import (
 	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -88,6 +89,8 @@ func TestCardGoldens(t *testing.T) {
 			d.Milestones, d.MilestonesCompleted, d.MilestonesInProgress = nil, nil, nil
 		}, nil},
 		{"percent", nil, nil, nil},
+		// An eval trial's card has no Cancel run button: its eval owns the run (PRD #4846).
+		{"percent_eval_trial", func(rc *store.GetSlackRunContextRow) { rc.Kind = runkind.EvalTrial }, nil, nil},
 		{"percent_with_pr", mr, nil, nil},
 		{"usage_metered", nil, nil, nil},
 		{"usage_subscription", nil, func(d *apitypes.RunDTO) { d.Usage.CostStatus = "subscription" }, nil},

@@ -332,8 +332,9 @@ func TestCardFirstSlackEventIsAGateGetsCardAndGate(t *testing.T) {
 		t.Fatalf("want the card, the plan and the gate card, got %+v", e.fp.blocks)
 	}
 	card, plan, gate := e.fp.blocks[0], e.fp.blocks[1], e.fp.blocks[2]
-	if card.thread != "" || len(card.actionIDs) != 0 {
-		t.Fatalf("the first post must be the top-level card: %+v", card)
+	// The card's only button is Cancel run (PRD #4846); the gate's buttons are on the gate card.
+	if card.thread != "" || len(card.actionIDs) != 1 || card.actionIDs[0] != ActionCardCancel {
+		t.Fatalf("the first post must be the top-level card with only its Cancel run button: %+v", card)
 	}
 	root := "ts1"
 	if plan.thread != root || gate.thread != root || len(gate.actionIDs) == 0 {
