@@ -521,7 +521,7 @@ before App Home needs two additions to its manifest:
 2. Add `home_tab_enabled: true` under `features.app_home` and
    `app_home_opened` under `settings.event_subscriptions.bot_events`, exactly as
    in the manifest in step 1.
-3. Click **Save Changes**.
+3. Save the manifest.
 
 **No new OAuth scope is needed.** `app_home_opened` needs none, and the
 `bots.info` call uzi makes to identify its app uses `users:read`, which the
@@ -576,8 +576,8 @@ Each row is a line (status glyph and word, `repo#issue`, title) with an
 there is one (progress, when a decision started waiting, MR link and finish
 time). Content is minimized and inert, like the live run card: titles,
 repository paths and failure reasons are plain text, scrubbed of known
-credential patterns and cut to length (titles and failure reasons to 120
-characters), so markup, mentions and links in them do not act. Home carries no
+credential patterns and cut to length (titles, repository paths and failure
+reasons to 120 characters), so markup, mentions and links in them do not act. Home carries no
 plan or question text, no review comments, no Now note or activity, and no
 tokens or cost per row. An MR link appears only when its URL passes the same
 safety check as the card's PR link.
@@ -638,8 +638,8 @@ Before you switch to a different app or workspace, do one of these:
 1. Keep the old bot token configured until no row of the old installation is
    mismatched, meaning every Home whose link ended or changed has been cleared
    (the re-check runs every 5 minutes). Find the old installation's key in the
-   `api` log (the `slacksvc: home installation` line, logged when `api` starts
-   and whenever the token's installation changes), or with
+   `api` log (the `slacksvc: home installation` line, logged the first time `api`
+   reaches Slack with a bot token and whenever its installation changes), or with
    `SELECT DISTINCT install_key FROM slack_home_views;`, then check that this
    returns 0:
 
@@ -659,13 +659,14 @@ Before you switch to a different app or workspace, do one of these:
    A Home whose last publish had an unknown outcome can keep a row counted for
    up to 24 hours (see [Rolling back uzi](#rolling-back-uzi)).
 
-2. Or remove the old app from the workspace in Slack, which removes its Home
-   tab.
+2. Or remove the old app from the workspace in Slack. Check in Slack that its
+   members no longer see its Home tab: uzi cannot verify this.
 
 Then switch the token (step 3). Option 1 clears the Homes whose link already
 ended, but a Home of a user who is still linked is not mismatched: it stays on
 screen in the old app, and if that link ends later uzi can no longer clear it.
-Only option 2 leaves nothing behind.
+Only option 2 can remove those, and only if Slack drops the old app's Home with
+the app.
 
 ### Rolling back uzi
 
@@ -680,8 +681,9 @@ SELECT count(*) FROM slack_home_views WHERE has_run_data;
 The count must be 0. If it is not, those Homes keep the last published run data
 after the rollback, because the table was their only record: an older uzi never
 replaces a Home, so one whose link ends under it stays on screen. A newer uzi
-replaces such a Home only when its Slack member opens it again, or when you
-remove the app. Two things to know about the count:
+replaces such a Home only when it next publishes to that Slack member (when
+they open it, or with the link prompt after a link change that names them), or
+when you remove the app. Two things to know about the count:
 
 - A Home whose link is still current legitimately shows its owner's runs, so its
   row stays counted and the re-check does not lower it; it clears only a Home
