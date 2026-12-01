@@ -444,6 +444,25 @@ func TestAnalyticsPROutcomesCrossOwnerLiveDB(t *testing.T) {
 	}
 }
 
+// The mirror of the cross-owner case: a PR on A's connection referenced only by B's run is not in
+// A's scope (A has no run on it) and not in B's (B owns no connection), so neither view counts it.
+func TestAnalyticsPROutcomesMirrorOwnerWithoutRunLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2086)
+	a, b := f.user(false), f.user(false)
+	repo, _ := f.repoOwnedBy(a, "pro-mirror")
+	first := prAt(f, 0, 1, 0)
+	prRun(f, b, repo, 910, prAt(f, 0, 3, 0), "")
+	prSeed(f, repo, 910, first, "merged", prOpened(first), prMergeProvider(prAt(f, 2, 9, 0)))
+	prAssertNoEventAfterHead(f, repo)
+
+	for name, caller := range map[string]uuid.UUID{"A": a, "B": b} {
+		pr := prGetSpend(f, caller, "/api/analytics/spend?window=7d")
+		if pr.HistoryStart != nil || pr.Buckets[2].Merged.Value != nil || pr.Buckets[2].Merged.Coverage != "not_recorded" {
+			t.Fatalf("%s view = %+v, want not recorded: no scoped run of the connection owner references the PR", name, pr)
+		}
+	}
+}
+
 // The harness filter applies to the scoped user's own runs: A's run on the PR fails it and B's run
 // (on A's connection) passes it, so A with harness=codex sees nothing, while A unfiltered does.
 func TestAnalyticsPROutcomesHarnessFilterUsesScopedRunsLiveDB(t *testing.T) {
