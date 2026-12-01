@@ -60,11 +60,11 @@ test("check: unprotected runs and requests without a run descriptor are never fe
   authority.check({ runId: OTHER_RUN });
 });
 
-test("check: only exactly G passes; below, omitted, unknown and above G are refused before any I/O", () => {
+test("check: G and above pass; below, omitted, NaN, infinite and fractional targets are refused before any I/O", () => {
   const authority = new CustodyAuthority();
   authority.protect(entry());
-  authority.check({ runId: RUN, targetGeneration: 3 });
-  for (const target of [1, 2, 0, -1, 4, 99, undefined, Number.NaN, Number.POSITIVE_INFINITY, 3.5]) {
+  for (const target of [3, 4, 99]) authority.check({ runId: RUN, targetGeneration: target });
+  for (const target of [1, 2, 0, -1, undefined, Number.NaN, Number.POSITIVE_INFINITY, 3.5]) {
     assert.throws(() => authority.check({ runId: RUN, targetGeneration: target }),
       (err: unknown) => err instanceof CustodyFenceRefusal && err.runId === RUN && err.protectedGeneration === 3 && Object.is(err.targetGeneration, target),
       `target ${String(target)}`);
@@ -82,6 +82,18 @@ test("protect: replaces any prior entry with a new identity token; the old token
   assert.equal(authority.protectedEntries().length, 1);
   authority.check({ runId: RUN, targetGeneration: 4 });
   assert.throws(() => authority.check({ runId: RUN, targetGeneration: 3 }), CustodyFenceRefusal);
+});
+
+test("protect: a stale lower-generation bootstrap throws and leaves the installed entry untouched; an equal generation replaces", () => {
+  const authority = new CustodyAuthority();
+  const at5 = authority.protect(entry({ generation: 5 }));
+  assert.throws(() => authority.protect(entry({ generation: 4, registrationToken: tokenB })), /downgrade/);
+  assert.equal(authority.isCurrent(at5), true);
+  assert.equal(authority.entry(RUN)!.entry.generation, 5);
+  assert.throws(() => authority.check({ runId: RUN, targetGeneration: 4 }), CustodyFenceRefusal, "4 is still fenced");
+  const again = authority.protect(entry({ generation: 5, registrationToken: tokenB }));
+  assert.notEqual(again, at5, "equal generation keeps the new-token replacement");
+  assert.equal(authority.isCurrent(again), true);
 });
 
 test("protect: refuses an entry without a positive generation, nonce, hold or repo", () => {

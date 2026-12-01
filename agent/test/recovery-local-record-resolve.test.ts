@@ -1323,7 +1323,7 @@ test("custody: an in-closure refusal after operatorBeforePost reports custody_fe
   const digest = await w.digest();
   const before = await w.record();
   w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
-  assert.deepEqual(await w.resolve(digest), { kind: "partial", reason: "custody_fence" });
+  assert.deepEqual(await w.resolve(digest), { kind: "refused", reason: "custody_fence" });
   assert.equal(w.calls.retain + w.calls.reconcile + w.calls.existingWrites + w.calls.recordWrites, 0);
   assert.deepEqual(await w.record(), before, "the saved FINAL is retained unchanged");
   assert.equal(w.posts.length, 0, "the fenced client never POSTed");
@@ -1368,7 +1368,7 @@ test("custody: a held FINAL refused at the pre-check is kept(custody_fence): req
   assert.equal(before.finalRequest?.disposition.kind, "held_publication");
 });
 
-test("custody: a held FINAL refused in-closure is kept(custody_fence) above the 400 downgrade arm", async () => {
+test("custody: a held FINAL refused in-closure is kept(custody_fence): request and hold intact", async () => {
   const w = await heldReplayWorld();
   const before = await w.record();
   w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
@@ -1384,7 +1384,7 @@ test("custody: a held operator replay refused after operatorBeforePost reports c
   const digest = await w.digest();
   const before = await w.record();
   w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
-  assert.deepEqual(await w.resolve(digest), { kind: "partial", reason: "custody_fence" });
+  assert.deepEqual(await w.resolve(digest), { kind: "refused", reason: "custody_fence" });
   assert.equal(w.calls.retain + w.calls.reconcile, 0, "no retainFinal and no reconcile");
   assert.deepEqual(await w.record(), before);
 });

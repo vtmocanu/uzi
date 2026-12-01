@@ -8,7 +8,7 @@
 // runner protected. One authority instance is shared by the runner, the recovery coordinator
 // and the settler through the single WorkerClient (WorkerClient.attachCustodyAuthority).
 //
-// Contract of the check: CustodyFenceRefusal is the ONLY pre-transport error. It is thrown
+// Contract of the check: CustodyFenceRefusal is the only error the custody check raises. It is thrown
 // before any I/O, so it means "no POST" for certain; a request that started, or whose
 // dispatch is uncertain, never produces it and keeps its existing handling.
 //
@@ -73,11 +73,18 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(["completed", "failed
 export class CustodyAuthority {
   private readonly entries = new Map<string, CustodyEntryToken>();
 
-  /** Protect `entry.runId` at `entry.generation`, replacing any prior entry with a NEW token. */
+  /** Protect `entry.runId` at `entry.generation`, replacing any prior entry of the same or a lower
+   *  generation with a NEW token. A replacement with a LOWER generation than the installed one throws
+   *  (a stale bootstrap must never downgrade protection) and leaves the installed entry untouched. */
   protect(entry: CustodyEntry): CustodyEntryToken {
     if (!entry.runId || !Number.isSafeInteger(entry.generation) || entry.generation <= 0 ||
         !entry.registerNonce || !entry.holdId || !entry.repoId) {
       throw new Error("custody entry requires a run, a positive generation, a nonce, a hold and a repo");
+    }
+    const installed = this.entries.get(entry.runId);
+    if (installed && entry.generation < installed.entry.generation) {
+      throw new Error(`custody entry for run ${entry.runId} generation ${entry.generation} would downgrade ` +
+        `the installed generation ${installed.entry.generation}`);
     }
     const token: CustodyEntryToken = Object.freeze({ entry: Object.freeze({ ...entry }) });
     this.entries.set(entry.runId, token);
@@ -104,16 +111,16 @@ export class CustodyAuthority {
 
   /**
    * Throw {@link CustodyFenceRefusal} when `desc.runId` is protected and the target generation
-   * is not exactly the protected one. A target below G, omitted, non-integer or ABOVE G is
-   * refused: above-G is an unknown relation to the protected hold (no newer claim has proven
-   * itself), so it stays fenced until a lift. Synchronous; nothing is awaited here.
+   * is below the protected one, omitted or not a safe integer. A target at or ABOVE G passes: a
+   * newer claim on this worker must be able to release its own exact hold before its first
+   * running ACK lifts the entry. Synchronous; nothing is awaited here.
    */
   check(desc: CustodyDescriptor): void {
     if (desc.runId === undefined) return;
     const token = this.entries.get(desc.runId);
     if (!token) return;
     const target = desc.targetGeneration;
-    if (Number.isSafeInteger(target) && target === token.entry.generation) return;
+    if (target !== undefined && Number.isSafeInteger(target) && target >= token.entry.generation) return;
     throw new CustodyFenceRefusal(desc.runId, target, token.entry.generation);
   }
 

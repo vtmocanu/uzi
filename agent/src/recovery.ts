@@ -418,7 +418,7 @@ export const PREDECESSOR_REFUSAL_CLASSES: { readonly integrity: readonly string[
     "source_advanced", "coverage_context", "refusal_seal"],
   ordinary: ["record_or_run_state", "restrictions", "bundle", "mint_denied", "capture_state",
     "capture_status", "hold_not_open", "hold_settled", "oversized", "predecessor_observation_refused",
-    "predecessor_upload_budget", "predecessor_decoded_budget"],
+    "predecessor_upload_budget", "predecessor_decoded_budget", "custody_fence"],
 };
 
 /** Captures whose bytes a sink already counts as retained-unuploaded: counted once, released when they upload. */
@@ -960,6 +960,8 @@ interface OperatorReplayScope {
   readonly beforeFirstMutation: () => void;
   /** The first named refusal the finalizer reported (later ones never replace it). */
   refusal?: string;
+  /** issue #4158: the custody dispatch check refused the release (certain no POST), though `posted` is set. */
+  custodyRefused?: boolean;
   /** An error that a source-boundary wrapper swallowed inside the finalizer. */
   failure?: { error: unknown };
 }
@@ -5793,7 +5795,7 @@ export class RecoveryCoordinator {
    *  the plain `custody_fence`; before it, the ordinary unmet-precondition form. Returns `value`. */
   private custodyFence<T = void>(value?: T): T {
     const scope = this.operatorReplay.getStore();
-    if (scope?.posted) scope.refusal ??= "custody_fence";
+    if (scope?.posted) { scope.refusal ??= "custody_fence"; scope.custodyRefused = true; }
     return this.unmet("custody_fence", value);
   }
 
@@ -7724,6 +7726,8 @@ export class RecoveryCoordinator {
     // The durable ACK, not the finalizer's return value, decides whether the generation is now case A1.
     const latest = await this.readLatest(pre.anchor);
     if (latest.kind !== "ok" || latest.record.finalAcknowledged !== true) {
+      // issue #4158: a custody refusal is certain-no-POST, so it is a refusal even though `posted` is set.
+      if (scope.custodyRefused) return refused("custody_fence");
       const reason = scope.refusal ?? (residueQuarantine() !== undefined ? "worker_quarantined" : "replay_precondition_unmet:unspecified");
       return scope.posted ? partial(reason) : refused(reason);
     }

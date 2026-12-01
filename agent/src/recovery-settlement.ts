@@ -135,6 +135,8 @@ export interface RecoverySettleClient {
     expected: { holdId: string; repoId: string },
     signal?: AbortSignal,
   ): Promise<RecoveryExactHold | undefined>;
+  /** issue #4158: the client's shared custody authority (WorkerClient.custody). The single production source. */
+  custody?(): CustodyAuthority | undefined;
 }
 
 /** The slice of a terminal state report (and of its ACK) the settlement lifecycle reads. */
@@ -362,9 +364,11 @@ export interface PredecessorSettlerOptions {
   liveGit?: SettlementLiveGit;
   /** The bound of one live settle RPC (default {@link LIVE_SETTLE_TIMEOUT_MS}; a test shortens it). */
   liveTimeoutMs?: number;
-  /** issue #4158: the runner's shared custody authority. Pre-checks live legs before their
-   *  write-ahead and lets each sweep offer one exact-hold read per protected run to the terminal
-   *  lift. Absent ⇒ no pre-check (the client's own dispatch check still applies). */
+  /** issue #4158: a custody authority for a client that has none of its own (tests). Production
+   *  passes none: the client's `custody()` authority (the one shared with the runner) wins when
+   *  present. The authority pre-checks live legs before their write-ahead and lets each sweep offer
+   *  one exact-hold read per protected run to the terminal lift. Absent everywhere ⇒ no pre-check
+   *  (the client's own dispatch check still applies). */
   custody?: CustodyAuthority;
   log: Logger;
 }
@@ -424,7 +428,7 @@ export class PredecessorSettler {
   private readonly cleanup: SettlementCleanup;
   private readonly liveGit: SettlementLiveGit | undefined;
   private readonly liveTimeoutMs: number;
-  private readonly custody: CustodyAuthority | undefined;
+  private readonly fallbackCustody: CustodyAuthority | undefined;
   private readonly log: Logger;
   /** Per-(runId, holdId) queued lock: the tail of that hold's promise chain (deleted when idle). */
   private readonly holdLocks = new Map<string, Promise<void>>();
@@ -439,8 +443,14 @@ export class PredecessorSettler {
     this.cleanup = opts.cleanup;
     this.liveGit = opts.liveGit;
     this.liveTimeoutMs = opts.liveTimeoutMs ?? LIVE_SETTLE_TIMEOUT_MS;
-    this.custody = opts.custody;
+    this.fallbackCustody = opts.custody;
     this.log = opts.log;
+  }
+
+  /** The client's shared authority when it has one, else the injected fallback. Read per use: the
+   *  runner attaches the authority to the client after construction. */
+  private get custody(): CustodyAuthority | undefined {
+    return this.client.custody?.() ?? this.fallbackCustody;
   }
 
   /**

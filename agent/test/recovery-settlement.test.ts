@@ -1586,7 +1586,7 @@ describe("PredecessorSettler custody fence (issue #4158)", () => {
     assert.equal(leg.lastReason, "transport_error");
   });
 
-  it("the sweep reads each protected run's exact hold at most once and lifts on a terminal run, then sends", async () => {
+  it("the sweep reads each protected run's exact hold at most once and lifts on a terminal run", async () => {
     const client = new FencingClient();
     const { authority, token } = protectedAuthority();
     client.observation = openHold({ run_status: "completed", current_claim_generation: 4 });
@@ -1599,6 +1599,23 @@ describe("PredecessorSettler custody fence (issue #4158)", () => {
     assert.equal(authority.isCurrent(token), false, "lifted");
     await settler.sweep();
     assert.equal(client.reads.length, 1, "nothing protected, nothing read");
+  });
+
+  it("uses the client's own custody authority (the production source); the injected one is only a fallback", async () => {
+    const client = new FencingClient();
+    const { authority: clientAuthority, token } = protectedAuthority();
+    const { authority: injected, token: injectedToken } = protectedAuthority();
+    Object.assign(client, { custody: () => clientAuthority });
+    client.observation = openHold({ run_status: "completed", current_claim_generation: 4 });
+    await j.put(record());
+    await make(client, injected).sweep();
+    assert.equal(clientAuthority.isCurrent(token), false, "the client's authority took the terminal lift");
+    assert.equal(injected.isCurrent(injectedToken), true, "the injected fallback was not consulted");
+    // With no client authority the injected one still applies.
+    const bare = new FencingClient();
+    bare.observation = openHold({ run_status: "completed", current_claim_generation: 4 });
+    await make(bare, injected).sweep();
+    assert.equal(injected.isCurrent(injectedToken), false);
   });
 
   for (const [label, observation] of [
