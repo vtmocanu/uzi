@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -73,10 +74,7 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"suite.case"}`, image)
-	var originalSetting string
-	if err := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key=$1`, HoldoutsEnabledKey).Scan(&originalSetting); err != nil {
-		t.Fatal(err)
-	}
+	settingstest.Set(t, pool, HoldoutsEnabledKey, "true")
 	pause, err := store.ReadInstanceIntakePause(ctx, store.New(pool))
 	if err != nil || pause.RowMissing {
 		t.Fatalf("intake pause singleton missing=%v, err=%v", pause.RowMissing, err)
@@ -89,7 +87,6 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		execHoldoutPlacement(t, ctx, pool, `UPDATE instance_intake_pause SET active=$1,since=$2 WHERE id`, pause.Active, pause.Since)
-		execHoldoutPlacement(t, ctx, pool, `UPDATE app_settings SET value=$1 WHERE key=$2`, originalSetting, HoldoutsEnabledKey)
 		execHoldoutPlacement(t, ctx, pool, `DELETE FROM eval_holdout_attempts WHERE eval_id IN
 			(SELECT id FROM evals WHERE owner_user_id=$1)`, owner)
 		execHoldoutPlacement(t, ctx, pool, `DELETE FROM users WHERE id=$1`, owner)
@@ -100,7 +97,6 @@ func TestHoldoutCustodyLiveDB(t *testing.T) {
 		VALUES ($1,$2,'gitlab','https://forge.test','bot',1,$3)`, conn, owner, []byte{1})
 	exec(t, `INSERT INTO repos (id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
 		VALUES ($1,$2,42,'g/custody','https://forge.test/g/custody','main',true)`, repo, conn)
-	exec(t, `UPDATE app_settings SET value='true' WHERE key=$1`, HoldoutsEnabledKey)
 	exec(t, `UPDATE instance_intake_pause SET active=false,since=NULL WHERE id`)
 	if err := SetHoldoutImage(ctx, pool, owner, image, true); err != nil {
 		t.Fatal(err)

@@ -16,10 +16,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/evalholdout"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 )
 
 func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	h, _, pool := cliLiveDB(t)
+	settingstest.Set(t, pool, evalsvc.HoldoutsEnabledKey, "false")
 	h.evalSvc = evalsvc.New(pool, nil, nil)
 	h.cfg.WorkerHostingEnabled = true
 	lim := mw.NewLimiter(100, time.Minute, nil)
@@ -59,7 +61,6 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	t.Cleanup(func() {
 		cliMustExec(t, pool, `DELETE FROM evals WHERE id=$1`, id)
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, digest)
-		cliMustExec(t, pool, `UPDATE app_settings SET value='false' WHERE key='eval_holdouts_enabled'`)
 	})
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusServiceUnavailable, "holdouts_disabled")
 	expect(bearerReq(router, http.MethodGet, images, adminToken), http.StatusOK, `{"digests":[]}`)

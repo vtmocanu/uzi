@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -42,11 +43,9 @@ func TestHoldoutVerificationRetryBudgetLiveDB(t *testing.T) {
 		t.Helper()
 		execHoldoutPlacement(t, ctx, pool, sql, args...)
 	}
-	var originalSetting string
-	must(pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key=$1`, HoldoutsEnabledKey).Scan(&originalSetting))
+	settingstest.Set(t, pool, HoldoutsEnabledKey, "true")
 	t.Cleanup(func() {
 		ctx := context.Background()
-		execHoldoutPlacement(t, ctx, pool, `UPDATE app_settings SET value=$1 WHERE key=$2`, originalSetting, HoldoutsEnabledKey)
 		execHoldoutPlacement(t, ctx, pool, `DELETE FROM users WHERE id=$1`, owner)
 		execHoldoutPlacement(t, ctx, pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
 	})
@@ -56,7 +55,6 @@ func TestHoldoutVerificationRetryBudgetLiveDB(t *testing.T) {
 		VALUES ($1,$2,'gitlab','https://forge.test','bot',1,$3)`, conn, owner, []byte{1})
 	exec(`INSERT INTO repos (id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
 		VALUES ($1,$2,42,'g/retry','https://forge.test/g/retry','main',true)`, repo, conn)
-	exec(`UPDATE app_settings SET value='true' WHERE key=$1`, HoldoutsEnabledKey)
 	must(SetHoldoutImage(ctx, pool, owner, image, true))
 	row, err := store.New(pool).CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: owner, RepoID: repo, IdempotencyKey: uuid.NewString(), IssueIid: 9,

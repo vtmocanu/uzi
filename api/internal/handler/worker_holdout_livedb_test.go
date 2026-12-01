@@ -14,6 +14,7 @@ import (
 
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/jointoken"
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 )
 
 func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
@@ -35,10 +36,7 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 	cliMustExec(t, pool, `UPDATE forge_connections SET token_ciphertext=$2 WHERE user_id=$1`, owner, sourceCiphertext)
 	id := uuid.New()
 	digest := "sha256:" + strings.ReplaceAll(id.String()+uuid.NewString(), "-", "")
-	var originalSetting string
-	if err := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key='eval_holdouts_enabled'`).Scan(&originalSetting); err != nil {
-		t.Fatal(err)
-	}
+	settingstest.Set(t, pool, evalsvc.HoldoutsEnabledKey, "true")
 	t.Cleanup(func() {
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_provisions WHERE attempt_id IN
 			(SELECT id FROM eval_holdout_attempts WHERE eval_id=$1)`, id)
@@ -47,9 +45,7 @@ func TestDedicatedHoldoutWorkerRoutesLiveDB(t *testing.T) {
 		cliMustExec(t, pool, `DELETE FROM runs WHERE user_id=$1`, owner)
 		cliMustExec(t, pool, `DELETE FROM workers WHERE user_id=$1`, owner)
 		cliMustExec(t, pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, digest)
-		cliMustExec(t, pool, `UPDATE app_settings SET value=$1 WHERE key='eval_holdouts_enabled'`, originalSetting)
 	})
-	cliMustExec(t, pool, `UPDATE app_settings SET value='true' WHERE key='eval_holdouts_enabled'`)
 	cliMustExec(t, pool, `INSERT INTO eval_holdout_images (digest) VALUES ($1)`, digest)
 	cliMustExec(t, pool, `INSERT INTO evals (id,owner_user_id,repo_id,idempotency_key,issue_iid,issue_title,
 		issue_body,issue_digest,base_sha,max_trials,admission_summary)

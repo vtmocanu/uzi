@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/secretbox"
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -79,8 +80,7 @@ func TestHoldoutProvisionLiveDB(t *testing.T) {
 	box, err := secretbox.New(key[:])
 	must(t, err)
 	manifest := fmt.Sprintf(`{"version":1,"files":[{"path":"tests/hidden.txt","content":"fixture"}],"build_argv":["build"],"test_argv":["test","{UZI_JUNIT_PATH}"],"image_digest":%q,"assertion":"suite.case"}`, image)
-	var originalSetting string
-	must(t, pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key=$1`, HoldoutsEnabledKey).Scan(&originalSetting))
+	settingstest.Set(t, pool, HoldoutsEnabledKey, "true")
 	pause, err := store.ReadInstanceIntakePause(ctx, store.New(pool))
 	must(t, err)
 	if pause.RowMissing {
@@ -89,7 +89,6 @@ func TestHoldoutProvisionLiveDB(t *testing.T) {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		execHoldoutPlacement(t, ctx, pool, `UPDATE instance_intake_pause SET active=$1,since=$2 WHERE id`, pause.Active, pause.Since)
-		execHoldoutPlacement(t, ctx, pool, `UPDATE app_settings SET value=$1 WHERE key=$2`, originalSetting, HoldoutsEnabledKey)
 		execHoldoutPlacement(t, ctx, pool, `DELETE FROM users WHERE id=$1`, owner)
 		execHoldoutPlacement(t, ctx, pool, `DELETE FROM eval_holdout_images WHERE digest=$1`, image)
 	})
@@ -103,7 +102,6 @@ func TestHoldoutProvisionLiveDB(t *testing.T) {
 			VALUES ($1,$2,42,'g/provision','https://forge.test/g/provision','main',true)`, repo, conn)
 	}
 	seedParent(t, owner, conn, repo)
-	exec(t, `UPDATE app_settings SET value='true' WHERE key=$1`, HoldoutsEnabledKey)
 	exec(t, `UPDATE instance_intake_pause SET active=false,since=NULL WHERE id`)
 	must(t, SetHoldoutImage(ctx, pool, owner, image, true))
 

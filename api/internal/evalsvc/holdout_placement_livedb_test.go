@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/settings/settingstest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -49,20 +50,15 @@ func TestReserveHoldoutPlacementLiveDB(t *testing.T) {
 		(id,connection_id,forge_project_id,path_with_namespace,web_url,default_branch,enabled)
 		VALUES ($1,$2,42,'g/eval','https://forge.test/g/eval','main',true)`, repo, conn)
 
-	var originalSetting string
-	if err := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key=$1`, HoldoutsEnabledKey).Scan(&originalSetting); err != nil {
-		t.Fatal(err)
-	}
+	settingstest.Set(t, pool, HoldoutsEnabledKey, "true")
 	pause, err := store.ReadInstanceIntakePause(ctx, store.New(pool))
 	if err != nil || pause.RowMissing {
 		t.Fatalf("expected seeded intake row, missing=%v err=%v", pause.RowMissing, err)
 	}
 	t.Cleanup(func() {
 		ctx := context.Background()
-		execHoldoutPlacement(t, ctx, pool, `UPDATE app_settings SET value=$1 WHERE key=$2`, originalSetting, HoldoutsEnabledKey)
 		execHoldoutPlacement(t, ctx, pool, `UPDATE instance_intake_pause SET active=$1,since=$2 WHERE id`, pause.Active, pause.Since)
 	})
-	execHoldoutPlacement(t, ctx, pool, `UPDATE app_settings SET value='true' WHERE key=$1`, HoldoutsEnabledKey)
 	execHoldoutPlacement(t, ctx, pool, `UPDATE instance_intake_pause SET active=false,since=NULL WHERE id`)
 	if err := SetHoldoutImage(ctx, pool, owner, image, true); err != nil {
 		t.Fatal(err)
