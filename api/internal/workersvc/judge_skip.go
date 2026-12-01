@@ -196,7 +196,7 @@ func (s *Service) recordJudgeSkipMode(ctx context.Context, targetRunID uuid.UUID
 	qtx := store.New(tx)
 	level, err := qtx.CurrentTransactionIsolation(ctx)
 	if err != nil {
-		slog.Warn("judge skip: transaction is not READ COMMITTED, recording nothing", "run", targetRunID, "level", level, "error", err)
+		slog.Warn("judge skip: reading the transaction isolation failed, recording nothing", "run", targetRunID, "error", err)
 		return err
 	}
 	if level != "read committed" {

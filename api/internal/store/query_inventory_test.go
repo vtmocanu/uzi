@@ -549,9 +549,10 @@ var queryInventory = []queryPin{
 			"test asserts the harness/reason row per refusal. Its NOT EXISTS (no row once any judge " +
 			"exists) is pinned by TestJudgeSkipLateWriterLiveDB in the same file"},
 	{"RecordJudgeSkipOnce", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
-		"issue #4868: reached through replayRejectFanOut -> judgeEnqueueOutcome(firstJudgeOnly) -> " +
-			"recordJudgeSkipMode(once) in ../workersvc; the concurrent first-time refusals subtest " +
-			"asserts one row keeping the first committer's reason"},
+		"issue #4868: written by recordJudgeSkipMode(once) in ../workersvc; the pinned subtest " +
+			"calls recordJudgeSkipMode(once) directly (concurrent first-time refusals keep one row " +
+			"with the first committer's reason); the replay path to it is covered by " +
+			"TestRejectFanOutDefinitiveOutcomesLiveDB"},
 	{"TargetHasJudgeRunOrSkip", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
 		"issue #4868: the outer pre-check and the in-lock check of judgeEnqueueOutcome(firstJudgeOnly) " +
 			"in ../workersvc; subtests pin that an existing judge stops the attempt before the create " +

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -337,7 +340,7 @@ func TestRejectFanOutClaimReplyLostLiveDB(t *testing.T) {
 	}
 	r.svc.claimRejectFanOutFn = nil
 	res := r.replay(run)
-	if !res.started || res.claimedNow || res.published || !res.finished {
+	if !res.started || res.claimedNow || res.published || res.judge != judgeAlreadyDecided || !res.finished {
 		t.Fatalf("replay = %+v", res)
 	}
 	if got := r.ev.count("publish:failed"); got != 0 {
@@ -439,6 +442,37 @@ func TestRejectFanOutTransientJudgeLiveDB(t *testing.T) {
 		res := r.replay(run)
 		if res.judge != judgeAlreadyDecided || !res.finished {
 			t.Fatalf("retry = %+v", res)
+		}
+		wantSettled(t, r, run)
+	})
+
+	t.Run("judge COMMIT reply lost, decision seen only by the in-lock check", func(t *testing.T) {
+		r := newRfFix(t)
+		armed := &atomic.Bool{}
+		r.svc.SetTxBeginner(rfArmedBeginner{inner: r.pool, armed: armed})
+		r.svc.claimRejectFanOutFn = func(ctx context.Context, id uuid.UUID) (int64, error) {
+			n, err := r.svc.claimRejectFanOut(ctx, id)
+			armed.Store(true) // the judge create is the next transaction
+			return n, err
+		}
+		run := r.scopeRun()
+		r.reject(run)
+		if n := r.judges(run); n != 1 {
+			t.Fatalf("judges = %d, want the committed one", n)
+		}
+		wantKept(t, r, run)
+		// The outer pre-check would see that judge, so take it away and let it reappear, completed, only
+		// after the pre-check passed: the in-lock TargetHasJudgeRunOrSkip is then the sole guard.
+		r.exec(`DELETE FROM runs WHERE kind = 'judge' AND target_run_id = $1`, run)
+		r.svc.claimRejectFanOutFn = nil
+		hooks := 0
+		r.svc.judgeBeforeLockHook = func(context.Context) {
+			hooks++
+			r.insertJudge(run)
+		}
+		res := r.replay(run)
+		if hooks != 1 || res.judge != judgeAlreadyDecided || !res.finished {
+			t.Fatalf("retry = %+v (hook ran %d times)", res, hooks)
 		}
 		wantSettled(t, r, run)
 	})
@@ -739,7 +773,7 @@ func TestRejectFanOutCommitBoundariesLiveDB(t *testing.T) {
 	t.Run("concurrent first-time skip refusals keep one row", func(t *testing.T) {
 		r := newRfFix(t)
 		run := r.scopeRun()
-		r.reject(run) // a failed run, judge disabled below is irrelevant: skips are written directly
+		r.reject(run) // the judge is enabled, so the reject created one; it is deleted below and the skips are written directly
 		r.exec(`DELETE FROM runs WHERE kind = 'judge' AND target_run_id = $1`, run)
 		r.exec(`DELETE FROM judge_skips WHERE target_run_id = $1`, run)
 		ctx := bounded(t)
@@ -782,6 +816,52 @@ func TestRejectFanOutCommitBoundariesLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("a recorded skip stops a later attempt even once the credential is usable", func(t *testing.T) {
+		r := newRfFix(t)
+		r.exec(`UPDATE user_secrets SET is_default = false WHERE user_id = $1 AND kind = 'anthropic_token'`, r.userID)
+		failFinish := true
+		r.svc.finishRejectFanOutFn = func(ctx context.Context, id uuid.UUID) (int64, error) {
+			if failFinish {
+				return 0, errors.New("finish failed")
+			}
+			return r.q.FinishRejectFanOut(ctx, id)
+		}
+		run := r.scopeRun()
+		r.reject(run)
+		if n := r.skips(run); n != 1 || r.judges(run) != 0 {
+			t.Fatalf("skips = %d judges = %d, want one skip and no judge", n, r.judges(run))
+		}
+		if m := r.marker(run); !m.present {
+			t.Fatal("the marker was finished although its finish failed")
+		}
+		type skipRow struct {
+			harness, reason string
+			at              time.Time
+		}
+		read := func() skipRow {
+			var row skipRow
+			if err := r.pool.QueryRow(r.ctx, `SELECT harness, reason, created_at FROM judge_skips WHERE target_run_id = $1`, run).Scan(&row.harness, &row.reason, &row.at); err != nil {
+				t.Fatal(err)
+			}
+			return row
+		}
+		before := read()
+
+		// The cause is gone: a fresh decision would now create a judge.
+		r.exec(`UPDATE user_secrets SET is_default = true WHERE user_id = $1 AND kind = 'anthropic_token'`, r.userID)
+		failFinish = false
+		res := r.replay(run)
+		if res.judge != judgeAlreadyDecided || !res.finished {
+			t.Fatalf("retry = %+v, want already decided and finished", res)
+		}
+		if n := r.judges(run); n != 0 {
+			t.Fatalf("judges = %d, want none: the recorded skip is the decision", n)
+		}
+		if after := read(); after != before || r.skips(run) != 1 {
+			t.Fatalf("skip row changed: %+v -> %+v", before, after)
+		}
+	})
+
 	t.Run("manual re-judge still creates a judge when one exists", func(t *testing.T) {
 		r := newRfFix(t)
 		r.svc.SetSettings(fakeSettings{enabled: false}) // no automatic judge on the reject
@@ -796,4 +876,454 @@ func TestRejectFanOutCommitBoundariesLiveDB(t *testing.T) {
 			t.Fatalf("judges = %d, want the completed one plus the rerun", n)
 		}
 	})
+}
+
+// --- #4868 m2: the Slack-triggered replay, the sweeper pass and the pass's rotation ---
+
+// rfLostRejectStore wraps the reject write: armed, it reports an error for the call. With before
+// the statement is never sent (an error ahead of the write); otherwise it runs and commits first, so
+// the caller loses only the reply.
+type rfLostRejectStore struct {
+	Store
+	armed  atomic.Bool
+	before bool
+}
+
+func (s *rfLostRejectStore) RejectRunServerSide(ctx context.Context, arg store.RejectRunServerSideParams) (int64, error) {
+	if s.armed.CompareAndSwap(true, false) {
+		if s.before {
+			return 0, errors.New("error before the reject")
+		}
+		if _, err := s.Store.RejectRunServerSide(ctx, arg); err != nil {
+			return 0, err
+		}
+		return 0, errors.New("reject reply lost")
+	}
+	return s.Store.RejectRunServerSide(ctx, arg)
+}
+
+// wireRetention makes the fixture's service able to settle a checkpoint ref and returns the number of
+// forge deletes it has brokered.
+func (r *rfFix) wireRetention() func() int {
+	var mu sync.Mutex
+	n := 0
+	r.svc.SetForgeBaseURLAllowed(func(u string) bool { return strings.HasPrefix(u, "https://forge.e2e") })
+	r.svc.SetBackground(func(fn func()) { fn() })
+	r.svc.SetRetentionLockPool(r.pool)
+	r.svc.SetDeleteCheckpointFn(func(context.Context, pushbroker.DeleteOptions) error {
+		mu.Lock()
+		n++
+		mu.Unlock()
+		return nil
+	})
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return n
+	}
+}
+
+// publishedScopeRun is a scope run that has published a checkpoint, so a terminal write leaves a
+// retention record behind for the replay to settle.
+func (r *rfFix) publishedScopeRun() uuid.UUID {
+	r.t.Helper()
+	run := r.scopeRun()
+	r.exec(`UPDATE runs SET checkpoint_tip = $2, checkpoint_tip_at = now() WHERE id = $1`, run, retentionTestTip)
+	return run
+}
+
+// lostReplyReject rejects through a service whose reject call reports an error after the statement
+// committed, so the inline fan-out never ran.
+func (r *rfFix) lostReplyReject(run uuid.UUID, before bool) error {
+	r.t.Helper()
+	w := &rfLostRejectStore{Store: r.q, before: before}
+	w.armed.Store(true)
+	lost := New(w, r.svc.box, testParams())
+	lost.SetTxBeginner(r.pool)
+	_, err := lost.SubmitInput(r.ctx, r.userID, run, "reject_plan", "no", nil)
+	return err
+}
+
+func (r *rfFix) waitScope(run uuid.UUID, want string) {
+	r.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for r.scopeDisposition(run) != want {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("scope disposition = %q after 10s, want %q", r.scopeDisposition(run), want)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// waitReplayWG waits for the Slack-triggered replay goroutines, bounded.
+func (r *rfFix) waitReplayWG() {
+	r.t.Helper()
+	done := make(chan struct{})
+	go func() { r.svc.rejectReplayWG.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		r.t.Fatal("the detached reject replay never finished")
+	}
+}
+
+func (r *rfFix) status(run uuid.UUID) string {
+	r.t.Helper()
+	return r.row(run).status
+}
+
+// pendingMove reports whether ListPendingColumnMoves lists the run, after backdating its stamp.
+func (r *rfFix) pendingMove(run uuid.UUID) bool {
+	r.t.Helper()
+	r.exec(`UPDATE runs SET move_pending_since = now() - interval '10 minutes' WHERE id = $1`, run)
+	ids, err := r.q.ListPendingColumnMoves(r.ctx, store.ListPendingColumnMovesParams{
+		GraceCutoff:  pgtype.Timestamptz{Time: time.Now().Add(-time.Minute), Valid: true},
+		GiveupCutoff: pgtype.Timestamptz{Time: time.Now().Add(-24 * time.Hour), Valid: true},
+		MaxBatch:     1000,
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for _, id := range ids {
+		if id == run {
+			return true
+		}
+	}
+	return false
+}
+
+// wantFullFanOut asserts the complete effect set of one replayed reject, exactly once.
+func (r *rfFix) wantFullFanOut(run uuid.UUID, deletes func() int) {
+	r.t.Helper()
+	if got := r.status(run); got != "failed" {
+		r.t.Fatalf("status = %q", got)
+	}
+	if got := r.scopeDisposition(run); got != "declined" {
+		r.t.Fatalf("scope disposition = %q, want declined", got)
+	}
+	if n := r.judges(run); n != 1 {
+		r.t.Fatalf("judges = %d, want 1", n)
+	}
+	if n := deletes(); n != 1 {
+		r.t.Fatalf("checkpoint deletes = %d, want 1 (retention dispatched)", n)
+	}
+	r.wantEvents("publish:failed") // one failed broadcast, no notify
+	if m := r.marker(run); m.present {
+		r.t.Fatalf("marker = %+v, want finished", m)
+	}
+	if !r.pendingMove(run) {
+		r.t.Fatal("the run's pending column move is not listed for the reconcile loop")
+	}
+}
+
+// slackLostCommitReject submits a claimed Slack reject whose COMMIT reports an error after the commit
+// landed, so the writer's fan-out never ran. It checks that nothing of the fan-out is visible yet.
+func (r *rfFix) slackLostCommitReject(run uuid.UUID) uuid.UUID {
+	r.t.Helper()
+	r.gcAnchor(run, "g1", "open", 1, 1)
+	claim := r.gcClaim(run, "g1", 1, "reject", "open")
+	r.ev.reset()
+	r.svc.SetTxBeginner(failingCommitBeginner{inner: r.pool, err: errors.New("commit reply lost")})
+	_, err := r.gcSubmit(run, "reject_plan", claim, "g1", 1)
+	r.svc.SetTxBeginner(r.pool)
+	if !errors.Is(err, ErrCommitUncertain) {
+		r.t.Fatalf("lost-COMMIT submit = %v, want ErrCommitUncertain", err)
+	}
+	if got := r.status(run); got != "failed" {
+		r.t.Fatalf("status = %q: the reject did not commit", got)
+	}
+	if m := r.marker(run); !m.present || m.claimed {
+		r.t.Fatalf("marker = %+v, want present and unclaimed", m)
+	}
+	if got := r.scopeDisposition(run); got != "pending" || r.judges(run) != 0 || len(r.ev.list()) != 0 {
+		r.t.Fatalf("fan-out ran before the replay: scope=%q judges=%d events=%v", got, r.judges(run), r.ev.list())
+	}
+	return claim
+}
+
+// T1: a Slack reject whose COMMIT reply was lost is completed by the reconciler's detached replay,
+// both when the claim is still young (Pending) and when it is stale (Cleared).
+func TestSlackRejectLostCommitReplayLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stale   bool
+		outcome GateReconcileOutcome
+	}{
+		{"pending claim", false, GateReconcilePending},
+		{"cleared claim", true, GateReconcileCleared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRfFix(t)
+			deletes := r.wireRetention()
+			run := r.publishedScopeRun()
+			claim := r.slackLostCommitReject(run)
+			if tc.stale {
+				r.gcBackdate(run)
+			}
+			res, err := r.svc.ReconcileSlackGateClaim(r.ctx, run, claim)
+			if err != nil || res.Outcome != tc.outcome || res.ClaimKind != "reject" {
+				t.Fatalf("reconcile = %+v, %v, want %v for a reject claim", res, err, tc.outcome)
+			}
+			r.waitScope(run, "declined")
+			r.waitReplayWG()
+			r.wantFullFanOut(run, deletes)
+
+			// A repeat reconcile and a repeat forced replay change nothing.
+			if _, err := r.svc.ReconcileSlackGateClaim(r.ctx, run, claim); err != nil {
+				t.Fatal(err)
+			}
+			r.waitReplayWG()
+			if got := r.svc.replayRejectFanOutForce(r.ctx, run, false, true); got.started {
+				t.Fatalf("a replay after the marker finished did work: %+v", got)
+			}
+			r.wantEvents("publish:failed")
+			if n := r.judges(run); n != 1 || deletes() != 1 {
+				t.Fatalf("judges = %d deletes = %d after repeats, want 1 and 1", n, deletes())
+			}
+		})
+	}
+
+	t.Run("a reconcile of a reject that never committed starts a replay that does nothing", func(t *testing.T) {
+		r := newRfFix(t)
+		run := r.scopeRun()
+		r.gcAnchor(run, "g1", "open", 1, 1)
+		claim := r.gcClaim(run, "g1", 1, "reject", "open")
+		r.gcBackdate(run)
+		r.ev.reset()
+		res, err := r.svc.ReconcileSlackGateClaim(r.ctx, run, claim)
+		if err != nil || res.Outcome != GateReconcileRestored {
+			t.Fatalf("reconcile = %+v, %v", res, err)
+		}
+		r.waitReplayWG()
+		if got := r.status(run); got == "failed" || r.judges(run) != 0 || len(r.ev.list()) != 0 {
+			t.Fatalf("a reject that never committed was replayed: status=%q judges=%d events=%v", got, r.judges(run), r.ev.list())
+		}
+	})
+}
+
+// T2 and T2r: the reject statement commits and its reply is lost, so the inline fan-out never ran;
+// the sweeper pass completes it, dispatching retention itself.
+func TestReplayRejectFanOutsPassCompletesLostReplyLiveDB(t *testing.T) {
+	r := newRfFix(t)
+	deletes := r.wireRetention()
+	run := r.publishedScopeRun()
+	r.ev.reset()
+	if err := r.lostReplyReject(run, false); err == nil {
+		t.Fatal("the wrapped reject reported success")
+	}
+	if got := r.status(run); got != "failed" {
+		t.Fatalf("status = %q: the statement did not commit", got)
+	}
+	if m := r.marker(run); !m.present || m.claimed || m.attempts != 0 {
+		t.Fatalf("marker = %+v, want present, unclaimed, never attempted", m)
+	}
+	if got := r.scopeDisposition(run); got != "pending" || r.judges(run) != 0 || deletes() != 0 || len(r.ev.list()) != 0 {
+		t.Fatalf("fan-out ran without a replay: scope=%q judges=%d deletes=%d events=%v", got, r.judges(run), deletes(), r.ev.list())
+	}
+
+	r.backdate(run)
+	n, err := r.svc.ReplayRejectFanOutsPass(r.ctx) // the pass itself, no Sweep
+	if err != nil || n != 1 {
+		t.Fatalf("pass = %d, %v, want 1 finished", n, err)
+	}
+	r.wantFullFanOut(run, deletes)
+
+	if n, err := r.svc.ReplayRejectFanOutsPass(r.ctx); err != nil || n != 0 {
+		t.Fatalf("second pass = %d, %v, want nothing", n, err)
+	}
+	r.wantEvents("publish:failed")
+	if r.judges(run) != 1 || deletes() != 1 {
+		t.Fatalf("judges = %d deletes = %d after the second pass, want 1 and 1", r.judges(run), deletes())
+	}
+}
+
+// T3: runs the pass must leave alone.
+func TestReplayRejectFanOutsPassNegativesLiveDB(t *testing.T) {
+	passIdle := func(t *testing.T, r *rfFix) {
+		t.Helper()
+		if n, err := r.svc.ReplayRejectFanOutsPass(r.ctx); err != nil || n != 0 {
+			t.Fatalf("pass = %d, %v, want 0", n, err)
+		}
+	}
+
+	t.Run("an error before the reject call leaves no marker", func(t *testing.T) {
+		r := newRfFix(t)
+		run := r.scopeRun()
+		r.ev.reset()
+		if err := r.lostReplyReject(run, true); err == nil {
+			t.Fatal("the wrapped reject reported success")
+		}
+		if m := r.marker(run); m.present {
+			t.Fatalf("marker = %+v, want none", m)
+		}
+		passIdle(t, r)
+		if got := r.status(run); got != "awaiting_approval" || len(r.ev.list()) != 0 {
+			t.Fatalf("status = %q events = %v, want untouched", got, r.ev.list())
+		}
+	})
+
+	t.Run("a worker-reported plan_rejected failure has no marker", func(t *testing.T) {
+		r := newRfFix(t)
+		r.liveWorker()
+		run := r.scopeRun()
+		res, err := r.svc.SubmitInput(r.ctx, r.userID, run, "reject_plan", "no", nil)
+		if err != nil || res.ServerSide {
+			t.Fatalf("live-poller reject = %+v, %v, want a queued verdict", res, err)
+		}
+		reason := "plan rejected"
+		if _, applied, _, err := r.report(run, StateRequest{State: "failed", ClaimGeneration: i64(1), FailureReason: &reason}); err != nil || !applied {
+			t.Fatalf("worker failed report applied=%v err=%v", applied, err)
+		}
+		if got := r.status(run); got != "failed" {
+			t.Fatalf("status = %q", got)
+		}
+		if m := r.marker(run); m.present {
+			t.Fatalf("marker = %+v, want none for a worker-reported failure", m)
+		}
+		before := r.ev.list()
+		passIdle(t, r)
+		if got := r.ev.list(); !reflect.DeepEqual(got, before) {
+			t.Fatalf("the pass changed events: %v -> %v", before, got)
+		}
+	})
+
+	t.Run("a marker that is not yet due is skipped", func(t *testing.T) {
+		r := newRfFix(t)
+		run := r.scopeRun()
+		if err := r.lostReplyReject(run, false); err == nil {
+			t.Fatal("the wrapped reject reported success")
+		}
+		r.ev.reset()
+		passIdle(t, r)
+		if m := r.marker(run); !m.present || m.claimed || m.attempts != 0 || !m.nextInFuture {
+			t.Fatalf("marker = %+v, want untouched (unclaimed, attempts 0, not due)", m)
+		}
+		if got := r.scopeDisposition(run); got != "pending" || r.judges(run) != 0 || len(r.ev.list()) != 0 {
+			t.Fatalf("a not-yet-due marker was replayed: scope=%q judges=%d events=%v", got, r.judges(run), r.ev.list())
+		}
+	})
+
+	t.Run("a zero-row reject (revision mismatch) leaves no marker", func(t *testing.T) {
+		r := newRfFix(t)
+		run := r.scopeRun()
+		_, err := r.svc.SubmitInputWithOptions(r.ctx, r.userID, run, "reject_plan", "no", nil, SubmitInputOptions{ExpectedGateRevision: i64(99)})
+		if err == nil {
+			t.Fatal("a mismatched revision rejected the run")
+		}
+		if m := r.marker(run); m.present {
+			t.Fatalf("marker = %+v, want none", m)
+		}
+		if got := r.status(run); got != "awaiting_approval" {
+			t.Fatalf("status = %q, want untouched", got)
+		}
+		passIdle(t, r)
+	})
+}
+
+// T8: stalled markers cannot starve a healthy one behind them. Each attempt pushes its marker's
+// next_attempt_at out before it can stall, so the oldest stalled markers rotate to the back and the
+// healthy marker is reached within a few passes.
+func TestReplayRejectFanOutsPassRotationLiveDB(t *testing.T) {
+	oldB, oldI := rejectReplayPassBudget, rejectReplayItemTimeout
+	t.Cleanup(func() { rejectReplayPassBudget, rejectReplayItemTimeout = oldB, oldI })
+
+	for _, tc := range []struct {
+		name string
+		// stall wires the way the stalled runs fail; healthy runs always take the real path.
+		stall func(r *rfFix, stalled map[uuid.UUID]bool)
+	}{
+		{"stalled claims", func(r *rfFix, stalled map[uuid.UUID]bool) {
+			r.svc.claimRejectFanOutFn = func(ctx context.Context, id uuid.UUID) (int64, error) {
+				if stalled[id] {
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}
+				return r.svc.claimRejectFanOut(ctx, id)
+			}
+		}},
+		{"transient judge errors", func(r *rfFix, stalled map[uuid.UUID]bool) {
+			var mu sync.Mutex
+			var current uuid.UUID
+			r.svc.rejectReplayAfterCheckHook = func(_ context.Context, id uuid.UUID) {
+				mu.Lock()
+				current = id
+				mu.Unlock()
+			}
+			r.svc.SetSettings(rfRunSettings{fakeSettings: fakeSettings{enabled: true}, fail: func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return stalled[current]
+			}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rejectReplayPassBudget, rejectReplayItemTimeout = time.Second, 800*time.Millisecond
+			r := newRfFix(t)
+			s1, s2, h := r.scopeRun(), r.scopeRun(), r.scopeRun()
+			for _, run := range []uuid.UUID{s1, s2, h} {
+				if err := r.lostReplyReject(run, false); err == nil {
+					t.Fatal("the wrapped reject reported success")
+				}
+			}
+			// S1 and S2 are the oldest markers and every marker is due.
+			for i, run := range []uuid.UUID{s1, s2, h} {
+				r.exec(`UPDATE server_side_reject_fanouts
+				        SET next_attempt_at = now() - make_interval(secs => $2), created_at = now() - make_interval(secs => $2)
+				        WHERE run_id = $1`, run, float64(300-100*i))
+			}
+			stalled := map[uuid.UUID]bool{s1: true, s2: true}
+			tc.stall(r, stalled)
+
+			passes := 0
+			for r.marker(h).present {
+				passes++
+				if passes > 3 {
+					t.Fatalf("the healthy marker was still pending after %d passes", passes-1)
+				}
+				if _, err := r.svc.ReplayRejectFanOutsPass(r.ctx); err != nil {
+					t.Fatal(err)
+				}
+				waitPassIdle(t, r.svc)
+			}
+			if n := r.judges(h); n != 1 {
+				t.Fatalf("healthy run judges = %d, want 1", n)
+			}
+			for _, run := range []uuid.UUID{s1, s2} {
+				m := r.marker(run)
+				if !m.present || m.attempts < 1 || !m.nextInFuture {
+					t.Fatalf("stalled marker = %+v, want present, attempted and pushed out", m)
+				}
+				if tc.name == "stalled claims" && m.claimed {
+					t.Fatalf("stalled marker = %+v, want unclaimed", m)
+				}
+				if tc.name == "transient judge errors" && !m.claimed {
+					t.Fatalf("stalled marker = %+v, want claimed (broadcast sent, judge pending)", m)
+				}
+			}
+		})
+	}
+}
+
+func waitPassIdle(t *testing.T, s *Service) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.rejectReplayRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the pass body never ended")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// rfRunSettings fails JudgeEnabled while fail reports true (the run under replay).
+type rfRunSettings struct {
+	fakeSettings
+	fail func() bool
+}
+
+func (s rfRunSettings) JudgeEnabled(ctx context.Context) (bool, error) {
+	if s.fail() {
+		return false, errors.New("settings read failed")
+	}
+	return s.fakeSettings.JudgeEnabled(ctx)
 }

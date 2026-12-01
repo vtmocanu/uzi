@@ -487,7 +487,9 @@ func (b repeatableReadBeginner) Begin(ctx context.Context) (pgx.Tx, error) {
 }
 
 // TestJudgeCreateIsolationGuardFailsClosedLiveDB: a creation transaction that is not READ
-// COMMITTED rolls back: no judge, no skip, for the automatic path (logged) and the rerun. Since
+// COMMITTED rolls back: no judge, no skip, for the replayed reject fan-out (judgeEnqueueOutcome
+// with firstJudgeOnly, which must classify it definitive), the fire-once automatic path
+// (maybeEnqueueJudge, logged) and the rerun. Since
 // issue #4488 the judge create takes the consumer gate first, which pins READ COMMITTED itself and
 // refuses (store.ErrTerminalConsumerGateIsolation) a transaction whose level is already fixed; the
 // closure's own errJudgeCreateIsolation check stays as the second line.
@@ -503,8 +505,16 @@ func TestJudgeCreateIsolationGuardFailsClosedLiveDB(t *testing.T) {
 	if got := svc.judgeEnqueueOutcome(env.ctx, auto, true); got != judgeDefinitiveNoop {
 		t.Fatalf("judgeEnqueueOutcome at REPEATABLE READ = %v, want judgeDefinitiveNoop", got)
 	}
-	noJudgeAnywhere(t, env, auto.ID, "automatic create at REPEATABLE READ")
+	noJudgeAnywhere(t, env, auto.ID, "replayed create at REPEATABLE READ")
 	if n := judgeSkipCount(t, env, auto.ID); n != 0 {
+		t.Fatalf("replayed: judge_skips rows = %d, want 0", n)
+	}
+
+	// The fire-once path, on its own target so neither attempt masks the other.
+	fireOnce := seedJudgeTarget(t, env, userID, repoID, "claude", 9563)
+	svc.maybeEnqueueJudge(env.ctx, fireOnce)
+	noJudgeAnywhere(t, env, fireOnce.ID, "automatic create at REPEATABLE READ")
+	if n := judgeSkipCount(t, env, fireOnce.ID); n != 0 {
 		t.Fatalf("automatic: judge_skips rows = %d, want 0", n)
 	}
 

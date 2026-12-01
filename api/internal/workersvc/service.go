@@ -2345,6 +2345,13 @@ type Service struct {
 	claimRejectFanOutFn        func(ctx context.Context, runID uuid.UUID) (int64, error)
 	finishRejectFanOutFn       func(ctx context.Context, runID uuid.UUID) (int64, error)
 	rejectReplayAfterCheckHook func(ctx context.Context, runID uuid.UUID)
+	// rejectReplayRunning is set while a ReplayRejectFanOutsPass body runs (a later tick skips);
+	// rejectReplayWG tracks the Slack-triggered replay goroutines (#4868).
+	rejectReplayRunning atomic.Bool
+	rejectReplayWG      sync.WaitGroup
+	// rejectReplayGoStartHook is a test seam: the first call in a startRejectReplay goroutine. Nil in
+	// production.
+	rejectReplayGoStartHook func()
 	// judgeDecidedHook is the test seam of the judge lane decision (PRD #4322 M1a): it runs in the
 	// create transaction right after the lane decision, holding the shared secret-mutation lock,
 	// before the provider branch freezes its source. Nil in production.
