@@ -245,7 +245,9 @@ implementation turn, a recovery attempt or a provider call.
 - **S3, `require_claimed_source` on the re-presentation.** Admitted only when the source row is
   `claimed` at the claim's generation, unreleased, held by this worker, and the classifier says
   retain with no refusal; or when it is the exact lost-ACK retry at `awaiting_approval` for the
-  same generation and presentation (idempotent, including the refusal-count reset). Anything else
+  same generation and presentation (the retry re-runs the awaiting_approval transition: the gate,
+revision and refusal-count reset are unchanged, but `status_since`, `updated_at` and health are
+rewritten, so the approval-idle timing restarts). Anything else
   is 409 `retained_handoff_refused` with no write and no refusal count. This is what stops a row
   that heartbeat readoption already moved to `running` from being re-presented.
 - **S2, `require_no_switch_pending` on `running`.** Inside the existing locked fence, a flagged
@@ -312,9 +314,13 @@ path; the handoff stays ineligible there. This route is unchanged. The narrowed 
 statement: *no implementation turn before an exact bound approval is durably applied* rests on
 `reportState`'s throws, namely `CredentialSwitchSignal`, a sticky `InputReceiptError` and
 `StaleClaimError`, and not on a `running`-ACK check; publication is fenced separately. The loop-top
-`reportIteration` ignores `ack.applied`, so (C1-b) if the api refuses `running` after an exact
-approve was durably applied (for example a payload mismatch), an implementation turn still starts.
-That is identical on the base, recorded and not fixed here.
+`reportIteration` ignores `ack.applied`, so (C1-b) if the api refuses `running` after a bound
+approve was durably applied (for example because the stored plan no longer matches the presented
+payload), an implementation turn still starts. `SetRunRunning` requires the stored plan to match the
+presented payload as well as the applied bound receipt, so in that case the receipt does not prove
+exact approval of the plan the worker implements. This is identical on the base and is not fixed
+here; it is raised for owner review under the plan's C1 stop-and-escalate rule rather than folded
+into this slice.
 
 ### Not built (why #4158 stays open)
 

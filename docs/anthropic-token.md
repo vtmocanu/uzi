@@ -406,7 +406,10 @@ regardless of the worker.
   **Cross-check human gate: what is and is not covered.** If the run is held
   at a [Plan cross-check](cross-check.md) human gate (a gated check, or a
   required check that was forced to a human gate) and the worker is reclaimed
-  before you approve, a Claude run now gets the same gate back unchanged: the
+  before you approve, a Claude run can now get the same gate back unchanged.
+  This needs the same worker to reclaim it with its retained work still on
+  disk, the claim's recovery hold to be verified, and a worker and api new
+  enough to support it; otherwise the run takes the previous path. The
   worker re-presents the same plan at the same revision, waits for your
   approval, and only then restarts, so a plain approve (no pending input) no
   longer loops waiting for an approval it cannot receive. What happens when
