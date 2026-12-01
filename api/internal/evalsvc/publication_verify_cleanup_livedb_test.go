@@ -126,7 +126,7 @@ func TestVerifyPublicationCleanupSettlesDriftAtomicallyLiveDB(t *testing.T) {
 }
 
 func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing.T) {
-	for _, name := range []string{"open retargeted draft", "closed draft with ref present", "listing reopens drifted draft"} {
+	for _, name := range []string{"open retargeted draft", "closed draft with ref present", "listing reopens drifted draft", "listing changes draft head"} {
 		t.Run(name, func(t *testing.T) {
 			f := newPublicationCIFixture(t, time.Minute)
 			ctx := t.Context()
@@ -138,6 +138,7 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 			prior := f.currentDraft(t)
 			git := newPublicationGitFixture(t, f.draft, false)
 			f.code.url = git.url
+			wantBaseDrift := true
 			switch name {
 			case "open retargeted draft":
 				f.code.pr.TargetRef = "refs/heads/other"
@@ -151,6 +152,13 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 				listed.State = forge.MRStateOpened
 				listed.BaseSHA = strings.Repeat("c", 40)
 				f.code.boundPRs = []forge.DraftMergeRequest{listed}
+			case "listing changes draft head":
+				wantBaseDrift = false
+				git.tip.Store("")
+				f.code.pr.State = forge.MRStateClosed
+				listed := f.code.pr
+				listed.HeadSHA = strings.Repeat("c", 40)
+				f.code.boundPRs = []forge.DraftMergeRequest{listed}
 			}
 			if err := f.svc.VerifyPublicationCleanup(ctx, f.draft.OwnerUserID, f.draft.ID, f.runtime.credential); !errors.Is(err, ErrPublicationCleanupUnverified) {
 				t.Fatalf("verification should preserve custody: %v", err)
@@ -159,16 +167,16 @@ func TestVerifyPublicationCleanupRetainsHoldAndInvalidatesDriftLiveDB(t *testing
 				ID: f.draft.ID, OwnerUserID: f.draft.OwnerUserID,
 			})
 			if err != nil || row.Stage != prior.Stage || row.Slot != prior.Slot || row.Generation != prior.Generation ||
-				!row.CiBaseDrift || row.CleanupVerified || row.NextAttemptAt != prior.NextAttemptAt {
+				row.CiBaseDrift != wantBaseDrift || row.CleanupVerified || row.NextAttemptAt != prior.NextAttemptAt {
 				t.Fatalf("observed drift changed custody or was lost: row=%+v err=%v", row, err)
 			}
 			if check := f.check(t); check.State != "no_evidence" || check.CheckRunID.Valid {
-				t.Fatalf("drifted draft retained its stored grade: %+v", check)
+				t.Fatalf("contradictory draft evidence retained its stored grade: %+v", check)
 			}
 			report, err := f.svc.Report(ctx, f.draft.OwnerUserID, f.evalID)
 			if err != nil || len(report.Publications) != 1 || report.Publications[0].CIOnLiveTarget == nil ||
 				len(report.Publications[0].CIOnLiveTarget.Checks) != 1 || report.Publications[0].CIOnLiveTarget.Checks[0].Status != "ungraded" {
-				t.Fatalf("drifted draft retained its report grade: %+v err=%v", report.Publications, err)
+				t.Fatalf("contradictory draft evidence retained its report grade: %+v err=%v", report.Publications, err)
 			}
 		})
 	}
