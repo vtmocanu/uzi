@@ -63,7 +63,7 @@ Acceptance examples (owner route; the owner's connection observed every event):
 - **Retention horizon.**
   - When opt-in retention is on, the horizon is `now - retention` at request time, or `generated_at - retention` for a stored document.
   - The sweep deletes ordinary events with `observed_at < cutoff` and never deletes first merges (`DeleteExpiredPRHistoryEvents`). The reported horizon is computed from the API clock. A sweep can remove closes with event times at or after that horizon if its database cutoff is later and its deletions are visible to the reader's snapshot. complete describes coverage against the reported boundaries.
-  - The handler receives the configured retention through the analytics dependencies, from the value `parseHistoryRetention` in `config.go` parses. No analytics dependency carries it today.
+  - The handler receives the configured retention through the analytics dependencies, from the value `parseHistoryRetention` in `config.go` parses (`analyticsDeps.historyRetention`; before this PRD no analytics dependency carried it).
   - An earlier policy, possibly shorter or since switched off, may already have deleted events inside today's horizon, and the database cannot tell. So every response carries the limitation code `retention_policy_history_unknown`, whether or not retention is configured now. `complete` therefore means complete within the known boundaries.
 - **No head in scope.** When no in-scope PR has a head row, `history_start` is null. Every bucket's `merged` and `closed` are then null, with reason and coverage `not_recorded`, so "no tracked PRs" is never shown as zero.
 - **Per-series coverage on each bucket**, separately for `merged` and `closed`:
