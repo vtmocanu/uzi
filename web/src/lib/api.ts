@@ -170,6 +170,7 @@ import type {
   SkillCreateInput,
   SkillUpdateInput,
   SlackLink,
+  SlackNotifyPrefs,
   SteerInput,
   TemplateAllocation,
   TemplateAllocationsInput,
@@ -1000,6 +1001,11 @@ const realApi = {
     request<{ slack: SlackLink }>("PUT", "/me/slack/override", {
       member_id: memberId,
     }),
+  // Per-event-class Slack ping preferences (PRD #4849). The PUT body is a partial: send
+  // only the keys that changed; the response is the full effective object.
+  getMySlackPrefs: () => request<SlackNotifyPrefs>("GET", "/me/slack/prefs"),
+  setMySlackPrefs: (patch: Partial<SlackNotifyPrefs>) =>
+    request<SlackNotifyPrefs>("PUT", "/me/slack/prefs", patch),
   testMySlackDM: () => request<{ status: string }>("POST", "/me/slack/test-dm"),
   // Just the live Slack socket state, for the admin chip's poll (PRD #25 M3).
   getSlackStatus: () =>

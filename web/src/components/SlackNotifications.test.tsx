@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { SlackNotifications } from "./SlackNotifications";
-import { api, ApiError, type SlackLink } from "../lib/api";
+import { api, ApiError, type SlackLink, type SlackNotifyPrefs } from "../lib/api";
 
 // SlackNotifications now renders a DocLink (a react-router Link), so it must mount
 // inside a Router context (PRD #57 M2).
@@ -20,6 +20,8 @@ vi.mock("../lib/api", async (importActual) => {
     ...actual,
     api: {
       getMySlack: vi.fn(),
+      getMySlackPrefs: vi.fn(),
+      setMySlackPrefs: vi.fn(),
       setMySlackNotify: vi.fn(),
       setMySlackOverride: vi.fn(),
       testMySlackDM: vi.fn(),
@@ -33,12 +35,18 @@ function link(overrides: Partial<SlackLink> = {}): SlackLink {
   return { member_id: null, notify: true, resolved_id: null, confirmed: false, state: "unlinked", workspace: "connected", ...overrides };
 }
 
+function prefs(overrides: Partial<SlackNotifyPrefs> = {}): SlackNotifyPrefs {
+  return { outcome: "ping", progress: "ping", health: "ping", automation: "ping", ...overrides };
+}
+
 const notifyToggle = () =>
   screen.getByLabelText("Send me Slack notifications about my runs") as HTMLInputElement;
 const overrideInput = () => screen.getByLabelText("Slack member ID override") as HTMLInputElement;
 
 beforeEach(() => {
   mockApi.getMySlack.mockResolvedValue({ slack: link() });
+  mockApi.getMySlackPrefs.mockResolvedValue(prefs());
+  mockApi.setMySlackPrefs.mockImplementation(async (patch) => prefs(patch));
   mockApi.setMySlackNotify.mockResolvedValue({ slack: link({ notify: false }) });
   mockApi.setMySlackOverride.mockResolvedValue({
     slack: link({ member_id: "U9", resolved_id: "U9", state: "pending" }),
@@ -175,5 +183,86 @@ describe("SlackNotifications (PRD #25 M3)", () => {
     fireEvent.click(testButton());
     await waitFor(() => expect(mockApi.testMySlackDM).toHaveBeenCalled());
     expect(await screen.findByText(/502/)).toBeTruthy();
+  });
+});
+
+describe("SlackNotifications ping preferences (PRD #4849)", () => {
+  const prefSelect = async (name: string) => (await screen.findByLabelText(name)) as HTMLSelectElement;
+  const optionLabels = (select: HTMLSelectElement) => Array.from(select.options).map((o) => o.textContent);
+
+  it("renders the saved preference for every class and what always pings", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(prefs({ progress: "card_only", automation: "off" }));
+    const { container } = renderCard();
+    expect((await prefSelect("Run finished")).value).toBe("ping");
+    expect((await prefSelect("Progress")).value).toBe("card_only");
+    expect((await prefSelect("Health")).value).toBe("ping");
+    expect((await prefSelect("Automation")).value).toBe("off");
+    expect(container.textContent).toContain(
+      "Always posted: decisions (plan approval, questions), holds that need you, scope-capped completions, credential switches and account notices.",
+    );
+    expect(container.textContent).toContain("Card only means the live run card keeps updating silently, with no thread reply.");
+  });
+
+  it("offers Ping me and Card only for the informational classes, Ping me and Off for Automation", async () => {
+    renderCard();
+    for (const name of ["Run finished", "Progress", "Health"]) {
+      expect(optionLabels(await prefSelect(name))).toEqual(["Ping me", "Card only"]);
+    }
+    expect(optionLabels(await prefSelect("Automation"))).toEqual(["Ping me", "Off"]);
+  });
+
+  it("saves only the changed key and shows the saved value", async () => {
+    renderCard();
+    const progress = await prefSelect("Progress");
+    fireEvent.change(progress, { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" });
+    await waitFor(() => expect(progress.value).toBe("card_only"));
+    expect((await prefSelect("Run finished")).value).toBe("ping");
+  });
+
+  it("saves the Automation class as off", async () => {
+    renderCard();
+    fireEvent.change(await prefSelect("Automation"), { target: { value: "off" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ automation: "off" }));
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+  });
+
+  it("shows an error and restores the previous value when the save fails", async () => {
+    mockApi.setMySlackPrefs.mockRejectedValue(new ApiError(500, "could not save preferences"));
+    renderCard();
+    const health = await prefSelect("Health");
+    fireEvent.change(health, { target: { value: "card_only" } });
+    expect(await screen.findByText(/could not save preferences/i)).toBeTruthy();
+    await waitFor(() => expect(health.value).toBe("ping"));
+    expect(health.disabled).toBe(false);
+  });
+
+  it("disables the selects while the master notify switch is off", async () => {
+    mockApi.getMySlack.mockResolvedValue({ slack: link({ notify: false }) });
+    const { container } = renderCard();
+    for (const name of ["Run finished", "Progress", "Health", "Automation"]) {
+      expect((await prefSelect(name)).disabled).toBe(true);
+    }
+    expect(container.textContent).toContain("Turn on Slack notifications above to change these.");
+  });
+
+  it("disables the selects when Slack is not configured on this instance", async () => {
+    mockApi.getMySlack.mockResolvedValue({ slack: link({ workspace: "unconfigured" }) });
+    renderCard();
+    expect((await prefSelect("Run finished")).disabled).toBe(true);
+  });
+
+  it("enables the selects when notifications are on", async () => {
+    renderCard();
+    expect((await prefSelect("Run finished")).disabled).toBe(false);
+  });
+
+  it("reports a failed preference load without blanking the link controls", async () => {
+    mockApi.getMySlackPrefs.mockRejectedValue(new ApiError(500, "prefs unavailable"));
+    renderCard();
+    expect(await screen.findByText(/prefs unavailable/i)).toBeTruthy();
+    expect(notifyToggle()).toBeTruthy();
+    expect(screen.queryByLabelText("Run finished")).toBeNull();
   });
 });
