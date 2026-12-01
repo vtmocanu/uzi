@@ -274,6 +274,14 @@ type Client interface {
 	// PUT /api/me/weekly-warning-margin {"margin_pts": 0..50}, 0 = off. RequireUser, so a
 	// uzc_ token reaches it. Returns the saved value.
 	SetWeeklyWarningMargin(ctx context.Context, marginPts int) (int, error)
+	// GetMySlackPrefs reads the caller's Slack notification preferences (PRD #4849):
+	// GET /api/me/slack/prefs. RequireUser, so a uzc_ token reaches it. A server that predates the
+	// route answers 404 (ExitNotFound).
+	GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error)
+	// SetMySlackPrefs saves a partial update of the caller's Slack notification preferences:
+	// PUT /api/me/slack/prefs. Only the non-nil fields of req are sent; the server keeps the stored
+	// value for an omitted class and answers the effective preferences. An admin_ro token gets 403.
+	SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error)
 	ListRepos(ctx context.Context) ([]apitypes.RepoDTO, error)
 	// DeleteRepo removes a single repo: DELETE /api/repos/{id}, 204 on success
 	// (PRD #357 M3). The server only removes a DISABLED repo and refuses one that

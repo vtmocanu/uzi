@@ -138,12 +138,13 @@ func (l *liveStore) SwapSlackRunAnchor(_ context.Context, a store.SwapSlackRunAn
 	if l.row.GateState.String == gateStateSubmitting {
 		return store.SlackRunMessage{}, pgx.ErrNoRows
 	}
-	// Keeps what describes the run (milestones, park marker, status_ts) and the decided revision;
-	// resets the rest (the gate, claim columns and question), and never touches the answer receipts.
+	// Keeps what describes the run (milestones, park marker and the held-back park episode,
+	// status_ts) and the decided revision; resets the rest (the gate, claim columns and question), and
+	// never touches the answer receipts. This lists the columns SwapSlackRunAnchor leaves alone.
 	n := store.SlackRunMessage{
 		RunID: a.RunID, ChannelID: a.NewChannelID, RootTs: a.NewRootTs,
 		MilestonesNotifiedCompleted: l.row.MilestonesNotifiedCompleted, LimitPausedAt: l.row.LimitPausedAt,
-		ParkKind: l.row.ParkKind, StatusTs: l.row.StatusTs, GateDecidedRevision: l.row.GateDecidedRevision,
+		ParkKind: l.row.ParkKind, ParkSuppressedAt: l.row.ParkSuppressedAt, StatusTs: l.row.StatusTs, GateDecidedRevision: l.row.GateDecidedRevision,
 		CardFingerprint: a.CardFingerprint, CardSeq: a.CardSeq, CardRenderedStatus: a.CardRenderedStatus, CardFinalAt: a.CardFinalAt,
 	}
 	l.row = &n

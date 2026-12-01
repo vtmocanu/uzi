@@ -773,6 +773,9 @@ func run() error {
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 		slacksvc.WithDeliveryVerifier(slackDelivery),
+		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
+		// post leaves.
+		slacksvc.WithNotifyPrefs(q),
 	)
 	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
 	// run for the card writer. All three are non-blocking.

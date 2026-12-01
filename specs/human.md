@@ -387,7 +387,7 @@ Tracked as GitLab issue vtmocanu/uzi#24; PRD at `prds/done/24-mr-close-rework.md
 
 Tracked as GitLab issue vtmocanu/uzi#25; PRD at `prds/done/25-slack-integration.md`.
 
-- Per-user Slack DMs for run state (started, awaiting approval, completed + MR link, failed, cancelled).
+- Per-user Slack DMs for run state (started, awaiting approval, completed + MR link, failed, cancelled); terminal replies follow the owner's Run finished preference (#4849 item below). (AI-synced 2026-11-30)
 - A completed run whose advisory Code cross-check failed (not interrupted or superseded) adds one line to its existing Slack completion thread message: `Code cross-check incomplete: <fixed reason text>.`, plus `Publication continued.` only when a valid https MR link was recorded. No findings, raw reasons, extra message, mention or child DM; a run with no Slack anchor yet gets no line. (AI-synced 2026-11-02, #3813)
 - Approve/reject the plan-approval gate from Slack: buttons; feedback and reject reasons in a modal (AI-synced 2026-11-29).
 - Reply from Slack to steer a live run (thread reply becomes a follow-up correction).
@@ -396,6 +396,13 @@ Tracked as GitLab issue vtmocanu/uzi#25; PRD at `prds/done/25-slack-integration.
 - Per-user notifications toggle, default ON; default-ON initiates a link-confirmation DM, run content flows only after Confirm. [user 2026-07-06, amended by security review]
 - Slack tokens configurable from ENV or the admin webui; sealed at rest, never echoed back; ENV wins.
 - The run's root DM is a read-only live card edited in place (edits never notify): status, progress, current milestone and phase, now note, last activity, start time, budget used, harness/model, tokens, cost only for metered usage, PR link and a milestone plan block (list fallback); thread replies stay the only actionable surface. Delivery requires an active account and the owner's current verified DM (relink re-posts the card and open gate/question; old-card presses refused); card edits share a 40-per-minute `chat.update` budget, decisions first. [PRD #4845] (AI-synced 2026-11-29)
+- Per-class Slack preferences (#4849): Run finished, Progress and Health each Ping me or Card only (card updates, no thread reply); Automation Ping me or Off. Default Ping me. (AI-synced 2026-11-30)
+- Always posted, whatever the per-class preferences: decisions (plan gate, questions), holds that need the owner, scope-capped completions, completions with a cross-check advisory, weekly-limit park replies, resumes naming a credential switch, account notices. [user 2026-11-30, PRD #4849] (AI-synced 2026-11-30)
+- No saved preferences = today's behaviour exactly; a preferences read error also means the defaults. `slack_notify` off still stops run and automation notifications; the test DM the user triggers is still sent. (AI-synced 2026-11-30)
+- Card only applies only when the run has a live card; the card is a best-effort refresh, so a short pause may never show on it. (AI-synced 2026-11-30)
+- Switching back to Ping me never replays suppressed history; an old terminal or health event independently redelivered afterwards follows the current preference. [user 2026-11-30, PRD #4849] (AI-synced 2026-11-30)
+- Automation Off: a durable halt notice is settled as handled by preference, not posted, and once settled never redelivered. (AI-synced 2026-11-30)
+- Set in web Settings → Notifications, `uzi settings slack get|set`, or `GET/PUT /api/me/slack/prefs`: session cookie (CSRF) or `uzc_` CLI token; a read-only admin (`uza_`) token is refused on PUT. The four other `/api/me/slack` routes stay cookie-only. [user 2026-11-30, PRD #4849] (AI-synced 2026-11-30)
 
 ## Feature #32 — Per-user vault: password-wrapped secrets
 
@@ -876,7 +883,7 @@ ADR at `adr/0035-run-limit-retry.md`.
 - A read-only "If started now" preview on the board card, issue page, Run options dialog and chat start card shows the server-predicted harness, model, effort and token with their sources, from a shared per-user, per-refresh cache; it never gates Start. [#3261] (AI-synced 2026-11-19)
 - `RUN_LIMIT_MAX_WAITS` stays at its default of 5 — a retry budget, not a
   credential-count budget; a large-pool operator raises it via env. [user 2026-07-27]
-- When a run parked on a usage limit resumes, the owner gets a Slack message in the run's thread. [user 2026-09-05, PRD #1116]
+- When a run parked on a usage limit resumes, the owner gets a Slack message in the run's thread. [user 2026-09-05, PRD #1116] By default; not under Progress = Card only, except a resume naming a credential switch always posts (#4849). (AI-synced 2026-11-30)
 - A run's displayed duration (runs list, board card, run and issue views, `uzi run list`, the TUI) spans from its first start to now or to its finish, parks included, even after a resume that gives it a fresh `RUN_TIMEOUT` wall; the timeout budget stays measured per resumed leg, and each resume path keeps its existing `started_at` handling. For a run started before this shipped, the duration counts from its latest start before the upgrade, or, if `started_at` was NULL at the upgrade, from its first start after it, so its earlier legs are not counted. (AI-synced 2026-10-01, #2004)
 
 ## Feature #1190 — Pause and resume a run on demand
@@ -1572,7 +1579,7 @@ Tracked as GitHub issue vtmocanu/uzi#1650; PRD at `prds/done/1650-retire-notific
 
 - The web Notifications inbox (tab, bell, unread badge) is retired; actionable signals use the page that owns the thing and, where their routing provides it, Slack DM (when linked). Findings use stream cards and the backlog without DMs (#2271). [user 2026-09-25, #1650] (AI-synced 2026-10-05, #2271)
 - "Settings → Notifications" (Slack linking) is not the inbox and stays. [user 2026-09-25, #1650] (AI-synced 2026-09-25)
-- CI auto-fix / MR rework halt DMs are delivered at-least-once: retried until posted or the owner has no Slack link (capped at about 24h); the forge halt comment stays once-only. A rare duplicate DM is accepted. (AI-synced 2026-10-01, #1675)
+- CI auto-fix / MR rework halt DMs are delivered at-least-once: retried until posted or the owner has no Slack link (capped at about 24h); the forge halt comment stays once-only. A rare duplicate DM is accepted. (AI-synced 2026-10-01, #1675) Unless the owner set Automation = Off: then settled as handled by preference, not posted (#4849). (AI-synced 2026-11-30)
 
 ## Feature #1695 — Review-bot control commands never trigger an MR rework
 

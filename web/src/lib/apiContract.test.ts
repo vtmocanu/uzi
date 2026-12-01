@@ -164,6 +164,7 @@ import type {
   AdminUsage,
   SelfUsage,
   UserSettings,
+  SlackNotifyPrefs,
   CatalogDefault,
   CrossCheckPinDTO,
   CatalogEntry,
@@ -288,6 +289,8 @@ import usageZero from "../../../fixtures/api-contract/usage.zero.json";
 import usageFull from "../../../fixtures/api-contract/usage.full.json";
 import runOutcomesZero from "../../../fixtures/api-contract/run_outcomes.zero.json";
 import runOutcomesFull from "../../../fixtures/api-contract/run_outcomes.full.json";
+import slackNotifyPrefsZero from "../../../fixtures/api-contract/slack_notify_prefs.zero.json";
+import slackNotifyPrefsFull from "../../../fixtures/api-contract/slack_notify_prefs.full.json";
 import userSettingsZero from "../../../fixtures/api-contract/user_settings.zero.json";
 import userSettingsFull from "../../../fixtures/api-contract/user_settings.full.json";
 import effectiveSettingsZero from "../../../fixtures/api-contract/effective_settings.zero.json";
@@ -1080,6 +1083,20 @@ import type { AdminSharedProvider, AdminSharedProviderList, ProviderDTO } from "
   const userZero: UserZero = adminUserUsageZero;
   const adminZero: Omit<ZeroOf<AdminUsage, "users">, "factory"> & { factory: SelfZero } = adminUsageZero;
   void userZero; void adminZero;
+}
+
+// ── SlackNotifyPrefs (PRD #4849) ────────────────────────────────────────────
+// All-scalar DTO: the literal unions widen to string in the recorded fixtures, whose
+// zero value is the empty string (Go's zero SlackNotifyPrefsDTO, not the API default).
+{
+  const _slackPrefsMissing: never = null as unknown as Exclude<keyof SlackNotifyPrefs, keyof typeof slackNotifyPrefsFull>;
+  const _slackPrefsExtra: never = null as unknown as Exclude<keyof typeof slackNotifyPrefsFull, keyof SlackNotifyPrefs>;
+  const _slackPrefsZero: ZeroOf<SlackNotifyPrefs> = slackNotifyPrefsZero;
+  const _slackPrefsFull: Widen<SlackNotifyPrefs> = slackNotifyPrefsFull;
+  void _slackPrefsMissing;
+  void _slackPrefsExtra;
+  void _slackPrefsZero;
+  void _slackPrefsFull;
 }
 
 // ── UserSettings (M2) ───────────────────────────────────────────────────────
@@ -2097,6 +2114,8 @@ const dtos: { stem: string; nullable: boolean }[] = [
   { stem: "admin_user_usage", nullable: true },
   { stem: "admin_usage", nullable: true },
   { stem: "user_settings", nullable: true },
+  // PRD #4849: four scalar strings, no nullable field, so zero.json carries no null.
+  { stem: "slack_notify_prefs", nullable: false },
   // PRD #3254 M2: all three carry nulls in zero.json (nil slices, nil pointers).
   { stem: "effective_settings", nullable: true },
   { stem: "effective_settings_start_preview", nullable: true },

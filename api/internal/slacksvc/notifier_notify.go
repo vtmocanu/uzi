@@ -48,6 +48,14 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 		}
 		return
 	}
+	// An automation notification the owner turned Off posts nothing. This sits after the verdict
+	// check so an owner with no Slack link or no opt-in settles exactly as before, and before the
+	// fences, which only guard a post that is about to go out. Only automation kinds read the
+	// preferences: every other kind always posts.
+	if classOfKind(ev.kind) == classAutomation && n.prefsFor(ctx, ev.userID).holdsBack(classAutomation, false) {
+		n.settleSuppressed(ctx, ev)
+		return
+	}
 	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
 		return
 	}
@@ -75,11 +83,19 @@ func (n *Notifier) verifiedForNotify(ctx context.Context, ev notifyEvent) bool {
 // causing redelivery. Successful pruning removes eligible older rows without a later
 // Notify, subject to pending durable exemptions and timestamp ties.
 func (n *Notifier) markDelivered(ctx context.Context, ev notifyEvent) {
+	n.settle(ctx, ev, "mark notification delivered", func() error {
+		return n.store.MarkNotificationSlackDelivered(ctx, ev.deliveryID)
+	})
+}
+
+// settle runs stamp, the write that settles a durable notification, then prunes best-effort. A
+// non-durable notification (zero deliveryID) has nothing to settle.
+func (n *Notifier) settle(ctx context.Context, ev notifyEvent, what string, stamp func() error) {
 	if ev.deliveryID == uuid.Nil {
 		return
 	}
-	if err := n.store.MarkNotificationSlackDelivered(ctx, ev.deliveryID); err != nil {
-		n.logf("mark notification delivered", err)
+	if err := stamp(); err != nil {
+		n.logf(what, err)
 		return
 	}
 	if _, err := n.store.PruneNotificationsForUser(ctx, store.PruneNotificationsForUserParams{

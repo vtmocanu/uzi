@@ -877,6 +877,18 @@ export interface SlackLink {
   workspace: "unconfigured" | "connecting" | "connected" | "error";
 }
 
+// SlackNotifyPrefs is the current user's choice, per informational Slack event class
+// (PRD #4849): "ping" posts a thread reply as before, "card_only" updates the live run
+// card silently. Automation can also be "off". Decisions, owner-action holds and account
+// notices always post and have no field. A server with no saved row reports every class
+// as "ping". "digest_only" is refused by the server until the digest work (#4850) lands.
+export interface SlackNotifyPrefs {
+  outcome: "ping" | "card_only";
+  progress: "ping" | "card_only";
+  health: "ping" | "card_only";
+  automation: "ping" | "off";
+}
+
 // AgentTemplate is a stored agent definition. tools is null when the template
 // inherits all tools; model/codex_model are the nullable Claude/Codex pins. scope/user_id
 // carry the M6 ownership model; is_builtin is retained (== scope 'builtin').

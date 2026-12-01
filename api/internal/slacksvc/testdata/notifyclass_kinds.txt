@@ -1,0 +1,12 @@
+schedule_error
+selfimprove_skipped
+ci_autofix_halted
+mr_rework_halted
+judge_review
+vault_locked
+early_limit_reset
+weekly_limit_warning
+guardrail_override_decided
+guard_role_excluded
+custody_episode
+health_episode

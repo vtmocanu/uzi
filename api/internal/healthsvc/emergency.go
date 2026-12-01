@@ -137,7 +137,9 @@ func (r *EpisodeReconciler) emergencySend(uid uuid.UUID, base string, danger []d
 	e.sent[key] = now
 	e.mu.Unlock()
 
-	e.slack.PublishNotification(uid, *buildHealthEpisodeNotification(base, uid, uuid.Nil, withDiskFullLine(danger)).Slack)
+	render := *buildHealthEpisodeNotification(base, uid, uuid.Nil, withDiskFullLine(danger)).Slack
+	render.Kind = KindHealthEpisode
+	e.slack.PublishNotification(uid, render)
 	r.logger.Warn("health episode: emergency disk-full notice sent from memory", "user", uid.String(), "generation", gen)
 }
 

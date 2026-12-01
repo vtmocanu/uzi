@@ -72,6 +72,10 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 	if !ev.nudge {
 		return
 	}
+	// Card only holds the nudge back: the thread post becomes a no-op, and a nudge that nothing
+	// was sent for is not kept for a relink (there is nothing to replay). One preferences read per
+	// nudge, after every early return above.
+	held := n.holdsBackRun(n.prefsFor(ctx, rc.UserID), classOfHealthNudge, rc)
 	// One threaded nudge. approval_idle threads under the open gate message so the
 	// Approve / Reject buttons are one scroll away (Decision 7); every other flag
 	// threads under the root. The reason is server-authored; the whole message still
@@ -103,12 +107,12 @@ func (n *Notifier) handleHealth(ctx context.Context, ev healthEvent) {
 		if ev.health == healthApprovalIdle && anchor.GateTs.Valid && anchor.GateTs.String != "" {
 			threadTS = anchor.GateTs.String
 		}
-		st, perr := n.sendAnchored(ctx, rc, &anchor, rootRender, func(ch string) error {
+		st, perr := n.sendAnchored(ctx, rc, &anchor, rootRender, heldOp(held, func(ch string) error {
 			sent = true
 			_, e := n.poster.PostBlocks(ctx, ch, threadTS, hfallback, hblocks)
 			return e
-		})
-		if st == stepStop && !sent {
+		}))
+		if st == stepStop && !sent && !held {
 			n.keepNudgeForRelink(ctx, ev, rc, anchor)
 		}
 		if st == stepMoved {
