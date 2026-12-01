@@ -110,9 +110,10 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 	if err := pre.QueryRow(ctx, `SELECT email FROM users WHERE id = $1`, owner).Scan(&email); err != nil || email != prhevpHeavyOwner {
 		t.Fatalf("heavy repo owner = %q (err %v), want %s", email, err, prhevpHeavyOwner)
 	}
-	var ownerRuns int64
-	if err := pre.QueryRow(ctx, `SELECT count(*) FROM runs WHERE user_id = $1`, owner).Scan(&ownerRuns); err != nil {
-		t.Fatalf("owner run count: %v", err)
+	var ownerRuns, ownerRepos int64
+	if err := pre.QueryRow(ctx, `SELECT (SELECT count(*) FROM runs WHERE user_id = $1),
+	    (SELECT count(*) FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id WHERE fc.user_id = $1)`, owner).Scan(&ownerRuns, &ownerRepos); err != nil {
+		t.Fatalf("owner run and repo counts: %v", err)
 	}
 	_ = pre.Close(ctx)
 
@@ -191,35 +192,35 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 			t.Fatalf("EXPLAIN timing decode: %v", err)
 		}
 		// The owner statement must read runs bounded by the owner (owner decision, 2026-12-01): every
-		// runs scan goes through idx_runs_user, or through idx_runs_repo over the owner's repos (the
-		// planner drives that loop from the owner's forge connection, so a forge_connections scan must
-		// be in the plan), and the rows examined on runs across all loops, including rows removed by
-		// filter or recheck, stay within the owner's run count.
+		// runs scan goes through idx_runs_user, or through idx_runs_repo probed at most once per repo
+		// on the owner's connections (so the repo loop is driven by the owner's connection, not by
+		// every repo), and the rows examined on runs across all loops, including rows removed by
+		// filter or recheck, stay within the owner's run count. The scoping predicates themselves are
+		// pinned by TestAnalyticsPROutcomesStatementsDoNotDrift.
 		runsNodes := proRelationNodes(root, "runs", nil)
 		var scans []string
 		bounded := len(runsNodes) > 0
-		viaRepoIdx := false
+		var repoLoops float64
 		for _, rn := range runsNodes {
 			idx := proAccessIndex(rn)
 			scans = append(scans, fmt.Sprintf("%s(%s) rows=%.0f loops=%.0f removed=%.0f", rn.NodeType, idx, rn.ActualRows, rn.ActualLoops, rn.RowsRemovedByFilter+rn.RowsRemovedByRecheck))
 			switch idx {
 			case "idx_runs_user":
 			case "idx_runs_repo":
-				viaRepoIdx = true
+				repoLoops += rn.ActualLoops
 			default:
 				bounded = false
 			}
 		}
-		connScans := len(proRelationNodes(root, "forge_connections", nil))
 		examined := proRowsExamined(runsNodes)
-		logf("explain window=%s planning_ms=%.1f execution_ms=%.1f runs_scans=%v runs_rows_examined=%.0f owner_runs=%d forge_connections_scans=%d",
-			win, top[0].Planning, top[0].Execution, scans, examined, ownerRuns, connScans)
+		logf("explain window=%s planning_ms=%.1f execution_ms=%.1f runs_scans=%v runs_rows_examined=%.0f owner_runs=%d idx_runs_repo_loops=%.0f owner_repos=%d",
+			win, top[0].Planning, top[0].Execution, scans, examined, ownerRuns, repoLoops, ownerRepos)
 		logf("explain window=%s plan:\n%s", win, proRender(root, 0))
 		if !bounded {
 			t.Errorf("window %s: the owner statement reads runs other than through idx_runs_user or idx_runs_repo; runs scans: %v (full plan in the PRH-PLAN explain line above)", win, scans)
 		}
-		if viaRepoIdx && connScans == 0 {
-			t.Errorf("window %s: runs are read through idx_runs_repo but the plan has no forge_connections scan bounding the repos to the owner's connection", win)
+		if repoLoops > float64(ownerRepos) {
+			t.Errorf("window %s: idx_runs_repo probed %.0f times, want at most once per repo on the owner's connections (%d)", win, repoLoops, ownerRepos)
 		}
 		if examined > float64(ownerRuns) {
 			t.Errorf("window %s: runs nodes examined %.0f rows, want at most the owner's %d runs", win, examined, ownerRuns)
