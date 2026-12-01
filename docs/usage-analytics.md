@@ -344,9 +344,11 @@ never shown as zero when nothing was recorded.
 
 ### PR outcomes limitations
 
-Every response with `pr_outcomes` carries these seven codes in this order, each
-mapped to an item under "Coverage limits" in
-[pr-history.md](pr-history.md#coverage-limits). A code says the figure can
+Every response with `pr_outcomes` carries these seven codes in this order. The
+first six map to items under "Coverage limits" in
+[pr-history.md](pr-history.md#coverage-limits), and
+`retention_policy_history_unknown` maps to its
+[Retention](pr-history.md#retention) section. A code says the figure can
 undercount for that reason; it does not say it did.
 
 | Code | Coverage limit (pr-history.md) |
@@ -357,7 +359,7 @@ undercount for that reason; it does not say it did.
 | `unwatched_prs_not_recorded` | Issue-lane watch rules and Board-free self-eviction |
 | `close_edge_gap` | Close-edge gap |
 | `skewed_observations_dropped` | Older, tied and clock-skewed observations |
-| `retention_policy_history_unknown` | Retention (see below) |
+| `retention_policy_history_unknown` | Retention (a separate section; see also below) |
 
 An eighth code, `observation_time_fallback`, is added when any counted merge or
 close took its time from the observation instead of the forge (the matching

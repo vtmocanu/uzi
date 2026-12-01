@@ -7573,7 +7573,7 @@ export interface AnalyticsQualityReworkDTO extends AnalyticsQualitySectionDTO {
   shared_detection_unavailable: number;
   /** Always "retained_runs_only". */
   retention: string;
-  /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted. */
+  /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted (a stored all-time document built before the upgrade still carries "not_tracked" until the next build). */
   merge_day_activity: AnalyticsNullableNumberDTO;
   /** Still always null with reason "not_tracked" until the run-end-to-merge measure lands. */
   run_end_to_merge_seconds: AnalyticsNullableNumberDTO;

@@ -63,7 +63,8 @@ type AnalyticsQualityReworkDTO struct {
 	Retention string `json:"retention"`
 	// MergeDayActivity is the first merges counted in the window divided by the local days with at
 	// least one merge, from the recorded PR history (issue #4892); null with reason
-	// "no_merge_history" when no merge is counted. RunEndToMergeSeconds is still always null with
+	// "no_merge_history" when no merge is counted (a stored all-time document built before the
+	// upgrade still carries "not_tracked" until the next build). RunEndToMergeSeconds is still always null with
 	// reason "not_tracked" until the run-end-to-merge measure lands.
 	MergeDayActivity     AnalyticsNullableNumberDTO `json:"merge_day_activity"`
 	RunEndToMergeSeconds AnalyticsNullableNumberDTO `json:"run_end_to_merge_seconds"`
