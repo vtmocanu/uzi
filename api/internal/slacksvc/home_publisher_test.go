@@ -3170,3 +3170,19 @@ func TestHomeHash_EventHashArrivingAtTheInstantOfOurAckLosesToOurHash(t *testing
 		t.Errorf("the republish used hash %q (outcome %s), want our own acknowledged hash %q", pops[1].reqHash, pops[1].outcome, pops[0].newHash)
 	}
 }
+
+// Transient failures of the handoff's inline clear do not use up the open's handoff rounds: the
+// open stays pending behind the clear's backoff, so after more failed clears than there are rounds
+// B's Home is still published once the clear succeeds, with no further open event (mutant: the
+// round is counted before the clear's outcome is known).
+func TestHomeHandoff_TransientClearFailuresDoNotExhaustTheRounds(t *testing.T) {
+	e, t0, _ := handoffEnv(t, 0)
+	e.slack.rule(func(c hpCall) bool { return isEmpty(c) && c.at.After(t0) }, actErrLost, 6, 0)
+	e.run(10 * time.Minute)
+	if got := len(e.slack.populated("U1")); got != 2 {
+		t.Fatalf("B's open never finished after %d transient clear failures: %v", homeHandoffRounds+1, sequence(e.slack.calls()))
+	}
+	if got := e.slack.viewFP(hpInstall, "U1"); got != hpFP(hpData(2)) {
+		t.Errorf("Slack does not show B's Home: %q", e.view("U1"))
+	}
+}

@@ -1219,18 +1219,21 @@ func ptr[T any](v T) *T { return &v }
 // owner's send window. Otherwise the clear went out inside the window, where the fence still
 // refuses a takeover: the open waits window_remaining + 1 s (a database-clock figure, measured out
 // on our own clock; the T13 tests run it with the database clock 10 s ahead and behind), clears
-// again and re-runs. At most homeHandoffRounds rounds per open; then it waits for its next trigger.
+// again and re-runs. At most homeHandoffRounds completed clears per open; then it waits for its
+// next trigger. A clear that must retry counts no round.
 func (r *homeRefresh) handoff(ctx context.Context) homeAttempt {
 	p, o := r.p, r.o
 	if o.round >= homeHandoffRounds {
 		p.log.Debug("slacksvc: home handoff bound reached; the open waits for its next trigger")
 		return doneAttempt()
 	}
-	o.round++
 	res := p.clearInline(ctx, r.b, o.slack)
 	if !res.retryAt.IsZero() {
+		// A clear that must retry (a transient failure, or the budget) uses no round: the open
+		// stays pending behind the clear's own backoff and resumes when it next runs.
 		return deferAttempt(res.retryAt) // the open follows its clear's next attempt
 	}
+	o.round++
 	if res.dropped || res.retired || res.windowRemaining <= 0 {
 		return homeAttempt{next: homeNextRerun}
 	}

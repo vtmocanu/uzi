@@ -61,6 +61,7 @@ type DeliveryVerifier struct {
 	mu    sync.Mutex
 	dm    map[string]string    // Slack user id -> DM channel
 	owner map[uuid.UUID]string // owner -> the Slack id last resolved for them
+	gen   uint64               // bumped by Reset; an OpenDM started under an older gen is discarded
 }
 
 // NewDeliveryVerifier builds the verifier shared by the notifier, gatekeeper and replier.
@@ -95,6 +96,7 @@ func (v *DeliveryVerifier) VerifiedDM(ctx context.Context, ownerID uuid.UUID) (c
 	slackID = target.String
 
 	v.mu.Lock()
+	gen := v.gen
 	if prev, ok := v.owner[ownerID]; ok && prev != slackID {
 		delete(v.dm, prev) // the owner relinked: drop the account they no longer use
 		delete(v.owner, ownerID)
@@ -117,6 +119,12 @@ func (v *DeliveryVerifier) VerifiedDM(ctx context.Context, ownerID uuid.UUID) (c
 		return "", "", VerdictUnknown
 	}
 	v.mu.Lock()
+	if v.gen != gen {
+		// Reset ran while OpenDM was in flight: the channel may belong to the previous
+		// installation, so it is neither cached nor returned; the caller retries later.
+		v.mu.Unlock()
+		return "", "", VerdictUnknown
+	}
 	if len(v.dm) >= deliveryCacheMax {
 		v.evictOneLocked()
 	}
@@ -129,11 +137,13 @@ func (v *DeliveryVerifier) VerifiedDM(ctx context.Context, ownerID uuid.UUID) (c
 // Reset forgets every cached DM channel and every owner's last-resolved Slack id. The cache is
 // keyed by Slack user id alone, so it is only valid for the installation (workspace and app) it was
 // filled under; the App Home publisher calls Reset when the installation changes (a different bot
-// token), so a DM channel resolved under the old one is never reused. The next VerifiedDM per owner
-// costs one OpenDM again.
+// token), so a DM channel resolved under the old one is never reused. An OpenDM already in flight
+// when Reset runs is fenced by the generation: its result is dropped (VerdictUnknown), not cached.
+// The next VerifiedDM per owner costs one OpenDM again.
 func (v *DeliveryVerifier) Reset() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.gen++
 	clear(v.dm)
 	clear(v.owner)
 }

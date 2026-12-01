@@ -100,3 +100,47 @@ func TestDeliveryVerifierResetIsSafeAgainstConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// resetInFlightPoster's OpenDM signals entry, then waits for release before answering.
+type resetInFlightPoster struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *resetInFlightPoster) OpenDM(_ context.Context, slackUserID string) (string, error) {
+	p.entered <- struct{}{}
+	<-p.release
+	return "D-old-" + slackUserID, nil
+}
+
+// An OpenDM that started under the old installation and returns after Reset must not refill the
+// cache or be handed to the caller: the channel may belong to the previous workspace or app.
+func TestDeliveryVerifierResetFencesInFlightOpenDM(t *testing.T) {
+	ctx := context.Background()
+	a := uuid.New()
+	fp := &resetInFlightPoster{entered: make(chan struct{}), release: make(chan struct{})}
+	v := NewDeliveryVerifier(resetStore{slackID: map[uuid.UUID]string{a: "UA"}}, fp, nil)
+
+	type result struct {
+		ch, id  string
+		verdict Verdict
+	}
+	done := make(chan result, 1)
+	go func() {
+		ch, id, verdict := v.VerifiedDM(ctx, a)
+		done <- result{ch, id, verdict}
+	}()
+	<-fp.entered // the old-install lookup is in flight
+	v.Reset()
+	close(fp.release)
+	got := <-done
+	if got.verdict != VerdictUnknown || got.ch != "" {
+		t.Fatalf("in-flight OpenDM across Reset = (%q, %q, %v), want (\"\", \"\", VerdictUnknown)", got.ch, got.id, got.verdict)
+	}
+	v.mu.Lock()
+	dm, owners := len(v.dm), len(v.owner)
+	v.mu.Unlock()
+	if dm != 0 || owners != 0 {
+		t.Fatalf("stale lookup refilled the cache after Reset: dm=%d owner=%d", dm, owners)
+	}
+}
