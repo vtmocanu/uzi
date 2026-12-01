@@ -1465,6 +1465,9 @@ type evRelSpec struct {
 	reveal     bool // the admin route with user=<uuid>: owner-shaped statement, repo names revealed
 	breakdowns []string
 	idx        bool // re-measured with the runs_terminal_end_idx candidate
+	// supportingOnly (issue #4898) is the production kind=supporting request shape: authorize,
+	// ComputeBounds(now, UTC, window, nil) and only the supporting-failures statement.
+	supportingOnly bool
 }
 
 func evRepoArg(id uuid.UUID) pgtype.UUID {
@@ -1700,11 +1703,12 @@ func (h *evHarness) relSpecs() ([]evRelSpec, []evLatestSpec) {
 	return specs, latest
 }
 
-type evReqStep struct{ auth, hist, cohort, latest time.Duration }
+type evReqStep struct{ auth, hist, cohort, latest, supporting time.Duration }
 
 // relRequestOnce runs the production request sequence through store.RunAnalyticsSnapshot (8 s
 // deadline, statement_timeout '8s', jit off): the authorize-equivalent reads, the history start,
-// the cohort statement plus its document decode, and the latest-failure statement.
+// the cohort statement plus its document decode, the latest-failure statement and (issue #4898)
+// the supporting-failures statement.
 func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Duration, evReqStep, error) {
 	var st evReqStep
 	kinds := runkind.Delivery()
@@ -1731,6 +1735,17 @@ func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Durat
 			}
 		}
 		st.auth = time.Since(t0)
+		if spec.supportingOnly {
+			// The production supporting-only path: no history start, no cohort, no latest-failure read.
+			b, err := analytics.ComputeBounds(h.now, time.UTC, spec.window, nil)
+			if err != nil {
+				return err
+			}
+			t0 = time.Now()
+			err = evSupportingRead(ctx, s.Q, spec, b)
+			st.supporting = time.Since(t0)
+			return err
+		}
 		t0 = time.Now()
 		earliest, err := evRelHistory(ctx, s.Q, spec)
 		if err != nil {
@@ -1762,6 +1777,16 @@ func (h *evHarness) relRequestOnce(spec evRelSpec, breakdown string) (time.Durat
 			_, err = s.Q.AnalyticsAllLatestFailure(ctx, store.AnalyticsAllLatestFailureParams{RepoID: evRepoArg(spec.repo), Kinds: kinds})
 		}
 		st.latest = time.Since(t0)
+		if err != nil {
+			return err
+		}
+		if !evSupportingOn() {
+			return nil
+		}
+		// Issue #4898: the supporting-failures statement, after the latest-failure read on the same snapshot.
+		t0 = time.Now()
+		err = evSupportingRead(ctx, s.Q, spec, b)
+		st.supporting = time.Since(t0)
 		return err
 	})
 	return time.Since(start), st, err
@@ -1792,7 +1817,7 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 		return
 	}
 	warm, n := 3, h.runs
-	var totals, auth, hist, cohort, latest []time.Duration
+	var totals, auth, hist, cohort, latest, supporting []time.Duration
 	timeouts, warmTimeouts := 0, 0
 	for i := 0; i < warm+n; i++ {
 		d, st, err := h.relRequestOnce(spec, breakdown)
@@ -1816,14 +1841,16 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 			timeouts++
 		}
 		totals, auth, hist, cohort, latest = append(totals, d), append(auth, st.auth), append(hist, st.hist), append(cohort, st.cohort), append(latest, st.latest)
+		supporting = append(supporting, st.supporting)
 	}
 	med, p95, mx := evStats(totals)
 	ma, _, _ := evStats(auth)
 	mh, _, _ := evStats(hist)
 	mc, _, _ := evStats(cohort)
 	ml, _, _ := evStats(latest)
-	h.logf("REQUEST %s%s %s n=%d timeouts=%d warm_timeouts=%d total median=%.1fms p95=%.1fms max=%.1fms | step medians: auth=%.1fms history=%.1fms cohort+decode=%.1fms latest=%.1fms",
-		os.Getenv("UZI_EVIDENCE_LABEL"), phase, name, len(totals), timeouts, warmTimeouts, ms(med), ms(p95), ms(mx), ms(ma), ms(mh), ms(mc), ms(ml))
+	msup, _, _ := evStats(supporting)
+	h.logf("REQUEST %s%s %s n=%d timeouts=%d warm_timeouts=%d total median=%.1fms p95=%.1fms max=%.1fms | step medians: auth=%.1fms history=%.1fms cohort+decode=%.1fms latest=%.1fms supporting=%.1fms",
+		os.Getenv("UZI_EVIDENCE_LABEL"), phase, name, len(totals), timeouts, warmTimeouts, ms(med), ms(p95), ms(mx), ms(ma), ms(mh), ms(mc), ms(ml), ms(msup))
 }
 
 func (h *evHarness) reliabilityEvidence() {
@@ -1849,6 +1876,17 @@ func (h *evHarness) reliabilityEvidence() {
 	for _, ls := range latest {
 		ws = append(ws, h.latestWorkloads(ls)...)
 	}
+	if evSupportingOn() {
+		ws = append(ws, h.supportingWorkloads()...)
+		prevOnPlan := h.onPlan
+		h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
+			if prevOnPlan != nil {
+				prevOnPlan(w, mode, st, p)
+			}
+			h.logSupportingPlan(w, mode, st, p)
+		}
+		defer func() { h.onPlan = prevOnPlan }()
+	}
 	ws = evOnly(ws)
 
 	h.logf("\n######## RELIABILITY BASELINE (no %s) ########", evTerminalIdxName)
@@ -1859,6 +1897,12 @@ func (h *evHarness) reliabilityEvidence() {
 	for _, sp := range specs {
 		for _, bd := range sp.breakdowns {
 			h.timeRequests("rel-base", sp, bd)
+		}
+	}
+	if evSupportingOn() {
+		h.logf("\n######## SUPPORTING-ONLY REQUEST-LEVEL (kind=supporting: authorize, ComputeBounds, supporting statement) ########")
+		for _, sp := range h.supportingSpecs() {
+			h.timeRequests("rel-base", sp, "only")
 		}
 	}
 	if os.Getenv("UZI_EVIDENCE_REL_INDEX") == "0" {
@@ -1889,4 +1933,249 @@ func (h *evHarness) reliabilityEvidence() {
 	}
 	h.simple("DROP INDEX " + evTerminalIdxName)
 	h.simple(`ANALYZE runs`)
+}
+
+// ---- Issue #4898: Reliability supporting_failures evidence ----
+//
+// The supporting-failures statements run after the latest-failure read on the request's snapshot
+// whenever the kind filter selects a supporting kind (the default filter, kind=supporting and the
+// single supporting kinds do). The harness measures them three ways: as a step of every Reliability
+// request shape (evReqStep.supporting), as the production kind=supporting request shape (authorize,
+// ComputeBounds with no earliest run, only the supporting statement), and as statement-level
+// workloads in custom and generic plan modes whose EXPLAIN (ANALYZE, BUFFERS) plans log the
+// `latest` CTE's sort method, memory and spill (logSupportingPlan). The retained seed must carry
+// cross_check runs (TestAnalyticsCrossCheckSeedEvidenceLiveDB adds them): the seed itself has none,
+// and the repo-filtered shapes need a repo that does.
+//
+//	UZI_EVIDENCE_SUPPORTING=0   leave the supporting step, request shape and workloads out (default on)
+
+// evSupportingKinds is the kind list the handler passes, in the handler's fixed order.
+var evSupportingKinds = []string{runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade}
+
+func evSupportingOn() bool { return os.Getenv("UZI_EVIDENCE_SUPPORTING") != "0" }
+
+// evSupportingFrom is the statement's lower bound as the handler passes it: NULL for window=all,
+// the calendar's From otherwise.
+func evSupportingFrom(window analytics.Window, b analytics.Bounds) pgtype.Timestamptz {
+	if window == analytics.WindowAll {
+		return pgtype.Timestamptz{}
+	}
+	return spendTS(b.From)
+}
+
+func evSupportingOwnerParams(owner, repo uuid.UUID, window analytics.Window, b analytics.Bounds) store.AnalyticsOwnerSupportingFailuresParams {
+	return store.AnalyticsOwnerSupportingFailuresParams{
+		Kinds: evSupportingKinds, UserID: owner, RepoID: evRepoArg(repo), WindowFrom: evSupportingFrom(window, b), Now: spendTS(b.Now),
+	}
+}
+
+func evSupportingAllParams(repo uuid.UUID, window analytics.Window, b analytics.Bounds) store.AnalyticsAllSupportingFailuresParams {
+	return store.AnalyticsAllSupportingFailuresParams{
+		Kinds: evSupportingKinds, RepoID: evRepoArg(repo), WindowFrom: evSupportingFrom(window, b), Now: spendTS(b.Now),
+	}
+}
+
+// evSupportingRead runs the owner or all-scope supporting statement for the spec on q and checks
+// that it returned one row per kind (the handler's mapping refuses anything else).
+func evSupportingRead(ctx context.Context, q *store.Queries, spec evRelSpec, b analytics.Bounds) error {
+	var n int
+	if spec.owner != uuid.Nil {
+		rows, err := q.AnalyticsOwnerSupportingFailures(ctx, evSupportingOwnerParams(spec.owner, spec.repo, spec.window, b))
+		if err != nil {
+			return err
+		}
+		n = len(rows)
+	} else {
+		rows, err := q.AnalyticsAllSupportingFailures(ctx, evSupportingAllParams(spec.repo, spec.window, b))
+		if err != nil {
+			return err
+		}
+		n = len(rows)
+	}
+	if n != len(evSupportingKinds) {
+		return fmt.Errorf("supporting failures returned %d rows for %d kinds", n, len(evSupportingKinds))
+	}
+	return nil
+}
+
+// evQueryCapture records the arguments of the last Query or QueryRow, so the argument order of a
+// generated :many method can be rendered as EXECUTE literals (capturingDBTX records QueryRow only).
+type evQueryCapture struct{ capturingDBTX }
+
+func (c *evQueryCapture) Query(_ context.Context, _ string, args ...interface{}) (pgx.Rows, error) {
+	c.args = args
+	return nil, errors.New("evQueryCapture: arguments captured, query not run")
+}
+
+// crossCheckRepo returns the repo with the most cross_check runs for owner (uuid.Nil: all users),
+// ties broken by path_with_namespace so the pick is a function of the data, not of ids.
+func (h *evHarness) crossCheckRepo(owner uuid.UUID) uuid.UUID {
+	h.t.Helper()
+	where := ""
+	if owner != uuid.Nil {
+		where = " AND r.user_id = '" + owner.String() + "'"
+	}
+	var total int64
+	h.scalar(`SELECT count(*) FROM runs r WHERE r.kind = 'cross_check'`+where, &total)
+	if total == 0 {
+		h.t.Fatalf("the retained seed carries no cross_check runs (owner=%s); run TestAnalyticsCrossCheckSeedEvidenceLiveDB first, or set UZI_EVIDENCE_SUPPORTING=0", owner)
+	}
+	var id uuid.UUID
+	var path string
+	var n int64
+	h.scalar(`SELECT r.repo_id, p.path_with_namespace, count(*) FROM runs r JOIN repos p ON p.id = r.repo_id WHERE r.kind = 'cross_check'`+where+
+		` GROUP BY r.repo_id, p.path_with_namespace ORDER BY count(*) DESC, p.path_with_namespace LIMIT 1`, &id, &path, &n)
+	h.logf("cross_check repo (owner=%s): %s (%s) with %d cross_check runs", owner, id, path, n)
+	return id
+}
+
+// logSupportingPopulation logs the supporting populations the statements read.
+func (h *evHarness) logSupportingPopulation() {
+	h.t.Helper()
+	h.logf("\n######## SUPPORTING POPULATIONS ########")
+	for _, q := range []string{
+		`SELECT 'runs by supporting kind', string_agg(kind || '=' || c, ' ' ORDER BY kind) FROM (SELECT kind, count(*) c FROM runs WHERE kind = ANY(` + evSQLTextArray(evSupportingKinds) + `) GROUP BY 1) x`,
+		`SELECT 'cross_check by status', string_agg(status || '=' || c, ' ' ORDER BY status) FROM (SELECT status, count(*) c FROM runs WHERE kind = 'cross_check' GROUP BY 1) x`,
+		`SELECT 'cross_check failed by origin', string_agg(coalesce(fail_origin, 'NULL') || '=' || c, ' ' ORDER BY fail_origin) FROM (SELECT fail_origin, count(*) c FROM runs WHERE kind = 'cross_check' AND status = 'failed' GROUP BY 1) x`,
+		`SELECT 'cross_check repos / owners', (SELECT count(DISTINCT repo_id) FROM runs WHERE kind = 'cross_check') || ' / ' || (SELECT count(DISTINCT user_id) FROM runs WHERE kind = 'cross_check')`,
+		`SELECT 'cross_check runs of the top owner', count(*) FROM runs WHERE kind = 'cross_check' AND user_id = '` + h.topOwner.String() + `'`,
+	} {
+		h.logf("%s", h.shape(q))
+	}
+}
+
+// supportingWorkloads returns the statement-level workloads: owner and all-users, window 30d and
+// all, each unfiltered and filtered to a repo that has cross_check runs.
+func (h *evHarness) supportingWorkloads() []evWorkload {
+	h.t.Helper()
+	h.logSupportingPopulation()
+	ownRepo, allRepo := h.crossCheckRepo(h.topOwner), h.crossCheckRepo(uuid.Nil)
+	var ws []evWorkload
+	for _, c := range []struct {
+		name   string
+		owner  uuid.UUID
+		window analytics.Window
+		repo   uuid.UUID
+	}{
+		{"sup-owner-30d", h.topOwner, analytics.Window30d, uuid.Nil},
+		{"sup-owner-window-all", h.topOwner, analytics.WindowAll, uuid.Nil},
+		{"sup-admin-all-30d", uuid.Nil, analytics.Window30d, uuid.Nil},
+		{"sup-admin-all-window-all", uuid.Nil, analytics.WindowAll, uuid.Nil},
+		{"sup-owner-30d-repo", h.topOwner, analytics.Window30d, ownRepo},
+		{"sup-owner-window-all-repo", h.topOwner, analytics.WindowAll, ownRepo},
+		{"sup-admin-all-30d-repo", uuid.Nil, analytics.Window30d, allRepo},
+		{"sup-admin-all-window-all-repo", uuid.Nil, analytics.WindowAll, allRepo},
+	} {
+		ws = append(ws, h.supportingWorkload(c.name, c.owner, c.window, c.repo))
+	}
+	return ws
+}
+
+func (h *evHarness) supportingWorkload(name string, owner uuid.UUID, window analytics.Window, repo uuid.UUID) evWorkload {
+	h.t.Helper()
+	// The supporting-only production path computes its bounds with no earliest run.
+	b, err := analytics.ComputeBounds(h.now, time.UTC, window, nil)
+	if err != nil {
+		h.t.Fatalf("ComputeBounds: %v", err)
+	}
+	capture := &evQueryCapture{}
+	cq := store.New(capture)
+	w := evWorkload{name: name, jitOff: true}
+	var rows []store.AnalyticsOwnerSupportingFailuresRow
+	if owner != uuid.Nil {
+		p := evSupportingOwnerParams(owner, repo, window, b)
+		_, _ = cq.AnalyticsOwnerSupportingFailures(h.ctx, p)
+		w.stmts = []evStmt{{name: "AnalyticsOwnerSupportingFailures", sql: store.AnalyticsOwnerSupportingFailuresSQL}}
+		w.run = func(ctx context.Context, q *store.Queries) error {
+			_, err := q.AnalyticsOwnerSupportingFailures(ctx, p)
+			return err
+		}
+		rows, err = h.q.AnalyticsOwnerSupportingFailures(h.ctx, p)
+	} else {
+		p := evSupportingAllParams(repo, window, b)
+		_, _ = cq.AnalyticsAllSupportingFailures(h.ctx, p)
+		w.stmts = []evStmt{{name: "AnalyticsAllSupportingFailures", sql: store.AnalyticsAllSupportingFailuresSQL}}
+		w.run = func(ctx context.Context, q *store.Queries) error {
+			_, err := q.AnalyticsAllSupportingFailures(ctx, p)
+			return err
+		}
+		var allRows []store.AnalyticsAllSupportingFailuresRow
+		allRows, err = h.q.AnalyticsAllSupportingFailures(h.ctx, p)
+		for _, r := range allRows {
+			rows = append(rows, store.AnalyticsOwnerSupportingFailuresRow(r))
+		}
+	}
+	if err != nil {
+		h.t.Fatalf("%s: %v", name, err)
+	}
+	if len(rows) != len(evSupportingKinds) {
+		h.t.Fatalf("%s: %d rows for %d kinds", name, len(rows), len(evSupportingKinds))
+	}
+	lits := make([]string, len(capture.args))
+	for i, a := range capture.args {
+		lits[i] = sqlLiteral(h.t, a)
+	}
+	w.stmts[0].args = strings.Join(lits, ", ")
+	h.logf("WORKLOAD %s: owner=%s window=%s from=%s now=%s repo=%s", name, owner, window, evSupportingFrom(window, b).Time.Format(time.RFC3339), b.Now.Format(time.RFC3339), repo)
+	for _, r := range rows {
+		h.logf("  SUPPORTING-RESULT %s kind=%s finished=%d failed=%d found=%v failed_at=%s origin=%s", name, r.Kind, r.Finished, r.Failed, r.Found, r.FailedAt.Time.UTC().Format(time.RFC3339), r.Origin)
+	}
+	return w
+}
+
+// supportingSpecs are the production kind=supporting request shapes: owner and all-users, window
+// 30d and all. The admin all-users window=all shape is stored-only for unfiltered requests and a
+// kind filter refuses it in production; it is measured here for the statement's cost in that scope.
+func (h *evHarness) supportingSpecs() []evRelSpec {
+	return []evRelSpec{
+		{name: "supporting-owner-30d", owner: h.topOwner, window: analytics.Window30d, supportingOnly: true},
+		{name: "supporting-owner-all", owner: h.topOwner, window: analytics.WindowAll, supportingOnly: true},
+		{name: "supporting-admin-all-30d", window: analytics.Window30d, supportingOnly: true},
+		{name: "supporting-admin-all-all", window: analytics.WindowAll, supportingOnly: true},
+	}
+}
+
+// evPlanScope walks an EXPLAIN plan and appends one line per node of interest inside the named CTE
+// (sorts and incremental sorts with their method and memory or disk use, unique nodes, scans).
+func evPlanScope(n map[string]any, cte string, inScope bool, out *[]string) {
+	if sn := evStr(n, "Subplan Name"); strings.HasPrefix(sn, "CTE ") {
+		inScope = sn == "CTE "+cte
+	}
+	nodeType := evStr(n, "Node Type")
+	if inScope {
+		switch nodeType {
+		case "Sort":
+			*out = append(*out, fmt.Sprintf("Sort method=%s space_type=%s space_kB=%.0f key=%v rows=%.0f loops=%.0f temp_read_blocks=%.0f temp_written_blocks=%.0f",
+				evStr(n, "Sort Method"), evStr(n, "Sort Space Type"), evNum(n, "Sort Space Used"), n["Sort Key"],
+				evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), evNum(n, "Temp Read Blocks"), evNum(n, "Temp Written Blocks")))
+		case "Incremental Sort":
+			*out = append(*out, fmt.Sprintf("Incremental Sort key=%v presorted=%v rows=%.0f loops=%.0f full_sort_groups=%v pre_sorted_groups=%v temp_written_blocks=%.0f",
+				n["Sort Key"], n["Presorted Key"], evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), n["Full-sort Groups"], n["Pre-sorted Groups"], evNum(n, "Temp Written Blocks")))
+		case "Unique", "Aggregate", "GroupAggregate", "HashAggregate", "WindowAgg":
+			*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f", nodeType, evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
+		default:
+			if evStr(n, "Relation Name") != "" || evStr(n, "Index Name") != "" {
+				*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f", evLabel(n), evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
+			}
+		}
+	}
+	for _, k := range evKids(n) {
+		evPlanScope(k, cte, inScope, out)
+	}
+}
+
+// logSupportingPlan logs, for every sup- workload EXPLAIN, the `latest` CTE's sort and scan nodes
+// and the plan-wide spill counters (the harness's own EXPLAIN line logs the totals too).
+func (h *evHarness) logSupportingPlan(w evWorkload, mode string, _ evStmt, p *evPlan) {
+	if !strings.HasPrefix(w.name, "sup-") || p.root == nil {
+		return
+	}
+	for _, cte := range []string{"latest", "win"} {
+		var lines []string
+		evPlanScope(p.root, cte, false, &lines)
+		h.logf("SUPPORTING-PLAN %s mode=%s cte=%s plan_temp_written_blocks=%d plan_temp_read_blocks=%d plan_disk_sorts=%d nodes=%d", w.name, mode, cte, p.tempW, p.tempR, p.sortDisk, len(lines))
+		for _, l := range lines {
+			h.logf("SUPPORTING-PLAN %s mode=%s cte=%s   %s", w.name, mode, cte, l)
+		}
+	}
 }
