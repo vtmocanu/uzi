@@ -180,6 +180,7 @@ func PrepareHeldPack(ctx context.Context, o HeldPackOptions) (prepared *Prepared
 			fp.req.release()
 		}
 	}()
+	// Defence in depth for code added after prepareFetchedPack's own latch check; currently redundant with it, as nothing touches the scratch in between.
 	defer func() {
 		if out, replaced := fp.req.settle(err); replaced {
 			prepared, err, handedOff = nil, out, false

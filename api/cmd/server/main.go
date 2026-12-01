@@ -372,8 +372,10 @@ func run() error {
 	// before any listener starts, so no publish runs on anything else. A scratch that cannot be set up
 	// (an unusable or shared base directory, a second process on the same root) refuses boot rather
 	// than serving on the broker's unconfigured stand-in, a per-process temporary directory with no
-	// crash reclaim and no lock that exists for tests. It is closed at the return of run, after the
-	// HTTP servers have drained (the drain precedes the return).
+	// crash reclaim and no lock that exists for tests. It is closed when run returns, after the
+	// shutdown wait below, which is bounded (10 s). A request that outlives that wait (a held-work
+	// publication runs up to its 150 s service budget, workersvc.HeldServiceBudget) keeps its own
+	// handles, and what it leaves is reclaimed at the next boot (see (*pushbroker.Scratch).Close).
 	brokerScratch, err := configureBrokerScratch(cfg)
 	if err != nil {
 		return err

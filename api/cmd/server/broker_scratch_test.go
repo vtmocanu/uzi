@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // G505: SHA-1 is the git pack trailer format, not a security primitive.
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,7 +100,6 @@ func TestConfigureBrokerScratchRefusesAnUnusableBase(t *testing.T) {
 	}
 	for name, cfg := range map[string]config.Config{
 		"a file where the private root belongs": {BrokerScratchDir: fileInTheWay, BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes},
-		"a relative base":                       {BrokerScratchDir: "relative/scratch", BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes},
 		"a base with a parent reference":        {BrokerScratchDir: t.TempDir() + "/../escape", BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes},
 		"a request budget above the total":      {BrokerScratchDir: t.TempDir(), BrokerScratchBytes: 1 << 20, BrokerScratchRequestBytes: 2 << 20},
 	} {
@@ -111,6 +111,15 @@ func TestConfigureBrokerScratchRefusesAnUnusableBase(t *testing.T) {
 			t.Fatalf("%s: error = %v, want it to name UZI_BROKER_SCRATCH_DIR", name, err)
 		}
 	}
+
+	// A base whose directory does not exist is refused when the broker creates its private root under
+	// it: the broker creates only that root, never the base, so the cause is the missing parent.
+	missingParent := config.Config{BrokerScratchDir: filepath.Join(t.TempDir(), "missing", "scratch"), BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes}
+	if s, err := configureBrokerScratch(missingParent); s != nil || !errors.Is(err, fs.ErrNotExist) ||
+		!strings.Contains(err.Error(), "create scratch root") || !strings.Contains(err.Error(), "UZI_BROKER_SCRATCH_DIR") {
+		t.Fatalf("a base whose parent does not exist: configureBrokerScratch = %v, %v; want a refusal naming UZI_BROKER_SCRATCH_DIR that wraps fs.ErrNotExist from creating the scratch root", s, err)
+	}
+
 	if err := pushbroker.CheckDefaultScratchQuiescent(); err != nil {
 		t.Fatalf("a refused boot left a default scratch behind: %v", err)
 	}

@@ -985,10 +985,12 @@ function isCodexBoundaryTimeout(err: unknown): boolean {
  *  carry onto the run feed — the `Skipped:` values api/internal/workersvc/service.go returns
  *  (`Publish` / `publishOutcome`): `unsupported` (run kind), `superseded`, and the broker refusals
  *  `tip_missing` / `pack_too_large` / `pack_invalid`, besides the ref/scope skips, and issue
- *  #4910's `busy` (the api's one-slot checkpoint publish cap is taken, answered as a 2xx skip so
- *  it is neither retried nor treated as ambiguous). Anything else the body carries is untrusted
- *  free text and is folded to `other`, so no server-/forge-shaped string reaches the feed
- *  verbatim. */
+ *  #4910's `busy` (the api's refusal to take the publish now, answered as a 2xx skip so it is
+ *  neither retried nor treated as ambiguous: its one-slot checkpoint publish cap is taken, or the
+ *  broker's disk scratch refused the request, either because its budget is exhausted or degraded,
+ *  or because the request went over the per-request budget or the fetched-object cap). Anything
+ *  else the body carries is untrusted free text and is folded to `other`, so no server-/forge-shaped
+ *  string reaches the feed verbatim. */
 const PUBLISH_SKIP_LABELS = [
   "unsupported",
   "no_ref",
