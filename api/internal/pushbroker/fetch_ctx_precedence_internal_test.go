@@ -139,7 +139,7 @@ func TestFetchWantedPrefersContextError(t *testing.T) {
 				if tc.fetch != nil {
 					fetch = func(context.Context, []config.RefSpec) error { return tc.fetch(end) }
 				}
-				err := fetchWanted(ctx, list, fetch, wantedMap())
+				_, err := fetchWanted(ctx, list, fetch, wantedMap())
 				if err == nil {
 					t.Fatalf("fetchWanted returned nil after the context ended at %s", tc.stage)
 				}
@@ -163,17 +163,17 @@ func TestFetchWantedLiveContextTolerances(t *testing.T) {
 	}
 	listOK := func(context.Context) ([]*plumbing.Reference, error) { return advertisedWanted(), nil }
 
-	if err := fetchWanted(ctx, func(context.Context) ([]*plumbing.Reference, error) {
+	if _, err := fetchWanted(ctx, func(context.Context) ([]*plumbing.Reference, error) {
 		return nil, transport.ErrEmptyRemoteRepository
 	}, noFetch, wantedMap()); err != nil {
 		t.Fatalf("empty remote at list: %v", err)
 	}
-	if err := fetchWanted(ctx, func(context.Context) ([]*plumbing.Reference, error) {
+	if _, err := fetchWanted(ctx, func(context.Context) ([]*plumbing.Reference, error) {
 		return nil, nil
 	}, noFetch, wantedMap()); err != nil {
 		t.Fatalf("no wanted refs advertised: %v", err)
 	}
-	err := fetchWanted(ctx, func(context.Context) ([]*plumbing.Reference, error) {
+	_, err := fetchWanted(ctx, func(context.Context) ([]*plumbing.Reference, error) {
 		return nil, packp.ErrEmptyInput
 	}, noFetch, wantedMap())
 	if err == nil || err.Error() != "pushbroker: list: empty input" || errors.Is(err, context.Canceled) {
@@ -181,18 +181,23 @@ func TestFetchWantedLiveContextTolerances(t *testing.T) {
 	}
 	for _, r := range []error{nil, git.NoErrAlreadyUpToDate, transport.ErrEmptyRemoteRepository} {
 		var gotSpecs []config.RefSpec
-		if err := fetchWanted(ctx, listOK, func(_ context.Context, specs []config.RefSpec) error {
+		requested, err := fetchWanted(ctx, listOK, func(_ context.Context, specs []config.RefSpec) error {
 			gotSpecs = specs
 			return r
-		}, wantedMap()); err != nil {
+		}, wantedMap())
+		if err != nil {
 			t.Fatalf("fetch result %v: %v", r, err)
 		}
 		if len(gotSpecs) != 1 || gotSpecs[0] != config.RefSpec("+"+wantedRef+":refs/remotes/origin/main") {
 			t.Fatalf("fetch specs = %v", gotSpecs)
 		}
+		// The returned set is the advertised subset of the wanted destinations, and nothing else.
+		if len(requested) != 1 || !requested["refs/remotes/origin/main"] {
+			t.Fatalf("requested set = %v, want exactly refs/remotes/origin/main", requested)
+		}
 	}
 	boom := errors.New("boom")
-	if err := fetchWanted(ctx, listOK, func(context.Context, []config.RefSpec) error { return boom }, wantedMap()); !errors.Is(err, boom) ||
+	if _, err := fetchWanted(ctx, listOK, func(context.Context, []config.RefSpec) error { return boom }, wantedMap()); !errors.Is(err, boom) ||
 		!strings.HasPrefix(err.Error(), "pushbroker: fetch: ") {
 		t.Fatalf("fetch error = %v, want wrapped boom", err)
 	}

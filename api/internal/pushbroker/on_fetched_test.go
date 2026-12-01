@@ -12,7 +12,7 @@ import (
 // Issue #4910 D2: every broker preparation reports its completed base fetch through an optional
 // OnFetched hook, so the api can log how long the fetch took apart from the rest of the call.
 // The hook fires once, after the fetch succeeded, and never for a call that failed before or
-// during it. ScratchBytes is 0 until a later change measures the scratch store.
+// during it. ScratchBytes is the request's charge once the fetch and its install are reconciled.
 
 type fetchRecorder struct{ reports []pushbroker.FetchReport }
 
@@ -23,8 +23,8 @@ func (r *fetchRecorder) requireOne(t *testing.T) {
 	if len(r.reports) != 1 {
 		t.Fatalf("OnFetched calls = %d, want 1", len(r.reports))
 	}
-	if got := r.reports[0]; got.Duration < 0 || got.ScratchBytes != 0 {
-		t.Fatalf("FetchReport = %+v, want a non-negative duration and 0 scratch bytes", got)
+	if got := r.reports[0]; got.Duration < 0 || got.ScratchBytes <= 0 {
+		t.Fatalf("FetchReport = %+v, want a non-negative duration and the request's scratch charge", got)
 	}
 }
 
@@ -87,9 +87,11 @@ func TestPrepareHeldPackReportsTheCompletedBaseFetch(t *testing.T) {
 	var rec fetchRecorder
 	o := heldOpts(url, tip, pack)
 	o.OnFetched = rec.hook
-	if _, err := pushbroker.PrepareHeldPack(context.Background(), o); err != nil {
+	p, err := pushbroker.PrepareHeldPack(context.Background(), o)
+	if err != nil {
 		t.Fatalf("PrepareHeldPack: %v", err)
 	}
+	t.Cleanup(p.Close)
 	rec.requireOne(t)
 }
 
@@ -113,8 +115,10 @@ func TestPrepareTerminalPackReportsTheCompletedBaseFetch(t *testing.T) {
 	var rec fetchRecorder
 	o := terminalOpts(url, tip, pack)
 	o.OnFetched = rec.hook
-	if _, err := pushbroker.PrepareTerminalPack(context.Background(), o); err != nil {
+	p, err := pushbroker.PrepareTerminalPack(context.Background(), o)
+	if err != nil {
 		t.Fatalf("PrepareTerminalPack: %v", err)
 	}
+	t.Cleanup(p.Close)
 	rec.requireOne(t)
 }
