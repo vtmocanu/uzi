@@ -1429,6 +1429,54 @@ in `DATABASE_URL` is kept by pgx as an unrecognized DSN parameter and passed to
 PostgreSQL as a connection runtime parameter, so it applies only to connections made
 with that DSN.
 
+## API memory limit and `GOMEMLIMIT` (issue #4910)
+
+Helm only. The chart sets `GOMEMLIMIT`, the Go runtime's soft heap limit, on the api
+container to **90% of `api.resources.limits.memory`**, rounded down, as a plain byte count.
+A hard container limit alone lets a large live heap grow past it between garbage
+collections; the soft limit makes the collector work harder first. It is a soft limit and
+does not replace sizing the container limit for the api's peak. `docker-compose.yml` does
+not set `GOMEMLIMIT` for the api.
+
+With the chart's default `limits.memory: 1Gi` the api gets `GOMEMLIMIT=966367641`. The value
+is derived on every render from the limit you set, so raising the limit raises the soft
+limit with it (`2Gi` gives `1932735283`).
+
+The entry is rendered only when **all** of these hold:
+
+- `api.resources.limits.memory` is set.
+- Neither `api.config` nor `api.secretEnv` has a `GOMEMLIMIT` key. A chart `env:` entry takes
+  precedence over `envFrom`, so a derived entry would otherwise silently override your
+  `api.config.GOMEMLIMIT`; with a `GOMEMLIMIT` in either map the chart renders no derived
+  entry at all.
+- The limit is written in a supported spelling (below) and the derived value is above zero
+  (a limit of `0` or one byte renders nothing, since `GOMEMLIMIT=0` is a zero-byte soft limit).
+
+**Supported spellings.** A decimal number with an optional fractional part (`1.5Gi`),
+followed by nothing, a binary suffix (`Ki` `Mi` `Gi` `Ti` `Pi` `Ei`), a decimal suffix
+(`n` `u` `m` `k` `M` `G` `T` `P` `E`), or a decimal exponent (`e` or `E`, an optional sign
+and an integer from `-9` to `18`, such as `1e9`). The byte count is rounded up to a whole
+byte and capped at 2^62 before the 90% step, so `1500m` (1.5 bytes) is 2 bytes and derives
+`1`, and `1Ei` derives `1037629354146162278`. A plain number is a byte count
+(`1073741824` derives `966367641`).
+
+**Limitation: an unsupported spelling gets no derived default.** A limit written in a form
+outside that grammar (`1GiB`, `.5Gi`, `1e19`, anything Kubernetes itself would refuse)
+renders no `GOMEMLIMIT` and **never fails the render**; the limit is still rendered into the
+container's `resources` as written. Set `api.config.GOMEMLIMIT` yourself in that case, for
+example `api.config.GOMEMLIMIT: "966367641"` or `"900MiB"` (quote it so Helm keeps a
+string). To keep the Go default (no soft limit) while a memory limit is set, set
+`api.config.GOMEMLIMIT: "off"`.
+
+**Caveat for `api.secretEnv`.** The chart renders every `api.secretEnv` entry as a
+`secretKeyRef` with `optional: true`. A `GOMEMLIMIT` entry whose Secret key is missing
+therefore starts the api with **no** `GOMEMLIMIT` at all; the derived default does not step
+in, because the key is reserved to your entry. Prefer `api.config.GOMEMLIMIT` unless the value
+must come from the Secret.
+
+`task render:api-memory-check` asserts all of the above offline, with exact values per
+spelling (it needs `helm` and `yq`; CI runs it through `task render:openshift-check`).
+
 ## Database connection memory and sizing (issue #4591)
 
 Each api pool connection is one PostgreSQL backend process. pgx caches every parameterised

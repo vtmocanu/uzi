@@ -1,0 +1,288 @@
+#!/bin/sh
+# Assert the chart renders the api container's GOMEMLIMIT (issue #4910) as floor(0.9 x
+# api.resources.limits.memory), in plain bytes, and ONLY when that is safe to derive.
+#
+# usage: scripts/assert-api-memory-render.sh [chart-dir]
+#
+# WHY THIS EXISTS. The api Deployment derives GOMEMLIMIT from its container memory limit with
+# a pure-template, never-failing quantity parser (uzi.quantityBytesOrEmpty in
+# templates/_helpers.tpl). A parser slip, a 90% step that rounds the wrong way, an exponent
+# that loops or fails the render, or a chart env entry that silently overrides an operator's
+# api.config / api.secretEnv GOMEMLIMIT (an env entry takes precedence over envFrom) would all
+# render and lint clean and surface only as a memory-limit OOM kill in production. Every
+# property is asserted on the parsed render, with an EXACT value or the exact absence.
+#
+# EXPECTED VALUES are floor(0.9 x ceil(bytes)) computed OUTSIDE the chart, with exact
+# rational arithmetic (Python fractions) over the Kubernetes quantity grammar, then written
+# down here as literals. Nothing below recomputes a value the way the template does.
+#
+# SUPPORTED SPELLINGS (the helper's frozen grammar): a decimal number with an optional
+# fractional part, then nothing, a binary suffix (Ki..Ei), a decimal suffix (n u m k M G T P
+# E) or a decimal exponent e/E in [-9, 18]. Bytes are rounded UP, then capped at 2^62. Any
+# other spelling gets NO derived GOMEMLIMIT and must NEVER fail the render; the operator sets
+# api.config.GOMEMLIMIT. A derived value of 0 is not rendered either.
+#
+# OFFLINE, AND NON-VACUOUS. `helm template` against a temp copy of the chart with the CNPG
+# subchart dependency stripped. Every absence is asserted on a render that provably has an
+# api container with its other env entries, and (where the case sets one) the rendered
+# limits.memory, so an absence cannot come from a selector that matched nothing. A render
+# that must succeed but fails on the default values is a BROKEN INSTRUMENT (exit 2); a
+# render that fails for a quantity under test is the property failing (exit 1), because
+# "never fails the render" is the property.
+#
+# EXIT CODES (the assert-db-capacity-render.sh convention):
+#     2 = the instrument is broken (helm/yq/chart missing, the default render failed, or an
+#         expected key absent from a render that must have it)
+#     1 = a property does not hold (wrong bytes, a derived value where none belongs, an
+#         operator's value overridden, a render that failed)
+#     0 = every property holds
+set -eu
+
+CDPATH=''
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+CHART_DIR="${1:-$SCRIPT_DIR/../deploy/chart}"
+
+command -v helm >/dev/null 2>&1 || { echo "BROKEN: helm not on PATH" >&2; exit 2; }
+command -v yq >/dev/null 2>&1 || { echo "BROKEN: yq (mikefarah v4) not on PATH" >&2; exit 2; }
+[ -f "$CHART_DIR/Chart.yaml" ] || { echo "BROKEN: no Chart.yaml under $CHART_DIR" >&2; exit 2; }
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+CHART="$WORK/chart"
+cp -R "$CHART_DIR" "$CHART"
+rm -f "$CHART/Chart.lock"
+rm -rf "$CHART/charts"
+awk '
+  BEGIN { skip = 0 }
+  /^dependencies:/ { skip = 1; next }
+  skip && /^[^[:space:]-]/ { skip = 0 }
+  skip { next }
+  { print }
+' "$CHART_DIR/Chart.yaml" > "$CHART/Chart.yaml"
+
+fail=0
+ok() { echo "OK: $1"; }
+bad() { echo "FAIL: $1" >&2; fail=1; }
+
+# helm_t [helm args...]: helm with a wall-clock bound where `timeout` exists, so a template
+# loop on a hostile quantity fails the case instead of hanging the gate.
+helm_t() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 120 helm "$@" < /dev/null
+  else
+    helm "$@" < /dev/null
+  fi
+}
+
+# render <out> <template> [helm args...]: 0 on success; on failure the stderr is in <out>.err.
+render() {
+  _out="$1"; _tpl="$2"; shift 2
+  helm_t template uzi "$CHART" --namespace uzi --show-only "templates/$_tpl" "$@" > "$_out" 2> "$_out.err"
+}
+
+# gomemlimit <deployment-file>: every GOMEMLIMIT entry of the api container, comma-joined, as
+# the value ("966367641") or "secret:<key>:optional" / "secret:<key>:required"; "ABSENT" when
+# there is none.
+gomemlimit() {
+  _v=$(yq '[.spec.template.spec.containers[0].env[] | select(.name == "GOMEMLIMIT") | (.value // (.valueFrom.secretKeyRef | "secret:" + .key + (if .optional == true then ":optional" else ":required" end)))] | join(",")' "$1")
+  case "$_v" in
+    ''|'""') echo "ABSENT" ;;
+    *) echo "$_v" ;;
+  esac
+}
+
+# rendered_limit <deployment-file>: the rendered resources.limits.memory, or "ABSENT".
+rendered_limit() {
+  yq '.spec.template.spec.containers[0].resources.limits.memory // "ABSENT"' "$1"
+}
+
+# sanity <label> <deployment-file>: the render really is the api container with its other env
+# entries, so "ABSENT" cannot come from a selector that matched nothing. Exit 2 if not.
+sanity() {
+  if [ "$(yq '.spec.template.spec.containers[0].name' "$2")" != "api" ] \
+    || [ "$(yq '[.spec.template.spec.containers[0].env[] | select(.name == "DATABASE_URL")] | length' "$2")" != "1" ] \
+    || [ "$(yq '[.spec.template.spec.containers[0].env[] | select(.name == "WORKER_DOCKER_ENABLED")] | length' "$2")" != "1" ]; then
+    echo "BROKEN: $1: the render is not the api container with its DATABASE_URL and WORKER_DOCKER_ENABLED env entries (an absence check would be vacuous)" >&2
+    exit 2
+  fi
+}
+
+# expect_gomemlimit <label> <want> <want-limit> [helm args...]
+#   <want>       the exact GOMEMLIMIT entry ("966367641", "secret:k:optional") or "ABSENT"
+#   <want-limit> the exact rendered resources.limits.memory, "ABSENT" for none, or "-" to skip
+expect_gomemlimit() {
+  _label="$1"; _want="$2"; _wantlimit="$3"; shift 3
+  if ! render "$WORK/d.yaml" api-deployment.yaml "$@"; then
+    bad "$_label: the render FAILED (a quantity must never fail it): $(head -c 300 "$WORK/d.yaml.err")"
+    return 0
+  fi
+  sanity "$_label" "$WORK/d.yaml"
+  _got=$(gomemlimit "$WORK/d.yaml")
+  _lim=$(rendered_limit "$WORK/d.yaml")
+  if [ "$_wantlimit" != "-" ] && [ "$_lim" != "$_wantlimit" ]; then
+    echo "BROKEN: $_label: limits.memory rendered '$_lim', expected '$_wantlimit' (the case did not set what it claims)" >&2
+    exit 2
+  fi
+  if [ "$_got" = "$_want" ]; then
+    ok "$_label -> $_got"
+  else
+    bad "$_label rendered GOMEMLIMIT '$_got', expected '$_want'"
+  fi
+}
+
+# --- (a) default values: the chart's 1Gi limit derives 966367641, and only the Deployment has it
+render "$WORK/default.yaml" api-deployment.yaml || {
+  echo "BROKEN: the default api-deployment render failed" >&2
+  cat "$WORK/default.yaml.err" >&2
+  exit 2
+}
+sanity "(a) default" "$WORK/default.yaml"
+expect_gomemlimit "(a) default values (limits.memory 1Gi)" 966367641 1Gi
+render "$WORK/cm.yaml" api-configmap.yaml || {
+  echo "BROKEN: the default api-configmap render failed" >&2
+  cat "$WORK/cm.yaml.err" >&2
+  exit 2
+}
+if [ "$(yq '.data | length' "$WORK/cm.yaml")" -lt 1 ]; then
+  echo "BROKEN: the default api ConfigMap has no data (the absence check would be vacuous)" >&2
+  exit 2
+fi
+if [ "$(yq '.data.GOMEMLIMIT // "ABSENT"' "$WORK/cm.yaml")" = "ABSENT" ]; then
+  ok "(a) the derived value is a Deployment env entry, not an api ConfigMap key"
+else
+  bad "(a) the api ConfigMap carries GOMEMLIMIT by default"
+fi
+
+# --- (b) every supported spelling, as a string: floor(0.9 x bytes rounded up) -----------------
+# 1500m is 1.5 bytes, rounded up to 2, so 1; 1Ei is 2^60 bytes; the 25-digit fraction rounds
+# 1 GiB up by one byte; 007Gi has leading zeros; 123456789u is 123.456789 bytes, rounded up
+# to 124.
+while read -r spelling want; do
+  [ -n "$spelling" ] || continue
+  expect_gomemlimit "(b) limits.memory $spelling" "$want" "$spelling" \
+    --set-string "api.resources.limits.memory=$spelling"
+done <<'EOF'
+1Gi 966367641
+1073741824 966367641
+1.5Gi 1449551462
+1G 900000000
+1e9 900000000
+1500m 1
+1Ei 1037629354146162278
+0.5Gi 483183820
+500Mi 471859200
+1.0000000000000000000000001Gi 966367642
+1073741824.5 966367642
+1E 900000000000000000
+1e18 900000000000000000
+1E3 900
+1e+3 900
+1.5e3 1350
+10000000000e-9 9
+12E-1 1
+1000000000e00000000000000000000009 900000000000000000
+007Gi 6764573491
+123456789u 111
+4611686018427387903 4150517416584649112
+EOF
+
+# --- (c) the 2^62 cap: anything at or above it derives floor(0.9 x 2^62) -------------------------
+# Includes integer parts of 19 digits at and above 2^62, one of 20 digits (past int64), an
+# exponent that pushes a short mantissa past it (99999e18), 2^62 - 0.5 (rounds up to exactly
+# 2^62) and 2^62 + 0.5 (rounds up past it, so the cap must apply AFTER the round-up).
+for spelling in 8Ei 5E 4611686018427387904 4611686018427387905 9223372036854775808 \
+  10000000000000000000 18446744073709551616 99999e18 4611686018427387903.5 \
+  4611686018427387904.5 99999999999999999999999Gi; do
+  expect_gomemlimit "(c) limits.memory $spelling (capped at 2^62)" 4150517416584649113 "$spelling" \
+    --set-string "api.resources.limits.memory=$spelling"
+done
+
+# --- (d) a spelling outside the frozen grammar: no entry, and the render SUCCEEDS ----------------
+# 1GiB and 1gi are refused by Kubernetes itself; 1e999, 1e19 and 1e-10 are outside the exponent
+# range [-9, 18] (1e999 must be refused by its text, with no loop); .5Gi and 5.Gi are
+# Kubernetes-valid but outside the helper's grammar. The limit is still rendered verbatim.
+# The two 23-digit exponents sit on a 1e9 mantissa on purpose: an exponent misread as a small
+# one would show up as a derived value instead of ABSENT.
+for spelling in 1GiB 1e999 1e19 1e-10 1gi -1Gi .5Gi 5.Gi garbage 1e E5 Ki 1.5.5Gi 0x10 \
+  1000000000e99999999999999999999999 1000000000e-99999999999999999999999; do
+  expect_gomemlimit "(d) unsupported limits.memory $spelling" ABSENT "$spelling" \
+    --set-string "api.resources.limits.memory=$spelling"
+done
+# A 5000-digit mantissa is bounded too: it is a valid number and is capped.
+_long=$(awk 'BEGIN { s = ""; for (i = 0; i < 5000; i++) s = s "9"; print s "Ei" }')
+expect_gomemlimit "(d) a 5000-digit mantissa is capped, not looped on" 4150517416584649113 "$_long" \
+  --set-string "api.resources.limits.memory=$_long"
+
+# --- (e) a derived value of 0 is not rendered (GOMEMLIMIT=0 is a zero-byte soft limit) ----------
+for spelling in 0 1 1m 1e-9 0Gi; do
+  expect_gomemlimit "(e) limits.memory $spelling derives 0, so no entry" ABSENT "$spelling" \
+    --set-string "api.resources.limits.memory=$spelling"
+done
+
+# --- (f) typed numbers: --set gives an int64, a values-file number a float64 --------------------
+expect_gomemlimit "(f) --set limits.memory=1073741824 (int64)" 966367641 1073741824 \
+  --set api.resources.limits.memory=1073741824
+expect_gomemlimit "(f) --set limits.memory=0 (int64, no limit)" ABSENT 0 \
+  --set api.resources.limits.memory=0
+#
+# The values-file cases below are only the float64 path if Helm hands the template a float64
+# (toYaml renders 1073741824 the same either way, so the Deployment cannot show it). Prove the
+# type on a scratch chart first; printf "%v" of that float64 is 1.073741824e+09, which the
+# helper reads through its exponent form.
+mkdir -p "$WORK/kind/templates"
+printf 'apiVersion: v2\nname: kind\nversion: 0.1.0\n' > "$WORK/kind/Chart.yaml"
+printf 'kind: {{ kindOf .Values.api.resources.limits.memory }}\n' > "$WORK/kind/templates/kind.yaml"
+printf 'api:\n  resources:\n    limits:\n      memory: 1073741824\n' > "$WORK/v-float.yaml"
+if [ "$(helm_t template kind "$WORK/kind" -f "$WORK/v-float.yaml" 2>/dev/null | yq '.kind')" != "float64" ]; then
+  echo "BROKEN: a values-file number no longer reaches the template as a float64 (the float64 cases below would not test that path)" >&2
+  exit 2
+fi
+expect_gomemlimit "(f) values file limits.memory: 1073741824 (float64)" 966367641 1073741824 \
+  -f "$WORK/v-float.yaml"
+printf 'api:\n  resources:\n    limits:\n      memory: 1e9\n' > "$WORK/v-exp.yaml"
+expect_gomemlimit "(f) values file limits.memory: 1e9 (float64)" 900000000 1000000000 \
+  -f "$WORK/v-exp.yaml"
+printf 'api:\n  resources:\n    limits:\n      memory: 1e19\n' > "$WORK/v-big.yaml"
+expect_gomemlimit "(f) values file limits.memory: 1e19 (float64, exponent 19)" ABSENT 10000000000000000000 \
+  -f "$WORK/v-big.yaml"
+
+# --- (g) no limits.memory: no entry ----------------------------------------------------------------
+expect_gomemlimit "(g) limits.memory removed" ABSENT ABSENT \
+  --set api.resources.limits.memory=null
+expect_gomemlimit "(g) limits removed" ABSENT ABSENT \
+  --set api.resources.limits=null
+
+# --- (h) api.config.GOMEMLIMIT: no derived entry, and the operator's value reaches the ConfigMap --
+expect_gomemlimit "(h) api.config.GOMEMLIMIT set" ABSENT 1Gi \
+  --set-string api.config.GOMEMLIMIT=500MiB
+if ! render "$WORK/cfg.yaml" api-configmap.yaml --set-string api.config.GOMEMLIMIT=500MiB; then
+  echo "BROKEN: the api.config.GOMEMLIMIT api-configmap render failed" >&2
+  cat "$WORK/cfg.yaml.err" >&2
+  exit 2
+fi
+if [ "$(yq '.data.GOMEMLIMIT // "ABSENT"' "$WORK/cfg.yaml")" = "500MiB" ]; then
+  ok "(h) the operator's api.config.GOMEMLIMIT reaches the api ConfigMap as 500MiB"
+else
+  bad "(h) the api ConfigMap does not carry the operator's GOMEMLIMIT 500MiB"
+fi
+# An api.config GOMEMLIMIT also suppresses the entry for an unsupported limit (nothing to derive).
+expect_gomemlimit "(h) api.config.GOMEMLIMIT with an unsupported limit" ABSENT 1GiB \
+  --set-string api.config.GOMEMLIMIT=500MiB --set-string api.resources.limits.memory=1GiB
+
+# --- (i) api.secretEnv.GOMEMLIMIT: only the secretKeyRef entry (optional: true) -----------------
+expect_gomemlimit "(i) api.secretEnv.GOMEMLIMIT set" "secret:gomemlimit-key:optional" 1Gi \
+  --set-string api.secretEnv.GOMEMLIMIT=gomemlimit-key
+expect_gomemlimit "(i) api.secretEnv.GOMEMLIMIT with a 2Gi limit" "secret:gomemlimit-key:optional" 2Gi \
+  --set-string api.secretEnv.GOMEMLIMIT=gomemlimit-key --set-string api.resources.limits.memory=2Gi
+expect_gomemlimit "(i) api.config and api.secretEnv both set" "secret:gomemlimit-key:optional" 1Gi \
+  --set-string api.secretEnv.GOMEMLIMIT=gomemlimit-key --set-string api.config.GOMEMLIMIT=500MiB
+
+# --- (j) a different limit changes the derived value (the value is not a constant) --------------
+expect_gomemlimit "(j) limits.memory 2Gi" 1932735283 2Gi --set-string api.resources.limits.memory=2Gi
+
+if [ "$fail" -ne 0 ]; then
+  echo "FAIL: the api GOMEMLIMIT is NOT rendered as documented" >&2
+  exit 1
+fi
+echo "OK: the api GOMEMLIMIT is floor(0.9 x limits.memory) in bytes for every supported spelling, capped at 2^62, absent for an unsupported or absent limit, never fails the render, and never overrides api.config or api.secretEnv"

@@ -24,6 +24,43 @@
 {{- if hasKey (.Values.api.config | default dict) "UZI_EPHEMERAL_DEFAULT_SIZE" }}
 {{- fail "Set UZI_EPHEMERAL_DEFAULT_SIZE through workers.ephemeralDefaultSize, not api.config (one source: an env value locks the admin ephemeral_default_size setting)" }}
 {{- end }}
+{{- /*
+  Issue #4910: the api's Go soft heap limit, derived from its container memory limit as
+  floor(0.9 x api.resources.limits.memory) in plain bytes (a byte count is a valid
+  GOMEMLIMIT). A hard limit alone lets the default GOGC=100 grow a large live heap past it
+  between collections; a soft limit below it makes the GC work harder first.
+
+  Rendered ONLY when api.resources.limits.memory is set AND neither api.config nor
+  api.secretEnv carries a GOMEMLIMIT key. A container `env:` entry takes precedence over
+  `envFrom`, so a derived entry next to an operator's api.config.GOMEMLIMIT would silently
+  override it; an api.secretEnv GOMEMLIMIT is its own env entry (the range below), so a
+  second entry of the same name is not emitted either. api.secretEnv entries are
+  `optional: true`: a secretEnv GOMEMLIMIT whose Secret key is missing means NO GOMEMLIMIT
+  at all, not the derived default.
+
+  LIMITATION: the limit is parsed by uzi.quantityBytesOrEmpty, which never fails the
+  render. A limit in a spelling it does not support ("1GiB", an exponent outside [-9, 18],
+  anything else; the grammar is in its comment) gets NO derived GOMEMLIMIT, while the limit
+  itself is still rendered into resources: set api.config.GOMEMLIMIT yourself. A derived
+  value of 0 (a limit of 0 or 1 byte) is not rendered either, since GOMEMLIMIT=0 is a
+  zero-byte soft limit.
+
+  The 90% step is integer arithmetic on the helper's byte count, floor(9b/10) =
+  9*(b/10) + 9*(b%10)/10, with no float64. scripts/assert-api-memory-render.sh asserts
+  the exact value for each form, including the 2^62 cap.
+*/}}
+{{- $apiMemLimit := ((.Values.api.resources | default dict).limits | default dict).memory }}
+{{- $apiGoMemLimit := "" }}
+{{- if and $apiMemLimit (not (hasKey (.Values.api.config | default dict) "GOMEMLIMIT")) (not (hasKey (.Values.api.secretEnv | default dict) "GOMEMLIMIT")) }}
+{{- $apiMemBytes := include "uzi.quantityBytesOrEmpty" $apiMemLimit }}
+{{- if $apiMemBytes }}
+{{- $b := atoi $apiMemBytes }}
+{{- $g := add (mul 9 (div $b 10)) (div (mul 9 (mod $b 10)) 10) }}
+{{- if gt $g 0 }}
+{{- $apiGoMemLimit = toString $g }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -131,6 +168,12 @@ spec:
                   name: {{ $.Values.infisical.app.managedSecretName }}
                   key: {{ $secretKey | quote }}
                   optional: true
+            {{- end }}
+            {{- if $apiGoMemLimit }}
+            # Issue #4910: 90% of api.resources.limits.memory, in bytes (see the comment at
+            # the top of this template for when it is not rendered).
+            - name: GOMEMLIMIT
+              value: {{ $apiGoMemLimit | quote }}
             {{- end }}
             # Issue #4212: both ephemeral knobs are admin settings (Admin > Workers) and are
             # rendered ONLY when the chart value is set; an env value pins the setting and
