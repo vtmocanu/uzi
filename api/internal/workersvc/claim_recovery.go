@@ -150,6 +150,10 @@ type claimTestHooks struct {
 	// sideRowWrite runs between the claim-time forge park's run update and its side-row update, on the
 	// same transaction.
 	sideRowWrite func(ctx context.Context, q *store.Queries) error
+	// inGateRetainable runs inside finishRunClaimTx with the savepoint the final gateRetainable
+	// recompute uses, just before that recompute (issue #4158). A returned error is treated as a
+	// recompute error: the savepoint rolls back and the final value is false.
+	inGateRetainable func(ctx context.Context, sp pgx.Tx) error
 }
 
 // This matches the kind and capability half of ClaimRun's hold CTE, using the boolean passed
@@ -789,7 +793,12 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 					slog.Warn("workersvc: final gate retainable savepoint", "run_id", locked.ID, "error", berr)
 				} else {
 					var rerr error
-					final, rerr = gateRetainable(ctx, store.New(sp), locked, payload)
+					if h := s.claimHooks; h != nil && h.inGateRetainable != nil {
+						rerr = h.inGateRetainable(ctx, sp)
+					}
+					if rerr == nil {
+						final, rerr = gateRetainable(ctx, store.New(sp), locked, payload)
+					}
 					if rerr != nil {
 						slog.Warn("workersvc: final gate retainable derivation", "run_id", locked.ID, "error", rerr)
 						final = false
