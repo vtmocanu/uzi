@@ -87,7 +87,7 @@ Blocked by: none inside this PRD
 - Class map + exhaustiveness test, kind propagation on publish and redelivery, prefs store + migration, GET/PUT, notifier gating, suppressed-durable marking, web form, CLI, docs + `docs:sync`.
 - Acceptance: examples 1-3; default-parity golden red on a flipped default, green otherwise.
 
-Delivered: M1 shipped as four reviewed slices on the #4849 branch: store (migration 00581, prefs queries, `MarkNotificationSlackSuppressed`, `park_suppressed_at`), notifier (class map, gating, suppressed-durable settling), API (`GET/PUT /api/me/slack/prefs`), surfaces (web Settings → Notifications, `uzi settings slack`, docs).
+Delivered: M1 shipped as four reviewed slices on the #4849 branch: store (migration 00585, prefs queries, `MarkNotificationSlackSuppressed`, `park_suppressed_at`), notifier (class map, gating, suppressed-durable settling), API (`GET/PUT /api/me/slack/prefs`), surfaces (web Settings → Notifications, `uzi settings slack`, docs).
 
 Landing obligations (not milestones, still pending): exact-head PR CI for the full `test:api` / `test:web` / `gate:repo`; migration renumbered above the live head.
 
