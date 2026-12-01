@@ -13,7 +13,7 @@ import (
 )
 
 const getSlackNotifyPrefs = `-- name: GetSlackNotifyPrefs :one
-SELECT user_id, outcome, progress, health, automation, updated_at FROM slack_notify_prefs WHERE user_id = $1
+SELECT user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet FROM slack_notify_prefs WHERE user_id = $1
 `
 
 // The owner's saved Slack notification preferences (PRD #4849). No row (pgx.ErrNoRows) means the
@@ -28,41 +28,65 @@ func (q *Queries) GetSlackNotifyPrefs(ctx context.Context, userID uuid.UUID) (Sl
 		&i.Health,
 		&i.Automation,
 		&i.UpdatedAt,
+		&i.QuietStart,
+		&i.QuietEnd,
+		&i.DecisionsRespectQuiet,
 	)
 	return i, err
 }
 
 const upsertSlackNotifyPrefs = `-- name: UpsertSlackNotifyPrefs :one
-INSERT INTO slack_notify_prefs (user_id, outcome, progress, health, automation)
-VALUES (
-    $1,
-    COALESCE($2::text, 'ping'),
-    COALESCE($3::text, 'ping'),
-    COALESCE($4::text, 'ping'),
-    COALESCE($5::text, 'ping')
-)
+INSERT INTO slack_notify_prefs (user_id, outcome, progress, health, automation,
+                                quiet_start, quiet_end, decisions_respect_quiet)
+SELECT $1::uuid,
+       COALESCE($2::text, p.outcome, 'ping'),
+       COALESCE($3::text, p.progress, 'ping'),
+       COALESCE($4::text, p.health, 'ping'),
+       COALESCE($5::text, p.automation, 'ping'),
+       CASE WHEN $6::boolean THEN $7::time ELSE p.quiet_start END,
+       CASE WHEN $6::boolean THEN $8::time ELSE p.quiet_end END,
+       COALESCE($9::boolean, p.decisions_respect_quiet, false)
+FROM (SELECT 1) one
+LEFT JOIN slack_notify_prefs p ON p.user_id = $1::uuid
 ON CONFLICT (user_id) DO UPDATE SET
     outcome    = COALESCE($2::text, slack_notify_prefs.outcome),
     progress   = COALESCE($3::text, slack_notify_prefs.progress),
     health     = COALESCE($4::text, slack_notify_prefs.health),
     automation = COALESCE($5::text, slack_notify_prefs.automation),
+    quiet_start = CASE WHEN $6::boolean THEN $7::time ELSE slack_notify_prefs.quiet_start END,
+    quiet_end   = CASE WHEN $6::boolean THEN $8::time ELSE slack_notify_prefs.quiet_end END,
+    decisions_respect_quiet = COALESCE($9::boolean, slack_notify_prefs.decisions_respect_quiet),
     updated_at = now()
-RETURNING user_id, outcome, progress, health, automation, updated_at
+RETURNING user_id, outcome, progress, health, automation, updated_at, quiet_start, quiet_end, decisions_respect_quiet
 `
 
 type UpsertSlackNotifyPrefsParams struct {
-	UserID     uuid.UUID   `json:"user_id"`
-	Outcome    pgtype.Text `json:"outcome"`
-	Progress   pgtype.Text `json:"progress"`
-	Health     pgtype.Text `json:"health"`
-	Automation pgtype.Text `json:"automation"`
+	UserID                uuid.UUID   `json:"user_id"`
+	Outcome               pgtype.Text `json:"outcome"`
+	Progress              pgtype.Text `json:"progress"`
+	Health                pgtype.Text `json:"health"`
+	Automation            pgtype.Text `json:"automation"`
+	SetQuiet              bool        `json:"set_quiet"`
+	QuietStart            pgtype.Time `json:"quiet_start"`
+	QuietEnd              pgtype.Time `json:"quiet_end"`
+	DecisionsRespectQuiet pgtype.Bool `json:"decisions_respect_quiet"`
 }
 
-// Create or partially update the owner's preferences (PRD #4849). A NULL class argument means
-// "leave that class as it is": on insert it takes the column default ('ping'), on conflict it
-// keeps the stored value. EXCLUDED is deliberately NOT used: it would carry the insert's
-// defaulted 'ping' and silently reset a class the caller omitted. The ::text casts make sqlc
-// type each narg as pgtype.Text rather than interface{}.
+// Create or partially update the owner's preferences (PRD #4849, #4850). A NULL class argument
+// means "leave that class as it is"; quiet hours use an explicit @set_quiet flag because NULL is
+// also a value there (both times NULL = quiet hours off): @set_quiet false keeps the stored pair,
+// true writes @quiet_start/@quiet_end (NULL clears). A NULL @decisions_respect_quiet keeps it.
+//
+// The proposed INSERT row is MERGED from a snapshot of the stored row (the LEFT JOIN), not built
+// from the arguments alone. Postgres validates CHECK constraints on the proposed row before it
+// arbitrates a conflict, so a proposal built from the arguments alone can be refused by a CHECK
+// that spans two columns even though the merged final row satisfies it (M2's digest_only CHECK:
+// naming only automation = digest_only beside a stored digest time). The ON CONFLICT arm applies
+// the same merges against the LOCKED row, so a concurrent writer's change is never lost to the
+// snapshot; the final row's CHECKs still apply (a race that would produce an invalid pair is a
+// 23514 the handler maps to a 409). EXCLUDED is deliberately NOT used on the conflict arm: it
+// would carry the proposal's merged snapshot, not the locked row.
+// The ::text casts make sqlc type each narg as pgtype.Text rather than interface{}.
 func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNotifyPrefsParams) (SlackNotifyPref, error) {
 	row := q.db.QueryRow(ctx, upsertSlackNotifyPrefs,
 		arg.UserID,
@@ -70,6 +94,10 @@ func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNot
 		arg.Progress,
 		arg.Health,
 		arg.Automation,
+		arg.SetQuiet,
+		arg.QuietStart,
+		arg.QuietEnd,
+		arg.DecisionsRespectQuiet,
 	)
 	var i SlackNotifyPref
 	err := row.Scan(
@@ -79,6 +107,9 @@ func (q *Queries) UpsertSlackNotifyPrefs(ctx context.Context, arg UpsertSlackNot
 		&i.Health,
 		&i.Automation,
 		&i.UpdatedAt,
+		&i.QuietStart,
+		&i.QuietEnd,
+		&i.DecisionsRespectQuiet,
 	)
 	return i, err
 }

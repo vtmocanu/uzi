@@ -616,11 +616,13 @@ func (q *Queries) ClearSlackRunLimitPause(ctx context.Context, arg ClearSlackRun
 
 const clearUserSlackLink = `-- name: ClearUserSlackLink :execrows
 UPDATE users
-SET slack_resolved_id = NULL, slack_link_confirmed_at = NULL
+SET slack_resolved_id = NULL, slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE slack_resolved_id = $1
 `
 
-// Drop the resolved id + confirmation (a "Not me" DM press, or an email change).
+// Drop the resolved id + confirmation (a "Not me" DM press, or an email change). Clears the
+// cached Slack time zone like SetUserSlackOverride (PRD #4850).
 func (q *Queries) ClearUserSlackLink(ctx context.Context, slackResolvedID pgtype.Text) (int64, error) {
 	result, err := q.db.Exec(ctx, clearUserSlackLink, slackResolvedID)
 	if err != nil {
@@ -662,7 +664,7 @@ func (q *Queries) CountRunPlanMessages(ctx context.Context, runID uuid.UUID) (in
 }
 
 const getConfirmedUserBySlackID = `-- name: GetConfirmedUserBySlackID :one
-SELECT id, email, password_hash, display_name, is_admin, is_active, token_version, created_at, last_login, default_model, autopilot_enabled, theme, slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at, oidc_issuer, oidc_subject, judge_enabled, judge_anthropic_secret_id, wait_on_limit, ci_autofix_enabled, sidebar_token_ids, judge_model, summary_model, ephemeral_workers_enabled, default_effort, mr_rework_enabled, attribution_enabled, notify_early_limit_reset, schedules_paused, schedules_paused_until, judge_anthropic_bind_mode, appearance_mode, light_theme, dark_theme, typeface, default_harness, sidebar_codex_account_ids, default_claude_model, default_codex_model, default_codex_effort, ephemeral_docker_enabled, plan_cross_check_enabled, now_summary_enabled, code_cross_check_enabled, codex_judge_model, weekly_reserve_pct, weekly_reserve_pause_running, vault_mode, vault_epoch, vault_auto_reunlock, vault_slot_generation, codex_account_mode, harness_overflow_enabled, codex_summary_model, credentials_reset_at, judge_runs_on, claude_provider_id, sidebar_motion, planning_claude_model, planning_claude_effort, planning_codex_model, planning_codex_effort, task_review_model, codex_task_review_model, task_review_effort, codex_task_review_effort, weekly_warning_margin_pts, codex_provider_id, claude_provider_scope_id, codex_provider_scope_id FROM users
+SELECT id, email, password_hash, display_name, is_admin, is_active, token_version, created_at, last_login, default_model, autopilot_enabled, theme, slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at, oidc_issuer, oidc_subject, judge_enabled, judge_anthropic_secret_id, wait_on_limit, ci_autofix_enabled, sidebar_token_ids, judge_model, summary_model, ephemeral_workers_enabled, default_effort, mr_rework_enabled, attribution_enabled, notify_early_limit_reset, schedules_paused, schedules_paused_until, judge_anthropic_bind_mode, appearance_mode, light_theme, dark_theme, typeface, default_harness, sidebar_codex_account_ids, default_claude_model, default_codex_model, default_codex_effort, ephemeral_docker_enabled, plan_cross_check_enabled, now_summary_enabled, code_cross_check_enabled, codex_judge_model, weekly_reserve_pct, weekly_reserve_pause_running, vault_mode, vault_epoch, vault_auto_reunlock, vault_slot_generation, codex_account_mode, harness_overflow_enabled, codex_summary_model, credentials_reset_at, judge_runs_on, claude_provider_id, sidebar_motion, planning_claude_model, planning_claude_effort, planning_codex_model, planning_codex_effort, task_review_model, codex_task_review_model, task_review_effort, codex_task_review_effort, weekly_warning_margin_pts, codex_provider_id, claude_provider_scope_id, codex_provider_scope_id, slack_tz, slack_tz_fetched_at, slack_tz_for_id FROM users
 WHERE slack_resolved_id = $1 AND slack_link_confirmed_at IS NOT NULL AND is_active = true
 `
 
@@ -748,6 +750,9 @@ func (q *Queries) GetConfirmedUserBySlackID(ctx context.Context, slackResolvedID
 		&i.CodexProviderID,
 		&i.ClaudeProviderScopeID,
 		&i.CodexProviderScopeID,
+		&i.SlackTz,
+		&i.SlackTzFetchedAt,
+		&i.SlackTzForID,
 	)
 	return i, err
 }
@@ -2359,7 +2364,8 @@ const setUserSlackOverride = `-- name: SetUserSlackOverride :one
 UPDATE users
 SET slack_member_id = $1,
     slack_resolved_id = $2,
-    slack_link_confirmed_at = NULL
+    slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE id = $3
 RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at
 `
@@ -2381,6 +2387,8 @@ type SetUserSlackOverrideRow struct {
 // the effective resolved id in one write, resetting confirmation so the new
 // target must Confirm before content flows. Own-user only; the unique partial
 // index on slack_resolved_id rejects a collision with another user's id.
+// The cached Slack time zone (PRD #4850) belongs to the old id, so it is cleared in the same
+// UPDATE: no reader can see a zone next to an id it was not fetched for.
 func (q *Queries) SetUserSlackOverride(ctx context.Context, arg SetUserSlackOverrideParams) (SetUserSlackOverrideRow, error) {
 	row := q.db.QueryRow(ctx, setUserSlackOverride, arg.SlackMemberID, arg.SlackResolvedID, arg.ID)
 	var i SetUserSlackOverrideRow
@@ -2396,7 +2404,8 @@ func (q *Queries) SetUserSlackOverride(ctx context.Context, arg SetUserSlackOver
 const setUserSlackResolvedID = `-- name: SetUserSlackResolvedID :one
 UPDATE users
 SET slack_resolved_id = $1,
-    slack_link_confirmed_at = NULL
+    slack_link_confirmed_at = NULL,
+    slack_tz = NULL, slack_tz_fetched_at = NULL, slack_tz_for_id = NULL
 WHERE id = $2 AND slack_member_id IS NULL
 RETURNING slack_member_id, slack_notify, slack_resolved_id, slack_link_confirmed_at
 `
@@ -2416,7 +2425,7 @@ type SetUserSlackResolvedIDRow struct {
 // Cache an email auto-match result as the effective resolved id, resetting
 // confirmation so a link DM is (re)sent. Skips users who set a manual override
 // (slack_member_id NOT NULL) — the override is authoritative. The unique index
-// rejects a collision.
+// rejects a collision. Clears the cached Slack time zone like SetUserSlackOverride (PRD #4850).
 func (q *Queries) SetUserSlackResolvedID(ctx context.Context, arg SetUserSlackResolvedIDParams) (SetUserSlackResolvedIDRow, error) {
 	row := q.db.QueryRow(ctx, setUserSlackResolvedID, arg.SlackResolvedID, arg.ID)
 	var i SetUserSlackResolvedIDRow

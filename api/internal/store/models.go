@@ -2388,13 +2388,39 @@ type Skill struct {
 	ProductID   pgtype.UUID        `json:"product_id"`
 }
 
+type SlackDeferredItem struct {
+	ID             uuid.UUID          `json:"id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	RunID          pgtype.UUID        `json:"run_id"`
+	Class          string             `json:"class"`
+	ItemKey        string             `json:"item_key"`
+	Route          string             `json:"route"`
+	Kind           string             `json:"kind"`
+	WindowEnd      pgtype.Timestamptz `json:"window_end"`
+	Folded         int32              `json:"folded"`
+	DecisionState  pgtype.Text        `json:"decision_state"`
+	SummarizedAt   pgtype.Timestamptz `json:"summarized_at"`
+	SummaryClaimID pgtype.UUID        `json:"summary_claim_id"`
+	CheckedAt      pgtype.Timestamptz `json:"checked_at"`
+	AttemptedAt    pgtype.Timestamptz `json:"attempted_at"`
+	Attempts       int32              `json:"attempts"`
+	FirstFailedAt  pgtype.Timestamptz `json:"first_failed_at"`
+	LastFailedAt   pgtype.Timestamptz `json:"last_failed_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	ConsumedAt     pgtype.Timestamptz `json:"consumed_at"`
+	ConsumedBy     pgtype.UUID        `json:"consumed_by"`
+}
+
 type SlackNotifyPref struct {
-	UserID     uuid.UUID          `json:"user_id"`
-	Outcome    string             `json:"outcome"`
-	Progress   string             `json:"progress"`
-	Health     string             `json:"health"`
-	Automation string             `json:"automation"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	UserID                uuid.UUID          `json:"user_id"`
+	Outcome               string             `json:"outcome"`
+	Progress              string             `json:"progress"`
+	Health                string             `json:"health"`
+	Automation            string             `json:"automation"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	QuietStart            pgtype.Time        `json:"quiet_start"`
+	QuietEnd              pgtype.Time        `json:"quiet_end"`
+	DecisionsRespectQuiet bool               `json:"decisions_respect_quiet"`
 }
 
 type SlackRunMessage struct {
@@ -2425,6 +2451,21 @@ type SlackRunMessage struct {
 	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
 	GateClosePending            bool               `json:"gate_close_pending"`
 	ParkSuppressedAt            pgtype.Timestamptz `json:"park_suppressed_at"`
+}
+
+type SlackScheduledSend struct {
+	ID               uuid.UUID          `json:"id"`
+	UserID           uuid.UUID          `json:"user_id"`
+	Kind             string             `json:"kind"`
+	Slot             string             `json:"slot"`
+	State            string             `json:"state"`
+	Attempts         int32              `json:"attempts"`
+	OwnerInstance    uuid.UUID          `json:"owner_instance"`
+	ClaimedAt        pgtype.Timestamptz `json:"claimed_at"`
+	SendStartedAt    pgtype.Timestamptz `json:"send_started_at"`
+	ListedDecisions  []uuid.UUID        `json:"listed_decisions"`
+	OverflowReported int32              `json:"overflow_reported"`
+	SentAt           pgtype.Timestamptz `json:"sent_at"`
 }
 
 type TaskReview struct {
@@ -2533,6 +2574,9 @@ type User struct {
 	CodexProviderID           pgtype.UUID        `json:"codex_provider_id"`
 	ClaudeProviderScopeID     pgtype.UUID        `json:"claude_provider_scope_id"`
 	CodexProviderScopeID      pgtype.UUID        `json:"codex_provider_scope_id"`
+	SlackTz                   pgtype.Text        `json:"slack_tz"`
+	SlackTzFetchedAt          pgtype.Timestamptz `json:"slack_tz_fetched_at"`
+	SlackTzForID              pgtype.Text        `json:"slack_tz_for_id"`
 }
 
 type UserCrossCheckPin struct {
