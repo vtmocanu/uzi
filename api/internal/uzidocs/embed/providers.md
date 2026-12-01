@@ -511,7 +511,7 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
 
   | Control | Route | Effect |
   |---|---|---|
-  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition: runs already bound to it still claim the key, so it can be rotated after retirement. |
+  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition. Retirement alone keeps a run's frozen binding valid; a replace makes a new key version, so a run bound to the old key then refuses with `provider_binding_stale`. |
   | Enable or disable | `PATCH /api/admin/providers/{id}/key/enabled` | Sets `{"enabled": true\|false}`. Changing it makes a new key version, so the previous Test result is hidden. Test is refused while the key is disabled. |
   | Delete | `DELETE /api/admin/providers/{id}/key` | Removes the key and its Test result. |
 

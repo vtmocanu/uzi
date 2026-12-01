@@ -45,8 +45,9 @@ func operatorDefinitionError(mode string, lockErr error) error {
 }
 
 // AdminPutOperatorKey is PUT /api/admin/providers/{id}/key {key}: sets the organization key, or replaces
-// it (a new key_rev, the enablement kept). Allowed on a retired definition: runs already bound to it
-// still claim the key, so it can be set or replaced after retirement.
+// it (a new key_rev, the enablement kept). Allowed on a retired definition. Retirement alone keeps a
+// run's frozen binding valid; a replace advances key_rev, so a run bound to the old key then refuses
+// as provider_binding_stale.
 func (h *Handler) AdminPutOperatorKey(w http.ResponseWriter, r *http.Request) {
 	actor, ok := egressProfileAdmin(w, r)
 	if !ok {
