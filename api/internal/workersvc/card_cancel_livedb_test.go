@@ -1,0 +1,1113 @@
+package workersvc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// PRD #4846 live-DB coverage of the Slack run card's Cancel (CancelFromCard) and of the card write
+// transaction it runs in (runLockedCardTx): the decision under the worker, run, anchor and users
+// locks, every refusal writing nothing, the lock-order races, the rollback of a cancelled press and
+// the server-side timers that end an abandoned session. Skipped unless UZI_TEST_DATABASE_URL points
+// at a throwaway Postgres (./e2e/run-store-it.sh); a package that prints ok with PASS=0 is INVALID,
+// not green.
+
+// cardFix is the gate fixture plus a Slack-linked owner and a recording broadcaster.
+type cardFix struct {
+	*gateFix
+	bc    *gateBcast
+	slack string
+	// probe is a dedicated connection for pg_stat_activity and pg_locks reads, so a probe never
+	// borrows the pooled connection of the session under test.
+	probe *pgx.Conn
+}
+
+func newCardFix(t *testing.T) *cardFix {
+	t.Helper()
+	f := newGateFix(t, 3)
+	slack := "UCARD" + strings.ToUpper(strings.ReplaceAll(f.userID.String()[:8], "-", ""))
+	f.exec(`UPDATE users SET slack_resolved_id = $2, slack_link_confirmed_at = now(), slack_notify = true, is_active = true WHERE id = $1`, f.userID, slack)
+	bc := &gateBcast{}
+	f.svc.SetBroadcaster(bc)
+	probe, err := pgx.Connect(f.ctx, os.Getenv("UZI_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("probe connection: %v", err)
+	}
+	t.Cleanup(func() { _ = probe.Close(context.Background()) })
+	return &cardFix{gateFix: f, bc: bc, slack: slack, probe: probe}
+}
+
+// anchorOf is the CardAnchor of a press on run's card as the owner.
+func (f *cardFix) anchorOf(run uuid.UUID) CardAnchor {
+	return CardAnchor{ChannelID: "D-" + run.String(), RootTS: "root-" + run.String(), PresserSlackID: f.slack}
+}
+
+// run seeds a running issue run on the fixture worker with its Slack anchor. live makes the worker a
+// live poller (the cancel is enqueued); otherwise the worker is stale (the cancel is server-side).
+func (f *cardFix) run(live bool) uuid.UUID {
+	f.t.Helper()
+	if live {
+		f.liveWorker()
+	} else {
+		f.staleWorker()
+	}
+	id := f.newRun("issue")
+	if _, err := f.q.InsertSlackRunAnchor(f.ctx, store.InsertSlackRunAnchorParams{
+		RunID: id, ChannelID: "D-" + id.String(), RootTs: "root-" + id.String(),
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *cardFix) press(run uuid.UUID) (SubmitInputResult, error) {
+	f.t.Helper()
+	return f.svc.CancelFromCard(f.ctx, f.userID, run, "cancelled from Slack", f.anchorOf(run))
+}
+
+// snapshot is every row a card write can touch for run: the run, its inputs, its anchor, its worker
+// and its owner, and the worker's leases for it.
+func (f *cardFix) snapshot(run uuid.UUID) string {
+	f.t.Helper()
+	var out string
+	err := f.pool.QueryRow(f.ctx, `SELECT jsonb_build_object(
+		'run', (SELECT to_jsonb(r) FROM runs r WHERE r.id = $1),
+		'inputs', (SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.id), '[]'::jsonb) FROM run_user_inputs i WHERE i.run_id = $1),
+		'anchor', (SELECT to_jsonb(m) FROM slack_run_messages m WHERE m.run_id = $1),
+		'worker', (SELECT to_jsonb(w) FROM workers w WHERE w.id = (SELECT worker_id FROM runs WHERE id = $1)),
+		'owner', (SELECT to_jsonb(u) FROM users u WHERE u.id = (SELECT user_id FROM runs WHERE id = $1)),
+		'leases', (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.worker_id), '[]'::jsonb) FROM worker_active_runs a WHERE a.run_id = $1)
+	)::text`, run).Scan(&out)
+	if err != nil {
+		f.t.Fatalf("snapshot: %v", err)
+	}
+	return out
+}
+
+func (f *cardFix) requireUnchanged(run uuid.UUID, before string) {
+	f.t.Helper()
+	if after := f.snapshot(run); after != before {
+		f.t.Fatalf("a refused press wrote:\nbefore %s\nafter  %s", before, after)
+	}
+	if got := f.bc.seen(); len(got) != 0 {
+		f.t.Fatalf("a refused press published run states %v", got)
+	}
+}
+
+type runView struct {
+	status     string
+	stopKind   *string
+	stopReason *string
+	workerID   *uuid.UUID
+	mrIID      *int64
+	mrState    *string
+	mrWebURL   *string
+}
+
+func (f *cardFix) view(run uuid.UUID) runView {
+	f.t.Helper()
+	var v runView
+	if err := f.pool.QueryRow(f.ctx, `SELECT status, stop_kind, stop_reason, worker_id, mr_iid, mr_state, mr_web_url FROM runs WHERE id = $1`, run).
+		Scan(&v.status, &v.stopKind, &v.stopReason, &v.workerID, &v.mrIID, &v.mrState, &v.mrWebURL); err != nil {
+		f.t.Fatalf("read run: %v", err)
+	}
+	return v
+}
+
+func strOf(p *string) string {
+	if p == nil {
+		return "<NULL>"
+	}
+	return *p
+}
+
+// nowait tries sql (a SELECT ... FOR UPDATE NOWAIT of one existing row) from the pool. nil means the
+// lock was free; a *pgconn.PgError 55P03 means another session holds it.
+func (f *cardFix) nowait(sql string, args ...any) error {
+	f.t.Helper()
+	tx, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(f.ctx) }()
+	var one int
+	err = tx.QueryRow(f.ctx, sql, args...).Scan(&one)
+	var pgErr *pgconn.PgError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &pgErr) && pgErr.Code == "55P03":
+		return err
+	default:
+		f.t.Fatalf("probe %q: %v", sql, err)
+		return err
+	}
+}
+
+// cardLockProbe is a NOWAIT probe of one row lock the card transaction holds.
+type cardLockProbe struct {
+	name string
+	sql  string
+	args []any
+}
+
+// cardLocks are the four row locks of a card press on a run that holds a worker.
+func (f *cardFix) cardLocks(run, worker uuid.UUID) []cardLockProbe {
+	return []cardLockProbe{
+		{"worker", `SELECT 1 FROM workers WHERE id = $1 FOR UPDATE NOWAIT`, []any{worker}},
+		{"run", `SELECT 1 FROM runs WHERE id = $1 FOR UPDATE NOWAIT`, []any{run}},
+		{"anchor", `SELECT 1 FROM slack_run_messages WHERE run_id = $1 FOR UPDATE NOWAIT`, []any{run}},
+		{"owner", `SELECT 1 FROM users WHERE id = $1 FOR UPDATE NOWAIT`, []any{f.userID}},
+	}
+}
+
+// requireAllFree fails unless every row lock of a card press on run is free; skip names the locks
+// whose row does not exist.
+func (f *cardFix) requireAllFree(run, worker uuid.UUID, skip ...string) {
+	f.t.Helper()
+	for _, l := range f.cardLocks(run, worker) {
+		if slices.Contains(skip, l.name) {
+			continue
+		}
+		if err := f.nowait(l.sql, l.args...); err != nil {
+			f.t.Fatalf("the %s row is still locked: %v", l.name, err)
+		}
+	}
+}
+
+func (f *cardFix) backendExists(pid int32) bool {
+	f.t.Helper()
+	var n int
+	if err := f.probe.QueryRow(f.ctx, `SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n > 0
+}
+
+// waitBackendGone polls until the backend pid has ended or limit has passed, and reports whether it
+// ended.
+func (f *cardFix) waitBackendGone(pid int32, limit time.Duration) bool {
+	f.t.Helper()
+	deadline := time.Now().Add(limit)
+	for f.backendExists(pid) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
+}
+
+// holdRow opens a second session that locks the run row FOR UPDATE and returns it with its pid.
+func (f *cardFix) holdRow(run uuid.UUID) (pgx.Tx, int32) {
+	f.t.Helper()
+	tx, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	var one int
+	if err := tx.QueryRow(f.ctx, `SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`, run).Scan(&one); err != nil {
+		f.t.Fatalf("hold run: %v", err)
+	}
+	var pid int32
+	if err := tx.QueryRow(f.ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		f.t.Fatal(err)
+	}
+	return tx, pid
+}
+
+// waitBlockedBy polls until a backend waits on blocker's lock and returns its pid.
+func (f *cardFix) waitBlockedBy(blocker int32, done <-chan pressOutcome) int32 {
+	f.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var pid *int32
+		err := f.probe.QueryRow(f.ctx, `SELECT pid FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid)) ORDER BY pid LIMIT 1`, blocker).Scan(&pid)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			f.t.Fatal(err)
+		}
+		if pid != nil {
+			return *pid
+		}
+		select {
+		case r := <-done:
+			f.t.Fatalf("the press finished (%v) without ever waiting on backend %d", r.err, blocker)
+		default:
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("no backend ever waited on backend %d", blocker)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+type pressOutcome struct {
+	res SubmitInputResult
+	err error
+	at  time.Time
+}
+
+func (f *cardFix) pressAsync(ctx context.Context, run uuid.UUID) <-chan pressOutcome {
+	done := make(chan pressOutcome, 1)
+	go func() {
+		res, err := f.svc.CancelFromCard(ctx, f.userID, run, "cancelled from Slack", f.anchorOf(run))
+		done <- pressOutcome{res, err, time.Now()}
+	}()
+	return done
+}
+
+func awaitPress(t *testing.T, done <-chan pressOutcome) pressOutcome {
+	t.Helper()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(15 * time.Second):
+		t.Fatal("the press did not return")
+		return pressOutcome{}
+	}
+}
+
+// secondWorker inserts another worker of the fixture owner.
+func (f *cardFix) secondWorker() uuid.UUID {
+	f.t.Helper()
+	id := uuid.New()
+	f.exec(`INSERT INTO workers (id, user_id, name, token_hash, status) VALUES ($1, $2, $3, $4, 'offline')`, id, f.userID, "w-card-"+id.String(), id[:])
+	return id
+}
+
+// otherOwner inserts a second, Slack-linked user and returns its id and Slack id.
+func (f *cardFix) otherOwner() (uuid.UUID, string) {
+	f.t.Helper()
+	id := uuid.New()
+	slack := "UOTHR" + strings.ToUpper(strings.ReplaceAll(id.String()[:8], "-", ""))
+	f.exec(`INSERT INTO users (id, email, password_hash, vault_mode, slack_resolved_id, slack_link_confirmed_at, slack_notify, is_active)
+		VALUES ($1, $2, 'x', 'unprotected', $3, now(), true, true)`, id, fmt.Sprintf("card4846-%s@e2e", id), slack)
+	trackLiveDBUser(f.t, f.pool, id)
+	return id, slack
+}
+
+// cardQueryTap wraps the transaction-bound DBTX of the card transaction: it records the name of every
+// query and calls after (when set) once a QueryRow was scanned.
+type cardQueryTap struct {
+	store.DBTX
+	mu    sync.Mutex
+	names []string
+	after func(name string)
+}
+
+func cardQueryName(sql string) string {
+	first := strings.SplitN(sql, "\n", 2)[0]
+	fields := strings.Fields(strings.TrimPrefix(first, "-- name:"))
+	if len(fields) == 0 {
+		return sql
+	}
+	return fields[0]
+}
+
+func (c *cardQueryTap) record(sql string) string {
+	name := cardQueryName(sql)
+	c.mu.Lock()
+	c.names = append(c.names, name)
+	c.mu.Unlock()
+	return name
+}
+
+func (c *cardQueryTap) sequence() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.names...)
+}
+
+func (c *cardQueryTap) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	c.record(sql)
+	return c.DBTX.Exec(ctx, sql, args...)
+}
+
+func (c *cardQueryTap) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	c.record(sql)
+	return c.DBTX.Query(ctx, sql, args...)
+}
+
+type tapRow struct {
+	pgx.Row
+	after func()
+}
+
+func (r tapRow) Scan(dest ...any) error {
+	err := r.Row.Scan(dest...)
+	if r.after != nil {
+		r.after()
+	}
+	return err
+}
+
+func (c *cardQueryTap) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	name := c.record(sql)
+	return tapRow{Row: c.DBTX.QueryRow(ctx, sql, args...), after: func() {
+		if c.after != nil {
+			c.after(name)
+		}
+	}}
+}
+
+// tap installs a recording wrapper on the fixture service's card transactions.
+func (f *cardFix) tap() *cardQueryTap {
+	c := &cardQueryTap{}
+	f.svc.cardTx.wrapDB = func(db store.DBTX) store.DBTX {
+		c.DBTX = db
+		return c
+	}
+	return c
+}
+
+// cardAuthority are the queries of a card press from the run lock through the authority checks.
+var cardAuthority = []string{"LockOwnedRunForCard", "LockSlackRunMessageForUpdate", "LockSlackActorForShare"}
+
+func cardSeq(parts ...[]string) []string {
+	var out []string
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+// An owner's press on a run whose worker has no live poller cancels it server-side: the run is
+// cancelled with the Slack reason, the merge-request columns stay, no input is written and the
+// terminal fan-out runs on the outer service (the tx-bound facade has no broadcaster).
+func TestCardCancelServerSideLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	tap := f.tap()
+	run := f.run(false)
+	f.exec(`UPDATE runs SET mr_iid = 7, mr_state = 'opened', mr_web_url = 'https://forge.e2e/g/gate1795/-/merge_requests/7' WHERE id = $1`, run)
+	before := f.view(run)
+
+	res, err := f.press(run)
+	if err != nil || !res.ServerSide {
+		t.Fatalf("press = %+v, %v; want a server-side cancel", res, err)
+	}
+	after := f.view(run)
+	if after.status != "cancelled" || strOf(after.stopKind) != "cancelled" || strOf(after.stopReason) != "cancelled from Slack" {
+		t.Fatalf("run = %+v, want cancelled / stop_kind cancelled / stop_reason 'cancelled from Slack'", after)
+	}
+	if !reflect.DeepEqual(after.mrIID, before.mrIID) || strOf(after.mrState) != "opened" || strOf(after.mrWebURL) != strOf(before.mrWebURL) {
+		t.Fatalf("merge-request columns changed: before %+v after %+v", before, after)
+	}
+	if got := f.gcInputs(run); len(got) != 0 {
+		t.Fatalf("a server-side cancel wrote inputs %v", got)
+	}
+	if got := f.bc.seen(); !reflect.DeepEqual(got, []string{"cancelled"}) {
+		t.Fatalf("published states = %v, want exactly one cancelled from the outer service", got)
+	}
+	want := cardSeq([]string{"GetRunWorkerRef", "GetWorkerForUpdate"}, cardAuthority,
+		[]string{"GetWorkerByID", "RunHasPendingOutcomeLease", "CancelRunServerSide"})
+	if got := tap.sequence(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("query sequence = %v, want %v", got, want)
+	}
+	f.requireAllFree(run, f.wkr.ID)
+}
+
+// A run with no worker locks no worker row and reads nothing about one.
+func TestCardCancelWithoutWorkerLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	tap := f.tap()
+	run := f.run(false)
+	f.exec(`UPDATE runs SET worker_id = NULL WHERE id = $1`, run)
+	res, err := f.press(run)
+	if err != nil || !res.ServerSide {
+		t.Fatalf("press = %+v, %v", res, err)
+	}
+	if v := f.view(run); v.status != "cancelled" || strOf(v.stopReason) != "cancelled from Slack" {
+		t.Fatalf("run = %+v", v)
+	}
+	want := cardSeq([]string{"GetRunWorkerRef"}, cardAuthority, []string{"CancelRunServerSide"})
+	if got := tap.sequence(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("query sequence = %v, want %v", got, want)
+	}
+}
+
+// On a run whose worker polls, the cancel is enqueued: the stop stamps land and exactly one cancel
+// input is written; the run is not yet terminal and no terminal fan-out runs.
+func TestCardCancelLivePollerLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	tap := f.tap()
+	run := f.run(true)
+	res, err := f.press(run)
+	if err != nil || res.ServerSide {
+		t.Fatalf("press = %+v, %v; want an enqueued cancel", res, err)
+	}
+	v := f.view(run)
+	if v.status != "running" || strOf(v.stopKind) != "cancelled" || strOf(v.stopReason) != "cancelled from Slack" {
+		t.Fatalf("run = %+v, want running with stop_kind cancelled and the Slack reason", v)
+	}
+	if got := f.gcInputs(run); len(got) != 1 || len(got["cancel"]) != 1 {
+		t.Fatalf("inputs = %v, want exactly one cancel", got)
+	}
+	var body string
+	if err := f.pool.QueryRow(f.ctx, `SELECT body FROM run_user_inputs WHERE run_id = $1 AND kind = 'cancel'`, run).Scan(&body); err != nil || body != "cancelled from Slack" {
+		t.Fatalf("cancel body = %q, %v", body, err)
+	}
+	if got := f.bc.seen(); len(got) != 0 {
+		t.Fatalf("an enqueued cancel published states %v", got)
+	}
+	want := cardSeq([]string{"GetRunWorkerRef", "GetWorkerForUpdate"}, cardAuthority,
+		[]string{"GetWorkerByID", "RunHasPendingOutcomeLease", "CreateStopVerdictInput"})
+	if got := tap.sequence(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("query sequence = %v, want %v", got, want)
+	}
+	f.requireAllFree(run, f.wkr.ID)
+}
+
+// The press is not repeatable: the second one finds a terminal run and the fan-out ran once.
+func TestCardCancelSecondPressIsTerminalLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	run := f.run(false)
+	if _, err := f.press(run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.press(run); !errors.Is(err, ErrRunTerminal) {
+		t.Fatalf("second press = %v, want ErrRunTerminal", err)
+	}
+	if got := f.bc.seen(); !reflect.DeepEqual(got, []string{"cancelled"}) {
+		t.Fatalf("published states = %v, want one cancelled", got)
+	}
+}
+
+// Two presses at once serialize on the run lock: one cancels, the other finds it terminal.
+func TestCardCancelConcurrentPressesLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	run := f.run(false)
+	const n = 4
+	errs := make(chan error, n)
+	var start sync.WaitGroup
+	start.Add(1)
+	for range n {
+		go func() {
+			start.Wait()
+			_, err := f.svc.CancelFromCard(f.ctx, f.userID, run, "cancelled from Slack", f.anchorOf(run))
+			errs <- err
+		}()
+	}
+	start.Done()
+	var ok, terminal int
+	for range n {
+		switch err := <-errs; {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrRunTerminal):
+			terminal++
+		default:
+			t.Fatalf("press = %v, want success or ErrRunTerminal", err)
+		}
+	}
+	if ok != 1 || terminal != n-1 {
+		t.Fatalf("%d presses won and %d found it terminal, want 1 and %d", ok, terminal, n-1)
+	}
+	if got := f.bc.seen(); !reflect.DeepEqual(got, []string{"cancelled"}) {
+		t.Fatalf("published states = %v, want one cancelled", got)
+	}
+}
+
+// Another owner's run, another presser and a cross_check run are all ErrRunNotFound, with nothing
+// written.
+func TestCardCancelOwnershipLiveDB(t *testing.T) {
+	t.Run("foreign owner", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		other, otherSlack := f.otherOwner()
+		before := f.snapshot(run)
+		_, err := f.svc.CancelFromCard(f.ctx, other, run, "cancelled from Slack", CardAnchor{ChannelID: "D-" + run.String(), RootTS: "root-" + run.String(), PresserSlackID: otherSlack})
+		if !errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrGateTxNotStarted) {
+			t.Fatalf("err = %v, want ErrRunNotFound", err)
+		}
+		f.requireUnchanged(run, before)
+	})
+	t.Run("another Slack member presses the owner's card", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		_, otherSlack := f.otherOwner()
+		before := f.snapshot(run)
+		anchor := f.anchorOf(run)
+		anchor.PresserSlackID = otherSlack
+		_, err := f.svc.CancelFromCard(f.ctx, f.userID, run, "cancelled from Slack", anchor)
+		if !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("err = %v, want ErrRunNotFound", err)
+		}
+		f.requireUnchanged(run, before)
+	})
+	t.Run("absent run", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		if _, err := f.svc.CancelFromCard(f.ctx, f.userID, uuid.New(), "cancelled from Slack", f.anchorOf(run)); !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("err = %v, want ErrRunNotFound", err)
+		}
+	})
+	t.Run("cross_check run", func(t *testing.T) {
+		f := newCardFix(t)
+		lead := f.run(false)
+		checker := f.newRun("issue")
+		f.exec(`UPDATE runs SET kind = 'cross_check', issue_iid = NULL, target_run_id = $2, report_only = true, harness = 'codex', budget_wall_seconds = 600 WHERE id = $1`, checker, lead)
+		if _, err := f.q.InsertSlackRunAnchor(f.ctx, store.InsertSlackRunAnchorParams{RunID: checker, ChannelID: "D-" + checker.String(), RootTs: "root-" + checker.String()}); err != nil {
+			t.Fatal(err)
+		}
+		beforeChecker, beforeLead := f.snapshot(checker), f.snapshot(lead)
+		_, err := f.press(checker)
+		if !errors.Is(err, ErrRunNotFound) {
+			t.Fatalf("err = %v, want ErrRunNotFound", err)
+		}
+		f.requireUnchanged(checker, beforeChecker)
+		if got := f.snapshot(lead); got != beforeLead {
+			t.Fatalf("the lead run changed:\nbefore %s\nafter  %s", beforeLead, got)
+		}
+	})
+}
+
+// The anchor is checked under the run lock: another channel or root message, a missing anchor and an
+// invalidated delivery refuse the press and write nothing.
+func TestCardCancelAnchorLiveDB(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(f *cardFix, run uuid.UUID) CardAnchor
+		want  error
+	}{
+		{"wrong root_ts", func(f *cardFix, run uuid.UUID) CardAnchor {
+			a := f.anchorOf(run)
+			a.RootTS = "root-other"
+			return a
+		}, ErrCardAnchorMoved},
+		{"wrong channel, same root_ts", func(f *cardFix, run uuid.UUID) CardAnchor {
+			a := f.anchorOf(run)
+			a.ChannelID = "D-other"
+			return a
+		}, ErrCardAnchorMoved},
+		{"no anchor row", func(f *cardFix, run uuid.UUID) CardAnchor {
+			f.exec(`DELETE FROM slack_run_messages WHERE run_id = $1`, run)
+			return f.anchorOf(run)
+		}, ErrCardAnchorMoved},
+		{"invalidated delivery", func(f *cardFix, run uuid.UUID) CardAnchor {
+			f.gfInvalidate(run)
+			return f.anchorOf(run)
+		}, ErrCardDeliveryInvalidated},
+		{"invalidated delivery and another message", func(f *cardFix, run uuid.UUID) CardAnchor {
+			f.gfInvalidate(run)
+			a := f.anchorOf(run)
+			a.RootTS = "root-other"
+			return a
+		}, ErrCardAnchorMoved},
+		{"anchor swapped to a new root", func(f *cardFix, run uuid.UUID) CardAnchor {
+			f.gfInvalidate(run)
+			if _, err := f.gfSwap(run); err != nil {
+				f.t.Fatal(err)
+			}
+			return f.anchorOf(run) // the old card
+		}, ErrCardAnchorMoved},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCardFix(t)
+			run := f.run(false)
+			anchor := tc.setup(f, run)
+			before := f.snapshot(run)
+			_, err := f.svc.CancelFromCard(f.ctx, f.userID, run, "cancelled from Slack", anchor)
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrGateTxNotStarted) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			other := ErrCardDeliveryInvalidated
+			if errors.Is(tc.want, ErrCardDeliveryInvalidated) {
+				other = ErrCardAnchorMoved
+			}
+			if errors.Is(err, other) {
+				t.Fatalf("err = %v also matches %v", err, other)
+			}
+			f.requireUnchanged(run, before)
+			if tc.name == "no anchor row" {
+				f.requireAllFree(run, f.wkr.ID, "anchor")
+			} else {
+				f.requireAllFree(run, f.wkr.ID)
+			}
+		})
+	}
+}
+
+// The presser's link is checked under the locks, on the owner's newest users row: a revoked or
+// unconfirmed link, a deactivated owner and notifications turned off are ErrRunNotFound.
+func TestCardCancelSlackLinkLiveDB(t *testing.T) {
+	for name, set := range map[string]string{
+		"link revoked":        "slack_resolved_id = NULL",
+		"link unconfirmed":    "slack_link_confirmed_at = NULL",
+		"owner deactivated":   "is_active = false",
+		"notifications off":   "slack_notify = false",
+		"resolved id changed": "slack_resolved_id = 'UCHANGED' || substr(id::text, 1, 8)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCardFix(t)
+			run := f.run(false)
+			f.exec(`UPDATE users SET `+set+` WHERE id = $1`, f.userID)
+			before := f.snapshot(run)
+			_, err := f.press(run)
+			if !errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrGateTxNotStarted) {
+				t.Fatalf("err = %v, want ErrRunNotFound", err)
+			}
+			f.requireUnchanged(run, before)
+		})
+	}
+}
+
+// A revocation committed while the press waits for the run lock is seen: the users row is read after
+// the run lock, so the press is refused.
+func TestCardCancelRevocationWhileWaitingLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	run := f.run(false)
+	holder, holderPid := f.holdRow(run)
+	done := f.pressAsync(f.ctx, run)
+	f.waitBlockedBy(holderPid, done)
+	f.exec(`UPDATE users SET slack_notify = false WHERE id = $1`, f.userID)
+	if err := holder.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := awaitPress(t, done)
+	if !errors.Is(r.err, ErrRunNotFound) {
+		t.Fatalf("press = %v, want ErrRunNotFound", r.err)
+	}
+	if v := f.view(run); v.status != "running" || v.stopKind != nil {
+		t.Fatalf("run = %+v, want untouched", v)
+	}
+}
+
+// A press whose run reaches a terminal state, an eval trial or a journaled pending outcome is refused
+// with a typed error and writes nothing; the pending outcome is never discarded.
+func TestCardCancelRunStateLiveDB(t *testing.T) {
+	t.Run("terminal run", func(t *testing.T) {
+		for _, status := range []string{"cancelled", "completed", "failed"} {
+			t.Run(status, func(t *testing.T) {
+				f := newCardFix(t)
+				run := f.run(false)
+				f.exec(`UPDATE runs SET status = $2, finished_at = now() WHERE id = $1`, run, status)
+				before := f.snapshot(run)
+				_, err := f.press(run)
+				if !errors.Is(err, ErrRunTerminal) || errors.Is(err, ErrGateTxNotStarted) {
+					t.Fatalf("err = %v, want ErrRunTerminal", err)
+				}
+				f.requireUnchanged(run, before)
+			})
+		}
+	})
+	t.Run("eval trial", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		f.exec(`UPDATE runs SET kind = 'eval_trial', issue_iid = NULL, report_only = true WHERE id = $1`, run)
+		before := f.snapshot(run)
+		_, err := f.press(run)
+		if !errors.Is(err, ErrEvalInputNotAllowed) || errors.Is(err, ErrGateTxNotStarted) {
+			t.Fatalf("err = %v, want ErrEvalInputNotAllowed", err)
+		}
+		f.requireUnchanged(run, before)
+	})
+	t.Run("pending terminal outcome", func(t *testing.T) {
+		for name, live := range map[string]bool{"worker polls": true, "worker stale": false} {
+			t.Run(name, func(t *testing.T) {
+				f := newCardFix(t)
+				run := f.run(live)
+				f.exec(`INSERT INTO worker_active_runs (worker_id, run_id, claim_generation, phase, terminal_pending, terminal_pending_until, snapshot_epoch, reported_at)
+					VALUES ($1, $2, 1, 'running', true, now() + interval '1 hour', 1, now())`, f.wkr.ID, run)
+				before := f.snapshot(run)
+				_, err := f.press(run)
+				if !errors.Is(err, ErrOutcomePendingConfirmationRequired) || errors.Is(err, ErrGateTxNotStarted) {
+					t.Fatalf("err = %v, want ErrOutcomePendingConfirmationRequired", err)
+				}
+				f.requireUnchanged(run, before)
+				f.requireAllFree(run, f.wkr.ID)
+			})
+		}
+	})
+}
+
+// The unlocked worker read only orders the locks: the decision is made on the locked run row. A
+// worker that changed between the read and the lock is ErrCardRetry with nothing written; a worker
+// that was released proceeds under the lock already held.
+func TestCardCancelWorkerChangedBetweenProbeAndLockLiveDB(t *testing.T) {
+	// Each case parks the press on the run lock held by a second session, which then changes the run's
+	// worker and commits.
+	t.Run("a different worker", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		w2 := f.secondWorker()
+		holder, holderPid := f.holdRow(run)
+		done := f.pressAsync(f.ctx, run)
+		f.waitBlockedBy(holderPid, done)
+		if _, err := holder.Exec(f.ctx, `UPDATE runs SET worker_id = $2 WHERE id = $1`, run, w2); err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		r := awaitPress(t, done)
+		if !errors.Is(r.err, ErrCardRetry) || errors.Is(r.err, ErrGateTxNotStarted) {
+			t.Fatalf("press = %v, want ErrCardRetry", r.err)
+		}
+		v := f.view(run)
+		if v.status != "running" || v.stopKind != nil || v.stopReason != nil || v.workerID == nil || *v.workerID != w2 {
+			t.Fatalf("run = %+v, want running on the new worker and nothing stamped", v)
+		}
+		if got := f.gcInputs(run); len(got) != 0 {
+			t.Fatalf("inputs = %v, want none", got)
+		}
+		if got := f.bc.seen(); len(got) != 0 {
+			t.Fatalf("published states %v", got)
+		}
+		f.requireAllFree(run, f.wkr.ID)
+	})
+	t.Run("the worker was released", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		holder, holderPid := f.holdRow(run)
+		done := f.pressAsync(f.ctx, run)
+		f.waitBlockedBy(holderPid, done)
+		if _, err := holder.Exec(f.ctx, `UPDATE runs SET worker_id = NULL WHERE id = $1`, run); err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		r := awaitPress(t, done)
+		if r.err != nil || !r.res.ServerSide {
+			t.Fatalf("press = %+v, %v; want a server-side cancel", r.res, r.err)
+		}
+		if v := f.view(run); v.status != "cancelled" || strOf(v.stopReason) != "cancelled from Slack" || v.workerID != nil {
+			t.Fatalf("run = %+v", v)
+		}
+		f.requireAllFree(run, f.wkr.ID)
+	})
+	t.Run("a worker appeared after the read saw none", func(t *testing.T) {
+		f := newCardFix(t)
+		run := f.run(false)
+		f.exec(`UPDATE runs SET worker_id = NULL WHERE id = $1`, run)
+		holder, holderPid := f.holdRow(run)
+		done := f.pressAsync(f.ctx, run)
+		f.waitBlockedBy(holderPid, done)
+		if _, err := holder.Exec(f.ctx, `UPDATE runs SET worker_id = $2 WHERE id = $1`, run, f.wkr.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := holder.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		r := awaitPress(t, done)
+		if !errors.Is(r.err, ErrCardRetry) {
+			t.Fatalf("press = %v, want ErrCardRetry", r.err)
+		}
+		if v := f.view(run); v.status != "running" || v.stopKind != nil || v.workerID == nil {
+			t.Fatalf("run = %+v, want running on the new worker and nothing stamped", v)
+		}
+	})
+	t.Run("the worker row vanished before it was locked", func(t *testing.T) {
+		f := newCardFix(t)
+		tap := f.tap()
+		run := f.run(false)
+		w3 := f.secondWorker()
+		f.exec(`UPDATE runs SET worker_id = $2 WHERE id = $1`, run, w3)
+		deleted := false
+		tap.after = func(name string) {
+			if name == "GetRunWorkerRef" && !deleted {
+				deleted = true
+				f.exec(`DELETE FROM workers WHERE id = $1`, w3)
+			}
+		}
+		before := f.view(run)
+		_, err := f.press(run)
+		if !deleted {
+			t.Fatal("the worker was never deleted: the hook did not run")
+		}
+		if !errors.Is(err, ErrCardRetry) {
+			t.Fatalf("press = %v, want ErrCardRetry", err)
+		}
+		if got := tap.sequence(); got[len(got)-1] != "GetWorkerForUpdate" {
+			t.Fatalf("query sequence = %v, want it to end at the failed worker lock", got)
+		}
+		if v := f.view(run); v.status != before.status || v.stopKind != nil || v.stopReason != nil {
+			t.Fatalf("run = %+v, want nothing stamped", v)
+		}
+	})
+}
+
+// A press cancelled while it waits for the run lock returns at once with the cancellation, and its
+// session ends within lock_timeout, releasing the worker row it had locked, without writing anything.
+func TestCardCancelMidStatementCancelLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	run := f.run(false)
+	before := f.snapshot(run)
+	holder, holderPid := f.holdRow(run)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	done := f.pressAsync(ctx, run)
+	pressPid := f.waitBlockedBy(holderPid, done)
+	// Control: while it waits for the run lock the press holds the worker row it locked first.
+	if err := f.nowait(`SELECT 1 FROM workers WHERE id = $1 FOR UPDATE NOWAIT`, f.wkr.ID); err == nil {
+		t.Fatal("the worker row is free while the press waits for the run lock")
+	}
+
+	cancelledAt := time.Now()
+	cancel()
+	r := awaitPress(t, done)
+	lockTimeout := cardTxProductionBounds().lock
+	if elapsed := r.at.Sub(cancelledAt); elapsed >= lockTimeout {
+		t.Fatalf("the press returned %v after its context was cancelled, want under the %v lock_timeout", elapsed, lockTimeout)
+	}
+	if !errors.Is(r.err, context.Canceled) || !errors.Is(r.err, ErrGateTxNotStarted) || errors.Is(r.err, ErrCommitUncertain) {
+		t.Fatalf("press = %v, want ErrGateTxNotStarted wrapping context.Canceled", r.err)
+	}
+	if !f.waitBackendGone(pressPid, lockTimeout+1500*time.Millisecond) {
+		t.Fatal("the cancelled press's session outlived lock_timeout")
+	}
+	if err := f.nowait(`SELECT 1 FROM workers WHERE id = $1 FOR UPDATE NOWAIT`, f.wkr.ID); err != nil {
+		t.Fatalf("the worker row is still locked after the session ended: %v", err)
+	}
+	if err := holder.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.requireUnchanged(run, before)
+}
+
+// A press cancelled between statements, with its connection healthy, rolls back on a context that is
+// not cancelled: the backend stays, idle, with no lock, and the connection returns to the pool.
+func TestCardCancelCancelBetweenStatementsLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	run := f.run(false)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	var pid int32
+	ran := false
+	err := f.svc.runLockedCardTx(ctx, f.userID, run, f.anchorOf(run), true,
+		func(ctx context.Context, tx pgx.Tx) error {
+			if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+				return err
+			}
+			cancel()
+			return ctx.Err()
+		},
+		func(context.Context, pgx.Tx, *store.Queries, store.Run) error { ran = true; return nil })
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrGateTxNotStarted) || ran {
+		t.Fatalf("err = %v ran = %v, want ErrGateTxNotStarted wrapping context.Canceled and fn not run", err, ran)
+	}
+	if pid == 0 || !f.backendExists(pid) {
+		t.Fatalf("backend %d ended, want it returned to the pool", pid)
+	}
+	var state string
+	if err := f.probe.QueryRow(f.ctx, `SELECT state FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&state); err != nil || state != "idle" {
+		t.Fatalf("backend state = %q (%v), want idle", state, err)
+	}
+	var locks int
+	if err := f.probe.QueryRow(f.ctx, `SELECT count(*) FROM pg_locks WHERE pid = $1`, pid).Scan(&locks); err != nil || locks != 0 {
+		t.Fatalf("backend holds %d pg_locks rows (%v), want none", locks, err)
+	}
+}
+
+// With no CancelRequest, no ROLLBACK and no close, only the server timers can end a session whose
+// client stopped (its goroutine blocked forever, no context deadline). Each case arms one small
+// timer and leaves the others at 20 s: the session must end within that timer plus a slack, and
+// every row lock it held must go with it.
+func TestCardCancelServerTimersEndAbandonedSessionLiveDB(t *testing.T) {
+	const slack = 1500 * time.Millisecond
+	cases := []struct {
+		name   string
+		b      cardTxBounds
+		bound  time.Duration
+		pg17up bool
+	}{
+		{"idle_in_transaction_session_timeout", cardTxBounds{lock: 20 * time.Second, statement: 20 * time.Second, idle: 300 * time.Millisecond, transaction: 20 * time.Second}, 300 * time.Millisecond, false},
+		// transaction_timeout counts from the statement that sets it, so it must also cover the
+		// transaction's own statements before the hook; a second keeps a loaded runner from ending the
+		// session before the hook is reached.
+		{"transaction_timeout", cardTxBounds{lock: 20 * time.Second, statement: 20 * time.Second, idle: 20 * time.Second, transaction: time.Second}, time.Second, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCardFix(t)
+			if tc.pg17up {
+				var version int
+				if err := f.pool.QueryRow(f.ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+					t.Fatal(err)
+				}
+				if version < terminalPG17 {
+					t.Skipf("transaction_timeout needs PostgreSQL 17 (server_version_num %d)", version)
+				}
+			}
+			run := f.run(false)
+			b := tc.b
+			f.svc.cardTx.bounds = &b
+
+			pidCh := make(chan int32, 1)
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- f.svc.runLockedCardTx(context.Background(), f.userID, run, f.anchorOf(run), true, nil,
+					func(ctx context.Context, tx pgx.Tx, _ *store.Queries, _ store.Run) error {
+						var pid int32
+						if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+							return err
+						}
+						pidCh <- pid
+						<-release
+						return nil
+					})
+			}()
+			var pid int32
+			select {
+			case pid = <-pidCh:
+			case err := <-done:
+				t.Fatalf("the transaction ended before its hook was reached: %v", err)
+			case <-time.After(10 * time.Second):
+				close(release)
+				t.Fatal("the hook was never reached")
+			}
+			stalled := time.Now()
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+
+			// Control: within its bound the session holds all four row locks.
+			for _, l := range f.cardLocks(run, f.wkr.ID) {
+				err := f.nowait(l.sql, l.args...)
+				if err == nil && time.Since(stalled) < tc.bound/2 {
+					t.Fatalf("the %s row is free %v into the stall, want it held", l.name, time.Since(stalled))
+				}
+			}
+			if !f.waitBackendGone(pid, tc.bound+slack-time.Since(stalled)) {
+				t.Fatalf("the session was still alive %v into the stall (bound %v)", time.Since(stalled), tc.bound)
+			}
+			t.Logf("session ended by the server %v into the stall (bound %v), client still blocked", time.Since(stalled), tc.bound)
+			f.requireAllFree(run, f.wkr.ID)
+
+			close(release)
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("the transaction committed although its session was ended")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the transaction did not return after its hook was released")
+			}
+		})
+	}
+}
+
+// A press that waits on a stuck lock holder is ended by the server: lock_timeout (or, when it is the
+// smaller bound, statement_timeout) fails the wait, and the press reports a definite not-written
+// outcome whose cause is the *pgconn.PgError.
+func TestCardCancelLockWaitBoundsLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		b    cardTxBounds
+		code string
+	}{
+		{"lock_timeout", cardTxBounds{lock: 300 * time.Millisecond, statement: 20 * time.Second, idle: 20 * time.Second, transaction: 20 * time.Second}, "55P03"},
+		{"statement_timeout", cardTxBounds{lock: 20 * time.Second, statement: 300 * time.Millisecond, idle: 20 * time.Second, transaction: 20 * time.Second}, "57014"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCardFix(t)
+			run := f.run(false)
+			before := f.snapshot(run)
+			b := tc.b
+			f.svc.cardTx.bounds = &b
+			holder, _ := f.holdRow(run)
+			start := time.Now()
+			_, err := f.press(run)
+			elapsed := time.Since(start)
+			var pgErr *pgconn.PgError
+			if !errors.Is(err, ErrGateTxNotStarted) || errors.Is(err, ErrCommitUncertain) || !errors.As(err, &pgErr) || pgErr.Code != tc.code {
+				t.Fatalf("press = %v, want ErrGateTxNotStarted wrapping SQLSTATE %s", err, tc.code)
+			}
+			if elapsed < 250*time.Millisecond || elapsed > 3*time.Second {
+				t.Fatalf("the press waited %v for a 300ms bound", elapsed)
+			}
+			f.requireAllFree(run, f.wkr.ID, "run")
+			if err := holder.Commit(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.requireUnchanged(run, before)
+		})
+	}
+}
+
+// A statement that fails inside the card transaction aborts it, and the server releases every row lock
+// it held at that moment, before the client rolls back. The aborted block stays open until the client
+// ends it: the transaction-local bounds are reverted with the abort, so no timer ends it, which is
+// why the deferred rollback of runLockedCardTx matters.
+func TestCardCancelFailedStatementReleasesLocksLiveDB(t *testing.T) {
+	f := newCardFix(t)
+	run := f.run(false)
+	other := f.run(false)
+	f.holdRow(other)
+	b := cardTxBounds{lock: 300 * time.Millisecond, statement: 20 * time.Second, idle: 300 * time.Millisecond, transaction: 20 * time.Second}
+	f.svc.cardTx.bounds = &b
+
+	type reached struct {
+		pid     int32
+		stmtErr error
+	}
+	reachedCh := make(chan reached, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- f.svc.runLockedCardTx(context.Background(), f.userID, run, f.anchorOf(run), true, nil,
+			func(ctx context.Context, tx pgx.Tx, _ *store.Queries, _ store.Run) error {
+				var r reached
+				if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&r.pid); err != nil {
+					return err
+				}
+				_, r.stmtErr = tx.Exec(ctx, `SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`, other)
+				reachedCh <- r
+				<-release
+				return r.stmtErr
+			})
+	}()
+	var r reached
+	select {
+	case r = <-reachedCh:
+	case err := <-done:
+		t.Fatalf("the transaction ended before its hook was reached: %v", err)
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the hook was never reached")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(r.stmtErr, &pgErr) || pgErr.Code != "55P03" {
+		close(release)
+		t.Fatalf("the in-flight statement = %v, want a 55P03 lock wait", r.stmtErr)
+	}
+	f.requireAllFree(run, f.wkr.ID)
+	var state string
+	if err := f.probe.QueryRow(f.ctx, `SELECT state FROM pg_stat_activity WHERE pid = $1`, r.pid).Scan(&state); err != nil || state != "idle in transaction (aborted)" {
+		close(release)
+		t.Fatalf("session state = %q (%v), want an aborted transaction block still open", state, err)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrGateTxNotStarted) || !errors.As(err, &pgErr) {
+			t.Fatalf("transaction = %v, want ErrGateTxNotStarted wrapping the 55P03", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transaction did not return after its hook was released")
+	}
+	if !f.waitBackendGone(r.pid, 100*time.Millisecond) && f.probe.QueryRow(f.ctx, `SELECT state FROM pg_stat_activity WHERE pid = $1`, r.pid).Scan(&state) == nil && state != "idle" {
+		t.Fatalf("session state = %q after the deferred rollback, want idle", state)
+	}
+}

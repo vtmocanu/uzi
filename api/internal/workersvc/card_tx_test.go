@@ -1,0 +1,525 @@
+package workersvc
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
+)
+
+// PRD #4846 unit coverage of the Slack card transaction (runLockedCardTx) without a database:
+// the order of the statements it sends, the classification of every pre-COMMIT failure, the
+// detached rollback and the fail-closed paths. The locking behaviour against a real PostgreSQL is
+// in card_cancel_livedb_test.go.
+
+// cardFakeTx is a pgx.Tx that records what the card transaction sends. A method it does not
+// implement panics through the nil embedded pgx.Tx, which no card path may reach.
+type cardFakeTx struct {
+	pgx.Tx
+	log *[]string
+	// execErr maps a substring of an Exec statement to the error that statement returns.
+	execErr map[string]error
+	// rowErr maps a store query name to the error its QueryRow Scan returns.
+	rowErr map[string]error
+	// probe is what GetRunWorkerRef scans.
+	probe     pgtype.UUID
+	setArgs   []any
+	commitErr error
+	committed bool
+	// rollbackCtxErr and rollbackHasDeadline record the context the rollback ran under.
+	rollbackCalls       int
+	rollbackCtxErr      error
+	rollbackHasDeadline bool
+}
+
+func (t *cardFakeTx) record(s string) { *t.log = append(*t.log, s) }
+
+func (t *cardFakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	label := "exec"
+	switch {
+	case strings.Contains(sql, "ISOLATION LEVEL READ COMMITTED"):
+		label = "isolation"
+	case strings.Contains(sql, "set_config"):
+		label = "set_config"
+		t.setArgs = args
+	}
+	t.record(label)
+	for sub, err := range t.execErr {
+		if strings.Contains(sql, sub) {
+			return pgconn.CommandTag{}, err
+		}
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+func (t *cardFakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	name := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(sql, "\n", 2)[0], "-- name:"))
+	name = strings.Fields(name)[0]
+	t.record(name)
+	return cardFakeRow{name: name, err: t.rowErr[name], probe: t.probe}
+}
+
+func (t *cardFakeTx) Commit(context.Context) error {
+	t.record("commit")
+	if t.commitErr != nil {
+		return t.commitErr
+	}
+	t.committed = true
+	return nil
+}
+
+func (t *cardFakeTx) Rollback(ctx context.Context) error {
+	t.rollbackCalls++
+	t.rollbackCtxErr = ctx.Err()
+	_, t.rollbackHasDeadline = ctx.Deadline()
+	t.record("rollback")
+	return nil
+}
+
+type cardFakeRow struct {
+	name  string
+	err   error
+	probe pgtype.UUID
+}
+
+// Scan fills only the single column GetRunWorkerRef reads; every other row scans as its zero value.
+func (r cardFakeRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if r.name == "GetRunWorkerRef" {
+		*dest[0].(*pgtype.UUID) = r.probe
+	}
+	return nil
+}
+
+type cardFakeBeginner struct {
+	tx  *cardFakeTx
+	err error
+}
+
+func (b cardFakeBeginner) Begin(context.Context) (pgx.Tx, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	return b.tx, nil
+}
+
+func newCardFakeTx() (*cardFakeTx, *[]string) {
+	log := &[]string{}
+	return &cardFakeTx{log: log}, log
+}
+
+// emptyCardAnchor matches the zero-valued anchor row the fake scans, so the authority checks pass.
+var emptyCardAnchor = CardAnchor{}
+
+func noopCardFn(context.Context, pgx.Tx, *store.Queries, store.Run) error { return nil }
+
+// runCardTx runs the transaction once against tx with the given hook and lockWorker, and reports
+// whether fn ran.
+func runCardTx(s *Service, lockWorker bool, before func(context.Context, pgx.Tx) error, fn func(context.Context, pgx.Tx, *store.Queries, store.Run) error) (ran bool, err error) {
+	err = s.runLockedCardTx(context.Background(), uuid.New(), uuid.New(), emptyCardAnchor, lockWorker, before,
+		func(ctx context.Context, tx pgx.Tx, q *store.Queries, run store.Run) error {
+			ran = true
+			return fn(ctx, tx, q, run)
+		})
+	return ran, err
+}
+
+// The production values are pinned here on purpose: a change to a bound is a reviewed decision, and
+// each invariant is what keeps the bounds ordered (a lock wait ends before its statement does, a
+// statement before its transaction, an idle session before its transaction).
+func TestCardTxProductionBounds(t *testing.T) {
+	b := cardTxProductionBounds()
+	if b.lock != 2*time.Second || b.statement != 5*time.Second || b.idle != 10*time.Second || b.transaction != 15*time.Second {
+		t.Fatalf("production bounds = %+v, want lock 2s, statement 5s, idle 10s, transaction 15s", b)
+	}
+	if !(b.lock < b.statement && b.statement < b.transaction) {
+		t.Fatalf("bounds %+v must keep lock < statement < transaction", b)
+	}
+	if !(b.idle < b.transaction) {
+		t.Fatalf("bounds %+v must keep idle < transaction", b)
+	}
+	for name, d := range map[string]time.Duration{"lock": b.lock, "statement": b.statement, "idle": b.idle, "transaction": b.transaction} {
+		if d <= 0 {
+			t.Fatalf("%s bound %v must be positive (zero disables a timeout)", name, d)
+		}
+	}
+}
+
+// The session bounds go out in ONE statement, with the production values as arguments, and the
+// statement names every setting it sets.
+func TestRunLockedCardTxSendsTheProductionBoundsInOneStatement(t *testing.T) {
+	tx, log := newCardFakeTx()
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	if _, err := runCardTx(s, true, nil, noopCardFn); err != nil {
+		t.Fatal(err)
+	}
+	want := []any{"2000ms", "5000ms", "10000ms", "15000ms"}
+	if !reflect.DeepEqual(tx.setArgs, want) {
+		t.Fatalf("set_config args = %v, want %v", tx.setArgs, want)
+	}
+	var sets int
+	for _, e := range *log {
+		if e == "set_config" {
+			sets++
+		}
+	}
+	if sets != 1 {
+		t.Fatalf("session bounds took %d statements, want 1 (log %v)", sets, *log)
+	}
+	for _, name := range []string{"'lock_timeout'", "'statement_timeout'", "'idle_in_transaction_session_timeout'", "'transaction_timeout'"} {
+		if !strings.Contains(cardTxBoundsSQL, name) {
+			t.Fatalf("bounds statement does not set %s:\n%s", name, cardTxBoundsSQL)
+		}
+	}
+	if !strings.Contains(cardTxBoundsSQL, "server_version_num") {
+		t.Fatalf("transaction_timeout must sit behind the server version test:\n%s", cardTxBoundsSQL)
+	}
+}
+
+// The override seam replaces the values and nothing else.
+func TestRunLockedCardTxHonoursTheBoundsOverride(t *testing.T) {
+	tx, _ := newCardFakeTx()
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	s.cardTx.bounds = &cardTxBounds{lock: 300 * time.Millisecond, statement: 20 * time.Second, idle: time.Second, transaction: 20 * time.Second}
+	if _, err := runCardTx(s, true, nil, noopCardFn); err != nil {
+		t.Fatal(err)
+	}
+	want := []any{"300ms", "20000ms", "1000ms", "20000ms"}
+	if !reflect.DeepEqual(tx.setArgs, want) {
+		t.Fatalf("set_config args = %v, want %v", tx.setArgs, want)
+	}
+}
+
+// The session bounds are the first thing after BEGIN and the isolation level: before the caller's
+// own pre-lock step and before any row lock.
+func TestRunLockedCardTxSetsBoundsBeforeAnyLock(t *testing.T) {
+	tx, log := newCardFakeTx()
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	before := func(context.Context, pgx.Tx) error { tx.record("beforeRowLocks"); return nil }
+	if _, err := runCardTx(s, true, before, noopCardFn); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"isolation", "set_config", "beforeRowLocks",
+		"GetRunWorkerRef", "LockOwnedRunForCard", "LockSlackRunMessageForUpdate", "LockSlackActorForShare",
+		"commit", "rollback",
+	}
+	if !reflect.DeepEqual(*log, want) {
+		t.Fatalf("statement order = %v, want %v", *log, want)
+	}
+	if !tx.committed {
+		t.Fatal("transaction not committed")
+	}
+}
+
+// Without lockWorker the unlocked worker read and the worker lock are skipped, and no before-step
+// is required.
+func TestRunLockedCardTxWithoutWorkerLock(t *testing.T) {
+	tx, log := newCardFakeTx()
+	tx.probe = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	if _, err := runCardTx(s, false, nil, noopCardFn); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"isolation", "set_config", "LockOwnedRunForCard", "LockSlackRunMessageForUpdate", "LockSlackActorForShare", "commit", "rollback"}
+	if !reflect.DeepEqual(*log, want) {
+		t.Fatalf("statement order = %v, want %v", *log, want)
+	}
+}
+
+// A run that holds a worker locks it between the unlocked read and the run lock.
+func TestRunLockedCardTxLocksTheWorkerBeforeTheRun(t *testing.T) {
+	tx, log := newCardFakeTx()
+	tx.probe = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	// The fake scans a zero run, whose worker_id is NULL: a worker that was released between the
+	// read and the lock proceeds under the worker lock it already holds.
+	if _, err := runCardTx(s, true, nil, noopCardFn); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"isolation", "set_config",
+		"GetRunWorkerRef", "GetWorkerForUpdate", "LockOwnedRunForCard", "LockSlackRunMessageForUpdate", "LockSlackActorForShare",
+		"commit", "rollback",
+	}
+	if !reflect.DeepEqual(*log, want) {
+		t.Fatalf("statement order = %v, want %v", *log, want)
+	}
+}
+
+// A worker row that is gone when it is locked is a retry, decided before the run is locked.
+func TestRunLockedCardTxVanishedWorkerIsRetry(t *testing.T) {
+	tx, log := newCardFakeTx()
+	tx.probe = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	tx.rowErr = map[string]error{"GetWorkerForUpdate": pgx.ErrNoRows}
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	ran, err := runCardTx(s, true, nil, noopCardFn)
+	if !errors.Is(err, ErrCardRetry) || errors.Is(err, ErrGateTxNotStarted) {
+		t.Fatalf("err = %v, want ErrCardRetry unchanged", err)
+	}
+	if ran {
+		t.Fatal("fn ran")
+	}
+	for _, e := range *log {
+		if e == "LockOwnedRunForCard" {
+			t.Fatalf("the run was locked after the worker row vanished: %v", *log)
+		}
+	}
+}
+
+// An absent run (or another owner's) is ErrRunNotFound at the unlocked read, before any row lock,
+// and at the run lock.
+func TestRunLockedCardTxAbsentRunIsNotFound(t *testing.T) {
+	t.Run("worker read", func(t *testing.T) {
+		tx, log := newCardFakeTx()
+		tx.rowErr = map[string]error{"GetRunWorkerRef": pgx.ErrNoRows}
+		s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+		ran, err := runCardTx(s, true, nil, noopCardFn)
+		if !errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrGateTxNotStarted) || ran {
+			t.Fatalf("err = %v ran = %v, want ErrRunNotFound and fn not run", err, ran)
+		}
+		for _, e := range *log {
+			if e == "GetWorkerForUpdate" || e == "LockOwnedRunForCard" {
+				t.Fatalf("a row lock was taken for an absent run: %v", *log)
+			}
+		}
+	})
+	t.Run("run lock", func(t *testing.T) {
+		tx, _ := newCardFakeTx()
+		tx.rowErr = map[string]error{"LockOwnedRunForCard": pgx.ErrNoRows}
+		s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+		ran, err := runCardTx(s, true, nil, noopCardFn)
+		if !errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrGateTxNotStarted) || ran {
+			t.Fatalf("err = %v ran = %v, want ErrRunNotFound and fn not run", err, ran)
+		}
+	})
+	t.Run("presser link", func(t *testing.T) {
+		tx, _ := newCardFakeTx()
+		tx.rowErr = map[string]error{"LockSlackActorForShare": pgx.ErrNoRows}
+		s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+		ran, err := runCardTx(s, true, nil, noopCardFn)
+		if !errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrGateTxNotStarted) || ran {
+			t.Fatalf("err = %v ran = %v, want ErrRunNotFound and fn not run", err, ran)
+		}
+	})
+}
+
+// The anchor check runs after the run lock and before the owner's link; no anchor row is a moved
+// card, and fn does not run.
+func TestRunLockedCardTxMissingAnchorIsMoved(t *testing.T) {
+	tx, log := newCardFakeTx()
+	tx.rowErr = map[string]error{"LockSlackRunMessageForUpdate": pgx.ErrNoRows}
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	ran, err := runCardTx(s, true, nil, noopCardFn)
+	if !errors.Is(err, ErrCardAnchorMoved) || errors.Is(err, ErrGateTxNotStarted) || ran {
+		t.Fatalf("err = %v ran = %v, want ErrCardAnchorMoved and fn not run", err, ran)
+	}
+	for _, e := range *log {
+		if e == "LockSlackActorForShare" {
+			t.Fatalf("the owner's row was locked after the anchor refused: %v", *log)
+		}
+	}
+}
+
+// Every failure before COMMIT that is not a typed refusal is a definite not-written outcome with its
+// cause still reachable, and fn never runs for a setup failure.
+func TestRunLockedCardTxSetupFailuresAreNotStarted(t *testing.T) {
+	lockWait := &pgconn.PgError{Code: "55P03"}
+	deadlock := &pgconn.PgError{Code: "40P01"}
+	statementTimeout := &pgconn.PgError{Code: "57014"}
+	cases := map[string]struct {
+		beginErr error
+		execErr  map[string]error
+		rowErr   map[string]error
+		before   func(context.Context, pgx.Tx) error
+		fnErr    error
+		want     error
+		fnRuns   bool
+	}{
+		"begin":               {beginErr: errors.New("begin failed")},
+		"isolation":           {execErr: map[string]error{"ISOLATION": errors.New("exec failed")}},
+		"session bounds":      {execErr: map[string]error{"set_config": statementTimeout}, want: statementTimeout},
+		"before row locks":    {before: func(context.Context, pgx.Tx) error { return lockWait }, want: lockWait},
+		"worker read":         {rowErr: map[string]error{"GetRunWorkerRef": errors.New("read failed")}},
+		"run lock wait":       {rowErr: map[string]error{"LockOwnedRunForCard": lockWait}, want: lockWait},
+		"anchor deadlock":     {rowErr: map[string]error{"LockSlackRunMessageForUpdate": deadlock}, want: deadlock},
+		"owner lock timeout":  {rowErr: map[string]error{"LockSlackActorForShare": lockWait}, want: lockWait},
+		"fn unclassified":     {fnErr: errors.New("write failed"), fnRuns: true},
+		"fn statement cancel": {fnErr: statementTimeout, want: statementTimeout, fnRuns: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tx, _ := newCardFakeTx()
+			tx.execErr, tx.rowErr = tc.execErr, tc.rowErr
+			s := &Service{txBeginner: cardFakeBeginner{tx: tx, err: tc.beginErr}}
+			ran, err := runCardTx(s, true, tc.before, func(context.Context, pgx.Tx, *store.Queries, store.Run) error { return tc.fnErr })
+			if !errors.Is(err, ErrGateTxNotStarted) {
+				t.Fatalf("err = %v, want ErrGateTxNotStarted", err)
+			}
+			if errors.Is(err, ErrCommitUncertain) {
+				t.Fatalf("a failure before COMMIT must not be uncertain: %v", err)
+			}
+			want := tc.want
+			if tc.fnErr != nil {
+				want = tc.fnErr
+			}
+			if want != nil && !errors.Is(err, want) {
+				t.Fatalf("err = %v, want the cause %v reachable", err, want)
+			}
+			if pgWant, ok := want.(*pgconn.PgError); ok {
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != pgWant.Code {
+					t.Fatalf("err = %v, want *pgconn.PgError %s reachable through errors.As", err, pgWant.Code)
+				}
+			}
+			if ran != tc.fnRuns {
+				t.Fatalf("fn ran = %v, want %v", ran, tc.fnRuns)
+			}
+			if tx.committed {
+				t.Fatal("a failed transaction committed")
+			}
+		})
+	}
+}
+
+// The typed refusals an fn can return reach the caller unchanged, so the handler can name them.
+func TestRunLockedCardTxPassesTypedErrorsThrough(t *testing.T) {
+	for name, typed := range map[string]error{
+		"terminal":        ErrRunTerminal,
+		"pending outcome": ErrOutcomePendingConfirmationRequired,
+		"eval trial":      ErrEvalInputNotAllowed,
+		"anchor moved":    ErrCardAnchorMoved,
+		"invalidated":     ErrCardDeliveryInvalidated,
+		"retry":           ErrCardRetry,
+		"run not found":   ErrRunNotFound,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx, _ := newCardFakeTx()
+			s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+			_, err := runCardTx(s, true, nil, func(context.Context, pgx.Tx, *store.Queries, store.Run) error { return typed })
+			if err != typed {
+				t.Fatalf("err = %v, want %v unchanged", err, typed)
+			}
+			if tx.committed {
+				t.Fatal("a refused card committed")
+			}
+		})
+	}
+	t.Run("beforeRowLocks", func(t *testing.T) {
+		tx, _ := newCardFakeTx()
+		s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+		_, err := runCardTx(s, true, func(context.Context, pgx.Tx) error { return ErrRunTerminal }, noopCardFn)
+		if err != ErrRunTerminal {
+			t.Fatalf("err = %v, want ErrRunTerminal unchanged", err)
+		}
+	})
+}
+
+// COMMIT is the one uncertain step, and it is attempted once.
+func TestRunLockedCardTxCommitErrorIsUncertain(t *testing.T) {
+	boom := &pgconn.PgError{Code: "40001"}
+	tx, log := newCardFakeTx()
+	tx.commitErr = boom
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	ran, err := runCardTx(s, true, nil, noopCardFn)
+	if !ran || !errors.Is(err, ErrCommitUncertain) || !errors.Is(err, boom) || errors.Is(err, ErrGateTxNotStarted) {
+		t.Fatalf("ran = %v err = %v, want ErrCommitUncertain wrapping the COMMIT error", ran, err)
+	}
+	commits := 0
+	for _, e := range *log {
+		if e == "commit" {
+			commits++
+		}
+	}
+	if commits != 1 {
+		t.Fatalf("COMMIT attempted %d times, want once (log %v)", commits, *log)
+	}
+}
+
+// The rollback of a transaction that did not commit runs on a context detached from the request:
+// a press whose context was cancelled still sends its ROLLBACK, bounded by a deadline.
+func TestRunLockedCardTxRollsBackOnADetachedContext(t *testing.T) {
+	tx, _ := newCardFakeTx()
+	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+	ctx, cancel := context.WithCancel(context.Background())
+	err := s.runLockedCardTx(ctx, uuid.New(), uuid.New(), emptyCardAnchor, true,
+		func(ctx context.Context, _ pgx.Tx) error {
+			cancel()
+			return ctx.Err()
+		}, noopCardFn)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrGateTxNotStarted) {
+		t.Fatalf("err = %v, want ErrGateTxNotStarted wrapping context.Canceled", err)
+	}
+	if tx.rollbackCalls != 1 {
+		t.Fatalf("rollback calls = %d, want 1", tx.rollbackCalls)
+	}
+	if tx.rollbackCtxErr != nil {
+		t.Fatalf("the rollback ran on a cancelled context: %v", tx.rollbackCtxErr)
+	}
+	if !tx.rollbackHasDeadline {
+		t.Fatal("the rollback context has no deadline")
+	}
+}
+
+// Without transaction support the card path refuses to run its write unlocked.
+func TestRunLockedCardTxWithoutTransactionSupportFailsClosed(t *testing.T) {
+	s := &Service{}
+	ran, err := runCardTx(s, true, nil, noopCardFn)
+	if !errors.Is(err, ErrGateTxNotStarted) || ran {
+		t.Fatalf("err = %v ran = %v, want ErrGateTxNotStarted and fn not run", err, ran)
+	}
+	_, err = s.CancelFromCard(context.Background(), uuid.New(), uuid.New(), "cancelled from Slack", emptyCardAnchor)
+	if !errors.Is(err, ErrGateTxNotStarted) {
+		t.Fatalf("CancelFromCard without transaction support = %v, want ErrGateTxNotStarted", err)
+	}
+}
+
+// A BEGIN failure of the Cancel entry is a definite not-started outcome, not a refusal.
+func TestCancelFromCardBeginFailureIsNotStarted(t *testing.T) {
+	boom := errors.New("begin refused")
+	s := &Service{txBeginner: cardFakeBeginner{err: boom}}
+	_, err := s.CancelFromCard(context.Background(), uuid.New(), uuid.New(), "cancelled from Slack", CardAnchor{ChannelID: "D1", RootTS: "1.1", PresserSlackID: "U1"})
+	if !errors.Is(err, ErrGateTxNotStarted) || !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want ErrGateTxNotStarted wrapping the begin error", err)
+	}
+}
+
+// The anchor precondition: no anchor row is a moved card; any other lookup error is returned as it
+// is, never as a moved card.
+func TestSlackCardPreconditionLookupErrors(t *testing.T) {
+	check := SlackCardPrecondition("D1", "1.1")
+	tx, _ := newCardFakeTx()
+	tx.rowErr = map[string]error{"LockSlackRunMessageForUpdate": pgx.ErrNoRows}
+	if err := check(context.Background(), store.New(tx), store.Run{ID: uuid.New()}); !errors.Is(err, ErrCardAnchorMoved) {
+		t.Fatalf("no anchor row = %v, want ErrCardAnchorMoved", err)
+	}
+	boom := &pgconn.PgError{Code: "55P03"}
+	tx.rowErr = map[string]error{"LockSlackRunMessageForUpdate": boom}
+	err := check(context.Background(), store.New(tx), store.Run{ID: uuid.New()})
+	if errors.Is(err, ErrCardAnchorMoved) || !errors.Is(err, boom) {
+		t.Fatalf("lookup failure = %v, want the store error unchanged", err)
+	}
+	// The scanned anchor is the zero row (empty coordinates), which names neither D1 nor 1.1.
+	tx.rowErr = nil
+	if err := check(context.Background(), store.New(tx), store.Run{ID: uuid.New()}); !errors.Is(err, ErrCardAnchorMoved) {
+		t.Fatalf("an anchor with other coordinates = %v, want ErrCardAnchorMoved", err)
+	}
+}
+
+// The moved-card and invalidated-card refusals are different errors.
+func TestCardAnchorErrorsAreDistinct(t *testing.T) {
+	if errors.Is(ErrCardAnchorMoved, ErrCardDeliveryInvalidated) || errors.Is(ErrCardDeliveryInvalidated, ErrCardAnchorMoved) {
+		t.Fatal("ErrCardAnchorMoved and ErrCardDeliveryInvalidated must be distinguishable")
+	}
+}
