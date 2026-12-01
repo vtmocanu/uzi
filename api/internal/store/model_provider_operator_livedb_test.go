@@ -619,7 +619,8 @@ func readDownState(ctx context.Context, t *testing.T, pool *pgxpool.Pool, seed d
 // TestOperatorKeyDownGuardsLiveDB: each migration's Down is tested one step from exactly its own
 // version, and refuses with its own sentinel while the state it guards exists. A refusal changes nothing
 // the test reads: every seeded row is still there with the same values in the columns readDownState
-// projects (the down*SQL reads; custody set_by and set_at and evidence probed_at are not among them), every
+// projects (the down*SQL reads; custody set_by and set_at, evidence probed_at and revision engine are not
+// among them), every
 // guarded table keeps exactly its row identities, and the goose head and (for 00553) the tables are all
 // still there.
 func TestOperatorKeyDownGuardsLiveDB(t *testing.T) {
