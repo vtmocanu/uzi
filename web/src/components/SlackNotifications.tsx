@@ -2,13 +2,14 @@
 // Shows the link status (unlinked / pending confirmation / confirmed), a per-user
 // enable toggle (default on), a manual member-ID override for when the email
 // auto-match misses, and a self-test DM. All writes are self-scoped — a user can
-// only ever touch their own mapping.
+// only ever touch their own mapping. Below the toggle, a per-event-class choice
+// (PRD #4849) of whether uzi pings you or only updates the live run card.
 
 import { useState } from "react";
-import { api, type SlackLink } from "../lib/api";
+import { api, type SlackLink, type SlackNotifyPrefs } from "../lib/api";
 import { errorMessage } from "../lib/apiError";
 import { useAsyncData } from "../lib/useAsyncData";
-import { Alert, Badge, type BadgeTone, Button, Card, Field, Input, SectionTitle, Skeleton } from "./ui";
+import { Alert, Badge, type BadgeTone, Button, Card, Field, Input, SectionTitle, Select, Skeleton } from "./ui";
 import { DocLink } from "./DocLink";
 import { DOC_SLACK } from "../lib/doclinks";
 
@@ -30,6 +31,30 @@ const WORKSPACE_ALERT: Record<Exclude<SlackLink["workspace"], "connected">, stri
   error: "Slack is temporarily unavailable — an admin can check Admin Settings → Slack.",
 };
 
+type PrefOption = { value: string; label: string };
+const PING_OR_CARD: PrefOption[] = [
+  { value: "ping", label: "Ping me" },
+  { value: "card_only", label: "Card only" },
+];
+
+// One row per configurable event class. Decisions, owner-action holds and account notices
+// always post, so they have no row (see ALWAYS_POSTED below). Automation offers Off rather
+// than Card only, and no digest option until the digest work (#4850) ships.
+const PREF_ROWS: { key: keyof SlackNotifyPrefs; label: string; hint: string; options: PrefOption[] }[] = [
+  { key: "outcome", label: "Run finished", hint: "Completed, failed, cancelled", options: PING_OR_CARD },
+  { key: "progress", label: "Progress", hint: "Milestone lines, usage-limit pause and resume", options: PING_OR_CARD },
+  { key: "health", label: "Health", hint: "Stalled, looping, near deadline, waiting for a worker", options: PING_OR_CARD },
+  {
+    key: "automation",
+    label: "Automation",
+    hint: "Scheduled runs paused, CI auto-fix and MR rework stopped, judge reviews",
+    options: [
+      { value: "ping", label: "Ping me" },
+      { value: "off", label: "Off" },
+    ],
+  },
+];
+
 export function SlackNotifications() {
   const [link, setLink] = useState<SlackLink | null>(null);
   const [busy, setBusy] = useState(false);
@@ -50,6 +75,37 @@ export function SlackNotifications() {
     { fallback: "Failed to load notification settings" },
   );
   const [error, setError] = useState("");
+
+  const [prefs, setPrefs] = useState<SlackNotifyPrefs | null>(null);
+  const [savingPref, setSavingPref] = useState<keyof SlackNotifyPrefs | null>(null);
+  const { loading: prefsLoading, error: prefsLoadError } = useAsyncData(
+    async ({ isCurrent }) => {
+      const loaded = await api.getMySlackPrefs();
+      if (!isCurrent()) return;
+      setPrefs(loaded);
+    },
+    [],
+    { fallback: "Failed to load Slack ping preferences" },
+  );
+
+  // Saves one class (a PUT with just that key). The select shows the new value at once; a
+  // failure puts the previous value back and reports the error.
+  const savePref = async (key: keyof SlackNotifyPrefs, value: string) => {
+    if (prefs === null) return;
+    const previous = prefs;
+    setError("");
+    setNotice("");
+    setSavingPref(key);
+    setPrefs({ ...prefs, [key]: value } as SlackNotifyPrefs);
+    try {
+      setPrefs(await api.setMySlackPrefs({ [key]: value } as Partial<SlackNotifyPrefs>));
+    } catch (err) {
+      setPrefs(previous);
+      setError(errorMessage(err, "Failed to save the Slack ping preference"));
+    } finally {
+      setSavingPref(null);
+    }
+  };
 
   const toggleNotify = async (notify: boolean) => {
     setError("");
@@ -117,7 +173,7 @@ export function SlackNotifications() {
         </p>
       </div>
 
-      {(error || loadError) && <Alert message={error || loadError} />}
+      {(error || loadError || prefsLoadError) && <Alert message={error || loadError || prefsLoadError} />}
       {notice && <Alert tone="success" message={notice} />}
 
       {loading || link === null ? (
@@ -159,6 +215,60 @@ export function SlackNotifications() {
             />
             <span className="text-fg">Send me Slack notifications about my runs</span>
           </label>
+
+          <div className="space-y-3">
+            <h3 className="text-sm font-medium text-fg">Choosing what pings you</h3>
+            {!link.notify && (
+              <p className="text-sm text-muted">Turn on Slack notifications above to change these.</p>
+            )}
+            {prefsLoading ? (
+              <Skeleton className="h-24 w-full" />
+            ) : (
+              prefs !== null && (
+                <>
+                  <div className="divide-y divide-edge">
+                    {PREF_ROWS.map((row) => (
+                      <div key={row.key} className="flex flex-wrap items-center justify-between gap-3 py-2">
+                        <div className="min-w-0 flex-1">
+                          <label htmlFor={`slack-pref-${row.key}`} className="block text-sm font-medium text-fg">
+                            {row.label}
+                          </label>
+                          <p id={`slack-pref-${row.key}-hint`} className="text-xs text-muted">
+                            {row.hint}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {savingPref === row.key && <span className="text-xs text-muted">Saving…</span>}
+                          <div className="w-36">
+                            <Select
+                              id={`slack-pref-${row.key}`}
+                              aria-describedby={`slack-pref-${row.key}-hint`}
+                              value={prefs[row.key]}
+                              disabled={!link.notify || controlsDisabled || savingPref !== null}
+                              onChange={(e) => savePref(row.key, e.target.value)}
+                            >
+                              {row.options.map((o) => (
+                                <option key={o.value} value={o.value}>
+                                  {o.label}
+                                </option>
+                              ))}
+                            </Select>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-sm text-muted">
+                    Card only means the live run card keeps updating silently, with no thread reply.
+                  </p>
+                  <p className="text-sm text-muted">
+                    Always posted: decisions (plan approval, questions), holds that need you, scope-capped
+                    completions, credential switches and account notices.
+                  </p>
+                </>
+              )
+            )}
+          </div>
 
           <div className="space-y-3">
             <Field label="Slack member ID override" htmlFor="slack-override">

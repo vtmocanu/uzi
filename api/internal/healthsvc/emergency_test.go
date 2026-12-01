@@ -440,3 +440,38 @@ func TestEmergency_DisabledWithoutSlackOrSignal(t *testing.T) {
 		t.Fatalf("posts = %d, want 0 when the path is disabled", len(got))
 	}
 }
+
+// kindRecordingSlacker records the renders the emergency path publishes straight to Slack.
+type kindRecordingSlacker struct {
+	mu      sync.Mutex
+	renders []notifysvc.SlackRender
+}
+
+func (k *kindRecordingSlacker) PublishNotification(_ uuid.UUID, r notifysvc.SlackRender) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.renders = append(k.renders, r)
+}
+
+// TestEmergency_PublishesHealthEpisodeKind: the in-memory notice has no notifications row to
+// take a kind from, so it sets health_episode itself and the notifier classifies it as an
+// account notice (PRD #4849).
+func TestEmergency_PublishesHealthEpisodeKind(t *testing.T) {
+	a1 := uuid.New()
+	h := newEmergencyHarness(t, a1)
+	h.st.openRetErr = pg53100()
+	rec := &kindRecordingSlacker{}
+	h.rec.WithEmergencySlack(rec, h.sig)
+
+	h.tick()
+	h.tick()
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.renders) != 1 {
+		t.Fatalf("published %d renders, want 1", len(rec.renders))
+	}
+	if got := rec.renders[0].Kind; got != "health_episode" {
+		t.Errorf("emergency render Kind = %q, want health_episode", got)
+	}
+}

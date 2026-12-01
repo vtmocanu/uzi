@@ -127,6 +127,11 @@ func New(q Store, slack Slacker, cap int, logger *slog.Logger) *Service {
 // notifier stamps that row delivered once the DM is posted (or the owner has no Slack
 // link). Zero means not durable. Notify and the Redeliverer set it; callers never do
 // (Notify overwrites it).
+//
+// Kind is the notifications.kind of the row the render belongs to, set by publish (Notify
+// and PublishPersisted) and by the Redeliverer; callers need not set it. The notifier
+// classifies a Slack delivery by it (PRD #4849). It is never part of durableRender: the row
+// already stores its own kind, so the stored render JSON stays unchanged.
 type SlackRender struct {
 	Title      string
 	Body       string
@@ -139,6 +144,7 @@ type SlackRender struct {
 	DeliveryTag  string
 	CodexAccount *CodexAccountFence
 	DeliveryID   uuid.UUID
+	Kind         string
 }
 
 // durableRender is the persisted form of a SlackRender (notifications.slack_render). It is
@@ -304,6 +310,10 @@ func (s *Service) publish(ctx context.Context, row store.Notification, n Notific
 	// entirely inside the notifier and never surfaces here.
 	if s.slack != nil && n.Slack != nil {
 		r := *n.Slack
+		r.Kind = row.Kind
+		if r.Kind == "" {
+			r.Kind = n.Kind
+		}
 		r.DeliveryID = uuid.Nil
 		if durable {
 			r.DeliveryID = row.ID
@@ -397,3 +407,10 @@ func (s *Service) NotifyEarlyReset(ctx context.Context, userID, secretID uuid.UU
 		},
 	})
 }
+
+// SlackSuppressedReasonPreference is the notifications.slack_suppressed_reason a durable row is
+// settled with when the owner's Slack notification preference held its DM back (PRD #4849). The
+// row is stamped delivered so the claim query stops selecting it, and this reason records why no
+// DM went out. It lives here with the other notifications-row vocabulary; the slacksvc notifier
+// passes it to MarkNotificationSlackDelivered.
+const SlackSuppressedReasonPreference = "preference"

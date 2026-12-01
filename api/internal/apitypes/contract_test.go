@@ -107,6 +107,7 @@ func contractCases() []contractCase {
 		newContractCase[AdminUsageDTO]("admin_usage"),
 		newContractCase[RunOutcomesDTO]("run_outcomes"),
 		newContractCase[UserSettingsDTO]("user_settings"),
+		newContractCase[SlackNotifyPrefsDTO]("slack_notify_prefs"),
 		newContractCase[ProviderDTO]("provider"),
 		newContractCase[AdminSharedProviderDTO]("admin_shared_provider"),
 		newContractCase[AdminSharedProviderListDTO]("admin_shared_provider_list"),

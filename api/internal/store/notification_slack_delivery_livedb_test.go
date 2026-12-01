@@ -110,6 +110,9 @@ func TestNotificationSlackDeliveryLiveDB(t *testing.T) {
 		if r.SlackAttempts != 2 {
 			t.Errorf("claimed attempts = %d, want 2 (insert=1, claim bumps)", r.SlackAttempts)
 		}
+		if r.Kind != fresh.Kind || r.Kind != "ci_autofix_halted" {
+			t.Errorf("claimed kind = %q, want %q (the row's own kind, for the owner's Slack preference)", r.Kind, "ci_autofix_halted")
+		}
 		if _, ok := got[plain.ID]; ok {
 			t.Errorf("non-durable row was claimed")
 		}
@@ -150,6 +153,67 @@ func TestNotificationSlackDeliveryLiveDB(t *testing.T) {
 		}
 		if _, ok := claim(anyStale, 5, 100)[n.ID]; ok {
 			t.Errorf("delivered row was claimed")
+		}
+	})
+
+	t.Run("suppressed row is settled once and never claimed", func(t *testing.T) {
+		u := newUser()
+		n := insert(u, render)
+		if n.SlackSuppressedReason.Valid {
+			t.Fatalf("a fresh row carries slack_suppressed_reason %q, want NULL", n.SlackSuppressedReason.String)
+		}
+		type settled struct {
+			at     time.Time
+			reason *string
+		}
+		read := func() settled {
+			var out settled
+			if err := pool.QueryRow(ctx, `SELECT slack_delivered_at, slack_suppressed_reason FROM notifications WHERE id = $1`, n.ID).
+				Scan(&out.at, &out.reason); err != nil {
+				t.Fatalf("read settled state: %v", err)
+			}
+			return out
+		}
+		if err := q.MarkNotificationSlackSuppressed(ctx, store.MarkNotificationSlackSuppressedParams{ID: n.ID, Reason: "preference"}); err != nil {
+			t.Fatalf("suppress: %v", err)
+		}
+		first := read()
+		if first.reason == nil || *first.reason != "preference" {
+			t.Fatalf("slack_suppressed_reason = %v, want preference", first.reason)
+		}
+		if _, ok := claim(anyStale, 5, 100)[n.ID]; ok {
+			t.Errorf("a suppressed row was claimed for redelivery")
+		}
+
+		time.Sleep(20 * time.Millisecond)
+		if err := q.MarkNotificationSlackSuppressed(ctx, store.MarkNotificationSlackSuppressedParams{ID: n.ID, Reason: "other"}); err != nil {
+			t.Fatalf("second suppress: %v", err)
+		}
+		if err := q.MarkNotificationSlackDelivered(ctx, n.ID); err != nil {
+			t.Fatalf("later delivered mark: %v", err)
+		}
+		second := read()
+		if !first.at.Equal(second.at) {
+			t.Errorf("a later settle moved slack_delivered_at: %v -> %v", first.at, second.at)
+		}
+		if second.reason == nil || *second.reason != "preference" {
+			t.Errorf("a later settle moved slack_suppressed_reason: %v, want preference", second.reason)
+		}
+
+		// A row delivered normally first is never relabelled as suppressed.
+		d := insert(u, render)
+		if err := q.MarkNotificationSlackDelivered(ctx, d.ID); err != nil {
+			t.Fatalf("mark delivered: %v", err)
+		}
+		if err := q.MarkNotificationSlackSuppressed(ctx, store.MarkNotificationSlackSuppressedParams{ID: d.ID, Reason: "preference"}); err != nil {
+			t.Fatalf("suppress after delivered: %v", err)
+		}
+		var reason *string
+		if err := pool.QueryRow(ctx, `SELECT slack_suppressed_reason FROM notifications WHERE id = $1`, d.ID).Scan(&reason); err != nil {
+			t.Fatalf("read reason: %v", err)
+		}
+		if reason != nil {
+			t.Errorf("a delivered row was relabelled suppressed: %q", *reason)
 		}
 	})
 
