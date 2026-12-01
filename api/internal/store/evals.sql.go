@@ -60,7 +60,7 @@ WITH next_trial AS (
 )
 UPDATE eval_trials SET run_id = new_run.id, status = 'running'
 FROM new_run WHERE eval_trials.id = $1
-RETURNING eval_trials.id, eval_trials.eval_id, eval_trials.candidate_id, eval_trials.ordinal, eval_trials.run_id, eval_trials.status, eval_trials.failure_reason, eval_trials.base_sha, eval_trials.wall_deadline_at, eval_trials.finished_at, eval_trials.artifact_receipt_id, eval_trials.artifact_worker_id, eval_trials.artifact_claim_generation, eval_trials.artifact_digest, eval_trials.head_sha, eval_trials.tree_sha, eval_trials.patch, eval_trials.patch_sha256, eval_trials.patch_size, eval_trials.neutral_pack, eval_trials.artifacts_purged_at, eval_trials.queue_ms, eval_trials.active_ms, eval_trials.elapsed_ms, eval_trials.limit_wait_count, eval_trials.usage_finalized_at, eval_trials.usage_snapshot, eval_trials.cost_usd, eval_trials.cost_status
+RETURNING eval_trials.id, eval_trials.eval_id, eval_trials.candidate_id, eval_trials.ordinal, eval_trials.run_id, eval_trials.status, eval_trials.failure_reason, eval_trials.base_sha, eval_trials.wall_deadline_at, eval_trials.finished_at, eval_trials.artifact_receipt_id, eval_trials.artifact_worker_id, eval_trials.artifact_claim_generation, eval_trials.artifact_digest, eval_trials.head_sha, eval_trials.tree_sha, eval_trials.patch, eval_trials.patch_sha256, eval_trials.patch_size, eval_trials.neutral_pack, eval_trials.artifacts_purged_at, eval_trials.queue_ms, eval_trials.active_ms, eval_trials.elapsed_ms, eval_trials.limit_wait_count, eval_trials.usage_finalized_at, eval_trials.usage_snapshot, eval_trials.cost_usd, eval_trials.cost_status, eval_trials.publication_scan_digest, eval_trials.publication_scanned_at
 `
 
 type AdmitEvalTrialParams struct {
@@ -111,6 +111,8 @@ func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) 
 		&i.UsageSnapshot,
 		&i.CostUsd,
 		&i.CostStatus,
+		&i.PublicationScanDigest,
+		&i.PublicationScannedAt,
 	)
 	return i, err
 }
@@ -313,7 +315,7 @@ INSERT INTO eval_trials (eval_id, candidate_id, ordinal, base_sha)
 SELECT c.eval_id, c.id, $1::int, e.base_sha
 FROM eval_candidates c JOIN evals e ON e.id = c.eval_id
 WHERE c.id = $2 AND $1::int BETWEEN 1 AND c.trials
-RETURNING id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status
+RETURNING id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status, publication_scan_digest, publication_scanned_at
 `
 
 type CreateEvalTrialParams struct {
@@ -354,6 +356,8 @@ func (q *Queries) CreateEvalTrial(ctx context.Context, arg CreateEvalTrialParams
 		&i.UsageSnapshot,
 		&i.CostUsd,
 		&i.CostStatus,
+		&i.PublicationScanDigest,
+		&i.PublicationScannedAt,
 	)
 	return i, err
 }
@@ -609,7 +613,7 @@ func (q *Queries) GetEvalTemplateSnapshot(ctx context.Context, userID pgtype.UUI
 }
 
 const getEvalTrialByRun = `-- name: GetEvalTrialByRun :one
-SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1
+SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status, publication_scan_digest, publication_scanned_at FROM eval_trials WHERE run_id = $1
 `
 
 func (q *Queries) GetEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (EvalTrial, error) {
@@ -645,6 +649,8 @@ func (q *Queries) GetEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Eva
 		&i.UsageSnapshot,
 		&i.CostUsd,
 		&i.CostStatus,
+		&i.PublicationScanDigest,
+		&i.PublicationScannedAt,
 	)
 	return i, err
 }
@@ -1031,7 +1037,7 @@ func (q *Queries) LockEvalOwner(ctx context.Context, ownerUserID uuid.UUID) erro
 }
 
 const lockEvalTrialByRun = `-- name: LockEvalTrialByRun :one
-SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status FROM eval_trials WHERE run_id = $1 FOR UPDATE
+SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status, publication_scan_digest, publication_scanned_at FROM eval_trials WHERE run_id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (EvalTrial, error) {
@@ -1067,12 +1073,14 @@ func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Ev
 		&i.UsageSnapshot,
 		&i.CostUsd,
 		&i.CostStatus,
+		&i.PublicationScanDigest,
+		&i.PublicationScannedAt,
 	)
 	return i, err
 }
 
 const nextPendingEvalTrial = `-- name: NextPendingEvalTrial :one
-SELECT t.id, t.eval_id, t.candidate_id, t.ordinal, t.run_id, t.status, t.failure_reason, t.base_sha, t.wall_deadline_at, t.finished_at, t.artifact_receipt_id, t.artifact_worker_id, t.artifact_claim_generation, t.artifact_digest, t.head_sha, t.tree_sha, t.patch, t.patch_sha256, t.patch_size, t.neutral_pack, t.artifacts_purged_at, t.queue_ms, t.active_ms, t.elapsed_ms, t.limit_wait_count, t.usage_finalized_at, t.usage_snapshot, t.cost_usd, t.cost_status FROM eval_trials t
+SELECT t.id, t.eval_id, t.candidate_id, t.ordinal, t.run_id, t.status, t.failure_reason, t.base_sha, t.wall_deadline_at, t.finished_at, t.artifact_receipt_id, t.artifact_worker_id, t.artifact_claim_generation, t.artifact_digest, t.head_sha, t.tree_sha, t.patch, t.patch_sha256, t.patch_size, t.neutral_pack, t.artifacts_purged_at, t.queue_ms, t.active_ms, t.elapsed_ms, t.limit_wait_count, t.usage_finalized_at, t.usage_snapshot, t.cost_usd, t.cost_status, t.publication_scan_digest, t.publication_scanned_at FROM eval_trials t
 JOIN eval_candidates c ON c.id = t.candidate_id AND c.eval_id = t.eval_id
 WHERE t.eval_id = $1 AND t.status = 'not_started' AND t.failure_reason IS NULL AND t.run_id IS NULL
   AND NOT EXISTS (
@@ -1121,6 +1129,8 @@ func (q *Queries) NextPendingEvalTrial(ctx context.Context, evalID uuid.UUID) (E
 		&i.UsageSnapshot,
 		&i.CostUsd,
 		&i.CostStatus,
+		&i.PublicationScanDigest,
+		&i.PublicationScannedAt,
 	)
 	return i, err
 }
