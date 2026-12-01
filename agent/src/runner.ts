@@ -34140,7 +34140,7 @@ export class RunRunner {
     try {
       result = await this.git.withBoundaryProcessSpawner(spawner.spawn, ownerSignal, async () => {
         let bytes: Buffer;
-        // A fresh sink per call: the helper's integer-only phase timing, set only on a normally completed helper run.
+        // A fresh sink per call: the helper's integer-only phase timing, set only from a validated helper timing frame (success or helper-owned refusal).
         const timingSink: PlanningTimingSink = {};
         try { bytes = await this.git.capturePlanningDiff(clonePath, baseCommit, barePath, timingSink); }
         catch (error) {

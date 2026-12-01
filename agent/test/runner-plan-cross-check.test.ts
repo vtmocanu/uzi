@@ -2032,7 +2032,8 @@ describe("U2 real runner checked gate", () => {
   describe("planning capture timing in the worker log (#4911)", () => {
     const CAPTURED = "plan cross-check: planning diff captured";
     const REFUSED = "plan cross-check: planning diff refused";
-    // Local copy of the default planning limits; the real ones are restored in finally.
+    // Local copy of the default planning limits (git.ts PLANNING_LIMITS); the restore in finally is
+    // belt-and-braces, since the harness rebuilds `git` before every test.
     const defaultLimits = { sourceAllowance: 128 * 1024 * 1024, indexAllowance: 2 * 1024 * 1024,
       pathAllowance: 20000, entryAllowance: 30000, directoryAllowance: 2048,
       ignoreAllowance: 128 * 1024 * 1024, ignorePipeAllowance: 2 * 1024 * 1024,
@@ -2102,6 +2103,22 @@ describe("U2 real runner checked gate", () => {
       assert.equal(fields.diagnostic, "total_source_cap");
       assert.deepEqual(Object.keys(fields).sort(), ["diagnostic", "refusal", "timing"]);
       assert.ok(isCount((fields.timing as Record<string, unknown>).total), JSON.stringify(fields));
+    });
+
+    it("a refusal after a successful capture keeps timing on the captured line only", { skip: LINUX_CAPTURE }, async () => {
+      const c = claim();
+      const scan = git.scanPatchForSecrets.bind(git);
+      git.scanPatchForSecrets = async () => ({ trusted: false, findings: [] });
+      rejectAtGate(c.run_id);
+      const { log, warnings, infos } = diagnosticLogger();
+      try { await runLogged(c, checkedExec().exec, log); } finally { git.scanPatchForSecrets = scan; }
+      const gate = gates(c.run_id)[0] as PlanCrossCheckStateRequest;
+      assert.equal(gate.plan_cross_check_diff_refusal, "scan_failed");
+      assert.equal(api.crossCheckRequests.length, 0);
+      const captured = infos.filter((i) => i.message === CAPTURED);
+      assert.equal(captured.length, 1);
+      assert.ok(isCount((captured[0]!.fields as { timing: Record<string, unknown> }).timing.total));
+      assert.deepEqual(refusedFields(warnings), [{ refusal: "scan_failed", diagnostic: "scan_untrusted" }]);
     });
 
     it("a malformed helper timing frame leaves the refusal log without timing", { skip: LINUX_CAPTURE }, async () => {
