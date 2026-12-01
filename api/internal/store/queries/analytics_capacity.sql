@@ -749,11 +749,13 @@ pf AS (
               AND s.bucket_start < @now::timestamptz
             ORDER BY s.user_id, s.user_secret_id, s.bucket_start
             LIMIT 1) AS first_sample,
-           EXISTS (SELECT 1
-                   FROM anthropic_usage_samples s
-                   WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
-                     AND s.bucket_start >= sqlc.arg('from')::timestamptz
-                     AND s.bucket_start < @now::timestamptz) AS in_window,
+           (SELECT s.bucket_start
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start >= sqlc.arg('from')::timestamptz
+              AND s.bucket_start < @now::timestamptz
+            ORDER BY s.user_id, s.user_secret_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
             FROM anthropic_usage_samples s
             WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
@@ -891,11 +893,13 @@ pf AS (
               AND s.bucket_start < @now::timestamptz
             ORDER BY s.user_id, s.user_secret_id, s.bucket_start
             LIMIT 1) AS first_sample,
-           EXISTS (SELECT 1
-                   FROM anthropic_usage_samples s
-                   WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
-                     AND s.bucket_start >= sqlc.arg('from')::timestamptz
-                     AND s.bucket_start < @now::timestamptz) AS in_window,
+           (SELECT s.bucket_start
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start >= sqlc.arg('from')::timestamptz
+              AND s.bucket_start < @now::timestamptz
+            ORDER BY s.user_id, s.user_secret_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
             FROM anthropic_usage_samples s
             WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
@@ -1033,11 +1037,13 @@ pf AS (
               AND s.bucket_start < @now::timestamptz
             ORDER BY s.user_id, s.provider_account_id, s.bucket_start
             LIMIT 1) AS first_sample,
-           EXISTS (SELECT 1
-                   FROM codex_usage_samples s
-                   WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
-                     AND s.bucket_start >= sqlc.arg('from')::timestamptz
-                     AND s.bucket_start < @now::timestamptz) AS in_window,
+           (SELECT s.bucket_start
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start >= sqlc.arg('from')::timestamptz
+              AND s.bucket_start < @now::timestamptz
+            ORDER BY s.user_id, s.provider_account_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
             FROM codex_usage_samples s
             WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
@@ -1081,6 +1087,7 @@ cw AS (
           AND s.bucket_start >= sqlc.arg('from')::timestamptz
           AND s.bucket_start < @now::timestamptz
           AND s.bucket_start < (@bucket_ends::timestamptz[])[w.ord]
+        ORDER BY s.bucket_start
     ) s
     CROSS JOIN LATERAL jsonb_array_elements(s.buckets) AS b(v)
     CROSS JOIN LATERAL (
@@ -1218,11 +1225,13 @@ pf AS (
               AND s.bucket_start < @now::timestamptz
             ORDER BY s.user_id, s.provider_account_id, s.bucket_start
             LIMIT 1) AS first_sample,
-           EXISTS (SELECT 1
-                   FROM codex_usage_samples s
-                   WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
-                     AND s.bucket_start >= sqlc.arg('from')::timestamptz
-                     AND s.bucket_start < @now::timestamptz) AS in_window,
+           (SELECT s.bucket_start
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start >= sqlc.arg('from')::timestamptz
+              AND s.bucket_start < @now::timestamptz
+            ORDER BY s.user_id, s.provider_account_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
             FROM codex_usage_samples s
             WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
@@ -1266,6 +1275,7 @@ cw AS (
           AND s.bucket_start >= sqlc.arg('from')::timestamptz
           AND s.bucket_start < @now::timestamptz
           AND s.bucket_start < (@bucket_ends::timestamptz[])[w.ord]
+        ORDER BY s.bucket_start
     ) s
     CROSS JOIN LATERAL jsonb_array_elements(s.buckets) AS b(v)
     CROSS JOIN LATERAL (
