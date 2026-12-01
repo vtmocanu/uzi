@@ -706,8 +706,10 @@ func TestProviderChatCreateRefusesAnUnusableSourceLiveDB(t *testing.T) {
 
 // TestProviderLanesRefuseAProviderSourcedOwnerLiveDB: a Codex CHECKER lane under a selected Claude
 // source is no longer refused (#4762): it creates one unbound vendor Codex run, usable source or
-// retired. Every other lane keeps refusing a provider-sourced owner (the Claude checker lane, and the
-// Codex job lane, whose legacy refusal is refuseProviderLane).
+// retired. The Claude checker lane is a Provider decision under a selected Claude source since PRD #4322
+// M2: a retired source fails closed as ErrProviderSourceUnusable (never a vendor Claude run, although the
+// owner holds a usable Anthropic token, and never the lane refusal). The Codex job lane keeps its legacy
+// refusal of a provider-sourced owner (refuseProviderLane).
 func TestProviderLanesRefuseAProviderSourcedOwnerLiveDB(t *testing.T) {
 	fx := newProvFix(t)
 	fx.anthropic()
@@ -735,10 +737,11 @@ func TestProviderLanesRefuseAProviderSourcedOwnerLiveDB(t *testing.T) {
 	wantVendorInsert("usable claude source")
 	fx.env.exec(`UPDATE model_providers SET retired_at = now() WHERE id = $1`, fx.provider)
 	wantVendorInsert("retired claude source")
-	// The Claude checker lane and the Codex job lane still refuse the same owner.
+	// The Claude checker lane fails closed on the retired source, and the Codex job lane still refuses
+	// the same owner.
 	before := fx.runCount()
-	if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessClaude), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true}); !errors.Is(err, ErrProviderLaneUnsupported) {
-		t.Fatalf("claude checker lane: err = %v, want provider_lane_unsupported", err)
+	if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessClaude), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true}); !isUnusable(err, SourceUnusableRetired) || errors.Is(err, ErrProviderLaneUnsupported) {
+		t.Fatalf("claude checker lane: err = %v, want provider_source_unusable (retired), never a lane refusal or a vendor Claude checker", err)
 	}
 	if err := fx.svc.refuseProviderLane(fx.env.ctx, fx.env.q, fx.userID, HarnessCodex); !errors.Is(err, ErrProviderLaneUnsupported) {
 		t.Fatalf("codex job lane: err = %v, want provider_lane_unsupported", err)
@@ -773,7 +776,7 @@ func TestProviderCrossCheckFailsClosedToTheHumanGateLiveDB(t *testing.T) {
 		fx.addProvider(pvDefaultMap, true)
 		lead := mustRun(t, fx.env, mustCreate(t, fx).ID)
 		fx.wantBound(lead, 1, fx.keyRev())
-		child, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true, LeadProviderBound: true})
+		child, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true})
 		if err != nil {
 			t.Fatalf("checker creation err = %v, want a vendor Codex checker", err)
 		}
@@ -804,7 +807,7 @@ func TestProviderCrossCheckFailsClosedToTheHumanGateLiveDB(t *testing.T) {
 		fx.wantBound(lead, 1, fx.keyRev())
 		fx.env.exec(`UPDATE user_secrets SET disabled_at = now() WHERE user_id = $1 AND kind IN ('codex_auth','openai_api_key')`, fx.userID)
 		before := fx.runCount()
-		if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true, LeadProviderBound: true}); !errors.Is(err, errNoCredentialForHarness) || errors.Is(err, ErrProviderLaneUnsupported) {
+		if _, _, err := fx.svc.createRunAtomic(fx.env.ctx, fx.userID, h(HarnessCodex), fx.insertAt(nil), harnessCreationOrigin{CheckerLane: true}); !errors.Is(err, errNoCredentialForHarness) || errors.Is(err, ErrProviderLaneUnsupported) {
 			t.Fatalf("checker creation with no vendor Codex credential: err = %v, want errNoCredentialForHarness (the vendor resolution fails, not a lane refusal)", err)
 		}
 		if fx.runCount() != before {

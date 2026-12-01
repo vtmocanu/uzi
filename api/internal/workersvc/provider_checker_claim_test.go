@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -38,24 +39,79 @@ func TestWorkerSupportsProviderCodexChecker(t *testing.T) {
 			}
 		})
 	}
-	// The Claude arm gains no checker lane.
-	if !workerSupportsProvider(store.Worker{ProtocolCapabilities: []string{capability.ClaudeProviderV1}}, harnessClaude, runkind.CrossCheck) {
-		t.Fatal("claude arm of workerSupportsProvider must not consult the Codex checker capability")
+}
+
+// A Claude provider cross_check checker needs claude_provider_checker_v1 on top of claude_provider_v1
+// (PRD #4322 M2): the checker term gates kind cross_check only, so it leaks into no other kind, and
+// neither the judge nor the job capability substitutes for it. Eval grading is gated by the judge
+// capability alone (the checker capability is not part of its conjunction).
+func TestWorkerSupportsProviderClaudeChecker(t *testing.T) {
+	base := []string{capability.ClaudeProviderV1}
+	withChecker := []string{capability.ClaudeProviderV1, capability.ClaudeProviderCheckerV1}
+	withJudgeAndJob := []string{capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1}
+	for _, tc := range []struct {
+		name string
+		caps []string
+		kind string
+		want bool
+	}{
+		{"claude_provider_v1 only, cross_check", base, runkind.CrossCheck, false},
+		{"claude_provider_v1 with the checker capability, cross_check", withChecker, runkind.CrossCheck, true},
+		{"checker capability alone, cross_check", []string{capability.ClaudeProviderCheckerV1}, runkind.CrossCheck, false},
+		{"judge and job capabilities without the checker capability, cross_check", withJudgeAndJob, runkind.CrossCheck, false},
+		{"codex checker capability does not stand in, cross_check", []string{capability.ClaudeProviderV1, capability.CodexProviderCheckerV1}, runkind.CrossCheck, false},
+		{"claude_provider_v1 only, issue", base, runkind.Issue, true},
+		{"claude_provider_v1 with the checker capability, issue", withChecker, runkind.Issue, true},
+		{"claude_provider_v1 with the checker capability, judge", withChecker, runkind.Judge, false},
+		{"claude_provider_v1 with the checker capability, job", withChecker, runkind.Job, false},
+		{"judge capability, judge", []string{capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1}, runkind.Judge, true},
+		{"job capability, job", []string{capability.ClaudeProviderV1, capability.ClaudeProviderJobV1}, runkind.Job, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := workerSupportsProvider(store.Worker{ProtocolCapabilities: tc.caps}, harnessClaude, tc.kind); got != tc.want {
+				t.Fatalf("workerSupportsProvider(claude, %s) = %t, want %t", tc.kind, got, tc.want)
+			}
+		})
+	}
+	// Eval grading needs its own pair and the judge capability: the checker capability is neither
+	// required nor sufficient.
+	grade := []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1}
+	if workerSupportsProvider(store.Worker{ProtocolCapabilities: append(append([]string{}, grade...), capability.ClaudeProviderCheckerV1)}, harnessClaude, runkind.EvalGrade) {
+		t.Error("the Claude checker capability admitted an eval_grade run without the judge capability")
+	}
+	if !workerSupportsProvider(store.Worker{ProtocolCapabilities: append(append([]string{}, grade...), capability.ClaudeProviderJudgeV1)}, harnessClaude, runkind.EvalGrade) {
+		t.Error("the Claude judge capability must admit eval_grade without the checker capability")
 	}
 }
 
-// assembleClaim keeps refusing a provider-bound CLAUDE-harness cross_check even on a worker
-// advertising every capability, while a Codex-harness one gets past the refusal term to the
-// capability check: refused without codex_provider_checker_v1, and (with it) past every refusal and
-// into the claim body, proven by GetRunClaimContext returning the errClaimBodyReached sentinel.
+// assembleClaim claims a provider-bound cross_check checker of either engine once the worker advertises
+// that engine's checker capability (PRD #4574 M2 for Codex, PRD #4322 M2 for Claude): refused without it
+// (the worker-capability backstop in front of the vault open), and, with it, past every refusal and into
+// the claim body, proven by GetRunClaimContext returning the errClaimBodyReached sentinel. A profile-bound
+// (isolated) provider checker stays refused on a fully capable lane worker.
 func TestAssembleClaimProviderCrossCheckLane(t *testing.T) {
 	allCaps := store.Worker{ProtocolCapabilities: append(append([]string{
-		capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1,
+		capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1, capability.ClaudeProviderCheckerV1,
 	}, codexProviderTrio...), capability.CodexProviderJudgeV1, capability.CodexProviderCheckerV1)}
 
 	claude := providerBoundRow(runkind.CrossCheck)
-	if _, err := (&Service{}).assembleClaim(context.Background(), allCaps, claude); !errors.Is(err, errProviderLaneClaimRefused) {
-		t.Fatalf("claude-harness provider cross_check err = %v, want errProviderLaneClaimRefused", err)
+	// A Claude worker with every Claude capability except the checker one (and no Codex checker capability).
+	noClaudeChecker := store.Worker{ProtocolCapabilities: append(append([]string{
+		capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1,
+	}, codexProviderTrio...), capability.CodexProviderJudgeV1, capability.CodexProviderCheckerV1)}
+	if _, err := (&Service{}).assembleClaim(context.Background(), noClaudeChecker, claude); !errors.Is(err, errProviderLaneClaimRefused) {
+		t.Fatalf("claude provider cross_check without the checker capability err = %v, want errProviderLaneClaimRefused", err)
+	}
+	stubClaude := &claimBodySentinelStore{t: t, want: claude.ID}
+	if _, err := (&Service{q: stubClaude}).assembleClaim(context.Background(), allCaps, claude); !errors.Is(err, errClaimBodyReached) {
+		t.Fatalf("claude provider cross_check on a capable worker err = %v, want errClaimBodyReached (refused before the claim body?)", err)
+	}
+	isolated := providerBoundRow(runkind.CrossCheck)
+	isolated.EgressProfileID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	laneWorker := allCaps
+	laneWorker.IsolatedLane = true
+	if _, err := (&Service{}).assembleClaim(context.Background(), laneWorker, isolated); !errors.Is(err, errProviderLaneClaimRefused) {
+		t.Fatalf("isolated claude provider cross_check err = %v, want errProviderLaneClaimRefused", err)
 	}
 
 	codex := providerBoundRow(runkind.CrossCheck)

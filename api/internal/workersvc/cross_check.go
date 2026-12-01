@@ -268,9 +268,11 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 		return store.CrossCheck{}, err
 	}
 	// Only the immutable retry/recover handling above and the lead's frozen binding are read before
-	// the create transaction. Whether a provider-bound lead (or a selected source) has a checker lane
-	// is decided once, in the create transaction under the shared secret-mutation lock
-	// (checkerLaneDecision); the closure re-asserts this binding against the locked lead.
+	// the create transaction. The checker lane is decided once, in the create transaction under the
+	// shared secret-mutation lock (checkerLaneDecision), from the owner's sources and the checker's
+	// engine: the lane no longer reads the lead's binding. The closure only re-asserts the binding
+	// read here against the locked lead, as a fail-closed fence (a lead whose binding changed between
+	// the read and the lock is refused).
 	leadProviderBound := providerBoundRun(locked)
 	_, _, err = s.preparePlanCrossCheckRound(ctx, retryQ, locked, worker, round)
 	if err != nil {
@@ -319,7 +321,8 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, ErrCrossCheckRefused
 		}
 		if providerBoundRun(locked) != leadProviderBound {
-			// The lane decision was taken over a different lead binding: Refused.
+			// The lead's binding changed after it was read: fail closed (the lane decision itself does not
+			// read the binding).
 			return store.Run{}, ErrProviderLaneUnsupported
 		}
 		candidate.RequiredCapabilities = applyInferredCapabilityPolicy(locked, candidate.RequiredCapabilities)
@@ -387,7 +390,7 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, fmt.Errorf("freeze owner steering: %w", e)
 		}
 		return child, nil
-	}, harnessCreationOrigin{CheckerLane: true, LeadProviderBound: leadProviderBound}) // checkerLaneDecision, under the shared secret lock.
+	}, harnessCreationOrigin{CheckerLane: true}) // checkerLaneDecision, under the shared secret lock.
 	if errors.Is(err, errRetry) {
 		return existing, nil
 	}
