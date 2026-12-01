@@ -23,7 +23,8 @@ import {
   type SettlementLiveGit,
   type SettlementRecord,
 } from "../src/recovery-settlement.js";
-import type { RecoveryLiveSettleRequest, RecoverySettleRequest, RecoverySettleResponse } from "../src/protocol.js";
+import { CustodyAuthority, CustodyFenceRefusal } from "../src/custody-authority.js";
+import type { RecoveryExactHold, RecoveryLiveSettleRequest, RecoverySettleRequest, RecoverySettleResponse } from "../src/protocol.js";
 import { FakeRecoveryClient, FakeRecoveryGit } from "./codex-reap-fixture.js";
 import { nullLogger, testGitCacheOptions } from "./helpers.js";
 import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
@@ -1460,5 +1461,170 @@ describe("WorkerClient.settleRecoveryHoldLive wire (issue #1751 M2)", () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+});
+
+describe("PredecessorSettler custody fence (issue #4158)", () => {
+  const HOLD_G = "33333333-3333-4333-8333-333333333333";
+  const REPO_G = "44444444-4444-4444-8444-444444444444";
+  let root: string;
+  let clock: number;
+  let j: SettlementJournal;
+  let cleanup: RecordingCleanup;
+  let lg: FakeLiveGit;
+
+  /** Throws CustodyFenceRefusal like WorkerClient's dispatch check, before recording any call. */
+  class FencingClient extends FakeLiveClient {
+    fenced = true;
+    fenceCalls = 0;
+    reads: Array<{ runId: string; generation: number; holdId: string; repoId: string }> = [];
+    observation: RecoveryExactHold | Error | undefined;
+    override async settleRecoveryHold(runId: string, holdId: string, req: RecoverySettleRequest): Promise<RecoverySettleResponse> {
+      if (this.fenced) { this.fenceCalls++; throw new CustodyFenceRefusal(runId, req.predecessor_generation, 3); }
+      return super.settleRecoveryHold(runId, holdId, req);
+    }
+    override async settleRecoveryHoldLive(runId: string, holdId: string, req: RecoveryLiveSettleRequest): Promise<RecoverySettleResponse> {
+      if (this.fenced) { this.fenceCalls++; throw new CustodyFenceRefusal(runId, req.predecessor_generation, 3); }
+      return super.settleRecoveryHoldLive(runId, holdId, req);
+    }
+    async getExactRecoveryHold(runId: string, generation: number, expected: { holdId: string; repoId: string }): Promise<RecoveryExactHold | undefined> {
+      this.reads.push({ runId, generation, ...expected });
+      if (this.observation instanceof Error) throw this.observation;
+      return this.observation;
+    }
+  }
+
+  const protectedAuthority = (generation = 3) => {
+    const authority = new CustodyAuthority();
+    const registrationToken = Symbol("flight");
+    const token = authority.protect({ runId: RUN, generation, registrationToken, registerNonce: "nonce-a", holdId: HOLD_G, repoId: REPO_G });
+    return { authority, token, registrationToken };
+  };
+  const openHold = (over: Partial<RecoveryExactHold> = {}): RecoveryExactHold => ({
+    run_id: RUN, hold_id: HOLD_G, generation: 3, repo_id: REPO_G, original_worker_id: "22222222-2222-4222-8222-222222222222",
+    original_worker_identity: "original", live_worker_id: "22222222-2222-4222-8222-222222222222", live_run_id: RUN,
+    inventory_guarded: true, state: "open", run_status: "completed", current_claim_generation: 3, claim_released: false, ...over,
+  });
+  const make = (client: FencingClient, authority?: CustodyAuthority) =>
+    new PredecessorSettler({ journal: j, client, cleanup, liveGit: lg, custody: authority, log: nullLogger() });
+  const one = async (): Promise<SettlementRecord | undefined> => (await j.listRun(RUN))[0];
+
+  beforeEach(() => {
+    root = tmp("uzi-settle-custody-");
+    clock = NOW;
+    j = journal(root, () => clock);
+    cleanup = new RecordingCleanup();
+    lg = new FakeLiveGit();
+  });
+
+  it("a refused completed settle is 'skipped' with attempts, nextAttemptAt, backoff and lastReason untouched; it sends once the fence lifts", async () => {
+    const client = new FencingClient();
+    const before = record({ attempts: 2, nextAttemptAt: NOW - 1, lastReason: "ancestry_unknown" });
+    await j.put(before);
+    const settler = make(client);
+    assert.equal(await settler.settleOne(before), "skipped");
+    assert.equal(client.fenceCalls, 1);
+    assert.deepEqual(plain(await one()), plain(before), "the record is byte-for-byte unchanged");
+    assert.deepEqual(cleanup.calls, []);
+    await settler.sweep();
+    assert.equal(client.fenceCalls, 2, "the sweep retries (and is skipped again) without charging an attempt");
+    assert.deepEqual(plain(await one()), plain(before));
+    client.fenced = false;
+    assert.equal(await settler.settleOne(before), "released");
+    assert.equal(client.calls.length, 1);
+  });
+
+  it("a live leg for a fenced generation is skipped BEFORE its sent write-ahead (no put, no call)", async () => {
+    const client = new FencingClient();
+    const { authority } = protectedAuthority();
+    const before = adoptedRecord({ live: liveLeg() });
+    await j.put(before);
+    let puts = 0;
+    const put = j.put.bind(j);
+    j.put = async (rec) => { puts++; return put(rec); };
+    const settler = make(client, authority);
+    await settler.settleLive(RUN);
+    await settler.sweep();
+    assert.equal(puts, 0, "no write-ahead");
+    assert.equal(client.fenceCalls, 0, "the client was never reached");
+    assert.deepEqual(client.liveCalls, []);
+    assert.equal((await one())!.live!.sent, false);
+    assert.deepEqual(plain(await one()), plain(before));
+  });
+
+  it("an in-closure refusal of a live leg restores the prior unsent flag and charges nothing", async () => {
+    const client = new FencingClient();
+    const before = adoptedRecord({ live: liveLeg() });
+    await j.put(before);
+    const settler = make(client); // no pre-check: the client's own dispatch check raises it
+    await settler.settleLive(RUN);
+    assert.equal(client.fenceCalls, 1);
+    assert.deepEqual(plain(await one()), plain(before), "sent restored to false; attempts and backoff untouched");
+    client.fenced = false;
+    await settler.settleLive(RUN);
+    assert.equal(client.liveCalls.length, 1, "the same leg still sends once the fence lifts");
+  });
+
+  it("an in-closure refusal of an already-sent leg keeps sent:true and every counter", async () => {
+    const client = new FencingClient();
+    const before = adoptedRecord({ live: liveLeg({ sent: true, attempts: 2, lastReason: "http_503", nextAttemptAt: NOW }) });
+    await j.put(before);
+    await make(client).settleLive(RUN);
+    assert.equal(client.fenceCalls, 1);
+    assert.deepEqual(plain(await one()), plain(before));
+  });
+
+  it("a started or uncertain live dispatch keeps sent:true and today's retry handling", async () => {
+    const client = new FencingClient();
+    client.fenced = false;
+    client.liveAnswers = [new TypeError("fetch failed")];
+    await j.put(adoptedRecord({ live: liveLeg() }));
+    await make(client, protectedAuthority(1).authority).settleLive(RUN);
+    const leg = (await one())!.live!;
+    assert.equal(leg.sent, true);
+    assert.equal(leg.attempts, 1);
+    assert.equal(leg.lastReason, "transport_error");
+  });
+
+  it("the sweep reads each protected run's exact hold at most once and lifts on a terminal run, then sends", async () => {
+    const client = new FencingClient();
+    const { authority, token } = protectedAuthority();
+    client.observation = openHold({ run_status: "completed", current_claim_generation: 4 });
+    await j.put(record());
+    await j.put(record({ holdId: HOLD2, predecessorGeneration: 2, successorGeneration: 3 }));
+    const settler = make(client, authority);
+    client.fenced = false;
+    await settler.sweep();
+    assert.deepEqual(client.reads, [{ runId: RUN, generation: 3, holdId: HOLD_G, repoId: REPO_G }], "one verified read for the run");
+    assert.equal(authority.isCurrent(token), false, "lifted");
+    await settler.sweep();
+    assert.equal(client.reads.length, 1, "nothing protected, nothing read");
+  });
+
+  for (const [label, observation] of [
+    ["a failed read", new Error("boom")],
+    ["an incomplete read", undefined],
+    ["a closed hold on a still-live run", openHold({ state: "discarded", release_evidence: "owner_discard", run_status: "running", live_worker_id: undefined, live_run_id: undefined })],
+    ["an open hold on a live run", openHold({ run_status: "running" })],
+  ] as const) {
+    it(`${label} keeps protection`, async () => {
+      const client = new FencingClient();
+      const { authority, token } = protectedAuthority();
+      client.observation = observation;
+      await make(client, authority).sweep();
+      assert.equal(client.reads.length, 1);
+      assert.equal(authority.isCurrent(token), true);
+    });
+  }
+
+  it("a merge-discarded hold on a terminal run lifts", async () => {
+    const client = new FencingClient();
+    const { authority, token } = protectedAuthority();
+    const hold = openHold({ state: "discarded", release_evidence: "merged_predecessor_discard", run_status: "completed" });
+    delete hold.live_worker_id;
+    delete hold.live_run_id;
+    client.observation = hold;
+    await make(client, authority).sweep();
+    assert.equal(authority.isCurrent(token), false);
   });
 });

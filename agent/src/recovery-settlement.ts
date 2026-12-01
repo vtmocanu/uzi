@@ -27,7 +27,8 @@ import path from "node:path";
 
 import { RequestError } from "./client.js";
 import type { Logger } from "./log.js";
-import type { RecoveryLiveSettleRequest, RecoverySettleRequest, RecoverySettleResponse } from "./protocol.js";
+import { CustodyFenceRefusal, type CustodyAuthority } from "./custody-authority.js";
+import type { RecoveryExactHold, RecoveryLiveSettleRequest, RecoverySettleRequest, RecoverySettleResponse } from "./protocol.js";
 import { canonicalJson } from "./recovery.js";
 import { residueQuarantine } from "./residue-quarantine.js";
 
@@ -127,6 +128,13 @@ export interface RecoverySettleClient {
     req: RecoveryLiveSettleRequest,
     signal?: AbortSignal,
   ): Promise<RecoverySettleResponse>;
+  /** issue #4158: the exact-hold read the sweep's terminal custody lift uses (WorkerClient). */
+  getExactRecoveryHold?(
+    runId: string,
+    generation: number,
+    expected: { holdId: string; repoId: string },
+    signal?: AbortSignal,
+  ): Promise<RecoveryExactHold | undefined>;
 }
 
 /** The slice of a terminal state report (and of its ACK) the settlement lifecycle reads. */
@@ -354,6 +362,10 @@ export interface PredecessorSettlerOptions {
   liveGit?: SettlementLiveGit;
   /** The bound of one live settle RPC (default {@link LIVE_SETTLE_TIMEOUT_MS}; a test shortens it). */
   liveTimeoutMs?: number;
+  /** issue #4158: the runner's shared custody authority. Pre-checks live legs before their
+   *  write-ahead and lets each sweep offer one exact-hold read per protected run to the terminal
+   *  lift. Absent ⇒ no pre-check (the client's own dispatch check still applies). */
+  custody?: CustodyAuthority;
   log: Logger;
 }
 
@@ -412,6 +424,7 @@ export class PredecessorSettler {
   private readonly cleanup: SettlementCleanup;
   private readonly liveGit: SettlementLiveGit | undefined;
   private readonly liveTimeoutMs: number;
+  private readonly custody: CustodyAuthority | undefined;
   private readonly log: Logger;
   /** Per-(runId, holdId) queued lock: the tail of that hold's promise chain (deleted when idle). */
   private readonly holdLocks = new Map<string, Promise<void>>();
@@ -426,6 +439,7 @@ export class PredecessorSettler {
     this.cleanup = opts.cleanup;
     this.liveGit = opts.liveGit;
     this.liveTimeoutMs = opts.liveTimeoutMs ?? LIVE_SETTLE_TIMEOUT_MS;
+    this.custody = opts.custody;
     this.log = opts.log;
   }
 
@@ -618,6 +632,17 @@ export class PredecessorSettler {
    *  on the completed path: a record only becomes `pending_settle` once its completion ACK was
    *  observed. */
   async sweep(signal?: AbortSignal): Promise<void> {
+    // issue #4158: one exact-hold read per protected run per sweep, offered to the terminal lift
+    // before any record is sent, so a successor that finished elsewhere unfences this sweep.
+    // Independent of the journal and the quarantine latch (a read, never a send).
+    const read = this.client.getExactRecoveryHold?.bind(this.client);
+    if (this.custody && read) {
+      try {
+        await this.custody.sweepTerminalLifts((runId, generation, expected) => read(runId, generation, expected, signal), signal);
+      } catch (err) {
+        this.log.warn("recovery settlement: custody lift sweep failed (protection kept)", { error: errText(err) });
+      }
+    }
     if (!this.journal.enabled) return;
     // issue #2213: a latched worker skips the whole sweep at entry; settleLocked and settleLiveLocked
     // also re-check the latch immediately before each send, so a latch that lands mid-sweep stops
@@ -681,6 +706,8 @@ export class PredecessorSettler {
     try {
       res = await this.client.settleRecoveryHold(rec.runId, rec.holdId, req, signal);
     } catch (err) {
+      // issue #4158: a custody refusal is certain-no-POST: no attempt, backoff or reason change.
+      if (err instanceof CustodyFenceRefusal) return "skipped";
       // An aborted attempt (worker shutdown) consumes no attempt: the next life re-sends it.
       if (signal?.aborted) return "skipped";
       if (err instanceof RequestError) {
@@ -881,11 +908,19 @@ export class PredecessorSettler {
         const leg = rec?.live;
         if (!rec || !leg || !isDue(leg.nextAttemptAt, this.journal.now())) return "skipped";
         if (residueQuarantine() !== undefined) return "skipped"; // issue #2213: before the write-ahead
+        // issue #4158: a leg for a fenced generation is not even write-ahead marked as sent.
+        try { this.custody?.check({ runId, targetGeneration: leg.predecessorGeneration }); }
+        catch (err) { if (err instanceof CustodyFenceRefusal) return "skipped"; throw err; }
         // Write-ahead: once `sent` is persisted, the leg survives every lifecycle transition of
         // the record until an answer resolves it (issue #1751 R1).
         const sentRec: SettlementRecord = leg.sent ? rec : { ...rec, live: { ...leg, sent: true } };
         if (!leg.sent && !(await this.journal.put(sentRec))) return "skipped";
-        return this.settleLiveLocked(sentRec, signal);
+        const result = await this.settleLiveLocked(sentRec, signal);
+        if (result !== "fenced") return result;
+        // The refusal fired before any I/O, so the write-ahead was premature: restore the prior
+        // (unsent) leg, only if the journal still holds exactly what this attempt wrote.
+        if (!leg.sent) await this.replaceIfUnchanged(sentRec, rec);
+        return "skipped";
       });
     } catch (err) {
       this.log.warn("recovery settlement: live settle attempt failed locally (custody unchanged)", {
@@ -897,7 +932,9 @@ export class PredecessorSettler {
     }
   }
 
-  private async settleLiveLocked(rec: SettlementRecord, signal?: AbortSignal): Promise<SettleResult> {
+  /** Returns "fenced" (internal) for a custody refusal: nothing was sent and the caller restores
+   *  the write-ahead it made; the public result is "skipped". */
+  private async settleLiveLocked(rec: SettlementRecord, signal?: AbortSignal): Promise<SettleResult | "fenced"> {
     const leg = rec.live!;
     // Exactly the leg's own snapshot: the record's evidence may since belong to a newer generation.
     const req: RecoveryLiveSettleRequest = {
@@ -918,6 +955,7 @@ export class PredecessorSettler {
     try {
       res = await this.client.settleRecoveryHoldLive!(rec.runId, rec.holdId, req, rpcSignal);
     } catch (err) {
+      if (err instanceof CustodyFenceRefusal) return "fenced";
       if (signal?.aborted) return "skipped";
       if (timeout.aborted) return this.retryLive(rec, "timeout");
       if (err instanceof RequestError) {

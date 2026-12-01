@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { WorkerClient, readRunAck } from "../src/client.js";
+import { WorkerClient, isFetchRejection, readRunAck } from "../src/client.js";
+import { CustodyAuthority, CustodyFenceRefusal, type CustodyEntry } from "../src/custody-authority.js";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { MaintenanceResources } from "../src/recovery-maintenance.js";
 import { nullLogger } from "./helpers.js";
@@ -401,4 +402,124 @@ test("owned reader abort and pass finalizer join the same source cancellation", 
   assert.equal(cancellations, 1);
   assert.equal(body.locked, false);
   assert.ok("error" in await pending);
+});
+
+// issue #4158: the transport-shared custody authority is checked at dispatch, never charged as I/O.
+const CUSTODY_RUN = "11111111-1111-4111-8111-111111111111";
+const CUSTODY_HOLD = "33333333-3333-4333-8333-333333333333";
+const CUSTODY_REPO = "44444444-4444-4444-8444-444444444444";
+const custodyEntry = (generation = 3): CustodyEntry => ({
+  runId: CUSTODY_RUN, generation, registrationToken: Symbol("flight"), registerNonce: "nonce-a",
+  holdId: CUSTODY_HOLD, repoId: CUSTODY_REPO,
+});
+const settleReq = (predecessor: number) => ({
+  predecessor_generation: predecessor, successor_generation: predecessor + 1,
+  pushed_sha: "3".repeat(40), source_sha: "1".repeat(40), adopted_sha: "2".repeat(40),
+});
+const liveReq = (predecessor: number) => ({
+  predecessor_generation: predecessor, successor_generation: predecessor + 1,
+  published_sha: "5".repeat(40), source_sha: "1".repeat(40), adopted_sha: "2".repeat(40), target: "checkpoint" as const,
+});
+
+function custodyClient(authority: CustodyAuthority | undefined, calls: string[]) {
+  const client = new WorkerClient("http://custody.test", "token", "test", nullLogger(), {
+    fetch: async (input) => {
+      calls.push(new URL(String(input)).pathname);
+      return Response.json({ run_id: CUSTODY_RUN, hold_id: CUSTODY_HOLD, generation: 3, released: true, holds_released: 1, outcome: "released" });
+    },
+  });
+  client.attachCustodyAuthority(authority);
+  return client;
+}
+
+const rpcCharges = (t: { mock: { method: typeof import("node:test").mock.method } }) => {
+  const charged: string[] = [];
+  const original = MaintenanceResources.consumeIfActive.bind(MaintenanceResources);
+  t.mock.method(MaintenanceResources, "consumeIfActive", (resource: Parameters<typeof original>[0], amount: number) => {
+    charged.push(resource);
+    original(resource, amount);
+  });
+  return charged;
+};
+
+test("custody: a lower, omitted or unknown release/settle target is refused at entry with no I/O and no rpcAttempts charge", async t => {
+  const calls: string[] = [];
+  const charged = rpcCharges(t);
+  const authority = new CustodyAuthority();
+  authority.protect(custodyEntry());
+  const client = custodyClient(authority, calls);
+  const refused = (err: unknown) => err instanceof CustodyFenceRefusal && !isFetchRejection(err);
+  await assert.rejects(client.releaseRecoveryCustody(CUSTODY_RUN, 2, "publication"), refused);
+  await assert.rejects(client.releaseRecoveryCustody(CUSTODY_RUN), refused, "omitted generation");
+  await assert.rejects(client.releaseRecoveryCustody(CUSTODY_RUN, Number.NaN), refused, "unknown generation");
+  await assert.rejects(client.settleRecoveryHold(CUSTODY_RUN, CUSTODY_HOLD, settleReq(2)), refused);
+  await assert.rejects(client.settleRecoveryHoldLive(CUSTODY_RUN, CUSTODY_HOLD, liveReq(1)), refused);
+  assert.deepEqual(calls, [], "no request left the client");
+  assert.deepEqual(charged.filter(r => r === "rpcAttempts"), [], "no rpcAttempts charge for a definite refusal");
+});
+
+test("custody: the protected generation, other runs and non-descriptor requests pass and are charged normally", async t => {
+  const calls: string[] = [];
+  const charged = rpcCharges(t);
+  const authority = new CustodyAuthority();
+  authority.protect(custodyEntry());
+  const client = custodyClient(authority, calls);
+  await client.releaseRecoveryCustody(CUSTODY_RUN, 3, "publication");
+  await client.settleRecoveryHold(CUSTODY_RUN, CUSTODY_HOLD, settleReq(3));
+  await client.settleRecoveryHoldLive(CUSTODY_RUN, CUSTODY_HOLD, liveReq(3));
+  await client.releaseRecoveryCustody("99999999-9999-4999-8999-999999999999", 1, "publication");
+  assert.equal(calls.length, 4);
+  assert.deepEqual(charged.filter(r => r === "rpcAttempts").length, 4);
+});
+
+test("custody: with no authority attached, or nothing protected, dispatch is unchanged", async t => {
+  const calls: string[] = [];
+  const charged = rpcCharges(t);
+  await custodyClient(undefined, calls).releaseRecoveryCustody(CUSTODY_RUN, 1, "publication");
+  await custodyClient(new CustodyAuthority(), calls).releaseRecoveryCustody(CUSTODY_RUN);
+  assert.equal(calls.length, 2);
+  assert.equal(charged.filter(r => r === "rpcAttempts").length, 2);
+});
+
+test("custody: protection that lands while the budgeted dispatch is deferred refuses inside the raceIO action, never as a transport rejection", async t => {
+  let now = 0;
+  const budget = new MaintenanceBudget(600_000, () => now);
+  t.after(() => budget.dispose());
+  const calls: string[] = [];
+  const charged = rpcCharges(t);
+  const authority = new CustodyAuthority();
+  const client = custodyClient(authority, calls);
+  await MaintenanceBudget.run(budget, async () => {
+    const pending = client.releaseRecoveryCustody(CUSTODY_RUN, 2, "publication");
+    // The entry check already passed (nothing protected); raceIO defers the action by a microtask.
+    authority.protect(custodyEntry());
+    await assert.rejects(pending, (err: unknown) => err instanceof CustodyFenceRefusal && !isFetchRejection(err));
+  });
+  assert.deepEqual(calls, [], "the deferred action refused before the transport");
+  assert.equal(charged.filter(r => r === "rpcAttempts").length, 1, "the already-charged unit is consumed, nothing more");
+});
+
+test("custody: a retry re-checks, and a lift lets the same request through", async () => {
+  const calls: string[] = [];
+  const authority = new CustodyAuthority();
+  const entry = custodyEntry();
+  authority.protect(entry);
+  const client = custodyClient(authority, calls);
+  await assert.rejects(client.settleRecoveryHold(CUSTODY_RUN, CUSTODY_HOLD, settleReq(2)), CustodyFenceRefusal);
+  await assert.rejects(client.settleRecoveryHold(CUSTODY_RUN, CUSTODY_HOLD, settleReq(2)), CustodyFenceRefusal);
+  assert.equal(authority.liftOnRunningAck({ runId: CUSTODY_RUN, generation: 3, registrationToken: entry.registrationToken,
+    registerNonce: entry.registerNonce, currentRegistryToken: entry.registrationToken, currentNonce: entry.registerNonce }), true);
+  await client.settleRecoveryHold(CUSTODY_RUN, CUSTODY_HOLD, settleReq(2));
+  assert.equal(calls.length, 1);
+});
+
+test("custody: a transport failure after a passing check is still a transport rejection (control)", async () => {
+  const authority = new CustodyAuthority();
+  authority.protect(custodyEntry());
+  const client = new WorkerClient("http://custody.test", "token", "test", nullLogger(), {
+    fetch: async () => { throw new TypeError("fetch failed"); },
+  });
+  client.attachCustodyAuthority(authority);
+  await assert.rejects(client.releaseRecoveryCustody(CUSTODY_RUN, 3, "publication"),
+    (err: unknown) => !(err instanceof CustodyFenceRefusal) && isFetchRejection(err));
 });

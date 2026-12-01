@@ -26,6 +26,7 @@ import { checkpointPublishDispatcher } from "./checkpoint-publish-transport.js";
 import type { ReadableStreamReadResult } from "node:stream/web";
 import { MaintenanceResources } from "./recovery-maintenance.js";
 import { MaintenanceBudget } from "./maintenance-budget.js";
+import type { CustodyAuthority, CustodyDescriptor } from "./custody-authority.js";
 import { readPlanCrossCheckReconciliation } from "./cross-check-reconciliation.js";
 import type { DindMeterSample } from "./dind-meter.js";
 import {
@@ -2301,6 +2302,20 @@ export class WorkerClient {
     return this.serverFeatures.has(f);
   }
 
+  private custodyAuthority: CustodyAuthority | undefined;
+
+  /** Issue #4158: share the runner's custody authority with this client's maintenance dispatch
+   *  (release/settle requests are checked against it before any I/O). Attach once per client;
+   *  with none attached, dispatch behaves exactly as before. */
+  attachCustodyAuthority(authority: CustodyAuthority | undefined): void {
+    this.custodyAuthority = authority;
+  }
+
+  /** The attached custody authority, for the runner, the recovery coordinator and the settler. */
+  custody(): CustodyAuthority | undefined {
+    return this.custodyAuthority;
+  }
+
   /** Issue #4201: the nonce the most recent register response returned, for the apply route's fence. */
   registrationNonce(): string | undefined {
     return this.registerNonce;
@@ -4459,6 +4474,8 @@ export class WorkerClient {
       signal,
       RECOVERY_RELEASE_RESPONSE_MAX_BYTES,
       true,
+      undefined,
+      { runId, targetGeneration: generation },
     )) as RecoveryReleaseResponse;
   }
 
@@ -4844,6 +4861,10 @@ export class WorkerClient {
       body,
       undefined,
       signal,
+      undefined,
+      false,
+      undefined,
+      { runId, targetGeneration: body.predecessor_generation },
     )) as RecoverySettleResponse;
   }
 
@@ -4872,6 +4893,10 @@ export class WorkerClient {
       body,
       undefined,
       signal,
+      undefined,
+      false,
+      undefined,
+      { runId, targetGeneration: body.predecessor_generation },
     )) as RecoverySettleResponse;
   }
 
@@ -6174,8 +6199,9 @@ export class WorkerClient {
     maxResponseBytes?: number,
     fenceResponseAbort = false,
     semanticContext?: { generation: number; round: number },
+    custody?: CustodyDescriptor,
   ): Promise<unknown> {
-    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal);
+    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal, undefined, custody);
     if (res.status >= 400) throw await this.toError("POST", path, res);
     MaintenanceBudget.current()?.check();
     if (res.status === 204) {
@@ -6410,6 +6436,7 @@ export class WorkerClient {
     timeoutMs = this.httpTimeoutMs,
     callerSignal?: AbortSignal,
     requestHeaders?: Readonly<Record<string, string>>,
+    custody?: CustodyDescriptor,
   ): Promise<Response> {
     if (method === "POST") this.sealCodexAdmission(path, body);
     const headers: Record<string, string> = {
@@ -6432,7 +6459,8 @@ export class WorkerClient {
         : maintenanceSignal(timeoutMs),
     };
     if (body !== undefined) init.body = body instanceof RawJsonBody ? body.text : JSON.stringify(body);
-    return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init);
+    return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init,
+      this.custodyAuthority && custody ? { authority: this.custodyAuthority, desc: custody } : undefined);
   }
 
   private async toError(method: string, path: string, res: Response): Promise<RequestError> {
@@ -6527,7 +6555,13 @@ export function isFetchRejection(error: unknown): boolean {
   return (typeof error === "object" || typeof error === "function") && error !== null && fetchRejections.has(error);
 }
 
-async function maintenanceFetch(transport: typeof fetch, url: string, init: RequestInit): Promise<Response> {
+/** A request's custody check: the shared authority plus the run/generation the request acts on. */
+interface CustodyDispatch { authority: CustodyAuthority; desc: CustodyDescriptor }
+
+async function maintenanceFetch(transport: typeof fetch, url: string, init: RequestInit, custody?: CustodyDispatch): Promise<Response> {
+  // Issue #4158: a definite custody refusal is raised BEFORE the rpcAttempts charge and before any
+  // I/O (CustodyFenceRefusal = no POST); it is never a transport rejection.
+  custody?.authority.check(custody.desc);
   MaintenanceResources.consumeIfActive("rpcAttempts", 1);
   const resourceSignal = MaintenanceResources.signalIfActive();
   if (resourceSignal) init = { ...init, signal: AbortSignal.any([resourceSignal, ...(init.signal ? [init.signal] : [])]) };
@@ -6547,7 +6581,12 @@ async function maintenanceFetch(transport: typeof fetch, url: string, init: Requ
   }
   budget.check();
   const signal = AbortSignal.any([budget.signal, ...(init.signal ? [init.signal] : [])]);
-  const res = await budget.raceIO(() => markTransportRejection(transport(url, { ...init, signal }), signal), late => {
+  const res = await budget.raceIO(() => {
+    // Re-checked synchronously at the real dispatch (raceIO defers the action), outside
+    // markTransportRejection. A refusal here consumes the already-charged rpcAttempts unit only.
+    custody?.authority.check(custody.desc);
+    return markTransportRejection(transport(url, { ...init, signal }), signal);
+  }, late => {
     // One detached cancellation attempt; an uncooperative body cannot block the caller.
     void late.body?.cancel().catch(() => undefined);
   }, signal);
@@ -7368,7 +7407,7 @@ async function readTerminalRejectionBody(res: Response, signal: AbortSignal): Pr
 }
 
 /** Validate saved proof shape without admitting it to the state-report receipt registry. */
-function validExactClosedProof(value: Record<string, unknown>): boolean {
+export function validExactClosedProof(value: Record<string, unknown>): boolean {
   const f = value.final_receipt;
   if (value.state === "discarded") {
     // This typed policy outcome is issued only for an immutable server-side binding.

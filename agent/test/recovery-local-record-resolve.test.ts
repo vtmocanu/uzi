@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { AuthorityLockBusy } from "../src/authority-lock.js";
+import { CustodyAuthority, CustodyFenceRefusal } from "../src/custody-authority.js";
 import { GitCache } from "../src/git.js";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
@@ -1266,4 +1267,134 @@ test("A2 refuses a residue quarantine latched before the POST: zero POSTs, recor
   assert.deepEqual(await early.resolve(digest), { kind: "refused", reason: "worker_quarantined" });
   await assertByteNeutral(early, bytes, refs);
   resetResidueQuarantineForTests();
+});
+
+// ── issue #4158: the FINAL arms honour the shared custody authority ──────────────────────────────
+
+const custodyEntry = (runId: string, generation: number) => ({
+  runId, generation, registrationToken: Symbol("flight"), registerNonce: "nonce-a",
+  holdId: "31050000-0000-4000-8000-0000000000c1", repoId: "31050000-0000-4000-8000-0000000000c2",
+});
+/** Protect `runId` at a generation ABOVE the record's (7), so the record's release is a lower-generation one. */
+function protectAbove(w: ReplayWorld): CustodyAuthority {
+  const authority = new CustodyAuthority();
+  authority.protect(custodyEntry(w.runId, 8));
+  Object.assign(w.client, { custody: () => authority });
+  return authority;
+}
+/** An authority that is unprotected at the operator's entry but refuses at the dispatch pre-check. */
+function lateFence(w: ReplayWorld): void {
+  Object.assign(w.client, { custody: () => ({ isProtected: () => false,
+    check: () => { throw new CustodyFenceRefusal(w.runId, 7, 8); } }) });
+}
+/** The saved FINAL is retained unchanged. The ordinary finalizer's own pre-POST observation may persist the
+ *  exact hold's settlement (existing behaviour), so that one field is excluded; retainFinal would add a reason. */
+async function assertFinalRetained(w: ReplayWorld, before: Awaited<ReturnType<ReplayWorld["record"]>>) {
+  const { holdSettlement: _a, ...was } = before;
+  const { holdSettlement: _b, ...now } = await w.record();
+  assert.deepEqual(now, was, "the saved FINAL and every other field are unchanged");
+  assert.equal(now.finalAcknowledged, undefined);
+  assert.equal(now.reason, undefined, "no retainFinal reason");
+}
+const finalizeOrdinary = (w: ReplayWorld) => w.coordinator["finalizeInventory"](w.f.record, false, "deny") as Promise<Record<string, unknown> | void>;
+
+test("custody: an operator replay is refused at entry while the run is protected, with nothing read or written", async () => {
+  const w = await replayWorld();
+  const digest = await w.digest();
+  const bytes = await inventory(w.root);
+  const refs = w.refs();
+  protectAbove(w);
+  assert.deepEqual(await w.resolve(digest), { kind: "refused", reason: "custody_fence" });
+  await assertByteNeutral(w, bytes, refs);
+});
+
+test("custody: a synchronous pre-check refusal before operatorBeforePost is a named refusal with no POST and no write", async () => {
+  const w = await replayWorld();
+  const digest = await w.digest();
+  const bytes = await inventory(w.root);
+  const refs = w.refs();
+  lateFence(w);
+  assert.deepEqual(await w.resolve(digest), { kind: "refused", reason: "replay_precondition_unmet:custody_fence" });
+  await assertByteNeutral(w, bytes, refs);
+});
+
+test("custody: an in-closure refusal after operatorBeforePost reports custody_fence; no POST left, no retain, no reconcile, record unchanged", async () => {
+  const w = await replayWorld();
+  const digest = await w.digest();
+  const before = await w.record();
+  w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
+  assert.deepEqual(await w.resolve(digest), { kind: "partial", reason: "custody_fence" });
+  assert.equal(w.calls.retain + w.calls.reconcile + w.calls.existingWrites + w.calls.recordWrites, 0);
+  assert.deepEqual(await w.record(), before, "the saved FINAL is retained unchanged");
+  assert.equal(w.posts.length, 0, "the fenced client never POSTed");
+});
+
+test("custody: an ordinary archive FINAL refused at the pre-check keeps the saved request: no POST, no retainFinal, no reconcile, no outcome", async () => {
+  const w = await replayWorld();
+  const before = await w.record();
+  protectAbove(w);
+  assert.equal(await finalizeOrdinary(w), undefined);
+  assert.equal(w.posts.length, 0);
+  assert.equal(w.calls.retain + w.calls.reconcile, 0, "no retainFinal and no reconcile");
+  await assertFinalRetained(w, before);
+});
+
+test("custody: an ordinary FINAL refused inside the dispatch closure changes nothing", async () => {
+  const w = await replayWorld();
+  const before = await w.record();
+  w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
+  assert.equal(await finalizeOrdinary(w), undefined);
+  assert.equal(w.calls.retain + w.calls.reconcile, 0, "no retainFinal and no reconcile");
+  await assertFinalRetained(w, before);
+});
+
+test("custody: a dispatched-but-unknown FINAL keeps today's handling (retainFinal runs)", async () => {
+  const w = await replayWorld();
+  w.client.releaseRecoveryCustody = async () => { throw new Error("fixture release transport failure"); };
+  await finalizeOrdinary(w);
+  assert.equal(w.calls.retain, 1);
+});
+
+test("custody: a held FINAL refused at the pre-check is kept(custody_fence): request and hold intact, no retain, no clear, no downgrade", async () => {
+  const w = await heldReplayWorld();
+  const before = await w.record();
+  protectAbove(w);
+  const outcome = await finalizeOrdinary(w);
+  assert.equal(outcome?.held, "kept");
+  assert.equal(outcome?.reason, "custody_fence");
+  assert.equal(w.posts.length, 0);
+  assert.equal(w.calls.retain + w.calls.reconcile, 0, "no retainFinal and no reconcile");
+  await assertFinalRetained(w, before);
+  assert.equal(before.finalRequest?.disposition.kind, "held_publication");
+});
+
+test("custody: a held FINAL refused in-closure is kept(custody_fence) above the 400 downgrade arm", async () => {
+  const w = await heldReplayWorld();
+  const before = await w.record();
+  w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
+  const outcome = await finalizeOrdinary(w);
+  assert.equal(outcome?.held, "kept");
+  assert.equal(outcome?.reason, "custody_fence");
+  assert.equal(w.calls.retain + w.calls.reconcile, 0, "no retainFinal and no reconcile");
+  await assertFinalRetained(w, before);
+});
+
+test("custody: a held operator replay refused after operatorBeforePost reports custody_fence and keeps the request", async () => {
+  const w = await heldReplayWorld();
+  const digest = await w.digest();
+  const before = await w.record();
+  w.client.releaseRecoveryCustody = async () => { throw new CustodyFenceRefusal(w.runId, 7, 8); };
+  assert.deepEqual(await w.resolve(digest), { kind: "partial", reason: "custody_fence" });
+  assert.equal(w.calls.retain + w.calls.reconcile, 0, "no retainFinal and no reconcile");
+  assert.deepEqual(await w.record(), before);
+});
+
+test("custody: a held operator replay refused before operatorBeforePost is a named refusal", async () => {
+  const w = await heldReplayWorld();
+  const digest = await w.digest();
+  const bytes = await inventory(w.root);
+  const refs = w.refs();
+  lateFence(w);
+  assert.deepEqual(await w.resolve(digest), { kind: "refused", reason: "replay_precondition_unmet:custody_fence" });
+  await assertByteNeutral(w, bytes, refs);
 });

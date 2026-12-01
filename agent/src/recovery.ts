@@ -53,6 +53,7 @@ import { RequestError, isRunOwnershipLost, type WorkerClient } from "./client.js
 import type { Logger } from "./log.js";
 import { RecoveryClosureLimitError } from "./recovery-closure.js";
 import { residueQuarantine } from "./residue-quarantine.js";
+import { CustodyFenceRefusal } from "./custody-authority.js";
 import { RunDiskLocks } from "./run-disk-locks.js";
 import type {
   CompletedPublicationReceipt,
@@ -461,6 +462,8 @@ export interface RecoveryArchiveClient {
   withAcknowledgedFinalReportCustody?: WorkerClient["withAcknowledgedFinalReportCustody"];
   hasFeature?(feature: string): boolean;
   hasHeldPublicationV2?: WorkerClient["hasHeldPublicationV2"];
+  /** issue #4158: the shared custody authority (WorkerClient); absent on fakes. */
+  custody?: WorkerClient["custody"];
   /** The negotiated feature cache as a fresh array: one snapshot per read. */
   readonly protocolFeatures?: readonly string[];
   publishHeld?: WorkerClient["publishHeld"];
@@ -2542,6 +2545,11 @@ export class RecoveryCoordinator {
         this.log.warn("recovery: unadopted-generation release not confirmed; custody retained", { run_id: runId, generation });
         return "retained";
       } catch (err) { MaintenanceBudget.current()?.check();
+        // issue #4158: a definite custody refusal (no POST) ends in `retained` with no retry.
+        if (err instanceof CustodyFenceRefusal) {
+          this.log.warn("recovery: unadopted-generation release fenced by custody; custody retained", { run_id: runId, generation });
+          return "retained";
+        }
         const delay = this.unadoptedSettleRetryDelaysMs[attempt];
         if (delay === undefined || input.signal?.aborted) {
           this.log.warn("recovery: unadopted-generation release failed; custody retained", { run_id: runId, generation, error: errText(err) });
@@ -3344,6 +3352,8 @@ export class RecoveryCoordinator {
       if (!await this.refusalSealAllows(record)) return this.unmet("refusal_seal");
       // issue #4481: the seal awaits git I/O, so a latch that landed meanwhile is re-checked synchronously here.
       if (residueQuarantine() !== undefined) { this.operatorRefuse("worker_quarantined"); return quarantinedOutcome(record.captureId); }
+      // issue #4158: synchronous custody pre-check before the point of no return (a refusal is the catch arm's).
+      this.checkCustody(record.runId, record.generation);
       // The operator's last client checkpoint and point of no return; nothing is awaited before the POST.
       if (replay) this.operatorBeforePost(replay);
       // The release POST goes through recoveryRPC, which refuses a scope that is no longer live at dispatch,
@@ -3374,6 +3384,9 @@ export class RecoveryCoordinator {
       return { state: "uploaded", captureId: record.captureId };
     } catch (err) { MaintenanceBudget.current()?.check();
       this.rethrowPredecessorAuthority(err);
+      // issue #4158: a definite custody refusal sent no POST. The saved FINAL is retained unchanged: no
+      // retainFinal write, no reconcile, no attempt charge, no invented outcome.
+      if (err instanceof CustodyFenceRefusal) return this.custodyFence();
       const replay = this.operatorReplay.getStore();
       // Before the POST an operator replay writes and reconciles nothing: the error is the caller's.
       if (replay && !replay.posted) throw err;
@@ -3594,6 +3607,8 @@ export class RecoveryCoordinator {
       if (!await this.refusalSealAllows(record)) return this.unmet("refusal_seal", kept());
       // issue #4481: the seal awaits git I/O, so a latch that landed meanwhile is re-checked synchronously here.
       if (residueQuarantine() !== undefined) { this.operatorRefuse("worker_quarantined"); return { ...quarantinedOutcome(record.captureId), held: "kept" }; }
+      // issue #4158: synchronous custody pre-check before the point of no return (a refusal is the catch arm's).
+      this.checkCustody(record.runId, record.generation);
       // The operator's last client checkpoint and point of no return; nothing is awaited before the POST.
       if (replay) this.operatorBeforePost(replay);
       const ack = await this.recoveryRPC(() => replayProof
@@ -3632,6 +3647,10 @@ export class RecoveryCoordinator {
       if (!replay) await this.forgetGenerationWithinCycle(record.runId, record.generation!);
       return { state: record.state, captureId: record.captureId, held: "acked" };
     } catch (err) { MaintenanceBudget.current()?.check();
+      // issue #4158: a definite custody refusal sent no POST: keep the held request and the open hold,
+      // with no retainFinal write, no clearHeld/downgrade and no attempt charge. Above the operator
+      // pre-POST rethrow and the 400 arm on purpose.
+      if (err instanceof CustodyFenceRefusal) return this.custodyFence(kept("custody_fence"));
       // Before the POST an operator replay writes and clears nothing: the error is the caller's.
       if (replay && !replay.posted) throw err;
       // 400 is the strict-decode refusal of an api that rolled back past this kind. Everything else
@@ -5764,6 +5783,20 @@ export class RecoveryCoordinator {
     if (scope) scope.refusal ??= reason;
   }
 
+  /** issue #4158: the synchronous custody pre-check for a release of `generation`; throws CustodyFenceRefusal. */
+  private checkCustody(runId: string, generation: number | undefined): void {
+    this.client.custody?.()?.check({ runId, targetGeneration: generation });
+  }
+
+  /** issue #4158: the FINAL arms' answer to a CustodyFenceRefusal. In an operator replay that already
+   *  crossed its checkpoint (the refusal came from the in-closure dispatch check) the scope refusal is
+   *  the plain `custody_fence`; before it, the ordinary unmet-precondition form. Returns `value`. */
+  private custodyFence<T = void>(value?: T): T {
+    const scope = this.operatorReplay.getStore();
+    if (scope?.posted) scope.refusal ??= "custody_fence";
+    return this.unmet("custody_fence", value);
+  }
+
   /** Immediately before the one release POST: the client's last checkpoint, then the point of no return. */
   private operatorBeforePost(scope: OperatorReplayScope): void {
     scope.beforeFirstMutation();
@@ -7643,6 +7676,9 @@ export class RecoveryCoordinator {
     verdict: Extract<OperatorVerdict, { ok: true }>, markCrossed: () => void): Promise<ResolveLocalRecordResult> {
     const refused = (reason: string): ResolveLocalRecordResult => ({ kind: "refused", reason });
     const partial = (reason: string): ResolveLocalRecordResult => ({ kind: "partial", reason });
+    // issue #4158: while the run's custody is protected the operator replay is refused at entry (it would
+    // release a generation the runner has not yet proven it may release); nothing is read or written.
+    if (this.client.custody?.()?.isProtected(runId) === true) return refused("custody_fence");
     // Under J: classification, binding, a second exact read equal to the first, and the confirmed digest.
     this.operatorCheckpoint(io);
     const pre = await this.withJournalLock(runId, async (): Promise<{ reason: string } | { anchor: RecoveryRecord }> => {
