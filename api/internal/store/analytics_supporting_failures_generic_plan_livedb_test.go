@@ -92,8 +92,9 @@ func sfScanRuns(n *planNode) (offenders []string, scans int) {
 // NULL and set, and checks the exact rows and that every scan of runs loops at most once.
 //
 // Fixture (all created_at in March 2003, now = 2003-04-01; the failures finish in 2097 so they are
-// the lifetime latest of their kind whatever else the database holds, and no other test seeds
-// 2003): owner A has one issue run T (completed, created 03-10 12:00), the first delivery run, so
+// the lifetime latest of their kind over every row other tests leave behind when they complete
+// their cleanup, and owner A is a fresh user, which is what isolates the owner rows; other tests
+// also seed 2003, which the all-scope baseline below absorbs): owner A has one issue run T (completed, created 03-10 12:00), the first delivery run, so
 // window_from = T's created_at in the "set" variant. Every kind has a failure created before T
 // (judge j1, cross_check c1, eval_trial e1, eval_grade g1): counted when window_from is NULL, absent
 // from the counts when it is set, and still the kind's latest failure. The all-scope statement reads

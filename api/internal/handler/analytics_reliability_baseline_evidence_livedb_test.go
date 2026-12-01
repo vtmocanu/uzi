@@ -76,7 +76,11 @@ func TestReliabilityBaselineEvidenceLiveDB(t *testing.T) {
 		t.Fatalf("create %s: %v", out, err)
 	}
 
-	f := newAnFixture(t, 2098) // a year with no other test; the clock is then set to blNowRFC
+	// The fixture's year only names its year-clear; the seed is dated by blNowRFC instead, and its
+	// rows (fixed identities, users outside the fixture's own cleanup) stay in the database. The
+	// admin all-users request and the stored documents read every user's rows, so the base and
+	// change outputs are comparable only when each side runs on its own freshly created database.
+	f := newAnFixture(t, 2098)
 	now, err := time.Parse(time.RFC3339, blNowRFC)
 	if err != nil {
 		t.Fatal(err)
@@ -114,8 +118,8 @@ func TestReliabilityBaselineEvidenceLiveDB(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("build stored reliability documents: %v", err)
 	}
-	if len(docs) == 0 {
-		t.Fatal("the stored build returned no documents")
+	if len(docs) != 5 {
+		t.Fatalf("the stored build returned %d documents, want the five Reliability variants", len(docs))
 	}
 	for _, d := range docs {
 		blWrite(t, out, "stored_"+strings.NewReplacer("=", "-", "&", "_").Replace(d.Key), d.Document)

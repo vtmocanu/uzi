@@ -22,7 +22,7 @@ import (
 
 // Issue #4898: LiveDB tests of supporting_failures through the real router and a real database.
 // Every test claims a calendar year of its own (see analytics_livedb_test.go) and runs with a
-// fixed clock; the years 2063 to 2073 are this file's.
+// fixed clock; the years 2060 to 2072 are this file's.
 
 // A failed chat run (repo-less) and a failed issue run for one owner: the response reports the
 // chat failure in supporting_failures, and every delivery figure still counts only the issue run.
@@ -70,19 +70,18 @@ var supFiveKinds = []string{"cross_check", "judge", "chat", "eval_trial", "eval_
 // supSeed is one supporting run to seed. The zero value of each field is the common case: a
 // failed run on the claude harness that ended an hour after it was created.
 type supSeed struct {
-	id                uuid.UUID // zero: generated
-	user              uuid.UUID
-	repo              uuid.UUID // required for cross_check, eval_trial and eval_grade; forbidden for chat and judge
-	target            uuid.UUID // required for cross_check and judge: a delivery run in the "before" state
-	kind              string
-	status            string    // default failed
-	origin            string    // fail_origin; "" is NULL
-	harness           string    // default claude
-	created           time.Time // required
-	finished          time.Time // zero: created + 1h for a terminal status
-	finishedNull      bool      // finished_at stays NULL even for a terminal status
-	statusSince       time.Time // zero: finished_at, else created_at
-	budgetWallSeconds int       // cross_check only; default 600
+	id           uuid.UUID // zero: generated
+	user         uuid.UUID
+	repo         uuid.UUID // required for cross_check, eval_trial and eval_grade; forbidden for chat and judge
+	target       uuid.UUID // required for cross_check and judge: a delivery run in the "before" state
+	kind         string
+	status       string    // default failed
+	origin       string    // fail_origin; "" is NULL
+	harness      string    // default claude
+	created      time.Time // required
+	finished     time.Time // zero: created + 1h for a terminal status
+	finishedNull bool      // finished_at stays NULL even for a terminal status
+	statusSince  time.Time // zero: finished_at, else created_at
 }
 
 // supInsert inserts one supporting run that satisfies runs_kind_shape (migration 00569): judge
@@ -123,9 +122,6 @@ func supInsert(t *testing.T, pool *pgxpool.Pool, s supSeed) uuid.UUID {
 		}
 		repo, target, report = s.repo, s.target, true
 		budget = 600
-		if s.budgetWallSeconds != 0 {
-			budget = s.budgetWallSeconds
-		}
 	case runkind.EvalTrial, runkind.EvalGrade:
 		if s.repo == uuid.Nil || s.target != uuid.Nil {
 			t.Fatalf("%s run takes a repo and no target: %+v", s.kind, s)
@@ -338,16 +334,37 @@ func TestAnalyticsReliabilitySupportingLatestRulesLiveDB(t *testing.T) {
 	// judge: a NULL fail_origin reads unknown.
 	unk := f.sup(supSeed{user: owner, target: target, kind: runkind.Judge, created: end(7), finished: end(6)})
 
-	// chat: equal end times, the higher id wins whichever was inserted first.
-	hi := uuid.MustParse("c0ffee00-4898-4898-8989-0000000000f2")
-	lo := uuid.MustParse("c0ffee00-4898-4898-8989-0000000000f1")
-	f.sup(supSeed{id: hi, user: owner, kind: runkind.Chat, origin: "agent_failure", created: end(9), finished: end(8)})
-	f.sup(supSeed{id: lo, user: owner, kind: runkind.Chat, origin: "agent_failure", created: end(10), finished: end(8)})
+	// chat: equal end times, the higher id wins whichever was inserted first. The tie is seeded
+	// twice, for two owners, once with the higher id inserted first and created earlier and once
+	// with the lower id inserted first and created earlier, so neither the scan order nor the
+	// creation order can stand in for the id tie-break.
+	hi, lo := supOrderedIDs()
+	f.sup(supSeed{id: hi, user: owner, kind: runkind.Chat, origin: "agent_failure", created: end(10), finished: end(8)})
+	f.sup(supSeed{id: lo, user: owner, kind: runkind.Chat, origin: "agent_failure", created: end(9), finished: end(8)})
+	owner2 := f.user(false)
+	hi2, lo2 := supOrderedIDs()
+	f.sup(supSeed{id: lo2, user: owner2, kind: runkind.Chat, origin: "agent_failure", created: end(10), finished: end(8)})
+	f.sup(supSeed{id: hi2, user: owner2, kind: runkind.Chat, origin: "agent_failure", created: end(9), finished: end(8)})
 
 	dto, _ := f.rel(owner, "/api/analytics/reliability")
 	supWant(t, "cross_check", dto, "cross_check", 3, 3, &supLatest{nullEnd, "worker_lost", owner, end(2)})
 	supWant(t, "judge", dto, "judge", 1, 1, &supLatest{unk, "unknown", owner, end(6)})
 	supWant(t, "chat", dto, "chat", 2, 2, &supLatest{hi, "agent_failure", owner, end(8)})
+	dto2, _ := f.rel(owner2, "/api/analytics/reliability")
+	supWant(t, "chat, lower id inserted first", dto2, "chat", 2, 2, &supLatest{hi2, "agent_failure", owner2, end(8)})
+}
+
+// supOrderedIDs returns two fresh random run ids, the first greater than the second in the
+// byte order Postgres compares uuid values in.
+func supOrderedIDs() (hi, lo uuid.UUID) {
+	a, b := uuid.New(), uuid.New()
+	for bytes.Equal(a[:], b[:]) {
+		b = uuid.New()
+	}
+	if bytes.Compare(a[:], b[:]) < 0 {
+		a, b = b, a
+	}
+	return a, b
 }
 
 // A failed delivery run beside a failed cross_check: the default selection is exactly the five
@@ -364,6 +381,9 @@ func TestAnalyticsReliabilitySupportingNeverIncludesDeliveryKindsLiveDB(t *testi
 	cc := f.sup(supSeed{user: owner, repo: repo, target: target, kind: runkind.CrossCheck, origin: "worker_lost", created: f.now.Add(-6 * time.Hour)})
 
 	dto, _ := f.rel(owner, "/api/analytics/reliability")
+	if dto.SupportingFailures == nil {
+		t.Fatal("supporting_failures missing from the default response")
+	}
 	var extra []string
 	for _, k := range dto.SupportingFailures.Kinds {
 		if !slices.Contains(supFiveKinds, k.Kind) {
