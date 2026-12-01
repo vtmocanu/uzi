@@ -310,8 +310,18 @@ func (p *checkpointPush) pushOnce(ctx context.Context) error {
 }
 
 // pushDefinitelyRefused reports a broker outcome that proves nothing landed: a local refusal
-// before the wire, or the forge's own rejection of the update.
+// before the wire, or the forge's own rejection of the update. The broker's scratch refusals
+// (ErrScratchExhausted, ErrScratchRequestBudget, ErrFetchedPackTooLarge) are local refusals before
+// the wire. A disk error (ErrScratchIO) is not a definitive refusal even when it is joined with
+// a sentinel that is: what the broker would have concluded was read through a failing disk, so
+// the class is tested first (broker_scratch.go).
 func pushDefinitelyRefused(err error) bool {
+	switch brokerScratchClassOf(err) {
+	case brokerScratchBusy:
+		return true
+	case brokerScratchIO:
+		return false
+	}
 	return errors.Is(err, pushbroker.ErrNotDescendant) || errors.Is(err, pushbroker.ErrWorkflowScopeRejected) ||
 		errors.Is(err, pushbroker.ErrTipMissing) || errors.Is(err, pushbroker.ErrPackTooLarge) ||
 		errors.Is(err, pushbroker.ErrPackInvalid) || errors.Is(err, pushbroker.ErrCIConfigGuard)

@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/sha1" //nolint:gosec // G505: SHA-1 is the git pack trailer format, not a security primitive.
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -331,6 +333,111 @@ func TestWorkerRunPublishCancelledClientKeepsSlot(t *testing.T) {
 				t.Fatalf("the slot was not released after the blocked call returned (last answer %d %q, %v)", got.code, got.body, got.err)
 			}
 			time.Sleep(20 * time.Millisecond)
+		}
+	})
+}
+
+// zeroObjectPack is a minimal valid pack: the header, no objects and the SHA-1 trailer. It passes the
+// broker's pre-fetch budget scan, so a publish of it reaches the scratch and the fetch.
+func zeroObjectPack() []byte {
+	hdr := []byte{'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 0}
+	sum := sha1.Sum(hdr) //nolint:gosec // G401: the pack trailer is SHA-1 by the git format, not a security primitive.
+	return append(hdr, sum[:]...)
+}
+
+// 4, the scratch half (D3 Lifetime: "defer release() covers ... the scratch release inside
+// Publish"): a client that goes away while the broker's scratch cleanup is blocked does not release
+// the slot. The stub calls the REAL pushbroker.Publish on a scratch of the test's own, whose cleanup
+// hook blocks the first request's release of its request directory; the fetch fails fast (the origin
+// is a path that does not exist), so the blocked step is exactly the scratch release inside Publish.
+// A second upload during that time is busy; the next one after the hook returned is admitted (and is
+// answered by the real broker's fetch failure, a 500, which proves the broker ran for it).
+func TestWorkerRunPublishCancelledClientKeepsSlotWhileScratchCleanupBlocks(t *testing.T) {
+	eachProto(t, func(t *testing.T, http2 bool) {
+		scratch, err := pushbroker.NewScratch(pushbroker.ScratchConfig{Dir: t.TempDir(), TotalBytes: 64 << 20, RequestBytes: 32 << 20})
+		if err != nil {
+			t.Fatalf("NewScratch: %v", err)
+		}
+		t.Cleanup(func() { _ = scratch.Close() })
+		cleanupEntered := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		var unblockOnce sync.Once
+		open := func() { unblockOnce.Do(func() { close(unblock) }) }
+		var hookCalls atomic.Int64
+		scratch.SetCleanupHook(func() {
+			if hookCalls.Add(1) == 1 {
+				cleanupEntered <- struct{}{}
+				<-unblock
+			}
+		})
+		origin := "file://" + filepath.Join(t.TempDir(), "missing.git")
+		stub := &publishStub{}
+		stub.fn = func(ctx context.Context, o pushbroker.Options) (pushbroker.Result, error) {
+			o.Scratch, o.CloneURL = scratch, origin
+			return pushbroker.Publish(ctx, o)
+		}
+		pt, _ := slotTransport(t, http2, 10, stub, 50*time.Millisecond)
+		// Registered after the server, so it runs first: a test that fails with the hook still
+		// blocked releases it before the server's own cleanup waits for that request.
+		t.Cleanup(open)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			pt.srv.URL+"/api/worker/runs/"+uuid.NewString()+"/publish", bytes.NewReader(zeroObjectPack()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Uzi-Checkpoint-Tip", validTip)
+		clientDone := make(chan error, 1)
+		go func() {
+			resp, err := pt.client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			clientDone <- err
+		}()
+		select {
+		case <-cleanupEntered:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the first publish never reached the scratch cleanup")
+		}
+		if scratch.Used() == 0 {
+			t.Fatal("the scratch charges nothing while its cleanup is blocked: the request was not the one held in release")
+		}
+
+		cancel()
+		if err := receiveErr(t, clientDone, "the cancelled client"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the cancelled client's error = %v, want context.Canceled", err)
+		}
+
+		// The cancelled call still owns the slot: it is inside the scratch release, past every context.
+		pt.answer(t, "/publish", bytes.NewReader(make([]byte, 1<<20))).requireBusy(t, pt)
+		if n := stub.calls.Load(); n != 1 {
+			t.Fatalf("the broker was called %d times, want 1: the cancelled call still owns the slot", n)
+		}
+
+		open()
+		// The hook returns, Publish returns, the handler unwinds and releases; the next upload is admitted.
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			got := pt.answer(t, "/publish", bytes.NewReader(zeroObjectPack()))
+			if got.err == nil && got.body != publishBusyBody {
+				if got.code != http.StatusInternalServerError {
+					t.Fatalf("the admitted upload = %d %q, want the real broker's fetch failure (500)", got.code, got.body)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the slot was not released after the blocked cleanup returned (last answer %d %q, %v)", got.code, got.body, got.err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if n := stub.calls.Load(); n != 2 {
+			t.Fatalf("the broker was called %d times, want 2 (the cancelled call and the admitted next upload)", n)
+		}
+		if used := scratch.Used(); used != 0 {
+			t.Fatalf("the scratch still charges %d bytes after both publishes returned", used)
 		}
 	})
 }

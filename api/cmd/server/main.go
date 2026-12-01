@@ -47,6 +47,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/oidc"
 	"github.com/vtmocanu/uzi/api/internal/poller"
 	"github.com/vtmocanu/uzi/api/internal/privcheck"
+	"github.com/vtmocanu/uzi/api/internal/pushbroker"
 	"github.com/vtmocanu/uzi/api/internal/releasecheck"
 	"github.com/vtmocanu/uzi/api/internal/runlifecycle"
 	"github.com/vtmocanu/uzi/api/internal/schedsvc"
@@ -217,6 +218,21 @@ func healthcheck() int {
 	return 0
 }
 
+// configureBrokerScratch boots the push broker's disk scratch from the configured base directory
+// and budgets and installs it as the broker's process default (pushbroker.ConfigureScratch). Any
+// error refuses boot: the message names the base directory and carries the broker's own reason.
+func configureBrokerScratch(cfg config.Config) (*pushbroker.Scratch, error) {
+	s, err := pushbroker.ConfigureScratch(pushbroker.ScratchConfig{
+		Dir:          cfg.BrokerScratchDir,
+		TotalBytes:   cfg.BrokerScratchBytes,
+		RequestBytes: cfg.BrokerScratchRequestBytes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("broker scratch (UZI_BROKER_SCRATCH_DIR=%q): %w", cfg.BrokerScratchDir, err)
+	}
+	return s, nil
+}
+
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -351,6 +367,22 @@ func run() error {
 	// backs the user-settings override / test-DM endpoints. Best-effort throughout —
 	// it never affects a run or the socket.
 	slackLinker := slacksvc.NewLinker(q, slackPoster, slog.Default())
+
+	// The push broker's disk scratch (issue #4910, D4): boot it before the workersvc is built and
+	// before any listener starts, so no publish runs on anything else. A scratch that cannot be set up
+	// (an unusable or shared base directory, a second process on the same root) refuses boot rather
+	// than serving on the broker's unconfigured stand-in, a per-process temporary directory with no
+	// crash reclaim and no lock that exists for tests. It is closed at the return of run, after the
+	// HTTP servers have drained (the drain precedes the return).
+	brokerScratch, err := configureBrokerScratch(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := brokerScratch.Close(); err != nil {
+			slog.Warn("broker scratch: close", "error", err)
+		}
+	}()
 
 	// Agent-runtime service (PRD #4): the run queue, worker protocol, and sweeper
 	// DB work. Shares the same secret cipher (sole key holder) as the forge svc.

@@ -7780,10 +7780,14 @@ func (s *Service) publishTerminalLocked(ctx context.Context, push *checkpointPus
 // Each push goes through checkpointPush.pushOnce: for a live-routed publish it is refused, with no
 // forge call, once the pre-push budget has elapsed (the retry comes after a supersession that can
 // take a while), and every push is recorded in checkpoint_publish_attempts before it is sent.
+//
+// The fallback runs only for a not_descendant the broker concluded from a healthy disk: a disk
+// error joined with ErrNotDescendant (broker_scratch.go) says the ancestry was read through a
+// failing disk, so it supersedes nothing and is answered as the fetch-class failure it is.
 func (s *Service) pushCheckpoint(ctx context.Context, push *checkpointPush) error {
 	defer push.clearPreparedAttempt(ctx)
 	err := push.pushOnce(ctx)
-	if errors.Is(err, pushbroker.ErrNotDescendant) {
+	if errors.Is(err, pushbroker.ErrNotDescendant) && brokerScratchClassOf(err) == brokerScratchNone {
 		if admissionErr := push.prepareLiveAttempt(ctx); admissionErr != nil {
 			return admissionErr
 		}
@@ -7801,6 +7805,10 @@ func (s *Service) pushCheckpoint(ctx context.Context, push *checkpointPush) erro
 // held. The successful push's attempt row is removed only once its tip is persisted and tracked;
 // otherwise (a write failed, or found a newer value and moved nothing) the publish is UNTRACKED
 // and the sweeper's attempts arm reconciles the row.
+//
+// The broker's disk-scratch classes are answered before every definitive arm: a busy refusal is the
+// benign "busy" skip and a disk error the 5xx of the fetch class, whatever sentinel a latched disk
+// error is joined with (broker_scratch.go).
 func (s *Service) publishOutcome(ctx context.Context, push *checkpointPush, terminal bool, tipOid string, err error) (res PublishResult, settle bool, _ error) {
 	ref := push.ref
 	defer push.trace.retentionSpan()()
@@ -7835,6 +7843,20 @@ func (s *Service) publishOutcome(ctx context.Context, push *checkpointPush, term
 		}
 		push.trace.noteAlreadyCurrent(push.alreadyCurrent)
 		return PublishResult{Published: true, Ref: ref}, settle, nil
+	case brokerScratchClassOf(err) == brokerScratchBusy:
+		// The broker's disk scratch refused the publish before any forge call (the shared budget is
+		// spent, the request's own budget or the fetched-object cap was exceeded, or the accounting is
+		// degraded): the benign "busy" skip, the answer a request that found no live upload slot gets,
+		// so the wire is the same for every busy cause: Ref is empty, exactly as in the handler's slot
+		// refusal, so the two answers are byte-identical. The worker retries on its next tick. This arm,
+		// and the I/O arm after it, come BEFORE every definitive arm: a latched disk error is joined
+		// with the error the broker would otherwise have returned (broker_scratch.go).
+		logBrokerScratchRefusal(publishPathLive, push.runID, push.run.RepoID, err)
+		return PublishResult{Published: false, Ref: "", Skipped: "busy"}, false, nil
+	case brokerScratchClassOf(err) == brokerScratchIO:
+		// A disk fault on the scratch: transient, and in the fetch class, so the same 5xx as the
+		// default arm (the attempt row stays unclassified for the sweeper).
+		return PublishResult{}, false, fmt.Errorf("publish: %s", secretscrub.Scrub(err.Error()))
 	case errors.Is(err, pushbroker.ErrNotDescendant):
 		return PublishResult{Published: false, Ref: ref, Skipped: "not_descendant"}, false, nil
 	case errors.Is(err, pushbroker.ErrWorkflowScopeRejected):

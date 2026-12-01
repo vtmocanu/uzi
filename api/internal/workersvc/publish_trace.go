@@ -28,6 +28,11 @@ import (
 // push); a held or terminal call prepares its pack (phase prepare, which fetches) and then sends it
 // (phase send). outcome is published, already_current, skipped:<reason> or error.
 //
+// A call the broker's disk scratch refused as busy also logs one "push broker scratch refused the
+// request" line (path, run_id, repo_id and a fixed reason; scratch_degraded=true when the accounting
+// was degraded), outside the events above (broker_scratch.go). The attempt end's result is
+// scratch_busy for that refusal and scratch_io for a disk error.
+//
 // Each event proves only that its phase was reached. A missing later event is unconfirmed, not a
 // failure: nothing is logged on a panic, and the settle runs detached, so its events may follow the
 // publish's end. Correlate by publish_id alone.
@@ -56,7 +61,9 @@ const (
 	outcomeError          = "error"
 	outcomeSkippedPrefix  = "skipped:"
 
-	// busyReason is the skip a terminal publish reports when it never got the run's retention lock.
+	// busyReason is the skip reason of a publication refused for want of a resource: a terminal live
+	// publish that never got the run's retention lock, or a held or terminal publication the broker's
+	// scratch refused (ErrBrokerScratchBusy).
 	busyReason = "busy"
 )
 
@@ -219,11 +226,18 @@ func (a *brokerAttempt) end(result string) {
 	slog.Info("broker attempt end", append(a.fields(), "duration_ms", elapsed.Milliseconds(), "result", logToken(result))...)
 }
 
-// brokerErrClass maps a broker error to a fixed result token. Never the error's text.
+// brokerErrClass maps a broker error to a fixed result token. Never the error's text. The scratch
+// classes come first (busy, then I/O): a disk error is joined with the error the broker would
+// otherwise have returned, so a definitive sentinel tested first would log a transient fault as a
+// definitive refusal (broker_scratch.go).
 func brokerErrClass(err error) string {
 	switch {
 	case err == nil:
 		return "ok"
+	case brokerScratchClassOf(err) == brokerScratchBusy:
+		return "scratch_busy"
+	case brokerScratchClassOf(err) == brokerScratchIO:
+		return "scratch_io"
 	case errors.Is(err, pushbroker.ErrNotDescendant):
 		return "not_descendant"
 	case errors.Is(err, pushbroker.ErrWorkflowScopeRejected):
@@ -319,6 +333,8 @@ func (t *publishTrace) heldOutcome(res HeldPublishResult, err error) string {
 	switch {
 	case errors.As(err, &refusal):
 		return skippedOutcome(refusal.Reason)
+	case errors.Is(err, ErrBrokerScratchBusy):
+		return skippedOutcome(busyReason)
 	case err != nil:
 		return outcomeError
 	}
@@ -331,6 +347,8 @@ func (t *publishTrace) terminalOutcome(res TerminalPublishResult, err error) str
 	switch {
 	case errors.As(err, &refusal):
 		return skippedOutcome(refusal.Reason)
+	case errors.Is(err, ErrBrokerScratchBusy):
+		return skippedOutcome(busyReason)
 	case err != nil:
 		return outcomeError
 	}

@@ -671,6 +671,12 @@ func (s *Service) publishTerminal(ctx context.Context, wkr store.Worker, runID u
 			return TerminalPublishResult{}, err
 		}
 	}
+	// A successful preparation owns the open scratch request (its directory and its charge against
+	// the budget) until Close. The send never reads that store, so keeping it open only extends the
+	// scratch occupancy through the send; every return below (a lost bind, a suppressed send, a
+	// failed outcome write included) closes it. Close is nil-safe, which covers the closed-lifetime
+	// path that prepares nothing, and safe on a zero value, which is what a test seam returns.
+	defer prepared.Close()
 
 	if s.terminal.beforeBind != nil {
 		s.terminal.beforeBind()
@@ -720,6 +726,9 @@ func (s *Service) publishTerminal(ctx context.Context, wkr store.Worker, runID u
 		sendCall = pt.brokerCall(publishPhaseSend)
 		outcome, sendErr = s.terminal.sendUpdateFn()(ctx, prepared)
 	}
+	// The send (or its suppression) is over: give the scratch back before the outcome write (which
+	// can wait on the database) rather than at return. The deferred Close above is then a no-op.
+	prepared.Close()
 	sendCall.end(outcome.String())
 	rec := terminalOutcomeRecord{outcome: outcome, notSent: suppressed != ""}
 	if sendErr != nil {
@@ -786,6 +795,13 @@ func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid
 	prepared, err := s.terminal.prepareFn()(ctx, opts)
 	prepareCall.end(brokerErrClass(err))
 	if err != nil {
+		// A scratch busy refusal is returned before terminalBind, so it writes no binding; a disk error
+		// is a retryable forge_unavailable, never a stored refusal (terminalPrepareRefusal does not
+		// map it).
+		if brokerScratchClassOf(err) == brokerScratchBusy {
+			logBrokerScratchRefusal(publishPathTerminal, runID, run.RepoID, err)
+			return nil, "", ErrBrokerScratchBusy
+		}
 		if r := terminalPrepareRefusal(err); r != nil {
 			return nil, "", r
 		}
@@ -796,8 +812,14 @@ func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid
 }
 
 // terminalPrepareRefusal maps a PrepareTerminalPack error to its wire reason, nil for an error that
-// is not a typed refusal (a forge or transport failure, retryable).
+// is not a typed refusal (a forge or transport failure, retryable). An error of a scratch class
+// (busy, or a disk error that is joined with the sentinel the preparation would otherwise have
+// returned) is never a typed refusal, whatever else it matches: the class is tested first
+// (broker_scratch.go).
 func terminalPrepareRefusal(err error) *TerminalRefusal {
+	if brokerScratchClassOf(err) != brokerScratchNone {
+		return nil
+	}
 	switch {
 	case errors.Is(err, pushbroker.ErrPackTooLarge):
 		return terminalRefuse(apitypes.TerminalReasonPackTooLarge)
