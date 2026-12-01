@@ -573,6 +573,35 @@ func (s *opFx) awaitEvidenceWaiter(t *testing.T, holder *evidenceHolder, done ch
 	}
 }
 
+// assertNoLingeringLockTimeout fails when an idle connection of pool still carries a lock_timeout other than
+// the server default of 0. The evidence step bounds its lock waits with a transaction-local value; a
+// session-level one would survive a commit on the pooled connection and make a later, unrelated lock wait
+// on it fail with 55P03. Call it only after every Test request has answered, so the connection that
+// request used is back in the pool and idle. The holder transaction's connection is acquired, not idle,
+// and is not inspected.
+func assertNoLingeringLockTimeout(t *testing.T, pool *pgxpool.Pool, when string) {
+	t.Helper()
+	ctx := context.Background()
+	conns := pool.AcquireAllIdle(ctx)
+	defer func() {
+		for _, c := range conns {
+			c.Release()
+		}
+	}()
+	if len(conns) == 0 {
+		t.Fatalf("%s: no idle pool connection to inspect", when)
+	}
+	for i, c := range conns {
+		var got string
+		if err := c.QueryRow(ctx, `SHOW lock_timeout`).Scan(&got); err != nil {
+			t.Fatalf("%s: read lock_timeout on idle connection %d of %d: %v", when, i+1, len(conns), err)
+		}
+		if got != "0" {
+			t.Errorf("%s: idle pool connection %d of %d has lock_timeout = %s, want the default 0: the evidence step's setting outlived its transaction", when, i+1, len(conns), got)
+		}
+	}
+}
+
 // TestOperatorKeyTestEvidenceLockWaitLiveDB: the evidence step waits for a change that is still in flight,
 // but only up to operatorProbeEvidenceLockWait. A lock held past the bound makes the Test answer 409 with
 // nothing recorded and free its admission slot; a holder that ends within the bound is waited for and the
@@ -623,6 +652,7 @@ func TestOperatorKeyTestEvidenceLockWaitLiveDB(t *testing.T) {
 					auditField(ev[i], "auth_result") != "ok" || auditField(ev[i], "tool_result") != "passed" {
 					t.Errorf("%s: new admin_test audit lines = %v, want %d, the last probed_lock_timeout with both verdicts", label, ev, i+1)
 				}
+				assertNoLingeringLockTimeout(t, s.f.pool, label+" answered 409")
 				if i == 0 && c.definitionFree {
 					var one int
 					if err := s.f.pool.QueryRow(ctx, `SELECT 1 FROM model_providers WHERE id = $1 FOR UPDATE NOWAIT`, s.op.ID).Scan(&one); err != nil {
@@ -645,6 +675,9 @@ func TestOperatorKeyTestEvidenceLockWaitLiveDB(t *testing.T) {
 			if _, at := s.evidenceSnapshot(t); !at.After(e0At) {
 				t.Errorf("probed_at %s is not newer than the first Test's %s", at, e0At)
 			}
+			// This is the call site that sees a session-level lock_timeout: it survives a commit. The 409
+			// call sites above end in a rollback, and the setting did not show there when it was session-level.
+			assertNoLingeringLockTimeout(t, s.f.pool, "the Test that recorded and committed")
 		})
 	}
 
