@@ -22,12 +22,12 @@ import (
 
 // Issue #4898: LiveDB tests of supporting_failures through the real router and a real database.
 // Every test claims a calendar year of its own (see analytics_livedb_test.go) and runs with a
-// fixed clock; the years 2060 to 2072 are this file's.
+// fixed clock; the years 2061 and 2063 to 2072 are this file's.
 
 // A failed chat run (repo-less) and a failed issue run for one owner: the response reports the
 // chat failure in supporting_failures, and every delivery figure still counts only the issue run.
 func TestAnalyticsReliabilitySupportingFailuresSmokeLiveDB(t *testing.T) {
-	f := newAnFixture(t, 2060)
+	f := newAnFixture(t, 2061)
 	owner := f.user(false)
 	repo, _ := f.repoOwnedBy(owner, "supsmoke")
 	at := f.now.Add(-5 * time.Hour)
