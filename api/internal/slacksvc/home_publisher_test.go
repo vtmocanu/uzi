@@ -160,6 +160,7 @@ type hpStore struct {
 	onGetView   func(slackID string)
 	afterUpsert func(slackID string)
 	onResolve   func(slackID string)
+	onListOwner func(owner uuid.UUID)
 }
 
 func newHPStore(c *hpClock) *hpStore {
@@ -390,6 +391,9 @@ func (s *hpStore) RecordSlackHomeClearFailed(ctx context.Context, arg store.Reco
 }
 
 func (s *hpStore) ListSlackHomeViewsForOwner(ctx context.Context, arg store.ListSlackHomeViewsForOwnerParams) ([]store.SlackHomeView, error) {
+	if hook := s.onListOwner; hook != nil {
+		hook(arg.UserID)
+	}
 	if err := s.enter(ctx, "ListSlackHomeViewsForOwner"); err != nil {
 		return nil, err
 	}
@@ -2165,6 +2169,44 @@ func TestHomeInstallBinding_EventsWithoutExactlyOneAuthorizationAreNotRouted(t *
 	}
 }
 
+// When the bot token moves to another app of the same workspace, the view hash and the fingerprint
+// remembered per Slack id describe the old installation's view: an identical render must still be
+// published under the new one, with no hash carried over, and the delivery verifier is reset.
+func TestHomeInstallBinding_NewInstallationForgetsHashesAndFingerprints(t *testing.T) { // T14
+	const keyB = "E1|T1|A2"
+	e := newHPEnv(t)
+	e.open("U1", "")
+	e.drain()
+	hashA := e.slack.hash("U1") // the hash our last acknowledged call returned under A
+	fpA := e.slack.viewFP(hpInstall, "U1")
+	if len(e.slack.populated("U1")) != 1 || hashA == "" || fpA == "" {
+		t.Fatalf("setup: want one populated publish under A, got %d (hash %q, fingerprint %q)", len(e.slack.populated("U1")), hashA, fpA)
+	}
+	resets := e.resetCount()
+
+	e.slack.setKey(keyB)
+	e.advance(homeSpacing) // spacing must not be what defers the open
+	e.pub.OpenedBy("U1", "", keyB, e.clock.at())
+	e.drain()
+
+	if got := e.resetCount(); got != resets+1 {
+		t.Errorf("the delivery verifier was reset %d time(s) by the installation change, want 1", got-resets)
+	}
+	pops := e.slack.callsWhere(func(c hpCall) bool { return c.populated && c.slack == "U1" && c.install == keyB })
+	if len(pops) != 1 {
+		t.Fatalf("an identical render under the new installation made %d populated publish(es), want 1: A's fingerprint must not skip it", len(pops))
+	}
+	if pops[0].fp != fpA {
+		t.Errorf("setup: the render under the new installation differs from A's (%q, %q)", pops[0].fp, fpA)
+	}
+	if pops[0].reqHash == hashA {
+		t.Errorf("the publish under the new installation carried A's remembered hash %q", hashA)
+	}
+	if r, ok := e.store.row(keyB, "U1"); !ok || !r.hasRunData {
+		t.Errorf("no populated ledger row under the new installation: %+v found=%v", r, ok)
+	}
+}
+
 func TestHomeTokenSwitch_BetweenPopulateAndClearLeavesTheOldInstallRowUntouched(t *testing.T) {
 	e := newHPEnv(t)
 	e.open("U1", "")
@@ -2225,6 +2267,41 @@ func TestHomeOrder_HookClearsRunBeforeRecheckClears(t *testing.T) {
 	e.pub.LinkChanged([]string{"U7"}, uuid.Nil)
 	e.drain()
 	wantSeq(t, "hook before re-check", e.slack.calls(), "U7:link", "U9:link")
+}
+
+// A due repair pass and an open take turns (step's lastWasPass): an open runs between the passes of
+// a multi-pass sweep instead of waiting for the sweep to finish, and a run of opens cannot starve
+// the sweep of its next pass. No row is mismatched, so no re-check clear is queued to run in between.
+func TestHomeOrder_OpensAndSweepPassesAlternate(t *testing.T) {
+	e := newHPEnv(t, withoutBudget(), withoutStartup())
+	for i := 0; i < 2*HomeRecheckBatch+50; i++ { // three passes
+		id := fmt.Sprintf("UR%03d", i)
+		e.store.link(id, hpA, "gA")
+		e.store.seed(hpRow{install: hpInstall, slack: id, userID: hpA, gen: "gA", hasRunData: true, seq: 1,
+			publishedAt: e.clock.at().Add(-time.Hour), latestSendAt: e.clock.at().Add(-time.Hour)})
+	}
+	e.store.link("U4", hpA, "gA")
+	e.store.link("U5", hpB, "gB")
+	for _, id := range []string{"U1", "U2", "U3", "U4", "U5"} {
+		e.open(id, "")
+	}
+
+	var order []string
+	claims, pops := 0, 0
+	for i := 0; i < 50 && e.pub.step(e.ctx); i++ {
+		if n := e.store.count("ClaimSlackHomeRecheck"); n != claims {
+			claims = n
+			order = append(order, "pass")
+		}
+		if n := len(e.slack.callsWhere(isPopulated)); n != pops {
+			pops = n
+			order = append(order, "open")
+		}
+	}
+	const want = "pass open pass open pass open open open"
+	if got := strings.Join(order, " "); got != want {
+		t.Errorf("job order\n got %s\nwant %s", got, want)
+	}
 }
 
 func TestHomeSweep_MismatchedRowsBeyondOnePassAreAllCleared(t *testing.T) {
@@ -2345,6 +2422,39 @@ func TestHomeRecheck_OwnerListErrorRequeuesTheOwnerKeyWithBackoff(t *testing.T) 
 	}
 	if e.view("U1") != "link" {
 		t.Errorf("the owner key never cleared the owner's row: %q", e.view("U1"))
+	}
+}
+
+// A failed owner recheck whose retry finds the owner queue full cannot be re-queued: it must ask for
+// a repair sweep (plan section 5, inputs) instead of losing the owner's rows until the next period.
+func TestHomeRecheck_OwnerRetryWithAFullQueueRequestsASweep(t *testing.T) { // T17
+	e := newHPEnv(t, withoutBudget())
+	e.open("U1", "")
+	e.drain() // A's Home is up at U1
+	e.store.unlink("U1")
+	e.store.failN["ListSlackHomeViewsForOwner"] = 1
+	filled := false
+	e.store.onListOwner = func(uuid.UUID) { // other owners queue up while A's list is in flight
+		if filled {
+			return
+		}
+		filled = true
+		for i := 0; i < homeInputCap; i++ {
+			e.pub.LinkChanged(nil, homeUUID(1000+i))
+		}
+	}
+	claims := e.store.count("ClaimSlackHomeRecheck")
+	e.pub.LinkChanged(nil, hpA) // only the owner key names A: no Slack id is queued
+	e.drain()                   // no time passes: only a requested sweep can run now
+
+	if got := e.store.count("ClaimSlackHomeRecheck"); got != claims+1 {
+		t.Errorf("%d repair pass(es) after the owner retry was dropped, want one", got-claims)
+	}
+	if e.view("U1") != "link" {
+		t.Errorf("A's row was lost with the dropped owner retry: Slack shows %q", e.view("U1"))
+	}
+	if logs := e.logs.String(); !strings.Contains(logs, "home repair sweep requested") || !strings.Contains(logs, "dropped_inputs=1") {
+		t.Errorf("the requested sweep was not logged with the dropped input:\n%s", logs)
 	}
 }
 

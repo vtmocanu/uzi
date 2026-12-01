@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -537,7 +538,7 @@ func (h *Handler) slackLinkChanged(owner uuid.UUID, ids ...string) {
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Error("slack link changed hook panicked", "owner", owner, "panic", r)
+			slog.Error("slack link changed hook panicked", "panic", slacksvc.Redact(fmt.Sprint(r)))
 		}
 	}()
 	h.onSlackLinkChanged(slackIDs, owner)

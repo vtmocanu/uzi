@@ -291,7 +291,7 @@ func (h homeView) button(d apitypes.RunListItemDTO) *slack.ButtonBlockElement {
 
 // homeRef is "repo#iid" (or the repo, or "#iid") from the row's repo path and issue number.
 func homeRef(d apitypes.RunListItemDTO) string {
-	ref := cardText(d.RepoPath, cardTitleMax)
+	ref := cardText(d.RepoPath, homeTitleMax)
 	if d.IssueIID != nil {
 		ref += fmt.Sprintf("#%d", *d.IssueIID)
 	}

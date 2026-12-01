@@ -961,8 +961,8 @@ func TestHomeHostileTextIsBounded(t *testing.T) {
 	if n := utf8.RuneCountInString(parts[2]); n != homeTitleMax || !strings.HasSuffix(parts[2], "…") || !utf8.ValidString(parts[2]) {
 		t.Errorf("title bound = %d runes, want %d ending in an ellipsis", n, homeTitleMax)
 	}
-	if n := utf8.RuneCountInString(repo); n != cardTitleMax {
-		t.Errorf("repo bound = %d runes, want %d", n, cardTitleMax)
+	if n := utf8.RuneCountInString(repo); n != homeTitleMax || !strings.HasSuffix(repo, "…") || !utf8.ValidString(repo) {
+		t.Errorf("repo bound = %d runes, want %d ending in an ellipsis", n, homeTitleMax)
 	}
 	var reason string
 	for _, el := range row.Ctx {

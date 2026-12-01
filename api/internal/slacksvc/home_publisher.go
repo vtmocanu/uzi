@@ -817,8 +817,14 @@ func (p *HomePublisher) runOwner(ctx context.Context, j *homeOwnerJob) {
 		next := *j
 		next.readyAt, next.fails = p.now().Add(homeBackoffDelay(j.fails)), j.fails+1
 		p.mu.Lock()
-		if _, ok := p.hookOwners.get(j.owner); !ok && p.hookOwners.size() < homeInputCap {
-			p.hookOwners.put(j.owner, &next)
+		if _, ok := p.hookOwners.get(j.owner); !ok {
+			if p.hookOwners.size() >= homeInputCap {
+				// No room to retry the owner key: a repair sweep rechecks its rows instead.
+				p.sweepReq = true
+				p.inputDrops++
+			} else {
+				p.hookOwners.put(j.owner, &next)
+			}
 		}
 		p.mu.Unlock()
 	}

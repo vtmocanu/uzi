@@ -179,6 +179,37 @@ func TestPutMySlackOverrideContainsPanickingHook(t *testing.T) {
 	}
 }
 
+// The panic of a hook is logged without the owner id (an identifier) and with the panic value
+// redacted: a hook that panics with a credential in its message must not write it to the log. The
+// test swaps the default logger, so it must not run in parallel.
+func TestPutMySlackOverrideLinkChangedHookPanicLogsNoOwnerIDAndRedactsTheValue(t *testing.T) {
+	logs := captureSlog(t)
+	token := "xox" + "b-" + "hometest" + "redactme0123456789"
+	h := &Handler{q: store.New(&slackHookDB{fakeSlackDB: &fakeSlackDB{}}), slackLinker: &fakeHandlerLinker{}}
+	var hookOwner uuid.UUID
+	h.SetSlackLinkChangedHook(func(_ []string, owner uuid.UUID) {
+		hookOwner = owner
+		panic("home publisher exploded " + token)
+	})
+	user := slackUser("UOLD1")
+	if rec := putOverride(h, user, `{"member_id":"UNEW1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body)
+	}
+	if hookOwner != user.ID {
+		t.Fatalf("hook owner = %v, want %v", hookOwner, user.ID)
+	}
+
+	got := logs.String()
+	if !strings.Contains(got, "slack link changed hook panicked") || !strings.Contains(got, "home publisher exploded") {
+		t.Fatalf("the contained panic was not logged:\n%s", got)
+	}
+	for _, banned := range []string{token, user.ID.String()} {
+		if strings.Contains(got, banned) {
+			t.Errorf("the panic log carries %q:\n%s", banned, got)
+		}
+	}
+}
+
 // setActiveVaultStore is the slice of the vault's storage PatchUser reaches through
 // Vault.SetUserActive: the lifecycle locks, the users-row write and the reset-link supersession.
 // Anything else is a nil BrowserStore and panics, which no test here should reach.
