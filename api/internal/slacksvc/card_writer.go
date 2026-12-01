@@ -53,7 +53,8 @@ import (
 //   - Controls and the Extend wake (PRD #4846): the card's action row is drawn from the run row the
 //     pass's own read came from (RunCardRowSource), only while that row agrees with the run context
 //     row; otherwise the card has no action row and one wake re-marks the run after the telemetry
-//     floor (cardControlsOf), which holds no other mark of the run back. A running card whose
+//     floor (cardControlsOf), which holds no decision, status or terminal mark of the run back
+//     (its read, like any, restarts the telemetry floor). A running card whose
 //     Extend window has not opened yet arms one wake for the instant it opens (setExtendWake), on
 //     every pass, edit or not. A wake is lost with a restart. Any later mark of a running run
 //     renders it again and re-arms its Extend wake; only a quiet run, one nothing marks, depends on
