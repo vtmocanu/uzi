@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -239,7 +240,7 @@ func TestScratchBootCreatesPrivateRootAndMeasuresUnit(t *testing.T) {
 
 func TestScratchBootOnSetgidBase(t *testing.T) {
 	base := t.TempDir()
-	mustChmod(t, base, 0o700|os.ModeSetgid)
+	mustSetgid(t, base)
 	s, err := NewScratch(ScratchConfig{Dir: base, TotalBytes: 64 << 20, RequestBytes: 32 << 20, RetryInterval: time.Hour})
 	if err != nil {
 		t.Fatalf("a setgid base must boot: %v", err)
@@ -561,6 +562,22 @@ func mustChmod(t testing.TB, path string, mode os.FileMode) {
 	}
 }
 
+// mustSetgid sets the setgid bit on a test directory and checks that it took. The kernel
+// silently clears S_ISGID when the caller is not in the directory's group, which would leave a
+// "setgid allowed" test running on a plain 0700 directory; a bit that did not stick skips the
+// test with that reason instead of letting it pass without the property it names.
+func mustSetgid(t testing.TB, path string) {
+	t.Helper()
+	mustChmod(t, path, 0o700|os.ModeSetgid)
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSetgid == 0 {
+		t.Skipf("setgid did not stick on %s (mode %v): this platform or the caller's group cannot set it, so the setgid case cannot run here", path, fi.Mode())
+	}
+}
+
 func mustWrite(t testing.TB, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -744,6 +761,311 @@ func TestScratchDegradedBootQueuesAnUnremovableLeftoverAtZeroCharge(t *testing.T
 	requireClean(t, s)
 }
 
+// listedEntry returns a copy of the retry entry for req and whether it is listed.
+func listedEntry(s *Scratch, req string) (retryEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.retry[req]
+	if !ok {
+		return retryEntry{}, false
+	}
+	return *e, true
+}
+
+// bootBase makes a base directory whose private root already exists and holds keep.bin, the
+// non-request baseline every charge below is measured against. It returns the base, the
+// private root and keep.bin's walked bytes.
+func bootBase(t *testing.T) (base, priv string, baseline int64) {
+	t.Helper()
+	base = t.TempDir()
+	priv = filepath.Join(base, "uzi-pushbroker")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(priv, "keep.bin")
+	mustWrite(t, keep, randBytes(t, 1<<20))
+	return base, priv, physicalBytes(t, keep, true)
+}
+
+func TestScratchReclaimQueuesALeftoverWhoseFirstLookupFails(t *testing.T) {
+	if !scratchLockSupported {
+		t.Skip("reclaim does not run without the root lock")
+	}
+	// A leftover whose first Lstat fails can be neither identified nor removed at boot. It must
+	// still join the retry list, at the bytes the boot scan attributes to it, so that a later
+	// lookup adopts and removes it and the budget returns to the non-request baseline.
+	for _, driver := range []string{"retryOnce", "loop"} {
+		t.Run(driver, func(t *testing.T) {
+			base, priv, baseline := bootBase(t)
+			name := "req-" + hex32
+			dir := leftoverReq(t, priv, name, 256<<10)
+			want := physicalBytes(t, dir, true)
+
+			interval := time.Hour
+			if driver == "loop" {
+				interval = 10 * time.Millisecond
+			}
+			var healed atomic.Bool
+			s, err := NewScratch(ScratchConfig{
+				Dir: base, TotalBytes: 64 << 20, RequestBytes: 32 << 20, RetryInterval: interval,
+				seam: &scratchOps{lstat: func(r *os.Root, n string) (os.FileInfo, error) {
+					if n == name && !healed.Load() {
+						return nil, syscall.EIO
+					}
+					return r.Lstat(n)
+				}},
+			})
+			if err != nil {
+				t.Fatalf("a leftover that cannot be inspected must not refuse boot: %v", err)
+			}
+			defer func() { _ = s.Close() }()
+
+			e, ok := listedEntry(s, name)
+			if !ok || s.retryLen() != 1 {
+				t.Fatalf("the leftover must be listed: listed=%v entries=%d", ok, s.retryLen())
+			}
+			if e.kind != kindRelease || e.hasID || e.charge != want {
+				t.Fatalf("entry = {kind:%v hasID:%v charge:%d}, want a release entry with no identity charged at the walked %d",
+					e.kind, e.hasID, e.charge, want)
+			}
+			if got := s.Used(); got != baseline+want {
+				t.Fatalf("Used() = %d, want the baseline plus the leftover's walked bytes, %d", got, baseline+want)
+			}
+			if _, err := os.Lstat(dir); err != nil {
+				t.Fatalf("an entry that could not be identified must not have been removed: %v", err)
+			}
+			time.Sleep(60 * time.Millisecond) // the loop, when running, keeps failing the same lookup
+			if s.retryLen() != 1 || s.Used() != baseline+want {
+				t.Fatalf("a failing lookup keeps the entry and its charge: entries=%d used=%d", s.retryLen(), s.Used())
+			}
+
+			healed.Store(true)
+			if driver == "loop" {
+				waitFor(t, "the running loop to drain the leftover", func() bool { return s.retryLen() == 0 })
+			} else {
+				s.retryOnce()
+			}
+			if s.retryLen() != 0 || s.Used() != baseline {
+				t.Fatalf("a verified removal returns Used() to the baseline %d: used=%d entries=%d", baseline, s.Used(), s.retryLen())
+			}
+			if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("the directory must be gone: %v", err)
+			}
+		})
+	}
+}
+
+func TestScratchReclaimListingFailureBootsDegradedAndTheRescanQueuesLeftovers(t *testing.T) {
+	if !scratchLockSupported {
+		t.Skip("reclaim does not run without the root lock")
+	}
+	logs := captureLogs(t)
+	base, priv, baseline := bootBase(t)
+
+	plain := "req-" + hex32
+	lookupFails := "req-ffffffffffffffffffffffffffffffff"
+	dirPlain := leftoverReq(t, priv, plain, 256<<10)
+	dirFails := leftoverReq(t, priv, lookupFails, 512<<10)
+	wantPlain, wantFails := physicalBytes(t, dirPlain, true), physicalBytes(t, dirFails, true)
+	// Names that look like request directories but are not directories are never queued: the
+	// scan keeps charging them and nothing removes them.
+	file := filepath.Join(priv, "req-aaaaaaaabbbbbbbbccccccccdddddddd")
+	mustWrite(t, file, randBytes(t, 8192))
+	link := filepath.Join(priv, "req-11111111222222223333333344444444")
+	outside := t.TempDir()
+	mustSymlink(t, outside, link)
+	baseline += physicalBytes(t, file, true) + physicalBytes(t, link, true)
+
+	const total = 64 << 20
+	var healed atomic.Bool
+	s, err := NewScratch(ScratchConfig{
+		Dir: base, TotalBytes: total, RequestBytes: 32 << 20, RetryInterval: time.Hour,
+		seam: &scratchOps{
+			list: func(*os.Root) ([]string, error) { return nil, syscall.EIO },
+			lstat: func(r *os.Root, n string) (os.FileInfo, error) {
+				if n == lookupFails && !healed.Load() {
+					return nil, syscall.EIO
+				}
+				return r.Lstat(n)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("a failed reclaim listing must not refuse boot: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// The listing failed, so nothing was reclaimed or queued: the boot cannot know what is on
+	// disk and charges the whole total.
+	if !s.Degraded() || s.Used() != total || s.retryLen() != 0 {
+		t.Fatalf("want degraded at the whole total with nothing queued: degraded=%v used=%d entries=%d", s.Degraded(), s.Used(), s.retryLen())
+	}
+	if logs.count("level=ERROR", "booting degraded", "reclaim_listing_failed=true") != 1 {
+		t.Fatalf("one ERROR must name the failed reclaim listing; got %d", logs.count("level=ERROR", "booting degraded"))
+	}
+	if _, err := s.begin(); !errors.Is(err, ErrScratchDegraded) {
+		t.Fatalf("begin while degraded = %v, want ErrScratchDegraded", err)
+	}
+	for _, d := range []string{dirPlain, dirFails} {
+		if _, err := os.Lstat(d); err != nil {
+			t.Fatalf("reclaim did not run, so %s must still exist: %v", d, err)
+		}
+	}
+
+	// The rescan finds both directories, lists them at the bytes it attributed to them and
+	// leaves the file and the symlink alone.
+	s.rescan()
+	if s.Degraded() {
+		t.Fatal("a successful rescan must clear the degraded flag")
+	}
+	if s.retryLen() != 2 {
+		t.Fatalf("the rescan must list exactly the two leftover directories, got %d entries", s.retryLen())
+	}
+	ePlain, okPlain := listedEntry(s, plain)
+	eFails, okFails := listedEntry(s, lookupFails)
+	if !okPlain || !okFails {
+		t.Fatalf("both leftovers must be listed: plain=%v lookupFails=%v", okPlain, okFails)
+	}
+	if ePlain.kind != kindRelease || !ePlain.hasID || ePlain.charge != wantPlain {
+		t.Fatalf("plain entry = {kind:%v hasID:%v charge:%d}, want a release entry with its identity charged at %d",
+			ePlain.kind, ePlain.hasID, ePlain.charge, wantPlain)
+	}
+	if eFails.kind != kindRelease || eFails.hasID || eFails.charge != wantFails {
+		t.Fatalf("lookup-fails entry = {kind:%v hasID:%v charge:%d}, want a release entry with no identity charged at %d",
+			eFails.kind, eFails.hasID, eFails.charge, wantFails)
+	}
+	if got, want := s.Used(), baseline+wantPlain+wantFails; got != want {
+		t.Fatalf("Used() = %d after the rescan, want what it found, %d", got, want)
+	}
+
+	// The loop's removal drains the one it can identify and keeps the other, charge intact.
+	s.retryOnce()
+	if _, err := os.Lstat(dirPlain); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the identifiable leftover must be removed: %v", err)
+	}
+	if got, want := s.Used(), baseline+wantFails; got != want || s.retryLen() != 1 {
+		t.Fatalf("one removal subtracts exactly its charge: used=%d (want %d) entries=%d", got, want, s.retryLen())
+	}
+	healed.Store(true)
+	s.retryOnce()
+	if _, err := os.Lstat(dirFails); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the adopted leftover must be removed: %v", err)
+	}
+	if got := s.Used(); got != baseline || s.retryLen() != 0 {
+		t.Fatalf("Used() = %d, entries = %d, want the baseline %d and an empty list", got, s.retryLen(), baseline)
+	}
+	for _, keep := range []string{file, link} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("a name that is not a request directory must survive: %v", err)
+		}
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("nothing may be written through the symlink: %v", entries)
+	}
+}
+
+func TestScratchDegradedRescanKeepsAnEntryThatIsAlreadyListed(t *testing.T) {
+	if !scratchLockSupported {
+		t.Skip("reclaim does not run without the root lock")
+	}
+	base, priv, baseline := bootBase(t)
+	name := "req-" + hex32
+	dir := leftoverReq(t, priv, name, 256<<10)
+	want := physicalBytes(t, dir, true)
+
+	s, err := NewScratch(ScratchConfig{
+		Dir: base, TotalBytes: 64 << 20, RequestBytes: 32 << 20, RetryInterval: time.Hour,
+		seam: &scratchOps{list: func(*os.Root) ([]string, error) { return nil, syscall.EIO }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if !s.Degraded() {
+		t.Fatal("want a degraded boot")
+	}
+
+	// An entry that is already listed, as a cleanup in flight would hold it, must not be
+	// replaced: a concurrent removeVerified compares the pointer it holds, and a replaced entry
+	// would leave its charge behind.
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre := &retryEntry{kind: kindRelease, req: name}
+	pre.id, pre.hasID = fileIDOf(fi)
+	s.mu.Lock()
+	s.enqueueLocked(pre)
+	s.mu.Unlock()
+
+	s.rescan()
+	s.mu.Lock()
+	cur, n := s.retry[name], len(s.retry)
+	s.mu.Unlock()
+	if n != 1 || cur != pre {
+		t.Fatalf("the rescan must keep the entry that is already listed: entries=%d same=%v", n, cur == pre)
+	}
+	if e, _ := listedEntry(s, name); e.charge != want {
+		t.Fatalf("the listed entry's charge = %d, want what the rescan attributed to it, %d", e.charge, want)
+	}
+	s.retryOnce()
+	if got := s.Used(); got != baseline || s.retryLen() != 0 {
+		t.Fatalf("Used() = %d, entries = %d, want the baseline %d and an empty list", got, s.retryLen(), baseline)
+	}
+}
+
+func TestScratchLockAndProbeFollowOnlySymlinksInsideTheRoot(t *testing.T) {
+	if !scratchLockSupported {
+		t.Skip("no exclusive root lock on this platform")
+	}
+	good := func(dir string) ScratchConfig {
+		return ScratchConfig{Dir: dir, TotalBytes: 64 << 20, RequestBytes: 32 << 20, RetryInterval: time.Hour}
+	}
+	t.Run("a lock symlink out of the root refuses boot", func(t *testing.T) {
+		base, priv, _ := bootBase(t)
+		outside := filepath.Join(t.TempDir(), "outside.lock")
+		mustWrite(t, outside, []byte("keep"))
+		mustSymlink(t, outside, filepath.Join(priv, ".lock"))
+		if _, err := NewScratch(good(base)); err == nil {
+			t.Fatal("a .lock symlink that leaves the root must refuse boot")
+		}
+		if b, err := readFile(outside); err != nil || string(b) != "keep" {
+			t.Fatalf("the target outside the root was touched: %q %v", b, err)
+		}
+	})
+	t.Run("a lock symlink inside the root is followed", func(t *testing.T) {
+		base, priv, _ := bootBase(t)
+		mustWrite(t, filepath.Join(priv, "real.lock"), nil)
+		mustSymlink(t, "real.lock", filepath.Join(priv, ".lock"))
+		first, err := NewScratch(good(base))
+		if err != nil {
+			t.Fatalf("an in-root .lock symlink is followed: %v", err)
+		}
+		defer func() { _ = first.Close() }()
+		if _, err := NewScratch(good(base)); err == nil {
+			t.Fatal("the lock must be held on the symlink's target")
+		}
+	})
+	t.Run("a probe symlink out of the root is not written through", func(t *testing.T) {
+		logs := captureLogs(t)
+		base, priv, _ := bootBase(t)
+		outside := filepath.Join(t.TempDir(), "outside.probe")
+		mustWrite(t, outside, []byte("keep"))
+		mustSymlink(t, outside, filepath.Join(priv, ".alloc-probe"))
+		s, err := NewScratch(good(base))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		if s.unit != 4096 || logs.count("level=WARN", "allocation probe failed") != 1 {
+			t.Fatalf("a refused probe falls back to 4096 with one WARN: unit=%d", s.unit)
+		}
+		if b, err := readFile(outside); err != nil || string(b) != "keep" {
+			t.Fatalf("the target outside the root was written through: %q %v", b, err)
+		}
+	})
+}
+
 func TestScratchAllocationProbe(t *testing.T) {
 	t.Run("a stale probe is overwritten and removed and never charged", func(t *testing.T) {
 		base := t.TempDir()
@@ -827,15 +1149,31 @@ func TestScratchBeginRefusals(t *testing.T) {
 		if _, err := s.begin(); !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("begin after Close = %v, want ErrScratchIO", err)
 		}
+		// The refusal comes before anything is reserved or created: nothing charged, queued or
+		// left on disk.
+		requireClean(t, s)
 	})
 }
 
 func TestScratchDefaultAndConfigure(t *testing.T) {
-	if err := CloseDefaultScratch(); err != nil {
-		t.Fatal(err)
-	}
+	// The process default belongs to the whole suite: TestMain's leak check reads it after the
+	// last test, so a test that closed it would hide a leak made by any test that ran before.
+	// This test sets the suite's default aside, works on defaults of its own and puts the
+	// suite's back untouched, even when it fails.
+	defaultMu.Lock()
+	suiteDefault := defaultScratch
+	defaultScratch = nil
+	defaultMu.Unlock()
+	t.Cleanup(func() {
+		if err := CloseDefaultScratch(); err != nil {
+			t.Errorf("closing this test's default: %v", err)
+		}
+		defaultMu.Lock()
+		defaultScratch = suiteDefault
+		defaultMu.Unlock()
+	})
 	if err := CheckDefaultScratchQuiescent(); err != nil {
-		t.Fatalf("with no default ever created the check must pass: %v", err)
+		t.Fatalf("with no default the check must pass: %v", err)
 	}
 	logs := captureLogs(t)
 

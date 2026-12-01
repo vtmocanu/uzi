@@ -3,10 +3,12 @@ package pushbroker
 // Disk-backed, request-scoped broker scratch (issue #4910, D4).
 //
 // A Scratch owns one private root directory, <Dir>/uzi-pushbroker, opened as an *os.Root so
-// every later access is relative to the handle and cannot be redirected by a swapped
-// directory or a symlink. Each brokered publish begins a request (begin) that gets its own
-// req-<32 hex> directory under that root, runs go-git on a billy adapter over the request's
-// own *os.Root (rootfs.go) and releases the directory when it is done (scratch_request.go).
+// the accesses that create, open, walk and remove entries are relative to the handle and
+// cannot be redirected out of the root by a swapped directory or a symlink. Two read-only
+// accesses still go by path: measureUnit's statfs and quiescent's listing. Each brokered
+// publish begins a request (begin) that gets its own req-<32 hex> directory under that root,
+// runs go-git on a billy adapter over the request's own *os.Root (rootfs.go) and releases the
+// directory when it is done (scratch_request.go).
 //
 // The budget is a MARGIN, not a filesystem-proof bound: the broker reserves bytes before it
 // writes and reconciles to the walked st_blocks after each phase, and allocation the
@@ -104,6 +106,8 @@ type scratchOps struct {
 	removeAll func(root *os.Root, name string) error
 	// empty removes every child of a request directory opened as rr (release's emptying step).
 	empty func(rr *os.Root) error
+	// list returns the names directly under the private root (reclaim's listing).
+	list func(root *os.Root) ([]string, error)
 	// walkPrivate returns the allocated bytes per top-level entry under the private root,
 	// excluding the lock and the probe (boot's charge scan and the degraded rescan).
 	walkPrivate func(root *os.Root) (map[string]int64, error)
@@ -125,6 +129,7 @@ func realScratchOps() *scratchOps {
 		remove:    func(r *os.Root, name string) error { return r.Remove(name) },
 		removeAll: func(r *os.Root, name string) error { return r.RemoveAll(name) },
 		empty:     emptyRoot,
+		list:      listNames,
 		walkPrivate: func(r *os.Root) (map[string]int64, error) {
 			return walkPrivateTree(r)
 		},
@@ -152,6 +157,9 @@ func (o scratchOps) withDefaults() *scratchOps {
 	}
 	if o.empty != nil {
 		d.empty = o.empty
+	}
+	if o.list != nil {
+		d.list = o.list
 	}
 	if o.walkPrivate != nil {
 		d.walkPrivate = o.walkPrivate
@@ -297,7 +305,7 @@ func newScratch(cfg ScratchConfig, runLoop bool) (*Scratch, error) {
 		ops.afterPrivLstat()
 	}
 
-	// Step 3: from here on every access goes through the handle.
+	// Step 3: from here on the entries under the private root are reached through the handle.
 	root, err := os.OpenRoot(priv)
 	if err != nil {
 		return nil, fmt.Errorf("pushbroker: open scratch root: %w", err)
@@ -334,19 +342,22 @@ func newScratch(cfg ScratchConfig, runLoop bool) (*Scratch, error) {
 	// told apart from another process's live request.
 	var leftovers []*retryEntry
 	reclaimed := 0
+	listFailed := false
 	if scratchLockSupported {
-		reclaimed, leftovers = s.reclaim(ops)
+		reclaimed, leftovers, listFailed = s.reclaim(ops)
 	}
 
 	// Step 6: the allocation unit.
 	s.unit = s.measureUnit()
 
-	// Step 7: charge what is left.
-	if m, werr := ops.walkPrivate(root); werr != nil {
+	// Step 7: charge what is left. A reclaim that could not list the root left leftovers that
+	// nothing listed, so it degrades the boot exactly as a failed scan does: the whole total is
+	// charged and the rescan queues what it finds.
+	if m, werr := ops.walkPrivate(root); werr != nil || listFailed {
 		s.degraded = true
 		s.used = s.totalBudget
-		slog.Error("pushbroker scratch charge scan failed; booting degraded and refusing every publish as busy",
-			"leftover_entries", len(leftovers))
+		slog.Error("pushbroker scratch boot scan failed; booting degraded and refusing every publish as busy",
+			"reclaim_listing_failed", listFailed, "charge_scan_failed", werr != nil, "leftover_entries", len(leftovers))
 	} else {
 		for _, b := range m {
 			s.used += b
@@ -387,39 +398,55 @@ func cleanScratchBase(dir string) (string, error) {
 	return abs, nil
 }
 
-// reclaim removes every real req-<32 hex> directory under the private root. A directory it
-// cannot remove joins the returned leftovers as a release entry (its charge is filled in by
-// the boot scan). It never refuses boot.
-func (s *Scratch) reclaim(ops *scratchOps) (int, []*retryEntry) {
-	names, err := listNames(s.root)
+// reclaim removes every real req-<32 hex> directory under the private root and counts them.
+// A directory it cannot remove, and a name whose first Lstat failed (so it cannot be told from
+// a real directory and is never removed here), join the returned leftovers as release entries:
+// the first with the identity its Lstat gave, the second with none, which removeVerified
+// adopts later when the name is a real directory and never removes otherwise. Their charge is
+// filled in by step 7's scan or the degraded rescan. A name that is not a directory is left
+// alone and stays charged by the scan. listFailed means the private root could not be listed:
+// nothing was reclaimed or listed, and the caller boots degraded so the rescan can queue what
+// is on disk. It never refuses boot.
+func (s *Scratch) reclaim(ops *scratchOps) (reclaimed int, leftovers []*retryEntry, listFailed bool) {
+	names, err := ops.list(s.root)
 	if err != nil {
-		slog.Warn("pushbroker scratch could not list the private root for reclaim")
-		return 0, nil
+		return 0, nil, true
 	}
-	reclaimed := 0
-	var leftovers []*retryEntry
 	for _, name := range names {
 		if !scratchReqPattern.MatchString(name) {
 			continue
 		}
 		fi, err := ops.lstat(s.root, name)
-		if err != nil || !fi.Mode().IsDir() {
+		if err != nil {
+			leftovers = append(leftovers, leftoverEntry(name, nil))
 			continue
 		}
-		id, hasID := fileIDOf(fi)
+		if !fi.Mode().IsDir() {
+			continue
+		}
 		if err := ops.removeAll(s.root, name); err == nil {
 			if _, lerr := ops.lstat(s.root, name); errors.Is(lerr, fs.ErrNotExist) {
 				reclaimed++
 				continue
 			}
 		}
-		leftovers = append(leftovers, &retryEntry{kind: kindRelease, req: name, id: id, hasID: hasID})
+		leftovers = append(leftovers, leftoverEntry(name, fi))
 	}
 	if len(leftovers) > 0 {
 		slog.Error("pushbroker scratch could not reclaim every crash leftover; they stay charged until removal is verified",
 			"leftover_entries", len(leftovers))
 	}
-	return reclaimed, leftovers
+	return reclaimed, leftovers, false
+}
+
+// leftoverEntry is the release entry for a crash leftover. fi is its Lstat, or nil when the
+// Lstat failed and the entry carries no identity.
+func leftoverEntry(name string, fi os.FileInfo) *retryEntry {
+	e := &retryEntry{kind: kindRelease, req: name}
+	if fi != nil {
+		e.id, e.hasID = fileIDOf(fi)
+	}
+	return e
 }
 
 // measureUnit measures the allocation unit with a one-byte probe file and returns
@@ -469,10 +496,13 @@ func (s *Scratch) tick() {
 }
 
 // rescan retries the boot charge scan. On success the counter becomes what was found,
-// replacing the full-total charge, and the degraded flag clears, both under the accounting
-// mutex. No begin() runs while degraded, so nothing is double-charged.
+// replacing the full-total charge, every real request directory the retry list does not hold
+// yet joins it (an entry that is already listed is kept, never replaced), each listed entry's
+// charge becomes what the scan attributed to its name, and the degraded flag clears, all under
+// the accounting mutex. No begin() runs while degraded, so nothing is double-charged.
 func (s *Scratch) rescan() {
-	m, err := s.ops().walkPrivate(s.root)
+	ops := s.ops()
+	m, err := ops.walkPrivate(s.root)
 	if err != nil {
 		return
 	}
@@ -480,12 +510,18 @@ func (s *Scratch) rescan() {
 	for _, b := range m {
 		sum += b
 	}
+	found := leftoverDirs(ops, s.root, m)
 	s.mu.Lock()
 	if !s.degraded {
 		s.mu.Unlock()
 		return
 	}
 	s.used = sum
+	for _, e := range found {
+		if _, ok := s.retry[e.req]; !ok {
+			s.enqueueLocked(e)
+		}
+	}
 	for _, e := range s.retry {
 		e.charge = m[e.req]
 	}
@@ -493,6 +529,32 @@ func (s *Scratch) rescan() {
 	n := len(s.retry)
 	s.mu.Unlock()
 	slog.Info("pushbroker scratch charge scan recovered; admission resumes", "charged_bytes", sum, "retry_entries", n)
+}
+
+// leftoverDirs returns a release entry for every real req-<32 hex> directory named in a charge
+// scan. Only the degraded rescan calls it: begin refuses while degraded and the lock keeps
+// another process out of the root, so such a directory is a crash leftover that boot's
+// listing never reached, not a live request. A name whose Lstat fails gets an entry with no
+// identity, as in reclaim; a name that is not a directory gets none. Without the lock nothing
+// is reclaimed, here included.
+func leftoverDirs(ops *scratchOps, root *os.Root, m map[string]int64) []*retryEntry {
+	if !scratchLockSupported {
+		return nil
+	}
+	var found []*retryEntry
+	for name := range m {
+		if !scratchReqPattern.MatchString(name) {
+			continue
+		}
+		fi, err := ops.lstat(root, name)
+		switch {
+		case err != nil:
+			found = append(found, leftoverEntry(name, nil))
+		case fi.Mode().IsDir():
+			found = append(found, leftoverEntry(name, fi))
+		}
+	}
+	return found
 }
 
 // retryOnce runs every listed cleanup through removeVerified once.
