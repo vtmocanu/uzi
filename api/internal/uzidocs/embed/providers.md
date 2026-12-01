@@ -526,8 +526,10 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
   hides it: the page shows the current state, not history. A rename does not hide it. A change made
   after that last check can still let the probe already in flight use the key and endpoint it
   captured. If another admin change to the definition, its key or its recipients holds the provider
-  while the result is being stored, the Test waits up to 2 seconds per lock, then records nothing,
-  answers 409 (test again) and frees its Test slot. A Test is refused with 429 when another Test of the same definition is running, when 4
+  while the result is being stored, the Test waits for it. A change that finishes within 2 seconds is
+  waited for and the result re-checked as above. Each lock wait is bounded at 2 seconds, with no bound
+  on the total wait: when one runs out the Test records nothing, answers 409 (test again; audit
+  outcome `probed_lock_timeout`) and frees its Test slot. A Test is refused with 429 when another Test of the same definition is running, when 4
   provider Tests (admin and users' own) are already in flight, or after 30 Tests per hour for that
   definition. These limits are held in memory by the API process, so each API process counts them
   separately and they reset when it restarts. The web
