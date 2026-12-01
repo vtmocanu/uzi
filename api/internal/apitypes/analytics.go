@@ -708,11 +708,11 @@ type AnalyticsCapacitySlotsBucketDTO struct {
 // HistoryStart is the earliest sample in scope that is still stored and visible (before the
 // request's clock), as an RFC 3339 UTC instant, null when there is none; it does not say why
 // nothing earlier exists (the worker may not have been tracked yet, or retention removed it).
-// Samples before the first bucket, or samples of a scope with no runs (whose calendar has no
-// bucket), are never bucketed: they are counted in OutsideCalendarSamples, and OutsideCalendar is
-// true when that count is above zero. EphemeralSamples and IsolatedLaneSamples count the samples
-// of ephemeral workers and of isolated-lane workers, which are included in the series, over the
-// buckets.
+// For window=all, OutsideCalendarSamples counts samples before the calendar start, including
+// all visible samples when the scope has no runs and therefore no buckets. OutsideCalendar is
+// true when that count is positive. Fixed windows (7d, 30d, 90d) report zero and false.
+// EphemeralSamples and IsolatedLaneSamples count the samples of ephemeral and isolated-lane
+// workers over the buckets.
 //
 // Visibility is half-open: a sample at or after the request's clock is never read.
 //

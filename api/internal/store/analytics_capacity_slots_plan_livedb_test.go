@@ -644,11 +644,35 @@ func slotsCheckOwnerAndAll(ctx context.Context, t *testing.T, pool *pgxpool.Pool
 	}
 }
 
+func TestAnalyticsCapacitySlotsPlanGuardIgnoresSubplansInJoinInputs(t *testing.T) {
+	for _, relationship := range []string{"InitPlan", "SubPlan"} {
+		t.Run(relationship, func(t *testing.T) {
+			plan := slotsPlanNode{
+				NodeType: "Nested Loop",
+				Plans: []slotsPlanNode{
+					{NodeType: "CTE Scan", ParentRel: "Outer", CTEName: "bk"},
+					{
+						NodeType: "CTE Scan", ParentRel: "Inner", CTEName: "bk",
+						Plans: []slotsPlanNode{
+							{NodeType: "Index Scan", ParentRel: relationship, RelationName: "worker_capacity_samples"},
+						},
+					},
+				},
+			}
+			for _, violation := range slotsPlanViolations(plan, slotsShape{}) {
+				if strings.HasPrefix(violation, "Nested Loop joins") {
+					t.Errorf("a sample scan inside an inner input's %s was counted as a join source: %s", relationship, violation)
+				}
+			}
+		})
+	}
+}
+
 // TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB proves the guard can fail: the all-scope
 // plan is reported, history_start and outside count both, when the owner index is demanded; an
 // owner-shaped plan is reported when the bucket_start index is demanded; a hand-written sample x
-// bucket Nested Loop is reported; a scan that sits only in an InitPlan under a join input is not
-// mistaken for that input; and unbounded history reads (the plain-equality min and count) are
+// bucket Nested Loop is reported; a scan that sits only in an InitPlan attached to the join is not
+// mistaken for a join input; and unbounded history reads (the plain-equality min and count) are
 // reported.
 func TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB(t *testing.T) {
 	ctx, pool := slotsDB(t)
@@ -719,8 +743,8 @@ func TestAnalyticsCapacitySlotsPlanGuardNegativeControlLiveDB(t *testing.T) {
 		t.Errorf("sample x bucket Nested Loop was not reported (got %v)", v)
 	}
 
-	// The sample relation read only inside an InitPlan of a join's inner input is not that input's
-	// source, so the join of two bucket-side inputs is not a grid x bucket join.
+	// The sample relation is read only inside an InitPlan attached to the join. The two
+	// bucket-side inputs do not make a grid x bucket join.
 	subOnly, _ := slotsExplain(ctx, t, pool, `WITH bk AS MATERIALIZED (SELECT g AS ord FROM generate_series(1, 5) g)
 	    SELECT a.ord FROM bk a JOIN bk b ON b.ord >= a.ord + (SELECT least(count(*), 0) FROM worker_capacity_samples w)`,
 		nil, true, `SET LOCAL enable_hashjoin = off`, `SET LOCAL enable_mergejoin = off`)
