@@ -312,6 +312,15 @@ func validManagedRef(ref string) bool {
 // (issue #3284). Either way a tip that does not descend or equal the published branch is
 // ErrNotDescendant.
 //
+// Besides the refusals above (ErrTipMissing, ErrPackInvalid, ErrPackTooLarge, ErrCIConfigGuard),
+// the request's disk scratch adds pre-send failures. ErrScratchExhausted (ErrScratchDegraded is
+// the same refusal while boot accounting is degraded), ErrScratchRequestBudget and
+// ErrFetchedPackTooLarge are capacity or deterministic-size refusals the caller answers as busy.
+// ErrScratchRefusalUnreported is a budget or out-of-space refusal that go-git swallowed; it wraps
+// the refusal, so errors.Is still matches that class. ErrScratchIO is a disk error: it is joined
+// with the error the call would otherwise have returned, so a caller tests ErrScratchIO before
+// any definitive sentinel. A context error keeps its class throughout.
+//
 // NOTE: the go-git round-trip against a REAL forge is a manual/e2e validation step
 // (see the package tests, which prove the algorithm against a local bare fixture).
 func Publish(ctx context.Context, o Options) (res Result, err error) {
@@ -353,10 +362,13 @@ func Publish(ctx context.Context, o Options) (res Result, err error) {
 		return Result{}, err
 	}
 
-	// The request's own scratch directory holds every object and ref of this publish; nothing
-	// of it lives on the heap, and nothing writes it once the pack has been forwarded. The
-	// deferred function settles the I/O latch on every pre-send return (error or success) and
-	// releases the directory on every return.
+	// The request's own scratch directory holds every object and ref of this publish, so the
+	// store itself is not on the heap. The heap still carries what the parsers work with: the
+	// install of a fetched pack stages one object at a time and keeps a buffer cache for delta
+	// bases (and a per-object index entry), and the apply of the worker's pack does the same.
+	// Nothing writes the scratch once the pack has been forwarded. The deferred function settles
+	// the I/O latch on every pre-send return (error or success) and releases the directory on
+	// every return, a panic included.
 	req, err := scratchFor(o.Scratch).begin()
 	if err != nil {
 		return Result{}, err
@@ -398,9 +410,11 @@ func Publish(ctx context.Context, o Options) (res Result, err error) {
 	// A specific refspec for a ref origin does not advertise fails the WHOLE fetch
 	// ("couldn't find remote ref"), and the PRIMARY M8 case is a branch never pushed
 	// to heads — so we first LIST the advertised refs and fetch only the subset that
-	// exists. Missing refs, an empty remote, and up-to-date are all tolerated. The fetch
-	// returns the set of refs it requested, which is what decides below whether a ref must be
-	// there: a ref that was fetched and cannot be read back fails the publish.
+	// exists. A ref origin does not advertise, and an empty remote, request nothing and
+	// resolve as absent. An "already up to date" answer is not an error either, but it excuses
+	// no requested ref. The fetch returns the set of refs it requested, which is what decides
+	// below whether a ref must be there: a requested ref that cannot be read back, one left
+	// unwritten included, fails the publish (resolveExpected).
 	fetchStarted := time.Now()
 	fetched, err := fetchBaseRefs(ctx, remote, auth, store, workBranch, o.DefaultBranch, checkpointKey)
 	if err != nil {
@@ -1249,9 +1263,10 @@ func scanPackBudget(ctx context.Context, pack []byte) error {
 // fetchBaseRefs fetches ONLY the branch, the default branch, and the branch's
 // checkpoint ref — never every head. Because a specific refspec for an
 // unadvertised ref fails the whole fetch, it first lists the remote's advertised
-// refs and fetches only the subset that exists. Missing refs, an empty remote and
-// up-to-date are all tolerated (the primary M8 case is a branch never pushed). It returns the
-// set of destination refs it requested (see fetchWantedRefs).
+// refs and fetches only the subset that exists. A ref origin does not advertise and an empty
+// remote are tolerated (the primary M8 case is a branch never pushed): nothing is requested
+// for them. It returns the set of destination refs it requested (see fetchWantedRefs), and a
+// requested ref the fetch left unwritten fails resolveExpected in the caller.
 func fetchBaseRefs(ctx context.Context, remote *git.Remote, auth transport.AuthMethod, store *requestStore, branch, defaultBranch, checkpointKey string) (map[string]bool, error) {
 	// Deduplicate: branch and defaultBranch can coincide, and defaultBranch may be
 	// empty (a repo-less/unknown default). Each head lands under refs/remotes/origin/*;
@@ -1274,8 +1289,9 @@ func fetchBaseRefs(ctx context.Context, remote *git.Remote, auth transport.AuthM
 // fetchWantedRefs lists origin and shallow-fetches (depth 1) the subset of want (source ref ->
 // local destination ref) that origin advertises into store. Because a specific refspec for an
 // unadvertised ref fails the whole fetch, it fetches only the advertised subset. Missing refs,
-// an empty remote and up-to-date are all tolerated while the context is live; see fetchWanted
-// for what happens once it has ended.
+// an empty remote and an "already up to date" answer are not errors of the fetch itself while
+// the context is live (see fetchWanted for what happens once it has ended); a ref that was
+// requested and is still unreadable afterwards is the caller's failure (resolveExpected).
 //
 // It returns the set of destination refs it actually requested, which decides in the caller
 // whether a ref must be readable: the storage cannot tell "never fetched" from "fetched but

@@ -153,9 +153,11 @@ func TestBeginFailuresPropagateUnchanged(t *testing.T) {
 	}{
 		"degraded": {
 			mk: func(t *testing.T) *Scratch {
-				return newTestScratch(t, func(c *ScratchConfig) {
+				s := newTestScratch(t, func(c *ScratchConfig) {
 					c.seam = &scratchOps{walkPrivate: func(*os.Root) (map[string]int64, error) { return nil, syscall.EIO }}
 				})
+				expectLeftovers(s) // a degraded boot charges the whole total: that is the state under test
+				return s
 			},
 			want: []error{ErrScratchDegraded, ErrScratchExhausted},
 		},

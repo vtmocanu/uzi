@@ -143,7 +143,13 @@ var ErrHeldCreateRefused = errors.New("pushbroker: held create refused by the re
 // applies on them in the request's disk scratch and the declared tip is a commit present
 // afterwards. The returned pack owns that scratch until its Close. It sends
 // nothing and never creates the ref. Bad inputs return ErrInvalidRef (or ErrTipMissing /
-// ErrPackInvalid / ErrPackTooLarge) before any network I/O where possible.
+// ErrPackInvalid / ErrPackTooLarge) before any network I/O where possible. The request's disk
+// scratch adds ErrScratchExhausted (ErrScratchDegraded is the same refusal while boot accounting
+// is degraded), ErrScratchRequestBudget and ErrFetchedPackTooLarge, which the caller answers as
+// busy; ErrScratchRefusalUnreported, a budget or out-of-space refusal go-git swallowed (it wraps
+// the refusal, so errors.Is still matches that class); and ErrScratchIO, a disk error that is
+// joined with the error the call would otherwise have returned, so a caller tests ErrScratchIO
+// before any definitive sentinel (ErrCIConfigGuard, ErrPackInvalid, ErrTipMissing).
 func PrepareHeldPack(ctx context.Context, o HeldPackOptions) (prepared *PreparedHeldPack, err error) {
 	ctx, cancel := context.WithTimeout(ctx, maxHeldPrepareDuration)
 	defer cancel()
@@ -277,9 +283,9 @@ type fetchedPack struct {
 // prepareFetchedPack is the read-only core of both preparations: base-ref validation, pack
 // budget, base fetch, apply onto the request's store, tip lookup and the ci-config guard. It
 // returns the repository and the tip commit so a caller can verify further, and the OPEN scratch
-// request that backs them; it releases that request itself on every failure, including a
-// failure the I/O latch converts (a success whose latch is set is not a success). Nothing is
-// sent.
+// request that backs them; it releases that request itself on every exit but the hand-off of
+// that request: a failure, a failure the I/O latch converts (a success whose latch is set is not
+// a success) and a panic. Nothing is sent.
 func prepareFetchedPack(ctx context.Context, in packPrep) (fp *fetchedPack, err error) {
 	for _, b := range in.BaseRefs {
 		if !validRefUnder(b, "refs/heads/") && !validManagedRef(b) {
@@ -300,11 +306,15 @@ func prepareFetchedPack(ctx context.Context, in packPrep) (fp *fetchedPack, err 
 	if err != nil {
 		return nil, err
 	}
+	// The request is released on every exit except the hand-off at the final return: an error, an
+	// outcome the latch converts, and a panic (a caller hook's, say), which unwinds with err still
+	// nil and so cannot be told from a success by err alone.
+	handed := false
 	defer func() {
 		if out, replaced := req.settle(err); replaced {
 			fp, err = nil, out
 		}
-		if err != nil {
+		if err != nil || !handed {
 			req.release()
 		}
 	}()
@@ -374,5 +384,6 @@ func prepareFetchedPack(ctx context.Context, in packPrep) (fp *fetchedPack, err 
 			return nil, err
 		}
 	}
+	handed = true
 	return &fetchedPack{repo: repo, tip: tipCommit, fetched: fetched, req: req}, nil
 }

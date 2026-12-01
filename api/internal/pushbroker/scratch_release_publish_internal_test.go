@@ -290,6 +290,47 @@ func TestPreparedPackStoreIsOpenDuringTheSendAndClosedAfter(t *testing.T) {
 	})
 }
 
+// A panic in the caller's OnFetched hook, after the base fetch succeeded, unwinds through the
+// request's deferred cleanup with no error set. The request (its charge, its directory and its
+// descriptors) must still be released: the api recovers handler panics, so a request that leaked
+// here would hold budget until the next boot.
+func TestAPanicAfterTheFetchReleasesTheRequest(t *testing.T) {
+	hook := func(FetchReport) { panic("boom") }
+	panics := func(t *testing.T, call func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Fatalf("recovered %v, want the OnFetched panic to propagate", r)
+			}
+		}()
+		call()
+	}
+	t.Run("publish", func(t *testing.T) {
+		sc := newPubScenario(t)
+		s := newTestScratch(t)
+		o := sc.opts(sc.f.url(), s)
+		o.OnFetched = hook
+		panics(t, func() { _, _ = Publish(context.Background(), o) })
+		requireReleased(t, s)
+	})
+	t.Run("held", func(t *testing.T) {
+		h := newHeldFixture(t)
+		s := newTestScratch(t)
+		o := h.heldOpts(h.f.url(), s)
+		o.OnFetched = hook
+		panics(t, func() { _, _ = PrepareHeldPack(context.Background(), o) })
+		requireReleased(t, s)
+	})
+	t.Run("terminal", func(t *testing.T) {
+		h := newHeldFixture(t)
+		s := newTestScratch(t)
+		o := h.terminalOpts(h.f.url(), s)
+		o.OnFetched = hook
+		panics(t, func() { _, _ = PrepareTerminalPack(context.Background(), o) })
+		requireReleased(t, s)
+	})
+}
+
 // While a prepared pack is open its descriptors are on the request directory; Close leaves none.
 func TestPreparedPackLeavesNoDescriptorAfterClose(t *testing.T) {
 	h := newHeldFixture(t)

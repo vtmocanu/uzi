@@ -185,7 +185,13 @@ func (o TerminalOutcome) String() string {
 // missing object), ErrPackTooLarge, ErrTipMissing, ErrCIConfigGuard, ErrTerminalRootUnreachable,
 // ErrTerminalTreeMismatch, ErrTerminalWalkTooLarge, ErrRefAdvertisementTooLarge,
 // ErrTerminalPriorMoved (update: the fetched
-// terminal ref is absent or not at PriorTip) and ErrNotDescendant (prior tip).
+// terminal ref is absent or not at PriorTip) and ErrNotDescendant (prior tip). The request's
+// disk scratch adds ErrScratchExhausted (ErrScratchDegraded is the same refusal while boot
+// accounting is degraded), ErrScratchRequestBudget and ErrFetchedPackTooLarge, which the caller
+// answers as busy; ErrScratchRefusalUnreported, a budget or out-of-space refusal go-git swallowed
+// (it wraps the refusal, so errors.Is still matches that class); and ErrScratchIO, a disk error
+// that is joined with the error the call would otherwise have returned, so a caller tests
+// ErrScratchIO before any definitive sentinel in the list above.
 //
 // Producer rule: bases are fetched at depth 1, so only each fetched base tip (default branch, work
 // branch, checkpoint ref, BaseRefs and, on update, the terminal ref) is present without its
@@ -235,7 +241,8 @@ func PrepareTerminalPack(ctx context.Context, o TerminalPackOptions) (prepared *
 	// ref, the shallow set, the connectivity walk. The request is released on every refusal
 	// unless it was handed to the prepared pack, and the latch check (declared last, so it runs
 	// first) clears the hand-off when it converts the outcome. A disk error on one of these
-	// reads therefore never stands as a definitive refusal.
+	// reads therefore comes back marked ErrScratchIO, which a caller checks before any
+	// definitive refusal the joined error also matches.
 	handedOff := false
 	defer func() {
 		if !handedOff {

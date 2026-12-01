@@ -327,9 +327,11 @@ func objectPath(hash string) string { return "objects/" + hash[:2] + "/" + hash[
 
 // After prepareFetchedPack returns, the Prepare functions keep reading the store: the terminal
 // prior ref, the connectivity walk, and (inside prepareFetchedPack, after the apply) the ci-config
-// tree guard. A disk error on any of those reads must come back as ErrScratchIO with no result and
-// a released request, never as the definitive refusal the failed read would otherwise look like
-// (ErrTerminalPriorMoved, ErrPackInvalid, ErrCIConfigGuard).
+// tree guard. A disk error on any of those reads must come back marked ErrScratchIO, with no
+// result and a released request. settle joins ErrScratchIO with the error the failed read
+// produced, so the error can still match the definitive refusal that read would otherwise have
+// been (ErrTerminalPriorMoved, ErrPackInvalid, ErrCIConfigGuard): a consumer has to test
+// ErrScratchIO before any definitive sentinel, or it would store that refusal.
 func TestPostPrepareDiskFaultsAreTransientNotDefinitive(t *testing.T) {
 	// armAtApply arms fault the moment the worker pack has been applied: from then on the only
 	// reads left are the ones under test.
@@ -419,6 +421,62 @@ func TestPostPrepareDiskFaultsAreTransientNotDefinitive(t *testing.T) {
 		defer p.Close()
 		if p != nil || !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("PrepareHeldPack = %v, %v; want no result and ErrScratchIO (not a stored guard refusal)", p, err)
+		}
+		requireReleased(t, s)
+	})
+}
+
+// The latch can fire after prepareFetchedPack has returned its request: the terminal walk reads the
+// store once more, and a read go-git swallows there leaves the preparation looking like a success.
+// The terminal preparation must turn that success into ErrScratchIO, hand nothing out and release
+// the request it still holds. The base snapshot here has a parent origin did not send (it is
+// shallow), so the walk's one lookup of that absent parent is the swallowed read: go-git answers
+// "not found" for it and ignores the failure of its look through objects/info/alternates.
+func TestTerminalLatchFiredAfterPrepareFetchedPackConvertsASuccess(t *testing.T) {
+	f := newPubFix(t)
+	f.commit("a.txt", []byte("one\n"), "base one")
+	base := f.commit("b.txt", []byte("two\n"), "base two")
+	f.pushMain()
+	tip := f.commit("held.txt", []byte("held\n"), "wip")
+	opts := func(s *Scratch) TerminalPackOptions {
+		return TerminalPackOptions{CloneURL: f.url(), RunID: uuid.New(), DefaultBranch: "main", Tip: tip, Pack: f.pack(tip, base), Scratch: s}
+	}
+
+	t.Run("control: nothing fails and the walk succeeds", func(t *testing.T) {
+		s := newTestScratch(t)
+		p, err := PrepareTerminalPack(context.Background(), opts(s))
+		if err != nil || p == nil {
+			t.Fatalf("PrepareTerminalPack = %v, %v; want a prepared pack", p, err)
+		}
+		p.Close()
+		requireReleased(t, s)
+	})
+	t.Run("the walk's swallowed read latches", func(t *testing.T) {
+		s := newTestScratch(t)
+		hits := 0
+		armed := false
+		s.setPhaseHook(func(_ *scratchRequest, phase string, after bool) {
+			if phase == "apply" && after && !armed {
+				armed = true
+				s.setFaultHook(func(op, name string) error {
+					if op == "open" && name == "objects/info/alternates" {
+						hits++
+						return pathErr(op, name, syscall.EIO)
+					}
+					return nil
+				})
+			}
+		})
+		p, err := PrepareTerminalPack(context.Background(), opts(s))
+		defer p.Close()
+		if hits == 0 {
+			t.Fatal("the walk never read objects/info/alternates, so nothing was latched and this test proves nothing")
+		}
+		if p != nil || !errors.Is(err, ErrScratchIO) {
+			t.Fatalf("PrepareTerminalPack = %v, %v; want no result and ErrScratchIO for a success whose latch is set", p, err)
+		}
+		if s.latchedReqs.Load() != 1 {
+			t.Fatalf("latched requests = %d, want 1", s.latchedReqs.Load())
 		}
 		requireReleased(t, s)
 	})

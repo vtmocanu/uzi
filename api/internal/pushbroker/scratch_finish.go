@@ -30,7 +30,9 @@ func keepsClass(err error) bool {
 // a budget or out-of-space refusal and the fetched-object cap are returned unchanged; then a
 // refusal go-git swallowed; then the I/O latch, which turns any other error into
 // errors.Join(ErrScratchIO, err) and a success into an ErrScratchIO error. replaced reports
-// whether out differs from err (a nil err that became an error included).
+// whether out differs from err (a nil err that became an error included). The joined error
+// still matches whatever err matched, so a consumer must test ErrScratchIO before any
+// definitive sentinel.
 func (r *scratchRequest) settle(err error) (out error, replaced bool) {
 	if err != nil && keepsClass(err) {
 		return err, false

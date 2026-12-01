@@ -4,13 +4,15 @@ package pushbroker
 // (rootfs.go), with the pack writer replaced by one that writes through the scratch
 // reservation, and a fetched pack installed synchronously and only after the fetch succeeded.
 //
-// Why not go-git's own pack writer: it indexes the pack on a goroutine while the pack is still
-// arriving, installs whatever arrived even when the fetch then fails, and writes through an
-// *os.File-shaped path nothing here could meter. This writer appends to a reserved temporary
-// file, checks the pack header as soon as it exists, and its Close only records the file as a
-// pending pack. fetchWantedRefs installs pending packs (installPending) once FetchContext has
-// returned nil, so a cut connection, a done context or an "already up to date" answer install
-// nothing, and no go-git goroutine ever touches this store.
+// Why not go-git's own pack writer (dotgit.PackWriter; it creates its temporary file through
+// the storage's billy filesystem, so where the bytes land is not the objection): it
+// indexes the pack on a goroutine of its own while the pack is still arriving, installs a pack
+// that parsed completely even when the fetch then fails, and has no cap on the object count a
+// pack header declares. This writer appends to a reserved temporary file, checks the pack
+// header as soon as it exists, and its Close only records the file as a pending pack.
+// fetchWantedRefs installs pending packs (installPending) once FetchContext has returned nil,
+// so a cut connection, a done context or an "already up to date" answer install nothing, and no
+// go-git goroutine ever touches this store.
 
 import (
 	"bufio"
@@ -175,8 +177,11 @@ func (w *packWriter) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 
-// Close ends the pack. A pack that arrived whole and without a write error is recorded as
-// pending; nothing is parsed, indexed or renamed here. An empty pack leaves nothing behind.
+// Close ends the pack. Any pack without a write error is recorded as pending, whether or not
+// it arrived whole: the writer sees bytes, not the end of a transfer, so nothing is parsed,
+// indexed or renamed here. What keeps a truncated or abandoned pack out of the store is that
+// installPending runs only after FetchContext returned nil, and that the install's parse and
+// trailer check refuse a pack that is not complete. An empty pack leaves nothing behind.
 func (w *packWriter) Close() error {
 	if w.done {
 		return nil
@@ -324,9 +329,11 @@ func parsePackIndex(rs io.ReadSeeker, w *idxfile.Writer) (sum plumbing.Hash, err
 	return p.Parse()
 }
 
-// verifyPackTrailer proves the parser consumed a whole pack: Parse tolerates a pack that ends
-// exactly before its 20-byte trailer (it reads the checksum with io.EOF accepted), so the
-// returned checksum must be non-zero and must be the file's last 20 bytes.
+// verifyPackTrailer checks the checksum the parser returned against the file itself: Parse
+// tolerates a pack that ends exactly before its 20-byte trailer (it reads the checksum with
+// io.EOF accepted), so the returned checksum must be non-zero and must be the file's last 20
+// bytes. It does not prove the whole file was parsed: the parser never reads past the trailer
+// it found, so bytes after that trailer are not examined by it.
 func verifyPackTrailer(ctx context.Context, fsys billy.Filesystem, f billy.File, checksum plumbing.Hash) error {
 	if err := ctx.Err(); err != nil {
 		return err

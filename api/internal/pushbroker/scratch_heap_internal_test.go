@@ -1,18 +1,17 @@
 package pushbroker
 
-// Heap red/green (issue #4910 D4). A 48 MiB incompressible tip, run through Publish and through
-// PrepareHeldPack, must not live on the heap: the peak growth of the live-object heap while the
-// call runs stays below half the tip. On the in-memory store the whole tip sits in the storer, so
-// this test is red there and green on the disk store.
+// Heap red/green (issue #4910 D4). A 48 MiB incompressible snapshot that origin holds, run
+// through a full Publish and through PrepareHeldPack, must not live on the heap: the peak growth of
+// the live-object heap while the call runs stays below half the snapshot. On the in-memory store
+// every fetched blob sits in the storer, so this test is red there and green on the disk store.
 //
-// The Publish run ends in a refusal at the ancestry check (the declared tip does not descend the
-// checkpoint origin holds), so it covers everything the scratch governs: the budget scan, the
-// fetch and its install, the apply of the worker pack and the pre-send checks. It deliberately
-// does not forward the pack. The send is outside this change, and it copies the pack once more
-// whatever the store is: go-git's HTTP receive-pack session buffers the whole request in a
-// bytes.Buffer, and its file transport's context writer copies every Write, so a publish that
-// reaches the wire peaks at roughly twice the pack on top of the pack itself (about 65 MiB of
-// growth here, of which about 13 MiB is the apply).
+// The weight is in what the broker FETCHES. The work branch origin holds carries the 48 MiB (the
+// broker fetches it at depth 1), and the worker's pack is a small commit on top of it, so the
+// worker's request body, which the caller holds in memory whatever the store is, adds nothing to
+// the measurement. The Publish run goes all the way: it fetches and installs the snapshot, applies
+// the worker pack, passes the ancestry checks, forwards the pack to origin and advances the
+// checkpoint ref, so everything the scratch governs is inside the measured call. PrepareHeldPack
+// runs to a prepared pack and is then closed.
 //
 // The test is written to run unchanged against a tree that predates the disk scratch: it needs
 // only the fixture (pub_fixture_internal_test.go) and the public Publish and PrepareHeldPack
@@ -23,7 +22,6 @@ package pushbroker
 import (
 	"context"
 	crand "crypto/rand"
-	"errors"
 	"fmt"
 	"runtime"
 	"runtime/debug"
@@ -40,6 +38,9 @@ const (
 	heapTipBytes  = 48 << 20
 	heapTipBlobs  = 48
 	heapSampleGap = time.Millisecond
+
+	heapBranch     = "agent/issue-7"
+	heapCheckpoint = "refs/uzi-checkpoints/" + heapBranch
 )
 
 func heapRandBytes(t testing.TB, n int) []byte {
@@ -52,7 +53,7 @@ func heapRandBytes(t testing.TB, n int) []byte {
 }
 
 // heapObjectsMetric is the memory occupied by live objects and by dead objects the collector has
-// not yet marked free: the heap the tip would sit in.
+// not yet marked free: the heap the snapshot would sit in.
 const heapObjectsMetric = "/memory/classes/heap/objects:bytes"
 
 func liveHeapBytes() uint64 {
@@ -99,58 +100,73 @@ func peakHeapGrowth(call func()) uint64 {
 	return 0
 }
 
+// heapScenario is origin with a 48 MiB work branch and a declared tip: one small commit on top of
+// it, with the worker's pack for that commit alone.
 type heapScenario struct {
-	f         *pubFix
-	base, tip string
-	pack      []byte
+	f    *pubFix
+	tip  string
+	pack []byte
 }
 
 func newHeapScenario(t *testing.T) *heapScenario {
 	t.Helper()
 	f := newPubFix(t)
-	base := f.commit("a.txt", []byte("base\n"), "base")
+	// Random bytes do not compress, so have git store them rather than spend seconds deflating
+	// 48 MiB in the work tree, in receive-pack and again in the upload-pack the broker fetches
+	// from. The broker's own work is unchanged by it.
+	f.git("config", "core.compression", "0")
+	pubGit(t, "", "-C", f.bare, "config", "core.compression", "0")
+	f.commit("a.txt", []byte("base\n"), "base")
 	f.pushMain()
-	// The checkpoint origin holds for the work branch is a commit the tip will not descend.
-	f.git("checkout", "-b", "checkpoint-side")
-	side := f.commit("side.txt", []byte("side\n"), "side")
-	f.git("push", "origin", side+":refs/uzi-checkpoints/agent/issue-7")
-	f.git("checkout", "-b", "agent/issue-7", base)
+	f.git("checkout", "-b", heapBranch)
 	files := make(map[string][]byte, heapTipBlobs)
 	for i := range heapTipBlobs {
 		files[fmt.Sprintf("blob-%02d.bin", i)] = heapRandBytes(t, heapTipBytes/heapTipBlobs)
 	}
-	tip := f.commitFiles(files, "a 48 MiB incompressible tip")
-	pack := f.pack(tip, base)
-	if len(pack) < heapTipBytes {
-		t.Fatalf("the worker pack is %d bytes; an incompressible 48 MiB tip must not shrink below it", len(pack))
+	heavy := f.commitFiles(files, "a 48 MiB incompressible snapshot")
+	f.git("push", "origin", heavy+":refs/heads/"+heapBranch)
+	tip := f.commit("small.txt", []byte("small\n"), "a small commit on top")
+	pack := f.pack(tip, heavy)
+	if len(pack) > 64<<10 {
+		t.Fatalf("the worker pack is %d bytes; the weight must be in what origin holds, not in the worker's request", len(pack))
 	}
-	return &heapScenario{f: f, base: base, tip: tip, pack: pack}
+	return &heapScenario{f: f, tip: tip, pack: pack}
 }
 
 func TestPublishKeepsTheTipOffTheHeap(t *testing.T) {
+	built := time.Now()
 	sc := newHeapScenario(t)
+	t.Logf("fixture built in %s", time.Since(built).Round(time.Millisecond))
+	var res Result
 	var publishErr error
+	start := time.Now()
 	growth := peakHeapGrowth(func() {
-		_, publishErr = Publish(context.Background(), Options{
-			CloneURL: sc.f.url(), Branch: "agent/issue-7", DefaultBranch: "main", DeclaredTip: sc.tip, Pack: sc.pack,
+		res, publishErr = Publish(context.Background(), Options{
+			CloneURL: sc.f.url(), Branch: heapBranch, DefaultBranch: "main", DeclaredTip: sc.tip, Pack: sc.pack,
 		})
 	})
-	if !errors.Is(publishErr, ErrNotDescendant) {
-		t.Fatalf("Publish = %v, want the ancestry refusal that ends the pre-send work without forwarding the pack", publishErr)
+	t.Logf("Publish over a %d MiB fetched snapshot: peak live-heap growth %d MiB in %s", heapTipBytes>>20, growth>>20, time.Since(start).Round(time.Millisecond))
+	if publishErr != nil || res.Disposition != PublishAdvanced {
+		t.Errorf("Publish = %+v, %v; want an advanced publish, so the measured call includes the forward", res, publishErr)
 	}
-	t.Logf("Publish of a %d MiB tip: peak live-heap growth %d MiB", heapTipBytes>>20, growth>>20)
+	if got := sc.f.originRef(heapCheckpoint); got != sc.tip {
+		t.Errorf("origin checkpoint = %q, want the declared tip %s", got, sc.tip)
+	}
 	if growth >= heapTipBytes/2 {
-		t.Fatalf("peak heap growth during Publish = %d MiB, want below half the tip (%d MiB): the tip is being held in memory",
+		t.Fatalf("peak heap growth during Publish = %d MiB, want below half the snapshot (%d MiB): the fetched blobs are being held in memory",
 			growth>>20, heapTipBytes/2>>20)
 	}
 }
 
 func TestPrepareHeldPackKeepsTheTipOffTheHeap(t *testing.T) {
+	built := time.Now()
 	sc := newHeapScenario(t)
+	t.Logf("fixture built in %s", time.Since(built).Round(time.Millisecond))
 	var prepErr error
+	start := time.Now()
 	growth := peakHeapGrowth(func() {
 		p, err := PrepareHeldPack(context.Background(), HeldPackOptions{
-			CloneURL: sc.f.url(), RunID: uuid.New(), Generation: 1, Branch: "agent/issue-7", DefaultBranch: "main",
+			CloneURL: sc.f.url(), RunID: uuid.New(), Generation: 1, Branch: heapBranch, DefaultBranch: "main",
 			Tip: sc.tip, Pack: sc.pack,
 		})
 		prepErr = err
@@ -158,12 +174,12 @@ func TestPrepareHeldPackKeepsTheTipOffTheHeap(t *testing.T) {
 			c.Close() // a tree without the disk scratch has nothing to close
 		}
 	})
+	t.Logf("PrepareHeldPack over a %d MiB fetched snapshot: peak live-heap growth %d MiB in %s", heapTipBytes>>20, growth>>20, time.Since(start).Round(time.Millisecond))
 	if prepErr != nil {
-		t.Fatalf("PrepareHeldPack: %v", prepErr)
+		t.Errorf("PrepareHeldPack: %v; want a prepared pack, so the measured call includes the apply and the tip lookup", prepErr)
 	}
-	t.Logf("PrepareHeldPack of a %d MiB tip: peak live-heap growth %d MiB", heapTipBytes>>20, growth>>20)
 	if growth >= heapTipBytes/2 {
-		t.Fatalf("peak heap growth during PrepareHeldPack = %d MiB, want below half the tip (%d MiB): the tip is being held in memory",
+		t.Fatalf("peak heap growth during PrepareHeldPack = %d MiB, want below half the snapshot (%d MiB): the fetched blobs are being held in memory",
 			growth>>20, heapTipBytes/2>>20)
 	}
 }

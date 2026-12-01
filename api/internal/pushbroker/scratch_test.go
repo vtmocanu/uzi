@@ -21,8 +21,20 @@ import (
 
 const hex32 = "0123456789abcdef0123456789abcdef"
 
+// leftoversExpected holds the Scratches whose test leaves a charge, a retry entry or a request
+// directory behind on purpose (see expectLeftovers).
+var leftoversExpected sync.Map // *Scratch -> struct{}
+
+// expectLeftovers is a test's explicit opt-out of newTestScratch's end-of-test quiescence check:
+// call it on a Scratch whose test leaves something behind deliberately (a cleanup that cannot
+// be verified, a charge held by a retry entry). A test that does not call it must end with
+// nothing charged, nothing queued and no req-* directory.
+func expectLeftovers(s *Scratch) { leftoversExpected.Store(s, struct{}{}) }
+
 // newTestScratch boots a Scratch on a fresh temporary base. The loop ticks hourly unless a
-// test shortens RetryInterval, so it never runs behind a test's back.
+// test shortens RetryInterval, so it never runs behind a test's back. Its cleanup closes the
+// Scratch and then requires it to be quiescent (requireClean) unless the test passed it to
+// expectLeftovers or has already failed, so a test on its own Scratch cannot leak silently.
 func newTestScratch(t *testing.T, mut ...func(*ScratchConfig)) *Scratch {
 	t.Helper()
 	cfg := ScratchConfig{Dir: t.TempDir(), TotalBytes: 256 << 20, RequestBytes: 128 << 20, RetryInterval: time.Hour}
@@ -33,7 +45,13 @@ func newTestScratch(t *testing.T, mut ...func(*ScratchConfig)) *Scratch {
 	if err != nil {
 		t.Fatalf("NewScratch: %v", err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(func() {
+		_ = s.Close()
+		if _, opted := leftoversExpected.LoadAndDelete(s); opted || t.Failed() {
+			return
+		}
+		requireClean(t, s)
+	})
 	return s
 }
 

@@ -181,17 +181,22 @@ func TestFetchWantedLiveContextTolerances(t *testing.T) {
 	}
 	for _, r := range []error{nil, git.NoErrAlreadyUpToDate, transport.ErrEmptyRemoteRepository} {
 		var gotSpecs []config.RefSpec
+		// A second wanted ref that origin does not advertise: only the advertised one may be
+		// fetched or reported as requested.
+		want := wantedMap()
+		want["refs/heads/unadvertised"] = "refs/remotes/origin/unadvertised"
 		requested, err := fetchWanted(ctx, listOK, func(_ context.Context, specs []config.RefSpec) error {
 			gotSpecs = specs
 			return r
-		}, wantedMap())
+		}, want)
 		if err != nil {
 			t.Fatalf("fetch result %v: %v", r, err)
 		}
 		if len(gotSpecs) != 1 || gotSpecs[0] != config.RefSpec("+"+wantedRef+":refs/remotes/origin/main") {
 			t.Fatalf("fetch specs = %v", gotSpecs)
 		}
-		// The returned set is the advertised subset of the wanted destinations, and nothing else.
+		// The returned set is the advertised subset of the wanted destinations: the unadvertised
+		// entry is wanted but not in it.
 		if len(requested) != 1 || !requested["refs/remotes/origin/main"] {
 			t.Fatalf("requested set = %v, want exactly refs/remotes/origin/main", requested)
 		}

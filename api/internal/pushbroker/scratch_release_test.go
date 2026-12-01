@@ -610,6 +610,7 @@ func TestScratchReleaseEmptiesAndRemovesANonEmptyTree(t *testing.T) {
 
 func TestScratchFailedReleaseThenRetryReturnsUsedExactly(t *testing.T) {
 	s := newTestScratch(t)
+	expectLeftovers(s) // the bystander below never finishes on s: a fresh boot reclaims its directory
 	bystander := mustBegin(t, s)
 	if err := bystander.reserve(1 << 20); err != nil {
 		t.Fatal(err)

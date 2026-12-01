@@ -308,10 +308,14 @@ func TestPackWriterRefusesTooManyObjectsAcrossWritesAndThroughReadFrom(t *testin
 			t.Fatalf("written = %d, want the 11 bytes that arrived before the header was complete", got)
 		}
 	})
+	// A *bytes.Reader implements io.WriterTo, so io.Copy from it never calls ReadFrom. Hiding
+	// the source behind a type that only reads is what makes io.Copy take the ReadFrom path the
+	// fetch itself takes (go-git copies a network stream into the pack writer).
+	readerOnly := func(b []byte) io.Reader { return struct{ io.Reader }{bytes.NewReader(b)} }
 	t.Run("io.Copy cannot take a path around the check", func(t *testing.T) {
 		w, g := newWriter(t)
 		body := append(header(maxFetchedObjects+1), make([]byte, 1<<20)...)
-		n, err := io.Copy(w, bytes.NewReader(body))
+		n, err := io.Copy(w, readerOnly(body))
 		if !errors.Is(err, ErrFetchedPackTooLarge) || n != 0 {
 			t.Fatalf("io.Copy = %d, %v; want 0 bytes and ErrFetchedPackTooLarge", n, err)
 		}
@@ -329,7 +333,7 @@ func TestPackWriterRefusesTooManyObjectsAcrossWritesAndThroughReadFrom(t *testin
 		pw := w.(*packWriter)
 		body := append(header(1), make([]byte, 4<<20)...)
 		before := s.Used()
-		n, err := io.Copy(pw, bytes.NewReader(body))
+		n, err := io.Copy(pw, readerOnly(body))
 		if !errors.Is(err, ErrScratchRequestBudget) {
 			t.Fatalf("io.Copy = %d, %v; want ErrScratchRequestBudget", n, err)
 		}
