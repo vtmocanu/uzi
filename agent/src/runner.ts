@@ -17847,7 +17847,7 @@ export class RunRunner {
           }
         };
         check();
-        const unsubscribe = steering.observeRevisionDispatchControl(() => {
+        const unsubscribe = steering.observeGateInputs(() => {
           try { check(); } catch (error) { control.abort(error); }
         });
         let permit!: () => boolean;

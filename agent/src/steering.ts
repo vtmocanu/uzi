@@ -212,6 +212,10 @@ export interface CredentialSwitchHold {
   /** Close once (a second close is a no-op). At depth 0, `service: true` trips a latched switch
    *  synchronously; `service: false` discards the latch. */
   close(opts: { service: boolean }): void;
+  /** Resolves once a matching switch latches under this hold (an /inputs switch, a report-ACK
+   *  credentialSwitch, or a receipt refusal). Fresh per handle; already resolved when a latch
+   *  exists as the handle opens. Never rejects; a close without a latch leaves it pending. */
+  whenLatched(): Promise<void>;
 }
 
 /** The sticky pause mode (see SteeringChannel.getPauseMode): an owner `milestone`/`now` pause, the
@@ -551,6 +555,11 @@ export class SteeringChannel {
   /** Set once the api answers the route with an untyped 404 (it predates it): discards stop. */
   private discardUnsupported = false;
   private readonly parkedReady: number[] = [];
+  /** Retained same-gate handoff (#4158): the server's receipt for each ready-lane APPLIED, recorded only on a
+   *  validated success reply (never on a refusal, give-up or fence). Read through handoffApproveOutcome. */
+  private readonly gateReceipts = new Map<number, { active: boolean }>();
+  /** Approves taken by takeHandoffApprove and not yet committed or released (state i, off the buffer). */
+  private readonly handoffTaken = new Map<number, { verdict: PlanVerdict; epoch: number; binding: GateBinding; id?: number }>();
   /** The approve ids a gate took as its verdict: the report that follows (running) needs them
    *  applied, so a pending switch refusing their APPLIED releases the claim instead. */
   private readonly takenApproveIds = new Set<number>();
@@ -1175,6 +1184,7 @@ export class SteeringChannel {
           this.ready.ids = this.ready.ids.filter((id) => !ids.includes(id));
           if (this.ready.ids.length === 0) this.ready = undefined;
         }
+        for (const id of ids) this.gateReceipts.set(id, { active: receipt.active });
         if (!receipt.active && endsFlight(receipt.reason)) {
           this.endFencedFlight(receipt.reason!);
           return;
@@ -1675,6 +1685,8 @@ export class SteeringChannel {
    *  rejected. Serviced synchronously by the last handle's close({ service: true }). */
   private switchHoldDepth = 0;
   private latchedSwitchGeneration: number | undefined;
+  /** Resolvers of the open holds' whenLatched promises, fired by the hold branch of maybeTripCredentialSwitch. */
+  private readonly latchResolvers = new Set<() => void>();
   /** Ids of a routed batch whose APPLIED a switch refused during a hold: kept unapplied (a release
    *  leaves them for the next claim) and returned to the ready lane by rearmCredentialSwitch. */
   private readonly heldForSwitch: number[] = [];
@@ -2120,11 +2132,17 @@ export class SteeringChannel {
   holdCredentialSwitch(): CredentialSwitchHold {
     this.switchHoldDepth++;
     let closed = false;
+    let resolveLatch!: () => void;
+    const latchPromise = new Promise<void>((resolve) => { resolveLatch = resolve; });
+    if (this.latchedSwitchGeneration !== undefined) resolveLatch();
+    else this.latchResolvers.add(resolveLatch);
     return {
       latched: () => this.latchedSwitchGeneration !== undefined,
+      whenLatched: () => latchPromise,
       close: ({ service }) => {
         if (closed) return;
         closed = true;
+        this.latchResolvers.delete(resolveLatch);
         this.switchHoldDepth--;
         if (this.switchHoldDepth > 0) return;
         const generation = this.latchedSwitchGeneration;
@@ -2700,10 +2718,86 @@ export class SteeringChannel {
 
   private readonly revisionDispatchObservers = new Set<() => void>();
 
-  /** Input delivery wakes admission without adding another API poller. */
-  observeRevisionDispatchControl(check: () => void): () => void {
+  /** Input delivery (approve, reject, revise, cancel, follow-up) wakes its observer once per poll tick, after the
+   *  batch routes, without adding another API poller. */
+  observeGateInputs(check: () => void): () => void {
     this.revisionDispatchObservers.add(check);
     return () => this.revisionDispatchObservers.delete(check);
+  }
+
+  // --- Retained same-gate handoff (#4158): non-consuming probes and a deferred approve commit ---------------------
+
+  /** Whether a revise bound to the current gate is queued. Consumes nothing and disposes nothing. */
+  hasCurrentRevise(): boolean {
+    return this.reviseQueue.some((r) => this.gateMatch(r.binding, this.gateEpoch, r.epoch) === "take");
+  }
+
+  /** The next event bound to the current gate at `revision`, without consuming it: cancel, then a current revise,
+   *  then a takeable buffered approve (numeric receipt id) or reject. */
+  peekHandoffEvent(revision: number): { kind: "cancel" | "reject" | "revise" | "approve" } | undefined {
+    if (this.cancelled) return { kind: "cancel" };
+    const bound = (binding: GateBinding): boolean => {
+      const b = this.effectiveBinding(binding);
+      return b.kind === "bound" && b.revision === revision;
+    };
+    if (this.reviseQueue.some((r) => bound(r.binding) && this.gateMatch(r.binding, this.gateEpoch, r.epoch) === "take"))
+      return { kind: "revise" };
+    const buffered = this.bufferedVerdict;
+    if (buffered && bound(buffered.binding) && this.gateMatch(buffered.binding, this.gateEpoch, buffered.epoch) === "take") {
+      if (buffered.verdict.kind === "reject") return { kind: "reject" };
+      if (buffered.verdict.kind === "approve" && buffered.id !== undefined && Number.isSafeInteger(buffered.id)) return { kind: "approve" };
+    }
+    return undefined;
+  }
+
+  /** Take the buffered approve for the current gate WITHOUT making it ready: it stays in state (i), taken but not
+   *  applied, until commitHandoffApprove or releaseHandoffApprove. Only an approve with a numeric receipt id that
+   *  gateMatch takes qualifies (a legacy no-id approve never does); anything else stays buffered for the ordinary
+   *  paths. Synchronous, so take, check and commit can run in one tick. */
+  takeHandoffApprove(): { id: number; verdict: PlanVerdict } | undefined {
+    const buffered = this.bufferedVerdict;
+    if (!buffered || buffered.verdict.kind !== "approve") return undefined;
+    const { id, binding, epoch } = buffered;
+    if (id === undefined || !Number.isSafeInteger(id)) return undefined;
+    if (this.gateMatch(binding, this.gateEpoch, epoch) !== "take") return undefined;
+    this.bufferedVerdict = undefined;
+    this.handoffTaken.set(id, buffered);
+    return { id, verdict: this.withSourceRevision(buffered.verdict, binding) };
+  }
+
+  /** Commit a taken approve: exactly what takeGateEvent does on a take, deferred. */
+  commitHandoffApprove(id: number): void {
+    if (!this.handoffTaken.delete(id)) return;
+    this.takenApproveIds.add(id);
+    this.markReady([id]);
+  }
+
+  /** Put back an approve taken but not committed, as the buffered verdict with its original epoch and binding, so
+   *  it is neither applied nor lost. A verdict that arrived meanwhile supersedes it through the usual disposal. */
+  releaseHandoffApprove(id: number): void {
+    const taken = this.handoffTaken.get(id);
+    if (!taken) return;
+    this.handoffTaken.delete(id);
+    this.supersedeBuffered();
+    this.bufferedVerdict = taken;
+  }
+
+  /** Whether a committed approve was durably applied, to be read after awaitReceiptSettlement (settlement alone is
+   *  no proof: a give-up, a fence or a switch refusal settle the waiters too). "active": the server answered the
+   *  APPLIED with active:true and nothing since fenced, failed, parked or held it. "inactive": it answered
+   *  active:false (a durable lost reply). Everything else is "uncertain". */
+  handoffApproveOutcome(id: number): "active" | "inactive" | "uncertain" {
+    const receipt = this.gateReceipts.get(id);
+    if (!receipt) return "uncertain";
+    // A fenced or failed flight proves nothing, whatever the recorded reply said (a fence reply is itself
+    // recorded active:false).
+    if (this.fence !== undefined || this.flightEnded !== undefined || this.receiptFailure !== undefined) return "uncertain";
+    if (!receipt.active) return "inactive";
+    if (
+      this.parkedReady.includes(id) || this.heldForSwitch.includes(id) ||
+      (this.held?.ids.includes(id) ?? false) || (this.ready?.ids.includes(id) ?? false)
+    ) return "uncertain";
+    return "active";
   }
 
   /** Backoff takes cancel/reject without a replacement; dispatch proofs only peek. */
@@ -2843,6 +2937,8 @@ export class SteeringChannel {
       this.latchedSwitchOpId = opId;
       if (!sameOp || this.latchedSwitchTargetSecretId === undefined)
         this.latchedSwitchTargetSecretId = targetSecretId;
+      for (const resolve of this.latchResolvers) resolve();
+      this.latchResolvers.clear();
       return;
     }
     this.revokeStop("switch", new CredentialSwitchSignal());
