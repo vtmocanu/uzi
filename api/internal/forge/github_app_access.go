@@ -1,7 +1,6 @@
 package forge
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,11 +74,11 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 	}
 	for id := range ids {
 		var ruleset struct {
-			ID           int64           `json:"id"`
-			Target       string          `json:"target"`
-			Enforcement  string          `json:"enforcement"`
-			BypassActors json.RawMessage `json:"bypass_actors"`
-			Rules        []struct {
+			ID                   int64  `json:"id"`
+			Target               string `json:"target"`
+			Enforcement          string `json:"enforcement"`
+			CurrentUserCanBypass string `json:"current_user_can_bypass"`
+			Rules                []struct {
 				Type string `json:"type"`
 			} `json:"rules"`
 		}
@@ -101,55 +100,31 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 			appUnverified("ruleset has no update rule", "ruleset", id)
 			return unknown, nil
 		}
-		// An absent bypass list is NOT the same as an empty one. GitHub returns
-		// bypass_actors only to a caller with write access to the ruleset, and an
-		// installation token holds none, so every App credential sees the field
-		// omitted. The previous reading treated that omission as "protected, and
-		// nobody can bypass", which reports Can* all false — and BlocksRun passes
-		// on exactly that shape. So the unknown case did not cost extra work; it
-		// CLEARED the guard. The guard's job is to fail closed: an unreadable
-		// bypass list is unverified, and unverified is not safe. A deployment that
-		// wants to accept the risk records it explicitly, per repo, rather than
-		// having the driver decide on its behalf.
-		// A bypass list that IS returned is honoured below, so an App granted
-		// bypass is still reported accurately.
-		if trimmed := bytes.TrimSpace(ruleset.BypassActors); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			appUnverified("bypass_actors absent or null", "ruleset", id, "raw_len", len(trimmed))
+		// GitHub will not show an installation token the bypass_actors list: it is
+		// withheld from any caller without write access to the ruleset, which an App
+		// can never hold. Reading that omission as "protected, nobody can bypass"
+		// cleared the guard (Can* all false is the shape BlocksRun treats as safe),
+		// which is the fail-open this driver used to have.
+		//
+		// The question the guard actually needs answered is "can THIS credential
+		// bypass", and GitHub answers it directly in current_user_can_bypass on this
+		// same response. It is returned to installation tokens — verified against a
+		// live App on a repo whose bypass_actors is withheld — so the list is no
+		// longer load-bearing.
+		//
+		// Only "never" is proof. Every other value, and an absent one, means the
+		// credential may reach the branch and stays unverified.
+		switch ruleset.CurrentUserCanBypass {
+		case "never":
+			// Verified: this credential cannot bypass any rule in this ruleset,
+			// including the update rule checked above.
+			return BranchProtection{Protected: true}, nil
+		case "":
+			appUnverified("current_user_can_bypass absent", "ruleset", id)
 			return unknown, nil
-		}
-		var actors []struct {
-			ID   *int64 `json:"actor_id"`
-			Type string `json:"actor_type"`
-			Mode string `json:"bypass_mode"`
-		}
-		if err := json.Unmarshal(ruleset.BypassActors, &actors); err != nil {
-			appUnverified("bypass_actors unparseable", "ruleset", id, "error", err)
+		default:
+			appUnverified("credential can bypass the ruleset", "ruleset", id, "can_bypass", ruleset.CurrentUserCanBypass)
 			return unknown, nil
-		}
-		for _, actor := range actors {
-			switch actor.Type {
-			case "Integration":
-				if actor.ID == nil || *actor.ID <= 0 {
-					appUnverified("Integration bypass actor with no id", "ruleset", id)
-					return unknown, nil
-				}
-				if *actor.ID == appID {
-					switch actor.Mode {
-					case "always":
-						return BranchProtection{Protected: true, BotCanPush: true, BotCanMerge: true}, nil
-					case "pull_request":
-						return BranchProtection{Protected: true, BotCanMerge: true}, nil
-					default:
-						appUnverified("App bypass mode unrecognized", "ruleset", id, "mode", actor.Mode)
-						return unknown, nil
-					}
-				}
-			case "OrganizationAdmin", "RepositoryRole", "Team", "DeployKey", "User", "EnterpriseOwner", "EnterpriseRole":
-				// Installation tokens are an Integration, not a member, team or key.
-			default:
-				appUnverified("unrecognized bypass actor type", "ruleset", id, "type", actor.Type)
-				return unknown, nil
-			}
 		}
 	}
 	return BranchProtection{Protected: true}, nil

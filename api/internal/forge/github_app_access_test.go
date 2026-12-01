@@ -10,7 +10,10 @@ import (
 
 func TestGitHubAppBranchProtection(t *testing.T) {
 	const effectiveUpdate = `[{"type":"update","ruleset_id":11}]`
-	const safe = `{"id":11,"target":"branch","enforcement":"active","rules":[{"type":"update"}],"bypass_actors":[]}`
+	// current_user_can_bypass is what the guard reads. It is returned to an
+	// installation token even though bypass_actors is withheld, which is the whole
+	// reason the guard no longer depends on the list.
+	const safe = `{"id":11,"target":"branch","enforcement":"active","rules":[{"type":"update"}],"current_user_can_bypass":"never"}`
 	unknown := BranchProtection{Protected: true, ProtectionUnverified: true}
 	tests := []struct {
 		name      string
@@ -19,14 +22,17 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 		status    int
 		want      BranchProtection
 	}{
-		{"explicit-empty-bypass-list", effectiveUpdate, safe, 200, BranchProtection{Protected: true}},
-		// GitHub returns bypass_actors only to a caller with write access to the
-		// ruleset; an installation token has none, so an omitted or null list is the
-		// normal App response. That is precisely why it cannot count as verified:
-		// the guard must fail closed on a list it could not read. Reporting
-		// Protected with every Can* false is the shape BlocksRun treats as safe.
-		{"omitted-bypass-list", effectiveUpdate, strings.Replace(safe, `,"bypass_actors":[]`, "", 1), 200, unknown},
-		{"null-bypass-list", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":null`, 1), 200, unknown},
+		{"cannot-bypass-verified", effectiveUpdate, safe, 200, BranchProtection{Protected: true}},
+		// GitHub withholds bypass_actors from an installation token entirely. The
+		// guard must still reach a verdict, which is why it reads
+		// current_user_can_bypass instead: the same answer, in a field GitHub
+		// actually returns to this credential kind.
+		{"bypass-actors-withheld-but-can-bypass-never", effectiveUpdate, strings.Replace(safe, `"current_user_can_bypass":"never"`, `"current_user_can_bypass":"never","bypass_actors_absent":true`, 1), 200, BranchProtection{Protected: true}},
+		{"can-bypass-always", effectiveUpdate, strings.Replace(safe, `"never"`, `"always"`, 1), 200, unknown},
+		{"can-bypass-pull-requests-only", effectiveUpdate, strings.Replace(safe, `"never"`, `"pull_requests_only"`, 1), 200, unknown},
+		{"can-bypass-exempt", effectiveUpdate, strings.Replace(safe, `"never"`, `"exempt"`, 1), 200, unknown},
+		{"can-bypass-absent", effectiveUpdate, strings.Replace(safe, `,"current_user_can_bypass":"never"`, "", 1), 200, unknown},
+		{"can-bypass-unknown-value", effectiveUpdate, strings.Replace(safe, `"never"`, `"sometimes"`, 1), 200, unknown},
 		{"unreadable-full-ruleset", effectiveUpdate, safe, 403, unknown},
 		{"classic-protection-only", `[]`, "", 200, unknown},
 		{"force-push-only-is-not-update-protection", `[{"type":"non_fast_forward","ruleset_id":11}]`, safe, 200, unknown},
@@ -39,13 +45,6 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 		{"malformed-effective-rules", `{`, safe, 200, unknown},
 		{"malformed-full-ruleset", effectiveUpdate, `{`, 200, unknown},
 		{"oversize-full-ruleset", effectiveUpdate, strings.Repeat(" ", int(objectResponseBytes)+1) + safe, 200, unknown},
-		{"app-always-bypass", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_id":42,"actor_type":"Integration","bypass_mode":"always"}]`, 1), 200, BranchProtection{Protected: true, BotCanPush: true, BotCanMerge: true}},
-		{"app-pr-only-bypass-still-can-merge", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_id":42,"actor_type":"Integration","bypass_mode":"pull_request"}]`, 1), 200, BranchProtection{Protected: true, BotCanMerge: true}},
-		{"other-app-bypass", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_id":99,"actor_type":"Integration","bypass_mode":"always"}]`, 1), 200, BranchProtection{Protected: true}},
-		{"human-role-is-not-app", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_id":4,"actor_type":"RepositoryRole","bypass_mode":"always"}]`, 1), 200, BranchProtection{Protected: true}},
-		{"unknown-actor-kind", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_type":"FutureActor","bypass_mode":"always"}]`, 1), 200, unknown},
-		{"missing-integration-identity", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_type":"Integration","bypass_mode":"always"}]`, 1), 200, unknown},
-		{"unknown-app-bypass-mode", effectiveUpdate, strings.Replace(safe, `"bypass_actors":[]`, `"bypass_actors":[{"actor_id":42,"actor_type":"Integration","bypass_mode":"future"}]`, 1), 200, unknown},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
