@@ -713,8 +713,12 @@ func (n *Notifier) handleGate(ctx context.Context, rc store.GetSlackRunContextRo
 		// Quiet hours (PRD #4850): inside a window the owner opted decisions into, the plan and its
 		// card are deferred instead of posted. A hold returns without posting anything or stamping
 		// the anchor, so the previous revision's card stays open (a press on it is refused by the
-		// revision check) and every reconcile pass repeats this as a no-write upsert.
-		if n.decisionDeferred(ctx, view, rc, deferItem{classOfGate, keyGate(rc.ID, rc.GateRevision), "gate"}) {
+		// revision check) and every reconcile pass repeats this as a no-write upsert. A run with no
+		// allocated revision (gate_revision 0, a gate published before the api allocated revisions)
+		// is never deferred: its card is stamped with a NULL revision (cardGateRevision), so no anchor
+		// could ever show gate:<run>:0 and the pending row would never be anchored, only retried each
+		// pass and listed as "waiting, posting failed". It posts as it always has.
+		if rc.GateRevision > 0 && n.decisionDeferred(ctx, view, rc, deferItem{classOfGate, keyGate(rc.ID, rc.GateRevision), "gate"}) {
 			return stepOK
 		}
 

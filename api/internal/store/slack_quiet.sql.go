@@ -277,7 +277,7 @@ WITH up AS (
         CASE WHEN $3::text = 'decision' THEN 'pending' END
     )
     ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE
-        SET created_at = now(), window_end = EXCLUDED.window_end, summary_claim_id = NULL
+        SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind, summary_claim_id = NULL
         WHERE d.class NOT IN ('decision', 'overflow')
     RETURNING d.id, (d.xmax = 0) AS inserted
 ), owned AS (
@@ -325,8 +325,8 @@ type DeferSlackItemRow struct {
 }
 
 // Defer one item into the owner's quiet-hours summary AND hold the per-user bound, in ONE
-// statement. (1) Upsert the row: a repeated key refreshes created_at and window_end and releases
-// any send's ownership (latest wins; a crashed owner is released), but a repeated DECISION (or
+// statement. (1) Upsert the row: a repeated key refreshes created_at, window_end and kind and
+// releases any send's ownership (latest wins; a crashed owner is released), but a repeated DECISION (or
 // overflow) key writes nothing and returns no row (pgx.ErrNoRows = already deferred: hold). The
 // conflict target is the live-key partial unique index. (2) When a COUNTED row was INSERTED (a new
 // key whose class is neither decision nor overflow; a refreshed key or a decision or overflow row
@@ -366,9 +366,11 @@ WITH settled AS (
     INSERT INTO slack_deferred_items AS d (user_id, run_id, class, item_key, route, kind, window_end)
     SELECT $3::uuid, $4::uuid, $5::text, $6::text, $7::text, $8::text,
            $9::timestamptz
-    FROM settled
+    FROM (SELECT 1) one
+    WHERE EXISTS (SELECT 1 FROM settled)
+       OR NOT EXISTS (SELECT 1 FROM notifications n0 WHERE n0.id = $2::uuid)
     ON CONFLICT (user_id, item_key) WHERE consumed_at IS NULL DO UPDATE
-        SET created_at = now(), window_end = EXCLUDED.window_end, summary_claim_id = NULL
+        SET created_at = now(), window_end = EXCLUDED.window_end, kind = EXCLUDED.kind, summary_claim_id = NULL
         WHERE d.class NOT IN ('decision', 'overflow')
     RETURNING d.id, (d.xmax = 0) AS inserted
 ), owned AS (
@@ -419,11 +421,16 @@ type DeferSlackNotificationDurableRow struct {
 
 // DeferSlackItem for a DURABLE notification: the same statement first settles the notification
 // row first-writer-wins (slack_delivered_at = now(), slack_suppressed_reason = @reason, e.g.
-// 'preference_quiet'), and the RETURNING of that settle gates the insert. Zero rows = nothing
-// inserted: the notification was already settled (posted, suppressed or deferred by someone
-// else; its stored reason is untouched) or a repeated key wrote nothing. The deferred row's kind
-// and run id come from the arguments, never from the notifications row (it may be pruned before
-// the drain reaches it). Bound and overflow: exactly as DeferSlackItem.
+// 'preference_quiet'), and that settle gates the insert: the row is inserted when the settle
+// matched OR the notifications row does not exist. The row can be gone because the redeliverer
+// prunes the user's rows BEFORE it publishes a notification's last attempt; the DM is then
+// neither posted nor settled by anyone, so it is deferred (nothing is left to settle). Zero rows =
+// nothing inserted: the row exists and was already settled (posted, suppressed or deferred by
+// someone else; its stored reason is untouched), is another owner's, or a repeated decision or
+// overflow key wrote nothing. The existence check is on the id alone, so a row that exists but
+// was settled by someone else, or is another owner's, still holds. The deferred row's kind and
+// run id come from the arguments, never from the notifications row. Bound and overflow: exactly
+// as DeferSlackItem.
 func (q *Queries) DeferSlackNotificationDurable(ctx context.Context, arg DeferSlackNotificationDurableParams) ([]DeferSlackNotificationDurableRow, error) {
 	rows, err := q.db.Query(ctx, deferSlackNotificationDurable,
 		arg.Reason,

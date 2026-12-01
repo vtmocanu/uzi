@@ -45,7 +45,8 @@ type fakeQuiet struct {
 
 	durable    []store.DeferSlackNotificationDurableParams
 	durableErr error
-	settled    map[uuid.UUID]bool
+	settled    map[uuid.UUID]bool // notifications rows that exist and were already settled by someone else
+	gone       map[uuid.UUID]bool // notifications rows that no longer exist (pruned before the drain reached them)
 
 	anchored    []store.MarkSlackDecisionAnchoredParams
 	anchoredErr error
@@ -64,6 +65,29 @@ func (f *fakeQuiet) GetSlackNotifyContext(context.Context, uuid.UUID) (store.Get
 
 func liveKey(user uuid.UUID, key string) string { return user.String() + "|" + key }
 
+// upsert is the write of both deferral statements. A new key inserts the row. A repeated key updates
+// only the columns the conflict update sets: the kind and the window end (created_at and a send's
+// ownership are not modelled), so the row keeps its first write's class, route and run. A repeated
+// decision or overflow key writes nothing (ok = false).
+func (f *fakeQuiet) upsert(a store.DeferSlackItemParams) (inserted, ok bool) {
+	if f.live == nil {
+		f.live = map[string]store.DeferSlackItemParams{}
+	}
+	k := liveKey(a.UserID, a.ItemKey)
+	old, exists := f.live[k]
+	switch {
+	case !exists:
+		f.live[k] = a
+	case old.Class == "decision" || old.Class == "overflow":
+		return false, false
+	default:
+		old.Kind, old.WindowEnd = a.Kind, a.WindowEnd
+		f.live[k] = old
+	}
+	f.writes++
+	return !exists, true
+}
+
 func (f *fakeQuiet) DeferSlackItem(_ context.Context, a store.DeferSlackItemParams) (store.DeferSlackItemRow, error) {
 	f.deferCalls++
 	if f.onDefer != nil {
@@ -72,17 +96,11 @@ func (f *fakeQuiet) DeferSlackItem(_ context.Context, a store.DeferSlackItemPara
 	if f.deferErr != nil {
 		return store.DeferSlackItemRow{}, f.deferErr
 	}
-	if f.live == nil {
-		f.live = map[string]store.DeferSlackItemParams{}
-	}
-	k := liveKey(a.UserID, a.ItemKey)
-	_, exists := f.live[k]
-	if exists && (a.Class == "decision" || a.Class == "overflow") {
+	inserted, ok := f.upsert(a)
+	if !ok {
 		return store.DeferSlackItemRow{}, pgx.ErrNoRows // a repeated decision key writes nothing
 	}
-	f.live[k] = a
-	f.writes++
-	return store.DeferSlackItemRow{ID: uuid.New(), Inserted: !exists}, nil
+	return store.DeferSlackItemRow{ID: uuid.New(), Inserted: inserted}, nil
 }
 
 func (f *fakeQuiet) DeferSlackNotificationDurable(_ context.Context, a store.DeferSlackNotificationDurableParams) ([]store.DeferSlackNotificationDurableRow, error) {
@@ -90,21 +108,24 @@ func (f *fakeQuiet) DeferSlackNotificationDurable(_ context.Context, a store.Def
 	if f.durableErr != nil {
 		return nil, f.durableErr
 	}
-	if f.settled[a.NotificationID] {
-		return nil, nil // already settled: nothing is inserted
+	switch {
+	case f.gone[a.NotificationID]:
+		// No notifications row: there is nothing to settle, and the row is inserted all the same.
+	case f.settled[a.NotificationID]:
+		return nil, nil // the row exists and is already settled: nothing is inserted
+	default:
+		if f.settled == nil {
+			f.settled = map[uuid.UUID]bool{}
+		}
+		f.settled[a.NotificationID] = true
 	}
-	if f.settled == nil {
-		f.settled = map[uuid.UUID]bool{}
-	}
-	f.settled[a.NotificationID] = true
-	if f.live == nil {
-		f.live = map[string]store.DeferSlackItemParams{}
-	}
-	f.live[liveKey(a.UserID, a.ItemKey)] = store.DeferSlackItemParams{
+	inserted, ok := f.upsert(store.DeferSlackItemParams{
 		UserID: a.UserID, RunID: a.RunID, Class: a.Class, ItemKey: a.ItemKey, Route: a.Route, Kind: a.Kind, WindowEnd: a.WindowEnd,
+	})
+	if !ok {
+		return nil, nil
 	}
-	f.writes++
-	return []store.DeferSlackNotificationDurableRow{{ID: uuid.New(), Inserted: true}}, nil
+	return []store.DeferSlackNotificationDurableRow{{ID: uuid.New(), Inserted: inserted}}, nil
 }
 
 func (f *fakeQuiet) MarkSlackDecisionAnchored(_ context.Context, a store.MarkSlackDecisionAnchoredParams) (int64, error) {
@@ -605,6 +626,42 @@ func TestQuietEachSiteDefersUnderItsKey(t *testing.T) {
 	}
 }
 
+// The first-root branch (no anchor and no live card): the run's first event is a publication park,
+// so the root is posted fresh and the park's own thread line goes under it. That line passes the same
+// quiet gate as every other thread line: inside the window the root still posts, the line is
+// deferred, and the marker is stamped as if it had posted.
+func TestQuietFirstRootPublicationLineIsDeferred(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		park  func(r *parityRun)
+		key   string
+		class string
+		kind  string
+	}{
+		{"owner hold", pubParkEdit(0, "publication_forge_auth_rejected"), "attention", "attention", parkKindForgePublicationHold},
+		{"timed wait", pubParkEdit(2*time.Hour, ""), "progress", "progress", parkKindForgePublication},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newQuietRun(t, parityLegacy, quietContext(false), quietInside)
+			q.ls.row = nil // no anchor yet: this park is the run's first event
+			parityMR(q.parityRun)
+			tc.park(q.parityRun)
+			q.fire("recovery_wait")
+			if roots := len(q.fp.posts) - q.threadPosts(); roots != 1 {
+				t.Fatalf("root posts = %d, want the fresh root: %v", roots, postSteps(q.fp.posts))
+			}
+			q.wantThreadPosts(0, "first-root publication line inside the window")
+			q.wantRow(q.key(tc.key), tc.class, tc.kind)
+			if len(q.fq.live) != 1 {
+				t.Fatalf("rows = %v, want exactly one", liveKeys(q.fq))
+			}
+			if q.row() == nil || q.row().ParkKind.String != tc.kind || !q.row().LimitPausedAt.Valid {
+				t.Fatalf("the publication marker must be stamped though the line was deferred: %+v", q.row())
+			}
+		})
+	}
+}
+
 // Within one run the informational keys coalesce: the latest write wins, and a different key is a
 // different row.
 func TestQuietProgressKeysCoalescePerRun(t *testing.T) {
@@ -811,6 +868,111 @@ func TestQuietMarkersAdvanceWhileDeferred(t *testing.T) {
 	})
 }
 
+// A deferred timed park over a pause marker that is already on the anchor (an earlier episode whose
+// resume line was never consumed). The new park is not a resume, so handleLimitResume leaves the
+// marker alone; the held-back stamp that follows replaces it with this episode and records it as held
+// back, so the line is neither announced after the window nor re-announced by a restarted notifier.
+func TestQuietDeferredTimedParkOverAnExistingPauseMarker(t *testing.T) {
+	for _, prior := range []string{"limit_wait", "paused"} {
+		t.Run("an earlier "+prior+" marker", func(t *testing.T) {
+			q := newQuietRun(t, parityCard, quietContext(false), quietInside)
+			earlier := parityT0.Add(-3 * time.Hour)
+			q.ls.row.LimitPausedAt, q.ls.row.ParkKind = ts(earlier), txt(prior)
+			parkEdit("five_hour", 3*time.Hour, 1)(q.parityRun)
+			q.fire("limit_wait")
+			q.wantThreadPosts(0, "timed park inside the window")
+			q.wantRow(q.key("progress"), "progress", "limit_wait")
+			if len(q.ls.limitPauseClr) != 0 {
+				t.Fatalf("a park is not a resume, yet the earlier marker was cleared: %d clears", len(q.ls.limitPauseClr))
+			}
+			if !sameInstant(q.row().LimitPausedAt, q.rc.StatusSince.Time) || q.row().ParkKind.String != "limit_wait" {
+				t.Fatalf("the marker must be replaced by this episode: %+v", q.row())
+			}
+			if !sameInstant(q.row().ParkSuppressedAt, q.rc.StatusSince.Time) {
+				t.Fatalf("the deferred park must be marked as held back for this episode: %+v", q.row().ParkSuppressedAt)
+			}
+			if len(q.fq.parkSet) != 1 || len(q.ls.limitPauseSet) != 0 {
+				t.Fatalf("the deferred park is stamped by the held-back statement: suppressed=%d plain=%d", len(q.fq.parkSet), len(q.ls.limitPauseSet))
+			}
+			// Redelivered after the window, and by a restarted notifier: nothing is announced late.
+			q.now = quietAfter
+			q.fire("limit_wait")
+			fresh := newQuietRun(t, parityCard, quietContext(false), quietAfter)
+			fresh.ls.row = q.ls.row
+			fresh.rc.RateLimitType, fresh.rc.RetryNotBefore, fresh.rc.LimitWaitCount, fresh.rc.StatusSince =
+				q.rc.RateLimitType, q.rc.RetryNotBefore, q.rc.LimitWaitCount, q.rc.StatusSince
+			fresh.fire("limit_wait")
+			q.wantThreadPosts(0, "a redelivered timed park after the window")
+			fresh.wantThreadPosts(0, "a timed park redelivered after a restart")
+			if q.fq.deferCalls != 1 || fresh.fq.deferCalls != 0 {
+				t.Fatalf("deferral statements: %d then %d, want 1 then 0", q.fq.deferCalls, fresh.fq.deferCalls)
+			}
+		})
+	}
+}
+
+// milestoneWriteFails fails the next SetSlackRunMilestoneNotified calls with an error that is not "no
+// row": the process dies between the deferral and the marker that records it.
+type milestoneWriteFails struct {
+	NotifierStore
+	left int
+}
+
+func (m *milestoneWriteFails) SetSlackRunMilestoneNotified(ctx context.Context, a store.SetSlackRunMilestoneNotifiedParams) (store.SlackRunMessage, error) {
+	if m.left > 0 {
+		m.left--
+		return store.SlackRunMessage{}, errors.New("connection reset before commit")
+	}
+	return m.NotifierStore.SetSlackRunMilestoneNotified(ctx, a)
+}
+
+// An interruption between a deferral and the marker that follows it leaves the deferral standing and
+// the marker behind, so the event's next delivery after the window posts its line once, then the marker
+// advances. At worst the owner sees that one line in the thread and again in the summary; nothing is
+// lost.
+func TestQuietInterruptionBetweenDeferralAndMarkerRepostsAtMostOnce(t *testing.T) {
+	t.Run("the milestone count write fails", func(t *testing.T) {
+		q := newQuietRun(t, parityCard, quietContext(false), quietInside)
+		q.n.store = &milestoneWriteFails{NotifierStore: q.n.store, left: 1}
+		milestoneStage(q)
+		q.fire("running")
+		q.wantThreadPosts(0, "milestone inside the window")
+		q.wantRow(q.key("progress"), "progress", "milestone")
+		if got := q.row().MilestonesNotifiedCompleted; got.Valid {
+			t.Fatalf("the interrupted marker must not have advanced: %+v", got)
+		}
+		q.now = quietAfter
+		q.fire("running")
+		q.wantThreadPosts(1, "the redelivered milestone after the window")
+		if got := q.row().MilestonesNotifiedCompleted; !got.Valid || got.Int32 != 1 {
+			t.Fatalf("the count must advance on the post: %+v", got)
+		}
+		q.fire("running")
+		q.wantThreadPosts(1, "a further redelivery")
+		q.wantRow(q.key("progress"), "progress", "milestone") // the deferral is still there for the summary
+	})
+
+	t.Run("the held-back timed park stamp fails before it commits", func(t *testing.T) {
+		q := newQuietRun(t, parityCard, quietContext(false), quietInside)
+		q.fq.parkErr = errors.New("connection reset before commit")
+		parkEdit("five_hour", 3*time.Hour, 1)(q.parityRun)
+		q.fire("limit_wait")
+		q.wantThreadPosts(0, "timed park inside the window")
+		q.wantRow(q.key("progress"), "progress", "limit_wait")
+		if q.row().LimitPausedAt.Valid || q.row().ParkSuppressedAt.Valid {
+			t.Fatalf("nothing was applied: %+v", q.row())
+		}
+		q.now = quietAfter
+		q.fq.parkErr = nil
+		q.fire("limit_wait")
+		q.wantThreadPosts(1, "the redelivered park after the window")
+		if !sameInstant(q.row().LimitPausedAt, q.rc.StatusSince.Time) || len(q.ls.limitPauseSet) != 1 {
+			t.Fatalf("the posted park is stamped by the plain statement: %+v sets=%d", q.row(), len(q.ls.limitPauseSet))
+		}
+		q.wantRow(q.key("progress"), "progress", "limit_wait") // the deferral is still there for the summary
+	})
+}
+
 // --- notifications
 
 func TestQuietNotifications(t *testing.T) {
@@ -877,6 +1039,27 @@ func TestQuietNotifications(t *testing.T) {
 		}
 		if len(q.fq.durable) != 1 || len(q.fq.live) != 0 || len(q.ls.pruned) != 0 {
 			t.Fatalf("durable %d rows %d prunes %d", len(q.fq.durable), len(q.fq.live), len(q.ls.pruned))
+		}
+	})
+	// The redeliverer prunes before it publishes a notification's last attempt, so the row can be gone
+	// when the drain reaches it. Nothing else would post or settle it: it is deferred like any other.
+	t.Run("a durable notification whose row is already gone is deferred, not held", func(t *testing.T) {
+		q := newQuietRun(t, parityCard, quietContext(false), quietInside)
+		e := ev(true)
+		q.fq.gone = map[uuid.UUID]bool{e.deliveryID: true}
+		q.n.handleNotify(context.Background(), e)
+		if len(q.fp.blocks) != 0 {
+			t.Fatal("posted inside the window")
+		}
+		row, ok := q.fq.live[liveKey(parityUser, "notif:"+e.deliveryID.String())]
+		if !ok || row.Class != "automation" || row.Kind != "schedule_error" || row.Route != "quiet" {
+			t.Fatalf("the notification was neither posted nor deferred: %v rows %v", ok, liveKeys(q.fq))
+		}
+		if len(q.fq.durable) != 1 || q.fq.settled[e.deliveryID] || len(q.ls.marked) != 0 {
+			t.Fatalf("durable %d settled %v marked %v: a row that is gone has nothing to settle", len(q.fq.durable), q.fq.settled, q.ls.marked)
+		}
+		if len(q.ls.pruned) != 1 {
+			t.Fatalf("prunes = %d, want the one retention prune after a written deferral", len(q.ls.pruned))
 		}
 	})
 	t.Run("a repeated non-durable notification writes one row", func(t *testing.T) {
@@ -969,6 +1152,20 @@ func TestQuietDecisionsWaitOnlyWithTheOptIn(t *testing.T) {
 		q.wantRow(q.key("question")+":q-1", "decision", "question")
 		if q.row().QuestionID.Valid || len(q.ls.questionSet) != 0 || len(q.fq.anchored) != 0 {
 			t.Fatalf("a deferred question must not stamp the anchor: %+v", q.row().QuestionID)
+		}
+	})
+	// A run with no allocated gate revision stamps its card with a NULL revision, so no anchor could
+	// ever show gate:<run>:0: a row for it would stay pending and be retried forever. It posts as it
+	// always has, whatever the window and the opt-in.
+	t.Run("a gate with no allocated revision posts inside the window and leaves no row", func(t *testing.T) {
+		q := newQuietRun(t, parityCard, quietContext(true), quietInside)
+		gateStage(q)
+		q.rc.GateRevision = 0
+		q.fire("awaiting_approval")
+		q.wantThreadPosts(2, "plan and gate card of a revision 0 gate inside the window")
+		q.wantNoRows()
+		if !q.row().GateTs.Valid || q.row().GateRevision.Valid {
+			t.Fatalf("the card must be anchored with no revision: %+v", q.row())
 		}
 	})
 	t.Run("without the opt-in the gate and the question post at once", func(t *testing.T) {

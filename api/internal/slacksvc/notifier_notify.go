@@ -83,8 +83,10 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 // The row (key notif:<id>, class automation, the kind and run the render carried, never the
 // notifications row, which may be pruned before the drain) is written by DeferSlackItem for a
 // non-durable notification. A durable one goes through DeferSlackNotificationDurable, whose one
-// statement first settles the notification (reason preference_quiet, first writer wins) and lets
-// that settle gate the insert: zero rows means it was already settled or deferred, which holds.
+// statement first settles the notification (reason preference_quiet, first writer wins) and
+// inserts the row when that settle matched or the notifications row is gone (the redeliverer
+// prunes before it publishes a last attempt, so a missing row is deferred, not held). Zero rows
+// means the row exists and someone else settled it (or it is another owner's), which holds.
 // What a failed statement means is classifyDeferError's table. A notification with no id cannot be
 // keyed, so it posts as today.
 func (n *Notifier) deferNotification(ctx context.Context, view viewFn, ev notifyEvent, class notifyClass) (hold bool) {

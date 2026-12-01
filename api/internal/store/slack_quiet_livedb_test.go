@@ -867,6 +867,33 @@ func TestSlackQuietDeferLiveDB(t *testing.T) {
 		}
 	})
 
+	// The kind is what the summary renders the row by, so the latest deferral's kind must be the one
+	// that is kept (a milestone line and then a park line under progress:<run> read as the park).
+	t.Run("a repeated key takes the latest kind", func(t *testing.T) {
+		o := fx.user(t)
+		deferKind := func(kind string, window time.Time) store.DeferSlackItemRow {
+			row, err := q.DeferSlackItem(fx.ctx, store.DeferSlackItemParams{
+				UserID: o, Class: "progress", ItemKey: "progress:kind", Route: "quiet", Kind: kind, WindowEnd: quietTS(window),
+			})
+			if err != nil {
+				t.Fatalf("DeferSlackItem(%s): %v", kind, err)
+			}
+			return row
+		}
+		first := deferKind("milestone", w1)
+		again := deferKind("limit_wait", w2)
+		if !first.Inserted || again.Inserted || again.ID != first.ID {
+			t.Fatalf("a repeated key must update the same row: %+v vs %+v", again, first)
+		}
+		item, err := q.GetSlackDeferredItemByKey(fx.ctx, store.GetSlackDeferredItemByKeyParams{UserID: o, ItemKey: "progress:kind"})
+		if err != nil || item.Kind != "limit_wait" || !item.WindowEnd.Time.Equal(w2) {
+			t.Fatalf("stored row = %+v (%v), want the second deferral's kind and window end", item, err)
+		}
+		if n := quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND item_key = 'progress:kind'`, o); n != 1 {
+			t.Fatalf("%d rows for one key", n)
+		}
+	})
+
 	t.Run("a repeated decision key returns no row and writes nothing", func(t *testing.T) {
 		key := "gate:" + uuid.NewString() + ":2"
 		first := fx.deferItem(t, u, pgtype.UUID{}, "decision", key, w1)
@@ -1256,6 +1283,118 @@ func TestSlackQuietDurableNotificationLiveDB(t *testing.T) {
 	if got := fx.folded(t, u, "quiet"); got != 6 { // 1 earlier + 205 = 206 rows, 200 kept
 		t.Fatalf("overflow count = %d, want 6", got)
 	}
+}
+
+// The states the notifications row can be in when DeferSlackNotificationDurable runs. The
+// redeliverer prunes before it publishes on a notification's last attempt, so the row can be gone
+// by the time the drain reaches it; that must still defer (a hold with nothing deferred would lose
+// the DM), while a row someone else already settled must still hold.
+func TestSlackQuietDurableNotificationRowStatesLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	q := fx.q
+	w := time.Now().Add(-time.Hour).Truncate(time.Minute)
+	params := func(owner, notification uuid.UUID, kind string) store.DeferSlackNotificationDurableParams {
+		return store.DeferSlackNotificationDurableParams{
+			Reason: "preference_quiet", NotificationID: notification, UserID: owner, Class: "automation",
+			ItemKey: "notif:" + notification.String(), Route: "quiet", Kind: kind, WindowEnd: quietTS(w),
+		}
+	}
+	deferred := func(t *testing.T, owner uuid.UUID, key string) int {
+		t.Helper()
+		return quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND item_key = $2`, owner, key)
+	}
+
+	t.Run("the notification row is gone: the deferred row is inserted", func(t *testing.T) {
+		u := fx.user(t)
+		n := uuid.New() // never inserted: pruned by the redeliverer before this publish
+		rows, err := q.DeferSlackNotificationDurable(fx.ctx, params(u, n, "schedule_error"))
+		if err != nil || len(rows) != 1 || !rows[0].Inserted {
+			t.Fatalf("a pruned notification: %+v (%v), want one inserted row", rows, err)
+		}
+		item, err := q.GetSlackDeferredItemByKey(fx.ctx, store.GetSlackDeferredItemByKeyParams{UserID: u, ItemKey: "notif:" + n.String()})
+		if err != nil || item.ID != rows[0].ID || item.Kind != "schedule_error" || item.Class != "automation" || item.Route != "quiet" || !item.WindowEnd.Time.Equal(w) {
+			t.Fatalf("deferred row = %+v (%v)", item, err)
+		}
+		if got := quietScalar[int](t, fx, `SELECT count(*) FROM notifications WHERE id = $1`, n); got != 0 {
+			t.Fatalf("the statement created %d notification rows", got)
+		}
+	})
+
+	t.Run("a row someone else already settled still holds", func(t *testing.T) {
+		u := fx.user(t)
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind, slack_delivered_at, slack_suppressed_reason) VALUES ($1, $2, 'schedule_fired', now(), 'preference')`, n, u)
+		rows, err := q.DeferSlackNotificationDurable(fx.ctx, params(u, n, "schedule_error"))
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("a settled notification: %+v (%v), want zero rows", rows, err)
+		}
+		if got := deferred(t, u, "notif:"+n.String()); got != 0 {
+			t.Fatalf("an already-settled notification inserted %d rows", got)
+		}
+		if got := quietScalar[string](t, fx, `SELECT slack_suppressed_reason FROM notifications WHERE id = $1`, n); got != "preference" {
+			t.Fatalf("the settled reason was rewritten to %q", got)
+		}
+	})
+
+	t.Run("a row that is unsettled is settled with the reason and inserted", func(t *testing.T) {
+		u := fx.user(t)
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, n, u)
+		rows, err := q.DeferSlackNotificationDurable(fx.ctx, params(u, n, "schedule_error"))
+		if err != nil || len(rows) != 1 || !rows[0].Inserted {
+			t.Fatalf("an unsettled notification: %+v (%v), want one inserted row", rows, err)
+		}
+		if got := quietScalar[string](t, fx, `SELECT slack_suppressed_reason FROM notifications WHERE id = $1 AND slack_delivered_at IS NOT NULL`, n); got != "preference_quiet" {
+			t.Fatalf("the notification was settled with %q", got)
+		}
+		if got := deferred(t, u, "notif:"+n.String()); got != 1 {
+			t.Fatalf("%d deferred rows, want 1", got)
+		}
+	})
+
+	t.Run("a row of another owner is not settled and still holds", func(t *testing.T) {
+		u, other := fx.user(t), fx.user(t)
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, n, u)
+		rows, err := q.DeferSlackNotificationDurable(fx.ctx, params(other, n, "schedule_error"))
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("another owner's notification: %+v (%v), want zero rows", rows, err)
+		}
+		if quietScalar[bool](t, fx, `SELECT slack_delivered_at IS NOT NULL FROM notifications WHERE id = $1`, n) || deferred(t, other, "notif:"+n.String()) != 0 {
+			t.Fatal("a wrong owner settled the notification or deferred a row")
+		}
+	})
+
+	// The conflict update of the durable statement carries the same latest-wins contract as
+	// DeferSlackItem: one row per key, the kind and window end of the newest deferral.
+	t.Run("a repeated key takes the latest kind", func(t *testing.T) {
+		u := fx.user(t)
+		key := "notif:shared"
+		first := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, first, u)
+		p := params(u, first, "milestone")
+		p.ItemKey = key
+		a, err := q.DeferSlackNotificationDurable(fx.ctx, p)
+		if err != nil || len(a) != 1 || !a[0].Inserted {
+			t.Fatalf("first durable deferral: %+v (%v)", a, err)
+		}
+		second := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, second, u)
+		p = params(u, second, "limit_wait")
+		p.ItemKey = key
+		p.WindowEnd = quietTS(w.Add(24 * time.Hour))
+		b, err := q.DeferSlackNotificationDurable(fx.ctx, p)
+		if err != nil || len(b) != 1 || b[0].Inserted || b[0].ID != a[0].ID {
+			t.Fatalf("second durable deferral: %+v (%v), want the same row refreshed", b, err)
+		}
+		item, err := q.GetSlackDeferredItemByKey(fx.ctx, store.GetSlackDeferredItemByKeyParams{UserID: u, ItemKey: key})
+		if err != nil || item.Kind != "limit_wait" || !item.WindowEnd.Time.Equal(w.Add(24*time.Hour)) {
+			t.Fatalf("stored row = %+v (%v), want the second deferral's kind and window end", item, err)
+		}
+		if got := deferred(t, u, key); got != 1 {
+			t.Fatalf("%d rows for one key", got)
+		}
+	})
 }
 
 func TestSlackQuietClaimLiveDB(t *testing.T) {
