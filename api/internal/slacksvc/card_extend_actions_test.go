@@ -202,7 +202,8 @@ func TestCardExtendCommitUncertainMarksOnceAndRequestsNoRefusal(t *testing.T) {
 }
 
 // An error that is not a *CardPressError (the adapter always returns one) is never shown raw: the
-// presser is told to retry, and nothing is refreshed.
+// presser is told to retry, and nothing is refreshed. A *CardPressError with no text is unrecognised
+// too: its refresh request (forced here) is not applied either.
 func TestCardExtendUnrecognisedErrorsTakeTheRetryText(t *testing.T) {
 	for name, err := range map[string]error{
 		"plain":      errors.New("pq: connection reset by peer"),
@@ -219,10 +220,8 @@ func TestCardExtendUnrecognisedErrorsTakeTheRetryText(t *testing.T) {
 			if got := len(e.decisions()); got != 0 {
 				t.Fatalf("%d decision marks, want 0", got)
 			}
-			if name != "empty text" {
-				if got := e.refusalRequests(); len(got) != 0 {
-					t.Fatalf("refusal refresh requests = %+v, want none", got)
-				}
+			if got := e.refusalRequests(); len(got) != 0 {
+				t.Fatalf("refusal refresh requests = %+v, want none", got)
 			}
 		})
 	}

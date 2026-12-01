@@ -203,8 +203,9 @@ func TestCardControlsAgreeWithTheDisplayedState(t *testing.T) {
 }
 
 // The row the card was read from disagrees with the run context row (the rc says the run is parked,
-// the row says it is running): the card draws no action row at all, and the run is marked once for
-// another pass after the telemetry floor, which then draws the controls when the two agree.
+// the row says it is running): the card draws no action row at all, and one wake re-reads the run
+// once after the telemetry floor, which then draws the controls when the two agree. The retry is a
+// wake, not a mark: the run has no dirty entry meanwhile, so nothing else of the run waits on it.
 func TestCardDisagreeingRowDrawsNoControlsAndRetriesOnce(t *testing.T) {
 	e := newWriterCardEnv(t, "paused")
 	e.enableExtend(cardTestCap)
@@ -213,44 +214,112 @@ func TestCardDisagreeingRowDrawsNoControlsAndRetriesOnce(t *testing.T) {
 
 	e.publish("paused")
 	w := e.n.cards
-	w.mu.Lock()
-	gen := w.dirty[e.id].gen
-	w.mu.Unlock()
 	if processed, _ := w.pass(context.Background()); !processed {
 		t.Fatal("the pass served nothing")
 	}
 	e.wantNoActionRow(t)
 
-	w.mu.Lock()
-	entry := w.dirty[e.id]
-	var holdUntil time.Time
-	var prio Priority
-	var gen2 uint64
-	if entry != nil {
-		holdUntil, prio, gen2 = entry.holdUntil, entry.prio, entry.gen
+	if got := e.marks(); len(got) != 0 {
+		t.Fatalf("the disagreement left marks %v, want none: the retry is a wake, not a mark", got)
 	}
-	w.mu.Unlock()
-	if entry == nil {
-		t.Fatal("the run was not marked for another pass")
+	wakes := e.pendingWakes()
+	if want := e.clk.now().Add(cardTelemetryFloor); len(wakes) != 1 || wakes[0].run != e.id || !wakes[0].at.Equal(want) || !strings.HasPrefix(wakes[0].key, "card-agree@") {
+		t.Fatalf("pending wakes = %+v, want exactly one card-agree wake at %v", wakes, want)
 	}
-	if gen2 != gen+1 {
-		t.Fatalf("the entry saw %d marks during the pass, want exactly one", gen2-gen)
-	}
-	if want := e.clk.now().Add(cardTelemetryFloor); !holdUntil.Equal(want) || prio != PriorityStatus {
-		t.Fatalf("retry held until %v at priority %v, want %v at PriorityStatus", holdUntil, prio, want)
-	}
-	if e.writer() != 0 {
+	reads := e.src.reads()
+	e.clk.advance(cardTelemetryFloor - time.Millisecond)
+	if e.writer() != 0 || e.src.reads() != reads {
 		t.Fatal("the retry was served before the telemetry floor")
 	}
 
 	e.src.rowEdit = nil // the two read the same state again
-	e.clk.advance(cardTelemetryFloor)
-	if e.writer() != 1 {
-		t.Fatal("the retry was not served after the floor")
+	e.clk.advance(time.Millisecond)
+	if served := e.writer(); served != 1 || e.src.reads() != reads+1 {
+		t.Fatalf("the retry at the floor served %d passes and read %d times, want one pass and one read", served, e.src.reads()-reads)
 	}
 	btns := e.buttons()
 	if btns[ActionCardExtend] == nil || btns[ActionCardCancel] == nil {
 		t.Fatalf("after the retry the card must carry its controls, got %+v", btns)
+	}
+	e.clk.advance(2 * cardTelemetryFloor)
+	if e.writer() != 0 || e.src.reads() != reads+1 {
+		t.Fatalf("a re-read followed the retry: %d reads in all after the disagreement", e.src.reads()-reads)
+	}
+}
+
+// A disagreement paces only its own retry. A decision mark that lands in the pass that disagreed (an
+// extension that committed between the pass's run context read and its row read, and the service's
+// post-commit refresh right after) is served by the very next pass, not a telemetry floor later; the
+// one retry the disagreement asked for still comes at the floor and edits nothing once the card is
+// current.
+func TestCardDisagreementPacesOnlyItsOwnRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disagree bool
+	}{
+		{"the pass read a disagreeing row", true},
+		{"control: the same mid-pass decision mark, no disagreement", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newWriterCardEnv(t, "running")
+			e.enableExtend(cardTestCap)
+			e.startRun(10*time.Minute, 0)
+			e.steady("running")
+			if e.buttons()[ActionCardExtend] == nil {
+				t.Fatal("setup: the card must offer Extend")
+			}
+			edits, reads := e.edits(), e.src.reads()
+			fired := false
+			e.src.mu.Lock()
+			e.src.onRead = func() {
+				if fired {
+					return
+				}
+				fired = true
+				if tc.disagree {
+					e.rc().BudgetExtensionSeconds = 3600 // lands after the run context read, before the row read
+				}
+				e.n.MarkDecision(e.id)
+			}
+			e.src.mu.Unlock()
+			e.n.markCard(e.id, PriorityStatus)
+
+			// The clock does not move: the status pass and the decision pass are both served now.
+			if got := e.writer(); got != 2 || e.src.reads() != reads+2 {
+				t.Fatalf("served %d passes with %d reads, want the status pass and the decision pass (2 and 2)", got, e.src.reads()-reads)
+			}
+			if tc.disagree {
+				prios := e.fp.prios[edits:]
+				if len(prios) != 2 || prios[0] != PriorityStatus || prios[1] != PriorityDecision {
+					t.Fatalf("edit priorities after the disagreement = %v, want [status decision]", prios)
+				}
+				if btns := e.buttons(); btns[ActionCardExtend] != nil || btns[ActionCardCancel] == nil || len(btns) != 1 {
+					t.Fatalf("the decision pass must draw Cancel run only (the hour is on the budget), got %+v", btns)
+				}
+			}
+			editsNow, readsNow := e.edits(), e.src.reads()
+
+			// The disagreement's own retry: one re-read at the floor, none before it, none after it.
+			e.clk.advance(cardTelemetryFloor - time.Millisecond)
+			if e.writer() != 0 {
+				t.Fatal("a pass was served before the telemetry floor")
+			}
+			e.clk.advance(time.Millisecond)
+			wantRetry := 0
+			if tc.disagree {
+				wantRetry = 1
+			}
+			if got := e.writer(); got != wantRetry || e.src.reads() != readsNow+wantRetry {
+				t.Fatalf("at the floor %d passes and %d reads, want %d of each", got, e.src.reads()-readsNow, wantRetry)
+			}
+			if e.edits() != editsNow {
+				t.Fatalf("the retry edited the card %d times, want none: it was already current", e.edits()-editsNow)
+			}
+			e.clk.advance(cardTelemetryFloor)
+			if e.writer() != 0 {
+				t.Fatal("a second re-read followed the retry")
+			}
+		})
 	}
 }
 
@@ -546,13 +615,17 @@ func TestCardExtendWakeDroppedWhenTheRunStopsRunning(t *testing.T) {
 	}
 }
 
-// A mismatch between rc and row changes nothing about the wake: the retry decides.
+// A mismatch between rc and row changes nothing about the extend wake: the retry decides. The
+// disagreement adds only its own re-read wake.
 func TestCardExtendWakeUntouchedByADisagreement(t *testing.T) {
 	e := newWriterCardEnv(t, "running")
 	e.enableExtend(cardTestCap)
 	e.startRun(40*time.Minute, 0)
 	e.steady("running")
 	want := e.pendingWakes()
+	if len(want) != 1 || !strings.HasPrefix(want[0].key, extendWakePrefix) {
+		t.Fatalf("pending wakes = %+v, want the one extend wake", want)
+	}
 
 	e.src.rowEdit = func(r *store.Run) { r.BudgetExtensionSeconds++ }
 	e.n.markCard(e.id, PriorityStatus)
@@ -560,7 +633,11 @@ func TestCardExtendWakeUntouchedByADisagreement(t *testing.T) {
 	if processed, _ := w.pass(context.Background()); !processed {
 		t.Fatal("the pass served nothing")
 	}
-	if got := e.pendingWakes(); len(got) != 1 || got[0] != want[0] {
-		t.Fatalf("pending wakes = %+v, want %+v unchanged", got, want)
+	got := e.pendingWakes()
+	if len(got) != 2 || got[0] != want[0] {
+		t.Fatalf("pending wakes = %+v, want %+v unchanged and one more", got, want[0])
+	}
+	if !strings.HasPrefix(got[1].key, cardAgreeWakePrefix) || !got[1].at.Equal(e.clk.now().Add(cardTelemetryFloor)) {
+		t.Fatalf("the added wake = %+v, want the disagreement's re-read at the telemetry floor", got[1])
 	}
 }

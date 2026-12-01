@@ -52,10 +52,12 @@ import (
 //     pass then edits (the safe direction) and a request pending at the restart is lost.
 //   - Controls and the Extend wake (PRD #4846): the card's action row is drawn from the run row the
 //     pass's own read came from (RunCardRowSource), only while that row agrees with the run context
-//     row; otherwise the card has no action row and the run is marked again after the telemetry
-//     floor (cardControlsOf). A running card whose Extend window has not opened yet arms one wake for
-//     the instant it opens (setExtendWake), on every pass, edit or not; the wake is lost with a
-//     restart, and the reconcile sweep is the only thing that finds such a card again.
+//     row; otherwise the card has no action row and one wake re-marks the run after the telemetry
+//     floor (cardControlsOf), which holds no other mark of the run back. A running card whose
+//     Extend window has not opened yet arms one wake for the instant it opens (setExtendWake), on
+//     every pass, edit or not. A wake is lost with a restart. Any later mark of a running run
+//     renders it again and re-arms its Extend wake; only a quiet run, one nothing marks, depends on
+//     the reconcile sweep to find its card again.
 
 const (
 	cardTelemetryFloor = 20 * time.Second
