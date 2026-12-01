@@ -1,4 +1,4 @@
-package evalartifact
+package holdoutpack
 
 import (
 	"bytes"
@@ -13,9 +13,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/vtmocanu/uzi/api/internal/gitpack"
+	"github.com/vtmocanu/uzi/api/internal/gitpack/gitpacktest"
 )
 
-func holdoutFixturePack(t *testing.T) (pin string, pack []byte, limits HoldoutPackLimits) {
+func holdoutFixturePack(t *testing.T) (pin string, pack []byte, limits Limits) {
 	t.Helper()
 	blob := []byte("hello\n")
 	blobID := holdoutFixtureID("blob", blob)
@@ -23,12 +26,12 @@ func holdoutFixturePack(t *testing.T) (pin string, pack []byte, limits HoldoutPa
 	treeID := holdoutFixtureID("tree", tree)
 	commit := fmt.Appendf(nil, "tree %x\nauthor Test <test@example.com> 1 +0000\ncommitter Test <test@example.com> 1 +0000\n\nfixture\n", treeID)
 	commitID := holdoutFixtureID("commit", commit)
-	pack = packet(2, 3,
-		packedObject(t, commitObject, len(commit), nil, commit),
-		packedObject(t, treeObject, len(tree), nil, tree),
-		packedObject(t, blobObject, len(blob), nil, blob),
+	pack = gitpacktest.Packet(2, 3,
+		gitpacktest.PackedObject(t, gitpack.CommitObject, len(commit), nil, commit),
+		gitpacktest.PackedObject(t, gitpack.TreeObject, len(tree), nil, tree),
+		gitpacktest.PackedObject(t, gitpack.BlobObject, len(blob), nil, blob),
 	)
-	return fmt.Sprintf("%x", commitID), pack, HoldoutPackLimits{
+	return fmt.Sprintf("%x", commitID), pack, Limits{
 		PackBytes: len(pack), Entries: 3, ObjectBytes: uint64(len(commit)),
 		InflatedBytes: uint64(len(commit) + len(tree) + len(blob)),
 	}
@@ -111,7 +114,7 @@ func TestFetchHoldoutPackColdHTTPS(t *testing.T) {
 					w.WriteHeader(http.StatusNotFound)
 				}
 			})
-			got, err := FetchHoldoutPack(t.Context(), server.URL+"/repo.git", auth, pin, roots, tc.budget, limits)
+			got, err := Fetch(t.Context(), server.URL+"/repo.git", auth, pin, roots, tc.budget, limits)
 			if tc.name == "exact cumulative budget" {
 				if err != nil || got == nil || !bytes.Equal(got.Pack, pack) || len(got.Shallow) != 0 {
 					t.Fatalf("fetch did not return the original %d bytes: %v", len(pack), err)
@@ -172,8 +175,8 @@ func TestFetchHoldoutPackRejectsUnsupportedProtocol(t *testing.T) {
 				w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 				_, _ = io.WriteString(w, tc.response)
 			})
-			got, err := FetchHoldoutPack(t.Context(), server.URL, "", pin, roots, 1<<20, limits)
-			if got != nil || !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "secret diagnostic") {
+			got, err := Fetch(t.Context(), server.URL, "", pin, roots, 1<<20, limits)
+			if got != nil || !errors.Is(err, gitpack.ErrInvalid) || strings.Contains(err.Error(), "secret diagnostic") {
 				t.Fatalf("got result=%t and %v, want fixed invalid artifact error", got != nil, err)
 			}
 		})
@@ -198,7 +201,7 @@ func TestFetchHoldoutPackRejectsRedirect(t *testing.T) {
 				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
 				_, _ = io.WriteString(w, holdoutFixtureAdvertisement(pin, "side-band-64k"))
 			})
-			got, err := FetchHoldoutPack(t.Context(), server.URL, "Bearer fixture-secret", pin, roots, 4096, limits)
+			got, err := Fetch(t.Context(), server.URL, "Bearer fixture-secret", pin, roots, 4096, limits)
 			if got != nil || !errors.Is(err, errHoldoutFetchHTTP) {
 				t.Fatalf("got result=%t and %v, want fixed response error", got != nil, err)
 			}
@@ -216,7 +219,7 @@ func TestFetchHoldoutPackCancelsBodyRead(t *testing.T) {
 		cancel()
 		<-r.Context().Done()
 	})
-	got, err := FetchHoldoutPack(ctx, server.URL, "", pin, roots, 4096, limits)
+	got, err := Fetch(ctx, server.URL, "", pin, roots, 4096, limits)
 	if got != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("got result=%t and %v, want context cancellation", got != nil, err)
 	}
@@ -275,7 +278,7 @@ func TestFetchHoldoutPackTipFallback(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, response)
 			})
-			got, err := FetchHoldoutPack(ctx, server.URL, "", pin, roots, tc.budget, limits)
+			got, err := Fetch(ctx, server.URL, "", pin, roots, tc.budget, limits)
 			if tc.want == nil {
 				if err != nil || got == nil || !bytes.Equal(got.Pack, pack) {
 					t.Fatalf("fetch did not return the fallback pack: %v", err)

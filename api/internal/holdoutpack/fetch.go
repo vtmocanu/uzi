@@ -1,4 +1,4 @@
-package evalartifact
+package holdoutpack
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/vtmocanu/uzi/api/internal/gitpack"
 )
 
 const (
@@ -21,20 +23,20 @@ const (
 )
 
 var (
-	errHoldoutFetchProtocol = invalid("smart HTTPS upload-pack protocol")
-	errHoldoutWantRefused   = invalid("smart HTTPS upload-pack refused exact want")
-	errHoldoutFetchHTTP     = invalid("smart HTTPS upload-pack response")
-	errHoldoutFetchBytes    = fmt.Errorf("%w: smart HTTPS response body bytes", ErrTooLarge)
+	errHoldoutFetchProtocol = gitpack.Invalid("smart HTTPS upload-pack protocol")
+	errHoldoutWantRefused   = gitpack.Invalid("smart HTTPS upload-pack refused exact want")
+	errHoldoutFetchHTTP     = gitpack.Invalid("smart HTTPS upload-pack response")
+	errHoldoutFetchBytes    = fmt.Errorf("%w: smart HTTPS response body bytes", gitpack.ErrTooLarge)
 )
 
-// HoldoutPack carries preflighted pack bytes and the server-declared shallow
+// Pack carries preflighted pack bytes and the server-declared shallow
 // commit IDs needed by strict unpacking in a fresh local repository.
-type HoldoutPack struct {
+type Pack struct {
 	Pack    []byte
 	Shallow []string
 }
 
-// FetchHoldoutPack uses Git smart HTTPS v0 with side-band-64k. It requests the
+// Fetch uses Git smart HTTPS v0 with side-band-64k. It requests the
 // pin directly when permitted, or a shallow window from advertised HEAD.
 // repoURL and authorization (the full Authorization value,
 // optionally empty) must come from a trusted caller. roots is nil for system
@@ -45,17 +47,17 @@ type HoldoutPack struct {
 // a separate limit. Pack and inflated limits apply independently in preflight.
 // The returned bytes still require bounded ingestion and pin verification:
 // preflight checks framing and sizes without reconstructing object identities.
-func FetchHoldoutPack(ctx context.Context, repoURL, authorization, pin string, roots *x509.CertPool, responseBytes int64, limits HoldoutPackLimits) (*HoldoutPack, error) {
+func Fetch(ctx context.Context, repoURL, authorization, pin string, roots *x509.CertPool, responseBytes int64, limits Limits) (*Pack, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	repo, err := url.Parse(repoURL)
 	if err != nil || repo.Scheme != "https" || repo.Hostname() == "" || repo.Opaque != "" ||
 		repo.User != nil || repo.ForceQuery || repo.RawQuery != "" || repo.Fragment != "" {
-		return nil, invalid("holdout repository URL")
+		return nil, gitpack.Invalid("holdout repository URL")
 	}
 	if !validHoldoutID(pin) || responseBytes <= 0 {
-		return nil, invalid("holdout fetch pin or response limit")
+		return nil, gitpack.Invalid("holdout fetch pin or response limit")
 	}
 
 	transport := &http.Transport{
@@ -99,7 +101,7 @@ type holdoutWant struct {
 	depth int
 }
 
-func fetchHoldoutWant(ctx context.Context, client *http.Client, endpoint *url.URL, authorization string, target holdoutWant, remaining *int64, limits HoldoutPackLimits) (*HoldoutPack, error) {
+func fetchHoldoutWant(ctx context.Context, client *http.Client, endpoint *url.URL, authorization string, target holdoutWant, remaining *int64, limits Limits) (*Pack, error) {
 	want := "want " + target.id + " side-band-64k"
 	var deepen string
 	if target.depth > 0 {
@@ -127,11 +129,11 @@ func fetchHoldoutWant(ctx context.Context, client *http.Client, endpoint *url.UR
 	if flush || string(nak) != "NAK\n" {
 		return nil, errHoldoutFetchProtocol
 	}
-	pack, err := PreflightHoldoutPack(ctx, &holdoutSideband{packets: reader}, limits)
+	pack, err := Preflight(ctx, &holdoutSideband{packets: reader}, limits)
 	if err != nil {
 		return nil, err
 	}
-	return &HoldoutPack{Pack: pack, Shallow: shallow}, nil
+	return &Pack{Pack: pack, Shallow: shallow}, nil
 }
 
 func holdoutPktLine(payload string) string {

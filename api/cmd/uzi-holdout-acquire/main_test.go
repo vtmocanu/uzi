@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/vtmocanu/uzi/api/internal/evalartifact"
+	"github.com/vtmocanu/uzi/api/internal/holdoutpack"
 )
 
 func TestReadRequest(t *testing.T) {
@@ -78,12 +78,12 @@ func fixturePack(t *testing.T) (pack, disconnected []byte, pin, blob, tag string
 }
 
 // Use the real preflight seam before passing exact bytes to local Git.
-func localFetch(pack []byte) func(context.Context, request) (*evalartifact.HoldoutPack, error) {
-	return func(ctx context.Context, _ request) (*evalartifact.HoldoutPack, error) {
-		checked, err := evalartifact.PreflightHoldoutPack(ctx, bytes.NewReader(pack), evalartifact.HoldoutPackLimits{
+func localFetch(pack []byte) func(context.Context, request) (*holdoutpack.Pack, error) {
+	return func(ctx context.Context, _ request) (*holdoutpack.Pack, error) {
+		checked, err := holdoutpack.Preflight(ctx, bytes.NewReader(pack), holdoutpack.Limits{
 			PackBytes: 1 << 20, Entries: 32, ObjectBytes: 4096, InflatedBytes: 16 << 10,
 		})
-		return &evalartifact.HoldoutPack{Pack: checked}, err
+		return &holdoutpack.Pack{Pack: checked}, err
 	}
 }
 
@@ -173,7 +173,7 @@ func TestAcquireRequiresEmptyWorkspace(t *testing.T) {
 	if err := os.Symlink(root, link); err != nil {
 		t.Fatal(err)
 	}
-	fetch := func(context.Context, request) (*evalartifact.HoldoutPack, error) {
+	fetch := func(context.Context, request) (*holdoutpack.Pack, error) {
 		t.Error("invalid workspace reached fetch")
 		return nil, errors.New("test fixture")
 	}
@@ -191,8 +191,8 @@ func TestAcquireReservesWorkspace(t *testing.T) {
 	root := t.TempDir()
 	req := request{sha: "0123456789abcdef0123456789abcdef01234567"}
 	failure := errors.New("fixture fetch failed")
-	got := acquire(t.Context(), root, req, func(ctx context.Context, req request) (*evalartifact.HoldoutPack, error) {
-		got := acquire(ctx, root, req, func(context.Context, request) (*evalartifact.HoldoutPack, error) {
+	got := acquire(t.Context(), root, req, func(ctx context.Context, req request) (*holdoutpack.Pack, error) {
+		got := acquire(ctx, root, req, func(context.Context, request) (*holdoutpack.Pack, error) {
 			t.Error("second acquisition reached fetch")
 			return nil, failure
 		})
@@ -303,9 +303,9 @@ func TestAcquireShallowGitHistory(t *testing.T) {
 			roots.AddCert(server.Certificate())
 			root := t.TempDir()
 			req := request{repoURL: server.URL, sha: commits[tc.pin]}
-			got := acquire(t.Context(), root, req, func(ctx context.Context, req request) (*evalartifact.HoldoutPack, error) {
-				fetched, err := evalartifact.FetchHoldoutPack(ctx, req.repoURL, req.authorization, req.sha, roots, 1<<20,
-					evalartifact.HoldoutPackLimits{PackBytes: 1 << 20, Entries: tc.entries, ObjectBytes: 4096, InflatedBytes: 64 << 10})
+			got := acquire(t.Context(), root, req, func(ctx context.Context, req request) (*holdoutpack.Pack, error) {
+				fetched, err := holdoutpack.Fetch(ctx, req.repoURL, req.authorization, req.sha, roots, 1<<20,
+					holdoutpack.Limits{PackBytes: 1 << 20, Entries: tc.entries, ObjectBytes: 4096, InflatedBytes: 64 << 10})
 				if err == nil && tc.omitBoundary {
 					fetched.Shallow = nil
 				}

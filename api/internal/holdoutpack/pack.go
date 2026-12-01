@@ -1,4 +1,5 @@
-package evalartifact
+// Package holdoutpack fetches and preflights bounded packs for holdout acquisition.
+package holdoutpack
 
 import (
 	"bufio"
@@ -11,26 +12,28 @@ import (
 	"fmt"
 	"io"
 	"math"
+
+	"github.com/vtmocanu/uzi/api/internal/gitpack"
 )
 
-// HoldoutPackLimits are trusted caller policy for acquisition, independent of
+// Limits are trusted caller policy for acquisition, independent of
 // the trial artifact and staged tree limits. All fields must be positive.
-type HoldoutPackLimits struct {
+type Limits struct {
 	PackBytes     int    // Entire raw pack, including its checksum.
 	Entries       uint32 // All entries, including objects unreachable from the pinned commit.
 	ObjectBytes   uint64 // Each inflated entry and each delta's declared base and result.
 	InflatedBytes uint64 // Sum of inflated entries plus delta results.
 }
 
-// PreflightHoldoutPack reads exactly one raw SHA-1 Git pack (version 2 or 3)
+// Preflight reads exactly one raw SHA-1 Git pack (version 2 or 3)
 // through EOF and returns the captured bytes only on success. The caller must
 // remove any transport framing and supply a context-aware reader or otherwise
 // arrange to interrupt blocked reads. The function owns neither the reader nor
 // its lifetime. It reads at most PackBytes+1 bytes, with the extra byte used
 // only to detect overflow. PackBytes must also fit in an int after a seven-bit
-// left shift so offsetDistance can decode with no integer overflow.
+// left shift so gitpack.OffsetDistance can decode with no integer overflow.
 //
-// Budget failures wrap ErrTooLarge. Invalid limits wrap ErrInvalid, as do
+// Budget failures wrap gitpack.ErrTooLarge. Invalid limits wrap gitpack.ErrInvalid, as do
 // framing, checksum, and delta program failures. Cancellation returns ctx.Err().
 // Other reader errors are wrapped for the caller, and a read with no bytes and
 // no error fails with io.ErrNoProgress. Failed acquisitions return nil bytes.
@@ -41,11 +44,11 @@ type HoldoutPackLimits struct {
 // size. Ingestion must use these exact bytes, resolve and verify bases and
 // object identities under its own resource limits, and verify the pinned commit
 // and tree before use. A pack checksum provides integrity, not authentication.
-func PreflightHoldoutPack(ctx context.Context, src io.Reader, limits HoldoutPackLimits) ([]byte, error) {
+func Preflight(ctx context.Context, src io.Reader, limits Limits) ([]byte, error) {
 	const maxPackOffset = int(^uint(0)>>1) >> 7
 	if limits.PackBytes <= 0 || limits.PackBytes > maxPackOffset ||
 		limits.Entries == 0 || limits.ObjectBytes == 0 || limits.InflatedBytes == 0 {
-		return nil, invalid("holdout pack limits")
+		return nil, gitpack.Invalid("holdout pack limits")
 	}
 
 	pack, err := io.ReadAll(io.LimitReader(holdoutTransportReader{holdoutContextReader{ctx, src}}, int64(limits.PackBytes)+1))
@@ -53,7 +56,7 @@ func PreflightHoldoutPack(ctx context.Context, src io.Reader, limits HoldoutPack
 		return nil, ctxErr
 	}
 	if len(pack) > limits.PackBytes {
-		return nil, fmt.Errorf("%w: compressed pack bytes", ErrTooLarge)
+		return nil, fmt.Errorf("%w: compressed pack bytes", gitpack.ErrTooLarge)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read holdout pack: %w", err)
@@ -106,17 +109,17 @@ func (r holdoutZlibInput) ReadByte() (byte, error) {
 	return r.raw.ReadByte()
 }
 
-func checkHoldoutPack(ctx context.Context, pack []byte, limits HoldoutPackLimits) error {
-	if len(pack) < packHeaderSize+sha1.Size || string(pack[:4]) != "PACK" {
-		return invalid("pack header")
+func checkHoldoutPack(ctx context.Context, pack []byte, limits Limits) error {
+	if len(pack) < gitpack.HeaderSize+sha1.Size || string(pack[:4]) != "PACK" {
+		return gitpack.Invalid("pack header")
 	}
 	version := binary.BigEndian.Uint32(pack[4:8])
 	if version != 2 && version != 3 {
-		return invalid("pack version")
+		return gitpack.Invalid("pack version")
 	}
 	count := binary.BigEndian.Uint32(pack[8:12])
 	if count > limits.Entries {
-		return fmt.Errorf("%w: object count", ErrTooLarge)
+		return fmt.Errorf("%w: object count", gitpack.ErrTooLarge)
 	}
 	end := len(pack) - sha1.Size
 	h := sha1.New() //nolint:gosec // Git defines this pack's trailer as SHA-1.
@@ -124,10 +127,10 @@ func checkHoldoutPack(ctx context.Context, pack []byte, limits HoldoutPackLimits
 		return err
 	}
 	if !bytes.Equal(h.Sum(nil), pack[end:]) {
-		return invalid("pack checksum")
+		return gitpack.Invalid("pack checksum")
 	}
 
-	raw := bytes.NewReader(pack[packHeaderSize:end])
+	raw := bytes.NewReader(pack[gitpack.HeaderSize:end])
 	compressed := holdoutZlibInput{holdoutContextReader{ctx, raw}, raw}
 	sizes := make(map[int]uint64)
 	var zr io.ReadCloser
@@ -144,12 +147,12 @@ func checkHoldoutPack(ctx context.Context, pack []byte, limits HoldoutPackLimits
 			return err
 		}
 		offset := end - raw.Len()
-		kind, size, err := objectHeader(raw)
+		kind, size, err := gitpack.ObjectHeader(raw)
 		if err != nil {
 			return err
 		}
 		if size > math.MaxInt64 || size > limits.ObjectBytes || size > remaining {
-			return fmt.Errorf("%w: inflated entry bytes", ErrTooLarge)
+			return fmt.Errorf("%w: inflated entry bytes", gitpack.ErrTooLarge)
 		}
 		remaining -= size
 		baseSize, err := holdoutBaseSize(raw, kind, offset, sizes)
@@ -159,7 +162,7 @@ func checkHoldoutPack(ctx context.Context, pack []byte, limits HoldoutPackLimits
 		zlibStart := end - raw.Len()
 		// Git pack entries have no preset dictionary.
 		if raw.Len() < 2 || pack[zlibStart+1]&0x20 != 0 {
-			return invalid("zlib header")
+			return gitpack.Invalid("zlib header")
 		}
 		if zr == nil {
 			zr, err = zlib.NewReader(compressed)
@@ -167,11 +170,11 @@ func checkHoldoutPack(ctx context.Context, pack []byte, limits HoldoutPackLimits
 			err = zr.(zlib.Resetter).Reset(compressed, nil)
 		}
 		if err != nil {
-			return invalid("zlib header")
+			return gitpack.Invalid("zlib header")
 		}
 
 		inflated := holdoutContextReader{ctx, zr}
-		if kind == ofsDelta || kind == refDelta {
+		if kind == gitpack.OFSDelta || kind == gitpack.REFDelta {
 			deltaInput = io.LimitedReader{R: inflated, N: int64(size)}
 			deltaReader.Reset(&deltaInput)
 			result, err := checkHoldoutDelta(deltaReader, size, kind, baseSize, limits.ObjectBytes, remaining)
@@ -179,70 +182,70 @@ func checkHoldoutPack(ctx context.Context, pack []byte, limits HoldoutPackLimits
 				return err
 			}
 			if deltaInput.N != 0 {
-				return invalid("short or corrupt object")
+				return gitpack.Invalid("short or corrupt object")
 			}
-			if err := verifyObjectEnd(inflated); err != nil {
+			if err := gitpack.VerifyObjectEnd(inflated); err != nil {
 				return err
 			}
 			remaining -= result
 			sizes[offset] = result
 		} else {
-			if err := consumeObject(io.Discard, inflated, int64(size)); err != nil {
+			if err := gitpack.ConsumeObject(io.Discard, inflated, int64(size)); err != nil {
 				return err
 			}
 			sizes[offset] = size
 		}
 	}
 	if raw.Len() != 0 {
-		return invalid("unexpected pack data")
+		return gitpack.Invalid("unexpected pack data")
 	}
 	return nil
 }
 
 func holdoutBaseSize(r *bytes.Reader, kind byte, offset int, sizes map[int]uint64) (uint64, error) {
 	switch kind {
-	case commitObject, treeObject, blobObject, tagObject:
+	case gitpack.CommitObject, gitpack.TreeObject, gitpack.BlobObject, gitpack.TagObject:
 		return 0, nil
-	case ofsDelta:
-		distance, err := offsetDistance(r, offset)
+	case gitpack.OFSDelta:
+		distance, err := gitpack.OffsetDistance(r, offset)
 		if err != nil {
 			return 0, err
 		}
 		if size, ok := sizes[offset-distance]; ok {
 			return size, nil
 		}
-		return 0, invalid("OFS delta base")
-	case refDelta:
+		return 0, gitpack.Invalid("OFS delta base")
+	case gitpack.REFDelta:
 		var id [sha1.Size]byte
 		if _, err := io.ReadFull(r, id[:]); err != nil || id == [sha1.Size]byte{} {
-			return 0, invalid("REF delta base")
+			return 0, gitpack.Invalid("REF delta base")
 		}
 		return 0, nil
 	default:
-		return 0, invalid("object type")
+		return 0, gitpack.Invalid("object type")
 	}
 }
 
 func checkHoldoutDelta(r *bufio.Reader, size uint64, kind byte, baseSize, objectLimit, remaining uint64) (uint64, error) {
-	if size < minDeltaBytes {
-		return 0, invalid("delta length")
+	if size < gitpack.MinDeltaBytes {
+		return 0, gitpack.Invalid("delta length")
 	}
 	// Peek at both varints to enforce budgets before walking the delta program.
-	// validateDelta then verifies the same sizes against the actual instructions.
+	// gitpack.ValidateDelta then verifies the same sizes against the actual instructions.
 	prefix, err := r.Peek(int(min(size, 2*binary.MaxVarintLen64)))
 	if err != nil && !errors.Is(err, io.EOF) {
-		return 0, invalid("delta size prefix")
+		return 0, gitpack.Invalid("delta size prefix")
 	}
 	declaredBase, n := binary.Uvarint(prefix)
 	if n <= 0 {
-		return 0, invalid("delta base length")
+		return 0, gitpack.Invalid("delta base length")
 	}
 	declaredResult, n := binary.Uvarint(prefix[n:])
 	if n <= 0 {
-		return 0, invalid("delta target length")
+		return 0, gitpack.Invalid("delta target length")
 	}
 	if declaredBase > objectLimit || declaredResult > objectLimit || declaredResult > remaining {
-		return 0, fmt.Errorf("%w: delta base or result bytes", ErrTooLarge)
+		return 0, fmt.Errorf("%w: delta base or result bytes", gitpack.ErrTooLarge)
 	}
-	return validateDelta(r, kind, baseSize)
+	return gitpack.ValidateDelta(r, kind, baseSize)
 }

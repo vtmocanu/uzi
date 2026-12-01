@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vtmocanu/uzi/api/internal/evalartifact"
+	"github.com/vtmocanu/uzi/api/internal/holdoutpack"
 )
 
 const (
@@ -127,9 +127,9 @@ func validPin(sha string) bool {
 	return sha1Pattern.MatchString(sha) && sha != strings.Repeat("0", 40)
 }
 
-func download(ctx context.Context, req request) (*evalartifact.HoldoutPack, error) {
-	return evalartifact.FetchHoldoutPack(ctx, req.repoURL, req.authorization, req.sha, nil, 192<<20,
-		evalartifact.HoldoutPackLimits{
+func download(ctx context.Context, req request) (*holdoutpack.Pack, error) {
+	return holdoutpack.Fetch(ctx, req.repoURL, req.authorization, req.sha, nil, 192<<20,
+		holdoutpack.Limits{
 			PackBytes:     128 << 20,
 			Entries:       maxEntries,
 			ObjectBytes:   256 << 20,
@@ -137,7 +137,7 @@ func download(ctx context.Context, req request) (*evalartifact.HoldoutPack, erro
 		})
 }
 
-func acquire(ctx context.Context, root string, req request, fetch func(context.Context, request) (*evalartifact.HoldoutPack, error)) (result status) {
+func acquire(ctx context.Context, root string, req request, fetch func(context.Context, request) (*holdoutpack.Pack, error)) (result status) {
 	if !validPin(req.sha) {
 		return badRequest
 	}

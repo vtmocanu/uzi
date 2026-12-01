@@ -10,6 +10,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+
+	"github.com/vtmocanu/uzi/api/internal/gitpack"
 )
 
 type fileChange struct {
@@ -28,11 +30,11 @@ func checkPatch(ctx context.Context, patch []byte, changes map[string]fileChange
 		}
 		path, from, to, ok := patchPaths(cursor.pop())
 		if !ok {
-			return invalid("unsupported patch path")
+			return gitpack.Invalid("unsupported patch path")
 		}
 		change, ok := changes[path]
 		if !ok {
-			return invalid("unexpected or repeated patch path")
+			return gitpack.Invalid("unexpected or repeated patch path")
 		}
 		delete(changes, path)
 		before, err := readPatchBlob(old, change.before, &remaining)
@@ -56,7 +58,7 @@ func checkPatch(ctx context.Context, patch []byte, changes map[string]fileChange
 			var secondPath string
 			secondPath, from, to, ok = patchPaths(cursor.pop())
 			if !ok || secondPath != path {
-				return invalid("patch type change missing matching addition")
+				return gitpack.Invalid("patch type change missing matching addition")
 			}
 			change.before = fileEntry{}
 			before = nil
@@ -66,7 +68,7 @@ func checkPatch(ctx context.Context, patch []byte, changes map[string]fileChange
 		}
 	}
 	if len(changes) != 0 {
-		return invalid("patch omits changed paths")
+		return gitpack.Invalid("patch omits changed paths")
 	}
 	return nil
 }
@@ -153,21 +155,21 @@ func (p *patchCursor) file(ctx context.Context, from, to string, change fileChan
 	case a.id.IsZero():
 		from = "/dev/null"
 		if !p.line("new file mode " + gitMode(b) + "\n") {
-			return invalid("patch new mode")
+			return gitpack.Invalid("patch new mode")
 		}
 	case b.id.IsZero():
 		to = "/dev/null"
 		if !p.line("deleted file mode " + gitMode(a) + "\n") {
-			return invalid("patch deleted mode")
+			return gitpack.Invalid("patch deleted mode")
 		}
 	case modeChanged:
 		if !p.line("old mode "+gitMode(a)+"\n") || !p.line("new mode "+gitMode(b)+"\n") {
-			return invalid("patch mode change")
+			return gitpack.Invalid("patch mode change")
 		}
 	}
 	if a.id != b.id {
 		if !patchIndex(p.pop(), a.id, b.id, modeChanged, gitMode(b)) {
-			return invalid("unsupported patch index")
+			return gitpack.Invalid("unsupported patch index")
 		}
 	}
 	if bytes.Equal(before, after) {
@@ -176,7 +178,7 @@ func (p *patchCursor) file(ctx context.Context, from, to string, change fileChan
 	// Git may terminate a file marker containing spaces with a tab,
 	// including when the path is quoted.
 	if bytes.IndexByte(before, 0) >= 0 || bytes.IndexByte(after, 0) >= 0 || !p.marker("--- ", from) || !p.marker("+++ ", to) {
-		return invalid("unsupported patch body")
+		return gitpack.Invalid("unsupported patch body")
 	}
 	old, next := patchFile{rest: before}, patchFile{rest: after}
 	for bytes.HasPrefix(p.rest, []byte("@@ ")) {
@@ -188,7 +190,7 @@ func (p *patchCursor) file(ctx context.Context, from, to string, change fileChan
 		}
 	}
 	if !bytes.Equal(old.rest, next.rest) {
-		return invalid("patch does not reconstruct blob")
+		return gitpack.Invalid("patch does not reconstruct blob")
 	}
 	return nil
 }
@@ -253,23 +255,23 @@ func hunkRange(start, count string) (pos, length int, ok bool) {
 func (p *patchCursor) hunk(old, next *patchFile) error {
 	match := hunkHeader.FindStringSubmatch(string(p.pop()))
 	if match == nil {
-		return invalid("patch hunk header")
+		return gitpack.Invalid("patch hunk header")
 	}
 	i, a, okA := hunkRange(match[1], match[2])
 	j, b, okB := hunkRange(match[3], match[4])
 	if !okA || !okB || i < old.pos || j < next.pos || i-old.pos != j-next.pos || a == 0 && b == 0 {
-		return invalid("patch hunk range")
+		return gitpack.Invalid("patch hunk range")
 	}
 	for old.pos < i {
 		line := old.pop()
 		if line == nil || !bytes.Equal(line, next.pop()) {
-			return invalid("patch unchanged lines")
+			return gitpack.Invalid("patch unchanged lines")
 		}
 	}
 	for a != 0 || b != 0 {
 		line := p.pop()
 		if len(line) < 2 {
-			return invalid("truncated patch hunk")
+			return gitpack.Invalid("truncated patch hunk")
 		}
 		data := line[1:]
 		const noNewline = "\\ No newline at end of file\n"
@@ -277,22 +279,22 @@ func (p *patchCursor) hunk(old, next *patchFile) error {
 			p.rest = p.rest[len(noNewline):]
 			data = data[:len(data)-1]
 			if len(data) == 0 {
-				return invalid("empty patch line without newline")
+				return gitpack.Invalid("empty patch line without newline")
 			}
 		}
 		op := line[0]
 		if op != ' ' && op != '-' && op != '+' {
-			return invalid("unsupported patch hunk line")
+			return gitpack.Invalid("unsupported patch hunk line")
 		}
 		if op != '+' {
 			if a == 0 || !bytes.Equal(old.pop(), data) {
-				return invalid("patch base line")
+				return gitpack.Invalid("patch base line")
 			}
 			a--
 		}
 		if op != '-' {
 			if b == 0 || !bytes.Equal(next.pop(), data) {
-				return invalid("patch candidate line")
+				return gitpack.Invalid("patch candidate line")
 			}
 			b--
 		}
