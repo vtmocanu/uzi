@@ -341,7 +341,7 @@ func TestGateModalVersusLegacyReply(t *testing.T) {
 	// A modal opened before the deploy flipped the card, then submitted against a legacy
 	// revise_pending anchor: claims {open} only.
 	resp := e.submit(CallbackRevise, e.open(t), reviseValues("modal feedback", ""))
-	wantFieldError(t, resp, "feedback", gateHandledText)
+	wantFieldError(t, resp, "feedback", gateReviseReplyText)
 	r.HandleMessage(context.Background(), reply("reply feedback"))
 	if len(e.cl.submits) != 1 || e.cl.submits[0].Body != "reply feedback" {
 		t.Fatalf("only the legacy reply lands: %+v", e.cl.submits)
@@ -408,7 +408,7 @@ func TestGateModalUncertainThenReconcileSettles(t *testing.T) {
 		a.GateClaimedAt = pgtype.Timestamptz{Time: a.GateClaimedAt.Time.Add(-2 * gateClaimStaleAfter), Valid: true}
 	})
 	e.g.decider.now = e.m.decider.now
-	e.g.decider.reconcile(context.Background(), e.cl.Anchor())
+	e.g.decider.reconcile(context.Background(), e.user.ID, e.cl.Anchor())
 	if e.cl.settled != 1 || e.cl.Anchor().GateTs.Valid || len(e.fp.updateBlocks) != 1 || !strings.Contains(e.fp.updateBlocks[0].sectionText, "Revising") {
 		t.Fatalf("reconciliation settles by the input found: settled=%d edits=%+v", e.cl.settled, e.fp.updateBlocks)
 	}

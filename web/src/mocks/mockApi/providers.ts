@@ -8,10 +8,22 @@
 // key to the seeded other users.
 //
 // Organization-funded definitions (PRD #4540, credential_mode "operator_key") live in a SEPARATE
-// store, never in `providers`: the user routes (list, owner routes, source selection) therefore
-// cannot see them, which is the server's rule (they are not the caller's providers, and the
-// owner routes answer 404). Only the admin routes below read it. The key is never kept, only
-// whether one is set, enabled, and its last Test result.
+// store, never in `providers`: they are not the caller's providers, so the owner routes (PATCH,
+// /endpoint, /retire, DELETE) answer 404 for them. The key is never kept, only whether one is set,
+// enabled, and its last Test result.
+//
+// Recipients (PRD #4540 M2) are a second map keyed by definition id: the all-users switch and the
+// named grants. The admin routes mirror the server: default-deny (no recipients), idempotent grant
+// PUT and DELETE (a PUT of an existing grant is accepted even at the cap), a 404 user_not_found for
+// a user not on the roster, a 409 provider_grant_cap_reached for a new grant at the cap, a 409
+// provider_not_operator_key for a per-user definition, and writes still allowed after retire.
+//
+// Recipient side (PRD #4540 R7): the demo user's list also carries every operator definition they
+// are granted (all users, or a named grant), retired or keyless included, with has_key / key_enabled
+// projecting the organization key and probe null. The four user key and Test routes answer 409
+// provider_key_managed_by_organization for a granted definition and the unknown-id 404 otherwise.
+// Selecting one as the Claude source applies the usual usability check; an ungranted one is a 404.
+// A revocation keeps the stored selection, which then drops out of the list like a deleted one.
 
 import type {
   AdminSharedProvider,
@@ -28,9 +40,13 @@ import {
   mockSharedProviderOtherUsers,
   type MockOperatorProvider,
 } from "../data";
-import { delay, mockScenario, requireAdmin, requireSession } from "./shared";
+import { delay, mockScenario, requireAdmin, requireSession, users } from "./shared";
 
 const SHARED_CAP = 50;
+// The server's maxProviderGrants (api/internal/handler/providers_admin_grants.go).
+const GRANT_CAP = 10000;
+const GRANTS_PAGE_DEFAULT = 100;
+const GRANTS_PAGE_MAX = 500;
 const isShared = (p: ProviderDTO) => p.credential_mode === "per_user_key";
 const otherUsers: Record<string, { selected: number; keys: number }> = Object.fromEntries(
   Object.entries(mockSharedProviderOtherUsers).map(([id, c]) => [id, { ...c }]),
@@ -41,6 +57,19 @@ let providers: ProviderDTO[] = featureOn ? mockProviders.map((p) => ({ ...p })) 
 let operators: MockOperatorProvider[] = featureOn
   ? mockOperatorProviders.map((o) => ({ ...o, def: { ...o.def }, key: { ...o.key } }))
   : [];
+// Recipients per operator definition. The seeded definition starts with one named grant so the
+// demo shows a populated list; a new definition starts with none (default-deny).
+const recipients = new Map<string, { allUsers: boolean; grants: Set<string> }>(
+  operators.map((o) => [o.def.id, { allUsers: false, grants: new Set(o.def.id === "prov-operator-org" ? ["u-mira"] : []) }]),
+);
+function recipientsOf(id: string): { allUsers: boolean; grants: Set<string> } {
+  let r = recipients.get(id);
+  if (!r) {
+    r = { allUsers: false, grants: new Set() };
+    recipients.set(id, r);
+  }
+  return r;
+}
 let nextId = 1;
 // The user's selected Claude source (UserSettings.claude_provider_id); null = Anthropic.
 let claudeProviderId: string | null = null;
@@ -62,6 +91,9 @@ export function mockClaudeProviderId(): string | null {
 export function mockSelectedSourceState(engine: "claude" | "codex"): "none" | "usable" | "unusable" {
   const id = engine === "codex" ? codexProviderId : claudeProviderId;
   if (id === null) return "none";
+  // A revoked operator selection stays stored and is unusable (not_granted on the server).
+  const op = findOperator(id);
+  if (op) return granted(op) && !op.def.retired && op.key.present && op.key.enabled ? "usable" : "unusable";
   const p = providers.find((x) => x.id === id);
   return p && !p.retired && p.has_key && p.key_enabled ? "usable" : "unusable";
 }
@@ -74,6 +106,29 @@ function fail(status: number, reason: string, message: string): never {
 function failPlain(status: number, message: string): never {
   throw new ApiError(status, message, { error: message });
 }
+
+// granted: the demo user is a recipient of operator definition `o` (all users, or a named grant).
+function granted(o: MockOperatorProvider): boolean {
+  const r = recipientsOf(o.def.id);
+  return r.allUsers || r.grants.has(requireSession().id);
+}
+
+// recipientView is the /me/providers projection of a granted operator definition.
+function recipientView(o: MockOperatorProvider): ProviderDTO {
+  return { ...o.def, credential_mode: "operator_key", has_key: o.key.present, key_enabled: o.key.present && o.key.enabled, probe: null };
+}
+
+// refuseOperatorKeyRoute guards the four user key and Test routes: a granted operator definition is a
+// 409 provider_key_managed_by_organization, an ungranted one the same 404 as an unknown id.
+function refuseOperatorKeyRoute(id: string): void {
+  const o = findOperator(id);
+  if (!o) return;
+  if (!granted(o)) notFound();
+  fail(409, "provider_key_managed_by_organization", "the organization manages this provider's key");
+}
+
+// The demo user's selection counts once toward an operator definition's selected users.
+const demoSelects = (id: string) => (claudeProviderId === id || codexProviderId === id ? 1 : 0);
 
 function find(id: string): ProviderDTO {
   const p = providers.find((x) => x.id === id);
@@ -114,6 +169,8 @@ function adminView(p: ProviderDTO): AdminSharedProvider {
     // The demo user counts once whichever engine slot holds it (a definition has one engine).
     selected_user_count: others.selected + (claudeProviderId === p.id || codexProviderId === p.id ? 1 : 0),
     attached_key_count: others.keys + (p.has_key ? 1 : 0),
+    operator_all_users: false,
+    named_grant_count: 0,
   };
 }
 
@@ -143,8 +200,10 @@ function operatorView(o: MockOperatorProvider): AdminSharedProvider {
   return {
     ...def,
     credential_mode: "operator_key",
-    selected_user_count: o.selectedUsers,
+    selected_user_count: o.selectedUsers + demoSelects(def.id),
     attached_key_count: 0,
+    operator_all_users: recipientsOf(def.id).allUsers,
+    named_grant_count: recipientsOf(def.id).grants.size,
     operator_key: {
       present: key.present,
       enabled: key.present && key.enabled,
@@ -209,7 +268,7 @@ export const providersApi = {
     return delay({
       enabled: featureOn,
       allowed_base_urls: featureOn ? [...mockProviderAllowedBaseUrls] : [],
-      providers: providers.map((p) => ({ ...p })),
+      providers: [...providers.map((p) => ({ ...p })), ...operators.filter(granted).map(recipientView)],
     });
   },
   createProvider: async (input: CreateProviderInput) => {
@@ -264,18 +323,21 @@ export const providersApi = {
   },
   putProviderKey: async (id: string, _key: string) => {
     requireSession();
+    refuseOperatorKeyRoute(id);
     find(id);
     // Test evidence belongs to the exact key: a new key makes the last result unknown.
     return delay({ provider: update(id, { has_key: true, key_enabled: true, probe: null }) });
   },
   deleteProviderKey: async (id: string) => {
     requireSession();
+    refuseOperatorKeyRoute(id);
     if (!find(id).has_key) noKey();
     update(id, { has_key: false, key_enabled: false, probe: null });
     return delay(null);
   },
   setProviderKeyEnabled: async (id: string, enabled: boolean) => {
     requireSession();
+    refuseOperatorKeyRoute(id);
     if (!find(id).has_key) noKey();
     return delay({ provider: update(id, { key_enabled: enabled }) });
   },
@@ -302,7 +364,9 @@ export const providersApi = {
       claudeProviderId = null;
       return delay({ claude_provider_id: null });
     }
-    const p = find(providerId);
+    const op = findOperator(providerId);
+    // An organization-funded definition is selectable only by a recipient (else the unknown-id 404).
+    const p = op ? (granted(op) ? recipientView(op) : notFound()) : find(providerId);
     if (p.engine !== "claude") fail(404, "provider_not_found", "provider not found");
     const why = p.retired
       ? "the provider is retired"
@@ -321,6 +385,8 @@ export const providersApi = {
       codexProviderId = null;
       return delay({ codex_provider_id: null });
     }
+    // Operator mode is Claude only: an organization-funded definition is never a Codex source.
+    if (findOperator(providerId)) notFound();
     const p = find(providerId);
     if (p.engine !== "codex") fail(404, "provider_not_found", "provider not found");
     const why = p.retired
@@ -336,6 +402,7 @@ export const providersApi = {
   },
   testProvider: async (id: string) => {
     requireSession();
+    refuseOperatorKeyRoute(id);
     const p = live(id);
     if (!p.has_key || !p.key_enabled) noKey();
     const probe: ProviderProbe = {
@@ -447,11 +514,12 @@ export const providersApi = {
     requireAdmin();
     const op = findOperator(id);
     if (op) {
-      if (op.selectedUsers > 0) {
+      if (op.selectedUsers + demoSelects(id) > 0) {
         fail(409, "provider_in_use_as_source",
           "the provider is selected as a source by at least one user; they must choose another source before it can be deleted");
       }
       operators = operators.filter((o) => o.def.id !== id);
+      recipients.delete(id);
       return delay({ deleted: true, deleted_key_count: 0 });
     }
     const view = adminView(shared(id));
@@ -504,5 +572,62 @@ export const providersApi = {
     const probe: ProviderProbe = { auth_result: "ok", tool_result: "passed", probed_at: new Date().toISOString() };
     updateOperator(id, (cur) => ({ ...cur, key: { ...cur.key, probe } }));
     return delay({ probe });
+  },
+
+  // ── Recipient grants (PRD #4540 M2) ─────────────────────────────────────────
+  // A keyset page on user_id: grants sorted by id, the cursor is the last id of the previous page.
+  adminListProviderGrants: async (id: string, opts: { cursor?: string; limit?: number } = {}) => {
+    requireAdmin();
+    operatorFor(id);
+    const limit = opts.limit ?? GRANTS_PAGE_DEFAULT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > GRANTS_PAGE_MAX) {
+      failPlain(400, `limit must be between 1 and ${GRANTS_PAGE_MAX}`);
+    }
+    const r = recipientsOf(id);
+    const sorted = [...r.grants].sort();
+    const after = opts.cursor ? sorted.filter((u) => u > opts.cursor!) : sorted;
+    const page = after.slice(0, limit);
+    return delay({
+      operator_all_users: r.allUsers,
+      named_grant_count: r.grants.size,
+      grants: page.map((user_id) => ({ user_id })),
+      next_cursor: after.length > limit ? page[page.length - 1] : null,
+    });
+  },
+  adminPutProviderGrant: async (id: string, userId: string) => {
+    requireAdmin();
+    operatorFor(id);
+    if (!users.some((u) => u.id === userId)) fail(404, "user_not_found", "user not found");
+    const r = recipientsOf(id);
+    if (!r.grants.has(userId)) {
+      if (r.grants.size >= GRANT_CAP) {
+        fail(409, "provider_grant_cap_reached",
+          `the definition already has ${GRANT_CAP} named recipients; remove one first or use all users`);
+      }
+      r.grants.add(userId);
+    }
+    return delay(null);
+  },
+  adminDeleteProviderGrant: async (id: string, userId: string) => {
+    requireAdmin();
+    operatorFor(id);
+    recipientsOf(id).grants.delete(userId);
+    return delay(null);
+  },
+  adminSetProviderAllUsers: async (id: string, enabled: boolean) => {
+    requireAdmin();
+    operatorFor(id);
+    recipientsOf(id).allUsers = enabled;
+    return delay(null);
+  },
+  // All-users off and every named grant removed, in one step.
+  adminRevokeProviderRecipients: async (id: string) => {
+    requireAdmin();
+    operatorFor(id);
+    const r = recipientsOf(id);
+    const removed = r.grants.size;
+    r.allUsers = false;
+    r.grants.clear();
+    return delay({ named_grants_removed: removed });
   },
 };

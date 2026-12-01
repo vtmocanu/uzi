@@ -23,7 +23,7 @@ type decisionEnv struct {
 func newDecisionEnv(anchor func(uuid.UUID) store.SlackRunMessage) *decisionEnv {
 	e := &decisionEnv{runID: uuid.New(), fp: &fakePoster{}}
 	e.cl = newFakeClaimer(anchor(e.runID))
-	e.d = newGateDecider(e.cl, &fakeGateStore{cl: e.cl}, e.fp, nil)
+	e.d = newGateDecider(e.cl, &fakeGateStore{cl: e.cl}, e.fp, nil, nil)
 	return e
 }
 
@@ -51,7 +51,13 @@ func TestGateDecisionLoserTexts(t *testing.T) {
 			a.GateTs, a.GateState = pgtype.Text{}, pgtype.Text{}
 			a.GateDecidedRevision = pgtype.Int8{Int64: gateRev7, Valid: true}
 		}, gateDecidedText},
-		{"state not allowed", func(a *store.SlackRunMessage) { a.GateState = pgtype.Text{String: gateStateRejectPending, Valid: true} }, gateHandledText},
+		// A legacy pending gate names the reply the person owes it, not a bare "Already handled".
+		{"state not allowed: legacy reject pending", func(a *store.SlackRunMessage) { a.GateState = pgtype.Text{String: gateStateRejectPending, Valid: true} }, gateRejectReplyText},
+		{"state not allowed: legacy revise pending", func(a *store.SlackRunMessage) { a.GateState = pgtype.Text{String: gateStateRevisePending, Valid: true} }, gateReviseReplyText},
+		{"a gate close is pending", func(a *store.SlackRunMessage) { a.GateClosePending = true }, gateNoLongerOpenText},
+		{"the card's delivery was invalidated", func(a *store.SlackRunMessage) {
+			a.DeliveryInvalidatedAt = pgtype.Timestamptz{Valid: true}
+		}, gateCardReplacedText},
 		{"cleared with no decision", func(a *store.SlackRunMessage) { a.GateTs, a.GateState = pgtype.Text{}, pgtype.Text{} }, gateHandledText},
 	}
 	for _, tc := range tests {

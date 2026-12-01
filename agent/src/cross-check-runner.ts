@@ -22,6 +22,7 @@ import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
 import { ChatSteering } from "./steering.js";
 import { makeTerminalOutboxDeps, postTerminalState, isStaleClaimRefusal } from "./terminal-resolve.js";
 import { CrossCheckConfinementError } from "./cross-check-confinement.js";
+import { crossCheckErrorIdentity, crossCheckMalformedDetails } from "./cross-check-error-identity.js";
 import { errMessage } from "./util.js";
 import { rmHomeTree } from "./rmtree.js";
 import { uidSplitActive } from "./runner-uid.js";
@@ -234,6 +235,7 @@ export class CrossCheckRunner {
       } catch (err) { return isStaleClaimRefusal(err); }
     };
     let reason: "malformed" | "model_error" | "model_timeout" | "checker_unavailable" | "confinement_failed" = "checker_unavailable";
+    let verdictParsed = false;
     const registration = this.opts.activeRuns?.add(runId, generation);
     const operation = claim.secrets.codex?.auth_mode === "subscription"
       ? acquireCodexOperationScope(this.client, runId, generation, {}, op => {
@@ -406,6 +408,8 @@ export class CrossCheckRunner {
       if (code) {
         if (!nativeCleanupConfirmed) throw new CrossCheckConfinementError("cleanup_callback_missing");
         const verdict = validateCodeVerdict(text);
+        reason = "model_error";
+        verdictParsed = true;
         const findings = verdict.findings;
         const activity = rec.coverageEvidence();
         // Best-effort checkpoint seqs never count against capture; a journal-only checkpoint is ignored,
@@ -432,6 +436,7 @@ export class CrossCheckRunner {
         || typeof parsed.summary !== "string" || !Array.isArray(parsed.items)
         || Object.keys(parsed).sort().join(",") !== "items,summary,verdict") throw new Error("invalid cross-check verdict");
       reason = "model_error";
+      verdictParsed = true;
       const probe = await this.client.reportState(runId, { status: "running", claim_generation: claim.claim_generation }, cancel.signal);
       cancel.signal.throwIfAborted();
       if (probe?.staleClaim || steering.claimLost()) return;
@@ -446,36 +451,37 @@ export class CrossCheckRunner {
         body: { status: "completed", claim_generation: claim.claim_generation },
       });
     } catch (err) {
+      // Sampled at catch entry, before the custody recheck below can await.
+      const localAbort = cancel.signal.aborted;
       if (isStaleClaimRefusal(err) || steering?.claimLost()) return;
       if (checkerClaimRefused(err) && await custodyLost()) return;
       // Classify before the close: a slow close must not relabel the failure.
       if (timedOut) reason = "model_timeout";
       else if (!cancel.signal.aborted && err instanceof CrossCheckCheckerUnavailableError) reason = "checker_unavailable";
-      else if (err instanceof CrossCheckMalformedError || (err instanceof Error && /invalid code cross-check|JSON/.test(err.message))) reason = "malformed";
-      else if (/confinement|cleanup unconfirmed/.test(errMessage(err))) reason = "confinement_failed";
+      else if (err instanceof CrossCheckMalformedError) reason = "malformed";
+      else if (err instanceof CrossCheckConfinementError || (!verdictParsed && reason !== "malformed" && /confinement|cleanup unconfirmed/.test(errMessage(err)))) reason = "confinement_failed";
+      const identity = crossCheckErrorIdentity(err, localAbort);
       if (timer) clearTimeout(timer);
       timer = undefined;
       if (reason === "model_error") {
         const diagnostic = crossCheckDiagnostic(batcherClosed ? undefined : err,
           code ? "code" : "plan", familyName === "claude" ? "claude" : "codex");
         if (batcher && !batcherClosed) batcher.emit({ kind: "status", agent: "cross-checker", payload: diagnostic });
-        this.log.warn("cross-check execution incomplete", { run_id: runId, ...diagnostic });
+        this.log.warn("cross-check execution incomplete", { run_id: runId, ...diagnostic, ...identity });
       }
       await finishTelemetry();
       if (reason === "malformed") {
+        const typed = err instanceof CrossCheckMalformedError;
+        const details = typed ? crossCheckMalformedDetails(err) : undefined;
+        const shape = !code && familyName === "codex" ? details?.finalTextShape : undefined;
         this.log.warn("cross-check verdict malformed", { run_id: runId, stage: code ? "code" : "plan",
-          ...(!code && familyName === "codex" && err instanceof CrossCheckMalformedError && err.finalTextShape ? {
-            final_text_bytes: err.finalTextShape.final_text_bytes,
-            final_text_empty: err.finalTextShape.final_text_empty,
-            final_text_starts_with_code_fence: err.finalTextShape.final_text_starts_with_code_fence,
+          ...(shape ? {
+            final_text_bytes: shape.final_text_bytes,
+            final_text_empty: shape.final_text_empty,
+            final_text_starts_with_code_fence: shape.final_text_starts_with_code_fence,
           } : {}),
-          ...(err instanceof CrossCheckMalformedError ? { subreason: err.subreason ?? "unknown" } : {
-            subreason: "unclassified_error",
-            error_name: err instanceof Error && err.constructor === SyntaxError ? "SyntaxError"
-              : err instanceof Error && err.constructor === TypeError ? "TypeError"
-              : err instanceof Error && err.constructor === RangeError ? "RangeError"
-              : err instanceof Error && err.constructor === Error ? "Error" : "unknown",
-          }),
+          subreason: details ? details.subreason : "unclassified_error",
+          ...identity,
         });
       }
       if (err instanceof CrossCheckConfinementError || reason === "confinement_failed") {

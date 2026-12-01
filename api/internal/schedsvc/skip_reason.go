@@ -134,13 +134,16 @@ const (
 	// provider since PRD #4322 M1a); provider_model_unmapped ← ErrProviderModelUnmapped;
 	// provider_binding_stale / provider_destination_not_allowed ← the inherited-binding re-check;
 	// credential_override_provider_source ← ErrCredentialOverrideProviderSource (a stored
-	// credential override cannot ride a provider-sourced owner).
+	// credential override cannot ride a provider-sourced owner); provider_not_granted <- ErrProviderNotGranted
+	// (PRD #4540 R10: the inherited organization-funded binding is no longer granted to the run owner; benign and
+	// advancing, deliberately NOT in holdsOnceCredentialDisabled).
 	SkipProviderSourceUnusable           SkipReason = "provider_source_unusable"
 	SkipProviderLaneUnsupported          SkipReason = "provider_lane_unsupported"
 	SkipProviderModelUnmapped            SkipReason = "provider_model_unmapped"
 	SkipProviderBindingStale             SkipReason = "provider_binding_stale"
 	SkipProviderDestinationNotAllowed    SkipReason = "provider_destination_not_allowed"
 	SkipCredentialOverrideProviderSource SkipReason = "credential_override_provider_source" //nolint:gosec // G101: a skip-reason VOCABULARY value, not a credential.
+	SkipProviderNotGranted               SkipReason = "provider_not_granted"
 
 	// The ci_watch fire path (PRD #2865). Each is benign: the schedule advances and the
 	// next cadence tries again. ci_green: every watched workflow's newest completed
@@ -196,6 +199,7 @@ var AllSkipReasons = []SkipReason{
 	SkipProviderModelUnmapped,
 	SkipProviderBindingStale,
 	SkipProviderDestinationNotAllowed,
+	SkipProviderNotGranted,
 	SkipCredentialOverrideProviderSource,
 	SkipCIGreen,
 	SkipCIAlreadyHandled,
@@ -254,6 +258,8 @@ func skipReasonForErr(err error) (SkipReason, bool) {
 		return SkipProviderBindingStale, true
 	case errors.Is(err, workersvc.ErrProviderDestinationNotAllowed):
 		return SkipProviderDestinationNotAllowed, true
+	case errors.Is(err, workersvc.ErrProviderNotGranted):
+		return SkipProviderNotGranted, true
 	case errors.Is(err, workersvc.ErrCredentialOverrideHarnessUnsupported):
 		// PRD #1429 M2 (D5): a stored Anthropic override that reached the create seam on a run
 		// resolving to Codex. The scheduler's fire-time gate normally catches this first, but the

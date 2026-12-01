@@ -295,3 +295,13 @@ func TestCIFixUnresolvedErrorMessageHasNoForgeText(t *testing.T) {
 		t.Fatalf("unexpected error %q", err)
 	}
 }
+
+func TestCIFixRefusesReservedEvalNamespace(t *testing.T) {
+	ff := &bindingForge{answers: map[int64]bindingAnswer{}}
+	svc, _ := bindingSvc(t, fixedCands(5), ff)
+	for _, branch := range []string{"uzi/eval/regular-branch", "refs/heads/uzi/eval/regular-branch"} {
+		if _, err := svc.CreateCIFixRun(t.Context(), uuid.New(), uuid.New(), branch, "t", "d", sampleSnapshot(), nil); err != ErrCIFixReservedEvalRef {
+			t.Errorf("Fix CI on %s returned %v, want reserved namespace error", branch, err)
+		}
+	}
+}

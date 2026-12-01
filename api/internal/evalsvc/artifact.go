@@ -30,6 +30,7 @@ type ArtifactUpload struct {
 	Patch, Pack                           []byte
 	Outcome                               string
 	PatchSize, PackSize                   int64
+	PublicationScanProof                  string
 }
 
 type ArtifactReceipt struct {
@@ -73,6 +74,13 @@ func (a ArtifactUpload) validate(ctx context.Context) (ArtifactUpload, string, e
 		Contents: [2][sha256.Size]byte{sha256.Sum256(a.Patch), sha256.Sum256(a.Pack)},
 	})
 	return a, digest, err
+}
+
+func (a ArtifactUpload) publicationScanDigest(runID uuid.UUID, digest string) string {
+	if a.Outcome == "" && a.PublicationScanProof == fmt.Sprintf("v1:%s:%d:%s", runID, a.ClaimGeneration, digest) {
+		return digest
+	}
+	return ""
 }
 
 // IngestArtifact freezes an eval trial's first accepted artifact or returns its
@@ -154,10 +162,11 @@ func (s *Service) IngestArtifact(ctx context.Context, worker store.Worker, runID
 	receipt := ArtifactReceipt{ID: uuid.New()}
 	const freeze = `UPDATE eval_trials SET artifact_receipt_id=$2, artifact_worker_id=$3,
 		artifact_claim_generation=$4, artifact_digest=$5, head_sha=NULLIF($6,''), tree_sha=NULLIF($7,''),
-		patch=$8, patch_sha256=NULLIF($9,''), patch_size=$10, neutral_pack=$11
+		patch=$8, patch_sha256=NULLIF($9,''), patch_size=$10, neutral_pack=$11,
+		publication_scan_digest=NULLIF($12,''), publication_scanned_at=CASE WHEN $12 <> '' THEN clock_timestamp() END
 		WHERE id=$1 AND artifact_receipt_id IS NULL AND usage_finalized_at IS NOT NULL`
 	tag, err := tx.Exec(ctx, freeze, trial.ID, receipt.ID, worker.ID, req.ClaimGeneration,
-		digest, req.HeadSHA, req.TreeSHA, req.Patch, patchSHA, req.PatchSize, req.Pack)
+		digest, req.HeadSHA, req.TreeSHA, req.Patch, patchSHA, req.PatchSize, req.Pack, req.publicationScanDigest(runID, digest))
 	if err != nil {
 		return ArtifactReceipt{}, err
 	}

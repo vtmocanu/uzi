@@ -1224,7 +1224,7 @@ func TestNewInteractiveTakesOpenerFromPoster(t *testing.T) {
 
 // The production poster satisfies ViewOpener (and the Poster interface is unchanged).
 func TestProductionPosterIsAViewOpener(t *testing.T) {
-	p := NewPoster(func(context.Context) (string, error) { return "", nil }, nil)
+	p := NewPoster(func(context.Context) (string, error) { return "", nil }, nil, nil)
 	if _, ok := p.(ViewOpener); !ok {
 		t.Fatal("*slackPoster must implement ViewOpener")
 	}

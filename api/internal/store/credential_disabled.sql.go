@@ -412,15 +412,19 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = $2 AND runs.worker_id = $3
-  AND $1::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
+  -- Fenced to the claim the caller was issued: a same-worker reclaim bumps claim_generation, and an earlier
+  -- request's park must not hold the newer claim.
+  AND runs.claim_generation = $4::bigint
+  AND $1::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.kind = 'chat'
   AND runs.status = 'claimed'
 `
 
 type ParkCredentialDisabledChatRunParams struct {
-	HoldReason string      `json:"hold_reason"`
-	ID         uuid.UUID   `json:"id"`
-	WorkerID   pgtype.UUID `json:"worker_id"`
+	HoldReason      string      `json:"hold_reason"`
+	ID              uuid.UUID   `json:"id"`
+	WorkerID        pgtype.UUID `json:"worker_id"`
+	ClaimGeneration int64       `json:"claim_generation"`
 }
 
 // The chat lane's twin of ParkCredentialDisabledRun (PRD #1732 D2/D14). ClaimChatRun has no
@@ -429,7 +433,12 @@ type ParkCredentialDisabledChatRunParams struct {
 // a disabled row or every Anthropic token is disabled (no default), and the promoter queues it
 // again once the slot has an enabled default. worker_id is kept as resume affinity.
 func (q *Queries) ParkCredentialDisabledChatRun(ctx context.Context, arg ParkCredentialDisabledChatRunParams) (int64, error) {
-	result, err := q.db.Exec(ctx, parkCredentialDisabledChatRun, arg.HoldReason, arg.ID, arg.WorkerID)
+	result, err := q.db.Exec(ctx, parkCredentialDisabledChatRun,
+		arg.HoldReason,
+		arg.ID,
+		arg.WorkerID,
+		arg.ClaimGeneration,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -464,7 +473,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = $3 AND runs.worker_id = $4
-  AND $2::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
+  AND $2::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.claim_generation = $1
   AND runs.claim_released_at IS NULL
   AND runs.status = 'claimed'
@@ -486,6 +495,9 @@ type ParkCredentialDisabledRunParams struct {
 // helps, and no query below reads it. The promoter, list, lock and settle queries below read
 // both credential reasons plus the destination hold; the two reassign queries stay on
 // credential_disabled (a credentials_reset hold has no credential to re-point).
+// PRD #4540 M2 R10: the park writers also admit provider_not_granted (an organization-funded binding
+// whose owner lost the grant). It is never read by the list, lock and settle queries below, so the
+// promoter never releases it: only an owner Resume re-queues it, and the next claim decides again.
 //
 // Credential disablement parks an UNDELIVERED claim (status 'claimed', exact worker and
 // generation) without consuming any pending owner pause or changing its session, phase,
@@ -840,6 +852,37 @@ type RecordScheduleHeldFireParams struct {
 // additionally refuses a hold from an occurrence a re-arm has since replaced.
 func (q *Queries) RecordScheduleHeldFire(ctx context.Context, arg RecordScheduleHeldFireParams) (int64, error) {
 	result, err := q.db.Exec(ctx, recordScheduleHeldFire, arg.LastFire, arg.ID, arg.FireEpoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const rewriteProviderDestinationHoldNotGranted = `-- name: RewriteProviderDestinationHoldNotGranted :execrows
+UPDATE runs SET
+    hold_reason = 'provider_not_granted',
+    updated_at = now()
+WHERE id = $1 AND user_id = $2
+  AND status = 'paused' AND hold_reason = 'provider_destination_not_allowed'
+  AND claim_generation = $3
+  AND model_provider_id IS NOT NULL
+  AND model_provider_key_mode = 'operator_key'
+`
+
+type RewriteProviderDestinationHoldNotGrantedParams struct {
+	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
+	ClaimGeneration int64     `json:"claim_generation"`
+}
+
+// PRD #4540 R10: the promoter's rewrite of a provider_destination_not_allowed hold on an
+// organization-funded (operator_key) run whose grant was revoked while it was parked. The hold's copy
+// ("resumes automatically when the URL is allowed") is false then: re-allowlisting alone cannot re-queue
+// it. provider_not_granted is not in the promoter's worklist, so only an explicit owner Resume re-queues
+// the run. Same fence as the stale rewrite (status, hold, claim generation, owner), plus the frozen
+// mode; status_since is untouched.
+func (q *Queries) RewriteProviderDestinationHoldNotGranted(ctx context.Context, arg RewriteProviderDestinationHoldNotGrantedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rewriteProviderDestinationHoldNotGranted, arg.ID, arg.UserID, arg.ClaimGeneration)
 	if err != nil {
 		return 0, err
 	}

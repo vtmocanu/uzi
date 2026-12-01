@@ -301,7 +301,12 @@ func scheduleFireRefusal(err error) (refusal, bool) {
 			// PRD #4320 M4: the provider-source refusals a fire records, each its own token.
 			schedsvc.SkipProviderSourceUnusable, schedsvc.SkipProviderLaneUnsupported,
 			schedsvc.SkipProviderModelUnmapped, schedsvc.SkipProviderBindingStale,
-			schedsvc.SkipProviderDestinationNotAllowed, schedsvc.SkipCredentialOverrideProviderSource:
+			schedsvc.SkipProviderDestinationNotAllowed, schedsvc.SkipCredentialOverrideProviderSource,
+			// PRD #4540 R10: an inherited organization-funded binding no longer granted to the owner.
+			schedsvc.SkipProviderNotGranted:
+			if reason == schedsvc.SkipProviderSourceUnusable {
+				return providerSourceUnusableRefusal(err), true
+			}
 			return refusal{Token: string(reason)}, true
 		}
 		return refusal{}, false

@@ -42,6 +42,7 @@ func TestTranslateClaimedGateErr(t *testing.T) {
 		"revision mismatch":          {mismatch, want{notWritten: true, specific: slacksvc.ErrGateRevisionMismatch}},
 		"milestones moved":           {workersvc.ErrApprovalMilestonesMoved, want{notWritten: true, notSpecific: slacksvc.ErrGateRevisionMismatch}},
 		"claim lost":                 {workersvc.ErrGateClaimLost, want{notWritten: true, specific: slacksvc.ErrGateClaimLost}},
+		"delivery invalidated":       {workersvc.ErrGateDeliveryInvalidated, want{notWritten: true, specific: slacksvc.ErrGateDeliveryInvalidated}},
 		"revision pending":           {workersvc.ErrPlanRevisionPending, want{notWritten: true, specific: slacksvc.ErrPlanRevisionPending}},
 		"revise cap":                 {workersvc.ErrReviseCapReached, want{notWritten: true, specific: slacksvc.ErrReviseCapReached}},
 		"invalid selection":          {workersvc.ErrInvalidSelection, want{notWritten: true, specific: slacksvc.ErrSelectionRejected}},

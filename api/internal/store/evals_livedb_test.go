@@ -268,15 +268,20 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 		VALUES ($1, $2, 'gitlab', 'https://forge.example.test', 'bot', 1, $3)`, connID, fx.userID, []byte{1})
 	mustExec(ctx, t, pool, `INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, default_branch)
 		VALUES ($1, $2, 1, 'g/r', 'https://forge.example.test/g/r', 'main')`, fx.repoID, connID)
-	// The fixture uses current generated queries. Return to the original
-	// migration before probing its constraints and rollback guard.
-	if err := store.Migrate(ctx, dsn); err != nil {
-		t.Fatal(err)
-	}
-	trial := createAdmittedEvalTrial(t, fx)
-	if err := store.MigrateDownTo(ctx, dsn, evalsMigration); err != nil {
-		t.Fatal(err)
-	}
+	// Seed only columns present at migration 00562. Current generated trial
+	// queries also select scan columns introduced by 00581.
+	trial := store.EvalTrial{ID: uuid.New(), EvalID: uuid.New(), RunID: pgtype.UUID{Bytes: uuid.New(), Valid: true}}
+	candidateID := uuid.New()
+	mustExec(ctx, t, pool, `INSERT INTO evals (id, owner_user_id, repo_id, idempotency_key, issue_iid,
+		issue_title, issue_body, issue_digest, base_sha, max_trials, admission_summary, status, confirmed_at)
+		VALUES ($1,$2,$3,'catalog-fixture',42,'','',repeat('b',64),repeat('a',40),1,'{}','running',now())`,
+		trial.EvalID, fx.userID, fx.repoID)
+	mustExec(ctx, t, pool, `INSERT INTO eval_candidates (id, eval_id, label, harness, model, effort, trials)
+		VALUES ($1,$2,'a','claude','fixture','medium',1)`, candidateID, trial.EvalID)
+	mustExec(ctx, t, pool, `INSERT INTO runs (id,user_id,repo_id,kind,issue_title,issue_description,report_only)
+		VALUES ($1,$2,$3,'eval_trial','','',true)`, trial.RunID, fx.userID, fx.repoID)
+	mustExec(ctx, t, pool, `INSERT INTO eval_trials (id,eval_id,candidate_id,ordinal,base_sha,run_id,status)
+		VALUES ($1,$2,$3,1,repeat('a',40),$4,'running')`, trial.ID, trial.EvalID, candidateID, trial.RunID)
 	assertEvalSchemaChecks(t, ctx, pool, trial.EvalID)
 	if _, err := pool.Exec(ctx, `UPDATE runs SET issue_iid = 42 WHERE id = $1`, trial.RunID); !isCheckViolation(err) {
 		t.Fatalf("eval trial with live issue reference: %v", err)
@@ -299,7 +304,8 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("delete eval: count=%d err=%v", n, err)
 	}
-	if _, err := fx.q.GetEvalTrialByRun(ctx, trial.RunID); !errors.Is(err, pgx.ErrNoRows) {
+	var trialID uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM eval_trials WHERE run_id=$1`, trial.RunID).Scan(&trialID); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("trial must cascade with eval: %v", err)
 	}
 	if err := store.MigrateDownTo(ctx, dsn, evalsMigration-1); err == nil || !strings.Contains(err.Error(), "eval trial runs still exist") {

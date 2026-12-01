@@ -117,6 +117,9 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 			if err != nil {
 				return SubmitInputResult{}, err
 			}
+			if err = runGatePostWrite(ctx, tx, run, opts); err != nil {
+				return SubmitInputResult{}, err
+			}
 			if err = commitGateTx(ctx, tx, claimed); err != nil {
 				return SubmitInputResult{}, err
 			}
@@ -128,6 +131,9 @@ func (s *Service) admitApproval(ctx context.Context, owner, runID uuid.UUID, bod
 	}
 	result, err := locked.submitInputForRun(ctx, owner, runID, run, "approve_plan", body, sel, opts)
 	if err != nil {
+		return SubmitInputResult{}, err
+	}
+	if err := runGatePostWrite(ctx, tx, run, opts); err != nil {
 		return SubmitInputResult{}, err
 	}
 	if err := commitGateTx(ctx, tx, claimed); err != nil {

@@ -7,6 +7,9 @@
 -- helps, and no query below reads it. The promoter, list, lock and settle queries below read
 -- both credential reasons plus the destination hold; the two reassign queries stay on
 -- credential_disabled (a credentials_reset hold has no credential to re-point).
+-- PRD #4540 M2 R10: the park writers also admit provider_not_granted (an organization-funded binding
+-- whose owner lost the grant). It is never read by the list, lock and settle queries below, so the
+-- promoter never releases it: only an owner Resume re-queues it, and the next claim decides again.
 --
 -- Credential disablement parks an UNDELIVERED claim (status 'claimed', exact worker and
 -- generation) without consuming any pending owner pause or changing its session, phase,
@@ -55,7 +58,7 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.worker_id = @worker_id
-  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
+  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.claim_generation = @claim_generation
   AND runs.claim_released_at IS NULL
   AND runs.status = 'claimed';
@@ -140,7 +143,10 @@ UPDATE runs SET
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE runs.id = @id AND runs.worker_id = @worker_id
-  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale')
+  -- Fenced to the claim the caller was issued: a same-worker reclaim bumps claim_generation, and an earlier
+  -- request's park must not hold the newer claim.
+  AND runs.claim_generation = @claim_generation::bigint
+  AND @hold_reason::text IN ('credential_disabled', 'credentials_reset', 'provider_destination_not_allowed', 'provider_binding_stale', 'provider_not_granted')
   AND runs.kind = 'chat'
   AND runs.status = 'claimed';
 
@@ -392,6 +398,22 @@ WHERE id = @id AND user_id = @user_id
   AND status = 'paused' AND hold_reason = 'provider_destination_not_allowed'
   AND claim_generation = @claim_generation
   AND model_provider_id IS NOT NULL;
+
+-- PRD #4540 R10: the promoter's rewrite of a provider_destination_not_allowed hold on an
+-- organization-funded (operator_key) run whose grant was revoked while it was parked. The hold's copy
+-- ("resumes automatically when the URL is allowed") is false then: re-allowlisting alone cannot re-queue
+-- it. provider_not_granted is not in the promoter's worklist, so only an explicit owner Resume re-queues
+-- the run. Same fence as the stale rewrite (status, hold, claim generation, owner), plus the frozen
+-- mode; status_since is untouched.
+-- name: RewriteProviderDestinationHoldNotGranted :execrows
+UPDATE runs SET
+    hold_reason = 'provider_not_granted',
+    updated_at = now()
+WHERE id = @id AND user_id = @user_id
+  AND status = 'paused' AND hold_reason = 'provider_destination_not_allowed'
+  AND claim_generation = @claim_generation
+  AND model_provider_id IS NOT NULL
+  AND model_provider_key_mode = 'operator_key';
 
 -- The set-token verb's run lock (PRD #1733). SetRunCredential reads a run unlocked, validates the
 -- override, then takes the owner's secret mutation lock; this re-reads the run FOR UPDATE under

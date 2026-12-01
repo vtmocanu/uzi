@@ -172,8 +172,10 @@ export interface ProviderDTO {
   auth_style: ProviderAuthStyle;
   model_map: ProviderModelMap;
   /** null for a personal provider; "per_user_key" for an admin-shared definition (PRD #4324),
-   *  whose has_key, key_enabled and probe then describe the caller's own key only. */
-  credential_mode: "per_user_key" | null;
+   *  whose has_key, key_enabled and probe then describe the caller's own key only; "operator_key"
+   *  for an organization-funded definition the caller is granted (PRD #4540 R7), whose has_key and
+   *  key_enabled project the ORGANIZATION key (present, enabled) and whose probe is always null. */
+  credential_mode: "per_user_key" | "operator_key" | null;
   has_key: boolean;
   key_enabled: boolean;
   probe: ProviderProbe | null;
@@ -195,6 +197,10 @@ export interface AdminSharedProvider {
   credential_mode: "per_user_key" | "operator_key";
   selected_user_count: number;
   attached_key_count: number;
+  /** Recipients of an organization-funded definition (PRD #4540 M2): every user when true, plus
+   *  `named_grant_count` individually granted users. Always present; false and 0 for per_user_key. */
+  operator_all_users: boolean;
+  named_grant_count: number;
   /** Present only for an organization-funded definition (credential_mode "operator_key", PRD #4540):
    *  the state of its one organization key. Never the key itself. */
   operator_key?: {
@@ -207,6 +213,21 @@ export interface AdminSharedProvider {
 
 export interface AdminSharedProviderList {
   providers: AdminSharedProvider[];
+}
+
+/** One page of GET /api/admin/providers/{id}/grants (PRD #4540 M2): a keyset page on user_id.
+ *  Items carry only the user id; the admin UI joins them to GET /api/admin/users. */
+export interface AdminProviderGrants {
+  operator_all_users: boolean;
+  named_grant_count: number;
+  grants: { user_id: string }[];
+  /** null on the last page; otherwise pass it back as `cursor`. */
+  next_cursor: string | null;
+}
+
+/** POST /api/admin/providers/{id}/revoke-recipients response (all-users is turned off as well). */
+export interface AdminRevokeRecipients {
+  named_grants_removed: number;
 }
 
 /** POST /api/admin/providers body: keyless (each user attaches their own key). The client
@@ -358,8 +379,10 @@ type EffectiveRefusal =
   | "credential_override_harness_unsupported" | "credential_override_invalid"
   | "model_incompatible_with_harness" | "provider_source_unusable"
   | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
-  | "provider_destination_not_allowed" | "credential_override_provider_source";
-type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable";
+  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted";
+/** PRD #4540 R7: `not_granted` comes with `provider_source_unusable` when the selected
+ *  organization-funded provider is no longer shared with the caller. */
+type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted";
 type EffectiveModelSetting = "worker_model" | "planning_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
 type EffectiveEffortSetting = "worker_effort" | "planning_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
 
@@ -504,7 +527,8 @@ export interface StartPreview {
  *  (invalid_model, credential_override_lane_not_switchable) and fire-step (codex_override_conflict,
  *  codex_pool_unavailable) ones; the PRD #4320 provider refusals (provider_source_unusable,
  *  provider_lane_unsupported, provider_model_unmapped, provider_binding_stale,
- *  provider_destination_not_allowed, credential_override_provider_source) are in EffectiveRefusal
+ *  provider_destination_not_allowed, credential_override_provider_source) and the PRD #4540
+ *  inherited-binding provider_not_granted are in EffectiveRefusal
  *  and so in this union too. It mirrors handler/effective_settings_schedule.go and the
  *  scheduler's skip reasons it maps. */
 type ScheduleRefusal =
@@ -1530,7 +1554,9 @@ export interface LatestRun {
   // 'base_attestation_missing' (issue #3194) reads "base unverified: owner hold" likewise.
   // 'iteration_budget_exhausted' is a nonterminal owner hold: "Iteration limit reached".
   // Resume grants a fresh finite allowance; Extend adds wall time without resuming; Cancel ends it.
-  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold". The set of
+  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold".
+  // 'provider_not_granted' (PRD #4540) reads "provider access revoked: owner hold" (owner Resume after
+  // an admin restores access).
   // 'phase_switch_unavailable' (issue #3252) reads "planning switch unavailable: owner hold". The set of
   // these non-completion holds is NON_COMPLETION_HOLDS in lib/runBadge.ts.
   // Optional for api/web rollout skew: an absent key reads as no hold.
@@ -2930,6 +2956,7 @@ export type ScheduleSkipReason =
   | "provider_model_unmapped"
   | "provider_binding_stale"
   | "provider_destination_not_allowed"
+  | "provider_not_granted"
   | "credential_override_provider_source"
   | "ci_green"
   | "ci_already_handled"
@@ -5024,9 +5051,12 @@ export interface Run {
    *  Issue #3250: 'run_override_unavailable' is a nonterminal owner hold: the run's chosen model
    *  or effort cannot run on its harness; owner Resume retries only if the choice has become available
    *  on that harness, otherwise Cancel and start a new run with a different choice.
+   *  PRD #4540 M2: 'provider_not_granted' is a nonterminal owner hold: the organization-funded provider key
+   *  the run is bound to is no longer granted to its owner; it is never auto-promoted, owner Resume re-queues
+   *  it once an admin restores access (the next claim decides again), otherwise Cancel.
    *  The non-completion holds (credential_disabled, credentials_reset, provider_unavailable,
    *  codex_policy_hold, base_attestation_missing, repo_agent_source_unavailable, the two token-switch
-   *  holds, iteration_budget_exhausted, run_override_unavailable and phase_switch_unavailable
+   *  holds, iteration_budget_exhausted, run_override_unavailable, provider_not_granted and phase_switch_unavailable
    *  (issue #3252: the runtime did not switch planning to implementation model or effort; owner
    *  Resume retries on a new claim, otherwise Cancel); NOT completion_blocked,
    *  budget_exhausted or weekly_reserve) form one set, NON_COMPLETION_HOLDS in lib/runBadge.ts, which owns their
