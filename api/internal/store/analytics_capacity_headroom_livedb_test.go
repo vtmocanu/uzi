@@ -503,6 +503,136 @@ func TestAnalyticsHeadroomIdentityCapLiveDB(t *testing.T) {
 	}
 }
 
+// TestAnalyticsHeadroomExactly201LiveDB: exactly 201 qualifying identities return exactly the first
+// 200 in order, the 201st is absent, and truncated is true on every row; the absent identity still
+// counts toward history_start and the outside count. Both providers, both scopes.
+func TestAnalyticsHeadroomExactly201LiveDB(t *testing.T) {
+	ctx, pool := slotsDB(t)
+	q := store.New(pool)
+	owner := seedCapUser(ctx, t, pool, "hr-201-u@e2e")
+	now := slotsDay(3)
+	starts, ends := slotsCalendar(0, 1, 3)
+	win := "[" + hrBucket("w", hrWin(hrF(1), hrI64(60), false), "null") + "]"
+
+	claudeIDs := hrManyIdentities(201, func(id uuid.UUID, at time.Time) { hrClaudeSample(ctx, t, pool, owner, id, at, hrI16(5), 5) })
+	codexIDs := hrManyIdentities(201, func(id uuid.UUID, at time.Time) { hrCodexSample(ctx, t, pool, owner, id, at, win) })
+
+	// The 201st identity (the largest uuid) owns the day -5 sample: it is the history start and the
+	// only pre-calendar sample, though the identity itself is cut.
+	want := hrScope{History: tp(slotsDay(-5)), Outside: 1, Truncated: true}
+	for _, o := range []uuid.UUID{owner, uuid.Nil} {
+		call := hrCall{Owner: o, Now: now, From: slotsDay(0), Starts: starts, Ends: ends}
+		label := fmt.Sprintf("owner=%v", o != uuid.Nil)
+		rows, scope := hrClaudeRows(ctx, t, q, call)
+		hrWantScope(t, label+" claude", scope, want)
+		var got []uuid.UUID
+		for _, r := range rows {
+			got = append(got, r.Secret)
+		}
+		if len(got) != 200 || !slices.Equal(got, claudeIDs[:200]) {
+			t.Errorf("%s claude: %d identities, first mismatch at %d; want exactly the first 200", label, len(got), hrFirstDiff(got, claudeIDs[:200]))
+		}
+		if slices.Contains(got, claudeIDs[200]) {
+			t.Errorf("%s claude: the 201st identity is present", label)
+		}
+		cx, scope := hrCodexRows(ctx, t, q, call)
+		hrWantScope(t, label+" codex", scope, want)
+		got = nil
+		for _, r := range cx {
+			got = append(got, r.Account)
+		}
+		if len(got) != 200 || !slices.Equal(got, codexIDs[:200]) {
+			t.Errorf("%s codex: %d rows, first mismatch at %d; want exactly the first 200", label, len(got), hrFirstDiff(got, codexIDs[:200]))
+		}
+		if slices.Contains(got, codexIDs[200]) {
+			t.Errorf("%s codex: the 201st identity is present", label)
+		}
+	}
+}
+
+// hrPrefixed returns n random identities whose first byte is prefix, sorted by uuid.
+func hrPrefixed(n int, prefix byte) []uuid.UUID {
+	ids := make([]uuid.UUID, n)
+	for i := range ids {
+		ids[i] = uuid.New()
+		ids[i][0] = prefix
+	}
+	slices.SortFunc(ids, hrCmpUUID)
+	return ids
+}
+
+// TestAnalyticsHeadroomCutOrderAcrossOwnersLiveDB: the cut is taken in (user_id, identity) order, not
+// in identity order. The lower user_id owns 150 identities whose uuids all sort ABOVE the 100
+// identities of the higher user_id, so the retained 200 are the lower user's 150 plus the first 50 of
+// the higher user's (in identity order), while an identity-only order would keep all 100 of the higher
+// user's and only the first 100 of the lower user's. Both providers, the all-users statements.
+func TestAnalyticsHeadroomCutOrderAcrossOwnersLiveDB(t *testing.T) {
+	ctx, pool := slotsDB(t)
+	q := store.New(pool)
+	a, b := seedCapUser(ctx, t, pool, "hr-cut-a@e2e"), seedCapUser(ctx, t, pool, "hr-cut-b@e2e")
+	lo, hi := a, b
+	if hrCmpUUID(lo, hi) > 0 {
+		lo, hi = hi, lo
+	}
+	loIDs, hiIDs := hrPrefixed(150, 0xe0), hrPrefixed(100, 0x10)
+	win := "[" + hrBucket("w", hrWin(hrF(1), hrI64(60), false), "null") + "]"
+	for _, id := range loIDs {
+		hrClaudeSample(ctx, t, pool, lo, id, slotsDay(1), hrI16(5), 5)
+		hrCodexSample(ctx, t, pool, lo, id, slotsDay(1), win)
+	}
+	for _, id := range hiIDs {
+		hrClaudeSample(ctx, t, pool, hi, id, slotsDay(1), hrI16(5), 5)
+		hrCodexSample(ctx, t, pool, hi, id, slotsDay(1), win)
+	}
+	var want [][2]uuid.UUID
+	for _, id := range loIDs {
+		want = append(want, [2]uuid.UUID{lo, id})
+	}
+	for _, id := range hiIDs[:50] {
+		want = append(want, [2]uuid.UUID{hi, id})
+	}
+	starts, ends := slotsCalendar(0, 1, 3)
+	call := hrCall{Now: slotsDay(3), From: slotsDay(0), Starts: starts, Ends: ends}
+	wantScope := hrScope{History: tp(slotsDay(1)), Truncated: true}
+
+	var got [][2]uuid.UUID
+	rows, scope := hrClaudeRows(ctx, t, q, call)
+	hrWantScope(t, "claude", scope, wantScope)
+	for _, r := range rows {
+		got = append(got, [2]uuid.UUID{r.User, r.Secret})
+	}
+	hrWantKeys(t, "claude", got, want)
+
+	got = nil
+	cx, scope := hrCodexRows(ctx, t, q, call)
+	hrWantScope(t, "codex", scope, wantScope)
+	for _, r := range cx {
+		got = append(got, [2]uuid.UUID{r.User, r.Account})
+	}
+	hrWantKeys(t, "codex", got, want)
+}
+
+// hrWantKeys compares the retained (user, identity) keys in order and reports the first mismatch only.
+func hrWantKeys(t *testing.T, what string, got, want [][2]uuid.UUID) {
+	t.Helper()
+	if slices.Equal(got, want) {
+		return
+	}
+	i := 0
+	for i < len(got) && i < len(want) && got[i] == want[i] {
+		i++
+	}
+	t.Errorf("%s: %d keys, want %d; first mismatch at %d (got %v, want %v)", what, len(got), len(want), i,
+		hrKeyAt(got, i), hrKeyAt(want, i))
+}
+
+func hrKeyAt(keys [][2]uuid.UUID, i int) any {
+	if i < len(keys) {
+		return keys[i]
+	}
+	return "none"
+}
+
 func hrFirstDiff(a, b []uuid.UUID) int {
 	for i := 0; i < len(a) && i < len(b); i++ {
 		if a[i] != b[i] {
@@ -886,6 +1016,62 @@ func TestAnalyticsCodexHeadroomWindowCapLiveDB(t *testing.T) {
 		}
 		if want := []string{"w9", "w8", "w7", "w6", "w5", "w4", "w3", "Zed"}; !slices.Equal(ids, want) {
 			t.Errorf("owner=%v: kept windows %v, want %v (alpha, the 9th, is dropped)", owner != uuid.Nil, ids, want)
+		}
+	}
+}
+
+// TestAnalyticsCodexHeadroomSlotTieBreakLiveDB: two windows that tie on total samples and share the
+// bucket id and the window length differ only by slot, and rank primary before secondary. In the
+// first account the tie decides the 8th kept window: seven windows with 3..9 samples outrank the tied
+// pair, so the primary is kept (rank 8), the secondary is dropped, and window_total is 9. In the
+// second both are kept, primary at rank 1 and secondary at rank 2.
+func TestAnalyticsCodexHeadroomSlotTieBreakLiveDB(t *testing.T) {
+	ctx, pool := slotsDB(t)
+	q := store.New(pool)
+	u := seedCapUser(ctx, t, pool, "hr-tie-u@e2e")
+	cap8, pair := hrAccount(ctx, t, pool, u), hrAccount(ctx, t, pool, u)
+	both := func(p float64) string {
+		return hrBucket("t", hrWin(hrF(p), hrI64(60), false), hrWin(hrF(p), hrI64(60), false))
+	}
+	for j := 1; j <= 9; j++ { // sample j carries w3..w9 with a count of at least j; "t" is in the first two samples only
+		var bs []string
+		for c := 3; c <= 9; c++ {
+			if c >= j {
+				bs = append(bs, hrBucket(fmt.Sprintf("w%d", c), hrWin(hrF(float64(j)), hrI64(60), false), "null"))
+			}
+		}
+		if j <= 2 {
+			bs = append(bs, both(float64(j)))
+		}
+		hrCodexSample(ctx, t, pool, u, cap8, slotsAt(j), "["+strings.Join(bs, ",")+"]")
+	}
+	hrCodexSample(ctx, t, pool, u, pair, slotsAt(1), "["+both(7)+"]")
+
+	starts, ends := slotsCalendar(0, 1, 1)
+	for _, owner := range []uuid.UUID{u, uuid.Nil} {
+		label := fmt.Sprintf("owner=%v", owner != uuid.Nil)
+		rows, _ := hrCodexRows(ctx, t, q, hrCall{Owner: owner, Now: slotsDay(1), From: slotsDay(0), Starts: starts, Ends: ends})
+		g := hrCodexByAccount(rows)
+		c8 := g[[2]uuid.UUID{u, cap8}]
+		if len(c8) != 8 {
+			t.Fatalf("%s: %d windows kept for the tied account, want 8", label, len(c8))
+		}
+		last := c8[7]
+		if last.WindowID == nil || *last.WindowID != "t" || last.Slot == nil || *last.Slot != "primary" || *last.Rank != 8 || *last.Total != 9 {
+			t.Errorf("%s: 8th window %+v (id %v slot %v), want t/primary rank 8 of 9", label, last, last.WindowID, last.Slot)
+		}
+		for _, r := range c8 {
+			if *r.WindowID == "t" && *r.Slot != "primary" {
+				t.Errorf("%s: the secondary slot of the tied pair was kept at rank %d", label, *r.Rank)
+			}
+		}
+		pr := g[[2]uuid.UUID{u, pair}]
+		if len(pr) != 2 {
+			t.Fatalf("%s: %d windows for the pair account, want 2", label, len(pr))
+		}
+		for i, slot := range []string{"primary", "secondary"} {
+			hrWantWindow(t, fmt.Sprintf("%s pair %s", label, slot), pr[i], hrWantCodex{ID: "t", Slot: slot, Seconds: hrI64(60), Rank: int64(i + 1),
+				Ords: []int32{1}, Samples: []int64{1}, Reported: []int64{1}, Max: []float64{7}, Approx: []bool{false}}, 2)
 		}
 	}
 }

@@ -181,11 +181,13 @@ func (r pcFakeRow) Scan(dest ...any) error { return r.scan(dest...) }
 type pcFakeQuerier struct {
 	t      *testing.T
 	sqls   []string
+	args   [][]any // the bind arguments of each query, parallel to sqls
 	script []func(dest ...any) error
 }
 
-func (q *pcFakeQuerier) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+func (q *pcFakeQuerier) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	q.sqls = append(q.sqls, sql)
+	q.args = append(q.args, args)
 	i := len(q.sqls) - 1
 	if i >= len(q.script) {
 		q.t.Fatalf("unscripted query %d: %s", i+1, sql)
@@ -277,6 +279,25 @@ func pcScanTwoInts(rows, matching int) func(dest ...any) error {
 	}
 }
 
+// pcAssertRunMarkerArg requires the run-marker query (the one reading uzi_test_harness.run_marker) to
+// have run exactly once and to bind exactly one argument, equal to the environment value.
+func pcAssertRunMarkerArg(t *testing.T, q *pcFakeQuerier, marker string) {
+	t.Helper()
+	found := 0
+	for i, sql := range q.sqls {
+		if !strings.Contains(sql, "uzi_test_harness.run_marker") {
+			continue
+		}
+		found++
+		if len(q.args[i]) != 1 || q.args[i][0] != marker {
+			t.Errorf("run-marker query bound %#v, want exactly [%q]", q.args[i], marker)
+		}
+	}
+	if found != 1 {
+		t.Errorf("%d run-marker queries ran, want 1", found)
+	}
+}
+
 // TestPcPreflightRunMarker: with UZI_EVIDENCE_RUN_MARKER set, the run-unique marker is checked right
 // after the fixed one and before the seed and owner reads; every refusal stops the preflight there.
 func TestPcPreflightRunMarker(t *testing.T) {
@@ -293,6 +314,7 @@ func TestPcPreflightRunMarker(t *testing.T) {
 			t.Fatalf("got (%d, %v, %v), want (120000, %v, nil)", runs, got, err, owner)
 		}
 		pcAssertOrder(t, q.sqls, "database_marker", "uzi_test_harness.run_marker", "FROM runs", "FROM users")
+		pcAssertRunMarkerArg(t, q, marker)
 	})
 	for _, c := range []struct {
 		name   string
@@ -313,6 +335,7 @@ func TestPcPreflightRunMarker(t *testing.T) {
 			}
 			// Nothing after the run marker ran: no seed count, no owner lookup.
 			pcAssertOrder(t, q.sqls, "database_marker", "uzi_test_harness.run_marker")
+			pcAssertRunMarkerArg(t, q, marker)
 		})
 	}
 	t.Run("the fixed marker still comes first", func(t *testing.T) {

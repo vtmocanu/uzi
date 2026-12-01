@@ -401,11 +401,13 @@ func (r pmFakeRow) Scan(dest ...any) error { return r.scan(dest...) }
 type pmFakeQuerier struct {
 	t      *testing.T
 	sqls   []string
+	args   [][]any // the bind arguments of each query, parallel to sqls
 	script []func(dest ...any) error
 }
 
-func (q *pmFakeQuerier) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+func (q *pmFakeQuerier) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	q.sqls = append(q.sqls, sql)
+	q.args = append(q.args, args)
 	i := len(q.sqls) - 1
 	if i >= len(q.script) {
 		q.t.Fatalf("unscripted query %d: %s", i+1, sql)
@@ -442,6 +444,23 @@ func TestPMCheckMarkerRunMarker(t *testing.T) {
 			}
 		}
 	}
+	// The run-marker query must have run exactly once and bound exactly the environment value.
+	assertMarkerArg := func(t *testing.T, q *pmFakeQuerier) {
+		t.Helper()
+		found := 0
+		for i, sql := range q.sqls {
+			if !strings.Contains(sql, "uzi_test_harness.run_marker") {
+				continue
+			}
+			found++
+			if len(q.args[i]) != 1 || q.args[i][0] != marker {
+				t.Errorf("run-marker query bound %#v, want exactly [%q]", q.args[i], marker)
+			}
+		}
+		if found != 1 {
+			t.Errorf("%d run-marker queries ran, want 1", found)
+		}
+	}
 	t.Run("unset", func(t *testing.T) {
 		t.Setenv(pmRunMarkerEnv, "")
 		q := &pmFakeQuerier{t: t, script: []func(dest ...any) error{pmScanInts(1)}}
@@ -457,6 +476,7 @@ func TestPMCheckMarkerRunMarker(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertOrder(t, q, "database_marker", "uzi_test_harness.run_marker")
+		assertMarkerArg(t, q)
 	})
 	t.Run("the fixed marker comes first", func(t *testing.T) {
 		t.Setenv(pmRunMarkerEnv, marker)
@@ -483,7 +503,104 @@ func TestPMCheckMarkerRunMarker(t *testing.T) {
 				t.Fatalf("err = %v, want a refusal naming run_marker", err)
 			}
 			assertOrder(t, q, "database_marker", "uzi_test_harness.run_marker")
+			assertMarkerArg(t, q)
 		})
+	}
+}
+
+// TestPMCheckMarkerRealDBLiveDB runs pmCheckMarker against the real throwaway database with the
+// refusal cases the fakes can only script: a run_marker holding a different value, two rows, and no
+// row. Every change is made inside one transaction that is always rolled back, so the container's own
+// run_marker row is back exactly as before at the end (a crash or a failed test aborts the transaction
+// with the connection); pmCheckMarker takes the transaction as its querier. When the table does not
+// exist (a database without the run marker) it is created inside the same transaction and rolled
+// back with it. The rows are changed with DELETE and INSERT only, which take row locks and leave
+// concurrent readers on the committed state.
+func TestPMCheckMarkerRealDBLiveDB(t *testing.T) {
+	adminDSN := os.Getenv("UZI_TEST_DATABASE_URL")
+	if adminDSN == "" {
+		t.Skip("UZI_TEST_DATABASE_URL not set; run via ./e2e/run-store-it.sh for live-DB coverage")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	// The fixed marker is required of the connected database, as for every harness test.
+	if err := pmCheckMarker(ctx, conn); err != nil {
+		t.Fatalf("refusing to run: %v; initialise a throwaway database with e2e/test-database-marker.sql", err)
+	}
+	// What the table holds before and after, to prove the rollback restored it exactly.
+	snapshot := func() string {
+		var table *string
+		if err := conn.QueryRow(ctx, `SELECT to_regclass('uzi_test_harness.run_marker')::text`).Scan(&table); err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if table == nil {
+			return "<no table>"
+		}
+		var rows []string
+		r, err := conn.Query(ctx, `SELECT marker FROM uzi_test_harness.run_marker ORDER BY marker`)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		defer r.Close()
+		for r.Next() {
+			var m string
+			if err := r.Scan(&m); err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+			rows = append(rows, m)
+		}
+		if err := r.Err(); err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		return strings.Join(rows, "|")
+	}
+	before := snapshot()
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	func() {
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS uzi_test_harness.run_marker (marker text PRIMARY KEY)`); err != nil {
+			t.Fatalf("ensure run_marker in the transaction: %v", err)
+		}
+		const want = "pm-real-db-want"
+		t.Setenv(pmRunMarkerEnv, want)
+		for _, c := range []struct {
+			name    string
+			rows    []string
+			refuses bool
+		}{
+			{"exactly the env value", []string{want}, false},
+			{"no row", nil, true},
+			{"a different value", []string{"pm-real-db-other"}, true},
+			{"two rows, one of them equal", []string{want, "pm-real-db-other"}, true},
+			{"two rows, neither equal", []string{"pm-real-db-a", "pm-real-db-b"}, true},
+		} {
+			if _, err := tx.Exec(ctx, `DELETE FROM uzi_test_harness.run_marker`); err != nil {
+				t.Fatalf("%s: clear: %v", c.name, err)
+			}
+			for _, m := range c.rows {
+				if _, err := tx.Exec(ctx, `INSERT INTO uzi_test_harness.run_marker (marker) VALUES ($1)`, m); err != nil {
+					t.Fatalf("%s: insert: %v", c.name, err)
+				}
+			}
+			err := pmCheckMarker(ctx, tx)
+			switch {
+			case c.refuses && (err == nil || !strings.Contains(err.Error(), "run_marker")):
+				t.Errorf("%s: err = %v, want a refusal naming run_marker", c.name, err)
+			case !c.refuses && err != nil:
+				t.Errorf("%s: err = %v, want nil", c.name, err)
+			}
+		}
+	}()
+	if after := snapshot(); after != before {
+		t.Fatalf("run_marker was not restored: before %q, after %q", before, after)
 	}
 }
 

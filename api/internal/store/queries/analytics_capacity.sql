@@ -754,6 +754,9 @@ pf AS (
             WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
               AND s.bucket_start >= sqlc.arg('from')::timestamptz
               AND s.bucket_start < @now::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
             ORDER BY s.user_id, s.user_secret_id, s.bucket_start
             LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
@@ -898,6 +901,9 @@ pf AS (
             WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
               AND s.bucket_start >= sqlc.arg('from')::timestamptz
               AND s.bucket_start < @now::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
             ORDER BY s.user_id, s.user_secret_id, s.bucket_start
             LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
@@ -1042,6 +1048,9 @@ pf AS (
             WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
               AND s.bucket_start >= sqlc.arg('from')::timestamptz
               AND s.bucket_start < @now::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
             ORDER BY s.user_id, s.provider_account_id, s.bucket_start
             LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
@@ -1087,7 +1096,11 @@ cw AS (
           AND s.bucket_start >= sqlc.arg('from')::timestamptz
           AND s.bucket_start < @now::timestamptz
           AND s.bucket_start < (@bucket_ends::timestamptz[])[w.ord]
-        ORDER BY s.bucket_start
+        -- Deliberate pull-up fence, not redundant: OFFSET 0 keeps this per-pair read a subquery, a
+        -- LATERAL range read of the primary key under the kept pair, and keeps owner reads on that key
+        -- (plan guard analytics_capacity_headroom_plan_livedb_test.go). It sorts nothing: the per-bucket
+        -- aggregates below do not depend on the order of the rows read.
+        OFFSET 0
     ) s
     CROSS JOIN LATERAL jsonb_array_elements(s.buckets) AS b(v)
     CROSS JOIN LATERAL (
@@ -1230,6 +1243,9 @@ pf AS (
             WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
               AND s.bucket_start >= sqlc.arg('from')::timestamptz
               AND s.bucket_start < @now::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
             ORDER BY s.user_id, s.provider_account_id, s.bucket_start
             LIMIT 1) IS NOT NULL AS in_window,
            (SELECT count(*)
@@ -1275,7 +1291,11 @@ cw AS (
           AND s.bucket_start >= sqlc.arg('from')::timestamptz
           AND s.bucket_start < @now::timestamptz
           AND s.bucket_start < (@bucket_ends::timestamptz[])[w.ord]
-        ORDER BY s.bucket_start
+        -- Deliberate pull-up fence, not redundant: OFFSET 0 keeps this per-pair read a subquery, a
+        -- LATERAL range read of the primary key under the kept pair, and keeps owner reads on that key
+        -- (plan guard analytics_capacity_headroom_plan_livedb_test.go). It sorts nothing: the per-bucket
+        -- aggregates below do not depend on the order of the rows read.
+        OFFSET 0
     ) s
     CROSS JOIN LATERAL jsonb_array_elements(s.buckets) AS b(v)
     CROSS JOIN LATERAL (

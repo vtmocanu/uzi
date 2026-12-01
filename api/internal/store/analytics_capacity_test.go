@@ -573,3 +573,83 @@ func TestAnalyticsCapacityHeadroomStatementsDoNotDrift(t *testing.T) {
 		}
 	}
 }
+
+// headroomArrayAggs returns the argument text of every array_agg( call of a statement, comments
+// stripped, each with its balanced parentheses.
+func headroomArrayAggs(sql string) []string {
+	var lines []string
+	for _, line := range strings.Split(sql, "\n") {
+		if i := strings.Index(line, "--"); i >= 0 {
+			line = line[:i]
+		}
+		lines = append(lines, line)
+	}
+	text := strings.Join(lines, "\n")
+	var out []string
+	for rest := text; ; {
+		i := strings.Index(rest, "array_agg(")
+		if i < 0 {
+			return out
+		}
+		rest = rest[i+len("array_agg("):]
+		depth, end := 1, -1
+		for j, r := range rest {
+			if r == '(' {
+				depth++
+			} else if r == ')' {
+				depth--
+				if depth == 0 {
+					end = j
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return append(out, rest)
+		}
+		out = append(out, rest[:end])
+		rest = rest[end:]
+	}
+}
+
+// TestAnalyticsCapacityHeadroomArrayAggsAreOrdered: the parallel arrays of a headroom row are
+// matched by position, so every array_agg( of the four statements must order by the same bucket
+// ordinal (the alias arrays by the label order); an unordered array_agg would let two arrays of one
+// row come out in different orders. Checked on the committed SQL file and on the generated text.
+func TestAnalyticsCapacityHeadroomArrayAggsAreOrdered(t *testing.T) {
+	const aliasOrder = "us.is_default DESC, lower(us.label), us.id"
+	blocks := capacitySQLBlocks(t)
+	generated := capacityStatements()
+	for _, c := range []struct {
+		name string
+		want int // array_agg( calls: the per-bucket arrays, plus the two alias arrays of Codex
+	}{
+		{"AnalyticsOwnerAnthropicHeadroom", 6},
+		{"AnalyticsAllAnthropicHeadroom", 6},
+		{"AnalyticsOwnerCodexHeadroom", 7},
+		{"AnalyticsAllCodexHeadroom", 7},
+	} {
+		for _, src := range []struct{ what, sql string }{{"SQL file", blocks[c.name]}, {"generated", generated[c.name]}} {
+			aggs := headroomArrayAggs(src.sql)
+			if len(aggs) != c.want {
+				t.Errorf("%s (%s): %d array_agg( calls, want %d", c.name, src.what, len(aggs), c.want)
+			}
+			for _, agg := range aggs {
+				parts := strings.Split(agg, " ORDER BY ")
+				if len(parts) != 2 {
+					t.Errorf("%s (%s): array_agg(%s) has no single ORDER BY", c.name, src.what, agg)
+					continue
+				}
+				expr, order := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+				alias, _, _ := strings.Cut(expr, ".")
+				want := alias + ".ord"
+				if alias == "us" {
+					want = aliasOrder
+				}
+				if order != want {
+					t.Errorf("%s (%s): array_agg(%s) orders by %q, want %q", c.name, src.what, agg, order, want)
+				}
+			}
+		}
+	}
+}
