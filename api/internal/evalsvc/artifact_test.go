@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -400,5 +402,77 @@ func TestEvalArtifactNoParallelReplacementLiveDB(t *testing.T) {
 	}
 	if wins != 1 {
 		t.Fatalf("uploads accepted = %d, want 1", wins)
+	}
+}
+
+func TestEvalArtifactPublicationProofDigest(t *testing.T) {
+	req := testArtifact(t)
+	_, digest, err := req.validate(t.Context())
+	if err != nil || digest != "87c50a8e3d613173f107a8f4300d8920ce5e2d925682810c572d2dc486028a20" {
+		t.Fatalf("cross-language artifact digest = %q, %v", digest, err)
+	}
+}
+
+func TestEvalArtifactPublicationProofLiveDB(t *testing.T) {
+	artifact := testArtifact(t)
+	_, digest, err := artifact.validate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiedFrom := uuid.New()
+	proof := func(runID uuid.UUID, generation int, digest string) string {
+		return fmt.Sprintf("v1:%s:%d:%s", runID, generation, digest)
+	}
+	for _, name := range []string{"valid", "absent", "malformed", "other run", "other generation", "other digest"} {
+		t.Run(name, func(t *testing.T) {
+			f := newArtifactFixture(t, artifact.BaseSHA, 0)
+			req := artifact
+			switch name {
+			case "valid":
+				req.PublicationScanProof = proof(f.runID, 1, digest)
+			case "malformed":
+				req.PublicationScanProof = "v2:unsupported"
+			case "other run":
+				req.PublicationScanProof = proof(copiedFrom, 1, digest)
+			case "other generation":
+				req.PublicationScanProof = proof(f.runID, 2, digest)
+			case "other digest":
+				req.PublicationScanProof = proof(f.runID, 1, strings.Repeat("0", 64))
+			}
+			first, err := f.svc.IngestArtifact(t.Context(), f.worker, f.runID, req)
+			if err != nil || first.ID == uuid.Nil {
+				t.Fatalf("first upload = %v, %v", first, err)
+			}
+			read := func() (string, time.Time) {
+				t.Helper()
+				var gotDigest string
+				var scannedAt time.Time
+				var savedPatch, savedPack []byte
+				err := f.pool.QueryRow(t.Context(), `SELECT COALESCE(publication_scan_digest,''),
+					COALESCE(publication_scanned_at,'epoch'), patch, neutral_pack
+					FROM eval_trials WHERE id=$1`, f.trialID).Scan(&gotDigest, &scannedAt, &savedPatch, &savedPack)
+				if err != nil || !bytes.Equal(savedPatch, req.Patch) || !bytes.Equal(savedPack, req.Pack) {
+					t.Fatalf("frozen local bytes differ or could not be read: %v", err)
+				}
+				return gotDigest, scannedAt
+			}
+			firstDigest, firstScannedAt := read()
+			want := ""
+			req.PublicationScanProof = proof(f.runID, 1, digest)
+			if name == "valid" {
+				want = digest
+				req.PublicationScanProof = ""
+			}
+			if firstDigest != want || firstScannedAt.Equal(time.Unix(0, 0)) != (want == "") {
+				t.Fatalf("initial scan state = %q, %v, want digest %q", firstDigest, firstScannedAt, want)
+			}
+			replay, err := f.svc.IngestArtifact(t.Context(), f.worker, f.runID, req)
+			if err != nil || first != replay {
+				t.Fatalf("replay = %v, %v, want %v", replay, err, first)
+			}
+			if afterDigest, afterScannedAt := read(); afterDigest != firstDigest || !afterScannedAt.Equal(firstScannedAt) {
+				t.Fatalf("replay rewrote scan state: %q, %v", afterDigest, afterScannedAt)
+			}
+		})
 	}
 }

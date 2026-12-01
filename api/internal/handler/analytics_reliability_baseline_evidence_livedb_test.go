@@ -113,7 +113,7 @@ func TestReliabilityBaselineEvidenceLiveDB(t *testing.T) {
 	var docs []store.AnalyticsPrecomputedDoc
 	if err := sess.RunBuild(ctx, func(ctx context.Context, s *store.AnalyticsSnapshot, _ int64) error {
 		var berr error
-		docs, berr = buildAllTimeDocs(ctx, s, now, analytics.SectionReliability)
+		docs, berr = buildAllTimeDocs(ctx, s, now, analytics.SectionReliability, 0)
 		return berr
 	}); err != nil {
 		t.Fatalf("build stored reliability documents: %v", err)

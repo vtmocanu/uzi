@@ -86,6 +86,8 @@ type Handler struct {
 	// statement fails and prove a storage error answers 503 temporarily_unavailable at every step
 	// (PRD #1910 D7). nil in production: New leaves it unset.
 	oauthBeginTx func(ctx context.Context) (pgx.Tx, error)
+	// evalRemovalBeginTx lets removal tests intercept statements in the fenced transaction.
+	evalRemovalBeginTx func(context.Context, pgx.TxOptions) (pgx.Tx, error)
 	// modelSettingsBeginTx and modelSettingsReadback are test seams of PUT /api/me/model-settings.
 	// A non-nil modelSettingsBeginTx replaces h.pool.Begin, so a LiveDB test can hand the route a
 	// transaction whose Commit reports an error after (or instead of) applying; a non-nil
@@ -718,6 +720,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 	hd := &Handler{pool: pool, q: q, cfg: cfg, box: box, svc: svc, wsvc: wsvc, pcheck: pcheck, hub: h, settings: set, scheduler: scheduler, forgeMemo: forgememo.New(forgeMemoEntries, forgeMemoMaxBytes), forgeBudget: newForgeBudget(cfg.ForgeInteractiveRateMax, time.Now), version: "dev", now: time.Now, startedAt: time.Now()}
 	if pool != nil {
 		hd.analyticsDeps = newAnalyticsDeps(pool)
+		hd.analyticsDeps.historyRetention = cfg.HistoryRetention
 	}
 	if pool != nil && svc != nil && wsvc != nil {
 		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
@@ -727,6 +730,14 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
 	}
 	return hd
+}
+
+// RunEvalPublications runs the server-owned forge publication loop until shutdown.
+func (h *Handler) RunEvalPublications(ctx context.Context) {
+	if h.evalSvc == nil || h.box == nil {
+		return
+	}
+	h.evalSvc.RunPublications(ctx, h.evalPublicationCredential, h.cfg.CIAutofixConfigPaths)
 }
 
 // SetVersion stamps the server build version served at GET /api/version. Called
@@ -1064,7 +1075,7 @@ func (h *Handler) Routes(authLimiter, forgeLimiter, slackDMLimiter, chatLimiter,
 		h.mountMeRoutes(r, authLimiter)
 		h.mountModuleRoutes(r)
 		h.mountSchedulesRoutes(r, forgeLimiter)
-		h.mountEvalRoutes(r)
+		h.mountEvalRoutes(r, forgeLimiter)
 		h.mountVaultRoutes(r, authLimiter)
 		h.mountSlackRoutes(r, slackDMLimiter)
 		h.mountAgentRoutes(r)

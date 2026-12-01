@@ -62,10 +62,19 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 		}
 	}
 
+	policyPath := "/api/evals/publication/" + repo.String()
+	policyBody := `{"revision":0,"draft_pr_enabled":false}`
+	adminRead := cliMintToken(t, pool, owner, "admin_ro")
+	assertStatus(t, bearerReq(router, http.MethodGet, policyPath, adminRead), http.StatusOK)
+	for _, body := range []string{policyBody, "malformed policy"} {
+		assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, adminRead, body), http.StatusForbidden)
+	}
 	for _, tc := range []struct {
 		method, path, body string
 	}{
 		{http.MethodPost, "/api/evals", createBody},
+		{http.MethodGet, policyPath, ""},
+		{http.MethodPut, policyPath, policyBody},
 		{http.MethodGet, evalPath, ""},
 		{http.MethodPost, confirmPath, confirmBody},
 		{http.MethodGet, patchPath, ""},
@@ -75,7 +84,7 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 			router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
 			assertStatus(t, rec, http.StatusUnauthorized)
 			assertStatus(t, bearerReqBody(router, tc.method, tc.path, foreignToken, tc.body), http.StatusNotFound)
-			if tc.method == http.MethodPost {
+			if tc.method == http.MethodPost || tc.method == http.MethodPut {
 				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 				req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: ownerJWT}) //nolint:gosec // The test sends a session cookie to httptest.
 				rec := httptest.NewRecorder()
@@ -85,6 +94,42 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 		})
 	}
 
+	rec := bearerReq(router, http.MethodGet, policyPath, ownerToken)
+	assertStatus(t, rec, http.StatusOK)
+	var policy evalsvc.PublicationPolicy
+	if err := json.Unmarshal(rec.Body.Bytes(), &policy); err != nil || policy.RepoID != repo || policy.Revision != 0 || !policy.DraftPREnabled {
+		t.Fatalf("default policy: %s (%v)", rec.Body.String(), err)
+	}
+	rec = bearerReqBody(router, http.MethodPut, policyPath, ownerToken, policyBody)
+	assertStatus(t, rec, http.StatusOK)
+	if err := json.Unmarshal(rec.Body.Bytes(), &policy); err != nil || policy.Revision != 1 || policy.DraftPREnabled {
+		t.Fatalf("updated policy: %s (%v)", rec.Body.String(), err)
+	}
+	assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, ownerToken, policyBody), http.StatusConflict)
+	assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, ownerToken, `{"draft_pr_enabled":true}`), http.StatusBadRequest)
+	for _, tc := range []struct {
+		request string
+		status  int
+		checks  string
+	}{
+		{`{"revision":1,"draft_pr_enabled":true,"expected_checks":[{"app_id":8,"name":"checks / test"}]}`, http.StatusOK, `[{"app_id":8,"name":"checks / test"}]`},
+		{`{"revision":2,"draft_pr_enabled":false}`, http.StatusOK, `[{"app_id":8,"name":"checks / test"}]`},
+		{`{"revision":3,"draft_pr_enabled":true,"expected_checks":[{"app_id":8,"name":"bad\u202ename"}]}`, http.StatusBadRequest, ""},
+		{`{"revision":3,"draft_pr_enabled":true,"expected_checks":[]}`, http.StatusOK, `[]`},
+	} {
+		rec := bearerReqBody(router, http.MethodPut, policyPath, ownerToken, tc.request)
+		assertStatus(t, rec, tc.status)
+		if tc.checks != "" {
+			rec := bearerReq(router, http.MethodGet, policyPath, ownerToken)
+			assertStatus(t, rec, http.StatusOK)
+			var saved struct {
+				Checks json.RawMessage `json:"expected_checks"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil || string(saved.Checks) != tc.checks {
+				t.Fatalf("saved checks = %s, want %s (%v)", saved.Checks, tc.checks, err)
+			}
+		}
+	}
 	for _, rec := range []*httptest.ResponseRecorder{
 		cookieReq(t, router, http.MethodGet, evalPath, ownerJWT, ""),
 		cookieReq(t, router, http.MethodPost, confirmPath, ownerJWT, confirmBody),
@@ -93,7 +138,7 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 		assertStatus(t, rec, http.StatusOK)
 		var view evalsvc.View
 		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.ID != evalID || view.Revision != 2 ||
-			view.TrialID == nil || *view.TrialID != trialID {
+			view.TrialID == nil || *view.TrialID != trialID || view.AdmissionSummary.Publication != nil {
 			t.Fatalf("unexpected eval response %s (decode error %v)", rec.Body.String(), err)
 		}
 	}
@@ -104,7 +149,13 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":1,"confirm_grading":true}`), http.StatusConflict)
 	assertStatus(t, bearerReqBody(router, http.MethodPost, confirmPath, ownerToken, `{"revision":2,"confirm_grading":true}`), http.StatusOK)
 
-	rec := bearerReq(router, http.MethodGet, patchPath, ownerToken)
+	rec = bearerReqBody(router, http.MethodPost, evalPath+"/cancel", ownerToken, "")
+	assertStatus(t, rec, http.StatusOK)
+	var settled evalsvc.View
+	if err := json.Unmarshal(rec.Body.Bytes(), &settled); err != nil || settled.Status != "completed" {
+		t.Fatalf("settled cancel: %s (%v)", rec.Body.String(), err)
+	}
+	rec = bearerReq(router, http.MethodGet, patchPath, ownerToken)
 	assertStatus(t, rec, http.StatusOK)
 	if got := rec.Body.String(); got != patch {
 		t.Fatalf("patch = %q, want %q", got, patch)

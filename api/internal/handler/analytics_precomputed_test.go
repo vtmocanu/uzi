@@ -340,7 +340,7 @@ func TestAnalyticsAllTimeFilteredNeverReadsStored(t *testing.T) {
 }
 
 func TestAllTimeSectionsRegistry(t *testing.T) {
-	secs := AllTimeSections()
+	secs := AllTimeSections(0)
 	wantNames := []string{"spend", "reliability", "capacity", "quality", "flow"}
 	wantCounts := []int{25, 5, 1, 1, 1}
 	if len(secs) != len(wantNames) {

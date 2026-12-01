@@ -267,3 +267,31 @@ func (*BaseFake) RefHead(context.Context, int64, string) (string, error) {
 func (*BaseFake) CompareAncestry(context.Context, int64, string, string) (forge.Ancestry, error) {
 	return forge.AncestryUnknown, notStubbed("CompareAncestry")
 }
+
+func (*BaseFake) ResolveDraftRepository(context.Context, int64) (forge.DraftRepository, error) {
+	return forge.DraftRepository{}, notStubbed("ResolveDraftRepository")
+}
+
+func (*BaseFake) CreateDraftMergeRequest(context.Context, forge.DraftRepository, forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+	return forge.DraftMergeRequest{}, notStubbed("CreateDraftMergeRequest")
+}
+
+func (*BaseFake) GetDraftMergeRequest(context.Context, forge.DraftRepository, int64) (forge.DraftMergeRequest, error) {
+	return forge.DraftMergeRequest{}, notStubbed("GetDraftMergeRequest")
+}
+
+func (*BaseFake) ListDraftCheckRuns(context.Context, forge.DraftRepository, string) ([]forge.DraftCheckRun, error) {
+	return nil, notStubbed("ListDraftCheckRuns")
+}
+
+func (*BaseFake) ListMergeRequestsBySourceHead(context.Context, forge.DraftRepository, string) ([]forge.DraftMergeRequest, error) {
+	return nil, notStubbed("ListMergeRequestsBySourceHead")
+}
+
+func (*BaseFake) CloseMergeRequest(context.Context, forge.DraftRepository, forge.DraftMergeRequest) (forge.DraftMergeRequest, error) {
+	return forge.DraftMergeRequest{}, notStubbed("CloseMergeRequest")
+}
+
+func (*BaseFake) AddEvaluationLabel(context.Context, forge.DraftRepository, forge.DraftMergeRequest) error {
+	return notStubbed("AddEvaluationLabel")
+}

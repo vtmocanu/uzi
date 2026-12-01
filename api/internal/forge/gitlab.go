@@ -751,3 +751,31 @@ func gitlabIssueStateEvent(s IssueState) string {
 	}
 	return "reopen"
 }
+
+func (*gitLab) ResolveDraftRepository(context.Context, int64) (DraftRepository, error) {
+	return DraftRepository{}, ErrUnsupported
+}
+
+func (*gitLab) CreateDraftMergeRequest(context.Context, DraftRepository, DraftMergeRequestInput) (DraftMergeRequest, error) {
+	return DraftMergeRequest{}, ErrUnsupported
+}
+
+func (*gitLab) GetDraftMergeRequest(context.Context, DraftRepository, int64) (DraftMergeRequest, error) {
+	return DraftMergeRequest{}, ErrUnsupported
+}
+
+func (*gitLab) ListDraftCheckRuns(context.Context, DraftRepository, string) ([]DraftCheckRun, error) {
+	return nil, ErrUnsupported
+}
+
+func (*gitLab) ListMergeRequestsBySourceHead(context.Context, DraftRepository, string) ([]DraftMergeRequest, error) {
+	return nil, ErrUnsupported
+}
+
+func (*gitLab) CloseMergeRequest(context.Context, DraftRepository, DraftMergeRequest) (DraftMergeRequest, error) {
+	return DraftMergeRequest{}, ErrUnsupported
+}
+
+func (*gitLab) AddEvaluationLabel(context.Context, DraftRepository, DraftMergeRequest) error {
+	return ErrUnsupported
+}

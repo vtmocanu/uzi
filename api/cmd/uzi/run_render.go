@@ -614,6 +614,7 @@ func holdRow(r apitypes.RunDTO, now time.Time) []string {
 	if (*r.HoldReason == holdProviderUnavailable && !isProviderUnavailableHold(r)) ||
 		(*r.HoldReason == holdIterationExhausted && !isIterationHold(r)) ||
 		(*r.HoldReason == holdRunOverrideUnavailable && !isRunOverrideHold(r)) ||
+		(*r.HoldReason == holdProviderNotGranted && r.Status != statusPaused) ||
 		(*r.HoldReason == holdPhaseSwitchUnavailable && !isPhaseSwitchHold(r)) ||
 		(*r.HoldReason == holdRunEnvHistoryUnavailable && !isRunEnvHistoryHold(r)) {
 		return nil
@@ -648,6 +649,8 @@ func holdRow(r apitypes.RunDTO, now time.Time) []string {
 		clauses = append(clauses, repoAgentSourceAction(r))
 	case holdRunOverrideUnavailable:
 		clauses = append(clauses, runOverrideAction(r))
+	case holdProviderNotGranted:
+		clauses = append(clauses, providerNotGrantedAction(r))
 	case holdRunEnvHistoryUnavailable:
 		clauses = append(clauses, runEnvHistoryAction(r))
 	case holdPhaseSwitchUnavailable:
@@ -696,6 +699,8 @@ func holdReasonLabel(reason string) string {
 		return "provider URL not allowed"
 	case holdProviderBindingStale:
 		return "provider binding changed"
+	case holdProviderNotGranted:
+		return "provider access revoked"
 	default:
 		return cellText(reason)
 	}
@@ -710,6 +715,13 @@ func repoAgentSourceAction(r apitypes.RunDTO) string {
 // the marker through queued/claimed until the run starts, so only paused is an owner hold.
 func isRunOverrideHold(r apitypes.RunDTO) bool {
 	return r.Status == statusPaused && strOr(r.HoldReason, "") == holdRunOverrideUnavailable
+}
+
+// providerNotGrantedAction is the owner's next step for a provider_not_granted hold (PRD #4540 M2):
+// an admin restores the owner's access to the organization-funded key, then the owner Resumes.
+func providerNotGrantedAction(r apitypes.RunDTO) string {
+	id := cellText(r.ID)
+	return "ask an admin for access, then Resume; Resume: uzi run resume " + id + "; Cancel: uzi run cancel " + id
 }
 
 // runOverrideAction is the owner's next step for a run_override_unavailable hold (issue #3250).
@@ -877,6 +889,8 @@ func pausedHoldNotice(r apitypes.RunDTO, origin ...string) string {
 		return "held by the weekly usage reserve; " + weeklyReserveAction(r)
 	case holdProviderDestinationNotAllowed:
 		return "held, the provider's URL is not allowed by the operator; the run resumes by itself once it is allowed again, or cancel: uzi run cancel " + id
+	case holdProviderNotGranted:
+		return "held, " + holdReasonLabel(reason) + "; " + providerNotGrantedAction(r)
 	case holdProviderBindingStale:
 		return "held, its provider or key changed after the run was created, so it cannot continue; start a new run, which uses the current key, and cancel this one: uzi run cancel " + id
 	default:

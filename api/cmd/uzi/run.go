@@ -145,6 +145,10 @@ const (
 	// (final; start a new run). Resume is refused for both (409).
 	holdProviderDestinationNotAllowed = "provider_destination_not_allowed"
 	holdProviderBindingStale          = "provider_binding_stale"
+	// holdProviderNotGranted (PRD #4540 M2) holds an issue, task or chat run bound to an organization-funded
+	// provider key whose owner is no longer granted it. It never auto-promotes; the owner Resumes once an
+	// admin restores access (the next claim decides again) or cancels.
+	holdProviderNotGranted = "provider_not_granted"
 	// holdRunEnvHistoryUnavailable (PRD #4416 M2) holds a run whose claim needs a receipted secret
 	// variable version that is missing or cannot be opened, so its output cannot be masked. Resume
 	// retries the claim and parks again while the version is still missing; otherwise the owner cancels.
@@ -189,6 +193,8 @@ var nonCompletionHolds = map[string]nonCompletionHold{
 	holdProviderDestinationNotAllowed: {ownerResumable: false, announcesEntry: true, boardOwnerHold: true},
 	holdProviderBindingStale:          {ownerResumable: false, announcesEntry: true, stopsDefaultWait: true, boardOwnerHold: true},
 	holdRunEnvHistoryUnavailable:      {ownerResumable: true, announcesEntry: true, stopsDefaultWait: true, boardOwnerHold: true},
+	// PRD #4540 M2: owner-resumable (a Resume re-queues it and the next claim decides again), never auto-promoted.
+	holdProviderNotGranted: {ownerResumable: true, announcesEntry: true, stopsDefaultWait: true, boardOwnerHold: true},
 }
 
 // isNonCompletionHold reports whether reason is one of the nonCompletionHolds.
