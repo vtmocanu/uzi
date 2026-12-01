@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -44,7 +45,10 @@ import (
 // kind=supporting request (the supporting-only path) as owner 30d and all, as admin all-users 30d and as
 // the admin route scoped to the owner with window=all. The test fails when a request is not 200,
 // when a measured request takes longer than the analytics deadline (store.AnalyticsSnapshotDeadline,
-// 8 s) or when a workload has no sample. The handler clock is pinned to rsNowRFC and asserted.
+// 8 s) or when a workload has no sample. The handler clock is pinned to rsNowRFC and asserted, and
+// so is the pinned instant in the first measured response of every workload (the envelope's
+// generated_at and to). Each RESULT line also logs body_has_cross_check_kind, the count of measured
+// bodies with a "kind":"cross_check" row: a log, not a check, because the base has no such row.
 // Every result line starts with "RELIABILITY-SAMPLER".
 
 const (
@@ -55,6 +59,15 @@ const (
 )
 
 type rsWorkload struct{ name, path, jwt string }
+
+// The response patterns, tolerant of JSON whitespace: the envelope's generated_at and to (both the
+// request's pinned instant, present on the base too) and a supporting row of the cross_check kind
+// (candidate only).
+var (
+	rsGeneratedAt    = regexp.MustCompile(`"generated_at"\s*:\s*"` + regexp.QuoteMeta(rsNowRFC) + `"`)
+	rsTo             = regexp.MustCompile(`"to"\s*:\s*"` + regexp.QuoteMeta(rsNowRFC) + `"`)
+	rsCrossCheckKind = regexp.MustCompile(`"kind"\s*:\s*"cross_check"`)
+)
 
 // rsStats returns the median (mean of the middle two for an even count), nearest-rank p95 and max.
 func rsStats(in []time.Duration) (median, p95, maxD time.Duration) {
@@ -178,14 +191,24 @@ func TestAnalyticsReliabilityRouteSamplerEvidenceLiveDB(t *testing.T) {
 		}
 		var durs []time.Duration
 		statuses := map[int]int{}
-		var bytes, withSupporting, withSnapshot int
+		var bytes, withSupporting, withSnapshot, withCrossCheck int
 		var over []string
+		firstChecked := false
 		for i := 0; i < n; i++ {
 			status, body, d := do(w)
 			statuses[status]++
 			if status != http.StatusOK {
 				t.Errorf("%s request %d: status %d, want 200: %.200s", w.name, i+1, status, body)
 				continue
+			}
+			// The envelope's generated_at and to are the request's pinned instant on every live
+			// response, base and candidate alike: the first measured response of each workload proves the
+			// handler clock reached the response, not only h.now().
+			if !firstChecked {
+				firstChecked = true
+				if !rsGeneratedAt.MatchString(body) || !rsTo.MatchString(body) {
+					t.Errorf("%s: the first measured response does not carry the pinned instant %s as generated_at and to: %.300s", w.name, rsNowRFC, body)
+				}
 			}
 			if d > store.AnalyticsSnapshotDeadline {
 				over = append(over, fmt.Sprintf("%.1fms", pcMs(d)))
@@ -199,6 +222,11 @@ func TestAnalyticsReliabilityRouteSamplerEvidenceLiveDB(t *testing.T) {
 			if strings.Contains(body, `"snapshot"`) {
 				withSnapshot++
 			}
+			// A log, not a check: the base has no cross_check supporting kind. The candidate's count is
+			// compared with the sample count by the reader.
+			if rsCrossCheckKind.MatchString(body) {
+				withCrossCheck++
+			}
 		}
 		keys := make([]int, 0, len(statuses))
 		for k := range statuses {
@@ -210,8 +238,8 @@ func TestAnalyticsReliabilityRouteSamplerEvidenceLiveDB(t *testing.T) {
 			parts = append(parts, fmt.Sprintf("%d=%d", k, statuses[k]))
 		}
 		med, p95, mx := rsStats(durs)
-		logf("RESULT workload=%s path=%s samples=%d/%d statuses[%s] median=%.1fms p95=%.1fms max=%.1fms bytes=%d body_has_supporting_failures=%d body_has_snapshot=%d over_deadline=%d",
-			w.name, w.path, len(durs), n, strings.Join(parts, " "), pcMs(med), pcMs(p95), pcMs(mx), bytes, withSupporting, withSnapshot, len(over))
+		logf("RESULT workload=%s path=%s samples=%d/%d statuses[%s] median=%.1fms p95=%.1fms max=%.1fms bytes=%d body_has_supporting_failures=%d body_has_snapshot=%d body_has_cross_check_kind=%d over_deadline=%d",
+			w.name, w.path, len(durs), n, strings.Join(parts, " "), pcMs(med), pcMs(p95), pcMs(mx), bytes, withSupporting, withSnapshot, withCrossCheck, len(over))
 		ms := make([]string, len(durs))
 		for i, d := range durs {
 			ms[i] = fmt.Sprintf("%.1f", pcMs(d))

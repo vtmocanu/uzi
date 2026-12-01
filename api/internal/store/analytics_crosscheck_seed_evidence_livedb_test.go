@@ -33,7 +33,9 @@ import (
 //
 // What it adds (everything a function of the seed's rows and the literal instant 2026-11-20T12:00:00Z,
 // never of now(), random() or a run id):
-//   - targets: the seed's delivery runs (issue, task, self_improve, ci_fix, prompt) that have a repo,
+//   - targets: the seed's delivery runs (issue, task, self_improve, ci_fix, prompt) that have a repo
+//     and a terminal status (completed, failed or cancelled), so no cross_check run points at a
+//     queued or running target,
 //     numbered by (created_at, repo path, owner email, kind, issue_iid, pipeline_id) and thinned to
 //     an evenly spread subset by ordinal, sized so the total of cross_check runs is about the number
 //     of judge runs in the seed;
@@ -45,8 +47,9 @@ import (
 //     10%, base_diverged 7%, NULL 8%, agent_failure 40%, run_timeout 12%, worker_lost 8%,
 //     rate_limited 5%, provisioning_failed 5%, credential_unavailable 5% (percent of the failed runs);
 //   - 5% of the runs have a NULL finished_at (their ended instant is status_since);
-//   - ids are md5('cc4898:' || pick || ':' || round)::uuid, so a rerun on a fresh seed gives the
-//     same ids.
+//   - ids are md5('cc4898:' || pick || ':' || round)::uuid, where pick is the ordinal of the target
+//     among the picks: the ids are a function of the seed's rows (their order and count), not of the
+//     seed's generated run ids, so the same seed gives the same ids and a different seed may not.
 //
 // It ends with ANALYZE runs and logs the inserted counts by status and failure origin. Every result
 // line starts with "CROSSCHECK-SEED".
@@ -60,7 +63,7 @@ const (
 
 // ccSeedStatements run in one transaction on one connection (temp tables).
 var ccSeedStatements = []string{
-	`SELECT setseed(0.4898)`,
+	// No setseed and no random(): every choice below is a hash or an ordinal of the seed's rows.
 	`CREATE TEMP TABLE cc_target AS
 	 SELECT row_number() OVER (ORDER BY r.created_at, p.path_with_namespace, u.email, r.kind, r.issue_iid, r.pipeline_id) AS ord,
 	        r.id AS target_id, r.user_id, r.repo_id, r.created_at, r.harness
@@ -68,6 +71,7 @@ var ccSeedStatements = []string{
 	 JOIN repos p ON p.id = r.repo_id
 	 JOIN users u ON u.id = r.user_id
 	 WHERE r.kind IN ('issue', 'task', 'self_improve', 'ci_fix', 'prompt') AND r.repo_id IS NOT NULL
+	   AND r.status IN ('completed', 'failed', 'cancelled')
 	   AND u.email LIKE 'evid-%'`,
 	// t = picked targets: with every fourth pick carrying a second run, t + t/4 is about the judge count.
 	`CREATE TEMP TABLE cc_param AS
@@ -165,7 +169,8 @@ func TestAnalyticsCrossCheckSeedEvidenceLiveDB(t *testing.T) {
 	}
 	var eligible int64
 	ccSeedScan(ctx, t, conn, `SELECT count(*) FROM runs r JOIN users u ON u.id = r.user_id
-	  WHERE r.kind IN ('issue', 'task', 'self_improve', 'ci_fix', 'prompt') AND r.repo_id IS NOT NULL AND u.email LIKE 'evid-%'`, &eligible)
+	  WHERE r.kind IN ('issue', 'task', 'self_improve', 'ci_fix', 'prompt') AND r.repo_id IS NOT NULL
+	    AND r.status IN ('completed', 'failed', 'cancelled') AND u.email LIKE 'evid-%'`, &eligible)
 	if eligible < ccSeedMinTargets || judges == 0 {
 		t.Fatalf("not enough seed to extend: %d eligible targets (need %d), %d judge runs", eligible, ccSeedMinTargets, judges)
 	}

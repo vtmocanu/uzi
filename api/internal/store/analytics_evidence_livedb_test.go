@@ -1876,17 +1876,6 @@ func (h *evHarness) reliabilityEvidence() {
 	for _, ls := range latest {
 		ws = append(ws, h.latestWorkloads(ls)...)
 	}
-	if evSupportingOn() {
-		ws = append(ws, h.supportingWorkloads()...)
-		prevOnPlan := h.onPlan
-		h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
-			if prevOnPlan != nil {
-				prevOnPlan(w, mode, st, p)
-			}
-			h.logSupportingPlan(w, mode, st, p)
-		}
-		defer func() { h.onPlan = prevOnPlan }()
-	}
 	ws = evOnly(ws)
 
 	h.logf("\n######## RELIABILITY BASELINE (no %s) ########", evTerminalIdxName)
@@ -1900,6 +1889,33 @@ func (h *evHarness) reliabilityEvidence() {
 		}
 	}
 	if evSupportingOn() {
+		// Every supporting addition (the population scans, the sup- workloads and the
+		// supporting-only request shapes) runs here, after everything the base harness does
+		// before the index step, so the untouched shapes above start from the same cache and
+		// planner state on the candidate as on the base (review NB-1).
+		sws := evOnly(h.supportingWorkloads())
+		h.logSupportingSettings("rel-base")
+		prevOnPlan := h.onPlan
+		h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
+			if prevOnPlan != nil {
+				prevOnPlan(w, mode, st, p)
+			}
+			h.logSupportingPlan(w, mode, st, p)
+		}
+		prevOnTiming := h.onTiming
+		h.onTiming = func(phase string, w evWorkload, mode string, tm evTiming) {
+			if prevOnTiming != nil {
+				prevOnTiming(phase, w, mode, tm)
+			}
+			if note := evSupportingInformational(w.name, mode); note != "" {
+				h.logf("SUPPORTING-RESULT-NOTE %s %s mode=%s INFORMATIONAL: %s", phase, w.name, mode, note)
+			}
+		}
+		h.logf("\n######## SUPPORTING BASELINE (statement level) ########")
+		for _, w := range sws {
+			h.measure("rel-base", w, h.modes, true)
+		}
+		h.onPlan, h.onTiming = prevOnPlan, prevOnTiming
 		h.logf("\n######## SUPPORTING-ONLY REQUEST-LEVEL (kind=supporting: authorize, ComputeBounds, supporting statement) ########")
 		for _, sp := range h.supportingSpecs() {
 			h.timeRequests("rel-base", sp, "only")
@@ -2125,13 +2141,14 @@ func (h *evHarness) supportingWorkload(name string, owner uuid.UUID, window anal
 
 // supportingSpecs are the production kind=supporting request shapes: owner and all-users, window
 // 30d and all. The admin all-users window=all shape is stored-only for unfiltered requests and a
-// kind filter refuses it in production; it is measured here for the statement's cost in that scope.
+// kind filter refuses it in production, so it is NOT a production route: it is measured (and tagged
+// -informational in its REQUEST line) only for the statement's cost in that scope.
 func (h *evHarness) supportingSpecs() []evRelSpec {
 	return []evRelSpec{
 		{name: "supporting-owner-30d", owner: h.topOwner, window: analytics.Window30d, supportingOnly: true},
 		{name: "supporting-owner-all", owner: h.topOwner, window: analytics.WindowAll, supportingOnly: true},
 		{name: "supporting-admin-all-30d", window: analytics.Window30d, supportingOnly: true},
-		{name: "supporting-admin-all-all", window: analytics.WindowAll, supportingOnly: true},
+		{name: "supporting-admin-all-all-informational", window: analytics.WindowAll, supportingOnly: true},
 	}
 }
 
@@ -2148,14 +2165,33 @@ func evPlanScope(n map[string]any, cte string, inScope bool, out *[]string) {
 			*out = append(*out, fmt.Sprintf("Sort method=%s space_type=%s space_kB=%.0f key=%v rows=%.0f loops=%.0f temp_read_blocks=%.0f temp_written_blocks=%.0f",
 				evStr(n, "Sort Method"), evStr(n, "Sort Space Type"), evNum(n, "Sort Space Used"), n["Sort Key"],
 				evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), evNum(n, "Temp Read Blocks"), evNum(n, "Temp Written Blocks")))
+			// Per-worker sort stats: a parallel sort's leader line says nothing about a worker's spill.
+			ws, _ := n["Workers"].([]any)
+			for _, raw := range ws {
+				if wk, ok := raw.(map[string]any); ok {
+					*out = append(*out, fmt.Sprintf("  worker=%.0f Sort method=%s space_type=%s space_kB=%.0f",
+						evNum(wk, "Worker Number"), evStr(wk, "Sort Method"), evStr(wk, "Sort Space Type"), evNum(wk, "Sort Space Used")))
+				}
+			}
+		case "Gather", "Gather Merge":
+			*out = append(*out, fmt.Sprintf("%s workers_planned=%.0f workers_launched=%.0f rows=%.0f loops=%.0f",
+				nodeType, evNum(n, "Workers Planned"), evNum(n, "Workers Launched"), evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
 		case "Incremental Sort":
 			*out = append(*out, fmt.Sprintf("Incremental Sort key=%v presorted=%v rows=%.0f loops=%.0f full_sort_groups=%v pre_sorted_groups=%v temp_written_blocks=%.0f",
 				n["Sort Key"], n["Presorted Key"], evNum(n, "Actual Rows"), evNum(n, "Actual Loops"), n["Full-sort Groups"], n["Pre-sorted Groups"], evNum(n, "Temp Written Blocks")))
-		case "Unique", "Aggregate", "GroupAggregate", "HashAggregate", "WindowAgg":
+		case "Unique", "GroupAggregate", "WindowAgg":
 			*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f", nodeType, evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
+		case "Aggregate", "HashAggregate":
+			// A hashed aggregate over its memory budget spills in batches: HashAgg Batches > 1 and a
+			// non-zero Disk Usage are the signature (both absent on a plain or sorted aggregate).
+			*out = append(*out, fmt.Sprintf("%s strategy=%s rows=%.0f loops=%.0f hashagg_batches=%.0f planned_partitions=%.0f peak_memory_kB=%.0f disk_usage_kB=%.0f",
+				nodeType, evStr(n, "Strategy"), evNum(n, "Actual Rows"), evNum(n, "Actual Loops"),
+				evNum(n, "HashAgg Batches"), evNum(n, "Planned Partitions"), evNum(n, "Peak Memory Usage"), evNum(n, "Disk Usage")))
 		default:
 			if evStr(n, "Relation Name") != "" || evStr(n, "Index Name") != "" {
-				*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f", evLabel(n), evNum(n, "Actual Rows"), evNum(n, "Actual Loops")))
+				*out = append(*out, fmt.Sprintf("%s rows=%.0f loops=%.0f rows_removed_by_filter=%.0f rows_removed_by_index_recheck=%.0f exact_heap_blocks=%.0f lossy_heap_blocks=%.0f",
+					evLabel(n), evNum(n, "Actual Rows"), evNum(n, "Actual Loops"),
+					evNum(n, "Rows Removed by Filter"), evNum(n, "Rows Removed by Index Recheck"), evNum(n, "Exact Heap Blocks"), evNum(n, "Lossy Heap Blocks")))
 			}
 		}
 	}
@@ -2164,11 +2200,34 @@ func evPlanScope(n map[string]any, cte string, inScope bool, out *[]string) {
 	}
 }
 
+// evSupportingInformational returns a non-empty note when a sup- workload's result in the given plan
+// mode is informational only: production builds the admin all-users window=all document under
+// plan_cache_mode = force_custom_plan (api/internal/store/analytics_precomputed.go,
+// AnalyticsPrecomputeSession.RunBuildObserved), so its generic-plan figures are not a production path.
+func evSupportingInformational(name, mode string) string {
+	if name == "sup-admin-all-window-all" && mode == "generic" {
+		return "generic plan is not a production path for the admin all-users window=all document (built under force_custom_plan, analytics_precomputed.go RunBuildObserved)"
+	}
+	return ""
+}
+
+// logSupportingSettings logs the memory settings the supporting plans' sort and hash spill
+// behaviour depends on, as seen by the pinned EXPLAIN connection, once per phase.
+func (h *evHarness) logSupportingSettings(phase string) {
+	h.t.Helper()
+	var wm, hmm, mpw string
+	h.scalar(`SELECT current_setting('work_mem'), coalesce(current_setting('hash_mem_multiplier', true), 'unset'), current_setting('max_parallel_workers_per_gather')`, &wm, &hmm, &mpw)
+	h.logf("SUPPORTING-PLAN-SETTINGS phase=%s work_mem=%s hash_mem_multiplier=%s max_parallel_workers_per_gather=%s (the EXPLAIN connection)", phase, wm, hmm, mpw)
+}
+
 // logSupportingPlan logs, for every sup- workload EXPLAIN, the `latest` CTE's sort and scan nodes
 // and the plan-wide spill counters (the harness's own EXPLAIN line logs the totals too).
 func (h *evHarness) logSupportingPlan(w evWorkload, mode string, _ evStmt, p *evPlan) {
 	if !strings.HasPrefix(w.name, "sup-") || p.root == nil {
 		return
+	}
+	if note := evSupportingInformational(w.name, mode); note != "" {
+		h.logf("SUPPORTING-PLAN %s mode=%s INFORMATIONAL: %s", w.name, mode, note)
 	}
 	for _, cte := range []string{"latest", "win"} {
 		var lines []string
