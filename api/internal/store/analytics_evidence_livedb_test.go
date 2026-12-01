@@ -2192,11 +2192,12 @@ func (h *evHarness) reliabilityEvidence() {
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
 	h.simple(`ANALYZE runs`)
-	h.indexDefs("INDEX-FINGERPRINT rel-idx")
-	h.plannerStats("rel-idx")
+	took := time.Since(start)
 	var size int64
 	h.scalar(fmt.Sprintf("SELECT pg_relation_size('%s')", evTerminalIdxName), &size)
-	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", time.Since(start).Round(time.Millisecond), size)
+	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", took.Round(time.Millisecond), size)
+	h.indexDefs("INDEX-FINGERPRINT rel-idx")
+	h.plannerStats("rel-idx")
 	h.logDisk("with " + evTerminalIdxName)
 	h.shapeGroup = "rel-idx"
 	for _, w := range ws {
