@@ -1,12 +1,13 @@
 package workersvc
 
 import (
+	"errors"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -119,8 +120,78 @@ func TestRetainedHandoffC1HeartbeatReadoptLiveDB(t *testing.T) {
 	}
 	f.noApprovalNoRunning(t, run, g, "readopt before the first report")
 	w, _ := handoffWireReport(claim)
-	if _, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, w.request()); err == nil {
-		t.Fatal("the handoff presentation was admitted from a readopted running row")
+	if _, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, w.request()); !errors.Is(err, ErrRetainedHandoffRefused) {
+		t.Fatalf("the handoff presentation from a readopted running row = %v, want ErrRetainedHandoffRefused", err)
+	}
+	// The last leg: a later applied bound approve at the current gate revision, and the running
+	// report is then accepted on the readopted row with the claim untouched.
+	f.approveBound(t, run, 1)
+	res, err = f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, StateRequest{State: "running", ClaimGeneration: &g})
+	if err != nil || !res.Applied || res.Run.Status != "running" {
+		t.Fatalf("running after the bound approve = applied %v status %q err %v, want accepted", res.Applied, res.Run.Status, err)
+	}
+	if r := f.run(t, run); r.Status != "running" || r.ClaimGeneration != g || r.ClaimReleasedAt.Valid {
+		t.Fatalf("after the accepted running: status %q gen %d released %v, want running at %d, claim kept", r.Status, r.ClaimGeneration, r.ClaimReleasedAt.Valid, g)
+	}
+	if rc, err := f.env.q.GetRunClaimContext(f.env.ctx, run); err != nil || !rc.HumanPlanApproved {
+		t.Fatalf("human_plan_approved = %v err %v, want true after the applied approve", rc.HumanPlanApproved, err)
+	}
+}
+
+// approveBound applies a bound approve at gate revision rev through the production insert.
+func (f *cncFixture) approveBound(t *testing.T, run uuid.UUID, rev int64) {
+	t.Helper()
+	f.env.exec(`INSERT INTO run_user_inputs (run_id, kind, body, consumed_at, applied_at, disposition, gate_binding, gate_revision)
+	      VALUES ($1, 'approve_plan', '{}', now(), now(), 'applied', 'bound', $2)`, run, rev)
+}
+
+// TestRunningSwitchFenceLostReplyDepartureLiveDB is scenario S2 (c) continued: the flagged running
+// applied but its reply was lost, a credential switch was stamped, the exact retry is refused with
+// ErrRunningSwitchPending and nothing written, and the worker then leaves the registry. The
+// production heartbeat omission path decides: within budget the run is requeued with the charge, at
+// the cap it parks in recovery_wait with the custody hold open.
+func TestRunningSwitchFenceLostReplyDepartureLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int32
+	}{{"within budget", 0}, {"at the cap", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHandoffCNC(t, 3)
+			run, _ := f.gatedPresented(t)
+			claim := f.claimPayload(t, run)
+			g := claim.ClaimGeneration
+			f.listAt(t, run, g, "running")
+			f.present(t, run, claim)
+			f.approveBound(t, run, 1)
+			flagged := StateRequest{State: "running", ClaimGeneration: &g, RequireNoSwitchPending: true}
+			if res, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, flagged); err != nil || !res.Applied {
+				t.Fatalf("flagged running = %+v, %v", res, err)
+			}
+			if n, err := f.env.q.StampHeldCredentialSwitch(f.env.ctx, store.StampHeldCredentialSwitchParams{
+				Generation: pgtype.Int8{Int64: g, Valid: true}, ID: run, UserID: f.userID, WorkerID: pgconv.UUID(f.workerID)}); err != nil || n != 1 {
+				t.Fatalf("StampHeldCredentialSwitch rows=%d err=%v, want one", n, err)
+			}
+			if _, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.wkr, run, flagged); !errors.Is(err, ErrRunningSwitchPending) {
+				t.Fatalf("exact retry after the stamp = %v, want ErrRunningSwitchPending", err)
+			}
+			f.env.exec(`UPDATE runs SET status_since = now() - interval '1 hour', requeue_count = $2 WHERE id = $1`, run, tc.count)
+			holds := f.ownOpenHolds(t, run)
+			f.omit(t)
+			r := f.run(t, run)
+			if r.FailOrigin.Valid || r.FinishedAt.Valid {
+				t.Fatalf("departure failed the run: fail_origin %v finished %v", r.FailOrigin, r.FinishedAt.Valid)
+			}
+			if tc.count == 0 {
+				if r.Status != "queued" || r.RequeueCount != 1 || r.ClaimGeneration != g {
+					t.Fatalf("within budget: status %q requeue_count %d gen %d, want queued/1/%d", r.Status, r.RequeueCount, r.ClaimGeneration, g)
+				}
+			} else if r.Status != "recovery_wait" {
+				t.Fatalf("at the cap: status %q, want recovery_wait", r.Status)
+			}
+			if got := f.ownOpenHolds(t, run); got == 0 || got < holds {
+				t.Fatalf("custody holds %d -> %d, want the open hold kept", holds, got)
+			}
+		})
 	}
 }
 
@@ -242,6 +313,4 @@ func TestRetainedHandoffReadoptionResidualsLiveDB(t *testing.T) {
 			t.Fatal("the custody hold was released")
 		}
 	})
-	_ = time.Second
-	_ = capability.RetainedGateHandoffV1
 }

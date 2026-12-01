@@ -272,7 +272,7 @@ func (s *Service) retainedGateRetainable(ctx context.Context, live pgxClaimFinis
 	}()
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Error("retained gate handoff probe panicked", "run", locked.ID)
+			slog.Error("retained gate handoff probe panicked", "run", locked.ID, "panic", r)
 			ok = false
 		}
 	}()

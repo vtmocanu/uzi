@@ -407,6 +407,13 @@ func TestRunningSwitchFenceLiveDB(t *testing.T) {
 			t.Fatalf("flagged running with no stamp = applied %v err %v", res.Applied, err)
 		}
 		f.stamp(run, 1)
+		if got := snapshotRow(run); !strings.Contains(got, `"status":"running"`) {
+			t.Fatalf("after the stamp the run is %s, want it still running", got)
+		}
+		var stamped bool
+		if err := f.pool.QueryRow(f.ctx, `SELECT credential_switch_requested_at IS NOT NULL AND credential_switch_generation = 1 FROM runs WHERE id = $1`, run).Scan(&stamped); err != nil || !stamped {
+			t.Fatalf("stamp landed = %v err %v, want the switch stamped at generation 1 on the running row", stamped, err)
+		}
 	})
 
 	t.Run("a: the fence serializes with a concurrent stamp on the row lock", func(t *testing.T) {
@@ -606,47 +613,66 @@ func TestRetainedHandoffS3LiveDB(t *testing.T) {
 			t.Fatalf("requeue_count moved %d -> %d", rq1, rq2)
 		}
 	})
-	t.Run("untracked kinds fail closed", func(t *testing.T) {
+	t.Run("a paused run is refused with no write and no count", func(t *testing.T) {
 		run, claim := fresh("gated")
 		f.exec(`UPDATE runs SET status = 'paused' WHERE id = $1`, run)
-		req := f.handoff(claim)
-		if _, err := f.sendReport(run, req); err == nil {
-			t.Fatal("a paused run admitted the handoff")
-		}
+		refusedClean(t, run, f.handoff(claim), "paused")
 	})
 }
 
 // TestRetainedHandoffC1ServerHalfLiveDB: a heartbeat readoption writes `running` for a claimed
 // gated row, and the worker's unflagged first running report is then refused (the exact-approval
-// clause is status independent), leaving no approval applied.
+// clause is status independent), leaving no approval applied. A later applied bound approve at the
+// current gate revision makes the next running report accepted, in both the unflagged form C1
+// describes and the flagged S2 form.
 func TestRetainedHandoffC1ServerHalfLiveDB(t *testing.T) {
 	f := newGateFix(t, 3)
 	f.setCaps(handoffCaps...)
-	run := f.laneRun("gated")
-	f.publishGate(run, someMilestones)
-	claim := f.claimRetained(run)
-	// The flight is listed as running by a snapshot; a stale-worker requeue followed by a
-	// heartbeat that lists it readopts the row to running.
-	f.exec(`UPDATE runs SET status = 'running' WHERE id = $1`, run)
-	g := claim.ClaimGeneration
-	res, err := f.sendReport(run, StateRequest{State: "running", ClaimGeneration: &g})
-	if err != nil || res.Applied {
-		t.Fatalf("unflagged running on an unapproved gate = applied %v err %v, want refused (applied=false)", res.Applied, err)
-	}
-	if res.Run.Status != "running" {
-		t.Fatalf("echoed status %q, want running (the refused ack echoes the readopted row)", res.Run.Status)
-	}
-	var approved bool
-	if err := f.pool.QueryRow(f.ctx, `SELECT EXISTS (SELECT 1 FROM run_user_inputs WHERE run_id = $1 AND kind = 'approve_plan' AND applied_at IS NOT NULL)`, run).Scan(&approved); err != nil || approved {
-		t.Fatalf("approval applied=%v err=%v, want none", approved, err)
-	}
-	rc, err := f.q.GetRunClaimContext(f.ctx, run)
-	if err != nil || rc.HumanPlanApproved {
-		t.Fatalf("human_plan_approved = %v err %v, want false", rc.HumanPlanApproved, err)
-	}
-	// A readopted running row is not retainable on the S3 fence.
-	if _, err := f.sendReport(run, f.handoff(claim)); !errors.Is(err, ErrRetainedHandoffRefused) {
-		t.Fatalf("S3 from the readopted running row = %v, want refused", err)
+	for name, flagged := range map[string]bool{"unflagged": false, "flagged s2": true} {
+		t.Run(name, func(t *testing.T) {
+			run := f.laneRun("gated")
+			f.publishGate(run, someMilestones)
+			claim := f.claimRetained(run)
+			// The flight is listed as running by a snapshot; a stale-worker requeue followed by a
+			// heartbeat that lists it readopts the row to running.
+			f.exec(`UPDATE runs SET status = 'running' WHERE id = $1`, run)
+			g := claim.ClaimGeneration
+			res, err := f.sendReport(run, StateRequest{State: "running", ClaimGeneration: &g})
+			if err != nil || res.Applied {
+				t.Fatalf("unflagged running on an unapproved gate = applied %v err %v, want refused (applied=false)", res.Applied, err)
+			}
+			if res.Run.Status != "running" {
+				t.Fatalf("echoed status %q, want running (the refused ack echoes the readopted row)", res.Run.Status)
+			}
+			var approved bool
+			if err := f.pool.QueryRow(f.ctx, `SELECT EXISTS (SELECT 1 FROM run_user_inputs WHERE run_id = $1 AND kind = 'approve_plan' AND applied_at IS NOT NULL)`, run).Scan(&approved); err != nil || approved {
+				t.Fatalf("approval applied=%v err=%v, want none", approved, err)
+			}
+			rc, err := f.q.GetRunClaimContext(f.ctx, run)
+			if err != nil || rc.HumanPlanApproved {
+				t.Fatalf("human_plan_approved = %v err %v, want false", rc.HumanPlanApproved, err)
+			}
+			// A readopted running row is not retainable on the S3 fence.
+			if _, err := f.sendReport(run, f.handoff(claim)); !errors.Is(err, ErrRetainedHandoffRefused) {
+				t.Fatalf("S3 from the readopted running row = %v, want refused", err)
+			}
+			_, gen0, rq0, _, _ := f.rowLine(run)
+
+			// The last leg: a later applied bound approve, then the running report is accepted.
+			f.approveBound(run, 1)
+			req := StateRequest{State: "running", ClaimGeneration: &g, RequireNoSwitchPending: flagged}
+			res, err = f.sendReport(run, req)
+			if err != nil || !res.Applied || res.Run.Status != "running" {
+				t.Fatalf("running after the bound approve = applied %v status %q err %v, want accepted", res.Applied, res.Run.Status, err)
+			}
+			st, gen1, rq1, released, _ := f.rowLine(run)
+			if st != "running" || gen1 != gen0 || rq1 != rq0 || released {
+				t.Fatalf("after the accepted running: status %q gen %d->%d requeue %d->%d released %v, want running, generation and requeue unchanged, claim kept", st, gen0, gen1, rq0, rq1, released)
+			}
+			if rc, err := f.q.GetRunClaimContext(f.ctx, run); err != nil || !rc.HumanPlanApproved {
+				t.Fatalf("human_plan_approved = %v err %v, want true after the applied approve", rc.HumanPlanApproved, err)
+			}
+		})
 	}
 }
 
@@ -659,23 +685,34 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 		t.Run(lane, func(t *testing.T) {
 			run := f.laneRun(lane)
 			f.publishGate(run, someMilestones)
-			ccBefore := f.crossCheckRow(run)
+			f.seedCrossCheck(run)
+			ccBefore, intBefore := f.crossCheckRow(run), f.crossCheckInterruptedAt(run)
+			if ccBefore == "" {
+				t.Fatal("the seeded cross_checks plan row is missing")
+			}
+			if intBefore != "" {
+				t.Fatalf("seeded interrupted_at = %q, want NULL", intBefore)
+			}
 			claim := f.claimRetained(run)
 			if !claim.ResumeGateRetainable {
 				t.Fatal("claim not retainable")
 			}
+			// Observed: the recovering claim itself stamps interrupted_at on the plan row; the
+			// handoff must not move it again.
+			intClaim := f.crossCheckInterruptedAt(run)
+			t.Logf("OBS after claim: %q", intClaim)
 			g := claim.ClaimGeneration
 			_, gen0, rq0, rel0, _ := f.rowLine(run)
 			// 1. The first running report is refused (no approval).
 			if res, err := f.sendReport(run, StateRequest{State: "running", ClaimGeneration: &g}); err != nil || res.Applied || res.Run.Status != "claimed" {
 				t.Fatalf("first running = applied %v status %q err %v, want refused while claimed", res.Applied, res.Run.Status, err)
 			}
+			t.Logf("OBS after step1: %q", f.crossCheckInterruptedAt(run))
 			// 2. The fenced same-id report is retained at N.
 			res, err := f.sendReport(run, f.handoff(claim))
 			if err != nil || !res.Applied || res.GateRevision != 1 || res.Run.Status != "awaiting_approval" {
 				t.Fatalf("fenced report = %+v, %v", res, err)
 			}
-			reason := f.row(run)
 			var gateReason *string
 			if err := f.pool.QueryRow(f.ctx, `SELECT plan_cross_check_gate_reason FROM runs WHERE id = $1`, run).Scan(&gateReason); err != nil {
 				t.Fatal(err)
@@ -690,7 +727,7 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 					t.Fatalf("required lane gate reason = %v, want interrupted (a recovered claim)", gateReason)
 				}
 			}
-			_ = reason
+			t.Logf("OBS after step2: %q", f.crossCheckInterruptedAt(run))
 			// 3. Approve, then the flagged running applies.
 			f.approveBound(run, 1)
 			if res, err := f.sendReport(run, StateRequest{State: "running", ClaimGeneration: &g, RequireNoSwitchPending: true}); err != nil || !res.Applied || res.Run.Status != "running" {
@@ -699,12 +736,43 @@ func TestRetainedHandoffComposedLiveDB(t *testing.T) {
 			if _, gen1, rq1, rel1, ref := f.rowLine(run); gen1 != gen0 || rq1 != rq0 || rel1 != rel0 || ref != 0 {
 				t.Fatalf("generation/requeue/release/refusals moved: %d/%d/%v/%d", gen1, rq1, rel1, ref)
 			}
-			// 4. The cross_checks row changes only in interrupted_at, if at all.
+			// 4. The cross_checks row is unchanged apart from interrupted_at, which the claim stamped.
 			if ccAfter := f.crossCheckRow(run); ccAfter != ccBefore {
 				t.Fatalf("cross_checks row changed beyond interrupted_at:\n before %s\n after  %s", ccBefore, ccAfter)
 			}
+			if got := f.crossCheckInterruptedAt(run); got != intClaim {
+				t.Fatalf("cross_checks.interrupted_at %q -> %q, want unchanged by the handoff after the claim", intClaim, got)
+			}
 		})
 	}
+}
+
+// seedCrossCheck inserts a decided plan cross_checks row for the lead run, with a checker child
+// run, the way cross_check_gate_reason_livedb_test.go seeds one.
+func (f *gateFix) seedCrossCheck(run uuid.UUID) {
+	f.t.Helper()
+	child := uuid.New()
+	f.exec(`INSERT INTO runs (id,user_id,repo_id,kind,target_run_id,harness,report_only,budget_wall_seconds,issue_title,issue_description)
+		VALUES ($1,$2,$3,'cross_check',$4,'codex',true,1800,'check','check')`, child, f.userID, f.repoID, run)
+	f.exec(`INSERT INTO cross_checks (lead_run_id,stage,round,lead_claim_generation,plan_md,milestones,
+		required_capabilities,required_tools,size_class,base_commit,planning_diff,candidate_digest,
+		checker_run_id,checker_harness,verdict,reason_class,findings,deadline_at)
+		VALUES ($1,'plan',1,1,$2,'[]','{}','{}','s',$3,'',$4,$5,'codex','approve','approve',
+			'{"summary":"ok","items":[]}',now()+interval '30 minutes')`,
+		run, gatePlanA, strings.Repeat("a", 40), []byte{1, 2, 3}, child)
+}
+
+// crossCheckInterruptedAt is interrupted_at of the lead's plan cross_checks row ("" when NULL).
+func (f *gateFix) crossCheckInterruptedAt(run uuid.UUID) string {
+	f.t.Helper()
+	var s *string
+	if err := f.pool.QueryRow(f.ctx, `SELECT interrupted_at::text FROM cross_checks WHERE lead_run_id = $1 AND stage = 'plan' ORDER BY round DESC LIMIT 1`, run).Scan(&s); err != nil {
+		f.t.Fatalf("interrupted_at: %v", err)
+	}
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // crossCheckRow is the lead's plan cross_checks row with interrupted_at excluded ("" when none).
@@ -719,20 +787,33 @@ func (f *gateFix) crossCheckRow(run uuid.UUID) string {
 }
 
 // TestEvalTrialFlaggedReportRefusedBeforeTrialStateLiveDB: a flagged report for an eval-trial run
-// is refused by the shape fence before setEvalTrialState sees it, whatever the report would have
-// done to the trial (an awaiting_approval report fails the trial when it is NOT flagged).
+// never reaches setEvalTrialState. A malformed or un-negotiated one is refused by the shape fence
+// (ErrRetainedHandoffShape); a well-formed one from a capable worker is refused the same way
+// (typed 400, the plan's eval-trial shape rule), because setEvalTrialState would otherwise ignore the fence
+// flags: an unflagged awaiting_approval report fails the trial (evalApprovalBlocked) and a running
+// report would skip the switch fence. Either way the run and the trial row are unchanged.
 func TestEvalTrialFlaggedReportRefusedBeforeTrialStateLiveDB(t *testing.T) {
 	for name, tc := range map[string]struct {
 		capable bool
+		want    error
 		req     func(g *int64) StateRequest
 	}{
-		"s3 flag on a running report": {true, func(g *int64) StateRequest {
+		"s3 flag on a running report": {true, ErrRetainedHandoffShape, func(g *int64) StateRequest {
 			return StateRequest{State: "running", ClaimGeneration: g, RequireClaimedSource: true}
 		}},
-		"s2 flag on an awaiting_approval report": {true, func(g *int64) StateRequest {
+		"s2 flag on an awaiting_approval report": {true, ErrRetainedHandoffShape, func(g *int64) StateRequest {
 			return StateRequest{State: "awaiting_approval", ClaimGeneration: g, RequireNoSwitchPending: true}
 		}},
-		"well-formed s2 from a worker without the capability": {false, func(g *int64) StateRequest {
+		"well-formed s2 from a worker without the capability": {false, ErrRetainedHandoffShape, func(g *int64) StateRequest {
+			return StateRequest{State: "running", ClaimGeneration: g, RequireNoSwitchPending: true}
+		}},
+		"well-formed s3 from a capable worker": {true, ErrRetainedHandoffShape, func(g *int64) StateRequest {
+			sid, pid, plan := "sess-1", uuid.New(), "plan"
+			caps, tools := []string{}, []string{}
+			return StateRequest{State: "awaiting_approval", ClaimGeneration: g, SessionID: &sid, PresentationID: &pid,
+				PlanMd: &plan, RequiredCapabilities: &caps, RequiredTools: &tools, RequireClaimedSource: true}
+		}},
+		"well-formed s2 from a capable worker": {true, ErrRetainedHandoffShape, func(g *int64) StateRequest {
 			return StateRequest{State: "running", ClaimGeneration: g, RequireNoSwitchPending: true}
 		}},
 	} {
@@ -742,7 +823,14 @@ func TestEvalTrialFlaggedReportRefusedBeforeTrialStateLiveDB(t *testing.T) {
 			if tc.capable {
 				worker.ProtocolCapabilities = append(append([]string{}, worker.ProtocolCapabilities...), capability.RetainedGateHandoffV1)
 			}
-			before := mustRun(t, pf.env, id)
+			trialRow := func() string {
+				var s string
+				if err := pf.env.pool.QueryRow(pf.env.ctx, `SELECT to_jsonb(t)::text FROM eval_trials t WHERE run_id = $1`, id).Scan(&s); err != nil {
+					t.Fatalf("eval_trials row: %v", err)
+				}
+				return s
+			}
+			before, trialBefore := mustRun(t, pf.env, id), trialRow()
 			g := before.ClaimGeneration
 			for _, send := range []func() error{
 				func() error { _, _, err := pf.svc.SetState(pf.env.ctx, worker, id, tc.req(&g)); return err },
@@ -751,13 +839,16 @@ func TestEvalTrialFlaggedReportRefusedBeforeTrialStateLiveDB(t *testing.T) {
 					return err
 				},
 			} {
-				if err := send(); !errors.Is(err, ErrRetainedHandoffShape) {
-					t.Fatalf("flagged eval-trial report = %v, want ErrRetainedHandoffShape", err)
+				if err := send(); !errors.Is(err, tc.want) {
+					t.Fatalf("flagged eval-trial report = %v, want %v", err, tc.want)
 				}
 			}
 			after := mustRun(t, pf.env, id)
 			if after.Status != before.Status || after.FailureReason != before.FailureReason || after.ClaimReleasedAt.Valid {
 				t.Fatalf("a refused flagged report moved the trial run: %s -> %s", before.Status, after.Status)
+			}
+			if got := trialRow(); got != trialBefore {
+				t.Fatalf("a refused flagged report changed the trial row:\n before %s\n after  %s", trialBefore, got)
 			}
 		})
 	}

@@ -16,9 +16,8 @@ import (
 // semantic presentation the report resolved, and the presented-payload inputs describing exactly
 // what those parameters write. The witness fields of fields are left for the caller.
 type awaitingApprovalGate struct {
-	params   store.SetRunAwaitingApprovalParams
-	semantic *apitypes.SemanticGatePresentation
-	fields   gateReportFields
+	params store.SetRunAwaitingApprovalParams
+	fields gateReportFields
 }
 
 // awaitingApprovalGateFields builds an awaiting_approval report's write parameters and its
@@ -65,8 +64,7 @@ func awaitingApprovalGateFields(ctx context.Context, q Store, owned store.Run, w
 		bindGatedAwaitingApproval(owned, req, semanticPresentation != nil, &approvalParams)
 	}
 	return awaitingApprovalGate{
-		params:   approvalParams,
-		semantic: semanticPresentation,
+		params: approvalParams,
 		fields: gateReportFields{
 			semantic:           semanticPresentation,
 			planMd:             approvalParams.PlanMd,

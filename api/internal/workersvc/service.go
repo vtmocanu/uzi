@@ -4447,7 +4447,8 @@ type StateRequest struct {
 	// RequireClaimedSource (issue #4158, feature retained_gate_handoff_v1) makes an awaiting_approval
 	// report a retain-only re-presentation: it is admitted only from a `claimed` run, or as the exact
 	// retry of its own lost ACK, and any other source answers ErrRetainedHandoffRefused with no
-	// write and no refusal count.
+	// write and no refusal count. Either flag on an eval-trial run is refused with
+	// ErrRetainedHandoffShape (400) before the trial state machine sees the report.
 	RequireClaimedSource bool `json:"require_claimed_source,omitempty"`
 	// CompletionFinalHead is the durably delivered final SHA, negotiated separately from permits.
 	CompletionFinalHead *string `json:"completion_final_head,omitempty"`
@@ -4982,6 +4983,12 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	}
 
 	if owned.Kind == runkind.EvalTrial {
+		// Issue #4158: an eval trial never takes the retained handoff, so any flagged report is
+		// refused here as a shape violation (400) with no write, before setEvalTrialState could
+		// ignore the fence flags.
+		if req.RequireClaimedSource || req.RequireNoSwitchPending {
+			return owned, false, ErrRetainedHandoffShape
+		}
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
 
