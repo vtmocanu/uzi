@@ -52,6 +52,10 @@ import type {
   AnalyticsCapacityUsageWaitDTO,
   AnalyticsCapacityNotTrackedDTO,
   AnalyticsCapacityEffectiveScopeDTO,
+  AnalyticsCapacitySlotsDTO,
+  AnalyticsCapacitySlotsBucketDTO,
+  AnalyticsCapacitySlotsEffectiveScopeDTO,
+  AnalyticsCapacitySlotsExcludedDTO,
   AnalyticsCapacityGaugeBaseDTO,
   AnalyticsCapacityAnthropicIdentityDTO,
   AnalyticsCapacityAnthropicGaugeDTO,
@@ -160,6 +164,7 @@ import type {
   AdminUsage,
   SelfUsage,
   UserSettings,
+  SlackNotifyPrefs,
   CatalogDefault,
   CrossCheckPinDTO,
   CatalogEntry,
@@ -284,6 +289,8 @@ import usageZero from "../../../fixtures/api-contract/usage.zero.json";
 import usageFull from "../../../fixtures/api-contract/usage.full.json";
 import runOutcomesZero from "../../../fixtures/api-contract/run_outcomes.zero.json";
 import runOutcomesFull from "../../../fixtures/api-contract/run_outcomes.full.json";
+import slackNotifyPrefsZero from "../../../fixtures/api-contract/slack_notify_prefs.zero.json";
+import slackNotifyPrefsFull from "../../../fixtures/api-contract/slack_notify_prefs.full.json";
 import userSettingsZero from "../../../fixtures/api-contract/user_settings.zero.json";
 import userSettingsFull from "../../../fixtures/api-contract/user_settings.full.json";
 import effectiveSettingsZero from "../../../fixtures/api-contract/effective_settings.zero.json";
@@ -1076,6 +1083,20 @@ import type { AdminSharedProvider, AdminSharedProviderList, ProviderDTO } from "
   const userZero: UserZero = adminUserUsageZero;
   const adminZero: Omit<ZeroOf<AdminUsage, "users">, "factory"> & { factory: SelfZero } = adminUsageZero;
   void userZero; void adminZero;
+}
+
+// ── SlackNotifyPrefs (PRD #4849) ────────────────────────────────────────────
+// All-scalar DTO: the literal unions widen to string in the recorded fixtures, whose
+// zero value is the empty string (Go's zero SlackNotifyPrefsDTO, not the API default).
+{
+  const _slackPrefsMissing: never = null as unknown as Exclude<keyof SlackNotifyPrefs, keyof typeof slackNotifyPrefsFull>;
+  const _slackPrefsExtra: never = null as unknown as Exclude<keyof typeof slackNotifyPrefsFull, keyof SlackNotifyPrefs>;
+  const _slackPrefsZero: ZeroOf<SlackNotifyPrefs> = slackNotifyPrefsZero;
+  const _slackPrefsFull: Widen<SlackNotifyPrefs> = slackNotifyPrefsFull;
+  void _slackPrefsMissing;
+  void _slackPrefsExtra;
+  void _slackPrefsZero;
+  void _slackPrefsFull;
 }
 
 // ── UserSettings (M2) ───────────────────────────────────────────────────────
@@ -2093,6 +2114,8 @@ const dtos: { stem: string; nullable: boolean }[] = [
   { stem: "admin_user_usage", nullable: true },
   { stem: "admin_usage", nullable: true },
   { stem: "user_settings", nullable: true },
+  // PRD #4849: four scalar strings, no nullable field, so zero.json carries no null.
+  { stem: "slack_notify_prefs", nullable: false },
   // PRD #3254 M2: all three carry nulls in zero.json (nil slices, nil pointers).
   { stem: "effective_settings", nullable: true },
   { stem: "effective_settings_start_preview", nullable: true },
@@ -2702,9 +2725,36 @@ describe("analytics capacity contract (issue #4731)", () => {
   const _codexId: never = null as unknown as AnalyticsKeyDiff<AnalyticsCapacityCodexIdentityDTO, Full["gauges"]["codex"]["identities"][number]>;
   type GaugeBase = AnalyticsCapacityGaugeBaseDTO;
   const _base: never = null as unknown as Exclude<keyof GaugeBase, keyof Full["gauges"]["anthropic"]>;
+  // The sampled worker slots (issue #4893): the slots member is optional on the type and present in
+  // the full fixture, so its own types are compared against the fixture's member.
+  type FullSlots = Full["slots"];
+  const _slots: never = null as unknown as AnalyticsKeyDiff<AnalyticsCapacitySlotsDTO, FullSlots>;
+  const _slotsScope: never = null as unknown as AnalyticsKeyDiff<AnalyticsCapacitySlotsEffectiveScopeDTO, FullSlots["effective_scope"]>;
+  const _slotsBucket: never = null as unknown as AnalyticsKeyDiff<AnalyticsCapacitySlotsBucketDTO, FullSlots["buckets"][number]>;
+  const _slotsExcluded: never = null as unknown as AnalyticsKeyDiff<AnalyticsCapacitySlotsExcludedDTO, FullSlots["buckets"][number]["excluded"]>;
+  // Nullability of the exported types themselves.
+  const _slotsOptional: Record<never, never> extends Pick<AnalyticsCapacityDTO, "slots"> ? true : never = true;
+  const _slotsNotNull: IsNullable<AnalyticsCapacityDTO["slots"]> extends false ? true : never = true;
+  type SlotsBucket = AnalyticsCapacitySlotsBucketDTO;
+  const _historyNullable: IsNullable<AnalyticsCapacitySlotsDTO["history_start"]> extends true ? true : never = true;
+  const _slotsBucketsNotNull: IsNullable<AnalyticsCapacitySlotsDTO["buckets"]> extends false ? true : never = true;
+  const _selectorsNotNull: IsNullable<AnalyticsCapacitySlotsEffectiveScopeDTO["unattributed_selectors"]> extends false ? true : never = true;
+  const _scopeReasonNullable: IsNullable<AnalyticsCapacitySlotsEffectiveScopeDTO["reason"]> extends true ? true : never = true;
+  const _onlineNullable: IsNullable<SlotsBucket["online_slots"]> extends true ? true : never = true;
+  const _onlineReasonNullable: IsNullable<SlotsBucket["online_slots_reason"]> extends true ? true : never = true;
+  const _occupancyNullable: IsNullable<SlotsBucket["ordinary_occupancy"]> extends true ? true : never = true;
+  const _crossNullable: IsNullable<SlotsBucket["cross_check_lane_active"]> extends true ? true : never = true;
+  const _chatNullable: IsNullable<SlotsBucket["chat_active"]> extends true ? true : never = true;
+  const _occupancyReasonNullable: IsNullable<SlotsBucket["occupancy_reason"]> extends true ? true : never = true;
+  const _usePctNullable: IsNullable<SlotsBucket["slot_use_pct"]> extends true ? true : never = true;
+  const _usePctReasonNullable: IsNullable<SlotsBucket["slot_use_pct_reason"]> extends true ? true : never = true;
+  const _counterNotNull: IsNullable<SlotsBucket["sampled_slots"]> extends false ? true : never = true;
   void [
     _top, _filters, _occ, _pop, _lim, _occCell, _occBucket, _wait, _waitCell, _waitBucket, _nt, _gauges, _anth,
-    _codex, _scope, _anthId, _codexId, _base,
+    _codex, _scope, _anthId, _codexId, _base, _slots, _slotsScope, _slotsBucket, _slotsExcluded, _slotsOptional,
+    _slotsNotNull, _historyNullable, _slotsBucketsNotNull, _selectorsNotNull, _scopeReasonNullable, _onlineNullable,
+    _onlineReasonNullable, _occupancyNullable, _crossNullable, _chatNullable, _occupancyReasonNullable,
+    _usePctNullable, _usePctReasonNullable, _counterNotNull,
   ];
 
   it("accepts the full fixture", () => {
@@ -2719,6 +2769,20 @@ describe("analytics capacity contract (issue #4731)", () => {
     expect(full.usage_wait.current).toEqual({ count: 1, n: 1, share: 1.5, reason: "x" });
     expect(full.usage_wait.buckets[0].index).toBe(1);
     expect(full.not_tracked[0].value).toBe(1.5);
+    expect(full.slots?.time_basis).toBe("x");
+    expect(full.slots?.history_start).toBe("x");
+    expect(full.slots?.effective_scope).toEqual({ user: "x", unattributed_selectors: ["x"], reason: "x" });
+    expect(full.slots?.outside_calendar).toBe(true);
+    expect(full.slots?.outside_calendar_samples).toBe(1);
+    expect(full.slots?.buckets[0].index).toBe(1);
+    expect(full.slots?.buckets[0].online_slots).toBe(1.5);
+    expect(full.slots?.buckets[0].occupancy_reason).toBe("x");
+    expect(full.slots?.buckets[0].excluded).toEqual({
+      unattributed: 1,
+      unknown_cap: 1,
+      capacity_unknown_slots: 1,
+      occupancy_unknown_slots: 1,
+    });
     expect(full.gauges.anthropic.identities[0].limits.status).toBe("x");
     expect(full.gauges.anthropic.identities[0].user_id).toBe("x");
     expect(full.gauges.codex.vault_state_basis).toBe("x");
@@ -2743,6 +2807,8 @@ describe("analytics capacity contract (issue #4731)", () => {
     expect(zero.usage_wait.current.share).toBeNull();
     expect(zero.usage_wait.buckets).toBeNull();
     expect(zero.not_tracked).toBeNull();
+    // slots is omitted from the zero marshal (an optional pointer), never null.
+    expect("slots" in zero).toBe(false);
     expect(zero.gauges.anthropic.reason).toBeNull();
     expect(zero.gauges.anthropic.set_state).toBeNull();
     expect(zero.gauges.anthropic.identities).toBeNull();
@@ -2750,6 +2816,31 @@ describe("analytics capacity contract (issue #4731)", () => {
     expect(zero.gauges.codex.identities).toBeNull();
     expect(zero.gauges.codex.truncated).toBe(false);
     expect(zero.occupancy.time_basis).toBe("");
+  });
+
+  it("types a stored document built before the slots existed", () => {
+    // A stored all-time document from before issue #4893 has no slots member and still lists
+    // slot_count and utilization as not tracked. It must stay assignable to the current type.
+    const current = analyticsCapacityFull as unknown as AnalyticsCapacityDTO;
+    const { slots: dropped, ...withoutSlots } = current;
+    void dropped;
+    const legacy: AnalyticsCapacityDTO = {
+      ...withoutSlots,
+      not_tracked: [
+        { measure: "historical_provider_headroom", value: null, reason: "not_tracked" },
+        { measure: "slot_count", value: null, reason: "not_tracked" },
+        { measure: "utilization", value: null, reason: "not_tracked" },
+        { measure: "parked_duration", value: null, reason: "not_tracked" },
+      ],
+    };
+    expect("slots" in legacy).toBe(false);
+    expect(legacy.slots).toBeUndefined();
+    expect(legacy.not_tracked.map((m) => m.measure)).toEqual([
+      "historical_provider_headroom",
+      "slot_count",
+      "utilization",
+      "parked_duration",
+    ]);
   });
 });
 

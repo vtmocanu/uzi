@@ -69,7 +69,7 @@ func scPublish(t *testing.T, f *anFixture, section string) {
 	err := sess.RunBuild(context.Background(), func(ctx context.Context, s *store.AnalyticsSnapshot, c int64) error {
 		counter = c
 		var berr error
-		docs, berr = buildAllTimeDocs(ctx, s, f.now, section)
+		docs, berr = buildAllTimeDocs(ctx, s, f.now, section, 0)
 		return berr
 	})
 	if err != nil {
@@ -174,7 +174,7 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 				}
 				all = append(all, variant{section, v, scLive(t, f, ctx, s, req, T)})
 			}
-			d, err := buildAllTimeDocs(ctx, s, T, section)
+			d, err := buildAllTimeDocs(ctx, s, T, section, 0)
 			if err != nil {
 				return err
 			}
@@ -651,7 +651,7 @@ func TestAllTimeFlowWaitingNowIsFrozenLiveDB(t *testing.T) {
 // scBuildAll runs one scheduler pass that publishes every section.
 func scBuildAll(t *testing.T, f *anFixture) {
 	t.Helper()
-	sched := analyticsprecompute.NewWithClock(f.pool, 4*time.Hour, AllTimeSections(), func() time.Time { return f.now })
+	sched := analyticsprecompute.NewWithClock(f.pool, 4*time.Hour, AllTimeSections(0), func() time.Time { return f.now })
 	before := sched.Checks()
 	if n, err := sched.Pass(context.Background()); err != nil || n != 0 {
 		t.Fatalf("Pass = (%d, %v), want (0, nil)", n, err)
@@ -672,7 +672,7 @@ func TestAllTimeSchedulerPublishesEverySectionLiveDB(t *testing.T) {
 
 	scBuildAll(t, f)
 	total := 0
-	for _, sec := range AllTimeSections() {
+	for _, sec := range AllTimeSections(0) {
 		st, err := store.ReadAnalyticsPrecomputeStatus(context.Background(), f.pool, sec.Name, sec.Keys)
 		if err != nil || st.Present != int64(len(sec.Keys)) || !st.OldestGeneratedAt.Equal(f.now) || st.FailureCount != 0 {
 			t.Fatalf("%s: status %+v (%v), want %d keys generated at %v", sec.Name, st, err, len(sec.Keys), f.now)
@@ -742,7 +742,7 @@ func scBuild(t *testing.T, sess *store.AnalyticsPrecomputeSession, f *anFixture,
 	err := sess.RunBuild(context.Background(), func(ctx context.Context, s *store.AnalyticsSnapshot, c int64) error {
 		counter = c
 		var berr error
-		docs, berr = buildAllTimeDocs(ctx, s, f.now, section)
+		docs, berr = buildAllTimeDocs(ctx, s, f.now, section, 0)
 		return berr
 	})
 	if err != nil {

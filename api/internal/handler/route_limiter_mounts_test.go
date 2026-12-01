@@ -578,6 +578,7 @@ var wantRouteMounts = []routeMount{
 	{"PUT", "/api/modules/{module_id}/user-data/", noLimiter},
 	{"DELETE", "/api/modules/{module_id}/user-data/", noLimiter},
 	{"GET", "/api/me/slack/", noLimiter},
+	{"GET", "/api/me/slack/prefs", noLimiter},
 	// PRD #1349 M5: the owner-wide custody hold list + aggregate. Owner-scoped RequireUser read,
 	// no forge call, no token spend → noLimiter, like the owner recovery-archive reads.
 	{"GET", "/api/recovery/holds", noLimiter},
@@ -1224,6 +1225,7 @@ var wantRouteMounts = []routeMount{
 	{"PUT", "/api/me/secrets/anthropic_token", noLimiter},
 	{"PUT", "/api/me/settings/", noLimiter},
 	{"PUT", "/api/me/slack/notify", noLimiter},
+	{"PUT", "/api/me/slack/prefs", noLimiter},
 	{"PUT", "/api/me/slack/override", limSlackDM},
 	{"PUT", "/api/repos/{id}", noLimiter},
 	{"PUT", "/api/repos/{id}/board/columns", noLimiter},
