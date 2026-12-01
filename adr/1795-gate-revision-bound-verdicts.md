@@ -235,7 +235,7 @@ implementation turn, a recovery attempt or a provider call.
 - **Capability and S1, `resume_gate_retainable`.** The capability is `retained_gate_handoff_v1`;
   the claim field is sent only to a worker that advertises it, and an absent field means the
   worker does not admit. The api computes it in the claim transaction under a savepoint (any
-  error yields `false`, never a failed claim), from locked reads only. It is true only for a
+  error yields `false`, never a failed claim), the run row is read locked; the other reads are plain SELECTs inside the rolled-back savepoint. It is true only for a
   Claude run on the gated or required lane, status `claimed`, not approved, with the exact
   session, revision, presentation, snapshot digest and plan/milestone content the persisted gate
   carries, and with no semantic-planning, checkpoint-witness or revise shape. The check builds
@@ -260,15 +260,17 @@ implementation turn, a recovery attempt or a provider call.
   with the server proof, the in-place switch hold open and the exact-hold bootstrap below
   satisfied, the Claude worker runs the ordering above. Admission requires the first `running`
   ACK to have been `claimed` and unapplied, so a row already readopted to `running` stays on
-  today's route (next paragraph). The report is sent once, by a dedicated single-send client
-  branch: no registration evidence, no checkpoint publication, no stripping resend, and the body
+  today's route (next paragraph). The report is one logical send, by a dedicated single-send client
+  branch with no field-stripping or degraded resend (the client may re-POST the identical bytes on a transient transport error): no registration evidence, no checkpoint publication, no stripping resend, and the body
   must survive redaction unchanged; a 400, 409, strict-decode error or unknown ACK is a custody
   stop. The registry phases advance only on applied ACKs.
 - **Custody stop.** Revise (revise keeps precedence over a buffered approve), a credential switch,
   an uncertain receipt, a legacy reply without receipts, an ownership change, pause, disk, wall
   or shutdown before recovery, and any refusal or unknown answer to a flagged report end the
   flight with the clone, journal, guarded inventory and recovery hold kept, and no failed report.
-  A reject or the approval timeout fails the run visibly, custody kept.
+  A reject, the approval timeout, a definitive refusal of the approval and a trusted-execution
+  refusal fail the run visibly, custody kept. A queued revise is not applied: the api still marks
+  the gate retainable, so each reclaim stops again until the requeue cap (not proven by a test).
 - **Custody authority (worker side).** While the handoff is unrecovered, a worker-side authority
   refuses recovery-hold release, settle and FINAL for any generation below the protected
   generation G (omitted or unknown generations included) before any request: no POST, no
@@ -288,8 +290,9 @@ implementation turn, a recovery attempt or a provider call.
 Readoption (heartbeat: frozen readopt, fail and requeue of runs missing from the snapshot, one
 transaction) interacts with the handoff as follows; the LiveDB cases a to d2 pin it.
 
-- A stale-worker requeue before the presentation is requeued and charged within budget; the next
-  claim at G+1 is unapproved, so the handoff runs again at the same revision N.
+- A heartbeat departure after the presentation is requeued and charged within budget; the G+1
+  reclaim re-runs the handoff at the same revision N (case b). No LiveDB case pins a charged
+  requeue before the presentation.
 - At the requeue cap the recovery hold stays open and the run parks in `recovery_wait`; it is not
   failed `worker_lost`.
 - A readoption to `running` after the claim makes S3 refuse the presentation and the flight stops
@@ -323,6 +326,9 @@ That is identical on the base, recorded and not fixed here.
 - Restore-route claims, claims without the in-place switch hold, and claims against an api without
   `recovery_held_publication_v2`.
 - The `PendingRecoveryCaptureError` site.
+- Worker-memory receipt continuations, fresh resumes, eval trials, flights without an in-place
+  credential route, and a reclaim on a different worker (no retained journal there) keep today's
+  behaviour.
 
 ## Alternatives considered
 

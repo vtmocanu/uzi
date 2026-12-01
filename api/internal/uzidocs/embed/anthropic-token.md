@@ -408,12 +408,30 @@ regardless of the worker.
   required check that was forced to a human gate) and the worker is reclaimed
   before you approve, a Claude run now gets the same gate back unchanged: the
   worker re-presents the same plan at the same revision, waits for your
-  approval, and only then restarts, so the run no longer loops waiting for an
-  approval it cannot receive. A pending token switch, a plan revision, an
-  uncertain approval, a pause or a shutdown at that moment stop the worker with
-  your work kept and no failure recorded; the next claim picks the gate up, and
-  you may need to approve again. Rejecting the plan or letting the approval
-  time out fails the run as usual.
+  approval, and only then restarts, so a plain approve (no pending input) no
+  longer loops waiting for an approval it cannot receive. What happens when
+  something else is pending at that moment depends on the case, and none of
+  them records a failure or discards your work:
+
+  - **Pending token switch:** the worker stops with your work kept; the switch
+    is not served at that moment, and the next claim clears it, so you may
+    need to approve again.
+  - **Pending plan revision:** not served yet. The worker stops with your work
+    kept, but the api still treats the gate as retainable, so every reclaim
+    re-presents the gate and stops again on the same pending revision, and an
+    approve cannot get past it. The run repeats these stops until the requeue
+    cap parks it in `recovery_wait` for you (that bound is expected but not yet
+    proven by a test). Cancel the run, or wait for the remaining work in
+    [#4158](https://github.com/vtmocanu/uzi/issues/4158); see
+    [Recovering from a transient interruption](run-recovery-wait.md) for the
+    park and [Recovering unpublished work](run-recovery.md) for kept work.
+  - **Uncertain approval or shutdown:** the worker stops with your work kept;
+    the next claim picks the gate up, and you may need to approve again.
+  - **Pause:** the worker stops, and there is no next claim until you resume
+    the run (see [run-pause.md](run-pause.md)).
+
+  Rejecting the plan, letting the approval time out, a definitive refusal of
+  the approval, or a trusted-execution refusal fails the run visibly.
 
   Not covered, and tracked in [#4158](https://github.com/vtmocanu/uzi/issues/4158)
   (which stays open): serving a token switch or a revision at that restart
@@ -421,9 +439,12 @@ regardless of the worker.
   or `set-token` still ends the worker's attempt with your work kept, rather
   than being applied at that moment), gates that carry semantic planning,
   have no saved session or a checkpoint witness, workers or api versions
-  without the matching capabilities, and restore-route claims. Those keep the
-  previous behaviour, where the api refuses the restarted flight's `running`
-  report unless an applied approval is bound to the gate's current revision.
+  without the matching capabilities, restore-route claims, worker-memory
+  receipt continuations, fresh resumes, eval trials, flights without an
+  in-place credential route, and a reclaim on a different worker (no retained
+  journal there). Those keep the previous behaviour, where the api refuses the
+  restarted flight's `running` report unless an applied approval is bound to
+  the gate's current revision.
   Retiring that release path is tracked in
   [#4201](https://github.com/vtmocanu/uzi/issues/4201). Cancelling
   such a run is a separate decision from what happens to work it preserved:
