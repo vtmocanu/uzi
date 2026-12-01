@@ -67,7 +67,18 @@ const (
 	// hevFullRowsPerProvider is the row count of the full seed of one table: 200 fleet identities x 90
 	// days plus 2 P4 identities x 365 days, 288 grid points a day.
 	hevFullRowsPerProvider = (200*hevFleetDays + 2*hevTopDays) * hevGridPerDay
+	// hevSlotSeedRows is the row count of the full #4893 worker slot seed (worker_capacity_samples). It
+	// duplicates slotsEvFullRows in api/internal/handler/analytics_capacity_slots_evidence_livedb_test.go
+	// because the two test packages differ; the combined estimate only means something on exactly the
+	// full slot seed, so a partial seed must not qualify a full run.
+	hevSlotSeedRows = 14_011_200
 )
+
+// hevSeedStrict reports whether the seeds are the full ones: at least hevSeedMinRuns store-seed runs and
+// exactly hevSlotSeedRows worker_capacity_samples rows. Anything else can only be a SMOKE run.
+func hevSeedStrict(seedRuns, slotSamples int64) bool {
+	return seedRuns >= hevSeedMinRuns && slotSamples == hevSlotSeedRows
+}
 
 // ---- seed model ---------------------------------------------------------------------------------
 
@@ -1057,7 +1068,8 @@ type hevCapResult struct {
 // hevCapProto mirrors the planned capHeadroomBytes: encode the whole member; when it is over the cap,
 // start from the longest prefix whose identity lengths fit, then re-encode and evict the last
 // identity of the combined order (Claude identities, then Codex) until the member fits. It errors
-// unless the result is the longest prefix that fits (the prefix one longer encodes over the cap).
+// unless the result is the longest prefix that fits (the prefix one longer encodes over the cap), where
+// a prefix of every identity is never a candidate once the whole member was over the cap.
 func hevCapProto(h hevProtoHeadroom, capBytes int) (hevCapResult, error) {
 	res := hevCapResult{Total: len(h.Anthropic.Identities) + len(h.Codex.Identities)}
 	enc := func(l int, trunc bool) (int, error) {
@@ -1098,6 +1110,9 @@ func hevCapProto(h hevProtoHeadroom, capBytes int) (hevCapResult, error) {
 		sum += n
 		l++
 	}
+	// The whole member is over the cap, so at least the last identity goes: size_truncated may be
+	// true only when someone was dropped (the length sum alone can reach every identity).
+	l = max(0, min(l, res.Total-1))
 	var size int
 	for {
 		if size, err = enc(l, true); err != nil {
@@ -1118,7 +1133,11 @@ func hevCapProto(h hevProtoHeadroom, capBytes int) (hevCapResult, error) {
 		if res.NextBytes, err = enc(l+1, true); err != nil {
 			return res, err
 		}
-		if res.NextBytes <= capBytes {
+		// The prefix that keeps every identity (l+1 == Total) is not a candidate: size_truncated is true
+		// only when someone was dropped. The flag encodes one byte shorter than its absence ("true" against
+		// "false"), so at the boundary, an untruncated encoding exactly one byte over the cap, the whole
+		// member with the flag would fit, which is the outcome this rule excludes.
+		if l+1 < res.Total && res.NextBytes <= capBytes {
 			return res, fmt.Errorf("the prefix of %d identities encodes to %d bytes, still under the cap %d: %d is not the longest prefix", l+1, res.NextBytes, capBytes, l)
 		}
 	}
@@ -1797,6 +1816,28 @@ func hevTestProto(t *testing.T, nClaude, nCodex int) (hevProtoHeadroom, hevCal) 
 	return hevBuildProto(hevExpectClaude(cl, cal), hevExpectCodex(cx, cal), cal, true, "all"), cal
 }
 
+// TestHevSeedStrict: only the full store seed with exactly the full #4893 slot seed is strict; an empty
+// or a partial slot seed (or too few runs) is not, so a scale-1 run on it fails preflight.
+func TestHevSeedStrict(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		runs, slots int64
+		want        bool
+	}{
+		{"full", hevSeedMinRuns, hevSlotSeedRows, true},
+		{"more runs", hevSeedMinRuns + 1, hevSlotSeedRows, true},
+		{"no slots", hevSeedMinRuns, 0, false},
+		{"one slot row", hevSeedMinRuns, 1, false},
+		{"partial slots", hevSeedMinRuns, hevSlotSeedRows - 1, false},
+		{"extra slots", hevSeedMinRuns, hevSlotSeedRows + 1, false},
+		{"few runs", hevSeedMinRuns - 1, hevSlotSeedRows, false},
+	} {
+		if got := hevSeedStrict(c.runs, c.slots); got != c.want {
+			t.Errorf("%s: hevSeedStrict(%d, %d) = %v, want %v", c.name, c.runs, c.slots, got, c.want)
+		}
+	}
+}
+
 func TestHevCapProtoFitsWhole(t *testing.T) {
 	h, _ := hevTestProto(t, 2, 2)
 	res, err := hevCapProto(h, hevCapBytes)
@@ -1832,6 +1873,29 @@ func TestHevCapProtoEvictsCodexFirstThenClaude(t *testing.T) {
 	}
 	if res.Kept != 4 || res.KeptBytes != four || res.KeptCodex != 0 || res.NextBytes != five || res.KeptBytes > five-1 {
 		t.Errorf("result %+v, want 4 Claude identities at %d bytes and the next prefix at %d", res, four, five)
+	}
+}
+
+// TestHevCapProtoOneByteOver: the untruncated encoding is exactly one byte over the cap; the member is
+// truncated, so at least one identity must have been dropped (never size_truncated with all kept).
+func TestHevCapProtoOneByteOver(t *testing.T) {
+	h, _ := hevTestProto(t, 2, 2)
+	full, err := hevEncLen(hevProtoPrefix(h, 4, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := hevCapProto(h, full-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.FullBytes != full || !res.SizeTruncated {
+		t.Fatalf("result %+v, want the full encoding %d bytes and size_truncated", res, full)
+	}
+	if res.Kept >= res.Total {
+		t.Errorf("kept %d of %d identities, want at least one dropped", res.Kept, res.Total)
+	}
+	if res.KeptBytes > full-1 {
+		t.Errorf("kept encoding %d bytes, over the cap %d", res.KeptBytes, full-1)
 	}
 }
 

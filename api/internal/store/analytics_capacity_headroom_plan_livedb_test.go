@@ -33,22 +33,35 @@ import (
 //     reads are logged only: over every owner the planner may reasonably choose another path.
 //   - In both: no Sort node sits between a Limit and the sample scan below it, so each probe stops at
 //     its first index entry instead of sorting a range, and at least three such probes exist (the
-//     scan's first and recursive steps and the first-sample probe), so a plan that lost them cannot pass.
+//     scan's first and recursive steps, the first-sample probe and the in-window probe), so a plan that
+//     lost them cannot pass. The in-window probe is pinned on its own: the Limit scan of the pair whose
+//     Index Cond carries both bucket_start bounds (>= from and < now) and which reads the primary key; the
+//     plain EXISTS form of that question is planned as a semi-join without a Limit and loses it.
 
 const (
+	// hrMinProbes: the loose scan's first and recursive steps, the first-sample probe and the in-window probe.
+	hrMinProbes = 4
+
 	hrAnthropicTable = "anthropic_usage_samples"
 	hrCodexTable     = "codex_usage_samples"
 )
 
-// hrPlanViolations returns every guard violation of a plan for the sample table, and the number of
-// scans of it that sit below a Limit (the probes).
-func hrPlanViolations(plan slotsPlanNode, table string, owner bool) (violations []string, probes int) {
+// hrPlanViolations returns every guard violation of a plan for the sample table, the number of scans of
+// it that sit below a Limit (the probes), and how many of those are in-window probes: a read of the
+// primary key whose Index Cond carries both a lower (>=) and an upper (<) bound on bucket_start. The
+// loose scan steps carry no bucket_start bound and the first-sample probe only the upper one.
+func hrPlanViolations(plan slotsPlanNode, table string, owner bool) (violations []string, probes, windowProbes int) {
 	pkey := table + "_pkey"
 	var rec func(n slotsPlanNode, underLimit, sorted bool)
 	rec = func(n slotsPlanNode, underLimit, sorted bool) {
 		if n.RelationName == table && n.isScan() {
 			if underLimit {
 				probes++
+				for _, r := range n.indexReads() {
+					if r.IndexName == pkey && strings.Contains(r.IndexCond, "bucket_start >=") && strings.Contains(r.IndexCond, "bucket_start <") {
+						windowProbes++
+					}
+				}
 				if sorted {
 					violations = append(violations, fmt.Sprintf("probe: a Sort sits between the Limit and the %s read (the ORDER BY is not served by the index)", n.NodeType))
 				}
@@ -80,7 +93,7 @@ func hrPlanViolations(plan slotsPlanNode, table string, owner bool) (violations 
 		}
 	}
 	rec(plan, false, false)
-	return violations, probes
+	return violations, probes, windowProbes
 }
 
 // hrScanSummary lists each scan of the table with its index, Index Cond and whether it sits below a Limit.
@@ -206,9 +219,13 @@ func TestAnalyticsHeadroomPlanGuardLiveDB(t *testing.T) {
 				plan, outline := slotsExplain(ctx, t, pool, c.sql, c.args, false)
 				label := c.name + " " + seed.name
 				t.Logf("%s: %s", label, strings.Join(hrScanSummary(plan, c.table), "\n  "))
-				v, probes := hrPlanViolations(plan, c.table, c.owner)
-				if probes < 3 {
-					v = append(v, fmt.Sprintf("only %d probe scans (below a Limit) of %s, want at least 3: the guard is blind", probes, c.table))
+				v, probes, window := hrPlanViolations(plan, c.table, c.owner)
+				t.Logf("%s: probe classification: %d scans below a Limit, %d of them in-window probes of the primary key (want >= %d and >= 1)", label, probes, window, hrMinProbes)
+				if probes < hrMinProbes {
+					v = append(v, fmt.Sprintf("only %d probe scans (below a Limit) of %s, want at least %d: the guard is blind", probes, c.table, hrMinProbes))
+				}
+				if window < 1 {
+					v = append(v, fmt.Sprintf("no in-window probe of %s: no primary key scan below a Limit carries both bucket_start bounds (the EXISTS question lost its ORDER BY .. LIMIT 1 shape)", c.table))
 				}
 				if len(v) > 0 {
 					t.Errorf("%s: %s\n%s", label, strings.Join(v, "; "), outline)
@@ -240,28 +257,60 @@ func TestAnalyticsHeadroomPlanGuardNegativeControlLiveDB(t *testing.T) {
 	// index path is the one explained).
 	walk, pretty := slotsExplain(ctx, t, pool, `SELECT s.bucket_start FROM anthropic_usage_samples s
 	    WHERE s.bucket_start < $1 ORDER BY s.bucket_start LIMIT 1`, []any{spendTS(now)}, true)
-	v, probes := hrPlanViolations(walk, hrAnthropicTable, true)
-	if probes != 1 || !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "anthropic_usage_samples_bucket_start_idx") }) {
+	v, probes, window := hrPlanViolations(walk, hrAnthropicTable, true)
+	if probes != 1 || window != 0 || !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "anthropic_usage_samples_bucket_start_idx") }) {
 		t.Errorf("a bucket_start index read was not reported (probes %d, violations %v)\n%s", probes, v, pretty)
 	}
 
 	// A sequential scan under an owner read.
 	seq, pretty := slotsExplain(ctx, t, pool, `SELECT count(*) FROM anthropic_usage_samples s WHERE s.five_hour_pct > $1`, []any{int16(50)}, false)
-	if v, _ := hrPlanViolations(seq, hrAnthropicTable, true); !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "no index") }) {
+	if v, _, _ := hrPlanViolations(seq, hrAnthropicTable, true); !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "no index") }) {
 		t.Errorf("a sequential scan was not reported (violations %v)\n%s", v, pretty)
 	}
 
 	// A read by the identity alone: through the primary key it carries no user_id condition, or through
 	// the bucket_start index it is the wrong index; either way it is reported.
 	noOwner, pretty := slotsExplain(ctx, t, pool, `SELECT s.bucket_start FROM anthropic_usage_samples s WHERE s.user_secret_id = $1`, []any{ident}, true)
-	if v, _ := hrPlanViolations(noOwner, hrAnthropicTable, true); len(v) == 0 {
+	if v, _, _ := hrPlanViolations(noOwner, hrAnthropicTable, true); len(v) == 0 {
 		t.Errorf("a read by the identity alone was accepted as an owner read\n%s", pretty)
 	}
 
 	// A probe ordered by a column the index does not provide: Limit over Sort over the pair's range.
 	sorted, pretty := slotsExplain(ctx, t, pool, `SELECT s.bucket_start FROM anthropic_usage_samples s
 	    WHERE s.user_id = $1 AND s.user_secret_id = $2 ORDER BY s.five_hour_pct DESC, s.bucket_start LIMIT 1`, []any{owner, ident}, false)
-	if v, _ := hrPlanViolations(sorted, hrAnthropicTable, true); !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "Sort sits between") }) {
+	if v, _, _ := hrPlanViolations(sorted, hrAnthropicTable, true); !slices.ContainsFunc(v, func(m string) bool { return strings.Contains(m, "Sort sits between") }) {
 		t.Errorf("a probe with a Sort was not reported (violations %v)\n%s", v, pretty)
+	}
+}
+
+// TestAnalyticsHeadroomPlanGuardWindowProbe checks the in-window probe classification on hand-built plan
+// nodes (no database): a primary key read below a Limit whose Index Cond carries both bucket_start bounds
+// counts; the upper bound alone (the first-sample probe), the wrong index, or no Limit does not.
+func TestAnalyticsHeadroomPlanGuardWindowProbe(t *testing.T) {
+	const pairCond = "(user_id = 'u'::uuid) AND (user_secret_id = 'i'::uuid)"
+	const both = "(" + pairCond + " AND (bucket_start >= '2026-11-01'::timestamptz) AND (bucket_start < '2026-11-20'::timestamptz))"
+	const upper = "(" + pairCond + " AND (bucket_start < '2026-11-20'::timestamptz))"
+	scan := func(index, cond string) slotsPlanNode {
+		return slotsPlanNode{NodeType: "Index Scan", RelationName: hrAnthropicTable, IndexName: index, IndexCond: cond}
+	}
+	underLimit := func(n slotsPlanNode) slotsPlanNode {
+		return slotsPlanNode{NodeType: "Limit", Plans: []slotsPlanNode{n}}
+	}
+	pkey := hrAnthropicTable + "_pkey"
+	for _, c := range []struct {
+		name           string
+		plan           slotsPlanNode
+		probes, window int
+		violations     bool
+	}{
+		{"in-window probe", underLimit(scan(pkey, both)), 1, 1, false},
+		{"first-sample probe", underLimit(scan(pkey, upper)), 1, 0, false},
+		{"both bounds through the bucket_start index", underLimit(scan(hrAnthropicTable+"_bucket_start_idx", both)), 1, 0, true},
+		{"both bounds without a Limit", scan(pkey, both), 0, 0, false},
+	} {
+		v, probes, window := hrPlanViolations(c.plan, hrAnthropicTable, true)
+		if probes != c.probes || window != c.window || (len(v) > 0) != c.violations {
+			t.Errorf("%s: probes %d window %d violations %v, want probes %d window %d violations=%v", c.name, probes, window, v, c.probes, c.window, c.violations)
+		}
 	}
 }

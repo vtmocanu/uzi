@@ -78,7 +78,7 @@ import (
 //
 //  1. Preflight, before any write: the fixed marker and the run marker; the store evidence seed (at
 //     least 100000 runs, users evid-0001@e2e .. evid-0051@e2e); the #4893 worker slot seed
-//     (worker_capacity_samples non-empty, its count is logged). A scaled (smoke) run may relax the seed
+//     (worker_capacity_samples holds exactly the full 14,011,200 rows, its count is logged). A scaled (smoke) run may relax the seed
 //     sizes; its verdict is then SMOKE, never PASS.
 //  2. Phase A seed (idempotent): 200 Claude and 200 Codex identities x 90 days, four of each for each of
 //     evid-0002@e2e .. evid-0051@e2e, plus P4 = evid-0001@e2e with 2 Claude and 2 Codex identities x
@@ -133,8 +133,8 @@ import (
 //     parameters under force_custom_plan and jit off: node summary, shared hit/read, temp read/written,
 //     external sorts, workers.
 //  6. Stored estimate input: the two all-users window=all headroom statements, each timed twice, on a
-//     stored-build snapshot (precompute session, 10 minute statement timeout), with the workload check.
-//     The tester adds the first figures to a separately measured current stored pass.
+//     stored-build snapshot (precompute session, 10 minute statement timeout), with the workload check on
+//     both reads. The tester adds the first figures to a separately measured current stored pass.
 //  7. Diagnostics, reported and never gating: the admin 90d combined run with max_parallel_workers_per_gather
 //     = 0, and four concurrent admin 90d combined runs (each duration against the 8 s deadline).
 //  8. Phase B (only with UZI_HEADROOM_EVIDENCE_PHASE_B=1, informational, after everything gated): P8, four
@@ -142,7 +142,11 @@ import (
 //     admissible Codex row: headroom_ev_maxrow (LIKE codex_usage_samples INCLUDING ALL), 10,000 rows with
 //     17 buckets, both windows and the longest ids that keep octet_length(buckets::text) <= 4096, with
 //     the text length, average pg_column_size, (heap + primary key) / rows against 2,128 B and the
-//     compression state; the table is dropped.
+//     compression state; the table is dropped. Then the 90 day read of those rows: the same 10,000 rows
+//     (100 fresh accounts x 100 grid points) are inserted into codex_usage_samples for evid-0053@e2e (no
+//     gated case, nor P8, uses it), the OWNER Codex headroom statement is timed on one warm-up and three
+//     runs (PHASE-B MAXROW-READ: n, median, max), and the rows are deleted by that user and those
+//     accounts; the table count must return to its pre-insert value (logged as restored=true).
 //  9. Verdict: PASS only when the run is a full one (scale 1, at least 20 runs, both tables holding exactly
 //     the planned rows, the full store and slot seeds), both preflights pass (a failed one ends the test
 //     before any verdict), every gated combined p95 is at most 4 s, no run timed out, and every workload
@@ -277,7 +281,7 @@ type hevPre struct {
 	Users       map[string]uuid.UUID
 	SeedRuns    int64
 	SlotSamples int64
-	Strict      bool // the full store seed and a non-empty slot seed
+	Strict      bool // the full store seed and exactly the full #4893 slot seed (hevSeedStrict)
 }
 
 // hevPreflight runs on a plain connection before anything is written (before migration, truncate or
@@ -333,10 +337,10 @@ func hevPreflight(ctx context.Context, t *testing.T, env hevEnv) hevPre {
 	if err := c.QueryRow(ctx, `SELECT count(*) FROM worker_capacity_samples`).Scan(&pre.SlotSamples); err != nil {
 		t.Fatalf("preflight: count worker_capacity_samples: %v", err)
 	}
-	pre.Strict = pre.SeedRuns >= hevSeedMinRuns && pre.SlotSamples > 0
+	pre.Strict = hevSeedStrict(pre.SeedRuns, pre.SlotSamples)
 	if env.Scale == 1 && !pre.Strict {
-		t.Fatalf("the seeds are absent: runs=%d (need >= %d, the store evidence seed) worker_capacity_samples=%d (need > 0, the #4893 slots harness); a scaled run (UZI_HEADROOM_EVIDENCE_SCALE < 1) relaxes this and is a SMOKE run",
-			pre.SeedRuns, hevSeedMinRuns, pre.SlotSamples)
+		t.Fatalf("the seeds are absent or partial: runs=%d (need >= %d, the store evidence seed) worker_capacity_samples=%d (need exactly %d, the full #4893 slots harness seed); a scaled run (UZI_HEADROOM_EVIDENCE_SCALE < 1) relaxes this and is a SMOKE run",
+			pre.SeedRuns, hevSeedMinRuns, pre.SlotSamples, int64(hevSlotSeedRows))
 	}
 	if pre.SeedRuns == 0 {
 		t.Fatal("the store evidence seed has no runs: the history-start statement would have nothing to anchor the calendar on")
@@ -1400,14 +1404,14 @@ func TestAnalyticsCapacityHeadroomEvidenceLiveDB(t *testing.T) {
 }
 
 // hevStoredEstimate times the two all-users window=all headroom statements, each twice, on a
-// stored-build snapshot, with the workload check on the first run. It reports whether the step failed
+// stored-build snapshot, with the workload check on both reads. It reports whether the step failed
 // (an error or a failed workload check); the verdict counts it.
 func hevStoredEstimate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLog, c hevCase, now time.Time) (failed bool) {
 	t.Helper()
 	var b analytics.Bounds
 	var firstC, secondC, firstX, secondX time.Duration
-	var cl []store.AnalyticsOwnerAnthropicHeadroomRow
-	var cx []store.AnalyticsOwnerCodexHeadroomRow
+	var cls [2][]store.AnalyticsOwnerAnthropicHeadroomRow
+	var cxs [2][]store.AnalyticsOwnerCodexHeadroomRow
 	err := hevBuildSnapshot(ctx, pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
 		var err error
 		if b, err = hevBounds(ctx, s, c, now); err != nil {
@@ -1425,8 +1429,9 @@ func hevStoredEstimate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, lo
 			if err != nil {
 				return err
 			}
+			cls[i], cxs[i] = rows, xrows
 			if i == 0 {
-				firstC, firstX, cl, cx = d, time.Since(t1), rows, xrows
+				firstC, firstX = d, time.Since(t1)
 			} else {
 				secondC, secondX = d, time.Since(t1)
 			}
@@ -1441,15 +1446,22 @@ func hevStoredEstimate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, lo
 	cal := newHevCal(b, c.Window)
 	wl := "OK"
 	pc, px := hevExpectClaude(c.Claude, cal), hevExpectCodex(c.Codex, cal)
-	if err := hevCheckClaude(pc, cl, false); err != nil {
-		wl = "FAIL: " + err.Error()
-		failed = true
-		t.Errorf("stored estimate: workload check: %v", err)
-	} else if err := hevCheckCodex(px, cx, false); err != nil {
-		wl = "FAIL: " + err.Error()
-		failed = true
-		t.Errorf("stored estimate: workload check: %v", err)
+	// The same independent expectation applies to BOTH timed executions; a mismatch on either fails.
+	for i := range cls {
+		var cerr error
+		if err := hevCheckClaude(pc, cls[i], false); err != nil {
+			cerr = err
+		} else if err := hevCheckCodex(px, cxs[i], false); err != nil {
+			cerr = err
+		}
+		if cerr != nil {
+			wl = fmt.Sprintf("FAIL (read %d): %v", i+1, cerr)
+			failed = true
+			t.Errorf("stored estimate: workload check on read %d: %v", i+1, cerr)
+			break
+		}
 	}
+	cl, cx := cls[0], cxs[0]
 	log.logf("STORED-ESTIMATE %s headroom_claude_first_ms=%.1f headroom_claude_second_ms=%.1f headroom_codex_first_ms=%.1f headroom_codex_second_ms=%.1f sum_first_ms=%.1f buckets=%d from=%s claude_rows=%d codex_rows=%d workload=%s (stored-build snapshot, 10 minute statement timeout; the lead adds the sum of the first figures to a separately measured current stored pass and compares with 5 minutes)",
 		c.Name, hevMs(firstC), hevMs(secondC), hevMs(firstX), hevMs(secondX), hevMs(firstC+firstX), len(b.BucketStarts), b.From.UTC().Format(time.RFC3339), len(cl), len(cx), wl)
 	return failed
@@ -1580,6 +1592,7 @@ func hevPhaseB(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 		}
 	}
 	hevMaxRow(ctx, t, pool, log, now)
+	hevMaxRowRead(ctx, pool, log, now)
 	log.logf("PHASE-B done; reseed (UZI_HEADROOM_EVIDENCE_RESEED=1) before any further gated run")
 }
 
@@ -1600,18 +1613,12 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 		return
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS headroom_ev_maxrow`) })
-	accounts := make([]string, 100)
+	accounts := make([]string, hevMaxRowAccounts)
 	for i := range accounts {
 		accounts[i] = uuid.NewString()
 	}
-	// Random ids and used percents resist compression: this is the largest, not the typical, row.
-	idExpr := fmt.Sprintf("substr(md5(random()::text || b::text) || md5(random()::text || b::text) || md5(random()::text || b::text), 1, %d)", l-2)
-	buckets := hevMaxRowBuckets(idExpr, "(floor(random() * 101))::int", "1700000000 + floor(random() * 299999999)::bigint")
 	start := time.Now()
-	if err := hevExec(ctx, pool, `INSERT INTO headroom_ev_maxrow (user_id, provider_account_id, observed_at, observed_generation, observed_credential_revision, buckets)
-	    SELECT $1::uuid, a.id, $2::timestamptz - g.k * interval '5 minutes', 1, 1, `+buckets+`
-	    FROM generate_series(1, 100) g(k) CROSS JOIN unnest($3::uuid[]) AS a(id)
-	    ORDER BY g.k DESC, a.id`, uuid.NewString(), now, accounts); err != nil {
+	if err := hevMaxRowInsert(ctx, pool, "headroom_ev_maxrow", uuid.New(), accounts, now, l); err != nil {
 		log.infof("phase B: insert largest rows: %v", err)
 		return
 	}
@@ -1655,4 +1662,117 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 	if err := hevExec(ctx, pool, `DROP TABLE headroom_ev_maxrow`); err != nil {
 		log.infof("phase B: %v", err)
 	}
+}
+
+// hevMaxRowAccounts is the number of provider accounts of the largest-row sample: 100 accounts x 100
+// grid points = 10,000 rows.
+const hevMaxRowAccounts = 100
+
+// hevMaxRowEmail is the evidence user of the largest-row read timing: evid-0053@e2e, created by the store
+// evidence seed (evid-0001@e2e .. evid-0200@e2e) and used by no gated case (those use evid-0001 .. 0051)
+// nor by P8 (evid-0052). Its sample rows exist only inside hevMaxRowRead.
+const hevMaxRowEmail = "evid-0053@e2e"
+
+// hevMaxRowInsert writes the largest admissible Codex rows (17 buckets, both windows, random ids and
+// used percents, uniform id length idLen) for user: one row per account on each of 100 grid points
+// before now, into table (headroom_ev_maxrow for the size report, codex_usage_samples for the read timing).
+func hevMaxRowInsert(ctx context.Context, pool *pgxpool.Pool, table string, user uuid.UUID, accounts []string, now time.Time, idLen int) error {
+	// Random ids and used percents resist compression: this is the largest, not the typical, row.
+	idExpr := fmt.Sprintf("substr(md5(random()::text || b::text) || md5(random()::text || b::text) || md5(random()::text || b::text), 1, %d)", idLen-2)
+	buckets := hevMaxRowBuckets(idExpr, "(floor(random() * 101))::int", "1700000000 + floor(random() * 299999999)::bigint")
+	return hevExec(ctx, pool, `INSERT INTO `+table+` (user_id, provider_account_id, observed_at, observed_generation, observed_credential_revision, buckets)
+	    SELECT $1::uuid, a.id, $2::timestamptz - g.k * interval '5 minutes', 1, 1, `+buckets+`
+	    FROM generate_series(1, 100) g(k) CROSS JOIN unnest($3::uuid[]) AS a(id)
+	    ORDER BY g.k DESC, a.id`, user, now, accounts)
+}
+
+// hevMaxRowRead times the OWNER Codex headroom statement at 90 days over the 10,000 largest rows, which
+// it inserts into codex_usage_samples for hevMaxRowEmail under fresh Phase-B-only accounts, reads on
+// one warm-up and three timed runs (each in its own snapshot with the headroom statement under
+// ForceCustomPlans, as the route does), then deletes by that user and those accounts and confirms the
+// table count is back to its pre-insert value. Every error is informational.
+func hevMaxRowRead(ctx context.Context, pool *pgxpool.Pool, log *hevLog, now time.Time) {
+	idLen, _, err := hevMaxRowIDLen(ctx, pool)
+	if err != nil {
+		log.infof("phase B: largest row read: %v", err)
+		return
+	}
+	var user uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE email = $1`, hevMaxRowEmail).Scan(&user); err != nil {
+		log.infof("phase B: largest row read: user %s: %v", hevMaxRowEmail, err)
+		return
+	}
+	accounts := make([]string, hevMaxRowAccounts)
+	for i := range accounts {
+		accounts[i] = uuid.NewString()
+	}
+	var before int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM codex_usage_samples`).Scan(&before); err != nil {
+		log.infof("phase B: largest row read: count before: %v", err)
+		return
+	}
+	// From the insert on, the rows are always removed, even when the timing fails or the test is cancelled.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		defer cancel()
+		tag, err := pool.Exec(cctx, `DELETE FROM codex_usage_samples WHERE user_id = $1 AND provider_account_id = ANY($2::uuid[])`, user, accounts)
+		if err != nil {
+			log.infof("phase B: largest row read: delete: %v", err)
+			return
+		}
+		if err := hevExec(cctx, pool, `VACUUM (ANALYZE) codex_usage_samples`); err != nil {
+			log.infof("phase B: largest row read: %v", err)
+		}
+		var after int64
+		if err := pool.QueryRow(cctx, `SELECT count(*) FROM codex_usage_samples`).Scan(&after); err != nil {
+			log.infof("phase B: largest row read: count after: %v", err)
+			return
+		}
+		log.logf("PHASE-B MAXROW-READ cleanup deleted=%d count_before=%d count_after=%d restored=%v", tag.RowsAffected(), before, after, after == before)
+		if after != before {
+			log.infof("phase B: largest row read: codex_usage_samples holds %d rows after the delete, %d before the insert; reseed (UZI_HEADROOM_EVIDENCE_RESEED=1)", after, before)
+		}
+	}()
+	if err := hevMaxRowInsert(ctx, pool, "codex_usage_samples", user, accounts, now, idLen); err != nil {
+		log.infof("phase B: largest row read: insert: %v", err)
+		return
+	}
+	if err := hevExec(ctx, pool, `ANALYZE codex_usage_samples`); err != nil {
+		log.infof("phase B: largest row read: %v", err)
+		return
+	}
+	c := hevCase{Name: "maxrow-owner-90d", Owner: user, Window: analytics.Window90d, Label: hevMaxRowEmail}
+	const timed = 3
+	var durs []time.Duration
+	var rows int
+	for i := 0; i <= timed; i++ { // run 0 is the warm-up
+		var d time.Duration
+		err := store.RunAnalyticsSnapshot(ctx, pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+			b, err := hevBounds(ctx, s, c, now)
+			if err != nil {
+				return err
+			}
+			restore, err := s.ForceCustomPlans(ctx)
+			if err != nil {
+				return err
+			}
+			t0 := time.Now()
+			got, err := hevCallCodex(ctx, s.Q, c, b)
+			if err != nil {
+				return err
+			}
+			d, rows = time.Since(t0), len(got)
+			return restore(ctx)
+		})
+		if err != nil {
+			log.infof("phase B: largest row read: run %d: %v", i, err)
+			return
+		}
+		if i > 0 {
+			durs = append(durs, d)
+		}
+	}
+	st := hevStatsOf(durs)
+	log.logf("PHASE-B MAXROW-READ owner=%s window=90d result_rows=%d sample_rows=%d n=%d median_ms=%.1f max_ms=%.1f (the OWNER Codex headroom statement alone, one warm-up then %d timed runs, informational; 100 accounts x 100 grid points of maximal rows, inserted for this timing and deleted after)",
+		hevMaxRowEmail, rows, hevMaxRowAccounts*100, st.N, hevMs(st.Median), hevMs(st.Max), timed)
 }
