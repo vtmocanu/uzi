@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -217,7 +216,7 @@ func (f *prerequisiteRemovalFixture) assertSurvives(r prerequisiteRemovalRun) {
 type prerequisiteRemovalDB struct {
 	store.DBTX
 	countHook func(int) (int64, error)
-	onDelete  func(context.Context, string, ...any) (pgconn.CommandTag, error)
+	onDelete  func(pgx.Tx, context.Context, string, ...any) (pgconn.CommandTag, error)
 	counts    int
 	deletes   int
 }
@@ -246,14 +245,30 @@ func (d *prerequisiteRemovalDB) QueryRow(ctx context.Context, sql string, args .
 	return d.DBTX.QueryRow(ctx, sql, args...)
 }
 
-func (d *prerequisiteRemovalDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+func (d *prerequisiteRemovalDB) install(h *Handler) {
+	h.q = store.New(d)
+	h.evalRemovalBeginTx = func(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+		tx, err := h.pool.BeginTx(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &prerequisiteRemovalTx{Tx: tx, db: d}, nil
+	}
+}
+
+type prerequisiteRemovalTx struct {
+	pgx.Tx
+	db *prerequisiteRemovalDB
+}
+
+func (tx *prerequisiteRemovalTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if strings.HasPrefix(sql, "-- name: DeleteRepoForUser ") || strings.HasPrefix(sql, "-- name: DeleteForgeConnectionForUser ") {
-		d.deletes++
-		if d.onDelete != nil {
-			return d.onDelete(ctx, sql, args...)
+		tx.db.deletes++
+		if tx.db.onDelete != nil {
+			return tx.db.onDelete(tx.Tx, ctx, sql, args...)
 		}
 	}
-	return d.DBTX.Exec(ctx, sql, args...)
+	return tx.Tx.Exec(ctx, sql, args...)
 }
 
 func TestPrerequisiteRemovalGuardsLiveDB(t *testing.T) {
@@ -278,7 +293,9 @@ func TestPrerequisiteRemovalGuardsLiveDB(t *testing.T) {
 			}
 			before := f.read(r)
 			d := &prerequisiteRemovalDB{DBTX: f.pool}
-			f.h.q = store.New(d)
+			oldQ, oldBegin := f.h.q, f.h.evalRemovalBeginTx
+			t.Cleanup(func() { f.h.q, f.h.evalRemovalBeginTx = oldQ, oldBegin })
+			d.install(f.h)
 			for _, route := range []string{"repo", "connection"} {
 				rec := cookieReq(t, f.router, http.MethodDelete, removalPath(route, r), f.jwt, "")
 				assertPrerequisiteRemovalConflict(t, rec, 1)
@@ -293,7 +310,6 @@ func TestPrerequisiteRemovalGuardsLiveDB(t *testing.T) {
 				after.CleanupExhaustedAt != before.CleanupExhaustedAt {
 				t.Fatalf("removal changed closure: before=%+v after=%+v", before, after)
 			}
-			f.h.q = store.New(f.pool)
 		})
 	}
 }
@@ -383,7 +399,7 @@ func TestPrerequisiteRemovalCountFailureLiveDB(t *testing.T) {
 		d := &prerequisiteRemovalDB{DBTX: f.pool, countHook: func(int) (int64, error) {
 			return 0, errors.New("private count failure")
 		}}
-		f.h.q = store.New(d)
+		d.install(f.h)
 		rec := cookieReq(t, f.router, http.MethodDelete, removalPath(route, r), f.jwt, "")
 		if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "private") || d.deletes != 0 || d.counts != 1 {
 			t.Fatalf("%s response = %d %s, counts=%d deletes=%d", route, rec.Code, rec.Body.String(), d.counts, d.deletes)
@@ -409,14 +425,14 @@ func TestPrerequisiteRemovalFallbackLiveDB(t *testing.T) {
 					}
 					return 0, nil
 				}
-				d.onDelete = func(context.Context, string, ...any) (pgconn.CommandTag, error) {
+				d.onDelete = func(pgx.Tx, context.Context, string, ...any) (pgconn.CommandTag, error) {
 					constraint := prerequisiteRestrictConstraint
 					if mode == "wrong-constraint" {
 						constraint = "unrelated_live_run_id_fkey"
 					}
 					return pgconn.CommandTag{}, &pgconn.PgError{Code: "23503", ConstraintName: constraint, Detail: "private forge credential"}
 				}
-				f.h.q = store.New(d)
+				d.install(f.h)
 				rec := cookieReq(t, f.router, http.MethodDelete, removalPath(route, r), f.jwt, "")
 				wantCounts := 2
 				if mode == "wrong-constraint" {
@@ -525,56 +541,21 @@ func TestPrerequisiteRemovalMarkerRaceLiveDB(t *testing.T) {
 			f.seedArchive(tx, &r)
 			f.marker(tx, r)
 			f.discard(store.New(tx), r)
-			entered := make(chan struct{})
-			release := make(chan struct{})
-			deleteResult := make(chan error, 1)
-			done := make(chan *httptest.ResponseRecorder, 1)
-			finished := make(chan struct{})
-			raceCtx, cancelRace := context.WithCancel(f.ctx)
-			f.ctx = raceCtx
+			var deleteErr error
 			d := &prerequisiteRemovalDB{DBTX: f.pool}
-			d.onDelete = func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-				close(entered)
-				select {
-				case <-release:
-				case <-ctx.Done():
-					deleteResult <- ctx.Err()
-					return pgconn.CommandTag{}, ctx.Err()
+			d.onDelete = func(removeTx pgx.Tx, ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+				// Commit the marker after the pre-count but before the real DELETE.
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatalf("commit marker before DELETE: %v", err)
 				}
-				tag, execErr := f.pool.Exec(ctx, sql, args...)
-				deleteResult <- execErr
-				return tag, execErr
+				var tag pgconn.CommandTag
+				tag, deleteErr = removeTx.Exec(ctx, sql, args...)
+				return tag, deleteErr
 			}
-			f.h.q = store.New(d)
-			go func() {
-				defer close(finished)
-				done <- cookieReq(t, f.router, http.MethodDelete, removalPath(route, r), f.jwt, "")
-			}()
-			defer func() {
-				cancelRace()
-				<-finished
-			}()
-			select {
-			case <-entered:
-			case rec := <-done:
-				t.Fatalf("DELETE was not reached: %d %s", rec.Code, rec.Body.String())
-			case <-f.ctx.Done():
-				t.Fatal("timed out waiting for DELETE entry")
-			}
-			if err = tx.Commit(f.ctx); err != nil {
-				close(release)
-				<-done
-				t.Fatal(err)
-			}
-			close(release)
-			var rec *httptest.ResponseRecorder
-			select {
-			case rec = <-done:
-			case <-f.ctx.Done():
-				t.Fatal("timed out waiting for DELETE response")
-			}
-			if err = <-deleteResult; !isPrerequisiteRestrict(err) {
-				t.Fatalf("actual DELETE error = %v", err)
+			d.install(f.h)
+			rec := cookieReq(t, f.router, http.MethodDelete, removalPath(route, r), f.jwt, "")
+			if !isPrerequisiteRestrict(deleteErr) {
+				t.Fatalf("actual DELETE error = %v", deleteErr)
 			}
 			assertPrerequisiteRemovalConflict(t, rec, 1)
 			if d.counts != 2 || d.deletes != 1 {

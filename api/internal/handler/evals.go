@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/clitoken"
@@ -19,11 +20,14 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-func (h *Handler) mountEvalRoutes(r chi.Router) {
+func (h *Handler) mountEvalRoutes(r chi.Router, forgeLimiter *mw.Limiter) {
 	r.Group(func(r chi.Router) {
 		r.Use(h.requireUser())
 		r.Use(h.requireEvalService)
 		r.Post("/evals", h.createEval)
+		r.Get("/evals/publication/{repo}", h.getEvalPublicationPolicy)
+		r.Put("/evals/publication/{repo}", h.configureEvalPublicationPolicy)
+		r.With(forgeLimiter.PerUserMiddleware).Post("/evals/publication/verify-cleanup/{publication-id}", h.verifyEvalPublicationCleanup)
 		r.Get("/evals", h.listEvals)
 		r.Get("/evals/compare", h.compareEvals)
 		r.Put("/evals/weights", h.setEvalWeights)
@@ -85,6 +89,13 @@ func (h *Handler) confirmEval(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _ := mw.UserFromContext(r.Context())
 	view, err := h.evalSvc.Confirm(r.Context(), user.ID, id, req.Revision, req.ConfirmGrading, req.ConfirmCrossGrading, req.ConfirmPairwiseGrading)
+	if err == nil && view.Status == "draft" {
+		httpx.JSON(w, http.StatusConflict, struct {
+			evalsvc.View
+			Error string `json:"error"`
+		}{view, "publication admission changed. Review the refreshed summary before confirming its revision"})
+		return
+	}
 	writeEvalView(w, http.StatusOK, view, err)
 }
 
@@ -246,6 +257,8 @@ func writeEvalError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusConflict, "idempotency key was already used for a different request", evalsvc.ErrIdempotencyConflict.Error())
 	case errors.Is(err, evalsvc.ErrStateConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval operation conflicts with its current state", "eval_state_conflict")
+	case errors.Is(err, evalsvc.ErrPublicationPolicyConflict):
+		httpx.ErrorReason(w, http.StatusConflict, "eval publication policy revision no longer matches", evalsvc.ErrPublicationPolicyConflict.Error())
 	case errors.Is(err, evalsvc.ErrRevisionConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval revision no longer matches", evalsvc.ErrRevisionConflict.Error())
 	case errors.Is(err, evalsvc.ErrAdmissionChanged):
@@ -261,5 +274,73 @@ func writeEvalError(w http.ResponseWriter, err error) {
 	default:
 		slog.Error("eval request failed", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
+	}
+}
+
+func (h *Handler) getEvalPublicationPolicy(w http.ResponseWriter, r *http.Request) {
+	repo, ok := httpx.PathUUID(w, r, "repo", "repository")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	policy, err := h.evalSvc.GetPublicationPolicy(r.Context(), user.ID, repo)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, policy)
+}
+
+func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.Request) {
+	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope != clitoken.ScopeUser {
+		httpx.Error(w, http.StatusForbidden, "eval publication policy requires a user-scoped CLI token")
+		return
+	}
+	repo, ok := httpx.PathUUID(w, r, "repo", "repository")
+	if !ok {
+		return
+	}
+	var req struct {
+		Revision       *int64                             `json:"revision"`
+		DraftPREnabled *bool                              `json:"draft_pr_enabled"`
+		ExpectedChecks []evalsvc.ExpectedPublicationCheck `json:"expected_checks"`
+	}
+	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
+		httpx.RespondDecodeError(w, err, "invalid eval publication policy")
+		return
+	}
+	if req.Revision == nil || req.DraftPREnabled == nil {
+		writeEvalError(w, evalsvc.ErrInvalidRequest)
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	policy, err := h.evalSvc.ConfigurePublicationPolicy(r.Context(), user.ID, repo, *req.Revision, *req.DraftPREnabled, req.ExpectedChecks)
+	if err != nil {
+		writeEvalError(w, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, policy)
+}
+
+func (h *Handler) verifyEvalPublicationCleanup(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathUUID(w, r, "publication-id", "publication")
+	if !ok {
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	err := h.evalSvc.VerifyPublicationCleanup(r.Context(), user.ID, id, h.evalPublicationCredential)
+	switch {
+	case err == nil:
+		httpx.JSON(w, http.StatusOK, map[string]string{"publication_id": id.String(), "stage": "released"})
+	case errors.Is(err, pgx.ErrNoRows):
+		httpx.Error(w, http.StatusNotFound, "eval publication not found")
+	case errors.Is(err, evalsvc.ErrRevisionConflict):
+		httpx.Error(w, http.StatusConflict, "eval publication changed during cleanup verification. Retry verification.")
+	case errors.Is(err, evalsvc.ErrPublicationCleanupBusy):
+		httpx.Error(w, http.StatusTooManyRequests, "eval publication cleanup verification is busy. Retry shortly.")
+	case errors.Is(err, evalsvc.ErrPublicationCleanupUnverified):
+		httpx.Error(w, http.StatusConflict, "eval publication cleanup could not be verified. Keep the forge connection and investigate the publication ID and ref with your forge administrator or support before retrying.")
+	default:
+		writeEvalError(w, err)
 	}
 }

@@ -1487,6 +1487,37 @@ uzi job file get <file-id> [-o path]
 
 `uzi job` needs a `uzc_` user token: a `uzp_` product token is refused by the CLI and a `uza_` admin token is refused by `/api/v1`. Refusals print the server's error message (not the machine `reason` token): for example a 422 about no model credential (add an Anthropic credential in uzi) or a 429 when you reach the active-job cap (10 per user by default). A `job_type_not_allowed` 403 applies only to product tokens, so `uzi job` does not hit it.
 
+## Verify eval publication cleanup
+
+```sh
+uzi eval publication verify-cleanup <publication-id>
+```
+
+A repository removal `409 Conflict` lists the complete set of blocking publication
+IDs and exact source refs. A forge connection removal `409 Conflict` lists up to
+50 owner-scoped publication ID and exact source ref pairs in the JSON `error`
+message, oldest first with publication ID breaking ties. The response includes
+`total_blocking_count` for the full owner-scoped count and `truncated` to indicate
+whether any holds were omitted.
+
+Run the command above as the publication owner for each listed ID. The command
+reads GitHub and works after eval deletion or repository disablement. Each API
+process admits one cleanup verification at a time across owners. If verification
+returns a temporary HTTP 429 (CLI exit 6), wait briefly and retry the same command.
+Follow the retry hint if one is shown. If verification reports that the publication
+changed during verification, retry the command.
+
+Verification can clear a hold after a lost draft acknowledgement when GitHub
+confirms one matching closed, unmerged draft and the source ref is absent from
+the same repository. Verification uses the repository’s current visibility.
+
+Once the listed holds are cleared, retry the same delete request to see any
+remaining holds. If removal returns a temporary HTTP 503, wait briefly and
+retry. If verification leaves a hold in place, retain the connection
+and give the publication ID and exact source ref to your forge administrator or
+support.
+See [Verify draft cleanup](./evals.md#verify-draft-cleanup).
+
 ## Recovering unpublished work: `uzi run export`
 
 When a run commits useful work but then fails to publish its head (a workflow or

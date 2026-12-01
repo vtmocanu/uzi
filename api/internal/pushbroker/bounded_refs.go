@@ -99,25 +99,7 @@ func boundRefStdout(sess any) error {
 }
 
 func boundedRefTips(ctx context.Context, url string, auth transport.AuthMethod, want map[plumbing.ReferenceName]bool) (out map[string]string, err error) {
-	ep, err := transport.NewEndpoint(url)
-	if err != nil {
-		return nil, err
-	}
-	var c transport.Transport
-	if ep.Protocol == "http" || ep.Protocol == "https" {
-		// NewEndpoint(URL) cannot set TLS/proxy options requiring go-git's
-		// concrete *http.Transport assertion. Retain the broker pool and policy.
-		copied := *brokerHTTPClient
-		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error { return checkRedirect(ctx, req, via) }
-		copied.Transport = refAdvertisementTransport{original: brokerHTTPClient.Transport}
-		c = githttp.NewClient(&copied)
-	} else {
-		c, err = transportFor(ep)
-		if err != nil {
-			return nil, err
-		}
-	}
-	sess, err := c.NewUploadPackSession(ep, auth)
+	sess, err := openBoundedUpload(ctx, url, auth, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -127,11 +109,6 @@ func boundedRefTips(ctx context.Context, url string, auth transport.AuthMethod, 
 			out = nil
 		}
 	}()
-	if ep.Protocol != "http" && ep.Protocol != "https" {
-		if err := boundRefStdout(sess); err != nil {
-			return nil, err
-		}
-	}
 	adv, err := sess.AdvertisedReferencesContext(ctx)
 	if errors.Is(err, transport.ErrEmptyRemoteRepository) {
 		return map[string]string{}, nil
@@ -150,4 +127,39 @@ func boundedRefTips(ctx context.Context, url string, auth transport.AuthMethod, 
 		}
 	}
 	return out, nil
+}
+
+// openBoundedUpload caps discovery on the same session used for optional fetch.
+// wrap, when provided, bounds the HTTP POST before protocol decoding.
+func openBoundedUpload(ctx context.Context, url string, auth transport.AuthMethod, wrap func(http.RoundTripper) http.RoundTripper) (transport.UploadPackSession, error) {
+	ep, err := transport.NewEndpoint(url)
+	if err != nil {
+		return nil, err
+	}
+	var c transport.Transport
+	isHTTP := ep.Protocol == "http" || ep.Protocol == "https"
+	if isHTTP {
+		copied := *brokerHTTPClient
+		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error { return checkRedirect(ctx, req, via) }
+		copied.Transport = refAdvertisementTransport{original: brokerHTTPClient.Transport}
+		if wrap != nil {
+			copied.Transport = wrap(copied.Transport)
+		}
+		c = githttp.NewClient(&copied)
+	} else {
+		c, err = transportFor(ep)
+		if err != nil {
+			return nil, err
+		}
+	}
+	sess, err := c.NewUploadPackSession(ep, auth)
+	if err != nil {
+		return nil, err
+	}
+	if !isHTTP {
+		if err := boundRefStdout(sess); err != nil {
+			return nil, errors.Join(err, sess.Close())
+		}
+	}
+	return sess, nil
 }

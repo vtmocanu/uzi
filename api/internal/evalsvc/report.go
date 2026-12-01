@@ -4,9 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -147,14 +153,46 @@ type CandidateReport struct {
 	TimingNotice           string `json:"timing_notice,omitempty"`
 }
 
+type PublicationReport struct {
+	TrialID        uuid.UUID            `json:"trial_id"`
+	Stage          string               `json:"stage"`
+	Reason         string               `json:"reason,omitempty"`
+	DraftURL       string               `json:"draft_url,omitempty"`
+	CIOnLiveTarget *PublicationCIReport `json:"ci_on_live_target,omitempty"`
+}
+
+const publicationCINotice = "CI on live target records observed check evidence. A target move and return between polls can go undetected. The tested merge SHA is unknown."
+
+type PublicationCIReport struct {
+	PRID         int64                    `json:"pr_id"`
+	PRNumber     int64                    `json:"pr_number"`
+	RepositoryID int64                    `json:"repository_id"`
+	SourceRef    string                   `json:"source_ref,omitempty"`
+	TargetRef    string                   `json:"target_ref,omitempty"`
+	HeadSHA      string                   `json:"head_sha,omitempty"`
+	BaselineSHA  string                   `json:"published_base_sha,omitempty"`
+	Checks       []PublicationCheckReport `json:"checks"`
+}
+
+type PublicationCheckReport struct {
+	ExpectedPublicationCheck
+	Status          string     `json:"status"`
+	CheckRunID      int64      `json:"check_run_id,omitempty"`
+	ObservedAt      *time.Time `json:"observed_at,omitempty"`
+	ObservedBaseSHA string     `json:"observed_base_sha,omitempty"`
+}
+
 type Report struct {
 	View
-	Preferences       []PreferenceReport `json:"preferences,omitempty"`
-	PreferenceTallies []PreferenceTally  `json:"preference_tallies,omitempty"`
-	Grades            []GradeReport      `json:"grades,omitempty"`
-	Counts            []CandidateReport  `json:"candidate_counts"`
-	CostNotice        string             `json:"cost_notice"`
-	TimingNotice      string             `json:"timing_notice"`
+	Publications        []PublicationReport `json:"publications,omitempty"`
+	PublicationReason   string              `json:"publication_reason,omitempty"`
+	PublicationCINotice string              `json:"publication_ci_notice,omitempty"`
+	Preferences         []PreferenceReport  `json:"preferences,omitempty"`
+	PreferenceTallies   []PreferenceTally   `json:"preference_tallies,omitempty"`
+	Grades              []GradeReport       `json:"grades,omitempty"`
+	Counts              []CandidateReport   `json:"candidate_counts"`
+	CostNotice          string              `json:"cost_notice"`
+	TimingNotice        string              `json:"timing_notice"`
 }
 
 type GradeReport struct {
@@ -168,14 +206,11 @@ type GradeReport struct {
 }
 
 func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, error) {
-	tx, err := s.db.Begin(ctx)
+	tx, err := s.beginEvalRead(ctx)
 	if err != nil {
 		return Report{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
-		return Report{}, err
-	}
 	q := s.q.WithTx(tx)
 	view, err := s.getView(ctx, tx, q, owner, id)
 	if err != nil {
@@ -290,7 +325,161 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		report.Counts = append(report.Counts, count)
 	}
+	if err := addPublicationReport(ctx, q, owner, &report); err != nil {
+		return Report{}, err
+	}
 	return report, nil
+}
+
+func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID, report *Report) error {
+	settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: report.ID, OwnerUserID: owner})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if settings.CancelledAt.Valid {
+		report.PublicationReason = "authority_revoked"
+	} else {
+		report.PublicationReason = settings.ReservationReason.String
+	}
+	rows, err := q.ListEvalPublicationsForOwner(ctx, store.ListEvalPublicationsForOwnerParams{EvalID: report.ID, OwnerUserID: owner})
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	var expected []ExpectedPublicationCheck
+	if len(settings.ExpectedChecks) != 0 {
+		expected, err = readExpectedPublicationChecks(settings.ExpectedChecks)
+		if err != nil {
+			return err
+		}
+	}
+	checksByPublication := make(map[uuid.UUID]map[ExpectedPublicationCheck]store.EvalTrialCheck)
+	if len(expected) != 0 {
+		checks, err := q.ListEvalTrialChecksForOwner(ctx, store.ListEvalTrialChecksForOwnerParams{EvalID: report.ID, OwnerUserID: owner})
+		if err != nil {
+			return err
+		}
+		for _, check := range checks {
+			if checksByPublication[check.PublicationID] == nil {
+				checksByPublication[check.PublicationID] = make(map[ExpectedPublicationCheck]store.EvalTrialCheck)
+			}
+			checksByPublication[check.PublicationID][ExpectedPublicationCheck{AppID: check.AppID, Name: check.CheckName}] = check
+		}
+	}
+	for _, row := range rows {
+		entry := PublicationReport{
+			TrialID: row.TrialID, Stage: row.Stage, Reason: strings.TrimPrefix(row.Reason.String, deletePending), DraftURL: publicationReportURL(row),
+		}
+		if len(expected) != 0 && hasPublicationDraft(row) {
+			entry.CIOnLiveTarget = publicationCIReport(row, expected, checksByPublication[row.ID])
+			report.PublicationCINotice = publicationCINotice
+		}
+		report.Publications = append(report.Publications, entry)
+	}
+	return nil
+}
+
+func hasPublicationDraft(row store.EvalPublication) bool {
+	return row.Stage != pubDraftPending &&
+		row.PrNumber.Valid && row.PrNumber.Int64 > 0 && row.PrID.Valid && row.PrID.Int64 > 0 &&
+		row.PrNodeID.Valid && row.PrNodeID.String != "" && row.ForgeProjectID > 0
+}
+
+func publicationCIReport(row store.EvalPublication, expected []ExpectedPublicationCheck, checks map[ExpectedPublicationCheck]store.EvalTrialCheck) *PublicationCIReport {
+	ci := &PublicationCIReport{
+		PRID: row.PrID.Int64, PRNumber: row.PrNumber.Int64, RepositoryID: row.ForgeProjectID,
+		HeadSHA: observedCICommit(row.NeutralSha).String,
+		Checks:  make([]PublicationCheckReport, 0, len(expected)),
+	}
+	if row.PublishedBaseSha.Valid {
+		ci.BaselineSHA = observedCICommit(row.PublishedBaseSha.String).String
+	}
+	if tail, ok := strings.CutPrefix(row.SourceRef, "refs/heads/uzi/eval/"+row.EvalID.String()+"/"); ok && publicationSourceTail.MatchString(tail) {
+		ci.SourceRef = row.SourceRef
+	}
+	if validPublicationTargetRef(row.TargetRef) {
+		ci.TargetRef = row.TargetRef
+	}
+	for _, identity := range expected {
+		check := checks[identity]
+		result := PublicationCheckReport{ExpectedPublicationCheck: identity, Status: "ungraded"}
+		coordinatesMatch := ci.SourceRef != "" && ci.TargetRef != "" && ci.HeadSHA != "" &&
+			check.ObservedPrID == row.PrID && check.ObservedPrNumber == row.PrNumber &&
+			check.ObservedSourceRepositoryID == positiveID(row.ForgeProjectID) &&
+			check.ObservedTargetRepositoryID == positiveID(row.ForgeProjectID) &&
+			check.ObservedSourceRef.Valid && check.ObservedSourceRef.String == ci.SourceRef &&
+			check.ObservedTargetRef.Valid && check.ObservedTargetRef.String == ci.TargetRef &&
+			check.ObservedHeadSha.Valid && check.ObservedHeadSha.String == ci.HeadSHA
+		if coordinatesMatch && check.ObservedBaseSha.Valid {
+			result.ObservedBaseSHA = observedCICommit(check.ObservedBaseSha.String).String
+		}
+		if result.ObservedBaseSHA != "" && check.ObservedAt.Valid {
+			at := check.ObservedAt.Time
+			result.ObservedAt = &at
+		}
+		if !row.CiBaseDrift && result.ObservedAt != nil && result.ObservedBaseSHA == ci.BaselineSHA &&
+			check.CheckRunID.Valid && check.CheckRunID.Int64 > 0 {
+			switch check.State {
+			case "pending", "passed", "failed":
+				result.Status = check.State
+				result.CheckRunID = check.CheckRunID.Int64
+			}
+		}
+		ci.Checks = append(ci.Checks, result)
+	}
+	return ci
+}
+
+var publicationSourceTail = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var publicationRepoSegment = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+
+func validPublicationRepoPath(path string) bool {
+	if len(path) > 1024 {
+		return false
+	}
+	for part := range strings.SplitSeq(path, "/") {
+		if !publicationRepoSegment.MatchString(part) || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func validPublicationTargetRef(ref string) bool {
+	return len(ref) <= 1024 && strings.HasPrefix(ref, "refs/heads/") &&
+		safePublicationText(ref) && plumbing.ReferenceName(ref).Validate() == nil
+}
+
+var publicationPullPath = regexp.MustCompile(`^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$`)
+
+func publicationReportURL(row store.EvalPublication) string {
+	if !hasPublicationDraft(row) {
+		return ""
+	}
+	web, err := url.Parse(row.PrUrl.String)
+	if err != nil || web.Scheme != "https" || web.User != nil || web.RawPath != "" ||
+		web.ForceQuery || web.RawQuery != "" || web.Fragment != "" || !publicationPullPath.MatchString(web.Path) ||
+		!strings.HasSuffix(web.Path, "/pull/"+strconv.FormatInt(row.PrNumber.Int64, 10)) {
+		return ""
+	}
+	for _, segment := range strings.Split(web.Path, "/") {
+		if segment == "." || segment == ".." {
+			return ""
+		}
+	}
+	host := strings.TrimPrefix(row.ForgeOrigin, "https://")
+	switch {
+	case host == "api.github.com":
+		host = "github.com"
+	case strings.HasPrefix(host, "api.") && strings.HasSuffix(web.Hostname(), ".ghe.com"):
+		host = strings.TrimPrefix(host, "api.")
+	}
+	if !strings.EqualFold(host, web.Host) {
+		return ""
+	}
+	return web.String()
 }
 
 func countGradedTrial(count *CandidateReport, t TrialView, verdict string) {

@@ -1836,6 +1836,13 @@ func run() error {
 		return err
 	}
 
+	// Start publication work once startup can reach the shutdown join.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		h.RunEvalPublications(ctx)
+	}()
+
 	// Buffered for both listeners: an unbuffered channel would leak whichever
 	// goroutine lost the race to report its error.
 	errCh := make(chan error, 2)
