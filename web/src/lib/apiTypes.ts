@@ -7361,6 +7361,33 @@ export interface AnalyticsReliabilityNeedsLandingDTO {
   caveat: string;
 }
 
+/** The supporting run kinds that carry a failure panel (issue #4898), in the server's fixed order. */
+export type AnalyticsSupportingRunKind = "cross_check" | "judge" | "chat" | "eval_trial" | "eval_grade";
+
+/** One supporting kind's lifetime latest failure (not bounded by the window). */
+export interface AnalyticsReliabilitySupportingLatestDTO {
+  failed_at: string;
+  run_id: string;
+  origin: string;
+  user_id: string;
+}
+
+/**
+ * One supporting kind's failures. finished and failed count the window's terminal runs of the
+ * kind and are never part of a delivery figure; latest is null when the scope has no failure.
+ */
+export interface AnalyticsReliabilitySupportingKindDTO {
+  kind: AnalyticsSupportingRunKind;
+  finished: number;
+  failed: number;
+  latest: AnalyticsReliabilitySupportingLatestDTO | null;
+}
+
+/** The supporting kinds the request's kind filter selects; empty when it selects none. */
+export interface AnalyticsReliabilitySupportingFailuresDTO {
+  kinds: AnalyticsReliabilitySupportingKindDTO[];
+}
+
 export interface AnalyticsReliabilityDTO extends AnalyticsEnvelopeDTO {
   /** "all" for an admin response spanning every user, else the user id. */
   selected_user: string;
@@ -7376,6 +7403,11 @@ export interface AnalyticsReliabilityDTO extends AnalyticsEnvelopeDTO {
   /** Null when the scope has no failure. */
   latest_failure: AnalyticsReliabilityLatestFailureDTO | null;
   needs_landing: AnalyticsReliabilityNeedsLandingDTO;
+  /**
+   * Per-supporting-kind failures (issue #4898), never folded into a delivery figure. Present on
+   * every live response; absent on a stored all-time document built before it existed.
+   */
+  supporting_failures?: AnalyticsReliabilitySupportingFailuresDTO;
 }
 
 // ── Capacity analytics (issue #4731) ─────────────────────────────────────────
