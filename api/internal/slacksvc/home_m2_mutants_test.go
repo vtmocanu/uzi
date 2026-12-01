@@ -71,14 +71,14 @@ func TestHomeChange_AMarkForANonViewerResolvesNoInstallationClient(t *testing.T)
 }
 
 // A fill is asked for a bounded number of times even when Slack keeps refusing it: a 429 counts
-// toward the publish's allowance, so the retries end at the cap (the comment on runFill's 429 case).
+// toward the refresh's allowance, so the retries end at the cap (the comment on runFill's 429 case).
 func TestHomeLinks_AFillThatKeepsGettingRateLimitedIsAskedAtMostTheCapTimes(t *testing.T) {
 	e := hpLinkEnv(t, hpData(5))
 	e.slack.permaRule(anyPerma, perma429, -1, 30*time.Second)
 	e.open("U1", "")
 	e.run(time.Hour)
-	if got := len(e.slack.permalinkCalls()); got != homeFillsPerPublish {
-		t.Errorf("%d chat.getPermalink calls against a Slack that always answers 429, want exactly the cap %d", got, homeFillsPerPublish)
+	if got := len(e.slack.permalinkCalls()); got != homeFillsPerRefresh {
+		t.Errorf("%d chat.getPermalink calls against a Slack that always answers 429, want exactly the cap %d", got, homeFillsPerRefresh)
 	}
 }
 

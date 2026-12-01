@@ -9,9 +9,11 @@ import "github.com/google/uuid"
 //
 // SET after a definite populated success only (send returned nil, or the open found Slack already
 // showing the render): a failed, ambiguous or never-made publish proves nothing about what Slack
-// shows. REMOVED, for the Slack id, when a clear or a courtesy view is about to be sent for it (one the
-// budget then denies included), on a fence failure (the link moved), on a hash conflict (Slack's view is
-// not what we think), and wholesale on an installation change. KEPT when a re-checked clear is dropped because the current link owns the row:
+// shows. REMOVED, for the Slack id, when a clear is about to be sent for it (one the budget then
+// denies included) and when a courtesy view is considered for it (whether or not it is then sent),
+// on a fence failure (the link moved), on a hash conflict (Slack's view is not what we think), and
+// wholesale on an installation change. KEPT when a re-checked clear is dropped because the current
+// link owns the row:
 // nothing was sent, so the viewer's Home is untouched. A restart forgets the index: only owners who
 // opened Home in this process get change publishes, and the persisted ledger (slack_home_views) is
 // what revocation relies on.

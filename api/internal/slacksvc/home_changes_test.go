@@ -481,7 +481,8 @@ func TestHomeMarks_AreDeduplicatedAndBounded(t *testing.T) {
 
 // MarkRun and AnchorMoved only enqueue: they are callable from any goroutine while the publisher runs.
 // The publisher drains on one goroutine of its own, as Run does, while eight others mark and move
-// anchors, so under -race the mark queue's lock and the permalink cache's lock are what is exercised.
+// anchors, so under -race this exercises the mark queue's lock against the publisher, and the
+// permalink cache's lock among the markers (the publisher's own cache use does not overlap them).
 // No mark is dropped (the burst is far below the bound), nothing warns or panics, and the viewer's
 // change still publishes once the burst is over.
 func TestHomeMarks_AreSafeFromManyGoroutines(t *testing.T) {

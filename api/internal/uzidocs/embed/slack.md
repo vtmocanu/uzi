@@ -592,8 +592,9 @@ or its plan gate or question status, and republishes only if what Home shows
 has changed. A change to a run's activity, token usage or Now note does not
 trigger a check, so a progress bar can be behind until the next one (the next
 state change, or your next open; opening the tab refreshes it too). uzi reads
-and publishes one Slack member's Home at most once every 10 seconds, so a burst
-of changes becomes one refresh of the latest state (see
+your runs and publishes them to one Slack member's Home at most once every 10
+seconds, so changes within 10 seconds of the last refresh are combined into one
+refresh of the latest state (see
 [Good to know](#good-to-know) for the pacing and its one exception).
 
 - **Only members who opened Home since `api` last started are refreshed.** A
@@ -620,7 +621,7 @@ holds a verified link for it. Every other row opens the run's page in uzi
 - uzi holds that message's permalink, which it asks Slack for with
   `chat.getPermalink`.
 
-uzi fetches permalinks in the background after it publishes: at most 10 per
+uzi fetches permalinks in the background after each refresh: at most 10 per
 refresh, within their own rate limit, so a row shows **Open in uzi** first and
 **Open thread** on a later refresh (your next open, or the next time one of your
 runs changes). A permalink that Slack does not return, or that uzi will not put
@@ -826,8 +827,8 @@ the count:
   [configuration.md](./configuration.md)) plus a 30-second cooldown per Slack
   target, so repeatedly hammering either can't be used to spam an arbitrary
   workspace member.
-- **Home publishing is paced**: uzi reads and publishes one Slack member's Home
-  at most once every 10 seconds. The one exception is a single immediate re-run
+- **Home publishing is paced**: uzi reads your runs and publishes them to one
+  Slack member's Home at most once every 10 seconds. The one exception is a single immediate re-run
   after Slack refuses a publish with `hash_conflict`, Slack's way of saying the
   stored Home is not the one uzi expected. The link prompt sent to a member with
   nothing to clear is spaced the same way, and clears (which replace a Home

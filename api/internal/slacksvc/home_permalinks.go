@@ -27,15 +27,15 @@ import (
 // revocation that commits after the fence is handled by the same hook clear as any other.
 //
 // Permalinks are filled lazily by a separate fill job queued after a refresh (including one skipped
-// as unchanged): at most homeFillsPerPublish chat.getPermalink calls per refresh, one budget
+// as unchanged): at most homeFillsPerRefresh chat.getPermalink calls per refresh, one budget
 // admission each, one call per scheduling step so a queued clear is served before the next call. A
 // fill never forces a republish: the row picks the thread link up on a later one.
 
 const (
 	// homePermalinkCap bounds the permalink cache; the oldest entry goes first.
 	homePermalinkCap = 1000
-	// homeFillsPerPublish is the most chat.getPermalink calls one refresh's fill job makes.
-	homeFillsPerPublish = 10
+	// homeFillsPerRefresh is the most chat.getPermalink calls one refresh's fill job makes.
+	homeFillsPerRefresh = 10
 	// homeEpochCap bounds the per-run epoch map. Past it the map is dropped and every run's epoch
 	// moves (see homePermalinks.floor), which can only discard a fill result, never accept a stale one.
 	homeEpochCap = 4096
@@ -318,7 +318,7 @@ type homeFill struct {
 
 // queueFill replaces the pending fill of (install, slack) with the targets of the refresh that just
 // finished, a populated publish or one skipped as unchanged (none: the pending one is dropped, the new
-// render has nothing to ask for). The fill makes at most homeFillsPerPublish calls per refresh. A full
+// render has nothing to ask for). The fill makes at most homeFillsPerRefresh calls per refresh. A full
 // queue drops a new one: a fill is best-effort.
 func (p *HomePublisher) queueFill(install, slackID string, targets []homeFillTarget) {
 	key := homeOpenKey{origin: install, slack: slackID}
@@ -372,7 +372,7 @@ func (p *HomePublisher) runFill(ctx context.Context, f *homeFill) {
 		}
 		f.targets = f.targets[1:]
 	}
-	if len(f.targets) == 0 || f.calls >= homeFillsPerPublish {
+	if len(f.targets) == 0 || f.calls >= homeFillsPerRefresh {
 		return
 	}
 	if !p.budget.Admissible(MethodChatGetPermalink, PriorityTelemetry) {
@@ -395,7 +395,7 @@ func (p *HomePublisher) runFill(ctx context.Context, f *homeFill) {
 		return
 	case isSlackRateLimited(err):
 		// A 429: not applied, and the budget now holds its Retry-After. The target stays; the call
-		// counts toward the publish's allowance, so a Slack that keeps refusing is asked a bounded
+		// counts toward the refresh's allowance, so a Slack that keeps refusing is asked a bounded
 		// number of times.
 		p.deferFill(f, p.budgetWakeFor(MethodChatGetPermalink, PriorityTelemetry))
 		return
@@ -404,7 +404,7 @@ func (p *HomePublisher) runFill(ctx context.Context, f *homeFill) {
 		p.pm.fail(t.key(b.key), t.epoch, p.now().Add(homeFillRetry))
 		p.log.Debug("slacksvc: home permalink not available", "error", permalinkLogError(err))
 	}
-	if len(f.targets) > 0 && f.calls < homeFillsPerPublish {
+	if len(f.targets) > 0 && f.calls < homeFillsPerRefresh {
 		p.deferFill(f, time.Time{})
 	}
 }
