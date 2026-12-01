@@ -13,8 +13,10 @@ import (
 )
 
 // The notifier's App Home signal (PRD #4848 module 3 trigger (b)): SetHomeMarker is called for every
-// non-telemetry card mark, with the card on or off, and for a replaced anchor; a telemetry mark never
-// reaches it. The tests run on the card writer's fakes (card_writer_test.go).
+// markCard above Telemetry (state, health, gate/question, decision), the card sweep's status, terminal
+// and invalidated marks and an anchor invalidation, with the card on or off. It is not called for a
+// telemetry mark or for a retry, wake or link-confirm mark (markCardAfter, WakeAt, OnLinkConfirmed).
+// The tests run on the card writer's fakes (card_writer_test.go).
 
 // homeMarks records the run ids the notifier marked for the Home.
 type homeMarks struct {

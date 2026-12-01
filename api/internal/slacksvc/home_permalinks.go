@@ -3,6 +3,7 @@ package slacksvc
 import (
 	"context"
 	"errors"
+	"net/url"
 	"sync"
 	"time"
 
@@ -25,15 +26,15 @@ import (
 // fence: nothing that reads the link or the database runs between the fence and the send, so a
 // revocation that commits after the fence is handled by the same hook clear as any other.
 //
-// Permalinks are filled lazily by a separate fill job queued after a definite populated publish: at
-// most homeFillsPerPublish chat.getPermalink calls per publish, one budget admission each, one call
-// per scheduling step so a queued clear is served before the next call. A fill never forces a
-// republish: the row picks the thread link up on a later one.
+// Permalinks are filled lazily by a separate fill job queued after a refresh (including one skipped
+// as unchanged): at most homeFillsPerPublish chat.getPermalink calls per refresh, one budget
+// admission each, one call per scheduling step so a queued clear is served before the next call. A
+// fill never forces a republish: the row picks the thread link up on a later one.
 
 const (
 	// homePermalinkCap bounds the permalink cache; the oldest entry goes first.
 	homePermalinkCap = 1000
-	// homeFillsPerPublish is the most chat.getPermalink calls one publish's fill job makes.
+	// homeFillsPerPublish is the most chat.getPermalink calls one refresh's fill job makes.
 	homeFillsPerPublish = 10
 	// homeEpochCap bounds the per-run epoch map. Past it the map is dropped and every run's epoch
 	// moves (see homePermalinks.floor), which can only discard a fill result, never accept a stale one.
@@ -306,7 +307,7 @@ func (r *homeRefresh) threadLinks(ctx context.Context, d HomeData) (map[uuid.UUI
 
 // ---- the fill job --------------------------------------------------------------------------
 
-// homeFill is the pending permalink lookups of one Slack id, queued after a populated publish.
+// homeFill is the pending permalink lookups of one Slack id, queued after a refresh.
 type homeFill struct {
 	origin, slack string
 	targets       []homeFillTarget
@@ -315,9 +316,10 @@ type homeFill struct {
 	fails         int
 }
 
-// queueFill replaces the pending fill of (install, slack) with the targets of the publish that just
-// went out (none: the pending one is dropped, the new render has nothing to ask for). A full queue
-// drops a new one: a fill is best-effort.
+// queueFill replaces the pending fill of (install, slack) with the targets of the refresh that just
+// finished, a populated publish or one skipped as unchanged (none: the pending one is dropped, the new
+// render has nothing to ask for). The fill makes at most homeFillsPerPublish calls per refresh. A full
+// queue drops a new one: a fill is best-effort.
 func (p *HomePublisher) queueFill(install, slackID string, targets []homeFillTarget) {
 	key := homeOpenKey{origin: install, slack: slackID}
 	p.fills.remove(key)
@@ -400,11 +402,25 @@ func (p *HomePublisher) runFill(ctx context.Context, f *homeFill) {
 	default:
 		f.targets = f.targets[1:]
 		p.pm.fail(t.key(b.key), t.epoch, p.now().Add(homeFillRetry))
-		p.log.Debug("slacksvc: home permalink not available", "error", Redact(err.Error()))
+		p.log.Debug("slacksvc: home permalink not available", "error", permalinkLogError(err))
 	}
 	if len(f.targets) > 0 && f.calls < homeFillsPerPublish {
 		p.deferFill(f, time.Time{})
 	}
+}
+
+// permalinkLogError is err as the log may carry it. chat.getPermalink is a GET with the channel and the
+// message timestamp in its query string, and a transport failure (a refused connection, a timeout, DNS)
+// is a *url.Error whose text repeats that URL: only its operation and cause are logged.
+func permalinkLogError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Err == nil {
+			return Redact(ue.Op)
+		}
+		return Redact(ue.Op + ": " + ue.Err.Error())
+	}
+	return Redact(err.Error())
 }
 
 // storePermalink caches raw for t unless it fails the checks every URL a button carries must pass: an

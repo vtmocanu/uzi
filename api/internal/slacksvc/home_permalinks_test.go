@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
@@ -512,6 +514,54 @@ func TestHomeLinks_AnEpochBumpDuringAFillDiscardsTheResult(t *testing.T) {
 	}
 }
 
+// prodPermalinkAPI is the fake workspace with chat.getPermalink answered by the PRODUCTION poster, so a
+// fill meets the errors slack-go really returns.
+type prodPermalinkAPI struct {
+	*hpSlack
+	poster *slackPoster
+	client *homeClient
+}
+
+func (a prodPermalinkAPI) GetPermalink(ctx context.Context, _ *homeClient, channel, ts string) (string, error) {
+	return a.poster.GetPermalink(ctx, a.client, channel, ts)
+}
+
+// chat.getPermalink is a GET whose query string carries the channel and the message timestamp, and
+// slack-go reports a transport failure (a refused connection, a timeout) as a *url.Error whose text
+// repeats that URL. The Debug line a failed fill writes must name neither.
+func TestHomeLinks_ATransportErrorOfAFillLogsNeitherTheChannelNorTheTimestamp(t *testing.T) {
+	data := hpData(5)
+	e := hpLinkEnv(t, data)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	apiURL := srv.URL
+	srv.Close() // every call now fails at the transport
+	poster := NewPoster(func(context.Context) (string, error) { return "xoxb-home-a", nil }, &http.Client{Timeout: 5 * time.Second}, e.budget).(*slackPoster)
+	poster.apiURL = apiURL
+	pub, err := newHomePublisher(e.cfg, prodPermalinkAPI{hpSlack: e.slack, poster: poster, client: &homeClient{api: poster.newClient("xoxb-home-a")}})
+	if err != nil {
+		t.Fatalf("newHomePublisher: %v", err)
+	}
+	e.pub = pub
+
+	e.open("U1", "")
+	e.drain()
+
+	logs := e.logs.String()
+	if !strings.Contains(logs, "home permalink not available") {
+		t.Fatalf("setup: the failed fill was not logged: %s", logs)
+	}
+	for _, line := range strings.Split(logs, "\n") {
+		for _, leaked := range []string{"channel=", "message_ts", hpTS(5), "chat.getPermalink?"} {
+			if strings.Contains(line, leaked) {
+				t.Errorf("a log line of a failed fill carries %q: %s", leaked, line)
+			}
+		}
+	}
+	if len(e.slack.populated("U1")) != 1 {
+		t.Errorf("a failed fill must not touch the view: %+v", e.slack.populated("U1"))
+	}
+}
+
 // A clear queued while a fill is running is served before the fill's next call.
 func TestHomeLinks_AQueuedClearRunsBeforeTheNextFillCall(t *testing.T) {
 	var runs []apitypes.RunListItemDTO
@@ -622,6 +672,31 @@ func TestHomeLinks_AnInstallationChangeEmptiesTheCache(t *testing.T) {
 	}
 	if _, ok := e.pub.pm.get(permKey{install: other, run: run, channel: "D1", ts: hpTS(5)}); !ok {
 		t.Error("the fill after the publish must cache the permalink under the new installation")
+	}
+}
+
+// A fill queued under one installation is dropped when it runs under another: its anchors belong to
+// the first installation's DMs, so Slack is asked for nothing and nothing is stored under the second.
+func TestHomeLinks_AFillQueuedUnderAnotherInstallationAsksSlackForNothing(t *testing.T) {
+	e := hpLinkEnv(t, hpData(5))
+	e.slack.permaRule(anyPerma, perma429, 1, 30*time.Second) // the first call is refused: the fill waits for the budget
+	e.open("U1", "")
+	e.drain()
+	if got := len(e.slack.permalinkCalls()); got != 1 || e.pub.fills.size() != 1 {
+		t.Fatalf("setup: %d chat.getPermalink calls and %d pending fills, want the refused call and its fill waiting", got, e.pub.fills.size())
+	}
+
+	e.slack.setKey("E2|T2|A2") // the bot token now belongs to another installation
+	e.run(time.Minute)
+
+	if calls := e.slack.permalinkCalls(); len(calls) != 1 {
+		t.Errorf("%d chat.getPermalink calls after the installation changed, want only the refused one: %+v", len(calls), calls)
+	}
+	if e.pub.fills.size() != 0 {
+		t.Errorf("%d fills still pending: the old installation's fill was neither run nor dropped", e.pub.fills.size())
+	}
+	if e.pub.pm.size() != 0 {
+		t.Errorf("%d permalinks cached for an installation that never asked", e.pub.pm.size())
 	}
 }
 

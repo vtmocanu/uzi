@@ -13,9 +13,11 @@ import (
 )
 
 // Change-triggered publishes (PRD #4848 module 3 trigger (b), D4, plan section 5 "Change-triggered
-// publishes"). The notifier marks a run whenever a non-telemetry card mark is made for it (a state,
-// health or gate/question transition, a resolved decision, a replaced anchor); MarkRun is the only
-// way in, and it only enqueues. Everything else runs on the publisher's goroutine:
+// publishes"). The notifier marks a run for every markCard above Telemetry (a state, health,
+// gate/question or decision mark), for the card sweep's status, terminal and invalidated marks and
+// for an anchor invalidation, and not for a retry, wake or link-confirm mark (markCardAfter, WakeAt,
+// OnLinkConfirmed); MarkRun is the only way in, and it only enqueues. Everything else runs on the
+// publisher's goroutine:
 //
 //	mark -> owner and kind (one store read) -> viewer index -> one coalesced change job per Slack id
 //

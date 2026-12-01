@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,6 +272,78 @@ func TestHomeViewers_KeptWhenARecheckedClearIsDropped(t *testing.T) {
 	}
 }
 
+// An open whose render is the one Slack already shows (the fingerprint skip) makes the owner a viewer
+// all the same: the index forgets owners (an eviction, here), and an owner who opens Home again must
+// get their changes published although no publish was needed to show them the view.
+func TestHomeViewers_AnOpenOfAnUnchangedRenderSetsTheViewer(t *testing.T) {
+	e := viewerEnv(t, withoutBudget())
+	for i := 0; i < homeViewerCap; i++ { // other owners fill the index to its cap: A, the oldest, is evicted
+		owner, slackID := homeUUID(1000+i), fmt.Sprintf("UV%d", i)
+		e.store.link(slackID, owner, "g")
+		e.src.set(owner, hpData(i%90+10))
+		e.pub.OpenedBy(slackID, "", e.slack.key, e.clock.at())
+	}
+	e.drain()
+	if _, ok := e.pub.viewers.get(hpA); ok {
+		t.Fatal("setup: A is still in the viewer index")
+	}
+	pops := len(e.slack.populated("U1"))
+	e.advance(homeSpacing)
+	e.open("U1", e.slack.hash("U1")) // the render has not changed
+	e.drain()
+	if got := len(e.slack.populated("U1")); got != pops {
+		t.Fatalf("setup: the open republished an unchanged render (%d new views)", got-pops)
+	}
+
+	e.src.set(hpA, hpData(40))
+	e.markAndSettle(hpRun1)
+	if got := e.slack.populated("U1"); len(got) != pops+1 || got[len(got)-1].fp != hpFP(hpData(40)) {
+		t.Errorf("an owner who opened Home again must get their changes published: %+v", got)
+	}
+}
+
+// One viewer entry per Slack id: when the id is relinked to B and B's Home goes out, A's entry for it is
+// gone, so a later mark for A's run neither resolves to a change for the id nor takes over B's pending
+// change. The ledger row is retired (another replica cleared it), so B's publish needs no clear first
+// and the index is the only place A could linger.
+func TestHomeViewers_ARelinkedSlackIdKeepsOnlyTheNewOwnersEntry(t *testing.T) {
+	e := viewerEnv(t)
+	e.store.mu.Lock()
+	e.store.rows[hpKey(hpInstall, "U1")].hasRunData = false
+	e.store.mu.Unlock()
+	e.store.link("U1", hpB, "gB2") // relinked with no hook
+	e.src.set(hpB, hpData(60))
+	e.advance(homeSpacing)
+	e.open("U1", e.slack.hash("U1"))
+	e.drain()
+	pops := e.slack.populated("U1")
+	if last := pops[len(pops)-1]; last.fp != hpFP(hpData(60)) {
+		t.Fatalf("setup: B's Home was not published: %+v", pops)
+	}
+	if _, ok := e.pub.viewers.get(hpA); ok || e.pub.viewers.size() != 2 {
+		t.Errorf("%d viewers, A still among them: %v; want B's entry and C's only", e.pub.viewers.size(), ok)
+	}
+
+	// B's change is pending when a mark for A's run arrives: it must stay B's.
+	bRun := homeUUID(7)
+	e.store.addRun(bRun, hpB, "issue")
+	e.src.set(hpB, hpData(61))
+	empties, aReads := len(e.slack.empties("U1")), e.src.readsOf(hpA)
+	e.pub.MarkRun(bRun)
+	e.pub.MarkRun(hpRun1)
+	e.run(homeSpacing + time.Second)
+
+	if got := e.slack.populated("U1"); len(got) != len(pops)+1 || got[len(got)-1].fp != hpFP(hpData(61)) {
+		t.Errorf("B's change must publish, whoever else was marked: %+v", got)
+	}
+	if got := len(e.slack.empties("U1")) - empties; got != 0 {
+		t.Errorf("%d empty views for a Slack id that B owns", got)
+	}
+	if got := e.src.readsOf(hpA) - aReads; got != 0 {
+		t.Errorf("A's Home was read %d times for a Slack id that is B's now", got)
+	}
+}
+
 func TestHomeViewers_RemovedByACourtesyView(t *testing.T) {
 	e := viewerEnv(t)
 	// The ledger no longer shows run data for U1 (a retired row) and the link is gone: an open then
@@ -407,21 +480,82 @@ func TestHomeMarks_AreDeduplicatedAndBounded(t *testing.T) {
 }
 
 // MarkRun and AnchorMoved only enqueue: they are callable from any goroutine while the publisher runs.
+// The publisher drains on one goroutine of its own, as Run does, while eight others mark and move
+// anchors, so under -race the mark queue's lock and the permalink cache's lock are what is exercised.
+// No mark is dropped (the burst is far below the bound), nothing warns or panics, and the viewer's
+// change still publishes once the burst is over.
 func TestHomeMarks_AreSafeFromManyGoroutines(t *testing.T) {
-	e := viewerEnv(t)
+	run := homeUUID(5)
+	e := hpLinkEnv(t, hpData(5))
+	e.open("U1", "")
+	e.drain() // A is a viewer, and the fill cached run 5's permalink
+	e.store.addRun(homeUUID(6), hpA, "issue")
+	e.store.setAnchor(homeUUID(6), "D1", hpTS(6))
+	e.src.set(hpA, hpData(6)) // the state the change must publish
+	pops, owners := len(e.slack.populated("U1")), e.ownerReads()
+
+	// The drainer stops between steps, never by cancelling a job that is in flight.
+	var stopped atomic.Bool
+	defer stopped.Store(true)
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for !stopped.Load() {
+			if !e.pub.step(e.ctx) {
+				time.Sleep(50 * time.Microsecond)
+			}
+		}
+	}()
+
+	const perGoroutine = 200
+	var stalled atomic.Bool
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 200; i++ {
+			for i := 0; i < perGoroutine; i++ {
 				e.pub.MarkRun(uuid.New())
-				e.pub.AnchorMoved(hpRun1)
+				e.pub.AnchorMoved(run)
+				if i == perGoroutine/2 {
+					// Half the burst waits for the publisher to resolve a mark, so the rest is made while it drains.
+					limit := time.Now().Add(10 * time.Second)
+					for e.ownerReads() == owners && time.Now().Before(limit) {
+						time.Sleep(100 * time.Microsecond)
+					}
+					if e.ownerReads() == owners {
+						stalled.Store(true)
+					}
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	if stalled.Load() {
+		t.Error("the publisher resolved no mark while the marks were being made")
+	}
+
+	e.clock.Advance(homeSpacing + time.Second) // the viewer's change was waiting out the spacing
+	for limit := time.Now().Add(10 * time.Second); len(e.slack.populated("U1")) == pops && time.Now().Before(limit); {
+		time.Sleep(time.Millisecond)
+	}
+	stopped.Store(true)
+	<-drained
 	e.drain()
+
+	if got := e.pub.markDrops; got != 0 {
+		t.Errorf("%d marks were dropped by a burst far below the bound", got)
+	}
+	if got := e.pub.marks.size(); got != 0 {
+		t.Errorf("%d marks left pending after the publisher drained", got)
+	}
+	if got := e.slack.populated("U1"); len(got) != pops+1 || got[len(got)-1].fp != hpFP(hpData(6)) {
+		t.Errorf("the viewer's change must publish once, after the burst: %+v", got)
+	}
+	logs := e.logs.String()
+	if warns := warnLines(logs); len(warns) != 0 || strings.Contains(logs, "panicked") {
+		t.Errorf("the burst made the publisher warn or panic: %v", warns)
+	}
 }
 
 // ---- the change job ----------------------------------------------------------------------------
@@ -551,11 +685,14 @@ func TestHomeChange_ARelinkedSlackIdIsClearedNotRefreshed(t *testing.T) {
 		t.Fatalf("setup: %d pending changes, want A's waiting out the spacing", e.pub.changes.size())
 	}
 	e.store.link("U1", hpB, "gB2") // relinked with no hook and no open: the change is the first to notice
-	reads, pops := e.src.readsOf(hpA), len(e.slack.populated("U1"))
+	reads, readsB, pops := e.src.readsOf(hpA), e.src.readsOf(hpB), len(e.slack.populated("U1"))
 	e.run(homeSpacing + time.Second)
 
 	if got := e.src.readsOf(hpA) - reads; got != 0 {
 		t.Errorf("A's Home was read %d times for a Slack id that is B's now", got)
+	}
+	if got := e.src.readsOf(hpB) - readsB; got != 0 {
+		t.Errorf("B's Home was read %d times by a change that was queued for A: only B's own open or change may read it", got)
 	}
 	if got := len(e.slack.populated("U1")); got != pops {
 		t.Errorf("%d populated views were published for a stale change", got-pops)

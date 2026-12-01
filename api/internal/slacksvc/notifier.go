@@ -297,9 +297,11 @@ func (n *Notifier) OnAnchorMoved(fn func(runID uuid.UUID, old, replacement store
 }
 
 // SetHomeMarker registers the App Home publisher's change signal (HomePublisher.MarkRun, PRD #4848):
-// fn is called with a run id whenever a non-telemetry card mark is made for it, whether or not the
-// live card is on, and when a run's anchor is invalidated. Set it before Run; nil turns it off. fn
-// must not block (MarkRun only enqueues).
+// fn is called with a run id for every markCard above Telemetry (state, health, gate/question and
+// decision marks), for the card sweep's status, terminal and invalidated marks, and when a run's
+// anchor is invalidated, whether or not the live card is on. It is not called for a retry, wake or
+// link-confirm mark (markCardAfter, WakeAt, OnLinkConfirmed). Set it before Run; nil turns it off.
+// fn must not block (MarkRun only enqueues).
 func (n *Notifier) SetHomeMarker(fn func(runID uuid.UUID)) {
 	if fn == nil {
 		n.homeMarker.Store(nil)

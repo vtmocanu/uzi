@@ -815,7 +815,9 @@ func run() error {
 	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
 	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
 	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
-	// Slack App Home (PRD #4848): every non-telemetry card mark marks the owner's Home, and a run that
+	// Slack App Home (PRD #4848): every card mark above Telemetry (state, health, gate or question,
+	// decision), the card sweep's marks and an anchor invalidation mark the owner's Home (retry, wake
+	// and link-confirm marks do not), and a run that
 	// moved to a replacement root drops its cached thread permalink and marks the Home. Both are
 	// registered before slackNotifier.Run starts the goroutines that call them, and both only enqueue.
 	slackNotifier.SetHomeMarker(slackHome.MarkRun)
