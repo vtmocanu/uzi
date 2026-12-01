@@ -548,6 +548,14 @@ var queryInventory = []queryPin{
 		"issue #3257: reached through svc.maybeEnqueueJudge -> recordJudgeSkipMode in ../workersvc; the " +
 			"test asserts the harness/reason row per refusal. Its NOT EXISTS (no row once any judge " +
 			"exists) is pinned by TestJudgeSkipLateWriterLiveDB in the same file"},
+	{"RecordJudgeSkipOnce", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
+		"issue #4868: reached through replayRejectFanOut -> judgeEnqueueOutcome(firstJudgeOnly) -> " +
+			"recordJudgeSkipMode(once) in ../workersvc; the concurrent first-time refusals subtest " +
+			"asserts one row keeping the first committer's reason"},
+	{"TargetHasJudgeRunOrSkip", "judge.sql", "TestRejectFanOutCommitBoundariesLiveDB",
+		"issue #4868: the outer pre-check and the in-lock check of judgeEnqueueOutcome(firstJudgeOnly) " +
+			"in ../workersvc; subtests pin that an existing judge stops the attempt before the create " +
+			"and that a judge completed after the pre-check still blocks a second judge"},
 	{"DeleteJudgeSkipForTarget", "judge.sql", "TestJudgeRerunClearsSkipInSameCommitLiveDB",
 		"issue #3257: reached through svc.RerunJudge -> lockJudgeTargetForCreate in ../workersvc; " +
 			"the test asserts zero judge_skips rows once the rerun's judge exists"},
