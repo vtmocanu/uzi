@@ -53,6 +53,12 @@ var (
 // Delta instructions are validated without applying them. An unresolved REF
 // base's object type and actual size are opaque.
 func Validate(ctx context.Context, patch, pack []byte, baseSHA, treeSHA, neutralSHA string) error {
+	return validate(ctx, patch, pack, baseSHA, treeSHA, neutralSHA, nil)
+}
+
+type objectSink func(kind byte, body []byte) error
+
+func validate(ctx context.Context, patch, pack []byte, baseSHA, treeSHA, neutralSHA string, sink objectSink) error {
 	if len(patch) > MaxPatchBytes || len(pack) > MaxPackBytes {
 		return ErrTooLarge
 	}
@@ -63,7 +69,7 @@ func Validate(ctx context.Context, patch, pack []byte, baseSHA, treeSHA, neutral
 	identity := NeutralName + " <" + NeutralEmail + "> " + NeutralDate + "\n"
 	commit := []byte("tree " + treeSHA + "\nparent " + baseSHA +
 		"\nauthor " + identity + "committer " + identity + "\n" + NeutralMessage)
-	return validatePack(ctx, pack, commit, baseSHA, neutralSHA)
+	return validatePack(ctx, pack, commit, baseSHA, neutralSHA, sink)
 }
 
 func canonicalSHA(s string) bool {
@@ -90,7 +96,7 @@ type packObject struct {
 	size uint64
 }
 
-func validatePack(ctx context.Context, pack, commit []byte, baseSHA, neutralSHA string) error {
+func validatePack(ctx context.Context, pack, commit []byte, baseSHA, neutralSHA string, sink objectSink) error {
 	if len(pack) < packHeaderSize+sha1.Size || string(pack[:4]) != "PACK" {
 		return invalid("pack header")
 	}
@@ -135,6 +141,9 @@ func validatePack(ctx context.Context, pack, commit []byte, baseSHA, neutralSHA 
 		if size > maxObjectBytes || size > maxInflated-inflated {
 			return fmt.Errorf("%w: inflated bytes", ErrTooLarge)
 		}
+		if sink != nil && kind != commitObject && kind != treeObject && kind != blobObject {
+			return invalid("unsupported publication pack object")
+		}
 		base, err := readBase(r, kind, offset, objects, baseSHA, neutralSHA)
 		if err != nil {
 			return err
@@ -146,6 +155,10 @@ func validatePack(ctx context.Context, pack, commit []byte, baseSHA, neutralSHA 
 			if foundCommit || size != uint64(len(commit)) {
 				return invalid("commit count or length")
 			}
+			dst = &body
+		}
+
+		if sink != nil {
 			dst = &body
 		}
 
@@ -193,6 +206,11 @@ func validatePack(ctx context.Context, pack, commit []byte, baseSHA, neutralSHA 
 				return invalid("neutral commit hash")
 			}
 			foundCommit = true
+		}
+		if sink != nil {
+			if err := sink(kind, body.Bytes()); err != nil {
+				return err
+			}
 		}
 	}
 	if !foundCommit || r.Len() != 0 {

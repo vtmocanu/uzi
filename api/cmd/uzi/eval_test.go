@@ -391,3 +391,108 @@ func TestEvalCreateCrossReviewerProviders(t *testing.T) {
 		t.Fatalf("create exit=%d, stderr=%q", code, stderr)
 	}
 }
+
+func TestEvalPublicationCommands(t *testing.T) {
+	for _, tc := range []struct {
+		command, method, request string
+		flags                    []string
+	}{
+		{"get", http.MethodGet, "", nil},
+		{"configure", http.MethodPut, `{"revision":0,"draft_pr_enabled":false}`, []string{"--revision", "0", "--draft-pr-enabled=false"}},
+		{"configure", http.MethodPut, `{"revision":1,"draft_pr_enabled":true,"expected_checks":[{"app_id":8,"name":" test, linux: amd64 "},{"app_id":2,"name":"unit tests"}]}`,
+			[]string{"--revision", "1", "--draft-pr-enabled=true", "--check", "8: test, linux: amd64 ", "--check", "2:unit tests"}},
+		{"configure", http.MethodPut, `{"revision":2,"draft_pr_enabled":true,"expected_checks":[]}`,
+			[]string{"--revision", "2", "--draft-pr-enabled=true", "--check="}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			args := append([]string{"publication", tc.command, "--repo", evalTestRepo}, tc.flags...)
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != tc.request || r.Method != tc.method || r.URL.Path != "/api/evals/publication/"+evalTestRepo {
+					t.Errorf("policy request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
+				}
+				_, _ = io.WriteString(w, `{"repo_id":"`+evalTestRepo+`","revision":1,"draft_pr_enabled":false}`)
+			}, false, args...)
+			if code != uzicli.ExitOK || !strings.Contains(out, "draft_pr_enabled") {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+		})
+	}
+}
+
+func TestEvalVerifyPublicationCleanupCommand(t *testing.T) {
+	code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) != 0 || r.Method != http.MethodPost ||
+			r.URL.Path != "/api/evals/publication/verify-cleanup/"+evalTestRepo {
+			t.Errorf("verify cleanup request: %s %s %q (%v)", r.Method, r.URL.Path, body, err)
+		}
+		_, _ = io.WriteString(w, `{"publication_id":"`+evalTestRepo+`","stage":"released"}`)
+	}, false, "publication", "verify-cleanup", evalTestRepo)
+	if code != uzicli.ExitOK || !strings.Contains(out, "released") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+}
+
+func TestEvalCreatePublishOverride(t *testing.T) {
+	for _, mode := range []string{"local", "draft-pr"} {
+		t.Run(mode, func(t *testing.T) {
+			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				var req evalCreateRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Publish != mode {
+					t.Errorf("publication override %q (%v)", req.Publish, err)
+				}
+				_, _ = io.WriteString(w, `{}`)
+			}, false, "create", "--repo", evalTestRepo, "--issue", "42",
+				"--candidate", "a=codex:model", "--candidate", "b=claude:model",
+				"--lead-reviewer", "claude:sonnet", "--publish", mode)
+			if code != uzicli.ExitOK {
+				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+		})
+	}
+}
+
+func TestEvalConfirmRefreshedPublication(t *testing.T) {
+	for _, status := range []int{http.StatusConflict, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/evals/"+evalTestID {
+					_, _ = io.WriteString(w, `{"revision":7,"admission_summary":{"grading":{"endpoint":"https://example.test","max_runs":2,"max_pairwise_runs":2}}}`)
+					return
+				}
+				var req evalConfirmRequest
+				if r.Method != http.MethodPost || r.URL.Path != "/api/evals/"+evalTestID+"/confirm" ||
+					json.NewDecoder(r.Body).Decode(&req) != nil || req.Revision != 7 || !req.ConfirmGrading || !req.ConfirmPairwiseGrading {
+					t.Errorf("unexpected confirm request: %s %s %+v", r.Method, r.URL.Path, req)
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","revision":8,"status":"draft","admission_summary":{"publication":{"mode":"local","reason":"repository_opted_out"}}}`)
+			}, false, "confirm", evalTestID, "--revision", "7", "--confirm-grading", "--confirm-pairwise-grading")
+			if code != uzicli.ExitConflict || !strings.Contains(out, "repository_opted_out") || !strings.Contains(stderr, "refreshed summary") {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+		})
+	}
+}
+
+func TestEvalPublicationReportRendering(t *testing.T) {
+	const summary = `{"publication":{"expected_check_pairs":[{"app_id":7,"name":"unit tests"}]}}`
+	for _, jsonOutput := range []bool{false, true} {
+		code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/evals/"+evalTestID+"/report" {
+				t.Errorf("unexpected request %s", r.URL.Path)
+			}
+			_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","status":"completed","revision":2,"admission_summary":`+summary+
+				`,"publications":[{"ci_on_live_target":{"published_base_sha":"baseline","checks":[{"app_id":7,"name":"unit tests","status":"ungraded"}]}}],"publication_ci_notice":"CI on live target may miss a move and return between polls."}`)
+		}, jsonOutput, "report", evalTestID)
+		if code != uzicli.ExitOK {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		for _, want := range []string{"expected_check_pairs", "unit tests", "published_base_sha", "ungraded", "CI on live target", "between polls"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in %q", want, out)
+			}
+		}
+	}
+}

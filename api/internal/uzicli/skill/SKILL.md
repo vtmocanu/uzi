@@ -315,7 +315,10 @@ uzi job cancel <job-id>
 uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
-uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>]
+uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--idempotency-key <key>] [--publish local|draft-pr]
+uzi eval publication get --repo <repo-id>
+uzi eval publication configure --repo <repo-id> --revision <n> --draft-pr-enabled=<true|false> [--check <app-id:name>]
+uzi eval publication verify-cleanup <publication-id>
 uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
@@ -2235,14 +2238,30 @@ choices.
   nothing. It prints the draft with its revision and admission summary. `--effort`,
   `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
   `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
-  `--idempotency-key` makes a retried create return the same draft.
+  `--idempotency-key` makes a retried create return the same draft. Use `--publish local` or
+  `--publish draft-pr` to override the repo policy for this eval. Draft publishing requires a
+  verified, supported GitHub repository.
+- `uzi eval publication get --repo <repo-id>` shows the policy and its revision. With the
+  owner's authorization, `uzi eval publication configure --repo <repo-id> --revision <n>
+  --draft-pr-enabled=<true|false>` updates it. Repeat `--check <app-id:name>` to replace the
+  expected checks, or use `--check=` to clear them.
 - `uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading` starts the trials, one at a time, bound to that
-  draft revision. Trials never write to the forge.
+  draft revision. Trials never write to the forge. A confirmed draft publication may create review PRs after all trials settle.
 - `uzi eval get <eval-id>`, `uzi eval list [--cursor <cursor>]`, `uzi eval report <eval-id>`
-  (per-trial outcome, failure reason, timing and cost, per-candidate pass counts, and pairwise reviewer preferences) and
+  (trial outcomes, reviewer grades, pairwise preferences, draft PRs, and CI on the live target) and
   `uzi eval patch <eval-id> <trial-id>` (the frozen patch on stdout; `--json` gives
-  `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels the active trial;
-  `uzi eval delete <eval-id>` removes a draft or finished eval. Details: `uzi docs show evals`.
+  `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels any active trial.
+  For a settled eval, cancellation stops further publication and schedules custody-checked
+  cleanup of eligible drafts. `uzi eval delete <eval-id>` removes a draft or finished eval.
+- If repository or forge connection removal returns a 409 listing blocking eval publications,
+  keep the forge connection and run `uzi eval publication verify-cleanup <publication-id>` as
+  the owner for each listed ID. Repository removal lists the complete set of IDs and exact
+  source refs. Forge connection removal lists up to 50 such pairs. Once the listed holds clear,
+  retry the same removal to see any remaining holds. If verification reports that the publication
+  changed or that verification is busy, retry verification. If cleanup remains unverified, keep
+  the connection and give the publication ID and exact source ref to your forge administrator
+  or support.
+  Details are available via `uzi docs show evals`.
 - `uzi eval compare <eval-id>...` or `uzi eval compare --fingerprint <fp>` shows paired statistics and uncertainty for matching configurations. Add `--json` for structured output.
 - `uzi eval weights set --quality <n> --cost <n> --active-time <n>` saves your composite weights. Use values from 0 to 100 in increments of 0.01, with at least one positive value.
 

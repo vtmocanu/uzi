@@ -45,7 +45,7 @@ and recover the credential. Structural forge silence covers uzi's supported
 execution paths. Same-UID deployments retain the credential exposure described
 in [process hardening](../docs/proc-hardening.md).
 
-Future [#4811](../prds/4811-evals-draft-prs.md) publication will be an authorized
+Future [#4811](../prds/done/4811-evals-draft-prs.md) publication will be an authorized
 API operation after every trial is terminal. Its exception is limited to
 creating an absent eval branch at the neutral commit, opening and labeling the
 draft PR, and custody-checked cleanup with an exact-old-tip branch delete.

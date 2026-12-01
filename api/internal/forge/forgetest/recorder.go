@@ -109,6 +109,10 @@ func formatArg(v reflect.Value) string {
 		}
 		return t.UTC().Format(time.RFC3339Nano)
 	}
+	if label, ok := v.Interface().(forge.Label); ok && label.NodeID == "" {
+		// Keep existing goldens stable when no node ID participates in a call.
+		return fmt.Sprintf("{Name:%q Color:%q}", label.Name, label.Color)
+	}
 	switch v.Kind() {
 	case reflect.Pointer, reflect.Interface:
 		if v.IsNil() {
@@ -408,4 +412,39 @@ func (r *Recorder) RefHead(ctx context.Context, a0 int64, a1 string) (string, er
 func (r *Recorder) CompareAncestry(ctx context.Context, a0 int64, a1 string, a2 string) (forge.Ancestry, error) {
 	r.record("CompareAncestry", a0, a1, a2)
 	return r.inner.CompareAncestry(ctx, a0, a1, a2)
+}
+
+func (r *Recorder) ResolveDraftRepository(ctx context.Context, id int64) (forge.DraftRepository, error) {
+	r.record("ResolveDraftRepository", id)
+	return r.inner.ResolveDraftRepository(ctx, id)
+}
+
+func (r *Recorder) CreateDraftMergeRequest(ctx context.Context, repo forge.DraftRepository, in forge.DraftMergeRequestInput) (forge.DraftMergeRequest, error) {
+	r.record("CreateDraftMergeRequest", repo, in)
+	return r.inner.CreateDraftMergeRequest(ctx, repo, in)
+}
+
+func (r *Recorder) GetDraftMergeRequest(ctx context.Context, repo forge.DraftRepository, iid int64) (forge.DraftMergeRequest, error) {
+	r.record("GetDraftMergeRequest", repo, iid)
+	return r.inner.GetDraftMergeRequest(ctx, repo, iid)
+}
+
+func (r *Recorder) ListDraftCheckRuns(ctx context.Context, repo forge.DraftRepository, headSHA string) ([]forge.DraftCheckRun, error) {
+	r.record("ListDraftCheckRuns", repo, headSHA)
+	return r.inner.ListDraftCheckRuns(ctx, repo, headSHA)
+}
+
+func (r *Recorder) ListMergeRequestsBySourceHead(ctx context.Context, repo forge.DraftRepository, ref string) ([]forge.DraftMergeRequest, error) {
+	r.record("ListMergeRequestsBySourceHead", repo, ref)
+	return r.inner.ListMergeRequestsBySourceHead(ctx, repo, ref)
+}
+
+func (r *Recorder) CloseMergeRequest(ctx context.Context, repo forge.DraftRepository, expected forge.DraftMergeRequest) (forge.DraftMergeRequest, error) {
+	r.record("CloseMergeRequest", repo, expected)
+	return r.inner.CloseMergeRequest(ctx, repo, expected)
+}
+
+func (r *Recorder) AddEvaluationLabel(ctx context.Context, repo forge.DraftRepository, pr forge.DraftMergeRequest) error {
+	r.record("AddEvaluationLabel", repo, pr)
+	return r.inner.AddEvaluationLabel(ctx, repo, pr)
 }
