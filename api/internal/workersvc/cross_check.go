@@ -348,13 +348,14 @@ func (s *Service) SubmitPlanCrossCheck(ctx context.Context, worker store.Worker,
 			return store.Run{}, ErrCrossCheckRefused
 		}
 		childID := uuid.New()
+		b := bindingOf(resolved)
 		child, e := txq.CreatePlanCrossCheckChild(ctx, store.CreatePlanCrossCheckChildParams{
 			ChildID: childID, ChildHarness: string(childHarness), LeadRunID: leadID, UserID: lead.UserID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: generation, BudgetWallSeconds: budgetWallSeconds,
-			ModelProviderID:          bindingOf(resolved).ProviderID,
-			ModelProviderRevision:    bindingOf(resolved).Revision,
-			ModelProviderKeyMode:     bindingOf(resolved).KeyMode,
-			ModelProviderKeySecretID: bindingOf(resolved).KeySecret,
-			ModelProviderKeyRev:      bindingOf(resolved).KeyRev,
+			ModelProviderID:          b.ProviderID,
+			ModelProviderRevision:    b.Revision,
+			ModelProviderKeyMode:     b.KeyMode,
+			ModelProviderKeySecretID: b.KeySecret,
+			ModelProviderKeyRev:      b.KeyRev,
 		})
 		if errors.Is(e, pgx.ErrNoRows) {
 			// The guarded write found no lead of the opposite family in this state.
