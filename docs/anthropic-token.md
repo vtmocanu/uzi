@@ -429,8 +429,9 @@ regardless of the worker.
     the next claim picks the gate up, and you may need to approve again.
   - **Pause:** the run is not paused. A pending pause (one carried over from
     when the run was running, or a system wall pause) stops the worker with
-    your work kept, and is delivered again to each later claim, which stops
-    the same way.
+    your work kept. A later claim may present the gate again, and the pause
+    then takes effect after you approve; that later-claim behaviour is not
+    yet covered by a test.
 
   Rejecting the plan, letting the approval time out, a definitive refusal of
   the approval, or a trusted-execution refusal fails the run visibly.
