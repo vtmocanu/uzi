@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"sort"
 	"testing"
 	"time"
@@ -78,6 +79,31 @@ func sortedIDs(ids []uuid.UUID) []string {
 // the kinds the Runs page never lists, and so no Slack surface may list.
 var slackHomeHiddenKinds = []string{"chat", "judge", "cross_check", "eval_trial", "eval_grade"}
 
+// Every value runs.status allows (runs_status_check), split by whether the Home lists the run as an
+// open decision: only a run waiting on its owner is one.
+var (
+	slackHomeDecisionStatuses    = []string{"awaiting_approval", "awaiting_input"}
+	slackHomeNonDecisionStatuses = []string{"queued", "claimed", "running", "limit_wait", "completed", "failed", "cancelled",
+		"awaiting_followup", "pool_wait", "paused", "recovery_wait"}
+)
+
+var slackHomeQuotedValue = regexp.MustCompile(`'([a-z_]+)'`)
+
+// slackHomeRunsStatusDomain is the set of statuses the live runs_status_check constraint allows.
+func slackHomeRunsStatusDomain(ctx context.Context, t *testing.T, pool *pgxpool.Pool) []string {
+	t.Helper()
+	var def string
+	if err := pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'runs_status_check' AND conrelid = 'runs'::regclass`).Scan(&def); err != nil {
+		t.Fatalf("read runs_status_check: %v", err)
+	}
+	var out []string
+	for _, m := range slackHomeQuotedValue.FindAllStringSubmatch(def, -1) {
+		out = append(out, m[1])
+	}
+	sort.Strings(out)
+	return out
+}
+
 func TestListOpenDecisionRunIDsForUserLiveDB(t *testing.T) {
 	f := openSlackHomeLiveDB(t)
 	ctx, pool, q := f.ctx, f.pool, f.q
@@ -102,8 +128,15 @@ func TestListOpenDecisionRunIDsForUserLiveDB(t *testing.T) {
 	}
 	newest := slackHomeSeedRun(ctx, t, pool, user1, repo1, "prompt", "awaiting_input", now.Add(-time.Hour), uuid.Nil)
 
-	// Older than every decision, so any of these slipping through would come first.
-	for _, st := range []string{"queued", "running", "awaiting_followup", "completed", "failed", "cancelled"} {
+	// Older than every decision, so any of these slipping through would come first: one run in every
+	// status that is not a decision. The domain check makes a status added to runs_status_check fail
+	// here until it is classified, so the IN list cannot silently gain a hole.
+	domain := append(append([]string{}, slackHomeDecisionStatuses...), slackHomeNonDecisionStatuses...)
+	sort.Strings(domain)
+	if got := slackHomeRunsStatusDomain(ctx, t, pool); !reflect.DeepEqual(got, domain) {
+		t.Fatalf("runs_status_check allows %v, but this test classifies %v: classify the new or removed status as a decision or not", got, domain)
+	}
+	for _, st := range slackHomeNonDecisionStatuses {
 		slackHomeSeedRun(ctx, t, pool, user1, repo1, "issue", st, now.Add(-30*time.Hour), uuid.Nil)
 	}
 	for _, kind := range slackHomeHiddenKinds {

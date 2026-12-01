@@ -8,8 +8,10 @@ import (
 // PRD #4848: the Slack App Home reads the owner's open decisions through ListRunsForUserByIDs and
 // converts each row with ListRunsForUserRow(row), so the handler's list decoration code serves the
 // Home unchanged. The conversion below stops compiling the moment the two generated rows differ
-// in a field, a type or a tag; the SELECT-text test below catches the drift that leaves the
-// field set alone (a column expression edited in one query only).
+// in a field or a type (Go ignores struct tags in a conversion, so a tag alone would not stop it);
+// the SELECT-text test below pins the column aliases, from which sqlc derives the field names and
+// tags, and catches the drift that leaves the field set alone (a column expression edited in one
+// query only).
 var _ = ListRunsForUserRow(ListRunsForUserByIDsRow{})
 
 // The kind filter the Runs page applies (runkind.Listed mirrors it): meta-runs and checker or eval

@@ -21,8 +21,10 @@ import (
 // no fake reproduces. Every test uses fresh ids (users, Slack ids, install keys) and deletes its own
 // rows, so the shared test database is left as found.
 
-// slackHomeSendWindow is the W the tests pass as @send_window_seconds.
-const slackHomeSendWindow = 3 * time.Second
+// slackHomeSendWindow is the W the tests pass as @send_window_seconds. It is long enough that no
+// test reaches the end of a window by waiting: a test that needs a window to have passed moves
+// latest_send_at in SQL instead (see TestSlackHomeWindowRemainingAndReadAtLiveDB).
+const slackHomeSendWindow = 60 * time.Second
 
 type slackHomeFx struct {
 	t    *testing.T
@@ -59,11 +61,7 @@ func (f *slackHomeFx) with(t *testing.T) *slackHomeFx {
 
 func (f *slackHomeFx) exec(sql string, args ...any) int64 {
 	f.t.Helper()
-	tag, err := f.pool.Exec(f.ctx, sql, args...)
-	if err != nil {
-		f.t.Fatalf("exec %q: %v", sql, err)
-	}
-	return tag.RowsAffected()
+	return raExec(f.ctx, f.t, f.pool, sql, args...)
 }
 
 // install returns a fresh install key; its ledger rows are deleted when the test ends.
@@ -416,7 +414,11 @@ func TestSlackHomeFenceReadsPreChangeTupleOfUncommittedWriterLiveDB(t *testing.T
 	f.wantNoFence(install, s, a, gen, "after the writer committed")
 }
 
-func TestSlackHomeFenceTakesNoUsersLockLiveDB(t *testing.T) {
+// The fence reads users, so it holds an AccessShareLock on the table until its transaction ends;
+// that lock conflicts only with ACCESS EXCLUSIVE. What it must not take is a row lock on the user
+// (no FOR SHARE or FOR UPDATE): a link writer locks and updates that row, and must never wait
+// behind a fence whose transaction a caller left open.
+func TestSlackHomeFenceTakesNoUsersRowLockLiveDB(t *testing.T) {
 	f := openSlackHomeLiveDB(t)
 	a, s := f.user(true)
 	_, gen := f.generation(s)
@@ -466,7 +468,9 @@ func TestSlackHomeFenceStampsStatementTimeNotTransactionTimeLiveDB(t *testing.T)
 	if err := tx.QueryRow(f.ctx, `SELECT now()`).Scan(&txStart); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(1100 * time.Millisecond)
+	// A transaction-time stamp would read ~0 here; the statement's own time reads the whole sleep.
+	const idle, minAge = 200 * time.Millisecond, 150 * time.Millisecond
+	time.Sleep(idle)
 	if _, err := f.q.WithTx(tx).UpsertSlackHomeViewPopulated(f.ctx, UpsertSlackHomeViewPopulatedParams{
 		InstallKey: install, SlackUserID: s, UserID: a, LinkGeneration: gen, SendWindowSeconds: slackHomeSendWindow.Seconds(),
 	}); err != nil {
@@ -476,8 +480,8 @@ func TestSlackHomeFenceStampsStatementTimeNotTransactionTimeLiveDB(t *testing.T)
 		t.Fatal(err)
 	}
 	v := f.view(install, s)
-	if age := v.PublishedAt.Time.Sub(txStart); age < time.Second {
-		t.Errorf("published_at is %v after the transaction began, want >= 1s: the fence time must be the statement's, so a transaction caller cannot backdate the send window", age)
+	if age := v.PublishedAt.Time.Sub(txStart); age < minAge {
+		t.Errorf("published_at is %v after the transaction began, want >= %v after an idle %v: the fence time must be the statement's, so a transaction caller cannot backdate the send window", age, minAge, idle)
 	}
 }
 
@@ -775,13 +779,18 @@ func TestSlackHomeWindowRemainingAndReadAtLiveDB(t *testing.T) {
 		t.Errorf("window_remaining right after the fence = %v, want in (0, %v]", v.WindowRemaining, slackHomeSendWindow.Seconds())
 	}
 
-	time.Sleep(slackHomeSendWindow + 300*time.Millisecond)
+	// Close the window by moving it a second into the past, not by waiting it out. The unclamped
+	// distance is now about -1s, so only the GREATEST clamp can make window_remaining 0.
+	if n := f.exec(`UPDATE slack_home_views SET latest_send_at = statement_timestamp() - interval '1 second'
+	                WHERE install_key = $1 AND slack_user_id = $2`, install, s); n != 1 {
+		t.Fatalf("moving latest_send_at affected %d rows, want 1", n)
+	}
 	v = f.view(install, s)
 	if v.WindowRemaining != 0 {
 		t.Errorf("window_remaining after the window = %v, want 0 (clamped, never negative)", v.WindowRemaining)
 	}
 	if v.ReadAt.Time.Before(v.LatestSendAt.Time) {
-		t.Errorf("read_at %v is before latest_send_at %v after sleeping past the window", v.ReadAt.Time, v.LatestSendAt.Time)
+		t.Errorf("read_at %v is before latest_send_at %v after the window closed", v.ReadAt.Time, v.LatestSendAt.Time)
 	}
 }
 
@@ -1235,6 +1244,81 @@ func TestClaimSlackHomeRecheckMismatchLiveDB(t *testing.T) {
 	}
 }
 
+// slackHomeClaimResult is what a claim run on its own goroutine hands back.
+type slackHomeClaimResult struct {
+	rows []ClaimSlackHomeRecheckRow
+	err  error
+}
+
+// claimBlockedBy starts ClaimSlackHomeRecheck on a dedicated connection and returns only once
+// Postgres itself reports that connection's backend blocked by the holder's (pg_blocking_pids), so
+// whatever the caller does next happens to a claim that is provably waiting on the holder, not to
+// one that merely has not returned yet. A claim that returns before that point (a claim that skips
+// the held row instead of waiting for it, say) fails the test, and so does one that is not blocked
+// within the deadline: the check cannot pass without the wait having been observed.
+func (f *slackHomeFx) claimBlockedBy(holder pgx.Tx, arg ClaimSlackHomeRecheckParams) <-chan slackHomeClaimResult {
+	f.t.Helper()
+	var holderPid, claimPid int32
+	if err := holder.QueryRow(f.ctx, `SELECT pg_backend_pid()`).Scan(&holderPid); err != nil {
+		f.t.Fatal(err)
+	}
+	conn, err := f.pool.Acquire(f.ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := conn.QueryRow(f.ctx, `SELECT pg_backend_pid()`).Scan(&claimPid); err != nil {
+		conn.Release()
+		f.t.Fatal(err)
+	}
+	if claimPid == holderPid {
+		conn.Release()
+		f.t.Fatalf("fixture: the claim and the lock holder share backend %d", claimPid)
+	}
+
+	done := make(chan slackHomeClaimResult, 1)
+	go func() {
+		defer conn.Release()
+		ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
+		defer cancel()
+		rows, err := New(conn).ClaimSlackHomeRecheck(ctx, arg)
+		done <- slackHomeClaimResult{rows, err}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case r := <-done:
+			f.t.Fatalf("the claim returned (%d rows, err %v) while another session held a row it needs: it must wait for the row, not skip it", len(r.rows), r.err)
+		default:
+		}
+		var blocked bool
+		if err := f.pool.QueryRow(f.ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, holderPid, claimPid).Scan(&blocked); err != nil {
+			f.t.Fatal(err)
+		}
+		if blocked {
+			return done
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("the claim (backend %d) was not blocked by the lock holder (backend %d) within 10s", claimPid, holderPid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (f *slackHomeFx) awaitClaim(done <-chan slackHomeClaimResult) []ClaimSlackHomeRecheckRow {
+	f.t.Helper()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			f.t.Fatal(r.err)
+		}
+		return r.rows
+	case <-time.After(20 * time.Second):
+		f.t.Fatal("the claim did not return after the lock was released")
+		return nil
+	}
+}
+
 func TestClaimSlackHomeRecheckWaitsForLockedRowLiveDB(t *testing.T) {
 	f := openSlackHomeLiveDB(t)
 	install := f.install()
@@ -1251,39 +1335,72 @@ func TestClaimSlackHomeRecheckWaitsForLockedRowLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	type result struct {
-		rows []ClaimSlackHomeRecheckRow
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
-		defer cancel()
-		rows, err := f.q.ClaimSlackHomeRecheck(ctx, ClaimSlackHomeRecheckParams{InstallKey: install, MaxRows: 200})
-		done <- result{rows, err}
-	}()
-
-	select {
-	case r := <-done:
-		t.Fatalf("the claim returned (%d rows, err %v) while another session held a row: it must wait, not skip", len(r.rows), r.err)
-	case <-time.After(700 * time.Millisecond):
-	}
+	done := f.claimBlockedBy(holder, ClaimSlackHomeRecheckParams{InstallKey: install, MaxRows: 200})
+	// The claim is now observed waiting on the holder; only then is the row released.
 	if err := holder.Rollback(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case r := <-done:
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
-		if want := slackHomeSeq(1, 3); fmt.Sprint(claimIDs(r.rows)) != fmt.Sprint(want) {
-			t.Errorf("claim returned %v, want %v (the locked row included)", claimIDs(r.rows), want)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("the claim did not return after the lock was released")
+	rows := f.awaitClaim(done)
+	if want := slackHomeSeq(1, 3); fmt.Sprint(claimIDs(rows)) != fmt.Sprint(want) {
+		t.Errorf("claim returned %v, want %v (the locked row included)", claimIDs(rows), want)
 	}
 	var unchecked int
 	if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM slack_home_views WHERE install_key = $1 AND checked_at IS NULL`, install).Scan(&unchecked); err != nil || unchecked != 0 {
 		t.Errorf("%d claimed rows were not advanced (err %v)", unchecked, err)
+	}
+}
+
+// A claim that waited for a row and found it retired by the time the lock came free does not claim
+// it, and takes the next row in its place: the batch is the oldest MaxRows rows that are still
+// populated, not the rows that were populated when the statement began.
+func TestClaimSlackHomeRecheckRefillsPastRowRetiredWhileWaitingLiveDB(t *testing.T) {
+	f := openSlackHomeLiveDB(t)
+	install := f.install()
+	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	f.seedClaimRows(install, 3, 0, 4, base) // C0001..C0003 checked in that order
+
+	checkedAt := func(id string) time.Time {
+		t.Helper()
+		var at time.Time
+		if err := f.pool.QueryRow(f.ctx, `SELECT checked_at FROM slack_home_views WHERE install_key = $1 AND slack_user_id = $2`, install, id).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	seeded := map[string]time.Time{"C0001": checkedAt("C0001"), "C0002": checkedAt("C0002"), "C0003": checkedAt("C0003")}
+
+	// Another session retires the second-oldest row and holds its lock until it commits.
+	holder, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(f.ctx, `UPDATE slack_home_views SET has_run_data = false WHERE install_key = $1 AND slack_user_id = 'C0002'`, install); err != nil {
+		t.Fatal(err)
+	}
+
+	done := f.claimBlockedBy(holder, ClaimSlackHomeRecheckParams{InstallKey: install, MaxRows: 2})
+	if err := holder.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows := f.awaitClaim(done)
+
+	if want := []string{"C0001", "C0003"}; fmt.Sprint(claimIDs(rows)) != fmt.Sprint(want) {
+		t.Fatalf("claim of 2 returned %v, want the oldest and the third row %v: the retired row must be replaced, not left as a short batch", claimIDs(rows), want)
+	}
+	for _, r := range rows {
+		if !r.PrevCheckedAt.Valid || !r.PrevCheckedAt.Time.Equal(seeded[r.SlackUserID]) {
+			t.Errorf("row %s prev_checked_at = %v, want its previous value %v", r.SlackUserID, r.PrevCheckedAt, seeded[r.SlackUserID])
+		}
+		if got := checkedAt(r.SlackUserID); !r.ClaimedAt.Valid || !got.Equal(r.ClaimedAt.Time) {
+			t.Errorf("row %s checked_at = %v, want the claim's time %v", r.SlackUserID, got, r.ClaimedAt)
+		}
+	}
+	if got := checkedAt("C0002"); !got.Equal(seeded["C0002"]) {
+		t.Errorf("the retired row's checked_at = %v, want it unchanged at %v: a retired row is not advanced", got, seeded["C0002"])
+	}
+	var populated bool
+	if err := f.pool.QueryRow(f.ctx, `SELECT has_run_data FROM slack_home_views WHERE install_key = $1 AND slack_user_id = 'C0002'`, install).Scan(&populated); err != nil || populated {
+		t.Errorf("the retired row has_run_data = %v (err %v), want false", populated, err)
 	}
 }
