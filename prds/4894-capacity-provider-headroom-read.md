@@ -129,3 +129,16 @@ Acceptance examples:
 - **`before_first_sample` makes no claim about why.** The earliest retained sample cannot tell pre-tracking from retention.
 - **Separate PRD from worker slots**, because it is a separate outcome with its own volume risk.
 - **Replacing a `not_tracked` measure** changes shipped behaviour; confirmed with the maintainer (2026-11-30).
+- **Plan decisions (2026-12-01, #4894 run; proposed at plan approval, updated as the run measures).**
+  - The harness selector selects the provider, as for the gauges: `harness=claude` makes `headroom.codex` `not_selected` with no identities, and vice versa. Repo and kind are listed in `headroom.effective_scope.unattributed_selectors` with reason `shared_quota_not_attributable`.
+  - No savepoint: a headroom statement error fails the request, as for slots.
+  - Identity order is `user_id`, then the identity uuid (index order, stable across email changes). The admin gauges order by email, so the 200 identities kept can differ from the gauge's 200.
+  - `history_start` and the outside-calendar count are per provider, over every in-scope identity, not only the 200 kept.
+  - A Codex window absent from a route bucket is `no_samples` with `samples: 0`; an identity whose samples carry no window is listed with `windows: []`.
+  - The owner `window=all` case is `evid-0001@e2e` with 2 Claude + 2 Codex credentials x 365 days. A 4 + 4 owner is informational only.
+  - One `force_custom_plan` pair wraps the two headroom statements and restores the incoming setting; slots keeps its own pair.
+  - Every read, probe, aggregation and join matches on `(user_id, identity)`; label, alias and account joins carry `user_id`.
+  - The window cap is enforced in SQL (rank <= 8 plus `window_total`) and validated in Go (`windows_truncated`; more than 8 window rows for an identity is an error).
+  - The 1 MiB cap binds on large fleets by design: on the measurement seed, admin all-users 30d and 90d drop every Codex identity and part of the Claude set (the eviction order above). The statements still read the full workload. The cap is proven by encoding: evict from the end, re-encode, repeat until the member fits; `size_truncated` is true exactly when an identity was dropped.
+  - A bucket wholly outside retention follows slots: bucket and value reasons `outside_retention`, values null, observed `samples` kept.
+  - Query shape: identities are found by a recursive loose scan of the primary key, then per-pair primary-key probes; the in-window probe is a `LIMIT 1` scalar subquery and the Codex window read carries `OFFSET 0`, both deliberate fences that keep owner reads on the primary key (a plain `EXISTS` became a hashed scan of the `bucket_start` index, and the window read was pulled up into a hash join over it). No new index, rollup or migration.
