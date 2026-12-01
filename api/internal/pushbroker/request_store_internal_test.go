@@ -407,7 +407,7 @@ func TestInstallPendingChecksTheHeaderAgain(t *testing.T) {
 func TestInstallCancelledAtTheFirstBackwardSeekReadsNothingMore(t *testing.T) {
 	_, _, _, pack := deltaScenario(t)
 
-	record := func(t *testing.T, cancelAtBackwardSeek bool) (installErr error, backward int, readsAfterCancel int) {
+	record := func(t *testing.T, cancelAtBackwardSeek bool) (backward int, readsAfterCancel int, installErr error) {
 		t.Helper()
 		s := newTestScratch(t)
 		g := newStoreRig(t, s, "file:///nonexistent")
@@ -439,13 +439,13 @@ func TestInstallCancelledAtTheFirstBackwardSeekReadsNothingMore(t *testing.T) {
 		installErr = g.store.installPending(ctx)
 		g.req.release()
 		requireClean(t, s)
-		return installErr, backward, readsAfterCancel
+		return backward, readsAfterCancel, installErr
 	}
 
-	if err, backward, _ := record(t, false); err != nil || backward == 0 {
+	if backward, _, err := record(t, false); err != nil || backward == 0 {
 		t.Fatalf("control: install = %v with %d backward seek(s); the pack must install and resolution must seek backward", err, backward)
 	}
-	err, backward, reads := record(t, true)
+	backward, reads, err := record(t, true)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("install = %v, want context.Canceled", err)
 	}

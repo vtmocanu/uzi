@@ -6,14 +6,17 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"strings"
 	"testing"
 )
 
 // main.go is not unit-testable end to end, so this pins the broker scratch wiring from source, as
 // TestMainWiresUsageFolderPassAndWait does for the usage folder: run calls configureBrokerScratch
-// exactly once, as a top-level statement before every workersvc.New, and defers the Close of the
-// scratch it returns. Without the call, production would silently publish on the broker's
-// unconfigured per-process temporary directory, which has no crash reclaim and no lock.
+// exactly once, as a top-level statement before every workersvc.New, refuses boot when it fails
+// (the next statement is `if <err> != nil { return ... }` on that call's error) and defers the Close
+// of the scratch it returns. Without the call, production would silently publish on the broker's
+// unconfigured per-process temporary directory, which has no crash reclaim and no lock; without
+// the refusal it would go on with a nil scratch, whose deferred Close then dereferences nil.
 func TestMainWiresBrokerScratchBootAndClose(t *testing.T) {
 	src, err := os.ReadFile("main.go")
 	if err != nil {
@@ -26,8 +29,10 @@ func TestMainWiresBrokerScratchBootAndClose(t *testing.T) {
 
 // brokerScratchWiringViolations reports how func run in src departs from the wiring above: more or
 // fewer than one configureBrokerScratch call, a call that is not the right-hand side of a top-level
-// `<scratch>, err := configureBrokerScratch(...)` statement, a workersvc.New (or none) that does
-// not follow it, and no top-level defer after it that calls <scratch>.Close.
+// `<scratch>, <err> := configureBrokerScratch(...)` statement, a workersvc.New (or none) that does
+// not follow it, a statement right after it that is not `if <err> != nil { ...; return <non-nil> }`
+// on that statement's own error variable, and no top-level defer after it that calls
+// <scratch>.Close.
 func brokerScratchWiringViolations(src string) []string {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", src, 0)
@@ -72,7 +77,7 @@ func brokerScratchWiringViolations(src string) []string {
 
 	// The boot must be a top-level statement: nested in an if, for or func literal it could silently
 	// not run on the path that reaches the workersvc.
-	var scratchVar string
+	var scratchVar, errVar string
 	configureIdx := -1
 	for i, st := range run.Body.List {
 		as, ok := st.(*ast.AssignStmt)
@@ -81,13 +86,28 @@ func brokerScratchWiringViolations(src string) []string {
 		}
 		if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
 			scratchVar, configureIdx = id.Name, i
+			errVar = ""
+			if e, ok := as.Lhs[1].(*ast.Ident); ok && e.Name != "_" {
+				errVar = e.Name
+			}
 		}
 	}
 	if configureIdx < 0 {
-		return []string{"run: configureBrokerScratch must be the right-hand side of a top-level `<scratch>, err := configureBrokerScratch(...)` statement"}
+		return []string{"run: configureBrokerScratch must be the right-hand side of a top-level `<scratch>, <err> := configureBrokerScratch(...)` statement"}
 	}
 
 	var out []string
+
+	// A boot that fails must refuse to start: the statement right after the call returns on its own
+	// error. A log line there would carry on with a nil scratch, and the deferred Close below would
+	// then dereference it.
+	switch {
+	case errVar == "":
+		out = append(out, "run: the error configureBrokerScratch returns is discarded; it must be bound to a name and checked")
+	case configureIdx+1 >= len(run.Body.List) || !refusesBootOnError(run.Body.List[configureIdx+1], errVar):
+		out = append(out, "run: the statement right after configureBrokerScratch must be `if "+errVar+" != nil { ...; return <non-nil> }`: a failed scratch boot must refuse to start")
+	}
+
 	bootEnd := run.Body.List[configureIdx].End()
 	for _, c := range newCalls {
 		if c.Pos() < bootEnd {
@@ -120,4 +140,98 @@ func brokerScratchWiringViolations(src string) []string {
 		out = append(out, "run has no top-level defer after configureBrokerScratch that calls "+scratchVar+".Close()")
 	}
 	return out
+}
+
+// refusesBootOnError reports whether st is `if <errVar> != nil { ...; return <non-nil> }`: no init
+// statement, no else, the condition on errVar itself and a body that ends in a return that is not
+// a bare return or a return of only nil (run returns an error, so either would let boot go on).
+func refusesBootOnError(st ast.Stmt, errVar string) bool {
+	ifs, ok := st.(*ast.IfStmt)
+	if !ok || ifs.Init != nil || ifs.Else != nil || len(ifs.Body.List) == 0 {
+		return false
+	}
+	is := func(e ast.Expr, name string) bool {
+		id, ok := ast.Unparen(e).(*ast.Ident)
+		return ok && id.Name == name
+	}
+	errAgainstNil := func(a, b ast.Expr) bool { return is(a, errVar) && is(b, "nil") }
+	cond, ok := ast.Unparen(ifs.Cond).(*ast.BinaryExpr)
+	if !ok || cond.Op != token.NEQ || (!errAgainstNil(cond.X, cond.Y) && !errAgainstNil(cond.Y, cond.X)) {
+		return false
+	}
+	ret, ok := ifs.Body.List[len(ifs.Body.List)-1].(*ast.ReturnStmt)
+	if !ok {
+		return false
+	}
+	for _, r := range ret.Results {
+		if !is(r, "nil") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestBrokerScratchWiringViolationsFixtures(t *testing.T) {
+	base := map[string]string{
+		"pre":       "cfg, err := load()\nif err != nil {\nreturn err\n}\n",
+		"configure": "brokerScratch, err := configureBrokerScratch(cfg)\n",
+		"check":     "if err != nil {\nreturn err\n}\n",
+		"defer":     "defer func() {\nif err := brokerScratch.Close(); err != nil {\nlog()\n}\n}()\n",
+		"new":       "wsvc := workersvc.New(q, box)\n_ = wsvc\n",
+		"tail":      "",
+	}
+	build := func(over map[string]string) string {
+		var b strings.Builder
+		b.WriteString("package main\nfunc run() error {\n")
+		for _, k := range []string{"pre", "configure", "check", "defer", "new", "tail"} {
+			if v, ok := over[k]; ok {
+				b.WriteString(v)
+			} else {
+				b.WriteString(base[k])
+			}
+		}
+		b.WriteString("return nil\n}\n")
+		return b.String()
+	}
+	if v := brokerScratchWiringViolations(build(nil)); len(v) != 0 {
+		t.Fatalf("good fixture rejected: %v", v)
+	}
+	for name, over := range map[string]map[string]string{
+		"another error variable":    {"configure": "brokerScratch, scratchErr := configureBrokerScratch(cfg)\n", "check": "if scratchErr != nil {\nreturn scratchErr\n}\n"},
+		"wrapped error":             {"check": "if err != nil {\nreturn fmt.Errorf(\"scratch: %w\", err)\n}\n"},
+		"a log line before return":  {"check": "if err != nil {\nlog(err)\nreturn err\n}\n"},
+		"nil on the left":           {"check": "if nil != err {\nreturn err\n}\n"},
+		"a fresh error not wrapped": {"check": "if err != nil {\nreturn errors.New(\"no scratch\")\n}\n"},
+	} {
+		if v := brokerScratchWiringViolations(build(over)); len(v) != 0 {
+			t.Errorf("accepted fixture %q rejected: %v", name, v)
+		}
+	}
+	nothing := map[string]string{"configure": "", "check": "", "defer": ""}
+	for name, over := range map[string]map[string]string{
+		"deleted call":               nothing,
+		"call moved after the build": {"configure": "", "check": "", "defer": "", "new": base["new"] + base["configure"] + base["check"] + base["defer"]},
+		"dropped defer":              {"defer": ""},
+		"defer closes another var":   {"defer": "defer other.Close()\n"},
+		"error logged not returned":  {"check": "if err != nil {\nlog(err)\n}\n"},
+		"error ignored":              {"check": ""},
+		"error discarded":            {"configure": "brokerScratch, _ := configureBrokerScratch(cfg)\n", "check": ""},
+		"returns nil on error":       {"check": "if err != nil {\nreturn nil\n}\n"},
+		"bare return on error":       {"check": "if err != nil {\nreturn\n}\n"},
+		"return before the log":      {"check": "if err != nil {\nreturn err\nlog(err)\n}\n"},
+		"checks another variable":    {"check": "if cfg != nil {\nreturn err\n}\n"},
+		"checks equality":            {"check": "if err == nil {\nreturn err\n}\n"},
+		"condition on a call":        {"check": "if f(err) != nil {\nreturn err\n}\n"},
+		"else branch":                {"check": "if err != nil {\nreturn err\n} else {\nlog()\n}\n"},
+		"init statement":             {"check": "if err := check(); err != nil {\nreturn err\n}\n"},
+		"check not right after":      {"check": "log()\n" + base["check"]},
+		"empty refusal":              {"check": "if err != nil {\n}\n"},
+		"second call":                {"new": base["new"] + "other, err := configureBrokerScratch(cfg)\n_ = other\n"},
+		"call in a branch":           {"configure": "var brokerScratch *Scratch\nif cfg.On {\nbrokerScratch, err = configureBrokerScratch(cfg)\n}\n", "check": "if err != nil {\nreturn err\n}\n"},
+		"no workersvc.New":           {"new": ""},
+	} {
+		if v := brokerScratchWiringViolations(build(over)); len(v) == 0 {
+			t.Errorf("fixture %q accepted, want a violation", name)
+		}
+	}
 }

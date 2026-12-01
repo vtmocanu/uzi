@@ -100,7 +100,6 @@ func TestConfigureBrokerScratchRefusesAnUnusableBase(t *testing.T) {
 	}
 	for name, cfg := range map[string]config.Config{
 		"a file where the private root belongs": {BrokerScratchDir: fileInTheWay, BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes},
-		"a base with a parent reference":        {BrokerScratchDir: t.TempDir() + "/../escape", BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes},
 		"a request budget above the total":      {BrokerScratchDir: t.TempDir(), BrokerScratchBytes: 1 << 20, BrokerScratchRequestBytes: 2 << 20},
 	} {
 		s, err := configureBrokerScratch(cfg)
@@ -110,6 +109,19 @@ func TestConfigureBrokerScratchRefusesAnUnusableBase(t *testing.T) {
 		if !strings.Contains(err.Error(), "UZI_BROKER_SCRATCH_DIR") {
 			t.Fatalf("%s: error = %v, want it to name UZI_BROKER_SCRATCH_DIR", name, err)
 		}
+	}
+
+	// A base reached through '..' is refused for that reason. It EXISTS once cleaned, so only the
+	// '..' guard can refuse it: a missing one would fail later with ENOENT whether or not the guard
+	// were there.
+	viaParent := t.TempDir()
+	if err := os.Mkdir(filepath.Join(viaParent, "scratch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dotdot := config.Config{BrokerScratchDir: viaParent + "/scratch/../scratch", BrokerScratchBytes: good.BrokerScratchBytes, BrokerScratchRequestBytes: good.BrokerScratchRequestBytes}
+	if s, err := configureBrokerScratch(dotdot); s != nil || err == nil ||
+		!strings.Contains(err.Error(), "UZI_BROKER_SCRATCH_DIR") || !strings.Contains(err.Error(), "'..'") {
+		t.Fatalf("a base with a parent reference: configureBrokerScratch = %v, %v; want a refusal naming UZI_BROKER_SCRATCH_DIR and the '..' rule", s, err)
 	}
 
 	// A base whose directory does not exist is refused when the broker creates its private root under

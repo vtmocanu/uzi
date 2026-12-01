@@ -302,7 +302,9 @@ func TestLatchSetByASwallowedReadReleasesThePrepareFunctions(t *testing.T) {
 			CloneURL: f.url(), RunID: uuid.New(), Generation: 1, Branch: "main", DefaultBranch: "main",
 			Tip: tip, Pack: pack, Scratch: s,
 		})
-		defer p.Close()
+		if p != nil { // the assertion below fails on a result beside the error; do not strand its request behind that failure
+			defer p.Close()
+		}
 		if p != nil || !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("PrepareHeldPack = %v, %v; want no result and ErrScratchIO", p, err)
 		}
@@ -314,7 +316,9 @@ func TestLatchSetByASwallowedReadReleasesThePrepareFunctions(t *testing.T) {
 		p, err := PrepareTerminalPack(context.Background(), TerminalPackOptions{
 			CloneURL: f.url(), RunID: uuid.New(), DefaultBranch: "main", Tip: tip, Pack: pack, Scratch: s,
 		})
-		defer p.Close()
+		if p != nil {
+			defer p.Close()
+		}
 		if p != nil || !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("PrepareTerminalPack = %v, %v; want no result and ErrScratchIO", p, err)
 		}
@@ -369,7 +373,9 @@ func TestPostPrepareDiskFaultsAreTransientNotDefinitive(t *testing.T) {
 					},
 				}
 				p, err := PrepareTerminalPack(context.Background(), o)
-				defer p.Close()
+				if p != nil {
+					defer p.Close()
+				}
 				if p != nil || !errors.Is(err, ErrScratchIO) {
 					t.Fatalf("PrepareTerminalPack = %v, %v; want no result and ErrScratchIO", p, err)
 				}
@@ -394,7 +400,9 @@ func TestPostPrepareDiskFaultsAreTransientNotDefinitive(t *testing.T) {
 		p, err := PrepareTerminalPack(context.Background(), TerminalPackOptions{
 			CloneURL: f.url(), RunID: uuid.New(), DefaultBranch: "main", Tip: tip, Pack: f.pack(tip, base), Scratch: s,
 		})
-		defer p.Close()
+		if p != nil {
+			defer p.Close()
+		}
 		if p != nil || !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("PrepareTerminalPack = %v, %v; want no result and ErrScratchIO (not %v)", p, err, ErrPackInvalid)
 		}
@@ -418,7 +426,9 @@ func TestPostPrepareDiskFaultsAreTransientNotDefinitive(t *testing.T) {
 			CloneURL: f.url(), RunID: uuid.New(), Generation: 1, Branch: "main", DefaultBranch: "main",
 			Tip: tip, Pack: f.pack(tip, base), CIConfigGuard: true, CIConfigPaths: []string{".github/**"}, Scratch: s,
 		})
-		defer p.Close()
+		if p != nil {
+			defer p.Close()
+		}
 		if p != nil || !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("PrepareHeldPack = %v, %v; want no result and ErrScratchIO (not a stored guard refusal)", p, err)
 		}
@@ -468,7 +478,9 @@ func TestTerminalLatchFiredAfterPrepareFetchedPackConvertsASuccess(t *testing.T)
 			}
 		})
 		p, err := PrepareTerminalPack(context.Background(), opts(s))
-		defer p.Close()
+		if p != nil {
+			defer p.Close()
+		}
 		if hits == 0 {
 			t.Fatal("the walk never read objects/info/alternates, so nothing was latched and this test proves nothing")
 		}

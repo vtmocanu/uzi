@@ -281,19 +281,6 @@ func recorded(inner http.Handler, r *http.Request) *httptest.ResponseRecorder {
 	return rec
 }
 
-// replay writes a recorded response, with body replacing the recorded one when non-nil.
-func replay(w http.ResponseWriter, rec *httptest.ResponseRecorder, body []byte) {
-	for k, v := range rec.Header() {
-		w.Header()[k] = v
-	}
-	w.Header().Del("Content-Length")
-	w.WriteHeader(rec.Code)
-	if body == nil {
-		body = rec.Body.Bytes()
-	}
-	_, _ = w.Write(body)
-}
-
 // splitPktLines splits a pkt-line stream into its packets (header included); a flush packet is
 // "0000".
 func splitPktLines(t testing.TB, b []byte) [][]byte {

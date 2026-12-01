@@ -286,7 +286,7 @@ func (s *requestStore) install(ctx context.Context, name string) error {
 	if err := fsys.Rename(name, base+".pack"); err != nil {
 		return installErr(err)
 	}
-	s.Storage.Reindex()
+	s.Reindex()
 	return nil
 }
 

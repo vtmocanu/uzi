@@ -297,9 +297,22 @@ func TestScratchBootRefusesBadConfigurationAndRoots(t *testing.T) {
 		if _, err := NewScratch(good("")); err == nil {
 			t.Fatal("an empty directory must refuse boot")
 		}
+		// The base EXISTS once cleaned, so only the '..' guard can refuse it: a missing one would
+		// fail later with ENOENT whether or not the guard were there.
 		base := t.TempDir()
-		if _, err := NewScratch(good(base + "/sub/../sub")); err == nil {
+		if err := os.Mkdir(filepath.Join(base, "sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewScratch(good(base + "/sub/../sub"))
+		if err == nil {
+			_ = s.Close()
 			t.Fatal("a directory containing '..' must refuse boot")
+		}
+		if !strings.Contains(err.Error(), "'..'") {
+			t.Fatalf("refused for the wrong cause: %v; want the '..' guard", err)
+		}
+		if _, lerr := os.Lstat(filepath.Join(base, "sub", "uzi-pushbroker")); !errors.Is(lerr, fs.ErrNotExist) {
+			t.Fatalf("a refused base must not get a private root: %v", lerr)
 		}
 	})
 	t.Run("missing base is not created", func(t *testing.T) {

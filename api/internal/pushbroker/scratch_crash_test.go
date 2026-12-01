@@ -71,7 +71,7 @@ func TestScratchCrashChild(t *testing.T) {
 	if err != nil || walked < want {
 		die(11, "walked %d bytes (%v), want at least %d", walked, err, want)
 	}
-	if err := os.WriteFile(os.Getenv(crashMarkerEnv), []byte("ready"), 0o600); err != nil {
+	if err := os.WriteFile(os.Getenv(crashMarkerEnv), []byte("ready"), 0o600); err != nil { //nolint:gosec // G703: the marker path is set by the parent test (crashLeaveBehind) under its own base, never by input.
 		die(12, "marker: %v", err)
 	}
 	select {}
@@ -117,8 +117,8 @@ func crashLeaveBehind(t testing.TB, base string, minBytes int64) string {
 		}
 		if time.Now().After(deadline) {
 			_ = cmd.Process.Kill()
-			<-waited
-			t.Fatalf("the crash child never became ready\n%s", out.String())
+			werr := <-waited
+			t.Fatalf("the crash child never became ready (killed: %v)\n%s", werr, out.String())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

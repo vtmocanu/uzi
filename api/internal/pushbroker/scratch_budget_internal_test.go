@@ -364,7 +364,9 @@ func TestFailedReconciliationWalkFailsTheCallBeforeTheWire(t *testing.T) {
 		s := newTestScratch(t)
 		failWalks(s)
 		p, err := PrepareHeldPack(context.Background(), h.heldOpts(h.f.url(), s))
-		defer p.Close()
+		if p != nil { // the assertion below fails on a result beside the error; do not strand its request behind that failure
+			defer p.Close()
+		}
 		if p != nil || !errors.Is(err, ErrScratchIO) {
 			t.Fatalf("PrepareHeldPack = %v, %v; want no result and ErrScratchIO", p, err)
 		}
