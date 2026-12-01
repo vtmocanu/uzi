@@ -2160,6 +2160,19 @@ type RunPublicationResume struct {
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
+type RunRecoveryWaitEvidence struct {
+	RunID              uuid.UUID          `json:"run_id"`
+	RecoveryWaitCount  int32              `json:"recovery_wait_count"`
+	Reason             string             `json:"reason"`
+	FindingCommit      pgtype.Text        `json:"finding_commit"`
+	FindingDetector    pgtype.Text        `json:"finding_detector"`
+	FindingRuleID      pgtype.Text        `json:"finding_rule_id"`
+	FindingAttribution pgtype.Text        `json:"finding_attribution"`
+	FindingVariable    pgtype.Text        `json:"finding_variable"`
+	FindingMore        pgtype.Int4        `json:"finding_more"`
+	RecordedAt         pgtype.Timestamptz `json:"recorded_at"`
+}
+
 type RunReview struct {
 	ID          uuid.UUID          `json:"id"`
 	TargetRunID uuid.UUID          `json:"target_run_id"`
