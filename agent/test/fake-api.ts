@@ -684,6 +684,48 @@ export class FakeApi {
    *  on by default is left to the follow-up that retires the live-switch path (#4201). */
   modelCrossCheckRunningRule = false;
 
+  // --- retained same-gate handoff (issue #4158) -----------------------------------------------------
+  /** Opt in to the api's retained same-gate handoff: S2 (`running` with require_no_switch_pending) is refused 409
+   *  `switch_pending` while a credential switch is stamped; S3 (`awaiting_approval` with require_claimed_source) is refused
+   *  409 `retained_handoff_refused` unless the row is still `claimed` at the claim's generation (or it is the exact retry of
+   *  the presentation already applied); an applied S3 flips the ownership row to `awaiting_approval`; the ownership probe
+   *  carries claim_released / inventory_guarded / hold_reason / gate_revision; and the guarded-hold routes answer from
+   *  {@link setGuardedHold}. Meant to be combined with modelCrossCheckRunningRule (S2's approval rule) and gateRevisions. */
+  modelRetainedHandoff = false;
+  private readonly retainableGateRuns = new Set<string>();
+  /** S1: mark the run's gate retainable, so {@link gateResumeFields} carries `resume_gate_retainable: true` (the server's
+   *  proof). Only a worker advertising retained_gate_handoff_v1 receives it, which every test worker does. */
+  markGateRetainable(runId: string, retainable = true): void {
+    if (retainable) this.retainableGateRuns.add(runId);
+    else this.retainableGateRuns.delete(runId);
+  }
+  /** Every S2/S3 request this fake answered, in order. */
+  readonly handoffRequests: { runId: string; flag: "S2" | "S3"; body: StateRequest; outcome: "applied" | "refused"; reason?: string }[] = [];
+  private readonly handoffRefusals = new Map<string, { flag: "S2" | "S3"; reason?: string; times: number }>();
+  /** Refuse the next `times` S2/S3 request of the run with a 409 carrying `reason` (omitted = an UNTYPED generic refusal,
+   *  like the api's owner-hold or stale-claim answers). */
+  refuseHandoffNext(runId: string, flag: "S2" | "S3", reason?: string, times = 1): void {
+    this.handoffRefusals.set(runId, { flag, ...(reason === undefined ? {} : { reason }), times });
+  }
+  private readonly handoffOwnership = new Map<string, Record<string, unknown>>();
+  /** Override fields of the ownership probe the modelled api adds (claim_released, inventory_guarded, hold_reason, gate_revision). */
+  setHandoffOwnership(runId: string, fields: Record<string, unknown> | undefined): void {
+    if (fields === undefined) this.handoffOwnership.delete(runId);
+    else this.handoffOwnership.set(runId, fields);
+  }
+  /** The guarded hold the claim inserted at its generation, as the hold inventory and the exact read answer it. */
+  private readonly guardedHolds = new Map<string, {
+    holdId: string; repoId: string; generation: number;
+    exact: Record<string, unknown>; listing?: Record<string, unknown>[]; failList?: number; failExact?: number; undefinedExact?: boolean;
+  }>();
+  /** Install the run's guarded hold. `exact` overrides fields of the exact read; `listing` replaces the inventory entirely. */
+  setGuardedHold(runId: string, hold: { holdId: string; repoId: string; generation: number; exact?: Record<string, unknown>;
+    listing?: Record<string, unknown>[]; failList?: number; failExact?: number; undefinedExact?: boolean }): void {
+    this.guardedHolds.set(runId, { ...hold, exact: hold.exact ?? {} });
+  }
+  /** GET /recovery-holds requests (the inventory and the exact reads) the modelled hold routes answered. */
+  readonly holdReads: { runId: string; generation?: number }[] = [];
+
   /** Issue #4158: with modelCrossCheckRunningRule on, also hold ORDINARY (non-cross-check) runs to the api's running rule too
    *  (their awaiting_approval arm needs any applied, non-superseded approve_plan). Off by default, so
    *  every other test keeps the fake's accept-everything behaviour for ordinary runs. */
@@ -1196,6 +1238,7 @@ export class FakeApi {
     if (!g || g.revision <= 0) return {};
     return {
       resume_gate_revision: g.revision,
+      ...(this.retainableGateRuns.has(runId) ? { resume_gate_retainable: true } : {}),
       ...(g.currentId !== null ? { resume_gate_presentation_id: g.currentId } : {}),
       resume_gate_presented: {
         required_capabilities: g.snapshot.required_capabilities,
@@ -1949,6 +1992,26 @@ export class FakeApi {
     // routed here. No override ⇒ 200 {status:"running"} (still ours, keep going).
     // PRD 4416 M2: the run-env redact maintenance read; a run holding no secret variables answers protected:false.
     if (req.method === "GET" && /^\/api\/worker\/runs\/[^/]+\/run-env-redact$/.test(p)) return send(res, 200, { protected: false });
+    const holdsMatch = /^\/api\/worker\/runs\/([^/]+)\/recovery-holds$/.exec(p);
+    if (req.method === "GET" && holdsMatch && this.guardedHolds.has(holdsMatch[1] as string)) {
+      const runId = holdsMatch[1] as string;
+      const hold = this.guardedHolds.get(runId)!;
+      const wanted = new URL(req.url ?? "", "http://fake.invalid").searchParams.get("generation");
+      this.holdReads.push({ runId, ...(wanted === null ? {} : { generation: Number(wanted) }) });
+      const status = this.ownershipByRun.get(runId)?.status ?? this.rowStatusByRun.get(runId) ?? "claimed";
+      if (wanted === null) {
+        if (hold.failList !== undefined && hold.failList > 0) { hold.failList--; return send(res, 500, { error: "injected hold inventory failure" }); }
+        return send(res, 200, { run_id: runId, holds: hold.listing ?? [{
+          hold_id: hold.holdId, generation: hold.generation, inventory_guarded: true, has_available_capture: false }] });
+      }
+      if (hold.failExact !== undefined && hold.failExact > 0) { hold.failExact--; return send(res, 500, { error: "injected exact hold failure" }); }
+      if (hold.undefinedExact === true) return send(res, 200, { run_id: runId });
+      return send(res, 200, { run_id: runId, exact_hold: {
+        run_id: runId, hold_id: hold.holdId, generation: hold.generation, repo_id: hold.repoId,
+        original_worker_id: this.registeredWorkerId, original_worker_identity: "fake-worker-identity",
+        live_worker_id: this.registeredWorkerId, live_run_id: runId, inventory_guarded: true, state: "open",
+        run_status: status, current_claim_generation: hold.generation, claim_released: false, ...hold.exact } });
+    }
     const ownMatch = /^\/api\/worker\/runs\/([^/]+)\/ownership$/.exec(p);
     if (req.method === "GET" && ownMatch) {
       const runId = ownMatch[1] as string;
@@ -1981,6 +2044,15 @@ export class FakeApi {
       if (o.generation !== undefined) body.claim_generation = o.generation;
       if (o.inventoryGuarded !== undefined) body.inventory_guarded = o.inventoryGuarded;
       if (o.holdReason !== undefined) body.hold_reason = o.holdReason;
+      if (this.modelRetainedHandoff) {
+        // The modelled api always sends these on the probe (handler/worker_protocol.go).
+        const gate = this.gateByRun.get(runId);
+        Object.assign(body, {
+          claim_released: false, inventory_guarded: o.inventoryGuarded ?? true, hold_reason: o.holdReason ?? null,
+          gate_revision: gate !== undefined && gate.revision > 0 ? gate.revision : this.presentedSeedByRun.get(runId)?.revision ?? 0,
+          ...this.handoffOwnership.get(runId),
+        });
+      }
       Object.assign(body, cr);
       return send(res, 200, body);
     }
@@ -2442,6 +2514,25 @@ export class FakeApi {
     ) {
       return send(res, 409, { error: "run is not running", run: { id: runId, status: lastStatus } });
     }
+    // Issue #4158 (opt-in, modelRetainedHandoff): the two flagged handoff reports.
+    const handoffFlag = !this.modelRetainedHandoff ? undefined
+      : body.require_no_switch_pending === true ? "S2" as const : body.require_claimed_source === true ? "S3" as const : undefined;
+    if (handoffFlag !== undefined) {
+      const rowStatus = this.rowStatusByRun.get(runId) ?? "claimed";
+      const refuse = (reason?: string) => {
+        this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "refused", ...(reason === undefined ? {} : { reason }) });
+        return send(res, 409, { run: { id: runId, status: rowStatus, hold_reason: null }, ...(reason === undefined ? {} : { reason }) });
+      };
+      const forced = this.handoffRefusals.get(runId);
+      if (forced !== undefined && forced.flag === handoffFlag && forced.times > 0) { forced.times--; return refuse(forced.reason); }
+      if (handoffFlag === "S2" && this.switchPendingRuns.has(runId)) return refuse("switch_pending");
+      if (handoffFlag === "S3") {
+        const owned = this.ownershipByRun.get(runId);
+        const claimed = rowStatus === "claimed" && owned?.generation === body.claim_generation;
+        const retry = rowStatus === "awaiting_approval" && this.gateByRun.get(runId)?.currentId === body.presentation_id;
+        if (!claimed && !retry) return refuse("retained_handoff_refused");
+      }
+    }
     // Issue #4158 (opt-in, modelCrossCheckRunningRule): the api's SetRunRunning refuses a running
     // report for a human-gated cross-check run that holds a stored plan unless a bound approval for
     // the current gate revision applied.
@@ -2519,6 +2610,12 @@ export class FakeApi {
     this.requestLog.push(`state:${body.status}`);
     this.lastRecordedStatus.set(runId, body.status);
     this.rowStatusByRun.set(runId, body.status);
+    if (handoffFlag !== undefined) {
+      this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "applied" });
+      // The api's flip: an applied S3 moves the ownership row to awaiting_approval at its generation.
+      const owned = this.ownershipByRun.get(runId);
+      if (handoffFlag === "S3" && owned?.httpStatus === 200) this.ownershipByRun.set(runId, { ...owned, status: "awaiting_approval" });
+    }
     if (body.status === "awaiting_approval" && typeof body.plan_md === "string" && body.plan_md !== "")
       this.storedPlanByRun.set(runId, body.plan_md);
     // SetRunAwaitingApproval clears auto_approve on every accepted park (PRD #71 M5 safety fix).

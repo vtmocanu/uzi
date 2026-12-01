@@ -12,7 +12,7 @@
 // isRetainedHandoffClaim), a fact the shared fixture's claims do not carry.
 import type { ClaimResponse, Milestone } from "./protocol.js";
 
-/** The exact JSON key order and set of the handoff re-presentation (milestones and size_class
+/** The exact JSON key set of the handoff re-presentation (milestones and size_class
  *  are the only optional keys). */
 export interface RetainedHandoffReport {
   status: "awaiting_approval";

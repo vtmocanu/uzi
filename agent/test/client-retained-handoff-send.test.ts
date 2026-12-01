@@ -9,7 +9,7 @@ import { nullLogger } from "./helpers.js";
 
 const fixture = (JSON.parse(readFileSync(new URL("../../fixtures/retained-gate-handoff/wire-report.json", import.meta.url), "utf8")) as
   { cases: { claim: RetainedHandoffClaim }[] }).cases;
-const FEATURES = ["claim_generation_fence", "gate_revision_v1", RUN_REGISTRATION_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE];
+const FEATURES = ["claim_generation_fence", "gate_revision_v1", RUN_REGISTRATION_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, "retained_source_end_hold_v1"];
 const RUN = "22222222-2222-4222-8222-222222222222";
 
 type Reply = { status: number; body: unknown } | "reset";
@@ -30,9 +30,12 @@ async function make(replies: Reply[]) {
   await c.register("fixture", "base", 1, undefined, ["credential_switch_v1"], undefined, 0);
   return { c, wires };
 }
+const recorded = { status: 200, body: { run: { id: RUN, status: "running" }, registration_evidence: "recorded" } };
 const applied = (status: string) => ({ status: 200, body: { run: { id: RUN, status }, gate_revision: 2 } });
 const s2 = { status: "running" as const, claim_generation: 3, require_no_switch_pending: true as const };
-const s3 = () => retainedHandoffReport(fixture[0]!.claim)! as unknown as Record<string, unknown> & { status: "awaiting_approval" };
+const s3At = (i: number) => retainedHandoffReport(fixture[i]!.claim)! as unknown as Record<string, unknown> & { status: "awaiting_approval" };
+const s3 = () => s3At(0);
+const SESSION = { retainedHandoffSessionId: "sess-handoff" };
 
 describe("retained handoff single send", () => {
   it("S2 sends exactly its keys, with no witness or publication, and leaves the witness state alone", async () => {
@@ -47,18 +50,36 @@ describe("retained handoff single send", () => {
     assert.deepEqual((w2[0]!.registration_evidence as Record<string, unknown>).registration_epoch, 7);
   });
 
-  it("S3 sends exactly the builder's body", async () => {
-    const { c, wires } = await make([applied("awaiting_approval")]);
-    const body = s3();
-    await c.reportState(RUN, body as never, undefined, { retainedHandoffSessionId: "sess-handoff" });
-    assert.deepEqual(wires, [JSON.parse(JSON.stringify(body))]);
+  it("S3 sends exactly the builder's body for every fixture case, and leaves a seeded witness alone", async () => {
+    assert.equal(fixture.length, 3);
+    for (let i = 0; i < fixture.length; i++) {
+      const { c, wires } = await make([recorded, applied("awaiting_approval"), applied("running")]);
+      // Seed a witness with an acknowledged generic running report.
+      await c.reportState(RUN, { status: "running", claim_generation: 3 }, undefined, { registrationEpoch: 7 });
+      const witness = c.sourceEndDeclinedRegistration(RUN, 3);
+      assert.ok(witness, "the generic running report seeded the witness");
+      const body = s3At(i);
+      const before = wires.length;
+      await c.reportState(RUN, body as never, undefined, SESSION);
+      assert.deepEqual(wires.slice(before), [JSON.parse(JSON.stringify(body))], `case ${i}`);
+      assert.equal(c.sourceEndDeclinedRegistration(RUN, 3), witness, "S3 leaves the witness unchanged");
+      await c.reportState(RUN, { ...s2, session_id: "sess" });
+      assert.equal(c.sourceEndDeclinedRegistration(RUN, 3), witness, "S2 leaves the witness unchanged");
+    }
+  });
+
+  it("an S3 send without the claim's session id is refused before any request", async () => {
+    const { c, wires } = await make([]);
+    await assert.rejects(c.reportState(RUN, s3() as never), RetainedHandoffSendError);
+    await assert.rejects(c.reportState(RUN, s3() as never, undefined, {}), RetainedHandoffSendError);
+    assert.equal(wires.length, 0);
   });
 
   it("refuses an epoch or publication option before any request", async () => {
     const { c, wires } = await make([]);
     for (const opts of [{ registrationEpoch: 1 }, { checkpointPublication: { state: "cleared" as const, report_seq: 1 } }]) {
       await assert.rejects(c.reportState(RUN, s2, undefined, opts), RetainedHandoffSendError);
-      await assert.rejects(c.reportState(RUN, s3() as never, undefined, opts), RetainedHandoffSendError);
+      await assert.rejects(c.reportState(RUN, s3() as never, undefined, { ...SESSION, ...opts }), RetainedHandoffSendError);
     }
     assert.equal(wires.length, 0);
   });
@@ -72,9 +93,9 @@ describe("retained handoff single send", () => {
       { ...s3(), adopt_gate_revision: 2 }, { ...s3(), require_no_switch_pending: true },
       { ...s3(), extra: 1 }, { ...s3(), session_id: undefined }, { ...s3(), milestones: "x" },
     ];
-    for (const b of bad) await assert.rejects(c.reportState(RUN, b as never), RetainedHandoffSendError, JSON.stringify(b));
+    for (const b of bad) await assert.rejects(c.reportState(RUN, b as never, undefined, SESSION), RetainedHandoffSendError, JSON.stringify(b));
     const { presentation_id: _drop, ...noPresentation } = s3();
-    await assert.rejects(c.reportState(RUN, noPresentation as never), RetainedHandoffSendError);
+    await assert.rejects(c.reportState(RUN, noPresentation as never, undefined, SESSION), RetainedHandoffSendError);
     assert.equal(wires.length, 0);
   });
 
@@ -87,7 +108,7 @@ describe("retained handoff single send", () => {
   it("a strict-decode 400 is one request and a typed error, never a stripped resend", async () => {
     for (const body of [s2, s3()]) {
       const { c, wires } = await make([{ status: 400, body: { error: "invalid request body" } }]);
-      await assert.rejects(c.reportState(RUN, body as never), (err: unknown) => {
+      await assert.rejects(c.reportState(RUN, body as never, undefined, SESSION), (err: unknown) => {
         assert.ok(err instanceof RetainedHandoffSendError);
         assert.equal(err.status, 400);
         return true;
@@ -102,7 +123,7 @@ describe("retained handoff single send", () => {
   it("409 carries its typed reason; a generic refusal carries none", async () => {
     for (const [reason, body] of [["switch_pending", s2], ["retained_handoff_refused", s3()], [undefined, s2]] as const) {
       const { c, wires } = await make([{ status: 409, body: { run: { id: RUN, status: "claimed" }, ...(reason ? { reason } : {}) } }]);
-      await assert.rejects(c.reportState(RUN, body as never), (err: unknown) => {
+      await assert.rejects(c.reportState(RUN, body as never, undefined, SESSION), (err: unknown) => {
         assert.ok(err instanceof RetainedHandoffSendError);
         assert.equal(err.status, 409);
         assert.equal(err.reason, reason);

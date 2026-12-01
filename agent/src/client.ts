@@ -546,7 +546,6 @@ export class RequestError extends Error {
   }
 }
 
-/** All attempts of this state report received the complete pre-mutation decode refusal. */
 /** Issue #4158: a retained same-gate handoff report that was refused (400, strict-decode refusal,
  *  409 with its typed reason, or an unreadable ACK) or never sent (a frozen-allowlist violation).
  *  The runner treats every one as a custody stop: no recovery, no provider entry. */
@@ -565,6 +564,7 @@ export class RetainedHandoffSendError extends Error {
   }
 }
 
+/** All attempts of this state report received the complete pre-mutation decode refusal. */
 export class StateReportUnappliedError extends RequestError {
   constructor(readonly runId: string, refusal: RequestError) {
     super(refusal.method, refusal.path, refusal.status, refusal.body, refusal.retryAfterHeaderMs);
@@ -3702,8 +3702,11 @@ export class WorkerClient {
    *  require_no_switch_pending, S3 `awaiting_approval` with require_claimed_source). Each is sent
    *  exactly as the frozen allowlist describes: no registration witness, checkpoint-publication
    *  diagnostic, generation strip or any other fewer-fields resend (a flagged report's refusal is a
-   *  custody stop, never a degraded retry). Only the unchanged body is retried, by
-   *  reportStateVariant's own transient-failure loop. The registration epoch the generic path would
+   *  custody stop, never a degraded retry). One logical send: reportStateOnce is called with no
+   *  capability_inference_evidence, so it adds no compatibility variant, and reportStateVariant's
+   *  transient-failure loop (isTransient errors only, up to terminalRetrySchedule.length further
+   *  attempts) re-POSTs the identical frozen bytes; a non-transient error, a 400, a 409 or an
+   *  application-level refusal is never re-sent. The registration epoch the generic path would
    *  consume belongs to the caller and is never read here: a caller that passes it is refused.
    *  Any 400, strict-decode refusal, 409 or unreadable ACK throws RetainedHandoffSendError; only an
    *  applied ACK is returned, for the runner to check against the gate it expects. */
@@ -3731,8 +3734,8 @@ export class WorkerClient {
           required.some(key => !present.includes(key)) ||
           present.some(key => !required.includes(key) && key !== "milestones" && key !== "size_class"))
         throw new RetainedHandoffSendError("retained handoff presentation does not match its allowlist");
-      if (options?.retainedHandoffSessionId !== undefined && frozen.session_id !== options.retainedHandoffSessionId)
-        throw new RetainedHandoffSendError("retained handoff presentation session differs from the claim's");
+      if (options?.retainedHandoffSessionId === undefined || frozen.session_id !== options.retainedHandoffSessionId)
+        throw new RetainedHandoffSendError("retained handoff presentation requires the claim's session id and it must match");
     } else {
       throw new RetainedHandoffSendError("retained handoff report carries both or an invalid flag");
     }
