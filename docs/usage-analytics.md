@@ -368,9 +368,9 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
     has no failure of that kind.
 
   None of these numbers enters any delivery figure, and the delivery figures are
-  unchanged, and `breakdown` never narrows these counts or `latest`. The field
-  is populated whether or not `applicable` is true: with
-  `kind=cross_check` the response is `applicable: false` with
+  unchanged. `breakdown` never narrows these counts or `latest`. The field is
+  populated whether or not `applicable` is true: with `kind=cross_check` the
+  response is `applicable: false` with
   `supporting_kinds_only`, only `cross_check` in `kinds`, every delivery count
   zero and every delivery rate null. `judge` and `chat` runs carry no repo, so
   with a `repo` filter both report `finished` 0, `failed` 0 and `latest: null`.
@@ -378,7 +378,8 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
   [stored all-time snapshot](#all-time-view-for-all-users-snapshot), which
   carries the field when built. A stored document built by a version without
   this field omits `supporting_failures` until a build by a version with it
-  publishes (during a rolling upgrade an older replica can still publish one);
+  publishes (during a rolling upgrade an older replica can still publish a
+  document without the field);
   an absent field is not the same as `kinds: []`, which means no supporting
   kind was selected.
 - **One snapshot.** The cohort, the latest-failure and the supporting-failures
@@ -390,6 +391,36 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
   `reliability` section, as described in [Admission and timeouts](#admission-and-timeouts). A
   stored admin all-users all-time request takes no slot (see
   [All-time view for all users](#all-time-view-for-all-users-snapshot)).
+
+### Supporting failures performance
+
+Measured on PostgreSQL 18.7 with default memory settings (`work_mem` 4 MB,
+`shared_buffers` 128 MB, JIT off as on the request path) against a synthetic
+160,613-run seed (200 users, the largest owning 31,954 runs; 20,466
+`cross_check`, 20,467 `judge` and 2,450 `chat` runs, no eval runs), with fresh
+statistics, one sequential client and no concurrent load. The code before and
+after the change was measured on two copies of the same seeded database.
+
+- The supporting-failures statement adds 1.7 to 62 ms (median) to a
+  Reliability request, depending on scope and filters. A `kind=supporting`
+  request runs only that statement, in about 21 to 48 ms. Its sorts stay in
+  memory (at most about 1.1 MB) with no temporary-file I/O.
+- Owner-scoped requests run it as PostgreSQL's generic plan once the
+  connection's plan cache switches to one, so their supporting step costs
+  about 17 to 23 ms instead of the 2 to 9 ms of a custom plan. The generic plan
+  still reads only that owner's runs.
+- Through the HTTP handler, all 200 sampled requests across 10 request shapes
+  returned 200; the slowest took 1.35 s against the 8 second deadline, the
+  same as before the change.
+- The stored all-time build of the five Reliability variants took 14.4 s,
+  against 13.8 s before; the whole scheduled pass of all five sections took
+  about 5 minutes 47 seconds against its 10 minute budget, almost all of it
+  Spend.
+- The total request time does not rise by exactly the supporting step: the
+  unchanged cohort statement varies by more than that between runs at the
+  1 to 1.6 s scale. `latest` is not bounded by the window, so its cost grows
+  with the scope's whole history of supporting failures; on this seed it sorts
+  about 9,000 rows for all users.
 
 ## Options
 
