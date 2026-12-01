@@ -125,7 +125,7 @@ func judgeProviderSkipReasonFor(err error) (string, bool) {
 // The lock is a transaction-scoped advisory lock keyed on the target (store.JudgeTargetLockClass),
 // not a row lock, so it never conflicts with an FK cascade or any other writer of the run row.
 // The lock and the record/delete are separate statements on purpose. The skip writer
-// (recordJudgeSkip) takes the same lock before its NOT EXISTS check, so the two serialize on
+// (recordJudgeSkipMode) takes the same lock before its NOT EXISTS check, so the two serialize on
 // the target key; under READ COMMITTED each later statement takes a fresh snapshot, so the
 // writer's check sees a judge committed before the lock was granted, and this closure's
 // delete sees a skip committed before the lock was granted. The existence read inside the lock
@@ -169,19 +169,13 @@ type txOptionsBeginner interface {
 	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
 }
 
-// recordJudgeSkip writes the skip record for an automatic judge that was refused for want of
-// a usable credential. BEST-EFFORT: every failure is logged and swallowed, and with no
-// transaction beginner it does nothing. It runs in its own READ COMMITTED transaction:
-// lock the target (no row means the run is gone), then insert unless any judge run of the
-// target exists (RecordJudgeSkip's NOT EXISTS).
-func (s *Service) recordJudgeSkip(ctx context.Context, targetRunID uuid.UUID, harness Harness, reason string) {
-	_ = s.recordJudgeSkipMode(ctx, targetRunID, harness, reason, false)
-}
-
-// recordJudgeSkipMode is recordJudgeSkip returning why nothing was recorded: nil when the
-// record is written (or, with once, when a decision already existed and the insert-once
-// wrote zero rows), an errJudgeSkipDefinitive wrap when no retry can succeed, else the
-// underlying error. once uses RecordJudgeSkipOnce (first writer wins) for the replayed
+// recordJudgeSkipMode writes the skip record for an automatic judge that was refused for want
+// of a usable credential. Every failure is logged; with no transaction beginner it does
+// nothing. It runs in its own READ COMMITTED transaction: lock the target (no row means the
+// run is gone), then insert unless any judge run of the target exists (RecordJudgeSkip's NOT
+// EXISTS). It returns nil when the record is written (or, with once, when a decision already
+// existed and the insert-once wrote zero rows), an errJudgeSkipDefinitive wrap when no retry
+// can succeed, else the underlying error; the fire-once callers ignore it. once uses RecordJudgeSkipOnce (first writer wins) for the replayed
 // server-side reject fan-out (#4868).
 func (s *Service) recordJudgeSkipMode(ctx context.Context, targetRunID uuid.UUID, harness Harness, reason string, once bool) error {
 	if s.txBeginner == nil {

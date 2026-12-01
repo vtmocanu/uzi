@@ -293,7 +293,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				svc.recordJudgeSkip(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+				_ = svc.recordJudgeSkipMode(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 			}()
 			waitForJudgeSkipLockWait(t, env) // the writer is parked behind the uncommitted judge INSERT
 		}
@@ -317,7 +317,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 			t.Fatal("no judge was created")
 		}
 		env.exec(`UPDATE runs SET status = 'completed' WHERE id = $1`, judgeID)
-		svc.recordJudgeSkip(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+		_ = svc.recordJudgeSkipMode(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 		if n := judgeSkipCount(t, env, target.ID); n != 0 {
 			t.Fatalf("judge_skips rows = %d, want 0 once any judge exists", n)
 		}
@@ -326,7 +326,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 		env := setupCodexLiveDB(t)
 		svc := judgeEnqueueSvc(env, env.seedUser(t))
 		gone := uuid.New()
-		svc.recordJudgeSkip(env.ctx, gone, HarnessCodex, JudgeSkipNoUsableCredential) // must not panic or write
+		_ = svc.recordJudgeSkipMode(env.ctx, gone, HarnessCodex, JudgeSkipNoUsableCredential, false) // must not panic or write
 		if n := judgeSkipCount(t, env, gone); n != 0 {
 			t.Fatalf("judge_skips rows = %d, want 0", n)
 		}
@@ -336,7 +336,7 @@ func TestJudgeSkipLateWriterLiveDB(t *testing.T) {
 		userID, repoID := seedClaudeJudgeUser(t, env)
 		svc := New(env.q, env.box, testParams())
 		target := seedJudgeTarget(t, env, userID, repoID, "claude", 9543)
-		svc.recordJudgeSkip(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential)
+		_ = svc.recordJudgeSkipMode(env.ctx, target.ID, HarnessClaude, JudgeSkipNoUsableCredential, false)
 		if n := judgeSkipCount(t, env, target.ID); n != 0 {
 			t.Fatalf("judge_skips rows = %d, want 0 without a txBeginner", n)
 		}

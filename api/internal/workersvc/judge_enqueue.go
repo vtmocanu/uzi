@@ -426,6 +426,7 @@ func judgeSkipOutcome(err error) judgeOutcome {
 // beginner.
 func judgeCreateDefinitiveFailure(err error) bool {
 	return errors.Is(err, ErrTerminalConsumerGateIdentity) ||
+		errors.Is(err, store.ErrTerminalConsumerGateIsolation) ||
 		errors.Is(err, pgx.ErrNoRows) ||
 		errors.Is(err, errProviderCreateRequiresTx) ||
 		errors.Is(err, errHarnessStoreUnavailable) ||
