@@ -33,6 +33,10 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 		{"can-bypass-exempt", effectiveUpdate, strings.Replace(safe, `"never"`, `"exempt"`, 1), 200, unknown},
 		{"can-bypass-absent", effectiveUpdate, strings.Replace(safe, `,"current_user_can_bypass":"never"`, "", 1), 200, unknown},
 		{"can-bypass-unknown-value", effectiveUpdate, strings.Replace(safe, `"never"`, `"sometimes"`, 1), 200, unknown},
+		// On a fork, update_allows_fetch_and_merge lets the branch take upstream changes through the
+		// merge-upstream endpoint, which an installation token with Contents write can call.
+		{"fork-fetch-and-merge-is-not-proof", effectiveUpdate, strings.Replace(safe, `{"type":"update"}`, `{"type":"update","parameters":{"update_allows_fetch_and_merge":true}}`, 1), 200, unknown},
+		{"fork-fetch-and-merge-false-is-proof", effectiveUpdate, strings.Replace(safe, `{"type":"update"}`, `{"type":"update","parameters":{"update_allows_fetch_and_merge":false}}`, 1), 200, BranchProtection{Protected: true}},
 		{"unreadable-full-ruleset", effectiveUpdate, safe, 403, unknown},
 		{"classic-protection-only", `[]`, "", 200, unknown},
 		{"force-push-only-is-not-update-protection", `[{"type":"non_fast_forward","ruleset_id":11}]`, safe, 200, unknown},
@@ -70,6 +74,44 @@ func TestGitHubAppBranchProtection(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("protection = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// GitHub applies every matching ruleset, so one ruleset that says "never" proves nothing about the
+// others. The verdict must not depend on which one the loop reaches first (rulesets arrive in a map).
+func TestGitHubAppProtectionChecksEveryUpdateRuleset(t *testing.T) {
+	const effective = `[{"type":"update","ruleset_id":11},{"type":"update","ruleset_id":12}]`
+	ruleset := func(id int, bypass string) string {
+		return fmt.Sprintf(`{"id":%d,"target":"branch","enforcement":"active","rules":[{"type":"update"}],"current_user_can_bypass":%q}`, id, bypass)
+	}
+	unknown := BranchProtection{Protected: true, ProtectionUnverified: true}
+	tests := []struct {
+		name string
+		a, b string
+		want BranchProtection
+	}{
+		{"both-never", "never", "never", BranchProtection{Protected: true}},
+		{"first-never-second-always", "never", "always", unknown},
+		{"first-always-second-never", "always", "never", unknown},
+		{"first-never-second-absent", "never", "", unknown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Repeat so the map's randomized iteration order cannot hide an order-dependent verdict.
+			for range 20 {
+				m := newMockGitHub(t, map[string]http.HandlerFunc{
+					"/repos/acme/widgets/branches/main":       func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, `{"name":"main","protected":true}`) },
+					"/repos/acme/widgets/rules/branches/main": func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, effective) },
+					"/repos/acme/widgets/rulesets/11":         func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, ruleset(11, tc.a)) },
+					"/repos/acme/widgets/rulesets/12":         func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, ruleset(12, tc.b)) },
+				})
+				g := newGitHubRawDriver(t, m, "test-installation-credential")
+				got, err := g.githubAppBranchProtection(context.Background(), 7, "main", 42)
+				if err != nil || got != tc.want {
+					t.Fatalf("protection = %+v, %v; want %+v", got, err, tc.want)
+				}
 			}
 		})
 	}

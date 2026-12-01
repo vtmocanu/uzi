@@ -1376,7 +1376,8 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		// installation token; the App private key never leaves the API. It rides the
 		// per-worker proposal bucket because each call performs an upstream token
 		// exchange, the same shape as the semantic writes above.
-		r.With(proposalLimiter.PerWorkerMiddleware).Post("/runs/{id}/forge/credential", h.WorkerForgeCredential)
+		// An eval trial is forge-silent and never holds a forge credential, so it is refused here too.
+		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/forge/credential", h.WorkerForgeCredential)
 		// Bound intent body-decoding and enrollment writes per worker, like the semantic candidate.
 		r.With(proposalLimiter.PerWorkerMiddleware, h.refuseEvalTrialRuns).Post("/runs/{id}/publication-intent", h.WorkerPublicationIntent)
 		r.With(h.refuseEvalTrialRuns).Post("/runs/{id}/memory/reserve", h.WorkerMemoryReserve)

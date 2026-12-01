@@ -238,6 +238,11 @@ every other permission at **No access**:
 | Actions | Read-only |
 | Checks | Read-only |
 | Statuses | Read-only |
+| Administration | Read-only |
+
+`Administration: Read-only` is for reading the rulesets that protect your default
+branch. uzi requests it with every installation token and refuses a token that
+lacks it, so an App without it fails verification. uzi never writes with it.
 
 `Metadata: Read-only` is mandatory on every GitHub App and is granted
 automatically. uzi requests exactly this set when it mints each installation
@@ -298,7 +303,16 @@ every repository you named, and the PEM is the complete file.
 
 - **Tokens expire hourly and are minted automatically.** uzi exchanges a signed
   JWT for an installation token valid for one hour, and mints a fresh one when
-  fewer than five minutes remain. Workers receive only the installation token.
+  fewer than five minutes remain. Only the installation token ever leaves the API.
+- **Workers do not receive App tokens yet.** The API uses the App itself for the
+  branch-protection check and for prerequisite recovery. A run on a repository whose
+  connection is a GitHub App fails at claim time until worker delivery and token
+  renewal ship. PAT connections are unaffected.
+- **Tokens are shared per connection, not per run.** An installation token is
+  valid for every repository selected on that connection, and uzi does not revoke
+  it early; it expires within the hour. To cut access sooner, uninstall the App
+  or remove the repository from its selection, which invalidates every token at
+  once.
 - **The private key never leaves the API server.** It is sealed at rest with a
   distinct encryption context from a PAT, so an App credential can never be
   opened as a PAT envelope, or the reverse.
@@ -332,8 +346,8 @@ installation token.
 
 - **The installation token's permissions must equal the required minimum
   exactly** — `contents: write`, `issues: write`, `pull_requests: write`,
-  `metadata: read`, `actions: read`, `checks: read`, `statuses: read`. A token
-  carrying anything more or less is a violation.
+  `metadata: read`, `actions: read`, `checks: read`, `statuses: read`,
+  `administration: read`. A token carrying anything more or less is a violation.
 - **The token's repository set must match the names configured on the
   connection exactly.** A missing or unexpected repository is refused.
 - **The installation must belong to the configured App ID and must not be

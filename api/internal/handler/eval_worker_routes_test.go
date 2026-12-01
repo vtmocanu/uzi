@@ -125,6 +125,7 @@ GET /runs/{id}/forge/pipelines/{pipeline_id}/jobs
 GET /runs/{id}/forge/latest-pipeline
 POST /runs/{id}/forge/mr-threads/reply
 POST /runs/{id}/forge/mr-threads/resolve
+POST /runs/{id}/forge/credential
 POST /runs/{id}/pr-description/stage
 POST /runs/{id}/pr-description/bind
 POST /runs/{id}/pr-description/lookup

@@ -79,7 +79,10 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 			Enforcement          string `json:"enforcement"`
 			CurrentUserCanBypass string `json:"current_user_can_bypass"`
 			Rules                []struct {
-				Type string `json:"type"`
+				Type       string `json:"type"`
+				Parameters struct {
+					UpdateAllowsFetchAndMerge bool `json:"update_allows_fetch_and_merge"`
+				} `json:"parameters"`
 			} `json:"rules"`
 		}
 		path := fmt.Sprintf("%srulesets/%d?includes_parents=true", base, id)
@@ -94,7 +97,17 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		}
 		hasUpdate := false
 		for _, rule := range ruleset.Rules {
-			hasUpdate = hasUpdate || rule.Type == "update"
+			if rule.Type != "update" {
+				continue
+			}
+			hasUpdate = true
+			// On a fork this flag lets the branch take upstream changes, and an installation token
+			// with Contents write can do that through the merge-upstream endpoint, so "cannot
+			// bypass" no longer means "cannot move the branch".
+			if rule.Parameters.UpdateAllowsFetchAndMerge {
+				appUnverified("update rule allows fetch and merge", "ruleset", id)
+				return unknown, nil
+			}
 		}
 		if !hasUpdate {
 			appUnverified("ruleset has no update rule", "ruleset", id)
@@ -116,9 +129,9 @@ func (g *github) githubAppBranchProtection(ctx context.Context, projectID int64,
 		// credential may reach the branch and stays unverified.
 		switch ruleset.CurrentUserCanBypass {
 		case "never":
-			// Verified: this credential cannot bypass any rule in this ruleset,
-			// including the update rule checked above.
-			return BranchProtection{Protected: true}, nil
+			// Verified for THIS ruleset only. GitHub applies every matching ruleset, so the
+			// branch counts as protected once all of them have said "never", below the loop.
+			continue
 		case "":
 			appUnverified("current_user_can_bypass absent", "ruleset", id)
 			return unknown, nil

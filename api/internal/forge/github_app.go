@@ -99,12 +99,12 @@ func parseGitHubAppCredential(value string) (GitHubAppCredential, *rsa.PrivateKe
 // githubAppPermissions is the exact permission map uzi requests when it mints an
 // installation token, and the map the minted token must come back holding.
 //
-// administration:read is what makes a ruleset's bypass_actors readable at all:
-// GitHub returns that field only to a caller with write access to the ruleset, and
-// an installation token otherwise holds none, so every App credential sees it
-// omitted. Without it the branch-protection check can only say "protected, bypass
-// unknown" (see github_app_access.go), which UNDER-reports an App that really is a
-// bypass actor and makes uzi take the PR route it does not strictly need.
+// administration:read is requested so the ruleset endpoints the branch-protection
+// check reads (github_app_access.go) answer this token. It does NOT make
+// bypass_actors readable: GitHub returns that list only to a caller with write
+// access to the ruleset, which an installation token never holds, so the check
+// decides from current_user_can_bypass instead and treats anything but "never"
+// as unverified.
 //
 // It is read-only and the App is installed per-repository, so the blast radius is
 // the repos the installer selected — the same scope the rest of this map already
@@ -113,12 +113,25 @@ func githubAppPermissions() map[string]string {
 	return map[string]string{"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read", "actions": "read", "checks": "read", "statuses": "read", "administration": "read"}
 }
 
+// ErrCredentialTransient marks a credential exchange that failed for a reason that may clear by
+// itself: no response from GitHub, a rate limit (429) or a server error (5xx). Callers requeue the
+// work instead of treating the credential as bad. It carries no upstream body.
+var ErrCredentialTransient = errors.New("github app: temporary upstream failure")
+
+const (
+	// githubAppStaticSecrets are the connection's own values (the stored credential and its PEM key).
+	githubAppStaticSecrets = 2
+	// githubAppDynamicSecrets bounds the rolling signed-JWT and installation-token values kept for redaction.
+	githubAppDynamicSecrets = 16
+)
+
 type githubAppAuth struct {
 	config        GitHubAppCredential
 	key           *rsa.PrivateKey
 	apiURL        string
 	client        *http.Client
-	mu            sync.Mutex
+	refreshMu     sync.Mutex // serializes token minting; never held with mu across an upstream call
+	mu            sync.Mutex // guards the fields below
 	token         string
 	expires       time.Time
 	slug          string
@@ -133,6 +146,11 @@ var githubAppCache = struct {
 	entries map[string]*githubAppAuth
 }{entries: map[string]*githubAppAuth{}}
 
+const defaultGitHubAppAPIBase = "https://api.github.com"
+
+// githubAppAPIBase is guarded by githubAppCache's lock and changes only under test.
+var githubAppAPIBase = defaultGitHubAppAPIBase
+
 func githubAppProvider(value string, timeout time.Duration) (*githubAppAuth, error) {
 	hash := sha256.Sum256([]byte(value))
 	cacheKey := hex.EncodeToString(hash[:])
@@ -141,7 +159,7 @@ func githubAppProvider(value string, timeout time.Duration) (*githubAppAuth, err
 	if p := githubAppCache.entries[cacheKey]; p != nil {
 		return p, nil
 	}
-	p, err := newGitHubAppAuth(value, "https://api.github.com", timeout)
+	p, err := newGitHubAppAuth(value, githubAppAPIBase, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -188,9 +206,12 @@ func (a *githubAppAuth) appRequest(ctx context.Context, method, path string, bod
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return errors.New("github app: authentication request failed")
+		return fmt.Errorf("%w: authentication request failed", ErrCredentialTransient)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return fmt.Errorf("%w: HTTP %d", ErrCredentialTransient, resp.StatusCode)
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("github app: authentication refused (HTTP %d); verify installation, repository selection and App permissions", resp.StatusCode)
 	}
@@ -201,19 +222,52 @@ func (a *githubAppAuth) appRequest(ctx context.Context, method, path string, bod
 	return nil
 }
 
-func (a *githubAppAuth) credential(ctx context.Context) (string, time.Time, error) {
+// cachedCredential returns the held token while it has more than five minutes left.
+func (a *githubAppAuth) cachedCredential() (string, time.Time, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := a.now()
-	if a.token != "" && a.expires.After(now.Add(5*time.Minute)) {
-		return a.token, a.expires, nil
+	if a.token != "" && a.expires.After(a.now().Add(5*time.Minute)) {
+		return a.token, a.expires, true
 	}
+	return "", time.Time{}, false
+}
+
+// rememberSecret records a value the redactor must scrub. Only the most recent githubAppDynamicSecrets
+// signed JWTs and tokens are kept: older ones have expired, and an unbounded list would grow for as
+// long as a cached provider lives.
+func (a *githubAppAuth) rememberSecret(value string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.secrets = append(a.secrets, value)
+	if extra := len(a.secrets) - githubAppStaticSecrets - githubAppDynamicSecrets; extra > 0 {
+		a.secrets = slices.Delete(a.secrets, githubAppStaticSecrets, githubAppStaticSecrets+extra)
+	}
+}
+
+// credential returns a live installation token, minting one when the held token is within five
+// minutes of expiry. Refreshes are single-flight under refreshMu and a.mu is NOT held across the
+// three upstream calls, so a cached read (and every other API call on the connection) never waits
+// on a refresh in progress.
+func (a *githubAppAuth) credential(ctx context.Context) (string, time.Time, error) {
+	if token, expires, ok := a.cachedCredential(); ok {
+		return token, expires, nil
+	}
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	if token, expires, ok := a.cachedCredential(); ok {
+		return token, expires, nil
+	}
+	return a.mint(ctx)
+}
+
+func (a *githubAppAuth) mint(ctx context.Context) (string, time.Time, error) {
+	now := a.now()
 	claims := jwt.RegisteredClaims{Issuer: a.config.AppID, IssuedAt: jwt.NewNumericDate(now.Add(-time.Minute)), ExpiresAt: jwt.NewNumericDate(now.Add(8 * time.Minute))}
 	signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(a.key)
 	if err != nil {
 		return "", time.Time{}, errors.New("github app: could not sign authentication")
 	}
-	a.secrets = append(a.secrets, signed)
+	a.rememberSecret(signed)
 	var app struct {
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
@@ -254,7 +308,7 @@ func (a *githubAppAuth) credential(ctx context.Context) (string, time.Time, erro
 		return "", time.Time{}, err
 	}
 	if result.Token != "" {
-		a.secrets = append(a.secrets, result.Token)
+		a.rememberSecret(result.Token)
 	}
 	if !strings.HasPrefix(result.Token, "ghs_") || !result.ExpiresAt.After(now.Add(5*time.Minute)) || result.ExpiresAt.After(now.Add(2*time.Hour)) {
 		return "", time.Time{}, errors.New("github app: invalid installation token lifetime or type")
@@ -285,6 +339,8 @@ func (a *githubAppAuth) credential(ctx context.Context) (string, time.Time, erro
 			return "", time.Time{}, errors.New("github app: installation token includes an unexpected repository")
 		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.repositoryIDs = ids
 	a.token, a.expires, a.slug, a.permissions = result.Token, result.ExpiresAt, app.Slug, result.Permissions
 	return a.token, a.expires, nil

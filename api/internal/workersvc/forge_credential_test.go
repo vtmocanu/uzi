@@ -152,3 +152,13 @@ func TestGitCredentialUsernameKeepsBotAttributionSeparate(t *testing.T) {
 		})
 	}
 }
+
+// Worker delivery of an App connection is off. A PAT must pass through untouched.
+func TestAppConnectionsAreNotDeliveredToWorkers(t *testing.T) {
+	if err := refuseAppForWorker([]byte(`{"auth_type":"github_app","app_id":"1"}`)); !errors.Is(err, errCredentialUnavailable) {
+		t.Fatalf("App envelope was not refused for workers: %v", err)
+	}
+	if err := refuseAppForWorker([]byte("ghp_" + "fixture-pat")); err != nil {
+		t.Fatalf("a PAT was refused: %v", err)
+	}
+}

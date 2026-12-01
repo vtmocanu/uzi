@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -364,6 +365,91 @@ func TestGitHubAppAuthenticationErrorsDoNotEchoResponses(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Fatal("upstream authentication response disclosed a secret")
 		}
+	}
+}
+
+// A timeout or an upstream 429/5xx clears on its own, so the caller must be able to tell it from a
+// credential GitHub actually rejected (a revoked installation, a bad key), which is terminal.
+func TestGitHubAppExchangeSeparatesTransientFromRejected(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		transient bool
+	}{{http.StatusServiceUnavailable, true}, {http.StatusBadGateway, true}, {http.StatusTooManyRequests, true},
+		{http.StatusUnauthorized, false}, {http.StatusForbidden, false}, {http.StatusNotFound, false}} {
+		f := newAppAuthFixture(t)
+		f.serve = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(tc.status); return true }
+		_, _, err := f.auth.credential(context.Background())
+		if err == nil {
+			t.Fatalf("status %d: expected an error", tc.status)
+		}
+		if got := errors.Is(err, ErrCredentialTransient); got != tc.transient {
+			t.Fatalf("status %d: transient = %v, want %v (%v)", tc.status, got, tc.transient, err)
+		}
+	}
+	f := newAppAuthFixture(t)
+	f.serve = func(w http.ResponseWriter, r *http.Request) bool {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("test server cannot hijack")
+		}
+		conn, _, _ := hj.Hijack()
+		_ = conn.Close() // a dropped connection, not an HTTP answer
+		return true
+	}
+	if _, _, err := f.auth.credential(context.Background()); !errors.Is(err, ErrCredentialTransient) {
+		t.Fatalf("a dropped connection must be transient, got %v", err)
+	}
+}
+
+// The redaction list rolls over a bounded window instead of growing for the life of a cached
+// provider, and always keeps the connection's own values (the document and its PEM key).
+func TestGitHubAppSecretValuesStayBounded(t *testing.T) {
+	f := newAppAuthFixture(t)
+	var latest string
+	for range 40 {
+		token, _, err := f.auth.credential(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest = token
+		f.now = f.now.Add(56 * time.Minute)
+	}
+	values := f.auth.secretValues()
+	if len(values) > githubAppStaticSecrets+githubAppDynamicSecrets {
+		t.Fatalf("secret list grew to %d, want at most %d", len(values), githubAppStaticSecrets+githubAppDynamicSecrets)
+	}
+	if !containsAppTestSecret(values, latest) || !containsAppTestSecret(values, f.credential.PrivateKey) {
+		t.Fatal("the current token and the PEM key must stay scrubbed")
+	}
+}
+
+// A refresh makes three upstream calls. Nothing else on the connection may wait on them: reading the
+// redaction list (which every API call on the connection does) must return while a mint is in flight.
+func TestGitHubAppRefreshDoesNotBlockOtherReaders(t *testing.T) {
+	f := newAppAuthFixture(t)
+	inMint, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.serve = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/app/installations/73/access_tokens" {
+			once.Do(func() { close(inMint) })
+			<-release
+		}
+		return false
+	}
+	done := make(chan error, 1)
+	go func() { _, _, err := f.auth.credential(context.Background()); done <- err }()
+	<-inMint
+	read := make(chan struct{})
+	go func() { _ = f.auth.secretValues(); close(read) }()
+	select {
+	case <-read:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("reading the connection's state blocked behind an in-flight refresh")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

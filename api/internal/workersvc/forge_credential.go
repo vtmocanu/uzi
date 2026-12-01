@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ var ErrForgeCredentialUnavailable = errors.New("forge credential unavailable")
 func (s *Service) openGitCredential(ctx context.Context, kind, baseURL string, ciphertext []byte) (string, time.Time, error) {
 	plain, err := forgecred.Open(s.box, ciphertext)
 	if err != nil {
+		return "", time.Time{}, ErrForgeCredentialUnavailable
+	}
+	if refuseAppForWorker(plain) != nil {
 		return "", time.Time{}, ErrForgeCredentialUnavailable
 	}
 	token, expiry, err := forge.ResolveGitCredentialWithExpiry(ctx, forge.Type(kind), baseURL, string(plain), 20*time.Second)
@@ -106,4 +110,19 @@ func gitCredentialUsername(kind, username, token string) string {
 		return "x-access-token"
 	}
 	return username
+}
+
+// forgeAppWorkerDelivery stays false until an App installation token can be renewed on the worker,
+// scoped to one run's repository, and refreshed only within what its claim was granted. The API
+// still uses the App itself (branch-protection guard, prerequisite closure). A worker never sees
+// an App token, so claim assembly and refresh both refuse an App connection.
+const forgeAppWorkerDelivery = false
+
+// refuseAppForWorker returns a terminal credential error for an App connection while worker
+// delivery is off. It carries no connection or key material.
+func refuseAppForWorker(plain []byte) error {
+	if !forgeAppWorkerDelivery && forge.IsGitHubAppCredential(string(plain)) {
+		return fmt.Errorf("%w: GitHub App connections are not delivered to workers yet", errCredentialUnavailable)
+	}
+	return nil
 }

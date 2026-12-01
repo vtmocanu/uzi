@@ -423,11 +423,11 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			// Decrypt errors carry no plaintext.
 			return nil, fmt.Errorf("%w: bot PAT could not be decrypted", errCredentialUnavailable)
 		}
-		// An App connection stores key material, not a token, and the claim has
-		// always carried a directly-usable credential. Exchange it here so the
-		// worker's path is identical for both credential types: it receives a
-		// working token and never learns which kind it got. The App private key
-		// never leaves the API. A PAT short-circuits with itself.
+		// An App connection is refused here until worker delivery is enabled (see
+		// forgeAppWorkerDelivery). The App private key never reaches a worker either way.
+		if err := refuseAppForWorker(botPAT); err != nil {
+			return nil, err
+		}
 		gitToken, _, resolveErr := forge.ResolveGitCredentialWithExpiry(
 			ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), 20*time.Second)
 		if resolveErr != nil {
