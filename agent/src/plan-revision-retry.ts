@@ -408,6 +408,9 @@ export class PlanRevisionRecovery {
         await this.waitForProof(remainingWallMs, false, budget);
         continue;
       }
+      // A returned ACK can carry the run's cancellation: the runner's report path marks the run cancelled
+      // before returning a `cancelled` ACK. A cancel keeps precedence and posts no notice, as in the catch above.
+      this.control(a);
       // A stale claim is not this flight's to explain: the runner's own report path already stops.
       if (ack.staleClaim)
         throw new PlanRevisionRecoveryStoppedError("plan revision publication lost its source gate or claim", ack.status);

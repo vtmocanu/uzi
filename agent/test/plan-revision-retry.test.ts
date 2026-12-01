@@ -812,6 +812,42 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     assert.equal(f.notices.length, 1);
   });
 
+  // The next two tests fail fast, not by spinning, when a wait escapes the proof budget: the sleep seam throws past the cap.
+  const runawayGuard = (f: ReturnType<typeof claimedFixture>) =>
+    f.onSleep(() => { if (f.sleeps.length > 300) throw new Error("runaway proof wait: the budget did not stop it"); });
+
+  it("unknown ownership after an applied ACK spends the same 240 waits: unconfirmed notice, no turn", async () => {
+    const f = claimedFixture();
+    runawayGuard(f);
+    // The acknowledged row reads awaiting_approval, but its release evidence never completes.
+    f.reportWith(async () => { f.setOwner({ status: "awaiting_approval", claim_generation: 7, gate_revision: 11 }); return APPLIED; });
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.sleeps.length, 240, "the final proof draws on the same budget");
+    assert.equal(f.notices.length, 1);
+    assert.match(f.notices[0]!, /outcome of the plan gate acknowledgment is unknown/);
+  });
+
+  it("a lost reply followed by unknown ownership spends the same 240 waits", async () => {
+    const f = claimedFixture();
+    runawayGuard(f);
+    f.reportWith(async () => { f.setOwner({ ...incompleteClaimed }); throw new Error("reply lost"); });
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.sleeps.length, 240, "the wait after the lost reply and every probe wait share one budget");
+    assert.equal(f.notices.length, 1);
+  });
+
+  it("an unapplied awaiting_approval ACK is not the acknowledgment: resent, then stops unconfirmed", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => ({ applied: false, status: "awaiting_approval", gateRevision: 11 }));
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 3);
+    assert.deepEqual(f.sleeps, [250, 250]);
+    assert.deepEqual(f.gateSets, []);
+    assert.equal(f.notices.length, 1);
+  });
+
   it("the first probe waits as before: unknown evidence there is unbudgeted and the budget starts at the first complete claimed observation", async () => {
     const f = claimedFixture();
     f.setOwner({ ...incompleteClaimed });
@@ -875,6 +911,16 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     await assert.rejects(f.recovery.beforeTurn(), /run cancelled/);
     assert.equal(f.writes.length, 1);
     assert.deepEqual(f.notices, []);
+  });
+
+  it("a cancel the report wrapper marks before it returns a cancelled ACK keeps precedence and posts nothing", async () => {
+    const f = claimedFixture();
+    // The runner's report wrapper observes a `cancelled` ACK as the run's cancellation, then returns the ACK.
+    f.reportWith(async () => { f.cancel(); return { applied: false, status: "cancelled" }; });
+    await assert.rejects(f.recovery.beforeTurn(), /run cancelled/);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.gateSets, []);
   });
 
   it("a cancel while waiting for proof ends the acknowledgment without a notice", async () => {
