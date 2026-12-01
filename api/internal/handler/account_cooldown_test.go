@@ -51,7 +51,7 @@ func TestAccountCooldownReadViewsClearStaleProgress(t *testing.T) {
 			h := &Handler{}
 			req := httptest.NewRequest("GET", "/api/runs?view="+view, nil)
 			item := apitypes.RunListItemDTO{RunDTO: dto}
-			h.overlayListDecorations(req, []apitypes.RunListItemDTO{item})
+			h.overlayListDecorations(req.Context(), []apitypes.RunListItemDTO{item})
 			rec := httptest.NewRecorder()
 			if view == "detail" {
 				data, err := json.Marshal(dto)

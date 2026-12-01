@@ -2461,6 +2461,22 @@ type Skill struct {
 	ProductID   pgtype.UUID        `json:"product_id"`
 }
 
+type SlackHomeView struct {
+	InstallKey     string             `json:"install_key"`
+	SlackUserID    string             `json:"slack_user_id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	LinkGeneration string             `json:"link_generation"`
+	HasRunData     bool               `json:"has_run_data"`
+	PendingPublish bool               `json:"pending_publish"`
+	AmbiguousUntil pgtype.Timestamptz `json:"ambiguous_until"`
+	PublishSeq     int64              `json:"publish_seq"`
+	PublishedAt    pgtype.Timestamptz `json:"published_at"`
+	LatestSendAt   pgtype.Timestamptz `json:"latest_send_at"`
+	LastClearAt    pgtype.Timestamptz `json:"last_clear_at"`
+	CheckedAt      pgtype.Timestamptz `json:"checked_at"`
+	ClearAttempts  int32              `json:"clear_attempts"`
+}
+
 type SlackNotifyPref struct {
 	UserID     uuid.UUID          `json:"user_id"`
 	Outcome    string             `json:"outcome"`

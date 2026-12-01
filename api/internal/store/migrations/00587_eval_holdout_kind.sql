@@ -32,7 +32,7 @@ LOCK TABLE runs IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM runs WHERE kind = 'eval_holdout') THEN
-        RAISE EXCEPTION 'refusing to roll back 00586: holdout run history remains';
+        RAISE EXCEPTION 'refusing to roll back 00587: holdout run history remains';
     END IF;
 END;
 $$;
