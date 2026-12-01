@@ -21,6 +21,7 @@ import { crc32, createInflate, deflateSync, inflateSync } from "node:zlib";
 import { PassThrough, Readable, Transform, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { RUN_KINDS, type RunKind } from "./protocol.js";
+import { forgeGitUsername, resolveForgeCredential } from "./forge-credentials.js";
 import type { Logger } from "./log.js";
 import type { RepoAgentRevisionReader, RepoAgentTreeEntry } from "./repoagents.js";
 import type { PlanCrossCheckDiffRefusal } from "./client.js";
@@ -35304,7 +35305,9 @@ export function gitEnv(pat?: string, httpScope?: string, username?: string): Nod
     // host so neither the credential nor a redirect can reach another host.
     const headerKey = httpScope ? `http.${httpScope}.extraHeader` : "http.extraHeader";
     const redirKey = httpScope ? `http.${httpScope}.followRedirects` : "http.followRedirects";
-    pairs.push([headerKey, `Authorization: Basic ${gitBasicCredential(pat, username)}`]);
+    // `pat` may be a claim-time alias for a renewing installation token: resolve at the moment the
+    // child's environment is built, so a git started after a renewal authenticates with the live token.
+    pairs.push([headerKey, `Authorization: Basic ${gitBasicCredential(resolveForgeCredential(pat) ?? pat, username)}`]);
     pairs.push([redirKey, "false"]);
   }
   // count starts at 0: the replacement env carries no inherited GIT_CONFIG_COUNT.
@@ -35327,7 +35330,7 @@ export function gitEnv(pat?: string, httpScope?: string, username?: string): Nod
  * the fallback in lockstep with gitEnv's, so the two never drift.
  */
 export function gitBasicCredential(pat: string, username?: string): string {
-  const user = username?.trim() || "oauth2";
+  const user = forgeGitUsername(pat, username)?.trim() || "oauth2";
   return Buffer.from(`${user}:${pat}`).toString("base64");
 }
 

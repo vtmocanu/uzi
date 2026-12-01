@@ -25,6 +25,8 @@
 // the sparse agent env (the PAT and join token never enter the agent) and the
 // tool-boundary guardrails.
 
+import { expandForgeCredentialSecrets } from "./forge-credentials.js";
+
 const REDACTED = "***REDACTED***";
 // Matches log.ts SecretRegistry: don't blanket-replace short strings whose
 // occurrence elsewhere would corrupt unrelated output.
@@ -154,9 +156,26 @@ function usableSecrets(secrets: Array<string | undefined | null>): string[] {
  * batcher's PayloadRedactor.
  */
 export function makeTextRedactor(secrets: Array<string | undefined | null>): TextRedactor {
-  const within = textRedactorWithin(secrets);
+  const within = leasedRedactorWithin(secrets);
   if (within === undefined) return (s) => s;
   return (s) => runWithinBudget((work) => within(s, work)) ?? REDACTION_WITHHELD;
+}
+
+/** textRedactorWithin plus every installation token a held credential lease has issued for these secrets.
+ *  The expanded list is read per call and the matcher rebuilt only when a renewal changes its size, so a
+ *  redactor built before a renewal still scrubs the token issued after it. */
+function leasedRedactorWithin(secrets: Array<string | undefined | null>): ((s: string, work: RedactionWork) => string) | undefined {
+  let current = textRedactorWithin(secrets);
+  if (current === undefined) return undefined;
+  let size = secrets.length;
+  return (s, work) => {
+    const expanded = expandForgeCredentialSecrets(secrets);
+    if (expanded.length !== size) {
+      size = expanded.length;
+      current = textRedactorWithin(expanded);
+    }
+    return current === undefined ? s : current(s, work);
+  };
 }
 
 /** The budgeted core of makeTextRedactor (throws once `work` passes the budget); undefined when no secret is usable. */
@@ -522,7 +541,7 @@ export function redactStrings<T>(value: T, scrubString: TextRedactor,
  * to scrub. Member names use the same redaction and collision rules as values.
  */
 export function makeRedactor(secrets: Array<string | undefined | null>): PayloadRedactor {
-  const within = textRedactorWithin(secrets);
+  const within = leasedRedactorWithin(secrets);
   if (within === undefined) return (payload) => payload;
   return (payload) => redactPayloadWithin(payload, within);
 }
