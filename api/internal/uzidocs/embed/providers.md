@@ -661,8 +661,9 @@ These are accepted by the deploying organization; they are not promises of per-u
 - **Boundaries.** The key is sealed under the instance key, not a user vault, so anyone who holds
   `UZI_SECRET_KEY` and database access can decrypt it ([vault threat model](./vault-threat-model.md)).
   Rotating `UZI_SECRET_KEY` makes it unreadable; set it again after a rotation. An image-only rollback
-  to an earlier release hides these definitions from that release's checks, so its 50-definition
-  count can let the combined catalogue exceed 50. Their names also stay reserved: that release refuses
+  to a release from before organization-funded definitions (before PR #4783) hides these definitions
+  from that release's checks, so its 50-definition count can let the combined catalogue exceed 50. A
+  later release lists and counts them. Their names also stay reserved: a pre-#4783 release refuses
   a new or renamed shared provider that reuses one (409 `provider_name_taken`) although its list does
   not show it. Use another name, or re-upgrade. Drain or cancel runs bound to an organization key
   before rolling back: an older image treats such a binding as stale, parking an issue, task or chat run as

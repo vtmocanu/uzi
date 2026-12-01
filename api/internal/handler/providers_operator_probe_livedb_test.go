@@ -573,12 +573,13 @@ func (s *opFx) awaitEvidenceWaiter(t *testing.T, holder *evidenceHolder, done ch
 	}
 }
 
-// assertNoLingeringLockTimeout fails when an idle connection of pool still carries a lock_timeout other than
-// the server default of 0. The evidence step bounds its lock waits with a transaction-local value; a
-// session-level one would survive a commit on the pooled connection and make a later, unrelated lock wait
-// on it fail with 55P03. Call it only after every Test request has answered, so the connection that
-// request used is back in the pool and idle. The holder transaction's connection is acquired, not idle,
-// and is not inspected.
+// assertNoLingeringLockTimeout fails when an idle connection of pool carries a lock_timeout other than its
+// own session default. That default is pg_settings.reset_val, the value from the server, role, database
+// or connection options, and it need not be 0. The evidence step bounds its lock waits with a
+// transaction-local value; a session-level one would survive a commit on the pooled connection and make a
+// later, unrelated lock wait on it fail with 55P03. Call it only after every Test request has answered, so
+// the connection that request used is back in the pool and idle. The holder transaction's connection is
+// acquired, not idle, and is not inspected.
 func assertNoLingeringLockTimeout(t *testing.T, pool *pgxpool.Pool, when string) {
 	t.Helper()
 	ctx := context.Background()
@@ -592,12 +593,12 @@ func assertNoLingeringLockTimeout(t *testing.T, pool *pgxpool.Pool, when string)
 		t.Fatalf("%s: no idle pool connection to inspect", when)
 	}
 	for i, c := range conns {
-		var got string
-		if err := c.QueryRow(ctx, `SHOW lock_timeout`).Scan(&got); err != nil {
+		var got, def string
+		if err := c.QueryRow(ctx, `SELECT setting, reset_val FROM pg_settings WHERE name = 'lock_timeout'`).Scan(&got, &def); err != nil {
 			t.Fatalf("%s: read lock_timeout on idle connection %d of %d: %v", when, i+1, len(conns), err)
 		}
-		if got != "0" {
-			t.Errorf("%s: idle pool connection %d of %d has lock_timeout = %s, want the default 0: the evidence step's setting outlived its transaction", when, i+1, len(conns), got)
+		if got != def {
+			t.Errorf("%s: idle pool connection %d of %d has lock_timeout = %sms, want its session default %sms: the evidence step's setting outlived its transaction", when, i+1, len(conns), got, def)
 		}
 	}
 }
