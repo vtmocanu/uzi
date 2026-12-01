@@ -144,8 +144,14 @@ import (
 //     the text length, average pg_column_size, (heap + primary key) / rows against 2,128 B and the
 //     compression state; the table is dropped.
 //  9. Verdict: PASS only when the run is a full one (scale 1, at least 20 runs, both tables holding exactly
-//     the planned rows, the full store and slot seeds), both preflights pass, every gated combined p95 is at
-//     most 4 s and every workload check passed; MISS otherwise (the test fails). The five minute gate on
+//     the planned rows, the full store and slot seeds), both preflights pass (a failed one ends the test
+//     before any verdict), every gated combined p95 is at most 4 s, no run timed out, and every workload
+//     check, the stored-estimate one included, completed and passed; MISS otherwise (the test fails). The
+//     VERDICT line is computed from every gated outcome and t.Failed(), so it prints PASS only when the
+//     test passes, and it carries timeouts, workload_not_checked, stored_estimate_failed and info_errors.
+//     A timed-out case prints n/a statistics and workload=not_checked. EXPLAIN and Phase B problems are
+//     informational: logged as INFO-ERROR lines and counted in info_errors, they do not fail the test or
+//     change the verdict. The five minute gate on
 //     the stored pass is computed by the lead from the STORED-ESTIMATE lines and a separate current
 //     stored pass.
 //
@@ -201,9 +207,10 @@ func hevReadEnv(t *testing.T) hevEnv {
 }
 
 type hevLog struct {
-	t *testing.T
-	f *os.File
-	m sync.Mutex
+	t    *testing.T
+	f    *os.File
+	m    sync.Mutex
+	info int // informational errors (EXPLAIN, Phase B): reported, never failing the test
 }
 
 func newHevLog(t *testing.T, path string) *hevLog {
@@ -228,6 +235,21 @@ func (l *hevLog) logf(format string, a ...any) {
 		_, _ = l.f.WriteString(line + "\n")
 	}
 	l.t.Log(line)
+}
+
+// infof records an informational error: it is logged as an INFO-ERROR line and counted into the
+// VERDICT line, and does not fail the test (the step is not part of the gated verdict).
+func (l *hevLog) infof(format string, a ...any) {
+	l.m.Lock()
+	l.info++
+	l.m.Unlock()
+	l.logf("INFO-ERROR "+format, a...)
+}
+
+func (l *hevLog) infoErrors() int {
+	l.m.Lock()
+	defer l.m.Unlock()
+	return l.info
 }
 
 func hevDays(base int, scale float64) int { return max(1, int(math.Round(float64(base)*scale))) }
@@ -1088,19 +1110,13 @@ func hevExplainIn(ctx context.Context, s *store.AnalyticsSnapshot, p hevPrepared
 
 // ---- the test --------------------------------------------------------------------------------------
 
-type hevCaseResult struct {
-	Name       string
-	Verdict    string
-	P95        time.Duration
-	WorkloadOK bool
-	Timeout    bool
-}
-
 // hevMeasure runs the warm-up and the timed runs of one prepared case, checking every run's workload,
-// and logs the CASE, STEPS, WORKLOAD lines. A run that hits the snapshot deadline counts as a timeout.
-func hevMeasure(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLog, p hevPrepared, now time.Time, runs int, smoke bool) hevCaseResult {
+// and logs the CASE, STEPS, WORKLOAD lines. A run that hits the snapshot deadline counts as a timeout
+// and leaves the case's workload not checked. A workload failure fails the test only for a gated case;
+// a Phase B case reports it as an informational error.
+func hevMeasure(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLog, p hevPrepared, now time.Time, runs int, smoke, gated bool) hevCaseResult {
 	t.Helper()
-	res := hevCaseResult{Name: p.C.Name, WorkloadOK: true}
+	var workloadFailed, timedOut bool
 	var totals []time.Duration
 	steps := map[string][]time.Duration{}
 	var order []string
@@ -1109,16 +1125,20 @@ func hevMeasure(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevL
 		run, err := hevRoute(ctx, pool, p.C, now, false)
 		if err != nil {
 			if errors.Is(store.ClassifyAnalyticsErr(err), store.ErrAnalyticsTimeout) {
-				res.Timeout = true
+				timedOut = true
 				log.logf("TIMEOUT %s run=%d elapsed_ms=%.1f the 8 s snapshot deadline was hit (%v)", p.C.Name, i, hevMs(run.Total), err)
 				break
 			}
 			t.Fatalf("%s: run %d: %v", p.C.Name, i, err)
 		}
 		if err := hevCheckRun(p, run); err != nil {
-			res.WorkloadOK = false
+			workloadFailed = true
 			log.logf("WORKLOAD %s FAIL run=%d: %v", p.C.Name, i, err)
-			t.Errorf("%s: workload check failed on run %d: %v", p.C.Name, i, err)
+			if gated {
+				t.Errorf("%s: workload check failed on run %d: %v", p.C.Name, i, err)
+			} else {
+				log.infof("%s: workload check failed on run %d: %v", p.C.Name, i, err)
+			}
 			break
 		}
 		claudeRows, codexRows = len(run.Claude), len(run.Codex)
@@ -1134,21 +1154,17 @@ func hevMeasure(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevL
 			steps[s.Name] = append(steps[s.Name], s.D)
 		}
 	}
-	st := hevStatsOf(totals)
-	res.P95 = st.P95
-	res.Verdict = hevVerdict(st.P95, smoke, res.WorkloadOK)
-	if res.Timeout && res.Verdict == "PASS" {
-		res.Verdict = "MISS" // a run that hit the 8 s deadline never passes, whatever the earlier runs took
-	}
-	log.logf("CASE %s %s n=%d median_ms=%.1f p95_ms=%.1f max_ms=%.1f (combined estimate: one snapshot of the route's database statements, rows scanned, mapping/encoding/HTTP excluded) limit_p95_ms=%.0f gated=%v timeout=%v",
-		res.Verdict, p.C.Name, st.N, hevMs(st.Median), hevMs(st.P95), hevMs(st.Max), hevMs(hevP95Limit), p.C.Gated, res.Timeout)
+	// A run that hit the 8 s deadline never passes (MISS on a full run, TIMEOUT on a smoke run), and its
+	// workload is not_checked; the statistics are n/a when no timed run completed.
+	res := hevCaseOutcome(p.C.Name, totals, smoke, workloadFailed, timedOut)
+	log.logf("%s", hevCaseLine(res, p.C.Gated))
 	var parts []string
 	for _, name := range order {
 		s := hevStatsOf(steps[name])
 		parts = append(parts, fmt.Sprintf("%s=%.1f/%.1f/%.1f", name, hevMs(s.Median), hevMs(s.P95), hevMs(s.Max)))
 	}
 	log.logf("STEPS %s median/p95/max ms: %s", p.C.Name, strings.Join(parts, " "))
-	if res.WorkloadOK && !res.Timeout {
+	if res.Workload == hevWorkloadOK {
 		log.logf("WORKLOAD %s OK checked_runs=%d (warm-up included) claude_rows=%d codex_rows=%d claude_kept=%d codex_kept=%d identities_in_window=%d/%d truncated=%v/%v history_start=%s outside_calendar_samples=%d from=%s buckets=%d",
 			p.C.Name, len(totals)+1, claudeRows, codexRows, len(p.Claude.Idents), len(p.Codex.Idents), p.Claude.InWindow, p.Codex.InWindow,
 			p.Claude.Scope.Truncated, p.Codex.Scope.Truncated, p.Claude.Scope.History.UTC().Format(time.RFC3339), p.Claude.Scope.Outside,
@@ -1192,7 +1208,7 @@ func hevLogExplain(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *h
 	}
 	if err != nil {
 		log.logf("EXPLAIN %s error=%v", p.C.Name, err)
-		t.Errorf("%s: explain: %v", p.C.Name, err)
+		log.infof("%s: explain: %v", p.C.Name, err)
 		return
 	}
 	log.logf("EXPLAIN %s claude (%s) %s", p.C.Name, note, cl)
@@ -1330,7 +1346,7 @@ func TestAnalyticsCapacityHeadroomEvidenceLiveDB(t *testing.T) {
 	}
 
 	log.logf("CACHE-STATE each case issues one warm-up run first (logged as WARMUP, checked, not counted); timed runs use warmed shared buffers, so a cold-cache first request is not measured")
-	missed, failed := 0, 0
+	var tally hevTally
 	var prepared []hevPrepared
 	for _, c := range cases {
 		p, wall, err := hevPrepare(ctx, pool, c, now)
@@ -1344,19 +1360,15 @@ func TestAnalyticsCapacityHeadroomEvidenceLiveDB(t *testing.T) {
 		if err := hevLogSize(log, p); err != nil {
 			t.Fatalf("%v", err)
 		}
-		res := hevMeasure(ctx, t, pool, log, p, now, env.Runs, smoke)
-		switch res.Verdict {
-		case "MISS":
-			missed++
-		case "FAIL":
-			failed++
-		}
+		tally.add(hevMeasure(ctx, t, pool, log, p, now, env.Runs, smoke, true))
 		hevLogExplain(ctx, t, pool, log, p)
 	}
 
 	// Stored estimate input: the all-users window=all bounds statements on a stored-build snapshot.
 	storedCase := hevCase{Name: "admin-all-users-all", Admin: true, Window: analytics.WindowAll, Claude: claude, Codex: codex, Label: "all"}
-	hevStoredEstimate(ctx, t, pool, log, storedCase, now)
+	if hevStoredEstimate(ctx, t, pool, log, storedCase, now) {
+		tally.StoredFailed = 1
+	}
 
 	// Diagnostics, never gating.
 	hevDiagnostics(ctx, t, pool, log, prepared[len(prepared)-1], now)
@@ -1367,27 +1379,24 @@ func TestAnalyticsCapacityHeadroomEvidenceLiveDB(t *testing.T) {
 		log.logf("PHASE-B skipped (UZI_HEADROOM_EVIDENCE_PHASE_B is not 1)")
 	}
 
-	switch {
-	case failed > 0 && smoke:
-		log.logf("VERDICT FAIL cases=%d workload_failed=%d (a workload check failed on a SMOKE run; no PRD pass claimed: %s)", len(cases), failed, strings.Join(smokeWhy, "; "))
-	case smoke:
-		log.logf("VERDICT SMOKE cases=%d (no PRD pass claimed: %s) workload_failed=0", len(cases), strings.Join(smokeWhy, "; "))
-	case missed > 0 || failed > 0:
-		log.logf("VERDICT MISS cases=%d missed=%d workload_failed=%d (PASS is every gated combined p95 at most %s and every workload check passed; the 5 minute stored gate is computed by the lead from the STORED-ESTIMATE lines)", len(cases), missed, failed, hevP95Limit)
-	default:
-		log.logf("VERDICT PASS cases=%d missed=0 workload_failed=0 representativeness=PASS calendar=PASS (every gated combined p95 at most %s; the 5 minute stored gate is computed by the lead from the STORED-ESTIMATE lines)", len(cases), hevP95Limit)
+	// The VERDICT is computed from every gated outcome, so it reads PASS only when the test passes:
+	// the per-case results, the stored-estimate step, and t.Failed() for any other failed check.
+	if tally.Missed > 0 {
+		t.Errorf("%d of %d gated cases missed the combined p95 bound of %s or timed out; stop and ask the maintainer (the harness adds no index or table)", tally.Missed, tally.Cases, hevP95Limit)
 	}
-	if missed > 0 {
-		t.Errorf("%d of %d gated cases missed the combined p95 bound of %s; stop and ask the maintainer (the harness adds no index or table)", missed, len(cases), hevP95Limit)
+	if tally.Failed > 0 {
+		t.Errorf("%d of %d cases failed the workload check", tally.Failed, tally.Cases)
 	}
-	if failed > 0 {
-		t.Errorf("%d of %d cases failed the workload check", failed, len(cases))
-	}
+	tally.SmokeWhy = smokeWhy
+	tally.InfoErrors = log.infoErrors()
+	tally.TestFailed = t.Failed()
+	log.logf("%s", hevFinalVerdict(tally))
 }
 
 // hevStoredEstimate times the two all-users window=all headroom statements, each twice, on a
-// stored-build snapshot, with the workload check on the first run.
-func hevStoredEstimate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLog, c hevCase, now time.Time) {
+// stored-build snapshot, with the workload check on the first run. It reports whether the step failed
+// (an error or a failed workload check); the verdict counts it.
+func hevStoredEstimate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLog, c hevCase, now time.Time) (failed bool) {
 	t.Helper()
 	var b analytics.Bounds
 	var firstC, secondC, firstX, secondX time.Duration
@@ -1421,20 +1430,23 @@ func hevStoredEstimate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, lo
 	if err != nil {
 		t.Errorf("stored estimate: %v", err)
 		log.logf("STORED-ESTIMATE %s error=%v", c.Name, err)
-		return
+		return true
 	}
 	cal := newHevCal(b, c.Window)
 	wl := "OK"
 	pc, px := hevExpectClaude(c.Claude, cal), hevExpectCodex(c.Codex, cal)
 	if err := hevCheckClaude(pc, cl, false); err != nil {
 		wl = "FAIL: " + err.Error()
+		failed = true
 		t.Errorf("stored estimate: workload check: %v", err)
 	} else if err := hevCheckCodex(px, cx, false); err != nil {
 		wl = "FAIL: " + err.Error()
+		failed = true
 		t.Errorf("stored estimate: workload check: %v", err)
 	}
 	log.logf("STORED-ESTIMATE %s headroom_claude_first_ms=%.1f headroom_claude_second_ms=%.1f headroom_codex_first_ms=%.1f headroom_codex_second_ms=%.1f sum_first_ms=%.1f buckets=%d from=%s claude_rows=%d codex_rows=%d workload=%s (stored-build snapshot, 10 minute statement timeout; the lead adds the sum of the first figures to a separately measured current stored pass and compares with 5 minutes)",
 		c.Name, hevMs(firstC), hevMs(secondC), hevMs(firstX), hevMs(secondX), hevMs(firstC+firstX), len(b.BucketStarts), b.From.UTC().Format(time.RFC3339), len(cl), len(cx), wl)
+	return failed
 }
 
 // hevDiagnostics reports, never gates: the admin 90d combined run with a serial plan, and four
@@ -1528,7 +1540,7 @@ func hevPhaseB(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 		for _, set := range [][]hevIdent{c8, x8} {
 			prov := set[0].Provider
 			if rows, err := hevSeedProvider(ctx, pool, prov, set, now, log); err != nil || rows != hevPlanRows(set) {
-				t.Errorf("phase B: seed P8 %s: rows %d err %v", prov, rows, err)
+				log.infof("phase B: seed P8 %s: rows %d err %v", prov, rows, err)
 				return
 			}
 		}
@@ -1538,25 +1550,25 @@ func hevPhaseB(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 		}
 		for _, tbl := range []string{"anthropic_usage_samples", "codex_usage_samples"} {
 			if err := hevExec(ctx, pool, `VACUUM (ANALYZE) `+tbl); err != nil {
-				t.Errorf("phase B: %v", err)
+				log.infof("phase B: %v", err)
 				return
 			}
 		}
 		c := hevCase{Name: "p8-owner-all", Owner: p8User, Window: analytics.WindowAll, Claude: c8, Codex: x8, Label: hevP8Email}
 		p, wall, err := hevPrepare(ctx, pool, c, now)
 		if err != nil {
-			t.Errorf("phase B: %v", err)
+			log.infof("phase B: %v", err)
 			return
 		}
 		fromFirst := now.Add(-time.Duration(days*hevGridPerDay) * hevStep)
 		log.logf("PHASE-B P8 calendar from=%s first_sample=%s expectation_wall=%s", p.Cal.B.From.UTC().Format(time.RFC3339), fromFirst.Format(time.RFC3339), wall.Round(time.Millisecond))
 		if p.Cal.B.From.After(fromFirst) {
-			t.Errorf("phase B: the P8 window=all calendar starts after its first sample")
+			log.infof("phase B: the P8 window=all calendar starts after its first sample")
 		} else {
 			if err := hevLogSize(log, p); err != nil {
-				t.Errorf("phase B: %v", err)
+				log.infof("phase B: %v", err)
 			}
-			res := hevMeasure(ctx, t, pool, log, p, now, env.Runs, true) // always labelled SMOKE: informational
+			res := hevMeasure(ctx, t, pool, log, p, now, env.Runs, true, false) // always labelled SMOKE: informational
 			log.logf("PHASE-B P8 informational combined p95_ms=%.1f (the PRD bound of %s applies to the gated cases only)", hevMs(res.P95), hevP95Limit)
 			hevLogExplain(ctx, t, pool, log, p)
 		}
@@ -1570,15 +1582,15 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 	t.Helper()
 	l, textLen, err := hevMaxRowIDLen(ctx, pool)
 	if err != nil {
-		t.Errorf("phase B: largest row: %v", err)
+		log.infof("phase B: largest row: %v", err)
 		return
 	}
 	if err := hevExec(ctx, pool, `DROP TABLE IF EXISTS headroom_ev_maxrow`); err != nil {
-		t.Errorf("phase B: %v", err)
+		log.infof("phase B: %v", err)
 		return
 	}
 	if err := hevExec(ctx, pool, `CREATE TABLE headroom_ev_maxrow (LIKE codex_usage_samples INCLUDING ALL)`); err != nil {
-		t.Errorf("phase B: %v", err)
+		log.infof("phase B: %v", err)
 		return
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS headroom_ev_maxrow`) })
@@ -1594,11 +1606,11 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 	    SELECT $1::uuid, a.id, $2::timestamptz - g.k * interval '5 minutes', 1, 1, `+buckets+`
 	    FROM generate_series(1, 100) g(k) CROSS JOIN unnest($3::uuid[]) AS a(id)
 	    ORDER BY g.k DESC, a.id`, uuid.NewString(), now, accounts); err != nil {
-		t.Errorf("phase B: insert largest rows: %v", err)
+		log.infof("phase B: insert largest rows: %v", err)
 		return
 	}
 	if err := hevExec(ctx, pool, `VACUUM (ANALYZE) headroom_ev_maxrow`); err != nil {
-		t.Errorf("phase B: %v", err)
+		log.infof("phase B: %v", err)
 		return
 	}
 	var rows, heap, pkey, minText, maxText, compressed int64
@@ -1607,7 +1619,7 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 	    min(octet_length(buckets::text)), max(octet_length(buckets::text)), avg(octet_length(buckets::text))::float8, avg(pg_column_size(buckets))::float8,
 	    count(*) FILTER (WHERE pg_column_compression(buckets) IS NOT NULL)
 	  FROM headroom_ev_maxrow`).Scan(&rows, &heap, &pkey, &minText, &maxText, &avgText, &avgCol, &compressed); err != nil {
-		t.Errorf("phase B: largest row report: %v", err)
+		log.infof("phase B: largest row report: %v", err)
 		return
 	}
 	// A projection of about 2 KB is compressed and then stored out of line when it still exceeds the TOAST
@@ -1616,14 +1628,14 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 	var toastBytes int64
 	if err := pool.QueryRow(ctx, `SELECT NULLIF(reltoastrelid, 0)::regclass::text, COALESCE(pg_total_relation_size(NULLIF(reltoastrelid, 0)), 0)
 	  FROM pg_class WHERE oid = 'headroom_ev_maxrow'::regclass`).Scan(&toastName, &toastBytes); err != nil {
-		t.Errorf("phase B: toast size: %v", err)
+		log.infof("phase B: toast size: %v", err)
 		return
 	}
 	var toasted int64
 	if toastName.Valid {
 		// The name comes from the catalog (pg_toast.pg_toast_<table oid>), not from input.
 		if err := pool.QueryRow(ctx, `SELECT count(DISTINCT chunk_id) FROM `+toastName.String).Scan(&toasted); err != nil {
-			t.Errorf("phase B: toast rows: %v", err)
+			log.infof("phase B: toast rows: %v", err)
 			return
 		}
 	}
@@ -1632,9 +1644,9 @@ func hevMaxRow(ctx context.Context, t *testing.T, pool *pgxpool.Pool, log *hevLo
 	log.logf("PHASE-B MAXROW rows=%d buckets=17 uniform_id_length=%d worst_case_text_length=%d text_length min=%d avg=%.1f max=%d (cap 4096) avg_pg_column_size=%.1f compressed_rows=%d toasted_out_of_line_rows=%d heap_bytes=%d pkey_bytes=%d toast_bytes=%d (heap+pkey)/row=%.1f B (heap+pkey+toast)/row=%.1f B vs 2128 B reference (%.1f%% with toast) wall=%s (random ids: not the most compressible case, but 10,000 rows is a sample, not a bound)",
 		rows, l, textLen, minText, avgText, maxText, avgCol, compressed, toasted, heap, pkey, toastBytes, per, perToast, 100*perToast/2128, time.Since(start).Round(time.Millisecond))
 	if maxText > 4096 {
-		t.Errorf("phase B: a generated row has text length %d, over the 4096 cap", maxText)
+		log.infof("phase B: a generated row has text length %d, over the 4096 cap", maxText)
 	}
 	if err := hevExec(ctx, pool, `DROP TABLE headroom_ev_maxrow`); err != nil {
-		t.Errorf("phase B: %v", err)
+		log.infof("phase B: %v", err)
 	}
 }

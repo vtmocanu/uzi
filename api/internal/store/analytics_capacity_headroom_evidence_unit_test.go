@@ -1250,18 +1250,121 @@ func hevSmokeReasons(scale float64, runs int, claudeRows, codexRows int64, stric
 	return why
 }
 
-// hevVerdict is the verdict of one case: FAIL when its workload check failed, SMOKE for a run that
-// is not a full one, MISS over the p95 bound, else PASS.
-func hevVerdict(p95 time.Duration, smoke, workloadOK bool) string {
+// hevVerdict is the verdict of one case: FAIL when its workload check failed, TIMEOUT (a smoke run)
+// or MISS (a full run) when a run hit the snapshot deadline, SMOKE for a run that is not a full one,
+// MISS over the p95 bound, else PASS. A timed-out case never reads PASS or SMOKE.
+func hevVerdict(p95 time.Duration, smoke, workloadOK, timedOut bool) string {
 	switch {
 	case !workloadOK:
 		return "FAIL"
+	case timedOut && smoke:
+		return "TIMEOUT"
+	case timedOut:
+		return "MISS"
 	case smoke:
 		return "SMOKE"
 	case p95 > hevP95Limit:
 		return "MISS"
 	}
 	return "PASS"
+}
+
+// The workload states of a case. A case that hit the deadline completed no full workload check, so it
+// is hevWorkloadNotChecked, never hevWorkloadOK.
+const (
+	hevWorkloadOK         = "OK"
+	hevWorkloadFail       = "FAIL"
+	hevWorkloadNotChecked = "not_checked"
+)
+
+// hevCaseResult is the outcome of one measured case.
+type hevCaseResult struct {
+	Name     string
+	Verdict  string
+	P95      time.Duration
+	Workload string // hevWorkloadOK, hevWorkloadFail or hevWorkloadNotChecked
+	Timeouts int
+	Stats    hevStats
+}
+
+// hevCaseOutcome classifies one case from its completed timed totals, whether a workload check failed
+// and whether a run (warm-up included) hit the snapshot deadline.
+func hevCaseOutcome(name string, totals []time.Duration, smoke, workloadFailed, timedOut bool) hevCaseResult {
+	res := hevCaseResult{Name: name, Workload: hevWorkloadOK, Stats: hevStatsOf(totals)}
+	res.P95 = res.Stats.P95
+	switch {
+	case workloadFailed:
+		res.Workload = hevWorkloadFail
+	case timedOut:
+		res.Workload = hevWorkloadNotChecked
+	}
+	if timedOut {
+		res.Timeouts = 1
+	}
+	res.Verdict = hevVerdict(res.P95, smoke, !workloadFailed, timedOut)
+	return res
+}
+
+// hevStatMs renders one statistic in ms, or n/a when no timed run completed, never a misleading 0.
+func hevStatMs(n int, d time.Duration) string {
+	if n == 0 {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.1f", hevMs(d))
+}
+
+// hevCaseLine is the CASE log line of one measured case.
+func hevCaseLine(res hevCaseResult, gated bool) string {
+	st := res.Stats
+	return fmt.Sprintf("CASE %s %s n=%d median_ms=%s p95_ms=%s max_ms=%s (combined estimate: one snapshot of the route's database statements, rows scanned, mapping/encoding/HTTP excluded) limit_p95_ms=%.0f gated=%v timeouts=%d workload=%s",
+		res.Verdict, res.Name, st.N, hevStatMs(st.N, st.Median), hevStatMs(st.N, st.P95), hevStatMs(st.N, st.Max), hevMs(hevP95Limit), gated, res.Timeouts, res.Workload)
+}
+
+// hevTally is everything the final VERDICT line depends on.
+type hevTally struct {
+	Cases        int
+	Missed       int // gated cases over the bound, or timed out on a full run
+	Failed       int // cases whose workload check failed
+	Timeouts     int
+	NotChecked   int // cases whose workload was not checked (they timed out)
+	StoredFailed int // the stored-estimate step errored or failed its workload check
+	InfoErrors   int // EXPLAIN and Phase B problems: reported, never gating
+	TestFailed   bool
+	SmokeWhy     []string // non-empty: not a full run
+}
+
+func (r *hevTally) add(res hevCaseResult) {
+	r.Cases++
+	switch res.Verdict {
+	case "MISS":
+		r.Missed++
+	case "FAIL":
+		r.Failed++
+	}
+	r.Timeouts += res.Timeouts
+	if res.Workload == hevWorkloadNotChecked {
+		r.NotChecked++
+	}
+}
+
+// hevFinalVerdict renders the closing VERDICT line. PASS only when the run is a full one and no gated
+// step failed, timed out or went unchecked and the test itself has not failed; a SMOKE line never
+// claims a pass, and a timeout or an unchecked workload never reads as a pass on either kind of run.
+// EXPLAIN and Phase B problems (InfoErrors) are printed but do not change the verdict.
+func hevFinalVerdict(r hevTally) string {
+	failed := r.Failed + r.StoredFailed
+	counts := fmt.Sprintf("cases=%d missed=%d workload_failed=%d timeouts=%d workload_not_checked=%d stored_estimate_failed=%d info_errors=%d test_failed=%v",
+		r.Cases, r.Missed, failed, r.Timeouts, r.NotChecked, r.StoredFailed, r.InfoErrors, r.TestFailed)
+	smoke := strings.Join(r.SmokeWhy, "; ")
+	switch {
+	case len(r.SmokeWhy) > 0 && (failed > 0 || r.TestFailed):
+		return fmt.Sprintf("VERDICT FAIL %s (a gated check failed on a SMOKE run; no PRD pass claimed: %s)", counts, smoke)
+	case len(r.SmokeWhy) > 0:
+		return fmt.Sprintf("VERDICT SMOKE %s (no PRD pass claimed: %s)", counts, smoke)
+	case r.Missed > 0 || failed > 0 || r.Timeouts > 0 || r.NotChecked > 0 || r.TestFailed:
+		return fmt.Sprintf("VERDICT MISS %s (PASS is a full run with every gated combined p95 at most %s, every workload check completed and passed, no timeout and no failed step; the 5 minute stored gate is computed by the lead from the STORED-ESTIMATE lines)", counts, hevP95Limit)
+	}
+	return fmt.Sprintf("VERDICT PASS %s representativeness=PASS calendar=PASS (every gated combined p95 at most %s; the 5 minute stored gate is computed by the lead from the STORED-ESTIMATE lines)", counts, hevP95Limit)
 }
 
 // ---- tests ---------------------------------------------------------------------------------------
@@ -1801,9 +1904,15 @@ func TestHevStatsAndVerdict(t *testing.T) {
 		{3 * time.Second, false, true, "PASS"}, {4 * time.Second, false, true, "PASS"}, {4*time.Second + 1, false, true, "MISS"},
 		{time.Second, true, true, "SMOKE"}, {9 * time.Second, true, true, "SMOKE"}, {time.Second, false, false, "FAIL"}, {time.Second, true, false, "FAIL"},
 	} {
-		if got := hevVerdict(c.p95, c.smoke, c.wl); got != c.expect {
+		if got := hevVerdict(c.p95, c.smoke, c.wl, false); got != c.expect {
 			t.Errorf("verdict(%v, smoke=%v, workload=%v) = %s, want %s", c.p95, c.smoke, c.wl, got, c.expect)
 		}
+	}
+	if got := hevVerdict(time.Second, false, true, true); got != "MISS" {
+		t.Errorf("a timed-out full case = %s, want MISS", got)
+	}
+	if got := hevVerdict(0, true, true, true); got != "TIMEOUT" {
+		t.Errorf("a timed-out smoke case = %s, want TIMEOUT", got)
 	}
 	if why := hevSmokeReasons(1, 20, hevFullRowsPerProvider, hevFullRowsPerProvider, true); len(why) != 0 {
 		t.Errorf("a full run has smoke reasons %v", why)
@@ -1817,6 +1926,89 @@ func TestHevStatsAndVerdict(t *testing.T) {
 		if len(why) != 1 {
 			t.Errorf("%s: smoke reasons %v, want exactly one", name, why)
 		}
+	}
+}
+
+func TestHevTimedOutCaseRendersNotChecked(t *testing.T) {
+	for _, smoke := range []bool{false, true} {
+		res := hevCaseOutcome("owner-7d", nil, smoke, false, true) // the warm-up timed out: no run completed
+		line := hevCaseLine(res, true)
+		for _, want := range []string{"n=0 ", "median_ms=n/a", "p95_ms=n/a", "max_ms=n/a", "timeouts=1", "workload=not_checked"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("smoke=%v: CASE line lacks %q: %s", smoke, want, line)
+			}
+		}
+		if strings.Contains(line, "_ms=0.0") || strings.Contains(line, "workload=OK") {
+			t.Errorf("smoke=%v: CASE line reports a zero statistic or an OK workload: %s", smoke, line)
+		}
+		if res.Verdict == "PASS" || res.Verdict == "SMOKE" {
+			t.Errorf("smoke=%v: a timed-out case has verdict %s", smoke, res.Verdict)
+		}
+		tally := hevTally{}
+		tally.add(res)
+		if smoke {
+			tally.SmokeWhy = []string{"scale"}
+		}
+		v := hevFinalVerdict(tally)
+		for _, want := range []string{"timeouts=1", "workload_not_checked=1"} {
+			if !strings.Contains(v, want) {
+				t.Errorf("smoke=%v: VERDICT lacks %q: %s", smoke, want, v)
+			}
+		}
+		if strings.HasPrefix(v, "VERDICT PASS") {
+			t.Errorf("smoke=%v: a timed-out case reads as a pass: %s", smoke, v)
+		}
+		if !smoke && !strings.HasPrefix(v, "VERDICT MISS") {
+			t.Errorf("a full run with a timeout must be MISS: %s", v)
+		}
+	}
+	// Completed runs before the deadline keep their numbers; the timeout still withholds the workload check.
+	res := hevCaseOutcome("owner-7d", []time.Duration{time.Second, 2 * time.Second}, false, false, true)
+	if line := hevCaseLine(res, true); !strings.Contains(line, "n=2 ") || !strings.Contains(line, "median_ms=1000.0") || !strings.Contains(line, "workload=not_checked") {
+		t.Errorf("partial timed-out case: %s", line)
+	}
+}
+
+func TestHevFinalVerdictFullRunFailures(t *testing.T) {
+	ok := hevCaseOutcome("owner-7d", []time.Duration{time.Second}, false, false, false)
+	clean := hevTally{}
+	clean.add(ok)
+	if v := hevFinalVerdict(clean); !strings.HasPrefix(v, "VERDICT PASS ") {
+		t.Fatalf("a clean full run is not PASS: %s", v)
+	}
+	// Every gated failure outside the per-case MISS and FAIL count must stop the PASS.
+	for name, mutate := range map[string]func(r *hevTally){
+		"stored-estimate workload failed": func(r *hevTally) { r.StoredFailed = 1 },
+		"test failed elsewhere":           func(r *hevTally) { r.TestFailed = true },
+		"workload not checked":            func(r *hevTally) { r.NotChecked = 1 },
+	} {
+		r := clean
+		mutate(&r)
+		v := hevFinalVerdict(r)
+		if strings.HasPrefix(v, "VERDICT PASS") {
+			t.Errorf("%s: the verdict is PASS: %s", name, v)
+		}
+	}
+	r := clean
+	r.StoredFailed = 1
+	if v := hevFinalVerdict(r); !strings.Contains(v, "workload_failed=1") || !strings.Contains(v, "stored_estimate_failed=1") {
+		t.Errorf("the stored-estimate failure is not counted: %s", v)
+	}
+	// EXPLAIN and Phase B problems are reported but informational.
+	r = clean
+	r.InfoErrors = 2
+	if v := hevFinalVerdict(r); !strings.HasPrefix(v, "VERDICT PASS ") || !strings.Contains(v, "info_errors=2") {
+		t.Errorf("informational errors must be printed and not gate: %s", v)
+	}
+	// A smoke run never claims a pass, and a failure on it reads FAIL.
+	r = clean
+	r.SmokeWhy = []string{"scale"}
+	if v := hevFinalVerdict(r); !strings.HasPrefix(v, "VERDICT SMOKE ") {
+		t.Errorf("smoke run: %s", v)
+	}
+	r.StoredFailed = 1
+	if v := hevFinalVerdict(r); !strings.HasPrefix(v, "VERDICT FAIL ") {
+		t.Errorf("smoke run with a stored-estimate failure: %s", v)
 	}
 }
 
