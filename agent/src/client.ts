@@ -547,6 +547,24 @@ export class RequestError extends Error {
 }
 
 /** All attempts of this state report received the complete pre-mutation decode refusal. */
+/** Issue #4158: a retained same-gate handoff report that was refused (400, strict-decode refusal,
+ *  409 with its typed reason, or an unreadable ACK) or never sent (a frozen-allowlist violation).
+ *  The runner treats every one as a custody stop: no recovery, no provider entry. */
+export class RetainedHandoffSendError extends Error {
+  readonly status?: number;
+  /** The api's typed 409 reason (`switch_pending`, `retained_handoff_refused`) when it sent one. */
+  readonly reason?: string;
+  /** The parsed non-applied or unreadable ACK, when one was read. */
+  readonly ack?: StateAck;
+  constructor(message: string, detail: { status?: number; reason?: string; ack?: StateAck; cause?: unknown } = {}) {
+    super(message, detail.cause === undefined ? undefined : { cause: detail.cause });
+    this.name = "RetainedHandoffSendError";
+    this.status = detail.status;
+    this.reason = detail.reason;
+    this.ack = detail.ack;
+  }
+}
+
 export class StateReportUnappliedError extends RequestError {
   constructor(readonly runId: string, refusal: RequestError) {
     super(refusal.method, refusal.path, refusal.status, refusal.body, refusal.retryAfterHeaderMs);
@@ -3293,7 +3311,7 @@ export class WorkerClient {
    * fail on real runs.
    */
   async reportState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
-    options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput }): Promise<StateAck> {
+    options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string }): Promise<StateAck> {
     const path = `${WORKER_API_PREFIX}/runs/${runId}/state`;
     if (options?.iterationCancellation) {
       // Snapshot before any asynchronous work; only the iteration sink cancellation
@@ -3340,6 +3358,8 @@ export class WorkerClient {
         }
       }
     }
+    if (body.require_no_switch_pending !== undefined || body.require_claimed_source !== undefined)
+      return this.reportRetainedHandoffOnce(runId, path, body, signal, options);
     if (body.source_publication !== undefined) {
       // Snapshot nested proof once, before either transport retries or caller mutation.
       const outbound: PlanCrossCheckStateRequest = Object.freeze(structuredClone(body));
@@ -3675,6 +3695,59 @@ export class WorkerClient {
         this.witnessedRunning.set(runId, witness);
       }
     }
+    return ack;
+  }
+
+  /** Issue #4158: the retained same-gate handoff's two flagged reports (S2 `running` with
+   *  require_no_switch_pending, S3 `awaiting_approval` with require_claimed_source). Each is sent
+   *  exactly as the frozen allowlist describes: no registration witness, checkpoint-publication
+   *  diagnostic, generation strip or any other fewer-fields resend (a flagged report's refusal is a
+   *  custody stop, never a degraded retry). Only the unchanged body is retried, by
+   *  reportStateVariant's own transient-failure loop. The registration epoch the generic path would
+   *  consume belongs to the caller and is never read here: a caller that passes it is refused.
+   *  Any 400, strict-decode refusal, 409 or unreadable ACK throws RetainedHandoffSendError; only an
+   *  applied ACK is returned, for the runner to check against the gate it expects. */
+  private async reportRetainedHandoffOnce(runId: string, path: string, body: PlanCrossCheckStateRequest, signal: AbortSignal | undefined,
+    options: { registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string } | undefined): Promise<StateAck> {
+    if (options?.registrationEpoch !== undefined || options?.checkpointPublication !== undefined)
+      throw new RetainedHandoffSendError("retained handoff report cannot carry a registration epoch or checkpoint publication");
+    const frozen = Object.freeze(structuredClone(body)) as PlanCrossCheckStateRequest;
+    const present = Object.keys(frozen).filter(key => (frozen as unknown as Record<string, unknown>)[key] !== undefined);
+    const positive = (v: unknown): boolean => Number.isSafeInteger(v) && (v as number) > 0;
+    const text = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
+    if (frozen.require_no_switch_pending === true && frozen.require_claimed_source === undefined) {
+      if (frozen.status !== "running" || !positive(frozen.claim_generation) ||
+          (frozen.session_id !== undefined && !text(frozen.session_id)) ||
+          present.some(key => !["status", "claim_generation", "require_no_switch_pending", "session_id"].includes(key)))
+        throw new RetainedHandoffSendError("retained handoff running report does not match its allowlist");
+    } else if (frozen.require_claimed_source === true && frozen.require_no_switch_pending === undefined) {
+      const required = ["status", "claim_generation", "session_id", "presentation_id", "plan_md",
+        "required_capabilities", "required_tools", "require_claimed_source"];
+      if (frozen.status !== "awaiting_approval" || !positive(frozen.claim_generation) ||
+          !text(frozen.session_id) || !text(frozen.presentation_id) || !text(frozen.plan_md) ||
+          !Array.isArray(frozen.required_capabilities) || !Array.isArray(frozen.required_tools) ||
+          (frozen.milestones !== undefined && !Array.isArray(frozen.milestones)) ||
+          (frozen.size_class !== undefined && typeof frozen.size_class !== "string") ||
+          required.some(key => !present.includes(key)) ||
+          present.some(key => !required.includes(key) && key !== "milestones" && key !== "size_class"))
+        throw new RetainedHandoffSendError("retained handoff presentation does not match its allowlist");
+      if (options?.retainedHandoffSessionId !== undefined && frozen.session_id !== options.retainedHandoffSessionId)
+        throw new RetainedHandoffSendError("retained handoff presentation session differs from the claim's");
+    } else {
+      throw new RetainedHandoffSendError("retained handoff report carries both or an invalid flag");
+    }
+    let ack: StateAck;
+    try {
+      ack = await this.reportStateOnce(runId, path, frozen, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, { ambiguous: false, refusals: 0 });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw new RetainedHandoffSendError(`retained handoff report failed: ${err instanceof Error ? err.message : String(err)}`,
+        { status: err instanceof RequestError ? err.status : undefined, cause: err });
+    }
+    if (!ack.applied)
+      throw new RetainedHandoffSendError("retained handoff report refused", { status: 409, reason: ack.reason, ack });
+    if (ack.status === undefined || (ack.runId !== undefined && ack.runId !== runId))
+      throw new RetainedHandoffSendError("retained handoff report answered with an unreadable acknowledgement", { ack });
     return ack;
   }
 
