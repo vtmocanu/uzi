@@ -717,3 +717,48 @@ func (f *gateFix) crossCheckRow(run uuid.UUID) string {
 	}
 	return *s
 }
+
+// TestEvalTrialFlaggedReportRefusedBeforeTrialStateLiveDB: a flagged report for an eval-trial run
+// is refused by the shape fence before setEvalTrialState sees it, whatever the report would have
+// done to the trial (an awaiting_approval report fails the trial when it is NOT flagged).
+func TestEvalTrialFlaggedReportRefusedBeforeTrialStateLiveDB(t *testing.T) {
+	for name, tc := range map[string]struct {
+		capable bool
+		req     func(g *int64) StateRequest
+	}{
+		"s3 flag on a running report": {true, func(g *int64) StateRequest {
+			return StateRequest{State: "running", ClaimGeneration: g, RequireClaimedSource: true}
+		}},
+		"s2 flag on an awaiting_approval report": {true, func(g *int64) StateRequest {
+			return StateRequest{State: "awaiting_approval", ClaimGeneration: g, RequireNoSwitchPending: true}
+		}},
+		"well-formed s2 from a worker without the capability": {false, func(g *int64) StateRequest {
+			return StateRequest{State: "running", ClaimGeneration: g, RequireNoSwitchPending: true}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pf, id := claimedEvalTrial(t, false)
+			worker := pf.worker(t)
+			if tc.capable {
+				worker.ProtocolCapabilities = append(append([]string{}, worker.ProtocolCapabilities...), capability.RetainedGateHandoffV1)
+			}
+			before := mustRun(t, pf.env, id)
+			g := before.ClaimGeneration
+			for _, send := range []func() error{
+				func() error { _, _, err := pf.svc.SetState(pf.env.ctx, worker, id, tc.req(&g)); return err },
+				func() error {
+					_, err := pf.svc.SetStateReportWithReconciliation(pf.env.ctx, worker, id, tc.req(&g))
+					return err
+				},
+			} {
+				if err := send(); !errors.Is(err, ErrRetainedHandoffShape) {
+					t.Fatalf("flagged eval-trial report = %v, want ErrRetainedHandoffShape", err)
+				}
+			}
+			after := mustRun(t, pf.env, id)
+			if after.Status != before.Status || after.FailureReason != before.FailureReason || after.ClaimReleasedAt.Valid {
+				t.Fatalf("a refused flagged report moved the trial run: %s -> %s", before.Status, after.Status)
+			}
+		})
+	}
+}
