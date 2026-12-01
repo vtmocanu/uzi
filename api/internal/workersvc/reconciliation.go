@@ -148,6 +148,10 @@ func captureLeadReconciliation(ctx context.Context, q reconciliationReader, work
 // SetStateReportWithReconciliation exposes proof only after the state transaction commits.
 func (s *Service) SetStateReportWithReconciliation(ctx context.Context, worker store.Worker, runID uuid.UUID, req StateRequest) (StateReportResult, error) {
 	var result StateReportResult
+	// Issue #4158: before every validator and before recordRegistrationEvidence writes its witness.
+	if err := validateRetainedHandoffShape(worker, req); err != nil {
+		return result, err
+	}
 	if err := validateRetainedCapacityOnly(req); err != nil {
 		return result, err
 	}

@@ -3545,6 +3545,13 @@ SELECT EXISTS (
     WHERE run_id = @run_id AND presentation_id = @presentation_id
 )::boolean AS present;
 
+-- name: GetRunGatePresentationRevision :one
+-- The revision a published presentation id was allocated, or no row when the id was never
+-- published for this run. The retained same-gate handoff (issue #4158) proves the claim's
+-- id and revision against this history before it offers the gate as retainable.
+SELECT revision FROM run_gate_presentations
+WHERE run_id = @run_id AND presentation_id = @presentation_id;
+
 -- name: PublishRunGatePresentation :one
 -- A NEW presentation: allocate gate_revision + 1, bind the presentation id (NULL for an
 -- id-less old-worker report), store the immutable presented snapshot and its digest, and reset

@@ -1569,6 +1569,10 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 	}
 	var req workersvc.StateRequest
 	if err := decodeWorkerState(r, &req); err != nil {
+		if errors.Is(err, workersvc.ErrRetainedHandoffShape) {
+			httpx.ErrorReason(w, http.StatusBadRequest, "retained handoff report shape is invalid", "retained_handoff_shape")
+			return
+		}
 		httpx.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -1582,6 +1586,24 @@ func (h *Handler) WorkerRunState(w http.ResponseWriter, r *http.Request) {
 		// refusal cap was reached.
 		if errors.Is(err, workersvc.ErrStaleRevisionSource) {
 			httpx.JSON(w, http.StatusConflict, map[string]any{"run": h.workerRunDTO(r.Context(), run), "reason": "stale_revision_source"})
+			return
+		}
+		// Issue #4158: the retained-handoff fences. A malformed or un-negotiated flagged report is a
+		// typed 400; a pending-switch or retain-only refusal is a typed 409 {applied:false, run,
+		// reason} that wrote nothing.
+		if errors.Is(err, workersvc.ErrRetainedHandoffShape) {
+			httpx.ErrorReason(w, http.StatusBadRequest, "retained handoff report shape is invalid", "retained_handoff_shape")
+			return
+		}
+		if reason, ok := workersvc.RetainedHandoffRefusalReason(err); ok {
+			ack, ackErr := h.workerStateAck(w, r, run)
+			if ackErr != nil {
+				httpx.Error(w, http.StatusInternalServerError, "semantic completion authority unavailable")
+				return
+			}
+			ack["applied"] = false
+			ack["reason"] = reason
+			httpx.JSON(w, http.StatusConflict, ack)
 			return
 		}
 		if reason, ok := workersvc.GatePresentationRefusalReason(err); ok {

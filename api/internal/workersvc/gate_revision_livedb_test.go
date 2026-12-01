@@ -539,6 +539,8 @@ func TestGateRevisionSameGateReclaimLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("retained handoff claim controls (issue #4158)", func(t *testing.T) { runRetainableControls(t, f) })
+
 	t.Run("claim of an id-less gate carries the revision and no id", func(t *testing.T) {
 		run := f.newRun("issue")
 		f.mustPublish(run, gateReq(nil, nil), 1)

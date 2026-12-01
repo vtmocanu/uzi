@@ -8814,6 +8814,26 @@ func (q *Queries) GetRunForgeConnForWorker(ctx context.Context, arg GetRunForgeC
 	return i, err
 }
 
+const getRunGatePresentationRevision = `-- name: GetRunGatePresentationRevision :one
+SELECT revision FROM run_gate_presentations
+WHERE run_id = $1 AND presentation_id = $2
+`
+
+type GetRunGatePresentationRevisionParams struct {
+	RunID          uuid.UUID `json:"run_id"`
+	PresentationID uuid.UUID `json:"presentation_id"`
+}
+
+// The revision a published presentation id was allocated, or no row when the id was never
+// published for this run. The retained same-gate handoff (issue #4158) proves the claim's
+// id and revision against this history before it offers the gate as retainable.
+func (q *Queries) GetRunGatePresentationRevision(ctx context.Context, arg GetRunGatePresentationRevisionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getRunGatePresentationRevision, arg.RunID, arg.PresentationID)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
 const getRunMilestoneFreezeSnapshot = `-- name: GetRunMilestoneFreezeSnapshot :one
 SELECT id, milestones_frozen, milestones_candidate, updated_at
 FROM runs

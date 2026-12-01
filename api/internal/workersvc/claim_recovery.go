@@ -795,6 +795,13 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 			payload.CheckpointAttestedSource = textPtr(projection.CheckpointAttestedSource)
 			payload.CheckpointWriteUnresolved = &projection.CheckpointWriteUnresolved
 		}
+		if payload != nil && payload.ResumePhase == "awaiting_approval" {
+			// Issue #4158 S1: after the final run lock and before the size check, so the field is
+			// part of the measured payload. A savepoint-scoped read; never fails the claim.
+			if live, ok := q.(pgxClaimFinishTx); ok {
+				payload.ResumeGateRetainable = s.retainedGateRetainable(ctx, live, locked, payload, identity.workerID)
+			}
+		}
 		// Issue #3396: measure the final payload, after every projection above, so a claim
 		// that would exceed the worker's read cap fails here with a clear reason instead of
 		// being delivered and refused. The exact-claim identity checks above already ran
