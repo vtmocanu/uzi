@@ -4,6 +4,8 @@ package store_test
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +70,14 @@ import (
 //	                        UZI_EVIDENCE_QUALITY_SEED=1 UZI_EVIDENCE_SPEND=0
 //	                        UZI_EVIDENCE_RELIABILITY=0 UZI_EVIDENCE_KEEP=1 (the Reliability
 //	                        phase rewrites fail_origin, which the Quality statements read).
+//
+// The Reliability phase also logs comparison-only evidence lines (no behaviour change, no extra
+// ANALYZE): EVIDENCE-ENV and PLANNER-SETTINGS once; INPUT-FINGERPRINT (row counts, index
+// definitions, runs by kind/status/fail_origin, recovery tables by state, value distributions of
+// the non-uuid, non-timestamp, non-json, non-bytea columns) before and after the landable step;
+// PLAN-SHAPE-INVENTORY (the required group/workload/stmt/mode keys, taken before UZI_EVIDENCE_ONLY
+// filters) and one PLAN-SHAPE line per EXPLAIN (sql and args md5, full pre-order plan-node tree
+// without timings); and PLANNER-STATS after each ANALYZE (diagnostic only, never an equality input).
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 was JIT-on and is
@@ -353,6 +363,9 @@ type evHarness struct {
 	topOwner uuid.UUID
 	runs     int
 	modes    []string
+	// shapeGroup labels the PLAN-SHAPE lines (rel-base, sup-base, rel-idx); empty falls back to
+	// the measure phase.
+	shapeGroup string
 	// jitOff mirrors the production snapshot (store.RunAnalyticsSnapshot sets jit = off) for the
 	// Reliability phase; the Spend phase keeps the server default so its figures stay comparable.
 	// The Quality workloads switch jit off per workload (evWorkload.jitOff), whatever this says.
@@ -1063,6 +1076,12 @@ func (h *evHarness) measure(phase string, w evWorkload, modes []string, fullPlan
 			var pid int64
 			h.scalar(`SELECT current_setting('jit'), pg_backend_pid()`, &jit, &pid)
 			p := h.explain(mode, st)
+			group := h.shapeGroup
+			if group == "" {
+				group = phase
+			}
+			h.logf("PLAN-SHAPE group=%s workload=%s stmt=%s mode=%s sql=%s args=%s tree=%s",
+				group, w.name, st.name, mode, evMD5(st.sql), evMD5(st.args), p.tree)
 			if h.onPlan != nil {
 				h.onPlan(w, mode, st, p)
 			}
@@ -1221,6 +1240,7 @@ type evPlan struct {
 	sortDisk              int
 	totalMs               float64
 	root                  map[string]any // the EXPLAIN plan root, for checks that need the tree
+	tree                  string         // complete pre-order node list (evShapeNodes), no timings or rows
 }
 
 func (p *evPlan) loopsOf(label string) float64 {
@@ -1283,6 +1303,9 @@ func (h *evHarness) explain(mode string, st evStmt) *evPlan {
 	p.root = root
 	p.sharedHit, p.sharedRead = int64(evNum(root, "Shared Hit Blocks")), int64(evNum(root, "Shared Read Blocks"))
 	p.walk(root, 0)
+	var nodes []string
+	evShapeNodes(root, 0, &nodes)
+	p.tree = strings.Join(nodes, ";")
 	return p
 }
 
@@ -1853,14 +1876,225 @@ func (h *evHarness) timeRequests(phase string, spec evRelSpec, breakdown string)
 		os.Getenv("UZI_EVIDENCE_LABEL"), phase, name, len(totals), timeouts, warmTimeouts, ms(med), ms(p95), ms(mx), ms(ma), ms(mh), ms(mc), ms(ml), ms(msup))
 }
 
+// ---- comparison-only evidence lines (see the header) ----
+
+func evMD5(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// evShapeNodes appends the pre-order node list of an EXPLAIN plan tree, one entry per node:
+// <depth>:<Node Type>[,join=..][,rel=..][,idx=..][,strat=..][,parent=..].
+func evShapeNodes(n map[string]any, depth int, out *[]string) {
+	s := fmt.Sprintf("%d:%s", depth, evStr(n, "Node Type"))
+	for _, f := range [...]struct{ key, label string }{
+		{"Join Type", "join"}, {"Relation Name", "rel"}, {"Index Name", "idx"},
+		{"Strategy", "strat"}, {"Parent Relationship", "parent"},
+	} {
+		if v := evStr(n, f.key); v != "" {
+			s += "," + f.label + "=" + v
+		}
+	}
+	*out = append(*out, s)
+	for _, k := range evKids(n) {
+		evShapeNodes(k, depth+1, out)
+	}
+}
+
+// logShapeInventory logs the required PLAN-SHAPE keys of a workload list: every statement in both
+// plan modes (measure EXPLAINs both whatever its modes argument says).
+func (h *evHarness) logShapeInventory(group string, ws []evWorkload) {
+	for _, w := range ws {
+		for _, st := range w.stmts {
+			for _, mode := range []string{"custom", "generic"} {
+				h.logf("PLAN-SHAPE-INVENTORY group=%s key=%s/%s/%s", group, w.name, st.name, mode)
+			}
+		}
+	}
+}
+
+func (h *evHarness) logEvidenceEnv() {
+	e := os.Getenv
+	h.logf("EVIDENCE-ENV ONLY=%s REL_INDEX=%s RUNS=%d RESEED=%s KEEP=%s SPEND=%s SUPPORTING=%s MODES=%s",
+		e("UZI_EVIDENCE_ONLY"), e("UZI_EVIDENCE_REL_INDEX"), h.runs, e("UZI_EVIDENCE_RESEED"),
+		e("UZI_EVIDENCE_KEEP"), e("UZI_EVIDENCE_SPEND"), e("UZI_EVIDENCE_SUPPORTING"), strings.Join(h.modes, ","))
+}
+
+func (h *evHarness) logPlannerSettings() {
+	var s string
+	h.scalar(`SELECT coalesce(string_agg(name||'='||setting, ';' ORDER BY name), '') FROM pg_settings
+	 WHERE category LIKE 'Query Tuning%' OR name IN ('jit','work_mem','shared_buffers')`, &s)
+	h.logf("PLANNER-SETTINGS %s", s)
+}
+
+// evFingerprintTables are the tables the input fingerprints and planner stats cover.
+var evFingerprintTables = []string{"runs", "users", "repos", "cross_checks", "run_reviews", "judge_skips",
+	"recovery_custody_holds", "recovery_captures"}
+
+// evRecoveryStateTables carry a `state` column (migration 00223_recovery_archive.sql).
+var evRecoveryStateTables = map[string]bool{"recovery_custody_holds": true, "recovery_captures": true}
+
+// evQuery runs one single-row query on the pinned connection and returns the error instead of
+// failing the test: the fingerprint and stats lines are evidence, so one unreadable column logs
+// itself rather than aborting the measurement.
+func (h *evHarness) evQuery(sql string, dst ...any) error {
+	return h.conn.QueryRow(h.ctx, sql, pgx.QueryExecModeSimpleProtocol).Scan(dst...)
+}
+
+func (h *evHarness) tableExists(table string) bool {
+	var ok bool
+	h.scalar(fmt.Sprintf(`SELECT to_regclass(%s) IS NOT NULL`, evQuoteLit(table)), &ok)
+	return ok
+}
+
+func evQuoteLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// inputFingerprint logs the stable inputs of the measured statements: exact row counts, effective
+// index definitions, runs grouped by kind/status/fail_origin, the recovery tables by state and the
+// value distribution of every non-uuid, non-timestamp, non-date, non-json, non-bytea column.
+// Generated UUIDs and wall-clock timestamps are excluded.
+func (h *evHarness) inputFingerprint(label string) {
+	h.t.Helper()
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("INPUT-FINGERPRINT %s rows %s=absent", label, t)
+			continue
+		}
+		var n int64
+		h.scalar("SELECT count(*) FROM "+pgx.Identifier{t}.Sanitize(), &n)
+		h.logf("INPUT-FINGERPRINT %s rows %s=%d", label, t, n)
+	}
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("INPUT-FINGERPRINT %s indexes %s=absent", label, t)
+			continue
+		}
+		var sum string
+		h.scalar(fmt.Sprintf(`SELECT coalesce(md5(string_agg(i.indexdef || ' valid=' || x.indisvalid, E'\n' ORDER BY i.indexname)), 'none')
+		 FROM pg_indexes i JOIN pg_index x ON x.indexrelid = (quote_ident(i.schemaname) || '.' || quote_ident(i.indexname))::regclass
+		 WHERE i.schemaname = current_schema() AND i.tablename = %s`, evQuoteLit(t)), &sum)
+		h.logf("INPUT-FINGERPRINT %s indexes %s=%s", label, t, sum)
+	}
+	if h.tableExists("runs") {
+		var raw, sum string
+		var groups int64
+		h.scalar(`SELECT coalesce(string_agg(kind || '|' || status || '|' || coalesce(fail_origin, '<null>') || '|' || c, ';' ORDER BY kind, status, fail_origin), ''),
+		 coalesce(md5(string_agg(kind || '|' || status || '|' || coalesce(fail_origin, '<null>') || '|' || c, ';' ORDER BY kind, status, fail_origin)), 'none'),
+		 count(*)
+		 FROM (SELECT kind::text AS kind, status::text AS status, fail_origin::text AS fail_origin, count(*) AS c FROM runs GROUP BY 1, 2, 3) g`, &raw, &sum, &groups)
+		h.logf("INPUT-FINGERPRINT %s runs-by-kind-status-origin %s n=%d", label, sum, groups)
+		h.logf("INPUT-FINGERPRINT %s runs-by-kind-status-origin-rows %s", label, raw)
+	}
+	for _, t := range evFingerprintTables {
+		if !evRecoveryStateTables[t] {
+			continue
+		}
+		if !h.tableExists(t) {
+			h.logf("INPUT-FINGERPRINT %s by-state %s.state=absent", label, t)
+			continue
+		}
+		var s string
+		h.scalar(fmt.Sprintf(`SELECT coalesce(string_agg(state || '=' || c, ';' ORDER BY state), '') FROM (SELECT state::text AS state, count(*) AS c FROM %s GROUP BY 1) g`,
+			pgx.Identifier{t}.Sanitize()), &s)
+		h.logf("INPUT-FINGERPRINT %s by-state %s.state=%s", label, t, s)
+	}
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			continue
+		}
+		for _, col := range h.distColumns(t) {
+			var sum string
+			var distinct int64
+			err := h.evQuery(fmt.Sprintf(`SELECT coalesce(md5(string_agg(coalesce(v::text, '<null>') || '#' || c::text, ',' ORDER BY v::text NULLS FIRST, c)), 'empty'), count(*)
+			 FROM (SELECT v, count(*) AS c FROM (SELECT %s AS v FROM %s) x GROUP BY v) y`,
+				pgx.Identifier{col}.Sanitize(), pgx.Identifier{t}.Sanitize()), &sum, &distinct)
+			if err != nil {
+				h.logf("INPUT-FINGERPRINT %s dist %s.%s=error distinct=0 err=%v", label, t, col, err)
+				continue
+			}
+			h.logf("INPUT-FINGERPRINT %s dist %s.%s=%s distinct=%d", label, t, col, sum, distinct)
+		}
+	}
+}
+
+// distColumns lists the columns of a table whose values are stable inputs (not uuid, timestamp,
+// date, json or bytea), in ordinal order.
+func (h *evHarness) distColumns(table string) []string {
+	rows, err := h.conn.Query(h.ctx, `SELECT column_name::text FROM information_schema.columns
+	 WHERE table_schema = current_schema() AND table_name = $1
+	   AND data_type NOT IN ('uuid', 'timestamp with time zone', 'timestamp without time zone', 'date', 'json', 'jsonb', 'bytea')
+	 ORDER BY ordinal_position`, table)
+	if err != nil {
+		h.t.Fatalf("list columns of %s: %v", table, err)
+	}
+	cols, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		h.t.Fatalf("list columns of %s: %v", table, err)
+	}
+	return cols
+}
+
+// plannerStats logs, per covered table, the planner inputs after an ANALYZE: reltuples, relpages,
+// the analyze timestamps, the pg_stats row count and an md5 of the ordered pg_stats rows; for runs
+// also one line per column of interest. Diagnostic only: two ANALYZEs sample differently, so these
+// never gate a comparison.
+func (h *evHarness) plannerStats(phase string) {
+	h.t.Helper()
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("PLANNER-STATS %s %s absent", phase, t)
+			continue
+		}
+		lit := evQuoteLit(t)
+		var tuples float64
+		var pages, statRows int64
+		var la, laa, statMD5 string
+		if err := h.evQuery(fmt.Sprintf(`SELECT c.reltuples::float8, c.relpages::bigint,
+		   coalesce((SELECT last_analyze::text FROM pg_stat_user_tables WHERE relid = c.oid), 'n/a'),
+		   coalesce((SELECT last_autoanalyze::text FROM pg_stat_user_tables WHERE relid = c.oid), 'n/a'),
+		   (SELECT count(*) FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = %[1]s),
+		   (SELECT coalesce(md5(string_agg(format('%%s|%%s|%%s|%%s|%%s|%%s|%%s|%%s', attname, inherited, null_frac, n_distinct, correlation, most_common_vals::text, most_common_freqs::text, histogram_bounds::text), E'\n' ORDER BY attname, inherited)), 'none')
+		    FROM pg_stats s WHERE s.schemaname = current_schema() AND s.tablename = %[1]s)
+		 FROM pg_class c WHERE c.oid = to_regclass(%[1]s)`, lit), &tuples, &pages, &la, &laa, &statRows, &statMD5); err != nil {
+			h.logf("PLANNER-STATS %s %s error err=%v", phase, t, err)
+			continue
+		}
+		h.logf("PLANNER-STATS %s %s reltuples=%.0f relpages=%d last_analyze=%s last_autoanalyze=%s pg_stats_rows=%d pg_stats_md5=%s",
+			phase, t, tuples, pages, la, laa, statRows, statMD5)
+	}
+	if !h.tableExists("runs") {
+		return
+	}
+	for _, col := range []string{"kind", "status", "user_id", "repo_id", "created_at", "finished_at", "status_since", "fail_origin"} {
+		var line string
+		err := h.evQuery(fmt.Sprintf(`SELECT format('null_frac=%%s n_distinct=%%s correlation=%%s mcv_md5=%%s mcf_md5=%%s hist_md5=%%s',
+		   null_frac, n_distinct, correlation, coalesce(md5(most_common_vals::text), '<null>'),
+		   coalesce(md5(most_common_freqs::text), '<null>'), coalesce(md5(histogram_bounds::text), '<null>'))
+		 FROM pg_stats WHERE schemaname = current_schema() AND tablename = 'runs' AND attname = %s AND NOT inherited`, evQuoteLit(col)), &line)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			h.logf("PLANNER-STATS %s runs.%s absent", phase, col)
+		case err != nil:
+			h.logf("PLANNER-STATS %s runs.%s error err=%v", phase, col, err)
+		default:
+			h.logf("PLANNER-STATS %s runs.%s %s", phase, col, line)
+		}
+	}
+}
+
 func (h *evHarness) reliabilityEvidence() {
 	h.t.Helper()
+	h.logEvidenceEnv()
+	h.inputFingerprint("pre-landable")
 	h.landableStep()
+	h.inputFingerprint("post-landable")
 	h.jitOff = true
 	h.simple(`SET jit = off`)
+	h.logPlannerSettings()
 	h.logf("Reliability phase runs with jit = off, as store.RunAnalyticsSnapshot does")
 	h.simple("DROP INDEX IF EXISTS " + evTerminalIdxName)
 	h.simple(`ANALYZE runs`)
+	h.plannerStats("rel-base")
 	var idxList string
 	h.scalar(`SELECT string_agg(indexname || '=' || pg_relation_size(indexname::regclass), ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'runs'`, &idxList)
 	h.logf("runs indexes (bytes): %s", idxList)
@@ -1876,12 +2110,22 @@ func (h *evHarness) reliabilityEvidence() {
 	for _, ls := range latest {
 		ws = append(ws, h.latestWorkloads(ls)...)
 	}
+	h.logShapeInventory("rel-base", ws)
+	var idxWs []evWorkload
+	for _, w := range ws {
+		if w.idx {
+			idxWs = append(idxWs, w)
+		}
+	}
+	h.logShapeInventory("rel-idx", idxWs)
 	ws = evOnly(ws)
 
 	h.logf("\n######## RELIABILITY BASELINE (no %s) ########", evTerminalIdxName)
+	h.shapeGroup = "rel-base"
 	for _, w := range ws {
 		h.measure("rel-base", w, h.modes, true)
 	}
+	h.shapeGroup = ""
 	h.logf("\n######## RELIABILITY REQUEST-LEVEL (baseline) ########")
 	for _, sp := range specs {
 		for _, bd := range sp.breakdowns {
@@ -1896,7 +2140,9 @@ func (h *evHarness) reliabilityEvidence() {
 		// read), so their per-step medians are not base-equivalent: later iterations follow a
 		// supporting read. Planner statistics still differ between two databases, since each
 		// side's ANALYZE samples on its own.
-		sws := evOnly(h.supportingWorkloads())
+		supAll := h.supportingWorkloads()
+		h.logShapeInventory("sup-base", supAll)
+		sws := evOnly(supAll)
 		h.logSupportingSettings("rel-base")
 		prevOnPlan := h.onPlan
 		h.onPlan = func(w evWorkload, mode string, st evStmt, p *evPlan) {
@@ -1915,9 +2161,11 @@ func (h *evHarness) reliabilityEvidence() {
 			}
 		}
 		h.logf("\n######## SUPPORTING BASELINE (statement level) ########")
+		h.shapeGroup = "sup-base"
 		for _, w := range sws {
 			h.measure("rel-base", w, h.modes, true)
 		}
+		h.shapeGroup = ""
 		h.onPlan, h.onTiming = prevOnPlan, prevOnTiming
 		h.logf("\n######## SUPPORTING-ONLY REQUEST-LEVEL (kind=supporting: authorize, ComputeBounds, supporting statement) ########")
 		for _, sp := range h.supportingSpecs() {
@@ -1932,15 +2180,18 @@ func (h *evHarness) reliabilityEvidence() {
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
 	h.simple(`ANALYZE runs`)
+	h.plannerStats("rel-idx")
 	var size int64
 	h.scalar(fmt.Sprintf("SELECT pg_relation_size('%s')", evTerminalIdxName), &size)
 	h.logf("CREATE INDEX + ANALYZE took %s; index size %d bytes", time.Since(start).Round(time.Millisecond), size)
 	h.logDisk("with " + evTerminalIdxName)
+	h.shapeGroup = "rel-idx"
 	for _, w := range ws {
 		if w.idx {
 			h.measure("rel-idx", w, h.modes, true, evTerminalIdxName)
 		}
 	}
+	h.shapeGroup = ""
 	h.logf("\n######## RELIABILITY REQUEST-LEVEL (with %s) ########", evTerminalIdxName)
 	for _, sp := range specs {
 		if !sp.idx {
