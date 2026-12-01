@@ -312,8 +312,9 @@ func validManagedRef(ref string) bool {
 // (issue #3284). Either way a tip that does not descend or equal the published branch is
 // ErrNotDescendant.
 //
-// Besides the refusals above (ErrTipMissing, ErrPackInvalid, ErrPackTooLarge, ErrCIConfigGuard),
-// the request's disk scratch adds pre-send failures. ErrScratchExhausted (ErrScratchDegraded is
+// Its definitive refusals are ErrNotDescendant (above), ErrTipMissing, ErrPackInvalid,
+// ErrPackTooLarge, ErrCIConfigGuard and ErrWorkflowScopeRejected. The request's disk scratch
+// adds pre-send failures. ErrScratchExhausted (ErrScratchDegraded is
 // the same refusal while boot accounting is degraded), ErrScratchRequestBudget and
 // ErrFetchedPackTooLarge are capacity or deterministic-size refusals the caller answers as busy.
 // ErrScratchRefusalUnreported is a budget or out-of-space refusal that go-git swallowed; it wraps
@@ -364,8 +365,9 @@ func Publish(ctx context.Context, o Options) (res Result, err error) {
 
 	// The request's own scratch directory holds every object and ref of this publish, so the
 	// store itself is not on the heap. The heap still carries what the parsers work with: the
-	// install of a fetched pack stages one object at a time and keeps a buffer cache for delta
-	// bases (and a per-object index entry), and the apply of the worker's pack does the same.
+	// install of a fetched pack stages each object whole together with its delta base (and a
+	// cached copy of a base that has children, in a delta-base buffer cache), plus a per-object
+	// index entry, and the apply of the worker's pack does the same.
 	// Nothing writes the scratch once the pack has been forwarded. The deferred function settles
 	// the I/O latch on every pre-send return (error or success) and releases the directory on
 	// every return, a panic included.
@@ -1290,8 +1292,9 @@ func fetchBaseRefs(ctx context.Context, remote *git.Remote, auth transport.AuthM
 // local destination ref) that origin advertises into store. Because a specific refspec for an
 // unadvertised ref fails the whole fetch, it fetches only the advertised subset. Missing refs,
 // an empty remote and an "already up to date" answer are not errors of the fetch itself while
-// the context is live (see fetchWanted for what happens once it has ended); a ref that was
-// requested and is still unreadable afterwards is the caller's failure (resolveExpected).
+// the context is live (see fetchWanted for what happens once it has ended). Publish (and
+// PrepareTerminalPack for its prior ref) then requires every requested ref it reads to resolve
+// (resolveExpected); the other preparation reads report their own refusal.
 //
 // It returns the set of destination refs it actually requested, which decides in the caller
 // whether a ref must be readable: the storage cannot tell "never fetched" from "fetched but

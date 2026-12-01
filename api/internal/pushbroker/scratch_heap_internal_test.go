@@ -5,6 +5,12 @@ package pushbroker
 // the live-object heap while the call runs stays below half the snapshot. On the in-memory store
 // every fetched blob sits in the storer, so this test is red there and green on the disk store.
 //
+// The 48 MiB is split into 48 blobs of 1 MiB with no deltas between them, and that split carries
+// weight: go-git's install parser stages each fetched object whole (with its delta base, and a
+// cached copy of a base with children), so one blob of 24 MiB or more would fail this test on
+// the disk store too. That per-object term is the plan's R1 and is measured in D5; this test pins
+// only that the store no longer accumulates the snapshot.
+//
 // The weight is in what the broker FETCHES. The work branch origin holds carries the 48 MiB (the
 // broker fetches it at depth 1), and the worker's pack is a small commit on top of it, so the
 // worker's request body, which the caller holds in memory whatever the store is, adds nothing to

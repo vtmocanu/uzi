@@ -549,7 +549,7 @@ expect_refused "(n) the unsupported-spelling message gives a valid example" \
   "or exponent, for example 3Gi" \
   --set-string api.resources.limits.ephemeral-storage=3GiB
 expect_refused "(n) the below-floor message names the request constraint" \
-  "A set limit must also be at least api.resources.requests.ephemeral-storage, which the Kubernetes API server enforces and this chart does not check: use the larger of the two (3Gi with the default sizeLimit and request)" \
+  "A set limit must also be at least api.resources.requests.ephemeral-storage, which the Kubernetes API server enforces and this chart does not check: use the larger of the two (at least 2560Mi with the defaults; 3Gi works)" \
   --set-string api.resources.limits.ephemeral-storage=2303Mi
 
 # --- (o) the three variables are reserved: any of them in api.config or api.secretEnv fails -----

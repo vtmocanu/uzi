@@ -4,11 +4,14 @@ package pushbroker
 //
 // A Scratch owns one private root directory, <Dir>/uzi-pushbroker, opened as an *os.Root so
 // the accesses that create, open, walk and remove entries are relative to the handle and
-// cannot be redirected out of the root by a swapped directory or a symlink. Two read-only
-// accesses still go by path: measureUnit's statfs and quiescent's listing. Each brokered
-// publish begins a request (begin) that gets its own req-<32 hex> directory under that root,
-// runs go-git on a billy adapter over the request's own *os.Root (rootfs.go) and releases the
-// directory when it is done (scratch_request.go).
+// cannot be redirected out of the root by a swapped directory or a symlink. Four accesses
+// still go by path: two read-only ones, measureUnit's statfs and quiescent's listing, and two
+// removals of the unconfigured default's own temporary base, the root's parent
+// (CloseDefaultScratch after Close, and newAutoScratch when that default fails to boot). The
+// private root itself is also created and checked by path at boot, before its handle exists.
+// Each brokered publish begins a request (begin) that gets its own req-<32 hex> directory
+// under that root, runs go-git on a billy adapter over the request's own *os.Root (rootfs.go)
+// and releases the directory when it is done (scratch_request.go).
 //
 // The budget is a MARGIN, not a filesystem-proof bound: the broker reserves bytes before it
 // writes and reconciles to the walked st_blocks after each phase, and allocation the
@@ -587,9 +590,13 @@ var (
 // place a charge is subtracted. listed says whether e is already on the retry list.
 //
 //  1. Lstat the name. Not-exist counts as verified removal. With no recorded identity a real
-//     directory is adopted as the identity (the name is this request's own 128-bit random
-//     one). Anything else (a file, a symlink, an identity mismatch, an Lstat error) is never
-//     removed: the entry stays listed and charged and an ERROR is logged once.
+//     directory is adopted as the identity. That is safe for the two kinds of entry that carry
+//     none: this request's own 128-bit random name, and a boot leftover queued without one
+//     because its Lstat failed (in reclaim or in the degraded rescan). The exclusive flock
+//     keeps another process out, the private root is a 0700 directory owned by the api uid,
+//     and nothing but the broker creates req-* names there. Anything else (a file, a symlink,
+//     an identity mismatch, an Lstat error) is never removed: the entry stays listed and
+//     charged and an ERROR is logged once.
 //  2. Kind release only: empty the directory through a fresh OpenRoot that passes the
 //     identity check.
 //  3. Remove the name (non-recursive: it only ever removes an empty directory).

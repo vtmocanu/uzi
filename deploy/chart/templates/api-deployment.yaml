@@ -91,7 +91,7 @@
 {{- fail (printf "api.resources.limits.ephemeral-storage %q is not a supported quantity spelling, so it cannot be checked against api.brokerScratch.sizeLimit plus the 256Mi margin. Use a number with an optional binary suffix (Ki Mi Gi Ti Pi Ei), decimal suffix (k M G T P E) or exponent, for example 3Gi" (toString $apiEphLimit)) }}
 {{- end }}
 {{- if lt (atoi $apiEphBytes) (add $scratchSize $scratchMargin) }}
-{{- fail (printf "api.resources.limits.ephemeral-storage %s is below api.brokerScratch.sizeLimit plus the 256Mi margin (%d bytes needed). The scratch emptyDir counts toward the pod's ephemeral-storage usage and kubelet evicts the api pod past its limit, so raise the limit or lower sizeLimit. A set limit must also be at least api.resources.requests.ephemeral-storage, which the Kubernetes API server enforces and this chart does not check: use the larger of the two (3Gi with the default sizeLimit and request)" (toString $apiEphLimit) (add $scratchSize $scratchMargin)) }}
+{{- fail (printf "api.resources.limits.ephemeral-storage %s is below api.brokerScratch.sizeLimit plus the 256Mi margin (%d bytes needed). The scratch emptyDir counts toward the pod's ephemeral-storage usage and kubelet evicts the api pod past its limit, so raise the limit or lower sizeLimit. A set limit must also be at least api.resources.requests.ephemeral-storage, which the Kubernetes API server enforces and this chart does not check: use the larger of the two (at least 2560Mi with the defaults; 3Gi works)" (toString $apiEphLimit) (add $scratchSize $scratchMargin)) }}
 {{- end }}
 {{- end }}
 {{- /*

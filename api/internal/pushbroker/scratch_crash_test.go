@@ -163,7 +163,7 @@ func TestScratchSurvivesASIGKILLOfTheProcess(t *testing.T) {
 	}
 	const crashBytes = 8 << 20
 	base := t.TempDir()
-	mustSetgid(t, base) // the plan's setgid base
+	trySetgid(t, base) // the plan's setgid base when the platform keeps the bit; the scenario runs either way
 	priv := filepath.Join(base, "uzi-pushbroker")
 	if err := os.Mkdir(priv, 0o700); err != nil {
 		t.Fatal(err)

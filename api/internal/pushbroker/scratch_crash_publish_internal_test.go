@@ -24,7 +24,7 @@ func TestPublishFitsAfterTheReclaimOfACrashedProcess(t *testing.T) {
 	origin := sc.f.serveHTTP(nil)
 
 	base := t.TempDir()
-	mustChmod(t, base, 0o700|os.ModeSetgid) // the plan's setgid base
+	trySetgid(t, base) // the plan's setgid base when the platform keeps the bit; the scenario runs either way
 	req := crashLeaveBehind(t, base, crashBytes)
 	priv := filepath.Join(base, "uzi-pushbroker")
 	// 8 MiB of residue and room for little else: the total is 9 MiB, the request budget 4 MiB.

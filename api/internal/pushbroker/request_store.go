@@ -177,11 +177,12 @@ func (w *packWriter) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 
-// Close ends the pack. Any pack without a write error is recorded as pending, whether or not
-// it arrived whole: the writer sees bytes, not the end of a transfer, so nothing is parsed,
-// indexed or renamed here. What keeps a truncated or abandoned pack out of the store is that
-// installPending runs only after FetchContext returned nil, and that the install's parse and
-// trailer check refuse a pack that is not complete. An empty pack leaves nothing behind.
+// Close ends the pack. A pack of at least one byte whose writes and file close succeeded is
+// recorded as pending, whether or not it arrived whole: the writer sees bytes, not the end of a
+// transfer, so nothing is parsed, indexed or renamed here. What keeps a truncated or abandoned
+// pack out of the store is that installPending runs only after FetchContext returned nil, and
+// that the install's parse and trailer check refuse a pack that is not complete. An empty pack
+// leaves nothing behind.
 func (w *packWriter) Close() error {
 	if w.done {
 		return nil

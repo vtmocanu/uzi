@@ -596,6 +596,24 @@ func mustSetgid(t testing.TB, path string) {
 	}
 }
 
+// trySetgid sets the setgid bit on a test directory and reports whether it stuck, logging a
+// clear line when it did not. It never skips: a test whose subject is not the setgid base
+// (the SIGKILL crash scenarios) must run on a plain base too, so a worker whose temporary
+// directory or group cannot hold the bit does not silently drop the crash coverage.
+func trySetgid(t testing.TB, path string) bool {
+	t.Helper()
+	mustChmod(t, path, 0o700|os.ModeSetgid)
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSetgid == 0 {
+		t.Logf("setgid did not stick on %s (mode %v): continuing on a plain 0700 base, so this run does not exercise the plan's setgid base", path, fi.Mode())
+		return false
+	}
+	return true
+}
+
 func mustWrite(t testing.TB, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -1003,9 +1021,8 @@ func TestScratchDegradedRescanKeepsAnEntryThatIsAlreadyListed(t *testing.T) {
 		t.Fatal("want a degraded boot")
 	}
 
-	// An entry that is already listed, as a cleanup in flight would hold it, must not be
-	// replaced: a concurrent removeVerified compares the pointer it holds, and a replaced entry
-	// would leave its charge behind.
+	// An entry that is already listed must be kept, not replaced: the guard in rescan keeps the
+	// identity that reclaim's Lstat recorded for it, and only re-attributes its charge.
 	fi, err := os.Lstat(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -1051,6 +1068,11 @@ func TestScratchLockAndProbeFollowOnlySymlinksInsideTheRoot(t *testing.T) {
 			t.Fatalf("the target outside the root was touched: %q %v", b, err)
 		}
 	})
+	// This subtest documents the standard library's behaviour, it does not pin a requirement:
+	// os.Root.OpenFile resolves a symlink at the final component when its target stays inside
+	// the root, so the plan's O_NOFOLLOW intent is not met for an in-root .lock symlink. What
+	// protects the name is the private root being a 0700 directory owned by the api uid. A
+	// later hardening that refuses in-root symlinks is free to change this subtest.
 	t.Run("a lock symlink inside the root is followed", func(t *testing.T) {
 		base, priv, _ := bootBase(t)
 		mustWrite(t, filepath.Join(priv, "real.lock"), nil)

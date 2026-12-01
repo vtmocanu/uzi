@@ -23,8 +23,10 @@ const scratchLockSupported = true
 // oNoFollow is the O_NOFOLLOW flag the boot passes for the lock and the allocation probe.
 // os.Root.OpenFile sets O_NOFOLLOW itself and then resolves a symlink at the final component
 // inside the root, so an in-root symlink named .lock or .alloc-probe is followed, and one
-// that points out of the root is refused. What keeps either name from being a symlink is the
-// Invariant in scratch.go: only the broker creates entries in the private root.
+// that points out of the root is refused. What keeps either name from being a symlink is
+// the private root itself: a 0700 directory owned by the api uid (boot step 2 in
+// newScratch), so only the api can create .lock or .alloc-probe there. The Invariant in
+// scratch.go covers request entries only and is not what protects these two names.
 const oNoFollow = syscall.O_NOFOLLOW
 
 // lockExclusiveNB takes a non-blocking exclusive flock on f. Any error, EWOULDBLOCK,

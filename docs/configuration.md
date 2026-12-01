@@ -1522,7 +1522,7 @@ applied and not be. The chart also fails the render when:
   grammar is the one under "Supported spellings" above (`2Gi`, `2048Mi` and `2147483648`
   work; `2GiB` does not).
 - **`api.resources.limits.ephemeral-storage` is set and is below `sizeLimit` plus `256Mi`**
-  (the floor is `2304Mi` with the default `sizeLimit`; `2303Mi` fails the render). A limit
+  (the render's floor is `2304Mi` with the default `sizeLimit`; `2303Mi` fails the render). A limit
   written in an unsupported spelling (`3GiB`) fails the render too, so it cannot bypass the
   rule. An unset limit is not checked.
 
@@ -1576,12 +1576,14 @@ A per-request budget or object-count refusal logs a warning carrying the reposit
 
 **Degraded mode.** At boot, after it removes what a previous process left, the api scans
 what remains in the scratch directory so it can charge that against the total. If that scan
-fails, the api starts **degraded**: it charges the whole total, and every publication is
-answered `busy` (the same answer as above, so callers see no difference), with
-`scratch_degraded=true` in the api's logs. A background rescan, at most every 60 seconds, ends the degraded mode as soon as
-it succeeds; the api logs an ERROR when it enters and an INFO when it recovers. A scratch
-cleanup the api could not verify is likewise retried in the background, and its bytes stay
-charged until it succeeds.
+fails, or if the api could not list the scratch's private root to remove what a previous
+process left, the api starts **degraded**: it charges the whole total, and every publication
+is answered `busy` (the same answer as above, so callers see no difference), with
+`scratch_degraded=true` in the api's logs. A background rescan, at most every 60 seconds,
+ends the degraded mode as soon as it succeeds, and it queues the leftover request
+directories it finds for removal; the api logs an ERROR when it enters and an INFO when it
+recovers. A scratch cleanup the api could not verify is likewise retried in the background,
+and its bytes stay charged until it succeeds.
 
 `task render:api-memory-check` also asserts the render rules above (exact bytes per
 `sizeLimit`, the margin and ephemeral-storage refusals with their messages, and the reserved
