@@ -260,8 +260,8 @@ func TestSlackHomeSourceReadFailureReturnsNoData(t *testing.T) {
 }
 
 // The publisher builds from the values main.go builds it from: the production poster and the one
-// budget it draws on, the Home source, the settings base-URL accessor and the delivery verifier's
-// Reset. NewHomePublisher refuses a poster that lacks the Home calls, so a construction that
+// budget it draws on, the Home source, the settings base-URL accessor and the delivery verifier (its
+// Reset, and itself as the thread links' verifier). NewHomePublisher refuses a poster that lacks the Home calls, so a construction that
 // returned an error here is the boot failure main.go turns into a returned error.
 func TestSlackHomePublisherBuildsFromProductionWiring(t *testing.T) {
 	budget := slacksvc.NewSlackBudget()
@@ -280,6 +280,7 @@ func TestSlackHomePublisherBuildsFromProductionWiring(t *testing.T) {
 		BaseURL:       func(context.Context) (string, error) { return "https://uzi.example", nil },
 		HTTPTimeout:   time.Second,
 		ResetDelivery: delivery.Reset,
+		Verifier:      delivery,
 		Logger:        slog.Default(),
 	})
 	if err != nil {

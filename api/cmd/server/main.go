@@ -583,7 +583,9 @@ func run() error {
 		BaseURL:       settingsCache.PublicBaseURL,
 		HTTPTimeout:   cfg.SlackHTTPTimeout,
 		ResetDelivery: slackDelivery.Reset,
-		Logger:        slog.Default(),
+		// A row links to its DM thread only when this verifier says the owner's DM is the anchor's.
+		Verifier: slackDelivery,
+		Logger:   slog.Default(),
 	})
 	if err != nil {
 		// A programming error (the poster is always NewPoster's value): fail the boot loudly
@@ -813,6 +815,11 @@ func run() error {
 	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
 	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
 	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
+	// Slack App Home (PRD #4848): every non-telemetry card mark marks the owner's Home, and a run that
+	// moved to a replacement root drops its cached thread permalink and marks the Home. Both are
+	// registered before slackNotifier.Run starts the goroutines that call them, and both only enqueue.
+	slackNotifier.SetHomeMarker(slackHome.MarkRun)
+	slackNotifier.OnAnchorMoved(func(runID uuid.UUID, _, _ store.SlackRunMessage) { slackHome.AnchorMoved(runID) })
 
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
 	slackReplier.SetQuestionCardPublisher(slackNotifier)

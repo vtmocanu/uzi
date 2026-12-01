@@ -20,6 +20,10 @@ import (
 //     settings cache's public base URL and the delivery verifier's Reset, and the event handlers
 //     carry it as Home beside the replier;
 //   - the linker's and the handler's link-change hooks both call the publisher;
+//   - the publisher is given the delivery verifier its thread links are checked against, the notifier
+//     is given the publisher's change marker, and the notifier's re-anchor listener calls the
+//     publisher's AnchorMoved with the run id; both registrations come before the notifier's
+//     goroutine starts;
 //   - the publisher's goroutine, and the first request the server accepts, come after the source has
 //     its run reader and the handler its hook.
 //
@@ -173,6 +177,53 @@ func (m *slackHomeMain) goStmt(want string) token.Pos {
 	return at
 }
 
+// anchorMovedListener is the position of the one top-level call
+//
+//	slackNotifier.OnAnchorMoved(func(runID uuid.UUID, _, _ store.SlackRunMessage) { slackHome.AnchorMoved(runID) })
+//
+// that is, a call with one function literal whose only statement is slackHome.AnchorMoved of the
+// literal's first parameter: the listener must hand the publisher the run id, not a zero value or the
+// replaced anchor.
+func (m *slackHomeMain) anchorMovedListener() token.Pos {
+	m.t.Helper()
+	var at token.Pos
+	found := 0
+	for _, st := range m.body {
+		e, ok := st.(*ast.ExprStmt)
+		if !ok {
+			continue
+		}
+		call, ok := e.X.(*ast.CallExpr)
+		if !ok || exprStr(call.Fun) != "slackNotifier.OnAnchorMoved" {
+			continue
+		}
+		found++
+		at = e.Pos()
+		if len(call.Args) != 1 {
+			m.t.Errorf("slackNotifier.OnAnchorMoved takes %d arguments, want the one listener", len(call.Args))
+			continue
+		}
+		lit, ok := call.Args[0].(*ast.FuncLit)
+		if !ok || len(lit.Type.Params.List) == 0 || len(lit.Type.Params.List[0].Names) == 0 || len(lit.Body.List) != 1 {
+			m.t.Errorf("the OnAnchorMoved listener is %s, want a function literal of one statement", exprStr(call.Args[0]))
+			continue
+		}
+		param := lit.Type.Params.List[0].Names[0].Name
+		got := "a statement that is not a call"
+		if inner, ok := lit.Body.List[0].(*ast.ExprStmt); ok {
+			got = exprStr(inner.X)
+		}
+		if got != "slackHome.AnchorMoved("+param+")" {
+			m.t.Errorf("the OnAnchorMoved listener does %s, want slackHome.AnchorMoved(%s)", got, param)
+		}
+	}
+	if found != 1 {
+		m.t.Errorf("main.go has %d top-level slackNotifier.OnAnchorMoved(...) statements, want exactly 1", found)
+		return token.NoPos
+	}
+	return at
+}
+
 // litArg is argument idx of call, which must be a call of fn with a composite literal of type typ there.
 func (m *slackHomeMain) litArg(call *ast.CallExpr, fn string, idx int, typ string) *ast.CompositeLit {
 	m.t.Helper()
@@ -216,7 +267,7 @@ func TestMainWiresSlackHome(t *testing.T) {
 	m := parseSlackHomeMain(t)
 
 	// Each of these names is written once: a shadowing or a later write would hand a seam another value.
-	for _, name := range []string{"slackBudget", "slackPoster", "slackHomeSrc", "slackHome"} {
+	for _, name := range []string{"slackBudget", "slackPoster", "slackHomeSrc", "slackHome", "slackNotifier", "slackDelivery"} {
 		if n := m.writes(name); n != 1 {
 			t.Errorf("%s is assigned or declared %d times in main.go, want once", name, n)
 		}
@@ -242,6 +293,7 @@ func TestMainWiresSlackHome(t *testing.T) {
 		[][2]string{
 			{"Poster", "slackPoster"}, {"Budget", "slackBudget"}, {"Source", "slackHomeSrc"},
 			{"BaseURL", "settingsCache.PublicBaseURL"}, {"ResetDelivery", "slackDelivery.Reset"},
+			{"Verifier", "slackDelivery"},
 		})
 	if _, src := m.define("slackHomeSrc"); exprStr(src.Fun) != "newSlackHomeSource" {
 		t.Errorf("slackHomeSrc is %s, want newSlackHomeSource(...)", exprStr(src))
@@ -270,6 +322,13 @@ func TestMainWiresSlackHome(t *testing.T) {
 	setHook := m.stmt("h.SetSlackLinkChangedHook(slackHome.LinkChanged)")
 	run := m.goStmt("slackHome.Run(ctx)")
 
+	// The notifier's two App Home registrations, after the notifier and the publisher exist and before
+	// the notifier's goroutine (the card writer and the drain, which call them) starts.
+	notifierAt, _ := m.define("slackNotifier")
+	setMarker := m.stmt("slackNotifier.SetHomeMarker(slackHome.MarkRun)")
+	onMoved := m.anchorMovedListener()
+	notifierRun := m.goStmt("slackNotifier.Run(ctx)")
+
 	// The HTTP listeners are bound once, and only after the hooks above are set.
 	var bindAt token.Pos
 	if binds := m.calls("bindWorkerListeners"); len(binds) != 1 {
@@ -285,6 +344,11 @@ func TestMainWiresSlackHome(t *testing.T) {
 		}
 	}
 	before(pubAt, mgrAt, "slacksvc.NewHomePublisher must be built before slacksvc.NewManager: the manager captures its event handlers at construction")
+	before(pubAt, notifierAt, "slacksvc.NewHomePublisher must be built before slacksvc.NewNotifier: the notifier is wired to the publisher right after it is built")
+	before(notifierAt, setMarker, "slackNotifier.SetHomeMarker must come after slackNotifier is built")
+	before(notifierAt, onMoved, "slackNotifier.OnAnchorMoved must come after slackNotifier is built")
+	before(setMarker, notifierRun, "slackNotifier.SetHomeMarker must run before slackNotifier.Run starts: the first state mark would not reach the Home")
+	before(onMoved, notifierRun, "slackNotifier.OnAnchorMoved must run before slackNotifier.Run starts: listeners are registered before Run")
 	before(setHandler, run, "slackHomeSrc.SetHandler(h) must run before the publisher's goroutine starts: its first Home read would find no run reader")
 	before(setHook, run, "h.SetSlackLinkChangedHook must run before the publisher's goroutine starts")
 	before(setHandler, bindAt, "slackHomeSrc.SetHandler(h) must run before the HTTP listeners bind")
