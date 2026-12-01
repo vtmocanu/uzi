@@ -65,7 +65,8 @@ messages to this app has been turned off" and thread-reply steering can't
 work. `app_home.home_tab_enabled` and the `app_home_opened` event turn on the
 [App Home](#app-home) tab; neither needs a new scope (`users:read` also covers
 the `bots.info` call uzi makes to tell which app and workspace it publishes
-to). An app created before App Home must add both: see
+to, and the Home's thread links use `chat.getPermalink`, which Slack documents
+as needing none). An app created before App Home must add both: see
 [Turn it on for an existing install](#turn-it-on-for-an-existing-install).
 Nothing here needs a Request URL — Socket Mode carries events and interactive
 actions over the same outbound connection.
@@ -498,18 +499,16 @@ message.
 
 The uzi app's **Home** tab in Slack is your overview: what is waiting on you,
 what is running, what finished in the last day, and your usage for the last 7
-days. It shows your own runs only, and uzi publishes it when you open the tab.
-Home is read-only: each row has an **Open in uzi** button that opens the run's
-page in uzi, so to approve, reject or answer, use the run's DM thread or the
-web UI. The buttons and links use the **Public base URL** (step 3), so set it to
-an address your teammates can reach.
+days. It shows your own runs only. uzi publishes it when you open the tab and
+keeps it current as your runs change ([Staying current](#staying-current)).
+Home is read-only: each row has a button that opens the run in uzi (**Open in
+uzi**) or in its Slack DM thread (**Open thread**, see
+[Thread links](#thread-links)), so to approve, reject or answer, use the run's
+DM thread or the web UI. **Open in uzi** and the other uzi links on Home use the
+**Public base URL** (step 3), so set it to an address your teammates can reach.
 
-**Home refreshes when you open the tab, not while it stays open**: open it again
-to refresh. Not built yet: updating Home while it is open when a run changes,
-and rows that open the run's Slack thread instead of its page in uzi (both are
-the second milestone of PRD #4848). Like every Slack surface, Home is
-best-effort: if a read or a publish fails, uzi logs it and retries or waits for
-your next open, and no run is affected.
+Like every Slack surface, Home is best-effort: if a read or a publish fails,
+uzi logs it and retries or waits for your next open, and no run is affected.
 
 ### Turn it on for an existing install
 
@@ -523,13 +522,14 @@ before App Home needs two additions to its manifest:
    in the manifest in step 1.
 3. Save the manifest.
 
-**No new OAuth scope is needed.** `app_home_opened` needs none, and the
+**No new OAuth scope is needed.** `app_home_opened` needs none, the
 `bots.info` call uzi makes to identify its app uses `users:read`, which the
-manifest already has. uzi needs no new setting and keeps its bot token. If Slack
-still shows a banner asking you to reinstall the app, follow it; a new token
-for the same app and workspace is the same installation to uzi (see
-[Replacing the Slack app](#replacing-the-slack-app)), so paste it in step 3 and
-nothing else changes.
+manifest already has, and the [thread links](#thread-links) use
+`chat.getPermalink`, which Slack documents as needing no scope. uzi needs no new
+setting and keeps its bot token. If Slack still shows a banner asking you to
+reinstall the app, follow it; a new token for the same app and workspace is the
+same installation to uzi (see [Replacing the Slack app](#replacing-the-slack-app)),
+so paste it in step 3 and nothing else changes.
 
 **Home stays empty until the manifest is updated**: until then Slack sends uzi
 no open event, so there is nothing for uzi to publish. After you save, open the
@@ -571,17 +571,69 @@ is no dollar figure, never a fake `$0` (see [run cost](./run-cost.md)). The
 skips republishing a view that has not changed, so it can be older than your
 last open.
 
-Each row is a line (status glyph and word, `repo#issue`, title) with an
-**Open in uzi** button to the run's page in uzi, and a detail line under it when
-there is one (progress, when a decision started waiting, MR link and finish
-time). Content is minimized and inert, like the live run card: titles,
-repository paths and failure reasons are plain text, scrubbed of known
-credential patterns and cut to length (titles, repository paths and failure
-reasons to 120 characters), so markup, mentions and links in them do not act.
-Home carries no plan or question text, no review comments, no Now note or
-activity, and no
-tokens or cost per row. An MR link appears only when its URL passes the same
-safety check as the card's PR link.
+Each row is a line (status glyph and word, `repo#issue`, title) with a button to
+the run (**Open in uzi** to its page in uzi, or **Open thread**, see
+[Thread links](#thread-links)), and a detail line under it when there is one
+(progress, when a decision started waiting, MR link and finish time). Content is
+minimized and inert, like the live run card: titles, repository paths and
+failure reasons are plain text, scrubbed of known credential patterns and cut to
+length (titles, repository paths and failure reasons to 120 characters), so
+markup, mentions and links in them do not act. Home carries no plan or question
+text, no review comments, no Now note or activity, and no tokens or cost per
+row. An MR link appears only when its URL passes the same safety check as the
+card's PR link.
+
+### Staying current
+
+uzi is told when you open the tab, not when you leave it, so it keeps the Home
+it has published current whether or not the tab is still showing. After you have
+opened Home, uzi checks it again when one of your runs changes state or health,
+or its plan gate or question status, and republishes only if what Home shows
+has changed. A change to a run's activity, token usage or Now note does not
+trigger a check, so a progress bar can be behind until the next one (the next
+state change, or your next open; opening the tab refreshes it too). uzi reads
+and publishes one Slack member's Home at most once every 10 seconds, so a burst
+of changes becomes one refresh of the latest state (see
+[Good to know](#good-to-know) for the pacing and its one exception).
+
+- **Only members who opened Home since `api` last started are refreshed.** A
+  restart forgets them until they open Home again. uzi tracks at most 1,000
+  such members: past that, the one whose Home was published longest ago drops
+  out until it opens Home again. A member whose link ends or changes drops out
+  too.
+- **A refresh can be missed.** uzi drops a change when too many are pending at
+  once, and a publish can fail. The view then waits for the next change or your
+  next open.
+
+### Thread links
+
+A row's button opens the run's Slack DM thread (**Open thread**) only when uzi
+holds a verified link for it. Every other row opens the run's page in uzi
+(**Open in uzi**). A row gets **Open thread** only when all of these hold:
+
+- uzi has a verified DM for you: your Slack link is confirmed and active, your
+  notify toggle is on, and that DM belongs to the Slack member whose Home is
+  being published. With notifications off, every row keeps the web link.
+- The run's card is in that same DM and uzi has not marked it for replacement
+  (see the last paragraph). A run uzi never posted a card for has no thread to
+  link.
+- uzi holds that message's permalink, which it asks Slack for with
+  `chat.getPermalink`.
+
+uzi fetches permalinks in the background after it publishes: at most 10 per
+refresh, within their own rate limit, so a row shows **Open in uzi** first and
+**Open thread** on a later refresh (your next open, or the next time one of your
+runs changes). A permalink that Slack does not return, or that uzi will not put
+on a button because it is not a safe `https` link, is not asked for again for 10
+minutes, and its row keeps the web link.
+
+uzi keeps up to 1,000 fetched permalinks in memory, so a restart of `api` sends
+the rows back to the web link until they are fetched again. It does not re-check
+a kept permalink against Slack, so one can outlive a message you deleted in
+Slack. When a run's card moves to a new message (uzi does this when your
+verified DM changes, for example after you relink to a different Slack account),
+its row falls back to the web link on the next refresh and picks up the new
+thread's link once uzi has fetched it.
 
 ### Who sees Home
 
@@ -591,7 +643,8 @@ else who opens the tab, including an unconfirmed link or a deactivated account,
 sees a prompt to link ("Link your uzi account in uzi → Settings →
 Notifications to see your runs here.") with no run data. Home does not depend on
 the notify toggle: turning notifications off stops DMs, but Home keeps showing
-your runs for as long as the link stays confirmed. After you confirm a new link,
+your runs for as long as the link stays confirmed (its rows then open the run's
+page in uzi, not its [thread](#thread-links)). After you confirm a new link,
 open the Home tab again to see your runs.
 
 When a link ends or changes, uzi replaces what that Slack member was shown, so
@@ -632,7 +685,8 @@ or workspace is a different one, and from the moment you switch:
 - uzi cannot clear the Homes of the old installation, so they keep their last
   view, and the new installation's re-check does not touch the rows written
   under the old one. They stay in `slack_home_views`.
-- Home opens that Slack delivers for the old installation are ignored.
+- Home opens that Slack delivers for the old installation are ignored, and uzi
+  no longer refreshes those Homes.
 
 Before you switch to a different app or workspace, do one of these:
 
@@ -723,7 +777,8 @@ the count:
   your own Home tab, which Slack shows only to you and keeps in its cloud like
   the DMs. Titles, repository paths and failure reasons get the same
   credential-pattern scrub, so a secret without a known prefix is not caught.
-  Slack keeps the last view uzi published until uzi replaces it. See
+  A thread link is a permalink Slack returns for a message uzi already posted in
+  your DM. Slack keeps the last view uzi published until uzi replaces it. See
   [App Home](#app-home).
 - **Question content also leaves the box, on the same terms as the plan.**
   When an agent asks you something, the question text (and any suggested
@@ -771,11 +826,17 @@ the count:
   [configuration.md](./configuration.md)) plus a 30-second cooldown per Slack
   target, so repeatedly hammering either can't be used to spam an arbitrary
   workspace member.
-- **Home publishing is paced**: uzi refreshes one Slack member's Home at most
-  once every 10 seconds, within one shared budget of 80 `views.publish` calls a
-  minute, and honours a Slack 429's `Retry-After`. When the budget runs low,
-  opens wait and clears can still go out. A busy workspace can therefore see
-  Home a little late.
+- **Home publishing is paced**: uzi reads and publishes one Slack member's Home
+  at most once every 10 seconds. The one exception is a single immediate re-run
+  after Slack refuses a publish with `hash_conflict`, Slack's way of saying the
+  stored Home is not the one uzi expected. The link prompt sent to a member with
+  nothing to clear is spaced the same way, and clears (which replace a Home
+  after a link change) are not. Publishes share one budget of 80
+  `views.publish` calls a minute, and uzi honours a Slack 429's `Retry-After`.
+  When the budget runs low, refreshes triggered by a change wait first, then
+  opens, and clears can still go out. Fetching [thread
+  links](#thread-links) has its own budget of 40 `chat.getPermalink` calls a
+  minute. A busy workspace can therefore see Home a little late.
 - Slack outages or a dropped socket never affect a run — notifications are
   best-effort and the web UI stays the source of truth throughout.
 - Run health nudges follow the same delivery rules as every other
