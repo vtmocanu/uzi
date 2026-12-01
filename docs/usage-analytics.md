@@ -50,7 +50,7 @@ bill. Capacity reports no dollars.
 | `tz` | an IANA name | `UTC` | Must be known to both the database and the server. Empty, `Local` and names over 64 characters are invalid. |
 | `repo` | a repo UUID | none | Hyphenated 36-character form only. |
 | `harness` | `claude`, `codex` | none | |
-| `kind` | a run kind, `delivery` or `supporting` | all kinds | In Spend, `chat` is accepted but only feeds `untracked_chat_runs`. On Capacity it gives empty measures and `excluded_kind_selected` `chat`. Reliability uses only the delivery kinds of the selection, see [Reliability](#reliability). In Flow, chat feeds `waiting_now`, `activity.created`, `first_start_delay` and `plan_response`, but not finished activity, the delivery funnel, approval or `issue_elapsed`. |
+| `kind` | a run kind, `delivery` or `supporting` | all kinds | In Spend, `chat` is accepted but only feeds `untracked_chat_runs`. On Capacity it gives empty run measures (occupancy and usage wait) and `excluded_kind_selected` `chat`; [sampled slots](#sampled-slots) are not partitioned by kind. Reliability uses only the delivery kinds of the selection, see [Reliability](#reliability). In Flow, chat feeds `waiting_now`, `activity.created`, `first_start_delay` and `plan_response`, but not finished activity, the delivery funnel, approval or `issue_elapsed`. |
 | `split` (spend) | `usage_model`, `harness`, `repo`, `kind`, plus `user` on an admin all-users response | `usage_model` | Top 5 groups plus Other. |
 | `breakdown` (spend, reliability) | `primary_model`, `harness`, `repo`, `kind`, plus `user` on an admin all-users response | `repo` on Spend, `primary_model` on Reliability | Top 50 rows plus Other. |
 | `user` (admin only) | `all` or a user UUID | `all` | Omitting it is byte-identical to `user=all`. |
@@ -658,7 +658,7 @@ The bound was a p95 of at most 4 s per live case.
   64,182 bytes on the seed. No table, row or column was added.
 - **Least headroom.** Admin all-users `90d` is the closest to the bound. Without
   parallel workers the slots statement alone took about 7.2 s, close to the
-  route's 8 second budget before the rest of the Capacity work, and four
+  route's 8 second budget, excluding the rest of the Capacity work, and four
   concurrent admin `90d` requests reached 3.98 s. Production parallelism was not
   measured.
 
