@@ -158,18 +158,21 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   rejects that block gets a plain list instead. Times are Slack date tokens,
   so each viewer sees them in their own timezone. Until the run ends, the
   card carries an owner-only **Cancel run** button, plus an **Extend** button
-  while the run is close to its time limit or parked at it (see **Card
-  controls** below); the plan, gate card, question, milestone lines, health
-  nudges and final reply stay in the thread, where you approve, answer and
-  steer. When the run ends the card shows the final state, without buttons.
-- **Card controls**: every card of a run that has not finished ends with an
+  while the run is close to its time limit or parked at it, each only while
+  the card's run row agrees with the run (see **Card controls** below); the
+  plan, gate card, question, milestone lines, health nudges and final reply
+  stay in the thread, where you approve, answer and steer. When the run ends
+  the card shows the final state, without buttons.
+- **Card controls**: a card of a run that has not finished ends with an
   action row, the last row before the `Updated … · Open in uzi` footer: a
   danger-styled **Cancel run** button and, while the run can be extended and
   is close to its time limit or parked at it, a primary **Extend** button in
   front of it (`[Extend] [Cancel run]`). A final card has no buttons, and the
   card of an eval trial never has either: cancel an eval trial through its
-  eval. A card is drawn without buttons when the run changed between the two
-  reads that build it, and gets them back on its next refresh.
+  eval. A card draws its buttons only while its run row agrees with the run
+  state the card shows; if the run changed between the two reads that build
+  the card, it has none until its next refresh, about 20 seconds later (one
+  re-read, which never delays the run's other card refreshes).
   - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
     dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
     or captured may be lost.* Its buttons are **Cancel run** and **Keep
@@ -177,9 +180,13 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   - **What a confirmed cancel does.** The run is cancelled through the same
     owner-cancel path in the server as the web page and the CLI, with the
     stop reason `cancelled from Slack`; an open PR stays open. If the run's
-    worker is live, you get a message only you can see, **Cancel sent; the run
-    stops when its worker sees it.** A run with no live worker is cancelled on
-    the server and you get no message; the card then shows its final state.
+    worker is actively polling for it (a run with a live poller: not queued
+    or parked, on a worker whose heartbeat is fresh), you get a message only
+    you can see, **Cancel sent; the run stops when its worker sees it.** Any
+    other run (queued, paused or otherwise parked, without a worker, or on a
+    worker that has gone quiet) is cancelled on the server and you get no
+    message; the card then shows its final state. A run with a result waiting
+    on its worker is refused instead (see below).
   - **When Extend appears.** **Extend** sits next to **Cancel run** on the
     card of a run that can be extended: while the run is **running** and
     within **15 minutes of its wall-clock deadline**, and while it is
@@ -193,13 +200,15 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     limit](./run-health.md#how-much-time-a-run-can-have-in-total). A card
     outside those cases has no **Extend**. The card refreshes itself when the
     15-minute window opens, even if the run is quiet. If uzi restarts just
-    before that, the button can be missing until the card's periodic
-    reconcile sweep next revisits the run.
-  - **What one Extend press adds.** Exactly one step: the smallest of 1 hour,
-    the admin's maximum per extension and the room left under the run's
-    total-time limit. The button names the step: **Extend 1 h**, **Extend 25
-    min**, **Extend 25 min 59 s**, or **Extend 1 h and resume** on a run
-    parked at its time limit. A press applies exactly that step, to the
+    before that, any later event on the run redraws its card and re-arms that
+    refresh; only a quiet run's button can stay missing until the card's
+    periodic reconcile sweep next revisits the run.
+  - **What one Extend press adds.** Exactly one step: 1 hour, or the room
+    left under the run's total-time limit when that is less (the admin's
+    maximum per extension is at least 1 hour whenever extending is on, so it
+    never shortens the step). The button names the step: **Extend 1 h**,
+    **Extend 25 min**, **Extend 25 min 59 s**, or **Extend 1 h and resume** on
+    a run parked at its time limit. A press applies exactly that step, to the
     second and not rounded, and resumes a parked run in the same step. There
     is no confirm dialog: the press applies at once. The extension is audited
     like any other, with a row such as `extend +25m 59s (1559s, from Slack;
@@ -207,22 +216,22 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     unchanged: it takes any length up to the maximum.
   - **A press is bound to the card it was drawn from.** If the run's time
     budget changed since the card was drawn (another extension, a later park,
-    a different deadline, or a change of the admin's maximum that alters the
-    step), the press is refused with **This run's time budget changed since
-    this card was drawn; the card is refreshed** and the card is redrawn. If a
-    running run has since parked at its time limit, the press is refused with
-    **This run paused at its time limit; the card now offers Extend and
-    resume** and the redrawn card offers **Extend … and resume**. Nothing is
-    extended by a refused press, and the same card pressed twice extends once.
+    a different deadline), or the run is no longer running (queued, awaiting
+    input or approval, or paused for another reason) or no longer parked at
+    its time limit, the press is refused with **This run's time budget
+    changed since this card was drawn; the card is refreshed** and the card
+    is redrawn. If a running run has since parked at its time limit, the
+    press is refused with **This run paused at its time limit; the card now
+    offers Extend and resume** and the redrawn card offers **Extend … and
+    resume** (unless the run can no longer be extended, for example because
+    extending was turned off). Nothing is extended by a refused press, and the
+    same card pressed twice extends once.
     These redraws are paced: at most one forced redraw per run and per owner
     every 20 seconds, so a burst of stale presses costs at most about three
     redraws a minute per owner.
   - **The maximum is read at the press.** The admin's maximum per extension
-    is read fresh when you press, not as it was when the card was drawn.
-    Turning extending off takes effect for the next press at once (see the
-    refusals below), and a change to the maximum that alters the step a card
-    offers makes that card's press stale: it is refused as changed and the
-    card is redrawn.
+    is read fresh at each press, not as it was when the card was drawn.
+    Setting it to 0 refuses the next press (see the refusals below).
   - **Owner only, from your own DM, on the current card.** Only the run's
     owner can cancel or extend it, by pressing the button on the run's current
     card in their own DM with uzi. Any other press is refused with a message
