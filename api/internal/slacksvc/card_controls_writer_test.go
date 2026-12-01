@@ -678,6 +678,48 @@ func TestCardExtendWakeDroppedWhenTheRunStopsRunning(t *testing.T) {
 	}
 }
 
+// A running run whose agreeing row no longer asks for an extend wake drops the wake it had armed,
+// with its memo key: the deadline is already inside the window (the card then offers Extend), the run
+// lost its deadline, or the run is no longer Extend-eligible (the cap is now zero).
+func TestCardExtendWakeDroppedWhenTheAgreeingRowAsksForNone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(e *writerCardEnv)
+		extend bool // the card offers Extend after the change
+	}{
+		{"the deadline is inside the window", func(e *writerCardEnv) { e.startRun(10*time.Minute, 0) }, true},
+		{"the run lost its deadline", func(e *writerCardEnv) { e.rc().StartedAt = pgtype.Timestamptz{} }, false},
+		{"the cap is now zero", func(e *writerCardEnv) {
+			e.n.extensionCap = func(context.Context) (int, error) { return 0, nil }
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newWriterCardEnv(t, "running")
+			e.enableExtend(cardTestCap)
+			e.startRun(40*time.Minute, 0)
+			e.steady("running")
+			if wakes := e.pendingWakes(); len(wakes) != 1 || !strings.HasPrefix(wakes[0].key, extendWakePrefix) || len(e.wakeKeys()) != 1 {
+				t.Fatalf("setup: pending wakes %+v and keys %v, want one extend wake and its key", wakes, e.wakeKeys())
+			}
+
+			tc.change(e)
+			e.n.markCard(e.id, PriorityStatus)
+			e.settle()
+
+			if wakes := e.pendingWakes(); len(wakes) != 0 {
+				t.Fatalf("an obsolete extend wake survived: %+v", wakes)
+			}
+			if keys := e.wakeKeys(); len(keys) != 0 {
+				t.Fatalf("the obsolete wake's memo key survived: %v", keys)
+			}
+			btns := e.buttons()
+			if (btns[ActionCardExtend] != nil) != tc.extend || btns[ActionCardCancel] == nil {
+				t.Fatalf("buttons = %+v, want Cancel run and Extend=%v", btns, tc.extend)
+			}
+		})
+	}
+}
+
 // A mismatch between rc and row changes nothing about the extend wake: the retry decides. The
 // disagreement adds only its own re-read wake.
 func TestCardExtendWakeUntouchedByADisagreement(t *testing.T) {

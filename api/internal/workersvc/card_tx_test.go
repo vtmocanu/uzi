@@ -31,7 +31,10 @@ type cardFakeTx struct {
 	// rowErr maps a store query name to the error its QueryRow Scan returns.
 	rowErr map[string]error
 	// probe is what GetRunWorkerRef scans.
-	probe     pgtype.UUID
+	probe pgtype.UUID
+	// runWorker is the worker_id the locked run row (LockOwnedRunForCard) scans; the zero value is a
+	// run with no worker.
+	runWorker pgtype.UUID
 	setArgs   []any
 	commitErr error
 	committed bool
@@ -93,7 +96,7 @@ func (t *cardFakeTx) QueryRow(ctx context.Context, sql string, _ ...any) pgx.Row
 	name = strings.Fields(name)[0]
 	t.record(name)
 	t.at(name, ctx)
-	return cardFakeRow{name: name, err: t.rowErr[name], probe: t.probe}
+	return cardFakeRow{name: name, err: t.rowErr[name], probe: t.probe, runWorker: t.runWorker}
 }
 
 func (t *cardFakeTx) Commit(ctx context.Context) error {
@@ -115,18 +118,27 @@ func (t *cardFakeTx) Rollback(ctx context.Context) error {
 }
 
 type cardFakeRow struct {
-	name  string
-	err   error
-	probe pgtype.UUID
+	name      string
+	err       error
+	probe     pgtype.UUID
+	runWorker pgtype.UUID
 }
 
-// Scan fills only the single column GetRunWorkerRef reads; every other row scans as its zero value.
+// runWorkerColumn is the index of runs.worker_id in the column list LockOwnedRunForCard scans (the
+// order of the generated Run scan).
+const runWorkerColumn = 8
+
+// Scan fills the single column GetRunWorkerRef reads and the worker_id of the locked run; every other
+// column scans as its zero value.
 func (r cardFakeRow) Scan(dest ...any) error {
 	if r.err != nil {
 		return r.err
 	}
-	if r.name == "GetRunWorkerRef" {
+	switch r.name {
+	case "GetRunWorkerRef":
 		*dest[0].(*pgtype.UUID) = r.probe
+	case "LockOwnedRunForCard":
+		*dest[runWorkerColumn].(*pgtype.UUID) = r.runWorker
 	}
 	return nil
 }
@@ -272,9 +284,9 @@ func TestRunLockedCardTxWithoutWorkerLock(t *testing.T) {
 func TestRunLockedCardTxLocksTheWorkerBeforeTheRun(t *testing.T) {
 	tx, log := newCardFakeTx()
 	tx.probe = pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	// The locked run is still on the worker the read named.
+	tx.runWorker = tx.probe
 	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
-	// The fake scans a zero run, whose worker_id is NULL: a worker that was released between the
-	// read and the lock proceeds under the worker lock it already holds.
 	if _, err := runCardTx(s, true, nil, noopCardFn); err != nil {
 		t.Fatal(err)
 	}
@@ -286,6 +298,41 @@ func TestRunLockedCardTxLocksTheWorkerBeforeTheRun(t *testing.T) {
 	if !reflect.DeepEqual(*log, want) {
 		t.Fatalf("statement order = %v, want %v", *log, want)
 	}
+}
+
+// The locked run's worker must equal the one the unlocked read named: a different worker, a worker
+// that was released after the read saw one and a worker that appeared after the read saw none are each
+// a retry decided before the authority checks, with fn not run.
+func TestRunLockedCardTxWorkerMismatchIsRetry(t *testing.T) {
+	w1 := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	w2 := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	for name, c := range map[string]struct{ probe, locked pgtype.UUID }{
+		"a different worker":  {w1, w2},
+		"released":            {w1, pgtype.UUID{}},
+		"appeared after none": {pgtype.UUID{}, w1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx, log := newCardFakeTx()
+			tx.probe, tx.runWorker = c.probe, c.locked
+			s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+			ran, err := runCardTx(s, true, nil, noopCardFn)
+			if !errors.Is(err, ErrCardRetry) || errors.Is(err, ErrGateTxNotStarted) || ran {
+				t.Fatalf("err = %v ran = %v, want ErrCardRetry unchanged and fn not run", err, ran)
+			}
+			for _, e := range *log {
+				if e == "LockSlackRunMessageForUpdate" || e == "LockSlackActorForShare" || e == "commit" {
+					t.Fatalf("the transaction went on past the worker check: %v", *log)
+				}
+			}
+		})
+	}
+	t.Run("both none proceeds", func(t *testing.T) {
+		tx, _ := newCardFakeTx()
+		s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
+		if ran, err := runCardTx(s, true, nil, noopCardFn); err != nil || !ran {
+			t.Fatalf("err = %v ran = %v, want the press to run", err, ran)
+		}
+	})
 }
 
 // A worker row that is gone when it is locked is a retry, decided before the run is locked.
@@ -686,6 +733,7 @@ func TestCardTxReleaseIsIdempotentAndSilentAfterCommit(t *testing.T) {
 func TestRunLockedCardTxRunsOnTheOperationContext(t *testing.T) {
 	tx, _ := newCardFakeTx()
 	tx.probe = pgtype.UUID{Bytes: uuid.New(), Valid: true} // the press locks the run's worker too
+	tx.runWorker = tx.probe
 	s := &Service{txBeginner: cardFakeBeginner{tx: tx}}
 	s.cardTx.beforeCommit = func(ctx context.Context, _ *store.Queries) error { tx.at("beforeCommit", ctx); return nil }
 	req, cancelReq := context.WithCancel(context.Background())

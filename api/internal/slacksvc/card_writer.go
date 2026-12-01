@@ -283,9 +283,9 @@ type cardMark struct {
 	holdUntil time.Time
 	fails     int
 	// force asks for a forced redraw (see writeCard's force): the stored fingerprint is ignored. It is
-	// set only by markForced and cleared by a pass that recorded and was picked at or after forceGen;
-	// it is also gone when the entry itself is dropped (a non-retry exit with no newer mark, see
-	// finish). Every retry exit keeps it. forceGen is gen at the moment of the latest forced mark,
+	// set only by markForced and cleared by every non-retry exit of a pass picked at or after
+	// forceGen, whether or not the pass recorded (finish); it is also gone when the entry itself is
+	// dropped. Only a retry exit keeps it. forceGen is gen at the moment of the latest forced mark,
 	// so a forced mark landing mid-write (forceGen above the picked gen) survives that pass.
 	force    bool
 	forceGen uint64
@@ -932,11 +932,13 @@ func (w *cardWriter) pick(now time.Time) (p cardPick, found bool, next time.Time
 // request when it was picked after the request was made (its seq is above the request's): that pass
 // read the run after the refusal, so its render is at least as fresh as the redraw the request asked
 // for. A pass picked before the request (it may finish after) and a pass that only checked an
-// unchanged fingerprint never do. A recorded pass also ends the forced redraw it served, unless a
-// forced mark landed meanwhile (forceGen above the picked gen). Every retry exit keeps force as it
-// was, and every non-retry exit that recorded nothing drops the entry as before (unless a mark
-// landed mid-write, which keeps it, force included): a permanently rejected edit therefore keeps
-// its force and retries at the failure backoff, like any edit error.
+// unchanged fingerprint never do. Every non-retry exit ends the forced redraw it served, recorded or
+// not (a card that is off, a run that is gone or excluded, a finished run whose owner cannot be
+// delivered to), unless a forced mark landed meanwhile (forceGen above the picked gen): a plain mark
+// that landed mid-write keeps the entry at its own strength, never at the served force's. Only a
+// retry exit keeps force as it was, so a permanently rejected edit keeps its force and retries at
+// the failure backoff, like any edit error. A non-retry exit drops the entry unless a mark landed
+// mid-write.
 func (w *cardWriter) finish(p cardPick, res cardResult, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -951,7 +953,7 @@ func (w *cardWriter) finish(p cardPick, res cardResult, now time.Time) {
 		return
 	}
 	if !res.retry {
-		if res.recorded && e.force && e.forceGen <= gen {
+		if e.force && e.forceGen <= gen {
 			e.force = false
 		}
 		if e.gen == gen {

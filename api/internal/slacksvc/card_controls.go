@@ -187,8 +187,13 @@ const cardAgreeWakePrefix = "card-agree@"
 // early. Like any pass that reads, its read restarts the telemetry floor, and a re-read that
 // fails backs off like any failed pass, which a mark landing while the re-read is in flight, or a
 // status mark landing during the backoff, can wait out. The quiet-run Extend wake
-// (cardControls.ExtendWakeAt, through setExtendWake / clearExtendWake) is armed or dropped here,
-// whatever the pass goes on to write.
+// (cardControls.ExtendWakeAt, through setExtendWake / clearExtendWake) is settled here, whatever
+// the pass goes on to write: a run that is not running drops it; a row that agrees with the run
+// context row arms the wake it asks for, or drops the pending one when it asks for none (the
+// deadline is already inside the window, the run has no deadline, or it is no longer
+// Extend-eligible), so an obsolete wake and its memo key do not outlive the state they were armed
+// for; a row that disagrees, or no row, leaves a running run's wake as it is, because that pass
+// decided nothing about the deadline.
 func (n *Notifier) cardControlsOf(ctx context.Context, rc store.GetSlackRunContextRow, row store.Run, haveRow bool, readAt time.Time) cardControls {
 	w := n.cards
 	if rc.Status != "running" {
@@ -204,6 +209,8 @@ func (n *Notifier) cardControlsOf(ctx context.Context, rc store.GetSlackRunConte
 	ctl := cardControlsFor(row, n.cardExtensionCap(ctx), n.runTimeout, n.runWallCeiling, readAt)
 	if ctl.ExtendWakeKey != "" {
 		w.setExtendWake(rc.ID, ctl.ExtendWakeAt, ctl.ExtendWakeKey)
+	} else {
+		w.clearExtendWake(rc.ID)
 	}
 	return ctl
 }

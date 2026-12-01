@@ -270,6 +270,9 @@ func TestCardCancelLivePollerSendsAndMarksOnce(t *testing.T) {
 	if got := e.decisions(); len(got) != 1 || got[0] != e.runID {
 		t.Fatalf("decision marks = %v, want exactly one for run %v", got, e.runID)
 	}
+	if got := e.refusalRequests(); len(got) != 0 {
+		t.Fatalf("refusal refresh requests = %+v after a success, want none", got)
+	}
 }
 
 // A server-side cancel (no live worker) says nothing: the refreshed card shows the cancelled run.
@@ -286,6 +289,9 @@ func TestCardCancelServerSideSaysNothingAndMarksOnce(t *testing.T) {
 	}
 	if got := e.decisions(); len(got) != 1 || got[0] != e.runID {
 		t.Fatalf("decision marks = %v, want exactly one for run %v", got, e.runID)
+	}
+	if got := e.refusalRequests(); len(got) != 0 {
+		t.Fatalf("refusal refresh requests = %+v after a success, want none", got)
 	}
 }
 

@@ -169,15 +169,64 @@ func TestCardRefreshW13TelemetryMarkDuringAForcedPassKeepsTheFloor(t *testing.T)
 	r.wantSince(base, counts{edits: 1, renders: 1, checks: 1, reads: 2}) // an ordinary telemetry pass: a check
 }
 
-// countingContextStore counts the run context reads the writer makes.
+// countingContextStore counts the run context reads the writer makes. onRead, when set, runs inside
+// each read before it returns (a mark arriving while a pass is reading the run).
 type countingContextStore struct {
 	*cardLive
-	reads int
+	reads  int
+	onRead func()
 }
 
 func (s *countingContextStore) GetSlackRunContext(ctx context.Context, id uuid.UUID) (store.GetSlackRunContextRow, error) {
 	s.reads++
+	if s.onRead != nil {
+		s.onRead()
+	}
 	return s.cardLive.GetSlackRunContext(ctx, id)
+}
+
+// W14 (mid-pass mark): the forced pass of a terminal run whose owner cannot be delivered to records
+// nothing and does not retry. It still ends the force it served: a plain telemetry mark that landed
+// while it read the run keeps the entry, but at the telemetry mark's own strength and unforced, so
+// it waits out the telemetry floor like any telemetry mark instead of inheriting the force.
+func TestCardRefreshW14AServedForceEndsOnANonRetryExitThatRecordedNothing(t *testing.T) {
+	r := newRefreshEnv(t, "A")
+	r.steady()
+	st := &countingContextStore{cardLive: r.cl}
+	landed := false
+	st.onRead = func() {
+		if !landed {
+			landed = true
+			r.n.markCard(r.id, PriorityTelemetry)
+		}
+	}
+	r.n.store, r.n.cardStore = st, st
+	r.rc().Status = "completed"
+	r.cl.slackID = "" // unlinked
+	base := r.counts()
+
+	if !r.n.cards.markForced(r.id, PriorityDecision) {
+		t.Fatal("the forced mark must be accepted")
+	}
+	r.serve(1)
+	if !landed || st.reads != 1 {
+		t.Fatalf("the telemetry mark must land inside the one pass: landed=%v, %d context reads", landed, st.reads)
+	}
+	r.wantSince(base, counts{})
+	entry, force := r.forced(r.id)
+	if !entry || force {
+		t.Fatalf("the telemetry mark must remain, with the served force ended: entry=%v force=%v", entry, force)
+	}
+	if got := r.marks()[r.id]; got != PriorityTelemetry {
+		t.Fatalf("the remaining entry must carry the telemetry mark's priority, got %v", got)
+	}
+
+	r.clk.advance(cardTelemetryFloor)
+	r.serve(1)
+	if entry, _ := r.forced(r.id); entry || len(r.marks()) != 0 {
+		t.Fatalf("the telemetry pass records nothing and does not retry: the entry must be dropped, marks %v", r.marks())
+	}
+	r.wantSince(base, counts{})
 }
 
 // W14: a forced mark on a terminal run whose owner can no longer be delivered to is dropped like

@@ -25,9 +25,11 @@ import (
 // and never re-locks, so no path inverts the lock order.
 
 var (
-	// ErrCardRetry is what runLockedCardTx returns when the run's worker changed between the
-	// unlocked worker read and the run lock, or the worker row it had read was gone when it was
-	// locked. Nothing was written, and repeating the press starts again from a fresh read.
+	// ErrCardRetry is what runLockedCardTx returns when the run's worker differs between the
+	// unlocked worker read and the run lock (a different worker, a worker that appeared after the
+	// read saw none, or a worker that was released after the read saw one), or the worker row it
+	// had read was gone when it was locked. Nothing was written, and repeating the press starts
+	// again from a fresh read.
 	ErrCardRetry = errors.New("the run moved while it was being locked; try again")
 )
 
@@ -244,9 +246,11 @@ func cardTxError(err error) error {
 //     row that is gone is ErrCardRetry); a run without a worker locks none;
 //  5. LockOwnedRunForCard, the one decision read (no row is ErrRunNotFound, which also covers
 //     another owner's run and a cross_check run);
-//  6. when lockWorker is set: a locked run whose worker_id is NULL or the one read in step 4
-//     proceeds; any other worker (a NULL read that became set included) is ErrCardRetry. The
-//     worker lock is never taken after the run lock;
+//  6. when lockWorker is set: the locked run's worker_id must equal the one read in step 4 (both
+//     NULL, or both set to the same worker); anything else is ErrCardRetry, a NULL read that became
+//     set and a worker that was released between the read and the lock included. The worker lock is
+//     never taken after the run lock, so a mismatch ends the transaction instead of locking the
+//     other worker;
 //  7. the authority checks, in lock order: SlackCardPrecondition (the anchor still names anchor's
 //     message), LockSlackActorForShare (anchor.PresserSlackID is the owner's confirmed, active,
 //     notify-on Slack link; no row is ErrRunNotFound), and an eval trial is ErrEvalInputNotAllowed;
@@ -313,7 +317,7 @@ func (s *Service) runLockedCardTx(ctx context.Context, userID, runID uuid.UUID, 
 	if err != nil {
 		return cardTxError(err)
 	}
-	if lockWorker && run.WorkerID.Valid && (!probed.Valid || run.WorkerID.Bytes != probed.Bytes) {
+	if lockWorker && (run.WorkerID.Valid != probed.Valid || (run.WorkerID.Valid && run.WorkerID.Bytes != probed.Bytes)) {
 		return ErrCardRetry
 	}
 

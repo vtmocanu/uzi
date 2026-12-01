@@ -123,6 +123,62 @@ func TestCardEditOutcomeW4InvalidBlocksReplanSyncsTheReplannedRender(t *testing.
 	}
 }
 
+// W4: the plan block's refusal is only definite when it is a Slack error response with the listed
+// code. An attempt whose error merely mentions invalid_blocks (a proxy's reply text, a 5xx wrapping
+// it) is still replanned, because the writer's replan keys on the error text, but its outcome is
+// unknown, so it is classified like every other attempt: it taints the root, the replanned edit that
+// follows is acknowledged, and a later forced pass edits instead of taking the no-edit shortcut.
+func TestCardEditOutcomeW4AnAmbiguousInvalidBlocksAttemptTaintsTheRootAfterTheReplan(t *testing.T) {
+	for name, attemptErr := range map[string]error{
+		"proxy text":           errors.New("invalid_blocks via an unexpected proxy reply"),
+		"wrapped status error": fmt.Errorf("edit: %w: invalid_blocks", slack.StatusCodeError{Code: 502, Status: "502 Bad Gateway"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !isInvalidBlocks(attemptErr) || classifyCardEdit(attemptErr) != fateUnknown {
+				t.Fatalf("setup: %v must read as invalid_blocks to the replan and as unknown to the classifier", attemptErr)
+			}
+			e := newWriterCardEnv(t, "running")
+			e.fp.updErr = func(_ int, _ string, blks []slack.Block) error {
+				if hasPlanBlock(blks) {
+					return attemptErr
+				}
+				return nil
+			}
+			e.steady("running")
+			if !hasPlanBlock(e.fp.posted[0]) {
+				t.Fatal("setup: the card must carry a plan block")
+			}
+			e.bumpNote("one")
+			e.n.markCard(e.id, PriorityStatus)
+			e.writer()
+			if e.edits() != 2 || hasPlanBlock(e.fp.edited[1]) {
+				t.Fatalf("setup: the attempt must be replanned once and the replanned edit acknowledged: %d edits", e.edits())
+			}
+			w := e.n.cards
+			w.mu.Lock()
+			rec, ok := w.roots[e.id]
+			w.mu.Unlock()
+			if !ok || !rec.ambiguous || rec.syncedFP == "" {
+				t.Fatalf("the root record = %+v (present %v), want it tainted with the replanned render acknowledged", rec, ok)
+			}
+
+			// Every forced pass on this root edits: the taint is never cleared by a later success.
+			for i := 1; i <= 2; i++ {
+				edits, renders := e.edits(), len(e.cl.renders)
+				e.n.RequestRefusalRefresh(e.id, e.rc().UserID)
+				e.clk.advance(cardTelemetryFloor)
+				if got := e.writer(); got != 1 {
+					t.Fatalf("forced pass %d: one forced pass, got %d", i, got)
+				}
+				if e.edits() != edits+1 || len(e.cl.renders) != renders+1 {
+					t.Fatalf("forced pass %d: the tainted root must be edited once and recorded once, got %d edits, %d renders",
+						i, e.edits()-edits, len(e.cl.renders)-renders)
+				}
+			}
+		})
+	}
+}
+
 // W4b: the real poster's failures, against a stub Slack server: each is the error shape the
 // classifier relies on, and each is classified as the writer needs.
 func TestPosterUpdateBlocksOutcomeW4b(t *testing.T) {

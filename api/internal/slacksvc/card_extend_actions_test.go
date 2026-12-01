@@ -456,3 +456,69 @@ func TestCardExtendRefreshIsServedAtDecisionPriority(t *testing.T) {
 		}
 	})
 }
+
+// A stale Extend press through the real path: CardActions wired to the real writer's
+// RequestRefusalRefresh, a service that refuses with the translated stale refusal (the *CardPressError
+// the adapter in main builds) and a root whose stored fingerprint already equals the render. After the
+// telemetry floor exactly one forced pass edits the root (one chat.update, one recorded render), the
+// presser was told what the service said, nothing was marked at decision priority, and no further
+// pass follows as the clock advances.
+func TestCardExtendStalePressRefreshesTheRootOnceThroughTheRealWriter(t *testing.T) {
+	r := newRefreshEnv(t, "A")
+	r.enableExtend(cardTestCap)
+	r.startRun(10*time.Minute, 0)
+	r.steady()
+	btn := r.buttons()[ActionCardExtend]
+	if btn == nil {
+		t.Fatalf("setup: the card must offer Extend, got %+v", r.buttons())
+	}
+	if got := r.row().CardFingerprint.String; got != r.currentRender() {
+		t.Fatalf("setup: the stored fingerprint %q must equal the render %q", got, r.currentRender())
+	}
+
+	svc := &fakeCardSubmitter{extendErr: &CardPressError{Text: wantExtendStale, Refresh: CardRefreshForced}}
+	h := NewCardActions(&fakeCardStore{user: r.cl.user}, svc, r.fp, nil)
+	h.SetDeliveryVerifier(&fakeCardVerifier{channel: "D1", slackID: "U1", verdict: VerdictMatch})
+	h.SetOnDecision(r.n.MarkDecision)
+	h.SetOnRefusalRefresh(r.n.RequestRefusalRefresh)
+	base := r.counts()
+
+	h.HandleBlockAction(context.Background(), BlockAction{
+		SlackUserID: "U1", ActionID: ActionCardExtend, Value: btn.Value, ChannelID: "D1", MessageTS: r.root(),
+	})
+
+	if got := len(svc.extendCalls()); got != 1 {
+		t.Fatalf("ExtendRunFromCard called %d times, want 1", got)
+	}
+	if got := r.fp.ephemerals; len(got) != 1 || got[0].text != wantExtendStale {
+		t.Fatalf("ephemerals = %+v, want exactly the service's stale text", got)
+	}
+	if !r.refusalPending(r.id) {
+		t.Fatal("the stale refusal must leave a pending refusal request on the real writer")
+	}
+	if got := r.marks(); len(got) != 0 {
+		t.Fatalf("a refusal marks nothing at decision priority, got %v", got)
+	}
+
+	// The request is paced to the telemetry floor after the run's last write: nothing before it.
+	r.serve(0)
+	r.clk.advance(cardTelemetryFloor - time.Second)
+	r.serve(0)
+	r.wantSince(base, counts{})
+	r.clk.advance(time.Second)
+	r.serve(1)
+	r.wantSince(base, counts{edits: 1, renders: 1, reads: 1})
+	if r.refusalPending(r.id) {
+		t.Fatal("the forced pass must consume the request")
+	}
+
+	// Nothing further: no second forced pass, no check, no read, however long the clock runs.
+	for range 20 {
+		r.clk.advance(30 * time.Second)
+		r.serve(0)
+	}
+	r.wantSince(base, counts{edits: 1, renders: 1, reads: 1})
+	if got := len(svc.extendCalls()); got != 1 {
+		t.Fatalf("ExtendRunFromCard called %d times in all, want 1", got)
+	}
+}

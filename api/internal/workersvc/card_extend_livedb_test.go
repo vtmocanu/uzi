@@ -28,6 +28,10 @@ import (
 const (
 	cardExtendActiveBody = "extend +1h (3600s, from Slack; max 16h per extension)"
 	cardExtendParkBody   = "extend and resume +1h (3600s, from Slack; max 16h per extension)"
+	// The audit bodies the web and CLI path (SubmitInput) writes for the same one-hour step: the
+	// generic arm on a run that is not parked, the wall-park arm on a budget_exhausted park.
+	webExtendActiveBody = "extend +1h (max 16h per extension)"
+	webExtendParkBody   = "extend and resume +1h (max 16h per extension)"
 )
 
 // extFix is the card fixture with the real settings cache wired as the run-health settings reader,
@@ -115,13 +119,44 @@ func (x *extFix) pressExtendWith(run uuid.UUID, snap CardExtendSnapshot, a CardA
 	return x.svc.ExtendFromCard(x.ctx, x.userID, run, snap, a)
 }
 
-// extendUnit is the committed unit of an Extend press as another session reads it: the run's status
-// and extension total, its extend audit bodies and the number of resume rows.
+// extendUnit is the committed unit of an Extend press as another session reads it: the run's status,
+// extension total and banked paused seconds, its extend audit bodies and the number of resume rows.
 type extendUnit struct {
 	Status  string   `json:"status"`
 	Ext     int32    `json:"ext"`
+	Paused  int32    `json:"paused"`
 	Extends []string `json:"extends"`
 	Resumes int      `json:"resumes"`
+	// PausedSlack is set on an expectation only, never decoded: the banked paused seconds may exceed
+	// Paused by up to this many (see unitMatches).
+	PausedSlack int32 `json:"-"`
+}
+
+const (
+	// bankedWallParkSeconds is what a wall-park Extend banks into budget_paused_seconds on a run
+	// seeded by parkedRun(0): the run parked at 4h30m of active time (started 5h ago, parked 30m ago)
+	// against a 1h budget, an overrun of 3h30m (12600s), and it then sat parked for 30m (1800s).
+	bankedWallParkSeconds int32 = 14400
+	// bankedWaitSlackSeconds is how far the stored value may exceed it: the parked wait is measured
+	// to the press's own now(), so it grows with the seconds between the seed and the press.
+	bankedWaitSlackSeconds int32 = 60
+)
+
+// resumedWallParkUnit is the unit a wall-park Extend of parkedRun(0) commits: queued, one hour of
+// extension, the banked paused seconds, one extend audit row with body and the resume row.
+func resumedWallParkUnit(body string) extendUnit {
+	return extendUnit{Status: "queued", Ext: 3600, Paused: bankedWallParkSeconds, PausedSlack: bankedWaitSlackSeconds,
+		Extends: []string{body}, Resumes: 1}
+}
+
+// unitMatches compares exactly, except that a want with PausedSlack accepts banked paused seconds in
+// [want.Paused, want.Paused+want.PausedSlack].
+func unitMatches(got, want extendUnit) bool {
+	if want.PausedSlack > 0 && got.Paused >= want.Paused && got.Paused <= want.Paused+want.PausedSlack {
+		got.Paused = want.Paused
+	}
+	got.PausedSlack = want.PausedSlack
+	return reflect.DeepEqual(got, want)
 }
 
 // visibleExtendUnit reads the whole unit in ONE statement on the dedicated probe connection, a
@@ -130,6 +165,7 @@ func (x *extFix) visibleExtendUnit(run uuid.UUID) extendUnit {
 	x.t.Helper()
 	var raw string
 	err := x.probe.QueryRow(x.ctx, `SELECT jsonb_build_object('status', r.status, 'ext', r.budget_extension_seconds,
+		'paused', r.budget_paused_seconds,
 		'extends', (SELECT coalesce(jsonb_agg(coalesce(i.body, '') ORDER BY i.id), '[]'::jsonb) FROM run_user_inputs i WHERE i.run_id = r.id AND i.kind = 'extend'),
 		'resumes', (SELECT count(*) FROM run_user_inputs i WHERE i.run_id = r.id AND i.kind = 'resume'))::text
 		FROM runs r WHERE r.id = $1`, run).Scan(&raw)
@@ -145,7 +181,7 @@ func (x *extFix) visibleExtendUnit(run uuid.UUID) extendUnit {
 
 func (x *extFix) requireUnit(label string, run uuid.UUID, want extendUnit) {
 	x.t.Helper()
-	if got := x.visibleExtendUnit(run); !reflect.DeepEqual(got, want) {
+	if got := x.visibleExtendUnit(run); !unitMatches(got, want) {
 		x.t.Fatalf("%s: the unit is %+v, want %+v", label, got, want)
 	}
 }
@@ -211,7 +247,7 @@ func TestCardExtendWallParkLiveDB(t *testing.T) {
 	if err != nil || !res.Resumed || res.ExtensionSeconds == nil || *res.ExtensionSeconds != 3600 || res.DeadlineAt == nil {
 		t.Fatalf("press = %+v, %v; want a resumed run with a 3600s extension and a deadline", res, err)
 	}
-	x.requireUnit("after the press", run, extendUnit{Status: "queued", Ext: 3600, Extends: []string{cardExtendParkBody}, Resumes: 1})
+	x.requireUnit("after the press", run, resumedWallParkUnit(cardExtendParkBody))
 	if got, want := ev.all(), []string{"OnCommitted(queued)", "PublishState:queued"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("events = %v, want %v (the queued publication after OnCommitted)", got, want)
 	}
@@ -257,7 +293,7 @@ func TestCardExtendReplayLiveDB(t *testing.T) {
 		if got := x.bc.seen(); !reflect.DeepEqual(got, []string{"queued"}) {
 			t.Fatalf("published states = %v, want exactly the first press's queued", got)
 		}
-		x.requireUnit("after both presses", run, extendUnit{Status: "queued", Ext: 3600, Extends: []string{cardExtendParkBody}, Resumes: 1})
+		x.requireUnit("after both presses", run, resumedWallParkUnit(cardExtendParkBody))
 	})
 
 	t.Run("concurrent presses", func(t *testing.T) {
@@ -703,8 +739,9 @@ func TestCardExtendOwnershipLiveDB(t *testing.T) {
 
 // The transaction boundary of an Extend press, for the active and the wall-park arm: through the
 // beforeCommit hook, which runs after every write and immediately before COMMIT, another session
-// sees none of the unit; after COMMIT it sees all of it in one statement; a hook error and a request
-// cancelled after the writes leave nothing and no lock.
+// sees none of the unit; after COMMIT it sees all of it in one statement (for the wall park: the
+// queued status, the extension, the banked paused seconds, the extend and the resume audit row); a
+// hook error and a request cancelled after the writes leave nothing and no lock.
 func TestCardExtendTransactionBoundaryLiveDB(t *testing.T) {
 	for _, mode := range []struct {
 		name      string
@@ -719,8 +756,10 @@ func TestCardExtendTransactionBoundaryLiveDB(t *testing.T) {
 			func(r store.Run) bool { return r.Status == "running" && r.BudgetExtensionSeconds == 3600 }},
 		{"wall park", func(x *extFix) uuid.UUID { return x.parkedRun(0) },
 			extendUnit{Status: "paused", Extends: []string{}},
-			extendUnit{Status: "queued", Ext: 3600, Extends: []string{cardExtendParkBody}, Resumes: 1},
-			func(r store.Run) bool { return r.Status == "queued" && r.BudgetExtensionSeconds == 3600 }},
+			resumedWallParkUnit(cardExtendParkBody),
+			func(r store.Run) bool {
+				return r.Status == "queued" && r.BudgetExtensionSeconds == 3600 && r.BudgetPausedSeconds >= bankedWallParkSeconds
+			}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Run("invisible until COMMIT, then visible together", func(t *testing.T) {
@@ -895,8 +934,7 @@ func TestCardExtendWebPathUnchangedLiveDB(t *testing.T) {
 				t.Fatalf("extend %d = %v", i+1, err)
 			}
 		}
-		const body = "extend +1h (max 16h per extension)"
-		x.requireUnit("after two extends", run, extendUnit{Status: "running", Ext: 7200, Extends: []string{body, body}})
+		x.requireUnit("after two extends", run, extendUnit{Status: "running", Ext: 7200, Extends: []string{webExtendActiveBody, webExtendActiveBody}})
 	})
 	t.Run("a wall-park extend resumes and publishes inline", func(t *testing.T) {
 		x := newExtFix(t)
@@ -905,7 +943,7 @@ func TestCardExtendWebPathUnchangedLiveDB(t *testing.T) {
 		if err != nil || !res.Resumed {
 			t.Fatalf("extend = %+v, %v; want a resume", res, err)
 		}
-		x.requireUnit("after the extend", run, extendUnit{Status: "queued", Ext: 3600, Extends: []string{"extend and resume +1h (max 16h per extension)"}, Resumes: 1})
+		x.requireUnit("after the extend", run, resumedWallParkUnit(webExtendParkBody))
 		if got := x.bc.seen(); !reflect.DeepEqual(got, []string{"queued"}) {
 			t.Fatalf("published states = %v, want exactly one queued", got)
 		}
@@ -969,8 +1007,10 @@ func TestCardExtendWaitsForSettingsWriterLiveDB(t *testing.T) {
 
 // SMOKE, not proof: card presses of one snapshot raced against a web extend of the same run never
 // surface a deadlock (40P01), a lock-wait timeout (55P03) or a statement timeout (57014), and the
-// deltas that land are exactly the web extend's plus at most one card press's. The deterministic
-// tests above are the proofs.
+// deltas that land are exactly the web extend's plus at most one card press's. A parked run is
+// resumed exactly once, by whichever wall-park extend commits first; when a card press commits that
+// resume before the web extend reads the run, the web extend finds a queued run and applies its
+// generic arm, a second legitimate extension. The deterministic tests above are the proofs.
 func TestCardExtendRaceSmokeLiveDB(t *testing.T) {
 	const iterations = 15
 	x := newExtFix(t)
@@ -980,14 +1020,14 @@ func TestCardExtendRaceSmokeLiveDB(t *testing.T) {
 	}
 	for i := range iterations {
 		var (
-			run               uuid.UUID
-			cardBody, webBody string
+			run      uuid.UUID
+			cardBody string
 		)
 		parked := i%2 == 1
 		if parked {
-			run, cardBody, webBody = x.parkedRun(0), cardExtendParkBody, "extend and resume +1h (max 16h per extension)"
+			run, cardBody = x.parkedRun(0), cardExtendParkBody
 		} else {
-			run, cardBody, webBody = x.extendRun(wallPtr(3600), 50*time.Minute), cardExtendActiveBody, "extend +1h (max 16h per extension)"
+			run, cardBody = x.extendRun(wallPtr(3600), 50*time.Minute), cardExtendActiveBody
 		}
 		snap := x.draw(run, 3600)
 		const presses = 3
@@ -1030,25 +1070,32 @@ func TestCardExtendRaceSmokeLiveDB(t *testing.T) {
 			web = 1
 		}
 		u := x.visibleExtendUnit(run)
-		cardRows, webRows := 0, 0
+		cardRows, webParkRows, webActiveRows := 0, 0, 0
 		for _, b := range u.Extends {
 			switch b {
 			case cardBody:
 				cardRows++
-			case webBody:
-				webRows++
+			case webExtendParkBody:
+				webParkRows++
+			case webExtendActiveBody:
+				webActiveRows++
 			default:
 				t.Fatalf("iteration %d: unexpected audit body %q", i, b)
 			}
 		}
+		webRows := webParkRows + webActiveRows
 		if won > 1 || cardRows != won || webRows != web || int(u.Ext) != 3600*(won+web) {
 			t.Fatalf("iteration %d: %d card presses won and the web extend %d, but the unit is %+v", i, won, web, u)
 		}
-		if parked && won+web != 1 {
-			t.Fatalf("iteration %d: a wall park was extended %d times (card %d, web %d), want exactly once", i, won+web, won, web)
-		}
-		if !parked && web != 1 {
-			t.Fatalf("iteration %d: the web extend of a running run did not apply (%v)", i, errs[presses])
+		if parked {
+			// Exactly one wall-park extend (the card's or the web's) resumed the run; a web extend that
+			// came after it is the generic arm on the queued run.
+			if cardRows+webParkRows != 1 || u.Resumes != 1 || u.Status != "queued" {
+				t.Fatalf("iteration %d: a wall park was resumed by %d card and %d web wall-park extends with %d resume rows, want exactly one extend and one resume (unit %+v)",
+					i, cardRows, webParkRows, u.Resumes, u)
+			}
+		} else if web != 1 || webParkRows != 0 || u.Resumes != 0 {
+			t.Fatalf("iteration %d: the web extend of a running run did not apply as the generic arm (%v, unit %+v)", i, errs[presses], u)
 		}
 	}
 }

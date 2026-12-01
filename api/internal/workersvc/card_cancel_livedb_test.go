@@ -756,9 +756,10 @@ func TestCardCancelRunStateLiveDB(t *testing.T) {
 	})
 }
 
-// The unlocked worker read only orders the locks: the decision is made on the locked run row. A
-// worker that changed between the read and the lock is ErrCardRetry with nothing written; a worker
-// that was released proceeds under the lock already held.
+// The unlocked worker read only orders the locks: the decision is made on the locked run row, and only
+// when its worker equals the one the read named. A worker that changed between the read and the lock
+// (a different worker, one that appeared after the read saw none, one that was released after the
+// read saw one) is ErrCardRetry with nothing written.
 func TestCardCancelWorkerChangedBetweenProbeAndLockLiveDB(t *testing.T) {
 	// Each case parks the press on the run lock held by a second session, which then changes the run's
 	// worker and commits.
@@ -804,11 +805,18 @@ func TestCardCancelWorkerChangedBetweenProbeAndLockLiveDB(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := awaitPress(t, done)
-		if r.err != nil || !r.res.ServerSide {
-			t.Fatalf("press = %+v, %v; want a server-side cancel", r.res, r.err)
+		if !errors.Is(r.err, ErrCardRetry) || errors.Is(r.err, ErrGateTxNotStarted) {
+			t.Fatalf("press = %v, want ErrCardRetry", r.err)
 		}
-		if v := f.view(run); v.status != "cancelled" || strOf(v.stopReason) != "cancelled from Slack" || v.workerID != nil {
-			t.Fatalf("run = %+v", v)
+		v := f.view(run)
+		if v.status != "running" || v.stopKind != nil || v.stopReason != nil || v.workerID != nil {
+			t.Fatalf("run = %+v, want running, released, and nothing stamped", v)
+		}
+		if got := f.gcInputs(run); len(got) != 0 {
+			t.Fatalf("inputs = %v, want none", got)
+		}
+		if got := f.bc.seen(); len(got) != 0 {
+			t.Fatalf("published states %v", got)
 		}
 		f.requireAllFree(run, f.wkr.ID)
 	})
