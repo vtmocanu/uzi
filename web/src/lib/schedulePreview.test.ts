@@ -284,3 +284,20 @@ describe("scheduleRefusalLabel", () => {
     expect(scheduleRefusalLabel("something_new" as never)).toBe("Refused");
   });
 });
+
+// PRD #4540 R7: the not_granted detail replaces the generic provider label on a schedule preview too.
+describe("not_granted refusal detail", () => {
+  it("says the provider is not shared at the top level and on an alternative", () => {
+    const top = fixture("default", "invalid model");
+    top.refusal = "provider_source_unusable";
+    top.refusal_detail = "not_granted";
+    expect(schedulePreviewView(top).refusal).toBe("The model provider is not shared with you");
+    const p = fixture("default", "unpinned sweep");
+    p.alternatives![0] = {
+      harness: "claude", worker_model: null, worker_effort: null, credential: null, subagents: null,
+      refusal: "provider_source_unusable", refusal_detail: "not_granted",
+    };
+    expect(schedulePreviewView(p).alternatives[0].refusal).toBe("The model provider is not shared with you");
+    expect(scheduleRefusalLabel("codex_pool_unavailable", "codex_pool_unavailable")).toBe("No eligible Codex account in the auto-select pool");
+  });
+});

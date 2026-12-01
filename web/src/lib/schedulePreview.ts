@@ -18,7 +18,7 @@ import type {
 import { codexRuntimeDefaultLabel, modelSettingSourceLabel } from "./modelSettings";
 import { stripUnsafeChars } from "./safeText";
 import { SCHEDULE_SKIP_REASON_LABELS } from "./scheduleSkipReasons";
-import { REFUSAL_LABELS } from "./startPreview";
+import { REFUSAL_LABELS, refusalDetailLabel } from "./startPreview";
 
 type ScheduleRefusal = NonNullable<ScheduleSettingsPreview["refusal"]>;
 
@@ -36,8 +36,8 @@ const SCHEDULE_REFUSAL_LABELS: Record<ScheduleRefusal, string> = {
   codex_pool_unavailable: sentenceCase(SCHEDULE_SKIP_REASON_LABELS.codex_pool_unavailable),
 };
 
-export function scheduleRefusalLabel(refusal: ScheduleRefusal): string {
-  return SCHEDULE_REFUSAL_LABELS[refusal] ?? "Refused";
+export function scheduleRefusalLabel(refusal: ScheduleRefusal, detail?: ScheduleSettingsPreview["refusal_detail"]): string {
+  return refusalDetailLabel(detail) ?? SCHEDULE_REFUSAL_LABELS[refusal] ?? "Refused";
 }
 
 export interface SchedulePreviewDraft {
@@ -211,7 +211,7 @@ function subagentsView(s: EffectiveSubagents | null): SubagentsView | null {
 function branchView(a: ScheduleAlternative): ScheduleBranchView {
   const harness = harnessName(a.harness);
   if (a.refusal) {
-    return { harness, refusal: scheduleRefusalLabel(a.refusal), model: null, effort: null, credential: null, subagents: null };
+    return { harness, refusal: scheduleRefusalLabel(a.refusal, a.refusal_detail), model: null, effort: null, credential: null, subagents: null };
   }
   return {
     harness,
@@ -266,7 +266,7 @@ export function schedulePreviewView(preview: ScheduleSettingsPreview): ScheduleP
     credential: credentialRow(preview.credential),
     subagents: subagentsView(preview.subagents),
     notes: noteWords([...(hv?.notes ?? []), ...preview.notes]),
-    refusal: preview.refusal ? scheduleRefusalLabel(preview.refusal) : null,
+    refusal: preview.refusal ? scheduleRefusalLabel(preview.refusal, preview.refusal_detail) : null,
     ignoredPins,
     alternatives: (preview.alternatives ?? []).map(branchView),
   };

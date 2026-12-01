@@ -140,6 +140,10 @@ type claimTestHooks struct {
 	afterRunEnvLock func(ctx context.Context, run store.Run)
 	// afterChatAssembly runs after a successful assembleChatClaim, before finishChatClaim.
 	afterChatAssembly func(ctx context.Context, run store.Run)
+	// beforeFinishCommit runs inside finishRunClaimTx after the settlement's write (or, on a delivery, the
+	// last read and write) and before its commit; a returned error aborts the transaction, the seam that
+	// proves a failure there leaves only the step-1 claimed row.
+	beforeFinishCommit func(ctx context.Context) error
 	// beforeClaimParkCommit runs after the claim-time forge park's writes, before its commit (issue #4689).
 	beforeClaimParkCommit func(context.Context) error
 	// commitAckLost makes the claim-time forge park return an error AFTER a successful commit,
@@ -150,6 +154,14 @@ type claimTestHooks struct {
 	// sideRowWrite runs between the claim-time forge park's run update and its side-row update, on the
 	// same transaction.
 	sideRowWrite func(ctx context.Context, q *store.Queries) error
+}
+
+// beforeFinishCommit runs the test-only claimHooks.beforeFinishCommit seam (nil in production).
+func (s *Service) beforeFinishCommit(ctx context.Context) error {
+	if h := s.claimHooks; h != nil && h.beforeFinishCommit != nil {
+		return h.beforeFinishCommit(ctx)
+	}
+	return nil
 }
 
 // This matches the kind and capability half of ClaimRun's hold CTE, using the boolean passed
@@ -553,15 +565,22 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		}
 	}
 	// PRD #4320 module 5 (D9): a PROVIDER-BOUND run's claim is re-checked here, under the run lock held
-	// above, against the frozen binding: the key row is locked FOR SHARE NOWAIT (55P03 rolls back for
-	// finishRunClaim's bounded retry, a missing row is stale) and the frozen URL must still be on the
-	// operator allowlist. A refusal (from assembly, or found now) delivers nothing and parks the run
+	// above, against the frozen binding, dispatched on the frozen key mode (lockedProviderRefusal). A
+	// per-user-key run locks its key row FOR SHARE NOWAIT (55P03 rolls back for finishRunClaim's bounded
+	// retry, a missing row is stale) and its frozen URL must still be on the operator allowlist. An
+	// organization-funded (operator_key) run takes the definition row FOR SHARE NOWAIT instead, then the
+	// revision FOR KEY SHARE NOWAIT, and re-reads the custody row, the grant and the destination
+	// (lockedOperatorRefusal); it never touches the per-user-key tables. A refusal (from assembly, or
+	// found now) delivers nothing and parks the run
 	// `paused` with hold_reason = the literal (a provider JUDGE is the exception: PRD #4322 D-G fails it
 	// terminally, credential_unavailable, below); it never falls back to a vendor credential. Revocation
 	// applies at this claim only: a claim already delivered is never re-checked.
 	providerRefusal, _ := isProviderClaimRefusal(assemblyErr)
-	if providerRefusal == nil && assemblyErr == nil && payload != nil && providerBoundRun(locked) {
-		reason, rerr := s.lockedProviderRefusal(ctx, q, locked)
+	// PRD #4540 R9 (no bypass): the final decision runs whenever the payload carries a provider binding OR
+	// the locked row is bound, so a payload binding on an unbound or differently bound row, or a bound row
+	// whose payload carries none, is refused as stale instead of delivered unchecked.
+	if providerRefusal == nil && assemblyErr == nil && payload != nil && (providerBoundRun(locked) || payload.Secrets.Provider != nil) {
+		reason, rerr := s.lockedProviderRefusal(ctx, q, locked, payload.Secrets.Provider)
 		if rerr != nil {
 			return nil, "", rerr
 		}
@@ -691,7 +710,8 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	// a non-empty set on a worker without run_env_v1 (or a user-scope variable on one without run_env_v2), returns the run to queued with nothing
 	// delivered; a receipted version that went missing parks it.
 	//
-	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users), taken as late as possible
+	// The lock is FOR KEY SHARE NOWAIT (order worker -> run -> users; an organization-funded run
+	// has already taken worker -> run -> definition -> revision above, so users stays last), taken as late as possible
 	// so nothing else locks after it, and held to commit: every run_env_vars writer, the account
 	// reset and the user delete lock the users row FOR UPDATE (except the retired-version sweeper,
 	// which never deletes a version a non-terminal run holds, and the repo-delete cascade, which
@@ -800,6 +820,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 					}
 					return nil, "", &codexBaselineRolledBack{cause: err, epoch: epoch, hash: hash}
 				}
+			}
+			if err := s.beforeFinishCommit(ctx); err != nil {
+				return nil, "", err
 			}
 			if err := q.Commit(ctx); err != nil {
 				return nil, "", err
@@ -973,6 +996,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		err = errClaimRecoveryStale
 	}
 	if err != nil {
+		return nil, "", err
+	}
+	if err := s.beforeFinishCommit(ctx); err != nil {
 		return nil, "", err
 	}
 	if err := q.Commit(ctx); err != nil {

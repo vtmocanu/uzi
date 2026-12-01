@@ -560,8 +560,9 @@ var queryInventory = []queryPin{
 			"TestJudgeSkipLateWriterLiveDB pins that the skip writer blocks on it"},
 	{"CurrentTransactionIsolation", "judge.sql", "TestJudgeCreateIsolationGuardFailsClosedLiveDB",
 		"issue #3257: reached through lockJudgeTargetForCreate in ../workersvc; the test runs both " +
-			"creation paths at REPEATABLE READ and asserts no judge (the rerun now fails closed at the " +
-			"consumer gate, store.ErrTerminalConsumerGateIsolation, issue #4488)"},
+			"creation paths at REPEATABLE READ and asserts no judge (the rerun now fails closed when " +
+			"createRunAtomic forces READ COMMITTED, its 25001 mapped to store.ErrTerminalConsumerGateIsolation, " +
+			"issues #4488 and #4540)"},
 	{"ListOwnedRecommendationsForCoords", "judge_bulk_disposition.sql", "TestBulkDispositionFiledMemberIsNotOpenLiveDB",
 		"named in NO test source: reached via handler.BulkSetDispositions -> workersvc. This pin is " +
 			"the one whose folds are recorded — dropping the filed-issues join's coordinate half " +
@@ -1139,6 +1140,8 @@ var queryInventory = []queryPin{
 		"declared when this file joined the inventory for PRD #3250; no test names this query. It runs inside the credential finisher or promoter path, which no test asserts statement by statement, so it is not observed here"},
 	{"RewriteProviderDestinationHoldStale", "credential_disabled.sql", "TestProviderDestinationHoldGoesStaleWhileParkedLiveDB",
 		"../workersvc: reached through the promoter pass; asserts the destination hold becomes provider_binding_stale with the pause anchor kept and that re-allowlisting never re-queues it"},
+	{"RewriteProviderDestinationHoldNotGranted", "credential_disabled.sql", "TestOperatorPromoterRevokedGrantRewritesHoldLiveDB",
+		"../workersvc: reached through the promoter pass; asserts a revoked organization grant rewrites the destination hold to provider_not_granted, which never auto-promotes"},
 	{"ListCredentialDisabledUsers", "credential_disabled.sql", "TestCredentialDisabledUsersWorklistLiveDB",
 		"the promoter sweep's owner worklist"},
 	{"LockCredentialDisabledRunForPromotion", "credential_disabled.sql", "TestCredentialPromoterTriggersLiveDB",

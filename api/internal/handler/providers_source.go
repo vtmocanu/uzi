@@ -24,6 +24,7 @@ const (
 	reasonJudgePolicyChanged            = "judge_policy_changed"
 	reasonProviderBindingStale          = "provider_binding_stale"
 	reasonProviderDestinationNotAllowed = "provider_destination_not_allowed"
+	reasonProviderNotGranted            = "provider_not_granted"
 
 	providerSourceUnusableMessagePrefix    = "the provider cannot be the source: "
 	providerSourceUnusableRunMessagePrefix = "your source is a model provider that cannot serve a run: "
@@ -42,6 +43,10 @@ func providerSourceReasonText(reason string) string {
 		return "its key is disabled"
 	case workersvc.SourceUnusableProviderMissing:
 		return "the provider no longer exists"
+	case workersvc.SourceUnusableNotGranted:
+		// Names no provider, URL or key fact: a revoked selection discloses nothing the caller could not
+		// already see (PRD #4540 D15).
+		return "the provider is not shared with you"
 	default:
 		return "the provider is not usable"
 	}
@@ -73,6 +78,9 @@ func writeProviderCreateRefusal(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, workersvc.ErrProviderDestinationNotAllowed):
 		httpx.ErrorReason(w, http.StatusConflict,
 			"the provider's base URL is no longer on the operator allowlist", reasonProviderDestinationNotAllowed)
+	case errors.Is(err, workersvc.ErrProviderNotGranted):
+		httpx.ErrorReason(w, http.StatusConflict,
+			"you no longer have access to the model provider this run was bound to; ask an admin for access", reasonProviderNotGranted)
 	default:
 		return false
 	}
@@ -132,11 +140,14 @@ func (h *Handler) setMyProviderSource(w http.ResponseWriter, r *http.Request, en
 			_, err := q.SetUserProviderSource(r.Context(), store.SetUserProviderSourceParams{Engine: engine, ID: user.ID})
 			return err
 		}
-		// Freeze fence: the definition's row FOR SHARE (visible to the caller: their own, or a shared
-		// one) is taken after the per-user secret lock and before the usability recheck, the same
-		// order run creation uses, so an admin retire or model-map edit waits for this transaction
-		// and a retire that committed first reads as unusable below.
-		if _, err := q.LockModelProviderForShare(r.Context(), store.LockModelProviderForShareParams{ID: *want, OwnerUserID: user.ID}); err != nil {
+		// Select lock (PRD #4540 R6): the definition's row FOR SHARE, grant-aware (the caller's own, a
+		// shared per-user-key one, or an organization-funded one with all-users or an exact grant), is
+		// taken after the per-user secret lock and before the usability recheck, so an admin retire,
+		// model-map edit or revoke (all FOR NO KEY UPDATE) waits for this transaction. The lock's own
+		// predicate saw a pre-wait snapshot, so it proves nothing about the grant after a wait: the
+		// SEPARATE statement below re-reads it under the lock (a fresh statement snapshot under READ
+		// COMMITTED), and an empty read is the same opaque 404 as an unknown id.
+		if _, err := q.LockProviderForSelect(r.Context(), store.LockProviderForSelectParams{ID: *want, UserID: user.ID}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errProviderNotFound
 			}
@@ -154,6 +165,11 @@ func (h *Handler) setMyProviderSource(w http.ResponseWriter, r *http.Request, en
 		if _, err := q.SetUserProviderSource(r.Context(), store.SetUserProviderSourceParams{
 			Engine: engine, ProviderID: pgconv.UUID(*want), ID: user.ID,
 		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Zero rows: the statement's own grant-aware admit set refused a definition the pre-read let
+				// through. A backstop, not an internal error: the same opaque 404.
+				return errProviderNotFound
+			}
 			return err
 		}
 		res, err := workersvc.ResolveProviderSource(r.Context(), q, user.ID, engine, h.cfg.ProviderBaseURLAllowed)

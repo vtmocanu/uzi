@@ -39,9 +39,24 @@ func (s *Service) consumerGateWaitFor() time.Duration {
 	return terminalConsumerGateWait
 }
 
+// consumerGateIsolationErr maps a 25001 from forcing READ COMMITTED (a statement already ran at another
+// level) to the typed store.ErrTerminalConsumerGateIsolation; any other error passes through unchanged.
+func consumerGateIsolationErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == sqlStateActiveSQLTransaction {
+		return errors.Join(store.ErrTerminalConsumerGateIsolation, err)
+	}
+	return err
+}
+
 // takeConsumerGate is the ONLY place the production gate wait is passed. It runs as the first
 // statements of the create transaction: READ COMMITTED (the helper refuses anything else), then the
-// shared gate. A busy gate returns ErrTerminalConsumerGateBusy.
+// shared gate. createRunAtomic now begins its transaction READ COMMITTED itself (beginReadCommitted,
+// PRD #4540 D25) for the grant read of the provider freeze, so this SET is a repeat there; a beginner
+// that already ran a statement at another level fails at that earlier SET, and createRunAtomic maps
+// its 25001 to the same sentinel (consumerGateIsolationErr). It still forces the level for every other
+// gated caller.
+// A busy gate returns ErrTerminalConsumerGateBusy.
 func (s *Service) takeConsumerGate(ctx context.Context, tx pgx.Tx, repo uuid.UUID) error {
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
 		if ctx.Err() != nil {
@@ -53,9 +68,8 @@ func (s *Service) takeConsumerGate(ctx context.Context, tx pgx.Tx, repo uuid.UUI
 		// statements the SET succeeds silently. Gate-first holds because every caller passes a
 		// transaction it has just begun (createRunAtomic, insertGatedNoBeginner,
 		// reconcileRunMRGated).
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == sqlStateActiveSQLTransaction {
-			return errors.Join(store.ErrTerminalConsumerGateIsolation, err)
+		if mapped := consumerGateIsolationErr(err); mapped != err {
+			return mapped
 		}
 		return fmt.Errorf("terminal consumer gate: set isolation: %w", err)
 	}

@@ -789,7 +789,7 @@ func TestSharedProviderSelectWaitsForAdminHoldLiveDB(t *testing.T) {
 }
 
 // afterShareLockTx wraps a real transaction and, right after the select route's
-// LockModelProviderForShare statement ran, parks until released.
+// LockProviderForSelect statement ran, parks until released.
 type afterShareLockTx struct {
 	pgx.Tx
 	held    chan struct{}
@@ -799,7 +799,7 @@ type afterShareLockTx struct {
 
 func (x *afterShareLockTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	row := x.Tx.QueryRow(ctx, sql, args...)
-	if strings.Contains(sql, "-- name: LockModelProviderForShare ") {
+	if strings.Contains(sql, "-- name: LockProviderForSelect ") {
 		x.once.Do(func() {
 			close(x.held)
 			<-x.release
