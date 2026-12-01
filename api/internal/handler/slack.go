@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -163,6 +164,8 @@ func (h *Handler) PutMySlackOverride(w http.ResponseWriter, r *http.Request) {
 		resolvedParam = memberParam
 	}
 
+	// The Slack ids this user's link pointed at before the write, for the App Home hook.
+	prior := h.priorSlackResolvedIDs(r.Context(), user)
 	row, err := h.q.SetUserSlackOverride(r.Context(), store.SetUserSlackOverrideParams{
 		ID:              user.ID,
 		SlackMemberID:   memberParam,
@@ -170,13 +173,18 @@ func (h *Handler) PutMySlackOverride(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
+			// The unique index refused the write: nothing changed, so there is nothing to tell the Home.
 			httpx.Error(w, http.StatusConflict, "that Slack member ID is already linked to another account")
 			return
 		}
+		// Any other failure may be a lost reply to a write that committed: tell the Home about the
+		// ids the link could have moved between, so it re-checks them rather than trusting the 500.
+		h.slackLinkChanged(user.ID, append(prior, member)...)
 		slog.Error("set slack override", "error", err)
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	h.slackLinkChanged(user.ID, append(prior, textValue(row.SlackResolvedID))...)
 
 	// New target must confirm before any content flows; re-send the link DM. The
 	// mapping is already stored, so a send failure is logged, not surfaced.
@@ -184,6 +192,24 @@ func (h *Handler) PutMySlackOverride(w http.ResponseWriter, r *http.Request) {
 		h.slackLinker.SendLinkConfirmation(r.Context(), member, user.Email)
 	}
 	writeSlackLink(w, row.SlackMemberID, row.SlackResolvedID, row.SlackNotify, row.SlackLinkConfirmedAt, publicSlackState(h.slackState()))
+}
+
+// priorSlackResolvedIDs is the Slack ids the user's link points at before an override write, for
+// the App Home hook: the id on the authenticated user row (read when the request began) and the
+// id on a fresh read just before the write, which differ only if the link moved in between. With
+// no hook wired it reads nothing. A failed re-read is logged and not fatal: the hook also carries
+// the owner, which makes the Home re-check every row it holds for them.
+func (h *Handler) priorSlackResolvedIDs(ctx context.Context, user store.User) []string {
+	if h.onSlackLinkChanged == nil {
+		return nil
+	}
+	ids := []string{textValue(user.SlackResolvedID)}
+	link, err := h.q.GetUserSlackLink(ctx, user.ID)
+	if err != nil {
+		slog.Warn("read slack link before override", "error", err)
+		return ids
+	}
+	return append(ids, textValue(link.SlackResolvedID))
 }
 
 // PostMySlackTestDM sends a user-initiated test DM to the caller's resolved Slack
