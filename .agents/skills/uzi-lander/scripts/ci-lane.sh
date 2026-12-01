@@ -11,6 +11,7 @@ repo=vtmocanu/uzi
 state=${UZI_LANE_STATE:-"$HOME/.local/state/uzi-lander"}
 slot_file="$state/ci-slots.json"
 slot_max=${UZI_CI_SLOTS_MAX:-2}
+idle_after=${UZI_CI_IDLE_SECONDS:-1800}
 lock="$state/ci-slots.lock"
 command=${1:-}; [ "$#" -eq 0 ] || shift
 slots='[]'
@@ -304,6 +305,33 @@ classify() {
   fi
 }
 
+# Report-only: a granted slot is IDLE when the PR still points at the granted head, every
+# latest CI and KinD Smoke run on that head is completed, one is red, and the last finished
+# over idle_after seconds ago. Any unread or ambiguous input yields UNKNOWN, never IDLE.
+slot_state() { # pr head -> {pr,head,state,reason}
+  local live runs now verdict
+  out() { jq -cn --argjson pr "$1" --arg head "$2" --arg state "$3" --arg reason "$4" \
+    '{pr:$pr,head:$head,state:$state,reason:$reason}'; }
+  live=$(gh api "repos/$repo/pulls/$1" 2>/dev/null | jq -er '.head.sha|select(test("^[0-9a-f]{40}$"))' 2>/dev/null) ||
+    { out "$1" "$2" UNKNOWN 'PR head unreadable'; return; }
+  [ "$live" = "$2" ] || { out "$1" "$2" MOVED "PR head is now $live"; return; }
+  runs=$(page_rows "repos/$repo/actions/runs?head_sha=$2&event=pull_request&per_page=100" workflow_runs) ||
+    { out "$1" "$2" UNKNOWN 'head runs unreadable'; return; }
+  now=${UZI_LANE_NOW:-$(date -u +%s)}
+  verdict=$(jq -cer --argjson now "$now" --argjson after "$idle_after" '
+    [ .[] | select(.path==".github/workflows/ci.yml" or .path==".github/workflows/kind-smoke.yml") ]
+    | group_by(.path) | map(max_by(.id)) as $latest
+    | if ($latest|map(.path)|index(".github/workflows/ci.yml"))==null then ["UNKNOWN","no CI run on the granted head"]
+      elif any($latest[]; .status!="completed") then ["BUSY","a CI or KinD run is active"]
+      elif all($latest[]; .conclusion|IN("failure","timed_out","startup_failure")|not) then ["DONE","no red latest run"]
+      else ($latest | map(.updated_at|fromdateiso8601) | max) as $end
+        | if $now-$end >= $after
+          then ["IDLE","red and finished \(($now-$end)/60|floor) min ago: " + ([$latest[]|"\(.name) \(.conclusion)"]|join(", "))]
+          else ["RED","red, finished \(($now-$end)/60|floor) min ago"] end
+      end' <<< "$runs" 2>/dev/null) || { out "$1" "$2" UNKNOWN 'head runs malformed'; return; }
+  out "$1" "$2" "$(jq -r '.[0]' <<< "$verdict")" "$(jq -r '.[1]' <<< "$verdict")"
+}
+
 open_prs() {
   local raw
   raw=$(gh pr list -R "$repo" --state open -L 101 \
@@ -326,7 +354,7 @@ open_prs() {
 }
 
 make_plan() {
-  local tip active='' page list run row rows='' run_state proposals end
+  local tip active='' page list run row rows='' run_state proposals end slot_states='' entry
   load_slots || die 'unreadable slots'
   tip=$(main_head) || die 'cannot pin main'
   for run_state in queued in_progress waiting requested pending; do
@@ -350,10 +378,14 @@ make_plan() {
     rows+="$row"$'\n'
   done < <(jq -c '.[]' <<< "$list")
   proposals=$(open_prs) || proposals=null
+  while IFS= read -r entry; do
+    slot_states+="$(slot_state "$(jq -r .pr <<< "$entry")" "$(jq -r .head <<< "$entry")")"$'\n'
+  done < <(jq -c '.[]' <<< "$slots")
   end=$(main_head) || die 'cannot recheck main'
   [ "$end" = "$tip" ] || die 'main moved during planning; retry'
-  jq -s --arg main "$tip" --argjson slots "$slots" --argjson max "$slot_max" --argjson next "$proposals" '
-    {main:$main,slots:$slots,available_slots:([0,($max-($slots|length))]|max),
+  jq -s --arg main "$tip" --argjson slots "$slots" --argjson max "$slot_max" --argjson next "$proposals" \
+    --argjson states "$(jq -cs . <<< "$slot_states")" '
+    {main:$main,slots:$slots,slot_states:$states,available_slots:([0,($max-($slots|length))]|max),
      runs:[.[]|select(.decision!="STALE")],stale_runs:[.[]|select(.decision=="STALE")],next_slot_candidates:$next}' <<< "$rows"
 }
 
@@ -364,6 +396,8 @@ if [ "$command" = plan ]; then
     jq -r 'select(.stale_runs|length>0)
       | "STALE (queued over 24h, excluded from cancellation and CI occupancy)",
         (.stale_runs[] | [.id,.workflow,.branch,.head,.reason] | @tsv)' <<< "$plan"
+    jq -r '.slot_states[] | select(.state=="IDLE" or .state=="UNKNOWN" or .state=="MOVED")
+      | "SLOT \(.state) #\(.pr) \(.head) \(.reason)"' <<< "$plan"
     jq -r '"available slots: \(.available_slots)", (.next_slot_candidates |
       if .==null then "next slots: UNKNOWN" else .[] | "next slot: #\(.pr) \(.head) size: \(.files)/+\(.additions); blocks: \(
         if .blocks==null then "unknown" elif (.blocks|length)==0 then "none" else .blocks|join(", ") end)" end)' <<< "$plan"

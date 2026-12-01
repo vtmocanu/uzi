@@ -107,6 +107,12 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   alongside main CI with `S/ci-lane.sh grant PR FULL_SHA --owner NAME`, then
   `S/ci-lane.sh release PR` after the slot is no longer needed. Use `list` to see grants.
   Keep the local slot state outside the checkout.
+  `plan` prints `SLOT IDLE` for a grant whose PR is still at the granted head, whose
+  latest CI and KinD Smoke runs there are all completed with one red, and whose last
+  finished over 30 minutes ago (`UZI_CI_IDLE_SECONDS`). It is report-only. Before
+  releasing, recheck the grant, the PR head and the run attempts, and tell the owner.
+  Put that PR first in line once a reviewed new head or an approved same-head rerun is
+  ready. `SLOT MOVED` means re-grant the new head first; `SLOT UNKNOWN` means check by hand.
   Size grants in jobs using the readiness report, including queued demand and
   companion workflows. A push without a slot is allowed. Identify the CI and KinD Smoke
   runs created for its exact head. For a queued run, use
@@ -116,7 +122,15 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
   Codex packaged proof alone. LiveDB jobs and near-completion do not protect ungranted
   PR runs. Keep exact-head grants and PR runs an owner relies on, recorded with
   `relied_on: true` in the exact-head evidence.
-- **Low-risk main-CI option**: use only on the user's explicit request. Confirm an
+- **Docs-only main-CI pilot** (user delegated the call to lead and buddy, 2026-12-01):
+  the lane owner may use the low-risk main-CI option below without a per-PR user request
+  for a reviewed docs-only PR (no code, script, workflow, migration or generated file),
+  merged from a `main` whose latest CI and KinD are green. Allow at most two such
+  unverified merges since the last green main coverage; a replacement Actions run does
+  not reset the count. The PRs must share no files. Pause the pilot on a red or
+  unknown main result until it is green again.
+- **Low-risk main-CI option**: use only on the user's explicit request, or under the
+  docs-only pilot above. Confirm an
   approved, mergeable PR has no migration, trust-boundary change or exact-head CI
   obligation. It needs no PR CI slot. Use `merge.sh ... --expect-head FULL_SHA
   --main-ci-gate`. The flag refuses detected migration and trust markers or known red
