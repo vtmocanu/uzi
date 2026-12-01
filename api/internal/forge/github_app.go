@@ -378,7 +378,8 @@ var ErrRepoNotInConnection = errors.New("github app: repository is not covered b
 // ScopeCredentialToRepo narrows an App credential document to the one repository named by repoPath
 // ("owner/name"). The narrowed document mints a token for that repository alone, and the provider
 // cache, keyed by the whole document, keeps one entry per repository. A PAT, which cannot be narrowed,
-// is returned unchanged.
+// is returned unchanged. The credential lists bare repository names because one installation belongs
+// to one account, so the owner is implied by the installation and only the name is matched here.
 func ScopeCredentialToRepo(credential, repoPath string) (string, error) {
 	if !IsGitHubAppCredential(credential) {
 		return credential, nil
