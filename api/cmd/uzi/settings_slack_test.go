@@ -27,6 +27,11 @@ func slackPrefsQuietFixture() *apitypes.SlackNotifyPrefsDTO {
 	return p
 }
 
+// slackUnaffectedText is the last line of `get` and `set`: what the class choices leave alone and
+// what quiet hours may still hold.
+const slackUnaffectedText = "Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. " +
+	"Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet).\n"
+
 const slackClassLines = "Run finished (outcome): ping me\n" +
 	"Progress: card only\n" +
 	"Health: ping me\n" +
@@ -42,7 +47,7 @@ func TestSettingsSlackGetText(t *testing.T) {
 		"Quiet hours: off\n" +
 		"Decisions wait during quiet hours: no\n" +
 		"Time zone: UTC (Slack did not report a time zone)\n" +
-		"Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices\n"
+		slackUnaffectedText
 	if out != want {
 		t.Fatalf("output = %q, want %q", out, want)
 	}
@@ -89,7 +94,7 @@ func TestSettingsSlackGetQuietHours(t *testing.T) {
 				t.Fatalf("exit %d: %s", code, stderr)
 			}
 			want := slackClassLines + c.want +
-				"Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices\n"
+				slackUnaffectedText
 			if out != want {
 				t.Fatalf("output = %q, want %q", out, want)
 			}
@@ -149,6 +154,7 @@ func TestSettingsSlackSetFlagMapping(t *testing.T) {
 		{"several", []string{"--outcome", "ping", "--health", "card-only", "--automation", "off"},
 			uzicli.SlackPrefsUpdate{Outcome: &ping, Health: &cardOnly, Automation: &off}},
 		{"quiet overnight", []string{"--quiet", "22:00-08:00"}, uzicli.SlackPrefsUpdate{QuietStart: &nightStart, QuietEnd: &nightEnd}},
+		{"quiet with the en dash get prints", []string{"--quiet", "22:00–08:00"}, uzicli.SlackPrefsUpdate{QuietStart: &nightStart, QuietEnd: &nightEnd}},
 		{"quiet with equals", []string{"--quiet=22:00-08:00"}, uzicli.SlackPrefsUpdate{QuietStart: &nightStart, QuietEnd: &nightEnd}},
 		{"quiet within a day", []string{"--quiet", " 08:00-17:30 "}, uzicli.SlackPrefsUpdate{QuietStart: &dayStart, QuietEnd: &dayEnd}},
 		{"quiet from midnight to the last minute", []string{"--quiet", "00:00-23:59"}, uzicli.SlackPrefsUpdate{QuietStart: &midnight, QuietEnd: &lastMinute}},
@@ -211,6 +217,31 @@ func TestSettingsSlackSetQuietWireBody(t *testing.T) {
 	}
 }
 
+// The window `get` prints pastes straight back into `set --quiet`: the same window, sent unchanged.
+func TestSettingsSlackQuietRoundTrip(t *testing.T) {
+	out, _, code := runCLI(t, fakeEnv(&uzicli.FakeClient{SlackPrefs: slackPrefsQuietFixture()}), "settings", "slack", "get")
+	if code != 0 {
+		t.Fatalf("get exit %d", code)
+	}
+	window := ""
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, "Quiet hours: "); ok {
+			window = v
+		}
+	}
+	if window == "" || window == "off" {
+		t.Fatalf("get printed no quiet window: %q", out)
+	}
+	fc := &uzicli.FakeClient{}
+	if _, stderr, code := runCLI(t, fakeEnv(fc), "settings", "slack", "set", "--quiet", window); code != 0 {
+		t.Fatalf("set --quiet %q: exit %d: %s", window, code, stderr)
+	}
+	got, _ := json.Marshal(fc.LastSlackPrefsUpdate)
+	if want := `{"quiet_start":"22:00","quiet_end":"08:00"}`; string(got) != want {
+		t.Fatalf("pasted %q, sent %s, want %s", window, got, want)
+	}
+}
+
 func TestSettingsSlackSetRejectsBeforeRequest(t *testing.T) {
 	cases := [][]string{
 		{"--outcome", "off"},
@@ -239,7 +270,10 @@ func TestSettingsSlackSetRejectsBeforeRequest(t *testing.T) {
 		{"--quiet", "-08:00"},
 		{"--quiet", "22:00-08:00-09:00"},
 		{"--quiet", "22:00 - 08:00"},
-		{"--quiet", "22:00–08:00"},
+		{"--quiet", "24:00–08:00"},
+		{"--quiet", "22:00–22:00"},
+		{"--quiet", "22:00 – 08:00"},
+		{"--quiet", "22:00\u201408:00"},
 		{"--quiet", "+2:00-08:00"},
 		{"--quiet", "ab:cd-ef:gh"},
 		{"--quiet", "on"},
@@ -310,7 +344,7 @@ func TestSettingsSlackSetRendersResult(t *testing.T) {
 		"Quiet hours: off\n",
 		"Decisions wait during quiet hours: no\n",
 		"Time zone: UTC (Slack did not report a time zone)\n",
-		"Always posted: decisions,",
+		"Not affected by the ping choices above: decisions,",
 	} {
 		if !strings.Contains(out, line) {
 			t.Errorf("output lacks %q: %s", line, out)

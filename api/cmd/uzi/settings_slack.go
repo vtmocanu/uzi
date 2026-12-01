@@ -10,8 +10,11 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
 
-// slackAlwaysPostedLine names the Slack posts no preference turns off.
-const slackAlwaysPostedLine = "Always posted: decisions, holds that need you, scope-capped completions, credential switches, account notices"
+// slackUnaffectedLine names the Slack posts the per-class choices do not turn off, and says what
+// quiet hours do to them: all but account notices can wait for the window to end, decisions only
+// with the opt-in.
+const slackUnaffectedLine = "Not affected by the ping choices above: decisions, holds that need you, scope-capped completions, credential switches, account notices. " +
+	"Quiet hours can hold all but account notices until the window ends (decisions only with --decisions-respect-quiet)."
 
 // slackPrefClass describes one configurable Slack notification class (PRD #4849): its flag, the
 // values the server accepts for it (wire spelling) and how `get` labels it.
@@ -35,9 +38,11 @@ func newSettingsSlackCmd(env Env, gf *globalFlags) *cobra.Command {
 		Short: "Show or set which Slack events ping you",
 		Long: "Show or set which Slack events ping you. Each class is either ping (a Slack message\n" +
 			"that notifies you) or card only (the live run card updates quietly); automation can\n" +
-			"also be off. Decisions, holds that need you, scope-capped completions, credential\n" +
-			"switches and account notices always post.\n\n" +
-			"Quiet hours hold pings back until the window ends, then post one summary. The\n" +
+			"also be off. Decisions, holds that need you, scope-capped completions and credential\n" +
+			"switches are not affected by these choices, and account notices always post.\n\n" +
+			"Quiet hours hold pings back until the window ends, then post one summary. They hold\n" +
+			"back holds that need you, scope-capped completions and credential switches too, and\n" +
+			"decisions only with --decisions-respect-quiet; account notices are never held. The\n" +
 			"window is read in your Slack time zone, or UTC when Slack did not report one.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
@@ -76,9 +81,10 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 			"current value.\n\n" +
 			"--outcome, --progress and --health take ping or card-only. --automation takes ping or off.\n\n" +
 			"--quiet takes a window as HH:MM-HH:MM (24-hour, in your Slack time zone, for example\n" +
-			"22:00-08:00; it may cross midnight and the two times must differ), or off to turn quiet\n" +
-			"hours off. --decisions-respect-quiet makes plans and questions that need you wait for\n" +
-			"the window to end too; --decisions-respect-quiet=false turns that off.",
+			"22:00-08:00; it may cross midnight and the two times must differ; the en dash that get\n" +
+			"prints works too), or off to turn quiet hours off. --decisions-respect-quiet makes\n" +
+			"plans and questions that need you wait for the window to end too;\n" +
+			"--decisions-respect-quiet=false turns that off.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var req uzicli.SlackPrefsUpdate
@@ -134,14 +140,15 @@ func newSettingsSlackSetCmd(env Env, gf *globalFlags) *cobra.Command {
 }
 
 // parseSlackQuiet reads the --quiet value: off (both times empty, which turns quiet hours off) or
-// a window as exactly HH:MM-HH:MM, with 00:00 to 23:59 on each side and different times. The server
-// revalidates; this only gives the early, readable message before any request.
+// a window as exactly HH:MM-HH:MM, with 00:00 to 23:59 on each side and different times. The
+// separator may also be the en dash `settings slack get` prints, so its output pastes back. The
+// server revalidates; this only gives the early, readable message before any request.
 func parseSlackQuiet(s string) (start, end string, err error) {
 	v := strings.TrimSpace(s)
 	if strings.EqualFold(v, "off") {
 		return "", "", nil
 	}
-	start, end, ok := strings.Cut(v, "-")
+	start, end, ok := strings.Cut(strings.ReplaceAll(v, "–", "-"), "-")
 	if !ok || !validSlackClock(start) || !validSlackClock(end) {
 		return "", "", fmt.Errorf("invalid --quiet %q: use HH:MM-HH:MM in 24-hour time (for example 22:00-08:00), or off", s)
 	}
@@ -234,7 +241,7 @@ func slackZoneLine(p apitypes.SlackNotifyPrefsDTO) string {
 
 // printSlackPrefs renders the preferences for `settings slack get` and `settings slack set`: the
 // DTO under --json, else one line per class, the quiet hours and their zone, and the line naming
-// what always posts.
+// what the class choices leave alone.
 func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) error {
 	if p.Format == uzicli.FormatJSON {
 		return p.JSON(prefs)
@@ -255,7 +262,7 @@ func printSlackPrefs(p *uzicli.Printer, prefs apitypes.SlackNotifyPrefsDTO) erro
 	if line := slackZoneLine(prefs); line != "" {
 		p.Println(line)
 	}
-	p.Println(slackAlwaysPostedLine)
+	p.Println(slackUnaffectedLine)
 	return nil
 }
 

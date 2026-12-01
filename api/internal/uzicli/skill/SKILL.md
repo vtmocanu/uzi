@@ -407,8 +407,10 @@ uzi version
   `card only` or `off`, then the quiet hours (`Quiet hours: 22:00–08:00`, or `off`),
   `Decisions wait during quiet hours: yes|no`, the zone the window is read in
   (`Time zone: Europe/Bucharest (from Slack)`, or `Time zone: UTC (Slack did not report a
-  time zone)`), and a line naming what always posts (decisions, holds that need you,
-  scope-capped completions, credential switches, account notices). `--json` returns
+  time zone)`), and a line naming what the class choices do not affect (decisions, holds
+  that need you, scope-capped completions, credential switches, account notices; quiet
+  hours can hold all but account notices until the window ends, decisions only with
+  `--decisions-respect-quiet`). `--json` returns
   `{outcome, progress, health, automation, quiet_start, quiet_end, decisions_respect_quiet,
   tz, tz_source}`: the class values are `ping`, `card_only` and `off`; `quiet_start` and
   `quiet_end` are `HH:MM` or both `""` (quiet hours off); `tz` is read-only and
@@ -418,9 +420,11 @@ uzi version
   choose, per class, a Slack ping or only the live run card (`card-only`, `card_only` is
   accepted too); `--automation` takes `ping` or `off`. `--quiet 22:00-08:00` holds pings
   back during that window, read in your Slack time zone (UTC when Slack reported none),
-  and posts one summary when it ends; the window may cross midnight, times are 24-hour
-  `HH:MM` with two digits each, and the start and end must differ. `--quiet off` turns
-  quiet hours off. `--decisions-respect-quiet` also makes plans and questions that need you
+  and posts one summary when it ends; holds that need you, scope-capped completions and
+  credential switches wait too, account notices never do. The window may cross midnight,
+  times are 24-hour `HH:MM` with two digits each, the start and end must differ, and the
+  en dash `get` prints (`22:00–08:00`) is accepted in place of the hyphen. `--quiet off`
+  turns quiet hours off. `--decisions-respect-quiet` also makes plans and questions that need you
   wait for the window to end (`=false` turns that off; it takes effect only while quiet
   hours are set). Only the flags you pass are sent (a setting you omit keeps its value) and
   at least one is required. Prints the resulting preferences like `get` (`--json` the same
