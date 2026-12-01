@@ -3,13 +3,14 @@
 // enable toggle (default on), a manual member-ID override for when the email
 // auto-match misses, and a self-test DM. All writes are self-scoped — a user can
 // only ever touch their own mapping. Below the toggle, a per-event-class choice
-// (PRD #4849) of whether uzi pings you or only updates the live run card.
+// (PRD #4849) of whether uzi pings you or only updates the live run card, then
+// quiet hours (PRD #4850): a daily window during which pings wait for one summary.
 
 import { useState } from "react";
 import { api, type SlackLink, type SlackNotifyPrefs, type SlackNotifyPrefsPatch } from "../lib/api";
 import { errorMessage } from "../lib/apiError";
 import { useAsyncData } from "../lib/useAsyncData";
-import { Alert, Badge, type BadgeTone, Button, Card, Field, Input, SectionTitle, Select, Skeleton } from "./ui";
+import { Alert, Badge, type BadgeTone, Button, Card, Field, Input, SectionTitle, Select, Skeleton, Toggle } from "./ui";
 import { DocLink } from "./DocLink";
 import { DOC_SLACK } from "../lib/doclinks";
 
@@ -39,9 +40,80 @@ const PING_OR_CARD: PrefOption[] = [
 
 // One row per configurable event class. Decisions, owner-action holds and account notices
 // always post, so they have no row (see ALWAYS_POSTED below). Automation offers Off rather
-// than Card only, and no digest option until the digest work (#4850) ships.
+// than Card only, and no digest option until the daily digest (#4850 M2) ships.
 // The class choices a row edits; the quiet-hours fields and the read-only zone have their own controls.
 type ClassPrefKey = "outcome" | "progress" | "health" | "automation";
+// What an in-flight save is writing: one class, the quiet window, or the decision opt-in. One
+// save at a time: every preference control is disabled while any of them is pending.
+type SavingKey = ClassPrefKey | "quiet" | "decisions";
+
+// The window the switch offers when none was saved before: the PRD's example night.
+const DEFAULT_QUIET_START = "22:00";
+const DEFAULT_QUIET_END = "08:00";
+const DAY_MINUTES = 24 * 60;
+
+const clockMinutes = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+
+// quietWindowError mirrors the server's check on a window being saved (both times set, and
+// not the same time), so a pair the API would refuse never leaves the browser. "" = savable.
+function quietWindowError(start: string, end: string): string {
+  if (start === "" || end === "") return "Set both a start and an end time.";
+  if (start === end) return "Start and end must be different times.";
+  return "";
+}
+
+// formatSpan renders a window length in minutes as "10 h", "9 h 30 min" or "45 min".
+function formatSpan(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+// quietSummary says in words what QuietDayStrip draws: how long the window is, and that it
+// ends the next day when it crosses midnight. It does not repeat the times: the inputs show
+// them in the browser's own clock format, which may be 12-hour.
+function quietSummary(start: string, end: string): string {
+  const s = clockMinutes(start);
+  const e = clockMinutes(end);
+  const span = formatSpan((e - s + DAY_MINUTES) % DAY_MINUTES);
+  return e < s ? `Quiet for ${span} a day, ending the next day.` : `Quiet for ${span} a day.`;
+}
+
+const DAY_TICKS = ["00:00", "06:00", "12:00", "18:00", "24:00"];
+
+// QuietDayStrip draws the quiet window on one day, midnight to midnight, so a window that
+// crosses midnight reads as what it is: both ends of the day shaded. Decorative (aria-hidden);
+// the sentence under it says the same in words.
+function QuietDayStrip({ start, end }: { start: string; end: string }) {
+  const s = clockMinutes(start);
+  const e = clockMinutes(end);
+  const spans = (s < e ? [[s, e]] : [[s, DAY_MINUTES], [0, e]]).filter(([a, b]) => b > a);
+  const pct = (minutes: number) => `${(minutes / DAY_MINUTES) * 100}%`;
+  return (
+    <div aria-hidden="true" className="w-full max-w-sm">
+      <div className="relative h-2 overflow-hidden rounded-full bg-raised ring-1 ring-edge">
+        {spans.map(([a, b]) => (
+          <span key={a} className="absolute inset-y-0 bg-brand" style={{ left: pct(a), width: pct(b - a) }} />
+        ))}
+      </div>
+      <div className="relative mt-1 h-3.5 text-[10px] leading-none tabular-nums text-faint">
+        {DAY_TICKS.map((tick, i) => (
+          <span
+            key={tick}
+            className="absolute top-0"
+            style={{
+              left: pct(i * 6 * 60),
+              transform: i === 0 ? undefined : i === DAY_TICKS.length - 1 ? "translateX(-100%)" : "translateX(-50%)",
+            }}
+          >
+            {tick}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 const PREF_ROWS: { key: ClassPrefKey; label: string; hint: string; options: PrefOption[] }[] = [
   { key: "outcome", label: "Run finished", hint: "Completed, failed, cancelled", options: PING_OR_CARD },
@@ -80,34 +152,147 @@ export function SlackNotifications() {
   const [error, setError] = useState("");
 
   const [prefs, setPrefs] = useState<SlackNotifyPrefs | null>(null);
-  const [savingPref, setSavingPref] = useState<ClassPrefKey | null>(null);
+  const [saving, setSaving] = useState<SavingKey | null>(null);
+
+  // Quiet hours are edited as a draft: the switch and the two times change locally, and only
+  // Save (or turning the switch off) writes. The draft survives other saves, and turning the
+  // switch back on offers the last times again.
+  const [quietOn, setQuietOn] = useState(false);
+  const [draftStart, setDraftStart] = useState("");
+  const [draftEnd, setDraftEnd] = useState("");
+  const [quietError, setQuietError] = useState("");
+  const [quietJustSaved, setQuietJustSaved] = useState(false);
+
+  // adoptQuiet makes the draft follow a saved window. A cleared window keeps the draft times
+  // so they come back if the switch is turned on again.
+  const adoptQuiet = (p: SlackNotifyPrefs) => {
+    setQuietOn(p.quiet_start !== "");
+    if (p.quiet_start !== "") {
+      setDraftStart(p.quiet_start);
+      setDraftEnd(p.quiet_end);
+    }
+  };
+
   const { loading: prefsLoading, error: prefsLoadError } = useAsyncData(
     async ({ isCurrent }) => {
       const loaded = await api.getMySlackPrefs();
       if (!isCurrent()) return;
       setPrefs(loaded);
+      adoptQuiet(loaded);
     },
     [],
     { fallback: "Failed to load Slack ping preferences" },
   );
 
+  // putPrefs sends one partial update. `shown` is what the controls show while it is in
+  // flight; a failure puts the previous preferences back, hands the server's message to
+  // `report` and returns null. Returns the saved preferences on success.
+  const putPrefs = async (
+    key: SavingKey,
+    patch: SlackNotifyPrefsPatch,
+    shown: SlackNotifyPrefs,
+    report: (message: string) => void,
+    fallback: string,
+  ): Promise<SlackNotifyPrefs | null> => {
+    if (prefs === null) return null;
+    const previous = prefs;
+    setError("");
+    setNotice("");
+    setQuietError("");
+    setSaving(key);
+    setPrefs(shown);
+    try {
+      const saved = await api.setMySlackPrefs(patch);
+      setPrefs(saved);
+      return saved;
+    } catch (err) {
+      setPrefs(previous);
+      report(errorMessage(err, fallback));
+      return null;
+    } finally {
+      setSaving(null);
+    }
+  };
+
   // Saves one class (a PUT with just that key). The select shows the new value at once; a
   // failure puts the previous value back and reports the error.
   const savePref = async (key: ClassPrefKey, value: string) => {
     if (prefs === null) return;
+    await putPrefs(
+      key,
+      { [key]: value } as SlackNotifyPrefsPatch,
+      { ...prefs, [key]: value } as SlackNotifyPrefs,
+      setError,
+      "Failed to save the Slack ping preference",
+    );
+  };
+
+  // Saves the drafted window, both times in one PUT. A refusal (400, or 409 when another save
+  // raced this one) shows the server's message and puts the saved window back in the draft.
+  const saveQuiet = async () => {
+    if (prefs === null || quietWindowError(draftStart, draftEnd) !== "") return;
     const previous = prefs;
-    setError("");
-    setNotice("");
-    setSavingPref(key);
-    setPrefs({ ...prefs, [key]: value } as SlackNotifyPrefs);
-    try {
-      setPrefs(await api.setMySlackPrefs({ [key]: value } as SlackNotifyPrefsPatch));
-    } catch (err) {
-      setPrefs(previous);
-      setError(errorMessage(err, "Failed to save the Slack ping preference"));
-    } finally {
-      setSavingPref(null);
+    const saved = await putPrefs(
+      "quiet",
+      { quiet_start: draftStart, quiet_end: draftEnd },
+      { ...prefs, quiet_start: draftStart, quiet_end: draftEnd },
+      setQuietError,
+      "Failed to save quiet hours",
+    );
+    if (saved !== null) {
+      adoptQuiet(saved);
+      setQuietJustSaved(true);
+    } else {
+      adoptQuiet(previous);
     }
+  };
+
+  // The switch: turning it on only opens the draft (Save writes it); turning it off clears a
+  // saved window at once with both times "", and just closes a draft that was never saved.
+  const toggleQuiet = async (on: boolean) => {
+    if (prefs === null) return;
+    setQuietError("");
+    setQuietJustSaved(false);
+    if (on) {
+      setQuietOn(true);
+      if (draftStart === "" && draftEnd === "") {
+        setDraftStart(DEFAULT_QUIET_START);
+        setDraftEnd(DEFAULT_QUIET_END);
+      }
+      return;
+    }
+    setQuietOn(false);
+    if (prefs.quiet_start === "") return;
+    const previous = prefs;
+    const saved = await putPrefs(
+      "quiet",
+      { quiet_start: "", quiet_end: "" },
+      { ...prefs, quiet_start: "", quiet_end: "" },
+      setQuietError,
+      "Failed to turn quiet hours off",
+    );
+    adoptQuiet(saved ?? previous);
+  };
+
+  // Saves the decision opt-in at once, like the class selects.
+  const saveDecisions = async (on: boolean) => {
+    if (prefs === null) return;
+    await putPrefs(
+      "decisions",
+      { decisions_respect_quiet: on },
+      { ...prefs, decisions_respect_quiet: on },
+      setQuietError,
+      "Failed to save the decision setting",
+    );
+  };
+
+  const editDraft = (which: "start" | "end", value: string) => {
+    // A time input reports "HH:MM" at minute steps; a browser that adds seconds is cut back.
+    const hhmm = value.slice(0, 5);
+    if (which === "start") setDraftStart(hhmm);
+    else setDraftEnd(hhmm);
+    setQuietError("");
+    setQuietJustSaved(false);
   };
 
   const toggleNotify = async (notify: boolean) => {
@@ -163,6 +348,12 @@ export function SlackNotifications() {
   // useful, so every write path is disabled (the card stays visible). All other
   // workspace states leave the controls to their normal link-state rules.
   const controlsDisabled = link?.workspace === "unconfigured";
+  // Every preference control follows one rule: Slack notifications on, Slack configured on
+  // this instance, and no preference save in flight.
+  const prefsLocked = !link?.notify || controlsDisabled;
+  const prefsDisabled = prefsLocked || saving !== null;
+  const quietDirty = quietOn && prefs !== null && (draftStart !== prefs.quiet_start || draftEnd !== prefs.quiet_end);
+  const quietInvalid = quietOn ? quietWindowError(draftStart, draftEnd) : "";
 
   return (
     <Card className="space-y-5">
@@ -241,13 +432,13 @@ export function SlackNotifications() {
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
-                          {savingPref === row.key && <span className="text-xs text-muted">Saving…</span>}
+                          {saving === row.key && <span className="text-xs text-muted">Saving…</span>}
                           <div className="w-36">
                             <Select
                               id={`slack-pref-${row.key}`}
                               aria-describedby={`slack-pref-${row.key}-hint`}
                               value={prefs[row.key]}
-                              disabled={!link.notify || controlsDisabled || savingPref !== null}
+                              disabled={prefsDisabled}
                               onChange={(e) => savePref(row.key, e.target.value)}
                             >
                               {row.options.map((o) => (
@@ -272,6 +463,130 @@ export function SlackNotifications() {
               )
             )}
           </div>
+
+          {!prefsLoading && prefs !== null && (
+            <div className="space-y-3 border-t border-edge pt-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-sm font-medium text-fg">Quiet hours</h3>
+                  <p id="slack-quiet-hint" className="mt-1 max-w-prose text-xs text-muted">
+                    Pings for run outcomes, progress, health, holds and automation wait until the window
+                    ends, then arrive as one “While you were away” summary. The live run card keeps
+                    updating, and account notices still post.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 pt-0.5">
+                  {saving === "quiet" && <span className="text-xs text-muted">Saving…</span>}
+                  <Toggle
+                    label="Quiet hours"
+                    aria-describedby="slack-quiet-hint"
+                    checked={quietOn}
+                    disabled={prefsDisabled}
+                    focusableWhenDisabled={!prefsLocked}
+                    onChange={(on) => void toggleQuiet(on)}
+                  />
+                </div>
+              </div>
+
+              {quietOn && (
+                <fieldset className="space-y-3">
+                  <legend className="sr-only">Quiet hours window</legend>
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="space-y-1">
+                      <label htmlFor="slack-quiet-start" className="block text-xs font-medium text-muted">
+                        Start
+                      </label>
+                      <Input
+                        id="slack-quiet-start"
+                        type="time"
+                        step={60}
+                        className="w-32 tabular-nums aria-invalid:border-danger/70"
+                        value={draftStart}
+                        disabled={prefsDisabled}
+                        aria-invalid={quietInvalid !== "" || undefined}
+                        aria-describedby={quietInvalid ? "slack-quiet-invalid slack-quiet-zone" : "slack-quiet-zone"}
+                        onChange={(e) => editDraft("start", e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="slack-quiet-end" className="block text-xs font-medium text-muted">
+                        End
+                      </label>
+                      <Input
+                        id="slack-quiet-end"
+                        type="time"
+                        step={60}
+                        className="w-32 tabular-nums aria-invalid:border-danger/70"
+                        value={draftEnd}
+                        disabled={prefsDisabled}
+                        aria-invalid={quietInvalid !== "" || undefined}
+                        aria-describedby={quietInvalid ? "slack-quiet-invalid slack-quiet-zone" : "slack-quiet-zone"}
+                        onChange={(e) => editDraft("end", e.target.value)}
+                      />
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <Button
+                        type="button"
+                        disabled={prefsDisabled || !quietDirty || quietInvalid !== ""}
+                        onClick={() => void saveQuiet()}
+                      >
+                        Save quiet hours
+                      </Button>
+                      <span aria-live="polite" className="text-xs text-muted">
+                        {saving === null && quietInvalid === "" && (quietDirty ? "Not saved yet" : quietJustSaved ? "Saved" : "")}
+                      </span>
+                    </div>
+                  </div>
+                  {quietInvalid ? (
+                    <p id="slack-quiet-invalid" className="text-xs text-danger">
+                      {quietInvalid}
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <QuietDayStrip start={draftStart} end={draftEnd} />
+                      <p className="text-xs text-muted">{quietSummary(draftStart, draftEnd)}</p>
+                    </div>
+                  )}
+                  <p id="slack-quiet-zone" className="text-xs text-muted">
+                    {prefs.tz_source === "slack"
+                      ? `Times use your Slack time zone: ${prefs.tz}.`
+                      : "Times are using UTC: Slack did not report a time zone."}
+                  </p>
+                </fieldset>
+              )}
+
+              {quietError && <Alert message={quietError} />}
+
+              <div className="flex items-start gap-3">
+                <input
+                  id="slack-quiet-decisions"
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-brand aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  checked={prefs.decisions_respect_quiet}
+                  disabled={prefsLocked || !quietOn}
+                  aria-disabled={saving !== null || undefined}
+                  aria-describedby="slack-quiet-decisions-hint"
+                  onChange={(e) => {
+                    // A pending save keeps this focusable but inert (see aria-disabled).
+                    if (!prefsDisabled && quietOn) void saveDecisions(e.target.checked);
+                  }}
+                />
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor="slack-quiet-decisions"
+                    className={prefsLocked || !quietOn ? "text-sm text-faint" : "text-sm text-fg"}
+                  >
+                    Let decisions wait too
+                  </label>
+                  <p id="slack-quiet-decisions-hint" className="text-xs text-muted">
+                    Plan approvals and questions wait too, and post to their run's thread when the window
+                    ends.{!quietOn && " Turn on quiet hours to choose this."}
+                  </p>
+                </div>
+                {saving === "decisions" && <span className="text-xs text-muted">Saving…</span>}
+              </div>
+            </div>
+          )}
 
           <div className="space-y-3">
             <Field label="Slack member ID override" htmlFor="slack-override">

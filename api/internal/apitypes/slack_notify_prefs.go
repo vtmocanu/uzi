@@ -19,7 +19,10 @@ const (
 
 // Where the time zone behind the quiet window came from (SlackNotifyPrefsDTO.TZSource): the zone
 // Slack reported for the linked member, or UTC because Slack reported none (missing, invalid, not
-// yet fetched, or fetched for a different Slack member).
+// yet fetched, or fetched for a different Slack member). SlackTZSourceUTCFallback is also returned
+// when the zone could not be read: a PUT whose save committed answers 200 with the saved
+// preferences and the UTC fallback if its follow-up read fails. A client's "using UTC" line is
+// therefore a best-effort description, not proof that Slack reported no zone.
 const (
 	SlackTZSourceSlack       = "slack"
 	SlackTZSourceUTCFallback = "utc_fallback"

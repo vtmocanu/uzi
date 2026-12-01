@@ -781,44 +781,82 @@ const brandingAssets: { app: boolean; brand: boolean } = { app: false, brand: fa
 // no ENV overlay in the demo, so every key's source is db/default.
 const slackSecrets: Record<string, boolean> = { slack_bot_token: false, slack_app_token: false };
 
+// The `slack-linked` demo scenario (`/settings?mock=slack-linked`, PRD #4850) gives the
+// member a confirmed Slack link on a connected workspace, so Settings → Notifications has
+// live controls (class pings, quiet hours) in the demo. It models only the member's own
+// view: the admin slack_status below stays "disabled".
+const slackLinkedDemo = mockScenario() === "slack-linked";
+
 // The current user's Slack linking state (PRD #25 M3). The demo starts unlinked;
 // setting an override moves it to "pending" (a real deployment would then DM the
 // target a Confirm card), and there is no inbound socket here to confirm it.
-let slackLink: Omit<SlackLink, "state" | "workspace"> = { member_id: null, notify: true, resolved_id: null, confirmed: false };
+let slackLink: Omit<SlackLink, "state" | "workspace"> = slackLinkedDemo
+  ? { member_id: null, notify: true, resolved_id: "U0DEMO4850", confirmed: true }
+  : { member_id: null, notify: true, resolved_id: null, confirmed: false };
 
 // slackLinkResponse derives the state field the real API returns, so the mock and
 // the server never disagree on how member_id/resolved_id/confirmed map to a state.
 // workspace mirrors the admin slack_status: the demo has no real socket, so Slack
-// is always "disabled" (see settingsResponse), which maps to "unconfigured" here.
+// is always "disabled" (see settingsResponse), which maps to "unconfigured" here,
+// except in the slack-linked scenario above.
 function slackLinkResponse(): { slack: SlackLink } {
   const state: SlackLink["state"] = !slackLink.resolved_id
     ? "unlinked"
     : slackLink.confirmed
       ? "confirmed"
       : "pending";
-  return { slack: { ...slackLink, state, workspace: "unconfigured" } };
+  return { slack: { ...slackLink, state, workspace: slackLinkedDemo ? "connected" : "unconfigured" } };
 }
 
-// The current user's Slack ping preferences (PRD #4849): every class pings until changed.
+// The demo member's Slack time zone, reported by Slack once the link is confirmed. Like the
+// server's fence, the zone counts only for a confirmed link; otherwise quiet hours are read
+// in UTC and the prefs say so (tz_source "utc_fallback").
+const MOCK_SLACK_TZ = "Europe/Bucharest";
+function slackPrefsZone(): Pick<SlackNotifyPrefs, "tz" | "tz_source"> {
+  return slackLink.confirmed && slackLink.resolved_id
+    ? { tz: MOCK_SLACK_TZ, tz_source: "slack" }
+    : { tz: "UTC", tz_source: "utc_fallback" };
+}
+
+// The current user's Slack ping preferences (PRD #4849): every class pings and no quiet
+// hours until changed. The slack-linked scenario starts with the PRD's example window.
 // slackPrefsAllowed mirrors the server's validation per class; "digest_only" is refused
-// for every class until the digest work (#4850) lands, like the real PUT.
-let slackPrefs: SlackNotifyPrefs = {
+// for every class until the daily digest (#4850 M2) lands, like the real PUT. The zone is
+// not stored here: every response derives it from the link (slackPrefsZone).
+let slackPrefs: Omit<SlackNotifyPrefs, "tz" | "tz_source"> = {
   outcome: "ping",
   progress: "ping",
   health: "ping",
   automation: "ping",
-  quiet_start: "",
-  quiet_end: "",
+  quiet_start: slackLinkedDemo ? "22:00" : "",
+  quiet_end: slackLinkedDemo ? "08:00" : "",
   decisions_respect_quiet: false,
-  tz: "UTC",
-  tz_source: "utc_fallback",
 };
+const slackPrefsResponse = (): SlackNotifyPrefs => ({ ...slackPrefs, ...slackPrefsZone() });
 const slackPrefsAllowed: Record<"outcome" | "progress" | "health" | "automation", readonly string[]> = {
   outcome: ["ping", "card_only"],
   progress: ["ping", "card_only"],
   health: ["ping", "card_only"],
   automation: ["ping", "off"],
 };
+
+// The server's "HH:MM" rule for a quiet time: exactly two digits, a colon, two digits,
+// 00:00 to 23:59 ("7:00", "24:00" and "22:00:00" are refused).
+const isQuietClock = (v: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
+// slackQuietError mirrors the handler's slackQuietParams messages, in its order, for a body
+// that names at least one of the two times. "" = valid.
+function slackQuietError(start: string | undefined, end: string | undefined): string {
+  if (start === undefined || end === undefined) return "quiet_start and quiet_end must be sent together";
+  if (start === "" && end === "") return "";
+  if ((start === "") !== (end === "")) {
+    return "quiet_start and quiet_end must both be times, or both empty to turn quiet hours off";
+  }
+  if (!isQuietClock(start)) return "quiet_start must be a time as HH:MM, from 00:00 to 23:59";
+  if (!isQuietClock(end)) return "quiet_end must be a time as HH:MM, from 00:00 to 23:59";
+  if (start === end) return "quiet_start and quiet_end must be different times";
+  return "";
+}
 
 // PRD #4212 worker settings the demo lets an admin reset. A key reads "db" once it holds a
 // non-default value or was saved explicitly, else "default" (the demo has no env overlay).
@@ -2266,21 +2304,47 @@ export const settingsApi = {
     }
     return delay(slackLinkResponse());
   },
-  getMySlackPrefs: async () => delay({ ...slackPrefs }),
+  getMySlackPrefs: async () => delay(slackPrefsResponse()),
+  // A partial update with the handler's rules and messages, in its order: the strict decode
+  // (an unknown field, tz and tz_source included, or a wrong type refuses the whole body; a
+  // JSON null counts as omitted), then each class, then the quiet window, which is one setting.
   setMySlackPrefs: async (patch: SlackNotifyPrefsPatch) => {
-    const entries = Object.entries(patch ?? {}) as [string, unknown][];
-    if (entries.length === 0) throw new ApiError(400, "no preferences to update");
-    const next: Record<string, unknown> = { ...slackPrefs };
-    for (const [key, value] of entries) {
-      const allowed = slackPrefsAllowed[key as keyof typeof slackPrefsAllowed];
-      if (!allowed) throw new ApiError(400, `unknown Slack preference: ${key}`);
-      if (typeof value !== "string" || !allowed.includes(value)) {
-        throw new ApiError(400, `invalid value for Slack preference ${key}`);
+    const body = Object.entries((patch ?? {}) as Record<string, unknown>);
+    const given: Record<string, string | boolean> = {};
+    for (const [key, value] of body) {
+      const isClass = Object.prototype.hasOwnProperty.call(slackPrefsAllowed, key);
+      const wantsString = isClass || key === "quiet_start" || key === "quiet_end";
+      if (!wantsString && key !== "decisions_respect_quiet") throw new ApiError(400, "invalid request body");
+      if (value === null || value === undefined) continue;
+      if (wantsString ? typeof value !== "string" : typeof value !== "boolean") {
+        throw new ApiError(400, "invalid request body");
       }
-      next[key] = value;
+      given[key] = value as string | boolean;
     }
-    slackPrefs = next as unknown as SlackNotifyPrefs;
-    return delay({ ...slackPrefs });
+    if (Object.keys(given).length === 0) {
+      throw new ApiError(
+        400,
+        "at least one of outcome, progress, health, automation, quiet_start with quiet_end, or decisions_respect_quiet is required",
+      );
+    }
+    const next = { ...slackPrefs };
+    for (const [key, allowed] of Object.entries(slackPrefsAllowed) as [keyof typeof slackPrefsAllowed, readonly string[]][]) {
+      const value = given[key];
+      if (value === undefined) continue;
+      if (!allowed.includes(value as string)) throw new ApiError(400, `${key} must be one of: ${allowed.join(", ")}`);
+      Object.assign(next, { [key]: value });
+    }
+    if ("quiet_start" in given || "quiet_end" in given) {
+      const start = given.quiet_start as string | undefined;
+      const end = given.quiet_end as string | undefined;
+      const message = slackQuietError(start, end);
+      if (message) throw new ApiError(400, message);
+      next.quiet_start = start ?? "";
+      next.quiet_end = end ?? "";
+    }
+    if (typeof given.decisions_respect_quiet === "boolean") next.decisions_respect_quiet = given.decisions_respect_quiet;
+    slackPrefs = next;
+    return delay(slackPrefsResponse());
   },
   testMySlackDM: async () => {
     if (!slackLink.resolved_id) throw new ApiError(400, "no linked Slack account to send a test DM to");

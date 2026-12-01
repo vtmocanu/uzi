@@ -888,6 +888,9 @@ export interface SlackLink {
 // midnight. decisions_respect_quiet lets plan and question cards wait for the window to
 // end too. tz and tz_source are read-only: the IANA zone the times are read in ("UTC"
 // when tz_source is "utc_fallback", meaning Slack reported none) and where it came from.
+// "utc_fallback" is also what a PUT answers when its save committed but the follow-up read
+// of the zone failed (the server still answers 200), so the zone line in Settings is a
+// best-effort description, not proof that Slack reported no zone.
 export interface SlackNotifyPrefs {
   outcome: "ping" | "card_only";
   progress: "ping" | "card_only";
