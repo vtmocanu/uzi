@@ -297,6 +297,65 @@ func (f *FakeClient) SetWeeklyWarningMargin(_ context.Context, marginPts int) (i
 	return marginPts, nil
 }
 
+// GetMySlackPrefs serves SlackPrefs; unset it answers 404 like a server that predates the route.
+func (f *FakeClient) GetMySlackPrefs(context.Context) (apitypes.SlackNotifyPrefsDTO, error) {
+	f.SlackPrefsGets++
+	if f.SlackPrefsErr != nil {
+		return apitypes.SlackNotifyPrefsDTO{}, f.SlackPrefsErr
+	}
+	if f.Err != nil {
+		return apitypes.SlackNotifyPrefsDTO{}, f.Err
+	}
+	if f.SlackPrefs == nil {
+		return apitypes.SlackNotifyPrefsDTO{}, Exitf(ExitNotFound, "not found")
+	}
+	return *f.SlackPrefs, nil
+}
+
+// SetMySlackPrefs records the update, applies its non-nil fields to SlackPrefs (the defaults when
+// unset) and answers the result, like the server's partial update.
+func (f *FakeClient) SetMySlackPrefs(_ context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error) {
+	f.SlackPrefsSets++
+	f.LastSlackPrefsUpdate = SlackPrefsUpdate{
+		Outcome:    copyStrPtr(req.Outcome),
+		Progress:   copyStrPtr(req.Progress),
+		Health:     copyStrPtr(req.Health),
+		Automation: copyStrPtr(req.Automation),
+	}
+	if f.SlackPrefsErr != nil {
+		return apitypes.SlackNotifyPrefsDTO{}, f.SlackPrefsErr
+	}
+	if f.Err != nil {
+		return apitypes.SlackNotifyPrefsDTO{}, f.Err
+	}
+	cur := apitypes.DefaultSlackNotifyPrefs()
+	if f.SlackPrefs != nil {
+		cur = *f.SlackPrefs
+	}
+	if req.Outcome != nil {
+		cur.Outcome = *req.Outcome
+	}
+	if req.Progress != nil {
+		cur.Progress = *req.Progress
+	}
+	if req.Health != nil {
+		cur.Health = *req.Health
+	}
+	if req.Automation != nil {
+		cur.Automation = *req.Automation
+	}
+	f.SlackPrefs = &cur
+	return cur, nil
+}
+
+func copyStrPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func (f *FakeClient) ListMemory(context.Context) ([]apitypes.AgentMemoryDTO, error) {
 	if f.Err != nil {
 		return nil, f.Err

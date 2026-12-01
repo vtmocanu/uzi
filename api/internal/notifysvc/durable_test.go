@@ -117,7 +117,7 @@ func (r *recordingSlacker) PublishNotification(u uuid.UUID, s SlackRender) {
 }
 
 func TestRedelivererPublishesClaimedRowsAndSkipsCorrupt(t *testing.T) {
-	good := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(), SlackAttempts: 2,
+	good := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(), Kind: "ci_autofix_halted", SlackAttempts: 2,
 		SlackRender: []byte(`{"title":"t","body":"b","link":"l","link_label":"ll","emoji":"e","facts":["f"]}`)}
 	bad := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(), SlackAttempts: 2,
 		SlackRender: []byte(`{not json`)}
@@ -133,7 +133,7 @@ func TestRedelivererPublishesClaimedRowsAndSkipsCorrupt(t *testing.T) {
 	if n != 2 || len(slk.renders) != 2 {
 		t.Fatalf("published %d (recorded %d), want 2", n, len(slk.renders))
 	}
-	want := SlackRender{Title: "t", Body: "b", Link: "l", LinkLabel: "ll", Emoji: "e", Facts: []string{"f"}, DeliveryID: good.ID}
+	want := SlackRender{Title: "t", Body: "b", Link: "l", LinkLabel: "ll", Emoji: "e", Facts: []string{"f"}, DeliveryID: good.ID, Kind: "ci_autofix_halted"}
 	if !reflect.DeepEqual(slk.renders[0], want) || slk.users[0] != good.UserID {
 		t.Errorf("first publish = %+v for %s, want %+v for %s", slk.renders[0], slk.users[0], want, good.UserID)
 	}
@@ -159,5 +159,52 @@ func TestRedelivererClaimErrorSurfaces(t *testing.T) {
 	_, err := NewRedeliverer(&fakeClaimer{err: boom}, &recordingSlacker{}, nil).Pass(context.Background())
 	if !errors.Is(err, boom) {
 		t.Errorf("err = %v, want wrapping boom", err)
+	}
+}
+
+// TestRedelivererSetsKindFromClaimedRow: the stored render JSON never carries a kind (D5), so a
+// row written before the preferences work redelivers with the kind its own column holds, and the
+// notifier can classify it.
+func TestRedelivererSetsKindFromClaimedRow(t *testing.T) {
+	preUpgrade := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(), Kind: "mr_rework_halted",
+		SlackAttempts: 1, SlackRender: []byte(`{"title":"MR rework stopped","body":"b"}`)}
+	noKind := store.ClaimPendingSlackNotificationsRow{ID: uuid.New(), UserID: uuid.New(),
+		SlackAttempts: 1, SlackRender: []byte(`{"title":"t"}`)}
+	fc := &fakeClaimer{rows: []store.ClaimPendingSlackNotificationsRow{preUpgrade, noKind}}
+	slk := &recordingSlacker{}
+
+	if _, err := NewRedeliverer(fc, slk, nil).Pass(context.Background()); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if len(slk.renders) != 2 {
+		t.Fatalf("published %d renders, want 2", len(slk.renders))
+	}
+	if got := slk.renders[0].Kind; got != "mr_rework_halted" {
+		t.Errorf("redelivered Kind = %q, want the claimed row's kind", got)
+	}
+	if got := slk.renders[1].Kind; got != "" {
+		t.Errorf("a row with an empty kind redelivered Kind = %q, want empty", got)
+	}
+}
+
+// TestNotifyDurableRenderNeverStoresKind: the kind reaches the Slacker but is not part of the
+// stored render JSON, so no row needs a backfill and the stored shape is unchanged.
+func TestNotifyDurableRenderNeverStoresKind(t *testing.T) {
+	fs := &fakeStore{}
+	slk := &fakeSlacker{order: &fs.order}
+	n := durableNotification(uuid.New())
+	n.Slack.Kind = "caller_set_kind" // callers need not set it; publish overwrites it from the row
+	if _, err := New(fs, slk, 0, nil).Notify(context.Background(), n); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(fs.inserted.SlackRender, &got); err != nil {
+		t.Fatalf("stored render is not JSON: %v", err)
+	}
+	if _, has := got["kind"]; has {
+		t.Errorf("stored render carries a kind: %s", fs.inserted.SlackRender)
+	}
+	if slk.lastRender.Kind != "ci_autofix_halted" {
+		t.Errorf("published Kind = %q, want the row's kind ci_autofix_halted", slk.lastRender.Kind)
 	}
 }

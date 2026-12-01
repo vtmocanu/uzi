@@ -5,6 +5,7 @@ import {
   type SettingSource,
   type SettingsResponse,
   type SlackLink,
+  type SlackNotifyPrefs,
   type UpdateSettingsPayload,
   type UserSettings,
   type UserSettingsPatch,
@@ -796,6 +797,17 @@ function slackLinkResponse(): { slack: SlackLink } {
       : "pending";
   return { slack: { ...slackLink, state, workspace: "unconfigured" } };
 }
+
+// The current user's Slack ping preferences (PRD #4849): every class pings until changed.
+// slackPrefsAllowed mirrors the server's validation per class; "digest_only" is refused
+// for every class until the digest work (#4850) lands, like the real PUT.
+let slackPrefs: SlackNotifyPrefs = { outcome: "ping", progress: "ping", health: "ping", automation: "ping" };
+const slackPrefsAllowed: Record<keyof SlackNotifyPrefs, readonly string[]> = {
+  outcome: ["ping", "card_only"],
+  progress: ["ping", "card_only"],
+  health: ["ping", "card_only"],
+  automation: ["ping", "off"],
+};
 
 // PRD #4212 worker settings the demo lets an admin reset. A key reads "db" once it holds a
 // non-default value or was saved explicitly, else "default" (the demo has no env overlay).
@@ -2242,6 +2254,22 @@ export const settingsApi = {
       slackLink = { ...slackLink, member_id: member, resolved_id: member, confirmed: false };
     }
     return delay(slackLinkResponse());
+  },
+  getMySlackPrefs: async () => delay({ ...slackPrefs }),
+  setMySlackPrefs: async (patch: Partial<SlackNotifyPrefs>) => {
+    const entries = Object.entries(patch ?? {}) as [string, unknown][];
+    if (entries.length === 0) throw new ApiError(400, "no preferences to update");
+    const next: Record<string, string> = { ...slackPrefs };
+    for (const [key, value] of entries) {
+      const allowed = slackPrefsAllowed[key as keyof SlackNotifyPrefs];
+      if (!allowed) throw new ApiError(400, `unknown Slack preference: ${key}`);
+      if (typeof value !== "string" || !allowed.includes(value)) {
+        throw new ApiError(400, `invalid value for Slack preference ${key}`);
+      }
+      next[key] = value;
+    }
+    slackPrefs = next as unknown as SlackNotifyPrefs;
+    return delay({ ...slackPrefs });
   },
   testMySlackDM: async () => {
     if (!slackLink.resolved_id) throw new ApiError(400, "no linked Slack account to send a test DM to");

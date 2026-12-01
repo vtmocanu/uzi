@@ -279,6 +279,31 @@ func (c *HTTPClient) SetWeeklyWarningMargin(ctx context.Context, marginPts int) 
 	return *out.Pts, nil
 }
 
+// SlackPrefsUpdate is the PUT /api/me/slack/prefs body (PRD #4849). A nil field is omitted from the
+// JSON, which tells the server to keep that class's stored value.
+type SlackPrefsUpdate struct {
+	Outcome    *string `json:"outcome,omitempty"`
+	Progress   *string `json:"progress,omitempty"`
+	Health     *string `json:"health,omitempty"`
+	Automation *string `json:"automation,omitempty"`
+}
+
+func (c *HTTPClient) GetMySlackPrefs(ctx context.Context) (apitypes.SlackNotifyPrefsDTO, error) {
+	var out apitypes.SlackNotifyPrefsDTO
+	if err := c.get(ctx, "/api/me/slack/prefs", &out); err != nil {
+		return apitypes.SlackNotifyPrefsDTO{}, err
+	}
+	return out, nil
+}
+
+func (c *HTTPClient) SetMySlackPrefs(ctx context.Context, req SlackPrefsUpdate) (apitypes.SlackNotifyPrefsDTO, error) {
+	var out apitypes.SlackNotifyPrefsDTO
+	if err := c.put(ctx, "/api/me/slack/prefs", req, &out); err != nil {
+		return apitypes.SlackNotifyPrefsDTO{}, err
+	}
+	return out, nil
+}
+
 func (c *HTTPClient) ListMemory(ctx context.Context) ([]apitypes.AgentMemoryDTO, error) {
 	var env struct {
 		Memories []apitypes.AgentMemoryDTO `json:"memories"`

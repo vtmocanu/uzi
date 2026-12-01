@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
@@ -59,15 +62,23 @@ func (s *sharedFx) createOperator(t *testing.T, name string) apitypes.AdminShare
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("admin operator create = %d %s", rec.Code, rec.Body.String())
 	}
+	return s.adoptOperator(t, rec)
+}
+
+// adoptOperator decodes a created organization-funded definition and registers its cleanup BEFORE it
+// asserts the shape: the row exists once the create answered 201, and a failed assertion ends the test
+// at once, so a cleanup registered after it would never be.
+func (s *sharedFx) adoptOperator(t testing.TB, rec *httptest.ResponseRecorder) apitypes.AdminSharedProviderDTO {
+	t.Helper()
 	dto := decodeAdminProvider(t, rec)
+	s.cleanupShared(t, dto.ID)
 	if dto.CredentialMode != "operator_key" || dto.OperatorKey == nil {
 		t.Fatalf("created operator definition = %+v", dto)
 	}
-	s.cleanupShared(t, dto.ID)
 	return dto
 }
 
-func decodeAdminProvider(t *testing.T, rec *httptest.ResponseRecorder) apitypes.AdminSharedProviderDTO {
+func decodeAdminProvider(t testing.TB, rec *httptest.ResponseRecorder) apitypes.AdminSharedProviderDTO {
 	t.Helper()
 	var env struct {
 		Provider apitypes.AdminSharedProviderDTO `json:"provider"`
@@ -98,13 +109,19 @@ func (s *sharedFx) mustPutOrgKey(t *testing.T, id, key string) apitypes.AdminSha
 	return decodeAdminProvider(t, rec)
 }
 
-// custody reads the custody row's identity directly: the oracle for key_rev and the row id.
-func (s *sharedFx) custody(t *testing.T, id string) (keyID uuid.UUID, keyRev int64, disabled bool, ok bool) {
+// custody reads the custody row's identity directly: the oracle for key_rev and the row id. ok is false
+// only when the definition has no custody row; any other read error ends the test, so a broken query can
+// never read as "no key". It runs on the test goroutine (t.Fatalf must).
+func (s *sharedFx) custody(t testing.TB, id string) (keyID uuid.UUID, keyRev int64, disabled bool, ok bool) {
 	t.Helper()
 	var dis *time.Time
 	err := s.f.pool.QueryRow(context.Background(),
 		`SELECT id, key_rev, disabled_at FROM model_provider_operator_keys WHERE provider_id = $1`, id).Scan(&keyID, &keyRev, &dis)
-	if err != nil {
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return uuid.Nil, 0, false, false
+	case err != nil:
+		t.Fatalf("read the custody row of %s: %v", id, err)
 		return uuid.Nil, 0, false, false
 	}
 	return keyID, keyRev, dis != nil, true
@@ -284,4 +301,114 @@ func strictUnmarshal(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	return dec.Decode(dst)
+}
+
+// fatalSentinel is what a fatalTB panics with in place of runtime.Goexit.
+type fatalSentinel struct{}
+
+// fatalTB is a testing.TB whose Fatalf and Fatal end the helper under test the way a real test's do,
+// without ending the test that observes them: they record the message and panic with fatalSentinel
+// (endsInFatal recovers exactly that). Cleanup is recorded, not scheduled, so a case runs what a helper
+// registered when that helper's scope ends. The embedded real t answers every other method.
+type fatalTB struct {
+	testing.TB
+	cleanups []func()
+	errs     []string
+	fatals   []string
+}
+
+func (f *fatalTB) Helper() {}
+
+func (f *fatalTB) Cleanup(fn func()) { f.cleanups = append(f.cleanups, fn) }
+
+func (f *fatalTB) Errorf(format string, args ...any) {
+	f.errs = append(f.errs, fmt.Sprintf(format, args...))
+}
+
+func (f *fatalTB) Fatalf(format string, args ...any) {
+	f.fatals = append(f.fatals, fmt.Sprintf(format, args...))
+	panic(fatalSentinel{})
+}
+
+func (f *fatalTB) Fatal(args ...any) {
+	f.fatals = append(f.fatals, fmt.Sprint(args...))
+	panic(fatalSentinel{})
+}
+
+// runCleanups runs the recorded cleanups last-registered first, as testing does.
+func (f *fatalTB) runCleanups() {
+	for i := len(f.cleanups) - 1; i >= 0; i-- {
+		f.cleanups[i]()
+	}
+	f.cleanups = nil
+}
+
+// endsInFatal runs fn and reports whether it ended in a fatalTB Fatalf or Fatal. It recovers only
+// fatalSentinel: any other panic is re-raised.
+func endsInFatal(fn func()) (ended bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(fatalSentinel); !ok {
+				panic(r)
+			}
+			ended = true
+		}
+	}()
+	fn()
+	return false
+}
+
+// TestOperatorFixtureHelpersLiveDB pins two properties of the fixture helpers every operator test leans
+// on, observing them through a fatalTB so a helper that ends its scope does not end this test:
+// custody never reads a database error as "this definition has no custody row", and adoptOperator
+// registers a created definition's cleanup before its own assertion can end the test.
+func TestOperatorFixtureHelpersLiveDB(t *testing.T) {
+	s := newSharedFx(t, false)
+
+	t.Run("custody masks no error", func(t *testing.T) {
+		// A string that is no uuid fails the query (the server's 22P02, or pgx refusing to encode it),
+		// which is not pgx.ErrNoRows and so must end the test rather than read as an absent row.
+		fake := &fatalTB{TB: t}
+		if !endsInFatal(func() { s.custody(fake, "not-a-uuid") }) {
+			t.Error("custody treated a database error as absence")
+		}
+	})
+
+	t.Run("adoptOperator cleans up after a failed assertion", func(t *testing.T) {
+		name := "adopt-cleanup-probe-" + uuid.NewString()[:8]
+		rec := cookieReq(t, s.f.router, http.MethodPost, adminProvidersPath, s.admin.jwt, s.operatorBody(name, "bearer"))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("admin operator create = %d %s", rec.Code, rec.Body.String())
+		}
+		id := decodeAdminProvider(t, rec).ID
+		// Whatever the helper does, the row must not outlive this test.
+		t.Cleanup(func() {
+			if _, err := s.f.pool.Exec(context.Background(), `DELETE FROM model_providers WHERE id = $1`, id); err != nil {
+				t.Errorf("delete the probe definition %s: %v", id, err)
+			}
+		})
+		// Rewrite the 201 body so the helper's own assertion fails.
+		const operatorMode, perUserMode = `"credential_mode":"operator_key"`, `"credential_mode":"per_user_key"`
+		body := rec.Body.String()
+		if !strings.Contains(body, operatorMode) {
+			t.Fatalf("the create response lacks %s: %s", operatorMode, body)
+		}
+		rec.Body = bytes.NewBufferString(strings.Replace(body, operatorMode, perUserMode, 1))
+
+		fake := &fatalTB{TB: t}
+		if !endsInFatal(func() { s.adoptOperator(fake, rec) }) {
+			t.Fatal("adoptOperator accepted a definition that is not organization-funded")
+		}
+		fake.runCleanups()
+		if len(fake.errs) != 0 {
+			t.Errorf("the registered cleanup reported %v", fake.errs)
+		}
+		var rows int
+		if err := s.f.pool.QueryRow(context.Background(), `SELECT count(*) FROM model_providers WHERE id = $1`, id).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if rows != 0 {
+			t.Errorf("fixture leaked after a failed assertion: definition %s still exists after the helper's cleanups ran", id)
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slack-go/slack"
 
@@ -28,6 +29,27 @@ type fakeLinkerStore struct {
 	confirmRows  int64
 	clearedIDs   []string
 	clearRows    int64
+
+	// The link-changed hook's owner lookup (the linkOwnerStore read). confirmed holds the owner of
+	// each CONFIRMED link, pending the owner of each link awaiting its Confirm press: a successful
+	// confirm moves one to the other and a successful clear removes both, like the real tables.
+	// A zero-value fake knows no owners.
+	confirmed, pending map[string]uuid.UUID
+	ownerReads         int
+	ownerErr           error
+	// confirmErr / clearErr fail the write (after recording it).
+	confirmErr, clearErr error
+}
+
+func (f *fakeLinkerStore) GetConfirmedUserBySlackID(_ context.Context, id pgtype.Text) (store.User, error) {
+	f.ownerReads++
+	if f.ownerErr != nil {
+		return store.User{}, f.ownerErr
+	}
+	if o, ok := f.confirmed[id.String]; ok {
+		return store.User{ID: o}, nil
+	}
+	return store.User{}, pgx.ErrNoRows
 }
 
 func (f *fakeLinkerStore) ListUsersForSlackLink(context.Context) ([]store.ListUsersForSlackLinkRow, error) {
@@ -43,10 +65,29 @@ func (f *fakeLinkerStore) SetUserSlackResolvedID(_ context.Context, arg store.Se
 }
 func (f *fakeLinkerStore) ConfirmUserSlackLink(_ context.Context, id pgtype.Text) (int64, error) {
 	f.confirmedIDs = append(f.confirmedIDs, id.String)
+	if f.confirmErr != nil {
+		return 0, f.confirmErr
+	}
+	if f.confirmRows > 0 {
+		if o, ok := f.pending[id.String]; ok {
+			if f.confirmed == nil {
+				f.confirmed = map[string]uuid.UUID{}
+			}
+			f.confirmed[id.String] = o
+			delete(f.pending, id.String)
+		}
+	}
 	return f.confirmRows, nil
 }
 func (f *fakeLinkerStore) ClearUserSlackLink(_ context.Context, id pgtype.Text) (int64, error) {
 	f.clearedIDs = append(f.clearedIDs, id.String)
+	if f.clearErr != nil {
+		return 0, f.clearErr
+	}
+	if f.clearRows > 0 {
+		delete(f.confirmed, id.String)
+		delete(f.pending, id.String)
+	}
 	return f.clearRows, nil
 }
 

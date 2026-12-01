@@ -4,7 +4,7 @@
 **Priority**: High
 **Umbrella**: [#4319](https://github.com/vtmocanu/uzi/issues/4319)
 **Blocked by**: [#4323](https://github.com/vtmocanu/uzi/issues/4323) (landed in #4638), and merged [#4322](https://github.com/vtmocanu/uzi/issues/4322) M1a before #4574 M1. The remaining #4322 slices are not prerequisites.
-**Status**: M1 landed in #4711; M2 (provider plan and code checkers) is implemented on its branch, pending landing (one non_closing PR, `Refs #4574`); hosted owner acceptance for M1 and M2 (#4761) is pending and unverified; no on-deck enrollment.
+**Status**: M1 landed in #4711; M2 (provider plan and code checkers) landed in PR #4785 (`529ebaa7`); the CV/XV and CP/XV lift (#4762) landed in PR #4822; hosted owner acceptance for M1 and M2 (#4761) is pending and unverified; no on-deck enrollment.
 **Disposition**: M1 had the owner's go (2026-11-25). M2 has the owner's dispatch go after its pre-dispatch fold (2026-11-27). One slice per gated run; no on-deck sweep enrollment.
 
 ## Problem and outcome

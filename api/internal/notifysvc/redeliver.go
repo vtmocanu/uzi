@@ -99,7 +99,9 @@ func (r *Redeliverer) Pass(ctx context.Context) (int64, error) {
 				"notification", row.ID.String(), "error", err)
 			continue
 		}
-		r.slack.PublishNotification(row.UserID, d.render(row.ID))
+		render := d.render(row.ID)
+		render.Kind = row.Kind
+		r.slack.PublishNotification(row.UserID, render)
 		published++
 	}
 	return published, nil

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -122,7 +123,6 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 		Terminal:    apitypes.IsTerminalRunStatus(rc.Status),
 		HealthLabel: healthContextLabel(rc),
 	}
-	running := rc.Status == "claimed" || rc.Status == "running"
 	progressState := ""
 	if v.Progress != nil {
 		progressState = v.Progress.State
@@ -131,24 +131,13 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 	// awaiting_approval (runprogress.Derive).
 	revising := rc.Status == "awaiting_approval" && progressState == "planning"
 
-	v.Emoji, v.Label = statusGlyph(rc)
-	switch {
-	case pp != nil && pp.hold:
-		v.Emoji, v.Label = "⚠️", "Needs your attention · publishing held"
-	case rc.Status == "paused" && v.Emoji == "":
-		v.Emoji, v.Label = "⏸️", "Paused"
-	case running && progressState == "planning":
-		v.Emoji, v.Label = "🧭", "Planning"
-	case revising:
-		// A revise leaves the run at awaiting_approval while the lead re-plans: it is not waiting on
-		// the owner, so the card says so (the thread's old gate no longer calls for a decision).
-		v.Emoji, v.Label = "🧭", "Revising the plan"
-	case running && progressState == "stalled":
-		v.Emoji, v.Label = "💤", "Running · stalled"
-	case running && rc.Health == healthSlow:
-		v.Emoji = "⏰"
-		v.ShowDeadline = true
-	}
+	v.Emoji, v.Label, v.ShowDeadline = liveGlyphOf(liveFacts{
+		glyphFacts:      glyphFactsOfRow(rc),
+		ProgressState:   progressState,
+		Revising:        revising,
+		Health:          rc.Health,
+		PublicationHold: pp != nil && pp.hold,
+	})
 	if progressState == "stalled" && v.HealthLabel == healthRootLabel(healthStalled) {
 		v.HealthLabel = "" // the status line already says stalled
 	}
@@ -174,45 +163,11 @@ func projectCard(dto apitypes.RunDTO, rc store.GetSlackRunContextRow, pp *public
 	}
 
 	// Waiting and park lines.
-	switch rc.Status {
-	case "queued":
-		if rc.StatusSince.Valid {
-			v.Lines = append(v.Lines, "Waiting for a free worker · queued since "+dateToken(rc.StatusSince.Time))
-		} else {
-			v.Lines = append(v.Lines, "Waiting for a free worker")
-		}
+	if line := heldLineOf(parkFactsOfRow(rc, pp, v.Engine.Harness, revising)); line != "" {
+		v.Lines = append(v.Lines, line)
+	}
+	if rc.Status == "queued" {
 		v.QueueWhy = queueReasonWords(v.QueueReason)
-	case "awaiting_approval":
-		if revising {
-			v.Lines = append(v.Lines, "Re-planning after your feedback")
-			break
-		}
-		line := "Plan waiting"
-		if rc.GateRevision > 0 {
-			line = fmt.Sprintf("Revision %d", rc.GateRevision)
-		}
-		if rc.StatusSince.Valid {
-			line += " · waiting since " + dateToken(rc.StatusSince.Time)
-		}
-		v.Lines = append(v.Lines, line+" · review it in the thread ↓")
-	case "awaiting_input":
-		line := "A question"
-		switch {
-		case rc.LatestQuestionItems == 1:
-			line = "1 question"
-		case rc.LatestQuestionItems > 1:
-			line = fmt.Sprintf("%d questions", rc.LatestQuestionItems)
-		}
-		if rc.StatusSince.Valid {
-			line += " · asked " + dateToken(rc.StatusSince.Time)
-		}
-		v.Lines = append(v.Lines, line+" · answer in the thread ↓")
-	case "limit_wait":
-		v.Lines = append(v.Lines, limitWaitLine(rc, v.Engine.Harness))
-	case "recovery_wait":
-		if line := recoveryLine(rc, pp); line != "" {
-			v.Lines = append(v.Lines, line)
-		}
 	}
 	for _, d := range []string{iterationStateDetail(rc), providerStateDetail(rc), spendLimitStateDetail(rc)} {
 		if d != "" {
@@ -290,43 +245,174 @@ func harnessWord(h string) string {
 	return ""
 }
 
-// limitWaitLine is the body line of a usage-limit park. "Retry eligible at" is shown only for a
+// liveFacts adds to glyphFacts what the status line of a non-terminal run overrides the glyph
+// with. The card feeds it from its run-context row and DTO, the App Home from the list DTO.
+type liveFacts struct {
+	glyphFacts
+	// ProgressState is the DTO's progress state ("" when absent).
+	ProgressState string
+	// Revising: a revise re-plan is in flight on an awaiting_approval run.
+	Revising bool
+	// Health is the run's health flag word.
+	Health string
+	// PublicationHold: the run is parked on a publication owner hold.
+	PublicationHold bool
+}
+
+// liveGlyphOf is the status line (glyph and word) of a run: statusGlyphOf, overridden by the
+// states only a live run has. showDeadline is set for a near-timeout run, whose budget segment
+// names the deadline.
+func liveGlyphOf(f liveFacts) (emoji, label string, showDeadline bool) {
+	emoji, label = statusGlyphOf(f.glyphFacts)
+	running := f.Status == "claimed" || f.Status == "running"
+	switch {
+	case f.PublicationHold:
+		emoji, label = "⚠️", "Needs your attention · publishing held"
+	case f.Status == "paused" && emoji == "":
+		emoji, label = "⏸️", "Paused"
+	case running && f.ProgressState == "planning":
+		emoji, label = "🧭", "Planning"
+	case f.Status == "awaiting_approval" && f.Revising:
+		// A revise leaves the run at awaiting_approval while the lead re-plans: it is not waiting on
+		// the owner, so the card says so (the thread's old gate no longer calls for a decision).
+		emoji, label = "🧭", "Revising the plan"
+	case running && f.ProgressState == "stalled":
+		emoji, label = "💤", "Running · stalled"
+	case running && f.Health == healthSlow:
+		emoji = "⏰"
+		showDeadline = true
+	}
+	return emoji, label, showDeadline
+}
+
+// parkFacts is what the one-line "why this run waits" reads of a run: the run-context row or the
+// API's run DTO fill it, so the card and the App Home word a park alike.
+type parkFacts struct {
+	glyphFacts
+	ID uuid.UUID
+	// StatusSince is when the run entered its status (nil when unknown).
+	StatusSince *time.Time
+	// GateRevision is the plan gate's revision (0 when none).
+	GateRevision int64
+	// QuestionItems is how many questions the latest ask holds. Only the run-context row carries
+	// it, so a line built from the DTO says "A question".
+	QuestionItems int32
+	// Revising: a revise re-plan is in flight on an awaiting_approval run.
+	Revising               bool
+	RetryNotBefore         *time.Time
+	LimitWaitCount         int32
+	RecoveryRetryNotBefore *time.Time
+	// Harness is the run's harness enum ("claude" or "codex").
+	Harness string
+	// Park is the run's publication park, or nil.
+	Park *publicationPark
+}
+
+// parkFactsOfRow reads the facts off the notifier's run-context row; revising is the caller's
+// verdict (the row does not say it).
+func parkFactsOfRow(rc store.GetSlackRunContextRow, pp *publicationPark, harness string, revising bool) parkFacts {
+	return parkFacts{
+		glyphFacts:             glyphFactsOfRow(rc),
+		ID:                     rc.ID,
+		StatusSince:            tsTime(rc.StatusSince),
+		GateRevision:           rc.GateRevision,
+		QuestionItems:          rc.LatestQuestionItems,
+		Revising:               revising,
+		RetryNotBefore:         tsTime(rc.RetryNotBefore),
+		LimitWaitCount:         rc.LimitWaitCount,
+		RecoveryRetryNotBefore: tsTime(rc.RecoveryRetryNotBefore),
+		Harness:                harness,
+		Park:                   pp,
+	}
+}
+
+// tsTime is a nullable timestamp's time, nil when NULL.
+func tsTime(t pgtype.Timestamptz) *time.Time {
+	if !t.Valid {
+		return nil
+	}
+	return &t.Time
+}
+
+// heldLineOf is the app-authored mrkdwn line saying why a run waits: queued for a worker, a plan
+// gate or question waiting on its owner, a re-plan in flight, a usage-limit or recovery park. It is
+// "" for a state with nothing to say.
+func heldLineOf(f parkFacts) string {
+	switch f.Status {
+	case "queued":
+		if f.StatusSince != nil {
+			return "Waiting for a free worker · queued since " + dateToken(*f.StatusSince)
+		}
+		return "Waiting for a free worker"
+	case "awaiting_approval":
+		if f.Revising {
+			return "Re-planning after your feedback"
+		}
+		line := "Plan waiting"
+		if f.GateRevision > 0 {
+			line = fmt.Sprintf("Revision %d", f.GateRevision)
+		}
+		if f.StatusSince != nil {
+			line += " · waiting since " + dateToken(*f.StatusSince)
+		}
+		return line + " · review it in the thread ↓"
+	case "awaiting_input":
+		line := "A question"
+		switch {
+		case f.QuestionItems == 1:
+			line = "1 question"
+		case f.QuestionItems > 1:
+			line = fmt.Sprintf("%d questions", f.QuestionItems)
+		}
+		if f.StatusSince != nil {
+			line += " · asked " + dateToken(*f.StatusSince)
+		}
+		return line + " · answer in the thread ↓"
+	case "limit_wait":
+		return limitWaitLineOf(f)
+	case "recovery_wait":
+		return recoveryLineOf(f)
+	}
+	return ""
+}
+
+// limitWaitLineOf is the body line of a usage-limit park. "Retry eligible at" is shown only for a
 // timed park; a gateway park reuses its existing detail.
-func limitWaitLine(rc store.GetSlackRunContextRow, harness string) string {
-	if providerGatewayPark(rc) {
-		return ucFirst(providerGatewayDetail(rc))
+func limitWaitLineOf(f parkFacts) string {
+	if f.providerGatewayPark() {
+		return ucFirst(providerGatewayDetailOf(f))
 	}
 	line := "Usage limit reached"
-	if w := harnessWord(harness); w != "" {
+	if w := harnessWord(f.Harness); w != "" {
 		line = w + " limit reached"
 	}
-	if rc.LimitWaitCount > 1 {
-		line += fmt.Sprintf(" (pause %d)", rc.LimitWaitCount)
+	if f.LimitWaitCount > 1 {
+		line += fmt.Sprintf(" (pause %d)", f.LimitWaitCount)
 	}
-	if rc.RetryNotBefore.Valid {
-		line += ". Retry eligible at " + dateToken(rc.RetryNotBefore.Time)
+	if f.RetryNotBefore != nil {
+		line += ". Retry eligible at " + dateToken(*f.RetryNotBefore)
 	}
 	return line
 }
 
-// recoveryLine is the body line of a recovery park: a publication park says so (a timed one
+// recoveryLineOf is the body line of a recovery park: a publication park says so (a timed one
 // names its next retry), any other timed park names its retry time.
-func recoveryLine(rc store.GetSlackRunContextRow, pp *publicationPark) string {
-	if pp != nil {
+func recoveryLineOf(f parkFacts) string {
+	if pp := f.Park; pp != nil {
 		if pp.hold {
 			return ucFirst(publicationHoldSentence(pp.reason))
 		}
 		line := "Publishing paused · forge unreachable · retrying automatically"
-		if rc.RecoveryRetryNotBefore.Valid {
-			line += " · next retry " + dateToken(rc.RecoveryRetryNotBefore.Time)
+		if f.RecoveryRetryNotBefore != nil {
+			line += " · next retry " + dateToken(*f.RecoveryRetryNotBefore)
 		}
 		return line
 	}
-	if spendLimitHold(rc) {
+	if f.spendLimitHold() {
 		return "" // its detail paragraph says everything and no retry is scheduled
 	}
-	if rc.RecoveryRetryNotBefore.Valid {
-		return "Retry eligible at " + dateToken(rc.RecoveryRetryNotBefore.Time)
+	if f.RecoveryRetryNotBefore != nil {
+		return "Retry eligible at " + dateToken(*f.RecoveryRetryNotBefore)
 	}
 	return ""
 }
@@ -353,12 +439,44 @@ func queueReasonWords(r string) string {
 // URL rebuilt from the repo web url and iid, accepted only when url.Parse gives an https scheme
 // and a host (safeHTTPSURL). The label is app-authored ("PR #4744", or "View PR" without an iid).
 func cardMRLink(rc store.GetSlackRunContextRow) (url, label string) {
+	return mrLinkOf(mrFactsOfRow(rc))
+}
+
+// mrFacts is a run's merge request as the link rule reads it, from the run-context row or the
+// API's run DTO.
+type mrFacts struct {
+	// WebURL is the persisted mr_web_url ("" when NULL).
+	WebURL string
+	// IID is the merge request number; HasIID says whether one is recorded.
+	IID    int64
+	HasIID bool
+	// RepoWebURL is the repo's web url, the base of the GitLab URL rebuilt from IID ("" when the
+	// source has none: the DTO carries no repo web url).
+	RepoWebURL string
+	ForgeType  string
+}
+
+// mrFactsOfRow reads the facts off the notifier's run-context row.
+func mrFactsOfRow(rc store.GetSlackRunContextRow) mrFacts {
+	return mrFacts{
+		WebURL:     pgStr(rc.MrWebUrl),
+		IID:        rc.MrIid.Int64,
+		HasIID:     rc.MrIid.Valid,
+		RepoWebURL: rc.WebUrl,
+		ForgeType:  rc.ForgeType,
+	}
+}
+
+// mrLinkOf is the one merge request link rule of the card and the App Home: safeHTTPSURL over the
+// persisted URL, else over the GitLab URL rebuilt from the repo web url and the iid. Both a missing
+// URL and an unsafe one give no link. The label is app-authored.
+func mrLinkOf(f mrFacts) (url, label string) {
 	var raw string
 	switch {
-	case rc.MrWebUrl.Valid && rc.MrWebUrl.String != "":
-		raw = rc.MrWebUrl.String
-	case rc.MrIid.Valid && rc.WebUrl != "":
-		raw = fmt.Sprintf("%s/-/merge_requests/%d", strings.TrimRight(rc.WebUrl, "/"), rc.MrIid.Int64)
+	case f.WebURL != "":
+		raw = f.WebURL
+	case f.HasIID && f.RepoWebURL != "":
+		raw = fmt.Sprintf("%s/-/merge_requests/%d", strings.TrimRight(f.RepoWebURL, "/"), f.IID)
 	default:
 		return "", ""
 	}
@@ -366,10 +484,10 @@ func cardMRLink(rc store.GetSlackRunContextRow) (url, label string) {
 	if !ok {
 		return "", ""
 	}
-	if rc.MrIid.Valid {
-		return u, fmt.Sprintf("%s %s%d", forgeMrAbbrev(rc.ForgeType), forgeMrRef(rc.ForgeType), rc.MrIid.Int64)
+	if f.HasIID {
+		return u, fmt.Sprintf("%s %s%d", forgeMrAbbrev(f.ForgeType), forgeMrRef(f.ForgeType), f.IID)
 	}
-	return u, "View " + forgeMrAbbrev(rc.ForgeType)
+	return u, "View " + forgeMrAbbrev(f.ForgeType)
 }
 
 // ucFirst upper-cases the first rune of an app-authored sentence.

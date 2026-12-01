@@ -141,11 +141,27 @@ func cardEventPrio(status string) Priority {
 // blocks, so it is safe on every hot path (PublishState, PublishMessage). A no-op while the card
 // is off, and for a run the writer has already excluded (a run of an excluded kind it has not
 // seen yet is marked, and its pass excludes it).
+//
+// A mark above telemetry is also the App Home's change signal (PRD #4848): the state, health and
+// gate/question transitions that mark a card immediately are the changes a Home row shows. It is made
+// before the card-active guard, because the Home does not depend on the card, and a telemetry mark
+// (activity, note, usage, elapsed) never reaches it.
 func (n *Notifier) markCard(runID uuid.UUID, prio Priority) {
+	if prio > PriorityTelemetry {
+		n.markHome(runID)
+	}
 	if !n.cardActive() {
 		return
 	}
 	n.cards.mark(runID, prio)
+}
+
+// markHome tells the App Home publisher that something about the run changed (SetHomeMarker). It
+// does nothing without a marker, and the marker only enqueues.
+func (n *Notifier) markHome(runID uuid.UUID) {
+	if fn := n.homeMarker.Load(); fn != nil {
+		(*fn)(runID)
+	}
 }
 
 // markCardAfter marks a run dirty at prio but not before at (zero: after the minimum backoff),
@@ -1019,6 +1035,9 @@ func (n *Notifier) sweepCards(ctx context.Context) {
 			prio := cardEventPrio(r.Status)
 			if prio == PriorityStatus && !r.StatusChanged && !r.Invalidated {
 				prio = PriorityTelemetry
+			}
+			if prio > PriorityTelemetry {
+				n.markHome(r.RunID) // a state the Home may have missed; telemetry-only drift is no Home change
 			}
 			n.cards.mark(r.RunID, prio)
 		}

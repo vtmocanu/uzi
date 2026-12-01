@@ -372,10 +372,16 @@ func usageElements(v cardView) []slack.MixedElement {
 // credential-shaped value is not linked at all (the label alone), rather than sent with a partly
 // redacted target.
 func mrElem(v cardView) string {
-	if ScrubSecrets(v.MRURL) != v.MRURL {
-		return "🔀 " + ScrubSecrets(v.MRLabel)
+	return mrMrkdwnOf(v.MRURL, v.MRLabel)
+}
+
+// mrMrkdwnOf is the PR link element for a url and label from mrLinkOf, shared by the card and the
+// App Home.
+func mrMrkdwnOf(url, label string) string {
+	if ScrubSecrets(url) != url {
+		return "🔀 " + ScrubSecrets(label)
 	}
-	return fmt.Sprintf("🔀 <%s|%s>", EscapeMrkdwn(v.MRURL), ScrubSecrets(v.MRLabel))
+	return fmt.Sprintf("🔀 <%s|%s>", EscapeMrkdwn(url), ScrubSecrets(label))
 }
 
 // terminalBlocks is the compact final card (O12): the failure reason for a failed run, then one
