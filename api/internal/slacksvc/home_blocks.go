@@ -63,8 +63,8 @@ type homeView struct {
 
 // homeBlocks renders the populated Home for d: the header, the 7-day stat, the Updated stamp, then
 // Waiting on you, Running and Finished in the last 24 h, then the footer. threadLinks maps a run to
-// its verified DM-thread permalink (nil until the permalink cache is wired); a run with an entry
-// gets an "Open thread" button, every other row "Open in uzi" to its web page. The first block is
+// its verified DM-thread permalink (nil: every row links to the web, see home_permalinks.go); a run
+// with an entry gets an "Open thread" button, every other row "Open in uzi" to its web page. The first block is
 // the header: the poster stamps its nonce there.
 //
 // At most 75 blocks: 4 up front, 23 per section (title, 10 rows of 2 blocks, one overflow line, a

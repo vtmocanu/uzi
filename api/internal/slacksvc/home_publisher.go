@@ -33,10 +33,13 @@ import (
 // stale state sends nothing when the current link owns the row. The tests in
 // home_publisher_test.go run these paths against a fake store that models the SQL.
 //
-// M2 plugs in here without reshaping anything: a change-triggered refresh is a homeOpenJob whose kind
-// is homeRefreshChange (Telemetry priority, no event hash); thread permalinks are the threadLinks
-// argument of homeBlocks, nil until then; MarkRun and the viewer index are new inputs beside
-// OpenedBy and LinkChanged.
+// Change-triggered publishes plug in beside the opens without reshaping them (home_changes.go): a
+// change refresh is a homeOpenJob whose kind is homeRefreshChange (Telemetry priority, no event
+// hash) taken after every clear, open and repair pass; MarkRun and AnchorMoved are inputs beside
+// OpenedBy and LinkChanged, and the viewer index (home_viewers.go) says whose Home is on display.
+// Thread permalinks (home_permalinks.go) are the threadLinks argument of homeBlocks, computed after
+// the Home read and before the fence, and a separate fill job asks Slack for the ones that are
+// missing.
 
 const (
 	// homeInputCap bounds every input set (opens, hook ids, hook owners). An overflow drops the
@@ -87,6 +90,11 @@ type HomeStore interface {
 	RecordSlackHomeClearFailed(ctx context.Context, arg store.RecordSlackHomeClearFailedParams) error
 	ListSlackHomeViewsForOwner(ctx context.Context, arg store.ListSlackHomeViewsForOwnerParams) ([]store.SlackHomeView, error)
 	ClaimSlackHomeRecheck(ctx context.Context, arg store.ClaimSlackHomeRecheckParams) ([]store.ClaimSlackHomeRecheckRow, error)
+	// GetRunOwnerForSlackHome resolves a change mark (a run id) to the run's owner and kind;
+	// pgx.ErrNoRows = the run is gone.
+	GetRunOwnerForSlackHome(ctx context.Context, id uuid.UUID) (store.GetRunOwnerForSlackHomeRow, error)
+	// ListSlackHomeAnchors is the owner's live DM anchors of the given runs, for the thread links.
+	ListSlackHomeAnchors(ctx context.Context, arg store.ListSlackHomeAnchorsParams) ([]store.ListSlackHomeAnchorsRow, error)
 }
 
 var _ HomeStore = (*store.Queries)(nil)
@@ -106,6 +114,9 @@ type HomePublisherConfig struct {
 	Budget *SlackBudget
 	// BaseURL supplies the public base URL for the links in the view (settings.PublicBaseURL).
 	BaseURL func(context.Context) (string, error)
+	// Verifier resolves an owner's verified DM (*DeliveryVerifier), which the thread links are
+	// checked against. Nil leaves the Home on web links only.
+	Verifier HomeVerifier
 	// HTTPTimeout is SlackHTTPTimeout: it bounds one send, and with homeSendMargin it is the send
 	// window the fence records. Zero means 15 s.
 	HTTPTimeout time.Duration
@@ -147,11 +158,17 @@ func newHomePublisher(cfg HomePublisherConfig, api homeAPI) (*HomePublisher, err
 	p := &HomePublisher{
 		store: cfg.Store, source: cfg.Source, api: api, budget: cfg.Budget,
 		baseURL: cfg.BaseURL, timeout: cfg.HTTPTimeout, resetDelivery: cfg.ResetDelivery,
-		log: cfg.Logger, now: cfg.Now, newTimer: cfg.NewTimer,
+		verifier: cfg.Verifier,
+		log:      cfg.Logger, now: cfg.Now, newTimer: cfg.NewTimer,
 		opens:      newHomeQueue[homeOpenKey, *homeOpenJob](),
 		hookIDs:    newHomeQueue[string, *homeClear](),
 		hookOwners: newHomeQueue[uuid.UUID, *homeOwnerJob](),
+		marks:      newHomeQueue[uuid.UUID, uuid.UUID](),
 		recheck:    newHomeQueue[string, *homeClear](),
+		changes:    newHomeQueue[homeOpenKey, *homeOpenJob](),
+		fills:      newHomeQueue[homeOpenKey, *homeFill](),
+		viewers:    newHomeViewers(),
+		pm:         newHomePermalinks(),
 		wake:       make(chan struct{}, 1),
 		slack:      map[string]*homeSlack{},
 		warned:     map[string]time.Time{},
@@ -186,33 +203,47 @@ type HomePublisher struct {
 	baseURL       func(context.Context) (string, error)
 	timeout       time.Duration
 	resetDelivery func()
+	verifier      HomeVerifier
 	log           *slog.Logger
 	now           func() time.Time
 	newTimer      func(d time.Duration) (<-chan time.Time, func())
 
 	// Inputs, written by other goroutines and drained by Run; guarded by mu. wake carries one
-	// token so Run notices a new input without polling.
+	// token so Run notices a new input without polling. marks are the run ids MarkRun recorded
+	// (the value repeats the key: the queue hands back values).
 	mu         sync.Mutex
 	opens      *homeQueue[homeOpenKey, *homeOpenJob]
 	hookIDs    *homeQueue[string, *homeClear]
 	hookOwners *homeQueue[uuid.UUID, *homeOwnerJob]
+	marks      *homeQueue[uuid.UUID, uuid.UUID]
 	sweepReq   bool
 	inputDrops int
+	markDrops  int
 	wake       chan struct{}
 
+	// pm is the permalink cache and the per-run epochs: the one other piece AnchorMoved writes, with
+	// a lock of its own.
+	pm *homePermalinks
+
 	// Run's own state: never touched by another goroutine.
-	install       string
-	recheck       *homeQueue[string, *homeClear]
-	slack         map[string]*homeSlack
-	tick          uint64
-	sweep         *homeSweep
-	sweepFails    int
-	sweepRetryAt  time.Time
-	nextSweepAt   time.Time
-	lastWasPass   bool
-	originDrops   int
-	warned        map[string]time.Time
-	loggedInstall bool
+	install     string
+	recheck     *homeQueue[string, *homeClear]
+	changes     *homeQueue[homeOpenKey, *homeOpenJob] // one pending change per (install, Slack id)
+	fills       *homeQueue[homeOpenKey, *homeFill]    // one pending permalink fill per (install, Slack id)
+	viewers     *homeViewers
+	changeDrops int
+	slack       map[string]*homeSlack
+	tick        uint64
+	sweep       *homeSweep
+	sweepFails  int
+	// loggedMarkDrops is the markDrops total already reported.
+	loggedMarkDrops int
+	sweepRetryAt    time.Time
+	nextSweepAt     time.Time
+	lastWasPass     bool
+	originDrops     int
+	warned          map[string]time.Time
+	loggedInstall   bool
 }
 
 // ---- inputs --------------------------------------------------------------------------------
@@ -226,7 +257,7 @@ type homeRefreshKind uint8
 const (
 	// homeRefreshOpen is an app_home_opened event.
 	homeRefreshOpen homeRefreshKind = iota
-	// homeRefreshChange is a change mark on one of the viewer's runs (M2).
+	// homeRefreshChange is a change mark on one of the viewer's runs (home_changes.go).
 	homeRefreshChange
 )
 
@@ -248,6 +279,12 @@ type homeOpenJob struct {
 	hash      string // the event's view hash ("" when it carried none)
 	arrivedAt time.Time
 	readyAt   time.Time
+
+	// owner and gen are what a change job was queued for: the viewer-index entry's owner and link
+	// generation. The refresh publishes only while the Slack id's current link is exactly this pair.
+	// Unused by an open, which takes whatever link the Slack id has.
+	owner uuid.UUID
+	gen   string
 
 	round      int  // handoff rounds used
 	bootstraps int  // hashless bootstrap attempts made
@@ -392,9 +429,11 @@ func (p *HomePublisher) drain(ctx context.Context) {
 //
 // Order: hook clears (ids, then owners), re-check clears, then a due repair pass and an open,
 // alternating (lastWasPass: an open has not had its turn since the last pass), so a stream of opens
-// cannot starve the sweep and a sweep cannot starve opens. A clear therefore always starts ahead
-// of every open, and behind only the hook clears already queued ("link-change empty views >
-// opens > change-triggered publishes").
+// cannot starve the sweep and a sweep cannot starve opens; then the change class: a pending mark
+// (resolved into its coalesced change job, so a burst becomes one publish), a change job, and last a
+// permalink fill. A clear therefore always starts ahead of every open, and behind only the hook
+// clears already queued ("link-change empty views > opens > change-triggered publishes"); a fill
+// makes one Slack call per step, so a clear queued meanwhile runs before the next call.
 func (p *HomePublisher) step(ctx context.Context) bool {
 	now := p.now()
 	p.mu.Lock()
@@ -433,6 +472,18 @@ func (p *HomePublisher) step(ctx context.Context) bool {
 		p.runPassJob(ctx)
 		return true
 	}
+	if runID, ok := p.takeMark(); ok {
+		p.guard("mark", func() { p.resolveMark(ctx, runID) })
+		return true
+	}
+	if j := p.takeChange(now); j != nil {
+		p.guard("change", func() { p.runChange(ctx, j) })
+		return true
+	}
+	if f := p.takeFill(now); f != nil {
+		p.guard("fill", func() { p.runFill(ctx, f) })
+		return true
+	}
 	return false
 }
 
@@ -453,6 +504,8 @@ func (p *HomePublisher) nextWake() (time.Time, bool) {
 	sweepReq := p.sweepReq
 	p.mu.Unlock()
 	p.recheck.each(func(c *homeClear) { consider(c.readyAt) })
+	p.changes.each(func(j *homeOpenJob) { consider(j.readyAt) })
+	p.fills.each(func(f *homeFill) { consider(f.readyAt) })
 	if p.recheck.size() == 0 { // a pass waits for the re-check clears of the previous one
 		if p.sweep != nil || sweepReq {
 			consider(p.sweepRetryAt)
@@ -529,13 +582,17 @@ func (p *HomePublisher) bindFailed(err error) (noToken bool) {
 	return false
 }
 
-// installChanged resets everything keyed by Slack id (hashes, spacing, fingerprints, and in M2 the
-// viewer index and permalinks) and the delivery verifier's DM cache, which are only valid for the
+// installChanged resets everything keyed by Slack id (hashes, spacing, fingerprints, the viewer index
+// and the permalink cache) and the delivery verifier's DM cache, which are only valid for the
 // installation they were filled under. The re-check queue and any running sweep belong to the old
-// installation and are dropped; hook queues are install-agnostic and stay. The key is logged once.
+// installation and are dropped; hook queues are install-agnostic and stay. A change or fill job
+// queued under the old installation stays queued and is dropped when it runs, before it reads
+// anything (its key names the installation it was built for). The key is logged once.
 func (p *HomePublisher) installChanged(key string) {
 	p.install, p.loggedInstall = key, true
 	clear(p.slack)
+	p.viewers.clear()
+	p.pm.reset()
 	p.recheck = newHomeQueue[string, *homeClear]()
 	p.sweep = nil
 	p.sweepFails = 0
@@ -688,6 +745,10 @@ func (p *HomePublisher) readFailed(fails int) clearResult {
 
 // sendClear sends the empty view for a populated, mismatched row and records the outcome.
 func (p *HomePublisher) sendClear(ctx context.Context, b *homeBind, slackID string, row store.GetSlackHomeViewRow, linked, hook bool, fails int, res clearResult) clearResult {
+	// The Slack id's Home is about to stop showing whoever's run data the viewer index names for it:
+	// from here no change publish may target it. Dropped before the call, so a clear that fails
+	// ambiguously cannot leave an entry for a view that may already be gone; the next open sets it.
+	p.viewers.dropSlack(slackID)
 	base := p.base(ctx)
 	blocks := homeLinkBlocks(base)
 	if linked {
@@ -755,6 +816,8 @@ func (p *HomePublisher) recordClearFailed(ctx context.Context, key, slackID stri
 // clear: Telemetry priority, no ledger write, at most one per homeSpacing per id, and no
 // fingerprint skip. A failure is not retried: there is nothing to protect.
 func (p *HomePublisher) courtesy(ctx context.Context, b *homeBind, slackID string) clearResult {
+	// A Slack id with no current link has no viewer, whether or not the view is sent.
+	p.viewers.dropSlack(slackID)
 	st := p.state(slackID)
 	now := p.now()
 	if !st.lastCourtesy.IsZero() && now.Sub(st.lastCourtesy) < homeSpacing {
@@ -975,6 +1038,14 @@ func (p *HomePublisher) attempt(ctx context.Context, b *homeBind, o *homeOpenJob
 		p.warn("home link read failed", err)
 		return deferAttempt(p.failAt(&o.fails))
 	}
+	// A change was queued for one (owner, generation). When the Slack id's link is anyone else's now
+	// (relinked, re-confirmed), what it was queued with is not for whoever holds the id: no read, no
+	// publish. Clear(S) is the same recheck request every link change makes, so it sends nothing when
+	// the current link already owns the row.
+	if o.kind == homeRefreshChange && (link.UserID != o.owner || link.LinkGeneration != o.gen) {
+		p.clearInline(ctx, b, o.slack)
+		return doneAttempt()
+	}
 	r := &homeRefresh{
 		p: p, b: b, o: o, st: p.state(o.slack), prio: o.kind.priority(),
 		owner: link.UserID, gen: link.LinkGeneration,
@@ -998,6 +1069,8 @@ type homeRefresh struct {
 	hash   string
 	seq    int64
 	t0     time.Time
+	// fills are the anchors the render's thread links wanted a permalink for.
+	fills []homeFillTarget
 }
 
 func (r *homeRefresh) run(ctx context.Context) homeAttempt {
@@ -1016,9 +1089,21 @@ func (r *homeRefresh) run(ctx context.Context) homeAttempt {
 		return deferAttempt(p.failAt(&r.o.fails))
 	}
 	r.base = p.base(ctx)
-	r.blocks = homeBlocks(data, r.base, nil) // nil: verified thread links are M2
+	// The thread links are read here, ahead of the fence: nothing that reads the link or the database
+	// may run between the fence and the send.
+	var links map[uuid.UUID]string
+	links, r.fills = r.threadLinks(ctx, data)
+	r.blocks = homeBlocks(data, r.base, links)
 	r.fp = homeFingerprint(r.blocks)
 	if r.st.fpMatches(r.owner, r.gen, r.fp) && !r.repairs() {
+		// Slack already shows exactly this owner's render (its last acknowledged one), so the
+		// owner is a viewer whatever the index forgot (an eviction) since, and the permalinks this
+		// render wanted are asked for as after a publish: a re-anchored run whose row was a web
+		// link before and is one now would otherwise never get its thread link.
+		if r.o.kind == homeRefreshOpen {
+			p.viewers.set(r.owner, r.b.key, r.o.slack, r.gen)
+		}
+		p.queueFill(r.b.key, r.o.slack, r.fills)
 		return doneAttempt()
 	}
 	// 5. Hash.
@@ -1030,8 +1115,8 @@ func (r *homeRefresh) run(ctx context.Context) homeAttempt {
 		}
 		r.hash = hash
 	}
-	// 6. Pre-fence gate (M2: the verified DM and the anchor re-check go here). Nothing that reads
-	// the link or the ledger runs between the fence and the send.
+	// 6. Pre-fence gate. Nothing that reads the link or the ledger runs between the fence and the
+	// send; the verified DM and the anchors were read at step 4.
 	if !p.budget.Admissible(MethodViewsPublish, r.prio) {
 		return deferAttempt(p.budgetWake(r.prio))
 	}
@@ -1048,6 +1133,8 @@ func (r *homeRefresh) run(ctx context.Context) homeAttempt {
 	case err == nil:
 		r.seq = seq
 	case errors.Is(err, pgx.ErrNoRows):
+		// The link moved or the row is held for another owner: nobody is a viewer of this Slack id.
+		p.viewers.dropSlack(r.o.slack)
 		return r.handoff(ctx)
 	default:
 		// No send. The statement may have committed (a lost reply); the row then stays populated
@@ -1172,12 +1259,18 @@ func (r *homeRefresh) send(ctx context.Context) homeAttempt {
 		p.settle(ctx, r.b.key, o.slack, r.seq)
 		p.recordAck(st, hash)
 		st.fp, st.fpOwner, st.fpGen = r.fp, r.owner, r.gen
+		// A definite populated success: the owner's Home is on display, so their run changes
+		// publish, and the permalinks this render wanted are asked for next.
+		p.viewers.set(r.owner, r.b.key, o.slack, r.gen)
+		p.queueFill(r.b.key, o.slack, r.fills)
 		return doneAttempt()
 	case errors.Is(err, ErrHomeHashConflict):
 		// Not applied. The cache is stale: forget it and re-run once, from the cleared cache and
-		// without the event hash, exempt from spacing.
+		// without the event hash, exempt from spacing. Slack's view is not what we think it is, so
+		// the Slack id is no viewer until a send succeeds.
 		p.settle(ctx, r.b.key, o.slack, r.seq)
 		forget(st)
+		p.viewers.dropSlack(o.slack)
 		if o.conflicts >= 1 {
 			return doneAttempt()
 		}
@@ -1242,8 +1335,13 @@ func (p *HomePublisher) gate(st *homeSlack, prio Priority, exempt bool) time.Tim
 // is one millisecond later. An unlimited budget that still refused (a 429 with no budget wired)
 // waits the minimum backoff.
 func (p *HomePublisher) budgetWake(prio Priority) time.Time {
+	return p.budgetWakeFor(MethodViewsPublish, prio)
+}
+
+// budgetWakeFor is budgetWake for any method (the permalink fills wait on chat.getPermalink).
+func (p *HomePublisher) budgetWakeFor(method string, prio Priority) time.Time {
 	now := p.now()
-	at := p.budget.NextAdmit(MethodViewsPublish, prio)
+	at := p.budget.NextAdmit(method, prio)
 	switch {
 	case at.IsZero():
 		at = now.Add(homeBackoffMin)
@@ -1457,6 +1555,13 @@ func (q *homeQueue[K, V]) put(k K, v V) bool {
 	q.tail = n
 	q.idx[k] = n
 	return true
+}
+
+// remove deletes k when present.
+func (q *homeQueue[K, V]) remove(k K) {
+	if n, ok := q.idx[k]; ok {
+		q.unlink(n)
+	}
 }
 
 // set replaces the value of k in place, or appends it.

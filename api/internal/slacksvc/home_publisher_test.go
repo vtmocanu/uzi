@@ -43,7 +43,8 @@ import (
 //   - hpSource serves each owner's Home data.
 //
 // Tests are named for the plan test they implement. The change-triggered variants (T12's stale
-// change refresh, T14's change job, the viewer index and permalinks) are M2.
+// change refresh, T14's change job, the viewer index) are in home_changes_test.go, and the
+// permalinks in home_permalinks_test.go, on the same fakes.
 //
 //	T1  TestHomeLateArrival_ClearBeforeALateRequest, _NonceKeepsContentHashesApart
 //	T1c TestHomeLateArrival_AmbiguousRequestIsCarriedIntoLaterRequests
@@ -157,6 +158,10 @@ type hpStore struct {
 	forceMismatch map[string]bool
 	fenceNoRows   bool
 	fenceSeqs     []int64
+	// runs and anchors are what GetRunOwnerForSlackHome and ListSlackHomeAnchors read (home_changes_test.go).
+	runs        map[uuid.UUID]hpRunInfo
+	anchors     map[uuid.UUID]hpAnchor
+	anchorQuery [][]uuid.UUID // the run ids of every ListSlackHomeAnchors call
 
 	// Hooks run outside the lock, at the named point of the call.
 	onGetView   func(slackID string)
@@ -169,7 +174,7 @@ func newHPStore(c *hpClock) *hpStore {
 	return &hpStore{
 		clock: c, links: map[string]hpLink{}, rows: map[string]*hpRow{}, calls: map[string]int{},
 		times: map[string][]time.Time{}, errs: map[string]error{}, failN: map[string]int{},
-		forceMismatch: map[string]bool{},
+		forceMismatch: map[string]bool{}, runs: map[uuid.UUID]hpRunInfo{}, anchors: map[uuid.UUID]hpAnchor{},
 	}
 }
 
@@ -487,6 +492,7 @@ const (
 // hpCall is one views.publish that reached Slack.
 type hpCall struct {
 	n          int
+	ord        int // position among every Slack call, views.publish and chat.getPermalink alike
 	at         time.Time
 	install    string
 	slack      string
@@ -535,6 +541,14 @@ type hpSlack struct {
 	linkFP      string
 	onCall      func(hpCall) // before the request is applied
 	afterCall   func(hpCall) // after it was applied (or not), before the reply
+
+	// The chat.getPermalink side (home_permalinks_test.go).
+	ord         int
+	permaDenied int // chat.getPermalink calls the budget refused
+	perma       []hpPermalinkCall
+	permaRules  []*hpPermaRule
+	permalink   func(channel, ts string) string
+	onPermalink func(hpPermalinkCall) // before the reply
 }
 
 var _ homeAPI = (*hpSlack)(nil)
@@ -569,10 +583,6 @@ func (s *hpSlack) PublishHomePopulated(ctx context.Context, c *homeClient, slack
 		return "", ErrHomeNoRequestHash
 	}
 	return s.publish(ctx, c, slackID, blocks, &hash)
-}
-
-func (s *hpSlack) GetPermalink(context.Context, *homeClient, string, string) (string, error) {
-	return "", errors.New("hp: chat.getPermalink is M2")
 }
 
 func (s *hpSlack) kindOfLocked(fp string) string {
@@ -640,7 +650,8 @@ func (s *hpSlack) publish(ctx context.Context, c *homeClient, slackID string, bl
 	fp := homeFingerprint(blocks)
 
 	s.mu.Lock()
-	call := hpCall{n: len(s.log) + 1, at: s.clock.at(), install: s.clients[c], slack: slackID, populated: hash != nil,
+	s.ord++
+	call := hpCall{n: len(s.log) + 1, ord: s.ord, at: s.clock.at(), install: s.clients[c], slack: slackID, populated: hash != nil,
 		prio: prio, kind: s.kindOfLocked(fp), fp: fp}
 	if hash != nil {
 		call.reqHash = *hash
@@ -908,12 +919,18 @@ type hpOpts struct {
 	contentHash bool
 	noBudget    bool
 	noStartup   bool
+	verifier    bool
 	timeout     time.Duration
 }
 
 func withContentHash() func(*hpOpts) { return func(o *hpOpts) { o.contentHash = true } }
 func withoutBudget() func(*hpOpts)   { return func(o *hpOpts) { o.noBudget = true } }
 func withoutStartup() func(*hpOpts)  { return func(o *hpOpts) { o.noStartup = true } }
+
+// withVerifier gives the publisher a delivery verifier (home_permalinks_test.go): U1, U2 and U3's
+// owners are each a verified match for their own DM (D1, D2, D3). Without it the publisher renders
+// web links only.
+func withVerifier() func(*hpOpts) { return func(o *hpOpts) { o.verifier = true } }
 func withTimeout(d time.Duration) func(*hpOpts) {
 	return func(o *hpOpts) { o.timeout = d }
 }
@@ -929,6 +946,8 @@ type hpEnv struct {
 	logs   *hpLogBuf
 	ctx    context.Context
 	cancel context.CancelFunc
+	// verifier is the fake delivery verifier (withVerifier), nil without it.
+	verifier *hpVerifier
 
 	mu     sync.Mutex
 	resets int
@@ -975,6 +994,13 @@ func newHPEnv(t *testing.T, opts ...func(*hpOpts)) *hpEnv {
 		Store: e.store, Source: e.src, Budget: budget, BaseURL: func(context.Context) (string, error) { return homeBase, nil },
 		HTTPTimeout: o.timeout, Logger: slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Now: clock.Now, ResetDelivery: func() { e.mu.Lock(); e.resets++; e.mu.Unlock() },
+	}
+	if o.verifier {
+		e.verifier = newHPVerifier()
+		e.verifier.set(hpA, "D1", "U1", VerdictMatch)
+		e.verifier.set(hpB, "D2", "U2", VerdictMatch)
+		e.verifier.set(hpC, "D3", "U3", VerdictMatch)
+		e.cfg.Verifier = e.verifier
 	}
 	e.restart()
 	t.Cleanup(e.assertInvariant)
