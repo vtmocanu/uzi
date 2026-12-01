@@ -31,10 +31,10 @@ WITH c AS (
     FROM c
     WHERE d.id IN (
         SELECT x.id FROM slack_deferred_items x
-        WHERE x.user_id = $1::uuid AND x.route = $5::text
+        WHERE x.user_id = $1::uuid AND x.route = CASE $2::text WHEN 'digest' THEN 'digest' ELSE 'quiet' END
           AND x.consumed_at IS NULL AND x.summary_claim_id IS NULL
           AND x.class NOT IN ('decision', 'overflow')
-          AND (x.window_end IS NULL OR x.window_end <= $6::timestamptz)
+          AND (x.window_end IS NULL OR x.window_end <= $5::timestamptz)
         ORDER BY x.created_at
         FOR UPDATE
     )
@@ -50,7 +50,6 @@ type ClaimAndOwnSlackSendParams struct {
 	Kind    string             `json:"kind"`
 	Slot    string             `json:"slot"`
 	Boot    uuid.UUID          `json:"boot"`
-	Route   string             `json:"route"`
 	SlotEnd pgtype.Timestamptz `json:"slot_end"`
 }
 
@@ -66,7 +65,8 @@ type ClaimAndOwnSlackSendRow struct {
 // 3 attempts (attempts + 1, new owner, claimed_at = now()); any other existing state does not
 // conflict-update, so no row comes back (pgx.ErrNoRows = not eligible: the statement owns nothing).
 // Ownership: the claim stamps summary_claim_id on this user's unconsumed, unowned, non-decision,
-// non-overflow rows of @route whose window_end is NULL or <= @slot_end, taking each row with a plain
+// non-overflow rows of the kind's route (digest -> 'digest', else 'quiet', as the finishes derive it)
+// whose window_end is NULL or <= @slot_end, taking each row with a plain
 // FOR UPDATE (never SKIP LOCKED: a claim must not leave an eligible row behind). Returns the claim
 // id, its attempt number, claimed_at and the owned row ids (an empty array when nothing was owned).
 // The ownership UPDATE joins the claim through FROM c, so with no claim row it touches nothing.
@@ -78,7 +78,6 @@ func (q *Queries) ClaimAndOwnSlackSend(ctx context.Context, arg ClaimAndOwnSlack
 		arg.Kind,
 		arg.Slot,
 		arg.Boot,
-		arg.Route,
 		arg.SlotEnd,
 	)
 	var i ClaimAndOwnSlackSendRow
@@ -211,9 +210,15 @@ WITH cand AS MATERIALIZED (
     SELECT cl.user_id, cl.slot_end, cl.slot FROM claimable cl
     ORDER BY cl.last_checked, cl.slot_end, cl.user_id
     LIMIT $1::int
+), victims AS MATERIALIZED (
+    SELECT d.id FROM slack_deferred_items d
+    WHERE d.id IN (SELECT c.id FROM cand c JOIN picked p ON p.user_id = c.user_id)
+    ORDER BY d.id
+    FOR UPDATE OF d SKIP LOCKED
 ), stamped AS (
     UPDATE slack_deferred_items d SET checked_at = now()
-    WHERE d.id IN (SELECT c.id FROM cand c JOIN picked p ON p.user_id = c.user_id)
+    FROM victims v
+    WHERE d.id = v.id
     RETURNING d.id
 )
 SELECT p.user_id, p.slot, p.slot_end FROM picked p ORDER BY p.slot_end, p.user_id
@@ -232,12 +237,15 @@ type ClaimSlackFlushCandidatesRow struct {
 // decision never re-triggers a flush). The slot is the LATEST window_end over those rows (a NULL
 // window_end reads as created_at), as fixed UTC RFC3339 text (slot) and as the timestamptz
 // (slot_end, rounded UP to a whole second so every row of the slot compares <= it). An owner is
-// returned only when slot_end <= now() (its latest window is over) and the slot is claimable: no
-// send exists for (user, quiet_flush, slot), or it is failed_definite below 3 attempts. A final or
-// in-flight slot is skipped, and rows still outstanding wait for a later window's slot. Whether the
-// owner is inside a NEWER window is the caller's check (it needs the owner's zone). Stamps
-// checked_at on every candidate row of the returned owners; owners come out oldest-checked first,
-// then oldest slot.
+// returned only when its latest window end is over (latest <= now(); slot_end can be up to a second
+// ahead of now() when the window end has a fraction) and the slot is claimable: no send exists for
+// (user, quiet_flush, slot), or it is failed_definite below 3 attempts. A final or in-flight slot is
+// skipped, and rows still outstanding wait for a later window's slot. Whether the owner is inside a
+// NEWER window is the caller's check (it needs the owner's zone). Stamps checked_at on every
+// candidate row of the returned owners, through a MATERIALIZED id-ordered FOR UPDATE SKIP LOCKED
+// selection so the stamp never waits on (or deadlocks with) a drain statement: a row another
+// statement holds keeps its old rotation stamp. Owners come out oldest-checked first, then oldest
+// slot.
 func (q *Queries) ClaimSlackFlushCandidates(ctx context.Context, lim int32) ([]ClaimSlackFlushCandidatesRow, error) {
 	rows, err := q.db.Query(ctx, claimSlackFlushCandidates, lim)
 	if err != nil {
@@ -278,6 +286,7 @@ WITH up AS (
     DELETE FROM slack_deferred_items x
     WHERE x.user_id = $1::uuid AND x.summary_claim_id IS NULL AND x.consumed_at IS NULL
       AND x.class NOT IN ('decision', 'overflow')
+      AND $3::text NOT IN ('decision', 'overflow')
       AND EXISTS (SELECT 1 FROM up WHERE up.inserted)
       AND x.id IN (
           SELECT y.id FROM slack_deferred_items y
@@ -317,9 +326,11 @@ type DeferSlackItemRow struct {
 // statement. (1) Upsert the row: a repeated key refreshes created_at and window_end and releases
 // any send's ownership (latest wins; a crashed owner is released), but a repeated DECISION (or
 // overflow) key writes nothing and returns no row (pgx.ErrNoRows = already deferred: hold). The
-// conflict target is the live-key partial unique index. (2) When the row was INSERTED, delete this
-// user's oldest UNOWNED counted rows so the counted rows (owned and unowned, both routes) stay at
-// most 200 including the new one: keep the newest 199 - owned of the others. Rows a send owns are
+// conflict target is the live-key partial unique index. (2) When a COUNTED row was INSERTED (a new
+// key whose class is neither decision nor overflow; a refreshed key or a decision or overflow row
+// changes no count), delete this user's oldest UNOWNED counted rows so the counted rows (owned and
+// unowned, both routes) stay at most 200 including the new one: keep the newest 199 - owned of the
+// others. Rows a send owns are
 // never deleted, so a deferral during a send can leave the excess until the next deferral or
 // RepairSlackDeferredBound. The new row is not in this statement's snapshot, so it cannot be a
 // victim; the DELETE repeats user, unowned and unconsumed so a row that moved is never removed.
@@ -366,6 +377,7 @@ WITH settled AS (
     DELETE FROM slack_deferred_items x
     WHERE x.user_id = $3::uuid AND x.summary_claim_id IS NULL AND x.consumed_at IS NULL
       AND x.class NOT IN ('decision', 'overflow')
+      AND $5::text NOT IN ('decision', 'overflow')
       AND EXISTS (SELECT 1 FROM up WHERE up.inserted)
       AND x.id IN (
           SELECT y.id FROM slack_deferred_items y
@@ -1048,10 +1060,10 @@ WHERE d.user_id = $1::uuid
   AND EXISTS (
         SELECT 1 FROM slack_run_messages m
         WHERE m.run_id = d.run_id AND m.delivery_invalidated_at IS NULL
-          AND (($4::bigint IS NOT NULL
+          AND (($4::bigint IS NOT NULL AND $5::text IS NULL
                 AND m.gate_ts IS NOT NULL AND m.gate_ts <> ''
                 AND m.gate_revision = $4::bigint)
-            OR ($5::text IS NOT NULL
+            OR ($5::text IS NOT NULL AND $4::bigint IS NULL
                 AND m.question_ts IS NOT NULL AND m.question_ts <> ''
                 AND m.question_id = $5::text)))
 `
@@ -1069,8 +1081,9 @@ type MarkSlackDecisionAnchoredParams struct {
 // the key: the run's anchor is not invalidated (delivery_invalidated_at IS NULL) and carries the
 // gate (gate_ts with this gate_revision) or the question (question_id with a question_ts). The run,
 // revision and question come from the arguments, and the key must be the one they name
-// (gate:<run>:<revision> or question:<run>:<question id>). Returns the rows changed (0 = refused or
-// not pending).
+// (gate:<run>:<revision> or question:<run>:<question id>). The two arms are exclusive: pass the
+// gate revision for a gate key or the question id for a question key, never both (both anchor
+// nothing). Returns the rows changed (0 = refused or not pending).
 func (q *Queries) MarkSlackDecisionAnchored(ctx context.Context, arg MarkSlackDecisionAnchoredParams) (int64, error) {
 	result, err := q.db.Exec(ctx, markSlackDecisionAnchored,
 		arg.UserID,
@@ -1162,7 +1175,9 @@ WITH base AS (
                        AND d.item_key = 'question:' || d.run_id::text || ':' || r.open_question_id))
            ) AS awaiting
     FROM slack_deferred_items d
-    WHERE d.class = 'decision' AND d.summarized_at IS NULL AND d.decision_state <> 'stale'
+    WHERE d.class = 'decision'
+      AND ((d.decision_state = 'pending' AND d.consumed_at IS NULL)
+           OR (d.decision_state = 'anchored' AND d.summarized_at IS NULL))
 ), anc AS (
     UPDATE slack_deferred_items d SET decision_state = 'anchored', consumed_at = now()
     FROM base b
@@ -1194,7 +1209,9 @@ type MarkStaleSlackDecisionsRow struct {
 // anchored and consumed (this rediscovers a crash between the anchor write and the mark); pending
 // rows that are not on a live anchor and whose run no longer awaits that gate revision or question
 // (or whose run is gone) become stale and consumed; anchored rows with summarized_at NULL whose run
-// no longer awaits the key get summarized_at (nothing is left to summarize). The three sets are
+// no longer awaits the key get summarized_at (nothing is left to summarize). A pending row is swept
+// whether or not a summary already listed it (summarized_at set, "waiting, posting failed"): the
+// summary leaves it pending until a card is posted or the run moves on. The three sets are
 // disjoint. Returns how many rows each step changed.
 func (q *Queries) MarkStaleSlackDecisions(ctx context.Context) (MarkStaleSlackDecisionsRow, error) {
 	row := q.db.QueryRow(ctx, markStaleSlackDecisions)

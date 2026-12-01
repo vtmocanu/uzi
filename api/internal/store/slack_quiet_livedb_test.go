@@ -150,7 +150,7 @@ func (fx *quietFx) deferItem(t *testing.T, owner uuid.UUID, runID pgtype.UUID, c
 func (fx *quietFx) claim(t *testing.T, owner uuid.UUID, slot string, slotEnd time.Time) store.ClaimAndOwnSlackSendRow {
 	t.Helper()
 	row, err := fx.q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{
-		UserID: owner, Kind: "quiet_flush", Slot: slot, Boot: fx.boot, Route: "quiet", SlotEnd: quietTS(slotEnd),
+		UserID: owner, Kind: "quiet_flush", Slot: slot, Boot: fx.boot, SlotEnd: quietTS(slotEnd),
 	})
 	if err != nil {
 		t.Fatalf("ClaimAndOwnSlackSend(%s): %v", slot, err)
@@ -317,12 +317,12 @@ func TestSlackQuietMigrationRoundTripLiveDB(t *testing.T) {
 		"slack_deferred_items_class_check", "slack_deferred_items_item_key_check", "slack_deferred_items_route_check",
 		"slack_deferred_items_folded_check", "slack_deferred_items_decision_state_check",
 		"slack_deferred_items_attempts_check", "slack_deferred_items_decision_state_class_check",
-		"slack_deferred_items_owned_class_check",
+		"slack_deferred_items_owned_class_check", "slack_deferred_items_overflow_key_check",
 	}
 	indexes := []string{
 		"slack_scheduled_sends_inflight_idx", "slack_deferred_items_live_key_idx", "slack_deferred_items_user_route_idx",
 		"slack_deferred_items_pending_decision_idx", "slack_deferred_items_unsummarized_decision_idx",
-		"slack_deferred_items_summary_claim_idx", "slack_deferred_items_run_idx",
+		"slack_deferred_items_summary_claim_idx", "slack_deferred_items_run_idx", "slack_deferred_items_consumed_idx",
 	}
 	count := func(sql string, args ...any) int {
 		t.Helper()
@@ -512,6 +512,14 @@ func TestSlackQuietChecksLiveDB(t *testing.T) {
 	quietSQLState(t, "state on a non-decision", insertItem("progress", "k5", "quiet", "pending", nil), "23514", "slack_deferred_items_decision_state_class_check")
 	quietSQLState(t, "owned decision", insertItem("decision", "k6", "quiet", "pending", sendID), "23514", "slack_deferred_items_owned_class_check")
 	quietSQLState(t, "owned overflow", insertItem("overflow", "overflow:quiet", "quiet", nil, sendID), "23514", "slack_deferred_items_owned_class_check")
+	// The overflow key is reserved for the overflow row of its own route, both ways.
+	quietSQLState(t, "overflow class under a plain key", insertItem("overflow", "k9", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
+	quietSQLState(t, "overflow class under another route's key", insertItem("overflow", "overflow:digest", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
+	quietSQLState(t, "overflow key on another class", insertItem("progress", "overflow:quiet", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
+	quietSQLState(t, "overflow key on a decision", insertItem("decision", "overflow:quiet", "quiet", "pending", nil), "23514", "slack_deferred_items_overflow_key_check")
+	if err := insertItem("overflow", "overflow:digest", "digest", nil, nil); err != nil {
+		t.Fatalf("the digest overflow row must be accepted: %v", err)
+	}
 	if err := insertItem("progress", "k7", "quiet", nil, sendID); err != nil {
 		t.Fatalf("an owned progress row must be accepted: %v", err)
 	}
@@ -619,16 +627,39 @@ func TestSlackQuietPrefsUpsertLiveDB(t *testing.T) {
 		row store.SlackNotifyPref
 		err error
 	}
+	var holderPID int32
+	if err := tx.QueryRow(fx.ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		_ = tx.Rollback(fx.ctx)
+		t.Fatalf("holder pid: %v", err)
+	}
 	done := make(chan result, 1)
 	go func() {
 		r, err := q.UpsertSlackNotifyPrefs(fx.ctx, store.UpsertSlackNotifyPrefsParams{UserID: racer, Health: quietTxt("card_only")})
 		done <- result{r, err}
 	}()
-	select {
-	case r := <-done:
-		_ = tx.Rollback(fx.ctx)
-		t.Fatalf("the upsert did not wait for the row lock: %+v", r)
-	case <-time.After(400 * time.Millisecond):
+	// Wait until another session is blocked on the holder's row lock (bounded), instead of a fixed sleep.
+	blockedBy := time.Now().Add(15 * time.Second)
+	for {
+		select {
+		case r := <-done:
+			_ = tx.Rollback(fx.ctx)
+			t.Fatalf("the upsert did not wait for the row lock: %+v", r)
+		default:
+		}
+		var blocked int
+		if err := fx.pool.QueryRow(fx.ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND $1::int = ANY (pg_blocking_pids(pid))`, holderPID).Scan(&blocked); err != nil {
+			_ = tx.Rollback(fx.ctx)
+			t.Fatalf("poll pg_stat_activity: %v", err)
+		}
+		if blocked > 0 {
+			break
+		}
+		if time.Now().After(blockedBy) {
+			_ = tx.Rollback(fx.ctx)
+			t.Fatal("no session showed wait_event_type = 'Lock' behind the held row within 15s")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if err := tx.Commit(fx.ctx); err != nil {
 		t.Fatalf("commit: %v", err)
@@ -1037,6 +1068,110 @@ func TestSlackQuietBoundLiveDB(t *testing.T) {
 			t.Fatalf("overflow per route = digest %d quiet %d, want 3 and 2", d, qn)
 		}
 	})
+
+	// full is an owner at the bound: 200 counted rows, no overflow row yet.
+	counted := func(t *testing.T, u uuid.UUID) int {
+		t.Helper()
+		return quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND class NOT IN ('decision', 'overflow') AND consumed_at IS NULL`, u)
+	}
+	full := func(t *testing.T) uuid.UUID {
+		t.Helper()
+		u := fx.user(t)
+		for i := 1; i <= 200; i++ {
+			fx.deferItem(t, u, pgtype.UUID{}, "progress", fmt.Sprintf("p:%03d", i), w)
+		}
+		if got := counted(t, u); got != 200 || fx.folded(t, u, "quiet") != 0 {
+			t.Fatalf("setup: %d counted rows, overflow %d, want 200 and 0", got, fx.folded(t, u, "quiet"))
+		}
+		return u
+	}
+
+	t.Run("a new decision key at 200 counted rows folds nothing", func(t *testing.T) {
+		u := full(t)
+		d := fx.deferItem(t, u, pgtype.UUID{}, "decision", "gate:"+uuid.NewString()+":1", w)
+		if !d.Inserted {
+			t.Fatalf("the decision was not inserted: %+v", d)
+		}
+		if got := counted(t, u); got != 200 {
+			t.Fatalf("%d counted rows after a decision, want 200 (a decision is not counted)", got)
+		}
+		if got := fx.folded(t, u, "quiet"); got != 0 {
+			t.Fatalf("overflow count = %d after a decision, want 0", got)
+		}
+		if n := quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND item_key = 'p:001'`, u); n != 1 {
+			t.Fatal("the oldest counted row was evicted for a decision")
+		}
+	})
+
+	t.Run("a new overflow row at 200 counted rows folds nothing", func(t *testing.T) {
+		u := full(t)
+		o := fx.deferItem(t, u, pgtype.UUID{}, "overflow", "overflow:quiet", w)
+		if !o.Inserted {
+			t.Fatalf("the overflow row was not inserted: %+v", o)
+		}
+		if got := counted(t, u); got != 200 || fx.folded(t, u, "quiet") != 0 {
+			t.Fatalf("%d counted rows, overflow count %d after an overflow row, want 200 and 0", got, fx.folded(t, u, "quiet"))
+		}
+	})
+
+	t.Run("a repeated counted key at 200 counted rows folds nothing", func(t *testing.T) {
+		u := full(t)
+		// Refresh a row that is NOT the oldest: p:001 is the row an ungated bound would evict (refreshing
+		// the victim itself would hide that, the update and the delete hitting one row).
+		again := fx.deferItem(t, u, pgtype.UUID{}, "progress", "p:100", w.Add(time.Hour))
+		if again.Inserted {
+			t.Fatalf("a repeated key reported an insert: %+v", again)
+		}
+		if got := counted(t, u); got != 200 {
+			t.Fatalf("%d counted rows after a refresh, want 200", got)
+		}
+		if got := fx.folded(t, u, "quiet"); got != 0 {
+			t.Fatalf("overflow count = %d after a refresh, want 0", got)
+		}
+		if n := quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND item_key = 'p:001'`, u); n != 1 {
+			t.Fatal("a refresh evicted the oldest counted row")
+		}
+		// The next NEW key does fold exactly one row (the oldest).
+		fx.deferItem(t, u, pgtype.UUID{}, "progress", "p:201", w)
+		if got, folded := counted(t, u), fx.folded(t, u, "quiet"); got != 200 || folded != 1 {
+			t.Fatalf("after a new key: %d counted rows, overflow %d, want 200 and 1", got, folded)
+		}
+		if n := quietScalar[int](t, fx, `SELECT count(*) FROM slack_deferred_items WHERE user_id = $1 AND item_key = 'p:001'`, u); n != 0 {
+			t.Fatal("the new key did not evict the oldest counted row")
+		}
+	})
+
+	t.Run("the durable path folds nothing for an overflow row at 200 counted rows", func(t *testing.T) {
+		u := full(t)
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, n, u)
+		rows, err := q.DeferSlackNotificationDurable(fx.ctx, store.DeferSlackNotificationDurableParams{
+			Reason: "preference_quiet", NotificationID: n, UserID: u, Class: "overflow", ItemKey: "overflow:quiet", Route: "quiet", Kind: "k", WindowEnd: quietTS(w),
+		})
+		if err != nil || len(rows) != 1 || !rows[0].Inserted {
+			t.Fatalf("durable overflow row: %+v (%v)", rows, err)
+		}
+		if got := counted(t, u); got != 200 || fx.folded(t, u, "quiet") != 0 {
+			t.Fatalf("%d counted rows, overflow count %d after a durable overflow row, want 200 and 0", got, fx.folded(t, u, "quiet"))
+		}
+	})
+
+	t.Run("a reserved overflow key collision is refused by the CHECK, not by a statement error", func(t *testing.T) {
+		u := full(t)
+		_, err := q.DeferSlackItem(fx.ctx, store.DeferSlackItemParams{UserID: u, Class: "progress", ItemKey: "overflow:quiet", Route: "quiet", Kind: "k", WindowEnd: quietTS(w)})
+		quietSQLState(t, "a counted class on the overflow key", err, "23514", "slack_deferred_items_overflow_key_check")
+		_, err = q.DeferSlackItem(fx.ctx, store.DeferSlackItemParams{UserID: u, Class: "overflow", ItemKey: "plain", Route: "quiet", Kind: "k", WindowEnd: quietTS(w)})
+		quietSQLState(t, "the overflow class on a plain key", err, "23514", "slack_deferred_items_overflow_key_check")
+		n := uuid.New()
+		fx.exec(t, `INSERT INTO notifications (id, user_id, kind) VALUES ($1, $2, 'schedule_fired')`, n, u)
+		_, err = q.DeferSlackNotificationDurable(fx.ctx, store.DeferSlackNotificationDurableParams{
+			Reason: "preference_quiet", NotificationID: n, UserID: u, Class: "progress", ItemKey: "overflow:quiet", Route: "quiet", Kind: "k", WindowEnd: quietTS(w),
+		})
+		quietSQLState(t, "a durable counted class on the overflow key", err, "23514", "slack_deferred_items_overflow_key_check")
+		if got := counted(t, u); got != 200 || fx.folded(t, u, "quiet") != 0 {
+			t.Fatalf("%d counted rows, overflow count %d after refused deferrals, want 200 and 0", got, fx.folded(t, u, "quiet"))
+		}
+	})
 }
 
 func TestSlackQuietDurableNotificationLiveDB(t *testing.T) {
@@ -1175,7 +1310,7 @@ func TestSlackQuietClaimLiveDB(t *testing.T) {
 		}
 
 		// A second claim of the same slot is not eligible and owns nothing.
-		if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "quiet_flush", Slot: slot, Boot: uuid.New(), Route: "quiet", SlotEnd: quietTS(w.Add(time.Hour))}); !errors.Is(err, pgx.ErrNoRows) {
+		if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "quiet_flush", Slot: slot, Boot: uuid.New(), SlotEnd: quietTS(w.Add(time.Hour))}); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("second claim: want pgx.ErrNoRows, got %v", err)
 		}
 		if fx.owner(t, later.ID).Valid {
@@ -1197,6 +1332,40 @@ func TestSlackQuietClaimLiveDB(t *testing.T) {
 			if r.Class == "overflow" {
 				t.Fatalf("overflow row sorted before an owned row: %+v", listed)
 			}
+		}
+	})
+
+	t.Run("a claim owns and lists only its kind's route", func(t *testing.T) {
+		u := fx.user(t)
+		quietRow := fx.deferItem(t, u, pgtype.UUID{}, "outcome", "terminal:q", w)
+		digestRow, err := q.DeferSlackItem(fx.ctx, store.DeferSlackItemParams{UserID: u, Class: "outcome", ItemKey: "terminal:d", Route: "digest", Kind: "k", WindowEnd: quietTS(w)})
+		if err != nil {
+			t.Fatalf("digest row: %v", err)
+		}
+		fx.exec(t, `INSERT INTO slack_deferred_items (user_id, class, item_key, route, kind, folded) VALUES
+			($1, 'overflow', 'overflow:quiet', 'quiet', 'overflow', 4), ($1, 'overflow', 'overflow:digest', 'digest', 'overflow', 7)`, u)
+
+		// A digest-kind claim owns the digest row alone and reads the digest overflow row alone.
+		dg, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "digest", Slot: "dg", Boot: fx.boot, SlotEnd: quietTS(w)})
+		if err != nil {
+			t.Fatalf("digest claim: %v", err)
+		}
+		if len(dg.OwnedIds) != 1 || dg.OwnedIds[0] != digestRow.ID || fx.owner(t, quietRow.ID).Valid {
+			t.Fatalf("digest claim owns %v (quiet row owned=%v), want only %s", dg.OwnedIds, fx.owner(t, quietRow.ID), digestRow.ID)
+		}
+		listed, err := q.ListSlackOwnedItems(fx.ctx, dg.ClaimID)
+		if err != nil || len(listed) != 2 || listed[0].ID != digestRow.ID || listed[1].Class != "overflow" || listed[1].Route != "digest" || listed[1].Folded != 7 {
+			t.Fatalf("digest listing = %+v (%v), want the digest row then the digest overflow row (7)", listed, err)
+		}
+
+		// A quiet_flush claim of the same owner takes the quiet row and reads the quiet overflow row alone.
+		qf := fx.claim(t, u, "qf", w)
+		if len(qf.OwnedIds) != 1 || qf.OwnedIds[0] != quietRow.ID || fx.owner(t, digestRow.ID).Bytes != dg.ClaimID {
+			t.Fatalf("quiet claim owns %v (digest row owner %v), want only %s", qf.OwnedIds, fx.owner(t, digestRow.ID), quietRow.ID)
+		}
+		listed, err = q.ListSlackOwnedItems(fx.ctx, qf.ClaimID)
+		if err != nil || len(listed) != 2 || listed[0].ID != quietRow.ID || listed[1].Class != "overflow" || listed[1].Route != "quiet" || listed[1].Folded != 4 {
+			t.Fatalf("quiet listing = %+v (%v), want the quiet row then the quiet overflow row (4)", listed, err)
 		}
 	})
 
@@ -1232,7 +1401,7 @@ func TestSlackQuietClaimLiveDB(t *testing.T) {
 				t.Fatalf("attempt %d: the failed claim kept the row", attempt)
 			}
 		}
-		if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "quiet_flush", Slot: "retry", Boot: fx.boot, Route: "quiet", SlotEnd: quietTS(w)}); !errors.Is(err, pgx.ErrNoRows) {
+		if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "quiet_flush", Slot: "retry", Boot: fx.boot, SlotEnd: quietTS(w)}); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("a 4th claim: want pgx.ErrNoRows, got %v", err)
 		}
 		if fx.owner(t, a.ID).Valid {
@@ -1247,7 +1416,7 @@ func TestSlackQuietClaimLiveDB(t *testing.T) {
 		for _, final := range []string{"posted", "ambiguous", "skipped_empty", "skipped_late"} {
 			u := fx.user(t)
 			fx.exec(t, `INSERT INTO slack_scheduled_sends (user_id, kind, slot, state, owner_instance) VALUES ($1, 'quiet_flush', 'final', $2, $3)`, u, final, fx.boot)
-			if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "quiet_flush", Slot: "final", Boot: fx.boot, Route: "quiet", SlotEnd: quietTS(w)}); !errors.Is(err, pgx.ErrNoRows) {
+			if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: u, Kind: "quiet_flush", Slot: "final", Boot: fx.boot, SlotEnd: quietTS(w)}); !errors.Is(err, pgx.ErrNoRows) {
 				t.Errorf("%s: want pgx.ErrNoRows, got %v", final, err)
 			}
 		}
@@ -1631,7 +1800,7 @@ func TestSlackQuietRecoverLiveDB(t *testing.T) {
 	if again.Attempts != 2 || len(again.OwnedIds) != 2 {
 		t.Fatalf("re-claim after recovery = %+v", again)
 	}
-	if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: oldSending.u, Kind: "quiet_flush", Slot: "slot", Boot: fx.boot, Route: "quiet", SlotEnd: quietTS(w)}); !errors.Is(err, pgx.ErrNoRows) {
+	if _, err := q.ClaimAndOwnSlackSend(fx.ctx, store.ClaimAndOwnSlackSendParams{UserID: oldSending.u, Kind: "quiet_flush", Slot: "slot", Boot: fx.boot, SlotEnd: quietTS(w)}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("an ambiguous slot was re-claimed: %v", err)
 	}
 	// Recovery with the same inputs again changes nothing.
@@ -1821,6 +1990,35 @@ func TestSlackQuietDecisionAnchoredLiveDB(t *testing.T) {
 		}
 	})
 
+	t.Run("the gate and question arms are exclusive: passing both anchors nothing", func(t *testing.T) {
+		run := fx.run(t, u, "awaiting_approval", 3, "")
+		key := gateKey(run, 3)
+		d := fx.deferItem(t, u, quietUUID(run), "decision", key, w)
+		both := func() int64 {
+			t.Helper()
+			n, err := q.MarkSlackDecisionAnchored(fx.ctx, store.MarkSlackDecisionAnchoredParams{
+				UserID: u, ItemKey: key, RunID: run, GateRevision: pgtype.Int8{Int64: 3, Valid: true}, QuestionID: quietTxt("q-1"),
+			})
+			if err != nil {
+				t.Fatalf("mark: %v", err)
+			}
+			return n
+		}
+		// The gate key against an anchor that shows a LIVE QUESTION and no gate: the question arm must not carry a gate key.
+		fx.anchor(t, run, "", 0, "q-1", "2.0")
+		if n := both(); n != 0 || fx.state(t, d.ID) != "pending" {
+			t.Fatalf("a gate key anchored off a live question: %d rows, state %s", n, fx.state(t, d.ID))
+		}
+		// Even with the gate live too, naming both anchors nothing; the gate alone anchors.
+		fx.exec(t, `UPDATE slack_run_messages SET gate_ts = '1.3', gate_revision = 3 WHERE run_id = $1`, run)
+		if n := both(); n != 0 || fx.state(t, d.ID) != "pending" {
+			t.Fatalf("both arguments anchored: %d rows, state %s", n, fx.state(t, d.ID))
+		}
+		if n := markGate(run, key, 3); n != 1 || fx.state(t, d.ID) != "anchored" {
+			t.Fatalf("the gate alone: %d rows, state %s", n, fx.state(t, d.ID))
+		}
+	})
+
 	t.Run("a non-decision row is never anchored", func(t *testing.T) {
 		run := fx.run(t, u, "awaiting_approval", 5, "")
 		fx.anchor(t, run, "1.5", 5, "", "")
@@ -1905,13 +2103,22 @@ func TestSlackQuietDecisionStaleLiveDB(t *testing.T) {
 		runStill := fx.run(t, o, "awaiting_approval", 1, "")
 		anchoredStill := defer1(o, quietUUID(runStill), fmt.Sprintf("gate:%s:1", runStill))
 		fx.exec(t, `UPDATE slack_deferred_items SET decision_state = 'anchored', consumed_at = now() WHERE id = ANY($1)`, []uuid.UUID{anchoredDone, anchoredStill})
+		// 8. pending although a summary already listed it (its card post failed): swept like any pending row.
+		runListedGone := fx.run(t, o, "running", 0, "")
+		listedGone := defer1(o, quietUUID(runListedGone), fmt.Sprintf("gate:%s:1", runListedGone))
+		runListedShown := fx.run(t, o, "awaiting_approval", 5, "")
+		fx.anchor(t, runListedShown, "1.5", 5, "", "")
+		listedShown := defer1(o, quietUUID(runListedShown), fmt.Sprintf("gate:%s:5", runListedShown))
+		runListedWaiting := fx.run(t, o, "awaiting_approval", 6, "")
+		listedWaiting := defer1(o, quietUUID(runListedWaiting), fmt.Sprintf("gate:%s:6", runListedWaiting))
+		fx.exec(t, `UPDATE slack_deferred_items SET summarized_at = now() WHERE id = ANY($1)`, []uuid.UUID{listedGone, listedShown, listedWaiting})
 
 		res, err := q.MarkStaleSlackDecisions(fx.ctx)
 		if err != nil {
 			t.Fatalf("sweep: %v", err)
 		}
-		if res.Anchored != 1 || res.Stale != 4 || res.Summarized != 1 {
-			t.Fatalf("sweep = %+v, want 1 anchored, 4 stale, 1 summarized", res)
+		if res.Anchored != 2 || res.Stale != 5 || res.Summarized != 1 {
+			t.Fatalf("sweep = %+v, want 2 anchored, 5 stale, 1 summarized", res)
 		}
 		for name, want := range map[string]struct {
 			id    uuid.UUID
@@ -1920,6 +2127,7 @@ func TestSlackQuietDecisionStaleLiveDB(t *testing.T) {
 			"shown": {shown, "anchored"}, "gone": {gone, "stale"}, "waiting": {waiting, "pending"}, "superseded": {superseded, "stale"},
 			"orphan": {orphan, "stale"}, "answered": {answered, "stale"}, "asking": {asking, "pending"},
 			"anchoredDone": {anchoredDone, "anchored"}, "anchoredStill": {anchoredStill, "anchored"},
+			"listedGone": {listedGone, "stale"}, "listedShown": {listedShown, "anchored"}, "listedWaiting": {listedWaiting, "pending"},
 		} {
 			if got := fx.state(t, want.id); got != want.state {
 				t.Errorf("%s: state = %s, want %s", name, got, want.state)
@@ -1931,12 +2139,12 @@ func TestSlackQuietDecisionStaleLiveDB(t *testing.T) {
 		if !summarized(anchoredDone) || summarized(anchoredStill) || summarized(waiting) {
 			t.Errorf("summarized: done=%v still=%v waiting=%v", summarized(anchoredDone), summarized(anchoredStill), summarized(waiting))
 		}
-		for _, id := range []uuid.UUID{shown, gone, superseded, orphan, answered} {
+		for _, id := range []uuid.UUID{shown, gone, superseded, orphan, answered, listedGone, listedShown} {
 			if !fx.consumed(t, id) {
 				t.Errorf("row %s must be consumed", id)
 			}
 		}
-		for _, id := range []uuid.UUID{waiting, asking} {
+		for _, id := range []uuid.UUID{waiting, asking, listedWaiting} {
 			if fx.consumed(t, id) {
 				t.Errorf("row %s must stay pending and unconsumed", id)
 			}

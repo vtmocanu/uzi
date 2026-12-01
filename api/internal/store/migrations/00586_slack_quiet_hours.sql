@@ -63,7 +63,7 @@ CREATE TABLE slack_scheduled_sends (
         CONSTRAINT slack_scheduled_sends_attempts_check CHECK (attempts BETWEEN 0 AND 3),
     owner_instance    uuid NOT NULL,
     claimed_at        timestamptz NOT NULL DEFAULT now(),
-    send_started_at  timestamptz,
+    send_started_at   timestamptz,
     listed_decisions  uuid[] NOT NULL DEFAULT '{}',
     overflow_reported integer NOT NULL DEFAULT 0
         CONSTRAINT slack_scheduled_sends_overflow_reported_check CHECK (overflow_reported >= 0),
@@ -127,7 +127,11 @@ CREATE TABLE slack_deferred_items (
     CONSTRAINT slack_deferred_items_decision_state_class_check
         CHECK ((class = 'decision') = (decision_state IS NOT NULL)),
     CONSTRAINT slack_deferred_items_owned_class_check
-        CHECK (class NOT IN ('decision', 'overflow') OR summary_claim_id IS NULL)
+        CHECK (class NOT IN ('decision', 'overflow') OR summary_claim_id IS NULL),
+    -- The overflow key is reserved: only the overflow row of a route may carry overflow:<route>, so a
+    -- caller's key can never collide with the row the bound statements fold into.
+    CONSTRAINT slack_deferred_items_overflow_key_check
+        CHECK ((class = 'overflow') = (item_key = 'overflow:' || route))
 );
 
 -- One live (unconsumed) row per key: a repeated key is an upsert, a consumed key can be deferred again.
@@ -159,6 +163,11 @@ CREATE INDEX slack_deferred_items_summary_claim_idx
 CREATE INDEX slack_deferred_items_run_idx
     ON slack_deferred_items (run_id)
     WHERE run_id IS NOT NULL;
+
+-- The consumed-row retention delete (oldest consumed first); the table drop removes it on Down.
+CREATE INDEX slack_deferred_items_consumed_idx
+    ON slack_deferred_items (consumed_at)
+    WHERE consumed_at IS NOT NULL;
 
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
