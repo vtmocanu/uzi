@@ -961,6 +961,9 @@ export class SteeringChannel {
       this.bufferedVerdict = undefined;
       this.disposeStale(buffered.verdict.kind === "reject" ? "reject_plan" : "approve_plan", buffered.id, "closed");
     }
+    const takenApproves = Array.from(this.handoffTaken.values());
+    this.handoffTaken.clear();
+    for (const taken of takenApproves) this.disposeStale("approve_plan", taken.id, "closed");
   }
 
   /** The notice for a gate verdict disposed of for `why`, or undefined for none. `receipted` is false
@@ -2740,7 +2743,13 @@ export class SteeringChannel {
       const b = this.effectiveBinding(binding);
       return b.kind === "bound" && b.revision === revision;
     };
-    if (this.reviseQueue.some((r) => bound(r.binding) && this.gateMatch(r.binding, this.gateEpoch, r.epoch) === "take"))
+    // A revise bound to another revision is not this gate's; an unbound current-epoch revise is (takeRevise honours it).
+    if (
+      this.reviseQueue.some((r) => {
+        const b = this.effectiveBinding(r.binding);
+        return (b.kind !== "bound" || b.revision === revision) && this.gateMatch(r.binding, this.gateEpoch, r.epoch) === "take";
+      })
+    )
       return { kind: "revise" };
     const buffered = this.bufferedVerdict;
     if (buffered && bound(buffered.binding) && this.gateMatch(buffered.binding, this.gateEpoch, buffered.epoch) === "take") {
@@ -2755,6 +2764,7 @@ export class SteeringChannel {
    *  gateMatch takes qualifies (a legacy no-id approve never does); anything else stays buffered for the ordinary
    *  paths. Synchronous, so take, check and commit can run in one tick. */
   takeHandoffApprove(): { id: number; verdict: PlanVerdict } | undefined {
+    if (this.hasCurrentRevise()) return undefined;
     const buffered = this.bufferedVerdict;
     if (!buffered || buffered.verdict.kind !== "approve") return undefined;
     const { id, binding, epoch } = buffered;
@@ -2778,7 +2788,11 @@ export class SteeringChannel {
     const taken = this.handoffTaken.get(id);
     if (!taken) return;
     this.handoffTaken.delete(id);
-    this.supersedeBuffered();
+    if (this.bufferedVerdict) {
+      // A newer verdict arrived while the approve was taken: it speaks, and the older approve is final.
+      this.disposeStale("approve_plan", taken.id, "superseded");
+      return;
+    }
     this.bufferedVerdict = taken;
   }
 

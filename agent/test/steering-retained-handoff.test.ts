@@ -161,6 +161,48 @@ describe("takeHandoffApprove / commit / release", () => {
     await until(() => applied().includes(id));
   });
 
+  it("release with a newer verdict buffered disposes the approve and keeps the newer verdict", async () => {
+    const ch = harness();
+    const id = await boundApprove(ch);
+    assert.equal(ch.takeHandoffApprove()?.id, id);
+    const reject = row("reject_plan", bound(REV), "no");
+    await deliver(reject);
+    ch.releaseHandoffApprove(id);
+    await until(() => api.isDiscarded(RUN, id), "the older approve was discarded as superseded");
+    await tick(40);
+    assert.deepEqual(applied(), [], "neither the approve nor the newer reject was applied by the release");
+    assert.deepEqual(ch.peekHandoffEvent(REV), { kind: "reject" });
+    assert.equal(ch.takeHandoffApprove(), undefined, "the approve is not restored");
+    const ev = await ch.awaitGateEvent(ch.currentEpoch());
+    assert.equal(ev.kind, "reject");
+    assert.equal(applied().includes(id), false, "approve never applied as an approval");
+  });
+
+  it("closeGate disposes a taken approve, and release and take after it are no-ops", async () => {
+    const ch = harness();
+    const id = await boundApprove(ch);
+    assert.equal(ch.takeHandoffApprove()?.id, id);
+    ch.closeGate("cancel");
+    await until(() => api.isDiscarded(RUN, id), "the taken approve was disposed with the gate");
+    ch.releaseHandoffApprove(id);
+    assert.equal(ch.takeHandoffApprove(), undefined, "release did not resurrect it");
+    ch.commitHandoffApprove(id);
+    await tick(40);
+    assert.deepEqual(applied(), [], "a closed gate never applies the approve");
+  });
+
+  it("an unbound current revise keeps precedence over an approve", async () => {
+    const ch = harness();
+    const id = await boundApprove(ch);
+    const revise = row("revise_plan", { gate_binding: "unbound" }, "change it");
+    await deliver(revise);
+    assert.equal(ch.hasCurrentRevise(), true);
+    assert.deepEqual(ch.peekHandoffEvent(REV), { kind: "revise" });
+    assert.equal(ch.takeHandoffApprove(), undefined, "revise precedence: the approve is not taken");
+    assert.equal((await ch.awaitGateEvent(ch.currentEpoch())).kind, "revise");
+    assert.equal(applied().includes(id), false);
+  });
+
   it("never takes a legacy no-id approve", async () => {
     api.legacyConsumeOnRead = true;
     const ch = harness({ humanGated: false });
@@ -201,7 +243,7 @@ describe("handoffApproveOutcome", () => {
   });
 
   it("is inactive for a 200 receipt with active:false", async () => {
-    const ch = harness({ applyOverride: (real) => ({ ...real, active: false, reason: "lost" }) });
+    const ch = harness({ applyOverride: (real) => ({ ...real, active: false, reason: "switch_pending" }) });
     const id = await commit(ch);
     await ch.awaitReceiptSettlement();
     assert.equal(ch.handoffApproveOutcome(id), "inactive");
