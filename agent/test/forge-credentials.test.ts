@@ -49,6 +49,21 @@ describe("forge installation credential rotation", () => {
     } finally { lease.release(); }
     assert.equal(log.counts.size, 0);
   });
+  it("rebuilds the redactor when a lease is replaced by one holding the same number of secrets", async () => {
+    const now = Date.now(); const log = secretLog();
+    const expiry = () => new Date(now + 3600000).toISOString();
+    const third = "installation-token-third-canary";
+    const text = makeTextRedactor([first]);
+    const one = beginForgeCredentialLease(first, expiry(), username, async () => ({ forge_pat: second, expires_at: expiry() }), log);
+    await one.refresh();
+    assert.equal(text(second), "***REDACTED***");
+    one.release();
+    const two = beginForgeCredentialLease(first, expiry(), username, async () => ({ forge_pat: third, expires_at: expiry() }), log);
+    try {
+      await two.refresh();
+      assert.equal(text(third), "***REDACTED***");
+    } finally { two.release(); }
+  });
   it("keeps sibling registrations alive and releases secret registrations exactly once", async () => {
     const log = secretLog(); const expiry = new Date(Date.now() + 3600000).toISOString();
     const refresh = async () => ({ forge_pat: second, expires_at: expiry });

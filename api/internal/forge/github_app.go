@@ -206,10 +206,16 @@ func (a *githubAppAuth) appRequest(ctx context.Context, method, path string, bod
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := a.client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return errors.New("github app: authentication request canceled")
+		}
 		return fmt.Errorf("%w: authentication request failed", ErrCredentialTransient)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+	// GitHub reports a rate limit as 429, or as 403 carrying Retry-After or an exhausted quota.
+	rateLimited := resp.StatusCode == http.StatusForbidden &&
+		(resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0")
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || rateLimited {
 		return fmt.Errorf("%w: HTTP %d", ErrCredentialTransient, resp.StatusCode)
 	}
 	if resp.StatusCode/100 != 2 {

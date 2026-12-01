@@ -162,16 +162,17 @@ export function makeTextRedactor(secrets: Array<string | undefined | null>): Tex
 }
 
 /** textRedactorWithin plus every installation token a held credential lease has issued for these secrets.
- *  The expanded list is read per call and the matcher rebuilt only when a renewal changes its size, so a
- *  redactor built before a renewal still scrubs the token issued after it. */
+ *  The expanded list is read per call and the matcher rebuilt only when its contents change, so a
+ *  redactor built before a renewal still scrubs the token issued after it. Contents, not size: a lease
+ *  released while another begins leaves the size unchanged but the values different. */
 function leasedRedactorWithin(secrets: Array<string | undefined | null>): ((s: string, work: RedactionWork) => string) | undefined {
   let current = textRedactorWithin(secrets);
   if (current === undefined) return undefined;
-  let size = secrets.length;
+  let known = secrets;
   return (s, work) => {
     const expanded = expandForgeCredentialSecrets(secrets);
-    if (expanded.length !== size) {
-      size = expanded.length;
+    if (expanded.length !== known.length || expanded.some((value, i) => value !== known[i])) {
+      known = expanded;
       current = textRedactorWithin(expanded);
     }
     return current === undefined ? s : current(s, work);

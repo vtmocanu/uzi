@@ -373,11 +373,19 @@ func TestGitHubAppAuthenticationErrorsDoNotEchoResponses(t *testing.T) {
 func TestGitHubAppExchangeSeparatesTransientFromRejected(t *testing.T) {
 	for _, tc := range []struct {
 		status    int
+		header    [2]string
 		transient bool
-	}{{http.StatusServiceUnavailable, true}, {http.StatusBadGateway, true}, {http.StatusTooManyRequests, true},
-		{http.StatusUnauthorized, false}, {http.StatusForbidden, false}, {http.StatusNotFound, false}} {
+	}{{http.StatusServiceUnavailable, [2]string{}, true}, {http.StatusBadGateway, [2]string{}, true}, {http.StatusTooManyRequests, [2]string{}, true},
+		{http.StatusForbidden, [2]string{"Retry-After", "30"}, true}, {http.StatusForbidden, [2]string{"X-RateLimit-Remaining", "0"}, true},
+		{http.StatusUnauthorized, [2]string{}, false}, {http.StatusForbidden, [2]string{}, false}, {http.StatusNotFound, [2]string{}, false}} {
 		f := newAppAuthFixture(t)
-		f.serve = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(tc.status); return true }
+		f.serve = func(w http.ResponseWriter, _ *http.Request) bool {
+			if tc.header[0] != "" {
+				w.Header().Set(tc.header[0], tc.header[1])
+			}
+			w.WriteHeader(tc.status)
+			return true
+		}
 		_, _, err := f.auth.credential(context.Background())
 		if err == nil {
 			t.Fatalf("status %d: expected an error", tc.status)
@@ -390,14 +398,30 @@ func TestGitHubAppExchangeSeparatesTransientFromRejected(t *testing.T) {
 	f.serve = func(w http.ResponseWriter, r *http.Request) bool {
 		hj, ok := w.(http.Hijacker)
 		if !ok {
-			t.Fatal("test server cannot hijack")
+			t.Error("test server cannot hijack")
+			return false
 		}
-		conn, _, _ := hj.Hijack()
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return false
+		}
 		_ = conn.Close() // a dropped connection, not an HTTP answer
 		return true
 	}
 	if _, _, err := f.auth.credential(context.Background()); !errors.Is(err, ErrCredentialTransient) {
 		t.Fatalf("a dropped connection must be transient, got %v", err)
+	}
+}
+
+// A caller that gave up is not an upstream outage: retrying would only requeue work nobody wants.
+func TestGitHubAppExchangeCancellationIsNotTransient(t *testing.T) {
+	f := newAppAuthFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := f.auth.credential(ctx)
+	if err == nil || errors.Is(err, ErrCredentialTransient) {
+		t.Fatalf("a canceled exchange must fail without the transient marker, got %v", err)
 	}
 }
 

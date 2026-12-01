@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -323,7 +324,7 @@ func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, 
 		token, _, err := forge.ResolveGitCredentialWithExpiry(
 			ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext), 20*time.Second)
 		if err != nil {
-			return prerequisiteBinding{}, errors.New("prerequisite: credential could not be resolved")
+			return prerequisiteBinding{}, fmt.Errorf("prerequisite: credential could not be resolved: %w", err)
 		}
 		b.pat = token
 	}
