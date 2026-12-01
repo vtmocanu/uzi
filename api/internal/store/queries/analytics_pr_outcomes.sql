@@ -1,5 +1,5 @@
 -- name: AnalyticsOwnerPROutcomes :one
--- Issue #4892: PR merge and close history for the Spend and Quality documents, one jsonb value
+-- Issue #4892: PR merge and close history for the Spend, Quality and Flow documents, one jsonb value
 -- read from pr_history_heads and pr_history_events (PRD #4691): per bucket, the first merges and
 -- the closes with their time sources, the observation-only bootstraps that are excluded, the
 -- first observation time and the number of days with at least one merge. The owner and all-scope
@@ -142,7 +142,7 @@ SELECT jsonb_build_object(
 )::jsonb;
 
 -- name: AnalyticsAllPROutcomes :one
--- Issue #4892: PR merge and close history for the Spend and Quality documents, one jsonb value
+-- Issue #4892: PR merge and close history for the Spend, Quality and Flow documents, one jsonb value
 -- read from pr_history_heads and pr_history_events (PRD #4691): per bucket, the first merges and
 -- the closes with their time sources, the observation-only bootstraps that are excluded, the
 -- first observation time and the number of days with at least one merge. The owner and all-scope

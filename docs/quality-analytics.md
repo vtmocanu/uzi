@@ -203,8 +203,9 @@ Merged PRs grouped by how many retained `mr_rework` runs they have.
   `no_merge_history` when no first merge is counted in the window. Like the
   history it reads, it can undercount before tracking began; see the coverage
   and limitations in [PR outcomes](usage-analytics.md#pr-outcomes-spend-and-quality).
-- **`run_end_to_merge_seconds`** is the median (p50) of the gap between a PR's
-  last delivery run ending and its first merge. It is the same figure as
+- **`run_end_to_merge_seconds`** is the median (p50) of the gap between the
+  latest delivery run (same scope and filters) that ended at or before a PR's
+  first merge and that merge. It is the same figure as
   [Flow's `run_end_to_merge`](usage-analytics.md#run-end-to-merge) p50, over the
   same population: the first merges counted in the window, each paired with the
   latest `finished_at` among the scope's delivery-kind runs on that PR (same

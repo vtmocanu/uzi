@@ -265,6 +265,16 @@ func proCheckRunEnd(t *testing.T, label string, root *proPlanNode) {
 	}
 }
 
+// proCheckNoRescans fails on any scan of a guarded CTE (proGuardedCTEs) that runs under a node
+// that ran more than once, the per-row rescan shape proCTERescans reports for the generic plan,
+// here applied to the custom plan the statement gets in this fixture.
+func proCheckNoRescans(t *testing.T, label string, root *proPlanNode) {
+	t.Helper()
+	for _, r := range proCTERescans(root, "", map[string]int{}) {
+		t.Errorf("%s: guarded CTE read per outer row in the custom plan: %s\n%s", label, r, proRender(root, 0))
+	}
+}
+
 func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 	ctx, pool := capPrivateDB(t)
 	// 220 PRs of the owner (200 with a head, 120 of those observed inside the window; 20 with no
@@ -311,6 +321,7 @@ func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 		}
 		proCheckEventProbe(t, "owner", root, seeded.OwnerEligible)
 		proCheckRunEnd(t, "owner", root)
+		proCheckNoRescans(t, "owner", root)
 		t.Logf("owner plan:\n%s", proRender(root, 0))
 	})
 
@@ -334,6 +345,7 @@ func TestAnalyticsPROutcomesPlanShapeLiveDB(t *testing.T) {
 		}
 		proCheckEventProbe(t, "all", root, seeded.AllEligible)
 		proCheckRunEnd(t, "all", root)
+		proCheckNoRescans(t, "all", root)
 		t.Logf("all plan:\n%s", proRender(root, 0))
 	})
 }

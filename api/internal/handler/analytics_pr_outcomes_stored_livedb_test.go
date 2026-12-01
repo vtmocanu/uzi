@@ -16,7 +16,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4892: the stored all-time Spend and Quality documents carry the same PR outcomes the live
+// Issue #4892: the stored all-time Spend, Quality and Flow documents carry the same PR outcomes the live
 // builder computes, including the retention horizon taken from the configured retention at the build
 // instant. Calendar year 2002 is this file's own: every other test's runs are later, so this
 // fixture's earliest run is the earliest run of the all-users scope and its buckets stay weekly,
@@ -49,11 +49,12 @@ func prBucketContaining(t *testing.T, env apitypes.AnalyticsEnvelopeDTO, at time
 	return -1
 }
 
-// Every stored Spend and Quality variant, built through the registry with a retention r and served by
+// Every stored Spend, Quality and Flow variant, built through the registry with a retention r and served by
 // the real route, equals the live encoding of the same request at the same instant with the same r.
 // The seeded close in a bucket wholly before T-r is still present in the table: the stored document
 // reports it retention_trimmed (null, out of the close sums), and the same section built with
-// retention off counts it.
+// retention off counts it. The two merged PRs each have a delivery run that ended before the merge,
+// so the stored Flow document carries a measured run_end_to_merge.
 // Mutation caught: a stored build that drops the retention (horizon from a zero retention), a memo
 // that shares a result across different horizons, or a stored document that differs from the live one.
 func TestAllTimeStoredBytesMatchLiveRoutePROutcomesLiveDB(t *testing.T) {
@@ -96,7 +97,7 @@ func TestAllTimeStoredBytesMatchLiveRoutePROutcomesLiveDB(t *testing.T) {
 	err := sess.RunBuild(ctx, func(ctx context.Context, s *store.AnalyticsSnapshot, c int64) error {
 		counter = c
 		docsOff = map[string][]store.AnalyticsPrecomputedDoc{}
-		for _, section := range []string{analytics.SectionSpend, analytics.SectionQuality} {
+		for _, section := range []string{analytics.SectionSpend, analytics.SectionQuality, analytics.SectionFlow} {
 			for _, v := range allTimeVariants(section) {
 				req, msg := parseAnalyticsRequest(v.query, true, section, uuid.Nil, true)
 				if msg != "" || !req.precomputed {
@@ -119,17 +120,17 @@ func TestAllTimeStoredBytesMatchLiveRoutePROutcomesLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	for _, section := range []string{analytics.SectionSpend, analytics.SectionQuality} {
+	for _, section := range []string{analytics.SectionSpend, analytics.SectionQuality, analytics.SectionFlow} {
 		if err := sess.Publish(ctx, section, counter, T, docs[section]); err != nil {
 			t.Fatalf("publish %s: %v", section, err)
 		}
 	}
 	apCloseOK(t, sess)
-	if len(all) != 26 {
-		t.Fatalf("%d variants, want 26 (25 spend + 1 quality)", len(all))
+	if len(all) != 27 {
+		t.Fatalf("%d variants, want 27 (25 spend + 1 quality + 1 flow)", len(all))
 	}
 
-	var servedSpend, servedQuality []byte
+	var servedSpend, servedQuality, servedFlow []byte
 	for _, a := range all {
 		rec := f.cookie(admin, scVariantPath(a.section, a.v))
 		if rec.Code != http.StatusOK {
@@ -150,6 +151,9 @@ func TestAllTimeStoredBytesMatchLiveRoutePROutcomesLiveDB(t *testing.T) {
 		if a.section == analytics.SectionQuality {
 			servedQuality = served
 		}
+		if a.section == analytics.SectionFlow {
+			servedFlow = served
+		}
 	}
 
 	// The stored Spend and Quality documents carry the retention-aware PR outcomes.
@@ -161,6 +165,16 @@ func TestAllTimeStoredBytesMatchLiveRoutePROutcomesLiveDB(t *testing.T) {
 	if err := json.Unmarshal(servedQuality, &quality); err != nil || quality.PROutcomes == nil {
 		t.Fatalf("stored quality: %v pr_outcomes=%v", err, quality.PROutcomes)
 	}
+	// The stored Flow document carries the run end to merge of the two merges in the window: PR 2000
+	// merged 20 days before T after a run that ended 40 days before T less 1 hour (20 days less 1
+	// hour), and PR 2002 merged 2 days before T after a run that ended 40 days before T less 2 hours
+	// (38 days less 2 hours); the p50 is their mean, 29 days less 90 minutes = 2500200 seconds.
+	var flow apitypes.AnalyticsFlowDTO
+	if err := json.Unmarshal(servedFlow, &flow); err != nil || flow.RunEndToMerge == nil {
+		t.Fatalf("stored flow: %v run_end_to_merge=%v", err, flow.RunEndToMerge)
+	}
+	prWantRunEnd(t, "stored flow", flow.RunEndToMerge, 2, 0, 1, 1)
+	prWantSeconds(t, "stored flow p50", flow.RunEndToMerge.P50Seconds, 2500200)
 	check := func(label string, env apitypes.AnalyticsEnvelopeDTO, pr *apitypes.AnalyticsPROutcomesDTO) {
 		t.Helper()
 		if len(pr.Buckets) != len(env.Buckets) {

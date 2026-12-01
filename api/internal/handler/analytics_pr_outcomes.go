@@ -16,7 +16,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// Issue #4892: the PR merge and close history of Spend and Quality (PRD 4892). One store
+// Issue #4892: the PR merge and close history of Spend, Quality and Flow (PRD 4892). One store
 // statement per scope (AnalyticsOwnerPROutcomes, AnalyticsAllPROutcomes) returns the counts per
 // bucket; this file runs it inside the route's snapshot and decides, per bucket and per series,
 // what the counts can honestly claim: which buckets are complete, partial, before tracking or
@@ -61,8 +61,8 @@ const prReasonNoMergeHistory = "no_merge_history"
 
 // prOutcomesResult is the PR outcomes of one request: the DTO plus the counts the Quality
 // merge-day activity and the run end to merge need. Neither dto nor runEnd is mutated after it
-// is built, because the stored build shares one result across the Spend, Quality and Flow
-// variants (analyticsDeps.prOutcomesMemo).
+// is built, because within one section's build the Spend variants share one result
+// (analyticsDeps.prOutcomesMemo).
 type prOutcomesResult struct {
 	dto *apitypes.AnalyticsPROutcomesDTO
 	// merges is the number of counted first merges in the window and mergeDays the number of

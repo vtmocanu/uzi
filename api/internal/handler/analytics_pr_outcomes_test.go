@@ -386,7 +386,7 @@ func TestQualityMergeDayActivityMapping(t *testing.T) {
 			t.Fatalf("no merges = %+v, want null with no_merge_history", n)
 		}
 	}
-	// Nothing measured: run_end_to_merge_seconds is null with no_merge_history, never not_tracked.
+	// Nothing measured: run_end_to_merge_seconds is null with reason no_merge_history.
 	req := mustParseAnalytics(t, "window=7d", false, analytics.SectionQuality, uuid.New())
 	b := mustQualityBounds(t)
 	dto := mapAnalyticsQuality(req, b, store.AnalyticsQualityDoc{}, prOutcomesResult{merges: 6, mergeDays: 4})

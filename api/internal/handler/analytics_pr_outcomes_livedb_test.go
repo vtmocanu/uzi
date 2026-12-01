@@ -938,6 +938,45 @@ func TestAnalyticsRunEndToMergeFiltersLiveDB(t *testing.T) {
 	prWantSeconds(t, "admin user=A p50", sel.P50Seconds, 75)
 }
 
+// A PR is (repo_id, mr_iid): the same mr_iid in two of the owner's repos is two PRs. Repo 1's PR
+// 5000 merges on day 1 (its own run ended 100 s before) and closes on day 0; repo 2's PR 5000
+// merges on day 2 (its latest run ended 400 s before) and closes on day 3, and repo 2 also has a
+// run that ended 10 s before repo 1's merge. Every count is per repo: merged [0 1 1 0 0 0 0],
+// closed [1 0 0 1 0 0 0], run-end gaps 100 s and 400 s (p50 250, p90 370). Reading events by
+// mr_iid alone (the LATERAL without its repo_id key) would double the merges and the closes, and
+// matching runs by mr_iid alone (the re join without its repo_id key) would pair repo 1's merge
+// with repo 2's later run, a gap of 10 s.
+func TestAnalyticsPROutcomesSameMRInTwoReposLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2091)
+	a := f.user(false)
+	conn := f.conn(a)
+	repo1, _ := f.repoOn(conn, "pr5a")
+	repo2, _ := f.repoOn(conn, "pr5b")
+	const mr = int64(5000)
+	first := prAt(f, 0, 1, 0)
+	merge1, merge2 := prAt(f, 1, 10, 0), prAt(f, 2, 10, 0)
+	prRunEnding(f, a, repo1, mr, merge1.Add(-100*time.Second), "")
+	prRunEnding(f, a, repo2, mr, merge1.Add(-10*time.Second), "")
+	prRunEnding(f, a, repo2, mr, merge2.Add(-400*time.Second), "")
+	prSeed(f, repo1, mr, first, "merged", prOpened(first),
+		prCloseProvider(prAt(f, 0, 3, 0)), prReopen(prAt(f, 0, 4, 0)), prMergeProvider(merge1))
+	prSeed(f, repo2, mr, first, "merged", prOpened(first),
+		prCloseProvider(prAt(f, 3, 3, 0)), prReopen(prAt(f, 3, 4, 0)), prMergeProvider(merge2))
+	prAssertNoEventAfterHead(f, repo1, repo2)
+
+	pr := prGetSpend(f, a, "/api/analytics/spend?window=7d")
+	merged, _ := prSeries(pr, false)
+	prWantInts(t, "merged", merged, []int64{0, 1, 1, 0, 0, 0, 0})
+	closed, _ := prSeries(pr, true)
+	prWantInts(t, "closed", closed, []int64{1, 0, 0, 1, 0, 0, 0})
+
+	re := prGetFlowRunEnd(f, a, "/api/analytics/flow?window=7d")
+	prWantRunEnd(t, "two repos", re, 2, 0, 2, 0)
+	prWantSeconds(t, "p50", re.P50Seconds, 250)
+	prWantSeconds(t, "p90", re.P90Seconds, 370)
+	prWantSeconds(t, "quality run_end_to_merge_seconds", prGetQuality(f, a, "/api/analytics/quality?window=7d").Rework.RunEndToMergeSeconds, 250)
+}
+
 // With nothing measured both percentiles are null with the reason no_merge_history, in Flow and in
 // Quality, whether the scope has unmeasured merges or no history at all; the counts stay numbers.
 func TestAnalyticsRunEndToMergeNothingMeasuredLiveDB(t *testing.T) {

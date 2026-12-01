@@ -840,8 +840,9 @@ Plan response, the funnel and the approval classification share these rules:
 
 ### Run end to merge
 
-Flow carries an optional `run_end_to_merge` object: how long after a PR's last
-delivery run ended it was first merged. It is not one of the creation-cohort
+Flow carries an optional `run_end_to_merge` object: how long after the latest
+delivery run (same scope and filters) that ended at or before a PR's first merge
+that merge happened. It is not one of the creation-cohort
 blocks above, has no `time_basis`, and is not added to them. It reads the
 recorded [merge and close history](pr-history.md) with the same scope, filters
 and coverage limits as [PR outcomes](#pr-outcomes-spend-and-quality) (see
@@ -867,6 +868,10 @@ which this section does not repeat.
   the merge's time came from.
 - **No data.** When `measured` is 0, both percentiles are null with reason
   `no_merge_history`; `no_run_end` still counts the merges that were found.
+  With a `kind` selector that excludes the delivery kinds (for example
+  `kind=judge`) no run can be paired, so `run_end_to_merge` reports `measured`
+  0, `no_run_end` 0 and reason `no_merge_history`, unlike the other Flow blocks'
+  `not_applicable`.
 - **Example.** Merges with gaps of 100, 200 and 1000 seconds give `p50_seconds`
   200, `p90_seconds` 840 and `measured` 3. A fourth merge with no eligible run
   adds 1 to `no_run_end` and leaves the percentiles unchanged.

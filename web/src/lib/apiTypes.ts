@@ -7573,9 +7573,9 @@ export interface AnalyticsQualityReworkDTO extends AnalyticsQualitySectionDTO {
   shared_detection_unavailable: number;
   /** Always "retained_runs_only". */
   retention: string;
-  /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted (a stored all-time document built before the upgrade still carries "not_tracked" until the next build). */
+  /** First merges in the window per day with a merge, from the recorded PR history; null with reason "no_merge_history" when none is counted (a stored all-time document built before the upgrade keeps its pre-upgrade null reason until the next build). */
   merge_day_activity: AnalyticsNullableNumberDTO;
-  /** The p50 of the seconds from a PR's last delivery run end to its first merge (Flow's run_end_to_merge.p50_seconds); null with reason "no_merge_history" when no merge in the window has a run end (a stored all-time document built before the upgrade still carries "not_tracked" until the next build). */
+  /** The p50 of the seconds from the latest delivery run (same scope and filters) that ended at or before a PR's first merge to that merge (Flow's run_end_to_merge.p50_seconds); null with reason "no_merge_history" when no merge in the window has such a run end (a stored all-time document built before the upgrade keeps its pre-upgrade null reason until the next build). */
   run_end_to_merge_seconds: AnalyticsNullableNumberDTO;
 }
 
@@ -7749,9 +7749,10 @@ export interface AnalyticsQualityDTO extends AnalyticsEnvelopeDTO {
 }
 
 // Issue #4729: the scoped run Flow response (GET /api/analytics/flow and
-// /api/admin/analytics/flow). Every list is an array, never null; every block carries
-// time_basis and population; a null percentile always travels with a reason. The response
-// names no repo id or path beyond the caller's own repo selector echoed in filters.
+// /api/admin/analytics/flow). Every list is an array, never null; every block except
+// run_end_to_merge (issue #4892: no time_basis or population) carries time_basis and
+// population; a null percentile always travels with a reason (run_end_to_merge's is
+// no_merge_history). The response names no repo id or path beyond the caller's own repo selector echoed in filters.
 export interface AnalyticsFlowFiltersDTO {
   repo: string | null;
   harness: string | null;

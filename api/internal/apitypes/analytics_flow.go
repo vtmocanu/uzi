@@ -6,12 +6,13 @@ import "time"
 // (GET /api/analytics/flow and GET /api/admin/analytics/flow).
 //
 // Conventions shared by every type below, on top of those in analytics.go:
-//   - Every block names its time_basis (now, created_at or finished_at) and a population
-//     label. Blocks are independent populations and must not be summed against each other.
+//   - Every block except run_end_to_merge (issue #4892) names its time_basis (now, created_at
+//     or finished_at) and a population label. run_end_to_merge has neither. Blocks are
+//     independent populations and must not be summed against each other.
 //   - "index" in a bucket cell is the zero-based position in the response's buckets array;
 //     every bucket is present, including empty ones.
 //   - A percentile is a {value, reason} pair: null always travels with a reason
-//     (insufficient_observations, no_observations).
+//     (insufficient_observations, no_observations; no_merge_history for run_end_to_merge).
 //   - Durations are seconds as JSON numbers.
 //   - Every list is a JSON array, never null.
 //   - The response names no repo id or path. The only repo that appears is the caller's own
