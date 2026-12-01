@@ -410,10 +410,13 @@ regardless of the worker.
   the run unable to restart once the worker releases its claim: the api
   refuses the restarted flight's `running` report unless an applied approval
   is bound to the gate's current revision. If you had requested changes (a
-  revise) before the release, the restarted flight now re-presents the gate
-  and then revises (#4917); a legacy gate without a presentation id, a claim
-  with frozen execution milestones, or a memory-guarded worker still stops and
-  requeues, now with a feed notice. Retiring that release path is
+  revise) before the release and the worker and api both support plan
+  revision recovery, the restarted flight now re-presents the unchanged gate
+  and, once the api confirms it, revises (#4917). It still
+  stops and requeues, now with a feed notice, for a legacy gate without a
+  presentation id, a claim with frozen execution milestones, a flight
+  enrolled in the worker memory guard, or a re-presentation the api refuses
+  or that cannot be confirmed. Retiring that release path is
   tracked in [#4201](https://github.com/vtmocanu/uzi/issues/4201). Cancelling
   such a run is a separate decision from what happens to work it preserved:
   if it carries retained recovery work or a credential-switch hold, settle

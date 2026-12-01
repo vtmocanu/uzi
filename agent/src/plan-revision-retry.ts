@@ -31,13 +31,16 @@ interface Active {
 /** Internal unwind, caught only at the silent-recovery entry points below. */
 class PlanRevisionWallSpentError extends Error {}
 
-type ClaimStopNotice = "refused" | "unconfirmed";
+/** What the owner is told about a stop at `claimed`: `excluded` sent no acknowledgment (this flight may not
+ * write it), `refused` is an answer from the api, `unconfirmed` is the absence of one (or of its proof).
+ */
+type ClaimStopNotice = "excluded" | "refused" | "unconfirmed";
 
 /** A stop of the claimed-reclaim acknowledgment that owes the owner exactly one feed notice. Callers
  * still see a PlanRevisionRecoveryStoppedError; the subclass only carries which notice to post.
  */
 class ClaimAcknowledgmentStop extends PlanRevisionRecoveryStoppedError {
-  constructor(message: string, readonly notice: ClaimStopNotice, status?: string) {
+  constructor(message: string, readonly notice: Exclude<ClaimStopNotice, "excluded">, status?: string) {
     super(message, status);
   }
 }
@@ -364,7 +367,7 @@ export class PlanRevisionRecovery {
     // An id-less legacy gate cannot name the presentation to retain; an enrolled or checkpoint-
     // bearing flight needs state this write does not carry. Neither writes, both stay stopped.
     if (!a.source.request.presentation_id || this.deps.acknowledgeClaimed?.() !== true) {
-      await this.claimStopNotice(a, "refused");
+      await this.claimStopNotice(a, "excluded");
       throw new PlanRevisionRecoveryStoppedError("plan revision recovery stopped at claimed", "claimed");
     }
     const budget: ProofBudget = { left: CLAIM_ACK_PROOF_WAITS };
@@ -428,12 +431,18 @@ export class PlanRevisionRecovery {
     }
   }
 
-  /** One owner-visible status for a flight that stops at `claimed`; a failing notice never masks the stop. */
+  /** One owner-visible status for a flight that stops after its first probe read `claimed`; a failing
+   * notice never masks the stop. `claimed` is only that first observation: the later api answers (another
+   * status, a stale source) and an unknown outcome are named by `kind`, never as a current status. Only the
+   * three integers are interpolated; no server-provided string reaches the feed.
+   */
   private async claimStopNotice(a: Active, kind: ClaimStopNotice): Promise<void> {
-    const subject = `Plan revision ${a.id} (generation ${this.deps.generation}, source gate ${a.source.revision}) could not start because the run is still claimed`;
-    const text = kind === "refused"
-      ? `${subject} and its retained plan gate could not be acknowledged. This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats.`
-      : `${subject} and the outcome of the plan gate acknowledgment is unknown; the plan gate may already be shown. This flight stops without starting the revision; cancel and redispatch if this repeats.`;
+    const subject = `Plan revision ${a.id} (generation ${this.deps.generation}, source gate ${a.source.revision}) found its run claimed after a declined running report`;
+    const text = kind === "excluded"
+      ? `${subject}; this flight cannot acknowledge that plan gate (legacy gate, frozen milestones or worker memory enrollment). This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats.`
+      : kind === "refused"
+        ? `${subject}; the api refused the retained plan gate acknowledgment. This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats.`
+        : `${subject}; the outcome of the plan gate acknowledgment is unknown and the plan gate may already be shown. This flight stops without starting the revision; cancel and redispatch if this repeats.`;
     try { await this.deps.notice(text); } catch { /* the stop below is the outcome; a notice is best effort */ }
   }
 

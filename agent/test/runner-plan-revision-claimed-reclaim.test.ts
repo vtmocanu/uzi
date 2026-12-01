@@ -25,7 +25,9 @@ const isAck = (body: StateRequest): boolean =>
   body.status === "awaiting_approval" && body.presentation_id === PRESENTATION && body.revision_input_id === undefined;
 const acks = (runId: string): StateRequest[] => api.states.filter(s => s.runId === runId && isAck(s.body)).map(s => s.body);
 const ackPosts = (runId: string): StateRequest[] => api.stateWire.filter(w => w.runId === runId && isAck(w.body)).map(w => w.body);
-const noticesAboutClaimed = (runId: string): string[] => feed(runId).filter(text => /still claimed/.test(text));
+const noticesAboutClaimed = (runId: string): string[] => feed(runId).filter(text => /found its run claimed/.test(text));
+/** A flight that may not write the acknowledgment sent none, so its notice is the excluded kind, never "refused". */
+const EXCLUDED = /found its run claimed after a declined running report; this flight cannot acknowledge that plan gate \(legacy gate, frozen milestones or worker memory enrollment\)\. This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats\.$/;
 
 /** A gated, human-reviewed run reclaimed at generation 2 with a bound revise owed against gate 2, while
  *  the api keeps the run `claimed`: its refused running report never moved it. */
@@ -208,10 +210,16 @@ it("case D: a claim with frozen execution milestones is never acknowledged; one 
     assert.equal(notices.length, 1);
     assert.ok(notices[0]!.includes(`revision ${s.owed.id}`));
     assert.ok(notices[0]!.includes("generation 2"));
-    assert.match(notices[0]!, /stops without starting the revision/);
+    assert.match(notices[0]!, EXCLUDED);
+    assert.doesNotMatch(notices[0]!, /api refused|outcome of the plan gate acknowledgment is unknown/);
   } finally { await run.stop(); }
 });
 
+// Case E drives the real runner and a real WorkerMemoryRuntime with the same setup as
+// runner-worker-memory-claude.test.ts (register the memory features, build the runtime over the shared client),
+// not gate-switch-harness.ts: that harness's gateDrive hard-codes a fresh generation-7 claim whose ownership is
+// `running` and scripts a first planning turn followed by a credential-switch gate, so it cannot express a
+// reclaim at a retained source gate whose ownership the api keeps at `claimed`.
 it("case E: a worker-memory-enrolled flight is never acknowledged; one notice, no start", async t => {
   const s = scene({ memory_episode: 3, memory_policy: { version: 1, max_interventions: 2 }, memory_intervention_count: 0 });
   api.memoryRegisterNonce = "claimed-reclaim-memory";
@@ -236,6 +244,8 @@ it("case E: a worker-memory-enrolled flight is never acknowledged; one notice, n
     const notices = noticesAboutClaimed(s.id);
     assert.equal(notices.length, 1);
     assert.ok(notices[0]!.includes(`revision ${s.owed.id}`));
+    assert.match(notices[0]!, EXCLUDED);
+    assert.doesNotMatch(notices[0]!, /api refused|outcome of the plan gate acknowledgment is unknown/);
   } finally { await run.stop(); await memoryRuntime.stop(); }
 });
 

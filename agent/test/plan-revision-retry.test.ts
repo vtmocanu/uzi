@@ -620,6 +620,43 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     error instanceof PlanRevisionRecoveryStoppedError && error.message === "plan revision claim acknowledgment unconfirmed";
   const incompleteClaimed: RunOwnershipResponse = { status: "claimed", claim_generation: 7, gate_revision: 11 }; // release evidence absent
 
+  // `claimed` is only the first observation; each notice names which of three things happened afterwards.
+  const KIND_WORDING = {
+    excluded: /this flight cannot acknowledge that plan gate \(legacy gate, frozen milestones or worker memory enrollment\)/,
+    refused: /the api refused the retained plan gate acknowledgment/,
+    unconfirmed: /the outcome of the plan gate acknowledgment is unknown and the plan gate may already be shown/,
+  } as const;
+  /** The stop's single notice: the shared initial-observation subject, exactly one kind's wording, and never a
+   *  claim that the run is still claimed. Returns the text for further assertions. */
+  const expectOneNotice = (f: ReturnType<typeof claimedFixture>, kind: keyof typeof KIND_WORDING): string => {
+    assert.equal(f.notices.length, 1);
+    const text = f.notices[0]!;
+    assert.match(text, /^Plan revision 101 \(generation 7, source gate 11\) found its run claimed after a declined running report; /);
+    assert.doesNotMatch(text, /still claimed|could not start because/);
+    for (const [other, wording] of Object.entries(KIND_WORDING))
+      if (other === kind) assert.match(text, wording);
+      else assert.doesNotMatch(text, wording, `a ${kind} stop must not carry the ${other} wording`);
+    assert.match(text, /This flight stops without starting the revision; /);
+    assert.match(text, /cancel and redispatch if this repeats\.$/);
+    // Only the unconfirmed stop cannot promise a reschedule: the plan gate may already be shown.
+    if (kind === "unconfirmed") assert.doesNotMatch(text, /the server will reschedule or park the run/);
+    else assert.match(text, /the server will reschedule or park the run; cancel and redispatch/);
+    return text;
+  };
+  // The 240-wait tests fail fast, not by spinning, when a wait escapes the proof budget: the sleep seam throws past the cap.
+  const runawayGuard = (f: ReturnType<typeof claimedFixture>) =>
+    f.onSleep(() => { if (f.sleeps.length > 300) throw new Error("runaway proof wait: the budget did not stop it"); });
+  // The three-send tests fail fast, by assertion, when a fourth send is attempted. The overrun is tagged as a control
+  // outcome, so the acknowledgment rethrows it unchanged instead of treating it as one more lost reply to resend.
+  const capSends = (f: ReturnType<typeof claimedFixture>, reply: () => StateAck | Promise<StateAck>) => {
+    const overrun = new assert.AssertionError({ message: "a fourth acknowledgment send: the send cap did not stop it" });
+    f.tagControl(overrun);
+    f.reportWith(async (_body, call) => {
+      if (call > 3) throw overrun;
+      return reply();
+    });
+  };
+
   it("acknowledges the retained source presentation once, then admits the turn; a second admission writes nothing", async () => {
     const f = claimedFixture();
     await f.recovery.beforeTurn();
@@ -650,16 +687,13 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     ["the guard says no", () => claimedFixture(false)],
     ["the source has no presentation id", () => claimedFixture(true, false)],
   ] as const) {
-    it(`${name}: stops at claimed with one notice and no write`, async () => {
+    it(`${name}: stops at claimed with one excluded-kind notice and no write`, async () => {
       const f = make();
       await assert.rejects(f.recovery.beforeTurn(), error => stoppedAt("claimed")(error) &&
         (error as Error).message === "plan revision recovery stopped at claimed");
       assert.deepEqual(f.writes, []);
       assert.deepEqual(f.gateSets, []);
-      assert.equal(f.notices.length, 1);
-      assert.match(f.notices[0]!, /revision 101/);
-      assert.match(f.notices[0]!, /generation 7/);
-      assert.match(f.notices[0]!, /stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats/);
+      expectOneNotice(f, "excluded"); // nothing was sent, so the api refused nothing
     });
   }
 
@@ -670,18 +704,14 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     assert.deepEqual(f.writes, []);
   });
 
-  it("an unapplied ACK at claimed stops with one notice and sends nothing more", async () => {
+  it("an unapplied ACK at claimed stops with one refused-kind notice and sends nothing more", async () => {
     const f = claimedFixture();
     f.reportWith(async () => ({ applied: false, status: "claimed" }));
     await assert.rejects(f.recovery.beforeTurn(), stoppedAt("claimed"));
     assert.equal(f.writes.length, 1);
     assert.deepEqual(f.sleeps, []);
     assert.deepEqual(f.gateSets, []);
-    assert.equal(f.notices.length, 1);
-    assert.match(f.notices[0]!, /revision 101/);
-    assert.match(f.notices[0]!, /generation 7/);
-    assert.match(f.notices[0]!, /still claimed/);
-    assert.match(f.notices[0]!, /stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats/);
+    expectOneNotice(f, "refused");
   });
 
   for (const [name, ack, status] of [
@@ -690,13 +720,14 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     ["a paused row", { applied: false, status: "paused" }, "paused"],
     ["a cancelled row", { applied: false, status: "cancelled" }, "cancelled"],
   ] as const satisfies readonly (readonly [string, StateAck, string])[]) {
-    it(`${name} refuses the acknowledgment: one notice, one send, no turn`, async () => {
+    it(`${name} refuses the acknowledgment: one refused-kind notice, one send, no turn`, async () => {
       const f = claimedFixture();
       f.reportWith(async () => ack);
       await assert.rejects(f.recovery.beforeTurn(), stoppedAt(status));
       assert.equal(f.writes.length, 1);
-      assert.equal(f.notices.length, 1);
       assert.deepEqual(f.gateSets, []);
+      const notice = expectOneNotice(f, "refused");
+      assert.ok(!notice.includes(status), "the status the api answered is never interpolated into the notice");
     });
   }
 
@@ -708,12 +739,13 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     assert.deepEqual(f.notices, []);
   });
 
-  it("a 4xx refusal stops with one notice; a 5xx or 429 is an unknown outcome that is resent", async () => {
+  it("a 4xx refusal stops with one refused-kind notice; a 5xx or 429 is an unknown outcome that is resent", async () => {
     const refused = claimedFixture();
-    refused.reportWith(async () => { throw new RequestError("POST", "/state", 400, "refused"); });
+    refused.reportWith(async () => { throw new RequestError("POST", "/state", 400, "server-provided detail 4917"); });
     await assert.rejects(refused.recovery.beforeTurn(), PlanRevisionRecoveryStoppedError);
     assert.equal(refused.writes.length, 1);
-    assert.equal(refused.notices.length, 1);
+    const notice = expectOneNotice(refused, "refused");
+    assert.ok(!notice.includes("server-provided detail"), "no server-provided string is interpolated into the notice");
     for (const status of [429, 503]) {
       const f = claimedFixture();
       f.reportWith(async (_body, call) => {
@@ -768,16 +800,12 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
   ] as const) {
     it(`three ${name} stop unconfirmed after exactly three sends`, async () => {
       const f = claimedFixture();
-      f.reportWith(async () => reply());
+      capSends(f, reply);
       await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
       assert.equal(f.writes.length, 3);
       assert.deepEqual(f.sleeps, [250, 250], "a wait between sends, none after the last");
       assert.deepEqual(f.gateSets, []);
-      assert.equal(f.notices.length, 1);
-      assert.match(f.notices[0]!, /revision 101/);
-      assert.match(f.notices[0]!, /generation 7/);
-      assert.match(f.notices[0]!, /outcome of the plan gate acknowledgment is unknown; the plan gate may already be shown/);
-      assert.match(f.notices[0]!, /stops without starting the revision/);
+      expectOneNotice(f, "unconfirmed");
     });
   }
 
@@ -786,12 +814,12 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     f.reportWith(async () => APPLIED); // the probe keeps answering claimed
     await assert.rejects(f.recovery.beforeTurn(), stoppedAt("claimed"));
     assert.equal(f.writes.length, 1);
-    assert.equal(f.notices.length, 1);
-    assert.match(f.notices[0]!, /outcome of the plan gate acknowledgment is unknown/);
+    expectOneNotice(f, "unconfirmed");
   });
 
   it("repeated unknown ownership after the first claimed observation stops unconfirmed after 240 waits and no write", async () => {
     const f = claimedFixture();
+    runawayGuard(f);
     let reads = 0;
     f.onOwner(() => { if (++reads === 2) f.setOwner({ ...incompleteClaimed }); });
     await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
@@ -799,22 +827,18 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     assert.ok(f.sleeps.every(ms => ms === 250));
     assert.equal(reads, 242);
     assert.deepEqual(f.writes, []);
-    assert.equal(f.notices.length, 1);
-    assert.match(f.notices[0]!, /outcome of the plan gate acknowledgment is unknown/);
+    expectOneNotice(f, "unconfirmed");
   });
 
   it("repeated unknown ownership after an ambiguous reply spends the same 240 waits", async () => {
     const f = claimedFixture();
+    runawayGuard(f);
     f.reportWith(async () => { f.setOwner({ ...incompleteClaimed }); return { applied: false, status: "running" }; });
     await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
     assert.equal(f.writes.length, 1);
     assert.equal(f.sleeps.length, 240, "the wait after the reply and every probe wait share one budget");
-    assert.equal(f.notices.length, 1);
+    expectOneNotice(f, "unconfirmed");
   });
-
-  // The next two tests fail fast, not by spinning, when a wait escapes the proof budget: the sleep seam throws past the cap.
-  const runawayGuard = (f: ReturnType<typeof claimedFixture>) =>
-    f.onSleep(() => { if (f.sleeps.length > 300) throw new Error("runaway proof wait: the budget did not stop it"); });
 
   it("unknown ownership after an applied ACK spends the same 240 waits: unconfirmed notice, no turn", async () => {
     const f = claimedFixture();
@@ -824,8 +848,7 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
     assert.equal(f.writes.length, 1);
     assert.equal(f.sleeps.length, 240, "the final proof draws on the same budget");
-    assert.equal(f.notices.length, 1);
-    assert.match(f.notices[0]!, /outcome of the plan gate acknowledgment is unknown/);
+    expectOneNotice(f, "unconfirmed");
   });
 
   it("a lost reply followed by unknown ownership spends the same 240 waits", async () => {
@@ -835,17 +858,17 @@ describe("issue #4917 reclaimed run kept at claimed", () => {
     await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
     assert.equal(f.writes.length, 1);
     assert.equal(f.sleeps.length, 240, "the wait after the lost reply and every probe wait share one budget");
-    assert.equal(f.notices.length, 1);
+    expectOneNotice(f, "unconfirmed");
   });
 
   it("an unapplied awaiting_approval ACK is not the acknowledgment: resent, then stops unconfirmed", async () => {
     const f = claimedFixture();
-    f.reportWith(async () => ({ applied: false, status: "awaiting_approval", gateRevision: 11 }));
+    capSends(f, () => ({ applied: false, status: "awaiting_approval", gateRevision: 11 }));
     await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
     assert.equal(f.writes.length, 3);
     assert.deepEqual(f.sleeps, [250, 250]);
     assert.deepEqual(f.gateSets, []);
-    assert.equal(f.notices.length, 1);
+    expectOneNotice(f, "unconfirmed");
   });
 
   it("the first probe waits as before: unknown evidence there is unbudgeted and the budget starts at the first complete claimed observation", async () => {
