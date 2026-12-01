@@ -55,10 +55,11 @@ func (s *Service) refreshForgeCredential(ctx context.Context, worker store.Worke
 	if _, quarantined := s.ResidueQuarantineFor(worker.ID); quarantined {
 		return "", time.Time{}, ErrForgeCredentialUnavailable
 	}
-	run, cancelled, err := s.runOwnershipRead(ctx, runID, worker)
-	if err != nil || !forgeCredentialRunAllowed(run, worker, generation, cancelled) {
+	ownership, err := s.runOwnershipRead(ctx, runID, worker)
+	if err != nil || !forgeCredentialRunAllowed(ownership.Run, worker, generation, ownership.CancellationRequested) {
 		return "", time.Time{}, ErrRunNotOwned
 	}
+	run := ownership.Run
 	rc, err := s.q.GetRunClaimContext(ctx, runID)
 	if err != nil {
 		return "", time.Time{}, ErrForgeCredentialUnavailable
@@ -81,8 +82,8 @@ func (s *Service) refreshForgeCredential(ctx context.Context, worker store.Worke
 	if _, quarantined := s.ResidueQuarantineFor(worker.ID); quarantined {
 		return "", time.Time{}, ErrForgeCredentialUnavailable
 	}
-	again, cancelled, err := s.runOwnershipRead(ctx, runID, worker)
-	if err != nil || !forgeCredentialRunAllowed(again, worker, generation, cancelled) {
+	recheck, err := s.runOwnershipRead(ctx, runID, worker)
+	if err != nil || !forgeCredentialRunAllowed(recheck.Run, worker, generation, recheck.CancellationRequested) {
 		return "", time.Time{}, ErrRunNotOwned
 	}
 	current, err := s.q.GetRunClaimContext(ctx, runID)
