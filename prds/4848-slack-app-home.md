@@ -150,3 +150,5 @@ Implementation notes:
 - Permalink fills are also queued when a refresh is skipped as unchanged, so a re-anchored row whose link was a web link before and is one now can still regain its thread link.
 - The viewer index is also set for an open whose render equals the last acknowledged one.
 - The publisher, like the run notifier, does not consult `slack_enabled`.
+- Permalink fills are bounded at 10 calls per refresh (module 3 "Links" says per publish), since a refresh skipped as unchanged also queues them; the 10-second spacing, the 10-minute failure memo and the `chat.getPermalink` budget still bound the total.
+- Cached permalinks are evicted when a run is re-anchored (the #4845 swap). An invalidated anchor is not evicted (module 3 says it is), but it can never be shown: the anchor query returns live anchors only, and a swap installs new coordinates.
