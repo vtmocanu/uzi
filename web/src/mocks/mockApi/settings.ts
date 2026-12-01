@@ -6,6 +6,7 @@ import {
   type SettingsResponse,
   type SlackLink,
   type SlackNotifyPrefs,
+  type SlackNotifyPrefsPatch,
   type UpdateSettingsPayload,
   type UserSettings,
   type UserSettingsPatch,
@@ -801,8 +802,18 @@ function slackLinkResponse(): { slack: SlackLink } {
 // The current user's Slack ping preferences (PRD #4849): every class pings until changed.
 // slackPrefsAllowed mirrors the server's validation per class; "digest_only" is refused
 // for every class until the digest work (#4850) lands, like the real PUT.
-let slackPrefs: SlackNotifyPrefs = { outcome: "ping", progress: "ping", health: "ping", automation: "ping" };
-const slackPrefsAllowed: Record<keyof SlackNotifyPrefs, readonly string[]> = {
+let slackPrefs: SlackNotifyPrefs = {
+  outcome: "ping",
+  progress: "ping",
+  health: "ping",
+  automation: "ping",
+  quiet_start: "",
+  quiet_end: "",
+  decisions_respect_quiet: false,
+  tz: "UTC",
+  tz_source: "utc_fallback",
+};
+const slackPrefsAllowed: Record<"outcome" | "progress" | "health" | "automation", readonly string[]> = {
   outcome: ["ping", "card_only"],
   progress: ["ping", "card_only"],
   health: ["ping", "card_only"],
@@ -2256,12 +2267,12 @@ export const settingsApi = {
     return delay(slackLinkResponse());
   },
   getMySlackPrefs: async () => delay({ ...slackPrefs }),
-  setMySlackPrefs: async (patch: Partial<SlackNotifyPrefs>) => {
+  setMySlackPrefs: async (patch: SlackNotifyPrefsPatch) => {
     const entries = Object.entries(patch ?? {}) as [string, unknown][];
     if (entries.length === 0) throw new ApiError(400, "no preferences to update");
-    const next: Record<string, string> = { ...slackPrefs };
+    const next: Record<string, unknown> = { ...slackPrefs };
     for (const [key, value] of entries) {
-      const allowed = slackPrefsAllowed[key as keyof SlackNotifyPrefs];
+      const allowed = slackPrefsAllowed[key as keyof typeof slackPrefsAllowed];
       if (!allowed) throw new ApiError(400, `unknown Slack preference: ${key}`);
       if (typeof value !== "string" || !allowed.includes(value)) {
         throw new ApiError(400, `invalid value for Slack preference ${key}`);

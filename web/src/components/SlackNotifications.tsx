@@ -6,7 +6,7 @@
 // (PRD #4849) of whether uzi pings you or only updates the live run card.
 
 import { useState } from "react";
-import { api, type SlackLink, type SlackNotifyPrefs } from "../lib/api";
+import { api, type SlackLink, type SlackNotifyPrefs, type SlackNotifyPrefsPatch } from "../lib/api";
 import { errorMessage } from "../lib/apiError";
 import { useAsyncData } from "../lib/useAsyncData";
 import { Alert, Badge, type BadgeTone, Button, Card, Field, Input, SectionTitle, Select, Skeleton } from "./ui";
@@ -40,7 +40,10 @@ const PING_OR_CARD: PrefOption[] = [
 // One row per configurable event class. Decisions, owner-action holds and account notices
 // always post, so they have no row (see ALWAYS_POSTED below). Automation offers Off rather
 // than Card only, and no digest option until the digest work (#4850) ships.
-const PREF_ROWS: { key: keyof SlackNotifyPrefs; label: string; hint: string; options: PrefOption[] }[] = [
+// The class choices a row edits; the quiet-hours fields and the read-only zone have their own controls.
+type ClassPrefKey = "outcome" | "progress" | "health" | "automation";
+
+const PREF_ROWS: { key: ClassPrefKey; label: string; hint: string; options: PrefOption[] }[] = [
   { key: "outcome", label: "Run finished", hint: "Completed, failed, cancelled", options: PING_OR_CARD },
   { key: "progress", label: "Progress", hint: "Milestone lines, usage-limit pause and resume", options: PING_OR_CARD },
   { key: "health", label: "Health", hint: "Stalled, looping, near deadline, waiting for a worker", options: PING_OR_CARD },
@@ -77,7 +80,7 @@ export function SlackNotifications() {
   const [error, setError] = useState("");
 
   const [prefs, setPrefs] = useState<SlackNotifyPrefs | null>(null);
-  const [savingPref, setSavingPref] = useState<keyof SlackNotifyPrefs | null>(null);
+  const [savingPref, setSavingPref] = useState<ClassPrefKey | null>(null);
   const { loading: prefsLoading, error: prefsLoadError } = useAsyncData(
     async ({ isCurrent }) => {
       const loaded = await api.getMySlackPrefs();
@@ -90,7 +93,7 @@ export function SlackNotifications() {
 
   // Saves one class (a PUT with just that key). The select shows the new value at once; a
   // failure puts the previous value back and reports the error.
-  const savePref = async (key: keyof SlackNotifyPrefs, value: string) => {
+  const savePref = async (key: ClassPrefKey, value: string) => {
     if (prefs === null) return;
     const previous = prefs;
     setError("");
@@ -98,7 +101,7 @@ export function SlackNotifications() {
     setSavingPref(key);
     setPrefs({ ...prefs, [key]: value } as SlackNotifyPrefs);
     try {
-      setPrefs(await api.setMySlackPrefs({ [key]: value } as Partial<SlackNotifyPrefs>));
+      setPrefs(await api.setMySlackPrefs({ [key]: value } as SlackNotifyPrefsPatch));
     } catch (err) {
       setPrefs(previous);
       setError(errorMessage(err, "Failed to save the Slack ping preference"));

@@ -517,6 +517,8 @@ func TestSlackQuietChecksLiveDB(t *testing.T) {
 	quietSQLState(t, "overflow class under another route's key", insertItem("overflow", "overflow:digest", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
 	quietSQLState(t, "overflow key on another class", insertItem("progress", "overflow:quiet", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
 	quietSQLState(t, "overflow key on a decision", insertItem("decision", "overflow:quiet", "quiet", "pending", nil), "23514", "slack_deferred_items_overflow_key_check")
+	quietSQLState(t, "another route's overflow key on another class", insertItem("progress", "overflow:digest", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
+	quietSQLState(t, "any overflow: prefix on another class", insertItem("health", "overflow:other", "quiet", nil, nil), "23514", "slack_deferred_items_overflow_key_check")
 	if err := insertItem("overflow", "overflow:digest", "digest", nil, nil); err != nil {
 		t.Fatalf("the digest overflow row must be accepted: %v", err)
 	}
@@ -2433,6 +2435,64 @@ func TestSlackQuietFlushCandidatesLiveDB(t *testing.T) {
 	rows, err := q.ClaimSlackFlushCandidates(fx.ctx, 1)
 	if err != nil || len(rows) != 1 || rows[0].UserID != late {
 		t.Fatalf("limit 1 = %+v (%v), want the never-checked owner %s", rows, err, late)
+	}
+}
+
+// A row another transaction holds FOR UPDATE must not stall the claim: the owner is still returned,
+// the held row keeps its rotation stamp, and its siblings are stamped.
+func TestSlackQuietFlushCandidatesSkipHeldRowsLiveDB(t *testing.T) {
+	fx := newQuietFx(t)
+	q := fx.q
+	w := time.Now().Add(-2 * time.Hour).Truncate(time.Minute)
+	u := fx.user(t)
+	held := fx.deferItem(t, u, pgtype.UUID{}, "outcome", "terminal:held", w).ID
+	sibA := fx.deferItem(t, u, pgtype.UUID{}, "health", "health:a:x", w).ID
+	sibB := fx.deferItem(t, u, pgtype.UUID{}, "progress", "progress:b", w).ID
+	checked := func(id uuid.UUID) bool {
+		return quietScalar[bool](t, fx, `SELECT checked_at IS NOT NULL FROM slack_deferred_items WHERE id = $1`, id)
+	}
+
+	tx, err := fx.pool.Begin(fx.ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(fx.ctx) }()
+	var lockedID uuid.UUID
+	if err := tx.QueryRow(fx.ctx, `SELECT id FROM slack_deferred_items WHERE id = $1 FOR UPDATE`, held).Scan(&lockedID); err != nil {
+		t.Fatalf("hold the row: %v", err)
+	}
+
+	// A short deadline: a claim that waited for the held row would run out of it.
+	ctx, cancel := context.WithTimeout(fx.ctx, 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	rows, err := q.ClaimSlackFlushCandidates(ctx, 1000)
+	if err != nil {
+		t.Fatalf("ClaimSlackFlushCandidates with a row held by another transaction: %v (after %s)", err, time.Since(start))
+	}
+	found := false
+	for _, r := range rows {
+		found = found || r.UserID == u
+	}
+	if !found {
+		t.Fatalf("the owner with a held row was not returned: %+v", rows)
+	}
+	if checked(held) {
+		t.Error("the held row was stamped (the claim waited for or overrode another transaction's lock)")
+	}
+	if !checked(sibA) || !checked(sibB) {
+		t.Errorf("siblings stamped = %v, %v, want both stamped", checked(sibA), checked(sibB))
+	}
+
+	// Once the other transaction lets go, the next claim stamps the row too.
+	if err := tx.Rollback(fx.ctx); err != nil {
+		t.Fatalf("release the row: %v", err)
+	}
+	if _, err := q.ClaimSlackFlushCandidates(fx.ctx, 1000); err != nil {
+		t.Fatalf("second claim: %v", err)
+	}
+	if !checked(held) {
+		t.Error("the released row was never stamped")
 	}
 }
 

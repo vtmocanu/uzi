@@ -227,6 +227,9 @@ type Handler struct {
 	// slacksvc linker in main; nil (tests, or Slack off) makes those endpoints
 	// report Slack as unavailable rather than panic.
 	slackLinker SlackLinker
+	// slackTZRefresher fetches the owner's Slack time zone (PRD #4850). Optional: wired via
+	// SetSlackTZRefresher in main; nil (tests, or Slack off) means a prefs save never fetches.
+	slackTZRefresher func(ctx context.Context, userID uuid.UUID) error
 	// notifier is the shared notifications write seam (PRD #46 M2): persist-first,
 	// then best-effort Slack. The M2 REST endpoints (list/unread/mark-read) read
 	// through h.q directly; this field is the seam future notification producers
@@ -505,6 +508,15 @@ type SlackLinker interface {
 // the Slack manager in main). Safe to leave unset — the /me/slack DM-sending
 // endpoints then report Slack as unavailable.
 func (h *Handler) SetSlackLinker(l SlackLinker) { h.slackLinker = l }
+
+// SetSlackTZRefresher wires the Slack time zone fetch in after construction (PRD #4850). A prefs
+// save that sets quiet hours calls it once, bounded by a short timeout, when the owner has no
+// fetch attempt for their current Slack account, so the response carries the zone the quiet hours
+// will be read in. Safe to leave unset (tests, Slack off): the save then never fetches and the
+// response shows whatever zone is already stored.
+func (h *Handler) SetSlackTZRefresher(fn func(ctx context.Context, userID uuid.UUID) error) {
+	h.slackTZRefresher = fn
+}
 
 // SetSlackStatus wires the Slack manager's connection-state accessor in after
 // construction (the manager is built alongside the handler's other run-lifecycle

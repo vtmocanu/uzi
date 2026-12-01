@@ -36,7 +36,18 @@ function link(overrides: Partial<SlackLink> = {}): SlackLink {
 }
 
 function prefs(overrides: Partial<SlackNotifyPrefs> = {}): SlackNotifyPrefs {
-  return { outcome: "ping", progress: "ping", health: "ping", automation: "ping", ...overrides };
+  return {
+    outcome: "ping",
+    progress: "ping",
+    health: "ping",
+    automation: "ping",
+    quiet_start: "",
+    quiet_end: "",
+    decisions_respect_quiet: false,
+    tz: "UTC",
+    tz_source: "utc_fallback",
+    ...overrides,
+  };
 }
 
 const notifyToggle = () =>

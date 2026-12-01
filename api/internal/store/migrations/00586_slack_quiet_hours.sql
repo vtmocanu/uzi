@@ -128,10 +128,13 @@ CREATE TABLE slack_deferred_items (
         CHECK ((class = 'decision') = (decision_state IS NOT NULL)),
     CONSTRAINT slack_deferred_items_owned_class_check
         CHECK (class NOT IN ('decision', 'overflow') OR summary_claim_id IS NULL),
-    -- The overflow key is reserved: only the overflow row of a route may carry overflow:<route>, so a
-    -- caller's key can never collide with the row the bound statements fold into.
+    -- The overflow key space is reserved: the overflow row of a route carries exactly
+    -- overflow:<route>, and no other class may use any key starting overflow:, so a caller's key can
+    -- never collide with the row the bound statements fold into (not for its own route's key, nor
+    -- for the other route's, which a later statement could otherwise be asked to fold into).
     CONSTRAINT slack_deferred_items_overflow_key_check
-        CHECK ((class = 'overflow') = (item_key = 'overflow:' || route))
+        CHECK (CASE WHEN class = 'overflow' THEN item_key = 'overflow:' || route
+                    ELSE NOT starts_with(item_key, 'overflow:') END)
 );
 
 -- One live (unconsumed) row per key: a repeated key is an upsert, a consumed key can be deferred again.

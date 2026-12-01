@@ -216,9 +216,11 @@ WITH cand AS MATERIALIZED (
     ORDER BY d.id
     FOR UPDATE OF d SKIP LOCKED
 ), stamped AS (
+    -- Matching the locked ids through ONE array keeps the stamp on the primary-key index (a join
+    -- against the CTE lets the planner scan the whole table); the SKIP LOCKED selection above
+    -- still decides which rows are stamped.
     UPDATE slack_deferred_items d SET checked_at = now()
-    FROM victims v
-    WHERE d.id = v.id
+    WHERE d.id = ANY ((SELECT array_agg(v.id) FROM victims v)::uuid[])
     RETURNING d.id
 )
 SELECT p.user_id, p.slot, p.slot_end FROM picked p ORDER BY p.slot_end, p.user_id

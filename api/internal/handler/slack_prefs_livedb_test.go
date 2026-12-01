@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/auth"
@@ -129,5 +130,173 @@ func TestSlackPrefsDifferentialAuthLiveDB(t *testing.T) {
 	// No credential at all.
 	if rec := bearerReq(router, http.MethodGet, path, ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated GET = %d, want 401", rec.Code)
+	}
+}
+
+// TestSlackPrefsQuietHoursRoundTripLiveDB drives the quiet-hours fields of GET and PUT
+// /api/me/slack/prefs through the real router and the real statements (PRD #4850): a set, a partial
+// save that keeps the window, a clear that writes NULLs, the refused inputs that write nothing, and
+// the zone echo with its fence (a zone fetched for another Slack id, an unconfirmed link and an
+// unloadable name all read as UTC).
+func TestSlackPrefsQuietHoursRoundTripLiveDB(t *testing.T) {
+	h, router, pool := cliLiveDB(t)
+	q := store.New(pool)
+	ctx := context.Background()
+
+	owner := cliSeedUser(t, pool, false)
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM slack_notify_prefs WHERE user_id = $1`, owner) })
+	token := cliMintToken(t, pool, owner, clitoken.ScopeUser)
+	const path = "/api/me/slack/prefs"
+	slackID := "U" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))[:10]
+
+	get := func(t *testing.T) apitypes.SlackNotifyPrefsDTO {
+		t.Helper()
+		rec := bearerReq(router, http.MethodGet, path, token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		var dto apitypes.SlackNotifyPrefsDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+		return dto
+	}
+	put := func(t *testing.T, body string) (apitypes.SlackNotifyPrefsDTO, int) {
+		t.Helper()
+		rec := bearerReqBody(router, http.MethodPut, path, token, body)
+		var dto apitypes.SlackNotifyPrefsDTO
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+				t.Fatalf("decode %q: %v", rec.Body.String(), err)
+			}
+		}
+		return dto, rec.Code
+	}
+	storedQuiet := func(t *testing.T) (start, end pgtype.Time, decisions bool) {
+		t.Helper()
+		row, err := q.GetSlackNotifyPrefs(ctx, owner)
+		if err != nil {
+			t.Fatalf("read prefs: %v", err)
+		}
+		return row.QuietStart, row.QuietEnd, row.DecisionsRespectQuiet
+	}
+
+	// No saved row: no quiet hours, the UTC fallback.
+	if got := get(t); got != apitypes.DefaultSlackNotifyPrefs() {
+		t.Fatalf("GET before any save = %+v, want the defaults", got)
+	}
+
+	// Set a window that crosses midnight, with the decisions opt-in.
+	got, code := put(t, `{"quiet_start":"22:00","quiet_end":"08:00","decisions_respect_quiet":true}`)
+	if code != http.StatusOK || got.QuietStart != "22:00" || got.QuietEnd != "08:00" || !got.DecisionsRespectQuiet {
+		t.Fatalf("PUT window = %d %+v, want 200 with 22:00-08:00 and the opt-in", code, got)
+	}
+	start, end, dec := storedQuiet(t)
+	if start != (pgtype.Time{Microseconds: 22 * 3600 * 1_000_000, Valid: true}) ||
+		end != (pgtype.Time{Microseconds: 8 * 3600 * 1_000_000, Valid: true}) || !dec {
+		t.Fatalf("stored window = %+v %+v decisions %v, want 22:00 08:00 true", start, end, dec)
+	}
+	if got := get(t); got.QuietStart != "22:00" || got.QuietEnd != "08:00" || !got.DecisionsRespectQuiet {
+		t.Fatalf("GET after the set = %+v, want the saved window", got)
+	}
+
+	// A save that names none of the quiet fields keeps them.
+	if got, code := put(t, `{"progress":"card_only"}`); code != http.StatusOK || got.QuietStart != "22:00" || got.Progress != apitypes.SlackNotifyCardOnly {
+		t.Fatalf("PUT progress only = %d %+v, want 200 keeping the window", code, got)
+	}
+
+	// Refused inputs write nothing: the window and the opt-in stay as saved.
+	for _, body := range []string{
+		`{"quiet_start":"24:00","quiet_end":"08:00"}`,
+		`{"quiet_start":"22:00"}`,
+		`{"quiet_start":"07:00","quiet_end":"07:00"}`,
+		`{"quiet_start":"7:00","quiet_end":"08:00"}`,
+		`{"quiet_start":"22:00:00","quiet_end":"08:00"}`,
+	} {
+		if _, code := put(t, body); code != http.StatusBadRequest {
+			t.Errorf("PUT %s = %d, want 400", body, code)
+		}
+	}
+	if start, end, dec := storedQuiet(t); start.Microseconds != 22*3600*1_000_000 || end.Microseconds != 8*3600*1_000_000 || !dec {
+		t.Fatalf("a refused PUT changed the stored window: %+v %+v %v", start, end, dec)
+	}
+
+	// Clearing writes NULLs and leaves the opt-in alone.
+	if got, code := put(t, `{"quiet_start":"","quiet_end":""}`); code != http.StatusOK || got.QuietStart != "" || got.QuietEnd != "" || !got.DecisionsRespectQuiet {
+		t.Fatalf("PUT clear = %d %+v, want 200 with no window and the opt-in kept", code, got)
+	}
+	if start, end, dec := storedQuiet(t); start.Valid || end.Valid || !dec {
+		t.Fatalf("stored after the clear = %+v %+v %v, want NULL NULL true", start, end, dec)
+	}
+	// The opt-in turns off with an explicit false.
+	if got, code := put(t, `{"decisions_respect_quiet":false}`); code != http.StatusOK || got.DecisionsRespectQuiet {
+		t.Fatalf("PUT opt-in false = %d %+v, want 200 with the opt-in off", code, got)
+	}
+
+	// Zone echo and its fence. Unlinked: UTC fallback.
+	if got := get(t); got.TZ != "UTC" || got.TZSource != apitypes.SlackTZSourceUTCFallback {
+		t.Fatalf("GET unlinked = %q (%s), want UTC fallback", got.TZ, got.TZSource)
+	}
+	setZone := func(tz, forID string, confirmed bool) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE users SET slack_resolved_id = $2, slack_tz = $3, slack_tz_for_id = $4,
+			slack_tz_fetched_at = now(), slack_link_confirmed_at = CASE WHEN $5 THEN now() END WHERE id = $1`,
+			owner, slackID, tz, forID, confirmed); err != nil {
+			t.Fatalf("set zone: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name, tz, forID string
+		confirmed       bool
+		wantTZ, wantSrc string
+	}{
+		{"a zone fetched for the current id", "Europe/Bucharest", slackID, true, "Europe/Bucharest", apitypes.SlackTZSourceSlack},
+		{"a zone fetched for a previous member", "Asia/Tokyo", "U-previous", true, "UTC", apitypes.SlackTZSourceUTCFallback},
+		{"an unconfirmed link", "Europe/Bucharest", slackID, false, "UTC", apitypes.SlackTZSourceUTCFallback},
+		{"Slack reported nothing", "", slackID, true, "UTC", apitypes.SlackTZSourceUTCFallback},
+		{"Slack reported an unusable name", "Not/AZone", slackID, true, "UTC", apitypes.SlackTZSourceUTCFallback},
+		{"Local is never used", "Local", slackID, true, "UTC", apitypes.SlackTZSourceUTCFallback},
+	} {
+		setZone(tc.tz, tc.forID, tc.confirmed)
+		if got := get(t); got.TZ != tc.wantTZ || got.TZSource != tc.wantSrc {
+			t.Errorf("%s: GET zone = %q (%s), want %q (%s)", tc.name, got.TZ, got.TZSource, tc.wantTZ, tc.wantSrc)
+		}
+	}
+
+	// The refresher hook through the real zone writer: the first save that sets quiet hours for a
+	// linked member with no attempt fetches once and the response carries the zone; later saves
+	// find the attempt and fetch nothing.
+	if _, err := pool.Exec(ctx, `UPDATE users SET slack_tz = NULL, slack_tz_for_id = NULL, slack_tz_fetched_at = NULL,
+		slack_link_confirmed_at = now() WHERE id = $1`, owner); err != nil {
+		t.Fatalf("reset zone: %v", err)
+	}
+	calls := 0
+	h.SetSlackTZRefresher(func(ctx context.Context, userID uuid.UUID) error {
+		calls++
+		row, err := q.GetSlackNotifyContext(ctx, userID)
+		if err != nil {
+			return err
+		}
+		n, err := q.SetUserSlackTZ(ctx, store.SetUserSlackTZParams{
+			SlackTz: pgtype.Text{String: "Europe/Bucharest", Valid: true},
+			ForID:   row.SlackResolvedID.String, ID: userID, ConfirmedAt: row.SlackLinkConfirmedAt,
+		})
+		if err != nil || n != 1 {
+			t.Errorf("SetUserSlackTZ = %d, %v, want one row written", n, err)
+		}
+		return err
+	})
+	t.Cleanup(func() { h.SetSlackTZRefresher(nil) })
+	got, code = put(t, `{"quiet_start":"22:00","quiet_end":"08:00"}`)
+	if code != http.StatusOK || calls != 1 || got.TZ != "Europe/Bucharest" || got.TZSource != apitypes.SlackTZSourceSlack {
+		t.Fatalf("first quiet save = %d %+v after %d fetches, want 200 with the fetched zone after exactly 1", code, got, calls)
+	}
+	for _, body := range []string{`{"quiet_start":"23:00","quiet_end":"07:00"}`, `{"decisions_respect_quiet":true}`, `{"quiet_start":"","quiet_end":""}`} {
+		if _, code := put(t, body); code != http.StatusOK {
+			t.Fatalf("PUT %s = %d, want 200", body, code)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("fetches after repeated saves = %d, want still 1", calls)
 	}
 }

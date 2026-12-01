@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,12 +21,27 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// fakePrefsDB is a store.DBTX holding the Slack notification preferences of whichever user
-// asks, so GET/PUT /me/slack/prefs run without a database. It records every upsert's arguments.
+// fakeSlackZone is the slice of the users row the context read reports: the zone already fenced to
+// the current Slack link ("" when none), when the zone was last fetched and for which Slack id, and
+// the current link.
+type fakeSlackZone struct {
+	fenced      string
+	fetchedAt   pgtype.Timestamptz
+	forID       pgtype.Text
+	resolvedID  pgtype.Text
+	confirmedAt pgtype.Timestamptz
+}
+
+// fakePrefsDB is a store.DBTX holding the Slack notification preferences and zone of whichever
+// user asks, so GET/PUT /me/slack/prefs run without a database. It records every upsert's
+// arguments and how many context reads were made.
 type fakePrefsDB struct {
-	row     *store.SlackNotifyPref // nil = no saved row (pgx.ErrNoRows)
-	upserts [][]any
-	getErr  error
+	row       *store.SlackNotifyPref // nil = no saved row: the context read reports the defaults
+	zone      fakeSlackZone
+	upserts   [][]any
+	ctxReads  int
+	getErr    error // the context read fails with this
+	upsertErr error // the upsert fails with this
 }
 
 func (f *fakePrefsDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -37,49 +53,86 @@ func (f *fakePrefsDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
 }
 
 func (f *fakePrefsDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
-	if strings.Contains(sql, "INSERT INTO slack_notify_prefs") {
+	switch {
+	case strings.Contains(sql, "INSERT INTO slack_notify_prefs"):
 		f.upserts = append(f.upserts, args)
-		next := store.SlackNotifyPref{
-			UserID:     args[0].(uuid.UUID),
-			Outcome:    apitypes.SlackNotifyPing,
-			Progress:   apitypes.SlackNotifyPing,
-			Health:     apitypes.SlackNotifyPing,
-			Automation: apitypes.SlackNotifyPing,
+		if f.upsertErr != nil {
+			return fakePrefsRow{err: f.upsertErr}
 		}
-		if f.row != nil {
-			next = *f.row
-		}
+		next := f.stored(args[0].(uuid.UUID))
 		for i, dst := range []*string{&next.Outcome, &next.Progress, &next.Health, &next.Automation} {
 			if v := args[i+1].(pgtype.Text); v.Valid {
 				*dst = v.String
 			}
 		}
+		if args[5].(bool) {
+			next.QuietStart, next.QuietEnd = args[6].(pgtype.Time), args[7].(pgtype.Time)
+		}
+		if v := args[8].(pgtype.Bool); v.Valid {
+			next.DecisionsRespectQuiet = v.Bool
+		}
 		f.row = &next
-		return fakePrefsRow{row: next}
+		return fakePrefsRow{prefs: next}
+	case strings.Contains(sql, "GetSlackNotifyContext"):
+		f.ctxReads++
+		if f.getErr != nil {
+			return fakePrefsRow{err: f.getErr}
+		}
+		return fakePrefsRow{prefs: f.stored(uuid.Nil), zone: f.zone, context: true}
 	}
-	if f.getErr != nil {
-		return fakePrefsRow{err: f.getErr}
-	}
-	if f.row == nil {
-		return fakePrefsRow{err: pgx.ErrNoRows}
-	}
-	return fakePrefsRow{row: *f.row}
+	return fakePrefsRow{err: errors.New("fakePrefsDB: unexpected query: " + sql)}
 }
 
+// stored is the saved row, or the defaults (every class pings, no quiet hours) when none is saved.
+func (f *fakePrefsDB) stored(user uuid.UUID) store.SlackNotifyPref {
+	if f.row != nil {
+		return *f.row
+	}
+	return store.SlackNotifyPref{
+		UserID:     user,
+		Outcome:    apitypes.SlackNotifyPing,
+		Progress:   apitypes.SlackNotifyPing,
+		Health:     apitypes.SlackNotifyPing,
+		Automation: apitypes.SlackNotifyPing,
+	}
+}
+
+// fakePrefsRow scans either the upserted row (9 columns) or the context read (12 columns).
 type fakePrefsRow struct {
-	row store.SlackNotifyPref
-	err error
+	prefs   store.SlackNotifyPref
+	zone    fakeSlackZone
+	context bool
+	err     error
 }
 
 func (r fakePrefsRow) Scan(dest ...any) error {
 	if r.err != nil {
 		return r.err
 	}
-	*dest[0].(*uuid.UUID) = r.row.UserID
-	*dest[1].(*string) = r.row.Outcome
-	*dest[2].(*string) = r.row.Progress
-	*dest[3].(*string) = r.row.Health
-	*dest[4].(*string) = r.row.Automation
+	if r.context {
+		*dest[0].(*string) = r.prefs.Outcome
+		*dest[1].(*string) = r.prefs.Progress
+		*dest[2].(*string) = r.prefs.Health
+		*dest[3].(*string) = r.prefs.Automation
+		*dest[4].(*pgtype.Time) = r.prefs.QuietStart
+		*dest[5].(*pgtype.Time) = r.prefs.QuietEnd
+		*dest[6].(*bool) = r.prefs.DecisionsRespectQuiet
+		*dest[7].(*string) = r.zone.fenced
+		*dest[8].(*pgtype.Timestamptz) = r.zone.fetchedAt
+		*dest[9].(*pgtype.Text) = r.zone.forID
+		*dest[10].(*pgtype.Text) = r.zone.resolvedID
+		*dest[11].(*pgtype.Timestamptz) = r.zone.confirmedAt
+		return nil
+	}
+	*dest[0].(*uuid.UUID) = r.prefs.UserID
+	*dest[1].(*string) = r.prefs.Outcome
+	*dest[2].(*string) = r.prefs.Progress
+	*dest[3].(*string) = r.prefs.Health
+	*dest[4].(*string) = r.prefs.Automation
+	*dest[5].(*pgtype.Timestamptz) = r.prefs.UpdatedAt
+	*dest[6].(*pgtype.Time) = r.prefs.QuietStart
+	*dest[7].(*pgtype.Time) = r.prefs.QuietEnd
+	*dest[8].(*bool) = r.prefs.DecisionsRespectQuiet
 	return nil
 }
 
@@ -153,12 +206,60 @@ func TestGetMySlackPrefsDefaultsWithNoRow(t *testing.T) {
 
 func TestGetMySlackPrefsReturnsStoredRow(t *testing.T) {
 	uid := uuid.New()
-	db := &fakePrefsDB{row: &store.SlackNotifyPref{UserID: uid, Outcome: "card_only", Progress: "ping", Health: "card_only", Automation: "off"}}
+	db := &fakePrefsDB{
+		row: &store.SlackNotifyPref{
+			UserID: uid, Outcome: "card_only", Progress: "ping", Health: "card_only", Automation: "off",
+			QuietStart:            pgtype.Time{Microseconds: 22 * 3600 * 1_000_000, Valid: true},
+			QuietEnd:              pgtype.Time{Microseconds: (8*3600 + 5*60) * 1_000_000, Valid: true},
+			DecisionsRespectQuiet: true,
+		},
+		zone: fakeSlackZone{fenced: "Europe/Bucharest"},
+	}
 	h := &Handler{q: store.New(db)}
 	rec := servePrefs(t, h.GetMySlackPrefs, http.MethodGet, "", uid, "")
-	want := apitypes.SlackNotifyPrefsDTO{Outcome: "card_only", Progress: "ping", Health: "card_only", Automation: "off"}
+	want := apitypes.SlackNotifyPrefsDTO{
+		Outcome: "card_only", Progress: "ping", Health: "card_only", Automation: "off",
+		QuietStart: "22:00", QuietEnd: "08:05", DecisionsRespectQuiet: true,
+		TZ: "Europe/Bucharest", TZSource: apitypes.SlackTZSourceSlack,
+	}
 	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got != want {
 		t.Fatalf("status %d prefs %+v, want 200 %+v", rec.Code, got, want)
+	}
+}
+
+// The GET echoes the zone quiet hours are read in and where it came from: the stored Slack zone
+// when it loads, UTC with the fallback source for none, an unloadable name or "Local".
+func TestGetMySlackPrefsEchoesTheEffectiveZone(t *testing.T) {
+	cases := []struct {
+		name, fenced, wantTZ, wantSource string
+	}{
+		{"a Slack zone", "Europe/Bucharest", "Europe/Bucharest", apitypes.SlackTZSourceSlack},
+		{"none fetched or fenced out", "", "UTC", apitypes.SlackTZSourceUTCFallback},
+		{"an invalid name", "Not/AZone", "UTC", apitypes.SlackTZSourceUTCFallback},
+		{"Local is never used", "Local", "UTC", apitypes.SlackTZSourceUTCFallback},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakePrefsDB{zone: fakeSlackZone{fenced: tc.fenced}}
+			h := &Handler{q: store.New(db)}
+			rec := servePrefs(t, h.GetMySlackPrefs, http.MethodGet, "", uuid.New(), "")
+			got := decodeSlackPrefsBody(t, rec)
+			if rec.Code != http.StatusOK || got.TZ != tc.wantTZ || got.TZSource != tc.wantSource {
+				t.Fatalf("status %d tz %q source %q, want %q %q", rec.Code, got.TZ, got.TZSource, tc.wantTZ, tc.wantSource)
+			}
+			if db.ctxReads != 1 || len(db.upserts) != 0 {
+				t.Fatalf("a GET made %d context reads and %d writes, want exactly one read", db.ctxReads, len(db.upserts))
+			}
+		})
+	}
+}
+
+// No such user from the context read is the same answer as no saved preferences.
+func TestGetMySlackPrefsNoUserRowIsTheDefaults(t *testing.T) {
+	h := &Handler{q: store.New(&fakePrefsDB{getErr: pgx.ErrNoRows})}
+	rec := servePrefs(t, h.GetMySlackPrefs, http.MethodGet, "", uuid.New(), "")
+	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got != apitypes.DefaultSlackNotifyPrefs() {
+		t.Fatalf("status %d prefs %+v, want 200 with the defaults", rec.Code, got)
 	}
 }
 
@@ -193,6 +294,12 @@ func TestPutMySlackPrefsPartialUpdatePassesNullForOmittedClasses(t *testing.T) {
 			t.Errorf("%s arg = %+v, want NULL (keep the stored value)", name, got)
 		}
 	}
+	if args[5].(bool) {
+		t.Errorf("set_quiet = true for a body without quiet hours, want false (keep the stored window)")
+	}
+	if got := args[8].(pgtype.Bool); got.Valid {
+		t.Errorf("decisions_respect_quiet arg = %+v, want NULL (keep the stored value)", got)
+	}
 	want := apitypes.DefaultSlackNotifyPrefs()
 	want.Progress = apitypes.SlackNotifyCardOnly
 	if got := decodeSlackPrefsBody(t, rec); got != want {
@@ -207,6 +314,10 @@ func TestPutMySlackPrefsAcceptsEveryValidValue(t *testing.T) {
 		`{"health":"ping"}`, `{"health":"card_only"}`,
 		`{"automation":"ping"}`, `{"automation":"off"}`,
 		`{"outcome":"card_only","progress":"card_only","health":"card_only","automation":"off"}`,
+		`{"quiet_start":"22:00","quiet_end":"08:00"}`, `{"quiet_start":"00:00","quiet_end":"23:59"}`,
+		`{"quiet_start":"09:30","quiet_end":"17:15","decisions_respect_quiet":true}`,
+		`{"quiet_start":"","quiet_end":""}`,
+		`{"decisions_respect_quiet":true}`, `{"decisions_respect_quiet":false}`,
 	}
 	for _, body := range cases {
 		h := &Handler{q: store.New(&fakePrefsDB{})}
@@ -234,6 +345,29 @@ func TestPutMySlackPrefsRejectsBadRequests(t *testing.T) {
 		{"trailing second object", `{"progress":"card_only"}{"outcome":"card_only"}`, "invalid request body"},
 		{"empty object", `{}`, "at least one of"},
 		{"all null", `{"outcome":null,"progress":null}`, "at least one of"},
+		{"all quiet fields null", `{"quiet_start":null,"quiet_end":null,"decisions_respect_quiet":null}`, "at least one of"},
+		{"the required-field message names the quiet fields", `{}`, "quiet_start with quiet_end"},
+		{"quiet_start alone", `{"quiet_start":"22:00"}`, "must be sent together"},
+		{"quiet_end alone", `{"quiet_end":"08:00"}`, "must be sent together"},
+		{"quiet_start with a null quiet_end", `{"quiet_start":"22:00","quiet_end":null}`, "must be sent together"},
+		{"quiet_start empty, quiet_end a time", `{"quiet_start":"","quiet_end":"08:00"}`, "both be times, or both empty"},
+		{"quiet_start a time, quiet_end empty", `{"quiet_start":"22:00","quiet_end":""}`, "both be times, or both empty"},
+		{"24:00 is not a time of day", `{"quiet_start":"24:00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"24:00 end", `{"quiet_start":"22:00","quiet_end":"24:00"}`, "quiet_end must be a time as HH:MM"},
+		{"one-digit hour", `{"quiet_start":"7:00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"seconds", `{"quiet_start":"22:00:00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"seconds on the end", `{"quiet_start":"22:00","quiet_end":"08:00:00"}`, "quiet_end must be a time as HH:MM"},
+		{"minute 60", `{"quiet_start":"22:60","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"not digits", `{"quiet_start":"ab:cd","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"wrong separator", `{"quiet_start":"22.00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"no separator", `{"quiet_start":"2200","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"padded with a space", `{"quiet_start":" 22:00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"a sign", `{"quiet_start":"+2:00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
+		{"equal times", `{"quiet_start":"22:00","quiet_end":"22:00"}`, "must be different times"},
+		{"equal midnight", `{"quiet_start":"00:00","quiet_end":"00:00"}`, "must be different times"},
+		{"quiet_start not a string", `{"quiet_start":2200,"quiet_end":"08:00"}`, "invalid request body"},
+		{"decisions_respect_quiet not a bool", `{"decisions_respect_quiet":"yes"}`, "invalid request body"},
+		{"a valid class does not excuse bad quiet hours", `{"progress":"card_only","quiet_start":"24:00","quiet_end":"08:00"}`, "quiet_start must be a time as HH:MM"},
 		{"not json", `nope`, "invalid request body"},
 		{"empty body", ``, "invalid request body"},
 		{"non-string value", `{"progress":true}`, "invalid request body"},
@@ -305,5 +439,254 @@ func TestSlackPrefsOverUserScopeBearer(t *testing.T) {
 	rec := servePrefs(t, h.GetMySlackPrefs, http.MethodGet, "", uid, clitoken.ScopeAdminRO)
 	if rec.Code != http.StatusOK || decodeSlackPrefsBody(t, rec).Automation != apitypes.SlackNotifyOff {
 		t.Fatalf("admin_ro GET = %d %s, want 200 with automation off", rec.Code, rec.Body.String())
+	}
+}
+
+// The quiet-hours fields reach the upsert as the arguments the store statement expects: a window
+// as minute-precision times with set_quiet, a clear as set_quiet with NULLs, an omitted window as
+// set_quiet false, and an explicit false for the decisions opt-in as a write (not a keep).
+func TestPutMySlackPrefsQuietArguments(t *testing.T) {
+	microsOf := func(hh, mm int) pgtype.Time {
+		return pgtype.Time{Microseconds: int64(hh*60+mm) * 60 * 1_000_000, Valid: true}
+	}
+	cases := []struct {
+		name, body string
+		setQuiet   bool
+		start, end pgtype.Time
+		decisions  pgtype.Bool
+	}{
+		{"a window crossing midnight", `{"quiet_start":"22:00","quiet_end":"08:00"}`, true, microsOf(22, 0), microsOf(8, 0), pgtype.Bool{}},
+		{"the widest window", `{"quiet_start":"00:00","quiet_end":"23:59"}`, true, microsOf(0, 0), microsOf(23, 59), pgtype.Bool{}},
+		{"a window with the decisions opt-in", `{"quiet_start":"09:30","quiet_end":"17:15","decisions_respect_quiet":true}`, true, microsOf(9, 30), microsOf(17, 15), pgtype.Bool{Bool: true, Valid: true}},
+		{"clearing the window", `{"quiet_start":"","quiet_end":""}`, true, pgtype.Time{}, pgtype.Time{}, pgtype.Bool{}},
+		{"the opt-in alone keeps the window", `{"decisions_respect_quiet":true}`, false, pgtype.Time{}, pgtype.Time{}, pgtype.Bool{Bool: true, Valid: true}},
+		{"turning the opt-in off is a write", `{"decisions_respect_quiet":false}`, false, pgtype.Time{}, pgtype.Time{}, pgtype.Bool{Bool: false, Valid: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakePrefsDB{}
+			h := &Handler{q: store.New(db)}
+			rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, tc.body, uuid.New(), "")
+			if rec.Code != http.StatusOK || len(db.upserts) != 1 {
+				t.Fatalf("status %d upserts %d, want 200 and one upsert; body=%s", rec.Code, len(db.upserts), rec.Body.String())
+			}
+			args := db.upserts[0]
+			if got := args[5].(bool); got != tc.setQuiet {
+				t.Errorf("set_quiet = %v, want %v", got, tc.setQuiet)
+			}
+			if got := args[6].(pgtype.Time); got != tc.start {
+				t.Errorf("quiet_start arg = %+v, want %+v", got, tc.start)
+			}
+			if got := args[7].(pgtype.Time); got != tc.end {
+				t.Errorf("quiet_end arg = %+v, want %+v", got, tc.end)
+			}
+			if got := args[8].(pgtype.Bool); got != tc.decisions {
+				t.Errorf("decisions_respect_quiet arg = %+v, want %+v", got, tc.decisions)
+			}
+		})
+	}
+}
+
+func TestPutMySlackPrefsResponseCarriesTheSavedQuietHours(t *testing.T) {
+	db := &fakePrefsDB{zone: fakeSlackZone{fenced: "Europe/Bucharest"}}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut,
+		`{"quiet_start":"22:00","quiet_end":"08:00","decisions_respect_quiet":true}`, uuid.New(), "")
+	want := apitypes.DefaultSlackNotifyPrefs()
+	want.QuietStart, want.QuietEnd, want.DecisionsRespectQuiet = "22:00", "08:00", true
+	want.TZ, want.TZSource = "Europe/Bucharest", apitypes.SlackTZSourceSlack
+	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got != want {
+		t.Fatalf("status %d response %+v, want 200 %+v", rec.Code, got, want)
+	}
+	// Clearing the window empties both fields and keeps the opt-in.
+	rec = servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"quiet_start":"","quiet_end":""}`, uuid.New(), "")
+	want.QuietStart, want.QuietEnd = "", ""
+	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got != want {
+		t.Fatalf("after clearing: status %d response %+v, want 200 %+v", rec.Code, got, want)
+	}
+}
+
+// A CHECK violation (SQLSTATE 23514) from the upsert is a conflict the owner can retry, not a
+// server error; any other database error stays a generic 500.
+func TestPutMySlackPrefsCheckViolationIs409(t *testing.T) {
+	db := &fakePrefsDB{upsertErr: &pgconn.PgError{Code: "23514", ConstraintName: "slack_notify_prefs_quiet_pair_check", Message: "secret detail"}}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"quiet_start":"22:00","quiet_end":"08:00"}`, uuid.New(), "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "secret detail") || strings.Contains(rec.Body.String(), "pair_check") {
+		t.Fatalf("the 409 leaks the database error: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "try again") {
+		t.Fatalf("the 409 gives no next step: %s", rec.Body.String())
+	}
+
+	for name, err := range map[string]error{
+		"another constraint class": &pgconn.PgError{Code: "23505", Message: "secret detail"},
+		"a plain error":            errors.New("secret detail"),
+	} {
+		db := &fakePrefsDB{upsertErr: err}
+		h := &Handler{q: store.New(db)}
+		rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"progress":"card_only"}`, uuid.New(), "")
+		if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "secret detail") {
+			t.Errorf("%s: status %d body %s, want a generic 500", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// A committed save whose follow-up zone read fails is still a success; the response then shows the
+// saved preferences in the UTC fallback.
+func TestPutMySlackPrefsZoneReadFailureAfterSaveIsStillOK(t *testing.T) {
+	db := &fakePrefsDB{getErr: errors.New("boom")}
+	h := &Handler{q: store.New(db)}
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"quiet_start":"22:00","quiet_end":"08:00"}`, uuid.New(), "")
+	got := decodeSlackPrefsBody(t, rec)
+	if rec.Code != http.StatusOK || got.QuietStart != "22:00" || got.QuietEnd != "08:00" || got.TZSource != apitypes.SlackTZSourceUTCFallback {
+		t.Fatalf("status %d response %+v, want 200 with the saved window and the fallback zone", rec.Code, got)
+	}
+}
+
+func TestPutMySlackPrefsReadOnlyAdminTokenCannotSetQuietHours(t *testing.T) {
+	db := &fakePrefsDB{}
+	h := &Handler{q: store.New(db)}
+	called := false
+	h.SetSlackTZRefresher(func(context.Context, uuid.UUID) error { called = true; return nil })
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, `{"quiet_start":"22:00","quiet_end":"08:00"}`, uuid.New(), clitoken.ScopeAdminRO)
+	if rec.Code != http.StatusForbidden || len(db.upserts) != 0 || called {
+		t.Fatalf("status %d upserts %d refresher called %v, want 403 and nothing written or fetched", rec.Code, len(db.upserts), called)
+	}
+}
+
+// confirmedLink is a zone state for a member whose Slack link is confirmed to the Slack id "U1".
+func confirmedLink() fakeSlackZone {
+	return fakeSlackZone{
+		resolvedID:  pgtype.Text{String: "U1", Valid: true},
+		confirmedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true},
+	}
+}
+
+// attemptedFor marks a fetch attempt for the Slack id forID.
+func attemptedFor(z fakeSlackZone, forID string) fakeSlackZone {
+	z.fetchedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+	z.forID = pgtype.Text{String: forID, Valid: true}
+	return z
+}
+
+// The refresher runs once, with a bounded context, only when this save sets quiet hours and the
+// owner's Slack link has no fetch attempt for the current Slack id; the response then carries the
+// zone it fetched.
+func TestPutMySlackPrefsFetchesTheZoneOnlyWhenNeeded(t *testing.T) {
+	const quietBody = `{"quiet_start":"22:00","quiet_end":"08:00"}`
+	cases := []struct {
+		name      string
+		zone      fakeSlackZone
+		body      string
+		wantCalls int
+	}{
+		{"quiet hours set, linked, never fetched", confirmedLink(), quietBody, 1},
+		{"an attempt exists for the current Slack id", attemptedFor(confirmedLink(), "U1"), quietBody, 0},
+		{"the only attempt was for a previous Slack id", attemptedFor(confirmedLink(), "U0"), quietBody, 1},
+		{"a fetched-at stamp without the id it was for", func() fakeSlackZone {
+			z := confirmedLink()
+			z.fetchedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+			return z
+		}(), quietBody, 1},
+		{"no confirmed link", fakeSlackZone{resolvedID: pgtype.Text{String: "U1", Valid: true}}, quietBody, 0},
+		{"no resolved id", fakeSlackZone{confirmedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}}, quietBody, 0},
+		{"an unrelated save", confirmedLink(), `{"progress":"card_only"}`, 0},
+		{"only the decisions opt-in changes", confirmedLink(), `{"decisions_respect_quiet":true}`, 0},
+		{"quiet hours cleared", confirmedLink(), `{"quiet_start":"","quiet_end":""}`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakePrefsDB{zone: tc.zone}
+			h := &Handler{q: store.New(db)}
+			calls := 0
+			var deadlineIn time.Duration
+			h.SetSlackTZRefresher(func(ctx context.Context, userID uuid.UUID) error {
+				calls++
+				if dl, ok := ctx.Deadline(); ok {
+					deadlineIn = time.Until(dl)
+				}
+				// The fetch records its attempt and the zone Slack reported.
+				db.zone.fenced = "Europe/Bucharest"
+				db.zone.fetchedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+				db.zone.forID = db.zone.resolvedID
+				return nil
+			})
+			rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, tc.body, uuid.New(), "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("refresher calls = %d, want %d", calls, tc.wantCalls)
+			}
+			got := decodeSlackPrefsBody(t, rec)
+			if tc.wantCalls == 1 {
+				if deadlineIn <= 4*time.Second || deadlineIn > slackTZRefreshTimeout {
+					t.Errorf("the refresher context expires in %v, want a bound just under %v", deadlineIn, slackTZRefreshTimeout)
+				}
+				if db.ctxReads != 2 {
+					t.Errorf("context reads = %d, want 2 (one before the fetch, one after, so the response carries the new zone)", db.ctxReads)
+				}
+				if got.TZ != "Europe/Bucharest" || got.TZSource != apitypes.SlackTZSourceSlack {
+					t.Errorf("response zone = %q (%s), want the fetched Europe/Bucharest", got.TZ, got.TZSource)
+				}
+			} else {
+				if db.ctxReads != 1 {
+					t.Errorf("context reads = %d, want 1 when no fetch ran", db.ctxReads)
+				}
+				if got.TZSource != apitypes.SlackTZSourceUTCFallback {
+					t.Errorf("response zone source = %q, want the fallback, nothing was fetched", got.TZSource)
+				}
+			}
+		})
+	}
+}
+
+// Saving again after the first fetch adds no fetch, however often the owner saves.
+func TestPutMySlackPrefsRepeatedSavesFetchOnce(t *testing.T) {
+	db := &fakePrefsDB{zone: confirmedLink()}
+	h := &Handler{q: store.New(db)}
+	calls := 0
+	h.SetSlackTZRefresher(func(context.Context, uuid.UUID) error {
+		calls++
+		db.zone = attemptedFor(db.zone, "U1")
+		return nil
+	})
+	for i := 0; i < 4; i++ {
+		body := `{"quiet_start":"22:00","quiet_end":"08:00"}`
+		if i%2 == 1 {
+			body = `{"quiet_start":"23:00","quiet_end":"07:00","decisions_respect_quiet":true}`
+		}
+		if rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), ""); rec.Code != http.StatusOK {
+			t.Fatalf("save %d = %d, want 200; body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("refresher calls over 4 saves = %d, want 1", calls)
+	}
+}
+
+// A failed fetch is logged and the save still succeeds with the fallback zone; no refresher wired
+// (Slack off, tests) never fetches and never panics.
+func TestPutMySlackPrefsFetchFailureAndNoRefresher(t *testing.T) {
+	body := `{"quiet_start":"22:00","quiet_end":"08:00"}`
+
+	db := &fakePrefsDB{zone: confirmedLink()}
+	h := &Handler{q: store.New(db)}
+	h.SetSlackTZRefresher(func(context.Context, uuid.UUID) error { return errors.New("slack down") })
+	rec := servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), "")
+	got := decodeSlackPrefsBody(t, rec)
+	if rec.Code != http.StatusOK || got.QuietStart != "22:00" || got.TZSource != apitypes.SlackTZSourceUTCFallback {
+		t.Fatalf("failed fetch: status %d response %+v, want 200 with the saved window and the fallback zone", rec.Code, got)
+	}
+
+	db = &fakePrefsDB{zone: confirmedLink()}
+	h = &Handler{q: store.New(db)}
+	rec = servePrefs(t, h.PutMySlackPrefs, http.MethodPut, body, uuid.New(), "")
+	if got := decodeSlackPrefsBody(t, rec); rec.Code != http.StatusOK || got.TZSource != apitypes.SlackTZSourceUTCFallback || db.ctxReads != 1 {
+		t.Fatalf("no refresher: status %d response %+v context reads %d, want 200, the fallback zone and one read", rec.Code, got, db.ctxReads)
 	}
 }
