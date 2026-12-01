@@ -1,0 +1,131 @@
+# PRD #4894: Capacity analytics read the recorded provider usage-limit history
+
+**Issue**: #4894
+**Builds on**: PRD 4692 (`prds/done/4692-provider-usage-limit-history.md`), which records the samples and left "any read API" to a later issue.
+**Blocked by**: the worker-slot samples PRD (#4893). Both change the Capacity DTO, handler and fixtures, so they land in sequence.
+
+## 1. Problem
+
+uzi keeps one accepted Claude and Codex usage-limit reading per credential per five-minute bucket:
+- `anthropic_usage_samples` and `codex_usage_samples`, migration `00547_provider_usage_samples.sql`.
+
+The Capacity route shows only the current gauge. `not_tracked[]` reports `historical_provider_headroom` as null with reason `not_tracked` (`api/internal/handler/analytics_capacity.go`, `capacityNotTracked`). Nobody can see whether the limits were tight last week.
+
+## 2. Outcome
+
+The Capacity route reports usage-limit headroom history per credential and bucket, kept separate from the live gauges, with explicit gaps.
+
+Acceptance examples:
+- **Claude credential.** Five-hour usage peaked at 92% on Tuesday. The response has `headroom.anthropic.identities[i].buckets[Tue].five_hour = {min_headroom_pct: 8, max_used_pct: 92, samples: n}`. `gauges` still shows the current observation with `time_basis current_observation`.
+- **Null five-hour reading.** The column is nullable. When every sample in a bucket lacks it, `five_hour` is null with reason `not_reported` while `seven_day` still has values.
+- **Codex account.** A Codex account with an approximate reset in a window has `approximate_reset: true` on that window's bucket.
+- **Deleted or disabled credential.** A Claude token deleted after sampling still appears, with `label: null` and `deleted: true`; its history survives because the sample tables have no FK on the identity. A token that was only disabled keeps its label, with `disabled: true`.
+- **Codex windows.** Two Codex windows that share a bucket id but differ in slot or length appear as two windows.
+- **Empty bucket.** A bucket with no accepted sample has reason `no_samples`, never 0.
+
+## 3. Out of scope
+
+- Changing pollers, cadence, admission rules, retention or the writers from 4692.
+- Worker slot samples (#4893).
+- Changing the live gauges, their scope rules or the vault observation.
+- Attributing shared quota to repo, harness or kind filters.
+- The `/api/v1` jobs API, the TUI, the CLI (no analytics reader in `api/cmd/uzi`; no change) and any page.
+
+## 4. Modules and seams
+
+**Two store readers**, separate sqlc statement pairs (owner and all-users, textually identical except the scope lines) in `api/internal/store/queries/analytics_capacity.sql`, one per provider.
+- They are called from `api/internal/handler/analytics_capacity.go` inside the existing snapshot, and so by the stored all-time builder.
+- As in B1, they are separate statements, so `DecodeAnalyticsCapacityDoc` is untouched.
+
+**Scope.**
+- Owner, the scoped user's samples (`user_id`).
+- Admin all-users, every user's.
+- `effective_scope.unattributed_selectors` as for the gauges.
+
+**Identities.**
+- One per `(user_id, user_secret_id)` (Claude) or `(user_id, provider_account_id)` (Codex) with at least one sample in the window.
+- **Claude labels:** `user_secrets.label`, read regardless of `disabled_at`, with `disabled: true` for a disabled token. The live gauges filter to enabled tokens (`AnalyticsOwnerAnthropicGauges`); history must not hide a token that was disabled later. `deleted: true` and a null label only when the `user_secrets` row is gone (hard delete, `user_secrets.sql`).
+- **Codex labels:** `aliases[]`, the labels of the `user_secrets` rows linked to the account, as the gauge's `CodexAccountRateLimitDTO.Aliases` does but regardless of `disabled_at`, each with its `disabled` flag. The list can be empty. `deleted: true` only when the `codex_provider_account` row is gone (hard delete, `account_reset_links.sql`).
+- `user_id` and `email` are set only on admin all-users, as for the gauges.
+- Order: user, then identity id. Capped at 200 per provider, the gauge cap, with `truncated`.
+
+**Per identity and bucket:**
+- **Claude:** `five_hour` and `seven_day`, each `{min_headroom_pct, max_used_pct, samples}` over the non-null readings, where headroom is `100 - used`.
+- **Codex:** per window. A window's identity is `(bucket id, slot, window_seconds)`, where slot is `primary` (`s1`) or `secondary` (`s2`) in the stored projection (`docs/provider-usage-history.md`, "Codex payload policy"). Bucket id alone can merge distinct windows. A null stored window length is a stable key value of its own (`window_seconds: null`), never merged into a known length.
+  - At most 8 windows per identity, chosen by the number of samples, then bucket id, slot and window seconds; `windows_truncated` when there are more.
+  - Each window has the same three fields over non-null `used_percent`, plus `approximate_reset` (any `rd` in the bucket).
+
+**Size limit.**
+- The cardinality caps still allow about 166,000 Codex window-bucket cells, so the serialized `headroom` member is capped at 1 MiB in both the live response and the stored document.
+- When over, whole identities are dropped from the end of one cross-provider order until it fits, and `size_truncated: true` is set. That order is Claude identities, then Codex, each by user then identity id, so Codex is evicted first.
+- The cap is checked on the encoded bytes, so the live and stored paths agree.
+
+**Gaps:**
+- `no_samples`;
+- `not_reported` (every sample in the bucket has a null reading);
+- `outside_retention` (bucket wholly older than the configured horizon, passed to the handler as in B1);
+- `before_first_sample` (wholly before the earliest retained sample of that identity). It does not claim why.
+
+**All-time calendar: unchanged**, as in the worker-slot PRD.
+- `headroom` buckets only on the route's run-derived calendar.
+- It carries its own `history_start`.
+- Samples before the calendar start, or a scope with samples but no runs, are disclosed as `outside_calendar_samples` with `outside_calendar: true`.
+
+**DTO** (internal `/api`; optional additive field):
+- `AnalyticsCapacityDTO` gains `headroom` with `time_basis sampled_5m`.
+- Member order is `slots`, `headroom`, then `gauges`, which stays the stored document's final member (`encodeCapacityWithoutGauges`).
+- `historical_provider_headroom` leaves `not_tracked[]`.
+- Stored documents built before the upgrade lack `headroom` until the next build; docs say absent means "not yet computed".
+
+**Resource bounds.**
+- Row sizes, two different things from 4692:
+  - the projection ceiling is 4 KiB of jsonb (a payload over it is skipped);
+  - the measured physical row size is about 666 B typical and 2,128 B at the largest admissible payload.
+- At most 105,120 rows per identity-year.
+- Output is bounded by 200 identities × 8 windows × the calendar's bucket cap, and by the 1 MiB serialized cap.
+- **Measurement first.** The run's first step is a measurement spike on the seed below, before any API code. That way a miss is found at the start, not at the end:
+  - 200 Claude and 200 Codex identities × 90 days at 4692's typical row sizes (218 B Claude, 666 B Codex);
+  - one owner with 4 credentials × one year for `window=all`;
+  - the largest admissible Codex row (2,128 B physical) measured separately and reported as informational, not as a gate.
+- **Gates**, on the typical seed:
+  - **Live:** owner and admin all-users at 7d, 30d and 90d, plus the owner at `window=all`. Pass is each p95 at most 4 s, on top of the worker-slot reader.
+  - **Stored build:** one full scheduled all-time pass within 5 minutes, with the time this PRD adds reported.
+- If the spike shows a miss, the run stops and asks the maintainer before writing the reader. It adds no rollup or index on its own.
+
+## 5. Testing decisions
+
+- LiveDB tests in `api/internal/handler` for every example in section 2, plus:
+  - owner vs admin scoping;
+  - the 200-identity and 8-window caps with deterministic order, and the 1 MiB size cap with `size_truncated`;
+  - a credential that sampled before any run, and a scope with samples but no runs (disclosed, not bucketed);
+  - a Codex account with all aliases disabled or unlinked (empty or disabled `aliases`, not `deleted`);
+  - the readings that 4692's admission rules drop are absent, not 0.
+- A plan-shape test in the `analytics_capacity_plan_livedb_test.go` style.
+- `TestAllTimeStoredBytesMatchLiveRouteLiveDB` and `TestAllTimeCapacityLiveGaugesLiveDB` stay green, with a variant whose `headroom` is non-empty, and `gauges` still last.
+- Contract fixtures re-recorded from the Go output, plus the web mirror and its contract test.
+- Mutations, each turning a named test red:
+  - read the live gauge instead of samples;
+  - render a null reading as 0;
+  - drop the window cap.
+- **In-run boundary:** as in B1.
+- **Exact-head PR CI:** as in B1.
+
+## 6. Milestones
+
+**M1: provider headroom history on Capacity.** Blocked by: #4893 merged.
+- Everything in section 4.
+- Docs: `docs/usage-analytics.md` Capacity, and `docs/provider-usage-history.md` loses "nothing reads this history". `task docs:sync`.
+- A `specs/human.md` AI-synced edit (the Capacity line listing headroom as `not_tracked`), and a changelog fragment.
+- Acceptance: the examples in section 2, the caps, the plan-shape test, the stored-bytes and live-gauge tests, and the measurement within bounds.
+
+## 7. Decision Log
+
+- **History kept apart from the live gauges.** It has a different `time_basis` and its own field. The gauges keep their live path in the stored document.
+- **Min headroom and max used per bucket.** "Did we run tight" is the question the history answers; an average would hide the peak.
+- **Deleted credentials stay, unlabelled; disabled ones keep their label.** Samples survive by design (no FK). The gauges' enabled-only filter is right for "now" but would hide history.
+- **Codex window identity includes slot and length.** The bucket id alone can merge a primary and a secondary window.
+- **Deterministic caps plus a byte cap.** The identity cap matches the gauges (200); the per-identity window cap (8) and the 1 MiB serialized cap bound the output when Codex windows change over time.
+- **Measure before building.** The volume risk is known, so a spike decides it at the start of the run instead of failing the gate at the end.
+- **`before_first_sample` makes no claim about why.** The earliest retained sample cannot tell pre-tracking from retention.
+- **Separate PRD from worker slots**, because it is a separate outcome with its own volume risk.
+- **Replacing a `not_tracked` measure** changes shipped behaviour; confirmed with the maintainer (2026-11-30).

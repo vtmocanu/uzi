@@ -317,6 +317,12 @@ var wantRouteMounts = []routeMount{
 	// Admin-shared provider definitions (PRD #4324): local DB reads and writes, no egress.
 	{"GET", "/api/admin/providers", noLimiter},
 	{"GET", "/api/admin/providers/{id}", noLimiter},
+	// PRD #4540 M2: the recipient grants of an organization-funded definition, local DB reads and writes.
+	{"GET", "/api/admin/providers/{id}/grants", noLimiter},
+	{"PUT", "/api/admin/providers/{id}/grants/{user_id}", noLimiter},
+	{"DELETE", "/api/admin/providers/{id}/grants/{user_id}", noLimiter},
+	{"PUT", "/api/admin/providers/{id}/all-users", noLimiter},
+	{"POST", "/api/admin/providers/{id}/revoke-recipients", noLimiter},
 	{"POST", "/api/admin/providers", noLimiter},
 	{"PATCH", "/api/admin/providers/{id}", noLimiter},
 	{"POST", "/api/admin/providers/{id}/retire", noLimiter},
@@ -603,6 +609,9 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/cross-checks", noLimiter},
 	{"GET", "/api/cross-checks/availability", noLimiter},
 	{"POST", "/api/evals", noLimiter},
+	{"GET", "/api/evals/publication/{repo}", noLimiter},
+	{"PUT", "/api/evals/publication/{repo}", noLimiter},
+	{"POST", "/api/evals/publication/verify-cleanup/{publication-id}", limForge},
 	{"GET", "/api/evals/{id}", noLimiter},
 	{"POST", "/api/evals/{id}/confirm", noLimiter},
 	{"GET", "/api/evals/{id}/holdout", noLimiter},
@@ -612,6 +621,8 @@ var wantRouteMounts = []routeMount{
 	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
 	{"GET", "/api/evals", noLimiter},
 	{"GET", "/api/evals/{id}/report", noLimiter},
+	{"GET", "/api/evals/compare", noLimiter},
+	{"PUT", "/api/evals/weights", noLimiter},
 	{"POST", "/api/evals/{id}/cancel", noLimiter},
 	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},

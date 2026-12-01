@@ -414,6 +414,12 @@ func (s *Service) maybeEnqueueTaskReview(ctx context.Context, run store.Run) {
 			slog.Warn("task review enqueue: terminal consumer gate busy, no review created", "run", run.ID, "error", err)
 			return
 		}
+		if errors.Is(err, ErrProviderNotGranted) {
+			// PRD #4540 R10: the target's organization-funded provider is no longer granted to its owner; the
+			// inherited review is refused and no run is created.
+			slog.Warn("task review enqueue: the organization model provider is no longer granted, no review created", "run", run.ID, "error", err)
+			return
+		}
 		slog.Warn("task review enqueue: create review run", "run", run.ID, "error", err)
 	}
 }
@@ -500,6 +506,11 @@ func (s *Service) maybeEnqueueThenFix(ctx context.Context, reviewRun store.Run) 
 		if errors.Is(err, ErrTerminalConsumerGateBusy) {
 			// Issue #4488: see maybeEnqueueJudge; the fire-once hook does not retry.
 			slog.Warn("then-fix enqueue: terminal consumer gate busy, no fix created", "review_run", reviewRun.ID, "target", original.ID, "error", err)
+			return
+		}
+		if errors.Is(err, ErrProviderNotGranted) {
+			// PRD #4540 R10: see maybeEnqueueTaskReview; the inherited fix is refused and no run is created.
+			slog.Warn("then-fix enqueue: the organization model provider is no longer granted, no fix created", "review_run", reviewRun.ID, "target", original.ID, "error", err)
 			return
 		}
 		slog.Warn("then-fix enqueue: create fix run", "review_run", reviewRun.ID, "target", original.ID, "error", err)

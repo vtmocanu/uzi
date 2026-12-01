@@ -5,6 +5,8 @@ import { MemoryRouter } from "react-router-dom";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { api, ApiError, type User } from "../lib/api";
 import { useAuth } from "../auth/AuthContext";
+import { setDemoMode } from "../lib/demoMode";
+import { setDemoShowModules } from "../lib/demoShowModules";
 
 vi.mock("../lib/api", async (importActual) => {
   const actual = await importActual<typeof import("../lib/api")>();
@@ -122,6 +124,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setDemoMode(false);
+  setDemoShowModules(false);
   vi.clearAllMocks();
   window.localStorage.clear();
   document.documentElement.removeAttribute("data-theme");
@@ -373,6 +377,28 @@ describe("AppearanceSettings — Demo mode card (PRD #886)", () => {
     await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("true"));
     expect(row.textContent).toContain("Demo mode: On");
     expect(window.localStorage.getItem("uzi_demo_mode")).toBe("1");
+  });
+
+  it("offers a Show modules switch that is disabled until demo mode is on, then persists its flag", async () => {
+    render(
+      <MemoryRouter>
+        <AppearanceSettings />
+      </MemoryRouter>,
+    );
+    const showModules = () => screen.getByRole("switch", { name: "Show modules in demo mode" });
+    expect(showModules()).toBeTruthy();
+    expect((showModules() as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(showModules());
+    expect(window.localStorage.getItem("uzi_demo_show_modules")).not.toBe("1");
+    expect(showModules().getAttribute("aria-checked")).toBe("false");
+    // The Demo mode row text is unaffected by the second row.
+    expect(toggle().parentElement!.textContent).toContain("Demo mode: Off");
+
+    fireEvent.click(toggle());
+    await waitFor(() => expect((showModules() as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(showModules());
+    await waitFor(() => expect(showModules().getAttribute("aria-checked")).toBe("true"));
+    expect(window.localStorage.getItem("uzi_demo_show_modules")).toBe("1");
   });
 });
 

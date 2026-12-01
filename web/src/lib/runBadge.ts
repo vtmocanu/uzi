@@ -192,6 +192,10 @@ export const NON_COMPLETION_HOLDS = {
   // cannot be masked. RunEnvHistoryHoldPanel owns Resume (re-attempts the claim, parks again while the
   // version is still missing) and Cancel.
   run_env_history_unavailable: { tone: "warning", label: "variable history unavailable: owner hold", ownerResumable: true, attention: true, afterCompletionPhase: false, completionEarlyReturn: true, heldDeny: "always", historyParkLabel: true, ownerActionsLink: true },
+  // PRD #4540 M2: an organization-funded provider key's grant to the run's owner was revoked, so the
+  // claim parked the run. Never auto-promoted; ProviderNotGrantedHoldPanel owns Resume (once an admin
+  // restores access; the next claim decides again) and Cancel.
+  provider_not_granted: { tone: "warning", label: "provider access revoked: owner hold", ownerResumable: true, attention: true, afterCompletionPhase: false, completionEarlyReturn: true, heldDeny: "always", historyParkLabel: true, ownerActionsLink: true },
   // Issue #3252: the runtime did not switch between the planning and implementation model or effort.
   // PhaseSwitchHoldPanel owns Resume (retries on a new claim) and Cancel.
   phase_switch_unavailable: { tone: "warning", label: "planning switch unavailable: owner hold", ownerResumable: true, attention: true, afterCompletionPhase: false, completionEarlyReturn: true, heldDeny: "always", historyParkLabel: true, ownerActionsLink: true },
@@ -936,6 +940,9 @@ export function runBadge(run: LatestRun & Partial<Pick<Run, "recovery_wait_detai
     case "run_override_unavailable":
       return { kind: "badge", label: PARK_LABELS.run_override_unavailable, tone: "warning", pulse: false,
         title: "The run's chosen model or effort cannot run on its harness. The run waits for its owner; open the run to Resume and retry, or Cancel." };
+    case "provider_not_granted":
+      return { kind: "badge", label: PARK_LABELS.provider_not_granted, tone: "warning", pulse: false,
+        title: "Access to the organization-funded provider key this run uses was revoked. The run waits for its owner; ask an admin for access, then open the run to Resume, or Cancel." };
     case "run_env_history_unavailable":
       return { kind: "badge", label: PARK_LABELS.run_env_history_unavailable, tone: "warning", pulse: false,
         title: "A secret variable version this run was given can no longer be read, so its output cannot be masked. Open the run to Resume once the variable history is restored, or Cancel." };

@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -150,6 +151,7 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 // shutdownWaitViolations checks, from source, that func run drains the usage folder at shutdown
 // as a reachable, bounded step. The top-level statement list of run must contain, in order:
 //
+//  0. var drainWG ... (the drain setup; a label on it is allowed)
 //  1. drainWG.Wait()
 //  2. <ctx>, <cancel> := context.WithTimeout(<anything>, usageFolderShutdownBudget)
 //  3. go func() { defer close(<ch>); <first non-defer statement> }() where that statement is
@@ -158,17 +160,33 @@ func TestMainWiresUsageFolderPassAndWait(t *testing.T) {
 //  5. lifecycle.Wait()
 //
 // An unlaunched closure, a Wait nested in an inner closure or an if body, an early return before
-// it inside the goroutine or at the top level of run (between drainWG.Wait and lifecycle.Wait), a
-// ctx not bound by the WithTimeout, or a receive on another channel are all reported. So are a
-// ctx or channel name that is reassigned, ranged into or address-taken before the receive, a
-// cancel reference before the receive (except a top-level `defer cancel()`), a channel not made
-// by a top-level `<ch> := make(chan ...)`, a close or send on it before the receive, a launched
-// literal with parameters or results, and a goto that jumps over a required statement.
+// it inside the goroutine or at the top level of run (from the drain setup, the nearest top-level
+// `var drainWG ...` before drainWG.Wait, which must exist, to lifecycle.Wait), a ctx not bound by
+// the WithTimeout, or a receive on another channel are all reported. So are a ctx or channel name
+// that is reassigned, ranged into or address-taken before the receive, a cancel reference before
+// the receive (except a top-level `defer cancel()`), a channel not made by a top-level
+// `<ch> := make(chan ...)`, a close or send on it before the receive, a close or send on it while
+// the goroutine registers a defer other than its initial `defer close(<ch>)`, a launched literal
+// with parameters or results, a goto that jumps over a required statement forward or backward, and
+// a local declaration of usageFolderShutdownBudget (parameter, named result or earlier top-level
+// statement of run) that shadows the package budget at the WithTimeout.
 //
 // Recorded limits, none detected: panic, os.Exit, log.Fatal, `select {}` and `for {}` that end or
 // stall run before the drain, a close of the channel through an alias, and a WithTimeout whose
 // parent is not the run's live context (any WithTimeout parent is accepted, so the already
 // cancelled signal ctx would pass).
+//
+// Recorded limits, accepted or conservatively rejected by design: a budget declaration in a nested
+// block, a range or init binding, or a func literal is out of scope at the WithTimeout and accepted;
+// a drainWG not declared with `var` is rejected; channels are matched by name, so a same-named
+// parameter or local inside a func literal invoked at defer registration is rejected; a factory
+// computing the deferred function that returns its closure indirectly (`f := func() {...}; return
+// f`), or that has a named result (its own defers could call the returned closure), is inspected
+// in full and rejected on a close in that closure; and a factory in argument
+// position (`defer func(f func()) { f() }(func() func() { return func() { close(done) } }())`) is
+// inspected in full and rejected, though its returned closure only runs at exit. Only the budget is
+// checked for local shadowing: a local redeclaration of the other names matched by spelling
+// (close, make, context, drainWG, lifecycle) is not detected.
 func shutdownWaitViolations(src, folderVar string) []string {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", src, 0)
@@ -176,9 +194,10 @@ func shutdownWaitViolations(src, folderVar string) []string {
 		return []string{"parse: " + err.Error()}
 	}
 	var stmts []ast.Stmt
+	var runFn *ast.FuncDecl
 	for _, d := range file.Decls {
 		if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "run" && fn.Body != nil {
-			stmts = fn.Body.List
+			stmts, runFn = fn.Body.List, fn
 		}
 	}
 	if stmts == nil {
@@ -216,6 +235,60 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if drainIdx < 0 {
 		return []string{"run: top-level drainWG.Wait() not found"}
 	}
+	// unlabel strips the labels off a top-level statement: `L: var x T` still declares x in run's
+	// body block.
+	unlabel := func(s ast.Stmt) ast.Stmt {
+		for {
+			ls, ok := s.(*ast.LabeledStmt)
+			if !ok {
+				return s
+			}
+			s = ls.Stmt
+		}
+	}
+	// declNames lists the names a top-level statement declares in run's body block.
+	declNames := func(s ast.Stmt) []string {
+		var names []string
+		switch x := unlabel(s).(type) {
+		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE {
+				for _, l := range x.Lhs {
+					if id, ok := l.(*ast.Ident); ok {
+						names = append(names, id.Name)
+					}
+				}
+			}
+		case *ast.DeclStmt:
+			if gd, ok := x.Decl.(*ast.GenDecl); ok {
+				for _, sp := range gd.Specs {
+					switch v := sp.(type) {
+					case *ast.ValueSpec:
+						for _, nm := range v.Names {
+							names = append(names, nm.Name)
+						}
+					case *ast.TypeSpec:
+						names = append(names, v.Name.Name)
+					}
+				}
+			}
+		}
+		return names
+	}
+	// The return scan below starts at the drain setup, the nearest top-level `var drainWG ...`
+	// before drainWG.Wait(): a return after the drain is set up but before it is waited skips it.
+	declIdx := -1
+	for i := drainIdx - 1; i >= 0 && declIdx < 0; i-- {
+		ds, ok := unlabel(stmts[i]).(*ast.DeclStmt)
+		if !ok {
+			continue
+		}
+		if gd, ok := ds.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR && slices.Contains(declNames(stmts[i]), "drainWG") {
+			declIdx = i
+		}
+	}
+	if declIdx < 0 {
+		return []string{"run: top-level `var drainWG sync.WaitGroup` not found before drainWG.Wait()"}
+	}
 	var ctxName, cancelName string
 	ctxIdx := next(drainIdx+1, func(s ast.Stmt) bool {
 		as, ok := s.(*ast.AssignStmt)
@@ -237,6 +310,29 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	})
 	if ctxIdx < 0 {
 		return []string{"run: no `ctx, cancel := context.WithTimeout(..., usageFolderShutdownBudget)` after drainWG.Wait()"}
+	}
+	// The budget is matched by spelling, so a local declaration of that name in scope at the
+	// WithTimeout would replace the package budget. The call sits in a top-level statement of run, so
+	// by block scoping the only local declarations in scope there are run's parameters and named
+	// results and the earlier top-level statements of its body (range, if/for/switch init, nested
+	// block and func literal bindings end before it).
+	const budget = "usageFolderShutdownBudget"
+	shadowed := false
+	for _, fl := range []*ast.FieldList{runFn.Type.Params, runFn.Type.Results} {
+		if fl == nil {
+			continue
+		}
+		for _, f := range fl.List {
+			for _, nm := range f.Names {
+				shadowed = shadowed || nm.Name == budget
+			}
+		}
+	}
+	for _, st := range stmts[:ctxIdx] {
+		shadowed = shadowed || slices.Contains(declNames(st), budget)
+	}
+	if shadowed {
+		return []string{"run: usageFolderShutdownBudget is declared locally in run and shadows the package budget at the WithTimeout"}
 	}
 	// waitStmt returns "" when s is <folderVar>.Wait(<ctxName>), alone or as an if Init, else why not.
 	waitStmt := func(s ast.Stmt) string {
@@ -423,13 +519,16 @@ func shutdownWaitViolations(src, folderVar string) []string {
 	if rebinds(stmts[makeIdx+1:recvIdx], chName) {
 		return []string{"run: the channel " + chName + " is reassigned between its make and the receive (assignment, range binding or address-of)"}
 	}
-	for i := makeIdx + 1; i < recvIdx; i++ {
-		if i == goIdx {
-			continue // the goroutine body closes the channel by design
-		}
+	// touchesCh reports whether n closes or sends on the channel, not descending into the func
+	// literals in skip.
+	touchesCh := func(n ast.Node, skip map[*ast.FuncLit]bool) bool {
 		closedOrSent := false
-		ast.Inspect(stmts[i], func(n ast.Node) bool {
+		ast.Inspect(n, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.FuncLit:
+				if skip[x] {
+					return false
+				}
 			case *ast.CallExpr:
 				if isName(x.Fun, "close") && len(x.Args) == 1 && isName(x.Args[0], chName) {
 					closedOrSent = true
@@ -441,12 +540,105 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			}
 			return !closedOrSent
 		})
-		if closedOrSent {
+		return closedOrSent
+	}
+	// registersEarly reports whether a defer closes or sends on the channel in what is evaluated
+	// when it is registered: its function expression and arguments. A deferred closure body, and a
+	// closure value passed straight to the deferred call, run at exit and are not inspected; so is a
+	// func literal returned directly by a factory (with no named result) that computes the deferred
+	// function. Everything
+	// else, nested func literals included, is inspected, since it may run at registration.
+	registersEarly := func(ds *ast.DeferStmt) bool {
+		switch f := ast.Unparen(ds.Call.Fun).(type) {
+		case *ast.FuncLit:
+		case *ast.CallExpr:
+			factory, ok := ast.Unparen(f.Fun).(*ast.FuncLit)
+			if !ok {
+				if touchesCh(f, nil) {
+					return true
+				}
+				break
+			}
+			// A directly returned literal is exempt only when the factory has no named result: a
+			// named result holds the returned closure while the factory's own defers run, so they
+			// could call it during registration.
+			named := false
+			if factory.Type.Results != nil {
+				for _, r := range factory.Type.Results.List {
+					named = named || len(r.Names) > 0
+				}
+			}
+			returned := map[*ast.FuncLit]bool{}
+			ast.Inspect(factory.Body, func(n ast.Node) bool {
+				if named {
+					return false
+				}
+				switch x := n.(type) {
+				case *ast.FuncLit:
+					return false
+				case *ast.ReturnStmt:
+					for _, r := range x.Results {
+						if rl, ok := ast.Unparen(r).(*ast.FuncLit); ok {
+							returned[rl] = true
+						}
+					}
+				}
+				return true
+			})
+			if touchesCh(factory.Body, returned) {
+				return true
+			}
+			for _, a := range f.Args {
+				if touchesCh(a, nil) {
+					return true
+				}
+			}
+		default:
+			if touchesCh(f, nil) {
+				return true
+			}
+		}
+		for _, a := range ds.Call.Args {
+			if _, isLit := ast.Unparen(a).(*ast.FuncLit); !isLit && touchesCh(a, nil) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := makeIdx + 1; i < recvIdx; i++ {
+		if i == goIdx {
+			// The goroutine body closes the channel by design, through its initial defer. Every
+			// other defer it registers (not those of nested func literals) must not close or send on
+			// the channel while being registered: that runs before the deferred close, and before
+			// the folder Wait when registered ahead of it.
+			body := stmts[goIdx].(*ast.GoStmt).Call.Fun.(*ast.FuncLit).Body
+			early := false
+			ast.Inspect(body, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.FuncLit:
+					return false
+				case *ast.DeferStmt:
+					// registersEarly never flags `defer close(<ch>)` (its Fun and argument are
+					// bare names); excluding the initial defer is defensive.
+					if x != body.List[0] && registersEarly(x) {
+						early = true
+					}
+				}
+				return !early
+			})
+			if early {
+				return []string{"run: the launched goroutine closes or sends on " + chName + " while registering a defer"}
+			}
+			continue
+		}
+		if touchesCh(stmts[i], nil) {
 			return []string{"run: the channel " + chName + " is closed or sent on between its make and the receive"}
 		}
 	}
-	// A goto outside func literals may not jump over a required statement: forward from before it
-	// to a label after it. (A labeled break or continue stays within its statement.)
+	// A goto outside func literals may not jump over a required statement in either direction:
+	// forward from before it to a label after it (skipping it), or backward from after it to a label
+	// before it (re-running it, e.g. relaunching the Wait after the channel is closed; a re-run of a
+	// harmless step is rejected too). (A labeled break or continue stays within its statement.)
 	labels := map[string]token.Pos{}
 	var gotos []*ast.BranchStmt
 	for _, st := range stmts {
@@ -473,10 +665,14 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			if g.Pos() < req.Pos() && to > req.End() {
 				return []string{"run: goto " + g.Label.Name + " jumps over a required statement (drainWG.Wait, the WithTimeout, the launch, the receive or lifecycle.Wait)"}
 			}
+			if to < req.Pos() && g.Pos() > req.End() {
+				return []string{"run: goto " + g.Label.Name + " jumps backward over a required statement (drainWG.Wait, the WithTimeout, the launch, the receive or lifecycle.Wait)"}
+			}
 		}
 	}
-	// Between drainWG.Wait and lifecycle.Wait no return (outside a func literal) may skip the drain.
-	for _, st := range stmts[drainIdx+1 : lcIdx] {
+	// Between `var drainWG ...` and lifecycle.Wait no return (outside a func literal) may skip the
+	// drain. Returns before that declaration are startup and stay allowed.
+	for _, st := range stmts[declIdx+1 : lcIdx] {
 		returns := false
 		ast.Inspect(st, func(n ast.Node) bool {
 			switch n.(type) {
@@ -488,7 +684,7 @@ func shutdownWaitViolations(src, folderVar string) []string {
 			return !returns
 		})
 		if returns {
-			return []string{"run: a return between drainWG.Wait() and lifecycle.Wait() can skip the usage-fold drain"}
+			return []string{"run: a return between `var drainWG sync.WaitGroup` and lifecycle.Wait() can skip the usage-fold drain"}
 		}
 	}
 	return nil
@@ -496,6 +692,8 @@ func shutdownWaitViolations(src, folderVar string) []string {
 
 func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	base := map[string]string{
+		"pre":    "",
+		"decl":   "var drainWG sync.WaitGroup\n",
 		"drain":  "drainWG.Wait()\n",
 		"assign": "c, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\n",
 		"ch":     "done := make(chan struct{})\n",
@@ -506,7 +704,7 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 	build := func(over map[string]string) string {
 		var b strings.Builder
 		b.WriteString("package main\n" + over["pkg"] + "func run() error {\n")
-		order := []string{"drain", "assign", "ch", "launch", "recv", "tail"}
+		order := []string{"pre", "decl", "drain", "assign", "ch", "launch", "recv", "tail"}
 		for _, k := range order {
 			if v, ok := over[k]; ok {
 				b.WriteString(v)
@@ -527,6 +725,14 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"top-level defer cancel":     {"ch": base["ch"] + "defer cancel()\n"},
 		"labeled break before drain": {"drain": "outer:\nfor {\nbreak outer\n}\ndrainWG.Wait()\n"},
 		"goto label after lifecycle": {"tail": "cancel()\nlifecycle.Wait()\ngoto end\nend:\n"},
+		"startup return before decl": {"pre": "if x {\nreturn nil\n}\n"},
+		"grouped var decl":           {"decl": "var (\ndrainWG sync.WaitGroup\nmu sync.Mutex\n)\n"},
+		"labeled var decl":           {"decl": "setup:\nvar drainWG sync.WaitGroup\n"},
+		"budget shadowed in block":   {"assign": "if x {\nusageFolderShutdownBudget := time.Hour\n_ = usageFolderShutdownBudget\n}\n" + base["assign"]},
+		"budget as range var":        {"assign": "for usageFolderShutdownBudget := range xs {\n_ = usageFolderShutdownBudget\n}\n" + base["assign"]},
+		"deferred closure body":      {"launch": "go func() {\ndefer close(done)\ndefer func() { close(done) }()\nusageFolder.Wait(c)\n}()\n"},
+		"deferred closure value":     {"launch": "go func() {\ndefer close(done)\ndefer func(f func()) { f() }(func() { close(done) })\nusageFolder.Wait(c)\n}()\n"},
+		"deferred factory closure":   {"launch": "go func() {\ndefer close(done)\ndefer func() func() { return func() { close(done) } }()()\nusageFolder.Wait(c)\n}()\n"},
 	} {
 		if v := shutdownWaitViolations(build(over), "usageFolder"); len(v) != 0 {
 			t.Errorf("accepted fixture %q rejected: %v", name, v)
@@ -573,7 +779,24 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"unconditional return":    build(map[string]string{"recv": "<-done\nreturn nil\n"}),
 		"no receive":              build(map[string]string{"recv": ""}),
 		"no lifecycle wait":       build(map[string]string{"tail": "cancel()\n"}),
-		"wait in other function":  "package main\nfunc other() {\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\n}\nfunc run() error { return nil }\n",
+		"backward goto":           build(map[string]string{"ch": base["ch"] + "again:\nlog()\n", "recv": "<-done\ngoto again\n"}),
+		"return in drain setup":   build(map[string]string{"drain": "if x {\nreturn nil\n}\ndrainWG.Wait()\n"}),
+		"budget shadowed define":  build(map[string]string{"assign": "usageFolderShutdownBudget := time.Hour\n" + base["assign"]}),
+		"budget shadowed const":   build(map[string]string{"assign": "const usageFolderShutdownBudget = time.Hour\n" + base["assign"]}),
+		"budget as run param":     "package main\nfunc run(usageFolderShutdownBudget time.Duration) error {\nvar drainWG sync.WaitGroup\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\nreturn nil\n}\n",
+		"defer registers close":   build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() int { close(done); return 0 }())\nusageFolder.Wait(c)\n}()\n"}),
+		"defer registers late":    build(map[string]string{"launch": "go func() {\ndefer close(done)\nusageFolder.Wait(c)\ndefer sink(func() int { close(done); return 0 }())\n}()\n"}),
+		"defer returned closure":  build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() func() int { return func() int { close(done); return 0 } }()())\nusageFolder.Wait(c)\n}()\n"}),
+		"defer factory named res": build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() (f func()) { defer func() { f() }(); return func() { close(done) } }()()\nusageFolder.Wait(c)\n}()\n"}),
+		"defer factory closes":    build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() func() { close(done); return func() {} }()()\nusageFolder.Wait(c)\n}()\n"}),
+		"no drainWG decl":         build(map[string]string{"decl": ""}),
+		"budget as named result":  "package main\nfunc run() (usageFolderShutdownBudget time.Duration) {\nvar drainWG sync.WaitGroup\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\nreturn\n}\n",
+		"defer registers send":    build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func() int { done <- struct{}{}; return 0 }())\nusageFolder.Wait(c)\n}()\n"}),
+		// Conservative rejections recorded as limits in the shutdownWaitViolations comment.
+		"limit same-named param": build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer sink(func(done chan struct{}) int { close(done); return 0 }(make(chan struct{})))\nusageFolder.Wait(c)\n}()\n"}),
+		"limit indirect factory": build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func() func() { f := func() { close(done) }; return f }()()\nusageFolder.Wait(c)\n}()\n"}),
+		"limit arg factory":      build(map[string]string{"launch": "go func() {\ndefer close(done)\ndefer func(f func()) { f() }(func() func() { return func() { close(done) } }())\nusageFolder.Wait(c)\n}()\n"}),
+		"wait in other function": "package main\nfunc other() {\ndrainWG.Wait()\nc, cancel := context.WithTimeout(context.Background(), usageFolderShutdownBudget)\ndone := make(chan struct{})\ngo func() {\ndefer close(done)\nusageFolder.Wait(c)\n}()\n<-done\ncancel()\nlifecycle.Wait()\n}\nfunc run() error { return nil }\n",
 	}
 	// The reason each fixture must be rejected for, so none passes by tripping an earlier check.
 	want := map[string]string{
@@ -618,6 +841,22 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 		"no receive":              "no top-level receive",
 		"no lifecycle wait":       "lifecycle.Wait() not found",
 		"wait in other function":  "drainWG.Wait() not found",
+		"backward goto":           "goto again jumps backward over a required statement",
+		"return in drain setup":   "a return between `var drainWG sync.WaitGroup`",
+		"budget shadowed define":  "shadows the package budget",
+		"budget shadowed const":   "shadows the package budget",
+		"budget as run param":     "shadows the package budget",
+		"defer registers close":   "closes or sends on done while registering a defer",
+		"defer registers late":    "closes or sends on done while registering a defer",
+		"defer returned closure":  "closes or sends on done while registering a defer",
+		"defer factory closes":    "closes or sends on done while registering a defer",
+		"defer factory named res": "closes or sends on done while registering a defer",
+		"no drainWG decl":         "`var drainWG sync.WaitGroup` not found",
+		"budget as named result":  "shadows the package budget",
+		"defer registers send":    "closes or sends on done while registering a defer",
+		"limit same-named param":  "closes or sends on done while registering a defer",
+		"limit indirect factory":  "closes or sends on done while registering a defer",
+		"limit arg factory":       "closes or sends on done while registering a defer",
 	}
 	for name, src := range bad {
 		got := strings.Join(shutdownWaitViolations(src, "usageFolder"), "; ")

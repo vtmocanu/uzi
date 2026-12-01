@@ -69,6 +69,7 @@ func TestPublicationHoldPostsItsReason(t *testing.T) {
 		{"publication_model_required", "publishing needs model work a publication-only resume does not do"},
 		{"publication_source_unavailable", "the unpublished work is not available"},
 		{"publication_intent_mismatch", "the publication record did not match"},
+		{"publication_forge_auth_rejected", "The forge rejected this run's credentials. Check or update the token in Settings → Forge, then Resume."},
 		{"publication_from_the_future", "the hold reason is not recognised by this version"},
 	} {
 		for _, firstRoot := range []bool{false, true} {

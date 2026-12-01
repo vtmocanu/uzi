@@ -96,8 +96,11 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		return mapNotFound(err)
 	}
 	switch row.Status {
-	case "cancelled":
-		return nil
+	case "completed", "failed", "cancelled":
+		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	case "draft", "running", "grading":
 	default:
 		return ErrStateConflict
@@ -179,6 +182,9 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		if err := cancelTrial(ctx, tx, q, trialSettlement{eval: row, trial: trials[run.ID], run: run}, workers[uuid.UUID(run.WorkerID.Bytes)], finished); err != nil {
 			return err
 		}
+	}
+	if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO eval_preferences
 		(eval_id, ordinal, reviewer, comparison_order, x_trial_id, y_trial_id, skip_reason)

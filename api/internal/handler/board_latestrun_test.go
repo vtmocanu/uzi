@@ -252,6 +252,27 @@ func TestMapLatestRun(t *testing.T) {
 	})
 }
 
+func TestAssembleCardsPublicationHoldReasonIsOwnerOnly(t *testing.T) {
+	owner := uuid.New()
+	issues := []store.Issue{{ForgeIssueIid: 7, State: "opened"}}
+	rows := []store.ListLatestRunsForRepoRow{{
+		ID: uuid.New(), IssueIid: i8(7), UserID: owner, Status: "recovery_wait",
+		PublicationHoldReason: "publication_forge_auth_rejected",
+	}}
+	for _, tc := range []struct {
+		viewer uuid.UUID
+		want   string
+	}{
+		{owner, "publication_forge_auth_rejected"},
+		{uuid.New(), ""},
+	} {
+		cards := assembleCards(issues, rows, nil, nil, nil, tc.viewer, "github", false, nil, time.Hour)
+		if got := cards[0].LatestRun.PublicationHoldReason; got != tc.want {
+			t.Errorf("viewer %s: publication_hold_reason = %q, want %q", tc.viewer, got, tc.want)
+		}
+	}
+}
+
 func TestAssembleCards(t *testing.T) {
 	viewer := uuid.New()
 	other := uuid.New()

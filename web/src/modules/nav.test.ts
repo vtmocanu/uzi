@@ -1,9 +1,42 @@
 // @vitest-environment jsdom
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NAV_SECTIONS, visibleNavItems } from "../components/navItems";
+import { setDemoMode } from "../lib/demoMode";
+import { setDemoShowModules } from "../lib/demoShowModules";
 import type { ModuleEntry } from "./manifest";
-import { mergeModuleNav } from "./nav";
+import { mergeModuleNav, navSectionsFor, useNavSections } from "./nav";
+
+const registry = vi.hoisted(() => ({ modules: [] as unknown[] }));
+vi.mock("./registry", () => ({
+  useModules: () => ({ status: "ready", modules: registry.modules }),
+}));
+
+// This jsdom build may not expose window.localStorage (see demoMode.test.ts), so back the
+// demo flags with a Map-based Storage stub.
+beforeEach(() => {
+  const m = new Map<string, string>();
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => (m.has(k) ? m.get(k)! : null),
+      setItem: (k: string, v: string) => void m.set(k, String(v)),
+      removeItem: (k: string) => void m.delete(k),
+      clear: () => m.clear(),
+      key: (i: number) => [...m.keys()][i] ?? null,
+      get length() {
+        return m.size;
+      },
+    } as Storage,
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  setDemoMode(false);
+  setDemoShowModules(false);
+});
 
 const mod = (over: Partial<ModuleEntry> & { id: string }): ModuleEntry => ({
   version: "1",
@@ -129,5 +162,56 @@ describe("mergeModuleNav", () => {
         hint: "Tools",
       });
     });
+  });
+});
+
+describe("navSectionsFor", () => {
+  const list = [
+    mod({ id: "w1", navGroup: "work" }),
+    mod({ id: "f1", navGroup: "factory" }),
+    mod({ id: "m1" }),
+    mod({ id: "t1", navSection: "Tools" }),
+  ];
+  const moduleKeys = (sections: ReturnType<typeof navSectionsFor>) =>
+    sections.flatMap((s) => s.items.map((i) => i.key)).filter((k) => k.startsWith("module:"));
+
+  it("demo off merges modules", () => {
+    const got = navSectionsFor(list, false, false);
+    expect(got).toEqual(mergeModuleNav(NAV_SECTIONS, list));
+    expect(got).not.toBe(NAV_SECTIONS);
+    expect(moduleKeys(got)).toContain("module:m1");
+    expect(got.map((s) => s.id)).toContain("modules:Tools");
+  });
+
+  it("demo on, preference off returns NAV_SECTIONS", () => {
+    const got = navSectionsFor(list, true, false);
+    expect(got).toBe(NAV_SECTIONS);
+    expect(got.some((s) => s.id.startsWith("modules"))).toBe(false);
+    expect(moduleKeys(got)).toEqual([]);
+  });
+
+  it("demo on, preference on merges modules", () => {
+    const got = navSectionsFor(list, true, true);
+    expect(got).toEqual(mergeModuleNav(NAV_SECTIONS, list));
+    expect(moduleKeys(got)).toContain("module:m1");
+  });
+
+  it("demo off, preference on merges modules", () => {
+    const got = navSectionsFor(list, false, true);
+    expect(got).toEqual(mergeModuleNav(NAV_SECTIONS, list));
+    expect(moduleKeys(got)).toContain("module:t1");
+  });
+
+  it("useNavSections follows both flags live", () => {
+    registry.modules = list;
+    const keysOf = (s: ReturnType<typeof navSectionsFor>) =>
+      s.flatMap((x) => x.items.map((i) => i.key)).filter((k) => k.startsWith("module:"));
+    const { result } = renderHook(() => useNavSections());
+    expect(keysOf(result.current)).toContain("module:m1");
+    act(() => setDemoMode(true));
+    expect(keysOf(result.current)).toEqual([]);
+    expect(result.current).toBe(NAV_SECTIONS);
+    act(() => setDemoShowModules(true));
+    expect(keysOf(result.current)).toContain("module:m1");
   });
 });

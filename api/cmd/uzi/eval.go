@@ -34,6 +34,7 @@ type evalReviewerRequest struct {
 }
 
 type evalCreateRequest struct {
+	Publish           string                 `json:"publish,omitempty"`
 	RepoID            string                 `json:"repo_id"`
 	IssueIID          int64                  `json:"issue_iid"`
 	BaseSHA           string                 `json:"base_sha,omitempty"`
@@ -54,9 +55,9 @@ type evalConfirmRequest struct {
 func newEvalCmd(env Env, gf *globalFlags) *cobra.Command {
 	eval := &cobra.Command{Use: "eval", Short: "Evaluate a run configuration on an open issue"}
 	eval.AddCommand(newEvalCreateCmd(env, gf), newEvalConfirmCmd(env, gf), newEvalGetCmd(env, gf), newEvalPatchCmd(env, gf),
-		newEvalListCmd(env, gf), newEvalHoldoutCmd(env, gf),
+		newEvalListCmd(env, gf), newEvalHoldoutCmd(env, gf), newEvalPublicationCmd(env, gf), newEvalCompareCmd(env, gf), newEvalWeightsCmd(env, gf),
 		newEvalActionCmd(env, gf, "report", "Report trials and candidate outcomes", http.MethodGet, "/report"),
-		newEvalActionCmd(env, gf, "cancel", "Stop this eval and cancel its current trial", http.MethodPost, "/cancel"),
+		newEvalActionCmd(env, gf, "cancel", "Stop this eval or revoke its draft publication", http.MethodPost, "/cancel"),
 		newEvalActionCmd(env, gf, "delete", "Delete a draft or finished eval", http.MethodDelete, ""))
 	return eval
 }
@@ -75,6 +76,9 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			req := req
+			if cmd.Flags().Changed("publish") && req.Publish != "local" && req.Publish != "draft-pr" {
+				return uzicli.Exitf(uzicli.ExitUsage, "--publish must be local or draft-pr")
+			}
 			if cmd.Flags().Changed("lead-reviewer") {
 				harness, model, ok := strings.Cut(reviewerSpec, ":")
 				harness, model = strings.TrimSpace(harness), strings.TrimSpace(model)
@@ -120,6 +124,7 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&req.RepoID, "repo", "", "repository UUID")
 	f.Int64Var(&req.IssueIID, "issue", 0, "open issue number")
+	f.StringVar(&req.Publish, "publish", "", "publication mode (local or draft-pr)")
 	f.StringVar(&req.BaseSHA, "base", "", "base commit SHA (defaults to the default branch head)")
 	f.StringArrayVar(&specs, "candidate", nil, "candidate as label=harness:model")
 	f.StringVar(&reviewerSpec, "lead-reviewer", "", "lead reviewer as harness:model (required for a new eval)")
@@ -261,7 +266,22 @@ func newEvalConfirmCmd(env Env, gf *globalFlags) *cobra.Command {
 				}
 				consent = preview
 			}
-			return requestEval(cmd, env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", consent)
+			body, requestErr := evalRequest(cmd.Context(), env, gf, http.MethodPost, evalPath+"/"+id+"/confirm", consent, false)
+			var result struct {
+				Status   string `json:"status"`
+				Revision int32  `json:"revision"`
+			}
+			refreshed := json.Unmarshal(body, &result) == nil && result.Status == "draft" && result.Revision > req.Revision
+			if requestErr != nil && !refreshed {
+				return requestErr
+			}
+			if err := renderEvalResponse(env, gf, body); err != nil {
+				return err
+			}
+			if refreshed {
+				return uzicli.Exitf(uzicli.ExitConflict, "publication admission changed. Review the refreshed summary before confirming its revision")
+			}
+			return nil
 		},
 	}
 	cmd.Flags().Int32Var(&req.Revision, "revision", 0, "reviewed draft revision (required)")
@@ -466,6 +486,10 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 	if err != nil {
 		return err
 	}
+	return renderEvalResponse(env, gf, body)
+}
+
+func renderEvalResponse(env Env, gf *globalFlags, body []byte) error {
 	if !json.Valid(body) {
 		return uzicli.Exitf(uzicli.ExitGeneric, "malformed eval JSON response")
 	}
@@ -478,19 +502,22 @@ func requestEval(cmd *cobra.Command, env Env, gf *globalFlags, method, path stri
 
 func renderEval(p *uzicli.Printer, body []byte) error {
 	var eval struct {
-		ID                string          `json:"id"`
-		Status            string          `json:"status"`
-		Revision          int64           `json:"revision"`
-		Admission         json.RawMessage `json:"admission_summary"`
-		TrialID           string          `json:"trial_id"`
-		Trials            json.RawMessage `json:"trials"`
-		FailureReason     string          `json:"failure_reason"`
-		Counts            json.RawMessage `json:"candidate_counts"`
-		Grades            json.RawMessage `json:"grades"`
-		Preferences       json.RawMessage `json:"preferences"`
-		PreferenceTallies json.RawMessage `json:"preference_tallies"`
-		CostNotice        string          `json:"cost_notice"`
-		TimingNotice      string          `json:"timing_notice"`
+		ID                  string          `json:"id"`
+		Status              string          `json:"status"`
+		Revision            int64           `json:"revision"`
+		Admission           json.RawMessage `json:"admission_summary"`
+		TrialID             string          `json:"trial_id"`
+		Trials              json.RawMessage `json:"trials"`
+		FailureReason       string          `json:"failure_reason"`
+		Counts              json.RawMessage `json:"candidate_counts"`
+		Grades              json.RawMessage `json:"grades"`
+		Preferences         json.RawMessage `json:"preferences"`
+		PreferenceTallies   json.RawMessage `json:"preference_tallies"`
+		Publications        json.RawMessage `json:"publications"`
+		PublicationReason   string          `json:"publication_reason"`
+		PublicationCINotice string          `json:"publication_ci_notice"`
+		CostNotice          string          `json:"cost_notice"`
+		TimingNotice        string          `json:"timing_notice"`
 	}
 	if json.Unmarshal(body, &eval) != nil || eval.ID == "" || eval.Status == "" || eval.Revision <= 0 {
 		return printEvalJSON(p, body)
@@ -549,7 +576,18 @@ func renderEval(p *uzicli.Printer, body []byte) error {
 			}
 		}
 	}
-	for _, notice := range []string{eval.CostNotice, eval.TimingNotice} {
+	if eval.PublicationReason != "" {
+		if err := p.Table(nil, [][]string{{"Publication reason", eval.PublicationReason}}); err != nil {
+			return err
+		}
+	}
+	if len(eval.Publications) > 0 && string(eval.Publications) != "null" {
+		p.Println("Draft publications")
+		if err := printEvalJSON(p, eval.Publications); err != nil {
+			return err
+		}
+	}
+	for _, notice := range []string{eval.PublicationCINotice, eval.CostNotice, eval.TimingNotice} {
 		if notice != "" {
 			p.Println(uzicli.CellText(notice))
 		}

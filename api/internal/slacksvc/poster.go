@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/slack-go/slack"
 )
@@ -15,13 +16,15 @@ import (
 type slackPoster struct {
 	botToken func(context.Context) (string, error)
 	client   *http.Client
-	apiURL   string // "" = real Slack (set by tests)
+	apiURL   string       // "" = real Slack (set by tests)
+	budget   *SlackBudget // chat.update admission; nil = unlimited
 }
 
 // NewPoster builds the production Poster. botToken reads the current bot token;
-// client bounds the outbound calls (SlackHTTPTimeout).
-func NewPoster(botToken func(context.Context) (string, error), client *http.Client) Poster {
-	return &slackPoster{botToken: botToken, client: client}
+// client bounds the outbound calls (SlackHTTPTimeout). budget gates chat.update (Update and
+// UpdateBlocks) at the priority carried by WithSlackPriority; nil means unlimited.
+func NewPoster(botToken func(context.Context) (string, error), client *http.Client, budget *SlackBudget) Poster {
+	return &slackPoster{botToken: botToken, client: client, budget: budget}
 }
 
 func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
@@ -44,6 +47,11 @@ func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
 		opts = append(opts, slack.OptionAPIURL(base))
 	}
 	return slack.New(tok, opts...), nil
+}
+
+// NextAdmission is when the chat.update budget next admits a write at prio (zero: unlimited).
+func (p *slackPoster) NextAdmission(method string, prio Priority) time.Time {
+	return p.budget.NextAdmit(method, prio)
 }
 
 func (p *slackPoster) OpenDM(ctx context.Context, slackUserID string) (string, error) {
@@ -76,7 +84,11 @@ func (p *slackPoster) Update(ctx context.Context, channelID, ts, text string) er
 	if err != nil {
 		return err
 	}
+	if !p.budget.Admit(MethodChatUpdate, slackPriority(ctx)) {
+		return ErrSlackBudgetDenied
+	}
 	_, _, _, err = c.UpdateMessageContext(ctx, channelID, ts, slack.MsgOptionText(text, false))
+	p.budget.Observe(MethodChatUpdate, err)
 	return err
 }
 
@@ -100,8 +112,12 @@ func (p *slackPoster) UpdateBlocks(ctx context.Context, channelID, ts, fallbackT
 	if err != nil {
 		return err
 	}
+	if !p.budget.Admit(MethodChatUpdate, slackPriority(ctx)) {
+		return ErrSlackBudgetDenied
+	}
 	_, _, _, err = c.UpdateMessageContext(ctx, channelID, ts,
 		slack.MsgOptionText(fallbackText, false), slack.MsgOptionBlocks(blocks...))
+	p.budget.Observe(MethodChatUpdate, err)
 	return err
 }
 
@@ -131,6 +147,15 @@ func (p *slackPoster) AddReaction(ctx context.Context, channelID, ts, emoji stri
 		return err
 	}
 	return c.AddReactionContext(ctx, emoji, slack.NewRefToMessage(channelID, ts))
+}
+
+func (p *slackPoster) DeleteMessage(ctx context.Context, channelID, ts string) error {
+	c, err := p.api(ctx)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.DeleteMessageContext(ctx, channelID, ts)
+	return err
 }
 
 func (p *slackPoster) LookupUserByEmail(ctx context.Context, email string) (string, error) {

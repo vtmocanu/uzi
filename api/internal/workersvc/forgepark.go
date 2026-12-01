@@ -101,13 +101,13 @@ var serverRecoveryWaitCauses = map[string]bool{
 // mutated; then the already-parked idempotent case answers recovery_wait (no reason); then a
 // current, unreleased generation whose exact-hold cardinality or legacy release step cannot
 // settle rolls back as custody_unsettled. A guarded hold stays open through an applied park.
-func (s *Service) parkForgeUnreachable(ctx context.Context, wkr store.Worker, owned store.Run, req StateRequest, sessionID pgtype.Text) (store.Run, int64, error) {
+func (s *Service) parkForgeUnreachable(ctx context.Context, wkr store.Worker, owned store.Run, req StateRequest, sessionID pgtype.Text, holdReceiptOut **PublicationHoldReceipt) (store.Run, int64, error) {
 	// Mapping locks are nonblocking to preserve existing deletion lock order.
 	// A retry starts a completely new transaction: no park/custody/count changes
 	// from a rejected attempt survive. Persistent contention stays retryable.
 	const attempts = 3
 	for attempt := 1; ; attempt++ {
-		run, rows, err := s.parkForgeUnreachableAttempt(ctx, wkr, owned, req, sessionID)
+		run, rows, err := s.parkForgeUnreachableAttempt(ctx, wkr, owned, req, sessionID, holdReceiptOut)
 		if !isLockNotAvailable(err) || attempt >= attempts {
 			return run, rows, err
 		}
@@ -117,7 +117,7 @@ func (s *Service) parkForgeUnreachable(ctx context.Context, wkr store.Worker, ow
 	}
 }
 
-func (s *Service) parkForgeUnreachableAttempt(ctx context.Context, wkr store.Worker, owned store.Run, req StateRequest, sessionID pgtype.Text) (store.Run, int64, error) {
+func (s *Service) parkForgeUnreachableAttempt(ctx context.Context, wkr store.Worker, owned store.Run, req StateRequest, sessionID pgtype.Text, holdReceiptOut **PublicationHoldReceipt) (store.Run, int64, error) {
 	// A forge park report MUST carry the claim generation it holds — it is the #1247 fence the
 	// stale_claim precedence keys on. Absent is a protocol error (400), not a stale claim: a
 	// stale_claim is a generation MISMATCH, which needs a value to compare.
@@ -230,7 +230,7 @@ func (s *Service) parkForgeUnreachableAttempt(ctx context.Context, wkr store.Wor
 		if err := publicationParkRefusal(wkr, req); err != nil {
 			return run, 0, err
 		}
-		return s.parkPublicationForgeUnreachable(ctx, tx, qtx, wkr, run, intent, req, sessionID)
+		return s.parkPublicationForgeUnreachable(ctx, tx, qtx, wkr, run, intent, req, sessionID, holdReceiptOut)
 	}
 
 	// A delivered claim can have adopted local sources before reporting a forge failure.

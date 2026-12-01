@@ -169,6 +169,19 @@
     "owner_actions_link": false
   },
   {
+    "reason": "provider_not_granted",
+    "non_completion": true,
+    "owner_resumable": true,
+    "tone": "warning",
+    "web_label": "provider access revoked: owner hold",
+    "cli_notice": "held, provider access revoked; ask an admin for access, then Resume; Resume: uzi run resume run-1; Cancel: uzi run cancel run-1",
+    "announces_entry": true,
+    "completion_panel_early_return": true,
+    "completion_panel_held_deny": "always",
+    "history_park_label": true,
+    "owner_actions_link": true
+  },
+  {
     "reason": "run_env_history_unavailable",
     "non_completion": true,
     "owner_resumable": true,

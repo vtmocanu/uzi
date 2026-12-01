@@ -1,0 +1,50 @@
+{
+  "fallback": "Completed · acme/api#4812 · 5/5 milestones · 1h 12m",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "✅ Completed · acme/api#4812 · Retry forge webhooks on 502 with backoff",
+        "emoji": true
+      },
+      "block_id": "card_status"
+    },
+    {
+      "type": "context",
+      "block_id": "card_final",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "🧩 5/5 milestones"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "⏱ 1h 12m"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "🔢 3.1M in · 212k out"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "💲 $9.80 est."
+        },
+        {
+          "type": "mrkdwn",
+          "text": "🔀 \u003chttps://github.com/acme/api/pull/4744|PR #4744\u003e"
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_footer",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Updated \u003c!date^1795962660^{date_short_pretty} {time}|2026-11-29 14:31 UTC\u003e · \u003chttps://uzi.example.com/runs/0b0c0d0e-1111-4222-8333-444455556666|Open in uzi\u003e"
+        }
+      ]
+    }
+  ]
+}

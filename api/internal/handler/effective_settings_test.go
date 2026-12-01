@@ -36,6 +36,8 @@ func TestStartRefusalMapsTheCreateSentinels(t *testing.T) {
 		{"codex harness", workersvc.ErrCredentialOverrideHarnessUnsupported, refusal{Token: "credential_override_harness_unsupported"}},                        //nolint:gosec // G101: refusal-reason tokens, not secrets
 		{"provider source (wraps codex, checked first)", workersvc.ErrCredentialOverrideProviderSource, refusal{Token: "credential_override_provider_source"}}, //nolint:gosec // G101: refusal-reason tokens, not secrets
 		{"pinned without a token", workersvc.ErrCredentialOverridePinnedNeedsSecret, refusal{Token: "credential_override_invalid"}},                            //nolint:gosec // G101: refusal-reason tokens, not secrets
+		{"provider source not granted", &workersvc.ProviderSourceUnusableError{Reason: workersvc.SourceUnusableNotGranted}, refusal{"provider_source_unusable", "not_granted"}},
+		{"provider source unusable otherwise", &workersvc.ProviderSourceUnusableError{Reason: workersvc.SourceUnusableRetired}, refusal{Token: "provider_source_unusable"}},
 		{"wrapped sentinel", fmt.Errorf("create: %w", workersvc.ErrHarnessCredentialDisabled), refusal{"no_credential_for_harness", "credential_disabled"}},
 	}
 	for _, c := range cases {

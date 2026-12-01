@@ -55,7 +55,9 @@ func evalHTTP(ctx context.Context, env Env, gf *globalFlags, method, path string
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode/100 != 2 {
+	confirmConflict := !private && resp.StatusCode == http.StatusConflict && method == http.MethodPost &&
+		strings.HasPrefix(path, evalPath+"/") && strings.HasSuffix(path, "/confirm")
+	if resp.StatusCode/100 != 2 && !confirmConflict {
 		if private {
 			if resp.StatusCode == http.StatusConflict {
 				var failure struct {
@@ -91,6 +93,9 @@ func evalHTTP(ctx context.Context, env Env, gf *globalFlags, method, path string
 	}
 	if int64(len(body)) > limit {
 		return nil, uzicli.Exitf(uzicli.ExitGeneric, "eval response exceeds %d bytes", limit)
+	}
+	if confirmConflict {
+		return body, evalStatusError(resp.StatusCode, body)
 	}
 	return body, nil
 }

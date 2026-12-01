@@ -26,7 +26,7 @@ type BumpModelProviderRevisionParams struct {
 
 // Advancing current_revision takes the provider row's exclusive lock (RenameModelProvider takes it
 // too, so in an edit the provider row is row-locked by one of them before the revision insert), so
-// it waits for any run-create that holds LockModelProviderForShare and blocks the next run-create
+// it waits for any run-create that holds LockSelectedProviderForFreeze and blocks the next run-create
 // until the edit commits. Edits run under the per-user secret-mutation lock; a run-create must take
 // LockSecretMutationShared before FOR SHARE on the provider row, or the two lock orders cycle. The
 // caller then inserts the revision this returns. Owner-scoped; a retired provider is not edited
@@ -52,6 +52,19 @@ func (q *Queries) BumpSharedModelProviderRevision(ctx context.Context, id uuid.U
 	var current_revision int32
 	err := row.Scan(&current_revision)
 	return current_revision, err
+}
+
+const countModelProviderGrants = `-- name: CountModelProviderGrants :one
+SELECT count(*)::bigint AS named_grant_count FROM model_provider_grants WHERE provider_id = $1
+`
+
+// The named-grant count of one definition, for the 10,000 cap. Authorized caller: admin grant add, after
+// LockSharedModelProviderForEdit.
+func (q *Queries) CountModelProviderGrants(ctx context.Context, providerID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countModelProviderGrants, providerID)
+	var named_grant_count int64
+	err := row.Scan(&named_grant_count)
+	return named_grant_count, err
 }
 
 const countModelProvidersForOwner = `-- name: CountModelProvidersForOwner :one
@@ -98,6 +111,19 @@ func (q *Queries) CountSharedProviderSelections(ctx context.Context, id uuid.UUI
 	return count, err
 }
 
+const deleteAllModelProviderGrants = `-- name: DeleteAllModelProviderGrants :execrows
+DELETE FROM model_provider_grants WHERE provider_id = $1
+`
+
+// Removes every named recipient of one definition and returns how many. Authorized caller: admin revoke.
+func (q *Queries) DeleteAllModelProviderGrants(ctx context.Context, providerID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteAllModelProviderGrants, providerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteModelProvider = `-- name: DeleteModelProvider :execrows
 DELETE FROM model_providers WHERE id = $1 AND owner_user_id = $2::uuid
 `
@@ -112,6 +138,24 @@ type DeleteModelProviderParams struct {
 // while any user has the provider selected as their source; the handler maps that to provider_in_use_as_source.
 func (q *Queries) DeleteModelProvider(ctx context.Context, arg DeleteModelProviderParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteModelProvider, arg.ID, arg.OwnerUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteModelProviderGrant = `-- name: DeleteModelProviderGrant :execrows
+DELETE FROM model_provider_grants WHERE provider_id = $1 AND user_id = $2
+`
+
+type DeleteModelProviderGrantParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	UserID     uuid.UUID `json:"user_id"`
+}
+
+// Removes one named recipient; an absent grant is 0 rows. Authorized caller: admin grant remove.
+func (q *Queries) DeleteModelProviderGrant(ctx context.Context, arg DeleteModelProviderGrantParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteModelProviderGrant, arg.ProviderID, arg.UserID)
 	if err != nil {
 		return 0, err
 	}
@@ -372,6 +416,73 @@ func (q *Queries) GetModelProviderRevisionForOwner(ctx context.Context, arg GetM
 	return i, err
 }
 
+const getOperatorBindingGrant = `-- name: GetOperatorBindingGrant :one
+SELECT (p.operator_all_users OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $1::uuid))::boolean AS granted
+FROM model_providers p
+WHERE p.id = $2 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+`
+
+type GetOperatorBindingGrantParams struct {
+	UserID     uuid.UUID `json:"user_id"`
+	ProviderID uuid.UUID `json:"provider_id"`
+}
+
+// Whether the run's owner may use an organization-funded definition, in ONE statement: all-users, or an
+// exact named grant for this user (PRD #4540 R5 (e), R8, R9). Both facts are read together so no split read
+// can pair a stale all-users flag with a fresh grant list. Never a lock: a missing grant is protected by the
+// definition-row fence, not by locking an absent row. A missing definition is pgx.ErrNoRows. Authorized
+// caller: the claim's preliminary and final decisions, inherited run creation and the promoter's operator arm.
+func (q *Queries) GetOperatorBindingGrant(ctx context.Context, arg GetOperatorBindingGrantParams) (bool, error) {
+	row := q.db.QueryRow(ctx, getOperatorBindingGrant, arg.UserID, arg.ProviderID)
+	var granted bool
+	err := row.Scan(&granted)
+	return granted, err
+}
+
+const getOperatorBindingRevision = `-- name: GetOperatorBindingRevision :one
+SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
+FROM model_provider_revisions r
+JOIN model_providers p ON p.id = r.provider_id
+WHERE r.provider_id = $1 AND r.revision = $2
+  AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR KEY SHARE OF r
+`
+
+type GetOperatorBindingRevisionParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+}
+
+type GetOperatorBindingRevisionRow struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+	Protocol   string    `json:"protocol"`
+	BaseUrl    string    `json:"base_url"`
+	AuthStyle  string    `json:"auth_style"`
+	ModelMap   []byte    `json:"model_map"`
+	Engine     string    `json:"engine"`
+}
+
+// The operator-mode identity twin of GetModelProviderRevisionForOwner (PRD #4540 R8, D14), for the claim's
+// PRELIMINARY decision: the frozen revision of an organization-funded definition, read by identity with
+// credential_mode = 'operator_key', a NULL owner and NO grant term (the grant is a separate read). The
+// per-user-key original keeps its own predicate and misses an operator revision. Same lock strength as the
+// original: FOR KEY SHARE OF r. A missing row is pgx.ErrNoRows (stale). Authorized caller: claim assembly, inherited run creation and the promoter's operator arm.
+func (q *Queries) GetOperatorBindingRevision(ctx context.Context, arg GetOperatorBindingRevisionParams) (GetOperatorBindingRevisionRow, error) {
+	row := q.db.QueryRow(ctx, getOperatorBindingRevision, arg.ProviderID, arg.Revision)
+	var i GetOperatorBindingRevisionRow
+	err := row.Scan(
+		&i.ProviderID,
+		&i.Revision,
+		&i.Protocol,
+		&i.BaseUrl,
+		&i.AuthStyle,
+		&i.ModelMap,
+		&i.Engine,
+	)
+	return i, err
+}
+
 const getOperatorProviderForTest = `-- name: GetOperatorProviderForTest :one
 SELECT p.id, p.name, p.current_revision, p.retired_at,
        r.protocol, r.base_url, r.auth_style, r.model_map,
@@ -418,6 +529,33 @@ func (q *Queries) GetOperatorProviderForTest(ctx context.Context, id uuid.UUID) 
 	return i, err
 }
 
+const getOperatorProviderKeyForClaim = `-- name: GetOperatorProviderKeyForClaim :one
+SELECT ciphertext, key_rev FROM model_provider_operator_keys
+WHERE id = $1 AND provider_id = $2 AND key_rev = $3 AND disabled_at IS NULL
+`
+
+type GetOperatorProviderKeyForClaimParams struct {
+	ID         uuid.UUID `json:"id"`
+	ProviderID uuid.UUID `json:"provider_id"`
+	KeyRev     int64     `json:"key_rev"`
+}
+
+type GetOperatorProviderKeyForClaimRow struct {
+	Ciphertext []byte `json:"ciphertext"`
+	KeyRev     int64  `json:"key_rev"`
+}
+
+// The ONE read of the sealed organization key at claim (PRD #4540 R5 (d), R9), after the preliminary
+// decision allowed it. It matches only the exact key the run froze (row id, definition and key_rev) while
+// it is enabled, so a replaced, disabled or deleted key reads as no row (stale). Authorized caller: claim
+// assembly.
+func (q *Queries) GetOperatorProviderKeyForClaim(ctx context.Context, arg GetOperatorProviderKeyForClaimParams) (GetOperatorProviderKeyForClaimRow, error) {
+	row := q.db.QueryRow(ctx, getOperatorProviderKeyForClaim, arg.ID, arg.ProviderID, arg.KeyRev)
+	var i GetOperatorProviderKeyForClaimRow
+	err := row.Scan(&i.Ciphertext, &i.KeyRev)
+	return i, err
+}
+
 const getOperatorProviderKeyForTest = `-- name: GetOperatorProviderKeyForTest :one
 SELECT ciphertext, key_rev FROM model_provider_operator_keys
 WHERE id = $1 AND provider_id = $2 AND key_rev = $3 AND disabled_at IS NULL
@@ -441,6 +579,28 @@ func (q *Queries) GetOperatorProviderKeyForTest(ctx context.Context, arg GetOper
 	row := q.db.QueryRow(ctx, getOperatorProviderKeyForTest, arg.ID, arg.ProviderID, arg.KeyRev)
 	var i GetOperatorProviderKeyForTestRow
 	err := row.Scan(&i.Ciphertext, &i.KeyRev)
+	return i, err
+}
+
+const getOperatorProviderKeyIdentity = `-- name: GetOperatorProviderKeyIdentity :one
+SELECT id, key_rev, disabled_at FROM model_provider_operator_keys
+WHERE provider_id = $1
+`
+
+type GetOperatorProviderKeyIdentityRow struct {
+	ID         uuid.UUID          `json:"id"`
+	KeyRev     int64              `json:"key_rev"`
+	DisabledAt pgtype.Timestamptz `json:"disabled_at"`
+}
+
+// The organization key's identity, revision and enablement by definition, a plain read with no lock and no
+// ciphertext (PRD #4540 R8, R9): the claim's preliminary decision compares it to the run's frozen
+// binding, and the final decision re-reads it under the definition-row fence. No row (pgx.ErrNoRows) means
+// no key is set. Authorized caller: claim assembly, the claim finisher, inherited run creation and the promoter's operator arm.
+func (q *Queries) GetOperatorProviderKeyIdentity(ctx context.Context, providerID uuid.UUID) (GetOperatorProviderKeyIdentityRow, error) {
+	row := q.db.QueryRow(ctx, getOperatorProviderKeyIdentity, providerID)
+	var i GetOperatorProviderKeyIdentityRow
+	err := row.Scan(&i.ID, &i.KeyRev, &i.DisabledAt)
 	return i, err
 }
 
@@ -507,7 +667,8 @@ func (q *Queries) GetProviderKeyForUpdate(ctx context.Context, arg GetProviderKe
 
 const getSharedModelProviderAdmin = `-- name: GetSharedModelProviderAdmin :one
 SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
-       p.credential_mode,
+       p.credential_mode, p.operator_all_users,
+       (SELECT count(*) FROM model_provider_grants g WHERE g.provider_id = p.id)::bigint AS named_grant_count,
        r.protocol, r.base_url, r.auth_style, r.model_map,
        COALESCE(su.n, 0)::bigint AS selected_user_count,
        COALESCE(ak.n, 0)::bigint AS attached_key_count,
@@ -541,6 +702,8 @@ type GetSharedModelProviderAdminRow struct {
 	RetiredAt             pgtype.Timestamptz `json:"retired_at"`
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	CredentialMode        pgtype.Text        `json:"credential_mode"`
+	OperatorAllUsers      bool               `json:"operator_all_users"`
+	NamedGrantCount       int64              `json:"named_grant_count"`
 	Protocol              string             `json:"protocol"`
 	BaseUrl               string             `json:"base_url"`
 	AuthStyle             string             `json:"auth_style"`
@@ -567,6 +730,8 @@ func (q *Queries) GetSharedModelProviderAdmin(ctx context.Context, id uuid.UUID)
 		&i.RetiredAt,
 		&i.CreatedAt,
 		&i.CredentialMode,
+		&i.OperatorAllUsers,
+		&i.NamedGrantCount,
 		&i.Protocol,
 		&i.BaseUrl,
 		&i.AuthStyle,
@@ -630,21 +795,33 @@ SELECT u.claude_provider_id AS provider_id,
        p.engine, r.protocol, p.current_revision, p.retired_at,
        r.base_url, r.auth_style, r.model_map,
        k.id AS key_secret_id, k.kind AS key_kind, k.provider_id AS key_provider_id,
-       k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev
+       k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
+       p.credential_mode AS credential_mode,
+       (d.id IS NOT NULL)::boolean AS not_granted,
+       cust.id AS operator_key_id, cust.key_rev AS operator_key_rev, cust.disabled_at AS operator_key_disabled_at
 FROM users u
-LEFT JOIN model_providers p ON p.id = u.claude_provider_id
- AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')) AND p.engine = $1
+LEFT JOIN model_providers p ON p.id = u.claude_provider_id AND p.scope_owner_id = u.claude_provider_scope_id
+ AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id)))) AND p.engine = $1
+LEFT JOIN model_providers d ON d.id = u.claude_provider_id AND d.scope_owner_id = u.claude_provider_scope_id AND p.id IS NULL
+ AND d.owner_user_id IS NULL AND d.credential_mode = 'operator_key' AND d.engine = $1
 LEFT JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
-LEFT JOIN user_secrets k ON k.user_id = u.id AND k.provider_id = p.id AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+LEFT JOIN user_secrets k ON k.user_id = u.id AND k.provider_id = p.id AND p.credential_mode IS DISTINCT FROM 'operator_key'
+ AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
+LEFT JOIN model_provider_operator_keys cust ON cust.provider_id = p.id AND p.credential_mode = 'operator_key'
 WHERE u.id = $2 AND $1::text = 'claude'
 UNION ALL
 SELECT u.codex_provider_id AS provider_id,
        p.engine, r.protocol, p.current_revision, p.retired_at,
        r.base_url, r.auth_style, r.model_map,
        k.id AS key_secret_id, k.kind AS key_kind, k.provider_id AS key_provider_id,
-       k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev
+       k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
+       NULL::text AS credential_mode,
+       false AS not_granted,
+       NULL::uuid AS operator_key_id, NULL::bigint AS operator_key_rev, NULL::timestamptz AS operator_key_disabled_at
 FROM users u
-LEFT JOIN model_providers p ON p.id = u.codex_provider_id
+LEFT JOIN model_providers p ON p.id = u.codex_provider_id AND p.scope_owner_id = u.codex_provider_scope_id
  AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')) AND p.engine = $1
 LEFT JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
 LEFT JOIN user_secrets k ON k.user_id = u.id AND k.provider_id = p.id AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
@@ -657,28 +834,42 @@ type GetUserProviderSourceParams struct {
 }
 
 type GetUserProviderSourceRow struct {
-	ProviderID       pgtype.UUID        `json:"provider_id"`
-	Engine           pgtype.Text        `json:"engine"`
-	Protocol         pgtype.Text        `json:"protocol"`
-	CurrentRevision  pgtype.Int4        `json:"current_revision"`
-	RetiredAt        pgtype.Timestamptz `json:"retired_at"`
-	BaseUrl          pgtype.Text        `json:"base_url"`
-	AuthStyle        pgtype.Text        `json:"auth_style"`
-	ModelMap         []byte             `json:"model_map"`
-	KeySecretID      pgtype.UUID        `json:"key_secret_id"`
-	KeyKind          pgtype.Text        `json:"key_kind"`
-	KeyProviderID    pgtype.UUID        `json:"key_provider_id"`
-	KeyDisabledAt    pgtype.Timestamptz `json:"key_disabled_at"`
-	KeyEnablementRev pgtype.Int8        `json:"key_enablement_rev"`
+	ProviderID            pgtype.UUID        `json:"provider_id"`
+	Engine                pgtype.Text        `json:"engine"`
+	Protocol              pgtype.Text        `json:"protocol"`
+	CurrentRevision       pgtype.Int4        `json:"current_revision"`
+	RetiredAt             pgtype.Timestamptz `json:"retired_at"`
+	BaseUrl               pgtype.Text        `json:"base_url"`
+	AuthStyle             pgtype.Text        `json:"auth_style"`
+	ModelMap              []byte             `json:"model_map"`
+	KeySecretID           pgtype.UUID        `json:"key_secret_id"`
+	KeyKind               pgtype.Text        `json:"key_kind"`
+	KeyProviderID         pgtype.UUID        `json:"key_provider_id"`
+	KeyDisabledAt         pgtype.Timestamptz `json:"key_disabled_at"`
+	KeyEnablementRev      pgtype.Int8        `json:"key_enablement_rev"`
+	CredentialMode        pgtype.Text        `json:"credential_mode"`
+	NotGranted            bool               `json:"not_granted"`
+	OperatorKeyID         pgtype.UUID        `json:"operator_key_id"`
+	OperatorKeyRev        pgtype.Int8        `json:"operator_key_rev"`
+	OperatorKeyDisabledAt pgtype.Timestamptz `json:"operator_key_disabled_at"`
 }
 
 // The caller's selected source for one engine with everything run creation needs to judge it usable
-// in ONE read: the setting, the provider, its CURRENT revision and the CALLER's key row for it. Each
-// engine arm resolves the caller's own definition or a shared per-user-key one of that engine
-// (p.engine = @engine). The key join is always the caller's own
-// (k.user_id = u.id), so a shared definition never resolves another user's key. A NULL setting
-// returns a row whose provider columns are all NULL (no rows only for an unknown user). Plain read:
-// the freeze takes LockSecretMutationShared and then LockModelProviderForShare around its own re-read.
+// in ONE read: the setting, the provider, its CURRENT revision and the key. The Claude arm resolves the
+// caller's own definition, a shared per-user-key one, or an organization-funded one the caller is
+// currently granted (PRD #4540 D15; the same R5 (a) predicate, a Claude-only mode) of that engine
+// (p.engine = @engine). For an organization-funded definition the key facts come from the custody row
+// (identity, revision and enablement only, never the ciphertext) and the caller's user_secrets join is
+// empty. When the selected definition is organization-funded and the caller is NOT granted, p is NULL,
+// so every metadata and key column is NULL, and not_granted is true (the second join d reads no
+// column of the definition). provider_id is always the users row's own setting, so a denied selection
+// still reads as selected. The Codex arm keeps the per-user-key rule and projects NULL for the
+// organization-funded columns. The per-user key join is always the caller's own (k.user_id = u.id), so a
+// shared definition never resolves another user's key. A NULL setting returns a row whose provider columns
+// are all NULL (no rows only for an unknown user). Plain read: the freeze takes LockSecretMutationShared
+// and then LockSelectedProviderForFreeze around its own re-read. Each arm also binds the selection's scope pair
+// (p.scope_owner_id = u.<engine>_provider_scope_id): the users composite foreign keys make it always true on
+// valid data, so it is an identity bind, not a behaviour change.
 func (q *Queries) GetUserProviderSource(ctx context.Context, arg GetUserProviderSourceParams) (GetUserProviderSourceRow, error) {
 	row := q.db.QueryRow(ctx, getUserProviderSource, arg.Engine, arg.ID)
 	var i GetUserProviderSourceRow
@@ -696,6 +887,11 @@ func (q *Queries) GetUserProviderSource(ctx context.Context, arg GetUserProvider
 		&i.KeyProviderID,
 		&i.KeyDisabledAt,
 		&i.KeyEnablementRev,
+		&i.CredentialMode,
+		&i.NotGranted,
+		&i.OperatorKeyID,
+		&i.OperatorKeyRev,
+		&i.OperatorKeyDisabledAt,
 	)
 	return i, err
 }
@@ -705,15 +901,20 @@ SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
        p.credential_mode, p.owner_user_id,
        r.protocol, r.base_url, r.auth_style, r.model_map,
        k.id AS key_secret_id, k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
-       t.auth_result AS probe_auth_result, t.tool_result AS probe_tool_result, t.probed_at AS probed_at
+       t.auth_result AS probe_auth_result, t.tool_result AS probe_tool_result, t.probed_at AS probed_at,
+       (cust.provider_id IS NOT NULL)::boolean AS operator_key_present,
+       cust.disabled_at AS operator_key_disabled_at
 FROM model_providers p
 JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
-LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id
+LEFT JOIN model_provider_operator_keys cust ON cust.provider_id = p.id AND p.credential_mode = 'operator_key'
+LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id AND p.credential_mode IS DISTINCT FROM 'operator_key'
      AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
 LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = $1::uuid
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
 WHERE p.id = $2
-  AND (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+  AND (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $1::uuid))))
 `
 
 type GetVisibleProviderForUseParams struct {
@@ -722,28 +923,31 @@ type GetVisibleProviderForUseParams struct {
 }
 
 type GetVisibleProviderForUseRow struct {
-	ID               uuid.UUID          `json:"id"`
-	Name             string             `json:"name"`
-	Engine           string             `json:"engine"`
-	CurrentRevision  int32              `json:"current_revision"`
-	RetiredAt        pgtype.Timestamptz `json:"retired_at"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	CredentialMode   pgtype.Text        `json:"credential_mode"`
-	OwnerUserID      pgtype.UUID        `json:"owner_user_id"`
-	Protocol         string             `json:"protocol"`
-	BaseUrl          string             `json:"base_url"`
-	AuthStyle        string             `json:"auth_style"`
-	ModelMap         []byte             `json:"model_map"`
-	KeySecretID      pgtype.UUID        `json:"key_secret_id"`
-	KeyDisabledAt    pgtype.Timestamptz `json:"key_disabled_at"`
-	KeyEnablementRev pgtype.Int8        `json:"key_enablement_rev"`
-	ProbeAuthResult  pgtype.Text        `json:"probe_auth_result"`
-	ProbeToolResult  pgtype.Text        `json:"probe_tool_result"`
-	ProbedAt         pgtype.Timestamptz `json:"probed_at"`
+	ID                    uuid.UUID          `json:"id"`
+	Name                  string             `json:"name"`
+	Engine                string             `json:"engine"`
+	CurrentRevision       int32              `json:"current_revision"`
+	RetiredAt             pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	CredentialMode        pgtype.Text        `json:"credential_mode"`
+	OwnerUserID           pgtype.UUID        `json:"owner_user_id"`
+	Protocol              string             `json:"protocol"`
+	BaseUrl               string             `json:"base_url"`
+	AuthStyle             string             `json:"auth_style"`
+	ModelMap              []byte             `json:"model_map"`
+	KeySecretID           pgtype.UUID        `json:"key_secret_id"`
+	KeyDisabledAt         pgtype.Timestamptz `json:"key_disabled_at"`
+	KeyEnablementRev      pgtype.Int8        `json:"key_enablement_rev"`
+	ProbeAuthResult       pgtype.Text        `json:"probe_auth_result"`
+	ProbeToolResult       pgtype.Text        `json:"probe_tool_result"`
+	ProbedAt              pgtype.Timestamptz `json:"probed_at"`
+	OperatorKeyPresent    bool               `json:"operator_key_present"`
+	OperatorKeyDisabledAt pgtype.Timestamptz `json:"operator_key_disabled_at"`
 }
 
 // One definition visible to the CALLER, with the same columns and caller-bound key and evidence joins
-// as ListVisibleProviders. A private definition of another user is no row (404 to the caller).
+// as ListVisibleProviders. A private definition of another user, or an organization-funded one the caller
+// is not (or no longer) granted, is no row (the same 404 to the caller).
 func (q *Queries) GetVisibleProviderForUse(ctx context.Context, arg GetVisibleProviderForUseParams) (GetVisibleProviderForUseRow, error) {
 	row := q.db.QueryRow(ctx, getVisibleProviderForUse, arg.UserID, arg.ID)
 	var i GetVisibleProviderForUseRow
@@ -766,8 +970,28 @@ func (q *Queries) GetVisibleProviderForUse(ctx context.Context, arg GetVisiblePr
 		&i.ProbeAuthResult,
 		&i.ProbeToolResult,
 		&i.ProbedAt,
+		&i.OperatorKeyPresent,
+		&i.OperatorKeyDisabledAt,
 	)
 	return i, err
+}
+
+const hasModelProviderGrant = `-- name: HasModelProviderGrant :one
+SELECT EXISTS (SELECT 1 FROM model_provider_grants WHERE provider_id = $1 AND user_id = $2)::boolean AS granted
+`
+
+type HasModelProviderGrantParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	UserID     uuid.UUID `json:"user_id"`
+}
+
+// Whether one named grant exists, so a repeat PUT at the cap is a 204 and not a cap refusal. Authorized
+// caller: admin grant add, after LockSharedModelProviderForEdit.
+func (q *Queries) HasModelProviderGrant(ctx context.Context, arg HasModelProviderGrantParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasModelProviderGrant, arg.ProviderID, arg.UserID)
+	var granted bool
+	err := row.Scan(&granted)
+	return granted, err
 }
 
 const insertModelProvider = `-- name: InsertModelProvider :one
@@ -782,11 +1006,23 @@ type InsertModelProviderParams struct {
 	Engine      string    `json:"engine"`
 }
 
+type InsertModelProviderRow struct {
+	ID              uuid.UUID          `json:"id"`
+	OwnerUserID     pgtype.UUID        `json:"owner_user_id"`
+	Name            string             `json:"name"`
+	Engine          string             `json:"engine"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	CredentialMode  pgtype.Text        `json:"credential_mode"`
+	ScopeOwnerID    uuid.UUID          `json:"scope_owner_id"`
+}
+
 // A personal definition: scope_owner_id is the owner (the shared scope is the nil UUID, written only
 // by InsertSharedModelProvider). credential_mode stays NULL: it is set exactly on shared rows.
-func (q *Queries) InsertModelProvider(ctx context.Context, arg InsertModelProviderParams) (ModelProvider, error) {
+func (q *Queries) InsertModelProvider(ctx context.Context, arg InsertModelProviderParams) (InsertModelProviderRow, error) {
 	row := q.db.QueryRow(ctx, insertModelProvider, arg.OwnerUserID, arg.Name, arg.Engine)
-	var i ModelProvider
+	var i InsertModelProviderRow
 	err := row.Scan(
 		&i.ID,
 		&i.OwnerUserID,
@@ -799,6 +1035,27 @@ func (q *Queries) InsertModelProvider(ctx context.Context, arg InsertModelProvid
 		&i.ScopeOwnerID,
 	)
 	return i, err
+}
+
+const insertModelProviderGrant = `-- name: InsertModelProviderGrant :execrows
+INSERT INTO model_provider_grants (provider_id, user_id)
+VALUES ($1, $2)
+ON CONFLICT DO NOTHING
+`
+
+type InsertModelProviderGrantParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	UserID     uuid.UUID `json:"user_id"`
+}
+
+// Adds one named recipient; an existing grant matches nothing (0 rows), so a repeat is idempotent.
+// Authorized caller: admin grant add, after LockSharedModelProviderForEdit and LockUserForGrant.
+func (q *Queries) InsertModelProviderGrant(ctx context.Context, arg InsertModelProviderGrantParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertModelProviderGrant, arg.ProviderID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const insertModelProviderRevision = `-- name: InsertModelProviderRevision :exec
@@ -937,13 +1194,25 @@ type InsertSharedModelProviderParams struct {
 	Engine string `json:"engine"`
 }
 
+type InsertSharedModelProviderRow struct {
+	ID              uuid.UUID          `json:"id"`
+	OwnerUserID     pgtype.UUID        `json:"owner_user_id"`
+	Name            string             `json:"name"`
+	Engine          string             `json:"engine"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	CredentialMode  pgtype.Text        `json:"credential_mode"`
+	ScopeOwnerID    uuid.UUID          `json:"scope_owner_id"`
+}
+
 // A shared definition of the named engine (claude or codex): NULL owner, per-user-key mode, the nil
 // shared scope. The handler validates the engine; the CHECKs
 // (model_providers_shared_mode_check, _shared_engine_check, _scope_owner_check) enforce the same shape.
 // Authorized caller: the admin create path.
-func (q *Queries) InsertSharedModelProvider(ctx context.Context, arg InsertSharedModelProviderParams) (ModelProvider, error) {
+func (q *Queries) InsertSharedModelProvider(ctx context.Context, arg InsertSharedModelProviderParams) (InsertSharedModelProviderRow, error) {
 	row := q.db.QueryRow(ctx, insertSharedModelProvider, arg.Name, arg.Engine)
-	var i ModelProvider
+	var i InsertSharedModelProviderRow
 	err := row.Scan(
 		&i.ID,
 		&i.OwnerUserID,
@@ -964,12 +1233,24 @@ VALUES (NULL, $1, 'claude', 1, 'operator_key', '00000000-0000-0000-0000-00000000
 RETURNING id, owner_user_id, name, engine, current_revision, retired_at, created_at, credential_mode, scope_owner_id
 `
 
+type InsertSharedOperatorModelProviderRow struct {
+	ID              uuid.UUID          `json:"id"`
+	OwnerUserID     pgtype.UUID        `json:"owner_user_id"`
+	Name            string             `json:"name"`
+	Engine          string             `json:"engine"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	CredentialMode  pgtype.Text        `json:"credential_mode"`
+	ScopeOwnerID    uuid.UUID          `json:"scope_owner_id"`
+}
+
 // An organization-funded shared definition: NULL owner, operator-key mode, Claude only (the engine is a
 // literal here and model_providers_operator_engine_check enforces it), the nil shared scope. Its key is
 // held in model_provider_operator_keys. Authorized caller: the admin create path.
-func (q *Queries) InsertSharedOperatorModelProvider(ctx context.Context, name string) (ModelProvider, error) {
+func (q *Queries) InsertSharedOperatorModelProvider(ctx context.Context, name string) (InsertSharedOperatorModelProviderRow, error) {
 	row := q.db.QueryRow(ctx, insertSharedOperatorModelProvider, name)
-	var i ModelProvider
+	var i InsertSharedOperatorModelProviderRow
 	err := row.Scan(
 		&i.ID,
 		&i.OwnerUserID,
@@ -982,6 +1263,41 @@ func (q *Queries) InsertSharedOperatorModelProvider(ctx context.Context, name st
 		&i.ScopeOwnerID,
 	)
 	return i, err
+}
+
+const listModelProviderGrantsPage = `-- name: ListModelProviderGrantsPage :many
+SELECT user_id FROM model_provider_grants
+WHERE provider_id = $1 AND user_id > $2::uuid
+ORDER BY user_id
+LIMIT $3::int
+`
+
+type ListModelProviderGrantsPageParams struct {
+	ProviderID  uuid.UUID `json:"provider_id"`
+	AfterUserID uuid.UUID `json:"after_user_id"`
+	PageLimit   int32     `json:"page_limit"`
+}
+
+// One keyset page of a definition's named recipients, ordered by user_id after the cursor. The caller asks
+// for limit+1 rows to know whether another page exists. Authorized caller: admin grant reader.
+func (q *Queries) ListModelProviderGrantsPage(ctx context.Context, arg ListModelProviderGrantsPageParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listModelProviderGrantsPage, arg.ProviderID, arg.AfterUserID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listModelProvidersForOwner = `-- name: ListModelProvidersForOwner :many
@@ -1061,7 +1377,9 @@ const listRunProviderNames = `-- name: ListRunProviderNames :many
 SELECT r.id AS run_id, p.name
 FROM runs r
 JOIN model_providers p ON p.id = r.model_provider_id
- AND (p.owner_user_id = r.user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+ AND (p.owner_user_id = r.user_id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = r.user_id))))
 WHERE r.id = ANY($1::uuid[])
 `
 
@@ -1071,10 +1389,11 @@ type ListRunProviderNamesRow struct {
 }
 
 // The current name of the provider each given run was bound to (PRD #4320 run surfaces). The join
-// matches the provider only when it is visible to the RUN'S owner: their own definition or a shared
-// per-user-key one. Another user's private definition never resolves, so a name can never cross
-// users; a run with no binding, or whose provider row has since been deleted (runs carry no foreign
-// key to model_providers), returns no row.
+// matches the provider only when it is visible to the RUN'S owner: their own definition, a shared
+// per-user-key one, or an organization-funded one the owner is CURRENTLY granted (all-users or a named
+// grant; PRD #4540 R7). Another user's private definition never resolves, and a revoked owner gets no
+// row, so a name can never cross users or outlive a revoke; a run with no binding, or whose provider
+// row has since been deleted (runs carry no foreign key to model_providers), returns no row.
 func (q *Queries) ListRunProviderNames(ctx context.Context, runIds []uuid.UUID) ([]ListRunProviderNamesRow, error) {
 	rows, err := q.db.Query(ctx, listRunProviderNames, runIds)
 	if err != nil {
@@ -1097,7 +1416,8 @@ func (q *Queries) ListRunProviderNames(ctx context.Context, runIds []uuid.UUID) 
 
 const listSharedModelProvidersAdmin = `-- name: ListSharedModelProvidersAdmin :many
 SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
-       p.credential_mode,
+       p.credential_mode, p.operator_all_users,
+       (SELECT count(*) FROM model_provider_grants g WHERE g.provider_id = p.id)::bigint AS named_grant_count,
        r.protocol, r.base_url, r.auth_style, r.model_map,
        COALESCE(su.n, 0)::bigint AS selected_user_count,
        COALESCE(ak.n, 0)::bigint AS attached_key_count,
@@ -1132,6 +1452,8 @@ type ListSharedModelProvidersAdminRow struct {
 	RetiredAt             pgtype.Timestamptz `json:"retired_at"`
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	CredentialMode        pgtype.Text        `json:"credential_mode"`
+	OperatorAllUsers      bool               `json:"operator_all_users"`
+	NamedGrantCount       int64              `json:"named_grant_count"`
 	Protocol              string             `json:"protocol"`
 	BaseUrl               string             `json:"base_url"`
 	AuthStyle             string             `json:"auth_style"`
@@ -1148,7 +1470,7 @@ type ListSharedModelProvidersAdminRow struct {
 
 // The shared catalogue as an admin sees it: the current revision's fields and two counts, and for an
 // organization-funded definition whether its key is set, enabled and when, plus the Test evidence for
-// that exact key. Never a key, its ciphertext, its revision or a per-user result. Authorized caller: admin list (cookie, or the admin-read token).
+// that exact key, the all-users switch and the named-grant count (no user ids). Never a key, its ciphertext, its revision or a per-user result. Authorized caller: admin list (cookie, or the admin-read token).
 func (q *Queries) ListSharedModelProvidersAdmin(ctx context.Context) ([]ListSharedModelProvidersAdminRow, error) {
 	rows, err := q.db.Query(ctx, listSharedModelProvidersAdmin)
 	if err != nil {
@@ -1166,6 +1488,8 @@ func (q *Queries) ListSharedModelProvidersAdmin(ctx context.Context) ([]ListShar
 			&i.RetiredAt,
 			&i.CreatedAt,
 			&i.CredentialMode,
+			&i.OperatorAllUsers,
+			&i.NamedGrantCount,
 			&i.Protocol,
 			&i.BaseUrl,
 			&i.AuthStyle,
@@ -1194,40 +1518,50 @@ SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.created_at,
        p.credential_mode, p.owner_user_id,
        r.protocol, r.base_url, r.auth_style, r.model_map,
        k.id AS key_secret_id, k.disabled_at AS key_disabled_at, k.enablement_rev AS key_enablement_rev,
-       t.auth_result AS probe_auth_result, t.tool_result AS probe_tool_result, t.probed_at AS probed_at
+       t.auth_result AS probe_auth_result, t.tool_result AS probe_tool_result, t.probed_at AS probed_at,
+       (cust.provider_id IS NOT NULL)::boolean AS operator_key_present,
+       cust.disabled_at AS operator_key_disabled_at
 FROM model_providers p
 JOIN model_provider_revisions r ON r.provider_id = p.id AND r.revision = p.current_revision
-LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id
+LEFT JOIN model_provider_operator_keys cust ON cust.provider_id = p.id AND p.credential_mode = 'operator_key'
+LEFT JOIN user_secrets k ON k.user_id = $1::uuid AND k.provider_id = p.id AND p.credential_mode IS DISTINCT FROM 'operator_key'
      AND k.kind = CASE p.engine WHEN 'claude' THEN 'anthropic_compatible_key' WHEN 'codex' THEN 'openai_compatible_key' END
 LEFT JOIN model_provider_key_test_results t ON t.provider_id = p.id AND t.user_id = $1::uuid
      AND t.revision = p.current_revision AND t.key_secret_id = k.id AND t.key_enablement_rev = k.enablement_rev
-WHERE (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+WHERE (p.owner_user_id = $1::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $1::uuid))))
 ORDER BY lower(p.name), p.id
 `
 
 type ListVisibleProvidersRow struct {
-	ID               uuid.UUID          `json:"id"`
-	Name             string             `json:"name"`
-	Engine           string             `json:"engine"`
-	CurrentRevision  int32              `json:"current_revision"`
-	RetiredAt        pgtype.Timestamptz `json:"retired_at"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	CredentialMode   pgtype.Text        `json:"credential_mode"`
-	OwnerUserID      pgtype.UUID        `json:"owner_user_id"`
-	Protocol         string             `json:"protocol"`
-	BaseUrl          string             `json:"base_url"`
-	AuthStyle        string             `json:"auth_style"`
-	ModelMap         []byte             `json:"model_map"`
-	KeySecretID      pgtype.UUID        `json:"key_secret_id"`
-	KeyDisabledAt    pgtype.Timestamptz `json:"key_disabled_at"`
-	KeyEnablementRev pgtype.Int8        `json:"key_enablement_rev"`
-	ProbeAuthResult  pgtype.Text        `json:"probe_auth_result"`
-	ProbeToolResult  pgtype.Text        `json:"probe_tool_result"`
-	ProbedAt         pgtype.Timestamptz `json:"probed_at"`
+	ID                    uuid.UUID          `json:"id"`
+	Name                  string             `json:"name"`
+	Engine                string             `json:"engine"`
+	CurrentRevision       int32              `json:"current_revision"`
+	RetiredAt             pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	CredentialMode        pgtype.Text        `json:"credential_mode"`
+	OwnerUserID           pgtype.UUID        `json:"owner_user_id"`
+	Protocol              string             `json:"protocol"`
+	BaseUrl               string             `json:"base_url"`
+	AuthStyle             string             `json:"auth_style"`
+	ModelMap              []byte             `json:"model_map"`
+	KeySecretID           pgtype.UUID        `json:"key_secret_id"`
+	KeyDisabledAt         pgtype.Timestamptz `json:"key_disabled_at"`
+	KeyEnablementRev      pgtype.Int8        `json:"key_enablement_rev"`
+	ProbeAuthResult       pgtype.Text        `json:"probe_auth_result"`
+	ProbeToolResult       pgtype.Text        `json:"probe_tool_result"`
+	ProbedAt              pgtype.Timestamptz `json:"probed_at"`
+	OperatorKeyPresent    bool               `json:"operator_key_present"`
+	OperatorKeyDisabledAt pgtype.Timestamptz `json:"operator_key_disabled_at"`
 }
 
-// Every definition visible to the CALLER: their own (either engine) and the shared per-user-key
-// catalogue (either engine). The key and the Test evidence are always the CALLER's: the key join is
+// Every definition visible to the CALLER: their own (either engine), the shared per-user-key
+// catalogue (either engine) and the organization-funded definitions they are granted (all-users or a
+// named grant; PRD #4540 R5 (a)). For an organization-funded row the key columns are empty (no personal
+// key) and the custody join projects presence and disabled only (R5 (b)): never the ciphertext, the
+// custody id, key_rev or set_by. The key and the Test evidence are always the CALLER's: the key join is
 // (caller, definition, the engine's key kind) and the evidence joins only while its provider revision,
 // key identity and key enablement revision are all current, so a rotated or edited definition reads as
 // not tested and another user's key or result never appears. owner_user_id is NULL on a shared row.
@@ -1259,6 +1593,8 @@ func (q *Queries) ListVisibleProviders(ctx context.Context, userID uuid.UUID) ([
 			&i.ProbeAuthResult,
 			&i.ProbeToolResult,
 			&i.ProbedAt,
+			&i.OperatorKeyPresent,
+			&i.OperatorKeyDisabledAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1288,10 +1624,10 @@ type LockModelProviderForShareRow struct {
 	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
 }
 
-// The freeze lock for run creation: a creator takes this share lock before it reads the current
-// revision, so a concurrent edit (BumpModelProviderRevision, BumpSharedModelProviderRevision) waits
-// until the creator's transaction ends and a run is never bound to a revision that is edited away
-// under it. owner_user_id is the CALLER: the provider must be visible to them, their own or a shared
+// The key-attach lock (PRD #4540 R6, the first of the three definition-row locks; run creation now
+// takes LockSelectedProviderForFreeze instead): key PUT takes this share lock, so a concurrent edit
+// (BumpModelProviderRevision, BumpSharedModelProviderRevision) or retirement waits until the key
+// write's transaction ends. owner_user_id is the CALLER: the provider must be visible to them, their own or a shared
 // per-user-key definition.
 func (q *Queries) LockModelProviderForShare(ctx context.Context, arg LockModelProviderForShareParams) (LockModelProviderForShareRow, error) {
 	row := q.db.QueryRow(ctx, lockModelProviderForShare, arg.ID, arg.OwnerUserID)
@@ -1320,6 +1656,104 @@ SELECT pg_advisory_xact_lock(
 func (q *Queries) LockModelProviderOwner(ctx context.Context, ownerUserID uuid.UUID) error {
 	_, err := q.db.Exec(ctx, lockModelProviderOwner, ownerUserID)
 	return err
+}
+
+const lockOperatorBindingDefinitionForInherit = `-- name: LockOperatorBindingDefinitionForInherit :one
+SELECT p.id, p.current_revision, p.retired_at
+FROM model_providers p
+WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR SHARE OF p
+`
+
+type LockOperatorBindingDefinitionForInheritRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The inherited creation's definition-row fence (PRD #4540 R6, D19), taken after the per-user secret lock
+// and held through the successor insert: the organization-funded definition FOR SHARE, by the source run's
+// frozen provider id, with a NULL owner and no grant term. Same strength as the claim's NOWAIT twin
+// (LockOperatorBindingDefinitionForShareNowait) but WITHOUT NOWAIT: creation holds no run lock, so waiting
+// for an in-flight revoke, edit or rotation to commit is safe, and the plain reads that follow then see its
+// committed result under READ COMMITTED. A missing row is pgx.ErrNoRows (stale). Authorized caller:
+// inherited run creation (workersvc/provider_source.go).
+func (q *Queries) LockOperatorBindingDefinitionForInherit(ctx context.Context, id uuid.UUID) (LockOperatorBindingDefinitionForInheritRow, error) {
+	row := q.db.QueryRow(ctx, lockOperatorBindingDefinitionForInherit, id)
+	var i LockOperatorBindingDefinitionForInheritRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
+	return i, err
+}
+
+const lockOperatorBindingDefinitionForShareNowait = `-- name: LockOperatorBindingDefinitionForShareNowait :one
+SELECT p.id, p.current_revision, p.retired_at
+FROM model_providers p
+WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR SHARE OF p NOWAIT
+`
+
+type LockOperatorBindingDefinitionForShareNowaitRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The final claim decision's definition-row fence (PRD #4540 R9), taken under the finisher's run lock: the
+// organization-funded definition FOR SHARE NOWAIT, by identity and with no grant term. FOR SHARE (not KEY
+// SHARE) conflicts with the revoker's, the editor's and the key writer's FOR NO KEY UPDATE and with the
+// delete's FOR UPDATE, so a revoke or rotation either committed first (seen by the plain reads that follow,
+// under READ COMMITTED) or waits for this decision to commit. NOWAIT turns a held row into 55P03, which the
+// finishers retry; no wait ever spans the run lock. A missing row is pgx.ErrNoRows (stale). Authorized
+// caller: the claim finisher.
+func (q *Queries) LockOperatorBindingDefinitionForShareNowait(ctx context.Context, id uuid.UUID) (LockOperatorBindingDefinitionForShareNowaitRow, error) {
+	row := q.db.QueryRow(ctx, lockOperatorBindingDefinitionForShareNowait, id)
+	var i LockOperatorBindingDefinitionForShareNowaitRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
+	return i, err
+}
+
+const lockOperatorBindingRevisionForKeyShareNowait = `-- name: LockOperatorBindingRevisionForKeyShareNowait :one
+SELECT r.provider_id, r.revision, r.protocol, r.base_url, r.auth_style, r.model_map, p.engine
+FROM model_provider_revisions r
+JOIN model_providers p ON p.id = r.provider_id
+WHERE r.provider_id = $1 AND r.revision = $2
+  AND p.owner_user_id IS NULL AND p.credential_mode = 'operator_key'
+FOR KEY SHARE OF r NOWAIT
+`
+
+type LockOperatorBindingRevisionForKeyShareNowaitParams struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+}
+
+type LockOperatorBindingRevisionForKeyShareNowaitRow struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	Revision   int32     `json:"revision"`
+	Protocol   string    `json:"protocol"`
+	BaseUrl    string    `json:"base_url"`
+	AuthStyle  string    `json:"auth_style"`
+	ModelMap   []byte    `json:"model_map"`
+	Engine     string    `json:"engine"`
+}
+
+// The operator-mode identity twin of LockProviderBindingRevisionForKeyShareNowait (PRD #4540 R8, R9), for
+// the claim finisher's FINAL decision: the same identity read as GetOperatorBindingRevision with the same
+// lock strength as the original, FOR KEY SHARE OF r NOWAIT, so a held row is 55P03 and the finishers'
+// bounded whole-transaction retry applies. A missing row is pgx.ErrNoRows (stale). Authorized caller: the
+// claim finisher.
+func (q *Queries) LockOperatorBindingRevisionForKeyShareNowait(ctx context.Context, arg LockOperatorBindingRevisionForKeyShareNowaitParams) (LockOperatorBindingRevisionForKeyShareNowaitRow, error) {
+	row := q.db.QueryRow(ctx, lockOperatorBindingRevisionForKeyShareNowait, arg.ProviderID, arg.Revision)
+	var i LockOperatorBindingRevisionForKeyShareNowaitRow
+	err := row.Scan(
+		&i.ProviderID,
+		&i.Revision,
+		&i.Protocol,
+		&i.BaseUrl,
+		&i.AuthStyle,
+		&i.ModelMap,
+		&i.Engine,
+	)
+	return i, err
 }
 
 const lockOperatorProviderForEvidence = `-- name: LockOperatorProviderForEvidence :one
@@ -1489,6 +1923,40 @@ func (q *Queries) LockProviderBindingRevisionForKeyShareNowait(ctx context.Conte
 	return i, err
 }
 
+const lockProviderForSelect = `-- name: LockProviderForSelect :one
+SELECT p.id, p.current_revision, p.retired_at FROM model_providers p
+WHERE p.id = $1
+  AND (p.owner_user_id = $2::uuid OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = $2::uuid))))
+FOR SHARE OF p
+`
+
+type LockProviderForSelectParams struct {
+	ID     uuid.UUID `json:"id"`
+	UserID uuid.UUID `json:"user_id"`
+}
+
+type LockProviderForSelectRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The select lock of setMyProviderSource (PRD #4540 R6, the second of the three definition-row locks): the
+// definition's row FOR SHARE, taken after the per-user secret lock. It admits the caller's own definition,
+// a shared per-user-key one, or an organization-funded one with all-users or an exact grant, so it takes the
+// same R5 (a) predicate as the readers. Revoke, edit and retire take the row FOR NO KEY UPDATE, which
+// conflicts, so select and revoke serialize. A locking statement's own predicate is evaluated on its
+// pre-wait snapshot, so this one is NOT the authority: the caller re-reads grant and usability in a
+// SEPARATE statement after the lock (GetVisibleProviderForUse, then the selected-source resolver).
+func (q *Queries) LockProviderForSelect(ctx context.Context, arg LockProviderForSelectParams) (LockProviderForSelectRow, error) {
+	row := q.db.QueryRow(ctx, lockProviderForSelect, arg.ID, arg.UserID)
+	var i LockProviderForSelectRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
+	return i, err
+}
+
 const lockProviderKeyForEvidence = `-- name: LockProviderKeyForEvidence :one
 SELECT k.id, k.enablement_rev FROM user_secrets k
 WHERE k.id = $1 AND k.user_id = $2 AND k.provider_id = $3
@@ -1523,6 +1991,47 @@ func (q *Queries) LockProviderKeyForEvidence(ctx context.Context, arg LockProvid
 	)
 	var i LockProviderKeyForEvidenceRow
 	err := row.Scan(&i.ID, &i.EnablementRev)
+	return i, err
+}
+
+const lockSelectedProviderForFreeze = `-- name: LockSelectedProviderForFreeze :one
+SELECT p.id, p.current_revision, p.retired_at
+FROM users u
+JOIN model_providers p ON p.engine = $1
+ AND p.id = CASE $1::text WHEN 'claude' THEN u.claude_provider_id WHEN 'codex' THEN u.codex_provider_id END
+ AND p.scope_owner_id = CASE $1::text WHEN 'claude' THEN u.claude_provider_scope_id WHEN 'codex' THEN u.codex_provider_scope_id END
+ AND ($1::text = 'claude' OR p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+WHERE u.id = $2::uuid
+FOR SHARE OF p
+`
+
+type LockSelectedProviderForFreezeParams struct {
+	Engine string    `json:"engine"`
+	UserID uuid.UUID `json:"user_id"`
+}
+
+type LockSelectedProviderForFreezeRow struct {
+	ID              uuid.UUID          `json:"id"`
+	CurrentRevision int32              `json:"current_revision"`
+	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
+}
+
+// The freeze lock for run creation (PRD #4540 R6, the third of the three definition-row locks), replacing
+// LockModelProviderForShare in freezeProviderSource: the definition's row FOR SHARE, taken after the
+// per-user secret lock and held through the run insert. FOR SHARE (not KEY SHARE) so it conflicts with the
+// revoker's and the editor's FOR NO KEY UPDATE. It reads by IDENTITY, with no grant term: the caller's
+// selected provider id and scope pair for the frozen engine (Claude: claude_provider_id and
+// claude_provider_scope_id; Codex: codex_provider_id and codex_provider_scope_id), the engine checked, each
+// matched to id and scope_owner_id. The Codex part keeps the per-user-key admit set, since operator mode is
+// Claude only. A locking statement's own predicate is evaluated on its pre-wait snapshot, so the grant and
+// key facts are NOT decided here: the caller re-reads them in a SEPARATE statement once the lock is held
+// (GetUserProviderSource, which reads not_granted for a denied operator selection). Locking by identity
+// is what lets a revoke that committed before this statement still take the lock and then be refused
+// as not_granted, instead of reading as a missing definition.
+func (q *Queries) LockSelectedProviderForFreeze(ctx context.Context, arg LockSelectedProviderForFreezeParams) (LockSelectedProviderForFreezeRow, error) {
+	row := q.db.QueryRow(ctx, lockSelectedProviderForFreeze, arg.Engine, arg.UserID)
+	var i LockSelectedProviderForFreezeRow
+	err := row.Scan(&i.ID, &i.CurrentRevision, &i.RetiredAt)
 	return i, err
 }
 
@@ -1576,24 +2085,26 @@ func (q *Queries) LockSharedModelProviderForDelete(ctx context.Context, id uuid.
 }
 
 const lockSharedModelProviderForEdit = `-- name: LockSharedModelProviderForEdit :one
-SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.credential_mode FROM model_providers p
+SELECT p.id, p.name, p.engine, p.current_revision, p.retired_at, p.credential_mode, p.operator_all_users FROM model_providers p
 WHERE p.id = $1 AND p.owner_user_id IS NULL AND p.credential_mode IN ('per_user_key', 'operator_key')
 FOR NO KEY UPDATE OF p
 `
 
 type LockSharedModelProviderForEditRow struct {
-	ID              uuid.UUID          `json:"id"`
-	Name            string             `json:"name"`
-	Engine          string             `json:"engine"`
-	CurrentRevision int32              `json:"current_revision"`
-	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
-	CredentialMode  pgtype.Text        `json:"credential_mode"`
+	ID               uuid.UUID          `json:"id"`
+	Name             string             `json:"name"`
+	Engine           string             `json:"engine"`
+	CurrentRevision  int32              `json:"current_revision"`
+	RetiredAt        pgtype.Timestamptz `json:"retired_at"`
+	CredentialMode   pgtype.Text        `json:"credential_mode"`
+	OperatorAllUsers bool               `json:"operator_all_users"`
 }
 
 // The edit transaction's first statement for a shared definition: FOR NO KEY UPDATE takes the same lock
 // the bump and the rename would, so the order is fixed up front and a concurrent run-create share lock
-// (LockModelProviderForShare) waits for the edit. No per-user lock is involved. A retired definition is
-// returned so the handler can refuse it with the right error. Authorized caller: admin edit.
+// (LockSelectedProviderForFreeze) waits for the edit. No per-user lock is involved. A retired definition is
+// returned so the handler can refuse it with the right error. operator_all_users is the previous value the
+// grant writes report, read under this lock. Authorized callers: admin edit, key writes, grant writes.
 func (q *Queries) LockSharedModelProviderForEdit(ctx context.Context, id uuid.UUID) (LockSharedModelProviderForEditRow, error) {
 	row := q.db.QueryRow(ctx, lockSharedModelProviderForEdit, id)
 	var i LockSharedModelProviderForEditRow
@@ -1604,8 +2115,23 @@ func (q *Queries) LockSharedModelProviderForEdit(ctx context.Context, id uuid.UU
 		&i.CurrentRevision,
 		&i.RetiredAt,
 		&i.CredentialMode,
+		&i.OperatorAllUsers,
 	)
 	return i, err
+}
+
+const lockUserForGrant = `-- name: LockUserForGrant :one
+SELECT 1::int AS one FROM users WHERE id = $1 FOR KEY SHARE
+`
+
+// Locks the grantee's user row FOR KEY SHARE, so a concurrent user delete waits and a deleted user reads
+// as no row (pgx.ErrNoRows, mapped to 404 user_not_found). Taken after LockSharedModelProviderForEdit.
+// Authorized caller: admin grant add.
+func (q *Queries) LockUserForGrant(ctx context.Context, userID uuid.UUID) (int32, error) {
+	row := q.db.QueryRow(ctx, lockUserForGrant, userID)
+	var one int32
+	err := row.Scan(&one)
+	return one, err
 }
 
 const lockVisibleProviderForEvidence = `-- name: LockVisibleProviderForEvidence :one
@@ -1858,6 +2384,27 @@ func (q *Queries) RetireSharedModelProvider(ctx context.Context, id uuid.UUID) (
 	return result.RowsAffected(), nil
 }
 
+const setOperatorAllUsers = `-- name: SetOperatorAllUsers :execrows
+UPDATE model_providers SET operator_all_users = $1
+WHERE id = $2 AND owner_user_id IS NULL AND credential_mode = 'operator_key'
+`
+
+type SetOperatorAllUsersParams struct {
+	Enabled bool      `json:"enabled"`
+	ID      uuid.UUID `json:"id"`
+}
+
+// Sets the all-users switch of an organization-funded shared definition; the CHECK
+// model_providers_operator_all_users_check is the structural backstop. Authorized callers: admin
+// all-users and admin revoke, after LockSharedModelProviderForEdit.
+func (q *Queries) SetOperatorAllUsers(ctx context.Context, arg SetOperatorAllUsersParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setOperatorAllUsers, arg.Enabled, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setUserProviderSource = `-- name: SetUserProviderSource :one
 UPDATE users u
 SET claude_provider_id = CASE WHEN $1::text = 'claude' THEN $2::uuid ELSE claude_provider_id END,
@@ -1872,7 +2419,9 @@ WHERE u.id = $3 AND $1::text IN ('claude', 'codex')
   AND ($2::uuid IS NULL
        OR ($1::text = 'claude' AND EXISTS (
             SELECT 1 FROM model_providers p WHERE p.id = $2::uuid
-              AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key'))
+              AND (p.owner_user_id = u.id OR (p.owner_user_id IS NULL AND p.credential_mode = 'per_user_key')
+       OR (p.owner_user_id IS NULL AND p.credential_mode = 'operator_key' AND (p.operator_all_users
+           OR EXISTS (SELECT 1 FROM model_provider_grants g WHERE g.provider_id = p.id AND g.user_id = u.id))))
               AND p.engine = 'claude'))
        OR ($1::text = 'codex' AND EXISTS (
             SELECT 1 FROM model_providers p WHERE p.id = $2::uuid
@@ -1893,11 +2442,13 @@ type SetUserProviderSourceRow struct {
 }
 
 // Sets or clears (NULL) the caller's source for one engine; a NULL provider_id CLEARS the setting and
-// the engine must be named. The Claude branch accepts a definition visible to the caller (their own
-// or a shared per-user-key one) and writes claude_provider_scope_id from that definition in the same
+// the engine must be named. The Claude branch accepts a definition visible to the caller (their own,
+// a shared per-user-key one, or an organization-funded one the caller is granted: PRD #4540 R5 (a)) and writes claude_provider_scope_id from that definition in the same
 // statement (NULL when clearing); the Codex branch likewise writes codex_provider_scope_id from the
 // definition and never touches the Claude scope. Each branch accepts a definition of its own engine
-// that is the caller's own or a shared per-user-key one, so a shared definition of the other engine is
+// that the caller may use: the Claude branch the caller's own, a shared per-user-key one or a granted
+// organization-funded one (the R5 (a) predicate above), the Codex branch only the caller's own or a shared
+// per-user-key one (operator mode is Claude only). A definition of the other engine is
 // refused (no row). The composite foreign keys (users_claude_provider_fkey,
 // users_codex_provider_fkey) independently reject a definition the caller may not use. Usability is
 // checked by the caller, which holds the user's secret-mutation lock.

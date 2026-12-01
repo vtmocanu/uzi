@@ -1,4 +1,4 @@
-import { EVAL_ARTIFACT_LIMIT, type EvalArtifact } from "./eval-trial.js";
+import { EVAL_ARTIFACT_LIMIT, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { countPartialCause, mergePartialCauses, type PartialCause, type PartialCauses } from "./pod-epoch-partial-causes.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
@@ -213,6 +213,7 @@ export function assertCaptureLaunch(spec: Launch): void {
 }
 
 const execFileAsync = promisify(execFile);
+const EVAL_PUBLICATION_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 
 // Use an absolute end assertion: JavaScript's $ also accepts a trailing newline.
 const codePattern = (pattern: RegExp): { test(value: unknown): boolean } => ({
@@ -546,7 +547,49 @@ export class ScratchPublicationError extends Error {
 
 // Transport text is private and ephemeral. Only the safe formatter below reads it;
 // the public Error message and abort/residue classifications remain unchanged.
-const retainedGitDiagnostics = new WeakMap<Error, { stderr: string; context: string }>();
+// `exit` is the child's numeric exit code only when it is positively known: numeric, not killed, no signal,
+// no output-limit failure. A signal death (reported as 128 inside a boundary scope) leaves it undefined.
+const retainedGitDiagnostics = new WeakMap<Error, { stderr: string; context: string; exit?: number }>();
+// Only execScoped can prove that a signalled child's boundary joined its process group.
+const joinedBoundarySignalFailures = new WeakSet<Error>();
+
+/** Exit evidence of an exec failure: the numeric code only when nothing says the child was cut short.
+ *  Boundary scopes: the tick spawner reports a signal death as 128 plus `signal` (carried onto the failure by
+ *  execScoped); the Codex supervisor reports its own normalization (`terminalWaitCode` in codex/supervisor/main.go),
+ *  128+signal for a signal death, which is never exactly 128, so only a natural exit 128 reaches the classifier. */
+function knownGitExit(err: unknown): number | undefined {
+  const e = err as { code?: unknown; killed?: unknown; signal?: unknown; outputExceeded?: unknown } | null;
+  if (typeof e !== "object" || e === null) return undefined;
+  return typeof e.code === "number" && e.killed !== true && !e.signal && e.outputExceeded !== true
+    ? e.code : undefined;
+}
+
+// Forge authentication rejection (#4838). Membership is the only signal; it never feeds classifyGitStderr,
+// transient handling, observation, cooldown, health or park counts.
+const forgeAuthRejectedErrors = new WeakSet<Error>();
+
+/** True when this exact error object was positively classified as a forge authentication rejection. */
+export function isForgeAuthRejected(err: unknown): boolean {
+  return err instanceof Error && forgeAuthRejectedErrors.has(err);
+}
+
+const FORGE_AUTH_CHALLENGE_LINE = /^fatal: could not read Username for '([^']*)': terminal prompts disabled$/;
+const FORGE_AUTH_CHALLENGE_ORIGIN = /^https?:\/\/[A-Za-z0-9.\-[\]:]+$/;
+
+/** The origin git challenged for credentials, read only from the retained diagnostic record of a failed git
+ *  child: exit exactly 128 and exactly one stderr line of the exact challenge shape. */
+function forgeAuthChallengeOrigin(error: unknown): string | undefined {
+  const retained = error instanceof Error ? retainedGitDiagnostics.get(error) : undefined;
+  if (retained?.exit !== 128) return undefined;
+  const found: string[] = [];
+  for (const raw of retained.stderr.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const match = FORGE_AUTH_CHALLENGE_LINE.exec(line);
+    if (match) found.push(match[1]!);
+  }
+  if (found.length !== 1 || !FORGE_AUTH_CHALLENGE_ORIGIN.test(found[0]!)) return undefined;
+  try { return new URL(found[0]!).origin; } catch { return undefined; }
+}
 const RETAINED_SUCCESSOR_REASONS = new Set([
   "wrapper_tip_subject", "wrapper_source_subject", "wrapper_leaf_subject", "wrapper_commit_read",
   "wrapper_walk_bound", "wrapper_tip_bound", "wrapper_coverage_leaf_bound", "wrapper_lookalike_bound",
@@ -7325,6 +7368,9 @@ export class GitCache {
     publication?: PublicationCandidate,
     beforePush?: (candidateSha: string, context: PushPublicationContext) => Promise<void>,
     restrictionIdentity?: RemediationRestrictionIdentity,
+    /** Only a run eligible for the publication forge-auth hold sets this: a forge-auth-rejected push error is then
+     *  rethrown before the non-fast-forward handling so a ref name can never preempt the classification. */
+    preserveAuthChallenge?: boolean,
   ): Promise<void> {
     const identity = captureRestrictionIdentity(restrictionIdentity);
     const captured = publication && Object.freeze({ ...publication, floor: Object.freeze({ ...publication.floor }) });
@@ -7347,6 +7393,8 @@ export class GitCache {
       try {
         await this.runGit(barePath, ["push", "origin", `${candidate}:refs/heads/${branch}`], pat, scope, username);
       } catch (error) {
+        await this.markForgeAuthRejected(barePath, error, scope, "push");
+        if (preserveAuthChallenge === true && isForgeAuthRejected(error)) throw error;
         // Stderr only selects a new complete proof; it never establishes movement.
         if (isNonFastForwardRejection(error)) {
           await this.scratchPublicationPreflight(barePath, branch, candidate);
@@ -7355,6 +7403,50 @@ export class GitCache {
         throw error;
       }
     });
+  }
+
+  /** The origin the bare's `origin` remote really talks to, resolved with the worker's own git env and no
+   *  credential. Exactly one non-empty HTTP(S) line is accepted; anything else is undefined (never classified).
+   *  Residue and abort errors propagate; any other resolver failure is undefined. The output is never logged. */
+  private async effectiveRemoteOrigin(barePath: string, mode: "fetch" | "push"): Promise<string | undefined> {
+    let out: string;
+    try {
+      out = await this.runGit(barePath, mode === "push"
+        ? ["remote", "get-url", "--push", "--all", "origin"] : ["remote", "get-url", "origin"]);
+    } catch (cause) {
+      if (cause instanceof RunResidueBlockedError || isAbortLike(cause) || this.boundaryAbortError(cause)) throw cause;
+      return undefined;
+    }
+    const lines = out.split("\n").map(line => line.replace(/\r$/, "")).filter(line => line.trim() !== "");
+    if (lines.length !== 1) return undefined;
+    try {
+      const url = new URL(lines[0]!);
+      return url.protocol === "https:" || url.protocol === "http:" ? url.origin : undefined;
+    } catch { return undefined; }
+  }
+
+  /** Mark `cause` as a forge authentication rejection only when git's challenge origin, the remote git really used
+   *  and the run's credential scope are the same origin. Logs only `{classified, reason}`. */
+  private async markForgeAuthRejected(
+    barePath: string, cause: unknown, scope: string | undefined, mode: "fetch" | "push",
+  ): Promise<boolean> {
+    if (!(cause instanceof Error)) return false;
+    if (cause instanceof RunResidueBlockedError || isAbortLike(cause) || this.boundaryAbortError(cause)) return false;
+    const challenge = forgeAuthChallengeOrigin(cause);
+    if (challenge === undefined) return false;
+    let reason = "origin_mismatch";
+    let classified = false;
+    let scopeOrigin: string | undefined;
+    try { scopeOrigin = scope === undefined ? undefined : new URL(scope).origin; } catch { scopeOrigin = undefined; }
+    if (scopeOrigin === undefined) reason = "no_scope";
+    else if (challenge === scopeOrigin) {
+      const effective = await this.effectiveRemoteOrigin(barePath, mode);
+      if (effective === undefined) reason = "remote_unresolved";
+      else if (effective === challenge) { classified = true; reason = "match"; }
+    }
+    this.log.debug("forge auth classification", { classified, reason });
+    if (classified) forgeAuthRejectedErrors.add(cause);
+    return classified;
   }
 
   private async capturePublicationFloor(barePath: string, ref: string): Promise<PublicationFloor> {
@@ -7510,11 +7602,16 @@ export class GitCache {
         return await this.runGit(barePath, args, pat, scope, username);
       } catch (cause) {
         if (cause instanceof RunResidueBlockedError || isAbortLike(cause) || this.boundaryAbortError(cause)) throw cause;
+        const authRejected = await this.markForgeAuthRejected(barePath, cause, scope, "fetch");
         if (classifyGitStderr(cause) !== "transient") throw cause;
-        throw new ScratchPublicationError("cannot reach remote to verify floor", cause, {
+        const wrapper = new ScratchPublicationError("cannot reach remote to verify floor", cause, {
           kind: "floor_unreachable", step: "floor_refresh", detail: "remote unreachable during floor refresh",
           rawDetail: execDetail(classifyExecFailure(cause)).rawDetail,
         });
+        // defensive: an auth challenge is not a transient stderr class, so this cannot fire today; it keeps the
+        // "wrapper marked only when its cause is" symmetry should the classifier ever overlap.
+        if (authRejected) forgeAuthRejectedErrors.add(wrapper);
+        throw wrapper;
       }
     };
     const observe = async (): Promise<string | null> => {
@@ -7569,9 +7666,11 @@ export class GitCache {
       const abort = this.boundaryAbortError(cause);
       if (abort) throw abort;
       if (cause instanceof ScratchPublicationError) throw cause;
-      throw new ScratchPublicationError("cannot verify fresh remote floor", cause, {
+      const wrapper = new ScratchPublicationError("cannot verify fresh remote floor", cause, {
         kind: "floor_unverified", step: "floor_refresh", ...execDetail(classifyExecFailure(cause)),
       });
+      if (isForgeAuthRejected(cause)) forgeAuthRejectedErrors.add(wrapper);
+      throw wrapper;
     } finally {
       // One local cleanup attempt per proof; failure does not authorize publication.
       await this.runGit(barePath, ["update-ref", "-d", scratchRef]).catch((cause: unknown) => {
@@ -10054,7 +10153,10 @@ export class GitCache {
     return true;
   }
 
-  async captureEvalArtifact(clonePath: string, base: string, credentials: readonly string[]): Promise<EvalArtifact> {
+  async captureEvalArtifact(
+    clonePath: string, base: string, credentials: readonly string[],
+    onScanInputs?: (inputs: EvalPublicationScanInputs) => void,
+  ): Promise<EvalArtifact> {
     if (!SHA40_RE.test(base)) throw new Error("invalid eval base");
     const index = path.join(clonePath, ".git", `uzi-eval-index-${randomUUID()}`);
     const conversionRepo = index + ".conversion";
@@ -10089,11 +10191,11 @@ export class GitCache {
           "diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", from, to, "--",
         ], { env, maxBuffer: metadataLimit });
         if (raw.exceeded || raw.code !== 0) throw new Error("eval diff metadata unavailable");
-        return this.parseRawDiffZ(raw.stdout.toString("latin1")).map(entry => entry.oid);
+        return this.parseRawDiffZ(raw.stdout.toString("latin1"));
       };
-      const sizes = await this.wipBlobSizes(clonePath, [
-        ...await diffBlobs(base, tree), ...await diffBlobs(tree, base),
-      ]);
+      const sides = [await diffBlobs(base, tree), await diffBlobs(tree, base)];
+      const changed = sides.flat();
+      const sizes = await this.wipBlobSizes(clonePath, changed.map(entry => entry.oid));
       let changedBytes = 0;
       for (const size of sizes.values()) {
         changedBytes += size;
@@ -10103,7 +10205,7 @@ export class GitCache {
       const head = (await git(["commit-tree", tree, "-p", parent], message, identity)).trim();
       const neutral = parent === base ? head : (await git(["commit-tree", tree, "-p", base], message, identity)).trim();
 
-      const patch = await bytes(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+      const patch = await bytes(["-c", "diff.suppressBlankEmpty=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head, "--"]);
       if (!patch.exceeded && patch.code !== 0) throw new Error("eval diff failed");
       // The bounded producer stops at overflow. Its size header is the observed lower bound.
@@ -10115,6 +10217,17 @@ export class GitCache {
       }
 
       if (patchSize > EVAL_ARTIFACT_LIMIT) return { patchSize, packSize: 0 };
+      const names = [...new Set(changed.map(entry => entry.path))];
+      // Bound optional scan custody independently of the existing exact credential check.
+      const scanBytes = changedBytes + patchSize + sizes.size + 1 +
+        names.reduce((total, name) => total + name.length + 1, 0);
+      const snapshotBytes = changed.reduce((total, entry) => total + entry.path.length + 1 + sizes.get(entry.oid)!, 0);
+      const scanText = onScanInputs && scanBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES &&
+        snapshotBytes <= EVAL_PUBLICATION_SCAN_MAX_BYTES && changed.length <= pathLimit * 2 &&
+        !patch.stdout.includes("\nGIT binary patch\n")
+        ? [patch.stdout, ...names.map(name => Buffer.from(name, "latin1"))]
+        : undefined;
+      const scanBodies = new Map<string, Buffer>();
       const containsCredential = (bytes: Buffer) =>
         credentials.some(value => value.length > 0 && bytes.includes(value));
       if (sizes.size > 0) {
@@ -10135,6 +10248,10 @@ export class GitCache {
           if (!objects.stdout.subarray(offset, start).equals(header) || objects.stdout[end] !== 10 ||
               createHash("sha1").update(`blob ${size}\0`).update(body).digest("hex") !== oid ||
               containsCredential(body)) throw new Error("eval changed blob scan refused");
+          if (scanText) {
+            scanText.push(body);
+            scanBodies.set(oid, body);
+          }
           offset = end + 1;
         }
         if (offset !== objects.stdout.length) throw new Error("eval changed blob scan refused");
@@ -10155,10 +10272,100 @@ export class GitCache {
       if (containsCredential(pack.stdout)) {
         throw new Error("eval artifact credential scan refused");
       }
+      if (scanText) onScanInputs?.({
+        text: scanText,
+        sides: sides.map(side => side.map(({ path: name, oid }) => ({
+          name: Buffer.from(name, "latin1"), body: scanBodies.get(oid)!,
+        }))),
+      });
       return { patch: patch.stdout, pack: pack.stdout, base, head, tree, neutral };
     } finally {
       await Promise.all([fs.rm(index, { force: true }), fs.rm(index + ".lock", { force: true }),
         fs.rm(conversionRepo, { recursive: true, force: true })]);
+    }
+  }
+
+  // Consume only worker-owned bytes from captureEvalArtifact, outside the Codex permit.
+  async scanEvalPublication(inputs: EvalPublicationScanInputs, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || this.boundaryProcesses.getStore()) return false;
+    try {
+      const size = inputs.text.reduce((total, bytes) => total + bytes.length + 1, 0);
+      if (size === 0 || size > EVAL_PUBLICATION_SCAN_MAX_BYTES || inputs.sides.length > 2) return false;
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      // eslint-disable-next-line no-control-regex -- control bytes indicate unsupported binary content.
+      const unsupported = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u;
+      const newline = Buffer.from("\n");
+      const parts: Buffer[] = [];
+      for (const bytes of inputs.text) {
+        if (unsupported.test(decoder.decode(bytes))) return false;
+        parts.push(bytes, newline);
+      }
+      const input = Buffer.concat(parts, size);
+      signal.throwIfAborted();
+      const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "uzi-eval-scan-"));
+      try {
+        const config = path.join(scratch, "default.toml");
+        await fs.writeFile(config, "[extend]\nuseDefault = true\n", { flag: "wx", mode: 0o600 });
+        if (!await this.runEvalPublicationScanner(["stdin"], scratch, config, size, signal, input)) return false;
+
+        // Each side has its own root so a replacement can reuse a path, even
+        // across file/directory transitions. Only verified object bytes enter it.
+        let snapshotBytes = 0;
+        let pathComponents = 0;
+        for (const [index, side] of inputs.sides.entries()) {
+          if (side.length === 0) continue;
+          const root = path.join(scratch, String(index));
+          await fs.mkdir(root, { mode: 0o700 });
+          let bodyBytes = 0;
+          for (const { name, body } of side) {
+            signal.throwIfAborted();
+            snapshotBytes += name.length + 1 + body.length;
+            if (snapshotBytes > EVAL_PUBLICATION_SCAN_MAX_BYTES) return false;
+            const relative = decoder.decode(name);
+            const components = relative.split("/");
+            pathComponents += components.length;
+            // Gitleaks can discover a cwd ignore file even with an explicit ignore path.
+            if (pathComponents > EVAL_PATH_LIMIT * 2 || unsupported.test(relative) || /[\\\r\n\t]/.test(relative) ||
+                components.some(component => !component || component === "." || component === ".." ||
+                  [".git", ".gitleaksignore", ".gitleaks.toml"].includes(component.toLowerCase()))) return false;
+            const file = path.join(root, ...components);
+            await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+            await fs.writeFile(file, body, { flag: "wx", mode: 0o600 });
+            bodyBytes += body.length;
+          }
+          if (!await this.runEvalPublicationScanner(["dir", "."], root, config, bodyBytes, signal)) return false;
+        }
+      } finally {
+        await fs.rm(scratch, { recursive: true, force: true });
+      }
+      return !signal.aborted;
+    } catch {
+      return false;
+    }
+  }
+
+  private async runEvalPublicationScanner(
+    mode: string[], cwd: string, config: string, expectedBytes: number, signal: AbortSignal, input?: Buffer,
+  ): Promise<boolean> {
+    signal.throwIfAborted();
+    const pending = execFileAsync(resolveBoundaryExecutable(this.gitleaksBin), [
+      ...mode, "--config", config, "--ignore-gitleaks-allow", "--gitleaks-ignore-path", "/dev/null",
+      "--no-banner", "--no-color", "--redact", "--report-format", "json", "--report-path", "-",
+    ], { cwd, env: {}, signal, killSignal: "SIGKILL", maxBuffer: SECRET_SCAN_REPORT_MAX_BYTES });
+    const closed = new Promise<void>(resolve => pending.child.once("close", () => resolve()));
+    let inputFailed = input !== undefined && !pending.child.stdin;
+    pending.child.stdin?.on("error", () => { inputFailed = true; });
+    pending.child.stdin?.end(input);
+    try {
+      const { stdout, stderr } = await pending;
+      const report: unknown = JSON.parse(stdout);
+      // The parenthetical size is rounded and switches units at 1000 bytes.
+      const counts = [...stderr.matchAll(/\bscanned ~(\d+) bytes \([^\r\n)]+\)/g)];
+      return !inputFailed && !signal.aborted && counts.length === 1 && Number(counts[0]?.[1]) === expectedBytes &&
+        !/\b(err|error|fatal|wrn|warn|skipp\w*)\b/i.test(stderr) &&
+        (report === null || (Array.isArray(report) && report.length === 0));
+    } finally {
+      await closed;
     }
   }
 
@@ -29934,7 +30141,7 @@ try {
       });
     let stdout: { chunks: Buffer[]; oversized: boolean };
     let stderr: { chunks: Buffer[]; oversized: boolean };
-    let terminal: { readonly code: number; readonly softTimedOut?: true };
+    let terminal: { readonly code: number; readonly softTimedOut?: true; readonly signal?: string };
     // A collector can close/error before a timed-out child is fully disposed.
     // Keep the bare lock until the safety owner has verified full-root reap.
     let reportCancellation: Promise<void> | undefined;
@@ -29970,8 +30177,13 @@ try {
           ? `subprocess output exceeded ${cap} bytes`
           : `subprocess exited ${terminal.code}`,
       ) as Error & { code?: number; stdout?: string; stderr?: string; outputExceeded?: boolean;
-        outputStream?: "stdout" | "stderr" };
+        outputStream?: "stdout" | "stderr"; signal?: string };
       failure.code = terminal.code;
+      // A signal death is reported as the numeric 128 by the spawner; carry the signal so it is never read as a git exit.
+      if (terminal.signal) {
+        failure.signal = terminal.signal;
+        joinedBoundarySignalFailures.add(failure);
+      }
       if (stdout.oversized || stderr.oversized) {
         if (epoch) this.retainedCause(failure, "metadata_byte_cap");
         failure.outputExceeded = true;
@@ -30015,9 +30227,11 @@ try {
       const failure = this.transferRetainedCause(err,
         new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`, recoveryDeadlineCause(err)));
       const stderr = (err as { stderr?: unknown })?.stderr;
+      const exit = knownGitExit(err);
       retainedGitDiagnostics.set(failure, {
         stderr: typeof stderr === "string" ? stderr : "",
         context: `${cwd ?? ""}: git ${args.join(" ")}`,
+        ...(exit === undefined ? {} : { exit }),
       });
       throw failure;
     }
@@ -30059,7 +30273,8 @@ try {
         context: `${barePath}: git ${args.join(" ")}`,
       });
       const e = err as { code?: unknown; killed?: unknown; signal?: unknown; syscall?: unknown };
-      const knownExit = typeof e.code === "number" && e.killed !== true && !e.signal;
+      const knownExit = typeof e.code === "number" && e.killed !== true &&
+        (!e.signal || (err instanceof Error && joinedBoundarySignalFailures.has(err)));
       const noStart = typeof e.code === "string" && typeof e.syscall === "string" &&
         e.syscall.startsWith("spawn") && e.killed !== true;
       if (noStart) {

@@ -21,6 +21,7 @@ import {
   type Theme,
 } from "../lib/theme";
 import { useDemoMode, setDemoMode } from "../lib/demoMode";
+import { useDemoShowModules, setDemoShowModules } from "../lib/demoShowModules";
 
 // TYPEFACE_ENABLED gates the typeface control. The IBM Plex family is now bundled
 // (PRD #1167 m6, @fontsource/ibm-plex-{sans,mono} imported in main.tsx), so the
@@ -202,6 +203,7 @@ export function AppearanceSettings() {
   // above), so it deliberately gets its own card below Appearance rather than
   // sitting beside the "follows you across browsers" control. Live via useDemoMode().
   const demoMode = useDemoMode();
+  const showModules = useDemoShowModules();
 
   // Optimistic local state for the sidebar-animations toggle: it flips at once and
   // clears when the save settles (success re-reads the session, failure rolls back).
@@ -493,6 +495,23 @@ export function AppearanceSettings() {
             onChange={setDemoMode}
             label="Demo mode"
             aria-describedby="demo-mode-desc"
+          />
+        </div>
+
+        <div className="flex items-center justify-between rounded-lg border border-edge bg-raised/60 px-4 py-3">
+          <div>
+            <span className="text-sm font-medium text-fg">Show modules in demo mode</span>
+            <p id="demo-show-modules-desc" className="mt-1 text-xs text-muted">
+              Off by default: while demo mode is on, runtime module entries are hidden from
+              the sidebar and command menu. Module pages are not masked.
+            </p>
+          </div>
+          <Toggle
+            checked={showModules}
+            onChange={setDemoShowModules}
+            label="Show modules in demo mode"
+            disabled={!demoMode}
+            aria-describedby="demo-show-modules-desc"
           />
         </div>
       </Card>

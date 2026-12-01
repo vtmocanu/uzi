@@ -1592,9 +1592,10 @@ func TestSkipReasonForErr(t *testing.T) {
 	// PRD #2865 added the eleven ci_watch reasons (ci_green .. ci_config_changed).
 	// Issue #3719 added codex_pool_unavailable.
 	// PRD #4320 M4 added the six provider-source reasons.
+	// PRD #4540 M2 added provider_not_granted.
 	// Issue #4488's narrowed partial-fire outcome adds consumer_gate_busy.
-	if len(AllSkipReasons) != 33 {
-		t.Fatalf("AllSkipReasons has %d reasons, want 33", len(AllSkipReasons))
+	if len(AllSkipReasons) != 34 {
+		t.Fatalf("AllSkipReasons has %d reasons, want 34", len(AllSkipReasons))
 	}
 }
 

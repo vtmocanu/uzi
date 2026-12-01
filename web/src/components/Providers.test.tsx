@@ -743,3 +743,139 @@ describe("Providers — admin-shared definitions (PRD #4324)", () => {
     await waitFor(() => expect(screen.getByTestId("claude-source").textContent).toMatch(/Current Claude source: Anthropic/));
   });
 });
+
+// PRD #4540 R7: an organization-funded definition (credential_mode "operator_key") in a granted
+// recipient's list. has_key / key_enabled project the ORGANIZATION key; probe is always null.
+describe("Providers — organization-funded definitions (PRD #4540 R7)", () => {
+  const org = (over: Partial<ProviderDTO> = {}) =>
+    provider({ id: "o1", name: "org-gateway", credential_mode: "operator_key", base_url: URL_B, ...over });
+  const KEY_AND_OWNER_ACTIONS = [
+    "Set key", "Rotate key", "Disable key", "Enable key", "Delete key", "Test",
+    "Edit name and models", "Edit endpoint", "Retire", "Delete",
+  ];
+  const USE = { name: "Use as Claude source" };
+
+  it("badges the row, says the organization provides the key, and offers no key action or Test", async () => {
+    await renderCard(list({ providers: [org()] }));
+    const row = within(await screen.findByTestId("provider-o1"));
+    expect(row.getByText("Organization key")).toBeTruthy();
+    expect(row.queryByText("Managed by your admin")).toBeNull();
+    expect(row.getByTestId("operator-note-o1").textContent).toBe("Managed by your admin; your organization provides the key.");
+    for (const name of KEY_AND_OWNER_ACTIONS) expect(row.queryByRole("button", { name })).toBeNull();
+    expect(row.queryByText("Latest test")).toBeNull();
+    expect(row.queryByText("Not tested yet.")).toBeNull();
+    expect(row.queryByText(/Testing needs a key/)).toBeNull();
+    expect(row.queryByText("Key enabled")).toBeNull();
+    expect(row.getByText("(fixed by your admin)")).toBeTruthy();
+  });
+
+  it("selects a usable organization-funded definition directly, with no disclosure, and names it as organization-funded", async () => {
+    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "o1" });
+    await renderCard(list({ providers: [org()] }));
+    const row = within(await screen.findByTestId("provider-o1"));
+    const use = row.getByRole("button", USE) as HTMLButtonElement;
+    expect(use.disabled).toBe(false);
+    expect(row.queryByTestId("source-blocked-o1")).toBeNull();
+    mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: "o1" } } as never);
+    fireEvent.click(use);
+    expect(row.queryByRole("region", { name: "Before you use this provider" })).toBeNull();
+    await waitFor(() => expect(mockApi.setClaudeProviderSource).toHaveBeenCalledWith("o1"));
+    await waitFor(() => expect(screen.getByTestId("claude-source").textContent).toMatch(/Current Claude source: org-gateway \(organization key\)/));
+    expect(row.getByRole("button", { name: "Stop using Claude source" })).toBeTruthy();
+  });
+
+  it.each([
+    ["keyless", { has_key: false, key_enabled: false }, "No organization key", /Your organization has no key for this provider yet\. Ask an admin to add one\./],
+    ["key disabled", { key_enabled: false }, "Organization key disabled", /Your organization's key for this provider is disabled\. Ask an admin to enable it\./],
+    ["retired", { retired: true }, "Retired", /Your admin retired this provider, so it cannot be your model source\. Ask an admin/],
+  ])("shows a %s organization-funded definition but blocks it with ask-an-admin copy", async (_n, over, badge, reason) => {
+    await renderCard(list({ providers: [org(over)] }));
+    const row = within(await screen.findByTestId("provider-o1"));
+    expect(row.getByText(badge)).toBeTruthy();
+    const use = row.getByRole("button", USE) as HTMLButtonElement;
+    expect(use.disabled).toBe(true);
+    expect(use.title).toMatch(reason);
+    const blocked = row.getByTestId("source-blocked-o1").textContent ?? "";
+    expect(blocked).toMatch(reason);
+    expect(blocked).not.toMatch(/Set a key/);
+    expect(use.title).not.toMatch(/Set a key/);
+    for (const name of KEY_AND_OWNER_ACTIONS) expect(row.queryByRole("button", { name })).toBeNull();
+  });
+
+  it("keeps a selected organization-funded definition whose key was disabled as the source, says why, and allows Stop using", async () => {
+    mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: "o1" } } as never);
+    await renderCard(list({ providers: [org({ key_enabled: false })] }));
+    const row = within(await screen.findByTestId("provider-o1"));
+    await waitFor(() => expect(row.getByText("Claude source")).toBeTruthy());
+    expect(row.getByTestId("source-blocked-o1").textContent).toMatch(/Ask an admin to enable it/);
+    expect(row.getByRole("button", { name: "Stop using Claude source" })).toBeTruthy();
+    expect(screen.queryByTestId("claude-source-missing")).toBeNull();
+  });
+
+  it("explains a provider_key_managed_by_organization refusal", async () => {
+    mockApi.setClaudeProviderSource.mockRejectedValue(apiError(409, "provider_key_managed_by_organization"));
+    await renderCard(list({ providers: [org()] }));
+    fireEvent.click(within(await screen.findByTestId("provider-o1")).getByRole("button", USE));
+    expect((await screen.findByRole("alert")).textContent).toBe("Your organization manages this provider's key. Ask an admin to change it.");
+  });
+
+  it("keeps personal and Codex rows unchanged beside an organization-funded one", async () => {
+    const code = provider({ id: "cx", name: "code", engine: "codex", protocol: "openai_responses", model_map: { default: { model: "gw" } }, has_key: false, key_enabled: false });
+    await renderCard(list({ providers: [provider(), org(), code] }));
+    const own = within(await screen.findByTestId("provider-p1"));
+    for (const name of ["Rotate key", "Disable key", "Delete key", "Test", "Edit name and models", "Delete"]) expect(own.getByRole("button", { name })).toBeTruthy();
+    const cx = within(screen.getByTestId("provider-cx"));
+    expect(cx.getByRole("button", { name: "Set key" })).toBeTruthy();
+    expect(cx.getByTestId("source-blocked-cx").textContent).toBe("Set a key before using this provider.");
+    expect(cx.queryByText("Organization key")).toBeNull();
+  });
+
+  it("mentions organization-funded providers in the intro", async () => {
+    await renderCard();
+    expect(screen.getByText(/Some providers are funded by your organization, which provides the key, so you can use them without one\./)).toBeTruthy();
+  });
+});
+
+// PRD #4540 R7: a selected source missing from the list (deleted, or no longer shared) renders a
+// top-level Stop using with the same opaque copy for both causes and both engines.
+describe("Providers — missing selection (PRD #4540 R7)", () => {
+  const MISSING = "Your selected provider is no longer available.";
+
+  it.each([
+    ["deleted personal", "claude", "p-gone"],
+    ["revoked organization-funded", "claude", "o-revoked"],
+    ["deleted Codex", "codex", "c-gone"],
+  ] as const)("offers a top-level Stop using for a %s selection with mode-neutral copy", async (_n, engine, id) => {
+    const label = engine === "claude" ? "Claude" : "Codex";
+    const native = engine === "claude" ? "Anthropic" : "OpenAI";
+    const setter = engine === "claude" ? mockApi.setClaudeProviderSource : mockApi.setCodexProviderSource;
+    setter.mockReset().mockResolvedValue((engine === "claude" ? { claude_provider_id: null } : { codex_provider_id: null }) as never);
+    mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: null, codex_provider_id: null, [`${engine}_provider_id`]: id } } as never);
+    await renderCard();
+    const box = await screen.findByTestId(`${engine}-source-missing`);
+    expect(box.textContent).toContain(MISSING);
+    expect(box.textContent).not.toMatch(/no longer exists|shared|revoked|deleted/);
+    expect(box.textContent).not.toContain(id);
+    expect(screen.getByTestId(`${engine}-source`).textContent).toMatch(new RegExp(`Current ${label} source: unavailable`));
+    // The other engine is untouched.
+    const other = engine === "claude" ? "codex" : "claude";
+    expect(screen.queryByTestId(`${other}-source-missing`)).toBeNull();
+    mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: null, codex_provider_id: null } } as never);
+    fireEvent.click(within(box).getByRole("button", { name: `Stop using ${label} source` }));
+    await waitFor(() => expect(setter).toHaveBeenCalledWith(null));
+    await waitFor(() => expect(screen.queryByTestId(`${engine}-source-missing`)).toBeNull());
+    expect(screen.getByTestId(`${engine}-source`).textContent).toMatch(new RegExp(`Current ${label} source: ${native}`));
+  });
+
+  it("renders the deleted and revoked cases identically", async () => {
+    const texts: string[] = [];
+    for (const id of ["p-deleted", "o-revoked"]) {
+      mockApi.getMySettings.mockResolvedValue({ settings: { claude_provider_id: id } } as never);
+      const view = await renderCard();
+      texts.push((await screen.findByTestId("claude-source")).textContent ?? "");
+      view.unmount();
+    }
+    expect(texts[0]).toBe(texts[1]);
+    expect(texts[0]).toContain(MISSING);
+  });
+});

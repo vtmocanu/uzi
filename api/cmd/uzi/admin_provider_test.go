@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -483,5 +484,100 @@ func TestAdminProviderJSONCarriesOrganizationKeyState(t *testing.T) {
 	if code != uzicli.ExitOK || json.Unmarshal([]byte(out), &got) != nil || got.CredentialMode != "operator_key" ||
 		got.OperatorKey == nil || !got.OperatorKey.Present || !got.OperatorKey.Enabled {
 		t.Fatalf("json get: code %d, out %q", code, out)
+	}
+}
+
+// PRD #4540 M2: `uzi admin provider get` shows who may use an organization-funded definition (the all-users
+// switch and the number of named grants), in the table and in JSON. Both cells are a boolean and a count
+// formatted by the CLI, so no server text is drawn into them.
+func TestAdminProviderGetShowsRecipients(t *testing.T) {
+	op := operatorAdminFixture(sharedTestID, "org", &apitypes.AdminOperatorKeyDTO{Present: true, Enabled: true})
+	op.OperatorAllUsers, op.NamedGrantCount = true, 3
+	rows := getRows(t, op)
+	if rows["operator_all_users"] != "true" || rows["named_grant_count"] != "3" {
+		t.Errorf("operator get rows = all_users %q named_grant_count %q, want true and 3", rows["operator_all_users"], rows["named_grant_count"])
+	}
+	off := operatorAdminFixture(sharedOtherID, "org-off", &apitypes.AdminOperatorKeyDTO{})
+	if rows := getRows(t, off); rows["operator_all_users"] != "false" || rows["named_grant_count"] != "0" {
+		t.Errorf("no-recipient get rows = all_users %q named_grant_count %q, want false and 0", rows["operator_all_users"], rows["named_grant_count"])
+	}
+	if rows := getRows(t, sharedAdminFixture(sharedTestID, "peruser")); rows["operator_all_users"] != "false" || rows["named_grant_count"] != "0" {
+		t.Errorf("per-user get rows = all_users %q named_grant_count %q, want false and 0", rows["operator_all_users"], rows["named_grant_count"])
+	}
+
+	fc := &uzicli.FakeClient{SharedProviders: []apitypes.AdminSharedProviderDTO{op}}
+	out, _, code := runCLI(t, fakeEnv(fc), "--json", "admin", "provider", "get", sharedTestID)
+	var raw map[string]json.RawMessage
+	if code != uzicli.ExitOK || json.Unmarshal([]byte(out), &raw) != nil {
+		t.Fatalf("json get: code %d, out %q", code, out)
+	}
+	if string(raw["operator_all_users"]) != "true" || string(raw["named_grant_count"]) != "3" {
+		t.Errorf("json operator_all_users = %s named_grant_count = %s, want true and 3", raw["operator_all_users"], raw["named_grant_count"])
+	}
+}
+
+// The recipient rows survive a hostile name: the surrounding cells are inert and the two new rows are intact.
+func TestAdminProviderGetRecipientRowsWithHostileNameAreInert(t *testing.T) {
+	d := operatorAdminFixture(sharedTestID, "pre"+hostileSegment+"post", &apitypes.AdminOperatorKeyDTO{Present: true, Enabled: true})
+	d.OperatorAllUsers, d.NamedGrantCount = true, 2
+	fc := &uzicli.FakeClient{SharedProviders: []apitypes.AdminSharedProviderDTO{d}}
+	out, _, code := runCLI(t, fakeEnv(fc), "admin", "provider", "get", sharedTestID)
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	for _, bad := range []string{"\x1b", "\u202e", "\x07"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("output carries control %q:\n%q", bad, out)
+		}
+	}
+	if !strings.Contains(out, "operator_all_users") || !strings.Contains(out, "named_grant_count") {
+		t.Errorf("recipient rows missing:\n%s", out)
+	}
+}
+
+// PRD #4540 M2: `uzi provider list` names the mode of an organization-funded definition in KEY (the key is
+// the organization's, not the caller's), keeps MANAGED BY at admin, and leaves the personal and per-user-key
+// cells unchanged.
+func TestProviderListRendersOrganizationKeyMode(t *testing.T) {
+	operator := func(name string, hasKey, enabled bool) apitypes.ProviderDTO {
+		d := sharedProviderFixture(sharedTestID, name)
+		mode := "operator_key"
+		d.CredentialMode, d.HasKey, d.KeyEnabled = &mode, hasKey, enabled
+		return d
+	}
+	peruser := sharedProviderFixture(sharedOtherID, "peruser")
+	peruser.HasKey, peruser.KeyEnabled = true, true
+	own := providerFixture("mine")
+	fc := &uzicli.FakeClient{ProviderList: enabledList(own, peruser, operator("orgok", true, true), operator("orgoff", true, false), operator("orgnone", false, false))}
+	out, errOut, code := runCLI(t, fakeEnv(fc), "provider", "list")
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	want := map[string]string{
+		"mine":    "no",
+		"peruser": "yes",
+		"orgok":   "organization key",
+		"orgoff":  "organization key (disabled)",
+		"orgnone": "organization key (none)",
+	}
+	for name, key := range want {
+		var line string
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, name+" ") {
+				line = l
+			}
+		}
+		if line == "" {
+			t.Fatalf("no row for %s in:\n%s", name, out)
+		}
+		managed := "admin"
+		if name == "mine" {
+			managed = "you"
+		}
+		// Cells are separated by two or more spaces; KEY is the sixth and MANAGED BY the ninth.
+		cells := regexp.MustCompile(`\s{2,}`).Split(strings.TrimSpace(line), -1)
+		if len(cells) != 9 || cells[5] != key || cells[8] != managed {
+			t.Errorf("%s row = %q, want KEY %q and MANAGED BY %q", name, line, key, managed)
+		}
 	}
 }

@@ -1358,12 +1358,16 @@ A few worth knowing:
   model provider definitions an admin shares with every user. `list` prints `NAME`,
   `ENGINE`, `MODE` (`per_user_key` or `operator_key`), `URL`, `AUTH`, `RETIRED`, `REVISION`,
   `SELECTED` (users who selected it), `KEYS` (users with a key attached) and `ORG KEY`
-  (the [organization key](providers.md#organization-key-staged) of an `operator_key`
+  (the [organization key](providers.md#organization-key) of an `operator_key`
   definition: `none`, `enabled` or `disabled`; `-` for a per-user-key one). `get` takes the id,
   or the name matched without regard to case, and prints the fields (including
   `credential_mode`, `org_key` as above, and `org_key_test`: `-` for a per-user-key definition,
   `not tested` when no Test result is current, otherwise `<auth>/<tools> at <time>`) plus the
-  model map; key material is never shown. An unknown
+  model map, plus the `operator_all_users` and `named_grant_count` rows: whether access for all
+  users is on and the number of named grants (always `false` and `0` on a `per_user_key`
+  definition; the same fields in `--json`). Key material is never shown. Who holds a named grant is the paged admin API
+  `GET /api/admin/providers/{id}/grants`, readable with the same `admin_ro` token; granting and
+  revoking recipients are cookie-and-CSRF writes in the web app only. An unknown
   id or name exits 4 (a personal provider is never shown). `--json` carries the
   same fields, as `credential_mode` and `operator_key` (`{present, enabled, set_at, probe}`). Read-only and need an `admin_ro` (`uza_`) token; there is no write
   verb, because creating, editing, retiring and deleting a shared definition, and
@@ -1480,6 +1484,37 @@ uzi job file get <file-id> [-o path]
 - **`file get`** downloads one file by its id (from `files`) to disk. It never prints the bytes and **never overwrites**: with no `-o` it writes to the file's content-derived storage name (`<sha256>.<ext>`) in the current directory, and it refuses if that path, or the `-o` path, already exists. The file appears at the target name only once the download is complete and verified, so a failed or interrupted download leaves no partial file there (at most a hidden `.uzi-download-*.tmp` file next to it). Placing the file uses a hard link, so the target directory must be on a filesystem that supports them (not FAT or exFAT). `-o` always names a path: `-o -` is refused rather than treated as standard output (use `-o ./-` for a file named `-`). An expired file is reported as expired (the server answers 410).
 
 `uzi job` needs a `uzc_` user token: a `uzp_` product token is refused by the CLI and a `uza_` admin token is refused by `/api/v1`. Refusals print the server's error message (not the machine `reason` token): for example a 422 about no model credential (add an Anthropic credential in uzi) or a 429 when you reach the active-job cap (10 per user by default). A `job_type_not_allowed` 403 applies only to product tokens, so `uzi job` does not hit it.
+
+## Verify eval publication cleanup
+
+```sh
+uzi eval publication verify-cleanup <publication-id>
+```
+
+A repository removal `409 Conflict` lists the complete set of blocking publication
+IDs and exact source refs. A forge connection removal `409 Conflict` lists up to
+50 owner-scoped publication ID and exact source ref pairs in the JSON `error`
+message, oldest first with publication ID breaking ties. The response includes
+`total_blocking_count` for the full owner-scoped count and `truncated` to indicate
+whether any holds were omitted.
+
+Run the command above as the publication owner for each listed ID. The command
+reads GitHub and works after eval deletion or repository disablement. Each API
+process admits one cleanup verification at a time across owners. If verification
+returns a temporary HTTP 429 (CLI exit 6), wait briefly and retry the same command.
+Follow the retry hint if one is shown. If verification reports that the publication
+changed during verification, retry the command.
+
+Verification can clear a hold after a lost draft acknowledgement when GitHub
+confirms one matching closed, unmerged draft and the source ref is absent from
+the same repository. Verification uses the repository’s current visibility.
+
+Once the listed holds are cleared, retry the same delete request to see any
+remaining holds. If removal returns a temporary HTTP 503, wait briefly and
+retry. If verification leaves a hold in place, retain the connection
+and give the publication ID and exact source ref to your forge administrator or
+support.
+See [Verify draft cleanup](./evals.md#verify-draft-cleanup).
 
 ## Recovering unpublished work: `uzi run export`
 
@@ -3119,7 +3154,10 @@ providers](./providers.md).
 
 **Admin-shared providers.** `list` also shows definitions your admin shares ([Admin-shared
 providers](./providers.md#admin-shared-providers)); the `MANAGED BY` column says `you` for your own
-and `admin` for a shared one (`--json` carries `credential_mode: "per_user_key"` on shared rows).
+and `admin` for a shared one (`--json` carries `credential_mode: "per_user_key"` on shared rows, or
+`"operator_key"` on an [organization-funded](./providers.md#organization-key) definition you are
+granted; its `KEY` column reads `organization key`, `organization key (disabled)` or `organization key (none)`, and you cannot attach a key to it, edit it or
+test it). `use` selects it like any shared definition, and an ungranted one is a not-found.
 `use` and `test` accept either kind and `use` prints "(shared by your admin)" for a shared one. When an
 owned and a shared definition have the same name, `use` and `test` exit 2 and list the matching ids
 (each marked `yours` or `admin`): pass an id. `edit` and `retire` resolve only your own definitions; a
@@ -4524,6 +4562,16 @@ A run's raw `status` (in `run get --json`, `run list --json` and
   `provider URL not allowed` or `provider binding changed`; `run logs --follow` and `run wait`
   name the next step (wait, or `uzi run cancel` and start a new run). `run resume` is refused with a 409 for both, and neither
   falls back to an Anthropic token. See [Model providers](./providers.md#what-a-run-keeps).
+  A run bound to an [organization-funded key](./providers.md#organization-key) whose owner lost
+  access is held as `hold_reason: provider_not_granted` (a `paused` issue, task or chat run). `run get`
+  prints a `HOLD` row reading `provider access revoked` with the next step, and
+  `run logs --follow` and a no-flag `run wait` stop on it with "held, provider access revoked; ask an
+  admin for access, then Resume; Resume: uzi run resume <id>; Cancel: uzi run cancel <id>". Unlike the two
+  holds above it is owner-resumable: once an admin restores access, `uzi run resume <id>` re-queues it
+  and the next claim decides again (it parks again if access is still missing). A re-grant alone does
+  not resume it. It appears in the TUI NEEDS YOU band. A judge or job ends with the typed reason
+  instead of parking. A schedule skip for it reads "no longer granted the organization model
+  provider".
   A `paused` run can also be **waiting because your credentials were reset**
   (`hold_reason: credentials_reset`): a Claude or chat run created before an
   admin-issued [account reset](auth-design.md) found no model credential at
@@ -4731,9 +4779,20 @@ board row for an owner hold is shorter: `Publishing held · Resume
 - Owner hold: `publishing held: <reason>`, with a fixed sentence per
   `publication_hold_reason` (`publication_retry_exhausted`,
   `publication_custodian_unavailable`, `publication_model_required`,
-  `publication_source_unavailable`, `publication_intent_mismatch`). An
-  unrecognised reason is shown as unrecognised, and an unrecognised phase as a
-  generic parked line.
+  `publication_source_unavailable`, `publication_intent_mismatch`,
+  `publication_forge_auth_rejected`). An unrecognised reason is shown as
+  unrecognised, and an unrecognised phase as a generic parked line.
+- `publication_forge_auth_rejected` (the forge rejected the credentials while
+  publishing; the work is kept) prints: `The forge rejected this run's
+  credentials. Check or update the token in Settings → Forge, then Resume.`
+  `uzi run recovery` prints the same sentence. `uzi run set-token` is refused
+  while this hold is in place. After you fix the token, Resume queues one
+  publication-only episode with the current token. If the forge's REST API still
+  rejects the token, the next claim's token check fails and the run ends `failed`
+  with fail origin `guardrail_blocked`; only the fresh claim hold is released and
+  the original custody hold and work survive for recovery. If REST accepts it but
+  git still rejects, the run holds again. See [Forge auth rejection at
+  publication](./run-recovery-wait.md#forge-auth-rejection-at-publication).
 
 A hold prints `Owner Resume or Cancel; no automatic resume.`, then
 `uzi run resume <id>` (starts a new publication-only attempt; no model work)

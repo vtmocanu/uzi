@@ -620,6 +620,73 @@ type EvalPreference struct {
 	SkipReason      pgtype.Text `json:"skip_reason"`
 }
 
+type EvalPublication struct {
+	ID                    uuid.UUID          `json:"id"`
+	EvalID                uuid.UUID          `json:"eval_id"`
+	TrialID               uuid.UUID          `json:"trial_id"`
+	OwnerUserID           uuid.UUID          `json:"owner_user_id"`
+	RepoID                uuid.UUID          `json:"repo_id"`
+	ConnectionID          uuid.UUID          `json:"connection_id"`
+	EvalRevision          int32              `json:"eval_revision"`
+	PolicyRevision        int64              `json:"policy_revision"`
+	ForgeOrigin           string             `json:"forge_origin"`
+	ForgeProjectID        int64              `json:"forge_project_id"`
+	ArtifactReceiptID     uuid.UUID          `json:"artifact_receipt_id"`
+	ArtifactDigest        string             `json:"artifact_digest"`
+	BaseSha               string             `json:"base_sha"`
+	OriginalHeadSha       string             `json:"original_head_sha"`
+	TreeSha               string             `json:"tree_sha"`
+	NeutralSha            string             `json:"neutral_sha"`
+	SourceRef             string             `json:"source_ref"`
+	TargetRef             string             `json:"target_ref"`
+	ReviewLifetimeSeconds int32              `json:"review_lifetime_seconds"`
+	Slot                  pgtype.Int4        `json:"slot"`
+	Generation            int64              `json:"generation"`
+	Stage                 string             `json:"stage"`
+	AuthorityRevokedAt    pgtype.Timestamptz `json:"authority_revoked_at"`
+	NextAttemptAt         pgtype.Timestamptz `json:"next_attempt_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	ReviewExpiresAt       pgtype.Timestamptz `json:"review_expires_at"`
+	PrNumber              pgtype.Int8        `json:"pr_number"`
+	PrUrl                 pgtype.Text        `json:"pr_url"`
+	GuardedTargetSha      pgtype.Text        `json:"guarded_target_sha"`
+	PublishedBaseSha      pgtype.Text        `json:"published_base_sha"`
+	Reason                pgtype.Text        `json:"reason"`
+	RepositoryVisibility  pgtype.Text        `json:"repository_visibility"`
+	PrID                  pgtype.Int8        `json:"pr_id"`
+	PrNodeID              pgtype.Text        `json:"pr_node_id"`
+	CleanupVerified       bool               `json:"cleanup_verified"`
+	CiDeadlineAt          pgtype.Timestamptz `json:"ci_deadline_at"`
+	CiNextPollAt          pgtype.Timestamptz `json:"ci_next_poll_at"`
+	CiLastPolledAt        pgtype.Timestamptz `json:"ci_last_polled_at"`
+	CiPollCount           int32              `json:"ci_poll_count"`
+	CiBaseDrift           bool               `json:"ci_base_drift"`
+}
+
+type EvalPublicationPolicy struct {
+	OwnerUserID    uuid.UUID `json:"owner_user_id"`
+	RepoID         uuid.UUID `json:"repo_id"`
+	Revision       int64     `json:"revision"`
+	DraftPrEnabled bool      `json:"draft_pr_enabled"`
+	ExpectedChecks []byte    `json:"expected_checks"`
+}
+
+type EvalPublicationSetting struct {
+	EvalID                uuid.UUID          `json:"eval_id"`
+	EvalRevision          int32              `json:"eval_revision"`
+	PolicyRevision        int64              `json:"policy_revision"`
+	ConnectionID          uuid.UUID          `json:"connection_id"`
+	ForgeOrigin           string             `json:"forge_origin"`
+	ForgeProjectID        int64              `json:"forge_project_id"`
+	TargetRef             string             `json:"target_ref"`
+	RepositoryVisibility  pgtype.Text        `json:"repository_visibility"`
+	CancelledAt           pgtype.Timestamptz `json:"cancelled_at"`
+	ExpectedChecks        []byte             `json:"expected_checks"`
+	ReviewLifetimeSeconds int32              `json:"review_lifetime_seconds"`
+	ReservationRetryAt    pgtype.Timestamptz `json:"reservation_retry_at"`
+	ReservationReason     pgtype.Text        `json:"reservation_reason"`
+}
+
 type EvalTrial struct {
 	ID                      uuid.UUID          `json:"id"`
 	EvalID                  uuid.UUID          `json:"eval_id"`
@@ -650,6 +717,32 @@ type EvalTrial struct {
 	UsageSnapshot           []byte             `json:"usage_snapshot"`
 	CostUsd                 pgtype.Numeric     `json:"cost_usd"`
 	CostStatus              pgtype.Text        `json:"cost_status"`
+	PublicationScanDigest   pgtype.Text        `json:"publication_scan_digest"`
+	PublicationScannedAt    pgtype.Timestamptz `json:"publication_scanned_at"`
+}
+
+type EvalTrialCheck struct {
+	PublicationID              uuid.UUID          `json:"publication_id"`
+	AppID                      int64              `json:"app_id"`
+	CheckName                  string             `json:"check_name"`
+	State                      string             `json:"state"`
+	CheckRunID                 pgtype.Int8        `json:"check_run_id"`
+	ObservedPrNumber           pgtype.Int8        `json:"observed_pr_number"`
+	ObservedHeadSha            pgtype.Text        `json:"observed_head_sha"`
+	ObservedBaseSha            pgtype.Text        `json:"observed_base_sha"`
+	ObservedTargetRef          pgtype.Text        `json:"observed_target_ref"`
+	ObservedAt                 pgtype.Timestamptz `json:"observed_at"`
+	ObservedPrID               pgtype.Int8        `json:"observed_pr_id"`
+	ObservedSourceRepositoryID pgtype.Int8        `json:"observed_source_repository_id"`
+	ObservedTargetRepositoryID pgtype.Int8        `json:"observed_target_repository_id"`
+	ObservedSourceRef          pgtype.Text        `json:"observed_source_ref"`
+}
+
+type EvalWeight struct {
+	OwnerUserID uuid.UUID `json:"owner_user_id"`
+	Quality     int16     `json:"quality"`
+	Cost        int16     `json:"cost"`
+	ActiveTime  int16     `json:"active_time"`
 }
 
 type FindingDisposition struct {
@@ -976,15 +1069,21 @@ type MemoryParkRelease struct {
 }
 
 type ModelProvider struct {
-	ID              uuid.UUID          `json:"id"`
-	OwnerUserID     pgtype.UUID        `json:"owner_user_id"`
-	Name            string             `json:"name"`
-	Engine          string             `json:"engine"`
-	CurrentRevision int32              `json:"current_revision"`
-	RetiredAt       pgtype.Timestamptz `json:"retired_at"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	CredentialMode  pgtype.Text        `json:"credential_mode"`
-	ScopeOwnerID    uuid.UUID          `json:"scope_owner_id"`
+	ID               uuid.UUID          `json:"id"`
+	OwnerUserID      pgtype.UUID        `json:"owner_user_id"`
+	Name             string             `json:"name"`
+	Engine           string             `json:"engine"`
+	CurrentRevision  int32              `json:"current_revision"`
+	RetiredAt        pgtype.Timestamptz `json:"retired_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	CredentialMode   pgtype.Text        `json:"credential_mode"`
+	ScopeOwnerID     uuid.UUID          `json:"scope_owner_id"`
+	OperatorAllUsers bool               `json:"operator_all_users"`
+}
+
+type ModelProviderGrant struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	UserID     uuid.UUID `json:"user_id"`
 }
 
 type ModelProviderKeyTestResult struct {
@@ -1756,6 +1855,7 @@ type Run struct {
 	FreshHoldVersion                  int64              `json:"fresh_hold_version"`
 	CheckpointTipGeneration           pgtype.Int8        `json:"checkpoint_tip_generation"`
 	CheckpointTipGenerationTip        pgtype.Text        `json:"checkpoint_tip_generation_tip"`
+	PublicationAuthHoldGeneration     pgtype.Int8        `json:"publication_auth_hold_generation"`
 }
 
 type RunCompletionAttempt struct {
@@ -2380,6 +2480,13 @@ type SlackRunMessage struct {
 	GateClaimedAt               pgtype.Timestamptz `json:"gate_claimed_at"`
 	GateClaimID                 pgtype.UUID        `json:"gate_claim_id"`
 	GateDecidedRevision         pgtype.Int8        `json:"gate_decided_revision"`
+	CardFingerprint             pgtype.Text        `json:"card_fingerprint"`
+	CardSeq                     pgtype.Int8        `json:"card_seq"`
+	CardRenderedStatus          pgtype.Text        `json:"card_rendered_status"`
+	CardCheckedAt               pgtype.Timestamptz `json:"card_checked_at"`
+	CardFinalAt                 pgtype.Timestamptz `json:"card_final_at"`
+	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
+	GateClosePending            bool               `json:"gate_close_pending"`
 }
 
 type TaskReview struct {

@@ -140,6 +140,15 @@ const gateRecardSupersededText = "Superseded by the gate card below."
 // so the copy claims neither: it only says this card is closed and where to look instead.
 const gateNoLongerOpenText = "This plan gate is no longer open. Check the latest message in this thread, or open the run in uzi."
 
+// gateRejectReplyText and gateReviseReplyText are the instructions a reject-pending and a
+// revise-pending gate card show. The gatekeeper and replier also send them as an ephemeral when
+// the card edit could not be delivered, or when a stale button is pressed while the gate waits
+// for its reply, so the presser still learns what the pending gate expects.
+const (
+	gateRejectReplyText = "Reply in this thread with the rejection reason"
+	gateReviseReplyText = "Reply in this thread with what should change"
+)
+
 // ErrAnswerStale and ErrNotAwaitingInput are the replier-facing translations of
 // workersvc's ErrStaleAnswer / ErrRunNotAwaitingInput (PRD #88 M3). Both mean the run
 // left the question the reply was written against, between the replier reading its

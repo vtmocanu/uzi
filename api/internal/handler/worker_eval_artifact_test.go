@@ -70,6 +70,35 @@ func TestDecodeEvalArtifactHeaders(t *testing.T) {
 	}
 }
 
+func TestDecodeEvalArtifactPublicationProof(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"absent", nil, ""},
+		{"single", []string{"v1:proof"}, "v1:proof"},
+		{"unrecognized", []string{"v2:proof"}, "v2:proof"},
+		{"duplicate", []string{"v1:proof", "v1:proof"}, ""},
+		{"over limit", []string{strings.Repeat("x", 125)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := evalArtifactRequest(uuid.New(), strings.NewReader("abxyz"))
+			for _, value := range tc.values {
+				r.Header.Add("X-Eval-Publication-Scan", value)
+			}
+			req, err := decodeEvalArtifactHeaders(r.Header)
+			if err != nil || req.PublicationScanProof != tc.want {
+				t.Fatalf("proof = %q, %v, want %q", req.PublicationScanProof, err, tc.want)
+			}
+			if err := readEvalArtifactBody(httptest.NewRecorder(), r, &req); err != nil ||
+				string(req.Patch) != "ab" || string(req.Pack) != "xyz" {
+				t.Fatalf("proof affected body framing: %v", err)
+			}
+		})
+	}
+}
+
 type evalArtifactWireDB struct {
 	*evalRouteDB
 	eligibility codeStatusRow
