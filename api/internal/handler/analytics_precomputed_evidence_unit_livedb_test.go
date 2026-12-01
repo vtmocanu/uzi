@@ -221,6 +221,9 @@ func pcAssertOrder(t *testing.T, sqls []string, wants ...string) {
 
 func TestPcPreflightCheck(t *testing.T) {
 	ctx := context.Background()
+	// These cases script the unset-variable path: a run marker exported for a real harness run must
+	// not change what they count.
+	t.Setenv(pcRunMarkerEnv, "")
 	t.Run("owner absent", func(t *testing.T) {
 		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{
 			pcScanInt(1), pcScanInt(120000), func(...any) error { return pgx.ErrNoRows },
@@ -258,6 +261,77 @@ func TestPcPreflightCheck(t *testing.T) {
 			t.Fatalf("err = %v, want the seed refusal", err)
 		}
 		pcAssertOrder(t, q.sqls, "database_marker", "FROM runs")
+	})
+}
+
+// pcScanTwoInts scripts the run-marker query's (rows, matching) result.
+func pcScanTwoInts(rows, matching int) func(dest ...any) error {
+	return func(dest ...any) error {
+		a, aok := dest[0].(*int)
+		b, bok := dest[1].(*int)
+		if !aok || !bok {
+			return errors.New("unexpected scan targets")
+		}
+		*a, *b = rows, matching
+		return nil
+	}
+}
+
+// TestPcPreflightRunMarker: with UZI_EVIDENCE_RUN_MARKER set, the run-unique marker is checked right
+// after the fixed one and before the seed and owner reads; every refusal stops the preflight there.
+func TestPcPreflightRunMarker(t *testing.T) {
+	ctx := context.Background()
+	const marker = "cdr-4894-unit"
+	owner := uuid.New()
+	t.Run("ok, and it precedes the seed and owner reads", func(t *testing.T) {
+		t.Setenv(pcRunMarkerEnv, marker)
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{
+			pcScanInt(1), pcScanTwoInts(1, 1), pcScanInt(120000), func(dest ...any) error { *(dest[0].(*uuid.UUID)) = owner; return nil },
+		}}
+		runs, got, err := pcPreflightCheck(ctx, q)
+		if err != nil || runs != 120000 || got != owner {
+			t.Fatalf("got (%d, %v, %v), want (120000, %v, nil)", runs, got, err, owner)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker", "uzi_test_harness.run_marker", "FROM runs", "FROM users")
+	})
+	for _, c := range []struct {
+		name   string
+		script func(dest ...any) error
+	}{
+		{"table missing", func(...any) error { return errors.New(`relation "uzi_test_harness.run_marker" does not exist`) }},
+		{"no row", pcScanTwoInts(0, 0)},
+		{"a different value", pcScanTwoInts(1, 0)},
+		{"two rows, one of them equal", pcScanTwoInts(2, 1)},
+		{"two rows, neither equal", pcScanTwoInts(2, 0)},
+	} {
+		t.Run("refuses: "+c.name, func(t *testing.T) {
+			t.Setenv(pcRunMarkerEnv, marker)
+			q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{pcScanInt(1), c.script}}
+			_, _, err := pcPreflightCheck(ctx, q)
+			if err == nil || !strings.Contains(err.Error(), "run_marker") || !strings.Contains(err.Error(), "refusing to run") {
+				t.Fatalf("err = %v, want a refusal naming run_marker", err)
+			}
+			// Nothing after the run marker ran: no seed count, no owner lookup.
+			pcAssertOrder(t, q.sqls, "database_marker", "uzi_test_harness.run_marker")
+		})
+	}
+	t.Run("the fixed marker still comes first", func(t *testing.T) {
+		t.Setenv(pcRunMarkerEnv, marker)
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{pcScanInt(0)}}
+		if _, _, err := pcPreflightCheck(ctx, q); err == nil || !strings.Contains(err.Error(), "recovery-reset-v1") {
+			t.Fatalf("err = %v, want the fixed-marker refusal", err)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker")
+	})
+	t.Run("unset reads no run marker", func(t *testing.T) {
+		t.Setenv(pcRunMarkerEnv, "")
+		q := &pcFakeQuerier{t: t, script: []func(dest ...any) error{
+			pcScanInt(1), pcScanInt(120000), func(dest ...any) error { *(dest[0].(*uuid.UUID)) = owner; return nil },
+		}}
+		if _, _, err := pcPreflightCheck(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		pcAssertOrder(t, q.sqls, "database_marker", "FROM runs", "FROM users")
 	})
 }
 

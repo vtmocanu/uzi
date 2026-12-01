@@ -393,6 +393,100 @@ func TestPMCheckPlanCacheMode(t *testing.T) {
 	}
 }
 
+// pmFakeRow and pmFakeQuerier script pmCheckMarker's queries without a database.
+type pmFakeRow struct{ scan func(dest ...any) error }
+
+func (r pmFakeRow) Scan(dest ...any) error { return r.scan(dest...) }
+
+type pmFakeQuerier struct {
+	t      *testing.T
+	sqls   []string
+	script []func(dest ...any) error
+}
+
+func (q *pmFakeQuerier) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	q.sqls = append(q.sqls, sql)
+	i := len(q.sqls) - 1
+	if i >= len(q.script) {
+		q.t.Fatalf("unscripted query %d: %s", i+1, sql)
+	}
+	return pmFakeRow{scan: q.script[i]}
+}
+
+func pmScanInts(vals ...int) func(dest ...any) error {
+	return func(dest ...any) error {
+		for i, v := range vals {
+			p, ok := dest[i].(*int)
+			if !ok {
+				return errors.New("unexpected scan target")
+			}
+			*p = v
+		}
+		return nil
+	}
+}
+
+// TestPMCheckMarkerRunMarker: with UZI_EVIDENCE_RUN_MARKER unset only the fixed marker is read; with
+// it set the run marker is read right after the fixed one and must be the table's single row.
+func TestPMCheckMarkerRunMarker(t *testing.T) {
+	ctx := context.Background()
+	const marker = "cdr-4894-unit"
+	assertOrder := func(t *testing.T, q *pmFakeQuerier, wants ...string) {
+		t.Helper()
+		if len(q.sqls) != len(wants) {
+			t.Fatalf("ran %d queries, want %d: %q", len(q.sqls), len(wants), q.sqls)
+		}
+		for i, w := range wants {
+			if !strings.Contains(q.sqls[i], w) {
+				t.Errorf("query %d = %q, want it to contain %q", i+1, q.sqls[i], w)
+			}
+		}
+	}
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv(pmRunMarkerEnv, "")
+		q := &pmFakeQuerier{t: t, script: []func(dest ...any) error{pmScanInts(1)}}
+		if err := pmCheckMarker(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		assertOrder(t, q, "database_marker")
+	})
+	t.Run("ok", func(t *testing.T) {
+		t.Setenv(pmRunMarkerEnv, marker)
+		q := &pmFakeQuerier{t: t, script: []func(dest ...any) error{pmScanInts(1), pmScanInts(1, 1)}}
+		if err := pmCheckMarker(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		assertOrder(t, q, "database_marker", "uzi_test_harness.run_marker")
+	})
+	t.Run("the fixed marker comes first", func(t *testing.T) {
+		t.Setenv(pmRunMarkerEnv, marker)
+		q := &pmFakeQuerier{t: t, script: []func(dest ...any) error{pmScanInts(0)}}
+		if err := pmCheckMarker(ctx, q); err == nil || !strings.Contains(err.Error(), "recovery-reset-v1") {
+			t.Fatalf("err = %v, want the fixed-marker refusal", err)
+		}
+		assertOrder(t, q, "database_marker")
+	})
+	for _, c := range []struct {
+		name   string
+		script func(dest ...any) error
+	}{
+		{"table missing", func(...any) error { return errors.New(`relation "uzi_test_harness.run_marker" does not exist`) }},
+		{"no row", pmScanInts(0, 0)},
+		{"a different value", pmScanInts(1, 0)},
+		{"two rows, one of them equal", pmScanInts(2, 1)},
+		{"two rows, neither equal", pmScanInts(2, 0)},
+	} {
+		t.Run("refuses: "+c.name, func(t *testing.T) {
+			t.Setenv(pmRunMarkerEnv, marker)
+			q := &pmFakeQuerier{t: t, script: []func(dest ...any) error{pmScanInts(1), c.script}}
+			if err := pmCheckMarker(ctx, q); err == nil || !strings.Contains(err.Error(), "run_marker") {
+				t.Fatalf("err = %v, want a refusal naming run_marker", err)
+			}
+			assertOrder(t, q, "database_marker", "uzi_test_harness.run_marker")
+		})
+	}
+}
+
 func pmGuardPrefix() string {
 	return "pm_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 }

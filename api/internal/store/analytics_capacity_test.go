@@ -25,6 +25,11 @@ func capacityStatements() map[string]string {
 		// Issue #4893: the sampled slots pair.
 		"AnalyticsOwnerCapacitySlots": store.AnalyticsOwnerCapacitySlotsSQL,
 		"AnalyticsAllCapacitySlots":   store.AnalyticsAllCapacitySlotsSQL,
+		// Issue #4894: the recorded provider usage-limit history pairs.
+		"AnalyticsOwnerAnthropicHeadroom": store.AnalyticsOwnerAnthropicHeadroomSQL,
+		"AnalyticsAllAnthropicHeadroom":   store.AnalyticsAllAnthropicHeadroomSQL,
+		"AnalyticsOwnerCodexHeadroom":     store.AnalyticsOwnerCodexHeadroomSQL,
+		"AnalyticsAllCodexHeadroom":       store.AnalyticsAllCodexHeadroomSQL,
 	}
 }
 
@@ -482,5 +487,89 @@ func TestAnalyticsCapacityReasonSetIsClosed(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("reasons = %q, want %q", got, want)
+	}
+}
+
+// Issue #4894: the recorded provider usage-limit history pairs. Each pair is kept textually
+// identical except for the lines tagged owner-only (the user bound of the identity scan, and the
+// owner's empty email) and all-only (the users join and the email it supplies). The tagged lines
+// are pinned exactly, so a scope line cannot drift into the shared text.
+func TestAnalyticsCapacityHeadroomStatementsDoNotDrift(t *testing.T) {
+	blocks := capacitySQLBlocks(t)
+	for _, c := range []struct {
+		owner, all     string
+		wantOwnerOnly  []string
+		wantAllOnly    []string
+		identityColumn string
+	}{
+		{
+			owner: "AnalyticsOwnerAnthropicHeadroom", all: "AnalyticsAllAnthropicHeadroom",
+			wantOwnerOnly: []string{
+				"WHERE s.user_id = @user_id::uuid  -- owner-only",
+				"AND s.user_id = @user_id::uuid  -- owner-only",
+				"''::text AS email,  -- owner-only",
+			},
+			wantAllOnly: []string{
+				"COALESCE(u.email, '')::text AS email,  -- all-only",
+				"LEFT JOIN users u ON u.id = k.user_id  -- all-only",
+			},
+			identityColumn: "user_secret_id",
+		},
+		{
+			owner: "AnalyticsOwnerCodexHeadroom", all: "AnalyticsAllCodexHeadroom",
+			wantOwnerOnly: []string{
+				"WHERE s.user_id = @user_id::uuid  -- owner-only",
+				"AND s.user_id = @user_id::uuid  -- owner-only",
+				"''::text AS email,  -- owner-only",
+			},
+			wantAllOnly: []string{
+				"COALESCE(u.email, '')::text AS email,  -- all-only",
+				"LEFT JOIN users u ON u.id = k.user_id  -- all-only",
+			},
+			identityColumn: "provider_account_id",
+		},
+	} {
+		owner, all := blocks[c.owner], blocks[c.all]
+		if owner == "" || all == "" {
+			t.Fatalf("missing %s / %s statement block", c.owner, c.all)
+		}
+		if o, a := normalizeSlotsBlock(owner), normalizeSlotsBlock(all); o != a {
+			ol, al := strings.Split(o, "\n"), strings.Split(a, "\n")
+			for i := 0; i < len(ol) && i < len(al); i++ {
+				if ol[i] != al[i] {
+					t.Fatalf("%s / %s drifted at normalised line %d:\n owner: %s\n all:   %s", c.owner, c.all, i+1, ol[i], al[i])
+				}
+			}
+			t.Fatalf("%s / %s drifted in length: %d vs %d lines", c.owner, c.all, len(ol), len(al))
+		}
+		if got := taggedLinesWith(owner, "-- owner-only"); !reflect.DeepEqual(got, c.wantOwnerOnly) {
+			t.Errorf("%s owner-only lines (%d):\n got  %q\n want %q", c.owner, len(got), got, c.wantOwnerOnly)
+		}
+		if got := taggedLinesWith(owner, "-- all-only"); len(got) != 0 {
+			t.Errorf("%s carries all-only lines: %q", c.owner, got)
+		}
+		if got := taggedLinesWith(all, "-- all-only"); !reflect.DeepEqual(got, c.wantAllOnly) {
+			t.Errorf("%s all-only lines (%d):\n got  %q\n want %q", c.all, len(got), got, c.wantAllOnly)
+		}
+		if got := taggedLinesWith(all, "-- owner-only"); len(got) != 0 {
+			t.Errorf("%s carries owner-only lines: %q", c.all, got)
+		}
+		if strings.Contains(all, "@user_id") {
+			t.Errorf("%s filters on user_id", c.all)
+		}
+		// The owner key and the cap rules, in the shared text of both statements.
+		for _, want := range []string{
+			"WITH RECURSIVE",
+			"(s.user_id, s." + c.identityColumn + ") > (p.user_id, p.ident)",
+			"WHERE n.rn <= 201",
+			"WHERE k.rn <= 200",
+			"WHERE k.rn = 201",
+			"s.bucket_start < (@bucket_ends::timestamptz[])[w.ord]",
+			"LEAST(@outside_before::timestamptz, @now::timestamptz)",
+		} {
+			if !strings.Contains(owner, want) {
+				t.Errorf("%s lacks %q", c.owner, want)
+			}
+		}
 	}
 }
