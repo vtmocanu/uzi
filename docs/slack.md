@@ -173,8 +173,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   eval. A card draws its buttons only while its run row agrees with the run
   state the card shows; if the run changed between the two reads that build
   the card, it has none until its next refresh, about 20 seconds later (one
-  re-read; unlike a hold, it never delays a decision, status or terminal
-  refresh of the run).
+  re-read, which never holds back the card's more urgent refreshes: a gate,
+  a question, a pressed button or the run's final state).
   - **Confirm first.** Pressing **Cancel run** opens Slack's own confirm
     dialog, **Cancel this run?**: *An open PR stays open. Work not yet pushed
     or captured may be lost.* Its buttons are **Cancel run** and **Keep
@@ -182,13 +182,14 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   - **What a confirmed cancel does.** The run is cancelled through the same
     owner-cancel path in the server as the web page and the CLI, with the
     stop reason `cancelled from Slack`; an open PR stays open. If the run's
-    worker is actively polling for it (a run with a live poller: running, or
-    waiting at a plan gate, for your answer or for your follow-up, on a
-    worker whose heartbeat is fresh), you get a message only you can see, **Cancel sent; the run stops
-    when its worker sees it.** Any other run (queued, paused, in a usage-limit,
-    pool or recovery wait, without a worker, or on a worker that has gone
-    quiet) is cancelled on the server and you get no message; the card then shows its final state. A run with a result waiting
-    on its worker is refused instead (see below).
+    worker is actively polling for it (a run with a live poller: one that has
+    a worker whose heartbeat is fresh and is not queued, paused, or in a
+    usage-limit, pool or recovery wait), you get a message only you can see,
+    **Cancel sent; the run stops when its worker sees it.** Any other run
+    (queued, paused, in a usage-limit, pool or recovery wait, without a
+    worker, or on a worker that has gone quiet) is cancelled on the server and
+    you get no message; the card then shows its final state. A run with a
+    result waiting on its worker is refused instead (see below).
   - **When Extend appears.** **Extend** sits next to **Cancel run** on the
     card of a run that can be extended: while the run is **running** and
     within **15 minutes of its wall-clock deadline**, and while it is
@@ -218,16 +219,17 @@ with the bot, so the sender is already `uzi`. Glyph legend:
     unchanged: it takes any length up to the maximum.
   - **A press is bound to the card it was drawn from.** If the run's time
     budget changed since the card was drawn (another extension, a later park,
-    a different deadline), or the run is no longer running (queued, awaiting
-    input or approval, in a usage-limit, pool or recovery wait, or paused for
-    another reason) or no longer parked at its time limit, the press is
-    refused with **This run's time budget changed since this card was drawn;
-    the card is refreshed** and the card is redrawn, unless one of the
-    Extend refusals below applies first (a run that has finished, is held for
-    a missing base attestation, or is moving to another worker). If a running run has since parked at its time limit, the
-    press is refused with **This run paused at its time limit; the card now
-    offers Extend and resume** and the redrawn card offers **Extend … and
-    resume** (unless the run can no longer be extended, for example because
+    a different deadline), or the run is no longer running (starting on a
+    worker, queued, waiting for your approval, answer or follow-up, in a
+    usage-limit, pool or recovery wait, or paused for another reason) or no
+    longer parked at its time limit, the press is refused with **This run's
+    time budget changed since this card was drawn; the card is refreshed**
+    and the card is redrawn, unless one of the Extend refusals below applies
+    first (a run that has finished, is held for a missing base attestation,
+    or is moving to another worker). If a running run has since parked at its
+    time limit, the press is refused with **This run paused at its time
+    limit; the card now offers Extend and resume** and the redrawn card
+    offers **Extend … and resume** (unless the run can no longer be extended, for example because
     extending was turned off). Nothing is extended by a refused press, and the
     same card pressed twice extends once.
     These redraws are paced: at most one forced redraw per run and per owner
