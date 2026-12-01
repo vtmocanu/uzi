@@ -30,8 +30,8 @@ func TestMainWiresBrokerScratchBootAndClose(t *testing.T) {
 // brokerScratchWiringViolations reports how func run in src departs from the wiring above: more or
 // fewer than one configureBrokerScratch call, a call that is not the right-hand side of a top-level
 // `<scratch>, <err> := configureBrokerScratch(...)` statement, a workersvc.New (or none) that does
-// not follow it, a statement right after it that is not `if <err> != nil { ...; return <non-nil> }`
-// on that statement's own error variable, and no top-level defer after it that calls
+// not follow it, a statement right after it that is not `if <err> != nil { ...; return <not the
+// literal nil> }` on that statement's own error variable, and no top-level defer after it that calls
 // <scratch>.Close.
 func brokerScratchWiringViolations(src string) []string {
 	fset := token.NewFileSet()
@@ -105,7 +105,7 @@ func brokerScratchWiringViolations(src string) []string {
 	case errVar == "":
 		out = append(out, "run: the error configureBrokerScratch returns is discarded; it must be bound to a name and checked")
 	case configureIdx+1 >= len(run.Body.List) || !refusesBootOnError(run.Body.List[configureIdx+1], errVar):
-		out = append(out, "run: the statement right after configureBrokerScratch must be `if "+errVar+" != nil { ...; return <non-nil> }`: a failed scratch boot must refuse to start")
+		out = append(out, "run: the statement right after configureBrokerScratch must be `if "+errVar+" != nil { ...; return <not the literal nil> }`: a failed scratch boot must refuse to start")
 	}
 
 	bootEnd := run.Body.List[configureIdx].End()
@@ -142,9 +142,13 @@ func brokerScratchWiringViolations(src string) []string {
 	return out
 }
 
-// refusesBootOnError reports whether st is `if <errVar> != nil { ...; return <non-nil> }`: no init
-// statement, no else, the condition on errVar itself and a body that ends in a return that is not
-// a bare return or a return of only nil (run returns an error, so either would let boot go on).
+// refusesBootOnError reports whether st is `if <errVar> != nil { ...; return <not the literal nil> }`:
+// no init statement, no else, the condition on errVar itself and a body that ends in a return with
+// at least one result that is not the literal nil. The check asks only that the result is not the
+// literal nil; it does not require errVar to appear in it, so a fresh `errors.New(...)` passes.
+// A bare return cannot occur in run (it returns an error, so it does not compile); this refuses it
+// anyway, as it refuses a return of only nil, which would make run return a nil error: the process
+// would exit 0 without ever starting.
 func refusesBootOnError(st ast.Stmt, errVar string) bool {
 	ifs, ok := st.(*ast.IfStmt)
 	if !ok || ifs.Init != nil || ifs.Else != nil || len(ifs.Body.List) == 0 {
@@ -222,6 +226,7 @@ func TestBrokerScratchWiringViolationsFixtures(t *testing.T) {
 		"checks another variable":    {"check": "if cfg != nil {\nreturn err\n}\n"},
 		"checks equality":            {"check": "if err == nil {\nreturn err\n}\n"},
 		"condition on a call":        {"check": "if f(err) != nil {\nreturn err\n}\n"},
+		"checks against a sentinel":  {"check": "if err != io.EOF {\nreturn err\n}\n"},
 		"else branch":                {"check": "if err != nil {\nreturn err\n} else {\nlog()\n}\n"},
 		"init statement":             {"check": "if err := check(); err != nil {\nreturn err\n}\n"},
 		"check not right after":      {"check": "log()\n" + base["check"]},
@@ -230,8 +235,15 @@ func TestBrokerScratchWiringViolationsFixtures(t *testing.T) {
 		"call in a branch":           {"configure": "var brokerScratch *Scratch\nif cfg.On {\nbrokerScratch, err = configureBrokerScratch(cfg)\n}\n", "check": "if err != nil {\nreturn err\n}\n"},
 		"no workersvc.New":           {"new": ""},
 	} {
-		if v := brokerScratchWiringViolations(build(over)); len(v) == 0 {
+		v := brokerScratchWiringViolations(build(over))
+		if len(v) == 0 {
 			t.Errorf("fixture %q accepted, want a violation", name)
+		}
+		// A fixture that does not parse is rejected for the wrong reason, whatever it meant to test.
+		for _, msg := range v {
+			if strings.HasPrefix(msg, "parse:") {
+				t.Errorf("fixture %q does not parse, so its rejection proves nothing: %s", name, msg)
+			}
 		}
 	}
 }
