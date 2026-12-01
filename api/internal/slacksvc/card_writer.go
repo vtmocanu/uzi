@@ -43,8 +43,9 @@ import (
 //     threadReconcile event for the drain when there is some.
 //   - Refusal refresh (PRD #4846): an owner whose button press was refused may be looking at a card
 //     that differs from the run. RequestRefusalRefresh asks for one forced redraw of that run's card,
-//     paced (at the telemetry floor after the run's last write, and at most one promoted request per
-//     owner per floor), and a forced pass ignores the stored fingerprint: it edits the root again
+//     paced (a request is due no earlier than the telemetry floor after the run's last write as of the
+//     request, and a write made after it does not move that time; at most one request per owner is
+//     promoted per floor), and a forced pass ignores the stored fingerprint: it edits the root again
 //     unless the in-memory sync record proves Slack already shows this render (cardMark.force,
 //     rootRecord). Every state the mechanism keeps is in memory, so a restart forgets it: the forced
 //     pass then edits (the safe direction) and a request pending at the restart is lost.
@@ -128,7 +129,8 @@ func cardEventPrio(status string) Priority {
 
 // markCard marks a run dirty at prio. It carries no content, takes one short lock and never
 // blocks, so it is safe on every hot path (PublishState, PublishMessage). A no-op while the card
-// is off, and for a run kind that never gets a card.
+// is off, and for a run the writer has already excluded (a run of an excluded kind it has not
+// seen yet is marked, and its pass excludes it).
 func (n *Notifier) markCard(runID uuid.UUID, prio Priority) {
 	if !n.cardActive() {
 		return
@@ -154,11 +156,14 @@ func (n *Notifier) MarkDecision(runID uuid.UUID) { n.markCard(runID, PriorityDec
 
 // RequestRefusalRefresh asks for one forced redraw of a run's card after the owner's press was
 // refused: the card they pressed may not show the run as it is. The redraw is paced, not
-// immediate: it is promoted no earlier than the telemetry floor after the run's last card write,
-// and the owner gets at most one promoted request per floor (see promoteRefusals). A request for a
-// run that already has one pending is kept as it is, so repeated refusals cost one redraw. It
-// takes one short lock and never blocks; a no-op while the card is off and for a run that never
-// gets a card. ownerID is the run's owner: the pacing is per owner.
+// immediate: the due time is fixed when the request is made, no earlier than the telemetry floor
+// after the run's last card write as of that moment (a write made after the request does not move
+// it), and the owner gets at most one promoted request per floor (see promoteRefusals). A request
+// for a run that already has one pending is kept as it is, so repeated refusals cost one redraw. It
+// takes one short lock and never blocks; a no-op while the card is off and for a run the writer
+// has already excluded. A run of an excluded kind that the writer has not seen yet is stored and
+// promoted like any other, and its pass then excludes it. ownerID is the run's owner: the pacing is
+// per owner.
 func (n *Notifier) RequestRefusalRefresh(runID, ownerID uuid.UUID) {
 	if !n.cardActive() {
 		return
@@ -252,8 +257,9 @@ type cardMark struct {
 	holdUntil time.Time
 	fails     int
 	// force asks for a forced redraw (see writeCard's force): the stored fingerprint is ignored. It is
-	// set only by markForced and cleared only by a pass that recorded and was picked at or after
-	// forceGen; every retry exit keeps it. forceGen is gen at the moment of the latest forced mark,
+	// set only by markForced and cleared by a pass that recorded and was picked at or after forceGen;
+	// it is also gone when the entry itself is dropped (a non-retry exit with no newer mark, see
+	// finish). Every retry exit keeps it. forceGen is gen at the moment of the latest forced mark,
 	// so a forced mark landing mid-write (forceGen above the picked gen) survives that pass.
 	force    bool
 	forceGen uint64
@@ -332,10 +338,12 @@ type cardWriter struct {
 	pickSeq       uint64
 	// roots is, per run, what the edit loop knows Slack shows on the root (see rootRecord), bounded by
 	// cardMemoMax: an untainted record is evicted to make room, a tainted one never is, and a run's
-	// record is not removed when the run ends, so a tainted one stays for the life of the process.
-	// When an ambiguity must be recorded and every slot is tainted, ambiguousOverflow is set: sticky,
-	// it turns the no-edit shortcut off for every run (a forced pass always edits), because a taint
-	// that cannot be remembered can no longer be ruled out.
+	// record is not removed when the run ends, so a tainted one stays until that run's root is
+	// replaced: a record for another root already reads as none, and it keeps its slot until the
+	// first acknowledged or unknown edit on the new root overwrites it. When an ambiguity must be
+	// recorded and every slot is tainted, ambiguousOverflow is set: sticky, it turns the no-edit
+	// shortcut off for every run (a forced pass always edits), because a taint that cannot be
+	// remembered can no longer be ruled out.
 	roots             map[uuid.UUID]rootRecord
 	ambiguousOverflow bool
 	// fingerprint is cardFingerprint; a test replaces it.
@@ -835,8 +843,9 @@ func (w *cardWriter) pick(now time.Time) (p cardPick, found bool, next time.Time
 // for. A pass picked before the request (it may finish after) and a pass that only checked an
 // unchanged fingerprint never do. A recorded pass also ends the forced redraw it served, unless a
 // forced mark landed meanwhile (forceGen above the picked gen). Every retry exit keeps force as it
-// was, and every non-retry exit that recorded nothing drops the entry as before: a permanently
-// rejected edit therefore keeps its force and retries at the failure backoff, like any edit error.
+// was, and every non-retry exit that recorded nothing drops the entry as before (unless a mark
+// landed mid-write, which keeps it, force included): a permanently rejected edit therefore keeps
+// its force and retries at the failure backoff, like any edit error.
 func (w *cardWriter) finish(p cardPick, res cardResult, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -113,10 +113,12 @@ func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallb
 	return ts, err
 }
 
-// UpdateBlocks edits a message in place. Every failure raised before a request is built and sent
-// (the bot token cannot be read or is unset) wraps ErrSlackNotSent with its cause kept, and the
-// admission budget's refusal is ErrSlackBudgetDenied, so a caller can tell an edit Slack never saw
-// from one whose outcome is unknown (a timeout, a 5xx, a dropped connection).
+// UpdateBlocks edits a message in place. A failure to get the bot client (the bot token cannot be
+// read or is unset) wraps ErrSlackNotSent with its cause kept, and the admission budget's refusal
+// is ErrSlackBudgetDenied, so a caller can tell those edits Slack never saw from one whose outcome
+// is unknown (a timeout, a 5xx, a dropped connection). A failure slack-go raises while building
+// its request is returned as it is, not wrapped: classifyCardEdit reads it as unknown, the safe
+// side (the root is tainted and a later forced redraw edits it again).
 func (p *slackPoster) UpdateBlocks(ctx context.Context, channelID, ts, fallbackText string, blocks []slack.Block) error {
 	c, err := p.api(ctx)
 	if err != nil {
