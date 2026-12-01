@@ -25,7 +25,10 @@
 -- unmeasured counts, the p50 and p90 of the seconds from run end to merge (each its own
 -- percentile over the same values, null when nothing is measured) and the measured merges split
 -- by the merge's time source. re reads the sr rows already materialized for the PR set, so the
--- runs table is still read once.
+-- runs table is still read once. The run end is a running maximum over the PR's run ends and its
+-- merge, ordered by time with run ends before the merge on a tie, so there is no join to sr that a
+-- generic plan could turn into a per-merge rescan; the merge filter is applied after the maximum,
+-- so a merge without an eligible run end stays no_run_end.
 --
 -- Window prefilter: it lives only inside ev, never on hd (hd also carries the PRs whose heads are
 -- older than the window, so the first observation time stays the minimum over the whole scope).
@@ -86,10 +89,20 @@ mg AS MATERIALIZED (
     WHERE v.first_merge AND NOT v.obs_bootstrap AND v.bidx IS NOT NULL
 ),
 re AS MATERIALIZED (
-    SELECT m.repo_id, m.mr_iid, m.ev_at, m.time_source, max(s.finished_at) AS run_end
-    FROM mg m
-    LEFT JOIN sr s ON s.repo_id = m.repo_id AND s.mr_iid = m.mr_iid AND s.finished_at <= m.ev_at
-    GROUP BY m.repo_id, m.mr_iid, m.ev_at, m.time_source
+    SELECT u.repo_id, u.mr_iid, u.ev_at, u.time_source, u.run_end
+    FROM (
+        SELECT x.repo_id, x.mr_iid, x.t AS ev_at, x.time_source, x.is_merge,
+               max(x.finished_at) OVER (PARTITION BY x.repo_id, x.mr_iid ORDER BY x.t, x.ord
+                                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_end
+        FROM (
+            SELECT s.repo_id, s.mr_iid, s.finished_at AS t, s.finished_at, NULL::text AS time_source, false AS is_merge, 0 AS ord
+            FROM sr s WHERE s.finished_at IS NOT NULL
+            UNION ALL
+            SELECT m.repo_id, m.mr_iid, m.ev_at, NULL::timestamptz, m.time_source, true, 1
+            FROM mg m
+        ) x
+    ) u
+    WHERE u.is_merge
 ),
 cl AS MATERIALIZED (
     SELECT DISTINCT ON (v.repo_id, v.mr_iid, v.bidx) v.repo_id, v.mr_iid, v.bidx, v.ev_at, v.time_source
@@ -168,7 +181,10 @@ SELECT jsonb_build_object(
 -- unmeasured counts, the p50 and p90 of the seconds from run end to merge (each its own
 -- percentile over the same values, null when nothing is measured) and the measured merges split
 -- by the merge's time source. re reads the sr rows already materialized for the PR set, so the
--- runs table is still read once.
+-- runs table is still read once. The run end is a running maximum over the PR's run ends and its
+-- merge, ordered by time with run ends before the merge on a tie, so there is no join to sr that a
+-- generic plan could turn into a per-merge rescan; the merge filter is applied after the maximum,
+-- so a merge without an eligible run end stays no_run_end.
 --
 -- Window prefilter: it lives only inside ev, never on hd (hd also carries the PRs whose heads are
 -- older than the window, so the first observation time stays the minimum over the whole scope).
@@ -227,10 +243,20 @@ mg AS MATERIALIZED (
     WHERE v.first_merge AND NOT v.obs_bootstrap AND v.bidx IS NOT NULL
 ),
 re AS MATERIALIZED (
-    SELECT m.repo_id, m.mr_iid, m.ev_at, m.time_source, max(s.finished_at) AS run_end
-    FROM mg m
-    LEFT JOIN sr s ON s.repo_id = m.repo_id AND s.mr_iid = m.mr_iid AND s.finished_at <= m.ev_at
-    GROUP BY m.repo_id, m.mr_iid, m.ev_at, m.time_source
+    SELECT u.repo_id, u.mr_iid, u.ev_at, u.time_source, u.run_end
+    FROM (
+        SELECT x.repo_id, x.mr_iid, x.t AS ev_at, x.time_source, x.is_merge,
+               max(x.finished_at) OVER (PARTITION BY x.repo_id, x.mr_iid ORDER BY x.t, x.ord
+                                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_end
+        FROM (
+            SELECT s.repo_id, s.mr_iid, s.finished_at AS t, s.finished_at, NULL::text AS time_source, false AS is_merge, 0 AS ord
+            FROM sr s WHERE s.finished_at IS NOT NULL
+            UNION ALL
+            SELECT m.repo_id, m.mr_iid, m.ev_at, NULL::timestamptz, m.time_source, true, 1
+            FROM mg m
+        ) x
+    ) u
+    WHERE u.is_merge
 ),
 cl AS MATERIALIZED (
     SELECT DISTINCT ON (v.repo_id, v.mr_iid, v.bidx) v.repo_id, v.mr_iid, v.bidx, v.ev_at, v.time_source

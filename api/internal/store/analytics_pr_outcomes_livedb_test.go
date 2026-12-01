@@ -402,6 +402,12 @@ func TestAnalyticsPROutcomesRunEndReaderLiveDB(t *testing.T) {
 	// User B's run on A's PR 3, ending 10 s before the merge, must not move A's owner scope (it is
 	// another user's run), and an all-scope request sees it.
 	runEnding(b.User, rA, 3, "", day(5).Add(-10*time.Second))
+	// A tie: a provider-timed merge at T with one run finishing exactly at T (counted, gap 0) and one
+	// finishing 1 microsecond later (ignored), so the boundary is inclusive and exact.
+	tie := day(12)
+	merge(rA, 10, tie, true)
+	runEnding(a.User, rA, 10, "", tie)
+	runEnding(a.User, rA, 10, "", tie.Add(time.Microsecond))
 	proAssertNoEventAfterHead(ctx, t, f.pool, rA, rA2)
 
 	// PR 5 measures 3600 s (the later of its two earlier runs); PR 9 is unmeasured and its eval
@@ -423,15 +429,17 @@ func TestAnalyticsPROutcomesRunEndReaderLiveDB(t *testing.T) {
 			t.Errorf("%s: p90 = %v, want %v", label, *re.P90, p90)
 		}
 	}
-	// Gaps 60, 100, 200, 1000, 3600 sorted: p50 = 200; p90 interpolates at 3.6 between 1000 and 3600.
+	// Gaps 0, 60, 100, 200, 1000, 3600 sorted (the 0 is the tie merge): p50 = 150; p90 interpolates at
+	// 4.5 between 1000 and 3600.
 	owner := proCall{Owner: a.User, Bounds: bounds}.run(ctx, t, f.q)
-	want("owner", owner, 5, 3, 4, 1, 200, 1000+0.6*2600)
-	// The repo filter drops PR 4 (the second repo): gaps 100, 200, 1000, 3600.
-	want("owner, repo filter", proCall{Owner: a.User, Repo: rA, Bounds: bounds}.run(ctx, t, f.q), 4, 3, 4, 0, 600, 1000+0.7*2600)
+	want("owner", owner, 6, 3, 5, 1, 150, 1000+0.5*2600)
+	// The repo filter drops PR 4 (the second repo): gaps 0, 100, 200, 1000, 3600, so p50 = 200 and
+	// p90 interpolates at 3.6 between 1000 and 3600.
+	want("owner, repo filter", proCall{Owner: a.User, Repo: rA, Bounds: bounds}.run(ctx, t, f.q), 5, 3, 5, 0, 200, 1000+0.6*2600)
 	// The all-scope statement (on this test's repo, since the database is shared) also sees B's run
-	// 10 s before PR 3's merge: gaps 10, 100, 200, 3600, so p50 = 150 and p90 interpolates at 2.7
+	// 10 s before PR 3's merge: gaps 0, 10, 100, 200, 3600, so p50 = 100 and p90 interpolates at 3.6
 	// between 200 and 3600.
-	want("all, repo filter", proCall{Repo: rA, Bounds: bounds}.run(ctx, t, f.q), 4, 3, 4, 0, 150, 200+0.7*3400)
+	want("all, repo filter", proCall{Repo: rA, Bounds: bounds}.run(ctx, t, f.q), 5, 3, 5, 0, 100, 200+0.6*3400)
 	// Owner B sees nothing: no PR of its scope is on its connection.
 	none := proCall{Owner: b.User, Bounds: bounds}.run(ctx, t, f.q).RunEnd
 	if none.Measured != 0 || none.NoRunEnd != 0 || none.P50 != nil || none.P90 != nil {

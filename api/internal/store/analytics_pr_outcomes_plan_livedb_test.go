@@ -37,6 +37,7 @@ type proPlanNode struct {
 	RelationName         string        `json:"Relation Name"`
 	IndexName            string        `json:"Index Name"`
 	CTEName              string        `json:"CTE Name"`
+	SubplanName          string        `json:"Subplan Name"`
 	ParentRelationship   string        `json:"Parent Relationship"`
 	ActualRows           float64       `json:"Actual Rows"`
 	ActualLoops          float64       `json:"Actual Loops"`
@@ -70,6 +71,9 @@ func proRender(n *proPlanNode, depth int) string {
 	}
 	if n.IndexName != "" {
 		b.WriteString(" using " + n.IndexName)
+	}
+	if n.SubplanName != "" {
+		b.WriteString(" [" + n.SubplanName + "]")
 	}
 	fmt.Fprintf(&b, " rows=%.0f loops=%.0f removed=%.0f recheck=%.0f\n", n.ActualRows, n.ActualLoops, n.RowsRemovedByFilter, n.RowsRemovedByRecheck)
 	for i := range n.Plans {
@@ -109,6 +113,10 @@ func proAccessIndex(n *proPlanNode) string {
 type proPlanSpec struct {
 	OwnerPRs, OwnerHeads, OwnerEligible, OwnerRunsPerPR int
 	OtherPRs, OtherRunsPerPR                            int
+	// FillerUsers users with FillerRunsPerUser runs each, none of them referencing a PR (mr_iid is
+	// null): they add no PR to any scope and only widen the distinct user_id count, which is what
+	// drives a generic plan to estimate one run row for the owner's scope.
+	FillerUsers, FillerRunsPerUser int
 }
 
 type proSeeded struct {
@@ -154,6 +162,16 @@ func proSeedPlanDB(ctx context.Context, t *testing.T, pool *pgxpool.Pool, s proP
 	          SELECT $6::uuid, $7::uuid, $8::int, g FROM generate_series(1, $8::int * $9::int) g) s
 	    ORDER BY md5(s.u::text || s.g::text)`,
 		now, res.Owner, repos[res.Owner], s.OwnerPRs, s.OwnerRunsPerPR, res.Other, repos[res.Other], s.OtherPRs, s.OtherRunsPerPR)
+	if s.FillerUsers > 0 {
+		mustExec(ctx, t, pool, `INSERT INTO users (id, email, password_hash)
+		    SELECT gen_random_uuid(), 'prplan-filler-' || g || '@e2e', 'x' FROM generate_series(1, $1::int) g`, s.FillerUsers)
+		mustExec(ctx, t, pool, `INSERT INTO runs (id, user_id, repo_id, issue_iid, issue_title, issue_description, status, kind,
+		                                          created_at, finished_at, status_since, harness, mr_iid)
+		    SELECT gen_random_uuid(), u.id, $1::uuid, 1000000 + row_number() OVER (), 't', 'd', 'completed', 'issue',
+		           $2::timestamptz, $2::timestamptz, $2::timestamptz, 'claude', NULL
+		    FROM users u CROSS JOIN generate_series(1, $3::int) g
+		    WHERE u.email LIKE 'prplan-filler-%'`, repos[res.Other], now, s.FillerRunsPerUser)
+	}
 	res.OwnerRuns = s.OwnerPRs * s.OwnerRunsPerPR
 	res.TotalRuns = res.OwnerRuns + s.OtherPRs*s.OtherRunsPerPR
 	// Heads and three events per PR (a bootstrap, a close and the first merge), all observed at or

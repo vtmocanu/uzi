@@ -51,6 +51,56 @@ func proCTERescans(n *proPlanNode, rescanned string, seen map[string]int) []stri
 	return out
 }
 
+// proJoinNodes are the join nodes the run end CTE must not contain: it is a running maximum over
+// one ordered row set, so a join in its subtree is the per-merge rescan shape (a Nested Loop with
+// the run rows as its inner side) the window form replaced.
+var proJoinNodes = map[string]bool{"Nested Loop": true, "Hash Join": true, "Merge Join": true}
+
+// proFindSubplan returns the node whose Subplan Name is name (a CTE is named "CTE <name>"), or nil.
+func proFindSubplan(n *proPlanNode, name string) *proPlanNode {
+	if n.SubplanName == name {
+		return n
+	}
+	for i := range n.Plans {
+		if f := proFindSubplan(&n.Plans[i], name); f != nil {
+			return f
+		}
+	}
+	return nil
+}
+
+// proSubtreeNodeTypes appends the node type of n and of every node below it.
+func proSubtreeNodeTypes(n *proPlanNode, into []string) []string {
+	into = append(into, n.NodeType)
+	for i := range n.Plans {
+		into = proSubtreeNodeTypes(&n.Plans[i], into)
+	}
+	return into
+}
+
+// proRunEndShape is the statistics-independent structural check of the run end CTE: its subtree
+// must hold a WindowAgg and no join node, whatever the row estimates are. A missing CTE re node
+// fails (it never skips), so a renamed CTE cannot make the check pass vacuously.
+func proRunEndShape(root *proPlanNode) (problems []string) {
+	re := proFindSubplan(root, "CTE re")
+	if re == nil {
+		return []string{"no node with Subplan Name \"CTE re\" in the plan"}
+	}
+	window := false
+	for _, nt := range proSubtreeNodeTypes(re, nil) {
+		if nt == "WindowAgg" {
+			window = true
+		}
+		if proJoinNodes[nt] {
+			problems = append(problems, "CTE re contains a "+nt)
+		}
+	}
+	if !window {
+		problems = append(problems, "CTE re contains no WindowAgg")
+	}
+	return problems
+}
+
 // TestAnalyticsPROutcomesGenericPlanLiveDB runs EXPLAIN (ANALYZE) of both statements under a
 // generic plan over a fixture with several runs per PR, merges in many buckets, and PRs both
 // inside and before the window, and fails when a guarded CTE is read per outer row.
@@ -61,6 +111,11 @@ func TestAnalyticsPROutcomesGenericPlanLiveDB(t *testing.T) {
 	seeded := proSeedPlanDB(ctx, t, admin, proPlanSpec{
 		OwnerPRs: 60, OwnerHeads: 50, OwnerEligible: 40, OwnerRunsPerPR: 3,
 		OtherPRs: 40, OtherRunsPerPR: 2,
+		// Many users with a few unreferenced runs each: the generic plan has no parameter value, so
+		// it estimates the owner's run rows as the table over the distinct users, a very low count.
+		// With that estimate the former run end join planned as a Nested Loop that rescanned sr per
+		// merge, so the rescan check below reproduces that defect only with this filler.
+		FillerUsers: 1500, FillerRunsPerUser: 3,
 	})
 	ownerArgs, allArgs := proCapturedArgs(t, seeded)
 
@@ -132,6 +187,9 @@ func TestAnalyticsPROutcomesGenericPlanLiveDB(t *testing.T) {
 		}
 		for _, r := range rescans {
 			t.Errorf("%s: CTE read per outer row under a generic plan: %s\n%s", c.name, r, proRender(root, 0))
+		}
+		for _, p := range proRunEndShape(root) {
+			t.Errorf("%s: run end CTE shape under a generic plan: %s\n%s", c.name, p, proRender(root, 0))
 		}
 		// The event lookup is the one per-PR probe, and it stays one probe per eligible PR.
 		proCheckEventProbe(t, c.name, root, c.eligible)
