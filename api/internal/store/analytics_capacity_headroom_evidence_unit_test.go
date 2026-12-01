@@ -1366,7 +1366,7 @@ func (r *hevTally) add(res hevCaseResult) {
 	}
 }
 
-// hevFinalVerdict renders the closing VERDICT line. PASS only when the run is a full one and no gated
+// hevFinalVerdict renders the closing VERDICT line. PASS-LIVE (live gates only; stored gate pending) only when the run is a full one and no gated
 // step failed, timed out or went unchecked and the test itself has not failed; a SMOKE line never
 // claims a pass, and a timeout or an unchecked workload never reads as a pass on either kind of run.
 // EXPLAIN and Phase B problems (InfoErrors) are printed but do not change the verdict.
@@ -1383,7 +1383,7 @@ func hevFinalVerdict(r hevTally) string {
 	case r.Missed > 0 || failed > 0 || r.Timeouts > 0 || r.NotChecked > 0 || r.TestFailed:
 		return fmt.Sprintf("VERDICT MISS %s (PASS is a full run with every gated combined p95 at most %s, every workload check completed and passed, no timeout and no failed step; the 5 minute stored gate is computed by the lead from the STORED-ESTIMATE lines)", counts, hevP95Limit)
 	}
-	return fmt.Sprintf("VERDICT PASS %s representativeness=PASS calendar=PASS (every gated combined p95 at most %s; the 5 minute stored gate is computed by the lead from the STORED-ESTIMATE lines)", counts, hevP95Limit)
+	return fmt.Sprintf("VERDICT PASS-LIVE %s representativeness=PASS calendar=PASS stored_gate=pending (every gated combined p95 at most %s; this is not a full go/no-go pass: the 5 minute stored gate is not evaluated here and is computed by the lead from the STORED-ESTIMATE lines)", counts, hevP95Limit)
 }
 
 // ---- tests ---------------------------------------------------------------------------------------
@@ -2037,8 +2037,13 @@ func TestHevFinalVerdictFullRunFailures(t *testing.T) {
 	ok := hevCaseOutcome("owner-7d", []time.Duration{time.Second}, false, false, false)
 	clean := hevTally{}
 	clean.add(ok)
-	if v := hevFinalVerdict(clean); !strings.HasPrefix(v, "VERDICT PASS ") {
-		t.Fatalf("a clean full run is not PASS: %s", v)
+	if v := hevFinalVerdict(clean); !strings.HasPrefix(v, "VERDICT PASS-LIVE ") {
+		t.Fatalf("a clean full run is not PASS-LIVE: %s", v)
+	}
+	// The harness never evaluates the 5 minute stored gate, so even a clean run must not claim a
+	// full go/no-go pass: it reads PASS-LIVE with the stored gate explicitly pending.
+	if v := hevFinalVerdict(clean); strings.HasPrefix(v, "VERDICT PASS ") || !strings.Contains(v, " stored_gate=pending ") {
+		t.Errorf("a clean run claims a full pass or hides the pending stored gate: %s", v)
 	}
 	// Every gated failure outside the per-case MISS and FAIL count must stop the PASS.
 	for name, mutate := range map[string]func(r *hevTally){
@@ -2061,7 +2066,7 @@ func TestHevFinalVerdictFullRunFailures(t *testing.T) {
 	// EXPLAIN and Phase B problems are reported but informational.
 	r = clean
 	r.InfoErrors = 2
-	if v := hevFinalVerdict(r); !strings.HasPrefix(v, "VERDICT PASS ") || !strings.Contains(v, "info_errors=2") {
+	if v := hevFinalVerdict(r); !strings.HasPrefix(v, "VERDICT PASS-LIVE ") || !strings.Contains(v, "info_errors=2") {
 		t.Errorf("informational errors must be printed and not gate: %s", v)
 	}
 	// A smoke run never claims a pass, and a failure on it reads FAIL.

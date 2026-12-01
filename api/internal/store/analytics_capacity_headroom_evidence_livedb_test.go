@@ -151,7 +151,8 @@ import (
 //     the planned rows, the full store and slot seeds), both preflights pass (a failed one ends the test
 //     before any verdict), every gated combined p95 is at most 4 s, no run timed out, and every workload
 //     check, the stored-estimate one included, completed and passed; MISS otherwise (the test fails). The
-//     VERDICT line is computed from every gated outcome and t.Failed(), so it prints PASS only when the
+//     VERDICT line is computed from every gated outcome and t.Failed(), so it prints PASS-LIVE (with
+//     stored_gate=pending: the 5 minute stored gate is not part of it) only when the
 //     test passes, and it carries timeouts, workload_not_checked, stored_estimate_failed and info_errors.
 //     A timed-out case prints n/a statistics and workload=not_checked. EXPLAIN and Phase B problems are
 //     informational: logged as INFO-ERROR lines and counted in info_errors, they do not fail the test or
