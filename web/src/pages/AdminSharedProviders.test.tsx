@@ -755,6 +755,8 @@ describe("AdminSharedProviders — organization key card", () => {
       mockApi.adminListSharedProviders.mockResolvedValue({ providers: [operator({ current_revision: 2 })] });
       fireEvent.click(form.getByRole("button", { name: "Save changes" }));
       await screen.findByText(/revision 2/);
+      // Flush the revision-2 commit's passive effects first, so the old reply is delivered after them.
+      await act(async () => {});
       // The refresh after the late reply fails, so only the reply itself could change what shows.
       mockApi.adminListSharedProviders.mockRejectedValue(new Error("network down"));
       const loadsBefore = listLoads();
