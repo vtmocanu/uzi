@@ -323,11 +323,22 @@ slot_state() { # pr head -> {pr,head,state,reason}
   runs=$(page_rows "repos/$repo/actions/runs?head_sha=$2&event=pull_request&per_page=100" workflow_runs) ||
     { out "$1" "$2" UNKNOWN 'head runs unreadable'; return; }
   now=${UZI_LANE_NOW:-$(date -u +%s)}
-  verdict=$(jq -cer --argjson now "$now" --argjson after "$idle_after" '
+  verdict=$(jq -cer --argjson now "$now" --argjson after "$idle_after" --argjson pr "$1" --arg head "$2" '
     [ .[] | select(.path==".github/workflows/ci.yml" or .path==".github/workflows/kind-smoke.yml") ] as $all
     | ($all | group_by(.path) | map(max_by(.id))) as $latest
     | ([$latest[]|"\(.name) run \(.id) attempt \(.run_attempt) \(.conclusion // .status)"]|join(", ")) as $what
-    | if ($latest|length)!=2 then ["UNKNOWN","CI or KinD Smoke missing on the granted head"]
+    | if ($all|map(.id)|unique|length)!=($all|length)
+          or any($all[]; (.id|type=="number" and .>0 and .==floor)|not)
+        then ["UNKNOWN","duplicate or invalid run IDs on the granted head"]
+      elif any($all[]; .head_sha!=$head
+          or (((.pull_requests // []) | any(.[]; .number==$pr)) | not))
+        then ["UNKNOWN","a CI or KinD run is not tied to this PR and head"]
+      elif any($all[]; ((.run_attempt|type=="number" and .>=1 and .==floor)|not)
+          or (.status|type)!="string"
+          or (.status=="completed" and ((.conclusion|type)!="string"
+              or ((.updated_at|type)!="string") or ((.updated_at|try fromdateiso8601 catch null)==null))))
+        then ["UNKNOWN","incomplete run record on the granted head"]
+      elif ($latest|length)!=2 then ["UNKNOWN","CI or KinD Smoke missing on the granted head"]
       elif any($all[]; .status!="completed") then ["BUSY","an attempt is active: " + $what]
       elif all($latest[]; .conclusion|IN("failure","timed_out","startup_failure")|not) then ["DONE",$what]
       else ($latest | map(.updated_at|fromdateiso8601) | max) as $end

@@ -128,8 +128,10 @@ current `main` with one `main` CI per batch, fixing forward. Releases still gate
 - **Docs-only main-CI pilot** (user delegated the call to lead and buddy, 2026-12-01):
   the lane owner may use the low-risk main-CI option below without a per-PR user request
   for a reviewed docs-only PR (no code, script, workflow, migration or generated file),
-  merged from a `main` whose latest CI and KinD are green. Allow at most two such
-  unverified merges since the last green main coverage. The PRs must share no files.
+  merged when CI and KinD Smoke are green at the recorded baseline `main` SHA. Allow at
+  most two such unverified merges since that coverage. Merge the second only while the
+  record shows exactly one outstanding merge, its main CI and KinD are verified in
+  flight on that merge SHA or a descendant, and no red is known. The PRs share no files.
   Keep the count in the lane owner's shared merge-lane record: the green baseline main
   SHA, then each outstanding PR number, head SHA and merge SHA. Clear the entries only
   when successful main CI and KinD Smoke cover the latest outstanding merge SHA or a
