@@ -67,6 +67,8 @@ import (
 //	T18 TestHomeOwnerKey_ClearsTheOwnersRowWhenTheHookNamedAStaleId
 //	T19 TestHomeGate_*, TestHomeSend_*
 //	also: TestHomeTokenSwitch_*, TestHomeSweep_*, TestHomeFence_ErrorSendsNothing..., TestHomePanic_*
+//	also: TestHomeNoBotToken_*, TestHomeInstallUnavailable_*, TestHomePoster_*, and the mutation-proof
+//	regressions at the end of the file
 
 const hpInstall = "E1|T1|A1" // what routeHomeOpened builds from the shared grid and "A1"
 
@@ -1023,7 +1025,15 @@ func (e *hpEnv) open(slackID, hash string) {
 // progress (a spin).
 func (e *hpEnv) run(d time.Duration) {
 	e.t.Helper()
+	e.runWakes(d)
+}
+
+// runWakes is run, and returns how many times the publisher woke (the timer fired, or an input was
+// already due) inside d.
+func (e *hpEnv) runWakes(d time.Duration) int {
+	e.t.Helper()
 	end := e.clock.at().Add(d)
+	wakes := 0
 	for i := 0; ; i++ {
 		if i > 200000 {
 			e.t.Fatalf("the publisher is spinning: still has work after %d wakes", i)
@@ -1033,12 +1043,14 @@ func (e *hpEnv) run(d time.Duration) {
 		if !ok || wake.After(end) {
 			break
 		}
+		wakes++
 		if wake.After(e.clock.at()) {
 			e.clock.Set(wake)
 		}
 	}
 	e.clock.Set(end)
 	e.drain()
+	return wakes
 }
 
 // advance moves the clock and drains what became ready.
@@ -2780,5 +2792,296 @@ func TestHomeLogs_CarryNoIdentifiersAndRedactErrors(t *testing.T) {
 	}
 	if got := strings.Count(logs, "home installation"); got != 1 {
 		t.Errorf("the installation key must be logged once when it changes, got %d lines", got)
+	}
+}
+
+// ---- no bot token configured (the default state of a fresh install) ------------------------------
+
+// hpTokenAPI is the fake workspace behind the PRODUCTION poster's token read: InstallClient fails
+// the way slackPoster.InstallClient does while no bot token is set, and the fake Slack answers once
+// there is one.
+type hpTokenAPI struct {
+	*hpSlack
+	poster *slackPoster
+}
+
+var _ homeAPI = (*hpTokenAPI)(nil)
+
+func (a *hpTokenAPI) InstallClient(ctx context.Context) (*homeClient, string, error) {
+	if _, err := a.poster.token(ctx); err != nil {
+		return nil, "", err
+	}
+	return a.hpSlack.InstallClient(ctx)
+}
+
+// warnLines is the Warn records of a log buffer.
+func warnLines(logs string) []string {
+	var out []string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "level=WARN") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func TestHomePoster_AnUnsetBotTokenIsTheExportedSentinel(t *testing.T) {
+	ctx := context.Background()
+	p := NewPoster(func(context.Context) (string, error) { return "", nil }, nil, NewSlackBudget())
+	if _, _, err := p.(homeAPI).InstallClient(ctx); !errors.Is(err, ErrSlackBotTokenNotConfigured) {
+		t.Errorf("InstallClient with no token: err = %v, want ErrSlackBotTokenNotConfigured", err)
+	}
+	if _, err := p.Post(ctx, "C1", "", "x"); !errors.Is(err, ErrSlackBotTokenNotConfigured) {
+		t.Errorf("Post with no token: err = %v, want ErrSlackBotTokenNotConfigured", err)
+	}
+
+	boom := errors.New("hp: settings read failed")
+	p = NewPoster(func(context.Context) (string, error) { return "", boom }, nil, NewSlackBudget())
+	_, _, err := p.(homeAPI).InstallClient(ctx)
+	if !errors.Is(err, boom) || errors.Is(err, ErrSlackBotTokenNotConfigured) {
+		t.Errorf("a failing token read: err = %v, want that error and not the sentinel", err)
+	}
+}
+
+// With no bot token every pass, clear and open of the publisher fails at the installation bind. That
+// is not a fault, so it logs no Warn, wakes once per homeSweepInterval instead of backing off (5 s,
+// doubling, 60 s, which is a Warn a minute for good), drops an open (opens arrive only over the
+// socket, which needs a token) and keeps the revocation work for the day a token appears. Nothing
+// here looks at slack_enabled: a clear is still owed when Slack is off but a token is set.
+func TestHomeNoBotToken_StaysQuietForAnHourAndKeepsTheRevocationWork(t *testing.T) {
+	e := newHPEnv(t)
+	e.open("U2", "")
+	e.open("U3", "")
+	e.drain()
+	if e.view("U2") != "view" || e.view("U3") != "view" {
+		t.Fatalf("setup: Slack shows %q for U2 and %q for U3", e.view("U2"), e.view("U3"))
+	}
+	calls, claims := len(e.slack.calls()), e.store.count("ClaimSlackHomeRecheck")
+
+	// The process now runs with no bot token (a restart on an install whose token was removed).
+	var mu sync.Mutex
+	token := ""
+	poster := NewPoster(func(context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return token, nil
+	}, nil, e.budget).(*slackPoster)
+	pub, err := newHomePublisher(e.cfg, &hpTokenAPI{hpSlack: e.slack, poster: poster})
+	if err != nil {
+		t.Fatalf("newHomePublisher: %v", err)
+	}
+	e.pub = pub
+
+	// Two links ended while there was no token: U2's is named by its hook clear alone, U3's only by
+	// its owner key (which rechecks every populated row of that owner).
+	e.store.unlink("U2")
+	e.store.unlink("U3")
+	e.pub.LinkChanged([]string{"U2"}, uuid.Nil)
+	e.pub.LinkChanged(nil, hpC)
+	e.open("U1", "") // dropped: there is no token to publish with
+
+	wakes := e.runWakes(time.Hour)
+	if wakes > 13 {
+		t.Errorf("%d wakes in an hour with no bot token, want about one per %v", wakes, homeSweepInterval)
+	}
+	if warns := warnLines(e.logs.String()); len(warns) != 0 {
+		t.Errorf("%d Warn records in an hour with no bot token, want none; the first: %s", len(warns), warns[0])
+	}
+	if got := len(e.slack.calls()); got != calls {
+		t.Errorf("%d views.publish calls were made with no bot token", got-calls)
+	}
+	if got := e.store.count("ClaimSlackHomeRecheck"); got != claims {
+		t.Errorf("%d repair passes ran with no bot token", got-claims)
+	}
+	if e.view("U2") != "view" || e.view("U3") != "view" {
+		t.Fatalf("Slack shows %q for U2 and %q for U3: nothing could have been sent without a token", e.view("U2"), e.view("U3"))
+	}
+
+	// The token appears: the queued hook clear and owner key (not lost, not given up on) run within
+	// one interval.
+	mu.Lock()
+	token = "tok"
+	mu.Unlock()
+	e.store.errs["ClaimSlackHomeRecheck"] = errHPDB // the repair sweep must not be what clears them
+	e.run(homeSweepInterval + time.Second)
+	for _, id := range []string{"U2", "U3"} {
+		if e.view(id) != "link" {
+			t.Errorf("%s's revoked Home shows %q once the token appeared, want the link prompt", id, e.view(id))
+		}
+		if r := e.mustRow(id); r.hasRunData {
+			t.Errorf("%s's ledger row still says run data may be shown: %+v", id, r)
+		}
+	}
+	if got := len(e.slack.populated("U1")); got != 0 {
+		t.Errorf("the open dropped while there was no token was served later: %d populated views", got)
+	}
+}
+
+// An installation error that is not "no token" (a failing settings read, auth.test refusing) is a
+// fault: it still warns and backs off 5 s, doubling.
+func TestHomeInstallUnavailable_OtherErrorsStillWarnAndBackOff(t *testing.T) {
+	e := newHPEnv(t, withoutStartup())
+	e.slack.instErr = errHPDB
+	e.pub.LinkChanged([]string{"U1"}, uuid.Nil)
+	// The clear and the startup pass fail at +0 s and again at +5 s, +15 s and +35 s (5, 10, 20, 40 s).
+	if wakes := e.runWakes(time.Minute); wakes != 3 {
+		t.Errorf("%d wakes in the first minute of a failing installation, want the 5 s, 10 s, 20 s backoff (3)", wakes)
+	}
+	if len(warnLines(e.logs.String())) == 0 {
+		t.Error("a failing installation logged no Warn")
+	}
+}
+
+// ---- mutation-proof regressions ----------------------------------------------------------------
+//
+// Each test below passes on the publisher as written and fails on one named mutant of it; the
+// mutants are in the comments.
+
+// gate() spaces the next Home read from the later of the last read and the last populated attempt
+// (mutant: spacing from the last read only). The fence statement returns 6 s after the read, so the
+// send is stamped 6 s after it: the read spacing alone would let the next read go at +10 s, the
+// send's spacing makes it wait until +16 s.
+func TestHomeGate_SpacingRunsFromTheLastPopulatedSendNotJustTheLastRead(t *testing.T) {
+	e := newHPEnv(t)
+	t0 := e.clock.at()
+	n := 0
+	e.store.afterUpsert = func(string) {
+		if n++; n == 1 {
+			e.clock.Advance(6 * time.Second)
+		}
+	}
+	e.open("U1", "")
+	e.drain()
+	pops := e.slack.populated("U1")
+	if len(pops) != 1 || !pops[0].at.Equal(t0.Add(6*time.Second)) {
+		t.Fatalf("setup: want one populated send at +6 s, got %+v", pops)
+	}
+	e.open("U1", e.slack.hash("U1")) // at +6 s
+	e.drain()
+	if got := e.src.readsOf(hpA); got != 1 {
+		t.Fatalf("an open 0 s after a send read the Home again: %d reads", got)
+	}
+	e.advance(4 * time.Second) // +10 s: 10 s after the read, only 4 s after the send
+	if got := e.src.readsOf(hpA); got != 1 {
+		t.Errorf("the Home was read %d times at +10 s: the spacing must run from the send at +6 s, not only the read", got)
+	}
+	e.advance(6 * time.Second) // +16 s: 10 s after the send
+	if got := e.src.readsOf(hpA); got != 2 {
+		t.Errorf("the deferred open did not read at +16 s: %d reads", got)
+	}
+}
+
+// The publisher's own gates are non-consuming; only the poster spends a token, once per call
+// (mutant: the pre-fence gate in run() admits with the consuming Admit instead of Admissible). The
+// fake poster spends exactly as the production one does, so the bucket must have lost exactly one
+// token per views.publish that reached it.
+func TestHomeBudget_ThePublisherSpendsNoTokenOfItsOwn(t *testing.T) {
+	e := newHPEnv(t)
+	e.open("U1", "")
+	e.drain()
+	calls := len(e.slack.calls()) // the bootstrap view and the populated view
+	if calls != 2 {
+		t.Fatalf("setup: %d views.publish calls, want 2: %v", calls, sequence(e.slack.calls()))
+	}
+	e.budget.mu.Lock()
+	got := e.budget.methods[MethodViewsPublish].tokens
+	e.budget.mu.Unlock()
+	if want := viewsPublishCapacity - float64(calls); got != want {
+		t.Errorf("the views.publish bucket holds %v tokens after %d calls, want %v: a publisher gate consumed a token", got, calls, want)
+	}
+}
+
+// When the handoff's inline clear fails and must retry, the open stays pending behind the clear's
+// next attempt, so B's Home is published without another event (mutant: the handoff finishes the
+// open instead of deferring it to the clear's retryAt).
+func TestHomeHandoff_FailedInlineClearKeepsTheOpenPendingBehindItsRetry(t *testing.T) {
+	e, t0, _ := handoffEnv(t, 0)
+	e.slack.once(func(c hpCall) bool { return isEmpty(c) && c.at.After(t0) }, actErrLost) // B's inline clear is lost
+	e.run(2 * time.Minute)
+	if got := len(e.slack.populated("U1")); got != 2 {
+		t.Fatalf("B's open never finished after its inline clear failed: %v", sequence(e.slack.calls()))
+	}
+	if got := e.slack.viewFP(hpInstall, "U1"); got != hpFP(hpData(2)) {
+		t.Errorf("Slack does not show B's Home: %q", e.view("U1"))
+	}
+}
+
+// An ambiguous failure of a clear forgets the hash and the fingerprint, exactly as an ambiguous
+// failure of a populated publish does (mutant: sendClear's failure branch keeps the cache). The clear
+// (the link prompt, after a deactivation) may have been applied, so after the same link (same
+// generation) is back, a hashless open must publish the Home again instead of trusting the
+// fingerprint of a view Slack may no longer show.
+func TestHomeClear_AmbiguousFailureForgetsTheFingerprint(t *testing.T) {
+	e := newHPEnv(t)
+	e.open("U1", "")
+	e.drain()
+	if e.view("U1") != "view" {
+		t.Fatalf("setup: Slack shows %q", e.view("U1"))
+	}
+	e.slack.once(isEmpty, actErrApplied) // the link prompt is applied, but the call reports an error
+	e.revoke("U1", hpA)
+	e.drain()
+	if e.view("U1") != "link" {
+		t.Fatalf("setup: Slack shows %q after the ambiguous clear, want the link prompt", e.view("U1"))
+	}
+	e.store.link("U1", hpA, "gA") // the same link (same generation) is back
+	e.advance(homeSpacing)
+	e.open("U1", "") // an open with no view key
+	e.run(30 * time.Second)
+	if e.view("U1") != "view" {
+		t.Errorf("Slack shows %q: the fingerprint survived an ambiguous clear and the Home was never republished", e.view("U1"))
+	}
+}
+
+// A populated row is "owned by the current link" only when BOTH the user and the link generation
+// match; either one differing sends the neutral view (mutants: the recheck compares the user only,
+// or the generation only).
+func TestHomeRecheck_ABindingThatDiffersInUserOrGenerationIsCleared(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		user uuid.UUID
+		gen  string
+	}{
+		{"same user, new link generation", hpA, "gA2"},
+		{"other user, same generation string", hpB, "gA"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHPEnv(t)
+			e.open("U1", "")
+			e.drain()
+			if e.view("U1") != "view" {
+				t.Fatalf("setup: Slack shows %q", e.view("U1"))
+			}
+			e.store.link("U1", tc.user, tc.gen)
+			e.pub.LinkChanged([]string{"U1"}, hpA)
+			e.drain()
+			if e.view("U1") != "blank" {
+				t.Errorf("Slack shows %q, want the neutral view for a row the current link does not own", e.view("U1"))
+			}
+			if r := e.mustRow("U1"); r.hasRunData {
+				t.Errorf("the row still says run data may be shown: %+v", r)
+			}
+		})
+	}
+}
+
+// pickHash prefers the remembered hash over an event hash that arrived no later than it (mutant: the
+// event hash always wins). The only reachable tie is an event arriving at the very instant of our
+// acknowledgement (hashAt and ackAt are always set together, so any later arrival is after both and
+// any earlier one is discarded): on a tie our own hash wins, and the publish does not hit a
+// hash_conflict.
+func TestHomeHash_EventHashArrivingAtTheInstantOfOurAckLosesToOurHash(t *testing.T) {
+	e := newHPEnv(t)
+	e.open("U1", "")
+	e.drain() // cold open: the bootstrap view and the populated view, acknowledged at t0
+	e.src.set(hpA, hpData(9))
+	e.open("U1", "hash-of-a-view-we-never-put-there") // arrives at t0 exactly: a tie with our acknowledgement
+	e.run(30 * time.Second)
+	pops := e.slack.populated("U1")
+	if len(pops) != 2 {
+		t.Fatalf("want the cold publish and the republish, got %v", sequence(e.slack.calls()))
+	}
+	if pops[1].reqHash != pops[0].newHash || pops[1].outcome != "applied" {
+		t.Errorf("the republish used hash %q (outcome %s), want our own acknowledged hash %q", pops[1].reqHash, pops[1].outcome, pops[0].newHash)
 	}
 }

@@ -514,6 +514,20 @@ func (p *HomePublisher) bind(ctx context.Context) (*homeBind, error) {
 	return &homeBind{c: c, key: key}, nil
 }
 
+// bindFailed logs a failed bind and reports whether it only means no bot token is configured, the
+// default state of a fresh install. That is not a fault: it logs at Debug, and the caller waits a
+// whole homeSweepInterval instead of backing off, because only someone adding the token changes
+// it. It does not look at slack_enabled: a clear is still owed when Slack is disabled but a token
+// is set. Any other bind error is a fault and warns (throttled).
+func (p *HomePublisher) bindFailed(err error) (noToken bool) {
+	if errors.Is(err, ErrSlackBotTokenNotConfigured) {
+		p.log.Debug("slacksvc: home installation unavailable: no bot token configured")
+		return true
+	}
+	p.warn("home installation unavailable", err)
+	return false
+}
+
 // installChanged resets everything keyed by Slack id (hashes, spacing, fingerprints, and in M2 the
 // viewer index and permalinks) and the delivery verifier's DM cache, which are only valid for the
 // installation they were filled under. The re-check queue and any running sweep belong to the old
@@ -783,7 +797,12 @@ func (p *HomePublisher) clearInline(ctx context.Context, b *homeBind, slackID st
 func (p *HomePublisher) runClear(ctx context.Context, c *homeClear) {
 	b, err := p.bind(ctx)
 	if err != nil {
-		p.warn("home installation unavailable", err)
+		if p.bindFailed(err) {
+			// No bot token: the clear stays queued (a token may be added later), a wake per interval
+			// and no failure counted.
+			p.requeueClear(c, p.now().Add(homeSweepInterval), false)
+			return
+		}
 		p.requeueClear(c, p.now().Add(homeBackoffDelay(c.fails)), true)
 		return
 	}
@@ -813,9 +832,9 @@ func (p *HomePublisher) requeueClear(c *homeClear, at time.Time, failed bool) {
 // runOwner rechecks every populated row of one owner: each becomes a hook clear, which compares it
 // with the current link. A full page also requests a sweep.
 func (p *HomePublisher) runOwner(ctx context.Context, j *homeOwnerJob) {
-	retry := func() {
+	retry := func(at time.Time, fails int) {
 		next := *j
-		next.readyAt, next.fails = p.now().Add(homeBackoffDelay(j.fails)), j.fails+1
+		next.readyAt, next.fails = at, fails
 		p.mu.Lock()
 		if _, ok := p.hookOwners.get(j.owner); !ok {
 			if p.hookOwners.size() >= homeInputCap {
@@ -828,10 +847,16 @@ func (p *HomePublisher) runOwner(ctx context.Context, j *homeOwnerJob) {
 		}
 		p.mu.Unlock()
 	}
+	backoff := func() { retry(p.now().Add(homeBackoffDelay(j.fails)), j.fails+1) }
 	b, err := p.bind(ctx)
 	if err != nil {
-		p.warn("home installation unavailable", err)
-		retry()
+		if p.bindFailed(err) {
+			// No bot token: the owner key stays queued (a token may be added later), a wake per
+			// interval and no failure counted.
+			retry(p.now().Add(homeSweepInterval), 0)
+			return
+		}
+		backoff()
 		return
 	}
 	rows, err := db(ctx, func(c context.Context) ([]store.SlackHomeView, error) {
@@ -839,7 +864,7 @@ func (p *HomePublisher) runOwner(ctx context.Context, j *homeOwnerJob) {
 	})
 	if err != nil {
 		p.warn("home owner rows read failed", err)
-		retry()
+		backoff()
 		return
 	}
 	p.mu.Lock()
@@ -875,7 +900,9 @@ func deferAttempt(at time.Time) homeAttempt { return homeAttempt{next: homeNextD
 func (p *HomePublisher) runOpen(ctx context.Context, o *homeOpenJob) {
 	b, err := p.bind(ctx)
 	if err != nil {
-		p.warn("home installation unavailable", err)
+		if p.bindFailed(err) {
+			return // no bot token: opens arrive only over the socket, which needs one; drop it
+		}
 		p.deferOpen(o, p.failAt(&o.fails))
 		return
 	}
@@ -1267,7 +1294,12 @@ func (p *HomePublisher) runPassJob(ctx context.Context) {
 func (p *HomePublisher) pass(ctx context.Context) {
 	b, err := p.bind(ctx)
 	if err != nil {
-		p.warn("home installation unavailable", err)
+		if p.bindFailed(err) {
+			// No bot token: not a read error (no backoff, sweepFails unchanged); look again in a
+			// whole interval. runPassJob made the sweep, so sweepRetryAt is what passDue reads.
+			p.sweepRetryAt = p.now().Add(homeSweepInterval)
+			return
+		}
 		p.passFailed()
 		return
 	}

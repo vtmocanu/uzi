@@ -19,7 +19,10 @@ import (
 // a repair sweep stops looking for more.
 const HomeRecheckBatch = 200
 
-// HomeData is everything one Home render reads for one uzi user, from one coherent read.
+// HomeData is everything one Home render reads for one uzi user. It is not one coherent read: the
+// only implementation (slackHomeSource.Home in cmd/server) reads the open decisions, the run list
+// and the usage separately, so a run whose status changes between those reads can show in two
+// sections until the next refresh. ReadAt is stamped before the first of them.
 type HomeData struct {
 	// Decisions are the viewer's open gates and questions, oldest waiting first, at most 11 (the
 	// 10 shown plus one to prove there are more). They are not bounded by Runs: an old plan gate

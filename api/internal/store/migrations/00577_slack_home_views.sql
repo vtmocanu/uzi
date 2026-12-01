@@ -64,9 +64,12 @@ $$;
 -- +goose Down
 -- Rolling back forgets which Homes may show run data. Precondition: the query
 --   SELECT count(*) FROM slack_home_views WHERE has_run_data
--- must return 0 first (wait for the publisher's recheck to clear them, or empty each Home by
--- hand). Otherwise those Homes keep showing run data in Slack after the rollback, because this
--- ledger was the only record of them and the older code never clears a Home.
+-- must return 0 first. The publisher's recheck lowers a row only for a Home whose link ended or
+-- changed; a Home whose link is still current legitimately shows its owner's runs, so its row stays
+-- counted and the recheck leaves it alone. End those links first (a link that ends empties its
+-- Home), or accept that those Homes keep their last view in Slack after the rollback: this ledger
+-- was the only record of them and the older code never clears a Home. See "Rolling back uzi" in
+-- docs/slack.md.
 DROP FUNCTION IF EXISTS fn_slack_link_generation(text, timestamptz);
 DROP INDEX IF EXISTS slack_home_views_owner_idx;
 DROP INDEX IF EXISTS slack_home_views_recheck_idx;

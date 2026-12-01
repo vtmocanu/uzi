@@ -16,9 +16,12 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// The wiring main.go does for the Slack App Home (PRD #4848): the publisher takes the type
-// main.go hands it at every seam, and the event handlers built the way main.go builds them reach
-// both the message and the Home consumer.
+// Compile-time checks that the types main.go passes at each Slack App Home seam still fit: a
+// *Replier and a *HomePublisher go into EventHandlers, the publisher's LinkChanged method value is
+// the callback both link-change registrations take, and the settings accessor and the delivery
+// verifier's Reset match the publisher's config. They check types only: nothing here reads or runs
+// main.go. That main.go makes those calls, with those values and in that order, is pinned from its
+// source in slack_home_main_wiring_test.go.
 var (
 	_ slacksvc.MessageHandler    = slacksvc.EventHandlers{Messages: (*slacksvc.Replier)(nil), Home: (*slacksvc.HomePublisher)(nil)}
 	_ slacksvc.HomeOpenedHandler = (*slacksvc.HomePublisher)(nil)
@@ -288,15 +291,18 @@ func TestSlackHomePublisherBuildsFromProductionWiring(t *testing.T) {
 }
 
 // Wrapping the replier in EventHandlers must not change what a thread reply does: the message
-// reaches the Messages handler, and a nil Home leaves the message path intact too.
+// reaches the Messages handler, and a nil Home leaves the message path intact too. The publisher
+// here gets the one budget its poster draws on, which is what NewHomePublisher's contract asks for;
+// that main.go does the same is pinned in slack_home_main_wiring_test.go.
 func TestSlackEventHandlersKeepMessagesWired(t *testing.T) {
 	var got []slacksvc.MessageReply
 	rec := recordingMessages{got: &got}
+	budget := slacksvc.NewSlackBudget()
 	pub, err := slacksvc.NewHomePublisher(slacksvc.HomePublisherConfig{
 		Store:  store.New(nil),
 		Source: newSlackHomeSource(store.New(nil)),
-		Poster: slacksvc.NewPoster(func(context.Context) (string, error) { return "xoxb-test", nil }, &http.Client{}, slacksvc.NewSlackBudget()),
-		Budget: slacksvc.NewSlackBudget(),
+		Poster: slacksvc.NewPoster(func(context.Context) (string, error) { return "xoxb-test", nil }, &http.Client{}, budget),
+		Budget: budget,
 	})
 	if err != nil {
 		t.Fatalf("NewHomePublisher: %v", err)

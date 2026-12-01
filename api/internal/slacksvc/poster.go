@@ -12,6 +12,12 @@ import (
 	"github.com/slack-go/slack"
 )
 
+// ErrSlackBotTokenNotConfigured is what a production poster call that needs the bot token returns
+// when none is set (the default state of a fresh install). It is not a fault: the App Home publisher
+// tells it apart (errors.Is) from a failing Slack or settings read, so an install with no token
+// stays quiet.
+var ErrSlackBotTokenNotConfigured = errors.New("slack: bot token not configured")
+
 // slackPoster is the production Poster: it builds a bot-token Web API client per
 // call from the CURRENT token (settings.SlackBotToken) so a hot token rotation is
 // picked up mid-run, bounded by the shared Slack HTTP client.
@@ -50,7 +56,7 @@ func (p *slackPoster) token(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if tok == "" {
-		return "", errors.New("slack: bot token not configured")
+		return "", ErrSlackBotTokenNotConfigured
 	}
 	return tok, nil
 }
