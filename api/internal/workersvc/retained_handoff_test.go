@@ -274,9 +274,11 @@ func TestRetainedHandoffRefusalReasons(t *testing.T) {
 func TestAdmitRetainedHandoff(t *testing.T) {
 	id := uuid.New()
 	gen := int64(3)
-	req := StateRequest{ClaimGeneration: &gen, PresentationID: &id}
+	sess := "sess-1"
+	req := StateRequest{ClaimGeneration: &gen, PresentationID: &id, SessionID: &sess}
 	run := func(status string) store.Run {
-		return store.Run{Status: status, ClaimGeneration: 3, GatePresentationID: pgtype.UUID{Bytes: id, Valid: true}}
+		return store.Run{Status: status, ClaimGeneration: 3, GatePresentationID: pgtype.UUID{Bytes: id, Valid: true},
+			SessionID: pgtype.Text{String: sess, Valid: true}}
 	}
 	retain := gateDecision{class: gateClassRetain}
 	for name, tc := range map[string]struct {
@@ -305,6 +307,12 @@ func TestAdmitRetainedHandoff(t *testing.T) {
 			return r
 		}(), true, retain, false},
 		"no current id": {func() store.Run { r := run("claimed"); r.GatePresentationID = pgtype.UUID{}; return r }(), true, retain, false},
+		"session moved": {func() store.Run {
+			r := run("claimed")
+			r.SessionID = pgtype.Text{String: "sess-2", Valid: true}
+			return r
+		}(), true, retain, false},
+		"no locked session": {func() store.Run { r := run("awaiting_approval"); r.SessionID = pgtype.Text{}; return r }(), true, retain, false},
 	} {
 		err := admitRetainedHandoff(tc.run, req, tc.tracked, tc.d)
 		if tc.ok != (err == nil) {

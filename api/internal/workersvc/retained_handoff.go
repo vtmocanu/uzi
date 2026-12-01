@@ -234,7 +234,10 @@ func validateRetainedHandoffShape(wkr store.Worker, req StateRequest) error {
 func admitRetainedHandoff(owned store.Run, req StateRequest, tracked bool, d gateDecision) error {
 	if !tracked || d.class != gateClassRetain || d.refusal != nil ||
 		req.ClaimGeneration == nil || owned.ClaimGeneration != *req.ClaimGeneration || owned.ClaimReleasedAt.Valid ||
-		req.PresentationID == nil || !owned.GatePresentationID.Valid || uuid.UUID(owned.GatePresentationID.Bytes) != *req.PresentationID {
+		req.PresentationID == nil || !owned.GatePresentationID.Valid || uuid.UUID(owned.GatePresentationID.Bytes) != *req.PresentationID ||
+		// The gate digest excludes the session, so a same-id report could otherwise retain the gate
+		// while SetRunAwaitingApproval writes a different session: require the locked session.
+		req.SessionID == nil || !owned.SessionID.Valid || owned.SessionID.String == "" || *req.SessionID != owned.SessionID.String {
 		return ErrRetainedHandoffRefused
 	}
 	switch owned.Status {
