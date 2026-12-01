@@ -37,7 +37,7 @@ func newFakeSocketServer(t *testing.T, envelopes ...string) *fakeSocketServer {
 	t.Helper()
 	f := &fakeSocketServer{ackedCh: make(chan string, 16)}
 	f.ws = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := websocket.Accept(w, r, nil)
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"api.slack.com"}})
 		if err != nil {
 			return
 		}

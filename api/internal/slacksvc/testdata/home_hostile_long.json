@@ -1,0 +1,18 @@
+[
+  {"type":"header","text":{"type":"plain_text","text":"Your uzi","emoji":true},"block_id":"home_header"},
+  {"type":"context","block_id":"home_stat","elements":[{"type":"plain_text","text":"Last 7 days: 0 tokens","emoji":true}]},
+  {"type":"context","block_id":"home_updated","elements":[{"type":"mrkdwn","text":"Updated \u003c!date^1795962730^{date_short_pretty} {time}|2026-11-29 14:32 UTC\u003e"}]},
+  {"type":"divider","block_id":"home_div_top"},
+  {"type":"section","text":{"type":"mrkdwn","text":"*Waiting on you*"},"block_id":"home_waiting_title"},
+  {"type":"context","block_id":"home_waiting_empty","elements":[{"type":"plain_text","text":"Nothing is waiting on you.","emoji":true}]},
+  {"type":"divider","block_id":"home_div_waiting"},
+  {"type":"section","text":{"type":"mrkdwn","text":"*Running*"},"block_id":"home_running_title"},
+  {"type":"context","block_id":"home_running_empty","elements":[{"type":"plain_text","text":"Nothing is running.","emoji":true}]},
+  {"type":"divider","block_id":"home_div_running"},
+  {"type":"section","text":{"type":"mrkdwn","text":"*Finished in the last 24 h*"},"block_id":"home_finished_title"},
+  {"type":"section","text":{"type":"plain_text","text":"❌ Failed · ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…#4801 · ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…","emoji":true},"block_id":"home_row_finished_0","accessory":{"type":"button","text":{"type":"plain_text","text":"Open in uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs/00000000-0000-4000-8000-000000000001"}},
+  {"type":"context","block_id":"home_ctx_finished_0","elements":[{"type":"plain_text","text":"ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…","emoji":true},{"type":"mrkdwn","text":"finished \u003c!date^1795959130^{date_short_pretty} {time}|2026-11-29 13:32 UTC\u003e"}]},
+  {"type":"divider","block_id":"home_div_finished"},
+  {"type":"context","block_id":"home_footer","elements":[{"type":"plain_text","text":"Running and finished show your newest 200 runs.","emoji":true}]},
+  {"type":"actions","block_id":"home_footer_actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Open uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs"}]}
+]

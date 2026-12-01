@@ -1066,11 +1066,11 @@ func rootBlocksLabelled(rc store.GetSlackRunContextRow, base, emoji, label strin
 // weekly_reserve hold. It is a system park, not an owner or lead pause, so the notices name the
 // reserve and how it ends instead of the neutral owner-pause wording.
 func weeklyReserveHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "paused" && rc.HoldReason.Valid && rc.HoldReason.String == "weekly_reserve"
+	return glyphFactsOfRow(rc).weeklyReserveHold()
 }
 
 func providerHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "paused" && rc.HoldReason.Valid && rc.HoldReason.String == "provider_unavailable"
+	return glyphFactsOfRow(rc).providerHold()
 }
 
 // providerStateDetail uses only the stored provider projection. Generic recovery
@@ -1113,7 +1113,7 @@ func providerStateDetail(rc store.GetSlackRunContextRow) string {
 const spendLimitCause = "anthropic_spend_limit"
 
 func spendLimitHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "recovery_wait" && rc.RecoveryWaitCause.Valid && rc.RecoveryWaitCause.String == spendLimitCause
+	return glyphFactsOfRow(rc).spendLimitHold()
 }
 
 // spendLimitStateDetail names the owner's ways out of an Anthropic spend-limit hold. The switch
@@ -1503,7 +1503,7 @@ func cancelledThreadBlocks(linkElem func() (slack.MixedElement, bool)) []slack.B
 // providerGatewayPark reports a provider-bound run's gateway-limit park (PRD #4320 module 5). The
 // type is server-allowlisted, so an exact comparison to one fixed literal is the whole check.
 func providerGatewayPark(rc store.GetSlackRunContextRow) bool {
-	return rc.RateLimitType.Valid && rc.RateLimitType.String == workersvc.RateLimitTypeProviderGatewayLimit
+	return glyphFactsOfRow(rc).providerGatewayPark()
 }
 
 // providerGatewayDetail is the context line of a provider gateway-limit park: when uzi retries (the
@@ -1511,15 +1511,21 @@ func providerGatewayPark(rc store.GetSlackRunContextRow) bool {
 // is recorded (the fourth gateway park onward). It names no subscription window or reset, and the
 // provider's name is not on the run context row yet, so the line says "your provider".
 func providerGatewayDetail(rc store.GetSlackRunContextRow) string {
+	return providerGatewayDetailOf(parkFactsOfRow(rc, nil, "", false))
+}
+
+// providerGatewayDetailOf is providerGatewayDetail over parkFacts, so the card, the thread and the
+// App Home word the park alike.
+func providerGatewayDetailOf(f parkFacts) string {
 	var b strings.Builder
-	if rc.RetryNotBefore.Valid {
+	if f.RetryNotBefore != nil {
 		fmt.Fprintf(&b, "your provider's gateway is rate limiting; retrying <!date^%d^{time}|%s>",
-			rc.RetryNotBefore.Time.Unix(), rc.RetryNotBefore.Time.UTC().Format("15:04 MST"))
+			f.RetryNotBefore.Unix(), f.RetryNotBefore.UTC().Format("15:04 MST"))
 	} else {
-		b.WriteString("your provider's gateway is rate limiting; waiting for you to resume from the run page or `uzi run resume " + rc.ID.String() + "`")
+		b.WriteString("your provider's gateway is rate limiting; waiting for you to resume from the run page or `uzi run resume " + f.ID.String() + "`")
 	}
-	if rc.LimitWaitCount > 1 {
-		fmt.Fprintf(&b, " (pause %d)", rc.LimitWaitCount)
+	if f.LimitWaitCount > 1 {
+		fmt.Fprintf(&b, " (pause %d)", f.LimitWaitCount)
 	}
 	return b.String()
 }
@@ -1647,13 +1653,72 @@ func slackHumanStopReason(rc store.GetSlackRunContextRow) string {
 // live there too, not glued onto the label. Human stops take precedence over
 // the needs-landing label and are classified by runpresentation.HumanStopReason.
 func statusGlyph(rc store.GetSlackRunContextRow) (emoji, label string) {
-	switch slackHumanStopReason(rc) {
+	return statusGlyphOf(glyphFactsOfRow(rc))
+}
+
+// glyphFacts is the part of a run's state the status glyph and the hold predicates read. The
+// notifier fills it from its run-context row (glyphFactsOfRow) and the App Home from the API's run
+// DTO (glyphFactsOfDTO), so every surface names a state through the one switch in statusGlyphOf.
+// A NULL or absent enum is "".
+type glyphFacts struct {
+	Status string
+	// StopKind is runs.stop_kind, the signal HumanStopReason classifies.
+	StopKind string
+	// HoldReason, RecoveryWaitCause and RateLimitType are the park enums.
+	HoldReason, RecoveryWaitCause, RateLimitType string
+	// LandingState is the derived landing bucket of a failed run (workersvc.DeriveLandingState).
+	LandingState string
+}
+
+func (f glyphFacts) iterationHold() bool {
+	return f.Status == "paused" && f.HoldReason == "iteration_budget_exhausted"
+}
+
+func (f glyphFacts) providerHold() bool {
+	return f.Status == "paused" && f.HoldReason == "provider_unavailable"
+}
+
+func (f glyphFacts) weeklyReserveHold() bool {
+	return f.Status == "paused" && f.HoldReason == "weekly_reserve"
+}
+
+func (f glyphFacts) spendLimitHold() bool {
+	return f.Status == "recovery_wait" && f.RecoveryWaitCause == spendLimitCause
+}
+
+func (f glyphFacts) providerGatewayPark() bool {
+	return f.RateLimitType == workersvc.RateLimitTypeProviderGatewayLimit
+}
+
+// glyphFactsOfRow reads the facts off the notifier's run-context row.
+func glyphFactsOfRow(rc store.GetSlackRunContextRow) glyphFacts {
+	return glyphFacts{
+		Status:            rc.Status,
+		StopKind:          pgStr(rc.StopKind),
+		HoldReason:        pgStr(rc.HoldReason),
+		RecoveryWaitCause: pgStr(rc.RecoveryWaitCause),
+		RateLimitType:     pgStr(rc.RateLimitType),
+		LandingState:      slackLandingState(rc),
+	}
+}
+
+// pgStr is a nullable text column's value, "" when NULL.
+func pgStr(t pgtype.Text) string {
+	if t.Valid {
+		return t.String
+	}
+	return ""
+}
+
+// statusGlyphOf is statusGlyph over glyphFacts.
+func statusGlyphOf(f glyphFacts) (emoji, label string) {
+	switch runpresentation.HumanStopReason(f.Status, f.StopKind) {
 	case "cancelled":
 		return "🚫", "Cancelled"
 	case "plan_rejected":
 		return "🚫", "Stopped (plan rejected)"
 	}
-	switch rc.Status {
+	switch f.Status {
 	case "queued":
 		return "⏳", "Queued"
 	case "claimed", "running":
@@ -1672,26 +1737,26 @@ func statusGlyph(rc store.GetSlackRunContextRow) (emoji, label string) {
 		// `awaiting_followup` on the root line (Slack has no _→space fallback).
 		return "💬", "Awaiting your follow-up"
 	case "limit_wait":
-		if providerGatewayPark(rc) {
+		if f.providerGatewayPark() {
 			return "⏸️", "Waiting · provider gateway rate limit"
 		}
 		return "⏸️", "Paused · usage limit"
 	case "paused":
-		if iterationHold(rc) {
+		if f.iterationHold() {
 			return "⚠️", "Iteration limit reached"
 		}
-		if providerHold(rc) {
+		if f.providerHold() {
 			return "⚠️", "Needs your attention · provider unavailable"
 		}
-		if weeklyReserveHold(rc) {
+		if f.weeklyReserveHold() {
 			return "⏸️", "Paused · weekly usage reserve"
 		}
-		return "", rc.Status
+		return "", f.Status
 	case "recovery_wait":
-		if spendLimitHold(rc) {
+		if f.spendLimitHold() {
 			return "⚠️", "Needs your attention · API spend limit"
 		}
-		if rc.RecoveryWaitCause.Valid && rc.RecoveryWaitCause.String == "provider_outage" {
+		if f.RecoveryWaitCause == "provider_outage" {
 			return "🔄", "Recovering · provider outage"
 		}
 		// issue #1197: recovery parks include timed retries and owner-held causes (#3509).
@@ -1707,14 +1772,14 @@ func statusGlyph(rc store.GetSlackRunContextRow) (emoji, label string) {
 		// issue #1418: name the "needs landing" bucket on the root/DM status line when the
 		// failed run's committed work is human-landable; keep the ❌ glyph. unrecoverable/none
 		// read as plain "Failed", exactly as before.
-		if slackLandingState(rc) == workersvc.LandingStateNeedsLanding {
+		if f.LandingState == workersvc.LandingStateNeedsLanding {
 			return "❌", "Failed — needs landing"
 		}
 		return "❌", "Failed"
 	default:
 		// An unknown enum keeps its raw string with no glyph, mirroring the old default
 		// arm — a byte-honest degrade rather than a fabricated emoji.
-		return "", rc.Status
+		return "", f.Status
 	}
 }
 
@@ -1785,7 +1850,7 @@ func iid(v pgtype.Int8) int64 {
 }
 
 func iterationHold(rc store.GetSlackRunContextRow) bool {
-	return rc.Status == "paused" && rc.HoldReason.Valid && rc.HoldReason.String == "iteration_budget_exhausted"
+	return glyphFactsOfRow(rc).iterationHold()
 }
 
 // iterationStateDetail uses the frozen wall budget only when every input is known.
