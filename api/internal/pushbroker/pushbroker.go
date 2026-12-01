@@ -85,6 +85,28 @@ type Options struct {
 	CIConfigGuard bool
 	// CIConfigPaths are the protected globs (runs.ci_config_paths), server-derived.
 	CIConfigPaths []string
+	// OnFetched, when set, is called once on the publishing goroutine after the base fetch has
+	// completed successfully (never after a failed one), before anything else is done with the
+	// fetched objects. It is an operator-log hook: it must return promptly and must not retain the
+	// report. Nil is inert.
+	OnFetched func(FetchReport)
+}
+
+// FetchReport describes one completed base fetch (the origin listing and the shallow fetch of the
+// refs a publication needs), for an OnFetched hook.
+type FetchReport struct {
+	// Duration is the wall time of the fetch.
+	Duration time.Duration
+	// ScratchBytes is the scratch storage the fetch held. It is 0 until the fetch is routed
+	// through a measured scratch store; until then 0 means "not measured", never "empty".
+	ScratchBytes int64
+}
+
+// reportFetched hands a completed fetch to hook, when there is one.
+func reportFetched(hook func(FetchReport), elapsed time.Duration) {
+	if hook != nil {
+		hook(FetchReport{Duration: elapsed})
+	}
 }
 
 // PublishDisposition describes evidence from this publish's receive-pack command.
@@ -357,9 +379,11 @@ func Publish(ctx context.Context, o Options) (Result, error) {
 	// ("couldn't find remote ref"), and the PRIMARY M8 case is a branch never pushed
 	// to heads — so we first LIST the advertised refs and fetch only the subset that
 	// exists. Missing refs, an empty remote, and up-to-date are all tolerated.
+	fetchStarted := time.Now()
 	if err := fetchBaseRefs(ctx, remote, auth, workBranch, o.DefaultBranch, checkpointKey); err != nil {
 		return Result{}, err
 	}
+	reportFetched(o.OnFetched, time.Since(fetchStarted))
 
 	branchTip := resolveHash(repo, branchRef)
 	checkpointTip := resolveHash(repo, checkpointRef)

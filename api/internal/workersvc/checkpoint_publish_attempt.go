@@ -171,6 +171,24 @@ type checkpointPush struct {
 	// tipGeneration is the fenced claim generation Publish was admitted at (invalid: unfenced). It is
 	// recorded on the attempt row and stamped onto runs.checkpoint_tip_generation with the tip (#4628).
 	tipGeneration pgtype.Int8
+	// trace logs this publish's broker attempts and times its retention work (publish_trace.go).
+	// Nil: nothing is logged.
+	trace *publishTrace
+}
+
+// claimSlot is claimCheckpointSlot for this push, its time counted as retention work.
+func (p *checkpointPush) claimSlot(ctx context.Context) string {
+	defer p.trace.retentionSpan()()
+	return p.s.claimCheckpointSlot(ctx, p.run, p.checkpointKey)
+}
+
+// freeSlot is freeCheckpointSlot for this push, its time counted as retention work.
+func (p *checkpointPush) freeSlot(ctx context.Context) bool {
+	defer p.trace.retentionSpan()()
+	if hook := p.s.freeCheckpointSlotHook; hook != nil {
+		return hook(ctx, p.run, p.checkpointKey)
+	}
+	return p.s.freeCheckpointSlot(ctx, p.run, p.checkpointKey)
 }
 
 // publishBase is the run's tracking state a push observed immediately before its forge call
@@ -230,6 +248,11 @@ func (p *checkpointPush) ownsTip(tip string) bool {
 func (p *checkpointPush) pushOnce(ctx context.Context) error {
 	s := p.s
 	p.alreadyCurrent = false
+	// The attempt record, the base read and the budget check, and later the readiness mark, are
+	// retention work; the broker call between them is timed as broker work. The deferred call ends
+	// whichever span is open at the return.
+	endRetention := p.trace.retentionSpan()
+	defer func() { endRetention() }()
 	id, err := p.recordAttempt(ctx)
 	if err != nil {
 		p.clearPreparedAttempt(ctx)
@@ -254,7 +277,15 @@ func (p *checkpointPush) pushOnce(ctx context.Context) error {
 	}
 	// From here the outcome may be unknown: deferred unsent cleanup must not delete it.
 	p.preparedID = uuid.Nil
-	res, perr := s.publishFn(ctx, p.opts)
+	endRetention()
+	opts := p.opts
+	attempt := p.trace.brokerCall(publishPhasePush)
+	if hook := attempt.onFetched(); hook != nil {
+		opts.OnFetched = hook
+	}
+	res, perr := s.publishFn(ctx, opts)
+	attempt.end(brokerPushResult(res, perr))
+	endRetention = p.trace.retentionSpan()
 	// Only typed evidence of an actual update or a potentially sent, unresolved command
 	// enables live reconciliation. No-op and contradictory results remain pending.
 	if id != uuid.Nil && !res.AlreadyCurrent &&
@@ -308,6 +339,7 @@ func (p *checkpointPush) prepareLiveAttempt(ctx context.Context) error {
 	if terminalStatuses[p.run.Status] {
 		return nil
 	}
+	defer p.trace.retentionSpan()()
 	id, err := p.recordAttempt(ctx)
 	if err != nil {
 		return errPushRefused
@@ -318,6 +350,7 @@ func (p *checkpointPush) prepareLiveAttempt(ctx context.Context) error {
 
 // clearPreparedAttempt performs one bounded best-effort cleanup of unsent evidence.
 func (p *checkpointPush) clearPreparedAttempt(ctx context.Context) {
+	defer p.trace.retentionSpan()()
 	id := p.preparedID
 	p.preparedID = uuid.Nil
 	p.s.clearPublishAttempt(ctx, id)

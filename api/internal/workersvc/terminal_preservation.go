@@ -551,7 +551,18 @@ func terminalResult(p store.RunTerminalPreservation, c store.RunTerminalContribu
 // (the handler starts it after the body read). The sequence, with no forge I/O inside a transaction:
 // authority and identity pre-checks, the lifetime read, the forge connection, the read-only pack
 // preparation, tx1 (bind and, for the one winner, the invoke marker), the single send, tx2.
+//
+// Once the admission reads are done, every return logs one "broker publish end" for the "broker
+// publish start" they earned (publish_trace.go).
 func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID uuid.UUID, req TerminalPublishRequest) (TerminalPublishResult, error) {
+	tr := newPublishTrace(publishPathTerminal, runID, wkr.ID, len(req.Pack))
+	res, err := s.publishTerminal(ctx, wkr, runID, req, tr)
+	tr.end(tr.terminalOutcome(res, err))
+	return res, err
+}
+
+// publishTerminal is PublishTerminal's body; it logs pt's start once the admission reads are done.
+func (s *Service) publishTerminal(ctx context.Context, wkr store.Worker, runID uuid.UUID, req TerminalPublishRequest, pt *publishTrace) (TerminalPublishResult, error) {
 	if err := s.TerminalPreservationAdmit(wkr); err != nil {
 		return TerminalPublishResult{}, err
 	}
@@ -610,6 +621,7 @@ func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID u
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return TerminalPublishResult{}, fmt.Errorf("terminal preservation contribution: %w", err)
 	}
+	pt.start(run.RepoID)
 	if found {
 		if !terminalIdentityMatches(existing, wkr, runID, req, digest) {
 			return TerminalPublishResult{}, terminalRefuse(apitypes.TerminalReasonGenerationBound)
@@ -654,7 +666,7 @@ func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID u
 		pat      string
 	)
 	if !lt.ClosedProven {
-		prepared, pat, err = s.terminalPrepare(ctx, run, runID, req, roots)
+		prepared, pat, err = s.terminalPrepare(ctx, run, runID, req, roots, pt)
 		if err != nil {
 			return TerminalPublishResult{}, err
 		}
@@ -694,17 +706,21 @@ func (s *Service) PublishTerminal(ctx context.Context, wkr store.Worker, runID u
 		suppressed = "send suppressed: no prepared pack"
 	}
 	var (
-		outcome pushbroker.TerminalOutcome
-		sendErr error
+		outcome  pushbroker.TerminalOutcome
+		sendErr  error
+		sendCall *brokerAttempt // nil when the send was suppressed: no broker call was made
 	)
 	switch {
 	case suppressed != "":
 		outcome, sendErr = pushbroker.TerminalUnknown, errors.New(suppressed)
 	case req.PriorTip == "":
+		sendCall = pt.brokerCall(publishPhaseSend)
 		outcome, sendErr = s.terminal.sendCreateFn()(ctx, prepared)
 	default:
+		sendCall = pt.brokerCall(publishPhaseSend)
 		outcome, sendErr = s.terminal.sendUpdateFn()(ctx, prepared)
 	}
+	sendCall.end(outcome.String())
 	rec := terminalOutcomeRecord{outcome: outcome, notSent: suppressed != ""}
 	if sendErr != nil {
 		// The remote's ng text is untrusted: delete unsafe runes, redact the connection PAT and any
@@ -738,7 +754,7 @@ func terminalPreservationRefusal(p store.RunTerminalPreservation, existing bool)
 // guard and its paths come from the run row, never the payload) and runs the read-only
 // preparation. A refusal here happens before any row is written. pat is returned only so the caller
 // can redact it from the send error.
-func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid.UUID, req TerminalPublishRequest, roots []pushbroker.TerminalRoot) (*pushbroker.PreparedTerminalPack, string, error) {
+func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid.UUID, req TerminalPublishRequest, roots []pushbroker.TerminalRoot, tr *publishTrace) (*pushbroker.PreparedTerminalPack, string, error) {
 	coordinates, err := publicationCoordinates(run)
 	if err != nil {
 		return nil, "", terminalRefuse(apitypes.TerminalReasonIdentityChanged)
@@ -765,7 +781,10 @@ func (s *Service) terminalPrepare(ctx context.Context, run store.Run, runID uuid
 		Tip: req.Tip, PriorTip: req.PriorTip, Pack: req.Pack,
 		CIConfigGuard: run.CiConfigGuard, CIConfigPaths: run.CiConfigPaths, Roots: roots,
 	}
+	prepareCall := tr.brokerCall(publishPhasePrepare)
+	opts.OnFetched = prepareCall.onFetched()
 	prepared, err := s.terminal.prepareFn()(ctx, opts)
+	prepareCall.end(brokerErrClass(err))
 	if err != nil {
 		if r := terminalPrepareRefusal(err); r != nil {
 			return nil, "", r

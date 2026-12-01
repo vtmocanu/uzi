@@ -316,6 +316,15 @@ func (s *Service) recordCheckpointRetention(ctx context.Context, runID uuid.UUID
 // at any time and any number of times: every step re-reads the record under the run's retention
 // lock, and a busy lock, an open hold or a missing seam leaves the ref in place.
 func (s *Service) SettleRetainedCheckpoint(runID uuid.UUID) {
+	s.dispatchSettle(runID, "")
+}
+
+// dispatchSettle is SettleRetainedCheckpoint for a caller that may name the publish that owes the
+// settle: publishID (empty when none) rides the settle's "broker settle start" and "broker settle
+// end" events (publish_trace.go), so a detached settle can be tied to the publication that
+// dispatched it. The events are logged from the detached goroutine; a settle that panics logs no
+// end.
+func (s *Service) dispatchSettle(runID uuid.UUID, publishID string) {
 	if !s.retentionWired() {
 		return
 	}
@@ -328,7 +337,10 @@ func (s *Service) SettleRetainedCheckpoint(runID uuid.UUID) {
 				slog.Error("checkpoint retention: settle panicked", "run", runID, "panic", secretscrub.Scrub(fmt.Sprint(r)))
 			}
 		}()
+		started := time.Now()
+		slog.Info("broker settle start", "publish_id", publishID, "run_id", runID.String())
 		s.settleRetainedCheckpoint(context.Background(), runID)
+		slog.Info("broker settle end", "publish_id", publishID, "run_id", runID.String(), "duration_ms", time.Since(started).Milliseconds())
 	})
 }
 

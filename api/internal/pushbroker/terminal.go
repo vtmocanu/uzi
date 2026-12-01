@@ -103,6 +103,8 @@ type TerminalPackOptions struct {
 	// Roots are the declared manifest roots, each of which must be a commit reachable from Tip
 	// whose tree is the declared tree.
 	Roots []TerminalRoot
+	// OnFetched has the contract of Options.OnFetched: called once, after the base fetch succeeds.
+	OnFetched func(FetchReport)
 }
 
 // PreparedTerminalPack is a pack that passed PrepareTerminalPack. It holds the credential and the
@@ -200,7 +202,7 @@ func PrepareTerminalPack(ctx context.Context, o TerminalPackOptions) (*PreparedT
 		CloneURL: o.CloneURL, Username: o.Username, PAT: o.PAT,
 		WorkBranch: o.WorkBranch, CheckpointKey: o.CheckpointKey, DefaultBranch: o.DefaultBranch,
 		BaseRefs: o.BaseRefs, Tip: o.Tip, Pack: o.Pack, AllowEmptyPack: true, CheckAdvertisement: true,
-		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths,
+		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths, OnFetched: o.OnFetched,
 	}
 	if !prior.IsZero() {
 		in.ExtraBaseRefs = []string{ref}

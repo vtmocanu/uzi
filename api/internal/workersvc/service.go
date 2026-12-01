@@ -2207,6 +2207,10 @@ type Service struct {
 	heldSlotWorkers    map[uuid.UUID]struct{}
 	heldBeforeSendHook func()
 	heldOutcomeHook    func() error
+	// freeCheckpointSlotHook, when set, replaces freeCheckpointSlot in a live publish's retry after
+	// a not_descendant refusal (checkpointPush.freeSlot), so a test can take the two-push path
+	// without a retention pool. Nil in production.
+	freeCheckpointSlotHook func(ctx context.Context, run store.Run, branch string) bool
 	// heldDeleteFn is the held cleanup's CAS delete (default pushbroker.Delete); heldCleanupHook,
 	// when set, runs inside the cleanup transaction after the run lock and before any forge call
 	// (test fault injection). Both belong to SweepHeldPublications (held_cleanup.go).
@@ -7494,7 +7498,18 @@ func (s *Service) Publish(ctx context.Context, wkr store.Worker, runID uuid.UUID
 // supersession) and detached retention work that outlives ctx. PublishServiceBound is the bound
 // on the whole call when ctx carries PublishContextBudget; the claim and free loops stop starting
 // supersessions once ctx is done.
+//
+// Past admission, every return logs one "broker publish end" for the "broker publish start" that
+// admission earned (publish_trace.go).
 func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID uuid.UUID, tipOid string, attestedSource *string, pack []byte, generation *int64) (PublishResult, error) {
+	tr := newPublishTrace(publishPathLive, runID, wkr.ID, len(pack))
+	res, err := s.publishAttested(ctx, wkr, runID, tipOid, attestedSource, pack, generation, tr)
+	tr.end(tr.liveOutcome(res, err))
+	return res, err
+}
+
+// publishAttested is PublishAttested's body; it logs tr's start once admission is complete.
+func (s *Service) publishAttested(ctx context.Context, wkr store.Worker, runID uuid.UUID, tipOid string, attestedSource *string, pack []byte, generation *int64, tr *publishTrace) (PublishResult, error) {
 	// PRD #1810 D2 (residual 2): the publish is routed on the status read below, and a
 	// live-routed push must be SENT within livePublishPrePushBudget of that routing. The clock
 	// starts BEFORE the read, so a slow read can only shorten the budget, never start it after the
@@ -7550,6 +7565,7 @@ func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID u
 			return PublishResult{}, err
 		}
 	}
+	tr.start(owned.RepoID)
 
 	// 2. Use server-authorized coordinates; tasks require frozen enrollment.
 	coordinates, err := publicationCoordinates(owned)
@@ -7637,7 +7653,7 @@ func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID u
 	// durably before it is sent (checkpoint_publish_attempts), so one whose outcome is unknown and
 	// that lands late anyway is reconciled by the sweeper (reconcilePublishAttempts).
 	push := &checkpointPush{s: s, runID: runID, run: owned, checkpointKey: branch, ref: ref, opts: opts, routedAt: routedAt,
-		attestedSource: pgconv.TextPtr(attestedSource)}
+		attestedSource: pgconv.TextPtr(attestedSource), trace: tr}
 	if generation != nil {
 		push.tipGeneration = pgtype.Int8{Int64: *generation, Valid: true}
 	}
@@ -7653,13 +7669,13 @@ func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID u
 	// PRD #1810 D2: another run's retained record may hold this branch's slot even when this
 	// publish would fast-forward over it (the new run's work descends from the old tip). The slot
 	// is claimed (the record superseded) BEFORE the push, or the push is refused.
-	if skip := s.claimCheckpointSlot(ctx, owned, branch); skip != "" {
+	if skip := push.claimSlot(ctx); skip != "" {
 		return PublishResult{Published: false, Ref: ref, Skipped: skip}, nil
 	}
 	err = s.pushCheckpoint(ctx, push)
 	res, settle, err := s.publishOutcome(ctx, push, terminalStatuses[owned.Status], tipOid, err)
 	if settle {
-		s.SettleRetainedCheckpoint(runID)
+		s.dispatchSettle(runID, tr.publishID())
 	}
 	return res, err
 }
@@ -7686,7 +7702,7 @@ func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID u
 // one whose outcome is unknown and that the forge applies after the lock is released is reconciled
 // by the sweeper.
 func (s *Service) publishTerminalLocked(ctx context.Context, push *checkpointPush, tipOid string) (PublishResult, error) {
-	owned, branch, ref := push.run, push.checkpointKey, push.ref
+	owned, ref := push.run, push.ref
 	runID := owned.ID
 	var (
 		res    PublishResult
@@ -7703,7 +7719,7 @@ func (s *Service) publishTerminalLocked(ctx context.Context, push *checkpointPus
 			res = PublishResult{Published: false, Ref: ref, Skipped: "superseded"}
 			return nil
 		}
-		if skip := s.claimCheckpointSlot(lctx, owned, branch); skip != "" {
+		if skip := push.claimSlot(lctx); skip != "" {
 			res = PublishResult{Published: false, Ref: ref, Skipped: skip}
 			return nil
 		}
@@ -7727,18 +7743,20 @@ func (s *Service) publishTerminalLocked(ctx context.Context, push *checkpointPus
 			break
 		}
 		if !time.Now().Add(s.terminalLockRetryInterval).Before(deadline) {
+			push.trace.noteBusy()
 			return busy, nil
 		}
 		wait := time.NewTimer(s.terminalLockRetryInterval)
 		select {
 		case <-ctx.Done():
 			wait.Stop()
+			push.trace.noteBusy()
 			return busy, nil
 		case <-wait.C:
 		}
 	}
 	if settle {
-		s.SettleRetainedCheckpoint(runID)
+		s.dispatchSettle(runID, push.trace.publishID())
 	}
 	return res, resErr
 }
@@ -7761,7 +7779,7 @@ func (s *Service) pushCheckpoint(ctx context.Context, push *checkpointPush) erro
 		if admissionErr := push.prepareLiveAttempt(ctx); admissionErr != nil {
 			return admissionErr
 		}
-		if s.freeCheckpointSlot(ctx, push.run, push.checkpointKey) {
+		if push.freeSlot(ctx) {
 			err = push.pushOnce(ctx)
 		}
 	}
@@ -7777,6 +7795,7 @@ func (s *Service) pushCheckpoint(ctx context.Context, push *checkpointPush) erro
 // and the sweeper's attempts arm reconciles the row.
 func (s *Service) publishOutcome(ctx context.Context, push *checkpointPush, terminal bool, tipOid string, err error) (res PublishResult, settle bool, _ error) {
 	ref := push.ref
+	defer push.trace.retentionSpan()()
 	switch {
 	case errors.Is(err, errPushRefused):
 		// No forge call was made (the live pre-push budget elapsed, or the attempt could not be
@@ -7806,6 +7825,7 @@ func (s *Service) publishOutcome(ctx context.Context, push *checkpointPush, term
 		if persisted && tracked {
 			s.clearPublishAttempt(ctx, push.landed)
 		}
+		push.trace.noteAlreadyCurrent(push.alreadyCurrent)
 		return PublishResult{Published: true, Ref: ref}, settle, nil
 	case errors.Is(err, pushbroker.ErrNotDescendant):
 		return PublishResult{Published: false, Ref: ref, Skipped: "not_descendant"}, false, nil

@@ -338,11 +338,23 @@ func (s *Service) heldRecordOutcome(ctx context.Context, id uuid.UUID, state, re
 // (HeldServiceBudget, started by the handler after the body read): it covers the pack
 // pre-verify, tx1, the push and its read-back. The outcome write (tx2) runs on a detached
 // context so a create that outlived ctx is still recorded.
+//
+// Past admission (heldAdmit), every return logs one "broker publish end" for the "broker publish
+// start" that admission earned (publish_trace.go).
 func (s *Service) PublishHeld(ctx context.Context, wkr store.Worker, runID uuid.UUID, req HeldPublishRequest, pack []byte) (HeldPublishResult, error) {
+	tr := newPublishTrace(publishPathHeld, runID, wkr.ID, len(pack))
+	res, err := s.publishHeld(ctx, wkr, runID, req, pack, tr)
+	tr.end(tr.heldOutcome(res, err))
+	return res, err
+}
+
+// publishHeld is PublishHeld's body; it logs tr's start once admission is complete.
+func (s *Service) publishHeld(ctx context.Context, wkr store.Worker, runID uuid.UUID, req HeldPublishRequest, pack []byte, tr *publishTrace) (HeldPublishResult, error) {
 	adm, err := s.heldAdmit(ctx, wkr, runID, req)
 	if err != nil {
 		return HeldPublishResult{}, err
 	}
+	tr.start(adm.run.RepoID)
 	coordinates, err := publicationCoordinates(adm.run)
 	if err != nil {
 		return HeldPublishResult{}, &HeldRefusal{Reason: HeldReasonIdentityChanged}
@@ -379,7 +391,10 @@ func (s *Service) PublishHeld(ctx context.Context, wkr store.Worker, runID uuid.
 		CIConfigGuard: adm.run.CiConfigGuard, CIConfigPaths: adm.run.CiConfigPaths,
 	}
 	forgeConn.ApplyTo(&opts)
+	prepareCall := tr.brokerCall(publishPhasePrepare)
+	opts.OnFetched = prepareCall.onFetched()
 	prepared, err := s.heldPrepareFn(ctx, opts)
+	prepareCall.end(brokerErrClass(err))
 	if err != nil {
 		switch {
 		case errors.Is(err, pushbroker.ErrPackTooLarge):
@@ -417,7 +432,9 @@ func (s *Service) PublishHeld(ctx context.Context, wkr store.Worker, runID uuid.
 		hold.LiveRunID != pgconv.UUID(runID) || hold.RepoID != pgconv.UUID(pub.RepoID) {
 		return heldResult(pub), nil
 	}
+	sendCall := tr.brokerCall(publishPhaseSend)
 	outcome, sendErr := s.heldSendFn(ctx, prepared)
+	sendCall.end(outcome.String())
 	var (
 		state, refusal, lastErr string
 		next                    time.Time

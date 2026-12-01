@@ -73,6 +73,8 @@ type HeldPackOptions struct {
 	CIConfigGuard bool
 	// CIConfigPaths are the protected globs (runs.ci_config_paths), server-derived.
 	CIConfigPaths []string
+	// OnFetched has the contract of Options.OnFetched: called once, after the base fetch succeeds.
+	OnFetched func(FetchReport)
 }
 
 // PreparedHeldPack is a pack that passed PrepareHeldPack. It holds the credential and the pack
@@ -141,7 +143,7 @@ func PrepareHeldPack(ctx context.Context, o HeldPackOptions) (*PreparedHeldPack,
 		CloneURL: o.CloneURL, Username: o.Username, PAT: o.PAT,
 		Branch: o.Branch, WorkBranch: o.WorkBranch, CheckpointKey: o.CheckpointKey, DefaultBranch: o.DefaultBranch,
 		BaseRefs: o.BaseRefs, Tip: o.Tip, Pack: o.Pack,
-		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths,
+		CIConfigGuard: o.CIConfigGuard, CIConfigPaths: o.CIConfigPaths, OnFetched: o.OnFetched,
 	})
 	if err != nil {
 		return nil, err
@@ -224,6 +226,8 @@ type packPrep struct {
 	CheckAdvertisement bool
 	CIConfigGuard      bool
 	CIConfigPaths      []string
+	// OnFetched is called once after the base fetch succeeds (see Options.OnFetched).
+	OnFetched func(FetchReport)
 }
 
 // prepareFetchedPack is the read-only core of both preparations: base-ref validation, pack
@@ -285,9 +289,11 @@ func prepareFetchedPack(ctx context.Context, in packPrep) (*git.Repository, *obj
 			return nil, nil, err
 		}
 	}
+	fetchStarted := time.Now()
 	if err := fetchWantedRefs(ctx, remote, auth, want); err != nil {
 		return nil, nil, err
 	}
+	reportFetched(in.OnFetched, time.Since(fetchStarted))
 	if havePack {
 		if err := packfile.UpdateObjectStorage(repo.Storer, bytes.NewReader(in.Pack)); err != nil {
 			return nil, nil, fmt.Errorf("pushbroker: apply pack: %w", err)
