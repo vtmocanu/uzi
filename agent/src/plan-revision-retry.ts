@@ -31,6 +31,22 @@ interface Active {
 /** Internal unwind, caught only at the silent-recovery entry points below. */
 class PlanRevisionWallSpentError extends Error {}
 
+type ClaimStopNotice = "refused" | "unconfirmed";
+
+/** A stop of the claimed-reclaim acknowledgment that owes the owner exactly one feed notice. Callers
+ * still see a PlanRevisionRecoveryStoppedError; the subclass only carries which notice to post.
+ */
+class ClaimAcknowledgmentStop extends PlanRevisionRecoveryStoppedError {
+  constructor(message: string, readonly notice: ClaimStopNotice, status?: string) {
+    super(message, status);
+  }
+}
+
+/** Proof waits the acknowledgment may still spend. Passed explicitly, never instance state: dispatch
+ * proofs for other flows can run concurrently on the same recovery object.
+ */
+interface ProofBudget { left: number }
+
 interface Dependencies {
   generation: number;
   steering: Pick<SteeringChannel, "takeRevisionRecoveryControl" | "takeRevisionRecoveryEvent" | "awaitRevisionRecoveryEvent" | "retirePersistedRevision" | "setGateRevision"> &
@@ -40,8 +56,25 @@ interface Dependencies {
   checkControl: () => void;
   checkRecoverySupport?: () => void;
   notice: (text: string) => Promise<void>;
+  /** Whether this flight may send the one acknowledgment of a retained source gate while the run
+   * is still `claimed`. Evaluated at call time; absent means never.
+   */
+  acknowledgeClaimed?: () => boolean;
+  /** Recognises a typed stop or switch the runner's own report path threw. The acknowledgment
+   * rethrows it unchanged, with no ownership probe and no resend.
+   */
+  isControlOutcome?: (error: unknown) => boolean;
   policy?: PlanRevisionRetryPolicy;
 }
+
+/** Statuses a source-fenced probe admits. */
+const SOURCE_STATUSES: readonly string[] = ["running", "awaiting_approval"];
+/** The api's Codex custody set: only the claimed-reclaim acknowledgment's own probes admit `claimed`. */
+const CLAIMED_SOURCE_STATUSES: readonly string[] = ["claimed", "running", "awaiting_approval"];
+/** The acknowledgment sends its frozen body at most this often, then stops unconfirmed. */
+const CLAIM_ACK_MAX_SENDS = 3;
+/** Proof waits (250 ms each) the acknowledgment spends after its first complete `claimed` observation. */
+const CLAIM_ACK_PROOF_WAITS = 240;
 
 const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 const sameIDs = (a: readonly number[] | undefined, b: readonly number[]): boolean =>
@@ -145,12 +178,15 @@ export class PlanRevisionRecovery {
   /** Called before human revision turns and at fresh epoch admission fences.
    * Repeated source probes spend an allowance only once, when redriveReady is set.
    * A successful clarification does not create a new allowance.
+   * Its first probe may find a reclaimed run still `claimed`; the one write this method can make is
+   * then the acknowledgment of the run's own retained source presentation, after which the turn
+   * is admitted only on an ordinary `running`/`awaiting_approval` proof.
    */
   async beforeTurn(observer?: PlanRevisionOwnerWaitObserver, remainingWallMs?: () => number): Promise<PlanRevisionRetryOutcome> {
     const a = this.active;
     if (!a) return;
     try {
-      await this.confirmSource(a, false, remainingWallMs);
+      await this.acknowledgeSource(a, remainingWallMs);
       if (a.redriveReady) {
         if (a.used >= this.limit) {
           return this.retry(a.cause, observer, remainingWallMs);
@@ -199,15 +235,8 @@ export class PlanRevisionRecovery {
     }
 
     const restoreSourceGate = async (owned: RunOwnershipResponse): Promise<void> => {
-    if (owned.status !== "awaiting_approval") {
-      // No plan frame, fresh presentation, epoch or receipt settlement on restoration.
-      const restore = { ...a.source.request, status: "awaiting_approval" as const,
-        expected_gate_revision: a.source.revision };
-      delete restore.adopt_gate_revision;
-      delete restore.revision_input_id;
-      delete restore.superseded_revision_input_ids;
-      await this.publish(restore, a.source.report, remainingWallMs);
-    }
+    if (owned.status !== "awaiting_approval")
+      await this.publish(this.sourceRestoreRequest(a), a.source.report, remainingWallMs);
     };
     await restoreSourceGate(await this.confirmSource(a, false, remainingWallMs));
     this.deps.steering.setGateRevision(a.source.revision);
@@ -308,6 +337,103 @@ export class PlanRevisionRecovery {
     }
   }
 
+  /** The run's own retained source presentation, restated at its own revision: no plan frame, fresh
+   * presentation, epoch or receipt settlement. Restoration and the claimed acknowledgment send it.
+   */
+  private sourceRestoreRequest(a: Active): StateRequest {
+    const restore = { ...a.source.request, status: "awaiting_approval" as const,
+      expected_gate_revision: a.source.revision };
+    delete restore.adopt_gate_revision;
+    delete restore.revision_input_id;
+    delete restore.superseded_revision_input_ids;
+    return restore;
+  }
+
+  /** The first source probe of a human revision turn. A reclaimed run the api kept at `claimed`
+   * cannot be worked in place: the api's claimed-never-started sweep resets such a row after a few
+   * minutes. The run's own retained source presentation is accepted from `claimed` as a retain (the
+   * row becomes awaiting_approval at the same gate revision; a retain never advances the gate), so
+   * it is sent once, source-fenced, and the turn is admitted only on an ordinary proof afterwards.
+   * Any other status takes the unchanged path. Same-generation server changes are the api's to
+   * refuse; nothing here infers them.
+   */
+  private async acknowledgeSource(a: Active, remainingWallMs?: () => number): Promise<void> {
+    // Unbudgeted, as every first probe is: incomplete or unknown evidence keeps waiting.
+    const first = await this.confirmSource(a, false, remainingWallMs, false, true);
+    if (first.status !== "claimed") return;
+    // An id-less legacy gate cannot name the presentation to retain; an enrolled or checkpoint-
+    // bearing flight needs state this write does not carry. Neither writes, both stay stopped.
+    if (!a.source.request.presentation_id || this.deps.acknowledgeClaimed?.() !== true) {
+      await this.claimStopNotice(a, "refused");
+      throw new PlanRevisionRecoveryStoppedError("plan revision recovery stopped at claimed", "claimed");
+    }
+    const budget: ProofBudget = { left: CLAIM_ACK_PROOF_WAITS };
+    try {
+      await this.sendClaimAcknowledgment(a, remainingWallMs, budget);
+      this.deps.steering.setGateRevision(a.source.revision);
+      // Ordinary set: a row still `claimed` fails closed, and no provider turn starts on it.
+      await this.confirmSource(a, false, remainingWallMs, false, false, budget);
+    } catch (error) {
+      if (error instanceof ClaimAcknowledgmentStop) await this.claimStopNotice(a, error.notice);
+      // Only the final, ordinary probe can still read `claimed`; a fence stop (changed generation,
+      // release, gate or a 404) is not an unconfirmed acknowledgment and posts nothing new.
+      else if (error instanceof PlanRevisionRecoveryStoppedError && error.message === "plan revision recovery stopped at claimed")
+        await this.claimStopNotice(a, "unconfirmed");
+      throw error;
+    }
+  }
+
+  /** The acknowledgment's own fenced send loop, modelled on publish() for one retained body. Unlike
+   * publish it never replays past a moved gate (every probe is exact), propagates the runner's own
+   * control outcomes untouched, sends at most CLAIM_ACK_MAX_SENDS times and spends a bounded proof
+   * budget. Only the ACK of the send itself confirms it; a probe never infers success.
+   */
+  private async sendClaimAcknowledgment(a: Active, remainingWallMs: (() => number) | undefined, budget: ProofBudget): Promise<void> {
+    const request = this.sourceRestoreRequest(a);
+    const unconfirmed = (status?: string) => new ClaimAcknowledgmentStop("plan revision claim acknowledgment unconfirmed", "unconfirmed", status);
+    for (let sends = 0;;) {
+      await this.confirmSource(a, false, remainingWallMs, false, true, budget);
+      let ack: StateAck;
+      try { sends++; ack = await a.source.report(request); }
+      catch (err) {
+        this.control(a); // a cancel keeps precedence over every other outcome
+        if (this.deps.isControlOutcome?.(err) === true) throw err;
+        if (err instanceof PlanRevisionRecoveryStoppedError) throw err;
+        if (this.deps.steering.isDeferredReceiptSignal?.(err) === true) throw err;
+        if (err instanceof RevisionSourceFenceUnavailableError)
+          throw new PlanRevisionRecoveryStoppedError("plan revision source-fence support is unavailable");
+        if (err instanceof RequestError && err.status >= 400 && err.status < 500 && err.status !== 429)
+          throw new ClaimAcknowledgmentStop("source-fenced plan revision publication was refused", "refused");
+        if (sends >= CLAIM_ACK_MAX_SENDS) throw unconfirmed();
+        await this.waitForProof(remainingWallMs, false, budget);
+        continue;
+      }
+      // A stale claim is not this flight's to explain: the runner's own report path already stops.
+      if (ack.staleClaim)
+        throw new PlanRevisionRecoveryStoppedError("plan revision publication lost its source gate or claim", ack.status);
+      if (ack.staleRevisionSource)
+        throw new ClaimAcknowledgmentStop("plan revision publication lost its source gate or claim", "refused", ack.status);
+      if (ack.applied === true && ack.status === "awaiting_approval" && positive(ack.gateRevision)) {
+        if (ack.gateRevision !== a.source.revision)
+          throw new ClaimAcknowledgmentStop("source gate changed during revision restoration", "refused", ack.status);
+        return;
+      }
+      if (ack.status !== undefined && !SOURCE_STATUSES.includes(ack.status))
+        throw new ClaimAcknowledgmentStop("plan revision publication stopped at " + ack.status, "refused", ack.status);
+      if (sends >= CLAIM_ACK_MAX_SENDS) throw unconfirmed(ack.status);
+      await this.waitForProof(remainingWallMs, false, budget);
+    }
+  }
+
+  /** One owner-visible status for a flight that stops at `claimed`; a failing notice never masks the stop. */
+  private async claimStopNotice(a: Active, kind: ClaimStopNotice): Promise<void> {
+    const subject = `Plan revision ${a.id} (generation ${this.deps.generation}, source gate ${a.source.revision}) could not start because the run is still claimed`;
+    const text = kind === "refused"
+      ? `${subject} and its retained plan gate could not be acknowledged. This flight stops without starting the revision; the server will reschedule or park the run; cancel and redispatch if this repeats.`
+      : `${subject} and the outcome of the plan gate acknowledgment is unknown; the plan gate may already be shown. This flight stops without starting the revision; cancel and redispatch if this repeats.`;
+    try { await this.deps.notice(text); } catch { /* the stop below is the outcome; a notice is best effort */ }
+  }
+
   published(request: StateRequest, ack: StateAck, report: Report): void {
     if (!ack.applied || ack.status !== "awaiting_approval" || !positive(ack.gateRevision)) return;
     if (request.revision_input_id !== undefined) {
@@ -353,14 +479,24 @@ export class PlanRevisionRecovery {
     if (remainingWallMs !== undefined && remainingWallMs() <= 0) throw new PlanRevisionWallSpentError();
   }
 
-  private async waitForProof(remainingWallMs?: () => number, dispatchProof = false): Promise<void> {
+  /** A `budget` (only the claimed acknowledgment passes one) turns the wait after the last allowed
+   * proof into an unconfirmed stop; a spent wall and a control keep precedence over it.
+   */
+  private async waitForProof(remainingWallMs?: () => number, dispatchProof = false, budget?: ProofBudget): Promise<void> {
     if (this.active) this.control(this.active, dispatchProof);
     this.requireRemainingWall(remainingWallMs);
+    if (budget !== undefined && --budget.left < 0)
+      throw new ClaimAcknowledgmentStop("plan revision claim acknowledgment unconfirmed", "unconfirmed");
     await this.wait(250, remainingWallMs, dispatchProof);
     this.requireRemainingWall(remainingWallMs);
   }
 
-  private async confirmSource(a: Active, replay = false, remainingWallMs?: () => number, dispatchProof = false): Promise<RunOwnershipResponse> {
+  /** `admitClaimed` widens the admitted statuses to the api's Codex custody set. Only the claimed
+   * acknowledgment's own probes ask for it; every other caller still stops at `claimed`.
+   */
+  private async confirmSource(a: Active, replay = false, remainingWallMs?: () => number, dispatchProof = false,
+    admitClaimed = false, budget?: ProofBudget): Promise<RunOwnershipResponse> {
+    const admitted = admitClaimed ? CLAIMED_SOURCE_STATUSES : SOURCE_STATUSES;
     for (;;) {
       this.control(a, dispatchProof);
       let owned: RunOwnershipResponse;
@@ -369,20 +505,20 @@ export class PlanRevisionRecovery {
         this.control(a, dispatchProof);
         if (err instanceof RequestError && err.status === 404)
           throw new PlanRevisionRecoveryStoppedError("plan revision claim is no longer owned");
-        await this.waitForProof(remainingWallMs, dispatchProof);
+        await this.waitForProof(remainingWallMs, dispatchProof, budget);
         continue;
       }
       this.control(a, dispatchProof);
       if ((positive(owned.claim_generation) && owned.claim_generation !== this.deps.generation) || owned.claim_released === true)
         throw new PlanRevisionRecoveryStoppedError("plan revision claim changed or was released", owned.status);
-      if (typeof owned.status === "string" && !["running", "awaiting_approval"].includes(owned.status))
+      if (typeof owned.status === "string" && !admitted.includes(owned.status))
         throw new PlanRevisionRecoveryStoppedError("plan revision recovery stopped at " + owned.status, owned.status);
       if (positive(owned.gate_revision) && owned.gate_revision !== a.source.revision && !replay)
         throw new PlanRevisionRecoveryStoppedError("plan revision source gate changed", owned.status);
       this.requireRemainingWall(remainingWallMs);
       if (positive(owned.claim_generation) && positive(owned.gate_revision) &&
-          owned.claim_released === false && ["running", "awaiting_approval"].includes(owned.status)) return owned;
-      await this.waitForProof(remainingWallMs, dispatchProof); // uncertainty grants neither a provider start nor a write
+          owned.claim_released === false && admitted.includes(owned.status)) return owned;
+      await this.waitForProof(remainingWallMs, dispatchProof, budget); // uncertainty grants neither a provider start nor a write
     }
   }
 }

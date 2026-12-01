@@ -17666,6 +17666,17 @@ export class RunRunner {
           batcher.emit({ kind: "status", agent: "worker", payload: { text } });
           await batcher.flush();
         },
+        // Issue #4917: a reclaimed flight whose run the api kept at `claimed` may acknowledge its
+        // retained source gate once, only while no state that write cannot carry exists: frozen
+        // milestones (a checkpoint witness is minted only with them) and an enrolled worker-memory
+        // flight (its guarded commands refuse a reclaimed revise). Read at call time.
+        acknowledgeClaimed: () => (claim.execution_milestones === undefined || claim.execution_milestones === null) &&
+          flight.workerMemory === undefined,
+        // The report path above throws these itself; the acknowledgment never probes or resends after one.
+        // RetainedRecoveryStop covers the pending iteration park and FreshReconcileStop (its subclass).
+        isControlOutcome: (error) => error instanceof CredentialSwitchSignal || error instanceof StaleClaimError ||
+          error instanceof DiskParkSignal || error instanceof ServerWallParkedError ||
+          error instanceof FreshAbandoned || error instanceof RetainedRecoveryStop || error instanceof EvalTrialError,
         policy: this.planRevisionRetryPolicy,
       }) : undefined;
     const resumedSource = this.gateResumes.get(runId);
