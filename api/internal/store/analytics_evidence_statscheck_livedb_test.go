@@ -434,9 +434,10 @@ func (h *evHarness) tableRecord(table string) (map[string]string, error) {
 func (h *evHarness) snapshotSettings() (map[string]string, error) {
 	var js string
 	err := store.RunAnalyticsSnapshot(h.ctx, h.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
-		// Kept for parity with the harness connection's rendering of the other records; pg_settings
-		// renders real-valued settings with %g whatever extra_float_digits is, so this SET does
-		// not change the settings text compared here.
+		// Kept for parity with the harness connection, which records extra_float_digits = 3: this
+		// SET changes only the compared extra_float_digits key itself. pg_settings renders
+		// real-valued settings with %g whatever extra_float_digits is, so no other setting's text
+		// changes.
 		if _, err := s.DB().Exec(ctx, `SET LOCAL extra_float_digits = 3`); err != nil {
 			return err
 		}
