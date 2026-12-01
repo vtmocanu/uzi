@@ -280,6 +280,34 @@ func TestCardPersistentDisagreementKeepsOneRetry(t *testing.T) {
 	if retries != 1 {
 		t.Fatalf("pending card-agree wakes = %d, want exactly one per run while one is pending", retries)
 	}
+
+	// The chain goes on while the disagreement lasts: the pending retry fires at its time, reads
+	// once and, still disagreeing, arms exactly one new retry a floor later; that one fires in turn.
+	pendingRetry := func() (wakeEntry, int) {
+		var found wakeEntry
+		n := 0
+		for _, wk := range e.pendingWakes() {
+			if wk.run == e.id && strings.HasPrefix(wk.key, cardAgreeWakePrefix) {
+				found, n = wk, n+1
+			}
+		}
+		return found, n
+	}
+	for cycle := range 2 {
+		wk, n := pendingRetry()
+		if n != 1 {
+			t.Fatalf("cycle %d: pending card-agree wakes = %d, want 1", cycle, n)
+		}
+		before := e.src.reads()
+		e.clk.advance(wk.at.Sub(e.clk.now()))
+		if served := e.writer(); served != 1 || e.src.reads() != before+1 {
+			t.Fatalf("cycle %d: the retry served %d passes and read %d times, want one pass and one read", cycle, served, e.src.reads()-before)
+		}
+		next, n := pendingRetry()
+		if want := e.clk.now().Add(cardTelemetryFloor); n != 1 || !next.at.Equal(want) {
+			t.Fatalf("cycle %d: after the retry pending card-agree wakes = %d at %v, want one at %v", cycle, n, next.at, want)
+		}
+	}
 }
 
 // A disagreement paces only its own retry. A decision mark that lands in the pass that disagreed (an

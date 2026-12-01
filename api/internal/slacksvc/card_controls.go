@@ -171,17 +171,19 @@ func (n *Notifier) cardExtensionCap(ctx context.Context) int {
 	return capSecs
 }
 
-// cardAgreeWakePrefix keys the WakeAt that asks for the one re-read after a disagreement. The
-// identity after it is the instant of the read that disagreed, so every disagreement arms its own
-// wake and a wake that already fired is never armed again.
+// cardAgreeWakePrefix keys the wake that asks for the one re-read after a disagreement. The
+// identity after it is the instant of the read that armed it, so a wake that already fired is never
+// armed again; armAgreeRetry arms one only while the run has none pending, so a disagreement that
+// lasts keeps one retry chain per run.
 const cardAgreeWakePrefix = "card-agree@"
 
 // cardControlsOf decides one pass's controls. A source that gave no row draws none and asks for
 // nothing. A row that disagrees with the run context row draws none and arms a one-shot wake for one
-// more pass after the telemetry floor, so the card is not left without controls once the two read the
-// same state again. The retry is a wake, not a hold on the run: a hold would delay every later mark
-// of the run, a decision or terminal one included, up to the floor, whereas a wake marks the run at
-// status priority when it is due and leaves every other mark's timing alone. The quiet-run wake
+// more pass after the telemetry floor, unless the run already has one pending (armAgreeRetry), so
+// the card is not left without controls once the two read the same state again. The retry is a
+// wake, not a hold on the run: a hold would delay every later mark of the run, a decision or
+// terminal one included, up to the floor, whereas a wake marks the run at status priority when it
+// is due and never delays another mark (it can only serve a pending lower one early). The quiet-run wake
 // (WakeAt) is armed or dropped here, whatever the pass goes on to write.
 func (n *Notifier) cardControlsOf(ctx context.Context, rc store.GetSlackRunContextRow, row store.Run, haveRow bool, readAt time.Time) cardControls {
 	w := n.cards

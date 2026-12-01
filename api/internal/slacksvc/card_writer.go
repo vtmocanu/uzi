@@ -531,8 +531,6 @@ func (w *cardWriter) clearExtendWake(runID uuid.UUID) {
 	w.mu.Unlock()
 }
 
-// dropExtendWakesLocked removes every pending extend wake of the run, together with its memo key.
-// Fired wakes are no longer pending, so their consumed keys stay.
 // armAgreeRetry arms the one re-read a pass whose run row disagreed with its run context asks for
 // (cardControlsOf), unless the run already has such a re-read pending: a disagreement that lasts
 // across passes keeps a single retry chain per run instead of one per pass that disagreed, so other
@@ -552,6 +550,8 @@ func (w *cardWriter) armAgreeRetry(runID uuid.UUID, t time.Time, key string) {
 	}
 }
 
+// dropExtendWakesLocked removes every pending extend wake of the run, together with its memo key.
+// Fired wakes are no longer pending, so their consumed keys stay.
 func (w *cardWriter) dropExtendWakesLocked(runID uuid.UUID) {
 	kept := w.wakes[:0]
 	for _, e := range w.wakes {
