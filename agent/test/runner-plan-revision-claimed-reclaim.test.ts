@@ -217,9 +217,9 @@ it("case D: a claim with frozen execution milestones is never acknowledged; one 
 
 // Case E drives the real runner and a real WorkerMemoryRuntime with the same setup as
 // runner-worker-memory-claude.test.ts (register the memory features, build the runtime over the shared client),
-// not gate-switch-harness.ts: that harness's gateDrive hard-codes a fresh generation-7 claim whose ownership is
-// `running` and scripts a first planning turn followed by a credential-switch gate, so it cannot express a
-// reclaim at a retained source gate whose ownership the api keeps at `claimed`.
+// not gate-switch-harness.ts: that harness's gateDrive defaults to a fresh generation-7 claim whose ownership is
+// `running` and scripts a first planning turn followed by a credential-switch gate, so driving a reclaim at a
+// retained source gate kept at `claimed` would mean overriding its ownership, claim, switch, script and flow defaults.
 it("case E: a worker-memory-enrolled flight is never acknowledged; one notice, no start", async t => {
   const s = scene({ memory_episode: 3, memory_policy: { version: 1, max_interventions: 2 }, memory_intervention_count: 0 });
   api.memoryRegisterNonce = "claimed-reclaim-memory";
