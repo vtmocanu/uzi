@@ -126,6 +126,18 @@ func (v *DeliveryVerifier) VerifiedDM(ctx context.Context, ownerID uuid.UUID) (c
 	return ch, slackID, VerdictMatch
 }
 
+// Reset forgets every cached DM channel and every owner's last-resolved Slack id. The cache is
+// keyed by Slack user id alone, so it is only valid for the installation (workspace and app) it was
+// filled under; the App Home publisher calls Reset when the installation changes (a different bot
+// token), so a DM channel resolved under the old one is never reused. The next VerifiedDM per owner
+// costs one OpenDM again.
+func (v *DeliveryVerifier) Reset() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	clear(v.dm)
+	clear(v.owner)
+}
+
 // evictOneLocked drops one arbitrary cached DM and every owner index entry that points at it,
 // keeping both maps within deliveryCacheMax. Eviction only costs a later OpenDM. Caller holds mu.
 func (v *DeliveryVerifier) evictOneLocked() {
