@@ -505,8 +505,19 @@ func TestClaudeProviderCheckerPairsLiveDB(t *testing.T) {
 // between assembly and the finisher) the check is decided failed/checker_unavailable lead-first, the child
 // fails as guardrail_blocked, and the stage lands where a Codex provider checker lands: the plan stage
 // records one decision event and no synthetic verdict, the code stage decides failed/checker_unavailable
-// with no plan event. A lead generation change is settled by the production trigger, which decides the
-// pending check superseded and cancels its child; a refusal arriving after it adds nothing.
+// with no plan event.
+//
+// Three more rows pin the generation fences between assembly and the finisher, each against a different
+// refuser, with the key revoked in all three:
+//   - a child claim generation superseded after assembly (both stages) is refused by the child-generation
+//     predicate of the finisher's lead-first lock, so the claim idles before its credential re-check and
+//     decides nothing;
+//   - a stale cross_checks.lead_claim_generation (plan stage only, the one stage whose snapshot row is
+//     mutable) is refused by the lead-generation predicate of that same lock and decides nothing, with a
+//     positive control that restores the generation;
+//   - a lead generation change is settled by the production trigger, which decides the pending check
+//     superseded and cancels its child before the finisher runs, so the finisher finds nothing to decide
+//     and adds nothing on top of the trigger's settlement.
 func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 	revoke := map[string]func(s *smLive, key uuid.UUID){
 		"key disabled": func(s *smLive, key uuid.UUID) {
@@ -541,6 +552,64 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 		}
 		if lead := mustRun(t, s.env, s.lead); lead.Status != "running" {
 			t.Fatalf("lead status = %s, want running (the decision never approves or moves the lead)", lead.Status)
+		}
+	}
+	// armAfterAssembly installs an afterAssembly hook scoped to the checker child. It asserts assembly
+	// produced a provider-only payload, then runs mutate. The returned func fails the test unless the hook ran.
+	armAfterAssembly := func(t *testing.T, s *smLive, mutate func()) (wantHookRan func()) {
+		t.Helper()
+		ran := false
+		s.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, p *ClaimPayload, err error) {
+			if run.ID != s.child {
+				return
+			}
+			if err != nil || p == nil || p.Secrets.Provider == nil || p.Secrets.Codex != nil || p.Secrets.AnthropicOAuthToken != "" {
+				t.Errorf("assembly must succeed with a provider-only payload: payload=%v err=%v", p != nil, err)
+			}
+			ran = true
+			mutate()
+		}}
+		t.Cleanup(func() { s.svc.claimHooks = nil })
+		return func() {
+			t.Helper()
+			if !ran {
+				t.Fatal("the afterAssembly hook never ran for the checker")
+			}
+		}
+	}
+	// wantNothingDecided asserts a refused finisher left no trace: the child is still claimed at
+	// childGeneration with no fail origin and no hold, its check is still pending with no reason class and no
+	// interruption, the lead recorded no cross_check event, and the lead is still running at its own generation 1.
+	wantNothingDecided := func(t *testing.T, s *smLive, childGeneration int64) {
+		t.Helper()
+		child := mustRun(t, s.env, s.child)
+		if child.Status != "claimed" || child.ClaimGeneration != childGeneration || child.FailOrigin.Valid || child.HoldReason.Valid {
+			t.Fatalf("child status=%s generation=%d origin=%v hold=%v, want still claimed at generation %d with no fail origin and no hold",
+				child.Status, child.ClaimGeneration, child.FailOrigin, child.HoldReason, childGeneration)
+		}
+		var verdict, outcome, reason *string
+		var interrupted bool
+		if err := s.env.pool.QueryRow(s.env.ctx, `SELECT verdict, outcome, reason_class, interrupted_at IS NOT NULL
+			FROM cross_checks WHERE checker_run_id = $1`, s.child).Scan(&verdict, &outcome, &reason, &interrupted); err != nil {
+			t.Fatal(err)
+		}
+		// A plan check is decided in verdict, a code check in outcome.
+		decided := verdict
+		if s.stage == "code" {
+			decided = outcome
+		}
+		if decided == nil || *decided != "pending" || reason != nil || interrupted {
+			t.Fatalf("%s check decided=%v reason=%v interrupted=%v, want still pending with no reason class and no interruption", s.stage, decided, reason, interrupted)
+		}
+		var events int
+		if err := s.env.pool.QueryRow(s.env.ctx, `SELECT count(*) FROM run_messages WHERE run_id=$1 AND kind='cross_check'`, s.lead).Scan(&events); err != nil {
+			t.Fatal(err)
+		}
+		if events != 0 {
+			t.Fatalf("lead cross_check events = %d, want 0 (a refusal that decides nothing records no decision)", events)
+		}
+		if lead := mustRun(t, s.env, s.lead); lead.Status != "running" || lead.ClaimGeneration != 1 {
+			t.Fatalf("lead status=%s generation=%d, want running at its own generation 1", lead.Status, lead.ClaimGeneration)
 		}
 	}
 	for _, stage := range []string{"plan", "code"} {
@@ -579,19 +648,58 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 			s.wantDecidedUnavailable(t, s.claim(t))
 			wantStageSink(t, s)
 		})
-		t.Run(stage+"/a lead generation change is settled by the trigger and a stale refusal adds nothing", func(t *testing.T) {
+		t.Run(stage+"/a refusal at a superseded child claim generation decides nothing", func(t *testing.T) {
+			s, key := build(t, stage)
+			// Between assembly and the finisher the child's claim_generation moves from 1 to 2, with the key
+			// revoked. finishRunClaimTx enters lead-first for a Claude checker child, and asks
+			// LockPlanCrossCheckLeadForVerdict / LockCodeCrossCheckLeadForVerdict for the lead at the claim's
+			// own generation:
+			//
+			//	ClaimGeneration: run.ClaimGeneration
+			//
+			// run is ClaimRun's snapshot, still at generation 1, and both lock statements carry
+			// `child.claim_generation = @claim_generation`, which the child row at generation 2 no longer
+			// satisfies. The lock finds no row, so
+			//
+			//	if errors.Is(err, pgx.ErrNoRows) { return nil, "", nil }
+			//
+			// idles the claim there: before GetRunOwnedByWorkerForUpdate's `locked.ClaimGeneration !=
+			// run.ClaimGeneration` test, before the credential re-check that would see the revoked key, and
+			// before the decide statements' own `child.claim_generation = @claim_generation`. Those later
+			// fences would refuse the same claim, so the row pins the layered outcome (nothing decided) with
+			// the lock the first to refuse. A cross_check run fires neither
+			// runs_settle_exited_plan_cross_check nor runs_settle_exited_code_cross_check (both return early
+			// on NEW.kind = 'cross_check'), so the bump settles nothing by itself. The positive control is the
+			// "final recheck/key disabled" row above: the same revoke in the same hook, without the bump,
+			// decides failed/checker_unavailable.
+			wantHookRan := armAfterAssembly(t, s, func() {
+				revoke["key disabled"](s, key)
+				s.env.exec(`UPDATE runs SET claim_generation=claim_generation+1 WHERE id=$1`, s.child)
+			})
+			if p := s.claim(t); p != nil {
+				t.Fatalf("a checker claimed at a superseded child generation was delivered: %+v", p)
+			}
+			wantHookRan()
+			wantNothingDecided(t, s, 2)
+		})
+		t.Run(stage+"/a lead generation change is settled by the trigger before the finisher runs", func(t *testing.T) {
 			s, key := build(t, stage)
 			// Production settles a lead's generation change in the database: the AFTER UPDATE triggers
 			// runs_settle_exited_plan_cross_check and runs_settle_exited_code_cross_check fire when the
-			// claim_generation of a claimed or running, unreleased lead changes. They mark the latest pending check
-			// interrupted, decide it failed/superseded (timed_out past its deadline) and cancel its child, so such a
-			// lead's generation change leaves no pending check behind. The finisher's own fences (the lead lock
-			// LockPlanCrossCheckLeadForVerdict / LockCodeCrossCheckLeadForVerdict and the decide statements, all on
-			// lead.claim_generation = cc.lead_claim_generation) are defense in depth behind that. ClaimRun selects
-			// the child at the lead's generation 1 and assembly succeeds; only then, inside the afterAssembly hook,
-			// the key is revoked and the lead moves to generation 2, which fires the trigger. The finisher then runs
-			// after assembly with a revoked key against a check that is already settled, and this row pins that its
-			// refusal adds nothing on top of the trigger's settlement.
+			// claim_generation of a claimed or running, unreleased lead changes. The plan trigger interrupts the
+			// lead's latest-round plan check, the code trigger every code check of the lead whose interrupted_at
+			// is still NULL. Each decides a pending check failed/superseded (timed_out past its deadline) and
+			// cancels its child, so such a lead's generation change leaves no pending check behind. ClaimRun
+			// selects the child at the lead's generation 1 and assembly succeeds; only then, inside the
+			// afterAssembly hook, the key is revoked and the lead moves to generation 2, which fires the trigger.
+			// By the time the finisher runs, the child is cancelled and released and the check is settled, so
+			// the lead-first lock (LockPlanCrossCheckLeadForVerdict / LockCodeCrossCheckLeadForVerdict) finds
+			// no row and the claim idles at finishRunClaimTx's `errors.Is(err, pgx.ErrNoRows)` return without
+			// reaching the credential re-check. No single lock predicate is isolated here (the child is
+			// released, the check is no longer pending and the lead generation differs); the child-generation
+			// row above and the plan-only lead-generation row below each pin one predicate alone. The revoke
+			// stays to show that even a revoked key yields the trigger's superseded settlement, never the
+			// refusal's checker_unavailable.
 			hookRan := false
 			s.svc.claimHooks = &claimTestHooks{afterAssembly: func(_ context.Context, run store.Run, p *ClaimPayload, err error) {
 				if run.ID != s.child {
@@ -635,7 +743,7 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 			// The child is the trigger's cancelled row (claim released, no fail origin, no hold), not the
 			// refusal's failed/guardrail_blocked row.
 			child := mustRun(t, s.env, s.child)
-			if child.Status != "cancelled" || child.FailOrigin.String != "" || child.HoldReason.Valid || !child.ClaimReleasedAt.Valid || child.ClaimGeneration != 1 {
+			if child.Status != "cancelled" || child.FailOrigin.Valid || child.HoldReason.Valid || !child.ClaimReleasedAt.Valid || child.ClaimGeneration != 1 {
 				t.Fatalf("child status=%s origin=%q hold=%v released=%v generation=%d, want the trigger's cancelled row at generation 1 (not the refusal's failed/guardrail_blocked row)",
 					child.Status, child.FailOrigin.String, child.HoldReason, child.ClaimReleasedAt.Valid, child.ClaimGeneration)
 			}
@@ -669,4 +777,55 @@ func TestClaudeProviderCheckerRevocationLiveDB(t *testing.T) {
 			wantTriggerSettlement("after the refused decide")
 		})
 	}
+	t.Run("plan/a refusal for a stale lead generation decides nothing (plan)", func(t *testing.T) {
+		s, key := build(t, "plan")
+		// The check's own lead generation moves to 2 inside the hook while the lead stays at its generation 1
+		// and the child at its own generation 1, with the key revoked. A plan row's snapshot is mutable
+		// (cross_checks_round_snapshot refuses only automatic_rounds_enabled and automatic_revision_limit, and
+		// no later migration redefines it), and a cross_checks write fires neither settle trigger, which sit on
+		// runs. So nothing settles the check, the child stays claimed, and the one false predicate of
+		// LockPlanCrossCheckLeadForVerdict is
+		//
+		//	AND lead.claim_generation = cc.lead_claim_generation
+		//
+		// (lead at 1, check at 2). The lock finds no row and finishRunClaimTx idles at
+		//
+		//	if errors.Is(err, pgx.ErrNoRows) { return nil, "", nil }
+		//
+		// before the credential re-check that would see the revoked key. DecidePlanCrossCheck carries the same
+		// predicate and would refuse the claim too, so the claim pins the layered outcome (nothing decided) with
+		// the lock the first to refuse; the control below calls the decide statement directly and changes that
+		// one value alone.
+		//
+		// The code stage has no such row: enforce_code_cross_check_snapshot refuses any lead_claim_generation
+		// write ("immutable code cross-check snapshot"), and moving the lead's generation instead fires
+		// runs_settle_exited_code_cross_check, so the code-stage predicate is defense in depth behind that
+		// trigger, whose settlement the trigger row above pins.
+		wantHookRan := armAfterAssembly(t, s, func() {
+			revoke["key disabled"](s, key)
+			s.env.exec(`UPDATE cross_checks SET lead_claim_generation=2 WHERE checker_run_id=$1`, s.child)
+		})
+		if p := s.claim(t); p != nil {
+			t.Fatalf("a checker of a stale lead generation was delivered: %+v", p)
+		}
+		wantHookRan()
+		wantNothingDecided(t, s, 1)
+		// The finisher's own decide statement, with exactly the finisher's arguments (child, worker, the child's
+		// claim generation 1, failed/checker_unavailable, null findings). With the stale value still in place it
+		// matches no row; with the generation restored, the only change, it decides.
+		decide := func() (store.CrossCheck, error) {
+			return s.env.q.DecidePlanCrossCheck(s.env.ctx, store.DecidePlanCrossCheckParams{
+				ChildID: s.child, WorkerID: pgtype.UUID{Bytes: s.workerID, Valid: true}, ClaimGeneration: 1,
+				Verdict: "failed", ReasonClass: pgtype.Text{String: "checker_unavailable", Valid: true}, Findings: []byte("null")})
+		}
+		if _, err := decide(); !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("deciding at the stale lead generation: err = %v, want pgx.ErrNoRows", err)
+		}
+		wantNothingDecided(t, s, 1)
+		s.env.exec(`UPDATE cross_checks SET lead_claim_generation=1 WHERE checker_run_id=$1`, s.child)
+		cc, err := decide()
+		if err != nil || cc.Verdict != "failed" || cc.ReasonClass.String != "checker_unavailable" {
+			t.Fatalf("deciding at the restored lead generation: verdict=%q reason=%q err=%v, want failed/checker_unavailable", cc.Verdict, cc.ReasonClass.String, err)
+		}
+	})
 }
