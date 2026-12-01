@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -530,9 +531,95 @@ func TestOperatorKeyRevSQLMonotonicLiveDB(t *testing.T) {
 	same("a repeated enable")
 }
 
+// downSeed names every row one Down case seeded, so a refused Down is checked row by row.
+type downSeed struct {
+	defs      []uuid.UUID    // model_providers.id
+	revisions []downRevision // model_provider_revisions (provider_id, revision)
+	custody   []uuid.UUID    // model_provider_operator_keys.id
+	evidence  []uuid.UUID    // model_provider_operator_key_test_results.provider_id
+}
+
+type downRevision struct {
+	provider uuid.UUID
+	revision int32
+}
+
+// downState is what a refused Down must leave identical: the values of the seeded rows (read by id) and
+// the complete identity set of every table present at the head (whole-table reads, so a row the guard
+// should have counted but a bug added or removed shows up).
+type downState struct{ values, identities string }
+
+// The Down cases run goose at older versions, so the by-id reads name the columns those heads carry
+// (00551-00553) and never use SELECT * or a generated reader, whose column lists belong to head.
+const (
+	downDefsSQL = `SELECT count(*), COALESCE(string_agg(row_to_json(d)::text, E'\n' ORDER BY d.id), '') FROM (
+        SELECT id, owner_user_id, name, engine, current_revision, retired_at, created_at, credential_mode, scope_owner_id
+        FROM model_providers WHERE id = ANY($1::uuid[])) d`
+	downRevisionsSQL = `SELECT count(*), COALESCE(string_agg(row_to_json(d)::text, E'\n' ORDER BY d.provider_id, d.revision), '') FROM (
+        SELECT provider_id, revision, protocol, base_url, auth_style, model_map, created_at
+        FROM model_provider_revisions
+        WHERE (provider_id, revision) IN (SELECT * FROM unnest($1::uuid[], $2::int[]))) d`
+	downCustodySQL = `SELECT count(*), COALESCE(string_agg(row_to_json(d)::text, E'\n' ORDER BY d.id), '') FROM (
+        SELECT id, provider_id, ciphertext, key_rev, disabled_at
+        FROM model_provider_operator_keys WHERE id = ANY($1::uuid[])) d`
+	downEvidenceSQL = `SELECT count(*), COALESCE(string_agg(row_to_json(d)::text, E'\n' ORDER BY d.provider_id), '') FROM (
+        SELECT provider_id, revision, key_id, key_rev, auth_result, tool_result, probed_by
+        FROM model_provider_operator_key_test_results WHERE provider_id = ANY($1::uuid[])) d`
+
+	downDefsIdentitySQL      = `SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), '') FROM model_providers`
+	downRevisionsIdentitySQL = `SELECT COALESCE(string_agg((provider_id, revision)::text, ',' ORDER BY provider_id, revision), '') FROM model_provider_revisions`
+	downCustodyIdentitySQL   = `SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), '') FROM model_provider_operator_keys`
+	downEvidenceIdentitySQL  = `SELECT COALESCE(string_agg(provider_id::text, ',' ORDER BY provider_id), '') FROM model_provider_operator_key_test_results`
+)
+
+// readDownState reads the seeded rows by id and the identity set of every table present at the head, and
+// fails when a seeded row is missing. The custody and evidence tables exist only from 00553 (tables).
+func readDownState(ctx context.Context, t *testing.T, pool *pgxpool.Pool, seed downSeed, tables bool) downState {
+	t.Helper()
+	ids := func(us []uuid.UUID) []string {
+		out := make([]string, len(us))
+		for i, u := range us {
+			out[i] = u.String()
+		}
+		return out
+	}
+	var st downState
+	byID := func(what string, want int, sql string, args ...any) {
+		t.Helper()
+		var n int
+		var rows string
+		if err := pool.QueryRow(ctx, sql, args...).Scan(&n, &rows); err != nil {
+			t.Fatalf("read the seeded %s: %v", what, err)
+		}
+		if n != want {
+			t.Errorf("%d of the %d seeded %s are present", n, want, what)
+		}
+		st.values += what + ":\n" + rows + "\n"
+	}
+	byID("definitions", len(seed.defs), downDefsSQL, ids(seed.defs))
+	provs, revs := make([]string, len(seed.revisions)), make([]int32, len(seed.revisions))
+	for i, r := range seed.revisions {
+		provs[i], revs[i] = r.provider.String(), r.revision
+	}
+	byID("revisions", len(seed.revisions), downRevisionsSQL, provs, revs)
+	sets := []struct{ what, sql string }{{"model_providers", downDefsIdentitySQL}, {"model_provider_revisions", downRevisionsIdentitySQL}}
+	if tables {
+		byID("custody rows", len(seed.custody), downCustodySQL, ids(seed.custody))
+		byID("evidence rows", len(seed.evidence), downEvidenceSQL, ids(seed.evidence))
+		sets = append(sets,
+			struct{ what, sql string }{"model_provider_operator_keys", downCustodyIdentitySQL},
+			struct{ what, sql string }{"model_provider_operator_key_test_results", downEvidenceIdentitySQL})
+	}
+	for _, s := range sets {
+		st.identities += s.what + ": " + scalar[string](ctx, t, pool, s.sql) + "\n"
+	}
+	return st
+}
+
 // TestOperatorKeyDownGuardsLiveDB: each migration's Down is tested one step from exactly its own
 // version, and refuses with its own sentinel while the state it guards exists. A refusal changes nothing:
-// the data, the goose head and (for 00553) the tables are all still there.
+// every seeded row keeps its values, every table keeps exactly its rows, and the goose head and (for
+// 00553) the tables are all still there.
 func TestOperatorKeyDownGuardsLiveDB(t *testing.T) {
 	const (
 		s551      = "refusing to roll back 00551: operator-key provider definition(s) exist"
@@ -550,37 +637,55 @@ func TestOperatorKeyDownGuardsLiveDB(t *testing.T) {
             VALUES ($1, 1, 'anthropic_messages', 'https://gw.example.com/a', 'bearer', '{"haiku":{"model":"h"}}')`, id)
 		return id
 	}
+	// seedDef is the definition every case starts from, with its revision 1.
+	seedDef := func(ctx context.Context, t *testing.T, pool *pgxpool.Pool, name string) downSeed {
+		t.Helper()
+		id := insertDef(ctx, t, pool, name)
+		return downSeed{defs: []uuid.UUID{id}, revisions: []downRevision{{provider: id, revision: 1}}}
+	}
+	// seedCustody gives a definition a custody row of fresh random bytes, so no two rows share a value a
+	// swapped or rewritten row could hide behind.
+	seedCustody := func(ctx context.Context, t *testing.T, pool *pgxpool.Pool, provider uuid.UUID) (id uuid.UUID, keyRev int64) {
+		t.Helper()
+		ciphertext := make([]byte, 32)
+		if _, err := rand.Read(ciphertext); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `INSERT INTO model_provider_operator_keys (provider_id, ciphertext, set_by) VALUES ($1, $2, $3) RETURNING id, key_rev`, provider, ciphertext, uuid.New()).Scan(&id, &keyRev); err != nil {
+			t.Fatal(err)
+		}
+		return id, keyRev
+	}
 	cases := []struct {
 		name     string
 		migrate  string
-		fixture  func(ctx context.Context, t *testing.T, pool *pgxpool.Pool)
+		fixture  func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) downSeed
 		sentinel string
 		tables   bool
 	}{
-		{"00551 with a keyless definition", opModeMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) { insertDef(ctx, t, pool, "d551") }, s551, false},
-		{"00552 with a keyless definition", opValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) { insertDef(ctx, t, pool, "d552") }, s552, false},
-		{"00553 with a keyless definition", opKeysMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) { insertDef(ctx, t, pool, "d553") }, sDef, true},
-		{"00553 with a custody row and no evidence", opKeysMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
-			id := insertDef(ctx, t, pool, "c553")
-			mustExec(ctx, t, pool, `INSERT INTO model_provider_operator_keys (provider_id, ciphertext, set_by) VALUES ($1, 'x', $2)`, id, uuid.New())
+		{"00551 with a keyless definition", opModeMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) downSeed {
+			return seedDef(ctx, t, pool, "d551")
+		}, s551, false},
+		{"00552 with a keyless definition", opValidateMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) downSeed {
+			return seedDef(ctx, t, pool, "d552")
+		}, s552, false},
+		{"00553 with a keyless definition", opKeysMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) downSeed {
+			return seedDef(ctx, t, pool, "d553")
+		}, sDef, true},
+		{"00553 with a custody row and no evidence", opKeysMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) downSeed {
+			seed := seedDef(ctx, t, pool, "c553")
+			custodyID, _ := seedCustody(ctx, t, pool, seed.defs[0])
+			seed.custody = []uuid.UUID{custodyID}
+			return seed
 		}, sCustody, true},
-		{"00553 with evidence and its required custody row", opKeysMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
-			id := insertDef(ctx, t, pool, "e553")
-			var key uuid.UUID
-			var rev int64
-			if err := pool.QueryRow(ctx, `INSERT INTO model_provider_operator_keys (provider_id, ciphertext, set_by) VALUES ($1, 'x', $2) RETURNING id, key_rev`, id, uuid.New()).Scan(&key, &rev); err != nil {
-				t.Fatal(err)
-			}
-			mustExec(ctx, t, pool, `INSERT INTO model_provider_operator_key_test_results (provider_id, revision, key_id, key_rev, auth_result, probed_at, probed_by) VALUES ($1, 1, $2, $3, 'ok', now(), $4)`, id, key, rev, uuid.New())
+		{"00553 with evidence and its required custody row", opKeysMigration, func(ctx context.Context, t *testing.T, pool *pgxpool.Pool) downSeed {
+			seed := seedDef(ctx, t, pool, "e553")
+			custodyID, custodyRev := seedCustody(ctx, t, pool, seed.defs[0])
+			mustExec(ctx, t, pool, `INSERT INTO model_provider_operator_key_test_results (provider_id, revision, key_id, key_rev, auth_result, probed_at, probed_by) VALUES ($1, 1, $2, $3, 'ok', now(), $4)`, seed.defs[0], custodyID, custodyRev, uuid.New())
+			seed.custody = []uuid.UUID{custodyID}
+			seed.evidence = []uuid.UUID{seed.defs[0]}
+			return seed
 		}, sEvidence, true},
-	}
-	counts := func(ctx context.Context, t *testing.T, pool *pgxpool.Pool, tables bool) string {
-		t.Helper()
-		out := opRowCounts(ctx, t, pool, "model_providers", "model_provider_revisions")
-		if tables {
-			out += "," + opRowCounts(ctx, t, pool, "model_provider_operator_keys", "model_provider_operator_key_test_results")
-		}
-		return out
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -589,12 +694,16 @@ func TestOperatorKeyDownGuardsLiveDB(t *testing.T) {
 			if head := appliedVersion(ctx, t, pool); head != m.version {
 				t.Fatalf("database head = %d, want exactly %d", head, m.version)
 			}
-			c.fixture(ctx, t, pool)
-			before := counts(ctx, t, pool, c.tables)
+			seed := c.fixture(ctx, t, pool)
+			before := readDownState(ctx, t, pool, seed, c.tables)
 			err := store.MigrateDownTo(ctx, dsn, m.predecessor)
 			wantPgError(t, "the guarded Down", err, "P0001", c.sentinel)
-			if after := counts(ctx, t, pool, c.tables); after != before {
-				t.Errorf("a refused Down changed the data: %s -> %s", before, after)
+			after := readDownState(ctx, t, pool, seed, c.tables)
+			if after.values != before.values {
+				t.Errorf("a refused Down changed a seeded row's values:\nbefore:\n%s\nafter:\n%s", before.values, after.values)
+			}
+			if after.identities != before.identities {
+				t.Errorf("a refused Down changed a table's row identities:\nbefore:\n%s\nafter:\n%s", before.identities, after.identities)
 			}
 			if head := appliedVersion(ctx, t, pool); head != m.version {
 				t.Errorf("a refused Down moved the goose head to %d, want %d", head, m.version)
