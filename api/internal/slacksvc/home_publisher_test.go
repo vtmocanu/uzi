@@ -1589,6 +1589,11 @@ func TestHomeLateArrival_RevocationOverwritesAnAmbiguousRequestThatLanded(t *tes
 	if e.view("U1") != "view" {
 		t.Fatalf("the ambiguous request did not land: %q", e.view("U1"))
 	}
+	// Both renders are kind "view": the fingerprint is what shows the ambiguous request replaced
+	// the initial Home, so the clear below overwrites a request that really landed.
+	if got := e.slack.viewFP(hpInstall, "U1"); got != hpFP(hpData(9)) {
+		t.Fatalf("Slack shows fingerprint %q, want the ambiguous request's %q", got, hpFP(hpData(9)))
+	}
 	e.revoke("U1", hpA)
 	e.drain()
 	if e.view("U1") != "link" {
