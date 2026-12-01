@@ -20,12 +20,14 @@ import { api, client, fakeGitlab, fx, git, gitlabClaim, homeDir, installHarness 
 installHarness();
 const ADOPTION = "recovery_cause_retained_recovery_adoption_failed";
 const DETAIL = "recovery_detail_adoption_refusal_v1";
+const EVIDENCE = "recovery_detail_evidence_v1";
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
 function command(dir: string, ...args: string[]): string {
   return execFileSync("git", ["-C", dir, ...args], { env: ENV, encoding: "utf8", stdio: "pipe" }).trim();
 }
 
-type Mode = "active" | "git-unknown" | "callback-finding" | "callback-untrusted" | "callback-unknown" |
+type Mode = "active" | "git-unknown" | "callback-finding" | "callback-finding-full" | "callback-gitleaks" | "callback-floor-ancestor" |
+  "callback-untrusted" | "callback-unknown" |
   "callback-interrupted" | "callback-guard" | "detail-400" |
   "no-token" | "deadline-rewrite" | "cold" | "cold-mismatch" | "cold-ownedtip" | "cold-no-record" | "cold-slow" |
   "cold-throws" | "cold-no-token" | "captured-journal-live" | "upload-failed";
@@ -33,7 +35,15 @@ type Mode = "active" | "git-unknown" | "callback-finding" | "callback-untrusted"
 const COLD = new Set<Mode>(["cold", "cold-mismatch", "cold-ownedtip", "cold-no-record", "cold-slow", "cold-throws",
   "cold-no-token", "captured-journal-live"]);
 
-async function drive(t: TestContext, mode: Mode, iid: number) {
+/** A token-free stand-in for a real finding's file name; it must never reach a park body. */
+const SECRET_PATH = "deploy-credentials.env";
+/** Assembled from fragments: the real scanner must see the whole value, no source literal may. */
+const TOKEN = "gh" + "p_" + "a1b2c3d4e5f6".repeat(3);
+const TOKEN_FILE = `${TOKEN}.env`;
+/** What `drive` varies beyond the mode: `evidence` advertises the api's recovery_detail_evidence_v1 feature. */
+interface DriveOptions { evidence?: boolean; failEvidenceWith?: "decode-once" | "uncertain" }
+
+async function drive(t: TestContext, mode: Mode, iid: number, options: DriveOptions = {}) {
   const claim = gitlabClaim(iid, { claim_generation: 2, session_id: "predecessor-session",
     // The runner's retained capture reaches captureAndUpload (the archive path) only for an inventory-guarded claim.
     ...(mode === "upload-failed" ? { inventory_guarded: true } : {}) });
@@ -61,22 +71,29 @@ async function drive(t: TestContext, mode: Mode, iid: number) {
   const q = commit("previously flagged"); await fetch();
   await git.recordRemediationScan(bare, branch, source, { trusted: true, tip: q, flaggedOIDs: [q], origin: "pre-exit" });
   // Active: the owned source still contains the flagged commit. Otherwise a clean replacement divergent from it.
+  // The "real scanner" mode puts a token in both the content and the NAME of a file of the historical commit.
+  let historicalTree = base + "^{tree}";
+  if (mode === "callback-gitleaks") {
+    const blob = execFileSync("git", ["-C", bare, "hash-object", "-w", "--stdin"], { env: ENV, input: `TOKEN=${TOKEN}\n`, encoding: "utf8" }).trim();
+    historicalTree = execFileSync("git", ["-C", bare, "mktree"], { env: ENV, input: `100644 blob ${blob}\t${TOKEN_FILE}\n`, encoding: "utf8" }).trim();
+  }
   const historical = command(bare, "-c", "user.name=t", "-c", "user.email=t@example.com",
-    "commit-tree", base + "^{tree}", "-p", base, "-m", "historical only finding");
+    "commit-tree", historicalTree, "-p", base, "-m", "historical only finding");
   const containsFlag = mode === "active" || mode === "git-unknown" || mode === "no-token" ||
     mode === "detail-400" || mode === "upload-failed" || COLD.has(mode);
   const s = commit(containsFlag ? "progress on the flagged tip" : "clean replacement",
-    containsFlag ? q : mode === "callback-finding" ? historical : base);
+    containsFlag ? q : mode === "callback-finding" || mode === "callback-finding-full" || mode === "callback-gitleaks" ? historical : base);
   await fetch();
   assert.equal(await git.ancestry(bare, q, s), containsFlag ? "ancestor" : "divergent");
-  client.protocolFeatures = mode === "no-token" || mode === "cold-no-token" ? ["claim_generation_fence", ADOPTION]
+  client.protocolFeatures = [...(mode === "no-token" || mode === "cold-no-token" ? ["claim_generation_fence", ADOPTION]
     : mode === "deadline-rewrite" ? ["claim_generation_fence", ADOPTION, DETAIL, "recovery_cause_retained_recovery_exhausted"]
-    : ["claim_generation_fence", ADOPTION, DETAIL];
+    : ["claim_generation_fence", ADOPTION, DETAIL]), ...(options.evidence ? [EVIDENCE] : [])];
   const key = "uzi-recovery." + branch + ".clone";
   const journalRaw = () => command(bare, "config", key);
 
-  const cache = new GitCache(fx.dataDir, nullLogger(), undefined,
-    testGitCacheOptions({ gitleaksBin: (git as any).gitleaksBin }));
+  let gitleaksBin: string = (git as any).gitleaksBin;
+  if (mode === "callback-gitleaks") { try { gitleaksBin = execFileSync("which", ["gitleaks"], { encoding: "utf8" }).trim(); } catch { /* the harness's stand-in */ } }
+  const cache = new GitCache(fx.dataDir, nullLogger(), undefined, testGitCacheOptions({ gitleaksBin }));
   let models = 0, underB = false;
   const logs = recordingLogger();
   // The runner's OWN recovery coordinator (RunRunner opts.recovery): same cache, same recoveryRoot, same archive
@@ -143,7 +160,7 @@ async function drive(t: TestContext, mode: Mode, iid: number) {
     if (mode === "cold-slow") await new Promise(resolve => setTimeout(resolve, 3500));
     if (mode === "cold-throws") throw new Error("bare lock contended");
     // The rediscovery seam would say active; this flight's own unclassified refusal must still win.
-    if (mode === "callback-guard") return "secret_remediation_active" as const;
+    if (mode === "callback-guard") return { refusal: "secret_remediation_active" as const, root: q };
     return classify(...args);
   });
   let installed = false;
@@ -158,9 +175,15 @@ async function drive(t: TestContext, mode: Mode, iid: number) {
     // classify active.
     return mode === "callback-guard" && restored ? { ...restored, ownedTip: base } : restored;
   });
-  t.mock.method(cache, "secretScanCheckpointRange", async () => {
+  const realScan = cache.secretScanCheckpointRange.bind(cache);
+  t.mock.method(cache, "secretScanCheckpointRange", async (...scanArgs: Parameters<typeof realScan>) => {
     if (!underB) return { trusted: true as const, findings: [] };
+    // The scanner itself (the real binary when installed): its finding is what the park reports.
+    if (mode === "callback-gitleaks") return realScan(...scanArgs);
     if (mode === "callback-untrusted") return { trusted: false as const, reason: "fixture untrusted", findings: [] };
+    if (mode === "callback-finding-full")
+      return { trusted: true as const, findings: [{ file: SECRET_PATH, startLine: 3, commit: historical,
+        ruleId: "generic-api-key", attribution: "detector_commit" } as any] };
     return { trusted: true as const, findings: mode === "callback-finding" ? [{ commit: historical } as any] : [] };
   });
   const prepare = cache.prepareRecoverySuccessor.bind(cache);
@@ -194,10 +217,28 @@ async function drive(t: TestContext, mode: Mode, iid: number) {
   t.mock.method(cache, "ancestry", async (...args: Parameters<typeof ancestry>) => {
     if (mode === "git-unknown" && args[1] === q && args[2] === s) return "unknown";
     if (mode === "callback-unknown" && underB) return "unknown";
+    // The source is divergent from every root (real answer); only a probe against some OTHER tip finds the root.
+    if (mode === "callback-floor-ancestor" && underB && args[2] !== s) return "ancestor";
     if (mode === "callback-interrupted" && underB) { probed = true; return "unknown"; }
     return ancestry(...args);
   });
   if (mode === "detail-400") api.failStateWhen(claim.run_id, b => b.recovery_detail !== undefined, { httpStatus: 400 });
+  // The api rolled back past the evidence fields: the strict decoder refuses the body that carries them, once.
+  if (options.failEvidenceWith === "uncertain") {
+    // The client's own shape for "an ambiguous send, then a decode refusal, then a decode refusal" (client-retained-evidence-strip.test.ts):
+    // the evidence-bearing report is unresolved, and the plain report is then refused as well.
+    const realReport = client.reportState.bind(client);
+    t.mock.method(client, "reportState", async (...args: Parameters<typeof realReport>) => {
+      const body = args[1] as unknown as Record<string, unknown>;
+      if (body.recovery_cause === "retained_recovery_adoption_failed" && body.recovery_detail_reason !== undefined)
+        throw new Error("retained recovery park outcome uncertain", { cause: new RequestError("POST", "/state", 400, JSON.stringify({ error: "invalid request body" })) });
+      if (body.recovery_cause === "retained_recovery_adoption_failed")
+        throw new RequestError("POST", "/state", 400, JSON.stringify({ error: "invalid request body" }));
+      return realReport(...args);
+    });
+  }
+  if (options.failEvidenceWith === "decode-once")
+    api.failStateWhen(claim.run_id, b => b.recovery_detail_reason !== undefined, { httpStatus: 400, error: "invalid request body" });
   try {
     await runner.execute(claim);
     if (mode === "deadline-rewrite") t.mock.restoreAll();
@@ -205,7 +246,7 @@ async function drive(t: TestContext, mode: Mode, iid: number) {
       parks: api.states.filter(x => x.runId === claim.run_id && x.body.status === "recovery_wait").map(x => x.body as unknown as Record<string, unknown>),
       reported: api.states.filter(x => x.runId === claim.run_id).map(x => String(x.body.status)),
       models, logs, classifierCalls, custody, wire: api.stateWire.filter(x => x.runId === claim.run_id).map(x => x.body as unknown as Record<string, unknown>),
-      runId: claim.run_id, bare, branch, q, s, base, originBefore, journal: () => JSON.parse(journalRaw()),
+      runId: claim.run_id, bare, branch, q, s, base, historical, originBefore, journal: () => JSON.parse(journalRaw()),
       raw: journalRaw, coldBefore, flight,
       origin: () => ({ all: command(fx.originPath, "rev-list", "--all"), main: command(fx.originPath, "rev-parse", "refs/heads/main") }),
       clonePath: clone.path,
@@ -384,4 +425,155 @@ test("no detail is sent when the final blocker was rewritten to budget exhaustio
   assert.ok(r.parks.length >= 1, JSON.stringify({ reported: r.reported, logs: r.logs }));
   assert.ok(r.parks.every(p => !("recovery_detail" in p)), JSON.stringify(r.parks));
   assert.ok(r.parks.every(p => p.recovery_cause === "retained_recovery_exhausted"), JSON.stringify(r.parks));
+});
+
+// ---- issue #4918: the park's display-only evidence (recovery_detail_reason / recovery_detail_finding) ----
+
+const EVIDENCE_KEYS = ["recovery_detail_reason", "recovery_detail_finding"] as const;
+const stripEvidence = (body: Record<string, unknown>): Record<string, unknown> => {
+  const copy = { ...body };
+  for (const key of EVIDENCE_KEYS) delete copy[key];
+  return copy;
+};
+const short = (oid: string): string => oid.slice(0, 12);
+type Drive = Awaited<ReturnType<typeof drive>>;
+/** The mode, the detail it parks with, the reason the evidence names and the finding record (a function of the run's commits). */
+const EVIDENCE_CASES: ReadonlyArray<readonly [Mode, "secret_remediation_active" | "remediation_proof_unknown",
+  string, ((r: Drive) => Record<string, unknown>) | undefined]> = [
+  // A restricted root still reachable from the owned source, found by git's own classification.
+  ["active", "secret_remediation_active", "restricted_root_reachable", r => ({ commit: short(r.q) })],
+  ["git-unknown", "remediation_proof_unknown", "proof_unavailable", undefined],
+  // Crash fixture A: nothing persisted names this commit; the fresh scan under the bare lock does.
+  ["callback-finding-full", "secret_remediation_active", "finding_on_source",
+    r => ({ commit: short(r.historical), detector: "gitleaks_rule", rule_id: "generic-api-key", attribution: "detector_commit" })],
+  // A finding the validation rejects (no rule id, no attribution) still names the class, never a record.
+  ["callback-finding", "secret_remediation_active", "finding_on_source", undefined],
+  ["callback-untrusted", "remediation_proof_unknown", "proof_unavailable", undefined],
+  ["callback-unknown", "remediation_proof_unknown", "proof_unavailable", undefined],
+  // The source is clean; a root is reachable from a related tip the callback also probes.
+  ["callback-floor-ancestor", "secret_remediation_active", "restricted_root_on_related_tip", r => ({ commit: short(r.q) })],
+  // Crash fixture B: the journal is captured and not blocked, the flagged commit is persisted: this flight classifies it live.
+  ["captured-journal-live", "secret_remediation_active", "restricted_root_reachable", r => ({ commit: short(r.q) })],
+  // Crash fixture C: a blocked journal satisfying the whole rediscovery gate.
+  ["cold", "secret_remediation_active", "restricted_root_reachable", r => ({ commit: short(r.q) })],
+];
+
+for (const [mode, detail, reason, finding] of EVIDENCE_CASES) {
+  test("the adoption park carries the evidence when the api advertised it: " + mode, async t => {
+    const r = await drive(t, mode, counter++, { evidence: true });
+    assert.equal(r.models, 0);
+    assert.ok(r.parks.length >= 1, JSON.stringify({ reported: r.reported, logs: r.logs }));
+    for (const park of r.parks) {
+      assert.equal(park.recovery_cause, "retained_recovery_adoption_failed");
+      assert.equal(park.recovery_detail, detail);
+      assert.equal(park.recovery_detail_reason, reason);
+      if (finding) assert.deepEqual(park.recovery_detail_finding, finding(r));
+      else assert.ok(!("recovery_detail_finding" in park), JSON.stringify(park));
+      // No path, no matched text and no full commit id reaches the wire.
+      const text = JSON.stringify(park);
+      assert.ok(!text.includes(SECRET_PATH), "no path on the wire");
+      for (const full of [r.q, r.historical, r.s]) assert.ok(!text.includes(full), "only 12 hex characters of a commit reach the wire");
+    }
+    if (mode === "captured-journal-live") assert.equal(r.classifierCalls, 0, "this flight classified its own refusal");
+    if (mode === "cold") assert.equal(r.classifierCalls, 1, "the claim rediscovered the class and the root exactly once");
+  });
+}
+
+/** The evidence runs' park bodies and report sequences, kept for the paired detail-only runs below (one drive per test). */
+const sequence = (d: Drive) => d.wire.map(b => [b.status, b.recovery_cause, b.recovery_detail, b.claim_generation]);
+const evidenceRuns = new Map<Mode, { parks: string[]; sequence: unknown[] }>();
+
+for (const mode of ["callback-finding-full", "active", "cold", "callback-unknown"] as const) {
+  test("control run with the evidence feature, kept for the detail-only comparison: " + mode, async t => {
+    const rich = await drive(t, mode, counter++, { evidence: true });
+    assert.ok(rich.parks.length >= 1 && rich.parks.every(p => p.recovery_detail_reason !== undefined), JSON.stringify(rich.parks));
+    evidenceRuns.set(mode, { parks: rich.parks.map(p => JSON.stringify(stripEvidence(p))), sequence: sequence(rich) });
+  });
+
+  test("without the evidence feature the park body is exactly the detail-only body, with the same report sequence: " + mode, async t => {
+    const plain = await drive(t, mode, counter++);
+    assert.ok(plain.parks.length >= 1, JSON.stringify({ reported: plain.reported, logs: plain.logs }));
+    for (const park of plain.parks) {
+      for (const key of EVIDENCE_KEYS) assert.ok(!(key in park), key + " is never sent to an api that did not advertise it");
+      assert.ok(park.recovery_detail !== undefined, "the detail itself is unchanged");
+    }
+    const rich = evidenceRuns.get(mode);
+    assert.ok(rich, "the control run above ran first");
+    assert.deepEqual(plain.parks.map(p => JSON.stringify(p)), rich.parks,
+      "the evidence run's body is the plain body plus the two fields, byte for byte");
+    assert.deepEqual(sequence(plain), rich.sequence, "the same reports in the same order");
+  });
+}
+
+for (const mode of ["callback-guard", "callback-interrupted", "cold-mismatch", "cold-ownedtip", "cold-no-record", "cold-throws"] as const) {
+  test("an unclassifiable or unverifiable refusal sends no evidence even to an api that advertised it: " + mode, async t => {
+    const r = await drive(t, mode, counter++, { evidence: true });
+    assert.ok(r.parks.length >= 1, JSON.stringify({ reported: r.reported, logs: r.logs }));
+    for (const park of r.parks) {
+      assert.equal(park.recovery_cause, "retained_recovery_adoption_failed");
+      for (const key of EVIDENCE_KEYS) assert.ok(!(key in park), JSON.stringify(park));
+    }
+  });
+}
+
+test("a detail the api never advertised carries no evidence even when the evidence feature is advertised", async t => {
+  const r = await drive(t, "cold-no-token", counter++, { evidence: true });
+  assert.ok(r.parks.length >= 1);
+  assert.ok(r.parks.every(p => !("recovery_detail" in p) && !EVIDENCE_KEYS.some(k => k in p)), JSON.stringify(r.parks));
+});
+
+test("an api that refuses the evidence fields is re-sent the same park with its detail and without the evidence", async t => {
+  const r = await drive(t, "active", counter++, { evidence: true, failEvidenceWith: "decode-once" });
+  const evidenceBodies = r.wire.filter(b => b.recovery_detail_reason !== undefined);
+  assert.equal(evidenceBodies.length, 1, "the evidence was tried once and refused, then stopped for this registration: " + JSON.stringify(r.wire));
+  assert.ok(r.parks.length >= 1, JSON.stringify({ reported: r.reported, logs: r.logs }));
+  for (const park of r.parks) {
+    assert.equal(park.recovery_cause, "retained_recovery_adoption_failed");
+    assert.equal(park.recovery_detail, "secret_remediation_active", "the detail survives the strip");
+    assert.equal(park.claim_generation, 2, "so does the fence");
+    for (const key of EVIDENCE_KEYS) assert.ok(!(key in park), JSON.stringify(park));
+  }
+  assert.ok(!r.reported.includes("failed"));
+});
+
+test("an api that refuses the detail-bearing park gets a fallback body with neither the detail nor any evidence", async t => {
+  const r = await drive(t, "detail-400", counter++, { evidence: true });
+  const detailed = r.wire.filter(b => b.recovery_detail !== undefined);
+  assert.equal(detailed.length, 1, "the detailed body, with its evidence, was tried once and refused: " + JSON.stringify(r.wire));
+  assert.equal(detailed[0]!.recovery_detail_reason, "restricted_root_reachable", "the refused body did carry the evidence");
+  assert.ok(r.parks.length >= 1, JSON.stringify({ reported: r.reported, logs: r.logs }));
+  for (const park of r.parks) {
+    assert.equal(park.recovery_cause, "retained_recovery_adoption_failed");
+    assert.equal(park.claim_generation, 2);
+    for (const key of ["recovery_detail", ...EVIDENCE_KEYS]) assert.ok(!(key in park), key + " rode only the detailed body: " + JSON.stringify(park));
+  }
+});
+
+test("an unresolved evidence send followed by two decode refusals stops the retained recovery, never a generic failure", async t => {
+  const r = await drive(t, "active", counter++, { evidence: true, failEvidenceWith: "uncertain" });
+  assert.equal(r.models, 0);
+  assert.equal(r.parks.length, 0, "no park was confirmed: " + JSON.stringify(r.parks));
+  assert.ok(!r.reported.includes("failed"), "a RetainedRecoveryStop, not a failure report: " + JSON.stringify(r.reported));
+  assert.equal(r.journal().recovery.blocker, "adoption_failed", "custody and the blocked journal are retained");
+});
+
+test("LEAK: a real scanner finding in the adoption callback parks with the detector and commit, no token or path byte anywhere", async t => {
+  const r = await drive(t, "callback-gitleaks", counter++, { evidence: true });
+  assert.equal(r.models, 0);
+  assert.ok(r.parks.length >= 1, JSON.stringify({ reported: r.reported, logs: r.logs }));
+  for (const park of r.parks) {
+    assert.equal(park.recovery_detail, "secret_remediation_active");
+    assert.equal(park.recovery_detail_reason, "finding_on_source");
+    const finding = park.recovery_detail_finding as Record<string, unknown>;
+    assert.equal(finding.commit, short(r.historical));
+    assert.equal(finding.detector, "gitleaks_rule");
+    assert.match(String(finding.rule_id), /^[a-z0-9-]+$/);
+    assert.equal(finding.attribution, "detector_commit");
+  }
+  // The callback's finding is persisted after Git releases the bare lock: one run log line, named for the callback.
+  const persisted = (r.logs.lines as Array<Record<string, any>>).filter(l => l.msg === "remediation flagged commits persisted");
+  assert.ok(persisted.some(l => l.call_site === "adoption_callback" && l.findings[0]?.commit12 === short(r.historical)), JSON.stringify(persisted));
+  const everything = JSON.stringify({ parks: r.parks, wire: r.wire, logs: r.logs.lines });
+  assert.ok(!everything.includes(TOKEN), "no token byte");
+  assert.ok(!everything.includes(TOKEN_FILE) && !everything.includes(".env"), "no path byte");
 });

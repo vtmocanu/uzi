@@ -576,6 +576,16 @@ function withoutCheckpointPublication<T extends { checkpoint_publication?: unkno
   delete copy.checkpoint_publication;
   return copy;
 }
+
+/** Issue #4918: the same retained-park report without the two display-only evidence fields; every other field
+ *  (`recovery_detail`, `claim_generation`, `register_nonce`) is kept exactly as given. */
+function withoutRetainedEvidence<T extends { recovery_detail_reason?: unknown; recovery_detail_finding?: unknown }>(b: T): T {
+  if (b.recovery_detail_reason === undefined && b.recovery_detail_finding === undefined) return b;
+  const copy = { ...b };
+  delete copy.recovery_detail_reason;
+  delete copy.recovery_detail_finding;
+  return copy;
+}
 interface StateAttemptEvidence {
   ambiguous: boolean; refusals: number; refusedAfterAmbiguity?: boolean;
   /** Any definite HTTP answer (any status) after an earlier ambiguous attempt. */
@@ -1840,6 +1850,9 @@ export class WorkerClient {
   private readonly witnessedRunning = new Map<string, RunRegistrationEvidence>();
   /** Issue #4257: same shape for `checkpoint_publication`; sticky until the next register(). */
   private checkpointPublicationDropped = false;
+  /** Issue #4918: same shape for the retained-park evidence fields (`recovery_detail_reason`,
+   *  `recovery_detail_finding`); sticky until the next register(). */
+  private retainedEvidenceDropped = false;
 
   /**
    * The per-registration nonce the api minted on the last successful register (PRD #1390
@@ -2185,6 +2198,7 @@ export class WorkerClient {
     this.registrationEvidenceDropped = false;
     this.witnessedRunning.clear();
     this.checkpointPublicationDropped = false;
+    this.retainedEvidenceDropped = false;
     this.registrationReport = undefined;
     const originalCapabilities = Array.isArray(protocolCapabilities) ? [...protocolCapabilities] : undefined;
     const body: RegisterRequest = { name, version: this.version };
@@ -3408,8 +3422,21 @@ export class WorkerClient {
           (body.register_nonce !== this.sourceEndDeclinedRegistration(runId, body.claim_generation!) ||
            !body.register_nonce)) throw new Error("source end hold requires current running witness");
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
+      // Issue #4918: the display-only evidence fields are the newest members of this report. On the exact strict-decode
+      // refusal strip ONLY them, remember that for this registration and resend ONCE through the SAME evidence object, so
+      // an earlier ambiguous send still turns a later refusal into "outcome uncertain" below. A refusal of the resend
+      // propagates as it always did.
+      const first = this.retainedEvidenceDropped ? withoutRetainedEvidence(body) : body;
       try {
-        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        try {
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...first }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        } catch (error) {
+          if (!isStrictDecodeError(error) || !(error instanceof StateDecodeRefusalError) ||
+              (first.recovery_detail_reason === undefined && first.recovery_detail_finding === undefined)) throw error;
+          this.retainedEvidenceDropped = true;
+          this.log.warn("retained park evidence rejected by an api that cannot decode it; re-sent without it and stopped sending it for this registration", { run_id: runId });
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...withoutRetainedEvidence(first) }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        }
       } catch (error) {
         // A later validation refusal says nothing about an earlier possibly applied send.
         if (evidence.refusedAfterAmbiguity) throw new Error("retained recovery park outcome uncertain", { cause: error });

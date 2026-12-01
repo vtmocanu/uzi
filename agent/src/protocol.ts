@@ -3541,6 +3541,22 @@ export interface StateRequest {
    *  the api advertised `recovery_detail_adoption_refusal_v1` at register (an older api 400s the unknown field).
    *  Absent selects the generic text and never permits adoption. */
   recovery_detail?: "secret_remediation_active" | "remediation_proof_unknown" | "source_end_declined";
+  /** Issue #4918: display-only evidence of an adoption refusal, beside `recovery_detail`. Sent only when the api
+   *  advertised `recovery_detail_evidence_v1` at register (an older api 400s the unknown fields), only on a
+   *  `retained_recovery_adoption_failed` park whose detail pairs with the reason (the three active reasons with
+   *  `secret_remediation_active`, `proof_unavailable` with `remediation_proof_unknown`), and only with a
+   *  `recovery_detail`. Closed set, and no gate: the api and the owner read it for display, nothing is decided from it.
+   *  The finding record carries 12-hex commit ids, closed-set detector/attribution names, a gitleaks rule id or a
+   *  declared variable NAME, and never a path, a message or a value. */
+  recovery_detail_reason?: "finding_on_source" | "restricted_root_reachable" | "restricted_root_on_related_tip" | "proof_unavailable";
+  recovery_detail_finding?: {
+    commit: string;
+    detector?: "gitleaks_rule" | "exact_value";
+    rule_id?: string;
+    attribution?: "commit_hit" | "object_history" | "scanned_tip" | "path_change" | "detector_commit";
+    variable?: string;
+    more?: number;
+  };
   /** PRD #1809 D8: on a process-ending park report that published a checkpoint (the usage-limit
    *  park, the owner pause park, a recovery park including the mid-run `data_volume_full` one),
    *  whether that published checkpoint contains the run's latest committed work. `false` when the

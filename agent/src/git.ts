@@ -615,6 +615,16 @@ export function retainedAdoptionRefusal(error: unknown): RetainedAdoptionRefusal
     : reason === "remediation_proof_unknown" ? "remediation_proof_unknown" : undefined;
 }
 
+/** issue #4918: the restricted root commit a `remediation_active` refusal found reachable from the source, kept in a
+ * companion map beside {@link retainedSuccessorDiagnostics} (the same error key, so the refusal's public surface and
+ * its closed reason set are unchanged). Display-only evidence: nothing decides adoption from it. */
+const retainedAdoptionRoots = new WeakMap<Error, string>();
+
+/** The 40-hex restricted root recorded on a `secret_remediation_active` refusal, or `undefined` for every other error. */
+export function retainedAdoptionRoot(error: unknown): string | undefined {
+  return error instanceof Error ? retainedAdoptionRoots.get(error) : undefined;
+}
+
 /** Attach only a fixed successor reason, without changing the thrown value's public surface.
  * Callers retain responsibility for excluding their abort and control-flow sentinels. */
 export function annotateRetainedSuccessorError<T>(error: T, reason: string): T {
@@ -13640,9 +13650,10 @@ export class GitCache {
    * process. Classification only, never admission: it re-runs the read-only remediation source selection under the
    * bare lock and maps an annotated refusal to its wire value. Success, an unannotated refusal, an interrupted
    * operation, a changed identity or any missing precondition all answer undefined (the generic text). Writes no
-   * ledger, pin or journal content; the evidence read may only re-sync the unchanged canonical journal bytes. */
+   * ledger, pin or journal content; the evidence read may only re-sync the unchanged canonical journal bytes.
+   * Issue #4918: a `secret_remediation_active` answer also carries the restricted root it found (`root`, 40-hex). */
   async classifyBlockedRemediationAdoption(barePath: string, branch: string, key: string, expected: RecoverySource):
-    Promise<RetainedAdoptionRefusal | undefined> {
+    Promise<{ refusal: RetainedAdoptionRefusal; root?: string } | undefined> {
     try {
       return await this.withLock(barePath, async () => {
         // allowLegacyRepair=false: this read can never append an attempt-ledger entry.
@@ -13653,7 +13664,12 @@ export class GitCache {
         try {
           await this.remediationAdoptionUnderLock(barePath, branch, expected, recovery.restoreSource);
           return undefined;
-        } catch (error) { return retainedAdoptionRefusal(error); }
+        } catch (error) {
+          const refusal = retainedAdoptionRefusal(error);
+          if (refusal === undefined) return undefined;
+          const root = retainedAdoptionRoot(error);
+          return root === undefined ? { refusal } : { refusal, root };
+        }
       });
     } catch { return undefined; }
   }
@@ -14238,9 +14254,10 @@ export class GitCache {
     if (!record || record.ownedTip !== src) throw new Error("remediation adoption source unverified");
     const roots = [...record.flaggedOIDs, ...record.edges.map(e => e.from), ...(record.excludedRoots ?? [])];
     const restricted = await this.classifyRestrictedRoots(barePath, roots, src);
-    if (restricted !== "clear") {
+    if (restricted.kind !== "clear") {
       const error = new Error("remediation adoption source still restricted");
-      if (restricted !== "unclassified") annotateRetainedSuccessorError(error, restricted);
+      if (restricted.kind !== "unclassified") annotateRetainedSuccessorError(error, restricted.kind);
+      if (restricted.kind === "remediation_active") retainedAdoptionRoots.set(error, restricted.root);
       throw error;
     }
     await this.proveRemediationForwardTarget(barePath, record, src);
@@ -14250,20 +14267,21 @@ export class GitCache {
   /** Classify why a restricted root is not divergent from the source. Stops at the first `ancestor` (active
    * remediation); an `unknown` probe is passed over and, when no ancestor is found, means the proof is unknown.
    * Once the operation signal or deadline has fired `ancestry` answers `unknown` for the wrong reason, so an
-   * interrupted refusal carries no class at all. Classification only: it never admits a source. */
+   * interrupted refusal carries no class at all. Classification only: it never admits a source.
+   * Issue #4918: the `remediation_active` verdict carries the first ancestor root, for display evidence only. */
   private async classifyRestrictedRoots(barePath: string, roots: readonly string[], src: string):
-    Promise<"clear" | "remediation_active" | "remediation_proof_unknown" | "unclassified"> {
+    Promise<{ kind: "clear" | "remediation_proof_unknown" | "unclassified" } | { kind: "remediation_active"; root: string }> {
     let unknown = false;
     for (const oid of roots) {
       const relation = await this.ancestry(barePath, oid, src);
-      if (relation === "ancestor") return "remediation_active";
+      if (relation === "ancestor") return { kind: "remediation_active", root: oid };
       if (relation === "unknown") unknown = true;
     }
-    if (!unknown) return "clear";
+    if (!unknown) return { kind: "clear" };
     try { this.checkRecoveryInterruption(); }
-    catch { return "unclassified"; }
-    if (this.boundaryProcesses.getStore()?.signal.aborted) return "unclassified";
-    return "remediation_proof_unknown";
+    catch { return { kind: "unclassified" }; }
+    if (this.boundaryProcesses.getStore()?.signal.aborted) return { kind: "unclassified" };
+    return { kind: "remediation_proof_unknown" };
   }
 
   /** The replacement-ancestry refusal, classified as an unknown proof unless the operation was interrupted
