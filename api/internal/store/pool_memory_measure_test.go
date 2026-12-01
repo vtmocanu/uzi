@@ -3440,8 +3440,20 @@ func pmRequireThrowawayDB(ctx context.Context, t *testing.T, dsn string) {
 	}
 }
 
-// pmCheckMarker errors unless the connected database carries exactly one throwaway marker row.
-func pmCheckMarker(ctx context.Context, c *pgx.Conn) error {
+// pmRowQuerier is the slice of *pgx.Conn the marker check needs, so it can run against a scripted fake.
+type pmRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// pmRunMarkerEnv names the environment variable that binds a run to the database it created (the
+// fixed throwaway marker is identical on every harness database).
+const pmRunMarkerEnv = "UZI_EVIDENCE_RUN_MARKER"
+
+// pmCheckMarker errors unless the connected database carries exactly one throwaway marker row. When
+// UZI_EVIDENCE_RUN_MARKER is set it then also requires uzi_test_harness.run_marker(marker text
+// PRIMARY KEY) to hold exactly one row, equal to the variable. The fixed marker check comes first
+// and is unchanged; with the variable unset nothing else runs.
+func pmCheckMarker(ctx context.Context, c pmRowQuerier) error {
 	var n int
 	if err := c.QueryRow(ctx,
 		`SELECT count(*)::int FROM uzi_test_harness.database_marker WHERE marker = 'recovery-reset-v1'`).Scan(&n); err != nil {
@@ -3449,6 +3461,19 @@ func pmCheckMarker(ctx context.Context, c *pgx.Conn) error {
 	}
 	if n != 1 {
 		return fmt.Errorf("uzi_test_harness.database_marker lacks recovery-reset-v1 (count %d)", n)
+	}
+	want := os.Getenv(pmRunMarkerEnv)
+	if want == "" {
+		return nil
+	}
+	var rows, matching int
+	if err := c.QueryRow(ctx,
+		`SELECT count(*)::int, (count(*) FILTER (WHERE marker = $1))::int FROM uzi_test_harness.run_marker`,
+		want).Scan(&rows, &matching); err != nil {
+		return fmt.Errorf("%s is set but uzi_test_harness.run_marker is unreadable: %w", pmRunMarkerEnv, err)
+	}
+	if rows != 1 || matching != 1 {
+		return fmt.Errorf("uzi_test_harness.run_marker must hold exactly one row equal to %s (rows %d, matching %d)", pmRunMarkerEnv, rows, matching)
 	}
 	return nil
 }
