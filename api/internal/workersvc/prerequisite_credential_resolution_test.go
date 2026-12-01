@@ -151,6 +151,7 @@ func TestPrerequisiteBindingHandsTheBrokerAMintedInstallationToken(t *testing.T)
 	m.conn.TokenCiphertext = sealed
 	m.conn.ForgeType = "github"
 	m.conn.BaseUrl = "https://github.com"
+	m.repo.PathWithNamespace = "acme/widgets"
 
 	b, err := s.prerequisiteBinding(context.Background(), m, m.row, true)
 	if err != nil {

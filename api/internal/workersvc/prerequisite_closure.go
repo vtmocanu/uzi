@@ -321,8 +321,8 @@ func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, 
 		if err != nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: credential unavailable")
 		}
-		token, _, err := forge.ResolveGitCredentialWithExpiry(
-			ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext), 20*time.Second)
+		token, _, err := forge.ResolveRepoGitCredentialWithExpiry(
+			ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext), repo.PathWithNamespace, 20*time.Second)
 		if err != nil {
 			return prerequisiteBinding{}, fmt.Errorf("prerequisite: credential could not be resolved: %w", err)
 		}

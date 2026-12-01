@@ -7607,7 +7607,7 @@ func (s *Service) PublishAttested(ctx context.Context, wkr store.Worker, runID u
 	}
 	// An App connection stores key material, not a usable token: exchange it for a
 	// short-lived installation token before the push.
-	pat, _, err := forge.ResolveGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), 20*time.Second)
+	pat, _, err := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), rc.RepoPath, 20*time.Second)
 	if err != nil {
 		return PublishResult{}, fmt.Errorf("publish: forge credential unavailable")
 	}

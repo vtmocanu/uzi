@@ -372,6 +372,48 @@ func (t githubAppTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return t.base.RoundTrip(clone)
 }
 
+// ErrRepoNotInConnection means a run's repository is not on the App connection's repository list.
+var ErrRepoNotInConnection = errors.New("github app: repository is not covered by this connection")
+
+// ScopeCredentialToRepo narrows an App credential document to the one repository named by repoPath
+// ("owner/name"). The narrowed document mints a token for that repository alone, and the provider
+// cache, keyed by the whole document, keeps one entry per repository. A PAT, which cannot be narrowed,
+// is returned unchanged.
+func ScopeCredentialToRepo(credential, repoPath string) (string, error) {
+	if !IsGitHubAppCredential(credential) {
+		return credential, nil
+	}
+	c, _, err := parseGitHubAppCredential(credential)
+	if err != nil {
+		return "", err
+	}
+	name := repoPath
+	if i := strings.LastIndex(repoPath, "/"); i >= 0 {
+		name = repoPath[i+1:]
+	}
+	for _, listed := range c.Repositories {
+		if strings.EqualFold(listed, name) {
+			c.Repositories = []string{listed}
+			scoped, marshalErr := json.Marshal(c) //nolint:gosec // G117: re-serializes the credential just parsed, with a narrower repository list; it stays inside the API.
+			if marshalErr != nil {
+				return "", errors.New("github app: could not scope credential")
+			}
+			return string(scoped), nil
+		}
+	}
+	return "", ErrRepoNotInConnection
+}
+
+// ResolveRepoGitCredentialWithExpiry is ResolveGitCredentialWithExpiry for one run: an App connection
+// yields a token limited to repoPath, where a PAT passes through as stored.
+func ResolveRepoGitCredentialWithExpiry(ctx context.Context, forgeType Type, baseURL, credential, repoPath string, timeout time.Duration) (string, time.Time, error) {
+	scoped, err := ScopeCredentialToRepo(credential, repoPath)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return ResolveGitCredentialWithExpiry(ctx, forgeType, baseURL, scoped, timeout)
+}
+
 // ResolveGitCredentialWithExpiry resolves a sealed connection's decrypted value
 // at the last API-side handoff. App private keys must never become forge_pat.
 func ResolveGitCredentialWithExpiry(ctx context.Context, forgeType Type, baseURL, credential string, timeout time.Duration) (string, time.Time, error) {

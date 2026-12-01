@@ -428,8 +428,8 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		if err := refuseAppForWorker(botPAT); err != nil {
 			return nil, err
 		}
-		gitToken, _, resolveErr := forge.ResolveGitCredentialWithExpiry(
-			ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), 20*time.Second)
+		gitToken, _, resolveErr := forge.ResolveRepoGitCredentialWithExpiry(
+			ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), rc.RepoPath, 20*time.Second)
 		if resolveErr != nil {
 			return nil, fmt.Errorf("%w: forge credential could not be resolved", errCredentialUnavailable)
 		}

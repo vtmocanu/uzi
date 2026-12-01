@@ -420,7 +420,7 @@ func (s *Service) forgeForRetention(ctx context.Context, runID uuid.UUID) (f ret
 	if err != nil {
 		return retentionForge{}, "bot PAT could not be decrypted", false
 	}
-	pat, _, err := forge.ResolveGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), 20*time.Second)
+	pat, _, err := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(rc.ForgeType), rc.BaseUrl, string(botPAT), rc.RepoPath, 20*time.Second)
 	if err != nil {
 		return retentionForge{}, "forge credential unavailable", false
 	}
