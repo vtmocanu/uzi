@@ -3,12 +3,18 @@ package slacksvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/slack-go/slack"
 )
+
+// ErrSlackNotSent marks a Poster failure raised before any request reached Slack, so the call
+// provably changed nothing there. Only the card writer's edit path relies on it (see
+// classifyCardEdit); the other Poster calls return their errors unwrapped.
+var ErrSlackNotSent = errors.New("slack: request not sent")
 
 // slackPoster is the production Poster: it builds a bot-token Web API client per
 // call from the CURRENT token (settings.SlackBotToken) so a hot token rotation is
@@ -107,10 +113,14 @@ func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallb
 	return ts, err
 }
 
+// UpdateBlocks edits a message in place. Every failure raised before a request is built and sent
+// (the bot token cannot be read or is unset) wraps ErrSlackNotSent with its cause kept, and the
+// admission budget's refusal is ErrSlackBudgetDenied, so a caller can tell an edit Slack never saw
+// from one whose outcome is unknown (a timeout, a 5xx, a dropped connection).
 func (p *slackPoster) UpdateBlocks(ctx context.Context, channelID, ts, fallbackText string, blocks []slack.Block) error {
 	c, err := p.api(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSlackNotSent, err)
 	}
 	if !p.budget.Admit(MethodChatUpdate, slackPriority(ctx)) {
 		return ErrSlackBudgetDenied
