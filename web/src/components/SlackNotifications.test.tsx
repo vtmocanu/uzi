@@ -209,8 +209,13 @@ describe("SlackNotifications ping preferences (PRD #4849)", () => {
     expect((await prefSelect("Health")).value).toBe("ping");
     expect((await prefSelect("Automation")).value).toBe("off");
     expect(container.textContent).toContain(
-      "Always posted: decisions (plan approval, questions), holds that need you, scope-capped completions, credential switches and account notices.",
+      "Not affected by the choices above: decisions (plan approval, questions), holds that need you, scope-capped completions, credential switches and account notices.",
     );
+    // Quiet hours can hold them back, so the paragraph must not promise they always post.
+    expect(container.textContent).toContain(
+      "Quiet hours can hold these until the window ends, except account notices, which always post. Decisions wait only if you let them.",
+    );
+    expect(container.textContent).not.toContain("Always posted");
     expect(container.textContent).toContain("Card only means the live run card keeps updating silently, with no thread reply.");
   });
 
@@ -305,6 +310,12 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
   const startInput = () => screen.getByLabelText("Start") as HTMLInputElement;
   const endInput = () => screen.getByLabelText("End") as HTMLInputElement;
   const saveQuiet = () => screen.getByRole("button", { name: "Save quiet hours" }) as HTMLButtonElement;
+  // Save stays focusable while it has nothing to do: inert through aria-disabled, not the
+  // native attribute (that one is kept for a locked section).
+  const expectSaveInert = () => {
+    expect(saveQuiet().getAttribute("aria-disabled")).toBe("true");
+    expect(saveQuiet().disabled).toBe(false);
+  };
   const decisions = () => screen.getByLabelText("Let decisions wait too") as HTMLInputElement;
   const savedWindow = (overrides: Partial<SlackNotifyPrefs> = {}) =>
     prefs({ quiet_start: "22:00", quiet_end: "08:00", ...overrides });
@@ -333,8 +344,13 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
     expect(endInput().value).toBe("08:00");
     expect(container.textContent).toContain("Quiet for 10 h a day, ending the next day.");
     expect(container.textContent).toContain("“While you were away” summary");
+    // The hint names what waits and what never does.
+    expect(container.textContent).toContain(
+      "Pings for run outcomes, progress, health, holds that need you (including scope-capped completions and credential switches) and automation set to Ping me wait until the window ends",
+    );
+    expect(container.textContent).toContain("Account notices still post, and the live run card keeps updating.");
     // Nothing to save until the draft changes.
-    expect(saveQuiet().disabled).toBe(true);
+    expectSaveInert();
   });
 
   it("turning quiet hours on and saving sends exactly both times", async () => {
@@ -358,7 +374,7 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
     await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
     expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ quiet_start: "21:30", quiet_end: "07:15" });
     expect(await screen.findByText("Saved")).toBeTruthy();
-    expect(saveQuiet().disabled).toBe(true);
+    expectSaveInert();
     expect(startInput().value).toBe("21:30");
     expect(endInput().value).toBe("07:15");
   });
@@ -366,14 +382,19 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
   it("blocks equal or missing times before they reach the server", async () => {
     renderCard();
     fireEvent.click(await quietSwitch());
+    // The message's live region is on the page before any message, so its arrival is announced.
+    const live = document.getElementById("slack-quiet-invalid") as HTMLElement;
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    expect(live.textContent).toBe("");
     fireEvent.change(endInput(), { target: { value: "22:00" } });
-    expect(screen.getByText("Start and end must be different times.")).toBeTruthy();
+    expect(screen.getByText("Start and end must be different times.")).toBe(live);
     expect(endInput().getAttribute("aria-invalid")).toBe("true");
-    expect(saveQuiet().disabled).toBe(true);
+    expect(endInput().getAttribute("aria-describedby")).toBe("slack-quiet-invalid slack-quiet-zone");
+    expectSaveInert();
     fireEvent.click(saveQuiet());
     fireEvent.change(endInput(), { target: { value: "" } });
-    expect(screen.getByText("Set both a start and an end time.")).toBeTruthy();
-    expect(saveQuiet().disabled).toBe(true);
+    expect(screen.getByText("Set both a start and an end time.")).toBe(live);
+    expectSaveInert();
     fireEvent.click(saveQuiet());
     expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
   });
@@ -401,18 +422,92 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
     expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
   });
 
-  it("shows a server refusal and restores the saved window", async () => {
+  it("keeps the draft after a server refusal, still unsaved, and says what failed", async () => {
     mockApi.getMySlackPrefs.mockResolvedValue(savedWindow());
-    mockApi.setMySlackPrefs.mockRejectedValue(new ApiError(400, "quiet_end must be a time as HH:MM, from 00:00 to 23:59"));
+    mockApi.setMySlackPrefs.mockRejectedValueOnce(new ApiError(400, "quiet_end must be a time as HH:MM, from 00:00 to 23:59"));
     renderCard();
     await quietSwitch();
     fireEvent.change(endInput(), { target: { value: "07:00" } });
     fireEvent.click(saveQuiet());
-    expect(await screen.findByText("quiet_end must be a time as HH:MM, from 00:00 to 23:59")).toBeTruthy();
-    await waitFor(() => expect(endInput().value).toBe("08:00"));
+    expect(
+      await screen.findByText("Couldn't save quiet hours: quiet_end must be a time as HH:MM, from 00:00 to 23:59"),
+    ).toBeTruthy();
+    // The edit stays on screen, marked unsaved, and can be saved again.
+    expect(endInput().value).toBe("07:00");
     expect(startInput().value).toBe("22:00");
-    expect(saveQuiet().disabled).toBe(true);
-    expect((await quietSwitch()).disabled).toBe(false);
+    expect(screen.getByText("Not saved yet")).toBeTruthy();
+    expect(saveQuiet().getAttribute("aria-disabled")).toBeNull();
+    expect((await quietSwitch()).getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(saveQuiet());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(2));
+    expect(mockApi.setMySlackPrefs).toHaveBeenLastCalledWith({ quiet_start: "22:00", quiet_end: "07:00" });
+    expect(await screen.findByText("Saved")).toBeTruthy();
+    expect(screen.queryByText(/Couldn't save quiet hours/)).toBeNull();
+  });
+
+  it("names the failed save when the request never reached the server", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(savedWindow());
+    mockApi.setMySlackPrefs.mockRejectedValue(new TypeError("Failed to fetch"));
+    renderCard();
+    await quietSwitch();
+    fireEvent.change(endInput(), { target: { value: "07:00" } });
+    fireEvent.click(saveQuiet());
+    expect(await screen.findByText("Couldn't save quiet hours. Try again.")).toBeTruthy();
+    expect(endInput().value).toBe("07:00");
+  });
+
+  it("keeps Save focused through its own save, with Saving… beside it", async () => {
+    let resolveSave: (value: SlackNotifyPrefs) => void = () => {};
+    mockApi.setMySlackPrefs.mockImplementation(
+      () => new Promise<SlackNotifyPrefs>((resolve) => { resolveSave = resolve; }),
+    );
+    mockApi.getMySlackPrefs.mockResolvedValue(savedWindow());
+    renderCard();
+    await quietSwitch();
+    fireEvent.change(endInput(), { target: { value: "07:00" } });
+    // Enter on a focused button activates it as a click.
+    saveQuiet().focus();
+    fireEvent.click(saveQuiet());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1));
+    // A natively disabled button would be blurred by the browser; this one stays focusable.
+    expectSaveInert();
+    expect(document.activeElement).toBe(saveQuiet());
+    expect(saveQuiet().parentElement?.textContent).toContain("Saving…");
+    expect(screen.getAllByText("Saving…")).toHaveLength(1);
+    fireEvent.click(saveQuiet());
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+    resolveSave(savedWindow({ quiet_end: "07:00" }));
+    expect(await screen.findByText("Saved")).toBeTruthy();
+    expect(document.activeElement).toBe(saveQuiet());
+    expectSaveInert();
+  });
+
+  it("offers the last saved window, not an invalid draft, when switched off and on again", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(savedWindow());
+    renderCard();
+    await quietSwitch();
+    fireEvent.change(endInput(), { target: { value: "22:00" } });
+    expect(screen.getByText("Start and end must be different times.")).toBeTruthy();
+    fireEvent.click(await quietSwitch());
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ quiet_start: "", quiet_end: "" }));
+    await waitFor(async () => expect((await quietSwitch()).getAttribute("aria-checked")).toBe("false"));
+    fireEvent.click(await quietSwitch());
+    expect(startInput().value).toBe("22:00");
+    expect(endInput().value).toBe("08:00");
+    expect(screen.queryByText("Start and end must be different times.")).toBeNull();
+    expect(mockApi.setMySlackPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers the example night, not an invalid unsaved draft, when switched off and on again", async () => {
+    renderCard();
+    fireEvent.click(await quietSwitch());
+    fireEvent.change(startInput(), { target: { value: "" } });
+    expect(screen.getByText("Set both a start and an end time.")).toBeTruthy();
+    fireEvent.click(await quietSwitch());
+    fireEvent.click(await quietSwitch());
+    expect(startInput().value).toBe("22:00");
+    expect(endInput().value).toBe("08:00");
+    expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
   });
 
   it("shows a conflict when turning off and puts the switch back on", async () => {
@@ -447,9 +542,27 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
     expect(container.textContent).toContain(
       "Plan approvals and questions wait too, and post to their run's thread when the window ends.",
     );
-    expect(container.textContent).toContain("Turn on quiet hours to choose this.");
+    expect(container.textContent).toContain("Save a quiet-hours window to choose this.");
     fireEvent.click(decisions());
     expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
+  });
+
+  it("keeps the decision opt-in disabled until the drafted window is saved", async () => {
+    const { container } = renderCard();
+    fireEvent.click(await quietSwitch());
+    // The switch is on, but nothing is saved yet: no window holds anything back.
+    expect(decisions().disabled).toBe(true);
+    expect(container.textContent).toContain("Save a quiet-hours window to choose this.");
+    fireEvent.click(saveQuiet());
+    await waitFor(() => expect(decisions().disabled).toBe(false));
+    expect(container.textContent).not.toContain("Save a quiet-hours window to choose this.");
+  });
+
+  it("shows the zone line while quiet hours are off", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(prefs({ tz: "Europe/Bucharest", tz_source: "slack" }));
+    const { container } = renderCard();
+    expect((await quietSwitch()).getAttribute("aria-checked")).toBe("false");
+    expect(container.textContent).toContain("Times use your Slack time zone: Europe/Bucharest.");
   });
 
   it("restores the decision opt-in when its save fails", async () => {
@@ -471,6 +584,23 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
     expect(endInput().disabled).toBe(true);
     expect(saveQuiet().disabled).toBe(true);
     expect(decisions().disabled).toBe(true);
+    // Disabled reads as disabled: the time inputs carry the disabled style and the day bar dims.
+    for (const input of [startInput(), endInput()]) {
+      expect(input.className).toContain("disabled:opacity-50");
+      expect(input.className).toContain("disabled:cursor-not-allowed");
+    }
+    expect(screen.getByText("Quiet for 10 h a day, ending the next day.").parentElement?.className).toContain(
+      "opacity-50",
+    );
+  });
+
+  it("leaves the day bar undimmed while quiet hours can be edited", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(savedWindow());
+    renderCard();
+    await quietSwitch();
+    expect(screen.getByText("Quiet for 10 h a day, ending the next day.").parentElement?.className).not.toContain(
+      "opacity-50",
+    );
   });
 
   it("disables the quiet-hours controls when Slack is not configured on this instance", async () => {
@@ -506,5 +636,49 @@ describe("SlackNotifications quiet hours (PRD #4850)", () => {
     await waitFor(() => expect((screen.getByLabelText("Run finished") as HTMLSelectElement).disabled).toBe(false));
     expect(startInput().value).toBe("23:00");
     expect(toggle.getAttribute("aria-disabled")).toBeNull();
+  });
+});
+
+describe("SlackNotifications against a server from before quiet hours (PRD #4850)", () => {
+  // What such a server answers: the four classes only, no quiet fields and no zone.
+  const olderPrefs = () => {
+    const { outcome, progress, health, automation } = prefs();
+    return { outcome, progress, health, automation } as SlackNotifyPrefs;
+  };
+
+  it("hides quiet hours when the response carries no zone", async () => {
+    mockApi.getMySlackPrefs.mockResolvedValue(olderPrefs());
+    mockApi.setMySlackPrefs.mockImplementation(async (patch) => ({ ...olderPrefs(), ...patch }) as SlackNotifyPrefs);
+    const { container } = renderCard();
+    const progress = (await screen.findByLabelText("Progress")) as HTMLSelectElement;
+    expect(screen.queryByRole("switch", { name: "Quiet hours" })).toBeNull();
+    expect(screen.queryByLabelText("Let decisions wait too")).toBeNull();
+    expect(container.textContent).not.toContain("Quiet hours");
+    expect(container.textContent).not.toContain("Times are using UTC");
+    expect(container.textContent).toContain("Not affected by the choices above:");
+    // The class choices still save, and a reply without quiet fields does not reveal them.
+    fireEvent.change(progress, { target: { value: "card_only" } });
+    await waitFor(() => expect(mockApi.setMySlackPrefs).toHaveBeenCalledWith({ progress: "card_only" }));
+    await waitFor(() => expect(progress.value).toBe("card_only"));
+    expect(screen.queryByRole("switch", { name: "Quiet hours" })).toBeNull();
+    expect(screen.queryByText("Start and end must be different times.")).toBeNull();
+  });
+
+  it("reads missing quiet fields as quiet hours off", async () => {
+    const partial: Partial<SlackNotifyPrefs> = prefs();
+    delete partial.quiet_start;
+    delete partial.quiet_end;
+    delete partial.decisions_respect_quiet;
+    mockApi.getMySlackPrefs.mockResolvedValue(partial as SlackNotifyPrefs);
+    renderCard();
+    const toggle = (await screen.findByRole("switch", { name: "Quiet hours" })) as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByLabelText("Start")).toBeNull();
+    expect(screen.queryByText("Start and end must be different times.")).toBeNull();
+    expect((screen.getByLabelText("Let decisions wait too") as HTMLInputElement).checked).toBe(false);
+    // Turning the switch off and on never sends a body an older server would refuse.
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(mockApi.setMySlackPrefs).not.toHaveBeenCalled();
   });
 });
