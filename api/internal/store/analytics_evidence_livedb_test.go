@@ -77,7 +77,9 @@ import (
 // the non-uuid, non-timestamp, non-json, non-bytea columns) before and after the landable step;
 // PLAN-SHAPE-INVENTORY (the required group/workload/stmt/mode keys, taken before UZI_EVIDENCE_ONLY
 // filters) and one PLAN-SHAPE line per EXPLAIN (sql and args md5, full pre-order plan-node tree
-// without timings); and PLANNER-STATS after each ANALYZE (diagnostic only, never an equality input).
+// without timings); INDEX-FINGERPRINT (the effective index definitions) at rel-base and rel-idx; and
+// PLANNER-STATS after the ANALYZE before rel-base and before rel-idx (diagnostic only, never an
+// equality input).
 //
 // Quality workloads run with jit = off like production (store.RunAnalyticsSnapshot); the store
 // Quality table recorded in PRD #4730 was JIT-on and is
@@ -1080,8 +1082,8 @@ func (h *evHarness) measure(phase string, w evWorkload, modes []string, fullPlan
 			if group == "" {
 				group = phase
 			}
-			h.logf("PLAN-SHAPE group=%s workload=%s stmt=%s mode=%s sql=%s args=%s tree=%s",
-				group, w.name, st.name, mode, evMD5(st.sql), evMD5(st.args), p.tree)
+			h.logf("PLAN-SHAPE group=%s key=%s/%s/%s workload=%s stmt=%s mode=%s sql=%s args=%s tree=%s",
+				group, w.name, st.name, mode, w.name, st.name, mode, evMD5(st.sql), evMD5(st.args), p.tree)
 			if h.onPlan != nil {
 				h.onPlan(w, mode, st, p)
 			}
@@ -1955,6 +1957,8 @@ func evQuoteLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''")
 // Generated UUIDs and wall-clock timestamps are excluded.
 func (h *evHarness) inputFingerprint(label string) {
 	h.t.Helper()
+	start := time.Now()
+	defer func() { h.logf("INPUT-FINGERPRINT %s took %s", label, time.Since(start).Round(time.Millisecond)) }()
 	for _, t := range evFingerprintTables {
 		if !h.tableExists(t) {
 			h.logf("INPUT-FINGERPRINT %s rows %s=absent", label, t)
@@ -1964,17 +1968,7 @@ func (h *evHarness) inputFingerprint(label string) {
 		h.scalar("SELECT count(*) FROM "+pgx.Identifier{t}.Sanitize(), &n)
 		h.logf("INPUT-FINGERPRINT %s rows %s=%d", label, t, n)
 	}
-	for _, t := range evFingerprintTables {
-		if !h.tableExists(t) {
-			h.logf("INPUT-FINGERPRINT %s indexes %s=absent", label, t)
-			continue
-		}
-		var sum string
-		h.scalar(fmt.Sprintf(`SELECT coalesce(md5(string_agg(i.indexdef || ' valid=' || x.indisvalid, E'\n' ORDER BY i.indexname)), 'none')
-		 FROM pg_indexes i JOIN pg_index x ON x.indexrelid = (quote_ident(i.schemaname) || '.' || quote_ident(i.indexname))::regclass
-		 WHERE i.schemaname = current_schema() AND i.tablename = %s`, evQuoteLit(t)), &sum)
-		h.logf("INPUT-FINGERPRINT %s indexes %s=%s", label, t, sum)
-	}
+	h.indexDefs("INPUT-FINGERPRINT " + label + " indexes")
 	if h.tableExists("runs") {
 		var raw, sum string
 		var groups int64
@@ -2014,6 +2008,23 @@ func (h *evHarness) inputFingerprint(label string) {
 			}
 			h.logf("INPUT-FINGERPRINT %s dist %s.%s=%s distinct=%d", label, t, col, sum, distinct)
 		}
+	}
+}
+
+// indexDefs logs, per covered table, an md5 of its ordered index definitions with validity under
+// the given line prefix.
+func (h *evHarness) indexDefs(prefix string) {
+	h.t.Helper()
+	for _, t := range evFingerprintTables {
+		if !h.tableExists(t) {
+			h.logf("%s %s=absent", prefix, t)
+			continue
+		}
+		var sum string
+		h.scalar(fmt.Sprintf(`SELECT coalesce(md5(string_agg(i.indexdef || ' valid=' || x.indisvalid, E'\n' ORDER BY i.indexname)), 'none')
+		 FROM pg_indexes i JOIN pg_index x ON x.indexrelid = (quote_ident(i.schemaname) || '.' || quote_ident(i.indexname))::regclass
+		 WHERE i.schemaname = current_schema() AND i.tablename = %s`, evQuoteLit(t)), &sum)
+		h.logf("%s %s=%s", prefix, t, sum)
 	}
 }
 
@@ -2094,6 +2105,7 @@ func (h *evHarness) reliabilityEvidence() {
 	h.logf("Reliability phase runs with jit = off, as store.RunAnalyticsSnapshot does")
 	h.simple("DROP INDEX IF EXISTS " + evTerminalIdxName)
 	h.simple(`ANALYZE runs`)
+	h.indexDefs("INDEX-FINGERPRINT rel-base")
 	h.plannerStats("rel-base")
 	var idxList string
 	h.scalar(`SELECT string_agg(indexname || '=' || pg_relation_size(indexname::regclass), ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'runs'`, &idxList)
@@ -2180,6 +2192,7 @@ func (h *evHarness) reliabilityEvidence() {
 	start := time.Now()
 	h.simple(evTerminalIdxDDL)
 	h.simple(`ANALYZE runs`)
+	h.indexDefs("INDEX-FINGERPRINT rel-idx")
 	h.plannerStats("rel-idx")
 	var size int64
 	h.scalar(fmt.Sprintf("SELECT pg_relation_size('%s')", evTerminalIdxName), &size)
