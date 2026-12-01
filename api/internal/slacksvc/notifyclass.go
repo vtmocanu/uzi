@@ -10,7 +10,7 @@ import (
 // health, automation) decides whether a post pings or is held back. The functions here are pure
 // classifiers: they read the same facts the renderers read and decide nothing about delivery.
 //
-// The producer audit that this file implements is the table in prds/done/4849-slack-notify-prefs.md
+// The producer audit that this file implements is the table in PRD #4849
 // ("Event classes"). notifyclass_test.go pins one row per producer; notifyclass_kinds_test.go
 // pins that every notifications.kind published in the tree is accounted for; and
 // notifyclass_sites_test.go pins that every Post/PostBlocks call site in this package is either
