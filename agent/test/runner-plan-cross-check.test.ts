@@ -2121,6 +2121,27 @@ describe("U2 real runner checked gate", () => {
       assert.deepEqual(refusedFields(warnings), [{ refusal: "scan_failed", diagnostic: "scan_untrusted" }]);
     });
 
+    it("a secret refusal after a successful capture keeps timing on the captured line only", { skip: LINUX_CAPTURE }, async () => {
+      const c = claim();
+      const scan = git.scanPatchForSecrets.bind(git);
+      // Only the finding count matters to the runner; the finding's fields are never logged.
+      git.scanPatchForSecrets = async () => ({ trusted: true, findings: [{} as never] });
+      rejectAtGate(c.run_id);
+      const { log, warnings, infos } = diagnosticLogger();
+      try {
+        await runLogged(c, checkedExec(async (ctx) => {
+          fs.writeFileSync(path.join(ctx.worktreePath, "planning.txt"), "planning bytes\n");
+        }).exec, log);
+      } finally { git.scanPatchForSecrets = scan; }
+      const gate = gates(c.run_id)[0] as PlanCrossCheckStateRequest;
+      assert.equal(gate.plan_cross_check_diff_refusal, "secret_detected");
+      assert.equal(api.crossCheckRequests.length, 0);
+      const captured = infos.filter((i) => i.message === CAPTURED);
+      assert.equal(captured.length, 1);
+      assert.ok(isCount((captured[0]!.fields as { timing: Record<string, unknown> }).timing.total));
+      assert.deepEqual(refusedFields(warnings), [{ refusal: "secret_detected", diagnostic: "secret_detected" }]);
+    });
+
     it("a malformed helper timing frame leaves the refusal log without timing", { skip: LINUX_CAPTURE }, async () => {
       const c = claim();
       const wrap = git.withBoundaryProcessSpawner.bind(git);
