@@ -511,7 +511,7 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
 
   | Control | Route | Effect |
   |---|---|---|
-  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition, so a key can be staged before the definition is used. |
+  | Set or replace | `PUT /api/admin/providers/{id}/key` | Stores the key (16 to 4096 printable ASCII characters, excluding space: 0x21 to 0x7E). A replace makes a new key version, keeps enabled or disabled as it was, and makes the previous Test result read as not tested. Allowed on a retired definition: runs already bound to it still claim the key, so it can be rotated after retirement. |
   | Enable or disable | `PATCH /api/admin/providers/{id}/key/enabled` | Sets `{"enabled": true\|false}`. Changing it makes a new key version, so the previous Test result is hidden. Test is refused while the key is disabled. |
   | Delete | `DELETE /api/admin/providers/{id}/key` | Removes the key and its Test result. |
 
@@ -525,7 +525,9 @@ definitions work. This is Claude only; a Codex definition is always per-user-key
   the model map, replacing, disabling, enabling or deleting the key, or retiring the definition
   hides it: the page shows the current state, not history. A rename does not hide it. A change made
   after that last check can still let the probe already in flight use the key and endpoint it
-  captured. A Test is refused with 429 when another Test of the same definition is running, when 4
+  captured. If another admin change to the definition, its key or its recipients holds the provider
+  while the result is being stored, the Test waits up to 2 seconds per lock, then records nothing,
+  answers 409 (test again) and frees its Test slot. A Test is refused with 429 when another Test of the same definition is running, when 4
   provider Tests (admin and users' own) are already in flight, or after 30 Tests per hour for that
   definition. These limits are held in memory by the API process, so each API process counts them
   separately and they reset when it restarts. The web
@@ -658,7 +660,9 @@ These are accepted by the deploying organization; they are not promises of per-u
   `UZI_SECRET_KEY` and database access can decrypt it ([vault threat model](./vault-threat-model.md)).
   Rotating `UZI_SECRET_KEY` makes it unreadable; set it again after a rotation. An image-only rollback
   to an earlier release hides these definitions from that release's checks, so its 50-definition
-  count can let the combined catalogue exceed 50. Drain or cancel runs bound to an organization key
+  count can let the combined catalogue exceed 50. Their names also stay reserved: that release refuses
+  a new or renamed shared provider that reuses one (409 `provider_name_taken`) although its list does
+  not show it. Use another name, or re-upgrade. Drain or cancel runs bound to an organization key
   before rolling back: an older image treats such a binding as stale, parking an issue, task or chat run as
   `provider_binding_stale` (a hold that survives a re-upgrade) and failing a judge or job. A schema
   rollback is refused once any operator-bound run exists, finished ones included; see
