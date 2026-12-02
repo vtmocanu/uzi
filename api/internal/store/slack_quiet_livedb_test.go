@@ -622,6 +622,9 @@ func TestSlackQuietPrefsUpsertLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	// Registered after the fixture's, so it runs first: a failed setup below must hand the pooled
+	// connection back before pool.Close waits for it. A rollback after commit is a no-op.
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	if _, err := tx.Exec(fx.ctx, `UPDATE slack_notify_prefs SET progress = 'card_only', quiet_start = '22:00', quiet_end = '08:00' WHERE user_id = $1`, racer); err != nil {
 		t.Fatalf("hold the row: %v", err)
 	}

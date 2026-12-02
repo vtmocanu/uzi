@@ -1083,7 +1083,12 @@ func TestSchedulerDedupesAnOwnerAndDropsOnAFullQueue(t *testing.T) {
 	<-e.s.ch
 	e.s.release(ev.key())
 	for i := 0; i < schedQueue; i++ {
-		e.s.offer(schedEvent{kind: schedFlush, owner: uuid.New()})
+		if !e.s.offer(schedEvent{kind: schedFlush, owner: uuid.New()}) {
+			t.Fatalf("fill offer %d was rejected before the queue was full", i)
+		}
+	}
+	if len(e.s.ch) != cap(e.s.ch) {
+		t.Fatalf("queue holds %d of %d before the drop check", len(e.s.ch), cap(e.s.ch))
 	}
 	full := schedEvent{kind: schedFlush, owner: uuid.New()}
 	if e.s.offer(full) {
@@ -1091,6 +1096,20 @@ func TestSchedulerDedupesAnOwnerAndDropsOnAFullQueue(t *testing.T) {
 	}
 	if _, kept := e.s.queued[full.key()]; kept {
 		t.Fatal("a dropped event must free its dedupe entry: selection is state-derived")
+	}
+}
+
+// The bound repair runs inline on the drain, so it is time-bounded: a row lock held elsewhere must not
+// stall every other owner's events until shutdown.
+func TestBoundRepairIsTimeBounded(t *testing.T) {
+	e := newQuietSched(t, false)
+	start := time.Now()
+	e.n.handleBoundRepair(context.Background(), parityUser)
+	e.fs.mu.Lock()
+	dl, ok := e.fs.repairDeadline, e.fs.repairHasDeadline
+	e.fs.mu.Unlock()
+	if !ok || dl.Sub(start) > writeTimeout+time.Second {
+		t.Fatalf("repair context deadline = %v (set %v), want within %v", dl.Sub(start), ok, writeTimeout)
 	}
 }
 

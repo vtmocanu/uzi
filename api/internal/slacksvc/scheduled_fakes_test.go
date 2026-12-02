@@ -87,7 +87,10 @@ type fakeSched struct {
 	ctxReads int
 	items    []*fsItem
 	sends    []*fsSend
-	titles   map[uuid.UUID]string
+
+	repairDeadline    time.Time // the deadline RepairSlackDeferredBound last saw
+	repairHasDeadline bool
+	titles            map[uuid.UUID]string
 	// awaits says whether a decision row's run still awaits its key (the flush candidates join the
 	// run in SQL); anchorShows says whether the run's live anchor shows the gate revision or the
 	// question the arguments of MarkSlackDecisionAnchored name (its EXISTS arms).
@@ -371,10 +374,12 @@ func (f *fakeSched) ClaimSlackFlushCandidates(_ context.Context, lim int32) ([]s
 		return it.windowEnd
 	}
 	type per struct {
-		user    uuid.UUID
-		latest  time.Time
-		checked time.Time
-		rows    []*fsItem
+		user       uuid.UUID
+		latest     time.Time
+		checked    time.Time // the oldest check over the owner's candidates; year 1 when any is unchecked
+		minChecked time.Time
+		unchecked  bool
+		rows       []*fsItem
 	}
 	byUser := map[uuid.UUID]*per{}
 	var order []uuid.UUID
@@ -398,13 +403,20 @@ func (f *fakeSched) ClaimSlackFlushCandidates(_ context.Context, lim int32) ([]s
 		if w := wend(it); w.After(p.latest) {
 			p.latest = w
 		}
-		if !it.checkedAt.IsZero() && (p.checked.Year() == 1 || it.checkedAt.Before(p.checked)) && len(p.rows) == 0 {
-			p.checked = it.checkedAt
-		}
-		if it.checkedAt.IsZero() {
-			p.checked = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+		switch {
+		case it.checkedAt.IsZero():
+			p.unchecked = true
+		case p.minChecked.IsZero() || it.checkedAt.Before(p.minChecked):
+			p.minChecked = it.checkedAt
 		}
 		p.rows = append(p.rows, it)
+	}
+	// SQL ranks by min(COALESCE(checked_at, '-infinity')): any unchecked row ranks the owner first,
+	// else its oldest check, whatever the rows' order.
+	for _, p := range byUser {
+		if !p.unchecked {
+			p.checked = p.minChecked
+		}
 	}
 	type pick struct {
 		p       *per
@@ -871,7 +883,10 @@ func (f *fakeSched) ListSlackUsersOverDeferredBound(context.Context, int32) ([]u
 	return append([]uuid.UUID(nil), f.overBound...), nil
 }
 
-func (f *fakeSched) RepairSlackDeferredBound(context.Context, uuid.UUID) (int32, error) {
+func (f *fakeSched) RepairSlackDeferredBound(ctx context.Context, _ uuid.UUID) (int32, error) {
+	f.mu.Lock()
+	f.repairDeadline, f.repairHasDeadline = ctx.Deadline()
+	f.mu.Unlock()
 	return 0, f.enter("RepairSlackDeferredBound")
 }
 

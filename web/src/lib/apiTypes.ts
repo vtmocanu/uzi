@@ -880,7 +880,8 @@ export interface SlackLink {
 // SlackNotifyPrefs is the current user's choice, per informational Slack event class
 // (PRD #4849): "ping" posts a thread reply as before, "card_only" updates the live run
 // card silently. Automation can also be "off". Owner-action holds and account notices
-// always post and have no field. A server with no saved row reports every class as
+// have no field: account notices always post, owner-action holds always post but an
+// eligible hold waits out quiet hours. A server with no saved row reports every class as
 // "ping". "digest_only" is refused by the server until the daily digest lands (#4850 M2).
 //
 // Quiet hours (PRD #4850): quiet_start and quiet_end are "HH:MM" wall-clock times (00:00

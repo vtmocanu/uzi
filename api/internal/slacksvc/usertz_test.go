@@ -987,14 +987,18 @@ func TestRefreshUserTZFlightsArePerUser(t *testing.T) {
 		return "Europe/Bucharest", nil
 	}
 	n := &Notifier{store: st, poster: p}
-	first := make(chan error, 1)
+	var releaseOnce sync.Once
+	unpark := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unpark) // a failed assertion must not leave the first lookup parked
+	first, second := make(chan error, 1), make(chan error, 1)
 	go func() { first <- n.RefreshUserTZ(context.Background(), uuid.New(), true) }()
-	<-entered
-	if err := n.RefreshUserTZ(context.Background(), uuid.New(), true); err != nil || p.lookups.Load() != 2 {
+	awaitTZ(t, entered, "the first user's lookup")
+	go func() { second <- n.RefreshUserTZ(context.Background(), uuid.New(), true) }()
+	if err := awaitTZ(t, second, "another user's refresh while the first is in flight"); err != nil || p.lookups.Load() != 2 {
 		t.Fatalf("another user waited on the flight: err=%v lookups=%d", err, p.lookups.Load())
 	}
-	close(release)
-	if err := <-first; err != nil {
+	unpark()
+	if err := awaitTZ(t, first, "the first user's refresh"); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -418,9 +418,13 @@ func (n *Notifier) handleScheduled(ctx context.Context, ev schedEvent) {
 }
 
 // handleBoundRepair restores the 200-row bound for one owner (RepairSlackDeferredBound). It runs on
-// the drain, where every deferral for the owner is issued, so it never overlaps one.
+// the drain, where every deferral for the owner is issued, so it never overlaps one. The repair is
+// bounded by writeTimeout (a child of the drain's context, so shutdown still cancels it): a row lock
+// another transaction holds must not stall every other event on the drain.
 func (n *Notifier) handleBoundRepair(ctx context.Context, owner uuid.UUID) {
-	folded, err := n.sched.st.RepairSlackDeferredBound(ctx, owner)
+	rctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	folded, err := n.sched.st.RepairSlackDeferredBound(rctx, owner)
 	if err != nil {
 		n.logf("repair deferred bound", err)
 		return

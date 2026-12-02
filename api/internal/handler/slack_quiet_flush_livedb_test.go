@@ -833,6 +833,7 @@ func TestQuietFlushAmbiguousSendIsNeverRepostedLiveDB(t *testing.T) {
 				if p2.st.selectedOwner(fx.owner) {
 					t.Fatal("the next process selected the owner again")
 				}
+				p2.stop() // closedSlot below starts its own process
 			}
 			if claim.State != "ambiguous" || claim.Attempts != 1 {
 				t.Fatalf("final claim %+v, want ambiguous at attempt 1", claim)
@@ -866,7 +867,7 @@ func TestQuietFlushRowWrittenAfterTheClaimGoesToTheNextSlotLiveDB(t *testing.T) 
 		late    uuid.UUID
 		lateErr error
 	)
-	fx.start(func(p *qfProc) {
+	p1 := fx.start(func(p *qfProc) {
 		p.poster.onScheduled = func(int) error {
 			// The claim owns a and b already: this row is of a later window (one that ended an hour ago).
 			mu.Lock()
@@ -891,7 +892,9 @@ func TestQuietFlushRowWrittenAfterTheClaimGoesToTheNextSlotLiveDB(t *testing.T) 
 	}
 	qfWantLines(t, got[0], []string{qfLabelA, qfLabelB}, []string{qfLabelC})
 
-	// The next process finds the later row's slot.
+	// The next process finds the later row's slot. Stop the first one before it starts: two live
+	// notifiers could recover each other's in-flight claim as ambiguous.
+	p1.stop()
 	fx.start()
 	second := fx.waitSend(1, "posted")
 	if first.Slot != qfSlot(base.Add(-2*time.Hour)) || second.Slot != qfSlot(base.Add(-time.Hour)) || second.Attempts != 1 {
@@ -932,6 +935,7 @@ func TestQuietFlushFinalSlotIsNotFlushedAgainLiveDB(t *testing.T) {
 		t.Fatalf("the posted claim changed: %+v", s)
 	}
 	fx.untouched("the row that arrived after the post", e)
+	p2.stop() // one live notifier at a time: p2 must not recover the next slot's claim as ambiguous
 
 	// The next window ends: its slot carries e too, in one summary.
 	f := fx.deferRow("quiet", qfKindC, base.Add(-time.Hour))

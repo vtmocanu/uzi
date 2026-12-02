@@ -1120,8 +1120,12 @@ func TestQuietNotifications(t *testing.T) {
 				q := newQuietRun(t, parityCard, quietContext(false), quietInside)
 				q.fq.deferErr, q.fq.durableErr = tc.err, tc.err
 				q.n.handleNotify(context.Background(), ev(durable))
-				if got := len(q.fp.blocks) == 1; got != tc.wantPost {
-					t.Errorf("error %v durable=%v: posted %v, want %v", tc.err, durable, got, tc.wantPost)
+				want := 0
+				if tc.wantPost {
+					want = 1
+				}
+				if got := len(q.fp.blocks); got != want {
+					t.Errorf("error %v durable=%v: %d DMs, want exactly %d", tc.err, durable, got, want)
 				}
 			}
 		}
@@ -1287,8 +1291,12 @@ func TestQuietDecisionsWaitOnlyWithTheOptIn(t *testing.T) {
 			q.fq.deferErr = tc.err
 			gateStage(q)
 			q.fire("awaiting_approval")
-			if got := q.threadPosts() == 2; got != tc.wantPost {
-				t.Errorf("error %v: posted %v, want %v (%v)", tc.err, got, tc.wantPost, postSteps(q.fp.posts))
+			want := 0 // a hold posts nothing, not even the plan half of the pair
+			if tc.wantPost {
+				want = 2
+			}
+			if got := q.threadPosts(); got != want {
+				t.Errorf("error %v: %d thread posts, want exactly %d (%v)", tc.err, got, want, postSteps(q.fp.posts))
 			}
 		}
 	})
