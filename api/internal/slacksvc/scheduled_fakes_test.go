@@ -53,20 +53,23 @@ type fsSend struct {
 	consumedN          int
 }
 
-func tstz(t time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: t, Valid: !t.IsZero()} }
+// tstzOrNull is a timestamptz that is NULL for the zero time (fake-store rows).
+func tstzOrNull(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: !t.IsZero()}
+}
 
 func (it *fsItem) row() store.SlackDeferredItem {
 	r := store.SlackDeferredItem{
 		ID: it.id, UserID: it.user, RunID: it.run, Class: it.class, ItemKey: it.key, Route: it.route, Kind: it.kind,
-		WindowEnd: tstz(it.windowEnd), Folded: it.folded, SummarizedAt: tstz(it.summarizedAt),
-		CheckedAt: tstz(it.checkedAt), AttemptedAt: tstz(it.attemptedAt), Attempts: it.attempts,
-		FirstFailedAt: tstz(it.firstFailed), LastFailedAt: tstz(it.lastFailed), CreatedAt: tstz(it.created),
+		WindowEnd: tstzOrNull(it.windowEnd), Folded: it.folded, SummarizedAt: tstzOrNull(it.summarizedAt),
+		CheckedAt: tstzOrNull(it.checkedAt), AttemptedAt: tstzOrNull(it.attemptedAt), Attempts: it.attempts,
+		FirstFailedAt: tstzOrNull(it.firstFailed), LastFailedAt: tstzOrNull(it.lastFailed), CreatedAt: tstzOrNull(it.created),
 	}
 	if it.decisionState != "" {
 		r.DecisionState = pgtype.Text{String: it.decisionState, Valid: true}
 	}
 	if it.consumed {
-		r.ConsumedAt = tstz(it.created)
+		r.ConsumedAt = tstzOrNull(it.created)
 	}
 	if it.claim != uuid.Nil {
 		r.SummaryClaimID = pgtype.UUID{Bytes: it.claim, Valid: true}
@@ -447,7 +450,7 @@ func (f *fakeSched) ClaimSlackFlushCandidates(_ context.Context, lim int32) ([]s
 		for _, it := range pk.p.rows {
 			it.checkedAt = f.now()
 		}
-		out = append(out, store.ClaimSlackFlushCandidatesRow{UserID: pk.p.user, Slot: pk.slot, SlotEnd: tstz(pk.slotEnd)})
+		out = append(out, store.ClaimSlackFlushCandidatesRow{UserID: pk.p.user, Slot: pk.slot, SlotEnd: tstzOrNull(pk.slotEnd)})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if !out[i].SlotEnd.Time.Equal(out[j].SlotEnd.Time) {
@@ -494,7 +497,7 @@ func (f *fakeSched) ClaimAndOwnSlackSend(_ context.Context, a store.ClaimAndOwnS
 	if owned == nil {
 		owned = []uuid.UUID{}
 	}
-	return store.ClaimAndOwnSlackSendRow{ClaimID: s.id, Attempts: s.attempts, ClaimedAt: tstz(s.claimedAt), OwnedIds: owned}, nil
+	return store.ClaimAndOwnSlackSendRow{ClaimID: s.id, Attempts: s.attempts, ClaimedAt: tstzOrNull(s.claimedAt), OwnedIds: owned}, nil
 }
 
 func (f *fakeSched) ListSlackOwnedItems(_ context.Context, claim uuid.UUID) ([]store.ListSlackOwnedItemsRow, error) {
@@ -507,7 +510,7 @@ func (f *fakeSched) ListSlackOwnedItems(_ context.Context, claim uuid.UUID) ([]s
 	add := func(it *fsItem) {
 		out = append(out, store.ListSlackOwnedItemsRow{
 			ID: it.id, RunID: it.run, Class: it.class, ItemKey: it.key, Route: it.route, Kind: it.kind,
-			WindowEnd: tstz(it.windowEnd), Folded: it.folded, CreatedAt: tstz(it.created),
+			WindowEnd: tstzOrNull(it.windowEnd), Folded: it.folded, CreatedAt: tstzOrNull(it.created),
 		})
 	}
 	for _, it := range f.items {
@@ -723,9 +726,9 @@ func (f *fakeSched) ClaimPendingSlackDecisions(_ context.Context, lim int32) ([]
 	for _, it := range cand {
 		it.checkedAt = f.now()
 		out = append(out, store.ClaimPendingSlackDecisionsRow{
-			ID: it.id, UserID: it.user, RunID: it.run, ItemKey: it.key, Kind: it.kind, WindowEnd: tstz(it.windowEnd),
-			CreatedAt: tstz(it.created), Attempts: it.attempts, AttemptedAt: tstz(it.attemptedAt),
-			FirstFailedAt: tstz(it.firstFailed), LastFailedAt: tstz(it.lastFailed),
+			ID: it.id, UserID: it.user, RunID: it.run, ItemKey: it.key, Kind: it.kind, WindowEnd: tstzOrNull(it.windowEnd),
+			CreatedAt: tstzOrNull(it.created), Attempts: it.attempts, AttemptedAt: tstzOrNull(it.attemptedAt),
+			FirstFailedAt: tstzOrNull(it.firstFailed), LastFailedAt: tstzOrNull(it.lastFailed),
 		})
 	}
 	return out, nil
@@ -763,7 +766,7 @@ func (f *fakeSched) SetSlackDecisionAttempted(_ context.Context, a store.SetSlac
 		if it.id == a.ID && it.user == a.UserID && it.class == "decision" && it.decisionState == "pending" && !it.consumed {
 			prev := it.attemptedAt
 			it.attemptedAt = f.now()
-			return store.SetSlackDecisionAttemptedRow{PreviousAttemptedAt: tstz(prev), AttemptedAt: tstz(it.attemptedAt)}, nil
+			return store.SetSlackDecisionAttemptedRow{PreviousAttemptedAt: tstzOrNull(prev), AttemptedAt: tstzOrNull(it.attemptedAt)}, nil
 		}
 	}
 	return store.SetSlackDecisionAttemptedRow{}, pgx.ErrNoRows

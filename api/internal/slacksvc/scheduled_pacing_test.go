@@ -85,7 +85,7 @@ func TestSchedulerPacingDecisionAfterASlowSummaryWaitsASecondFromItsReturn(t *te
 	it := e.fs.item(e.key("gate") + ":2")
 	row := store.ClaimPendingSlackDecisionsRow{
 		ID: it.id, UserID: parityUser, RunID: pgtype.UUID{Bytes: e.id, Valid: true}, ItemKey: it.key,
-		WindowEnd: tstz(quietWindowEnd), CreatedAt: tstz(it.created), AttemptedAt: tstz(it.attemptedAt), Attempts: it.attempts,
+		WindowEnd: tstzOrNull(quietWindowEnd), CreatedAt: tstzOrNull(it.created), AttemptedAt: tstzOrNull(it.attemptedAt), Attempts: it.attempts,
 	}
 	before := len(e.sp.requests(""))
 	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})

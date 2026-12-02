@@ -352,14 +352,14 @@ func TestDecisionRetryLeavesAnOwedFlushAttemptToTheFlush(t *testing.T) {
 	e.afterWindow()
 	row := store.ClaimPendingSlackDecisionsRow{
 		ID: e.fs.item(e.key("gate") + ":2").id, UserID: parityUser, RunID: pgtype.UUID{Bytes: e.id, Valid: true},
-		ItemKey: e.key("gate") + ":2", WindowEnd: tstz(quietWindowEnd), CreatedAt: tstz(quietInside),
+		ItemKey: e.key("gate") + ":2", WindowEnd: tstzOrNull(quietWindowEnd), CreatedAt: tstzOrNull(quietInside),
 	}
 	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
 	if len(e.sp.requests("")) != 0 || e.fs.callCount("SetSlackDecisionAttempted") != 0 {
 		t.Fatal("the owed flush attempt must be left to the flush")
 	}
 	// Attempted since its window ended: the retry pass may take it.
-	row.AttemptedAt = tstz(quietAfter)
+	row.AttemptedAt = tstzOrNull(quietAfter)
 	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
 	if len(e.sp.requests("blocks")) != 2 {
 		t.Fatalf("the retry must post the gate pair: %+v", e.sp.requests(""))
