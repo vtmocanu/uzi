@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/analytics"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/hub"
 	"github.com/vtmocanu/uzi/api/internal/store"
@@ -999,4 +1000,86 @@ func TestAnalyticsRunEndToMergeNothingMeasuredLiveDB(t *testing.T) {
 	prWantNoMergeHistory(t, "p50", re.P50Seconds)
 	prWantNoMergeHistory(t, "p90", re.P90Seconds)
 	prWantNoMergeHistory(t, "quality", prGetQuality(f, empty, "/api/analytics/quality?window=7d").Rework.RunEndToMergeSeconds)
+}
+
+// Spend passes withRunEnd false so the statements skip the run end window; the Spend response must
+// not change by a byte. On a fixture whose merges have run ends (two measured, one with a run that
+// ended after its merge, one with no run), the reader called for Spend (false) and for Quality or
+// Flow (true) returns the same pr_outcomes DTO, byte for byte, for the owner scope and the
+// all-users scope, and only the true result carries the run end. The Spend route's pr_outcomes
+// member is that same value, so the response is what the Spend PR outcomes tests already pin.
+func TestAnalyticsPROutcomesSpendUnchangedWithoutRunEndLiveDB(t *testing.T) {
+	f := newAnFixture(t, 2092)
+	admin, a := f.user(true), f.user(false)
+	repo, _ := f.repoOwnedBy(a, "pro12")
+	first := prAt(f, 0, 1, 0)
+	for i, gap := range []time.Duration{100 * time.Second, 1000 * time.Second} {
+		mr := int64(1200 + i)
+		merge := prAt(f, 1+i, 10, 0)
+		prRunEnding(f, a, repo, mr, merge.Add(-gap), "")
+		prSeed(f, repo, mr, first, "merged", prOpened(first), prMergeProvider(merge))
+	}
+	prRunEnding(f, a, repo, 1202, prAt(f, 4, 11, 0), "") // finished after the merge: unmeasured
+	prSeed(f, repo, 1202, first, "merged", prOpened(first), prMergeObserved(prAt(f, 4, 10, 0)))
+	prRun(f, a, repo, 1203, prAt(f, 0, 2, 0), "") // a closed PR: counted by the closes, not a merge
+	prSeed(f, repo, 1203, first, "closed", prOpened(first), prCloseProvider(prAt(f, 3, 9, 0)))
+	prAssertNoEventAfterHead(f, repo)
+
+	d := f.h.analyticsDeps
+	for _, c := range []struct {
+		name, query, path string
+		admin             bool
+		caller            uuid.UUID
+		measured, none    int64
+	}{
+		{"owner", "window=7d", "/api/analytics/spend?window=7d", false, a, 2, 1},
+		{"all users", "window=7d", "/api/admin/analytics/spend?window=7d", true, admin, 2, 1},
+	} {
+		req := mustParseAnalytics(t, c.query, c.admin, analytics.SectionSpend, c.caller)
+		var off, on prOutcomesResult
+		err := store.RunAnalyticsSnapshot(context.Background(), f.pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+			loc, err := d.authorize(ctx, s, req)
+			if err != nil {
+				return err
+			}
+			earliest, err := d.historyStart(ctx, s, req)
+			if err != nil {
+				return err
+			}
+			bounds, err := analytics.ComputeBounds(f.now, loc, req.window, earliest)
+			if err != nil {
+				return err
+			}
+			if off, err = d.prOutcomes(ctx, s, req, bounds, loc, f.now, false); err != nil {
+				return err
+			}
+			on, err = d.prOutcomes(ctx, s, req, bounds, loc, f.now, true)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("%s: read PR outcomes: %v", c.name, err)
+		}
+		offJSON, err1 := json.Marshal(off.dto)
+		onJSON, err2 := json.Marshal(on.dto)
+		if err1 != nil || err2 != nil {
+			t.Fatalf("%s: marshal: %v %v", c.name, err1, err2)
+		}
+		if string(offJSON) != string(onJSON) {
+			t.Errorf("%s: the Spend pr_outcomes depends on the run end flag:\n without: %s\n with:    %s", c.name, offJSON, onJSON)
+		}
+		if off.merges != on.merges || off.mergeDays != on.mergeDays {
+			t.Errorf("%s: merge counts differ with the flag: %d/%d vs %d/%d", c.name, off.merges, off.mergeDays, on.merges, on.mergeDays)
+		}
+		// Calibration: the flag matters to the run end, and only to it.
+		if on.runEnd.Measured != c.measured || on.runEnd.NoRunEnd != c.none || on.runEnd.P50 == nil {
+			t.Errorf("%s: run end with the flag = %+v, want measured %d and no_run_end %d", c.name, on.runEnd, c.measured, c.none)
+		}
+		if re := off.runEnd; re.Measured != 0 || re.NoRunEnd != 0 || re.P50 != nil || re.P90 != nil || re.Provider != 0 || re.ObservationFallback != 0 {
+			t.Errorf("%s: run end without the flag = %+v, want none", c.name, re)
+		}
+		// The route serves exactly that member.
+		if got := prMember(t, f.cookie(c.caller, c.path).Body.Bytes()); string(got) != string(offJSON) {
+			t.Errorf("%s: the Spend route's pr_outcomes differs from the reader's:\n route:  %s\n reader: %s", c.name, got, offJSON)
+		}
+	}
 }

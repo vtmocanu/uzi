@@ -62,13 +62,15 @@ const prReasonNoMergeHistory = "no_merge_history"
 // prOutcomesResult is the PR outcomes of one request: the DTO plus the counts the Quality
 // merge-day activity and the run end to merge need. Neither dto nor runEnd is mutated after it
 // is built, because within one section's build the Spend variants share one result
-// (analyticsDeps.prOutcomesMemo).
+// (analyticsDeps.prOutcomesMemo). A result built without the run end (withRunEnd false) carries
+// the zero runEnd and must not be read for it.
 type prOutcomesResult struct {
 	dto *apitypes.AnalyticsPROutcomesDTO
 	// merges is the number of counted first merges in the window and mergeDays the number of
 	// local days holding at least one of them.
 	merges, mergeDays int64
-	// runEnd is the run end to merge of those merges, as the statement computed it.
+	// runEnd is the run end to merge of those merges, as the statement computed it; the zero value
+	// when the result was built without the run end.
 	runEnd store.AnalyticsPROutcomesRunEnd
 }
 
@@ -81,8 +83,10 @@ type analyticsPROutcomesStatement struct {
 
 // buildPROutcomesStatement picks the statement and fills its parameters. Like the other
 // analytics statements it branches on req.allUsers only, never on the route that was mounted: an
-// admin request with user=<uuid> reads exactly what that user's owner route reads.
-func buildPROutcomesStatement(req analyticsRequest, b analytics.Bounds, dayStarts []time.Time) analyticsPROutcomesStatement {
+// admin request with user=<uuid> reads exactly what that user's owner route reads. withRunEnd is
+// the statements' with_run_end parameter: only Quality and Flow read the run end to merge, so
+// Spend passes false and the statement skips the run end window over every delivery run.
+func buildPROutcomesStatement(req analyticsRequest, b analytics.Bounds, dayStarts []time.Time, withRunEnd bool) analyticsPROutcomesStatement {
 	var repo pgtype.UUID
 	if req.repo != uuid.Nil {
 		repo = pgtype.UUID{Bytes: req.repo, Valid: true}
@@ -97,14 +101,14 @@ func buildPROutcomesStatement(req analyticsRequest, b analytics.Bounds, dayStart
 		return analyticsPROutcomesStatement{all: &store.AnalyticsAllPROutcomesParams{
 			DayStarts: days, BucketStarts: starts, BucketEnds: ends,
 			RepoID: repo, Harness: harness, Kinds: req.kinds, DeliveryKinds: runkind.Delivery(),
-			From: analyticsTS(b.From),
+			From: analyticsTS(b.From), WithRunEnd: withRunEnd,
 		}}
 	}
 	return analyticsPROutcomesStatement{owner: &store.AnalyticsOwnerPROutcomesParams{
 		DayStarts: days, BucketStarts: starts, BucketEnds: ends,
 		UserID: req.scopeUser,
 		RepoID: repo, Harness: harness, Kinds: req.kinds, DeliveryKinds: runkind.Delivery(),
-		From: analyticsTS(b.From),
+		From: analyticsTS(b.From), WithRunEnd: withRunEnd,
 	}}
 }
 
@@ -121,18 +125,20 @@ func retentionHorizon(now time.Time, retention time.Duration) *time.Time {
 
 // prOutcomes runs the PR outcomes statement of the request inside the snapshot and builds the
 // result. now is the live request instant or the stored build instant; the retention horizon is
-// derived from it.
-func (d *analyticsDeps) prOutcomes(ctx context.Context, s *store.AnalyticsSnapshot, req analyticsRequest, b analytics.Bounds, loc *time.Location, now time.Time) (prOutcomesResult, error) {
+// derived from it. withRunEnd asks for the run end to merge (Quality and Flow); without it
+// (Spend) the statement skips that computation and the result carries no run end values.
+func (d *analyticsDeps) prOutcomes(ctx context.Context, s *store.AnalyticsSnapshot, req analyticsRequest, b analytics.Bounds, loc *time.Location, now time.Time, withRunEnd bool) (prOutcomesResult, error) {
 	dayStarts, err := analytics.LocalDayStarts(b, loc)
 	if err != nil {
 		return prOutcomesResult{}, fmt.Errorf("local day starts: %w", err)
 	}
-	stmt := buildPROutcomesStatement(req, b, dayStarts)
+	stmt := buildPROutcomesStatement(req, b, dayStarts, withRunEnd)
 	horizon := retentionHorizon(now, d.historyRetention)
 
 	key := ""
 	if d.prOutcomesMemo != nil {
-		// The key is the whole reader input: the statement parameters and the horizon.
+		// The key is the whole reader input: the statement parameters (with_run_end included,
+		// so a result without the run end is never served to Quality or Flow) and the horizon.
 		kb, merr := json.Marshal(struct {
 			Owner   *store.AnalyticsOwnerPROutcomesParams
 			All     *store.AnalyticsAllPROutcomesParams
@@ -159,7 +165,7 @@ func (d *analyticsDeps) prOutcomes(ctx context.Context, s *store.AnalyticsSnapsh
 	if err != nil {
 		return prOutcomesResult{}, err
 	}
-	res, err := buildPROutcomes(doc, b, horizon)
+	res, err := buildPROutcomes(doc, b, horizon, withRunEnd)
 	if err != nil {
 		return prOutcomesResult{}, err
 	}
@@ -178,7 +184,9 @@ func (d *analyticsDeps) prOutcomes(ctx context.Context, s *store.AnalyticsSnapsh
 //     s <= H < e partial; else complete.
 //
 // A document with merges but no merge day is a contradiction and an error, never a wrong value.
-func buildPROutcomes(doc store.AnalyticsPROutcomesDoc, b analytics.Bounds, horizon *time.Time) (prOutcomesResult, error) {
+// The run end member is checked against the merge count and carried only when withRunEnd; without
+// it the statement did not compute it, so it is neither checked nor returned.
+func buildPROutcomes(doc store.AnalyticsPROutcomesDoc, b analytics.Bounds, horizon *time.Time, withRunEnd bool) (prOutcomesResult, error) {
 	if len(b.BucketStarts) != len(b.BucketEnds) || len(doc.Buckets) != len(b.BucketStarts) {
 		return prOutcomesResult{}, fmt.Errorf("analytics: PR outcomes document has %d buckets for %d calendar buckets", len(doc.Buckets), len(b.BucketStarts))
 	}
@@ -240,13 +248,17 @@ func buildPROutcomes(doc store.AnalyticsPROutcomesDoc, b analytics.Bounds, horiz
 	if merges > 0 && doc.MergeDays <= 0 {
 		return prOutcomesResult{}, errors.New("analytics: PR outcomes document counts merges but no merge day")
 	}
-	if err := checkPRRunEnd(doc.RunEnd, merges); err != nil {
-		return prOutcomesResult{}, err
+	var runEnd store.AnalyticsPROutcomesRunEnd
+	if withRunEnd {
+		if err := checkPRRunEnd(doc.RunEnd, merges); err != nil {
+			return prOutcomesResult{}, err
+		}
+		runEnd = doc.RunEnd
 	}
 	if out.MergedTimeSources.ObservationFallback > 0 || out.ClosedTimeSources.ObservationFallback > 0 {
 		out.Limitations = append(out.Limitations, prLimitationObservationFallback)
 	}
-	return prOutcomesResult{dto: out, merges: merges, mergeDays: doc.MergeDays, runEnd: doc.RunEnd}, nil
+	return prOutcomesResult{dto: out, merges: merges, mergeDays: doc.MergeDays, runEnd: runEnd}, nil
 }
 
 // checkPRRunEnd rejects a run end document that contradicts the merge count: every counted merge

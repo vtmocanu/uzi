@@ -637,7 +637,7 @@ func (d *analyticsDeps) spend(ctx context.Context, s *store.AnalyticsSnapshot, r
 	if err != nil {
 		return apitypes.AnalyticsSpendDTO{}, err
 	}
-	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now)
+	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now, false)
 	if err != nil {
 		return apitypes.AnalyticsSpendDTO{}, err
 	}

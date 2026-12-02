@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func emptyPROutcomes(t *testing.T, b analytics.Bounds) prOutcomesResult {
 	for i := range doc.Buckets {
 		doc.Buckets[i].Index = i
 	}
-	res, err := buildPROutcomes(doc, b, nil)
+	res, err := buildPROutcomes(doc, b, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +145,7 @@ func TestPROutcomesCoverageTable(t *testing.T) {
 			for i := range bk {
 				bk[i] = store.AnalyticsPROutcomesBucket{Merged: 1, MergedProvider: 1, Closed: 2, ClosedProvider: 2}
 			}
-			res, err := buildPROutcomes(prDoc(&tc.x, 5, bk...), prDayBounds(5), tc.h)
+			res, err := buildPROutcomes(prDoc(&tc.x, 5, bk...), prDayBounds(5), tc.h, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,7 +167,7 @@ func TestPROutcomesCoverageTable(t *testing.T) {
 // No head in scope: every cell is null with not_recorded and nothing is zero.
 func TestPROutcomesNoHeadIsNotRecordedNeverZero(t *testing.T) {
 	for _, h := range []*time.Time{nil, prTime(prDay(3))} {
-		res, err := buildPROutcomes(prDoc(nil, 0, make([]store.AnalyticsPROutcomesBucket, 3)...), prDayBounds(3), h)
+		res, err := buildPROutcomes(prDoc(nil, 0, make([]store.AnalyticsPROutcomesBucket, 3)...), prDayBounds(3), h, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -199,7 +200,7 @@ func TestPROutcomesClosedStartIsTheLaterOfHistoryStartAndHorizon(t *testing.T) {
 		{prTime(x), x},
 		{prTime(prDay(7)), prDay(7)},
 	} {
-		res, err := buildPROutcomes(prDoc(&x, 0, bk...), prDayBounds(2), tc.h)
+		res, err := buildPROutcomes(prDoc(&x, 0, bk...), prDayBounds(2), tc.h, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -222,7 +223,7 @@ func TestPROutcomesSumsExcludeTrimmedClosedBuckets(t *testing.T) {
 		{Merged: 1, MergedProvider: 1, Closed: 1, ClosedProvider: 1, BootstrapMerged: 4, BootstrapClosed: 40},
 	}
 	// H = prDay(3): buckets 0 and 1 end at or before it and are trimmed; bucket 2 is not.
-	res, err := buildPROutcomes(prDoc(&x, 3, bk...), prDayBounds(3), prTime(prDay(3)))
+	res, err := buildPROutcomes(prDoc(&x, 3, bk...), prDayBounds(3), prTime(prDay(3)), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +265,7 @@ func TestPROutcomesLimitationsOrderAndFallbackCode(t *testing.T) {
 		{"retention on", store.AnalyticsPROutcomesBucket{}, prTime(prDay(3)), always},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := buildPROutcomes(prDoc(&x, 1, tc.bk), prDayBounds(1), tc.h)
+			res, err := buildPROutcomes(prDoc(&x, 1, tc.bk), prDayBounds(1), tc.h, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -274,7 +275,7 @@ func TestPROutcomesLimitationsOrderAndFallbackCode(t *testing.T) {
 		})
 	}
 	// The shared list is never aliased by a response that appends to it.
-	res, err := buildPROutcomes(prDoc(&x, 1, store.AnalyticsPROutcomesBucket{Merged: 1, MergedFallback: 1}), prDayBounds(1), nil)
+	res, err := buildPROutcomes(prDoc(&x, 1, store.AnalyticsPROutcomesBucket{Merged: 1, MergedFallback: 1}), prDayBounds(1), nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,24 +289,24 @@ func TestPROutcomesLimitationsOrderAndFallbackCode(t *testing.T) {
 
 func TestPROutcomesRejectsContradictoryDocuments(t *testing.T) {
 	x := prDay(1)
-	if _, err := buildPROutcomes(prDoc(&x, 0, store.AnalyticsPROutcomesBucket{Merged: 2, MergedProvider: 2}), prDayBounds(1), nil); err == nil {
+	if _, err := buildPROutcomes(prDoc(&x, 0, store.AnalyticsPROutcomesBucket{Merged: 2, MergedProvider: 2}), prDayBounds(1), nil, true); err == nil {
 		t.Error("merges with no merge day must be an error")
 	}
-	if _, err := buildPROutcomes(prDoc(&x, 0, store.AnalyticsPROutcomesBucket{Closed: 2, ClosedProvider: 2}), prDayBounds(1), nil); err != nil {
+	if _, err := buildPROutcomes(prDoc(&x, 0, store.AnalyticsPROutcomesBucket{Closed: 2, ClosedProvider: 2}), prDayBounds(1), nil, true); err != nil {
 		t.Errorf("closes alone with no merge day are fine: %v", err)
 	}
-	if _, err := buildPROutcomes(prDoc(&x, 1, make([]store.AnalyticsPROutcomesBucket, 2)...), prDayBounds(1), nil); err == nil {
+	if _, err := buildPROutcomes(prDoc(&x, 1, make([]store.AnalyticsPROutcomesBucket, 2)...), prDayBounds(1), nil, true); err == nil {
 		t.Error("a bucket count that differs from the calendar must be an error")
 	}
 	bad := prDoc(&x, 0, store.AnalyticsPROutcomesBucket{})
 	bad.Buckets[0].Index = 3
-	if _, err := buildPROutcomes(bad, prDayBounds(1), nil); err == nil {
+	if _, err := buildPROutcomes(bad, prDayBounds(1), nil, true); err == nil {
 		t.Error("a misplaced bucket index must be an error")
 	}
 	junk := "yesterday"
 	bad = prDoc(nil, 0, store.AnalyticsPROutcomesBucket{})
 	bad.HistoryStart = &junk
-	if _, err := buildPROutcomes(bad, prDayBounds(1), nil); err == nil {
+	if _, err := buildPROutcomes(bad, prDayBounds(1), nil, true); err == nil {
 		t.Error("an unparsable history start must be an error")
 	}
 }
@@ -337,15 +338,15 @@ func TestPROutcomesStatementSelection(t *testing.T) {
 	b := prDayBounds(3)
 	days := []time.Time{prDay(1), prDay(2), prDay(3)}
 
-	owner := buildPROutcomesStatement(mustParseAnalytics(t, "", false, analytics.SectionSpend, caller), b, days)
+	owner := buildPROutcomesStatement(mustParseAnalytics(t, "", false, analytics.SectionSpend, caller), b, days, false)
 	if owner.owner == nil || owner.all != nil || owner.owner.UserID != caller {
 		t.Fatalf("owner route statement = %+v", owner)
 	}
-	adminUser := buildPROutcomesStatement(mustParseAnalytics(t, "user="+selected.String(), true, analytics.SectionSpend, caller), b, days)
+	adminUser := buildPROutcomesStatement(mustParseAnalytics(t, "user="+selected.String(), true, analytics.SectionSpend, caller), b, days, false)
 	if adminUser.owner == nil || adminUser.all != nil || adminUser.owner.UserID != selected {
 		t.Fatalf("admin user=<uuid> must use the owner statement for the selected user: %+v", adminUser)
 	}
-	all := buildPROutcomesStatement(mustParseAnalytics(t, "", true, analytics.SectionSpend, caller), b, days)
+	all := buildPROutcomesStatement(mustParseAnalytics(t, "", true, analytics.SectionSpend, caller), b, days, false)
 	if all.all == nil || all.owner != nil {
 		t.Fatalf("admin all-users must use the all statement: %+v", all)
 	}
@@ -355,7 +356,7 @@ func TestPROutcomesStatementSelection(t *testing.T) {
 
 	// Parameters: the filters, the bucket arrays, the day grid and from.
 	req := mustParseAnalytics(t, "repo="+repo.String()+"&harness=codex&kind=issue", false, analytics.SectionSpend, caller)
-	p := buildPROutcomesStatement(req, b, days).owner
+	p := buildPROutcomesStatement(req, b, days, false).owner
 	if !p.RepoID.Valid || p.RepoID.Bytes != repo || !p.Harness.Valid || p.Harness.String != "codex" {
 		t.Fatalf("filters = repo %+v harness %+v", p.RepoID, p.Harness)
 	}
@@ -368,8 +369,16 @@ func TestPROutcomesStatementSelection(t *testing.T) {
 	if !p.From.Valid || !p.From.Time.Equal(b.From) {
 		t.Fatalf("from = %v, want %v", p.From, b.From)
 	}
+	if p.WithRunEnd {
+		t.Fatal("with_run_end must be false when the caller does not read the run end")
+	}
+	// Quality and Flow ask for the run end: both statements carry it.
+	if !buildPROutcomesStatement(req, b, days, true).owner.WithRunEnd ||
+		!buildPROutcomesStatement(mustParseAnalytics(t, "", true, analytics.SectionQuality, caller), b, days, true).all.WithRunEnd {
+		t.Fatal("with_run_end must be true when the caller reads the run end")
+	}
 	// An empty scope still passes non-nil arrays.
-	empty := buildPROutcomesStatement(mustParseAnalytics(t, "", false, analytics.SectionSpend, caller), analytics.Bounds{}, []time.Time{}).owner
+	empty := buildPROutcomesStatement(mustParseAnalytics(t, "", false, analytics.SectionSpend, caller), analytics.Bounds{}, []time.Time{}, false).owner
 	if empty.BucketStarts == nil || empty.BucketEnds == nil || empty.DayStarts == nil {
 		t.Fatal("an empty calendar must still pass non-nil arrays")
 	}
@@ -457,13 +466,46 @@ func TestPROutcomesRejectsContradictoryRunEnd(t *testing.T) {
 	} {
 		doc := prDoc(&x, 1, merged)
 		doc.RunEnd = re
-		if _, err := buildPROutcomes(doc, prDayBounds(1), nil); err == nil {
+		if _, err := buildPROutcomes(doc, prDayBounds(1), nil, true); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
 	}
 	doc := prDoc(&x, 1, merged)
 	doc.RunEnd = good
-	if _, err := buildPROutcomes(doc, prDayBounds(1), nil); err != nil {
+	if _, err := buildPROutcomes(doc, prDayBounds(1), nil, true); err != nil {
 		t.Errorf("a consistent run end is fine: %v", err)
+	}
+}
+
+// Without the run end (Spend) the statement did not compute it: the member is neither checked
+// against the merge count nor carried, while everything else is built the same.
+func TestPROutcomesWithoutRunEndIgnoresTheMember(t *testing.T) {
+	x := prDay(1)
+	p := 10.0
+	merged := store.AnalyticsPROutcomesBucket{Merged: 2, MergedProvider: 2}
+	doc := prDoc(&x, 1, merged)
+	doc.RunEnd = store.AnalyticsPROutcomesRunEnd{Measured: 1, P50: &p, Provider: 1} // contradicts the 2 merges
+	if _, err := buildPROutcomes(doc, prDayBounds(1), nil, true); err == nil {
+		t.Fatal("with the run end, the contradictory member must be an error")
+	}
+	without, err := buildPROutcomes(doc, prDayBounds(1), nil, false)
+	if err != nil {
+		t.Fatalf("without the run end the member is not read: %v", err)
+	}
+	if without.runEnd.Measured != 0 || without.runEnd.NoRunEnd != 0 || without.runEnd.P50 != nil || without.runEnd.P90 != nil {
+		t.Fatalf("a result without the run end carries run end values: %+v", without.runEnd)
+	}
+	good := prDoc(&x, 1, merged)
+	with, err := buildPROutcomes(good, prDayBounds(1), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if with.merges != without.merges || with.mergeDays != without.mergeDays {
+		t.Fatalf("merge counts differ: %d/%d vs %d/%d", with.merges, with.mergeDays, without.merges, without.mergeDays)
+	}
+	a, _ := json.Marshal(with.dto)
+	b, _ := json.Marshal(without.dto)
+	if string(a) != string(b) {
+		t.Fatalf("the DTO depends on the run end flag:\n%s\n%s", a, b)
 	}
 }

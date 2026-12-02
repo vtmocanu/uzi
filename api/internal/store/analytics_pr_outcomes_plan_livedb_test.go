@@ -213,18 +213,25 @@ func proSeedPlanDB(ctx context.Context, t *testing.T, pool *pgxpool.Pool, s proP
 	return res
 }
 
-// proCapturedArgs returns the positional arguments of the owner and the all statements.
+// proCapturedArgs returns the positional arguments of the owner and the all statements as
+// Quality and Flow pass them (with the run end).
 func proCapturedArgs(t *testing.T, seeded proSeeded) (ownerArgs, allArgs []any) {
 	t.Helper()
-	call := proCall{Owner: seeded.Owner, Bounds: seeded.Bounds}
+	return proCapturedArgsRunEnd(t, seeded, true)
+}
+
+// proCapturedArgsRunEnd is proCapturedArgs with the with_run_end parameter chosen.
+func proCapturedArgsRunEnd(t *testing.T, seeded proSeeded, withRunEnd bool) (ownerArgs, allArgs []any) {
+	t.Helper()
+	call := proCall{Owner: seeded.Owner, Bounds: seeded.Bounds, NoRunEnd: !withRunEnd}
 	ownerP, allP := call.params(t)
 	capture := &capturingDBTX{}
 	_, _ = store.New(capture).AnalyticsOwnerPROutcomes(context.Background(), ownerP)
 	ownerArgs = capture.args
 	_, _ = store.New(capture).AnalyticsAllPROutcomes(context.Background(), allP)
 	allArgs = capture.args
-	if len(ownerArgs) != 9 || len(allArgs) != 8 {
-		t.Fatalf("captured %d owner and %d all arguments, want 9 and 8", len(ownerArgs), len(allArgs))
+	if len(ownerArgs) != 10 || len(allArgs) != 9 {
+		t.Fatalf("captured %d owner and %d all arguments, want 10 and 9", len(ownerArgs), len(allArgs))
 	}
 	return ownerArgs, allArgs
 }

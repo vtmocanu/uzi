@@ -101,6 +101,9 @@ type proCall struct {
 	Bounds    analytics.Bounds
 	Zone      *time.Location // default UTC
 	DayStarts []time.Time    // default analytics.LocalDayStarts(Bounds, Zone)
+	// NoRunEnd passes with_run_end = false (what Spend passes); the default asks for the run end,
+	// as Quality and Flow do.
+	NoRunEnd bool
 }
 
 // params renders the call as the generated parameter structs.
@@ -132,9 +135,11 @@ func (c proCall) params(t *testing.T) (store.AnalyticsOwnerPROutcomesParams, sto
 	return store.AnalyticsOwnerPROutcomesParams{
 		DayStarts: spendTSs(c.DayStarts), BucketStarts: spendTSs(c.Bounds.BucketStarts), BucketEnds: spendTSs(c.Bounds.BucketEnds),
 		UserID: c.Owner, RepoID: repo, Harness: harness, Kinds: c.Kinds, DeliveryKinds: c.Delivery, From: spendTS(c.Bounds.From),
+		WithRunEnd: !c.NoRunEnd,
 	}, store.AnalyticsAllPROutcomesParams{
 		DayStarts: spendTSs(c.DayStarts), BucketStarts: spendTSs(c.Bounds.BucketStarts), BucketEnds: spendTSs(c.Bounds.BucketEnds),
 		RepoID: repo, Harness: harness, Kinds: c.Kinds, DeliveryKinds: c.Delivery, From: spendTS(c.Bounds.From),
+		WithRunEnd: !c.NoRunEnd,
 	}
 }
 
@@ -444,5 +449,22 @@ func TestAnalyticsPROutcomesRunEndReaderLiveDB(t *testing.T) {
 	none := proCall{Owner: b.User, Bounds: bounds}.run(ctx, t, f.q).RunEnd
 	if none.Measured != 0 || none.NoRunEnd != 0 || none.P50 != nil || none.P90 != nil {
 		t.Errorf("owner B: run_end = %+v, want empty", none)
+	}
+	// Spend passes with_run_end false: on this fixture, whose merges all have run ends, the document
+	// is the same except that run_end is the empty aggregate, for both statements.
+	for _, c := range []proCall{{Owner: a.User, Bounds: bounds}, {Repo: rA, Bounds: bounds}} {
+		with := c.run(ctx, t, f.q)
+		c.NoRunEnd = true
+		without := c.run(ctx, t, f.q)
+		if with.RunEnd.Measured == 0 {
+			t.Fatalf("calibration: the fixture measures nothing with the run end: %+v", with.RunEnd)
+		}
+		if re := without.RunEnd; re.Measured != 0 || re.NoRunEnd != 0 || re.P50 != nil || re.P90 != nil || re.Provider != 0 || re.ObservationFallback != 0 {
+			t.Errorf("without the run end: run_end = %+v, want empty", re)
+		}
+		without.RunEnd = with.RunEnd
+		if !reflect.DeepEqual(with, without) {
+			t.Errorf("the document differs beyond run_end:\n with:    %+v\n without: %+v", with, without)
+		}
 	}
 }

@@ -70,7 +70,7 @@ func (d *analyticsDeps) flow(ctx context.Context, s *store.AnalyticsSnapshot, re
 	}
 	// Issue #4892: the run end to merge comes from the recorded PR history, read inside the same
 	// snapshot after the Flow statement, as Spend and Quality do.
-	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now)
+	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now, true)
 	if err != nil {
 		return apitypes.AnalyticsFlowDTO{}, err
 	}

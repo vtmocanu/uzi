@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -216,5 +217,190 @@ func TestAnalyticsPROutcomesGenericPlanNegativeControlLiveDB(t *testing.T) {
 	}
 	if len(rescans) == 0 {
 		t.Errorf("a CTE read once per driving row was not reported:\n%s", proRender(root, 0))
+	}
+}
+
+// proRunEndWork is what the plan reports for the subtree of the CTE re node: the actual rows of
+// every Sort and WindowAgg node, and the actual rows and loops of every CTE Scan on the CTEs the
+// run end reads (sr, the run rows, and mg, the merges).
+type proRunEndWork struct {
+	sortRows, windowRows []float64
+	scans                []proRunEndScan
+}
+
+type proRunEndScan struct {
+	cte         string
+	rows, loops float64
+}
+
+func (w proRunEndWork) String() string {
+	return fmt.Sprintf("sort rows %v, window rows %v, input scans %+v", w.sortRows, w.windowRows, w.scans)
+}
+
+func proCollectRunEndWork(n *proPlanNode, w *proRunEndWork) {
+	switch {
+	case n.NodeType == "Sort":
+		w.sortRows = append(w.sortRows, n.ActualRows)
+	case n.NodeType == "WindowAgg":
+		w.windowRows = append(w.windowRows, n.ActualRows)
+	case n.NodeType == "CTE Scan" && (n.CTEName == "sr" || n.CTEName == "mg"):
+		w.scans = append(w.scans, proRunEndScan{n.CTEName, n.ActualRows, n.ActualLoops})
+	}
+	for i := range n.Plans {
+		proCollectRunEndWork(&n.Plans[i], w)
+	}
+}
+
+// TestAnalyticsPROutcomesWithoutRunEndGenericPlanLiveDB proves, for both statements under a generic
+// plan (the plan a pooled connection reaches after five executions, planned without the parameter
+// values), what the with_run_end parameter buys: with it false the run end CTE (re) does not read
+// its inputs or sort them (the window over every delivery run with a PR is the cost Spend would
+// otherwise pay), with it true the same plan does that work (so the check is not vacuous), and the
+// document is the same except for its run_end member, which is the empty aggregate when false.
+func TestAnalyticsPROutcomesWithoutRunEndGenericPlanLiveDB(t *testing.T) {
+	ctx, admin := capPrivateDB(t)
+	seeded := proSeedPlanDB(ctx, t, admin, proPlanSpec{
+		OwnerPRs: 60, OwnerHeads: 50, OwnerEligible: 40, OwnerRunsPerPR: 3,
+		OtherPRs: 40, OtherRunsPerPR: 2,
+	})
+	// The seeded runs finish after the merges, so nothing would be measured: move every PR run's end
+	// to before the window, so each counted merge has a run end and the two documents differ in
+	// run_end by more than zeros.
+	mustExec(ctx, t, admin, `UPDATE runs SET created_at = $1::timestamptz - interval '41 days', finished_at = $1::timestamptz - interval '40 days',
+	                         status_since = $1::timestamptz - interval '40 days' WHERE mr_iid IS NOT NULL`, seeded.Bounds.From)
+	mustExec(ctx, t, admin, "ANALYZE runs")
+	ownerOff, allOff := proCapturedArgsRunEnd(t, seeded, false)
+	ownerOn, allOn := proCapturedArgsRunEnd(t, seeded, true)
+
+	poolCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	t.Cleanup(cancel)
+	pool, err := store.OpenPool(poolCtx, admin.Config().ConnString(), store.WithMaxConns(1))
+	if err != nil {
+		t.Fatalf("open single-connection pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	conn, err := pool.Acquire(poolCtx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer conn.Release()
+	simple := func(sql string) {
+		t.Helper()
+		if _, err := conn.Exec(poolCtx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+	simple(`SET plan_cache_mode = force_generic_plan`)
+	defer func() { _, _ = conn.Exec(context.Background(), `RESET ALL`, pgx.QueryExecModeSimpleProtocol) }()
+
+	for _, c := range []struct {
+		name, sql string
+		off, on   []any
+	}{
+		{"AnalyticsOwnerPROutcomes", store.AnalyticsOwnerPROutcomesSQL, ownerOff, ownerOn},
+		{"AnalyticsAllPROutcomes", store.AnalyticsAllPROutcomesSQL, allOff, allOn},
+	} {
+		lits := func(args []any) string {
+			out := make([]string, len(args))
+			for i, a := range args {
+				out[i] = sqlLiteral(t, a)
+			}
+			return strings.Join(out, ", ")
+		}
+		stmt := "pr_outcomes_noreend_" + strings.ToLower(c.name)
+		simple("DEALLOCATE ALL")
+		simple("PREPARE " + stmt + " AS " + c.sql)
+		genericPlans := func() int64 {
+			var generic int64
+			if err := conn.QueryRow(poolCtx, `SELECT generic_plans FROM pg_prepared_statements WHERE name = $1`, pgx.QueryExecModeSimpleProtocol, stmt).Scan(&generic); err != nil {
+				t.Fatalf("%s: read pg_prepared_statements: %v", c.name, err)
+			}
+			return generic
+		}
+		explain := func(args []any) *proPlanNode {
+			var raw []byte
+			if err := conn.QueryRow(poolCtx, fmt.Sprintf("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE %s(%s)", stmt, lits(args)),
+				pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
+				t.Fatalf("%s: EXPLAIN EXECUTE: %v", c.name, err)
+			}
+			return proParse(t, c.name, raw)
+		}
+		doc := func(args []any) map[string]json.RawMessage {
+			var raw []byte
+			if err := conn.QueryRow(poolCtx, fmt.Sprintf("EXECUTE %s(%s)", stmt, lits(args)), pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
+				t.Fatalf("%s: EXECUTE: %v", c.name, err)
+			}
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatalf("%s: decode document %s: %v", c.name, raw, err)
+			}
+			return m
+		}
+
+		// With the run end: the run end CTE reads its inputs and sorts them (the control, so the
+		// "does nothing" check below cannot pass for a plan that never does the work).
+		onRoot := explain(c.on)
+		if g := genericPlans(); g < 1 {
+			t.Fatalf("%s: generic_plans = %d; the EXPLAIN did not run the generic plan this test exists to check", c.name, g)
+		}
+		onRE := proFindSubplan(onRoot, "CTE re")
+		if onRE == nil {
+			t.Fatalf("%s: no node with Subplan Name \"CTE re\" in the plan with the run end:\n%s", c.name, proRender(onRoot, 0))
+		}
+		var on proRunEndWork
+		proCollectRunEndWork(onRE, &on)
+		if len(on.sortRows) == 0 || len(on.windowRows) == 0 || len(on.scans) != 2 ||
+			on.sortRows[0] <= 0 || on.windowRows[0] <= 0 || on.scans[0].loops < 1 || on.scans[0].rows <= 0 || on.scans[1].loops < 1 || on.scans[1].rows <= 0 {
+			t.Errorf("%s: with the run end the CTE re must sort and window rows read from sr and mg; got %s\n%s", c.name, on, proRender(onRE, 0))
+		}
+
+		// Without it: the same CTE is in the plan, its inputs are never executed and its sort and
+		// window process no row.
+		offRoot := explain(c.off)
+		offRE := proFindSubplan(offRoot, "CTE re")
+		if offRE == nil {
+			t.Fatalf("%s: no node with Subplan Name \"CTE re\" in the plan without the run end:\n%s", c.name, proRender(offRoot, 0))
+		}
+		var off proRunEndWork
+		proCollectRunEndWork(offRE, &off)
+		if len(off.sortRows) == 0 || len(off.windowRows) == 0 || len(off.scans) != 2 {
+			t.Fatalf("%s: the CTE re subtree has %d sort, %d window and %d input scan nodes, want at least one of each and the two input scans:\n%s",
+				c.name, len(off.sortRows), len(off.windowRows), len(off.scans), proRender(offRE, 0))
+		}
+		for _, rows := range append(append([]float64{}, off.sortRows...), off.windowRows...) {
+			if rows != 0 {
+				t.Errorf("%s: without the run end a sort or window node processed %.0f rows; got %s\n%s", c.name, rows, off, proRender(offRE, 0))
+			}
+		}
+		for _, sc := range off.scans {
+			if sc.loops != 0 || sc.rows != 0 {
+				t.Errorf("%s: without the run end the scan of %s ran (rows=%.0f loops=%.0f), want never executed; got %s\n%s", c.name, sc.cte, sc.rows, sc.loops, off, proRender(offRE, 0))
+			}
+		}
+		t.Logf("%s with_run_end=false, CTE re node:\n%s", c.name, proRender(offRE, 0))
+
+		// The document is the same except for run_end, which is the empty aggregate when false.
+		offDoc, onDoc := doc(c.off), doc(c.on)
+		for _, key := range []string{"history_start", "buckets", "merge_days"} {
+			if len(offDoc[key]) == 0 || string(offDoc[key]) != string(onDoc[key]) {
+				t.Errorf("%s: member %s differs with the flag:\n false: %s\n true:  %s", c.name, key, offDoc[key], onDoc[key])
+			}
+		}
+		if len(offDoc) != len(onDoc) {
+			t.Errorf("%s: document members differ: %d without, %d with the run end", c.name, len(offDoc), len(onDoc))
+		}
+		var offRE2, onRE2 store.AnalyticsPROutcomesRunEnd
+		if err := json.Unmarshal(offDoc["run_end"], &offRE2); err != nil {
+			t.Fatalf("%s: decode run_end %s: %v", c.name, offDoc["run_end"], err)
+		}
+		if err := json.Unmarshal(onDoc["run_end"], &onRE2); err != nil {
+			t.Fatalf("%s: decode run_end %s: %v", c.name, onDoc["run_end"], err)
+		}
+		if offRE2.Measured != 0 || offRE2.NoRunEnd != 0 || offRE2.P50 != nil || offRE2.P90 != nil || offRE2.Provider != 0 || offRE2.ObservationFallback != 0 {
+			t.Errorf("%s: run_end without the run end = %s, want measured 0, no_run_end 0, null percentiles", c.name, offDoc["run_end"])
+		}
+		if onRE2.Measured+onRE2.NoRunEnd == 0 || onRE2.P50 == nil {
+			t.Errorf("%s: run_end with the run end = %s; the fixture must measure something for the comparison to mean anything", c.name, onDoc["run_end"])
+		}
 	}
 }

@@ -107,7 +107,7 @@ func (d *analyticsDeps) quality(ctx context.Context, s *store.AnalyticsSnapshot,
 	if err != nil {
 		return apitypes.AnalyticsQualityDTO{}, err
 	}
-	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now)
+	pr, err := d.prOutcomes(ctx, s, req, bounds, loc, now, true)
 	if err != nil {
 		return apitypes.AnalyticsQualityDTO{}, err
 	}

@@ -70,10 +70,10 @@ re AS MATERIALIZED (
                                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_end
         FROM (
             SELECT s.repo_id, s.mr_iid, s.finished_at AS t, s.finished_at, NULL::text AS time_source, false AS is_merge, 0 AS ord
-            FROM sr s WHERE s.finished_at IS NOT NULL
+            FROM sr s WHERE s.finished_at IS NOT NULL AND $9::boolean
             UNION ALL
             SELECT m.repo_id, m.mr_iid, m.ev_at, NULL::timestamptz, m.time_source, true, 1
-            FROM mg m
+            FROM mg m WHERE $9::boolean
         ) x
     ) u
     WHERE u.is_merge
@@ -138,6 +138,7 @@ type AnalyticsAllPROutcomesParams struct {
 	Kinds         []string             `json:"kinds"`
 	DeliveryKinds []string             `json:"delivery_kinds"`
 	From          pgtype.Timestamptz   `json:"from"`
+	WithRunEnd    bool                 `json:"with_run_end"`
 }
 
 // Issue #4892: PR merge and close history for the Spend, Quality and Flow documents, one jsonb value
@@ -171,6 +172,12 @@ type AnalyticsAllPROutcomesParams struct {
 // generic plan could turn into a per-merge rescan; the merge filter is applied after the maximum,
 // so a merge without an eligible run end stays no_run_end.
 //
+// with_run_end: only Quality and Flow read run_end. Spend passes false, which gates both branches
+// of re (the run rows and the merges), so the window sort over every delivery run with a PR never
+// runs and the run_end document member is the empty aggregate (measured 0, no_run_end 0, both
+// percentiles null), which the caller does not read. The buckets, history_start and merge_days do
+// not depend on it.
+//
 // Window prefilter: it lives only inside ev, never on hd (hd also carries the PRs whose heads are
 // older than the window, so the first observation time stays the minimum over the whole scope).
 // An event is counted at its event time, which is at or before its own observation time (the
@@ -188,6 +195,7 @@ func (q *Queries) AnalyticsAllPROutcomes(ctx context.Context, arg AnalyticsAllPR
 		arg.Kinds,
 		arg.DeliveryKinds,
 		arg.From,
+		arg.WithRunEnd,
 	)
 	var column_1 []byte
 	err := row.Scan(&column_1)
@@ -254,10 +262,10 @@ re AS MATERIALIZED (
                                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run_end
         FROM (
             SELECT s.repo_id, s.mr_iid, s.finished_at AS t, s.finished_at, NULL::text AS time_source, false AS is_merge, 0 AS ord
-            FROM sr s WHERE s.finished_at IS NOT NULL
+            FROM sr s WHERE s.finished_at IS NOT NULL AND $10::boolean
             UNION ALL
             SELECT m.repo_id, m.mr_iid, m.ev_at, NULL::timestamptz, m.time_source, true, 1
-            FROM mg m
+            FROM mg m WHERE $10::boolean
         ) x
     ) u
     WHERE u.is_merge
@@ -323,6 +331,7 @@ type AnalyticsOwnerPROutcomesParams struct {
 	Kinds         []string             `json:"kinds"`
 	DeliveryKinds []string             `json:"delivery_kinds"`
 	From          pgtype.Timestamptz   `json:"from"`
+	WithRunEnd    bool                 `json:"with_run_end"`
 }
 
 // Issue #4892: PR merge and close history for the Spend, Quality and Flow documents, one jsonb value
@@ -356,6 +365,12 @@ type AnalyticsOwnerPROutcomesParams struct {
 // generic plan could turn into a per-merge rescan; the merge filter is applied after the maximum,
 // so a merge without an eligible run end stays no_run_end.
 //
+// with_run_end: only Quality and Flow read run_end. Spend passes false, which gates both branches
+// of re (the run rows and the merges), so the window sort over every delivery run with a PR never
+// runs and the run_end document member is the empty aggregate (measured 0, no_run_end 0, both
+// percentiles null), which the caller does not read. The buckets, history_start and merge_days do
+// not depend on it.
+//
 // Window prefilter: it lives only inside ev, never on hd (hd also carries the PRs whose heads are
 // older than the window, so the first observation time stays the minimum over the whole scope).
 // An event is counted at its event time, which is at or before its own observation time (the
@@ -374,6 +389,7 @@ func (q *Queries) AnalyticsOwnerPROutcomes(ctx context.Context, arg AnalyticsOwn
 		arg.Kinds,
 		arg.DeliveryKinds,
 		arg.From,
+		arg.WithRunEnd,
 	)
 	var column_1 []byte
 	err := row.Scan(&column_1)

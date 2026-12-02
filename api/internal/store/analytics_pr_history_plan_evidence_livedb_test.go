@@ -164,10 +164,15 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 			DayStarts: ts(days), BucketStarts: ts(b.BucketStarts), BucketEnds: ts(b.BucketEnds),
 			UserID: owner, Kinds: runkind.All(), DeliveryKinds: runkind.Delivery(),
 			From: pgtype.Timestamptz{Time: b.From, Valid: true},
+			// The measured statement is the one Quality and Flow run (with the run end).
+			WithRunEnd: true,
 		}
 		// The generated statement's parameter order (see AnalyticsOwnerPROutcomes).
-		args := []any{params.DayStarts, params.BucketStarts, params.BucketEnds, params.UserID, params.RepoID, params.Harness,
-			params.Kinds, params.DeliveryKinds, params.From}
+		argsOf := func(p store.AnalyticsOwnerPROutcomesParams) []any {
+			return []any{p.DayStarts, p.BucketStarts, p.BucketEnds, p.UserID, p.RepoID, p.Harness,
+				p.Kinds, p.DeliveryKinds, p.From, p.WithRunEnd}
+		}
+		args := argsOf(params)
 
 		// EXPLAIN (ANALYZE) with the planner's default choices.
 		var raw []byte
@@ -227,32 +232,62 @@ func TestAnalyticsPRHistoryPlanEvidenceLiveDB(t *testing.T) {
 		}
 
 		// The bare statement, 2 warm-up and n measured executions, each in its own snapshot.
-		durs := make([]time.Duration, 0, n)
-		for i := 0; i < warm+n; i++ {
-			var el time.Duration
-			err := store.RunAnalyticsSnapshot(ctx, pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
-				start := time.Now()
-				doc, err := s.Q.AnalyticsOwnerPROutcomes(ctx, params)
-				el = time.Since(start)
+		bare := func(label string, p store.AnalyticsOwnerPROutcomesParams) {
+			durs := make([]time.Duration, 0, n)
+			for i := 0; i < warm+n; i++ {
+				var el time.Duration
+				err := store.RunAnalyticsSnapshot(ctx, pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+					start := time.Now()
+					doc, err := s.Q.AnalyticsOwnerPROutcomes(ctx, p)
+					el = time.Since(start)
+					if err != nil {
+						return err
+					}
+					if _, err := store.DecodeAnalyticsPROutcomesDoc(doc); err != nil {
+						return err
+					}
+					return nil
+				})
 				if err != nil {
-					return err
+					t.Fatalf("window %s %s execution %d: %v", win, label, i, err)
 				}
-				if _, err := store.DecodeAnalyticsPROutcomesDoc(doc); err != nil {
-					return err
+				if i >= warm {
+					durs = append(durs, el)
 				}
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("window %s execution %d: %v", win, i, err)
 			}
-			if i >= warm {
-				durs = append(durs, el)
-			}
+			sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+			rank := func(p float64) time.Duration { return durs[max(int(math.Ceil(p*float64(len(durs))))-1, 0)] }
+			ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+			logf("%s window=%s n=%d p50_ms=%.1f p95_ms=%.1f max_ms=%.1f", label, win, len(durs), ms(rank(0.5)), ms(rank(0.95)), ms(durs[len(durs)-1]))
 		}
-		sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
-		rank := func(p float64) time.Duration { return durs[max(int(math.Ceil(p*float64(len(durs))))-1, 0)] }
-		ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-		logf("bare window=%s n=%d p50_ms=%.1f p95_ms=%.1f max_ms=%.1f", win, len(durs), ms(rank(0.5)), ms(rank(0.95)), ms(durs[len(durs)-1]))
+		bare("bare", params)
+
+		// The same statement as Spend runs it (with_run_end false): one EXPLAIN and one bare timing,
+		// logged only. Spend never reads the run end, so nothing here is asserted.
+		spend := params
+		spend.WithRunEnd = false
+		var spendRaw []byte
+		err = store.RunAnalyticsSnapshot(ctx, pool, func(ctx context.Context, s *store.AnalyticsSnapshot) error {
+			gaugeErr, err := s.Savepoint(ctx, func(ctx context.Context, _ *store.Queries, db store.DBTX) error {
+				return db.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+store.AnalyticsOwnerPROutcomesSQL, argsOf(spend)...).Scan(&spendRaw)
+			})
+			if gaugeErr != nil {
+				return gaugeErr
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("EXPLAIN %s without the run end: %v", win, err)
+		}
+		var spendTop []struct {
+			Planning  float64 `json:"Planning Time"`
+			Execution float64 `json:"Execution Time"`
+		}
+		if err := json.Unmarshal(spendRaw, &spendTop); err != nil || len(spendTop) != 1 {
+			t.Fatalf("EXPLAIN timing decode without the run end: %v", err)
+		}
+		logf("explain-spend window=%s planning_ms=%.1f execution_ms=%.1f", win, spendTop[0].Planning, spendTop[0].Execution)
+		bare("bare-spend", spend)
 
 		// Observation only: how PostgreSQL has planned the cached prepared statement so far.
 		var generic, custom int64
