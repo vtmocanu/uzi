@@ -90,6 +90,15 @@ type cardView struct {
 	// re-renders byte-identically. Zero drops the footer's Updated token.
 	Updated time.Time
 
+	// CancelValue is the encoded value of the Cancel run button (encodeCardCancelValue), and
+	// ExtendValue and ExtendLabel the Extend button's value and label; all empty means the card
+	// carries no action row. projectCard leaves them empty: the writer sets them from
+	// cardControlsFor, only when the run row the card was read from agrees with the run context
+	// row (PRD #4846).
+	CancelValue string
+	ExtendValue string
+	ExtendLabel string
+
 	// planFallback renders the plan as a rich_text bullet list instead of a plan block (the
 	// writer sets it after Slack answered invalid_blocks for a plan).
 	planFallback bool
