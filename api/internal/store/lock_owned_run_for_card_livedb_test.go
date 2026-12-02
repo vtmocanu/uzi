@@ -143,6 +143,11 @@ func TestLockOwnedRunForCardLiveDB(t *testing.T) {
 		}
 		fx.requireLockable("the foreign run", runRowNowait, foreign)
 	})
+	// That subtest left its transaction to cleanup: the rollback must run when the subtest ends, not
+	// when this test does, or each subtest holds a pooled connection and a small pool runs dry.
+	if n := fx.pool.Stat().AcquiredConns(); n != 0 {
+		t.Fatalf("%d pooled connections still acquired after the subtest ended, want 0", n)
+	}
 
 	t.Run("an absent run is no row", func(t *testing.T) {
 		tx := fx.beginTx(t)
