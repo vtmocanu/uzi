@@ -40,9 +40,14 @@
 //   - Lifecycle. The guard keeps its OWN 'error' listener for its whole life (readline drops its own when
 //     it closes), so no error it raises can be unhandled. It is destroyed with an error ONLY for a refusal,
 //     a child stdout 'error' or the owner's abort, and on every exit path it unpipes the child, removes
-//     every listener it attached to the abort signal and to the child's stdout, and releases its buffer.
+//     every listener it attached to the abort signal and to the child's stdout (but for the 'close' recorder
+//     described below), and releases its buffer.
 //     The child's stdout outlives the guard until the child exits and drains, so the guard leaves a no-op
-//     'error' listener on it until it emits 'close': a late stdout error is then not an uncaught exception.
+//     'error' listener on it until it has EMITTED 'close' (a listener added in the constructor records that):
+//     a late stdout error is then not an uncaught exception. The stream's own `closed` flag cannot stand in for
+//     that record: Node sets it when the stream is destroyed, one tick BEFORE it emits the destroy error, so a
+//     stdout destroyed with an error and a guard destroyed in the same synchronous segment would leave that
+//     error with no listener at all.
 //     It never kills anything and never aborts anything itself: the owner's `onRefusal` does that.
 //
 // Terminated lines are forwarded with a single LF whatever terminator they arrived with, and none holds a
@@ -107,8 +112,16 @@ export class ClaudeStdoutGuard extends Transform {
 
   private readonly onSourceError = (error: unknown): void => { this.destroy(error instanceof Error ? error : new Error("cross-check stdout stream failed")); };
   private readonly onAbort = (): void => { this.destroy(new Error("cross-check stdout stream aborted")); };
-  /** Parked on the child's stdout after the guard is gone, until that stdout closes. */
+  /** Parked on the child's stdout after the guard is gone, until that stdout has emitted 'close'. */
   private readonly parkedError = (): void => {};
+  /** The child's stdout has EMITTED 'close'. Not its `closed` flag: that is set when the stream is destroyed, one tick before a destroy error and 'close' are emitted. */
+  private sourceClosed = false;
+  /** On the child's stdout from the constructor: records the 'close' and, if the guard parked its no-op 'error' listener by then, takes it off again. */
+  private readonly onSourceClose = (): void => {
+    this.sourceClosed = true;
+    this.source.off("error", this.parkedError);
+    this.source.off("close", this.onSourceClose);
+  };
 
   /**
    * @param source The child's stdout. The guard pipes it and, on every exit path, unpipes it again.
@@ -122,6 +135,7 @@ export class ClaudeStdoutGuard extends Transform {
     // no listener at all would be an uncaught exception.
     this.on("error", () => {});
     source.on("error", this.onSourceError);
+    source.on("close", this.onSourceClose);
     signal.addEventListener("abort", this.onAbort, { once: true });
     source.pipe(this);
     if (signal.aborted) this.onAbort();
@@ -154,17 +168,17 @@ export class ClaudeStdoutGuard extends Transform {
 
   /**
    * Every exit path: the buffer is released, the child is unpiped and none of the guard's listeners stays on the signal. The
-   * child's stdout is live until the child exits, so it keeps a no-op 'error' listener until it closes, in place of the guard's own.
+   * child's stdout is live until the child exits, so it keeps a no-op 'error' listener, in place of the guard's own, until it has
+   * EMITTED 'close' (`onSourceClose`, listening since the constructor, takes it off then). It is parked unless that 'close' has been
+   * seen: a stdout destroyed with an error is already `closed` in the same synchronous segment, one tick before it emits that error.
+   * A stdout whose 'close' was emitted before the guard was constructed keeps the 'error' and 'close' listeners for good: both are idle, on a stream that emits nothing more.
    */
   override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
     this.line = undefined;
     this.lineLen = 0;
     this.source.unpipe(this);
     this.source.off("error", this.onSourceError);
-    if (!this.source.closed) {
-      this.source.on("error", this.parkedError);
-      this.source.once("close", () => { this.source.off("error", this.parkedError); });
-    }
+    if (!this.sourceClosed) this.source.on("error", this.parkedError);
     this.signal.removeEventListener("abort", this.onAbort);
     callback(error);
   }

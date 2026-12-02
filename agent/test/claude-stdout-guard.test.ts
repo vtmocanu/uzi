@@ -10,6 +10,7 @@
 // Every key and token below is assembled from fragments at run time.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter, getEventListeners } from "node:events";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import readline from "node:readline";
@@ -83,6 +84,21 @@ function unhandledProbe(): { stop(): Promise<unknown[]> } {
 
 const lineOf = (value: unknown): string => JSON.stringify(value) + "\n";
 const keepAlive = lineOf({ type: "keep_alive" });
+/**
+ * Line `i` of a corpus of DISTINCT, fixed-width keep_alive frames. A line that is merged with, or overwritten by, its neighbour
+ * is then not the line that was sent, which a corpus of identical lines can never show.
+ */
+const indexed = (i: number): string => lineOf({ type: "keep_alive", n: String(i).padStart(6, "0") });
+const INDEXED_WIDTH = indexed(0).length;
+/** `undefined` when `got[0, count)` are exactly lines 0..count-1 of the indexed corpus; else the first difference, cut short, so a failure never prints the corpus. */
+function firstMismatch(got: readonly string[], count: number): string | undefined {
+  if (got.length < count) return `only ${got.length} of ${count} lines arrived`;
+  for (let i = 0; i < count; i++) {
+    const want = indexed(i).trimEnd();
+    if (got[i] !== want) return `line ${i}: got ${JSON.stringify(got[i]!.slice(0, 90))}, want ${JSON.stringify(want)}`;
+  }
+  return undefined;
+}
 const deepArray = (depth: number): string => "[".repeat(depth) + "]".repeat(depth);
 const zeros = (count: number): string => `[${Array(count).fill("0").join(",")}]`;
 
@@ -1069,6 +1085,45 @@ describe("no error is ever unhandled", () => {
     assert.deepEqual(await probe.stop(), []);
   });
 
+  it("a stdout destroyed with an error and a guard destroyed in the same synchronous segment: the stream is already `closed`, its error is one tick away, and it is handled", async () => {
+    const probe = unhandledProbe();
+    const source = new PassThrough();
+    const baseError = source.listenerCount("error");
+    const baseClose = source.listenerCount("close");
+    const abort = new AbortController();
+    const guard = new ClaudeStdoutGuard(source, abort.signal, () => {});
+    const closing = new Promise<void>((resolve) => { source.once("close", () => { resolve(); }); });
+    source.destroy(new Error("EIO: read failed"));
+    assert.equal(source.closed, true, "the pin's premise: `closed` is set now, while the destroy error is still to be emitted");
+    abort.abort();
+    assert.equal(guard.destroyed, true);
+    assert.equal(source.listenerCount("error"), baseError + 1, "a no-op listener is parked for the error that is still to come");
+    await within(closing, "the child's stdout to close");
+    assert.equal(source.listenerCount("error"), baseError, "and gone at 'close'");
+    assert.equal(source.listenerCount("close"), baseClose, "with the guard's own 'close' listener");
+    assert.deepEqual(await probe.stop(), [], "the destroy error was handled, not uncaught");
+  });
+
+  it("the same on a real child's stdout: destroy(error) and abort in one synchronous segment raise no uncaught exception", async () => {
+    const probe = unhandledProbe();
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    const exited = new Promise<void>((resolve) => { child.once("exit", () => { resolve(); }); });
+    try {
+      const stdout = child.stdout!;
+      const abort = new AbortController();
+      const guard = new ClaudeStdoutGuard(stdout, abort.signal, () => {});
+      const closing = new Promise<void>((resolve) => { stdout.once("close", () => { resolve(); }); });
+      stdout.destroy(new Error("EIO: read failed"));
+      abort.abort();
+      assert.equal(guard.destroyed, true);
+      await within(closing, "the child's stdout to close");
+    } finally {
+      child.kill();
+      await within(exited, "the child to exit");
+    }
+    assert.deepEqual(await probe.stop(), [], "the destroy error was handled, not uncaught");
+  });
+
   it("an abort mid-line", async () => {
     const probe = unhandledProbe();
     const t = build("plan");
@@ -1185,19 +1240,40 @@ describe("work, memory, buffering and backpressure", () => {
     assert.equal(guard.stats.bytesIn - before, atRefusal, "nothing was received after the refusal");
   });
 
-  it("one reusable line buffer: 2000 short lines, each cut across two chunks, are handed on as copies and cost one allocation", async () => {
-    const line = keepAlive;
-    const data = bytes(line.repeat(2000));
+  it("one reusable line buffer: 2000 distinct short lines, each cut across two chunks, are handed on as copies, each exactly as sent, and cost one allocation", async () => {
+    const data = bytes(Array.from({ length: 2000 }, (_, i) => indexed(i)).join(""));
     const chunks: Buffer[] = [];
-    for (let at = 0; at < data.length; at += line.length - 1) chunks.push(data.subarray(at, at + line.length - 1));
+    for (let at = 0; at < data.length; at += INDEXED_WIDTH - 1) chunks.push(data.subarray(at, at + INDEXED_WIDTH - 1));
     const got = await pump(chunks);
     assert.deepEqual(got.refusals, []);
     assert.equal(got.lines.length, 2000);
-    assert.equal(got.lines.filter((l) => l !== line.trimEnd()).length, 0, "every line arrived whole");
+    assert.equal(firstMismatch(got.lines, 2000), undefined, "every line arrived whole, and as itself");
     const stats = got.guard.stats;
     assert.equal(stats.allocations, 1, `the one buffer was reused, got ${stats.allocations} allocations`);
     assert.equal(stats.lineBuffersMax, 1);
     assert.ok(stats.capacityMax <= 2 * MIN_BUFFER, `a short line never grew the buffer: ${stats.capacityMax}`);
+  });
+
+  it("a line handed on is a copy: six distinct lines, each cut across two chunks and all queued before the reader reads, arrive exactly as sent", async () => {
+    const source = new PassThrough();
+    const guard = new ClaudeStdoutGuard(source, new AbortController().signal, () => {});
+    const sent = Array.from({ length: 6 }, (_, i) => indexed(i));
+    for (const line of sent) {
+      const cut = Math.floor(line.length / 2);
+      source.write(bytes(line.slice(0, cut)));
+      source.write(bytes(line.slice(cut)));
+    }
+    const total = bytes(sent.join("")).length;
+    // Nothing reads the guard yet: every line sits in its readable queue, while the one line buffer has been refilled by the lines after it.
+    await until(() => guard.readableLength === total, "all six lines to be queued behind the guard");
+    const rl = readline.createInterface({ input: guard });
+    const lines: string[] = [];
+    const finished = (async () => { for await (const line of rl) lines.push(line); })();
+    source.end();
+    await within(finished, "the reader");
+    assert.equal(lines.length, 6);
+    assert.equal(firstMismatch(lines, 6), undefined, "each queued line is the line that was sent: a queued line is a copy, never a view of the line buffer");
+    assert.equal(guard.stats.allocations, 1);
   });
 
   it("an idle guard keeps no big buffer: a line that grew the buffer past 64 KiB lets it go once the line is out, and the next line starts again", async () => {
@@ -1222,9 +1298,11 @@ describe("work, memory, buffering and backpressure", () => {
     const t = build("plan", { plan: { gate: new Promise<void>((resolve) => { open = resolve; }) } });
     const outcome = t.start(); await installed(t);
     const guard = t.guards[0]!;
-    const per = shape === "spanning" ? 20_000 : 2_900;
-    const block = bytes(keepAlive.repeat(per));
-    const size = shape === "spanning" ? keepAlive.length - 1 : block.length;
+    const per = shape === "spanning" ? 20_000 : Math.floor(63_800 / INDEXED_WIDTH);
+    // One block per round, each a run of the next `per` DISTINCT lines (the corpus goes on across rounds), so a line the guard merged or overwrote is not the line that was sent.
+    const blockOf = (round: number): Buffer => bytes(Array.from({ length: per }, (_, j) => indexed(round * per + j)).join(""));
+    let block = blockOf(0);
+    const size = shape === "spanning" ? INDEXED_WIDTH - 1 : block.length;
     collect();
     const before = process.memoryUsage().arrayBuffers;
     let sent = 0;
@@ -1233,14 +1311,16 @@ describe("work, memory, buffering and backpressure", () => {
     // Every chunk a view of `block` ("spanning"), or a fresh copy of it ("whole"): what the guard pins is then what it allocated or kept.
     while (!stopped && rounds < 200) {
       for (let at = 0; at < block.length && !stopped; at += size) {
-        const piece = shape === "spanning" ? block.subarray(at, at + size) : Buffer.from(block);
+        const piece = shape === "spanning" ? block.subarray(at, at + size) : Buffer.from(block.subarray(at, at + size));
         if (!t.child.source.write(piece)) stopped = true;
         sent += piece.length;
       }
       rounds++;
+      if (!stopped) block = blockOf(rounds);
       await tick();
     }
-    const cutAt = sent % keepAlive.length;
+    const cutAt = sent % INDEXED_WIDTH;
+    const queued = Math.ceil(sent / INDEXED_WIDTH);
     assert.ok(stopped, "write() returned false");
     await sleep(20);
     assert.equal(t.child.source.isPaused(), true, "pipe paused the child's stdout");
@@ -1248,13 +1328,15 @@ describe("work, memory, buffering and backpressure", () => {
     const growth = process.memoryUsage().arrayBuffers - before;
     const buffered = guard.stats.heldBytes + guard.readableLength + guard.writableLength;
     assert.equal(t.seen.lines.length, 0, "the reader has read nothing");
-    // Resume: the rest of what was queued drains with no line lost.
+    // Resume: the rest of the line the last write cut, then the init and the result; what was queued drains with no line lost.
     open();
-    t.child.source.write(bytes(keepAlive.slice(cutAt === 0 ? keepAlive.length : cutAt) + lineOf(initFrame()) + lineOf(resultFrame(VERDICT.plan))));
+    t.child.source.write(bytes((cutAt === 0 ? "" : indexed(queued - 1).slice(cutAt)) + lineOf(initFrame()) + lineOf(resultFrame(VERDICT.plan))));
     t.child.source.end();
     assert.deepEqual(await within(outcome, "the check"), { ok: true, text: VERDICT.plan });
     const lines = t.seen.lines.length - 2;
-    assert.equal(lines, Math.ceil(sent / keepAlive.length), "no line was lost");
+    assert.equal(lines, queued, "no line was lost");
+    assert.equal(firstMismatch(t.seen.lines, queued), undefined, "every queued line arrived as itself, in order");
+    assert.equal(t.seen.lines[queued], JSON.stringify(initFrame()), "and the init and the result follow them");
     return { growth, buffered, lines };
   }
 
