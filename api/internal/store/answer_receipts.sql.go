@@ -64,7 +64,7 @@ func (q *Queries) InsertAnswerSubmissionReceipt(ctx context.Context, arg InsertA
 }
 
 const lockSlackRunMessageForUpdate = `-- name: LockSlackRunMessageForUpdate :one
-SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision FROM slack_run_messages WHERE run_id = $1 FOR UPDATE
+SELECT run_id, channel_id, root_ts, gate_ts, gate_state, updated_at, gate_generation, question_id, question_ts, milestones_notified_completed, status_ts, limit_paused_at, park_kind, gate_revision, gate_claim_kind, gate_claim_prior_state, gate_claimed_at, gate_claim_id, gate_decided_revision, card_fingerprint, card_seq, card_rendered_status, card_checked_at, card_final_at, delivery_invalidated_at, gate_close_pending, park_suppressed_at FROM slack_run_messages WHERE run_id = $1 FOR UPDATE
 `
 
 // Row-locks the run's Slack anchor for the rest of the caller's transaction, so a
@@ -92,6 +92,14 @@ func (q *Queries) LockSlackRunMessageForUpdate(ctx context.Context, runID uuid.U
 		&i.GateClaimedAt,
 		&i.GateClaimID,
 		&i.GateDecidedRevision,
+		&i.CardFingerprint,
+		&i.CardSeq,
+		&i.CardRenderedStatus,
+		&i.CardCheckedAt,
+		&i.CardFinalAt,
+		&i.DeliveryInvalidatedAt,
+		&i.GateClosePending,
+		&i.ParkSuppressedAt,
 	)
 	return i, err
 }

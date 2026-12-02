@@ -560,8 +560,9 @@ var queryInventory = []queryPin{
 			"TestJudgeSkipLateWriterLiveDB pins that the skip writer blocks on it"},
 	{"CurrentTransactionIsolation", "judge.sql", "TestJudgeCreateIsolationGuardFailsClosedLiveDB",
 		"issue #3257: reached through lockJudgeTargetForCreate in ../workersvc; the test runs both " +
-			"creation paths at REPEATABLE READ and asserts no judge (the rerun now fails closed at the " +
-			"consumer gate, store.ErrTerminalConsumerGateIsolation, issue #4488)"},
+			"creation paths at REPEATABLE READ and asserts no judge (the rerun now fails closed when " +
+			"createRunAtomic forces READ COMMITTED, its 25001 mapped to store.ErrTerminalConsumerGateIsolation, " +
+			"issues #4488 and #4540)"},
 	{"ListOwnedRecommendationsForCoords", "judge_bulk_disposition.sql", "TestBulkDispositionFiledMemberIsNotOpenLiveDB",
 		"named in NO test source: reached via handler.BulkSetDispositions -> workersvc. This pin is " +
 			"the one whose folds are recorded — dropping the filed-issues join's coordinate half " +
@@ -770,10 +771,17 @@ var queryInventory = []queryPin{
 	{"ClaimPendingSlackNotifications", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
 		"direct call across the 'claim' subtests: a row attempted just now is NOT claimed with a " +
 			"long retry_after_secs and IS claimed (attempts 1 -> 2) with retry_after_secs 0; delivered, " +
-			"at-max-attempts and non-durable rows are never claimed; lim=1 returns exactly one row"},
+			"at-max-attempts and non-durable rows are never claimed; lim=1 returns exactly one row. " +
+			"PRD #4849: the claimed row's Kind is the row's own kind (the owner's Slack preference " +
+			"classifies by it at redelivery)"},
 	{"MarkNotificationSlackDelivered", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
 		"direct call in the 'delivered row' subtest: a second call does not move slack_delivered_at, " +
 			"and the delivered row is no longer claimable"},
+	{"MarkNotificationSlackSuppressed", "notifications.sql", "TestNotificationSlackDeliveryLiveDB",
+		"direct call in the 'suppressed row' subtest: stores reason 'preference' and sets " +
+			"slack_delivered_at, a second suppress and a later MarkNotificationSlackDelivered move " +
+			"neither the timestamp nor the reason, a delivered row is never relabelled suppressed, " +
+			"and the suppressed row is no longer claimable"},
 
 	// ── agent_memory.sql — pinned end to end, recorded because a table of gaps is not the ──
 	// point. One live test covers all six with discriminating assertions in both directions;
@@ -1132,6 +1140,8 @@ var queryInventory = []queryPin{
 		"declared when this file joined the inventory for PRD #3250; no test names this query. It runs inside the credential finisher or promoter path, which no test asserts statement by statement, so it is not observed here"},
 	{"RewriteProviderDestinationHoldStale", "credential_disabled.sql", "TestProviderDestinationHoldGoesStaleWhileParkedLiveDB",
 		"../workersvc: reached through the promoter pass; asserts the destination hold becomes provider_binding_stale with the pause anchor kept and that re-allowlisting never re-queues it"},
+	{"RewriteProviderDestinationHoldNotGranted", "credential_disabled.sql", "TestOperatorPromoterRevokedGrantRewritesHoldLiveDB",
+		"../workersvc: reached through the promoter pass; asserts a revoked organization grant rewrites the destination hold to provider_not_granted, which never auto-promotes"},
 	{"ListCredentialDisabledUsers", "credential_disabled.sql", "TestCredentialDisabledUsersWorklistLiveDB",
 		"the promoter sweep's owner worklist"},
 	{"LockCredentialDisabledRunForPromotion", "credential_disabled.sql", "TestCredentialPromoterTriggersLiveDB",

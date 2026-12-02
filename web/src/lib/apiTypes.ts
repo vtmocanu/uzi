@@ -172,8 +172,10 @@ export interface ProviderDTO {
   auth_style: ProviderAuthStyle;
   model_map: ProviderModelMap;
   /** null for a personal provider; "per_user_key" for an admin-shared definition (PRD #4324),
-   *  whose has_key, key_enabled and probe then describe the caller's own key only. */
-  credential_mode: "per_user_key" | null;
+   *  whose has_key, key_enabled and probe then describe the caller's own key only; "operator_key"
+   *  for an organization-funded definition the caller is granted (PRD #4540 R7), whose has_key and
+   *  key_enabled project the ORGANIZATION key (present, enabled) and whose probe is always null. */
+  credential_mode: "per_user_key" | "operator_key" | null;
   has_key: boolean;
   key_enabled: boolean;
   probe: ProviderProbe | null;
@@ -195,6 +197,10 @@ export interface AdminSharedProvider {
   credential_mode: "per_user_key" | "operator_key";
   selected_user_count: number;
   attached_key_count: number;
+  /** Recipients of an organization-funded definition (PRD #4540 M2): every user when true, plus
+   *  `named_grant_count` individually granted users. Always present; false and 0 for per_user_key. */
+  operator_all_users: boolean;
+  named_grant_count: number;
   /** Present only for an organization-funded definition (credential_mode "operator_key", PRD #4540):
    *  the state of its one organization key. Never the key itself. */
   operator_key?: {
@@ -207,6 +213,21 @@ export interface AdminSharedProvider {
 
 export interface AdminSharedProviderList {
   providers: AdminSharedProvider[];
+}
+
+/** One page of GET /api/admin/providers/{id}/grants (PRD #4540 M2): a keyset page on user_id.
+ *  Items carry only the user id; the admin UI joins them to GET /api/admin/users. */
+export interface AdminProviderGrants {
+  operator_all_users: boolean;
+  named_grant_count: number;
+  grants: { user_id: string }[];
+  /** null on the last page; otherwise pass it back as `cursor`. */
+  next_cursor: string | null;
+}
+
+/** POST /api/admin/providers/{id}/revoke-recipients response (all-users is turned off as well). */
+export interface AdminRevokeRecipients {
+  named_grants_removed: number;
 }
 
 /** POST /api/admin/providers body: keyless (each user attaches their own key). The client
@@ -358,8 +379,10 @@ type EffectiveRefusal =
   | "credential_override_harness_unsupported" | "credential_override_invalid"
   | "model_incompatible_with_harness" | "provider_source_unusable"
   | "provider_lane_unsupported" | "provider_model_unmapped" | "provider_binding_stale"
-  | "provider_destination_not_allowed" | "credential_override_provider_source";
-type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable";
+  | "provider_destination_not_allowed" | "credential_override_provider_source" | "provider_not_granted";
+/** PRD #4540 R7: `not_granted` comes with `provider_source_unusable` when the selected
+ *  organization-funded provider is no longer shared with the caller. */
+type EffectiveRefusalDetail = "credential_disabled" | "codex_pool_unavailable" | "not_granted";
 type EffectiveModelSetting = "worker_model" | "planning_model" | "judge_model" | "summary_model" | "task_review_model" | "cross_check_plan" | "cross_check_code";
 type EffectiveEffortSetting = "worker_effort" | "planning_effort" | "task_review_effort" | "cross_check_plan" | "cross_check_code";
 
@@ -504,7 +527,8 @@ export interface StartPreview {
  *  (invalid_model, credential_override_lane_not_switchable) and fire-step (codex_override_conflict,
  *  codex_pool_unavailable) ones; the PRD #4320 provider refusals (provider_source_unusable,
  *  provider_lane_unsupported, provider_model_unmapped, provider_binding_stale,
- *  provider_destination_not_allowed, credential_override_provider_source) are in EffectiveRefusal
+ *  provider_destination_not_allowed, credential_override_provider_source) and the PRD #4540
+ *  inherited-binding provider_not_granted are in EffectiveRefusal
  *  and so in this union too. It mirrors handler/effective_settings_schedule.go and the
  *  scheduler's skip reasons it maps. */
 type ScheduleRefusal =
@@ -851,6 +875,18 @@ export interface SlackLink {
   confirmed: boolean;
   state: "unlinked" | "pending" | "confirmed";
   workspace: "unconfigured" | "connecting" | "connected" | "error";
+}
+
+// SlackNotifyPrefs is the current user's choice, per informational Slack event class
+// (PRD #4849): "ping" posts a thread reply as before, "card_only" updates the live run
+// card silently. Automation can also be "off". Decisions, owner-action holds and account
+// notices always post and have no field. A server with no saved row reports every class
+// as "ping". "digest_only" is refused by the server until the digest work (#4850) lands.
+export interface SlackNotifyPrefs {
+  outcome: "ping" | "card_only";
+  progress: "ping" | "card_only";
+  health: "ping" | "card_only";
+  automation: "ping" | "off";
 }
 
 // AgentTemplate is a stored agent definition. tools is null when the template
@@ -1530,7 +1566,9 @@ export interface LatestRun {
   // 'base_attestation_missing' (issue #3194) reads "base unverified: owner hold" likewise.
   // 'iteration_budget_exhausted' is a nonterminal owner hold: "Iteration limit reached".
   // Resume grants a fresh finite allowance; Extend adds wall time without resuming; Cancel ends it.
-  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold". The set of
+  // 'run_override_unavailable' (issue #3250) reads "model choice unavailable: owner hold".
+  // 'provider_not_granted' (PRD #4540) reads "provider access revoked: owner hold" (owner Resume after
+  // an admin restores access).
   // 'phase_switch_unavailable' (issue #3252) reads "planning switch unavailable: owner hold". The set of
   // these non-completion holds is NON_COMPLETION_HOLDS in lib/runBadge.ts.
   // Optional for api/web rollout skew: an absent key reads as no hold.
@@ -2930,6 +2968,7 @@ export type ScheduleSkipReason =
   | "provider_model_unmapped"
   | "provider_binding_stale"
   | "provider_destination_not_allowed"
+  | "provider_not_granted"
   | "credential_override_provider_source"
   | "ci_green"
   | "ci_already_handled"
@@ -5024,9 +5063,12 @@ export interface Run {
    *  Issue #3250: 'run_override_unavailable' is a nonterminal owner hold: the run's chosen model
    *  or effort cannot run on its harness; owner Resume retries only if the choice has become available
    *  on that harness, otherwise Cancel and start a new run with a different choice.
+   *  PRD #4540 M2: 'provider_not_granted' is a nonterminal owner hold: the organization-funded provider key
+   *  the run is bound to is no longer granted to its owner; it is never auto-promoted, owner Resume re-queues
+   *  it once an admin restores access (the next claim decides again), otherwise Cancel.
    *  The non-completion holds (credential_disabled, credentials_reset, provider_unavailable,
    *  codex_policy_hold, base_attestation_missing, repo_agent_source_unavailable, the two token-switch
-   *  holds, iteration_budget_exhausted, run_override_unavailable and phase_switch_unavailable
+   *  holds, iteration_budget_exhausted, run_override_unavailable, provider_not_granted and phase_switch_unavailable
    *  (issue #3252: the runtime did not switch planning to implementation model or effort; owner
    *  Resume retries on a new claim, otherwise Cancel); NOT completion_blocked,
    *  budget_exhausted or weekly_reserve) form one set, NON_COMPLETION_HOLDS in lib/runBadge.ts, which owns their
@@ -7373,6 +7415,33 @@ export interface AnalyticsReliabilityNeedsLandingDTO {
   caveat: string;
 }
 
+/** The supporting run kinds that carry a failure panel (issue #4898), in the server's fixed order. */
+export type AnalyticsSupportingRunKind = "cross_check" | "judge" | "chat" | "eval_trial" | "eval_grade";
+
+/** One supporting kind's lifetime latest failure (not bounded by the window). */
+export interface AnalyticsReliabilitySupportingLatestDTO {
+  failed_at: string;
+  run_id: string;
+  origin: string;
+  user_id: string;
+}
+
+/**
+ * One supporting kind's failures. finished and failed count the window's terminal runs of the
+ * kind and are never part of a delivery figure; latest is null when the scope has no failure.
+ */
+export interface AnalyticsReliabilitySupportingKindDTO {
+  kind: AnalyticsSupportingRunKind;
+  finished: number;
+  failed: number;
+  latest: AnalyticsReliabilitySupportingLatestDTO | null;
+}
+
+/** The supporting kinds the request's kind filter selects; empty when it selects none. */
+export interface AnalyticsReliabilitySupportingFailuresDTO {
+  kinds: AnalyticsReliabilitySupportingKindDTO[];
+}
+
 export interface AnalyticsReliabilityDTO extends AnalyticsEnvelopeDTO {
   /** "all" for an admin response spanning every user, else the user id. */
   selected_user: string;
@@ -7388,11 +7457,18 @@ export interface AnalyticsReliabilityDTO extends AnalyticsEnvelopeDTO {
   /** Null when the scope has no failure. */
   latest_failure: AnalyticsReliabilityLatestFailureDTO | null;
   needs_landing: AnalyticsReliabilityNeedsLandingDTO;
+  /**
+   * Per-supporting-kind failures (issue #4898), never folded into a delivery figure. Present on
+   * every live response; absent on a stored all-time document built before it existed.
+   */
+  supporting_failures?: AnalyticsReliabilitySupportingFailuresDTO;
 }
 
 // ── Capacity analytics (issue #4731) ─────────────────────────────────────────
 // GET /api/analytics/capacity and GET /api/admin/analytics/capacity. Every slice is
-// non-null on the wire. A null value always travels with a reason from a closed set.
+// non-null on the wire. A null value always travels with a reason from a closed set; the sampled
+// worker slots (issue #4893) add no_samples, no_capacity_samples, no_use_samples, zero_denominator,
+// outside_retention and before_first_sample to it, and worker_samples_not_attributable on its scope.
 
 export interface AnalyticsCapacityFiltersDTO {
   /** The authorized repo filter, null when none was given. */
@@ -7472,6 +7548,11 @@ export interface AnalyticsCapacityUsageWaitDTO {
 }
 
 export interface AnalyticsCapacityNotTrackedDTO {
+  /**
+   * "slot_count" and "utilization" appear only in a stored all-time document built before the
+   * sampled worker slots existed (issue #4893); a current response lists "historical_provider_headroom"
+   * and "parked_duration" only.
+   */
   measure: "historical_provider_headroom" | "slot_count" | "utilization" | "parked_duration";
   /** Always null. */
   value: number | null;
@@ -7528,6 +7609,100 @@ export interface AnalyticsCapacityGaugesDTO {
   codex: AnalyticsCapacityCodexGaugeDTO;
 }
 
+/**
+ * Why a sampled-slots bucket has no value at all (every value null): the bucket has no duration
+ * (`zero_duration_bucket`), is wholly older than the retention horizon (`outside_retention`), is
+ * wholly before the earliest visible sample (`before_first_sample`, which does not say whether that
+ * is pre-tracking or retention), or simply has no sample (`no_samples`).
+ */
+export type AnalyticsCapacitySlotsGapReason =
+  | "zero_duration_bucket"
+  | "outside_retention"
+  | "before_first_sample"
+  | "no_samples";
+
+/**
+ * Which request selectors worker samples cannot be partitioned by, and whose workers the series
+ * covers. user is "all" for an admin response spanning every user, else the user id.
+ */
+export interface AnalyticsCapacitySlotsEffectiveScopeDTO {
+  user: string;
+  /** The carried selectors, in the order repo, harness, kind. Never null. */
+  unattributed_selectors: ("repo" | "harness" | "kind")[];
+  /** "worker_samples_not_attributable" when the list is not empty. */
+  reason: "worker_samples_not_attributable" | null;
+}
+
+/**
+ * What a bucket's means leave out, by cause. unattributed and unknown_cap count online samples
+ * (unattributed: known cap, unknown occupancy, so out of use only; unknown_cap: no recorded cap, so
+ * out of both). capacity_unknown_slots and occupancy_unknown_slots count five-minute grid points a
+ * sample of those kinds kept out of online_slots and out of the occupancy and use measures.
+ */
+export interface AnalyticsCapacitySlotsExcludedDTO {
+  unattributed: number;
+  unknown_cap: number;
+  capacity_unknown_slots: number;
+  occupancy_unknown_slots: number;
+}
+
+/**
+ * The sampled-slot measure of the envelope bucket at index. A capacity sample is an online sample
+ * with a known cap; a use sample is a capacity sample that is also owner-attributed, so its
+ * occupancy counts are known. An online sample with a known cap is either a use sample or an
+ * unattributed one (never both); stale and offline samples are in neither class and add 0 capacity.
+ * A null value always has a reason, and the counters are always the observed values.
+ */
+export interface AnalyticsCapacitySlotsBucketDTO {
+  /** The index of the envelope bucket this entry describes. */
+  index: number;
+  /** Five-minute grid points with start <= g < min(end, now). */
+  bucket_slots: number;
+  /** Grid points with a sample of any freshness in scope; coverage is sampled_slots / bucket_slots. */
+  sampled_slots: number;
+  /** Worker samples in the bucket. */
+  samples: number;
+  /** Mean of the summed caps of the capacity samples over the capacity grid points. */
+  online_slots: number | null;
+  online_slots_reason: AnalyticsCapacitySlotsGapReason | "no_capacity_samples" | null;
+  /** Mean ordinary active runs over the use grid points. */
+  ordinary_occupancy: number | null;
+  /** Mean cross-check-lane active runs over the use grid points; never mixed into ordinary. */
+  cross_check_lane_active: number | null;
+  /** Mean chat active runs over the use grid points; never mixed into ordinary. */
+  chat_active: number | null;
+  /** The one reason the three occupancy means are null. */
+  occupancy_reason: AnalyticsCapacitySlotsGapReason | "no_use_samples" | null;
+  /** 100 times summed ordinary active over summed cap of the same use samples; never clamped. */
+  slot_use_pct: number | null;
+  slot_use_pct_reason: AnalyticsCapacitySlotsGapReason | "no_use_samples" | "zero_denominator" | null;
+  /** Stale and offline samples, which add 0 capacity. */
+  stale_or_offline: number;
+  excluded: AnalyticsCapacitySlotsExcludedDTO;
+}
+
+/**
+ * The sampled worker-slot series of the Capacity response (issue #4893): one entry per envelope
+ * bucket, read from the five-minute worker capacity samples. A worker that never sampled at a point
+ * is a gap the series does not invent. Visibility is half-open: a sample at or after the request
+ * clock is never read. Samples before the first bucket, or of a scope with no runs (no buckets),
+ * are not bucketed; they are counted in outside_calendar_samples.
+ */
+export interface AnalyticsCapacitySlotsDTO {
+  time_basis: "sampled_5m";
+  /** The earliest visible sample in scope (RFC 3339 UTC), null when there is none. */
+  history_start: string | null;
+  effective_scope: AnalyticsCapacitySlotsEffectiveScopeDTO;
+  /** True when outside_calendar_samples is above zero. */
+  outside_calendar: boolean;
+  outside_calendar_samples: number;
+  /** Samples of ephemeral workers, which the series includes. */
+  ephemeral_samples: number;
+  /** Samples of isolated-lane workers, which the series includes. */
+  isolated_lane_samples: number;
+  buckets: AnalyticsCapacitySlotsBucketDTO[];
+}
+
 export interface AnalyticsCapacityDTO extends AnalyticsEnvelopeDTO {
   /** "all" for an admin response spanning every user, else the user id. */
   selected_user: string;
@@ -7536,6 +7711,11 @@ export interface AnalyticsCapacityDTO extends AnalyticsEnvelopeDTO {
   excluded_kind_selected: "chat" | null;
   occupancy: AnalyticsCapacityOccupancyDTO;
   usage_wait: AnalyticsCapacityUsageWaitDTO;
+  /**
+   * The sampled worker slots. Absent (never null) on a stored all-time document built before it
+   * existed: absent means not yet computed.
+   */
+  slots?: AnalyticsCapacitySlotsDTO;
   not_tracked: AnalyticsCapacityNotTrackedDTO[];
   gauges: AnalyticsCapacityGaugesDTO;
 }

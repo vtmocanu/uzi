@@ -67,6 +67,10 @@ listed. A secret's value is never in a prompt. The
 block states that the variables are already set in every command, so the agent
 does not have to guess or ask. Descriptions and plain values are treated as
 untrusted text: control and invisible characters are stripped or escaped.
+When any listed variable is secret, the block also tells the agent never to
+write a secret variable's value, or output containing it, into a file,
+fixture, snapshot or commit message, because the publish scan below matches
+those values on the outgoing candidate and blocks publication.
 Describe a variable so the agent knows what to do with it, for example which
 login command uses it.
 

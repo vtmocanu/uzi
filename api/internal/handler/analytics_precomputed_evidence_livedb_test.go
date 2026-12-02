@@ -57,7 +57,7 @@ import (
 //
 // The final phase (issue #4837 m4) runs after every other one: it DELETEs analytics_precomputed_docs and
 // analytics_precomputed_section_state, then times ONE production scheduler pass
-// (analyticsprecompute.NewWithClock over AllTimeSections: spend, reliability, capacity, quality, flow)
+// (analyticsprecompute.NewWithClock over AllTimeSections(0): spend, reliability, capacity, quality, flow)
 // on an advancing clock that starts at the pinned seed instant, on the production-sized pool. It logs
 // the scheduler's own "published" lines (section, variants, duration), the wall time of Pass+Wait, and
 // every section's stored status; a pass that left a section unpublished is logged as INCOMPLETE
@@ -113,8 +113,33 @@ type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// pcPreflightCheck verifies, in order, the throwaway marker row, the retained seed size and the
-// retained evidence owner. It returns the seed's run count and the owner's id.
+// pcRunMarkerEnv names the environment variable that binds a run to the database it created. The
+// fixed throwaway marker is identical on every harness database, so it cannot tell this run's
+// database from another run's; the run-unique marker can.
+const pcRunMarkerEnv = "UZI_EVIDENCE_RUN_MARKER"
+
+// pcCheckRunMarker, when UZI_EVIDENCE_RUN_MARKER is set, refuses unless the table
+// uzi_test_harness.run_marker(marker text PRIMARY KEY) holds exactly one row and that row equals the
+// variable. With the variable unset it does nothing, so the fixed-marker check keeps its behavior.
+func pcCheckRunMarker(ctx context.Context, q rowQuerier) error {
+	want := os.Getenv(pcRunMarkerEnv)
+	if want == "" {
+		return nil
+	}
+	var rows, matching int
+	if err := q.QueryRow(ctx,
+		`SELECT count(*)::int, (count(*) FILTER (WHERE marker = $1))::int FROM uzi_test_harness.run_marker`,
+		want).Scan(&rows, &matching); err != nil {
+		return fmt.Errorf("refusing to run: %s is set but uzi_test_harness.run_marker is unreadable: %w", pcRunMarkerEnv, err)
+	}
+	if rows != 1 || matching != 1 {
+		return fmt.Errorf("refusing to run: uzi_test_harness.run_marker must hold exactly one row equal to %s (rows %d, matching %d)", pcRunMarkerEnv, rows, matching)
+	}
+	return nil
+}
+
+// pcPreflightCheck verifies, in order, the throwaway marker row, the run marker (when
+// UZI_EVIDENCE_RUN_MARKER is set), the retained seed size and the retained evidence owner. It returns the seed's run count and the owner's id.
 func pcPreflightCheck(ctx context.Context, q rowQuerier) (seedRuns int64, owner uuid.UUID, err error) {
 	var markers int
 	if err := q.QueryRow(ctx,
@@ -123,6 +148,9 @@ func pcPreflightCheck(ctx context.Context, q rowQuerier) (seedRuns int64, owner 
 	}
 	if markers != 1 {
 		return 0, uuid.Nil, fmt.Errorf("refusing to run: uzi_test_harness.database_marker lacks recovery-reset-v1 (count %d)", markers)
+	}
+	if err := pcCheckRunMarker(ctx, q); err != nil {
+		return 0, uuid.Nil, err
 	}
 	if err := q.QueryRow(ctx, `SELECT count(*) FROM runs`).Scan(&seedRuns); err != nil {
 		return 0, uuid.Nil, fmt.Errorf("count seed: %w", err)

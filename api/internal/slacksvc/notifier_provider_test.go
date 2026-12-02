@@ -185,7 +185,7 @@ func TestProviderHoldIdentityIncludesParkKind(t *testing.T) {
 
 type providerAnchorFailureStore struct{ *fakeNotifStore }
 
-func (f *providerAnchorFailureStore) UpsertSlackRunMessage(context.Context, store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error) {
+func (f *providerAnchorFailureStore) InsertSlackRunAnchor(context.Context, store.InsertSlackRunAnchorParams) (store.SlackRunMessage, error) {
 	return store.SlackRunMessage{}, errors.New("anchor write refused")
 }
 

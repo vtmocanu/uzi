@@ -14257,6 +14257,42 @@ func (q *Queries) ListLimitWaitReeval(ctx context.Context, now pgtype.Timestampt
 	return items, nil
 }
 
+const listOpenDecisionRunIDsForUser = `-- name: ListOpenDecisionRunIDsForUser :many
+SELECT r.id
+FROM runs r
+WHERE r.user_id = $1
+  AND r.status IN ('awaiting_approval', 'awaiting_input')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+ORDER BY r.status_since, r.id
+LIMIT 50
+`
+
+// The owner's runs that are waiting on a human decision (the plan gate or a question), oldest
+// wait first, for the Slack App Home's decision list (PRD #4848). Ids only: the Home decorates
+// them through ListRunsForUserByIDs. The kind filter is ListRunsForUser's, so a run the Runs page
+// hides never reaches the Home. status_since is when the run entered its current status
+// (migration 00163), so the order is the wait order; id breaks ties. LIMIT 50 bounds the
+// by-ids read that follows; the caller shows fewer. No index was added for it.
+func (q *Queries) ListOpenDecisionRunIDsForUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listOpenDecisionRunIDsForUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOwnersWaitingNoCapacity = `-- name: ListOwnersWaitingNoCapacity :many
 
 SELECT r.user_id, r.id AS run_id, r.health_since, r.health_reason,
@@ -15678,6 +15714,415 @@ func (q *Queries) ListRunsForUser(ctx context.Context, arg ListRunsForUserParams
 	items := []ListRunsForUserRow{}
 	for rows.Next() {
 		var i ListRunsForUserRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.UserID,
+			&i.Run.RepoID,
+			&i.Run.IssueIid,
+			&i.Run.IssueTitle,
+			&i.Run.IssueDescription,
+			&i.Run.Status,
+			&i.Run.RequeueCount,
+			&i.Run.WorkerID,
+			&i.Run.SessionID,
+			&i.Run.LastSeq,
+			&i.Run.Branch,
+			&i.Run.MrIid,
+			&i.Run.FailureReason,
+			&i.Run.PlanMd,
+			&i.Run.IterationCount,
+			&i.Run.ClaimedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CreatedAt,
+			&i.Run.UpdatedAt,
+			&i.Run.OriginColumn,
+			&i.Run.BoardColumn,
+			&i.Run.MovePendingSince,
+			&i.Run.MrState,
+			&i.Run.AutoApprove,
+			&i.Run.AutopilotCommentedAt,
+			&i.Run.Kind,
+			&i.Run.PipelineID,
+			&i.Run.PipelineRef,
+			&i.Run.FailureSnapshot,
+			&i.Run.FixVerdict,
+			&i.Run.StopKind,
+			&i.Run.AgentSource,
+			&i.Run.AgentExclusions,
+			&i.Run.RepoAgents,
+			&i.Run.Title,
+			&i.Run.ResumeOfRunID,
+			&i.Run.LastActivityAt,
+			&i.Run.Health,
+			&i.Run.HealthReason,
+			&i.Run.HealthSince,
+			&i.Run.HealthNotifiedAt,
+			&i.Run.TargetRunID,
+			&i.Run.MrWebUrl,
+			&i.Run.PrdDonePath,
+			&i.Run.PrdPatchSettledAt,
+			&i.Run.AnthropicSecretID,
+			&i.Run.AnthropicSecretLabel,
+			&i.Run.AnthropicSelectReason,
+			&i.Run.AnthropicHeadroomPct,
+			&i.Run.WaitOnLimit,
+			&i.Run.LimitResetsAt,
+			&i.Run.RetryNotBefore,
+			&i.Run.LimitWaitCount,
+			&i.Run.RateLimitType,
+			&i.Run.OpenQuestionID,
+			&i.Run.ReviseCount,
+			&i.Run.PlanSource,
+			&i.Run.PlannedBaseCommit,
+			&i.Run.RequireBaseMatch,
+			&i.Run.MilestonesCandidate,
+			&i.Run.MilestonesFrozen,
+			&i.Run.MilestonesCompleted,
+			&i.Run.MilestonesInProgress,
+			&i.Run.BudgetMaxIterations,
+			&i.Run.BudgetWallSeconds,
+			&i.Run.ScheduleID,
+			&i.Run.LimitDeadSecretID,
+			&i.Run.ReportOnly,
+			&i.Run.ReportMd,
+			&i.Run.CiConfigPaths,
+			&i.Run.Model,
+			&i.Run.OverrideSubagentModel,
+			&i.Run.FailOrigin,
+			&i.Run.Priority,
+			&i.Run.SummaryIntent,
+			&i.Run.SummaryPlan,
+			&i.Run.SummaryDeltas,
+			&i.Run.IssueComments,
+			&i.Run.BaseBranch,
+			&i.Run.OpenMr,
+			&i.Run.DispatchedAt,
+			&i.Run.ReviewTargetRunID,
+			&i.Run.ReviewRequested,
+			&i.Run.ThenFixRequested,
+			&i.Run.ThenFixOfRunID,
+			&i.Run.PreservedPatch,
+			&i.Run.RequiredCapabilities,
+			&i.Run.StopReason,
+			&i.Run.RequiredTools,
+			&i.Run.SizeClass,
+			&i.Run.Interactive,
+			&i.Run.OpenFollowupID,
+			&i.Run.PlanChangedFiles,
+			&i.Run.ScopeCeiling,
+			&i.Run.StatusSince,
+			&i.Run.ReviewComments,
+			&i.Run.BudgetPausedSeconds,
+			&i.Run.MrReworkEnabled,
+			&i.Run.TriggerSource,
+			&i.Run.CheckpointTip,
+			&i.Run.UsageRefolded,
+			&i.Run.CodexSecretID,
+			&i.Run.CodexAuthMode,
+			&i.Run.CodexSecretLabel,
+			&i.Run.CodexAccountKey,
+			&i.Run.CodexMaterialRevision,
+			&i.Run.CodexAccountRevision,
+			&i.Run.CodexClaimEpoch,
+			&i.Run.CodexCapHash,
+			&i.Run.PauseRequestedAt,
+			&i.Run.PauseMode,
+			&i.Run.PauseAfterCount,
+			&i.Run.CheckpointTipAt,
+			&i.Run.RecoveryWaitCount,
+			&i.Run.RecoveryRetryNotBefore,
+			&i.Run.CompletionContractVersion,
+			&i.Run.ContractRevision,
+			&i.Run.CompletionContract,
+			&i.Run.CompletionAttempts,
+			&i.Run.LatestCompletionAttempt,
+			&i.Run.MilestonesAgents,
+			&i.Run.HoldReason,
+			&i.Run.HoldCapturedHead,
+			&i.Run.CompletionBudgetExhaustedAt,
+			&i.Run.CompletionQuestionAt,
+			&i.Run.BudgetExtensionSeconds,
+			&i.Run.ClaimGeneration,
+			&i.Run.Harness,
+			&i.Run.RecoveryWaitCause,
+			&i.Run.ForgeParkCount,
+			&i.Run.CredentialOverrideMode,
+			&i.Run.CredentialOverrideSecretID,
+			&i.Run.ClaimReleasedAt,
+			&i.Run.CredentialSwitchRequestedAt,
+			&i.Run.CredentialSwitchGeneration,
+			&i.Run.StaleRequeueGeneration,
+			&i.Run.BudgetFinalizeSeconds,
+			&i.Run.ReleasedWorkerID,
+			&i.Run.ReleasedWorkerNonce,
+			&i.Run.GateRevision,
+			&i.Run.GatePresentationID,
+			&i.Run.GatePresentedPayload,
+			&i.Run.GatePayloadDigest,
+			&i.Run.GateRefusalCount,
+			&i.Run.GateRefusalGeneration,
+			&i.Run.DiskParkCount,
+			&i.Run.CheckpointContainsLatest,
+			&i.Run.EgressProfileID,
+			&i.Run.EgressSnapshot,
+			&i.Run.JobType,
+			&i.Run.FinalizeResumeGeneration,
+			&i.Run.JobProtocol,
+			&i.Run.FirstStartedAt,
+			&i.Run.PlanCrossCheckRequired,
+			&i.Run.PlanCrossCheckGateReason,
+			&i.Run.IssueRawDigest,
+			&i.Run.IssueSavedBody,
+			&i.Run.IssueInputReason,
+			&i.Run.AutoApproveBlockedReasons,
+			&i.Run.PlanCrossCheckDiffRefusal,
+			&i.Run.WorkerRecoveryEpisode,
+			&i.Run.RequeueEpisodeBaseline,
+			&i.Run.WorkerRecoveryEvidence,
+			&i.Run.CrossCheckLane,
+			&i.Run.CrossCheckLaneGeneration,
+			&i.Run.CompletionFinalHead,
+			&i.Run.CodeCrossCheckRequired,
+			&i.Run.ProviderParkCount,
+			&i.Run.ProviderParkStreakStartedAt,
+			&i.Run.CiConfigGuard,
+			&i.Run.MemoryEpisode,
+			&i.Run.MemoryInterventionCount,
+			&i.Run.MemoryPolicy,
+			&i.Run.CompletionNonClosingReason,
+			&i.Run.CiArtifactManifest,
+			&i.Run.CheckpointAttestedSource,
+			&i.Run.SourcePublicationIntent,
+			&i.Run.ContinuedIssueIid,
+			&i.Run.CheckpointCoordinates,
+			&i.Run.RetainedParkCount,
+			&i.Run.IgnoredInferredCapabilities,
+			&i.Run.ReserveHoldReason,
+			&i.Run.ReserveExemptUntil,
+			&i.Run.ReserveExemptGrantedAt,
+			&i.Run.ReserveExemptCredentialID,
+			&i.Run.ReserveExemptWindowReset,
+			&i.Run.ReserveExemptPriorPct,
+			&i.Run.HintedCapabilities,
+			&i.Run.CapabilityInferenceEvidence,
+			&i.Run.IdleStallParkCount,
+			&i.Run.ForgeAdmission,
+			&i.Run.CodexSelectReason,
+			&i.Run.RecoveryWaitPhase,
+			&i.Run.PlanCrossCheckGated,
+			&i.Run.PolicyPreserveRequired,
+			&i.Run.PolicyPendingFresh,
+			&i.Run.PolicyOutcomeID,
+			&i.Run.PolicyContinuationMode,
+			&i.Run.PolicyResolvedAt,
+			&i.Run.PolicyApplyingWorkerID,
+			&i.Run.PolicyApplyingGeneration,
+			&i.Run.PolicySourceGeneration,
+			&i.Run.PolicyRefusalCount,
+			&i.Run.PolicyRefusalTag,
+			&i.Run.PolicyRefusalPhase,
+			&i.Run.PolicyRefusalCorrelationID,
+			&i.Run.PolicyHoldPublished,
+			&i.Run.HarnessPreferred,
+			&i.Run.HarnessDecisionReason,
+			&i.Run.HarnessPreferredScore,
+			&i.Run.HarnessOtherScore,
+			&i.Run.HarnessPreferredMeasured,
+			&i.Run.HarnessOtherMeasured,
+			&i.Run.HarnessPreferredHeld,
+			&i.Run.HarnessOtherHeld,
+			&i.Run.HarnessPreferredWeeklyResetAt,
+			&i.Run.HarnessOtherWeeklyResetAt,
+			&i.Run.RegistrationEvidenceGeneration,
+			&i.Run.RegistrationEvidenceNonce,
+			&i.Run.RegistrationEvidenceEpoch,
+			&i.Run.SnapshotDepartedGeneration,
+			&i.Run.SnapshotDepartedNonce,
+			&i.Run.SnapshotDepartedEpoch,
+			&i.Run.RepoAgentSourceCommit,
+			&i.Run.RepoAgentSourceRequired,
+			&i.Run.AgentSourceRequested,
+			&i.Run.AgentSourceRequestedBasis,
+			&i.Run.PlanAgentSource,
+			&i.Run.CiFixMrIid,
+			&i.Run.PolicyRequiredHead,
+			&i.Run.PolicyRecoveryVerifiedGeneration,
+			&i.Run.PolicyRecoveryVerifiedHead,
+			&i.Run.PolicyHoldCause,
+			&i.Run.PolicyFreshConsumedGeneration,
+			&i.Run.PolicyFreshConfirmedGeneration,
+			&i.Run.RecoveryWaitDetail,
+			&i.Run.CredentialSwitchOpID,
+			&i.Run.CredentialSwitchHoldOpID,
+			&i.Run.CredentialSwitchHoldGeneration,
+			&i.Run.CredentialSwitchHoldWorkerID,
+			&i.Run.CredentialSwitchHoldRegisterNonce,
+			&i.Run.Effort,
+			&i.Run.ModelSource,
+			&i.Run.EffortSource,
+			&i.Run.CheckpointWithheldSince,
+			&i.Run.CheckpointWithheldStatusSince,
+			&i.Run.CheckpointWithheldWorkerID,
+			&i.Run.CheckpointWithheldGeneration,
+			&i.Run.CheckpointWithheldNonce,
+			&i.Run.CheckpointWithheldReportSeq,
+			&i.Run.ModelProviderID,
+			&i.Run.ModelProviderRevision,
+			&i.Run.ModelProviderKeyMode,
+			&i.Run.ModelProviderKeySecretID,
+			&i.Run.ModelProviderKeyRev,
+			&i.Run.ModelProviderLimitStreak,
+			&i.Run.ClaimProvenanceWorkerID,
+			&i.Run.ClaimProvenanceGeneration,
+			&i.Run.HealthOwnerHoldSince,
+			&i.Run.FollowupParkSeq,
+			&i.Run.FollowupFinalizeGeneration,
+			&i.Run.CodexSwitchTargetSecretID,
+			&i.Run.CodexSwitchTargetGeneration,
+			&i.Run.CodexSwitchTargetOpID,
+			&i.Run.CodexSwitchTargetAuthMode,
+			&i.Run.CodexSwitchTargetMaterialRevision,
+			&i.Run.CodexSwitchTargetAccountKey,
+			&i.Run.CodexSwitchTargetAccountRevision,
+			&i.Run.CiAutofixEnabled,
+			&i.Run.FreshHoldVersion,
+			&i.Run.CheckpointTipGeneration,
+			&i.Run.CheckpointTipGenerationTip,
+			&i.Run.PublicationAuthHoldGeneration,
+			&i.RepoPath,
+			&i.WorkerName,
+			&i.ForgeType,
+			&i.IssueWebUrl,
+			&i.IssueTrackerProjectShort,
+			&i.PriorityClass,
+			&i.JudgeVerdict,
+			&i.HasAvailableCapture,
+			&i.HasLivePlanCrossCheck,
+			&i.HasLiveCodeCrossCheck,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunsForUserByIDs = `-- name: ListRunsForUserByIDs :many
+SELECT r.id, r.user_id, r.repo_id, r.issue_iid, r.issue_title, r.issue_description, r.status, r.requeue_count, r.worker_id, r.session_id, r.last_seq, r.branch, r.mr_iid, r.failure_reason, r.plan_md, r.iteration_count, r.claimed_at, r.started_at, r.finished_at, r.created_at, r.updated_at, r.origin_column, r.board_column, r.move_pending_since, r.mr_state, r.auto_approve, r.autopilot_commented_at, r.kind, r.pipeline_id, r.pipeline_ref, r.failure_snapshot, r.fix_verdict, r.stop_kind, r.agent_source, r.agent_exclusions, r.repo_agents, r.title, r.resume_of_run_id, r.last_activity_at, r.health, r.health_reason, r.health_since, r.health_notified_at, r.target_run_id, r.mr_web_url, r.prd_done_path, r.prd_patch_settled_at, r.anthropic_secret_id, r.anthropic_secret_label, r.anthropic_select_reason, r.anthropic_headroom_pct, r.wait_on_limit, r.limit_resets_at, r.retry_not_before, r.limit_wait_count, r.rate_limit_type, r.open_question_id, r.revise_count, r.plan_source, r.planned_base_commit, r.require_base_match, r.milestones_candidate, r.milestones_frozen, r.milestones_completed, r.milestones_in_progress, r.budget_max_iterations, r.budget_wall_seconds, r.schedule_id, r.limit_dead_secret_id, r.report_only, r.report_md, r.ci_config_paths, r.model, r.override_subagent_model, r.fail_origin, r.priority, r.summary_intent, r.summary_plan, r.summary_deltas, r.issue_comments, r.base_branch, r.open_mr, r.dispatched_at, r.review_target_run_id, r.review_requested, r.then_fix_requested, r.then_fix_of_run_id, r.preserved_patch, r.required_capabilities, r.stop_reason, r.required_tools, r.size_class, r.interactive, r.open_followup_id, r.plan_changed_files, r.scope_ceiling, r.status_since, r.review_comments, r.budget_paused_seconds, r.mr_rework_enabled, r.trigger_source, r.checkpoint_tip, r.usage_refolded, r.codex_secret_id, r.codex_auth_mode, r.codex_secret_label, r.codex_account_key, r.codex_material_revision, r.codex_account_revision, r.codex_claim_epoch, r.codex_cap_hash, r.pause_requested_at, r.pause_mode, r.pause_after_count, r.checkpoint_tip_at, r.recovery_wait_count, r.recovery_retry_not_before, r.completion_contract_version, r.contract_revision, r.completion_contract, r.completion_attempts, r.latest_completion_attempt, r.milestones_agents, r.hold_reason, r.hold_captured_head, r.completion_budget_exhausted_at, r.completion_question_at, r.budget_extension_seconds, r.claim_generation, r.harness, r.recovery_wait_cause, r.forge_park_count, r.credential_override_mode, r.credential_override_secret_id, r.claim_released_at, r.credential_switch_requested_at, r.credential_switch_generation, r.stale_requeue_generation, r.budget_finalize_seconds, r.released_worker_id, r.released_worker_nonce, r.gate_revision, r.gate_presentation_id, r.gate_presented_payload, r.gate_payload_digest, r.gate_refusal_count, r.gate_refusal_generation, r.disk_park_count, r.checkpoint_contains_latest, r.egress_profile_id, r.egress_snapshot, r.job_type, r.finalize_resume_generation, r.job_protocol, r.first_started_at, r.plan_cross_check_required, r.plan_cross_check_gate_reason, r.issue_raw_digest, r.issue_saved_body, r.issue_input_reason, r.auto_approve_blocked_reasons, r.plan_cross_check_diff_refusal, r.worker_recovery_episode, r.requeue_episode_baseline, r.worker_recovery_evidence, r.cross_check_lane, r.cross_check_lane_generation, r.completion_final_head, r.code_cross_check_required, r.provider_park_count, r.provider_park_streak_started_at, r.ci_config_guard, r.memory_episode, r.memory_intervention_count, r.memory_policy, r.completion_non_closing_reason, r.ci_artifact_manifest, r.checkpoint_attested_source, r.source_publication_intent, r.continued_issue_iid, r.checkpoint_coordinates, r.retained_park_count, r.ignored_inferred_capabilities, r.reserve_hold_reason, r.reserve_exempt_until, r.reserve_exempt_granted_at, r.reserve_exempt_credential_id, r.reserve_exempt_window_reset, r.reserve_exempt_prior_pct, r.hinted_capabilities, r.capability_inference_evidence, r.idle_stall_park_count, r.forge_admission, r.codex_select_reason, r.recovery_wait_phase, r.plan_cross_check_gated, r.policy_preserve_required, r.policy_pending_fresh, r.policy_outcome_id, r.policy_continuation_mode, r.policy_resolved_at, r.policy_applying_worker_id, r.policy_applying_generation, r.policy_source_generation, r.policy_refusal_count, r.policy_refusal_tag, r.policy_refusal_phase, r.policy_refusal_correlation_id, r.policy_hold_published, r.harness_preferred, r.harness_decision_reason, r.harness_preferred_score, r.harness_other_score, r.harness_preferred_measured, r.harness_other_measured, r.harness_preferred_held, r.harness_other_held, r.harness_preferred_weekly_reset_at, r.harness_other_weekly_reset_at, r.registration_evidence_generation, r.registration_evidence_nonce, r.registration_evidence_epoch, r.snapshot_departed_generation, r.snapshot_departed_nonce, r.snapshot_departed_epoch, r.repo_agent_source_commit, r.repo_agent_source_required, r.agent_source_requested, r.agent_source_requested_basis, r.plan_agent_source, r.ci_fix_mr_iid, r.policy_required_head, r.policy_recovery_verified_generation, r.policy_recovery_verified_head, r.policy_hold_cause, r.policy_fresh_consumed_generation, r.policy_fresh_confirmed_generation, r.recovery_wait_detail, r.credential_switch_op_id, r.credential_switch_hold_op_id, r.credential_switch_hold_generation, r.credential_switch_hold_worker_id, r.credential_switch_hold_register_nonce, r.effort, r.model_source, r.effort_source, r.checkpoint_withheld_since, r.checkpoint_withheld_status_since, r.checkpoint_withheld_worker_id, r.checkpoint_withheld_generation, r.checkpoint_withheld_nonce, r.checkpoint_withheld_report_seq, r.model_provider_id, r.model_provider_revision, r.model_provider_key_mode, r.model_provider_key_secret_id, r.model_provider_key_rev, r.model_provider_limit_streak, r.claim_provenance_worker_id, r.claim_provenance_generation, r.health_owner_hold_since, r.followup_park_seq, r.followup_finalize_generation, r.codex_switch_target_secret_id, r.codex_switch_target_generation, r.codex_switch_target_op_id, r.codex_switch_target_auth_mode, r.codex_switch_target_material_revision, r.codex_switch_target_account_key, r.codex_switch_target_account_revision, r.ci_autofix_enabled, r.fresh_hold_version, r.checkpoint_tip_generation, r.checkpoint_tip_generation_tip, r.publication_auth_hold_generation, rp.path_with_namespace AS repo_path, w.name AS worker_name,
+       c.forge_type,
+       i.web_url                 AS issue_web_url,   -- PRD #411: the forge issue's web URL for the run's clickable #<iid> link
+       -- PRD #4173 M6: the issue tracker project short name of a LINKED repo (empty for an unlinked or repo-less run),
+       -- so the handler derives the run's issue_key without a per-row repo read.
+       COALESCE(CASE WHEN rp.issue_tracker_connection_id IS NOT NULL AND rp.issue_tracker_project_short <> '' THEN rp.issue_tracker_project_short END, '')::text AS issue_tracker_project_short,
+       -- PRD #320 D8: the DISPLAY priority class from the ONE SQL function, so the
+       -- Runs-list pill and ClaimRun's ORDER BY are the same decision. @background_grace_cutoff
+       -- (now − RUN_BACKGROUND_GRACE) is the D4 fail-open flag: a demoted run created
+       -- before it reads as stale → class ` + "`" + `restored` + "`" + ` (past grace) rather than ` + "`" + `background` + "`" + `.
+       fn_run_priority_class(r.kind, r.priority, r.created_at < $1) AS priority_class,
+       rv.verdict                AS judge_verdict,
+       -- issue #1418: does this run have an available recovery capture to export? The
+       -- capture half of the read-path landing_state derivation (workersvc.DeriveLandingState),
+       -- owner-scoped and riding idx_recovery_captures_run_owner (run_id, user_id). The
+       -- correlated EXISTS is cast to boolean so sqlc types it as a usable bool (an uncast
+       -- EXISTS types as interface{}); the inner alias c is the subquery's recovery_captures,
+       -- distinct from the outer forge_connections c.
+       (EXISTS (SELECT 1 FROM recovery_captures c WHERE c.run_id = r.id AND c.user_id = r.user_id AND c.state = 'available'))::boolean AS has_available_capture,
+       -- issue #4082: is a plan / code cross-check LIVE for this run? Presence only (no
+       -- findings, verdict, model or deadline). Both are scalar EXISTS in the select list, so
+       -- they cannot fan the list out or move the LIMIT. The planner may run one as a
+       -- per-row SubPlan or as a single hashed scan of the live checks (measured on #4082
+       -- with generic plans: low single-digit ms either way). The bodies are
+       -- copies of the health probes and must stay in step with them:
+       --   plan: HasLivePlanCrossCheck (plan_cross_check.sql), plus the kind guard below.
+       --   code: GetLiveCodeCrossCheckDeadline (code_cross_check.sql), with now() for @server_now.
+       (EXISTS (
+           SELECT 1 FROM cross_checks cc
+           JOIN runs lead ON lead.id = cc.lead_run_id
+           WHERE lead.id = r.id AND (lead.plan_cross_check_required OR lead.plan_cross_check_gated)
+             -- mirrors runkind.PlanCrossCheckable, which health.go applies in Go
+             AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework')
+             AND cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending'
+             AND cc.lead_claim_generation = lead.claim_generation
+             AND lead.status IN ('claimed', 'running') AND lead.claim_released_at IS NULL
+             AND cc.deadline_at > now()
+       ))::boolean AS has_live_plan_cross_check,
+       (EXISTS (
+           SELECT 1
+           FROM runs lead
+           JOIN cross_checks cc ON cc.lead_run_id = lead.id
+           JOIN runs child ON child.id = cc.checker_run_id
+           WHERE lead.id = r.id AND lead.status = 'running'
+            AND lead.code_cross_check_required AND NOT lead.report_only
+            AND lead.fix_verdict IS DISTINCT FROM 'not_code'
+            AND lead.claim_released_at IS NULL AND cc.lead_claim_generation = lead.claim_generation
+            AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework','task')
+            AND lead.harness IN ('claude','codex')
+            AND cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL
+            AND cc.deadline_at > now()
+            AND child.target_run_id = lead.id AND child.kind = 'cross_check'
+            AND child.user_id = lead.user_id AND child.worker_id = lead.worker_id
+            AND child.harness IN ('claude','codex') AND child.harness <> lead.harness
+            AND child.harness = cc.checker_harness
+            AND child.status IN ('queued','claimed','running')
+       ))::boolean AS has_live_code_cross_check
+FROM runs r
+LEFT JOIN repos rp ON rp.id = r.repo_id
+LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the per-run MR/PR noun (PRD #65 D2); every repo has a connection
+LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
+LEFT JOIN workers w ON w.id = r.worker_id
+LEFT JOIN run_reviews rv
+       ON rv.target_run_id = r.id      -- UNIQUE target_run_id → at most one row (PRD #98 M4)
+      AND rv.user_id = r.user_id       -- self-standing owner scope; see the note above
+WHERE r.user_id = $2
+  AND r.id = ANY($3::uuid[])
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+ORDER BY r.created_at DESC, r.id
+`
+
+type ListRunsForUserByIDsParams struct {
+	BackgroundGraceCutoff pgtype.Timestamptz `json:"background_grace_cutoff"`
+	UserID                uuid.UUID          `json:"user_id"`
+	Ids                   []uuid.UUID        `json:"ids"`
+}
+
+type ListRunsForUserByIDsRow struct {
+	Run                      Run         `json:"run"`
+	RepoPath                 pgtype.Text `json:"repo_path"`
+	WorkerName               pgtype.Text `json:"worker_name"`
+	ForgeType                pgtype.Text `json:"forge_type"`
+	IssueWebUrl              pgtype.Text `json:"issue_web_url"`
+	IssueTrackerProjectShort string      `json:"issue_tracker_project_short"`
+	PriorityClass            string      `json:"priority_class"`
+	JudgeVerdict             pgtype.Text `json:"judge_verdict"`
+	HasAvailableCapture      bool        `json:"has_available_capture"`
+	HasLivePlanCrossCheck    bool        `json:"has_live_plan_cross_check"`
+	HasLiveCodeCrossCheck    bool        `json:"has_live_code_cross_check"`
+}
+
+// ListRunsForUser's rows for a given set of the owner's run ids (the Slack App Home decorates the
+// ids of ListOpenDecisionRunIDsForUser). The SELECT list, FROM and JOINs below are a VERBATIM
+// copy of ListRunsForUser's, so the generated row has the identical field set and a caller
+// converts it with store.ListRunsForUserRow(row); the two must stay identical (a no-DB test in
+// the store package pins it, and a compile-time conversion there fails on a field drift). The WHERE
+// keeps the owner scope and the kind filter, and replaces the repo / issue narrowings with the id
+// set. Rows come newest first; a caller that needs the id list's order restores it itself.
+// No LIMIT: callers pass at most 50 ids. @background_grace_cutoff is the same fail-open flag as
+// in ListRunsForUser.
+// PRD #1908: LEFT JOINs so a repo-less JOB run (repo_id NULL) is listed with NULL repo_path and
+// forge_type. Every other listed kind has a repo and a connection, so its row is unchanged.
+func (q *Queries) ListRunsForUserByIDs(ctx context.Context, arg ListRunsForUserByIDsParams) ([]ListRunsForUserByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listRunsForUserByIDs, arg.BackgroundGraceCutoff, arg.UserID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunsForUserByIDsRow{}
+	for rows.Next() {
+		var i ListRunsForUserByIDsRow
 		if err := rows.Scan(
 			&i.Run.ID,
 			&i.Run.UserID,

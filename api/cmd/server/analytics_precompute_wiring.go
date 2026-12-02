@@ -15,11 +15,10 @@ import (
 // before the last one (the usage fold pass must stay last), and the scheduler that pass drives.
 // With interval 0 (the setting is off) it returns passes unchanged and a nil scheduler: nothing is
 // constructed and nothing is registered. ctx is the process context: cancelling it cancels a
-// running build. historyRetention is the configured UZI_HISTORY_RETENTION (0 when off), carried
-// into the stored builds so their PR outcomes derive the close retention horizon (issue #4892).
-// The caller must call the scheduler's Stop at shutdown, after the sweeper has
-// stopped and before the pool closes.
-func wireAnalyticsPrecompute(ctx context.Context, pool *pgxpool.Pool, interval, historyRetention time.Duration, passes []sweeper.Pass) ([]sweeper.Pass, *analyticsprecompute.Scheduler) {
+// running build. The caller must call the scheduler's Stop at shutdown, after the sweeper has
+// stopped and before the pool closes. historyRetention is the configured UZI_HISTORY_RETENTION
+// horizon (0 = off). It governs stored PR close coverage and the Capacity slots retention reason.
+func wireAnalyticsPrecompute(ctx context.Context, pool *pgxpool.Pool, interval time.Duration, passes []sweeper.Pass, historyRetention time.Duration) ([]sweeper.Pass, *analyticsprecompute.Scheduler) {
 	if interval <= 0 {
 		return passes, nil
 	}

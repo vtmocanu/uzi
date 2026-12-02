@@ -56,8 +56,9 @@ type analyticsDeps struct {
 	begin     store.AnalyticsBeginner
 	tzLoader  func(string) (*time.Location, error)
 
-	// historyRetention is the configured UZI_HISTORY_RETENTION (issue #4695), 0 when off. The PR
-	// outcomes reader derives the close retention horizon from it (issue #4892).
+	// historyRetention is the configured UZI_HISTORY_RETENTION horizon (0 = off).
+	// It governs PR close coverage and marks old Capacity slots buckets outside_retention.
+	// Live handlers and stored builders use the same setting.
 	historyRetention time.Duration
 	// prOutcomesMemo, when non-nil, caches the PR outcomes result per reader parameter set. Only
 	// buildAllTimeDocs sets it, for the one call, so the Spend variants of a stored build share one
@@ -80,6 +81,12 @@ type analyticsDeps struct {
 	// that provider's statement. db is the savepoint transaction, so a test can run raw SQL on
 	// it; a returned error is handled as that gauge read's error. Nil in production.
 	beforeGauge func(ctx context.Context, db store.DBTX, provider string) error
+
+	// beforeSlots, when non-nil, runs inside the snapshot after plan_cache_mode is forced to
+	// force_custom_plan and before the Capacity slots statement. db is the snapshot transaction, so
+	// a test can read the setting back or run raw SQL on it; a returned error fails the read. Nil in
+	// production.
+	beforeSlots func(ctx context.Context, db store.DBTX) error
 
 	// vaultBudget overrides capacityVaultObserveBudget when positive (tests only).
 	vaultBudget time.Duration

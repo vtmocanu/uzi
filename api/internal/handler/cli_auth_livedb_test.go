@@ -542,6 +542,13 @@ func TestCLIRejectsBearerOnCookieOnlyRoutesLiveDB(t *testing.T) {
 		{"template list (prompt bodies, D5)", http.MethodGet, "/api/agent-templates"},
 		{"template get (prompt body, D5)", http.MethodGet, "/api/agent-templates/" + tplID.String()},
 		{"template rendered (prompt body, D5)", http.MethodGet, "/api/agent-templates/" + tplID.String() + "/rendered"},
+		// PRD #4849: only GET/PUT /api/me/slack/prefs are Bearer-reachable. The four older /me/slack
+		// routes (link state, the notify master switch, the member-id override and the test DM) stay
+		// cookie-only, so the prefs group's requireUser must not have widened them.
+		{"slack link state (only /prefs is Bearer-reachable)", http.MethodGet, "/api/me/slack/"},
+		{"slack notify master switch", http.MethodPut, "/api/me/slack/notify"},
+		{"slack member-id override", http.MethodPut, "/api/me/slack/override"},
+		{"slack test DM", http.MethodPost, "/api/me/slack/test-dm"},
 		// Issue #4784: per-user module documents are cookie-only (requireAuth). A uzc_ on
 		// requireUser would skip CSRF on the writes.
 		{"module user data read", http.MethodGet, "/api/modules/notes/user-data/"},

@@ -142,6 +142,8 @@ func writeCIFixCreateError(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusNotFound, "repo not found")
 	case errors.Is(err, workersvc.ErrActiveFixExists):
 		httpx.Error(w, http.StatusConflict, "an active CI-fix run already exists for this ref")
+	case errors.Is(err, workersvc.ErrCIFixReservedEvalRef):
+		httpx.Error(w, http.StatusConflict, workersvc.ErrCIFixReservedEvalRef.Error())
 	case errors.Is(err, workersvc.ErrBranchInUse):
 		httpx.Error(w, http.StatusConflict, "an active run already occupies this branch")
 	default:

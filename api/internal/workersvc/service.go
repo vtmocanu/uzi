@@ -598,6 +598,11 @@ type Store interface {
 	// instant so submitApproval can log what CreateApprovePlanInput saw (issue #260).
 	GetRunMilestoneFreezeSnapshot(ctx context.Context, id uuid.UUID) (store.GetRunMilestoneFreezeSnapshotRow, error)
 	ListRunsForUser(ctx context.Context, arg store.ListRunsForUserParams) ([]store.ListRunsForUserRow, error)
+	// ListOpenDecisionRunIDsForUser and ListRunsForUserByIDs feed the Slack App Home's decision list
+	// (PRD #4848): the owner's waiting runs as ids (at most OpenDecisionFetchLimit), then those runs
+	// decorated through the run list's row shape.
+	ListOpenDecisionRunIDsForUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
+	ListRunsForUserByIDs(ctx context.Context, arg store.ListRunsForUserByIDsParams) ([]store.ListRunsForUserByIDsRow, error)
 	// ListRunUsageTotalsForRuns reads the rollup totals for a page of runs (issue #1620):
 	// the Runs list no longer LEFT-joins run_usage_totals, whose generic plan re-folded the
 	// view once per run row.
@@ -2289,6 +2294,21 @@ type Service struct {
 	codexSelectHook            func(ctx context.Context)
 	codexSelectLockedHook      func(ctx context.Context)
 	codexSelectBeforeFenceHook func(ctx context.Context, picked uuid.UUID)
+	// freezeAfterReadHook is a test-only seam in freezeProviderSource (PRD #4540 D25): it runs after the
+	// freeze's first source read, so the transaction already has its snapshot, and before the definition-row
+	// lock and the grant re-read. A test commits a named-grant revoke here to prove the freeze reads the
+	// grant on a fresh READ COMMITTED snapshot.
+	freezeAfterReadHook func(ctx context.Context)
+	// operatorGrantCheckHook is a test-only seam in assembleOperatorBinding (PRD #4540 R9): it runs after the
+	// preliminary identity reads and immediately before the one-statement grant read, so a test can commit a
+	// revoke, a rotation or an all-users change at exactly the split-read point. Nil in production.
+	operatorGrantCheckHook func(ctx context.Context)
+	// inheritAfterSecretLockHook is the test-only seam of inheritOperatorBinding (PRD #4540 R9, D25): it runs
+	// after the per-user secret lock (so the transaction has already taken a snapshot, which a stricter
+	// isolation would keep) and BEFORE the definition-row lock. A test commits a named-grant revoke here to
+	// prove the grant is read on a fresh READ COMMITTED snapshot.
+	// Nil in production.
+	inheritAfterSecretLockHook func(ctx context.Context)
 	// createBeforeCommitHook is a test-only seam in createRunAtomic: it runs with the created run
 	// inserted in the open transaction, right before that transaction's COMMIT, on every
 	// transactional create path. Nil in production.
@@ -9145,6 +9165,24 @@ func (s *Service) ListRunsForUser(ctx context.Context, userID uuid.UUID, repoID 
 		arg.IssueIid = pgtype.Int8{Int64: *issueIID, Valid: true}
 	}
 	return s.q.ListRunsForUser(ctx, arg)
+}
+
+// ListRunsForUserByIDs returns the user's own runs among ids, in the run list's row shape
+// (store.ListRunsForUserRow converts from it), for the Slack App Home's decision list (PRD #4848).
+// The cutoff is ListRunsForUser's, so the priority class reads the same. More than
+// OpenDecisionFetchLimit ids is refused with ErrTooManyRunIDs, and an empty list issues no query.
+func (s *Service) ListRunsForUserByIDs(ctx context.Context, userID uuid.UUID, ids []uuid.UUID) ([]store.ListRunsForUserByIDsRow, error) {
+	if len(ids) > OpenDecisionFetchLimit {
+		return nil, ErrTooManyRunIDs
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.q.ListRunsForUserByIDs(ctx, store.ListRunsForUserByIDsParams{
+		UserID:                userID,
+		Ids:                   ids,
+		BackgroundGraceCutoff: pgconv.Time(s.now().Add(-s.p.WorkerBackgroundGrace)),
+	})
 }
 
 // RunUsageTotalsForRuns returns the rollup usage totals for the given runs, keyed by run id

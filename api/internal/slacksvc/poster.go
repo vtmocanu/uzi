@@ -2,12 +2,21 @@ package slacksvc
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/slack-go/slack"
 )
+
+// ErrSlackBotTokenNotConfigured is what a production poster call that needs the bot token returns
+// when none is set (the default state of a fresh install). It is not a fault: the App Home publisher
+// tells it apart (errors.Is) from a failing Slack or settings read, so an install with no token
+// stays quiet.
+var ErrSlackBotTokenNotConfigured = errors.New("slack: bot token not configured")
 
 // slackPoster is the production Poster: it builds a bot-token Web API client per
 // call from the CURRENT token (settings.SlackBotToken) so a hot token rotation is
@@ -15,23 +24,45 @@ import (
 type slackPoster struct {
 	botToken func(context.Context) (string, error)
 	client   *http.Client
-	apiURL   string // "" = real Slack (set by tests)
+	apiURL   string       // "" = real Slack (set by tests)
+	budget   *SlackBudget // chat.update, views.publish and chat.getPermalink admission; nil = unlimited
+
+	// installKeys caches the resolved installation key per bot-token digest (InstallClient in
+	// home_poster.go). Guarded by installMu.
+	installMu   sync.Mutex
+	installKeys map[[sha256.Size]byte]string
 }
 
 // NewPoster builds the production Poster. botToken reads the current bot token;
-// client bounds the outbound calls (SlackHTTPTimeout).
-func NewPoster(botToken func(context.Context) (string, error), client *http.Client) Poster {
-	return &slackPoster{botToken: botToken, client: client}
+// client bounds the outbound calls (SlackHTTPTimeout). budget gates chat.update (Update and
+// UpdateBlocks), views.publish and chat.getPermalink (the App Home calls, kept off the Poster
+// interface: see home_poster.go) at the priority carried by WithSlackPriority; nil means unlimited.
+func NewPoster(botToken func(context.Context) (string, error), client *http.Client, budget *SlackBudget) Poster {
+	return &slackPoster{botToken: botToken, client: client, budget: budget}
 }
 
 func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
-	tok, err := p.botToken(ctx)
+	tok, err := p.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if tok == "" {
-		return nil, errors.New("slack: bot token not configured")
+	return p.newClient(tok), nil
+}
+
+// token reads the CURRENT bot token (one read per call), refusing an unset one.
+func (p *slackPoster) token(ctx context.Context) (string, error) {
+	tok, err := p.botToken(ctx)
+	if err != nil {
+		return "", err
 	}
+	if tok == "" {
+		return "", ErrSlackBotTokenNotConfigured
+	}
+	return tok, nil
+}
+
+// newClient builds a Web API client for tok on the poster's HTTP client and API URL.
+func (p *slackPoster) newClient(tok string) *slack.Client {
 	opts := []slack.Option{}
 	if p.client != nil {
 		opts = append(opts, slack.OptionHTTPClient(p.client))
@@ -43,7 +74,12 @@ func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
 		}
 		opts = append(opts, slack.OptionAPIURL(base))
 	}
-	return slack.New(tok, opts...), nil
+	return slack.New(tok, opts...)
+}
+
+// NextAdmission is when the chat.update budget next admits a write at prio (zero: unlimited).
+func (p *slackPoster) NextAdmission(method string, prio Priority) time.Time {
+	return p.budget.NextAdmit(method, prio)
 }
 
 func (p *slackPoster) OpenDM(ctx context.Context, slackUserID string) (string, error) {
@@ -76,7 +112,11 @@ func (p *slackPoster) Update(ctx context.Context, channelID, ts, text string) er
 	if err != nil {
 		return err
 	}
+	if !p.budget.Admit(MethodChatUpdate, slackPriority(ctx)) {
+		return ErrSlackBudgetDenied
+	}
 	_, _, _, err = c.UpdateMessageContext(ctx, channelID, ts, slack.MsgOptionText(text, false))
+	p.budget.Observe(MethodChatUpdate, err)
 	return err
 }
 
@@ -100,8 +140,12 @@ func (p *slackPoster) UpdateBlocks(ctx context.Context, channelID, ts, fallbackT
 	if err != nil {
 		return err
 	}
+	if !p.budget.Admit(MethodChatUpdate, slackPriority(ctx)) {
+		return ErrSlackBudgetDenied
+	}
 	_, _, _, err = c.UpdateMessageContext(ctx, channelID, ts,
 		slack.MsgOptionText(fallbackText, false), slack.MsgOptionBlocks(blocks...))
+	p.budget.Observe(MethodChatUpdate, err)
 	return err
 }
 
@@ -131,6 +175,15 @@ func (p *slackPoster) AddReaction(ctx context.Context, channelID, ts, emoji stri
 		return err
 	}
 	return c.AddReactionContext(ctx, emoji, slack.NewRefToMessage(channelID, ts))
+}
+
+func (p *slackPoster) DeleteMessage(ctx context.Context, channelID, ts string) error {
+	c, err := p.api(ctx)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.DeleteMessageContext(ctx, channelID, ts)
+	return err
 }
 
 func (p *slackPoster) LookupUserByEmail(ctx context.Context, email string) (string, error) {

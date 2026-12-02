@@ -27,7 +27,7 @@ func passNames(ps []sweeper.Pass) []string {
 }
 
 func TestWireAnalyticsPrecomputeOnPlacesPassBeforeUsageFold(t *testing.T) {
-	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 4*time.Hour, 0, fakePasses())
+	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 4*time.Hour, fakePasses(), 0)
 	if sched == nil {
 		t.Fatal("no scheduler with the setting on")
 	}
@@ -42,7 +42,7 @@ func TestWireAnalyticsPrecomputeOnPlacesPassBeforeUsageFold(t *testing.T) {
 }
 
 func TestWireAnalyticsPrecomputeOffRegistersNothing(t *testing.T) {
-	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 0, 0, fakePasses())
+	got, sched := wireAnalyticsPrecompute(context.Background(), nil, 0, fakePasses(), 0)
 	if sched != nil {
 		t.Fatal("a scheduler was constructed with the setting off")
 	}
@@ -74,7 +74,7 @@ func TestMainWiresAnalyticsPrecomputeAndWait(t *testing.T) {
 	}
 	text := string(src)
 	for _, want := range []string{
-		"= wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, cfg.HistoryRetention, sweepPasses)",
+		"= wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses, cfg.HistoryRetention)",
 		"analyticsPrecompute.Stop()",
 	} {
 		if !strings.Contains(text, want) {

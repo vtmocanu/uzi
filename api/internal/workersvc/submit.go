@@ -94,6 +94,12 @@ type SubmitInputOptions struct {
 	// either and keep the unchanged paths.
 	Precondition func(ctx context.Context, q *store.Queries, run store.Run) error
 	ClientRef    uuid.UUID
+	// PostWrite is the claimed path's post-write hook (PRD #4845): it runs on the tx-bound queries
+	// after the verdict (and any server-side reject) was written and immediately BEFORE COMMIT, on
+	// every commit branch of the claimed transaction. A non-nil error rolls the transaction back
+	// with nothing written. Only the claimed Slack path sets it (SlackGatePostWrite records the
+	// decided revision in the verdict's own transaction); web, CLI and ordinary approvals leave it nil.
+	PostWrite func(ctx context.Context, q *store.Queries, run store.Run) error
 	// fanOutSink, set only by the claimed transaction, receives the server-side reject fan-out
 	// instead of running it, so it can run on the outer service after COMMIT.
 	fanOutSink *func(outer *Service)

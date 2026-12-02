@@ -237,13 +237,25 @@ const (
 // row's lock and parks the undelivered claim instead. A 55P03 (the credential row is held by a
 // concurrent disable) rolls back and retries, bounded like finishRunClaim, and past the budget
 // returns the error with no payload and no mutation. With no transaction source (fake-store
-// unit tests) there is no fenced re-check and the payload is delivered as assembled.
+// unit tests) there is no fenced re-check: a per-user-key or vendor chat is delivered as assembled, and an
+// organization-funded chat (a payload binding or a frozen row in operator mode) is refused with
+// errClaimRecoveryNoTx and delivers nothing.
 func (s *Service) finishChatClaim(ctx context.Context, wkr store.Worker, run store.Run, payload *ChatClaimPayload) (*ChatClaimPayload, error) {
 	if s.txBeginner == nil {
+		// PRD #4540 R9: an organization-funded chat's final decision needs the definition-row fence, which
+		// only a transaction gives. Without one it refuses to deliver rather than hand out the key unchecked.
+		if payload != nil && payload.Secrets.Provider != nil && payload.Secrets.Provider.KeyMode == providerKeyModeOperator ||
+			run.ModelProviderKeyMode.Valid && run.ModelProviderKeyMode.String == providerKeyModeOperator {
+			return nil, fmt.Errorf("%w: an organization-funded chat claim needs a transaction", errClaimRecoveryNoTx)
+		}
 		return payload, nil
 	}
+	var binding *ClaimProviderBinding
+	if payload != nil {
+		binding = payload.Secrets.Provider
+	}
 	for attempt := 1; ; attempt++ {
-		outcome, err := s.finishChatClaimTx(ctx, wkr, run)
+		outcome, err := s.finishChatClaimTx(ctx, wkr, run, binding)
 		if err == nil {
 			switch outcome {
 			case chatFinishParked:
@@ -274,8 +286,11 @@ func (s *Service) finishChatClaim(ctx context.Context, wkr store.Worker, run sto
 // here: the chat parks) or waits for this decision (the claim was issued first and finishes,
 // D3). A missing credential row is not this classification. A NULL recorded credential with an
 // account-reset marker newer than the chat parks it on credentials_reset (PRD #3989 review rework).
-func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run store.Run) (chatFinishOutcome, error) {
-	tx, err := s.txBeginner.Begin(ctx)
+func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run store.Run, binding *ClaimProviderBinding) (chatFinishOutcome, error) {
+	// READ COMMITTED explicitly (PRD #4540 R9, D18): a named-grant revoke locks the definition row without
+	// updating it, so the grant read after the definition lock sees the committed revoke only when each
+	// statement takes a fresh snapshot, never under a repeatable-read database default.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return chatFinishIdle, err
 	}
@@ -290,20 +305,21 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 	if err != nil {
 		return chatFinishIdle, err
 	}
-	if locked.Status != "claimed" || locked.Kind != runkind.Chat {
-		return chatFinishIdle, nil // cancelled or reclaimed since: deliver nothing
+	if locked.Status != "claimed" || locked.Kind != runkind.Chat || locked.ClaimGeneration != run.ClaimGeneration {
+		return chatFinishIdle, nil // cancelled or reclaimed (a same-worker reclaim bumps the generation) since: deliver nothing
 	}
-	if providerBoundRun(locked) {
+	if providerBoundRun(locked) || binding != nil {
 		// PRD #4320 module 5 (D9): same lock order as the vendor arm (the chat row, then the frozen key
 		// row FOR SHARE NOWAIT, a 55P03 retried by finishChatClaim) and the same outcome: an undelivered
 		// claim parks (chatFinishParked), here with the provider reason, never on a vendor credential.
-		reason, err := s.lockedProviderRefusal(ctx, q, locked)
+		// PRD #4540 R9: it also runs for a payload binding on an unbound row (refused as stale).
+		reason, err := s.lockedProviderRefusal(ctx, q, locked, binding)
 		if err != nil {
 			return chatFinishIdle, err
 		}
 		if reason != "" {
 			n, err := q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: reason,
+				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: reason,
 			})
 			if err != nil {
 				return chatFinishIdle, fmt.Errorf("park chat on %s: %w", reason, err)
@@ -326,7 +342,7 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 			return chatFinishIdle, err
 		case disabled:
 			n, err := q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: holdCredentialDisabled,
+				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: holdCredentialDisabled,
 			})
 			if err != nil {
 				return chatFinishIdle, fmt.Errorf("park chat on credential_disabled: %w", err)
@@ -351,7 +367,7 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 		}
 		if reset {
 			n, err := q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: holdCredentialsReset,
+				ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: holdCredentialsReset,
 			})
 			if err != nil {
 				return chatFinishIdle, fmt.Errorf("park chat on credentials_reset: %w", err)
@@ -393,7 +409,7 @@ func (s *Service) chatCreatedBeforeReset(ctx context.Context, run store.Run) (bo
 // account reset (PRD #3989 M3).
 func (s *Service) parkChatCredentialDisabled(ctx context.Context, wkr store.Worker, run store.Run, holdReason string) error {
 	n, err := s.q.ParkCredentialDisabledChatRun(ctx, store.ParkCredentialDisabledChatRunParams{
-		ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), HoldReason: holdReason,
+		ID: run.ID, WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration, HoldReason: holdReason,
 	})
 	if err != nil {
 		return fmt.Errorf("park chat on %s: %w", holdReason, err)
@@ -594,7 +610,9 @@ func (s *Service) createChatRunBound(ctx context.Context, params store.CreateCha
 	if s.txBeginner == nil {
 		return store.Run{}, errProviderCreateRequiresTx
 	}
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED explicitly (PRD #4540 D18, D25): the freeze reads the grant after the definition-row
+	// lock, so a repeatable-read database default must not decide the grant on the first snapshot.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.Run{}, err
 	}
@@ -766,7 +784,9 @@ func (s *Service) continueChatBound(ctx context.Context, src store.Run, params s
 	if s.txBeginner == nil {
 		return store.Run{}, errProviderCreateRequiresTx
 	}
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED explicitly (PRD #4540 D18, D25): an organization-funded binding reads its grant after
+	// the definition-row lock, so a repeatable-read database default must not decide it on the first snapshot.
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.Run{}, err
 	}

@@ -113,6 +113,7 @@ func TestScheduleFireRefusalMapsThroughSkipReasons(t *testing.T) {
 		{workersvc.ErrProviderModelUnmapped, "provider_model_unmapped"},
 		{workersvc.ErrProviderBindingStale, "provider_binding_stale"},
 		{workersvc.ErrProviderDestinationNotAllowed, "provider_destination_not_allowed"},
+		{fmt.Errorf("wrapped: %w", workersvc.ErrProviderNotGranted), "provider_not_granted"},
 		{workersvc.ErrCredentialOverrideProviderSource, "credential_override_provider_source"},
 	} {
 		got, ok := scheduleFireRefusal(tc.err)

@@ -38,10 +38,24 @@ export const REFUSAL_LABELS: Record<Refusal, string> = {
   provider_binding_stale: "The model provider binding is out of date",
   provider_destination_not_allowed: "The model provider destination is not allowed",
   credential_override_provider_source: "A token choice does not apply to this model provider",
+  provider_not_granted: "The model provider is no longer shared with you",
 };
 
-export function startRefusalLabel(refusal: Refusal): string {
-  return REFUSAL_LABELS[refusal] ?? "Refused";
+type RefusalDetail = StartPreview["refusal_detail"];
+
+// PRD #4540 R7: a detail that changes what the user can do replaces the generic label. `not_granted`
+// means the selected organization-funded provider is no longer shared with the caller; the other
+// details refine reasons the label already names.
+const REFUSAL_DETAIL_LABELS: Partial<Record<NonNullable<RefusalDetail>, string>> = {
+  not_granted: "The model provider is not shared with you",
+};
+
+export function refusalDetailLabel(detail: RefusalDetail | undefined): string | undefined {
+  return detail ? REFUSAL_DETAIL_LABELS[detail] : undefined;
+}
+
+export function startRefusalLabel(refusal: Refusal, detail?: RefusalDetail): string {
+  return refusalDetailLabel(detail) ?? REFUSAL_LABELS[refusal] ?? "Refused";
 }
 
 // startPreviewRequest builds the request FROM runStartBody, so a preview submits exactly
@@ -173,7 +187,7 @@ function branchView(
   fixed: FixedView,
 ): BranchView {
   if (alt.refusal) {
-    return { harness: alt.harness, refusal: startRefusalLabel(alt.refusal), credential: null, model: null, effort: null };
+    return { harness: alt.harness, refusal: startRefusalLabel(alt.refusal, alt.refusal_detail), credential: null, model: null, effort: null };
   }
   // The type documents that an alternative carries no worker_model: it is always the GET cell.
   const m = modelCell(effective, alt.harness);
@@ -203,7 +217,7 @@ export function startPreviewView(preview: StartPreview, effective: EffectiveSett
     harnessSource: hv ? modelSettingSourceLabel("harness", hv.source) : null,
     chosenAtCreate: hv !== null && hv.value === null,
     notes: hv ? noteWords(hv.notes) : [],
-    refusal: preview.refusal ? startRefusalLabel(preview.refusal) : null,
+    refusal: preview.refusal ? startRefusalLabel(preview.refusal, preview.refusal_detail) : null,
     credential: credentialLabel(preview.credential),
     model: null as ValueView | null,
     effort: null as ValueView | null,

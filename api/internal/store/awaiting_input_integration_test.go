@@ -61,7 +61,12 @@ func setupAwaitingInput(ctx context.Context, t *testing.T, dsn string) (*awaitin
 		 VALUES ($1, $2, $3, $4, 1, 't', 'd', 'running')`, runID, userID, repoID, workerID)
 
 	return &awaitingInputFixture{q: store.New(pool), pool: pool, userID: userID, repoID: repoID, workerID: workerID, runID: runID},
-		func() { pool.Close() }
+		func() {
+			// The user's runs go first (a Slack anchor and the run's messages cascade with them), then the
+			// user, whose connections and repos cascade, so a rerun on the same database starts clean.
+			dropFixtureUser(ctx, pool, userID)
+			pool.Close()
+		}
 }
 
 func pgT(s string) pgtype.Text { return pgtype.Text{String: s, Valid: true} }

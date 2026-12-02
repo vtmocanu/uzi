@@ -27,6 +27,8 @@ type GateStore interface {
 	// longer matches the anchor is superseded and refused server-side, independent of
 	// the best-effort message edit.
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	// GetSlackDeliveryForUser feeds the delivery verifier the card edits go through (PRD #4845).
+	GetSlackDeliveryForUser(ctx context.Context, id uuid.UUID) (pgtype.Text, error)
 }
 
 // PlanGateSubmitter is the slice of the run service the gatekeeper drives: read a
@@ -120,14 +122,30 @@ type Gatekeeper struct {
 
 	limiter *Limiter
 	opener  ModalOpener
+
+	// onDecision is told, without blocking, when a press landed a gate verdict (PRD #4845: the
+	// card writer refreshes the root). Nil = nobody listens.
+	onDecision func(runID uuid.UUID)
 }
+
+// SetOnDecision registers the listener told after a gate press landed a verdict. Call once at
+// startup; the listener must not block.
+func (g *Gatekeeper) SetOnDecision(fn func(runID uuid.UUID)) { g.onDecision = fn }
 
 // NewGatekeeper builds a Gatekeeper. poster is the shared bot-token Slack surface.
 func NewGatekeeper(s GateStore, svc PlanGateSubmitter, poster Poster, logger *slog.Logger) *Gatekeeper {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Gatekeeper{store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, logger)}
+	return &Gatekeeper{store: s, svc: svc, poster: poster, logger: logger, decider: newGateDecider(svc, s, poster, nil, logger)}
+}
+
+// SetDeliveryVerifier shares the process's delivery verifier, so the card edits a press makes
+// re-resolve the owner's DM through the one cache the notifier uses. Call once at startup.
+func (g *Gatekeeper) SetDeliveryVerifier(v *DeliveryVerifier) {
+	if v != nil {
+		g.decider.verifier = v
+	}
 }
 
 // SetLimiter wires the per-user flood window shared with the interactive path; the two buttons
@@ -195,7 +213,7 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	// gate was resolved from another surface (web UI, timeout, sweeper) already.
 	if run.Status != "awaiting_approval" {
 		if anchorErr == nil && anchor.GateState.String == gateStateSubmitting {
-			g.decider.reconcile(ctx, anchor)
+			g.decider.reconcile(ctx, user.ID, anchor)
 		}
 		g.ephemeral(ctx, a, "This plan was already handled (the run is now "+EscapeMrkdwn(run.Status)+").")
 		return
@@ -208,6 +226,11 @@ func (g *Gatekeeper) HandleBlockAction(ctx context.Context, a BlockAction) {
 	// gate_ts — the plan it was showing has been superseded by a newer one — and any click
 	// whose container is not the anchor's channel: a coordinate pair, never a ts alone.
 	if anchorErr != nil || !anchor.GateTs.Valid || anchor.GateTs.String != a.MessageTS || a.ChannelID != anchor.ChannelID {
+		g.ephemeral(ctx, a, gateSupersededText)
+		return
+	}
+	// PRD #4845: an anchor whose delivery was invalidated is superseded whatever its ts says.
+	if anchor.DeliveryInvalidatedAt.Valid {
 		g.ephemeral(ctx, a, gateSupersededText)
 		return
 	}
@@ -240,6 +263,14 @@ func (g *Gatekeeper) decide(ctx context.Context, a BlockAction, slackID string, 
 	res := g.decider.decide(ctx, dec)
 	switch res.Outcome {
 	case gateLanded:
+		if g.onDecision != nil {
+			g.onDecision(anchor.RunID)
+		}
+		if res.Fallback != "" {
+			// The card edit did not reach Slack (a denied budget, an undeliverable owner, a moved
+			// anchor): the presser is told on the interaction's own channel.
+			g.ephemeral(ctx, a, res.Fallback)
+		}
 	case gateUncertain:
 		// wctx may be dead when the commit failed on its deadline: the notice gets its own.
 		nctx, cancel := writeContext(ctx)

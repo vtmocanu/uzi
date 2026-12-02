@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,20 +44,32 @@ type NotifierStore interface {
 	// (issue #1675): called once the DM is posted, or when the owner has no Slack link.
 	MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error
 	GetSlackRunMessage(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
+	InsertSlackRunAnchor(ctx context.Context, arg store.InsertSlackRunAnchorParams) (store.SlackRunMessage, error)
+	// ClearSlackRunGateIf closes the gate anchor only while it still shows the gate the caller
+	// closed (PRD #4845): gate_ts and gate_generation must match, fenced to the caller's anchor.
+	// pgx.ErrNoRows = the gate moved on, the anchor moved, or delivery is invalidated.
+	ClearSlackRunGateIf(ctx context.Context, arg store.ClearSlackRunGateIfParams) (store.SlackRunMessage, error)
+	// InvalidateSlackRunDelivery marks the run's anchor undeliverable (PRD #4845), idempotently;
+	// pgx.ErrNoRows = the anchor is no longer at the caller's coordinates.
+	InvalidateSlackRunDelivery(ctx context.Context, arg store.InvalidateSlackRunDeliveryParams) (store.SlackRunMessage, error)
+	// SwapSlackRunAnchor installs a replacement root over an INVALIDATED anchor (PRD #4845), a
+	// compare-and-swap on the old coordinates; pgx.ErrNoRows = another writer got there first.
+	SwapSlackRunAnchor(ctx context.Context, arg store.SwapSlackRunAnchorParams) (store.SlackRunMessage, error)
 	// GetAnswerSubmissionReceipt backs PublishQuestionCard's receipt read (PRD #4847).
 	GetAnswerSubmissionReceipt(ctx context.Context, arg store.GetAnswerSubmissionReceiptParams) (store.AnswerSubmissionReceipt, error)
-	UpsertSlackRunMessage(ctx context.Context, arg store.UpsertSlackRunMessageParams) (store.SlackRunMessage, error)
 	// ClearSlackRunGateUnclaimed clears the open-gate anchor when the run is resolved from EITHER
 	// surface (PRD #25 M4, cross-surface idempotency). It is refused (no row) while a claim holds
 	// the anchor (PRD #4847): a claimed decision is reconciled first, never overwritten.
 	ClearSlackRunGateUnclaimed(ctx context.Context, runID uuid.UUID) (store.SlackRunMessage, error)
 	// ClearSlackRunGateObserved is ClearSlackRunGateUnclaimed fenced on the observed gate_ts and
-	// gate_state: no row = the anchor moved (re-carded, re-claimed, state changed) and nothing
-	// was cleared. Never touches gate_decided_revision.
+	// gate_state and on the caller's anchor (PRD #4845): no row = the anchor moved (re-carded,
+	// re-claimed, state changed, delivery invalidated) and nothing was cleared. Never touches
+	// gate_decided_revision.
 	ClearSlackRunGateObserved(ctx context.Context, arg store.ClearSlackRunGateObservedParams) (store.SlackRunMessage, error)
 	// SetSlackRunGateGenUnclaimed records a FRESH gate anchor together with its plan generation
-	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer gate, and
-	// refused while a claim holds the anchor. No row = the write was refused.
+	// (PRD #41 Decision 10d), generation-guarded so a slow drain can't clobber a newer gate,
+	// fenced to the caller's anchor (PRD #4845), and refused while a claim holds the anchor. No
+	// row = the write was refused.
 	SetSlackRunGateGenUnclaimed(ctx context.Context, arg store.SetSlackRunGateGenUnclaimedParams) (store.SlackRunMessage, error)
 	// CountRunPlanMessages returns the number of kind='plan' run_messages for a run —
 	// the monotonic plan generation the notifier uses to tell a new plan version from a
@@ -121,6 +134,10 @@ type Poster interface {
 	// AddReaction adds an emoji reaction to a message — the ✅ ack on an accepted
 	// inbound thread reply (PRD #25 M5). Best-effort.
 	AddReaction(ctx context.Context, channelID, ts, emoji string) error
+	// DeleteMessage deletes a message the bot posted (chat.delete). Used only to retire a root
+	// the notifier posted and then lost the right to keep (a lost anchor insert or swap race);
+	// best-effort, the caller logs a failure.
+	DeleteMessage(ctx context.Context, channelID, ts string) error
 	// LookupUserByEmail resolves a workspace member's email to their Slack user id
 	// (users.lookupByEmail), for the email auto-match pass. A not-found or any other
 	// Slack error is returned to the caller, which treats it as "no match".
@@ -166,7 +183,7 @@ type Notifier struct {
 	msgCh chan chatMsgEvent
 	// qcardCh carries PublishQuestionCard requests (PRD #4847): a run's open question was
 	// just answered by a surface that is not the question card itself.
-	qcardCh chan uuid.UUID
+	qcardCh chan QuestionCardRequest
 	// qcards remembers what each run's question card was last edited to, so a redundant state
 	// event edits nothing. Owned by the serial drain like rootRenders; entries are dropped on a
 	// terminal event, so it tracks only live runs. A miss (restart) re-renders the card's current state once.
@@ -200,6 +217,31 @@ type Notifier struct {
 	// weeklyLimit returns the weekly-limit block of a run (PRD #4123), nil when it has none. nil
 	// until wired via WithWeeklyLimit; unwired parks render exactly as before.
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
+	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
+	verifier *DeliveryVerifier
+	// prefs reads the owner's notification preferences and records what they held back (PRD #4849).
+	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
+	prefs NotifyPrefsStore
+	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
+	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
+	// homeMarker is the App Home change signal (SetHomeMarker); nil = off. Read by every goroutine
+	// that marks a run, so it is an atomic pointer even though it is set before Run.
+	homeMarker atomic.Pointer[func(runID uuid.UUID)]
+	// cardSource is the run card source (SetRunCardSource); nil keeps today's root rendering.
+	cardSource atomic.Pointer[cardSourceBox]
+	// cardStore is the card bookkeeping slice of the store, discovered from the NotifierStore
+	// (*store.Queries has it). Without it the card writer stays off, whatever the source.
+	cardStore CardStore
+	// cards is the single card writer (PRD #4845 module 4): the only code that posts or edits a
+	// run's root once the card is active.
+	cards *cardWriter
+	// reconcileQueued holds the runs with a threadReconcile event already queued, so a burst of
+	// writer passes enqueues one.
+	reconcileQueued sync.Map
+	// pendingNudges holds, per run, the health nudge a relink kept from posting (card mode: the
+	// drain may not replace the root); the reconcile after the card writer's root move replays it (see replayHeldNudge).
+	nudgeMu       sync.Mutex
+	pendingNudges map[uuid.UUID]healthEvent
 
 	// claimer reconciles a stuck Slack gate claim before the notifier re-cards or closes the
 	// gate (PRD #4847). Nil (tests, or a deployment that never wires it) skips reconciliation.
@@ -244,6 +286,33 @@ func WithExtensionCap(fn func(context.Context) (int, error)) NotifierOption {
 	return func(n *Notifier) { n.extensionCap = fn }
 }
 
+// WithDeliveryVerifier injects the verifier shared with the gatekeeper and replier, so all
+// three use one DM cache. Without it the notifier builds one from its own store and poster.
+func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
+	return func(n *Notifier) { n.verifier = v }
+}
+
+// OnAnchorMoved registers a listener called, from the goroutine that made the swap (the card writer once a card source is set, else the drain), after a run's anchor was
+// swapped to a replacement root (PRD #4845): old is the invalidated anchor, replacement the
+// installed one. Register before Run; listeners must not block.
+func (n *Notifier) OnAnchorMoved(fn func(runID uuid.UUID, old, replacement store.SlackRunMessage)) {
+	n.anchorMoved = append(n.anchorMoved, fn)
+}
+
+// SetHomeMarker registers the App Home publisher's change signal (HomePublisher.MarkRun, PRD #4848):
+// fn is called with a run id for every markCard above Telemetry (state, health, gate/question and
+// decision marks), for the card sweep's status, terminal and invalidated marks, and when a run's
+// anchor is invalidated, whether or not the live card is on. It is not called for a retry, wake or
+// link-confirm mark (markCardAfter, WakeAt, OnLinkConfirmed). Set it before Run; nil turns it off.
+// fn must not block (MarkRun only enqueues).
+func (n *Notifier) SetHomeMarker(fn func(runID uuid.UUID)) {
+	if fn == nil {
+		n.homeMarker.Store(nil)
+		return
+	}
+	n.homeMarker.Store(&fn)
+}
+
 // WithWeeklyLimit wires the weekly-limit source: the seven_day limit_wait park and the weekly-reserve
 // pause lines append the block's reason and fix command. The function is the same one the run DTO
 // uses (weeklylimit.Loader.ForRunID), so Slack and the web show one computation.
@@ -254,6 +323,9 @@ func WithWeeklyLimit(fn func(ctx context.Context, runID uuid.UUID) *apitypes.Wee
 type stateEvent struct {
 	runID  uuid.UUID
 	status string
+	// reconcile marks a threadReconcile event (PRD #4845): the drain runs only the run's gate,
+	// question and pending gate close, never a root edit.
+	reconcile bool
 }
 
 // notifyEvent is a generic notification bound for a user's DM (PRD #46 M2).
@@ -280,6 +352,9 @@ type notifyEvent struct {
 	// deliveryID is the notifications row of a durable delivery (issue #1675); handleNotify
 	// stamps it delivered on success. Zero for a non-durable notification.
 	deliveryID uuid.UUID
+	// kind is the notifications.kind of the notification (SlackRender.Kind); empty or unknown
+	// classifies as account (classOfKind, PRD #4849).
+	kind string
 }
 
 // healthEvent is a run-health flag change (PRD #47 M4). nudge is set only when the
@@ -290,6 +365,11 @@ type healthEvent struct {
 	health string
 	reason string
 	nudge  bool
+	// since is the run's health_since when the nudge was held for a relink: the episode identity
+	// (the same health value can recur after a clear). replay marks a re-driven nudge, posted only
+	// while that episode is still current.
+	since  pgtype.Timestamptz
+	replay bool
 }
 
 // NewNotifier builds a Notifier. baseURL supplies the public base URL for deep
@@ -308,11 +388,18 @@ func NewNotifier(s NotifierStore, poster Poster, baseURL func(context.Context) (
 		notifyCh:            make(chan notifyEvent, notifierQueue),
 		healthCh:            make(chan healthEvent, notifierQueue),
 		msgCh:               make(chan chatMsgEvent, notifierMsgQueue),
-		qcardCh:             make(chan uuid.UUID, notifierQueue),
+		qcardCh:             make(chan QuestionCardRequest, notifierQueue),
 		chatConvos:          make(map[uuid.UUID]*chatConvo),
 	}
+	if cs, ok := s.(CardStore); ok {
+		n.cardStore = cs
+	}
+	n.cards = newCardWriter(n)
 	for _, o := range opts {
 		o(n)
+	}
+	if n.verifier == nil {
+		n.verifier = NewDeliveryVerifier(s, poster, logger)
 	}
 	return n
 }
@@ -333,7 +420,7 @@ func (n *Notifier) PublishNotification(userID uuid.UUID, r notifysvc.SlackRender
 		r.DeliveryID = uuid.Nil
 	}
 	select {
-	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID}:
+	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping notification", "user", userID.String())
 	}
@@ -342,6 +429,11 @@ func (n *Notifier) PublishNotification(userID uuid.UUID, r notifysvc.SlackRender
 // PublishState implements workersvc.Broadcaster. It MUST NOT block: it enqueues
 // and returns, dropping the event if the queue is full.
 func (n *Notifier) PublishState(runID uuid.UUID, status string) {
+	prio := PriorityStatus
+	if isTerminalStatus(status) {
+		prio = PriorityTerminal
+	}
+	n.markCard(runID, prio)
 	select {
 	case n.ch <- stateEvent{runID: runID, status: status}:
 	default:
@@ -352,11 +444,15 @@ func (n *Notifier) PublishState(runID uuid.UUID, status string) {
 // PublishQuestionCard asks the notifier to refresh the run's question card after an answer
 // was accepted from another surface (PRD #4847). It MUST NOT block: it enqueues and
 // returns, dropping the request if the queue is full (the card is best-effort).
-func (n *Notifier) PublishQuestionCard(runID uuid.UUID) {
+//
+// The request carries the answer's notice slot: a request the queue cannot take resolves it as not
+// delivered at once, so the person is told the card was not refreshed.
+func (n *Notifier) PublishQuestionCard(req QuestionCardRequest) {
 	select {
-	case n.qcardCh <- runID:
+	case n.qcardCh <- req:
 	default:
-		n.logger.Warn("slack: notifier queue full, dropping question card refresh", "run", runID.String())
+		n.logger.Warn("slack: notifier queue full, dropping question card refresh", "run", req.RunID.String())
+		req.Slot.resolve(false)
 	}
 }
 
@@ -368,6 +464,12 @@ func (n *Notifier) PublishQuestionCard(runID uuid.UUID) {
 // (handleChatMsg) resolves runs.kind and coalesces the turn — kind here is the MESSAGE
 // kind, not the run kind, so the run-kind decision cannot be made on this hot path.
 func (n *Notifier) PublishMessage(runID uuid.UUID, _ int32, kind, _, _, _ string, payload []byte, _ time.Time) {
+	// The live run card's telemetry mark comes first, for any run kind and before the chat
+	// filters below (PRD #4845 module 4): it carries no content and never blocks.
+	switch kind {
+	case "tool_use", "progress_note", "result":
+		n.markCard(runID, PriorityTelemetry)
+	}
 	if !chatRelevantKind(kind) {
 		return
 	}
@@ -394,6 +496,7 @@ func (n *Notifier) PublishInput(uuid.UUID) {}
 // re-renders the run's root (⚠ flip on flag, back on clear) and, when nudge is set,
 // threads one cooldown-gated DM.
 func (n *Notifier) PublishHealth(runID uuid.UUID, health, reason string, nudge bool) {
+	n.markCard(runID, PriorityStatus)
 	select {
 	case n.healthCh <- healthEvent{runID: runID, health: health, reason: reason, nudge: nudge}:
 	default:
@@ -404,6 +507,15 @@ func (n *Notifier) PublishHealth(runID uuid.UUID, health, reason string, nudge b
 // Run drains the queue until ctx is cancelled. Wire it into the background
 // WaitGroup alongside the socket manager.
 func (n *Notifier) Run(ctx context.Context) {
+	// The card writer is its own goroutine, so a card write waiting on Slack never delays a gate,
+	// question or thread post; it stops with ctx and is joined here.
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		n.cards.run(ctx)
+	}()
+	defer writer.Wait()
 	for {
 		select {
 		case <-ctx.Done():
@@ -416,8 +528,8 @@ func (n *Notifier) Run(ctx context.Context) {
 			n.handleHealth(ctx, hev)
 		case mev := <-n.msgCh:
 			n.handleChatMsg(ctx, mev)
-		case runID := <-n.qcardCh:
-			n.handleQuestionCardUpdate(ctx, runID)
+		case req := <-n.qcardCh:
+			n.handleQuestionCardUpdate(ctx, req)
 		}
 	}
 }

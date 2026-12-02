@@ -869,7 +869,7 @@ func TestShutdownWaitViolationsFixtures(t *testing.T) {
 }
 
 // checkSweepPassesFlow pins how the sweepPasses slice reaches sweeper.New, inside the function that
-// builds it: the literal flows only into the single wireAnalyticsPrecompute call (as its last
+// builds it: the literal flows only into the single wireAnalyticsPrecompute call (as its fourth
 // argument, whole) and back out of it, and that result is what sweeper.New spreads. Any other
 // reference after the literal, including after sweeper.New, which keeps the caller's slice (an alias,
 // a slice or index expression, an append, a swap, a helper argument), could reorder or truncate the
@@ -944,10 +944,10 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 		t.Fatalf("unexpected call shapes: wire lhs=%d args=%d, sweeper.New args=%d ellipsis=%v", len(wireAssign.Lhs), len(wire.Args), len(newCall.Args), newCall.Ellipsis.IsValid())
 	}
 	lhs0, ok1 := isSweepPasses(wireAssign.Lhs[0])
-	argLast, ok2 := isSweepPasses(wire.Args[4])
+	arg3, ok2 := isSweepPasses(wire.Args[3])
 	spread, ok3 := isSweepPasses(newCall.Args[len(newCall.Args)-1])
 	if !ok1 || !ok2 || !ok3 {
-		t.Fatalf("wireAnalyticsPrecompute must be called as `sweepPasses, x = wireAnalyticsPrecompute(..., sweepPasses)` and sweeper.New must spread sweepPasses (first result ident=%v, last arg ident=%v, spread ident=%v)", ok1, ok2, ok3)
+		t.Fatalf("wireAnalyticsPrecompute must be called as `sweepPasses, x = wireAnalyticsPrecompute(..., sweepPasses)` and sweeper.New must spread sweepPasses (first result ident=%v, fourth arg ident=%v, spread ident=%v)", ok1, ok2, ok3)
 	}
 	// Both statements must be direct elements of the function's top-level statement list, wire
 	// first: nested in an if/for/switch/func literal either could silently not run.
@@ -973,7 +973,7 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	if litIdx < 0 || litIdx >= wireIdx {
 		t.Fatalf("the sweepPasses literal assignment must be a top-level statement of run() before the wireAnalyticsPrecompute assignment (literal index %d, wire index %d)", litIdx, wireIdx)
 	}
-	allowed := map[*ast.Ident]bool{lhs0: true, argLast: true, spread: true}
+	allowed := map[*ast.Ident]bool{lhs0: true, arg3: true, spread: true}
 	// Every reference after the literal to the end of the function, not just up to sweeper.New:
 	// sweeper.New keeps the caller's slice without copying, so a swap or reslice placed right after
 	// the call would still reorder the passes the sweeper runs.
@@ -1020,7 +1020,7 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	got, sched := wireAnalyticsPrecompute(ctx, nil, 4*time.Hour, 0, in)
+	got, sched := wireAnalyticsPrecompute(ctx, nil, 4*time.Hour, in, 0)
 	if sched == nil {
 		t.Fatal("no scheduler with the setting on")
 	}

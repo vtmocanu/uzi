@@ -17,7 +17,8 @@ var (
 	// ErrGateNotWritten marks a SubmitClaimedGate failure raised BEFORE COMMIT was issued: no
 	// verdict input was written, so the claim may be restored (or kept, for a superseded gate).
 	// The error also matches the specific sentinel when there is one (ErrGateRevisionMismatch,
-	// ErrReviseCapReached, ErrSelectionRejected, ErrPlanRevisionPending, ErrGateClaimLost).
+	// ErrReviseCapReached, ErrSelectionRejected, ErrPlanRevisionPending, ErrGateClaimLost,
+	// ErrGateDeliveryInvalidated).
 	ErrGateNotWritten = errors.New("slack: the gate decision was not written")
 	// ErrGateCommitUncertain marks an error returned from COMMIT (every one, pgx.ErrTxCommitRollback
 	// and *pgconn.PgError included): the verdict may or may not have landed. The claim must be
@@ -25,6 +26,9 @@ var (
 	ErrGateCommitUncertain = errors.New("slack: the gate decision may or may not have been recorded")
 	// ErrGateClaimLost: the anchor no longer holds the writer's claim, so nothing was written.
 	ErrGateClaimLost = errors.New("slack: the gate claim is no longer held")
+	// ErrGateDeliveryInvalidated: the claim is still held but the anchor's delivery was
+	// invalidated (PRD #4845), so the write was refused with nothing written; the claim is restorable.
+	ErrGateDeliveryInvalidated = errors.New("slack: the gate card's delivery was invalidated")
 )
 
 // A SubmitClaimedGate error that matches neither ErrGateNotWritten nor ErrGateCommitUncertain
@@ -42,7 +46,11 @@ type GateClaimRequest struct {
 	RunID        uuid.UUID
 	GateTS       string
 	GateRevision int64 // the anchor's COALESCE(gate_revision, 0)
-	Kind         string
+	// ChannelID and RootTS are the anchor's coordinates the decision was made on; the claim is
+	// refused unless the anchor still has them and its delivery is live (PRD #4845).
+	ChannelID string
+	RootTS    string
+	Kind      string
 	// Allowed lists the gate_state values the claim may start from: {open}, or {open,
 	// reject_pending}, {revise_pending}, {reject_pending} for the legacy reply paths.
 	Allowed []string

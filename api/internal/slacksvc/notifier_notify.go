@@ -20,7 +20,7 @@ import (
 
 // handleNotify delivers one generic notification to the user's DM (PRD #46
 // M2). It reuses the run-state path's delivery resolution + per-user opt-in gating
-// (GetSlackDeliveryForUser) but NOT its rendering: there is no run/repo context, so
+// (DeliveryVerifier.VerifiedDM) but NOT its rendering: there is no run/repo context, so
 // it never calls GetSlackRunContext. Unlinked / opted-out / unconfirmed users drop
 // silently; every failure logs redacted and returns (a Slack problem never affects
 // the caller — the notification row is already persisted).
@@ -30,27 +30,32 @@ import (
 // link, so redelivery could never succeed). Every other failure (resolve, open DM, post,
 // credential fence) leaves it pending for the Redeliverer's next claim.
 func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
-	target, err := n.store.GetSlackDeliveryForUser(ctx, ev.userID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		n.markDelivered(ctx, ev) // unlinked, opted out, or unconfirmed → drop silently
-		return
-	}
-	if err != nil {
-		n.logf("resolve delivery target", err)
-		return
-	}
-	if !target.Valid || target.String == "" {
-		n.markDelivered(ctx, ev)
-		return
-	}
-
-	channel, err := n.poster.OpenDM(ctx, target.String)
-	if err != nil {
-		n.logf("open dm", err)
+	// The first resolve (which may open the DM) settles an undeliverable owner before any fence read.
+	if !n.verifiedForNotify(ctx, ev) {
 		return
 	}
 
 	blocks, fallback := notificationBlocks(ev)
+	// The DM is resolved again, and that resolve can itself be a Slack round trip (a relinked owner's
+	// DM is opened), so the fences run after it: authority revoked while it was in flight must still
+	// stop the post (PRD #4845). An owner who opted out or was deactivated since the first resolve
+	// gets nothing; no link settles a durable notification, as above, and a transient failure
+	// leaves it pending for the Redeliverer.
+	channel, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
+	if verdict != VerdictMatch {
+		if verdict == VerdictUndeliverable {
+			n.markDelivered(ctx, ev)
+		}
+		return
+	}
+	// An automation notification the owner turned Off posts nothing. This sits after the verdict
+	// check so an owner with no Slack link or no opt-in settles exactly as before, and before the
+	// fences, which only guard a post that is about to go out. Only automation kinds read the
+	// preferences: every other kind always posts.
+	if classOfKind(ev.kind) == classAutomation && n.prefsFor(ctx, ev.userID).holdsBack(classAutomation, false) {
+		n.settleSuppressed(ctx, ev)
+		return
+	}
 	if !n.notifyCodexCurrent(ctx, ev) || !n.notifyCredentialCurrent(ctx, ev) {
 		return
 	}
@@ -61,6 +66,16 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 	n.markDelivered(ctx, ev)
 }
 
+// verifiedForNotify resolves (and opens) the owner's DM before anything else. No deliverable
+// link settles a durable notification; a transient failure leaves it pending.
+func (n *Notifier) verifiedForNotify(ctx context.Context, ev notifyEvent) bool {
+	_, _, verdict := n.verifier.VerifiedDM(ctx, ev.userID)
+	if verdict == VerdictUndeliverable {
+		n.markDelivered(ctx, ev)
+	}
+	return verdict == VerdictMatch
+}
+
 // markDelivered settles a durable notification (issue #1675); a zero deliveryID is a
 // no-op. A stamp failure logs and leaves an unexhausted row eligible for redelivery,
 // which can repeat the DM (at-least-once). After a successful stamp, per-user pruning
@@ -68,11 +83,19 @@ func (n *Notifier) handleNotify(ctx context.Context, ev notifyEvent) {
 // causing redelivery. Successful pruning removes eligible older rows without a later
 // Notify, subject to pending durable exemptions and timestamp ties.
 func (n *Notifier) markDelivered(ctx context.Context, ev notifyEvent) {
+	n.settle(ctx, ev, "mark notification delivered", func() error {
+		return n.store.MarkNotificationSlackDelivered(ctx, ev.deliveryID)
+	})
+}
+
+// settle runs stamp, the write that settles a durable notification, then prunes best-effort. A
+// non-durable notification (zero deliveryID) has nothing to settle.
+func (n *Notifier) settle(ctx context.Context, ev notifyEvent, what string, stamp func() error) {
 	if ev.deliveryID == uuid.Nil {
 		return
 	}
-	if err := n.store.MarkNotificationSlackDelivered(ctx, ev.deliveryID); err != nil {
-		n.logf("mark notification delivered", err)
+	if err := stamp(); err != nil {
+		n.logf(what, err)
 		return
 	}
 	if _, err := n.store.PruneNotificationsForUser(ctx, store.PruneNotificationsForUserParams{

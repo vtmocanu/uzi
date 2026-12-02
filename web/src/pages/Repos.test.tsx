@@ -805,6 +805,20 @@ describe("Repos — per-repo remove action (PRD #357 M2, D2/D3)", () => {
     await waitFor(() => expect(screen.queryByText("example/website")).toBeNull());
   });
 
+  it("shows the publication ID, source ref, and cleanup command when removal is blocked", async () => {
+    const id = "09a6e314-7bf1-4dac-a9db-c42d6d5dbefa";
+    const ref = "refs/heads/uzi/eval/2cf114cb-a370-4724-b6d4-729e30eb56fd/0123456789abcdef0123456789abcdef";
+    const message = `eval publication cleanup is required for ${id} (${ref}). Keep the forge connection and run uzi eval publication verify-cleanup <publication-id> for each publication.`;
+    mockApi.deleteRepo.mockRejectedValueOnce(new ApiError(409, message));
+    renderPage();
+    await screen.findByText("example/website");
+    fireEvent.click(within(rowFor("example/website")).getByRole("button", { name: /^Remove$/ }));
+    const confirm = screen.getByRole("group", { name: /Confirm removing example\/website/ });
+    fireEvent.click(within(confirm).getByRole("button", { name: /Confirm remove/ }));
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(mockApi.deleteRepo).toHaveBeenCalledWith("repo-www");
+  });
+
   it("an enabled repo shows NO Remove button", async () => {
     renderPage();
     await screen.findByText("vtmocanu/uzi");

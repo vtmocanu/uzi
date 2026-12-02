@@ -27,6 +27,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agentsource"
 	"github.com/vtmocanu/uzi/api/internal/analyticsprecompute"
 	"github.com/vtmocanu/uzi/api/internal/anthropic"
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/codexauth"
 	"github.com/vtmocanu/uzi/api/internal/codexusagepoller"
 	"github.com/vtmocanu/uzi/api/internal/config"
@@ -342,7 +343,11 @@ func run() error {
 	// linker, and the /me/slack test-DM endpoint all post through it. It reads the
 	// CURRENT bot token per call (hot-rotation safe), bounded by the Slack HTTP
 	// timeout.
-	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout})
+	// The per-method admission budget the poster draws on at every HTTP call. The App Home
+	// publisher below reads the SAME budget (without consuming it), so both must hold this one
+	// pointer (PRD #4848).
+	slackBudget := slacksvc.NewSlackBudget()
+	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout}, slackBudget)
 
 	// Account linker (PRD #25 M3): the email auto-match pass (fired on every socket
 	// connect) plus the link-confirmation DM round-trip (Confirm / Not-me). It is
@@ -484,13 +489,19 @@ func run() error {
 	// Reject-without-reason buttons. It rides workersvc's ownership-checked
 	// SubmitInput (via the gateSubmitter adapter, which keeps slacksvc free of a
 	// workersvc import) and reads run status itself for stale-click handling.
+	// One delivery verifier (PRD #4845) shared by the notifier, gatekeeper and replier: every
+	// outbound run call re-resolves the owner's DM right before it is made, through one cache.
+	slackDelivery := slacksvc.NewDeliveryVerifier(q, slackPoster, slog.Default())
 	slackGate := slacksvc.NewGatekeeper(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackGate.SetDeliveryVerifier(slackDelivery)
 
 	// Reply-from-Slack handler (PRD #25 M5): inbound message.im thread replies →
 	// reasoned reject during a reject-pending gate, follow_up on a live run, a nudge
 	// during an open gate, or a coalesced ephemeral otherwise. Same ownership-checked
 	// submitter as the gatekeeper.
 	slackReplier := slacksvc.NewReplier(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackReplier.SetDeliveryVerifier(slackDelivery)
+
 	// ONE per-Slack-user flood window shared by thread replies and the interactive path
 	// (question actions, modal opens, view submissions; PRD #4847).
 	slackLimiter := slacksvc.NewLimiter()
@@ -545,15 +556,51 @@ func run() error {
 		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
 		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
 	slackQuestions.SetModalOpener(slackInteractive)
+	// A card edit that did not reach Slack (a denied budget, an owner whose DM moved) is told to the
+	// person another way: gate modals through their ACK, answers through the async notice worker
+	// the Interactive owns (PRD #4845 x #4847), and every gate card edit re-verifies the owner's DM.
+	slackGateModals.SetDeliveryVerifier(slackDelivery)
+	slackQuestions.SetNoticeOffer(slackInteractive.NoticeOffer())
+	slackReplier.SetNoticeOffer(slackInteractive.NoticeOffer())
 	// Request changes and Reject open modals instead of entering a pending reply state (PRD
 	// #4847 module 3); the gatekeeper draws on the shared flood window and opens them through
 	// the Interactive that routes their submissions.
 	slackGate.SetLimiter(slackLimiter)
 	slackGate.SetModalOpener(slackInteractive)
+
+	// Slack App Home (PRD #4848): a per-owner dashboard published to the Home tab. The publisher
+	// MUST be built here, ahead of the manager, because the manager captures its event handlers at
+	// construction. It must be handed the production poster and the SAME budget that poster draws
+	// on (NewHomePublisher asserts the Home calls on the poster value). The handler does not exist
+	// yet, so the source's run reader is bound right after handler.New below, before the publisher's
+	// goroutine starts; a Home read before then errors rather than answering with an empty Home.
+	slackHomeSrc := newSlackHomeSource(q)
+	slackHome, err := slacksvc.NewHomePublisher(slacksvc.HomePublisherConfig{
+		Store:         q,
+		Source:        slackHomeSrc,
+		Poster:        slackPoster,
+		Budget:        slackBudget,
+		BaseURL:       settingsCache.PublicBaseURL,
+		HTTPTimeout:   cfg.SlackHTTPTimeout,
+		ResetDelivery: slackDelivery.Reset,
+		// A row links to its DM thread only when this verifier says the owner's DM is the anchor's.
+		Verifier: slackDelivery,
+		Logger:   slog.Default(),
+	})
+	if err != nil {
+		// A programming error (the poster is always NewPoster's value): fail the boot loudly
+		// rather than run with Slack Home silently absent.
+		return fmt.Errorf("build slack home publisher: %w", err)
+	}
+	// A link change reaches the publisher from the linker (Confirm, Not me, auto-match) here and
+	// from the handler (the manual override, account deactivation) once it exists. The linker's
+	// single-listener SetOnLinkConfirmed stays bound to the notifier.
+	slackLinker.SetOnLinkChanged(slackHome.LinkChanged)
+
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
 		Inbound:     slackInteractive,
-		Messages:    slackReplier,
+		Messages:    slacksvc.EventHandlers{Messages: slackReplier, Home: slackHome},
 		OnConnected: slackLinker.AutoMatch,
 	})
 
@@ -759,7 +806,26 @@ func run() error {
 		// PRD #4123: the seven_day / weekly-reserve park lines append the next-claim switch
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
+		slacksvc.WithDeliveryVerifier(slackDelivery),
+		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
+		// post leaves.
+		slacksvc.WithNotifyPrefs(q),
 	)
+	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
+	// run for the card writer. All three are non-blocking.
+	slackGate.SetOnDecision(slackNotifier.MarkDecision)
+	slackReplier.SetOnDecision(slackNotifier.MarkDecision)
+	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
+	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
+	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
+	// Slack App Home (PRD #4848): every card mark above Telemetry (state, health, gate or question,
+	// decision), the card sweep's status, terminal and invalidated marks, and an anchor invalidation
+	// mark the owner's Home (retry, wake, link-confirm and telemetry-drift marks do not), and a run
+	// that moved to a replacement root drops its cached thread permalink and marks the Home. Both are
+	// registered before slackNotifier.Run starts the goroutines that call them, and both only enqueue.
+	slackNotifier.SetHomeMarker(slackHome.MarkRun)
+	slackNotifier.OnAnchorMoved(func(runID uuid.UUID, _, _ store.SlackRunMessage) { slackHome.AnchorMoved(runID) })
+
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
 	slackReplier.SetQuestionCardPublisher(slackNotifier)
 	slackQuestions.SetQuestionCardPublisher(slackNotifier)
@@ -1160,7 +1226,7 @@ func run() error {
 	// usage fold pass stays last. The pass only schedules a background build and returns at once, so
 	// it delays no other pass. Nothing is constructed or registered when the setting is 0.
 	var analyticsPrecompute *analyticsprecompute.Scheduler
-	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, cfg.HistoryRetention, sweepPasses)
+	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses, cfg.HistoryRetention)
 	if analyticsPrecompute != nil {
 		// Registered after the deferred pool.Close, so it runs first (LIFO) on every return, the
 		// early startup-error returns (TLS setup, listener bind) included. It cancels the process
@@ -1194,6 +1260,15 @@ func run() error {
 
 	h := handler.New(pool, q, cfg, box, svc, wsvc, pcheck, liveHub, settingsCache)
 	h.SetWeeklyLimit(weeklyLimits)
+	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
+	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
+	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})
+	// The Slack App Home reads its owner's runs, open decisions and usage through the handler's
+	// request-free viewer methods (PRD #4848). Bound before slackHome.Run starts, so the first Home
+	// read already has its reader; the handler's link-change hook (the manual override and account
+	// (de)activation) is set before the server accepts a request.
+	slackHomeSrc.SetHandler(h)
+	h.SetSlackLinkChangedHook(slackHome.LinkChanged)
 	// External issue tracker connections and the repo link (PRD #4173 M4). The link and
 	// the reconnect rule run in transactions on the pool. An empty allowlist
 	// (ISSUE_TRACKER_ALLOWED_BASE_URLS) still boots: Connect then refuses every URL.
@@ -1211,7 +1286,7 @@ func run() error {
 	svc.SetMergedPredecessorRecovery(q, h.RecoveryService())
 
 	var bgWG sync.WaitGroup
-	bgWG.Add(5)
+	bgWG.Add(6)
 	go func() {
 		defer bgWG.Done()
 		engine.Run(ctx)
@@ -1231,6 +1306,14 @@ func run() error {
 	go func() {
 		defer bgWG.Done()
 		slackNotifier.Run(ctx)
+	}()
+	// The App Home publisher's one goroutine (PRD #4848): every Home read, ledger write and
+	// views.publish runs here. It starts after slackHomeSrc.SetHandler above, and returns when ctx is
+	// cancelled, which bgWG.Wait joins on shutdown. Its first pass is the startup re-check that clears
+	// any Home left populated by an earlier process.
+	go func() {
+		defer bgWG.Done()
+		slackHome.Run(ctx)
 	}()
 	if cfg.PrivilegeCheckInterval > 0 {
 		privSweep := privcheck.NewEngine(pcheck, cfg.PrivilegeCheckInterval)
@@ -1808,6 +1891,13 @@ func run() error {
 		return err
 	}
 
+	// Start publication work once startup can reach the shutdown join.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		h.RunEvalPublications(ctx)
+	}()
+
 	// Buffered for both listeners: an unbuffered channel would leak whichever
 	// goroutine lost the race to report its error.
 	errCh := make(chan error, 2)
@@ -2026,6 +2116,7 @@ func (g gateSubmitter) ClaimGate(ctx context.Context, req slacksvc.GateClaimRequ
 	msg, err := g.q.ClaimSlackRunGate(ctx, store.ClaimSlackRunGateParams{
 		Kind: req.Kind, ClaimID: req.ClaimID, RunID: req.RunID, GateTs: req.GateTS,
 		GateRevision: req.GateRevision, Allowed: req.Allowed,
+		ChannelID: req.ChannelID, RootTs: req.RootTS,
 	})
 	return msg, wroteRow(err), claimWriteErr(err)
 }
@@ -2045,6 +2136,7 @@ func submitClaimedGate(ctx context.Context, req slacksvc.GateSubmitRequest, subm
 	opts := workersvc.SubmitInputOptions{
 		ExpectedGateRevision: req.ExpectedGateRevision,
 		Precondition:         workersvc.SlackGatePrecondition(req.ChannelID, req.RootTS, req.GateTS, req.GateRevision, req.ClaimID),
+		PostWrite:            workersvc.SlackGatePostWrite(req.ClaimID),
 		ClientRef:            req.ClaimID,
 	}
 	var (
@@ -2138,6 +2230,8 @@ func translateClaimedGateErr(err error) error {
 		return notWritten(slacksvc.ErrGateRevisionMismatch)
 	case errors.Is(err, workersvc.ErrGateClaimLost):
 		return notWritten(slacksvc.ErrGateClaimLost)
+	case errors.Is(err, workersvc.ErrGateDeliveryInvalidated):
+		return notWritten(slacksvc.ErrGateDeliveryInvalidated)
 	case errors.Is(err, workersvc.ErrPlanRevisionPending):
 		return notWritten(slacksvc.ErrPlanRevisionPending)
 	case errors.Is(err, workersvc.ErrReviseCapReached):
@@ -2535,4 +2629,22 @@ func stripXFF(next http.Handler) http.Handler {
 		r.Header.Del("Forwarded")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// slackCardSource is the slacksvc.RunCardSource: the run detail the live run card renders, read
+// through the handler's RunDetail as the run's owner (never widened to an admin's view) and
+// trimmed to what the card projects.
+type slackCardSource struct {
+	h *handler.Handler
+	q *store.Queries
+}
+
+func (s slackCardSource) RunCard(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
+	owner, err := s.q.GetUserByID(ctx, ownerID)
+	if err != nil {
+		return apitypes.RunDTO{}, time.Time{}, fmt.Errorf("load run owner: %w", err)
+	}
+	owner.IsAdmin = false
+	dto, meta, err := s.h.RunDetail(ctx, owner, runID, handler.RunDetailOptions{OwnerOnly: true, ForCard: true})
+	return dto, meta.ReadAt, err
 }

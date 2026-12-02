@@ -100,9 +100,9 @@ func storedKey(req analyticsRequest) string {
 
 // AllTimeSections is the registry of stored all-time sections in build order: spend, reliability,
 // capacity, quality, flow. The section names are the analytics.Section* constants.
-// historyRetention is the configured UZI_HISTORY_RETENTION (0 when off): the PR outcomes of the
-// stored Spend, Quality and Flow documents derive their close retention horizon from it at the build
-// instant (issue #4892).
+// historyRetention is the configured UZI_HISTORY_RETENTION horizon (0 = off). The stored Spend,
+// Quality and Flow documents use it for PR close coverage at the build instant. The stored
+// Capacity document marks slots buckets wholly older than it as outside_retention.
 func AllTimeSections(historyRetention time.Duration) []analyticsprecompute.Section {
 	names := []string{analytics.SectionSpend, analytics.SectionReliability, analytics.SectionCapacity, analytics.SectionQuality, analytics.SectionFlow}
 	out := make([]analyticsprecompute.Section, 0, len(names))

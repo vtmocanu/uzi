@@ -1,9 +1,9 @@
-import { EvalTrialError, validateEvalClaim } from "./eval-trial.js";
+import { EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
 import { runEnvContextField } from "./run-env-lane.js";
 import { markRunEnvSeen, runEnvSeen } from "./run-env-seen.js";
-import type { RemediationRestrictionProgress, RetainedAdoptionRefusal } from "./git.js";
+import type { PlanningCaptureTiming, PlanningTimingSink, RemediationRestrictionProgress, RetainedAdoptionRefusal } from "./git.js";
 import { FreshConfigLockedError, FreshSeedError } from "./git.js";
 import { FreshAbandoned, FreshNoAuthority, FreshUnresolved, abandonFresh, classifyFreshState, commitFreshReceipt, decodeFreshResumeClaim, isFreshPreSeedAck, preemptFresh, produceFreshAttemptId, seedFresh, type FreshAbandonOutcome, type FreshDeps, type FreshResumeClaim } from "./fresh-resume.js";
 import type { FreshResumeState } from "./client.js";
@@ -11169,25 +11169,40 @@ export class RunRunner {
     try {
       const remaining = () => Math.max(0, deadline - Date.now());
       if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      let artifact: EvalArtifact | undefined;
+      let scanInputs: EvalPublicationScanInputs | undefined;
       await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
         const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
-        const artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
+        artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
           await this.quiesceOrBlockSink(flight, executor, "eval_artifact", { deadlineAt: deadline, stop: { signal: boundSignal } });
-          const artifact = await this.git.captureEvalArtifact(worktreePath, base, credentials);
-          await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
-            processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
-          });
-          return artifact;
+          return this.git.captureEvalArtifact(worktreePath, base, credentials, inputs => { scanInputs = inputs; });
         });
-        if (!await flight.batcher.flushOwnedMessages(AbortSignal.any([boundSignal, AbortSignal.timeout(remaining())]))) {
+      });
+      if (!artifact) throw new EvalTrialError("artifact_capture");
+      const captured: EvalArtifact = artifact;
+      // Leave time to recheck the claim boundary, flush usage and attempt the upload.
+      const scanBudget = Math.min(10_000, remaining() - 15_000);
+      const scanProof = "patch" in captured && scanInputs && scanBudget > 0 &&
+        await this.git.scanEvalPublication(scanInputs, AbortSignal.any([signal, AbortSignal.timeout(scanBudget)]))
+        ? evalPublicationScanProof(flight.runId, flight.claimGeneration, captured)
+        : undefined;
+      if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      signal.throwIfAborted();
+      await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
+        const boundSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining()), ...(permit ? [permit.signal] : [])]);
+        if (!await flight.batcher.flushOwnedMessages(boundSignal)) {
           throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
         }
+        await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
+          processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
+        });
         if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
         await flight.evalLeadConfig?.awaitPending(AbortSignal.any([
           boundSignal, AbortSignal.timeout(Math.min(remaining(), 5_000)),
         ]));
         if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
-        await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, artifact, boundSignal);
+        boundSignal.throwIfAborted();
+        await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, captured, boundSignal, scanProof);
       });
     } catch (error) {
       if (error instanceof EvalTrialError) throw error;
@@ -34121,16 +34136,22 @@ export class RunRunner {
     const timer = setTimeout(() => scope.abort(), 60_000);
     const spawner = new TickSpawner({ signal: ownerSignal, log: runLog });
     let result: { diff: string } | { refusal: PlanCrossCheckDiffRefusal; diagnostic: string };
+    let refusalTiming: PlanningCaptureTiming | undefined;
     try {
       result = await this.git.withBoundaryProcessSpawner(spawner.spawn, ownerSignal, async () => {
         let bytes: Buffer;
-        try { bytes = await this.git.capturePlanningDiff(clonePath, baseCommit, barePath); }
+        // A fresh sink per call: the helper's integer-only phase timing, set only from a validated helper timing frame (success or helper-owned refusal).
+        const timingSink: PlanningTimingSink = {};
+        try { bytes = await this.git.capturePlanningDiff(clonePath, baseCommit, barePath, timingSink); }
         catch (error) {
           signal.throwIfAborted();
+          // Only a capture-owned refusal can carry timing; post-capture refusals below never reach this branch.
+          refusalTiming = timingSink.timing;
           const classified = classifyPlanningCaptureError(errMessage(error));
           // Fixed vocabularies only: never the raw stderr, stack or a file name.
           return { refusal: classified.refusal, diagnostic: classified.diagnostic };
         }
+        if (timingSink.timing) runLog.info("plan cross-check: planning diff captured", { timing: timingSink.timing });
         if (bytes.length > 512 * 1024) return { refusal: "diff_too_large", diagnostic: "output_cap" };
         const diff = bytes.toString("utf8");
         if (!Buffer.from(diff, "utf8").equals(bytes)) return { refusal: "diff_failed", diagnostic: "non_utf8_output" };
@@ -34153,7 +34174,9 @@ export class RunRunner {
     if (spawner.survivors().length)
       throw new Error("plan cross-check: trusted preparation process did not settle");
     if ("refusal" in result) {
-      runLog.warn("plan cross-check: planning diff refused", { refusal: result.refusal, diagnostic: result.diagnostic });
+      runLog.warn("plan cross-check: planning diff refused", {
+        refusal: result.refusal, diagnostic: result.diagnostic, ...(refusalTiming ? { timing: refusalTiming } : {}),
+      });
     }
     return result;
   }

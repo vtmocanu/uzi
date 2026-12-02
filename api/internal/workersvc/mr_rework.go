@@ -154,6 +154,9 @@ func (s *Service) CreateManualMRReworkRun(ctx context.Context, userID, repoID uu
 // ErrMRReworkCapReached (enforceCap) or, when no eligible comment is above its namespace's mark or
 // pending set any more, ErrReworkPermissionUnknown / ErrReworkNothingNew.
 func (s *Service) createMRReworkRun(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, snapshot *ReviewCommentsSnapshot, triggerSource string, manual, advance *ReviewPlan, recheck *reworkRecheck) (store.Run, error) {
+	if isEvalPublicationRef(ref) {
+		return store.Run{}, ErrBranchInUse
+	}
 	// Repo-ownership / existence check, mirroring createCIFixRun so an unknown repo is
 	// a clean ErrRepoNotFound rather than an FK error at INSERT.
 	row, err := s.q.GetRepoForUser(ctx, store.GetRepoForUserParams{ID: repoID, UserID: userID})

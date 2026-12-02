@@ -305,3 +305,28 @@ describe("defaultChoiceLabels", () => {
     expect(JSON.stringify(withPreview)).not.toMatch(/your settings/);
   });
 });
+
+// PRD #4540 R7: a selected organization-funded provider that is no longer shared refuses with
+// provider_source_unusable and detail not_granted; the detail replaces the generic label.
+describe("not_granted refusal detail", () => {
+  it("says the provider is not shared at the top level and on an alternative", () => {
+    const top = recorded("claude with an incompatible model");
+    top.refusal = "provider_source_unusable";
+    top.refusal_detail = "not_granted";
+    const v = startPreviewView(top, GET);
+    expect(v.refusal).toBe("The model provider is not shared with you");
+    expect(compactSummary(v)).toBe("The model provider is not shared with you");
+
+    const p = recorded("default start");
+    p.alternatives![0].refusal = "provider_source_unusable";
+    p.alternatives![0].refusal_detail = "not_granted";
+    p.alternatives![0].credential = null;
+    expect(startPreviewView(p, GET).alternatives[0].refusal).toBe("The model provider is not shared with you");
+  });
+
+  it("keeps the reason's own label without a detail or with another detail", () => {
+    expect(startRefusalLabel("provider_source_unusable")).toBe("The model provider is not usable");
+    expect(startRefusalLabel("provider_source_unusable", null)).toBe("The model provider is not usable");
+    expect(startRefusalLabel("credential_disabled", "credential_disabled")).toBe("The chosen token is disabled");
+  });
+});

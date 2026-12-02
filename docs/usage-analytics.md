@@ -12,8 +12,8 @@ cost ratios, a cache-read ratio, the ten most expensive runs, a per-group
 breakdown and [PR merge and close counts](#pr-outcomes-spend-and-quality) per
 bucket, a Reliability document with run outcomes, failure causes, a rolling
 failure rate and a ranked breakdown, a [Capacity](#capacity) document with
-approximate concurrent-run occupancy, a usage-wait share and current provider
-gauges, and a [Flow](#flow) document with live waits, activity, timing and
+approximate concurrent-run occupancy, a usage-wait share, sampled worker slots
+and current provider gauges, and a [Flow](#flow) document with live waits, activity, timing and
 delivery evidence. The historical figures are computed on the server from one
 database snapshot. It is API only: there is no web page or `uzi` command for it
 yet, and `GET /api/usage` and `GET /api/admin/usage` are unchanged.
@@ -51,7 +51,7 @@ bill. Capacity reports no dollars.
 | `tz` | an IANA name | `UTC` | Must be known to both the database and the server. Empty, `Local` and names over 64 characters are invalid. |
 | `repo` | a repo UUID | none | Hyphenated 36-character form only. |
 | `harness` | `claude`, `codex` | none | |
-| `kind` | a run kind, `delivery` or `supporting` | all kinds | In Spend, `chat` is accepted but only feeds `untracked_chat_runs`. On Capacity it gives empty measures and `excluded_kind_selected` `chat`. Reliability uses only the delivery kinds of the selection, see [Reliability](#reliability). In Flow, chat feeds `waiting_now`, `activity.created`, `first_start_delay` and `plan_response`, but not finished activity, the delivery funnel, approval or `issue_elapsed`. |
+| `kind` | a run kind, `delivery` or `supporting` | all kinds | In Spend, `chat` is accepted but only feeds `untracked_chat_runs`. On Capacity it gives empty run measures (occupancy and usage wait) and `excluded_kind_selected` `chat`; [sampled slots](#sampled-slots) are not partitioned by kind. Reliability's delivery figures use only the delivery kinds of the selection, and its `supporting_failures` uses the selection's supporting kinds, see [Reliability](#reliability). In Flow, chat feeds `waiting_now`, `activity.created`, `first_start_delay` and `plan_response`, but not finished activity, the delivery funnel, approval or `issue_elapsed`. |
 | `split` (spend) | `usage_model`, `harness`, `repo`, `kind`, plus `user` on an admin all-users response | `usage_model` | Top 5 groups plus Other. |
 | `breakdown` (spend, reliability) | `primary_model`, `harness`, `repo`, `kind`, plus `user` on an admin all-users response | `repo` on Spend, `primary_model` on Reliability | Top 50 rows plus Other. |
 | `user` (admin only) | `all` or a user UUID | `all` | Omitting it is byte-identical to `user=all`. |
@@ -199,7 +199,7 @@ for the numerator's runs. A zero denominator gives `value: null` with a reason.
 | `cost_per_merged_pr` | Recorded cost of Delivery runs that carry a PR, created in the range (merged or not). | Distinct PRs in the filtered cohort that have a merged witness (see the rules below). |
 
 Delivery kinds are issue, mr_rework, ci_fix, prompt, self_improve, task and
-job. Supporting kinds are judge, cross_check and chat.
+job. Supporting kinds are judge, cross_check, chat, eval_trial and eval_grade.
 
 Null reasons are a closed set: `no_completed_delivery_runs`, `no_merged_prs`,
 `no_applicable_runs`, `no_input_tokens`, `no_finished_runs`, `not_applicable`
@@ -404,15 +404,19 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 
 - **Cohort.** Runs are chosen by **creation time**, like Spend: a run belongs
   to the window its `created_at` falls in, whenever it finished. Only delivery
-  kinds count; `chat`, `judge` and `cross_check` are in no figure. A run that
-  has not finished (in flight) is in no finished figure.
+  kinds count; the supporting kinds (`cross_check`, `judge`, `chat`,
+  `eval_trial`, `eval_grade`) are in no delivery figure, see
+  `supporting_failures`. A run that has not finished (in flight) is in no
+  finished figure.
 - **Not applicable.** When the `kind` filter selects only supporting kinds
   (`kind=supporting`, `kind=judge`, `kind=chat`, ...), no history, cohort or
   latest-failure statement runs (the user and repo checks still run, so an
   unknown `repo` is still a 400 `invalid repo`) and the response has `applicable: false` with `reason: "supporting_kinds_only"`. Every
-  count is zero and every rate is null with reason `not_applicable`, which is
-  not a zero failure rate. With `kind=delivery` or any delivery kind,
-  `applicable` is true and `reason` is null.
+  delivery count is zero and every delivery rate is null with reason
+  `not_applicable`, which is not a zero failure rate. `supporting_failures` is
+  still populated: the supporting-failures statement is the one that does run.
+  With `kind=delivery` or any delivery kind, `applicable` is true and `reason`
+  is null.
 - **Outcome classes.** `completed`, `cancelled`, `plan_rejected`,
   `base_diverged` and `failed`; `finished` is their sum. `failed` excludes
   `plan_rejected` and `base_diverged`, the same classes as the usage outcomes.
@@ -462,12 +466,63 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
   completed runs of the same scope strictly after `failed_at`. It is `null` when
   the scope has no failure. Because it is unwindowed it can be a run created
   after the cohort's boundary at `generated_at`.
-- **One snapshot.** The cohort and the latest-failure statements run in the
-  same `REPEATABLE READ` transaction, so the whole response describes one
-  database state. Admission is one request per caller for the `reliability`
-  section, as described in [Admission and timeouts](#admission-and-timeouts). A
+- **`supporting_failures`.** Failures of the supporting kinds, which no delivery
+  figure counts. It is `{kinds: [...]}` with one entry per supporting kind the
+  request's `kind` filter selects, in the fixed order `cross_check`, `judge`,
+  `chat`, `eval_trial`, `eval_grade`. The default and `kind=supporting` select
+  all five, a single supporting kind gives one entry, and `kind=delivery` or a
+  delivery kind gives `kinds: []`. Each entry holds:
+  - `kind`, `finished` and `failed`: the window's cohort by `created_at`, in the
+    same `repo`, `harness` and user scope as the route. `finished` counts runs
+    in a terminal status (`completed`, `failed`, `cancelled`). `failed` counts
+    `failed` runs except those with origin `plan_rejected` or `base_diverged`,
+    as for the delivery outcome classes, and only runs of that supporting kind.
+    The window bounds these counts only. A bounded window uses the route's
+    window bounds. `window=all` has no lower bound and is not limited by the
+    calendar, whose `from` and `history_start` come from delivery runs and can
+    be later than the supporting runs counted here.
+  - `latest`: the kind's most recent failure over its **lifetime**, not bounded
+    by the window, in the same scope and with the same rules as `latest_failure`
+    (`failed_at` is the finish time, else the last status time; `origin` is
+    `unknown` when none is recorded; newest first, then by run id, descending). It holds
+    `failed_at`, `run_id`, `origin` and `user_id`, and is `null` when the scope
+    has no failure of that kind.
+
+  None of these numbers enters any delivery figure, and the delivery figures are
+  unchanged. `breakdown` never narrows these counts or `latest`. The field is
+  populated whether or not `applicable` is true: with `kind=cross_check` the
+  response is `applicable: false` with
+  `supporting_kinds_only`, only `cross_check` in `kinds`, every delivery count
+  zero and every delivery rate null. `judge` and `chat` runs carry no repo, so
+  with a `repo` filter both report `finished` 0, `failed` 0 and `latest: null`.
+  The admin all-users `window=all` response comes from the
+  [stored all-time snapshot](#all-time-view-for-all-users-snapshot), which
+  carries the field when built. A stored document built by a version without
+  this field omits `supporting_failures` until a build by a version with it
+  publishes (during a rolling upgrade an older replica can still publish a
+  document without the field);
+  an absent field is not the same as `kinds: []`, which means no supporting
+  kind was selected.
+- **One snapshot.** The cohort, the latest-failure and the supporting-failures
+  statements run in the same `REPEATABLE READ` transaction, so the whole
+  response describes one database state. A not-applicable response runs only the
+  supporting-failures statement after the user and repo checks, and a response
+  with `kinds: []` (`kind=delivery` or a delivery kind) runs no
+  supporting-failures statement. Admission is one request per caller for the
+  `reliability` section, as described in [Admission and timeouts](#admission-and-timeouts). A
   stored admin all-users all-time request takes no slot (see
   [All-time view for all users](#all-time-view-for-all-users-snapshot)).
+
+### Supporting failures performance
+
+The performance of the supporting-failures statements is not verified. A
+before-and-after comparison on two restores of the same seeded database chose
+different plans for some unchanged Reliability statements, so neither side's
+timings can be compared with the other's. No latency figure or budget claim is
+made here for this change.
+
+`latest` is not bounded by the window, so its cost grows with the scope's whole
+history of supporting failures.
 
 ## Options
 
@@ -487,8 +542,8 @@ On the owner route `users` is null with reason `not_applicable`.
 ## Capacity
 
 `GET /api/analytics/capacity` (owner) and `GET /api/admin/analytics/capacity`
-(admin) answer how busy ordinary work was and what the providers' meters read
-now. It takes `window`, `tz`, `repo`, `harness`, `kind` and, on the admin route,
+(admin) answer how busy ordinary work was, how many worker slots were sampled
+online and how full they were, and what the providers' meters read now. It takes `window`, `tz`, `repo`, `harness`, `kind` and, on the admin route,
 `user`, with the same validation and errors as Spend. It takes no `split` or
 `breakdown`. Authorization, the owner and admin scopes, admission (its own
 `capacity` slot) and the 8 second budget are as above. `window=all` on the
@@ -511,8 +566,9 @@ contributes one interval from `first_started_at` to its retained end
 (`COALESCE(finished_at, status_since)`), or to `generated_at` while it is not
 finished. It is an elapsed envelope: it includes time spent waiting and cannot
 recover claim or resume history, so it is not exact execution time or worker
-occupancy. There is no slot denominator, percentage or clamp, and no historical
-worker count is read.
+occupancy. Occupancy itself has no slot denominator, percentage or clamp, and no
+historical worker count is read; the sampled slots, ordinary occupancy and slot
+use come from the recorded worker samples, see [Sampled slots](#sampled-slots).
 
 - Intervals are clipped to the range and integrated by one sort over their
   endpoints and the bucket edges. Runs that began before the window contribute
@@ -563,14 +619,137 @@ still parked, and no wait is placed in time. An empty cohort gives `share` null
 with `no_applicable_runs`. Applicable runs are the same ordinary-work population
 as occupancy, with no end-time condition.
 
+### Sampled slots
+
+`slots` (`time_basis` `sampled_5m`) reports, per bucket, how many worker slots
+were sampled online and how full they were. It reads the five-minute
+`worker_capacity_samples` that [Worker capacity samples](worker-capacity-samples.md)
+describes, not run intervals, so it is a separate measure from
+[Occupancy](#occupancy) and the two are never mixed. `slots.buckets[i]` is the
+measure of envelope bucket `i` (`index`, 0-based), one entry per envelope bucket,
+in order.
+
+**Grid.** Samples sit on a five-minute grid. A grid point `g` belongs to a
+bucket when `start <= g < min(end, now)`, with `now` the request's captured
+clock, so a DST day and today's partial bucket get their true counts. Only
+points before `now` are read: a sample at or after `now` is never counted.
+`bucket_slots` is the number of grid points in the bucket, `sampled_slots` the
+number with a sample of any freshness in scope, and coverage is
+`sampled_slots / bucket_slots`. Coverage counts offline and stale samples, so
+"the worker was offline" is not read as "uzi did not look".
+
+**Sample classes.**
+
+- A **capacity sample** is an online sample with a known cap
+  (`max_concurrent_runs`), whatever its attribution.
+- A **use sample** is a capacity sample with `owner` attribution, so its run
+  counts are known.
+- Stale and offline samples add 0 and are counted in `stale_or_offline`.
+- An online sample with no recorded cap is in neither class.
+- `samples` = use samples + `excluded.unattributed` + `excluded.unknown_cap` +
+  `stale_or_offline`. `excluded.unattributed` (an online sample with a known cap
+  and `unavailable` attribution) and `excluded.unknown_cap` count online
+  samples only.
+
+**Point classes.** A grid point is judged as a whole:
+
+- A **capacity point** has no online unknown-cap sample.
+- A **use point** is a capacity point that also has no online unattributed
+  sample.
+- A point with only stale or offline samples is both, with 0.
+- `excluded.capacity_unknown_slots` counts the sampled points that are not
+  capacity points and `excluded.occupancy_unknown_slots` those that are not use
+  points.
+
+**Measures.** Means are rounded to six decimals.
+
+| Field | Meaning |
+|---|---|
+| `online_slots` | The mean, over the bucket's capacity points, of the summed cap of that point's capacity samples. |
+| `ordinary_occupancy`, `cross_check_lane_active`, `chat_active` | The means, over the bucket's use points, of the summed ordinary, cross-check-lane and chat active counts. They are separate measures, never added together. |
+| `slot_use_pct` | 100 x the summed `ordinary_active` over the summed cap of the use samples of the use points. It is never clamped: a value above 100 means the samples reported more ordinary runs than slots. |
+
+The counters (`bucket_slots`, `sampled_slots`, `samples`, `stale_or_offline`
+and `excluded`) are always the observed values, whatever the reasons below say.
+A worker that was never sampled at a point is a gap: it adds nothing and is
+never invented as a zero.
+
+**Reasons.** A null value always carries a reason. They apply in this order,
+and the first match wins:
+
+1. `zero_duration_bucket`: `min(end, now)` is not after the bucket start.
+2. `outside_retention`: history retention is on (`UZI_HISTORY_RETENTION`, see
+   [History retention](configuration.md#history-retention-issue-4695)) and the
+   bucket ends at or before now minus that age (wholly older). Its values are
+   null even if samples linger in the table.
+3. `before_first_sample` or `no_samples`, for a bucket with no sampled point:
+   `before_first_sample` when the bucket ends at or before `history_start`,
+   otherwise `no_samples`.
+4. Otherwise per value:
+   - `online_slots` is null with `no_capacity_samples` when the bucket has no
+     capacity point.
+   - The three occupancy means share one `occupancy_reason`, `no_use_samples`,
+     when the bucket has no use point. `slot_use_pct` carries the same reason
+     then.
+   - `slot_use_pct` is null with `zero_denominator` when the use samples' summed
+     cap is 0 (for example when every sample was offline). A bucket with only
+     stale or offline samples is sampled, with `online_slots` 0 and occupancy 0.
+
+Reasons 1 to 3 set `online_slots_reason`, `occupancy_reason` and
+`slot_use_pct_reason` to the same value.
+
+**Scope.**
+
+- Owner route: the caller's workers. Admin `user=<uuid>`: that user's workers.
+  Admin all-users: every worker.
+- Ephemeral and isolated-lane workers are included. Their samples in the
+  buckets are counted in `ephemeral_samples` and `isolated_lane_samples`.
+- A worker sample belongs to a worker, not to a repo, harness or run kind, so
+  those selectors do not partition it.
+  `effective_scope.unattributed_selectors` lists the ones the request carried
+  (`repo`, `harness`, `kind`, in that order) with reason
+  `worker_samples_not_attributable`; otherwise the list is empty and the reason
+  null. `effective_scope.user` is `all` or the user id.
+
+**Calendar.** The calendar and the envelope's `history_start` are unchanged and
+still derived from the scope's runs. Samples are bucketed only on that calendar.
+
+- `slots.history_start` is the earliest sample in scope that is visible at
+  `now`, as an RFC 3339 UTC instant, or null when there is none. It does not say
+  why nothing earlier exists: the worker may not have been tracked yet, or
+  retention removed it.
+- For `window=all`, samples before the calendar start are not bucketed, and
+  neither are all samples of a scope with samples but no runs (which has no
+  buckets). They are counted in `outside_calendar_samples`, and
+  `outside_calendar` is true when that count is above 0.
+- Fixed windows (`7d`, `30d`, `90d`) always report 0 and false.
+
+**Today's coverage.** The current five-minute point is usually not yet sampled
+when the request runs, so today's coverage can read slightly below 100%.
+
+**Stored all-time snapshot.** The admin all-users `window=all` Capacity document
+is stored (see [All-time view for all users](#all-time-view-for-all-users-snapshot)).
+New builds carry `slots`, which makes the stored document larger (measured
+below). A document built before the upgrade has no `slots` member: absent means
+"not yet computed". It also still lists `slot_count` and `utilization` in
+`not_tracked` until the next build.
+
+**Query planning.** The slots read runs under `plan_cache_mode =
+force_custom_plan` for that one statement; the snapshot's other statements keep
+their default.
+
 ### Not tracked, filters
 
 - `not_tracked` lists measures this endpoint does not report, each with a null
-  `value` and reason `not_tracked`: `historical_provider_headroom`,
-  `slot_count`, `utilization`, `parked_duration`.
+  `value` and reason `not_tracked`: `historical_provider_headroom` and
+  `parked_duration`. `slot_count` and `utilization` left the list when
+  [Sampled slots](#sampled-slots) arrived; a stored all-time document built
+  before that still lists them until the next build.
 - `filters` echoes `repo` (null when absent), `harness` (null when absent) and
   `kinds`, the run kinds measured. `kinds` never lists `chat`. With `kind=chat`
-  the measures are empty and `excluded_kind_selected` is `chat` (else null).
+  the run measures (occupancy and usage wait) are empty and
+  `excluded_kind_selected` is `chat` (else null); `slots` is not partitioned by
+  kind (see [Sampled slots](#sampled-slots)).
 - `selected_user` is `all` or the user id, as in Spend.
 
 ### Provider gauges
@@ -624,6 +803,43 @@ raw provider identifiers or poll-error text.
   ordinary gauge error marks that gauge unavailable, a timeout is a 503 with
   `Retry-After: 1`, any other fatal error is a 500. Every other Capacity field,
   `gauges` aside, is the stored document byte-for-byte as built.
+
+### Capacity slots performance
+
+Measured for [Sampled slots](#sampled-slots) on a PostgreSQL 18.7 container with
+a 120,000-run seed plus 14,011,200 worker samples (500 workers x 90 days, and
+one owner with 10 workers x one year, since `window=all` reads every retained
+sample). The database had `shared_buffers` 128MB and
+`max_parallel_workers_per_gather` 2, with a warm cache and 20 timed requests per
+case. The requests went through the mounted router, so they exclude the network.
+The bound was a p95 of at most 4 s per live case.
+
+| Request | p95 |
+|---|---|
+| Owner `7d` | 0.17 s |
+| Owner `30d` | 0.60 s |
+| Owner `90d` | 0.59 s |
+| Owner `window=all` | 1.09 s |
+| Admin all-users `7d` | 0.39 s |
+| Admin all-users `30d` | 1.58 s |
+| Admin all-users `90d` | 2.73 s |
+
+- **Stored all-time pass.** One full scheduled pass took 2m54s and 2m58s with
+  usage data folded (the production steady state), against 2m52s and 2m52s
+  without the slots read, inside the 5 minute bound. The Capacity section build
+  took 3.9 s against 1.2 s, about 2.7 s more. On the same seed with the usage
+  data not folded the pass took 4m59s, of which Spend took 4m40s: 0.6 s under
+  the bound.
+- **Stored document size.** The stored Capacity document grew from 30,193 to
+  64,182 bytes on the seed. No table, row or column was added.
+- **Least headroom.** Admin all-users `90d` is the closest to the bound. Without
+  parallel workers the slots statement alone took about 7.2 s, close to the
+  route's 8 second budget, excluding the rest of the Capacity work, and four
+  concurrent admin `90d` requests reached 3.98 s. Production parallelism was not
+  measured.
+
+The harness is opt-in (build tag `analyticsevidence`) and the write-up is in
+[PRD #4893](../prds/done/4893-capacity-worker-slots-read.md).
 
 ## Flow
 

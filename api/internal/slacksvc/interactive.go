@@ -171,9 +171,25 @@ func (r ViewRouter) NotifyLateRefusal(ctx context.Context, v ViewSubmission, los
 	}
 }
 
+// AfterResponder is an optional ViewHandler capability. The transport calls it from the lane item
+// once the submission's ACK has gone out (and also when the handler panicked), so a handler that
+// holds a notice for the submitter can send it exactly then: a notice posted before the ACK would
+// land over a modal that is still open. offer hands the notice to the process-lifetime worker.
+type AfterResponder interface {
+	AfterResponse(ctx context.Context, v ViewSubmission, offer NoticeOffer)
+}
+
+// AfterResponse implements AfterResponder by routing on callback_id.
+func (r ViewRouter) AfterResponse(ctx context.Context, v ViewSubmission, offer NoticeOffer) {
+	if a, ok := r[v.CallbackID].(AfterResponder); ok {
+		a.AfterResponse(ctx, v, offer)
+	}
+}
+
 var (
 	_ ViewHandler         = ViewRouter(nil)
 	_ LateRefusalNotifier = ViewRouter(nil)
+	_ AfterResponder      = ViewRouter(nil)
 )
 
 // ViewOpener opens a modal against a trigger_id (views.open). It is kept out of
@@ -208,6 +224,21 @@ type Interactive struct {
 	Limiter *Limiter
 
 	clk *interactiveClock // nil = real clock; tests inject
+
+	// asyncOnce starts, on first use, the process-lifetime worker that posts the notices handlers
+	// hold for a person (a verdict or answer whose card edit did not reach Slack). It is not tied
+	// to a socket connection: a reconnect must not drop a notice that is waiting for its ACK.
+	asyncOnce sync.Once
+	async     *noticeWorker
+}
+
+// NoticeOffer returns the offer that hands a notice job to the process-lifetime notice worker
+// without blocking; it reports false when the worker's queue is full and the job was dropped.
+func (i *Interactive) NoticeOffer() NoticeOffer {
+	return func(job func(ctx context.Context)) bool {
+		i.asyncOnce.Do(func() { i.async = startNoticeWorker(context.Background(), nil) })
+		return i.async.offer(notice{run: job})
+	}
 }
 
 // NewInteractive builds the production Interactive. poster supplies the ephemeral
@@ -547,8 +578,12 @@ func runLaneItem(item func()) {
 // process-exit drain in Manager.Run waits for them, bounded).
 func (s *laneSet) stop() { s.cancel() }
 
-// notice is one ephemeral to post.
-type notice struct{ channelID, userID, text string }
+// notice is one ephemeral to post, or a job to run on the worker (run, which posts its own
+// message after re-verifying the person: see postVerifiedNotice).
+type notice struct {
+	channelID, userID, text string
+	run                     func(ctx context.Context)
+}
 
 // noticeWorker posts busy notices off the receive loop: a bounded queue and one
 // goroutine; offer never blocks and drops when the queue is full.
@@ -566,7 +601,7 @@ func startNoticeWorker(ctx context.Context, poster EphemeralPoster) *noticeWorke
 				return
 			case n := <-w.ch:
 				wctx, cancel := writeContext(ctx)
-				_ = w.poster.PostEphemeral(wctx, n.channelID, n.userID, n.text)
+				w.deliver(wctx, n)
 				cancel()
 			}
 		}
@@ -574,9 +609,25 @@ func startNoticeWorker(ctx context.Context, poster EphemeralPoster) *noticeWorke
 	return w
 }
 
+// deliver posts or runs one notice. A panicking job is logged and never ends the worker.
+func (w *noticeWorker) deliver(ctx context.Context, n notice) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("slacksvc: notice job panicked", "panic", Redact(fmt.Sprint(r)))
+		}
+	}()
+	if n.run != nil {
+		n.run(ctx)
+		return
+	}
+	if w.poster != nil {
+		_ = w.poster.PostEphemeral(ctx, n.channelID, n.userID, n.text)
+	}
+}
+
 // offer queues n without blocking; it reports false when the notice was dropped.
 func (w *noticeWorker) offer(n notice) bool {
-	if w == nil || n.channelID == "" || n.userID == "" {
+	if w == nil || (n.run == nil && (n.channelID == "" || n.userID == "")) {
 		return false
 	}
 	select {
@@ -596,6 +647,8 @@ type interactiveDeps struct {
 	lanes   *laneSet
 	notices *noticeWorker
 	clock   interactiveClock
+	// async hands handler-held notices to the process-lifetime worker; nil without an *Interactive.
+	async NoticeOffer
 }
 
 // newInteractiveDeps resolves the interactive collaborators from inbound and starts
@@ -610,6 +663,7 @@ func newInteractiveDeps(ctx context.Context, inbound InboundHandler) (*interacti
 		d.views = i.Views
 		d.limiter = i.Limiter
 		d.clock = i.clock()
+		d.async = i.NoticeOffer()
 		if i.Notices != nil {
 			d.notices = startNoticeWorker(ctx, i.Notices)
 		}
@@ -718,7 +772,20 @@ func handleViewSubmission(ctx context.Context, ack acker, d *interactiveDeps, re
 			}
 		}
 	}
-	switch d.lanes.enqueueIdle(sub.SlackUserID, wrapSubmission(item, once)) {
+	wrapped := wrapSubmission(item, once)
+	laneItem := func() {
+		// Registered before anything runs, so it runs last: after the ACK attempt (the handler's
+		// own send, or wrapSubmission's; a failed ACK write still gets its notice, the verdict landed) and also when the handler panicked and runLaneItem recovers.
+		defer func() {
+			if ar, ok := d.views.(AfterResponder); ok {
+				actx, cancel := writeContext(ctx)
+				defer cancel()
+				ar.AfterResponse(actx, sub, d.async)
+			}
+		}()
+		wrapped()
+	}
+	switch d.lanes.enqueueIdle(sub.SlackUserID, laneItem) {
 	case admitted:
 	case laneClosed:
 		// Socket exit: best effort; the guard still ACKs.

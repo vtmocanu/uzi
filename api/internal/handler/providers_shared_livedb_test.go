@@ -87,7 +87,7 @@ func (s *sharedFx) createShared(t *testing.T, name, auth string) apitypes.AdminS
 
 // cleanupShared registers cleanup that removes every trace of a shared definition: both engines'
 // selections, its keys and the row itself.
-func (s *sharedFx) cleanupShared(t *testing.T, id string) {
+func (s *sharedFx) cleanupShared(t testing.TB, id string) {
 	t.Helper()
 	t.Cleanup(func() {
 		ctx := context.Background()
@@ -789,7 +789,7 @@ func TestSharedProviderSelectWaitsForAdminHoldLiveDB(t *testing.T) {
 }
 
 // afterShareLockTx wraps a real transaction and, right after the select route's
-// LockModelProviderForShare statement ran, parks until released.
+// LockProviderForSelect statement ran, parks until released.
 type afterShareLockTx struct {
 	pgx.Tx
 	held    chan struct{}
@@ -799,7 +799,7 @@ type afterShareLockTx struct {
 
 func (x *afterShareLockTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	row := x.Tx.QueryRow(ctx, sql, args...)
-	if strings.Contains(sql, "-- name: LockModelProviderForShare ") {
+	if strings.Contains(sql, "-- name: LockProviderForSelect ") {
 		x.once.Do(func() {
 			close(x.held)
 			<-x.release
