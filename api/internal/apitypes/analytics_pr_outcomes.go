@@ -56,8 +56,9 @@ type AnalyticsPRBootstrapWithoutTimeDTO struct {
 
 // AnalyticsPROutcomesDTO is the PR merge and close history of a window. HistoryStart is the
 // first observation over the PRs in scope (null when none has a history head); ClosedStart is
-// the later of HistoryStart and the retention horizon, the instant from which closes are
-// counted (HistoryStart itself when retention is off; null when HistoryStart is null).
+// the later of HistoryStart and the retention horizon: the reported coverage boundary for
+// closes, not a guarantee that every later close is stored (HistoryStart itself when retention
+// is off; null when HistoryStart is null).
 // Limitations is the closed set of coverage limit codes; it always names
 // retention_policy_history_unknown.
 type AnalyticsPROutcomesDTO struct {

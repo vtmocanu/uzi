@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
+	"strings"
 )
 
 // Issue #4892: typed mirror of the jsonb document that AnalyticsOwnerPROutcomes and
@@ -100,7 +102,7 @@ func requirePROutcomesMembers(doc []byte) error {
 	if top == nil {
 		return errors.New("null document")
 	}
-	if err := requireMembers("document", top, []string{"buckets", "merge_days", "run_end"}, []string{"history_start"}); err != nil {
+	if err := requireMembersOf("document", top, reflect.TypeFor[AnalyticsPROutcomesDoc]()); err != nil {
 		return err
 	}
 	var buckets []map[string]json.RawMessage
@@ -108,8 +110,7 @@ func requirePROutcomesMembers(doc []byte) error {
 		return err
 	}
 	for i, b := range buckets {
-		if err := requireMembers(fmt.Sprintf("bucket %d", i), b, []string{"index", "merged", "merged_provider", "merged_fallback",
-			"closed", "closed_provider", "closed_fallback", "bootstrap_merged", "bootstrap_closed"}, nil); err != nil {
+		if err := requireMembersOf(fmt.Sprintf("bucket %d", i), b, reflect.TypeFor[AnalyticsPROutcomesBucket]()); err != nil {
 			return err
 		}
 	}
@@ -117,7 +118,27 @@ func requirePROutcomesMembers(doc []byte) error {
 	if err := json.Unmarshal(top["run_end"], &runEnd); err != nil {
 		return err
 	}
-	return requireMembers("run_end", runEnd, []string{"measured", "no_run_end", "provider", "observation_fallback"}, []string{"p50", "p90"})
+	return requireMembersOf("run_end", runEnd, reflect.TypeFor[AnalyticsPROutcomesRunEnd]())
+}
+
+// requireMembersOf requires every JSON member of the struct type: a pointer field may be null,
+// every other field must be present and not null. The lists come from the struct tags, so a new
+// field is required as soon as it is added.
+func requireMembersOf(where string, m map[string]json.RawMessage, t reflect.Type) error {
+	var nonNull, nullable []string
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		if f.Type.Kind() == reflect.Pointer {
+			nullable = append(nullable, name)
+		} else {
+			nonNull = append(nonNull, name)
+		}
+	}
+	return requireMembers(where, m, nonNull, nullable)
 }
 
 func requireMembers(where string, m map[string]json.RawMessage, nonNull, nullable []string) error {
