@@ -34023,6 +34023,10 @@ export class RunRunner {
           : gitRefusal === "secret_remediation_active" || callbackRefusal === "secret_remediation_active"
             ? "secret_remediation_active" : gitRefusal ?? callbackRefusal;
         // Issue #4918: the same merge for the evidence, the stronger of the callback's and git's (the callback's on a tie).
+        // Within one iteration at most one side is set today: every callback note returns false, so git throws its
+        // unannotated "admission required" error (pinned by git-remediation-adoption-refusal.test.ts), and git annotates
+        // a remediation refusal only before the callback runs or after it returned true (it clears its evidence first).
+        // The merge is therefore defensive, mirroring the refusal merge above; strongerHold's order is unit-tested.
         adoptionEvidence = blocker !== "adoption_failed" ? undefined
           : strongerHold(callbackEvidence, adoptionHoldOf(gitRefusal, retainedAdoptionRoot(error)));
         callbackRefusal = undefined;

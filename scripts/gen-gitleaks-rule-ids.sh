@@ -17,14 +17,18 @@
 #   1. `go mod download -json github.com/zricethezav/gitleaks/v8@<pin>`: the module zip's go.sum
 #      hash (`.Sum`) must equal the pinned module sum, then `config/gitleaks.toml` of that module
 #      is read. GOSUMDB, GOFLAGS and the like are left exactly as the caller set them.
-#   2. ONLY when that download is unavailable (no network, no proxy, no module cache): the baked
-#      binary named by GITLEAKS_RULE_IDS_FALLBACK_BIN (default /usr/local/bin/gitleaks). Its Go
-#      build info must carry exactly one `mod` row, the pinned module path, version and sum, and no
-#      `=>` replacement (the identity check of scripts/scan-secrets.sh); the config it embeds is read.
+#   2. ONLY when that download is unavailable (no network, no proxy, no module cache, an unreachable
+#      checksum database): the baked binary named by GITLEAKS_RULE_IDS_FALLBACK_BIN (default
+#      /usr/local/bin/gitleaks). Its Go build info must carry exactly one `mod` row, the pinned
+#      module path, version and sum, and no `=>` replacement (the identity check of
+#      scripts/scan-secrets.sh); the config it embeds is read.
 #      A download that SUCCEEDS with a different sum is a hard failure, never a fall back. So is a
-#      download that FAILS because Go itself reports a verification failure (`SECURITY ERROR`,
-#      `checksum mismatch`, `verifying module`): the module is then untrustworthy, not unavailable,
-#      and this exits non-zero as blocked, without reading the baked binary.
+#      download that FAILS because Go found a hash that disagrees with a recorded one (`checksum
+#      mismatch`, `SECURITY ERROR`, `checksum missing from sumdb`): the module is then
+#      untrustworthy, not unavailable, and this exits non-zero as blocked, without reading the baked
+#      binary. Any other failure, including Go's `verifying module: <lookup error>` for a checksum
+#      database it could not reach, is unavailability and falls back; the fall back checks the same
+#      pinned module sum, count and list digest, so it can only reproduce the vendored list.
 # Either way the `id` of every `[[rules]]` table is extracted (allowlist tables have none), every
 # id must match ^[A-Za-z0-9._-]{1,64}$, the sorted unique list must hold the expected count and its
 # sha256 (LF-joined, trailing LF) must equal the pinned digest. Otherwise this exits non-zero and
@@ -98,10 +102,12 @@ else
   # `go mod download -json` reports a failure in the JSON on stdout (`Error`) as well as on stderr.
   reason="$(printf '%s\n' "$dl" | sed -n 's/^[[:space:]]*"Error": "\(.*\)",\{0,1\}$/\1/p' | head -c 300)"
   [ -n "$reason" ] || reason="$(head -c 300 "$work/download.err" | tr '\n' ' ')"
-  # Go itself detected that the module is not the one it or the checksum database recorded: that is a
-  # verification failure, not an unavailable download, and the baked binary must not stand in for it.
+  # Go itself found a hash that disagrees with the one go.sum or the checksum database recorded: that is
+  # a verification failure, not an unavailable download, and the baked binary must not stand in for it.
+  # Go's `verifying module: <error>` prefix alone also wraps an unreachable checksum database, which is
+  # unavailability, so only the mismatch texts are terminal.
   failure_text="$(printf '%s\n' "$dl"; head -c 65536 "$work/download.err")"
-  if grep -q -E 'SECURITY ERROR|checksum mismatch|verifying module|verifying [A-Za-z0-9._/~-]+@' <<<"$failure_text"; then
+  if grep -q -E 'SECURITY ERROR|checksum mismatch|checksum missing from sumdb' <<<"$failure_text"; then
     die "blocked: go reported a module verification failure for $PINNED_MODULE@$PINNED_VERSION (${reason:-no detail}); not falling back to the baked binary, nothing was written"
   fi
   echo "gen-gitleaks-rule-ids: module download failed (${reason:-no detail}); trying the baked binary $fallback_bin" >&2

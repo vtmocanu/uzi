@@ -132,6 +132,18 @@ describe("retained park evidence: strict-decode rollback", () => {
     for (const key of EVIDENCE_KEYS) assert.ok(!(key in second!));
   });
 
+  it("the register nonce rides a later pre-stripped send unchanged", async () => {
+    const { c, wires } = await make(["strict", "ok", "ok"]);
+    await c.reportState(RUN, park());
+    await c.reportState(RUN, { ...park(), register_nonce: NONCE });
+    assert.equal(wires.length, 3, "the later park was pre-stripped, with no refused send");
+    const later = parsed(wires)[2]!;
+    for (const key of EVIDENCE_KEYS) assert.ok(!(key in later), "pre-stripped: " + key);
+    assert.equal(later.register_nonce, NONCE);
+    assert.equal(later.recovery_detail, "secret_remediation_active");
+    assert.equal(later.claim_generation, 3);
+  });
+
   for (const [name, reply] of [
     ["an unrelated 400", { status: 400, body: '{"error":"invalid plan"}' }],
     ["similar prose", { status: 400, body: '{"error":"invalid request body for this plan"}' }],
