@@ -147,5 +147,20 @@
   "needs_landing": {
     "runs": 1,
     "caveat": "x"
+  },
+  "supporting_failures": {
+    "kinds": [
+      {
+        "kind": "x",
+        "finished": 1,
+        "failed": 1,
+        "latest": {
+          "failed_at": "2020-01-02T03:04:05Z",
+          "run_id": "x",
+          "origin": "x",
+          "user_id": "x"
+        }
+      }
+    ]
   }
 }

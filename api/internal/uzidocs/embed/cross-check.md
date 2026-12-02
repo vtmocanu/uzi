@@ -970,6 +970,22 @@ message carries it the same way. The feed line
 the worker log's `refusal` and `diagnostic` fields use a fixed vocabulary;
 raw helper stderr and filenames are never logged or shown.
 
+The worker log also records how long each capture phase took, as an
+integer-only `timing` object. A successful capture logs
+`plan cross-check: planning diff captured` with `timing`, and the log line of
+a helper-owned refusal may carry the same object. The keys are milliseconds
+unless noted: `base` (trusted object discovery and sizing), `index`, `walk`,
+`ignore` (only the per-directory check-ignore queries, a subset of `walk`),
+`compare` (reading and hashing candidates and before-images), `patch` (patch
+generation and output) and `total` (the helper's elapsed time including its
+temporary cleanup). Phases are not additive and do not sum to `total`. The
+counters are `entries`, `dirs` and `source_bytes` (the source-budget counter,
+including trusted-base and before-image charges). A phase that was never
+entered is omitted. An outer timeout, kill or cleanup failure, and a refusal
+after capture (output cap, non-UTF-8 output, scan failure, secret detected),
+carry no timing. Timing is measurement only: it changes no deadline, budget
+or refusal.
+
 | Sub-code | Meaning |
 |----------|---------|
 | `base_unavailable` | The base commit to diff against was not available. |

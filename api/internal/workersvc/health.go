@@ -516,7 +516,7 @@ func (s *Service) healthCustodyOwners(ctx context.Context, runs []store.ListActi
 	seen := make(map[uuid.UUID]struct{})
 	var owners []uuid.UUID
 	for _, r := range runs {
-		if r.Status != "queued" || r.Kind == "cross_check" {
+		if r.Status != "queued" || r.Kind == "cross_check" || r.Kind == runkind.EvalHoldout {
 			continue
 		}
 		if _, exists := seen[r.UserID]; !exists {
@@ -783,6 +783,9 @@ func isReserveHoldReason(reason string) bool {
 // self-clear. Exactly one flag per run; the running-run priority is inside
 // runningTarget.
 func (s *Service) healthTargetFor(ctx context.Context, now time.Time, r store.ListActiveRunsForHealthRow, th healthThresholds) (string, string) {
+	if r.Kind == runkind.EvalHoldout {
+		return healthOK, ""
+	}
 	// Issue #1994: a journaled-but-undelivered outcome means the agent already stopped, so this rung
 	// outranks the approval guard and runningTarget's looping/stalled arms (those signals are stale).
 	// A NULL since (no current-owner, current-generation, unexpired pending row) never fires it.

@@ -128,6 +128,8 @@ export function deriveCloneKey(id: CloneIdentity): { branch: string; slug: strin
     }
     case "eval_grade":
       return undefined; // The report-only grader owns a disposable export.
+    case "eval_holdout":
+      return undefined; // Holdouts have no ordinary runner clone.
     case "job":
       // A job is repo-less: there is no clone, so there is no key to derive (PRD #1908).
       return undefined;
@@ -200,6 +202,9 @@ export const RUN_KIND_PROFILES: Record<RunKind, RunKindProfile> = {
 
   // Eval grades are handled by a dedicated report-only runner.
   eval_grade: {},
+
+  // Holdouts belong to the dedicated model-free lane.
+  eval_holdout: {},
 
   // A cross-check is a repo-backed, report-only child with a private clone.
   cross_check: {

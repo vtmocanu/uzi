@@ -23,6 +23,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/vault"
 )
@@ -148,6 +149,13 @@ func scVariantPath(section string, v allTimeVariant) string {
 func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 	f := newAnFixture(t, scYear)
 	scSeed(f)
+	// Issue #4898: supporting failures of two kinds, so the stored Reliability documents carry
+	// non-zero supporting counts. They are seeded here, not in scSeed, which other tests share.
+	supUser := f.user(false)
+	supRepo, _ := f.repoOwnedBy(supUser, "scsup")
+	supTarget := f.supTarget(supUser, supRepo)
+	f.sup(supSeed{user: supUser, repo: supRepo, target: supTarget, kind: runkind.CrossCheck, origin: "agent_failure", created: f.now.Add(-3 * 24 * time.Hour)})
+	f.sup(supSeed{user: supUser, target: supTarget, kind: runkind.Judge, origin: "worker_lost", created: f.now.Add(-40 * 24 * time.Hour)})
 	scReset(t, f)
 	f.h.cfg.AnalyticsSnapshotInterval = 4 * time.Hour
 	admin := f.user(true)
@@ -206,6 +214,19 @@ func TestAllTimeStoredBytesMatchLiveRouteLiveDB(t *testing.T) {
 		}
 		if err := json.Unmarshal(got, &meta); err != nil || !meta.Snapshot.GeneratedAt.Equal(T) || meta.Snapshot.Stale {
 			t.Fatalf("%s %s: snapshot %+v (%v), want generated_at %v and not stale", a.section, a.v.key, meta.Snapshot, err, T)
+		}
+		if a.section == analytics.SectionReliability {
+			// The stored document carries the supporting panel, with the seeded failures counted.
+			var doc apitypes.AnalyticsReliabilityDTO
+			if err := json.Unmarshal(got, &doc); err != nil {
+				t.Fatalf("%s %s: decode stored document: %v", a.section, a.v.key, err)
+			}
+			supWantKinds(t, "stored "+a.v.key, doc, supKinds)
+			for _, kind := range []string{"cross_check", "judge"} {
+				if k := supKind(t, "stored "+a.v.key, doc, kind); k.Failed < 1 || k.Latest == nil {
+					t.Fatalf("stored %s: %s = %+v, want a non-zero failed count and a latest failure", a.v.key, kind, k)
+				}
+			}
 		}
 		var served, live []byte
 		if a.section == analytics.SectionCapacity {

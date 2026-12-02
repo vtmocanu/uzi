@@ -34,8 +34,11 @@ type recordedStatement struct {
 	args []any
 }
 
-// recordingTx records every Query and QueryRow and fails the first one, so a request stops at
-// its first statement. Exec (SET LOCAL) succeeds and is not recorded.
+// recordingTx records every Query and QueryRow and fails each one except the answered ones below, so a request stops
+// at its first unanswered statement. Exec (SET LOCAL) succeeds and is not recorded. The answered
+// statements are AnalyticsUserExists (true) and the supporting-failures pair, which yields one
+// all-zero row per element of its kinds argument (issue #4898), so a request that must read only
+// the supporting-failures statement can run to its response.
 type recordingTx struct {
 	pgx.Tx
 	mu   sync.Mutex
@@ -60,11 +63,22 @@ func (t *recordingTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, 
 
 func (t *recordingTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	t.record(sql, args)
+	if strings.Contains(sql, "-- name: AnalyticsOwnerSupportingFailures ") || strings.Contains(sql, "-- name: AnalyticsAllSupportingFailures ") {
+		for _, a := range args {
+			if kinds, ok := a.([]string); ok {
+				return &zeroSupportingRows{kinds: kinds}, nil
+			}
+		}
+		return nil, errors.New("recording tx: supporting failures without a kinds argument")
+	}
 	return nil, errors.New("recording tx: stop")
 }
 
 func (t *recordingTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	t.record(sql, args)
+	if strings.Contains(sql, "-- name: AnalyticsUserExists ") {
+		return presentRow{}
+	}
 	return stopRow{}
 }
 
@@ -73,6 +87,61 @@ func (t *recordingTx) Rollback(context.Context) error { return nil }
 type stopRow struct{}
 
 func (stopRow) Scan(...any) error { return errors.New("recording tx: stop") }
+
+// presentRow answers an existence query with true.
+type presentRow struct{}
+
+func (presentRow) Scan(dest ...any) error {
+	if len(dest) != 1 {
+		return errors.New("recording tx: existence row wants one destination")
+	}
+	b, ok := dest[0].(*bool)
+	if !ok {
+		return errors.New("recording tx: existence row wants a *bool destination")
+	}
+	*b = true
+	return nil
+}
+
+// zeroSupportingRows is the supporting-failures result for kinds: one row per kind, in order,
+// with zero counts and no latest failure. Scan checks each destination's type against the
+// generated row's field order.
+type zeroSupportingRows struct {
+	pgx.Rows
+	kinds []string
+	i     int
+}
+
+func (r *zeroSupportingRows) Next() bool {
+	if r.i >= len(r.kinds) {
+		return false
+	}
+	r.i++
+	return true
+}
+
+func (r *zeroSupportingRows) Scan(dest ...any) error {
+	if len(dest) != 8 {
+		return errors.New("recording tx: supporting failures row wants eight destinations")
+	}
+	kind, ok0 := dest[0].(*string)
+	finished, ok1 := dest[1].(*int64)
+	failed, ok2 := dest[2].(*int64)
+	found, ok3 := dest[3].(*bool)
+	failedAt, ok4 := dest[4].(*pgtype.Timestamptz)
+	runID, ok5 := dest[5].(*uuid.UUID)
+	origin, ok6 := dest[6].(*string)
+	failedUser, ok7 := dest[7].(*uuid.UUID)
+	if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
+		return errors.New("recording tx: supporting failures row destination types changed")
+	}
+	*kind, *finished, *failed, *found = r.kinds[r.i-1], 0, 0, false
+	*failedAt, *runID, *origin, *failedUser = pgtype.Timestamptz{}, uuid.Nil, "", uuid.Nil
+	return nil
+}
+
+func (r *zeroSupportingRows) Err() error { return nil }
+func (r *zeroSupportingRows) Close()     {}
 
 type recordingBeginner struct{ tx *recordingTx }
 
@@ -105,23 +174,119 @@ func decodeReliability(t *testing.T, rec *httptest.ResponseRecorder) (apitypes.A
 	return dto, raw
 }
 
-// A kind filter that selects no delivery kind answers applicable=false and reads nothing: the
-// store cohort does not filter fn_outcome_kind itself, so a supporting kind must never reach it.
-func TestAnalyticsReliabilitySupportingOnlyRunsNoStatement(t *testing.T) {
-	for _, rt := range []analyticsRoute{analyticsRoutes[analyticsOwnerReliabilityRoute], analyticsRoutes[analyticsAdminReliabilityRoute]} {
+// statementName is the sqlc name of a recorded statement ("AnalyticsUserExists"), "" if unnamed.
+func statementName(sql string) string {
+	const marker = "-- name: "
+	i := strings.Index(sql, marker)
+	if i < 0 {
+		return ""
+	}
+	name, _, _ := strings.Cut(sql[i+len(marker):], " ")
+	return name
+}
+
+// A kind filter that selects no delivery kind answers applicable=false and reads only the
+// supporting-failures statement: the store cohort does not filter fn_outcome_kind itself, so a
+// supporting kind must never reach the delivery statements.
+func TestAnalyticsReliabilitySupportingOnlyRunsOnlySupportingStatement(t *testing.T) {
+	wantKinds := map[string][]string{
+		"supporting":  {runkind.CrossCheck, runkind.Judge, runkind.Chat, runkind.EvalTrial, runkind.EvalGrade, runkind.EvalHoldout},
+		"chat":        {runkind.Chat},
+		"judge":       {runkind.Judge},
+		"cross_check": {runkind.CrossCheck},
+	}
+	type route struct {
+		name   string
+		rt     analyticsRoute
+		user   string // the user=<uuid> query parameter, "" for none
+		data   string // the one data statement the request may run
+		scoped bool   // the owner-shaped statement, which carries the user id
+	}
+	selected := uuid.New()
+	routes := []route{
+		{"owner", analyticsRoutes[analyticsOwnerReliabilityRoute], "", "AnalyticsOwnerSupportingFailures", true},
+		{"admin all-users", analyticsRoutes[analyticsAdminReliabilityRoute], "", "AnalyticsAllSupportingFailures", false},
+		{"admin user", analyticsRoutes[analyticsAdminReliabilityRoute], selected.String(), "AnalyticsOwnerSupportingFailures", true},
+	}
+	for _, r := range routes {
+		rt := r.rt
 		for _, kind := range []string{"supporting", "chat", "judge", "cross_check"} {
 			for _, window := range []string{"30d", "all"} {
-				if rt.admin && window == "all" {
+				if rt.admin && r.user == "" && window == "all" {
 					continue // admin all-users window=all is a 400 (msgAnalyticsWindowAllAllUsers)
 				}
-				t.Run(rt.name+" "+kind+" "+window, func(t *testing.T) {
+				t.Run(r.name+" "+kind+" "+window, func(t *testing.T) {
 					tx := &recordingTx{}
 					h := newReliabilityUnitHandler(t, tx)
+					fixedNow := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+					h.now = func() time.Time { return fixedNow }
+					wantBounds, err := analytics.ComputeBounds(fixedNow, time.UTC, analytics.Window(window), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
 					rec := httptest.NewRecorder()
-					h.analyticsServe(rt, rec, analyticsGet(store.User{ID: uuid.New(), IsAdmin: rt.admin}, rt.path+"?kind="+kind+"&window="+window))
+					caller := store.User{ID: uuid.New(), IsAdmin: rt.admin}
+					target := rt.path + "?kind=" + kind + "&window=" + window
+					wantUser := caller.ID
+					if r.user != "" {
+						target += "&user=" + r.user
+						wantUser = selected
+					}
+					h.analyticsServe(rt, rec, analyticsGet(caller, target))
 					dto, raw := decodeReliability(t, rec)
-					if got := tx.statements(); len(got) != 0 {
-						t.Fatalf("ran %d statements for a supporting-only filter, want 0; first: %s", len(got), got[0].sql)
+
+					var dataStmts []recordedStatement
+					for _, st := range tx.statements() {
+						if statementName(st.sql) != "AnalyticsUserExists" {
+							dataStmts = append(dataStmts, st)
+						}
+					}
+					if len(dataStmts) != 1 || statementName(dataStmts[0].sql) != r.data {
+						t.Fatalf("ran %d data statements, want exactly %s; got %v", len(dataStmts), r.data, dataStmts)
+					}
+					args := dataStmts[0].args
+					wantArgs := 5
+					if r.scoped {
+						wantArgs = 6
+					}
+					if len(args) != wantArgs {
+						t.Fatalf("%s has %d arguments, want %d: %v", r.data, len(args), wantArgs, args)
+					}
+					if got, _ := args[0].([]string); !slices.Equal(got, wantKinds[kind]) {
+						t.Fatalf("kinds argument = %v, want %v", args[0], wantKinds[kind])
+					}
+					if r.scoped && args[1] != wantUser {
+						t.Fatalf("user argument = %v, want %s", args[1], wantUser)
+					}
+					from, ok := args[len(args)-2].(pgtype.Timestamptz)
+					if !ok || from.Valid != (window != "all") {
+						t.Fatalf("window_from argument = %#v for window %s, want NULL exactly for all", args[len(args)-2], window)
+					}
+					if from.Valid && !from.Time.Equal(wantBounds.From) {
+						t.Fatalf("window_from argument = %s for window %s, want the calendar's From %s", from.Time, window, wantBounds.From)
+					}
+					if now, ok := args[len(args)-1].(pgtype.Timestamptz); !ok || !now.Valid || !now.Time.Equal(wantBounds.Now) {
+						t.Fatalf("now argument = %#v, want the calendar's now %s", args[len(args)-1], wantBounds.Now)
+					}
+					if r.user != "" {
+						if n := len(tx.statements()) - len(dataStmts); n != 1 {
+							t.Fatalf("ran %d authorization reads for admin user=<uuid>, want 1 (AnalyticsUserExists)", n)
+						}
+					} else if len(tx.statements()) != len(dataStmts) {
+						t.Fatalf("ran authorization reads for a request that needs none: %v", tx.statements())
+					}
+
+					sf := dto.SupportingFailures
+					if sf == nil || len(sf.Kinds) != len(wantKinds[kind]) {
+						t.Fatalf("supporting_failures = %+v, want %v", sf, wantKinds[kind])
+					}
+					for i, k := range sf.Kinds {
+						if k.Kind != wantKinds[kind][i] || k.Finished != 0 || k.Failed != 0 || k.Latest != nil {
+							t.Fatalf("supporting_failures.kinds[%d] = %+v, want zero counts and no latest for %s", i, k, wantKinds[kind][i])
+						}
+					}
+					if !bytes.Contains(raw["supporting_failures"], []byte(`"latest":null`)) {
+						t.Fatalf("supporting_failures = %s, want latest null", raw["supporting_failures"])
 					}
 					if dto.Applicable || dto.Reason == nil || *dto.Reason != "supporting_kinds_only" {
 						t.Fatalf("applicable = %v reason %v, want false with supporting_kinds_only", dto.Applicable, dto.Reason)

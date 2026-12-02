@@ -40,6 +40,18 @@ function setBody(kind: string, secrets: Record<string, unknown>): void {
   body = { ...makeClaim(), claim_generation: 3, kind, secrets } as unknown as Record<string, unknown>;
 }
 
+it("refuses holdouts before credential decoding on every ordinary claim route", async () => {
+  const runId = "10000000-0000-4000-8000-000000000001";
+  for (const secrets of [{}, { provider: { credential: KEY } }]) {
+    setBody("eval_holdout", secrets);
+    body.run_id = runId;
+    for (const claim of [() => client.claimRun(), () => client.claimChat(), () => client.claimCrossCheck()]) {
+      await assert.rejects(claim(), { message: "eval_holdout requires a dedicated claim lane" });
+    }
+    assert.equal(client.canStartPublicationCompletion(runId, 3), false);
+  }
+});
+
 for (const [label, kind, claim] of LANES) {
   // A job claim also needs claude_provider_job_v1 (PRD #4322 M1b); the other lanes need only claude_provider_v1.
   const claudeCaps = kind === "job" ? [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY] : [CLAUDE_PROVIDER_CAPABILITY];

@@ -30,7 +30,9 @@ import (
 // Steps: (1) capture the definition and its key's identity in one read; (2) admission (allowlist, profile,
 // then the per-definition limiter; the audit boundary starts here); (3) read and open the sealed key;
 // (4) re-read the capture and refuse if anything it covers changed; (5) extend the write deadline;
-// (6) dial; (7) record the evidence in a short transaction that locks the definition and then the key.
+// (6) dial; (7) record the evidence in a short transaction that locks the definition and then the key,
+// each lock wait bounded by operatorProbeEvidenceLockWait: a wait that runs out records nothing, answers
+// 409 and frees the admission slot.
 
 // Outcomes of an admitted admin Test, recorded on the admin_test audit line.
 const (
@@ -43,12 +45,19 @@ const (
 	probeOutcomeProbeFailed       = "probe_failed"
 	probeOutcomeRecorded          = "probed_recorded"
 	probeOutcomeStale             = "probed_stale"
+	probeOutcomeLockTimeout       = "probed_lock_timeout"
 	probeOutcomeStoreError        = "probed_store_error"
 )
 
 const (
 	errStaleProbeMessage = "the organization key or provider changed while it was being tested; test it again"
+	errBusyProbeMessage  = "the organization key or provider is being changed; test it again"
 )
+
+// operatorProbeEvidenceLockWait bounds each lock wait of the evidence transaction
+// (recordOperatorProbeEvidence). It is a variable only so a LiveDB test can lower it; nothing else
+// assigns it.
+var operatorProbeEvidenceLockWait = 2 * time.Second
 
 // operatorProbeStore is the set of store reads and writes the admin Test performs. *store.Queries
 // implements it; a test wraps it (Handler.adminProbeWrap) to inject an error or a pause at one of them.
@@ -151,7 +160,7 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	auth, tool := "", ""
 	defer func() {
 		extra := []any{"outcome", outcome, "key_id", uuid.UUID(snap.KeyID.Bytes).String(), "key_rev", snap.KeyRev.Int64, "revision", snap.CurrentRevision}
-		if outcome == probeOutcomeRecorded || outcome == probeOutcomeStale || outcome == probeOutcomeStoreError {
+		if outcome == probeOutcomeRecorded || outcome == probeOutcomeStale || outcome == probeOutcomeLockTimeout || outcome == probeOutcomeStoreError {
 			extra = append(extra, "auth_result", auth, "tool_result", tool)
 		}
 		auditProvider("admin_test", actor.ID, id, extra...)
@@ -226,6 +235,11 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 
 	// 7. Evidence.
 	written, err := h.recordOperatorProbeEvidence(r.Context(), actor.ID, id, snap, res)
+	if isLockTimeout(err) {
+		outcome = probeOutcomeLockTimeout
+		httpx.Error(w, http.StatusConflict, errBusyProbeMessage)
+		return
+	}
 	if err != nil {
 		outcome = probeOutcomeStoreError
 		internalProviderError(w, "store organization-key probe result", err)
@@ -251,6 +265,11 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 // disable or delete, an edit or a retirement that committed first leaves a lock with no row, so a late
 // result writes nothing and the caller reports the conflict; one still in flight is waited for and
 // re-checked.
+//
+// Each lock wait is bounded by operatorProbeEvidenceLockWait, set as the transaction's PostgreSQL
+// lock_timeout; it applies to each lock acquisition attempt, not to the total. A wait that runs out
+// returns SQLSTATE 55P03 (isLockTimeout), records nothing and rolls back; the handler answers 409 and
+// frees the admission slot. A holder that ends within the bound is still waited for and re-checked.
 func (h *Handler) recordOperatorProbeEvidence(ctx context.Context, actorID, providerID uuid.UUID, snap store.GetOperatorProviderForTestRow, res providers.ProbeResult) (bool, error) {
 	if h.pool == nil {
 		return false, store.ErrVaultTransactionRequired
@@ -264,6 +283,12 @@ func (h *Handler) recordOperatorProbeEvidence(ctx context.Context, actorID, prov
 		defer cancel()
 		_ = tx.Rollback(cleanup)
 	}()
+	// Transaction-local, on tx and not on the pool. A value under 1 ms is raised to 1 ms: 0 would disable
+	// the timeout.
+	if _, err := tx.Exec(ctx, "SELECT set_config('lock_timeout', $1, true)",
+		strconv.FormatInt(max(operatorProbeEvidenceLockWait.Milliseconds(), 1), 10)+"ms"); err != nil {
+		return false, err
+	}
 	q := h.operatorProbeStore(store.New(tx))
 	if _, err := q.LockOperatorProviderForEvidence(ctx, store.LockOperatorProviderForEvidenceParams{ID: providerID, Revision: snap.CurrentRevision}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

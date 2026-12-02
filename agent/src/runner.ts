@@ -3,7 +3,7 @@ import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVaria
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
 import { runEnvContextField } from "./run-env-lane.js";
 import { markRunEnvSeen, runEnvSeen } from "./run-env-seen.js";
-import type { RemediationRestrictionProgress, RetainedAdoptionRefusal } from "./git.js";
+import type { PlanningCaptureTiming, PlanningTimingSink, RemediationRestrictionProgress, RetainedAdoptionRefusal } from "./git.js";
 import { FreshConfigLockedError, FreshSeedError } from "./git.js";
 import { FreshAbandoned, FreshNoAuthority, FreshUnresolved, abandonFresh, classifyFreshState, commitFreshReceipt, decodeFreshResumeClaim, isFreshPreSeedAck, preemptFresh, produceFreshAttemptId, seedFresh, type FreshAbandonOutcome, type FreshDeps, type FreshResumeClaim } from "./fresh-resume.js";
 import type { FreshResumeState } from "./client.js";
@@ -1438,7 +1438,7 @@ export class StaleClaimError extends Error {
  * preserve flags, closes the batcher, reports NOTHING terminal, and keeps clone + HOME.
  * Thrown and caught entirely within runner.ts.
  */
-class ServerWallParkedError extends Error {
+export class ServerWallParkedError extends Error {
   constructor() {
     super("run parked server-side at its wall-clock limit (budget_exhausted); retaining work and stopping this flight");
     this.name = "ServerWallParkedError";
@@ -1495,7 +1495,19 @@ class RestoreRouteStop extends RetainedRecoveryStop {}
 /** issue #4628: a nonterminal stop decided by the fresh-resume destination: the transfer was abandoned before its receipt, the
  *  receipt named no current authority, a `config.lock` was in the way, or the claim was malformed. The discovery catch rethrows it
  *  untouched, executeClaim keeps clone, HOME and custody, and it is never reported as a failure. */
-class FreshReconcileStop extends RetainedRecoveryStop {}
+export class FreshReconcileStop extends RetainedRecoveryStop {}
+
+/** Issue #4917: the typed stops and switches the flight's own report wrapper (the `reportState` closure) throws itself. The
+ *  plan revision claimed-reclaim acknowledgment rethrows them unchanged, with no ownership probe and no resend.
+ *  RetainedRecoveryStop covers the pending iteration-park stop and its subclass FreshReconcileStop, which is what
+ *  freshPreReceiptRefused throws for a refused pre-receipt fresh-resume report. FreshAbandoned is not listed: freshStop
+ *  always wraps it into a FreshReconcileStop before it can be thrown out of the report wrapper. */
+export function isReportControlOutcome(error: unknown): boolean {
+  return error instanceof CredentialSwitchSignal || error instanceof StaleClaimError ||
+    error instanceof DiskParkSignal || error instanceof ServerWallParkedError ||
+    error instanceof RetainedRecoveryStop || error instanceof EvalTrialError;
+}
+
 /** issue #4652: the reason of the cancel abort that handlePermanentFailure raises in the independent-restore window (the
  *  predecessor is still guarded). It is a RetainedRecoveryStop like any other, but distinct so an op-fenced credential switch
  *  that arrives afterwards can still reach the predecessor-specific hold (see transportStopSwitchEligible). */
@@ -6207,6 +6219,7 @@ export class RunRunner {
   }
 
   async execute(claim: ClaimResponse): Promise<void> {
+    if (claim.kind === "eval_holdout") throw new Error("eval_holdout requires a dedicated claim lane");
     validateEvalClaim(claim);
     validateCIRepairClaim({ ...claim, config: claim.config ?? undefined }, claim.claim_generation);
     const runId = claim.run_id;
@@ -17666,6 +17679,14 @@ export class RunRunner {
           batcher.emit({ kind: "status", agent: "worker", payload: { text } });
           await batcher.flush();
         },
+        // Issue #4917: a reclaimed flight whose run the api kept at `claimed` may acknowledge its
+        // retained source gate once, only while no state that write cannot carry exists: frozen
+        // milestones (a checkpoint witness is minted only with them) and an enrolled worker-memory
+        // flight (its guarded commands refuse a reclaimed revise). Read at call time.
+        acknowledgeClaimed: () => (claim.execution_milestones === undefined || claim.execution_milestones === null) &&
+          flight.workerMemory === undefined,
+        // The report path above throws these itself; the acknowledgment never probes or resends after one.
+        isControlOutcome: isReportControlOutcome,
         policy: this.planRevisionRetryPolicy,
       }) : undefined;
     const resumedSource = this.gateResumes.get(runId);
@@ -34136,16 +34157,22 @@ export class RunRunner {
     const timer = setTimeout(() => scope.abort(), 60_000);
     const spawner = new TickSpawner({ signal: ownerSignal, log: runLog });
     let result: { diff: string } | { refusal: PlanCrossCheckDiffRefusal; diagnostic: string };
+    let refusalTiming: PlanningCaptureTiming | undefined;
     try {
       result = await this.git.withBoundaryProcessSpawner(spawner.spawn, ownerSignal, async () => {
         let bytes: Buffer;
-        try { bytes = await this.git.capturePlanningDiff(clonePath, baseCommit, barePath); }
+        // A fresh sink per call: the helper's integer-only phase timing, set only from a validated helper timing frame (success or helper-owned refusal).
+        const timingSink: PlanningTimingSink = {};
+        try { bytes = await this.git.capturePlanningDiff(clonePath, baseCommit, barePath, timingSink); }
         catch (error) {
           signal.throwIfAborted();
+          // Only a capture-owned refusal can carry timing; post-capture refusals below never reach this branch.
+          refusalTiming = timingSink.timing;
           const classified = classifyPlanningCaptureError(errMessage(error));
           // Fixed vocabularies only: never the raw stderr, stack or a file name.
           return { refusal: classified.refusal, diagnostic: classified.diagnostic };
         }
+        if (timingSink.timing) runLog.info("plan cross-check: planning diff captured", { timing: timingSink.timing });
         if (bytes.length > 512 * 1024) return { refusal: "diff_too_large", diagnostic: "output_cap" };
         const diff = bytes.toString("utf8");
         if (!Buffer.from(diff, "utf8").equals(bytes)) return { refusal: "diff_failed", diagnostic: "non_utf8_output" };
@@ -34168,7 +34195,9 @@ export class RunRunner {
     if (spawner.survivors().length)
       throw new Error("plan cross-check: trusted preparation process did not settle");
     if ("refusal" in result) {
-      runLog.warn("plan cross-check: planning diff refused", { refusal: result.refusal, diagnostic: result.diagnostic });
+      runLog.warn("plan cross-check: planning diff refused", {
+        refusal: result.refusal, diagnostic: result.diagnostic, ...(refusalTiming ? { timing: refusalTiming } : {}),
+      });
     }
     return result;
   }

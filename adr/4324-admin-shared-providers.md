@@ -268,7 +268,7 @@ The existing orders stand. The operator paths add these, none of which takes a p
 | Path | Order |
 |---|---|
 | Organization key set, replace, enable, disable, delete | definition `FOR NO KEY UPDATE` (`LockSharedModelProviderForEdit`) -> custody row `FOR UPDATE` (`LockOperatorProviderKeyForWrite`) -> write |
-| Admin Test evidence write | definition `FOR SHARE` -> key row `FOR SHARE` -> upsert, in a short transaction after the dial |
+| Admin Test evidence write | definition `FOR SHARE` -> key row `FOR SHARE` -> upsert, in a short transaction after the dial; each lock wait is bounded by a transaction-local `lock_timeout` of 2 s |
 | Admin delete | definition `FOR UPDATE` -> selection count -> custody row `FOR UPDATE`, a presence read only (the definition lock already excludes key writers) -> attached keys -> definition. Custody and evidence then cascade |
 
 The definition is always locked before custody, so no cycle exists with the key-write order. Admin Test reads and probes outside any transaction and takes locks only for the evidence write.
@@ -276,6 +276,8 @@ The definition is always locked before custody, so no cycle exists with the key-
 ### Probe tuple and evidence fence
 
 The evidence tuple is the current revision, base URL, auth style, protocol, model map, the custody id, `key_rev`, enabled and not retired. A key replace, enable, disable or delete, a model-map edit and retirement invalidate it; a rename does not. A retired definition hides its evidence (current status, not history). The fence is exact for the write: a change committed before the evidence write's locks gets 409 and no write, and a change that starts while the write holds them waits and then hides the result. It is not a fence on the dial: a change made after the pre-dial recheck can still let the in-flight probe use the key and endpoint it captured.
+
+Each lock wait of the evidence write is bounded at 2 s (a transaction-local `lock_timeout`, per lock acquisition attempt; no bound on the total wait is claimed). A wait that runs out records nothing, answers 409 (audit outcome `probed_lock_timeout`) and frees the Test's admission slot; a holder that ends within the bound is still waited for and re-checked. The bound exists because the in-memory limiter's instance-wide cap of 4 in-flight probes is shared with users' own Tests, so an admin Test stuck on a lock also held one of those.
 
 ### Migrations 00551-00553
 
@@ -295,7 +297,7 @@ Each Down is guarded: it takes `ACCESS EXCLUSIVE` locks before the check, then r
 
 ### Rollback (image-only)
 
-An older API image cannot see operator definitions, so it neither lists nor guards them. Its cap count covers `per_user_key` definitions only, so after a rollback the combined catalogue can exceed 50 when definitions are created there. Operator definitions and their keys stay in the database untouched, and re-upgrading restores them. A schema rollback is refused by the guarded Downs above while any exist.
+An older API image cannot see operator definitions, so it neither lists nor guards them. Its cap count covers `per_user_key` definitions only, so after a rollback the combined catalogue can exceed 50 when definitions are created there. The shared name index `model_providers_shared_name_lower_key ON model_providers (lower(name)) WHERE credential_mode IS NOT NULL` (migration 00526) covers both credential modes, so a pre-M1 image (before PR #4783) answers 409 `provider_name_taken` to a create or rename that reuses an operator definition's name, although its catalogue does not show that name. Operators should use another name, or re-upgrade. Operator definitions and their keys stay in the database untouched, and re-upgrading restores them. A schema rollback is refused by the guarded Downs above while any exist.
 
 ## Amended for #4540 M2 (2026-11-29)
 

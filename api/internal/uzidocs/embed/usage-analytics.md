@@ -50,7 +50,7 @@ bill. Capacity reports no dollars.
 | `tz` | an IANA name | `UTC` | Must be known to both the database and the server. Empty, `Local` and names over 64 characters are invalid. |
 | `repo` | a repo UUID | none | Hyphenated 36-character form only. |
 | `harness` | `claude`, `codex` | none | |
-| `kind` | a run kind, `delivery` or `supporting` | all kinds | In Spend, `chat` is accepted but only feeds `untracked_chat_runs`. On Capacity it gives empty run measures (occupancy and usage wait) and `excluded_kind_selected` `chat`; [sampled slots](#sampled-slots) are not partitioned by kind. Reliability uses only the delivery kinds of the selection, see [Reliability](#reliability). In Flow, chat feeds `waiting_now`, `activity.created`, `first_start_delay` and `plan_response`, but not finished activity, the delivery funnel, approval or `issue_elapsed`. |
+| `kind` | a run kind, `delivery` or `supporting` | all kinds | In Spend, `chat` is accepted but only feeds `untracked_chat_runs`. On Capacity it gives empty run measures (occupancy and usage wait) and `excluded_kind_selected` `chat`; [sampled slots](#sampled-slots) are not partitioned by kind. Reliability's delivery figures use only the delivery kinds of the selection, and its `supporting_failures` uses the selection's supporting kinds, see [Reliability](#reliability). In Flow, chat feeds `waiting_now`, `activity.created`, `first_start_delay` and `plan_response`, but not finished activity, the delivery funnel, approval or `issue_elapsed`. |
 | `split` (spend) | `usage_model`, `harness`, `repo`, `kind`, plus `user` on an admin all-users response | `usage_model` | Top 5 groups plus Other. |
 | `breakdown` (spend, reliability) | `primary_model`, `harness`, `repo`, `kind`, plus `user` on an admin all-users response | `repo` on Spend, `primary_model` on Reliability | Top 50 rows plus Other. |
 | `user` (admin only) | `all` or a user UUID | `all` | Omitting it is byte-identical to `user=all`. |
@@ -198,7 +198,8 @@ for the numerator's runs. A zero denominator gives `value: null` with a reason.
 | `cost_per_merged_pr` | Recorded cost of Delivery runs that carry a PR, created in the range (merged or not). | Distinct PRs in the filtered cohort that have a merged witness (see the rules below). |
 
 Delivery kinds are issue, mr_rework, ci_fix, prompt, self_improve, task and
-job. Supporting kinds are judge, cross_check and chat.
+job. Supporting kinds are judge, cross_check, chat, eval_trial, eval_grade and
+eval_holdout.
 
 Null reasons are a closed set: `no_completed_delivery_runs`, `no_merged_prs`,
 `no_applicable_runs`, `no_input_tokens`, `no_finished_runs`, `not_applicable`
@@ -283,15 +284,19 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 
 - **Cohort.** Runs are chosen by **creation time**, like Spend: a run belongs
   to the window its `created_at` falls in, whenever it finished. Only delivery
-  kinds count; `chat`, `judge` and `cross_check` are in no figure. A run that
-  has not finished (in flight) is in no finished figure.
+  kinds count; the supporting kinds (`cross_check`, `judge`, `chat`,
+  `eval_trial`, `eval_grade`, `eval_holdout`) are in no delivery figure, see
+  `supporting_failures`. A run that has not finished (in flight) is in no
+  finished figure.
 - **Not applicable.** When the `kind` filter selects only supporting kinds
   (`kind=supporting`, `kind=judge`, `kind=chat`, ...), no history, cohort or
   latest-failure statement runs (the user and repo checks still run, so an
   unknown `repo` is still a 400 `invalid repo`) and the response has `applicable: false` with `reason: "supporting_kinds_only"`. Every
-  count is zero and every rate is null with reason `not_applicable`, which is
-  not a zero failure rate. With `kind=delivery` or any delivery kind,
-  `applicable` is true and `reason` is null.
+  delivery count is zero and every delivery rate is null with reason
+  `not_applicable`, which is not a zero failure rate. `supporting_failures` is
+  still populated: the supporting-failures statement is the one that does run.
+  With `kind=delivery` or any delivery kind, `applicable` is true and `reason`
+  is null.
 - **Outcome classes.** `completed`, `cancelled`, `plan_rejected`,
   `base_diverged` and `failed`; `finished` is their sum. `failed` excludes
   `plan_rejected` and `base_diverged`, the same classes as the usage outcomes.
@@ -341,12 +346,63 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
   completed runs of the same scope strictly after `failed_at`. It is `null` when
   the scope has no failure. Because it is unwindowed it can be a run created
   after the cohort's boundary at `generated_at`.
-- **One snapshot.** The cohort and the latest-failure statements run in the
-  same `REPEATABLE READ` transaction, so the whole response describes one
-  database state. Admission is one request per caller for the `reliability`
-  section, as described in [Admission and timeouts](#admission-and-timeouts). A
+- **`supporting_failures`.** Failures of the supporting kinds, which no delivery
+  figure counts. It is `{kinds: [...]}` with one entry per supporting kind the
+  request's `kind` filter selects, in the fixed order `cross_check`, `judge`,
+  `chat`, `eval_trial`, `eval_grade`, `eval_holdout`. The default and
+  `kind=supporting` select all six, a single supporting kind gives one entry, and
+  `kind=delivery` or a delivery kind gives `kinds: []`. Each entry holds:
+  - `kind`, `finished` and `failed`: the window's cohort by `created_at`, in the
+    same `repo`, `harness` and user scope as the route. `finished` counts runs
+    in a terminal status (`completed`, `failed`, `cancelled`). `failed` counts
+    `failed` runs except those with origin `plan_rejected` or `base_diverged`,
+    as for the delivery outcome classes, and only runs of that supporting kind.
+    The window bounds these counts only. A bounded window uses the route's
+    window bounds. `window=all` has no lower bound and is not limited by the
+    calendar, whose `from` and `history_start` come from delivery runs and can
+    be later than the supporting runs counted here.
+  - `latest`: the kind's most recent failure over its **lifetime**, not bounded
+    by the window, in the same scope and with the same rules as `latest_failure`
+    (`failed_at` is the finish time, else the last status time; `origin` is
+    `unknown` when none is recorded; newest first, then by run id, descending). It holds
+    `failed_at`, `run_id`, `origin` and `user_id`, and is `null` when the scope
+    has no failure of that kind.
+
+  None of these numbers enters any delivery figure, and the delivery figures are
+  unchanged. `breakdown` never narrows these counts or `latest`. The field is
+  populated whether or not `applicable` is true: with `kind=cross_check` the
+  response is `applicable: false` with
+  `supporting_kinds_only`, only `cross_check` in `kinds`, every delivery count
+  zero and every delivery rate null. `judge` and `chat` runs carry no repo, so
+  with a `repo` filter both report `finished` 0, `failed` 0 and `latest: null`.
+  The admin all-users `window=all` response comes from the
+  [stored all-time snapshot](#all-time-view-for-all-users-snapshot), which
+  carries the field when built. A stored document built by a version without
+  this field omits `supporting_failures` until a build by a version with it
+  publishes (during a rolling upgrade an older replica can still publish a
+  document without the field);
+  an absent field is not the same as `kinds: []`, which means no supporting
+  kind was selected.
+- **One snapshot.** The cohort, the latest-failure and the supporting-failures
+  statements run in the same `REPEATABLE READ` transaction, so the whole
+  response describes one database state. A not-applicable response runs only the
+  supporting-failures statement after the user and repo checks, and a response
+  with `kinds: []` (`kind=delivery` or a delivery kind) runs no
+  supporting-failures statement. Admission is one request per caller for the
+  `reliability` section, as described in [Admission and timeouts](#admission-and-timeouts). A
   stored admin all-users all-time request takes no slot (see
   [All-time view for all users](#all-time-view-for-all-users-snapshot)).
+
+### Supporting failures performance
+
+The performance of the supporting-failures statements is not verified. A
+before-and-after comparison on two restores of the same seeded database chose
+different plans for some unchanged Reliability statements, so neither side's
+timings can be compared with the other's. No latency figure or budget claim is
+made here for this change.
+
+`latest` is not bounded by the window, so its cost grows with the scope's whole
+history of supporting failures.
 
 ## Options
 

@@ -719,3 +719,235 @@ type budgetCardPoster struct {
 func (p *budgetCardPoster) UpdateBlocks(ctx context.Context, ch, ts, fb string, b []slack.Block) error {
 	return p.real.UpdateBlocks(ctx, ch, ts, fb, b)
 }
+
+// drainMethod consumes decision tokens from method until it holds exactly left.
+func drainMethod(t *testing.T, b *SlackBudget, method string, capacity, left int) {
+	t.Helper()
+	for i := 0; i < capacity-left; i++ {
+		if !b.Admit(method, PriorityDecision) {
+			t.Fatalf("%s: drain denied at %d", method, i)
+		}
+	}
+}
+
+// admitAll counts how many decision admissions method grants before the first denial, up to max.
+func admitAll(b *SlackBudget, method string, max int) int {
+	n := 0
+	for n < max && b.Admit(method, PriorityDecision) {
+		n++
+	}
+	return n
+}
+
+func TestBudgetViewsPublishAdmits80ThenDenies(t *testing.T) {
+	b, _ := newTestBudget()
+	if got := admitAll(b, MethodViewsPublish, 200); got != 80 {
+		t.Fatalf("views.publish admitted %d, want exactly its capacity of 80", got)
+	}
+	if b.Admit(MethodViewsPublish, PriorityDecision) {
+		t.Fatal("the 81st views.publish must be denied")
+	}
+}
+
+func TestBudgetViewsPublishRefillsAt80PerMinute(t *testing.T) {
+	b, c := newTestBudget()
+	drainMethod(t, b, MethodViewsPublish, 80, 0)
+	if b.Admit(MethodViewsPublish, PriorityDecision) {
+		t.Fatal("empty bucket admitted")
+	}
+	// 80 per minute is 0.75 s per token.
+	c.advance(700 * time.Millisecond)
+	if b.Admit(MethodViewsPublish, PriorityDecision) {
+		t.Fatal("no token may have refilled after 0.7 s at 80/min")
+	}
+	c.advance(100 * time.Millisecond) // 0.8 s in all
+	if !b.Admit(MethodViewsPublish, PriorityDecision) {
+		t.Fatal("one token must have refilled after 0.8 s at 80/min")
+	}
+	if b.Admit(MethodViewsPublish, PriorityDecision) {
+		t.Fatal("only one token refilled")
+	}
+	c.advance(time.Minute) // a minute refills 80 (the whole bucket)
+	if got := admitAll(b, MethodViewsPublish, 200); got != 80 {
+		t.Fatalf("a minute's refill admitted %d, want 80", got)
+	}
+	c.advance(time.Hour) // capped at capacity
+	if got := admitAll(b, MethodViewsPublish, 200); got != 80 {
+		t.Fatalf("refill must cap at 80, admitted %d", got)
+	}
+}
+
+func TestBudgetPerMethodBucketsAreIndependentAndChatUpdateStays40(t *testing.T) {
+	for _, tc := range []struct {
+		method   string
+		capacity int
+	}{
+		{MethodChatUpdate, 40},
+		{MethodViewsPublish, 80},
+		{MethodChatGetPermalink, 40},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			b, _ := newTestBudget()
+			if got := admitAll(b, tc.method, 200); got != tc.capacity {
+				t.Fatalf("%s admitted %d, want its capacity %d", tc.method, got, tc.capacity)
+			}
+			for _, other := range []string{MethodChatUpdate, MethodViewsPublish, MethodChatGetPermalink} {
+				if other == tc.method {
+					continue
+				}
+				if !b.Admit(other, PriorityDecision) {
+					t.Fatalf("draining %s must not touch %s", tc.method, other)
+				}
+			}
+		})
+	}
+	b, c := newTestBudget()
+	drainMethod(t, b, MethodChatUpdate, 40, 0)
+	c.advance(1500 * time.Millisecond) // 1 token at 40/min, where 80/min would have given 2
+	if got := admitAll(b, MethodChatUpdate, 10); got != 1 {
+		t.Fatalf("chat.update refilled %d tokens in 1.5 s, want 1 (40/min)", got)
+	}
+}
+
+func TestBudgetChatGetPermalinkRefillsAt40PerMinute(t *testing.T) {
+	b, c := newTestBudget()
+	drainMethod(t, b, MethodChatGetPermalink, 40, 0)
+	c.advance(1500 * time.Millisecond)
+	if got := admitAll(b, MethodChatGetPermalink, 10); got != 1 {
+		t.Fatalf("chat.getPermalink refilled %d tokens in 1.5 s, want 1 (40/min)", got)
+	}
+}
+
+// NextAdmit reads the same per-method rate: views.publish is 0.75 s per token, so a priority
+// that needs 5 free tokens from an empty bucket waits 3.75 s there (7.5 s on chat.update).
+func TestBudgetNextAdmitUsesTheMethodsRefillRate(t *testing.T) {
+	b, c := newTestBudget()
+	drainMethod(t, b, MethodViewsPublish, 80, 0)
+	drainMethod(t, b, MethodChatUpdate, 40, 0)
+	if got := b.NextAdmit(MethodViewsPublish, PriorityStatus).Sub(c.now()); got != 3750*time.Millisecond {
+		t.Fatalf("views.publish status next admission in %v, want 3.75s", got)
+	}
+	if got := b.NextAdmit(MethodChatUpdate, PriorityStatus).Sub(c.now()); got != 7500*time.Millisecond {
+		t.Fatalf("chat.update status next admission in %v, want 7.5s", got)
+	}
+	c.advance(3750 * time.Millisecond)
+	if !b.Admit(MethodViewsPublish, PriorityStatus) {
+		t.Fatal("NextAdmit named a time views.publish did not admit at")
+	}
+}
+
+func TestBudgetAdmissibleConsumesNothing(t *testing.T) {
+	for _, method := range []string{MethodChatUpdate, MethodViewsPublish, MethodChatGetPermalink} {
+		t.Run(method, func(t *testing.T) {
+			b, c := newTestBudget()
+			capacity := map[string]int{MethodChatUpdate: 40, MethodViewsPublish: 80, MethodChatGetPermalink: 40}[method]
+			for i := 0; i < 1000; i++ {
+				if !b.Admissible(method, PriorityTelemetry) {
+					t.Fatalf("a full bucket must be admissible (call %d)", i)
+				}
+			}
+			if got := admitAll(b, method, 200); got != capacity {
+				t.Fatalf("Admissible consumed tokens: Admit then admitted %d of %d", got, capacity)
+			}
+			if b.Admissible(method, PriorityDecision) {
+				t.Fatal("an empty bucket must not be admissible")
+			}
+			// Not admissible must not mean "advanced the clock": the refill still arrives on schedule.
+			for i := 0; i < 100; i++ {
+				b.Admissible(method, PriorityDecision)
+			}
+			c.advance(time.Minute)
+			if got := admitAll(b, method, 200); got != capacity {
+				t.Fatalf("a minute's refill admitted %d after polling Admissible, want %d", got, capacity)
+			}
+		})
+	}
+}
+
+func TestBudgetAdmissibleNilAndUnregistered(t *testing.T) {
+	var nilB *SlackBudget
+	if !nilB.Admissible(MethodViewsPublish, PriorityTelemetry) {
+		t.Fatal("a nil budget admits")
+	}
+	b, _ := newTestBudget()
+	drainMethod(t, b, MethodChatUpdate, 40, 0)
+	if !b.Admissible("chat.postMessage", PriorityTelemetry) {
+		t.Fatal("an unregistered method admits")
+	}
+}
+
+// Admissible answers exactly what Admit would, in every state: bucket level against each
+// priority's reserve, the 429 window before, inside and after, and a partial refill. Two budgets
+// on one fake clock take the same steps; one is asked, the other is admitted.
+func TestBudgetAdmissibleAgreesWithAdmit(t *testing.T) {
+	caps := map[string]int{MethodChatUpdate: 40, MethodViewsPublish: 80, MethodChatGetPermalink: 40}
+	prios := []Priority{PriorityTelemetry, PriorityStatus, PriorityTerminal, PriorityDecision}
+	for method, capacity := range caps {
+		for _, left := range []int{capacity, capacity - 1, 11, 10, 9, 6, 5, 4, 3, 2, 1, 0} {
+			for _, window := range []time.Duration{0, 5 * time.Second} { // 429 retry-after, 0 = none
+				for _, wait := range []time.Duration{0, 400 * time.Millisecond, 3 * time.Second, 6 * time.Second, time.Minute} {
+					clk := &budgetClock{t: time.Unix(1_700_000_000, 0)}
+					asked, admitted := newSlackBudget(clk.now), newSlackBudget(clk.now)
+					for _, b := range []*SlackBudget{asked, admitted} {
+						drainMethod(t, b, method, capacity, left)
+						if window > 0 {
+							b.Observe(method, &slack.RateLimitedError{RetryAfter: window})
+						}
+					}
+					clk.advance(wait)
+					for _, prio := range prios {
+						want := admitted.Admit(method, prio)
+						if got := asked.Admissible(method, prio); got != want {
+							t.Fatalf("%s left=%d window=%v wait=%v prio=%d: Admissible=%v, Admit=%v",
+								method, left, window, wait, prio, got, want)
+						}
+						if want { // restore the token the reference Admit took
+							admitted.mu.Lock()
+							admitted.methods[method].tokens++
+							admitted.mu.Unlock()
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// advancingClock moves one step on EVERY read, as the wall clock does between two calls.
+type advancingClock struct {
+	mu   sync.Mutex
+	t    time.Time
+	step time.Duration
+}
+
+func (c *advancingClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(c.step)
+	return c.t
+}
+
+// The wall-clock regression: a pre-read gate built as `!NextAdmit(...).After(now)` with an EARLIER
+// now never passes, because the later NextAdmit read is always after it, even with a full bucket.
+// Admissible takes one clock read, so a full bucket is admissible however fast the clock runs, and
+// an empty one still is not.
+func TestBudgetAdmissibleHoldsOnAClockThatAdvancesEveryRead(t *testing.T) {
+	clk := &advancingClock{t: time.Unix(1_700_000_000, 0), step: time.Millisecond}
+	b := newSlackBudget(clk.now)
+	for _, method := range []string{MethodChatUpdate, MethodViewsPublish, MethodChatGetPermalink} {
+		for _, prio := range []Priority{PriorityTelemetry, PriorityStatus, PriorityTerminal, PriorityDecision} {
+			if !b.Admissible(method, prio) {
+				t.Fatalf("%s prio %d: a full bucket must be admissible on an advancing clock", method, prio)
+			}
+		}
+	}
+	// The failure mode being guarded: the NextAdmit comparison with an earlier reading.
+	earlier := clk.now()
+	if !b.NextAdmit(MethodViewsPublish, PriorityTelemetry).After(earlier) {
+		t.Fatal("control: NextAdmit read after `earlier` is after it even for a full bucket, which is why the gate must not compare them")
+	}
+	drainMethod(t, b, MethodViewsPublish, 80, 0)
+	if b.Admissible(MethodViewsPublish, PriorityDecision) {
+		t.Fatal("an empty bucket must not be admissible on an advancing clock")
+	}
+}

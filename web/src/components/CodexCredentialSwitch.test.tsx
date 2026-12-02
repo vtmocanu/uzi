@@ -39,7 +39,7 @@ describe("Codex credential switch", () => {
     { canSteer: false }, { status: "queued" }, { status: "claimed" }, { status: "paused" },
     { status: "completed" }, { status: "failed" }, { status: "cancelled" },
     { status: "limit_wait" }, { status: "pool_wait" }, { status: "recovery_wait" },
-    { kind: "chat" }, { kind: "judge" }, { kind: "job" },
+    { kind: "chat" }, { kind: "judge" }, { kind: "job" }, { kind: "eval_holdout", issue_iid: null },
     { kind: "cross_check" }, { trigger_source: "task_review" },
   ])("hides ineligible control without fetching: %j", over => {
     const { canSteer = true, ...fields } = over as Partial<Run> & { canSteer?: boolean };

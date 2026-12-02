@@ -598,6 +598,11 @@ type Store interface {
 	// instant so submitApproval can log what CreateApprovePlanInput saw (issue #260).
 	GetRunMilestoneFreezeSnapshot(ctx context.Context, id uuid.UUID) (store.GetRunMilestoneFreezeSnapshotRow, error)
 	ListRunsForUser(ctx context.Context, arg store.ListRunsForUserParams) ([]store.ListRunsForUserRow, error)
+	// ListOpenDecisionRunIDsForUser and ListRunsForUserByIDs feed the Slack App Home's decision list
+	// (PRD #4848): the owner's waiting runs as ids (at most OpenDecisionFetchLimit), then those runs
+	// decorated through the run list's row shape.
+	ListOpenDecisionRunIDsForUser(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
+	ListRunsForUserByIDs(ctx context.Context, arg store.ListRunsForUserByIDsParams) ([]store.ListRunsForUserByIDsRow, error)
 	// ListRunUsageTotalsForRuns reads the rollup totals for a page of runs (issue #1620):
 	// the Runs list no longer LEFT-joins run_usage_totals, whose generic plan re-folded the
 	// view once per run row.
@@ -4970,6 +4975,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, err
 	}
 
+	if owned.Kind == runkind.EvalHoldout {
+		return store.Run{}, false, ErrInvalidState
+	}
 	if owned.Kind == runkind.EvalTrial {
 		return s.setEvalTrialState(ctx, wkr, owned, req)
 	}
@@ -5089,6 +5097,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			s.bcast.PublishState(runID, run.Status)
 		}
 		return run, true, nil
+	}
+	if owned.Kind == runkind.EvalHoldout {
+		switch req.State {
+		case "credential_switch", "credential_switch_failed", stateCredentialSwitchHeld,
+			stateCredentialSwitchHoldSettled, stateCredentialSwitchUncertain:
+			return owned, false, ErrInvalidState
+		}
 	}
 	// PRD #1247 M5 (D3/D4/D14): the held-state credential-switch RELEASE report. It is NOT a
 	// generic mutation — a redelivered same-generation release after the release already
@@ -9164,6 +9179,24 @@ func (s *Service) ListRunsForUser(ctx context.Context, userID uuid.UUID, repoID 
 		arg.IssueIid = pgtype.Int8{Int64: *issueIID, Valid: true}
 	}
 	return s.q.ListRunsForUser(ctx, arg)
+}
+
+// ListRunsForUserByIDs returns the user's own runs among ids, in the run list's row shape
+// (store.ListRunsForUserRow converts from it), for the Slack App Home's decision list (PRD #4848).
+// The cutoff is ListRunsForUser's, so the priority class reads the same. More than
+// OpenDecisionFetchLimit ids is refused with ErrTooManyRunIDs, and an empty list issues no query.
+func (s *Service) ListRunsForUserByIDs(ctx context.Context, userID uuid.UUID, ids []uuid.UUID) ([]store.ListRunsForUserByIDsRow, error) {
+	if len(ids) > OpenDecisionFetchLimit {
+		return nil, ErrTooManyRunIDs
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.q.ListRunsForUserByIDs(ctx, store.ListRunsForUserByIDsParams{
+		UserID:                userID,
+		Ids:                   ids,
+		BackgroundGraceCutoff: pgconv.Time(s.now().Add(-s.p.WorkerBackgroundGrace)),
+	})
 }
 
 // RunUsageTotalsForRuns returns the rollup usage totals for the given runs, keyed by run id

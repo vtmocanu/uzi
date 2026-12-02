@@ -132,6 +132,8 @@ describe("classifyTerminalOutput", () => {
     assert.equal(classifyTerminalOutput({ kind: "job" }), "chat_job_workspace");
     assert.equal(classifyTerminalOutput({ kind: "cross_check" }), "code_checker_snapshot");
     assert.equal(classifyTerminalOutput({ kind: "eval_grade", adoptedSource: true }), "no_source");
+    assert.equal(classifyTerminalOutput({ kind: "eval_holdout", adoptedSource: true }), "no_source");
+    assert.equal(classifyTerminalOutput({ kind: "eval_holdout" }), "no_source");
     assert.equal(classifyTerminalOutput({ kind: "task", reportOnly: true }), "report_task");
     assert.equal(classifyTerminalOutput({ kind: "task", adoptedSource: true }), "other_code_kind");
     assert.equal(classifyTerminalOutput({ kind: "not-a-kind", adoptedSource: true }), "unknown");

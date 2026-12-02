@@ -1,0 +1,5 @@
+[
+  {"type":"header","text":{"type":"plain_text","text":"Your uzi","emoji":true},"block_id":"home_header"},
+  {"type":"section","text":{"type":"plain_text","text":"Your uzi Home is updating.","emoji":true},"block_id":"home_blank_note"},
+  {"type":"actions","block_id":"home_blank_actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Open uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs"}]}
+]

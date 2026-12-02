@@ -480,6 +480,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Usage folds retry a run cut short by a busy materializer, and keep selecting new runs meanwhile ([#4778](https://github.com/vtmocanu/uzi/pull/4778), [#4826](https://github.com/vtmocanu/uzi/pull/4826)).**
   A single run whose fold never got the materializer (it was still waiting behind a kick when its lane ended), or got it with less than half its lane budget left and then ran out of time, is retried on subsequent ticks (subject to the per-tick retry allowance) instead of being dropped or skipped for ten minutes. A run that had at least half its budget and still timed out is skipped as before. Each lane now runs its query for new runs first, then its pending retries, so a retry that keeps being cut short no longer stops the lane from selecting new runs; when both are due the query gets a quarter of the lane and the retries keep the rest. Runs a lane had no time left to attempt come back as single-run retries on subsequent ticks, subject to the per-tick retry allowance (when the retry queue is already full they are dropped and found again once the lane's cursor wraps). When a capped query times out, that lane's next query turn runs uncapped and fresh-only (the retries keep their queue) and the turn after is capped again, so a query that needs more than that quarter but fits in the whole lane budget still gets to select new runs (a query slower than the whole lane, or than what the pass has left, still returns none); the cost is that if the stale lane's query is always slower than a whole lane, those uncapped turns are wasted and retry slots are planned on about half the ticks. A missing lane's uncapped full-budget failure still backs off, and the backoff suppresses only its query.
 
+- **Cross-check failures are no longer misreported as malformed verdicts ([#4897](https://github.com/vtmocanu/uzi/pull/4897), [#4901](https://github.com/vtmocanu/uzi/pull/4901)).**
+  An error that mentions JSON, or a request failure after the verdict parsed, no longer reports as a malformed verdict, and worker warnings name the error class safely.
+
+- **Admin Test of an organization key bounds its lock waits, and a late key-panel reply no longer overwrites newer state ([#4786](https://github.com/vtmocanu/uzi/pull/4786), [#4916](https://github.com/vtmocanu/uzi/pull/4916)).**
+  Each lock wait of the Test evidence write is bounded at 2 s; a Test that runs out records nothing, answers 409 and frees its Test slot, which is shared with users' own Tests. In Admin → Shared providers, a key action that finishes after Edit replaced the panel now only reloads the list, so it no longer shows an older revision or Test result or closes the open edit form.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -800,7 +806,34 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Environment variables for all your repos ([#4416](https://github.com/vtmocanu/uzi/pull/4416), [#4853](https://github.com/vtmocanu/uzi/pull/4853)).**
   Set user-level variables in Settings and list them with `uzi env list`; every repo you own inherits them, a repo variable of the same name wins, and runs that use one need a current worker image (`run_env_v2`) and wait for it otherwise.
 
+- **Review frozen eval trials in GitHub draft pull requests ([#4811](https://github.com/vtmocanu/uzi/pull/4811), [#4875](https://github.com/vtmocanu/uzi/pull/4875)).**
+  Confirm publication settings, follow draft links in the eval report, configure expected checks with `--check`, and see attributed CI on the live target while retaining the option to keep artifacts local. Unverified cleanup blocks repository and forge connection removal, and owners can verify it with `uzi eval publication verify-cleanup <publication-id>`. Draft creation uses the verified GitHub repository ID. Owners can verify cleanup after a lost draft acknowledgement or repository visibility change, and removal returns a retryable response when publication work holds the owner lock.
+
+- **Plan cross-check logs planning-diff capture timing ([#4911](https://github.com/vtmocanu/uzi/pull/4911), [#4915](https://github.com/vtmocanu/uzi/pull/4915)).**
+  The worker log records how long each planning-diff capture phase took on success and on helper refusals, so slow captures can be diagnosed; deadlines and refusals are unchanged.
+
+- **Reliability now reports supporting-run failures beside the delivery figures ([#4898](https://github.com/vtmocanu/uzi/pull/4898), [#4907](https://github.com/vtmocanu/uzi/pull/4907)).**
+  `GET /api/analytics/reliability` and the admin route add `supporting_failures`: for each supporting kind the filter selects (`cross_check`, `judge`, `chat`, `eval_trial`, `eval_grade`), the window's finished and failed counts and the lifetime latest failure; delivery figures are unchanged, a stored all-time snapshot built by an earlier release omits the field until a build by this release publishes, and `judge` and `chat` runs have no repo, so a `repo` filter shows them as zero.
+
+- **Compare configurations across evals ([#4813](https://github.com/vtmocanu/uzi/pull/4813), [#4887](https://github.com/vtmocanu/uzi/pull/4887)).**
+  The CLI and API pair trials by issue, show uncertainty for pass rates, quality, cost and active time, and explain quality–cost trade-offs with your saved weights.
+
+- **Capacity analytics report sampled worker slots and slot use ([#4893](https://github.com/vtmocanu/uzi/pull/4893), [#4905](https://github.com/vtmocanu/uzi/pull/4905)).**
+  The Capacity route now shows, per bucket, the sampled online slots, ordinary occupancy and slot-use percentage from the recorded five-minute worker capacity samples, with coverage and explicit gaps; `slot_count` and `utilization` leave `not_tracked`, and a stored all-time document built before the upgrade has no `slots` until the next build.
+
+- **Slack: an App Home tab shows what is waiting on you, running and recently finished, plus your 7-day usage, and stays current as your runs change ([#4848](https://github.com/vtmocanu/uzi/pull/4848), [#4922](https://github.com/vtmocanu/uzi/pull/4922)).**
+  An existing Slack app needs `features.app_home.home_tab_enabled: true` and the `app_home_opened` bot event added to its manifest (no new scope), and Home stays empty until then; it shows only a confirmed, active linked user's own runs, republishes (at most every 10 seconds per member, and only when the view changed) when a run's state, health or gate/question status changes, but only for members who opened Home since `api` last started, and links a row to its Slack DM thread only when uzi holds a verified permalink for it (otherwise the web run page, so a thread link can appear a refresh later). Home is cleared when its link ends or changes; before rolling back past its migration, `SELECT count(*) FROM slack_home_views WHERE has_run_data` must be 0, and switching to a different Slack app or workspace leaves old Homes uncleared; see docs/slack.md.
+
+- **Choose which Slack events ping you ([#4849](https://github.com/vtmocanu/uzi/pull/4849), [#4906](https://github.com/vtmocanu/uzi/pull/4906)).**
+  Settings → Notifications, `uzi settings slack get|set` and `GET`/`PUT /api/me/slack/prefs` (`GET` reads, `PUT` sets) cover Ping me or Card only for run finished, progress and health events, and Ping me or Off for automation notices; everything defaults to Ping me, and decisions, holds that need you, scope-capped or advisory-bearing completions and account notices always post. Card only skips just the ping on runs that have a live card, so the card still updates; switching back to Ping me does not re-post anything by itself, but an old completion or health event that is redelivered afterwards follows your current choice.
+
+- **Admins can grant an organization-funded Claude provider key to named users or all users ([#4540](https://github.com/vtmocanu/uzi/pull/4540), [#4888](https://github.com/vtmocanu/uzi/pull/4888)).**
+  Granted users select the definition with no key of their own, and revocation, key disable or delete, and revoke-all-recipients apply at each run's next claim; a delivered claim keeps its key until the run ends, recipients can copy the key so only a gateway rotation revokes a copy, a run whose owner lost access holds as `provider_not_granted` until an admin restores access and the owner resumes it, and rolling back needs operator-bound runs drained first.
+
 ### Changed
+
+- **Routine dependency updates ([#4908](https://github.com/vtmocanu/uzi/pull/4908), [#4899](https://github.com/vtmocanu/uzi/pull/4899)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#4650](https://github.com/vtmocanu/uzi/pull/4650)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -1056,6 +1089,24 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Admin all-users all-time analytics now cover Reliability, Capacity, Quality and Flow as well as Spend ([#4837](https://github.com/vtmocanu/uzi/pull/4837), [#4860](https://github.com/vtmocanu/uzi/pull/4860)).**
   Each section is stored from its own database snapshot with failure backoff kept per section and shared across replicas, a user or repo delete clears all five sections, and Capacity provider gauges stay live; the Spend-only rolling-upgrade caveat is in docs/usage-analytics.md, and build time per section is reported in the PR for #4837.
+
+- **Slack run DMs are now a live run card ([#4845](https://github.com/vtmocanu/uzi/pull/4845), [#4871](https://github.com/vtmocanu/uzi/pull/4871)).**
+  The first DM per run is edited in place, without notifying, to show progress, current milestone, last activity, budget, harness and model, tokens and metered cost; when the run ends it becomes a compact final card, and DMs of runs already in flight are upgraded in place; Slack delivery now requires an active account and your current linked DM, and card edits share a 40-per-minute budget; plan gates and questions follow the same delivery rules after a relink, so they are re-posted in your new DM and a press on the old message is refused. A first card whose record failed after Slack accepted it is now bound on retry instead of leaving the run silent, and a health nudge that a relink held back is posted once to the replacement thread.
+
+- **Agents are told never to copy a run secret or credential value into files ([#4919](https://github.com/vtmocanu/uzi/pull/4919), [#4928](https://github.com/vtmocanu/uzi/pull/4928)).**
+  The shared prompt rule and the run-variables block now warn that the publish scan matches exact configured secret values in files and commit messages.
+
+- **Demo mode hides runtime web modules by default ([#4883](https://github.com/vtmocanu/uzi/pull/4883), [#4884](https://github.com/vtmocanu/uzi/pull/4884)).**
+  Module sidebar and command-menu entries stay hidden while demo mode is on, unless the new per-device "Show modules in demo mode" preference under Settings, Appearance is turned on.
+
+- **Cross-check consent docs and checker test coverage follow-ups ([#4789](https://github.com/vtmocanu/uzi/pull/4789), [#4904](https://github.com/vtmocanu/uzi/pull/4904)).**
+  The configuration docs now name the accepted Claude-provider plus vendor-Codex consent combination, and the checker claim and lane tests were strengthened.
+
+- **New evals grade and compare trials ([#4874](https://github.com/vtmocanu/uzi/pull/4874)).**
+  Supply `--lead-reviewer` or the API's `lead_reviewer` field, review the destinations and run limits, then confirm grading and pairwise comparisons. Reports show rubric scores, optional cross-reviewer disagreement, and preferences in both orders.
+
+- **A forge auth rejection while publishing now holds an enrolled run for its owner ([#4838](https://github.com/vtmocanu/uzi/pull/4838), [#4876](https://github.com/vtmocanu/uzi/pull/4876)).**
+  The work is kept and Resume queues one publication-only episode; auth is still never retried automatically, and an older API replica lacks the new late-report guards.
 
 ### Security
 

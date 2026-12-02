@@ -198,7 +198,7 @@ var errForgeOriginClaimRefused = errors.New("forge origin snapshot is unknown or
 // CLAIMING worker, not just the run, because since PRD #104 M3 the credential a
 // run spends can depend on which worker picked it up.
 func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimPayload, error) {
-	if run.Kind == runkind.EvalGrade {
+	if run.Kind == runkind.EvalGrade || run.Kind == runkind.EvalHoldout {
 		return nil, ErrRunNotOwned
 	}
 	evalTrial := run.Kind == runkind.EvalTrial

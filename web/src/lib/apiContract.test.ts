@@ -39,6 +39,10 @@ import type {
   AnalyticsReliabilityBreakdownDTO,
   AnalyticsReliabilityLatestFailureDTO,
   AnalyticsReliabilityNeedsLandingDTO,
+  AnalyticsReliabilitySupportingFailuresDTO,
+  AnalyticsReliabilitySupportingKindDTO,
+  AnalyticsReliabilitySupportingLatestDTO,
+  AnalyticsSupportingRunKind,
   AnalyticsReliabilityDTO,
   AnalyticsCapacityDTO,
   AnalyticsCapacityFiltersDTO,
@@ -3014,10 +3018,25 @@ describe("analytics reliability contract (issue #4685)", () => {
   const _rowRate: never = null as unknown as AnalyticsKeyDiff<Row["failure_rate"], Full["breakdown"]["rows"][number]["failure_rate"]>;
   const _latest: never = null as unknown as AnalyticsKeyDiff<AnalyticsReliabilityLatestFailureDTO, NonNullable<Full["latest_failure"]>>;
   const _landing: never = null as unknown as AnalyticsKeyDiff<AnalyticsReliabilityNeedsLandingDTO, Full["needs_landing"]>;
+  type SupportingFull = Full["supporting_failures"];
+  const _supporting: never = null as unknown as AnalyticsKeyDiff<AnalyticsReliabilitySupportingFailuresDTO, SupportingFull>;
+  const _supportingKind: never = null as unknown as AnalyticsKeyDiff<AnalyticsReliabilitySupportingKindDTO, SupportingFull["kinds"][number]>;
+  const _supportingLatest: never = null as unknown as AnalyticsKeyDiff<
+    AnalyticsReliabilitySupportingLatestDTO,
+    NonNullable<SupportingFull["kinds"][number]["latest"]>
+  >;
   void [
     _top, _scope, _bucket, _rolling, _totals, _current, _previous, _outcomes, _rate, _cell, _cellOutcomes, _causes,
     _cause, _rollingRate, _harness, _overall, _harnessPoint, _breakdown, _row, _rowOutcomes, _rowRate, _latest, _landing,
+    _supporting, _supportingKind, _supportingLatest,
   ];
+
+  // The supporting kind is exactly the six run kinds the server emits.
+  type SupportingKinds = "cross_check" | "judge" | "chat" | "eval_trial" | "eval_grade" | "eval_holdout";
+  const _kindsCovered: [SupportingKinds] extends [AnalyticsSupportingRunKind] ? true : never = true;
+  const _kindsExact: [AnalyticsSupportingRunKind] extends [SupportingKinds] ? true : never = true;
+  const _kindFieldIsUnion: [AnalyticsReliabilitySupportingKindDTO["kind"]] extends [AnalyticsSupportingRunKind] ? true : never = true;
+  void [_kindsCovered, _kindsExact, _kindFieldIsUnion];
 
   // Nullability of the exported type itself: what the wire may carry as null...
   const _reasonNullable: IsNullable<AnalyticsReliabilityDTO["reason"]> extends true ? true : never = true;
@@ -3047,16 +3066,25 @@ describe("analytics reliability contract (issue #4685)", () => {
   const _previousNotNull: IsNullable<AnalyticsReliabilityTotalsDTO["previous"]> extends false ? true : never = true;
   const _previousOptional: Record<never, never> extends Pick<AnalyticsReliabilityTotalsDTO, "previous"> ? true : never = true;
   const _previousFromOptional: Record<never, never> extends Pick<AnalyticsReliabilityDTO, "previous_from"> ? true : never = true;
+  // supporting_failures: a null latest is the only nullable slot; the panel and its kinds are never
+  // null, and the panel is optional (absent on a stored document built before it existed).
+  const _supportingLatestNullable: IsNullable<AnalyticsReliabilitySupportingKindDTO["latest"]> extends true ? true : never = true;
+  const _supportingKindsNotNull: IsNullable<AnalyticsReliabilitySupportingFailuresDTO["kinds"]> extends false ? true : never = true;
+  const _supportingNotNull: IsNullable<AnalyticsReliabilityDTO["supporting_failures"]> extends false ? true : never = true;
+  const _supportingOptional: Record<never, never> extends Pick<AnalyticsReliabilityDTO, "supporting_failures"> ? true : never = true;
+  const _supportingFailedAtNotNull: IsNullable<AnalyticsReliabilitySupportingLatestDTO["failed_at"]> extends false ? true : never = true;
   void [
     _reasonNullable, _latestNullable, _historyNullable, _rateValueNullable, _rateReasonNullable, _causeOriginNullable,
     _pointValueNullable, _pointReasonNullable, _rowKeyNullable, _rowLabelNullable, _rowIdNullable, _rowRateValueNullable,
     _rowRateReasonNullable, _applicableNotNull, _seriesNotNull, _itemsNotNull, _overallNotNull, _harnessesNotNull,
     _pointsNotNull, _rowsNotNull, _landingNotNull, _caveatNotNull, _failedAtNotNull, _previousNotNull, _previousOptional,
-    _previousFromOptional,
+    _previousFromOptional, _supportingLatestNullable, _supportingKindsNotNull, _supportingNotNull, _supportingOptional,
+    _supportingFailedAtNotNull,
   ];
 
   it("accepts the full fixture", () => {
-    const full: AnalyticsReliabilityDTO = analyticsReliabilityFull;
+    // Widen: the fixture's placeholder "x" stands for the closed supporting-kind union.
+    const full: Widen<AnalyticsReliabilityDTO> = analyticsReliabilityFull;
     expect(full.scope).toEqual({ route: "x", user: "x" });
     expect(full.selected_user).toBe("x");
     expect(full.applicable).toBe(true);
@@ -3079,10 +3107,15 @@ describe("analytics reliability contract (issue #4685)", () => {
       failed_at: "2020-01-02T03:04:05Z", origin: "x", run_id: "x", user_id: "x", completed_since_last_failure: 1,
     });
     expect(full.needs_landing).toEqual({ runs: 1, caveat: "x" });
+    expect(full.supporting_failures?.kinds).toEqual([
+      { kind: "x", finished: 1, failed: 1, latest: { failed_at: "2020-01-02T03:04:05Z", run_id: "x", origin: "x", user_id: "x" } },
+    ]);
   });
 
   it("accepts the zero fixture: omitted keys absent, nulls null", () => {
     const zero: NullSlices<AnalyticsReliabilityDTO> = analyticsReliabilityZero;
+    // supporting_failures is omitempty: a zero DTO carries no panel.
+    expect("supporting_failures" in zero).toBe(false);
     // omitempty fields are absent, not null.
     expect("previous" in zero.totals).toBe(false);
     expect("previous_from" in zero).toBe(false);
@@ -3123,8 +3156,14 @@ describe("analytics reliability DTO exact nullability (issue #4685)", () => {
   const _latest: never = null as unknown as UnionDiff<NullKeys<AnalyticsReliabilityLatestFailureDTO>, never>;
   const _landing: never = null as unknown as UnionDiff<NullKeys<AnalyticsReliabilityNeedsLandingDTO>, never>;
   const _reliability: never = null as unknown as UnionDiff<NullKeys<AnalyticsReliabilityDTO>, "history_start" | "reason" | "latest_failure">;
+  const _supportingPanel: never = null as unknown as UnionDiff<NullKeys<AnalyticsReliabilitySupportingFailuresDTO>, never>;
+  const _supportingKind: never = null as unknown as UnionDiff<NullKeys<AnalyticsReliabilitySupportingKindDTO>, "latest">;
+  const _supportingLatest: never = null as unknown as UnionDiff<NullKeys<AnalyticsReliabilitySupportingLatestDTO>, never>;
   it("pins every reliability DTO's nullable fields", () => {
-    void [_block, _totals, _cell, _cause, _causes, _point, _harness, _rolling, _row, _breakdown, _latest, _landing, _reliability];
+    void [
+      _block, _totals, _cell, _cause, _causes, _point, _harness, _rolling, _row, _breakdown, _latest, _landing, _reliability,
+      _supportingPanel, _supportingKind, _supportingLatest,
+    ];
     expect(true).toBe(true);
   });
 });

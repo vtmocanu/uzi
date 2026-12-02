@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -373,7 +374,7 @@ func TestCodexSwitchSelfImproveLaneAdmission(t *testing.T) {
 
 func TestCodexSwitchOwnerLaneRefusals(t *testing.T) {
 	var svc Service
-	for _, kind := range []string{"chat", "judge", "job", "cross_check", "task", "eval_trial"} {
+	for _, kind := range []string{"chat", "judge", "job", "cross_check", "task", "eval_trial", runkind.EvalHoldout} {
 		run := store.Run{Harness: harnessCodex, Status: "running", Kind: kind}
 		if kind == "task" {
 			run.ReviewTargetRunID = pgtype.UUID{Bytes: uuid.New(), Valid: true}
