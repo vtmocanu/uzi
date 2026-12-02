@@ -10,8 +10,9 @@
 //                                                    -> over_bound: result_cap; duplicate or syntax: invalid_json
 //   3. provider text redaction                       -> withheld (budget exceeded): redaction_withheld
 //   4. scan the REDACTED text with a visitor that applies the per-string key check to every decoded
-//      member name and string value (duplicates the mask itself created are caught here too)
-//                                                    -> a hit: key_residual
+//      member name and string value
+//                                                    -> a hit: key_residual; a duplicate the mask itself
+//                                                       created: invalid_json
 //   5. the REDACTED text is what the validators parse and what the engine returns.
 //
 // Step 2 precedes any rewrite on purpose: the redaction of step 3 would otherwise hide a duplicate member
