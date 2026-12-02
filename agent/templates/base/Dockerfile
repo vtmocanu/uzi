@@ -527,6 +527,9 @@ COPY agent/src ./src
 # and build date; the chat system prompt points the model at it.
 ARG UZI_SRC_SHA=
 COPY . /opt/uzi-src
+# Used only by the dedicated holdout worker entrypoint. Build offline from
+# the exact release source so workers never acquire an executable at runtime.
+RUN cd /opt/uzi-src/api && GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 /opt/uzi-toolchain/bin/go build -mod=readonly -trimpath -buildvcs=false -o /usr/local/bin/uzi-holdout-acquire ./cmd/uzi-holdout-acquire && chmod 0555 /usr/local/bin/uzi-holdout-acquire
 RUN python3 /opt/uzi-src/scripts/check-worker-toolchain.py \
       --installed-go "$(/opt/uzi-toolchain/bin/go version)" --arch "$TARGETARCH"
 RUN printf 'uzi source baked into the worker image (PRD #39 chat)\ncommit: %s\nbuilt:  %s\n' \

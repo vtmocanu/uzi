@@ -536,6 +536,79 @@ type EvalGrading struct {
 	ComparisonOrder           int32              `json:"comparison_order"`
 }
 
+type EvalHoldout struct {
+	EvalID               uuid.UUID          `json:"eval_id"`
+	Version              int32              `json:"version"`
+	BundleDigest         string             `json:"bundle_digest"`
+	ImageDigest          string             `json:"image_digest"`
+	BaseSha              string             `json:"base_sha"`
+	Ciphertext           []byte             `json:"ciphertext"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	VerificationAttempts int32              `json:"verification_attempts"`
+}
+
+type EvalHoldoutAttempt struct {
+	ID                  uuid.UUID          `json:"id"`
+	EvalID              uuid.UUID          `json:"eval_id"`
+	Version             int32              `json:"version"`
+	RunID               pgtype.UUID        `json:"run_id"`
+	WorkerID            pgtype.UUID        `json:"worker_id"`
+	ClaimGeneration     pgtype.Int8        `json:"claim_generation"`
+	PodUid              pgtype.Text        `json:"pod_uid"`
+	State               string             `json:"state"`
+	InstanceGeneration  int64              `json:"instance_generation"`
+	ImageGeneration     int64              `json:"image_generation"`
+	DeadlineAt          pgtype.Timestamptz `json:"deadline_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	TeardownConfirmedAt pgtype.Timestamptz `json:"teardown_confirmed_at"`
+	DeleteRequested     bool               `json:"delete_requested"`
+	JoinTokenHash       []byte             `json:"join_token_hash"`
+	PreparedImageDigest pgtype.Text        `json:"prepared_image_digest"`
+	ProfileVerifiedAt   pgtype.Timestamptz `json:"profile_verified_at"`
+	BundleReleasedAt    pgtype.Timestamptz `json:"bundle_released_at"`
+	LaunchReservedAt    pgtype.Timestamptz `json:"launch_reserved_at"`
+	BundleValidatedAt   pgtype.Timestamptz `json:"bundle_validated_at"`
+}
+
+type EvalHoldoutImage struct {
+	Digest  string             `json:"digest"`
+	AddedBy pgtype.UUID        `json:"added_by"`
+	AddedAt pgtype.Timestamptz `json:"added_at"`
+}
+
+type EvalHoldoutPolicyGeneration struct {
+	PolicyKey  string `json:"policy_key"`
+	Generation int64  `json:"generation"`
+}
+
+type EvalHoldoutProvision struct {
+	AttemptID      uuid.UUID          `json:"attempt_id"`
+	Namespace      string             `json:"namespace"`
+	RunID          pgtype.UUID        `json:"run_id"`
+	WorkerID       pgtype.UUID        `json:"worker_id"`
+	ImageDigest    string             `json:"image_digest"`
+	Revision       int64              `json:"revision"`
+	SecretCreate   string             `json:"secret_create"`
+	SecretUid      string             `json:"secret_uid"`
+	PodCreate      string             `json:"pod_create"`
+	PodUid         string             `json:"pod_uid"`
+	NodeName       string             `json:"node_name"`
+	Bound          bool               `json:"bound"`
+	Stopping       bool               `json:"stopping"`
+	ProcessStopped bool               `json:"process_stopped"`
+	Stopped        bool               `json:"stopped"`
+	CleanedAt      pgtype.Timestamptz `json:"cleaned_at"`
+}
+
+type EvalHoldoutResult struct {
+	AttemptID uuid.UUID          `json:"attempt_id"`
+	Verdict   string             `json:"verdict"`
+	Reason    pgtype.Text        `json:"reason"`
+	TreeSha   pgtype.Text        `json:"tree_sha"`
+	ElapsedMs int32              `json:"elapsed_ms"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
 type EvalPreference struct {
 	EvalID          uuid.UUID   `json:"eval_id"`
 	Ordinal         int32       `json:"ordinal"`
@@ -1100,18 +1173,19 @@ type MrReworkLedger struct {
 }
 
 type Notification struct {
-	ID               uuid.UUID          `json:"id"`
-	UserID           uuid.UUID          `json:"user_id"`
-	Kind             string             `json:"kind"`
-	Payload          []byte             `json:"payload"`
-	RunID            pgtype.UUID        `json:"run_id"`
-	ReviewID         pgtype.UUID        `json:"review_id"`
-	ReadAt           pgtype.Timestamptz `json:"read_at"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	SlackRender      []byte             `json:"slack_render"`
-	SlackAttempts    int32              `json:"slack_attempts"`
-	SlackAttemptedAt pgtype.Timestamptz `json:"slack_attempted_at"`
-	SlackDeliveredAt pgtype.Timestamptz `json:"slack_delivered_at"`
+	ID                    uuid.UUID          `json:"id"`
+	UserID                uuid.UUID          `json:"user_id"`
+	Kind                  string             `json:"kind"`
+	Payload               []byte             `json:"payload"`
+	RunID                 pgtype.UUID        `json:"run_id"`
+	ReviewID              pgtype.UUID        `json:"review_id"`
+	ReadAt                pgtype.Timestamptz `json:"read_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	SlackRender           []byte             `json:"slack_render"`
+	SlackAttempts         int32              `json:"slack_attempts"`
+	SlackAttemptedAt      pgtype.Timestamptz `json:"slack_attempted_at"`
+	SlackDeliveredAt      pgtype.Timestamptz `json:"slack_delivered_at"`
+	SlackSuppressedReason pgtype.Text        `json:"slack_suppressed_reason"`
 }
 
 type OauthAuthorizeRequest struct {
@@ -2374,6 +2448,14 @@ type SemanticSourceSnapshot struct {
 	Completeness string    `json:"completeness"`
 }
 
+type ServerSideRejectFanout struct {
+	RunID              uuid.UUID          `json:"run_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	BroadcastClaimedAt pgtype.Timestamptz `json:"broadcast_claimed_at"`
+	Attempts           int32              `json:"attempts"`
+	NextAttemptAt      pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
 type Skill struct {
 	ID          uuid.UUID          `json:"id"`
 	Name        string             `json:"name"`
@@ -2385,6 +2467,31 @@ type Skill struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
 	ProductID   pgtype.UUID        `json:"product_id"`
+}
+
+type SlackHomeView struct {
+	InstallKey     string             `json:"install_key"`
+	SlackUserID    string             `json:"slack_user_id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	LinkGeneration string             `json:"link_generation"`
+	HasRunData     bool               `json:"has_run_data"`
+	PendingPublish bool               `json:"pending_publish"`
+	AmbiguousUntil pgtype.Timestamptz `json:"ambiguous_until"`
+	PublishSeq     int64              `json:"publish_seq"`
+	PublishedAt    pgtype.Timestamptz `json:"published_at"`
+	LatestSendAt   pgtype.Timestamptz `json:"latest_send_at"`
+	LastClearAt    pgtype.Timestamptz `json:"last_clear_at"`
+	CheckedAt      pgtype.Timestamptz `json:"checked_at"`
+	ClearAttempts  int32              `json:"clear_attempts"`
+}
+
+type SlackNotifyPref struct {
+	UserID     uuid.UUID          `json:"user_id"`
+	Outcome    string             `json:"outcome"`
+	Progress   string             `json:"progress"`
+	Health     string             `json:"health"`
+	Automation string             `json:"automation"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
 }
 
 type SlackRunMessage struct {
@@ -2414,6 +2521,7 @@ type SlackRunMessage struct {
 	CardFinalAt                 pgtype.Timestamptz `json:"card_final_at"`
 	DeliveryInvalidatedAt       pgtype.Timestamptz `json:"delivery_invalidated_at"`
 	GateClosePending            bool               `json:"gate_close_pending"`
+	ParkSuppressedAt            pgtype.Timestamptz `json:"park_suppressed_at"`
 }
 
 type TaskReview struct {

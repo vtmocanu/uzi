@@ -268,6 +268,34 @@ describe("FakeApi /state running rule", () => {
     assert.equal(res.status, 200);
   });
 
+  // Issue #4917: the ownership probe a worker reads after the api ACCEPTED its awaiting_approval report.
+  async function ownershipStatus(runId: string): Promise<string | undefined> {
+    const res = await fetch(`${base}/api/worker/runs/${runId}/ownership`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+    return (await res.json() as { status?: string }).status;
+  }
+  async function acceptedGateFrom(from: string): Promise<string> {
+    const claim = makeClaim({ claim_generation: GENERATION, auto_approve: false, plan_cross_check_gated: true });
+    api.enqueueClaim(claim);
+    api.setInputClaimGeneration(claim.run_id, GENERATION);
+    api.setOwnershipStatus(claim.run_id, from, GENERATION);
+    const before = api.states.length;
+    assert.equal((await gate(claim.run_id, "plan A")).status, 200, `${from}: the report is accepted`);
+    assert.equal(api.states.length, before + 1, `${from}: recorded`);
+    return (await ownershipStatus(claim.run_id)) ?? "";
+  }
+
+  for (const from of ["claimed", "queued", "running", "awaiting_input", "awaiting_followup", "awaiting_approval"]) {
+    it(`an accepted awaiting_approval report moves a ${from} ownership probe to awaiting_approval`, async () => {
+      assert.equal(await acceptedGateFrom(from), "awaiting_approval");
+    });
+  }
+
+  it("with the running rule not modelled, an accepted awaiting_approval report leaves the ownership status alone", async () => {
+    api.modelCrossCheckRunningRule = false;
+    assert.equal(await acceptedGateFrom("claimed"), "claimed");
+    assert.equal(await acceptedGateFrom("queued"), "queued");
+  });
+
   it("requeueRun re-offers the run as claimed and a refused running report leaves it claimed", async () => {
     const claim = makeClaim({ claim_generation: GENERATION, auto_approve: false, plan_cross_check_gated: true });
     api.enqueueClaim(claim);

@@ -359,7 +359,11 @@ func run() error {
 	// linker, and the /me/slack test-DM endpoint all post through it. It reads the
 	// CURRENT bot token per call (hot-rotation safe), bounded by the Slack HTTP
 	// timeout.
-	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout}, slacksvc.NewSlackBudget())
+	// The per-method admission budget the poster draws on at every HTTP call. The App Home
+	// publisher below reads the SAME budget (without consuming it), so both must hold this one
+	// pointer (PRD #4848).
+	slackBudget := slacksvc.NewSlackBudget()
+	slackPoster := slacksvc.NewPoster(settingsCache.SlackBotToken, &http.Client{Timeout: cfg.SlackHTTPTimeout}, slackBudget)
 
 	// Account linker (PRD #25 M3): the email auto-match pass (fired on every socket
 	// connect) plus the link-confirmation DM round-trip (Confirm / Not-me). It is
@@ -582,8 +586,15 @@ func run() error {
 	slackGateModals := slacksvc.NewGateModals(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
 	slackQuestions := slacksvc.NewQuestionActions(q, gateSubmitter{wsvc, q}, slackPoster,
 		settingsCache.PublicBaseURL, slackLimiter, slog.Default())
+	// Live run card controls (PRD #4846): a fifth InboundMux member for the slack_card_* actions.
+	// A Cancel run or Extend press is counted against the shared flood window by the interactive
+	// transport (slackLimiter, below), never by this handler. Its card refresh is the decision
+	// mark the run service requests after COMMIT (SetOnDecision), and an Extend refused as stale
+	// asks for one forced redraw (SetOnRefusalRefresh); both are wired with the notifier.
+	slackCards := slacksvc.NewCardActions(q, gateSubmitter{wsvc, q}, slackPoster, slog.Default())
+	slackCards.SetDeliveryVerifier(slackDelivery)
 	slackInteractive := newSlackInbound(
-		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions},
+		slacksvc.InboundMux{slackLinker, slackGate, slackChatActions, slackQuestions, slackCards},
 		slackLimiter, slackViewRouter(slackQuestions, slackGateModals), slackPoster)
 	slackQuestions.SetModalOpener(slackInteractive)
 	// A card edit that did not reach Slack (a denied budget, an owner whose DM moved) is told to the
@@ -597,10 +608,40 @@ func run() error {
 	// the Interactive that routes their submissions.
 	slackGate.SetLimiter(slackLimiter)
 	slackGate.SetModalOpener(slackInteractive)
+
+	// Slack App Home (PRD #4848): a per-owner dashboard published to the Home tab. The publisher
+	// MUST be built here, ahead of the manager, because the manager captures its event handlers at
+	// construction. It must be handed the production poster and the SAME budget that poster draws
+	// on (NewHomePublisher asserts the Home calls on the poster value). The handler does not exist
+	// yet, so the source's run reader is bound right after handler.New below, before the publisher's
+	// goroutine starts; a Home read before then errors rather than answering with an empty Home.
+	slackHomeSrc := newSlackHomeSource(q)
+	slackHome, err := slacksvc.NewHomePublisher(slacksvc.HomePublisherConfig{
+		Store:         q,
+		Source:        slackHomeSrc,
+		Poster:        slackPoster,
+		Budget:        slackBudget,
+		BaseURL:       settingsCache.PublicBaseURL,
+		HTTPTimeout:   cfg.SlackHTTPTimeout,
+		ResetDelivery: slackDelivery.Reset,
+		// A row links to its DM thread only when this verifier says the owner's DM is the anchor's.
+		Verifier: slackDelivery,
+		Logger:   slog.Default(),
+	})
+	if err != nil {
+		// A programming error (the poster is always NewPoster's value): fail the boot loudly
+		// rather than run with Slack Home silently absent.
+		return fmt.Errorf("build slack home publisher: %w", err)
+	}
+	// A link change reaches the publisher from the linker (Confirm, Not me, auto-match) here and
+	// from the handler (the manual override, account deactivation) once it exists. The linker's
+	// single-listener SetOnLinkConfirmed stays bound to the notifier.
+	slackLinker.SetOnLinkChanged(slackHome.LinkChanged)
+
 	slackManager := slacksvc.NewManager(settingsCache, slacksvc.Config{
 		HTTPTimeout: cfg.SlackHTTPTimeout,
 		Inbound:     slackInteractive,
-		Messages:    slackReplier,
+		Messages:    slacksvc.EventHandlers{Messages: slackReplier, Home: slackHome},
 		OnConnected: slackLinker.AutoMatch,
 	})
 
@@ -807,6 +848,9 @@ func run() error {
 		// reason and the fix command, computed by the same weeklylimit function the run DTO uses.
 		slacksvc.WithWeeklyLimit(weeklyLimits.ForRunID),
 		slacksvc.WithDeliveryVerifier(slackDelivery),
+		// PRD #4849: per-owner notification preferences (Card only, Off) and the markers a held-back
+		// post leaves.
+		slacksvc.WithNotifyPrefs(q),
 	)
 	// Live run card (PRD #4845): an inbound gate or answer, and a Slack link confirmation, mark the
 	// run for the card writer. All three are non-blocking.
@@ -814,7 +858,16 @@ func run() error {
 	slackReplier.SetOnDecision(slackNotifier.MarkDecision)
 	slackGateModals.SetOnDecision(slackNotifier.MarkDecision)
 	slackQuestions.SetOnDecision(slackNotifier.MarkDecision)
+	slackCards.SetOnDecision(slackNotifier.MarkDecision)
+	slackCards.SetOnRefusalRefresh(slackNotifier.RequestRefusalRefresh)
 	slackLinker.SetOnLinkConfirmed(slackNotifier.OnLinkConfirmed)
+	// Slack App Home (PRD #4848): every card mark above Telemetry (state, health, gate or question,
+	// decision), the card sweep's status, terminal and invalidated marks, and an anchor invalidation
+	// mark the owner's Home (retry, wake, link-confirm and telemetry-drift marks do not), and a run
+	// that moved to a replacement root drops its cached thread permalink and marks the Home. Both are
+	// registered before slackNotifier.Run starts the goroutines that call them, and both only enqueue.
+	slackNotifier.SetHomeMarker(slackHome.MarkRun)
+	slackNotifier.OnAnchorMoved(func(runID uuid.UUID, _, _ store.SlackRunMessage) { slackHome.AnchorMoved(runID) })
 
 	// An accepted threaded answer asks the notifier to refresh the question card (PRD #4847).
 	slackReplier.SetQuestionCardPublisher(slackNotifier)
@@ -1148,6 +1201,16 @@ func run() error {
 			Name: "terminal_preservation",
 			Run:  wsvc.SweepTerminalPreservations,
 		},
+		// Server-side plan reject fan-out replay (#4868): completes the terminal fan-out (broadcast,
+		// judge, scope settle, checkpoint retention) of a reject whose COMMIT reply was lost, from
+		// the durable server_side_reject_fanouts marker. Independent of the run-liveness sweep and
+		// bounded: the pass returns within its 10s budget whatever one marker does, and a marker
+		// still running at the budget makes later ticks skip instead of stacking. Effect-inert when
+		// no marker is due: one bounded, indexed SELECT.
+		sweeper.Pass{
+			Name: "server_side_reject_fanout_replay",
+			Run:  wsvc.ReplayRejectFanOutsPass,
+		},
 		// Run environment retired versions (PRD #4416 M2): deletes retired and pending-deletion
 		// secret versions no held run holds a receipt for, then the variable identities nothing
 		// references. ALWAYS registered and effect-inert when there is nothing to sweep: one
@@ -1216,7 +1279,7 @@ func run() error {
 	// usage fold pass stays last. The pass only schedules a background build and returns at once, so
 	// it delays no other pass. Nothing is constructed or registered when the setting is 0.
 	var analyticsPrecompute *analyticsprecompute.Scheduler
-	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses)
+	sweepPasses, analyticsPrecompute = wireAnalyticsPrecompute(ctx, pool, cfg.AnalyticsSnapshotInterval, sweepPasses, cfg.HistoryRetention)
 	if analyticsPrecompute != nil {
 		// Registered after the deferred pool.Close, so it runs first (LIFO) on every return, the
 		// early startup-error returns (TLS setup, listener bind) included. It cancels the process
@@ -1253,6 +1316,12 @@ func run() error {
 	// The Slack live run card reads the run detail through the handler, as the owner and trimmed
 	// to what the card projects (PRD #4845). Set before slackNotifier.Run starts the card writer.
 	slackNotifier.SetRunCardSource(slackCardSource{h: h, q: q})
+	// The Slack App Home reads its owner's runs, open decisions and usage through the handler's
+	// request-free viewer methods (PRD #4848). Bound before slackHome.Run starts, so the first Home
+	// read already has its reader; the handler's link-change hook (the manual override and account
+	// (de)activation) is set before the server accepts a request.
+	slackHomeSrc.SetHandler(h)
+	h.SetSlackLinkChangedHook(slackHome.LinkChanged)
 	// External issue tracker connections and the repo link (PRD #4173 M4). The link and
 	// the reconnect rule run in transactions on the pool. An empty allowlist
 	// (ISSUE_TRACKER_ALLOWED_BASE_URLS) still boots: Connect then refuses every URL.
@@ -1270,7 +1339,7 @@ func run() error {
 	svc.SetMergedPredecessorRecovery(q, h.RecoveryService())
 
 	var bgWG sync.WaitGroup
-	bgWG.Add(5)
+	bgWG.Add(6)
 	go func() {
 		defer bgWG.Done()
 		engine.Run(ctx)
@@ -1290,6 +1359,14 @@ func run() error {
 	go func() {
 		defer bgWG.Done()
 		slackNotifier.Run(ctx)
+	}()
+	// The App Home publisher's one goroutine (PRD #4848): every Home read, ledger write and
+	// views.publish runs here. It starts after slackHomeSrc.SetHandler above, and returns when ctx is
+	// cancelled, which bgWG.Wait joins on shutdown. Its first pass is the startup re-check that clears
+	// any Home left populated by an earlier process.
+	go func() {
+		defer bgWG.Done()
+		slackHome.Run(ctx)
 	}()
 	if cfg.PrivilegeCheckInterval > 0 {
 		privSweep := privcheck.NewEngine(pcheck, cfg.PrivilegeCheckInterval)
@@ -2293,6 +2370,46 @@ func translateAnswerErr(err error) error {
 	return err
 }
 
+// translateExtendErr maps ExtendFromCard's refusals to the *slacksvc.CardPressError an Extend press
+// shows: the user-safe text (built here, so it can carry user-facing punctuation without tripping
+// ST1005) and the card refresh to ask for. ErrCommitUncertain is checked first: it wraps the
+// underlying commit error, which must never be read as any other outcome, and it asks for one plain
+// mark. A stale or mode-changed press asks for a forced redraw: the service returns those only after
+// its in-transaction ownership and anchor checks, so the card the presser holds is the run's card and
+// is out of date. Every other refusal asks for nothing, and so does anything unrecognised, which
+// takes the retry text.
+func translateExtendErr(err error) *slacksvc.CardPressError {
+	press := func(text string, refresh slacksvc.CardRefresh) *slacksvc.CardPressError {
+		return &slacksvc.CardPressError{Text: text, Refresh: refresh}
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, workersvc.ErrCommitUncertain):
+		return press(slacksvc.CardExtendRetryText, slacksvc.CardRefreshReconcile)
+	case errors.Is(err, workersvc.ErrExtendStale):
+		return press("This run's time budget changed since this card was drawn; the card is refreshed", slacksvc.CardRefreshForced)
+	case errors.Is(err, workersvc.ErrExtendModeChanged):
+		return press("This run paused at its time limit; the card now offers Extend and resume", slacksvc.CardRefreshForced)
+	case errors.Is(err, workersvc.ErrExtendDisabled):
+		return press("Extending runs is turned off on this uzi instance.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtensionLimitReached):
+		return press("This run has reached its total time limit, so it can't be extended.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtendNotTimed), errors.Is(err, workersvc.ErrEvalInputNotAllowed),
+		errors.Is(err, workersvc.ErrBaseAttestationHeld):
+		return press("This run can't be extended. Open it in uzi for its options.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrExtendFreshResume):
+		return press("This run is moving to another worker; extend it in uzi once that finishes.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrRunNotFound):
+		return press("That run isn't yours, or it no longer exists.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrRunTerminal):
+		return press("That run has already finished.", slacksvc.CardRefreshNone)
+	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
+		return press("This card is no longer live. Use the newest run card in your uzi DM.", slacksvc.CardRefreshNone)
+	}
+	return press(slacksvc.CardExtendRetryText, slacksvc.CardRefreshNone)
+}
+
 // LiveChatForUser adapts the Slack chat opener's Decision 3 refusal to the run
 // service (PRD #191 M2): the newest non-terminal chat run for the user, if any.
 func (g gateSubmitter) LiveChatForUser(ctx context.Context, userID uuid.UUID) (store.Run, bool, error) {
@@ -2433,37 +2550,138 @@ func (g gateSubmitter) StartRunFromCard(ctx context.Context, userID uuid.UUID, r
 	return uuid.Nil, errors.New(startRunCardMessage(err))
 }
 
-// CancelRunFromCard adapts the Slack cancel-run card (PRD #322): the owner-only
-// SubmitInput(cancel). On refusal it returns an error whose MESSAGE is user-safe (built
-// from the run sentinels, mirroring StartRunFromCard), so slacksvc surfaces a helpful
-// line without importing workersvc. run_id is untrusted → SubmitInput re-resolves it.
-func (g gateSubmitter) CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID) error {
-	_, err := g.svc.SubmitInput(ctx, userID, runID, "cancel", "", nil)
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, workersvc.ErrRunNotFound):
-		return errors.New(cancelRunCardMessage(err))
-	case errors.Is(err, workersvc.ErrRunTerminal):
-		return errors.New(cancelRunCardMessage(err))
-	default:
-		slog.Error("slack cancel-run card", "run_id", runID, "error", err)
-		return errors.New(cancelRunCardMessage(err))
-	}
+// CancelRunFromCard adapts the Slack cancel-run card (PRD #322) and the live run card's
+// Cancel run button (PRD #4846). A nil fence (the chat cancel card) is today's owner-only
+// SubmitInput(cancel); a fence runs the cancel under the card's anchor and the presser's
+// link (workersvc.CancelFromCard) and reports whether the cancel was handed to a live
+// worker. On refusal it returns an error whose MESSAGE is user-safe (built from the run
+// sentinels, mirroring StartRunFromCard), so slacksvc surfaces a helpful line without
+// importing workersvc. run_id is untrusted → the service re-resolves it.
+func (g gateSubmitter) CancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, fence *slacksvc.CardFence) (bool, error) {
+	return cancelRunFromCard(ctx, userID, runID, reason, fence, g.svc.SubmitInput, g.svc.CancelFromCard)
 }
 
-// cancelRunCardMessage maps a SubmitInput(cancel) error to a user-safe Slack message,
-// mirroring startRunCardMessage: the string is built here (not a literal in errors.New)
-// so the message can carry user-facing punctuation without tripping ST1005.
+// cancelSubmitFunc is workersvc.Service.SubmitInput and cancelFromCardFunc is
+// workersvc.Service.CancelFromCard: the two entries a cancel can take, the seams a test fakes.
+type (
+	cancelSubmitFunc   func(ctx context.Context, userID, runID uuid.UUID, kind, body string, sel *workersvc.AgentSelection) (workersvc.SubmitInputResult, error)
+	cancelFromCardFunc func(ctx context.Context, userID, runID uuid.UUID, reason string, anchor workersvc.CardAnchor) (workersvc.SubmitInputResult, error)
+)
+
+// cancelRunFromCard routes a cancel by its fence. nil fence: submit("cancel", reason), so the
+// chat card (reason "") is byte-identical to the path before the run card existed, and
+// CancelFromCard is never reached. A fence: fromCard with the fence mapped to the service's
+// anchor (the presser's Slack id, the press's channel and message, and the post-commit hook).
+// stopping is true when the cancel awaits the run's live worker, false when it was applied
+// server-side. Errors become user-safe messages; only an unexpected one is logged at error level.
+func cancelRunFromCard(ctx context.Context, userID, runID uuid.UUID, reason string, fence *slacksvc.CardFence, submit cancelSubmitFunc, fromCard cancelFromCardFunc) (bool, error) {
+	var (
+		res workersvc.SubmitInputResult
+		err error
+	)
+	if fence == nil {
+		res, err = submit(ctx, userID, runID, "cancel", reason, nil)
+	} else {
+		res, err = fromCard(ctx, userID, runID, reason, workersvc.CardAnchor{
+			ChannelID: fence.ChannelID, RootTS: fence.RootTS,
+			PresserSlackID: fence.SlackUserID, OnCommitted: fence.OnCommitted,
+		})
+	}
+	if err != nil {
+		if !isExpectedCancelRefusal(err) {
+			slog.Error("slack cancel-run card", "run_id", runID, "error", err)
+		}
+		return false, errors.New(cancelRunCardMessage(err))
+	}
+	return !res.ServerSide, nil
+}
+
+// isExpectedCancelRefusal reports whether err is one of the typed refusals a cancel can meet
+// in normal operation (a foreign, finished or moved run, a result waiting on its worker, a
+// card that is no longer the run's, an eval trial), which are not worth an error log.
+func isExpectedCancelRefusal(err error) bool {
+	for _, target := range []error{
+		workersvc.ErrRunNotFound, workersvc.ErrRunTerminal, workersvc.ErrOutcomePendingConfirmationRequired,
+		workersvc.ErrCardAnchorMoved, workersvc.ErrCardDeliveryInvalidated, workersvc.ErrCardRetry,
+		workersvc.ErrEvalInputNotAllowed,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// cancelRunCardMessage maps a cancel error (SubmitInput(cancel) or CancelFromCard) to a
+// user-safe Slack message, mirroring startRunCardMessage: the string is built here (not a
+// literal in errors.New) so the message can carry user-facing punctuation without tripping
+// ST1005. ErrCardRetry (the run moved while it was locked) is retryable and takes the generic line.
 func cancelRunCardMessage(err error) string {
 	switch {
 	case errors.Is(err, workersvc.ErrRunNotFound):
 		return "That run isn't yours, or it no longer exists."
 	case errors.Is(err, workersvc.ErrRunTerminal):
 		return "That run has already finished."
+	case errors.Is(err, workersvc.ErrOutcomePendingConfirmationRequired):
+		return "This run has a result waiting on its worker; resolve it in uzi"
+	case errors.Is(err, workersvc.ErrCardAnchorMoved), errors.Is(err, workersvc.ErrCardDeliveryInvalidated):
+		return "This card is no longer live. Use the newest run card in your uzi DM."
 	default:
 		return "Couldn't cancel that run right now — try again, or cancel it in uzi."
 	}
+}
+
+// ExtendRunFromCard adapts the live run card's Extend button (PRD #4846) to the run service:
+// workersvc.ExtendFromCard under the press's anchor and presser. Every refusal comes back as a
+// *slacksvc.CardPressError carrying its user-safe text and the card refresh it asks for.
+func (g gateSubmitter) ExtendRunFromCard(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, fence *slacksvc.CardFence) error {
+	return extendRunFromCard(ctx, userID, runID, snap, fence, g.svc.ExtendFromCard)
+}
+
+// extendFromCardFunc is workersvc.Service.ExtendFromCard, the seam a test fakes.
+type extendFromCardFunc func(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, anchor workersvc.CardAnchor) (workersvc.SubmitInputResult, error)
+
+// extendRunFromCard routes an Extend press to fromCard with the fence mapped to the service's
+// anchor (the presser's Slack id, the press's channel and message, and the post-commit hook). A nil
+// fence is refused before the service is reached: an extension is only ever written under a card's
+// anchor. Errors become *slacksvc.CardPressError (translateExtendErr); only an unexpected one is
+// logged at error level.
+func extendRunFromCard(ctx context.Context, userID, runID uuid.UUID, snap workersvc.CardExtendSnapshot, fence *slacksvc.CardFence, fromCard extendFromCardFunc) error {
+	if fence == nil {
+		return &slacksvc.CardPressError{Text: slacksvc.CardExtendRetryText}
+	}
+	_, err := fromCard(ctx, userID, runID, snap, workersvc.CardAnchor{
+		ChannelID: fence.ChannelID, RootTS: fence.RootTS,
+		PresserSlackID: fence.SlackUserID, OnCommitted: fence.OnCommitted,
+	})
+	if err == nil {
+		return nil
+	}
+	if !isExpectedExtendRefusal(err) {
+		slog.Error("slack extend-run card", "run_id", runID, "error", err)
+	}
+	return translateExtendErr(err)
+}
+
+// isExpectedExtendRefusal reports whether err is one of the typed refusals an Extend press meets in
+// normal operation, which are not worth an error log. An unknown commit outcome, a transaction that
+// did not start and anything unrecognised are logged.
+func isExpectedExtendRefusal(err error) bool {
+	if errors.Is(err, workersvc.ErrCommitUncertain) {
+		return false
+	}
+	for _, target := range []error{
+		workersvc.ErrExtendStale, workersvc.ErrExtendModeChanged, workersvc.ErrExtendDisabled,
+		workersvc.ErrExtensionLimitReached, workersvc.ErrExtendNotTimed, workersvc.ErrBaseAttestationHeld,
+		workersvc.ErrEvalInputNotAllowed, workersvc.ErrExtendFreshResume, workersvc.ErrRunNotFound,
+		workersvc.ErrRunTerminal, workersvc.ErrCardAnchorMoved, workersvc.ErrCardDeliveryInvalidated,
+		workersvc.ErrCardRetry,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // SteerRunFromCard adapts a Slack steer reply to the run service (PRD #322 M4): the
@@ -2616,11 +2834,20 @@ type slackCardSource struct {
 }
 
 func (s slackCardSource) RunCard(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, error) {
+	dto, readAt, _, err := s.RunCardRow(ctx, ownerID, runID)
+	return dto, readAt, err
+}
+
+// RunCardRow is slacksvc.RunCardRowSource: the same single read, plus the run row the DTO was built
+// from (RunDetailMeta.Run), from which the card draws its Cancel and Extend controls.
+func (s slackCardSource) RunCardRow(ctx context.Context, ownerID, runID uuid.UUID) (apitypes.RunDTO, time.Time, store.Run, error) {
 	owner, err := s.q.GetUserByID(ctx, ownerID)
 	if err != nil {
-		return apitypes.RunDTO{}, time.Time{}, fmt.Errorf("load run owner: %w", err)
+		return apitypes.RunDTO{}, time.Time{}, store.Run{}, fmt.Errorf("load run owner: %w", err)
 	}
 	owner.IsAdmin = false
 	dto, meta, err := s.h.RunDetail(ctx, owner, runID, handler.RunDetailOptions{OwnerOnly: true, ForCard: true})
-	return dto, meta.ReadAt, err
+	return dto, meta.ReadAt, meta.Run, err
 }
+
+var _ slacksvc.RunCardRowSource = slackCardSource{}

@@ -19,7 +19,7 @@
 // Server strings (names, URLs, model names) render as React text nodes only; nothing here
 // uses dangerouslySetInnerHTML.
 
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, type AdminSharedProvider, type ProviderAuthStyle, type ProviderDTO, type ProviderModelMap, type ProviderProbe, type User } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
@@ -495,6 +495,19 @@ function OperatorKeyPanel({
   const shownProbe = key.probe ?? null;
   const testable = key.present && key.enabled && !p.retired;
 
+  // Clicking Edit swaps this card for the edit form, which unmounts the panel while a key action
+  // may still be in flight. That action's reply must then neither overlay its (older) answer on the
+  // page nor run the page's completion, which would close the edit form and drop its draft. The
+  // flag is cleared by a layout-effect cleanup, which runs in the unmount commit itself rather than
+  // after it.
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (confirmingDelete) confirmRef.current?.querySelector<HTMLButtonElement>("button[data-confirm-cancel]")?.focus();
   }, [confirmingDelete]);
@@ -513,13 +526,23 @@ function OperatorKeyPanel({
     }
   };
 
+  // Finishes a successful key write: show the server's answer, then run the page's completion.
+  // A panel that unmounted meanwhile only reloads the list, so the card catches up with the server.
+  const settle = async (next: AdminSharedProvider, message: string) => {
+    if (!mounted.current) {
+      await onStale();
+      return;
+    }
+    onApply(next);
+    await onDone(message);
+  };
+
   const save = () => {
     const value = draft;
     // Clear first: the key must not outlive the attempt, whatever its outcome.
     setDraft("");
     return run(async () => {
-      onApply((await api.adminPutOperatorKey(p.id, value)).provider);
-      await onDone(`Organization key for ${name} saved.`);
+      await settle((await api.adminPutOperatorKey(p.id, value)).provider, `Organization key for ${name} saved.`);
     }, "Failed to save the organization key");
   };
 
@@ -585,8 +608,10 @@ function OperatorKeyPanel({
                 size="sm"
                 disabled={working}
                 onClick={() => void run(async () => {
-                  onApply((await api.adminSetOperatorKeyEnabled(p.id, !key.enabled)).provider);
-                  await onDone(`Organization key for ${name} ${key.enabled ? "disabled" : "enabled"}.`);
+                  await settle(
+                    (await api.adminSetOperatorKeyEnabled(p.id, !key.enabled)).provider,
+                    `Organization key for ${name} ${key.enabled ? "disabled" : "enabled"}.`,
+                  );
                 }, "Failed to change the organization key")}
                 aria-label={`${key.enabled ? "Disable" : "Enable"} organization key for ${name}`}
               >
@@ -610,7 +635,7 @@ function OperatorKeyPanel({
                   await run(async () => {
                     // The 200 body is the stored result for the current tuple: show it now, then reload.
                     const { probe } = await api.adminTestOperatorKey(p.id);
-                    onApply({ ...p, operator_key: { ...key, probe } });
+                    if (mounted.current) onApply({ ...p, operator_key: { ...key, probe } });
                     await onStale();
                   }, "Failed to test the organization key");
                 } finally {
@@ -658,9 +683,9 @@ function OperatorKeyPanel({
           actions={
             <>
               <Button variant="dangerSolid" size="sm" disabled={working} onClick={() => void run(async () => {
-                onApply((await api.adminDeleteOperatorKey(p.id)).provider);
+                const { provider } = await api.adminDeleteOperatorKey(p.id);
                 setConfirmingDelete(false);
-                await onDone(`Organization key for ${name} deleted.`);
+                await settle(provider, `Organization key for ${name} deleted.`);
               }, "Failed to delete the organization key")}>
                 {working ? "Deleting…" : "Delete key"}
               </Button>

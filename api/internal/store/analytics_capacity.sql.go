@@ -90,6 +90,225 @@ func (q *Queries) AnalyticsAllAnthropicGauges(ctx context.Context) ([]AnalyticsA
 	return items, nil
 }
 
+const analyticsAllAnthropicHeadroom = `-- name: AnalyticsAllAnthropicHeadroom :many
+WITH RECURSIVE
+pairs AS (
+    (SELECT s.user_id, s.user_secret_id AS ident
+     FROM anthropic_usage_samples s
+     ORDER BY s.user_id, s.user_secret_id
+     LIMIT 1)
+    UNION ALL
+    SELECT n.user_id, n.ident
+    FROM pairs p
+    CROSS JOIN LATERAL (
+        SELECT s.user_id, s.user_secret_id AS ident
+        FROM anthropic_usage_samples s
+        WHERE (s.user_id, s.user_secret_id) > (p.user_id, p.ident)
+        ORDER BY s.user_id, s.user_secret_id
+        LIMIT 1
+    ) n
+),
+pf AS (
+    SELECT p.user_id, p.ident,
+           (SELECT s.bucket_start
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start < $1::timestamptz
+            ORDER BY s.user_id, s.user_secret_id, s.bucket_start
+            LIMIT 1) AS first_sample,
+           (SELECT s.bucket_start
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start >= $2::timestamptz
+              AND s.bucket_start < $1::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
+            ORDER BY s.user_id, s.user_secret_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
+           (SELECT count(*)
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start < LEAST($3::timestamptz, $1::timestamptz)) AS outside
+    FROM pairs p
+),
+kept AS (
+    SELECT n.user_id, n.ident, n.first_sample, n.rn
+    FROM (
+        SELECT pf.user_id, pf.ident, pf.first_sample,
+               row_number() OVER (ORDER BY pf.user_id, pf.ident) AS rn
+        FROM pf
+        WHERE pf.in_window
+    ) n
+    WHERE n.rn <= 201
+),
+sel AS (
+    SELECT k.user_id, k.ident, k.first_sample
+    FROM kept k
+    WHERE k.rn <= 200
+),
+scope AS (
+    SELECT min(pf.first_sample)::timestamptz AS history_start,
+           COALESCE(sum(pf.outside), 0)::bigint AS outside_calendar_samples,
+           EXISTS (SELECT 1 FROM kept k WHERE k.rn = 201) AS truncated
+    FROM pf
+),
+agg AS (
+    SELECT k.user_id, k.ident,
+           array_agg(a.ord ORDER BY a.ord) AS ords,
+           array_agg(a.samples ORDER BY a.ord) AS samples,
+           array_agg(a.five_n ORDER BY a.ord) AS five_n,
+           array_agg(a.five_max ORDER BY a.ord) AS five_max,
+           array_agg(a.seven_n ORDER BY a.ord) AS seven_n,
+           array_agg(a.seven_max ORDER BY a.ord) AS seven_max
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT w.ord,
+               count(*) AS samples,
+               count(s.five_hour_pct) AS five_n,
+               COALESCE(max(s.five_hour_pct), 0)::int AS five_max,
+               count(s.seven_day_pct) AS seven_n,
+               COALESCE(max(s.seven_day_pct), 0)::int AS seven_max
+        FROM anthropic_usage_samples s
+        CROSS JOIN LATERAL (SELECT width_bucket(s.bucket_start, $4::timestamptz[]) AS ord) w
+        WHERE s.user_id = k.user_id AND s.user_secret_id = k.ident
+          AND s.bucket_start >= $2::timestamptz
+          AND s.bucket_start < $1::timestamptz
+          AND s.bucket_start < ($5::timestamptz[])[w.ord]
+        GROUP BY w.ord
+    ) a
+    GROUP BY k.user_id, k.ident
+),
+idents AS (
+    SELECT k.user_id, k.ident, k.first_sample,
+           us.label AS label,
+           (us.id IS NULL) AS deleted,
+           (us.disabled_at IS NOT NULL) AS disabled,
+           COALESCE(u.email, '')::text AS email,  -- all-only
+           COALESCE(agg.ords, '{}')::int[] AS ords,
+           COALESCE(agg.samples, '{}')::bigint[] AS samples,
+           COALESCE(agg.five_n, '{}')::bigint[] AS five_n,
+           COALESCE(agg.five_max, '{}')::int[] AS five_max,
+           COALESCE(agg.seven_n, '{}')::bigint[] AS seven_n,
+           COALESCE(agg.seven_max, '{}')::int[] AS seven_max
+    FROM sel k
+    LEFT JOIN user_secrets us ON us.id = k.ident AND us.user_id = k.user_id
+    LEFT JOIN users u ON u.id = k.user_id  -- all-only
+    LEFT JOIN agg ON agg.user_id = k.user_id AND agg.ident = k.ident
+)
+SELECT i.user_id AS user_id,
+       i.ident AS user_secret_id,
+       i.label AS label,
+       COALESCE(i.deleted, false)::boolean AS deleted,
+       COALESCE(i.disabled, false)::boolean AS disabled,
+       COALESCE(i.email, '')::text AS email,
+       i.first_sample AS first_sample,
+       COALESCE(i.ords, '{}')::int[] AS ords,
+       COALESCE(i.samples, '{}')::bigint[] AS samples,
+       COALESCE(i.five_n, '{}')::bigint[] AS five_n,
+       COALESCE(i.five_max, '{}')::int[] AS five_max,
+       COALESCE(i.seven_n, '{}')::bigint[] AS seven_n,
+       COALESCE(i.seven_max, '{}')::int[] AS seven_max,
+       sc.history_start,
+       sc.outside_calendar_samples,
+       sc.truncated
+FROM scope sc
+LEFT JOIN idents i ON true
+ORDER BY i.user_id, i.ident
+`
+
+type AnalyticsAllAnthropicHeadroomParams struct {
+	Now           pgtype.Timestamptz   `json:"now"`
+	From          pgtype.Timestamptz   `json:"from"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+}
+
+type AnalyticsAllAnthropicHeadroomRow struct {
+	UserID                 pgtype.UUID        `json:"user_id"`
+	UserSecretID           pgtype.UUID        `json:"user_secret_id"`
+	Label                  pgtype.Text        `json:"label"`
+	Deleted                bool               `json:"deleted"`
+	Disabled               bool               `json:"disabled"`
+	Email                  string             `json:"email"`
+	FirstSample            pgtype.Timestamptz `json:"first_sample"`
+	Ords                   []int32            `json:"ords"`
+	Samples                []int64            `json:"samples"`
+	FiveN                  []int64            `json:"five_n"`
+	FiveMax                []int32            `json:"five_max"`
+	SevenN                 []int64            `json:"seven_n"`
+	SevenMax               []int32            `json:"seven_max"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+	Truncated              bool               `json:"truncated"`
+}
+
+// Issue #4894: the recorded Claude usage-limit history of the Capacity route, one row per
+// credential identity (user_id, user_secret_id) that has a sample in [from, now), with parallel
+// per-bucket arrays (ords is the 1-based route bucket index, the arrays are ordered by it). A
+// bucket without a sample has no array element. One scope-only row (NULL identity) carries
+// history_start, outside_calendar_samples and truncated when no identity qualifies, and every row
+// repeats them. A sample belongs to route bucket b when b_start <= sample < min(b_end, now): the
+// bucket is found with width_bucket over the sorted starts and the end is checked by array
+// subscript. A sample at or after the captured now is never read.
+// The sample table has no foreign key on the identity, and its primary key (user_id, identity,
+// bucket_start) is the only index every read here uses. Identities are enumerated by a recursive
+// loose scan of the primary key (each step is one LIMIT 1 probe past the previous pair, so an empty
+// step ends it), then each pair gets three primary-key probes: its first sample before now, whether
+// a sample lies in [from, now), and its count below min(outside_before, now). history_start is the
+// minimum first sample and the outside count the sum over EVERY pair, not only the kept ones.
+// Qualifying pairs are numbered by (user_id, identity); rn 201 is only the truncated sentinel and
+// every aggregate and output row uses rn <= 200. Every probe and join matches (user_id, identity),
+// never the identity alone: one identity uuid can sit under two owners. The sample reads are
+// LATERAL on the kept pair so the plan walks that pair's primary-key range, not a fleet index.
+// Labels are read regardless of disabled_at: a disabled token keeps its label (disabled), and only
+// a hard-deleted user_secrets row gives deleted with a NULL label. five_hour_pct is nullable (its
+// non-null count decides not_reported in the handler); the maxima are 0 when the count is 0.
+// Every instant comes from the parameters.
+func (q *Queries) AnalyticsAllAnthropicHeadroom(ctx context.Context, arg AnalyticsAllAnthropicHeadroomParams) ([]AnalyticsAllAnthropicHeadroomRow, error) {
+	rows, err := q.db.Query(ctx, analyticsAllAnthropicHeadroom,
+		arg.Now,
+		arg.From,
+		arg.OutsideBefore,
+		arg.BucketStarts,
+		arg.BucketEnds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsAllAnthropicHeadroomRow{}
+	for rows.Next() {
+		var i AnalyticsAllAnthropicHeadroomRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.UserSecretID,
+			&i.Label,
+			&i.Deleted,
+			&i.Disabled,
+			&i.Email,
+			&i.FirstSample,
+			&i.Ords,
+			&i.Samples,
+			&i.FiveN,
+			&i.FiveMax,
+			&i.SevenN,
+			&i.SevenMax,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+			&i.Truncated,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const analyticsAllCapacity = `-- name: AnalyticsAllCapacity :one
 WITH
 prm AS (SELECT $1::timestamptz AS now_ts, $2::timestamptz AS from_ts),
@@ -258,6 +477,185 @@ func (q *Queries) AnalyticsAllCapacity(ctx context.Context, arg AnalyticsAllCapa
 	return doc, err
 }
 
+const analyticsAllCapacitySlots = `-- name: AnalyticsAllCapacitySlots :many
+WITH
+bk AS (
+    SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, $1::timestamptz) AS b_end
+    FROM ROWS FROM (unnest($2::timestamptz[]), unnest($3::timestamptz[])) WITH ORDINALITY AS t(s, e, ord)
+),
+pt AS (
+    SELECT s.bucket_start AS g,
+           count(*) AS samples,
+           count(*) FILTER (WHERE s.freshness <> 'online') AS stale_or_offline,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NULL) AS unknown_cap,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'unavailable') AS unattributed,
+           count(*) FILTER (WHERE s.ephemeral) AS ephemeral,
+           count(*) FILTER (WHERE s.isolated_lane) AS isolated_lane,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL), 0) AS cap_sum,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS point_use_cap_sum,
+           COALESCE(sum(s.ordinary_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS ordinary_sum,
+           COALESCE(sum(s.cross_check_lane_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS cross_check_sum,
+           COALESCE(sum(s.chat_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS chat_sum
+    FROM worker_capacity_samples s
+    WHERE s.bucket_start >= $4::timestamptz AND s.bucket_start < $1::timestamptz
+    GROUP BY s.bucket_start
+),
+gp AS (
+    SELECT bk.ord AS ord, pt.samples, pt.stale_or_offline, pt.unknown_cap, pt.unattributed, pt.ephemeral, pt.isolated_lane,
+           pt.cap_sum, pt.point_use_cap_sum, pt.ordinary_sum, pt.cross_check_sum, pt.chat_sum
+    FROM pt
+    INNER JOIN bk ON width_bucket(pt.g, $2::timestamptz[]) = bk.ord AND pt.g < bk.b_end
+),
+per AS (
+    SELECT gp.ord,
+           count(*) AS sampled_slots,
+           count(*) FILTER (WHERE gp.unknown_cap = 0) AS capacity_slots,
+           sum(gp.cap_sum) FILTER (WHERE gp.unknown_cap = 0) AS capacity_cap_sum,
+           count(*) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_slots,
+           sum(gp.point_use_cap_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cap_sum,
+           sum(gp.ordinary_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_ordinary_sum,
+           sum(gp.cross_check_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cross_check_sum,
+           sum(gp.chat_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_chat_sum,
+           sum(gp.samples) AS samples,
+           sum(gp.stale_or_offline) AS stale_or_offline,
+           sum(gp.unknown_cap) AS unknown_cap,
+           sum(gp.unattributed) AS unattributed,
+           sum(gp.ephemeral) AS ephemeral,
+           sum(gp.isolated_lane) AS isolated_lane
+    FROM gp
+    GROUP BY gp.ord
+),
+scope AS (
+    SELECT (SELECT s.bucket_start
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz
+            ORDER BY s.bucket_start  -- all-only
+            LIMIT 1)::timestamptz AS history_start,
+           (SELECT count(*)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz
+              AND s.bucket_start < $5::timestamptz  -- all-only
+           )::bigint AS outside_calendar_samples
+)
+SELECT COALESCE(bk.ord, 0)::int AS idx,
+       COALESCE(per.sampled_slots, 0)::bigint AS sampled_slots,
+       COALESCE(per.capacity_slots, 0)::bigint AS capacity_slots,
+       COALESCE(per.capacity_cap_sum, 0)::bigint AS capacity_cap_sum,
+       COALESCE(per.use_slots, 0)::bigint AS use_slots,
+       COALESCE(per.use_cap_sum, 0)::bigint AS use_cap_sum,
+       COALESCE(per.use_ordinary_sum, 0)::bigint AS use_ordinary_sum,
+       COALESCE(per.use_cross_check_sum, 0)::bigint AS use_cross_check_sum,
+       COALESCE(per.use_chat_sum, 0)::bigint AS use_chat_sum,
+       COALESCE(per.samples, 0)::bigint AS samples,
+       COALESCE(per.stale_or_offline, 0)::bigint AS stale_or_offline,
+       COALESCE(per.unknown_cap, 0)::bigint AS unknown_cap,
+       COALESCE(per.unattributed, 0)::bigint AS unattributed,
+       COALESCE(per.ephemeral, 0)::bigint AS ephemeral_samples,
+       COALESCE(per.isolated_lane, 0)::bigint AS isolated_lane_samples,
+       sc.history_start,
+       sc.outside_calendar_samples
+FROM scope sc
+LEFT JOIN (bk LEFT JOIN per ON per.ord = bk.ord) ON true
+ORDER BY idx
+`
+
+type AnalyticsAllCapacitySlotsParams struct {
+	Now           pgtype.Timestamptz   `json:"now"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+	From          pgtype.Timestamptz   `json:"from"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+}
+
+type AnalyticsAllCapacitySlotsRow struct {
+	Idx                    int32              `json:"idx"`
+	SampledSlots           int64              `json:"sampled_slots"`
+	CapacitySlots          int64              `json:"capacity_slots"`
+	CapacityCapSum         int64              `json:"capacity_cap_sum"`
+	UseSlots               int64              `json:"use_slots"`
+	UseCapSum              int64              `json:"use_cap_sum"`
+	UseOrdinarySum         int64              `json:"use_ordinary_sum"`
+	UseCrossCheckSum       int64              `json:"use_cross_check_sum"`
+	UseChatSum             int64              `json:"use_chat_sum"`
+	Samples                int64              `json:"samples"`
+	StaleOrOffline         int64              `json:"stale_or_offline"`
+	UnknownCap             int64              `json:"unknown_cap"`
+	Unattributed           int64              `json:"unattributed"`
+	EphemeralSamples       int64              `json:"ephemeral_samples"`
+	IsolatedLaneSamples    int64              `json:"isolated_lane_samples"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+}
+
+// Issue #4893: the sampled slot series of the Capacity route, one row per route bucket (one
+// zero-bucket row when the calendar is empty, so the scope columns still travel). Reads the
+// five-minute worker_capacity_samples. A grid point g belongs to route bucket b when
+// b_start <= g < min(b_end, now), and a sample at or after the captured now is never read.
+// Capacity sample: online with a known cap. Use sample: a capacity sample whose attribution is
+// owner, so its occupancy counts are known. A grid point with an online unknown-cap sample cannot
+// establish its capacity (and so not its use); a point with an online unattributed sample cannot
+// establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
+// the occupancy mean always cover the same grid points. history_start and the outside count are
+// separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
+// first qualifying index entry). Both subqueries keep the plain s.bucket_start < now line. The
+// owner statement writes the rest so the planner is not handed bucket_start_idx a second plain
+// bound: the outside count carries user_id = u and (user_id, bucket_start) < (u, outside_before),
+// and the plain bucket_start < outside_before line exists only in the all-scope statement (with it
+// the planner read worker_capacity_samples_bucket_start_idx and filtered by owner when
+// outside_before sat mid-table; DBA note: on PG 18.7 the row comparison filters but does not stop
+// the user_idx scan at outside_before, so the count costs the owner's own index entries up to now,
+// not the entries below outside_before). history_start's old plan came from min(bucket_start), an
+// order by bucket_start, under a plain user_id equality: the planner read bucket_start_idx and
+// filtered by owner, walking the fleet history before a late owner's first row. It is now the
+// row-comparison range on (user_id, bucket_start) with ORDER BY user_id, bucket_start. The plan
+// guard (analytics_capacity_slots_plan_livedb_test.go) asserts the owner's two reads on
+// worker_capacity_samples_user_idx (history_start without a Sort) on its seeds. The all-scope
+// statement reads the bucket_start index.
+// Every instant comes from the parameters.
+func (q *Queries) AnalyticsAllCapacitySlots(ctx context.Context, arg AnalyticsAllCapacitySlotsParams) ([]AnalyticsAllCapacitySlotsRow, error) {
+	rows, err := q.db.Query(ctx, analyticsAllCapacitySlots,
+		arg.Now,
+		arg.BucketStarts,
+		arg.BucketEnds,
+		arg.From,
+		arg.OutsideBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsAllCapacitySlotsRow{}
+	for rows.Next() {
+		var i AnalyticsAllCapacitySlotsRow
+		if err := rows.Scan(
+			&i.Idx,
+			&i.SampledSlots,
+			&i.CapacitySlots,
+			&i.CapacityCapSum,
+			&i.UseSlots,
+			&i.UseCapSum,
+			&i.UseOrdinarySum,
+			&i.UseCrossCheckSum,
+			&i.UseChatSum,
+			&i.Samples,
+			&i.StaleOrOffline,
+			&i.UnknownCap,
+			&i.Unattributed,
+			&i.EphemeralSamples,
+			&i.IsolatedLaneSamples,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const analyticsAllCodexGauges = `-- name: AnalyticsAllCodexGauges :many
 WITH ident AS (
     SELECT a.id, a.user_id, a.reauth_required, a.reauth_reason, u.email, u.vault_mode
@@ -377,6 +775,281 @@ func (q *Queries) AnalyticsAllCodexGauges(ctx context.Context) ([]AnalyticsAllCo
 	return items, nil
 }
 
+const analyticsAllCodexHeadroom = `-- name: AnalyticsAllCodexHeadroom :many
+WITH RECURSIVE
+pairs AS (
+    (SELECT s.user_id, s.provider_account_id AS ident
+     FROM codex_usage_samples s
+     ORDER BY s.user_id, s.provider_account_id
+     LIMIT 1)
+    UNION ALL
+    SELECT n.user_id, n.ident
+    FROM pairs p
+    CROSS JOIN LATERAL (
+        SELECT s.user_id, s.provider_account_id AS ident
+        FROM codex_usage_samples s
+        WHERE (s.user_id, s.provider_account_id) > (p.user_id, p.ident)
+        ORDER BY s.user_id, s.provider_account_id
+        LIMIT 1
+    ) n
+),
+pf AS (
+    SELECT p.user_id, p.ident,
+           (SELECT s.bucket_start
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start < $1::timestamptz
+            ORDER BY s.user_id, s.provider_account_id, s.bucket_start
+            LIMIT 1) AS first_sample,
+           (SELECT s.bucket_start
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start >= $2::timestamptz
+              AND s.bucket_start < $1::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
+            ORDER BY s.user_id, s.provider_account_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
+           (SELECT count(*)
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start < LEAST($3::timestamptz, $1::timestamptz)) AS outside
+    FROM pairs p
+),
+kept AS (
+    SELECT n.user_id, n.ident, n.first_sample, n.rn
+    FROM (
+        SELECT pf.user_id, pf.ident, pf.first_sample,
+               row_number() OVER (ORDER BY pf.user_id, pf.ident) AS rn
+        FROM pf
+        WHERE pf.in_window
+    ) n
+    WHERE n.rn <= 201
+),
+sel AS (
+    SELECT k.user_id, k.ident, k.first_sample
+    FROM kept k
+    WHERE k.rn <= 200
+),
+scope AS (
+    SELECT min(pf.first_sample)::timestamptz AS history_start,
+           COALESCE(sum(pf.outside), 0)::bigint AS outside_calendar_samples,
+           EXISTS (SELECT 1 FROM kept k WHERE k.rn = 201) AS truncated
+    FROM pf
+),
+cw AS (
+    SELECT k.user_id, k.ident, s.ord,
+           (b.v ->> 'id')::text AS wid,
+           win.slot,
+           (win.j ->> 'w')::numeric::bigint AS w,
+           (win.j ->> 'p')::numeric AS p,
+           COALESCE((win.j ->> 'rd')::boolean, false) AS rd
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT s.buckets, w.ord
+        FROM codex_usage_samples s
+        CROSS JOIN LATERAL (SELECT width_bucket(s.bucket_start, $4::timestamptz[]) AS ord) w
+        WHERE s.user_id = k.user_id AND s.provider_account_id = k.ident
+          AND s.bucket_start >= $2::timestamptz
+          AND s.bucket_start < $1::timestamptz
+          AND s.bucket_start < ($5::timestamptz[])[w.ord]
+        -- Deliberate pull-up fence, not redundant: OFFSET 0 keeps this per-pair read a subquery, a
+        -- LATERAL range read of the primary key under the kept pair, and keeps owner reads on that key
+        -- (plan guard analytics_capacity_headroom_plan_livedb_test.go). It sorts nothing: the per-bucket
+        -- aggregates below do not depend on the order of the rows read.
+        OFFSET 0
+    ) s
+    CROSS JOIN LATERAL jsonb_array_elements(s.buckets) AS b(v)
+    CROSS JOIN LATERAL (
+        SELECT 'primary'::text AS slot, b.v -> 's1' AS j
+        UNION ALL
+        SELECT 'secondary'::text AS slot, b.v -> 's2' AS j
+    ) win
+    WHERE jsonb_typeof(b.v -> 'id') = 'string' AND jsonb_typeof(win.j) = 'object'
+),
+cwo AS (
+    SELECT c.user_id, c.ident, c.wid, c.slot, c.w, c.ord,
+           count(*) AS samples,
+           count(c.p) AS reported,
+           COALESCE(max(c.p), 0)::float8 AS max_used,
+           COALESCE(bool_or(c.rd), false) AS approx
+    FROM cw c
+    GROUP BY c.user_id, c.ident, c.wid, c.slot, c.w, c.ord
+),
+cwt AS (
+    SELECT o.user_id, o.ident, o.wid, o.slot, o.w, o.ord, o.samples, o.reported, o.max_used, o.approx,
+           (sum(o.samples) OVER (PARTITION BY o.user_id, o.ident, o.wid, o.slot, o.w))::bigint AS total
+    FROM cwo o
+),
+cwr AS (
+    SELECT t.user_id, t.ident, t.wid, t.slot, t.w, t.ord, t.samples, t.reported, t.max_used, t.approx, t.total,
+           dense_rank() OVER (PARTITION BY t.user_id, t.ident
+                              ORDER BY t.total DESC, t.wid COLLATE "C", t.slot COLLATE "C", t.w NULLS LAST) AS rnk
+    FROM cwt t
+),
+cwm AS (
+    SELECT r.user_id, r.ident, r.wid, r.slot, r.w, r.ord, r.samples, r.reported, r.max_used, r.approx, r.total, r.rnk,
+           (max(r.rnk) OVER (PARTITION BY r.user_id, r.ident))::bigint AS window_total
+    FROM cwr r
+),
+windows AS (
+    SELECT m.user_id, m.ident, m.wid, m.slot, m.w, m.rnk, m.window_total,
+           array_agg(m.ord ORDER BY m.ord) AS ords,
+           array_agg(m.samples ORDER BY m.ord) AS samples,
+           array_agg(m.reported ORDER BY m.ord) AS reported,
+           array_agg(m.max_used ORDER BY m.ord) AS max_used,
+           array_agg(m.approx ORDER BY m.ord) AS approx
+    FROM cwm m
+    WHERE m.rnk <= 8
+    GROUP BY m.user_id, m.ident, m.wid, m.slot, m.w, m.rnk, m.window_total
+),
+idents AS (
+    SELECT k.user_id, k.ident, k.first_sample,
+           COALESCE(u.email, '')::text AS email,  -- all-only
+           (a.id IS NULL) AS deleted,
+           COALESCE(al.aliases, '{}')::text[] AS aliases,
+           COALESCE(al.alias_disabled, '{}')::boolean[] AS alias_disabled
+    FROM sel k
+    LEFT JOIN codex_provider_account a ON a.id = k.ident AND a.user_id = k.user_id
+    LEFT JOIN users u ON u.id = k.user_id  -- all-only
+    LEFT JOIN LATERAL (
+        SELECT array_agg(us.label ORDER BY us.is_default DESC, lower(us.label), us.id) AS aliases,
+               array_agg(us.disabled_at IS NOT NULL ORDER BY us.is_default DESC, lower(us.label), us.id) AS alias_disabled
+        FROM codex_credential_state s
+        JOIN user_secrets us ON us.id = s.user_secret_id AND us.user_id = s.user_id
+        WHERE s.user_id = k.user_id AND s.provider_account_id = k.ident AND s.status = 'linked'
+    ) al ON true
+),
+idw AS (
+    SELECT i.user_id, i.ident, i.first_sample, i.deleted, i.aliases, i.alias_disabled, i.email,
+           w.wid, w.slot, w.w, w.rnk, w.window_total,
+           w.ords, w.samples, w.reported, w.max_used, w.approx
+    FROM idents i
+    LEFT JOIN windows w ON w.user_id = i.user_id AND w.ident = i.ident
+)
+SELECT i.user_id AS user_id,
+       i.ident AS provider_account_id,
+       COALESCE(i.deleted, false)::boolean AS deleted,
+       COALESCE(i.aliases, '{}')::text[] AS aliases,
+       COALESCE(i.alias_disabled, '{}')::boolean[] AS alias_disabled,
+       COALESCE(i.email, '')::text AS email,
+       i.first_sample AS first_sample,
+       i.wid AS window_id,
+       i.slot AS window_slot,
+       i.w AS window_seconds,
+       i.rnk AS window_rank,
+       i.window_total AS window_total,
+       COALESCE(i.ords, '{}')::int[] AS ords,
+       COALESCE(i.samples, '{}')::bigint[] AS samples,
+       COALESCE(i.reported, '{}')::bigint[] AS reported,
+       COALESCE(i.max_used, '{}')::float8[] AS max_used,
+       COALESCE(i.approx, '{}')::boolean[] AS approx,
+       sc.history_start,
+       sc.outside_calendar_samples,
+       sc.truncated
+FROM scope sc
+LEFT JOIN idw i ON true
+ORDER BY i.user_id, i.ident, i.rnk NULLS LAST
+`
+
+type AnalyticsAllCodexHeadroomParams struct {
+	Now           pgtype.Timestamptz   `json:"now"`
+	From          pgtype.Timestamptz   `json:"from"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+}
+
+type AnalyticsAllCodexHeadroomRow struct {
+	UserID                 pgtype.UUID        `json:"user_id"`
+	ProviderAccountID      pgtype.UUID        `json:"provider_account_id"`
+	Deleted                bool               `json:"deleted"`
+	Aliases                []string           `json:"aliases"`
+	AliasDisabled          []bool             `json:"alias_disabled"`
+	Email                  string             `json:"email"`
+	FirstSample            pgtype.Timestamptz `json:"first_sample"`
+	WindowID               pgtype.Text        `json:"window_id"`
+	WindowSlot             pgtype.Text        `json:"window_slot"`
+	WindowSeconds          pgtype.Int8        `json:"window_seconds"`
+	WindowRank             pgtype.Int8        `json:"window_rank"`
+	WindowTotal            pgtype.Int8        `json:"window_total"`
+	Ords                   []int32            `json:"ords"`
+	Samples                []int64            `json:"samples"`
+	Reported               []int64            `json:"reported"`
+	MaxUsed                []float64          `json:"max_used"`
+	Approx                 []bool             `json:"approx"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+	Truncated              bool               `json:"truncated"`
+}
+
+// Issue #4894: the recorded Codex usage-limit history of the Capacity route, one row per (credential
+// identity (user_id, provider_account_id) with a sample in [from, now), kept window), with parallel
+// per-bucket arrays (ords is the 1-based route bucket index, the arrays are ordered by it). An
+// identity without any window (every sample is [] or carries only null windows) is one row with a
+// NULL window key and empty arrays. One scope-only row (NULL identity) carries history_start,
+// outside_calendar_samples and truncated when no identity qualifies, and every row repeats them.
+// Bucket membership, the loose primary-key scan of the identities, the three per-pair probes, the
+// rn <= 201 sentinel / rn <= 200 rule, the (user_id, identity) join key and the LATERAL per-pair
+// reads are those of AnalyticsOwnerAnthropicHeadroom (see there). A window is keyed by (bucket id,
+// slot, window seconds), slot primary for s1 and secondary for s2 of the stored projection; only
+// object windows count, and a NULL window length is a key value of its own: every grouping,
+// partition and join below treats NULL as equal to NULL. Per (identity, key, bucket): samples carrying
+// the window, the count of non-null used percent (reported, which decides not_reported in the
+// handler), the maximum used percent (0 when none is reported) and whether any reset is approximate.
+// Windows rank per identity by total samples descending, then bucket id (C collation), slot and window
+// seconds (NULL last); at most 8 are kept and window_total is the identity's distinct window count.
+// Aliases are the labels of the linked credentials of the account regardless of disabled_at,
+// default first, each with its disabled flag; deleted means no codex_provider_account row.
+// Every instant comes from the parameters.
+func (q *Queries) AnalyticsAllCodexHeadroom(ctx context.Context, arg AnalyticsAllCodexHeadroomParams) ([]AnalyticsAllCodexHeadroomRow, error) {
+	rows, err := q.db.Query(ctx, analyticsAllCodexHeadroom,
+		arg.Now,
+		arg.From,
+		arg.OutsideBefore,
+		arg.BucketStarts,
+		arg.BucketEnds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsAllCodexHeadroomRow{}
+	for rows.Next() {
+		var i AnalyticsAllCodexHeadroomRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.ProviderAccountID,
+			&i.Deleted,
+			&i.Aliases,
+			&i.AliasDisabled,
+			&i.Email,
+			&i.FirstSample,
+			&i.WindowID,
+			&i.WindowSlot,
+			&i.WindowSeconds,
+			&i.WindowRank,
+			&i.WindowTotal,
+			&i.Ords,
+			&i.Samples,
+			&i.Reported,
+			&i.MaxUsed,
+			&i.Approx,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+			&i.Truncated,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const analyticsOwnerAnthropicGauges = `-- name: AnalyticsOwnerAnthropicGauges :many
 WITH ident AS (
     SELECT s.id, s.label, s.is_default, s.enablement_rev
@@ -435,6 +1108,228 @@ func (q *Queries) AnalyticsOwnerAnthropicGauges(ctx context.Context, userID uuid
 			&i.SevenDayResetsAt,
 			&i.Source,
 			&i.SyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const analyticsOwnerAnthropicHeadroom = `-- name: AnalyticsOwnerAnthropicHeadroom :many
+WITH RECURSIVE
+pairs AS (
+    (SELECT s.user_id, s.user_secret_id AS ident
+     FROM anthropic_usage_samples s
+     WHERE s.user_id = $1::uuid  -- owner-only
+     ORDER BY s.user_id, s.user_secret_id
+     LIMIT 1)
+    UNION ALL
+    SELECT n.user_id, n.ident
+    FROM pairs p
+    CROSS JOIN LATERAL (
+        SELECT s.user_id, s.user_secret_id AS ident
+        FROM anthropic_usage_samples s
+        WHERE (s.user_id, s.user_secret_id) > (p.user_id, p.ident)
+          AND s.user_id = $1::uuid  -- owner-only
+        ORDER BY s.user_id, s.user_secret_id
+        LIMIT 1
+    ) n
+),
+pf AS (
+    SELECT p.user_id, p.ident,
+           (SELECT s.bucket_start
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start < $2::timestamptz
+            ORDER BY s.user_id, s.user_secret_id, s.bucket_start
+            LIMIT 1) AS first_sample,
+           (SELECT s.bucket_start
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start >= $3::timestamptz
+              AND s.bucket_start < $2::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
+            ORDER BY s.user_id, s.user_secret_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
+           (SELECT count(*)
+            FROM anthropic_usage_samples s
+            WHERE s.user_id = p.user_id AND s.user_secret_id = p.ident
+              AND s.bucket_start < LEAST($4::timestamptz, $2::timestamptz)) AS outside
+    FROM pairs p
+),
+kept AS (
+    SELECT n.user_id, n.ident, n.first_sample, n.rn
+    FROM (
+        SELECT pf.user_id, pf.ident, pf.first_sample,
+               row_number() OVER (ORDER BY pf.user_id, pf.ident) AS rn
+        FROM pf
+        WHERE pf.in_window
+    ) n
+    WHERE n.rn <= 201
+),
+sel AS (
+    SELECT k.user_id, k.ident, k.first_sample
+    FROM kept k
+    WHERE k.rn <= 200
+),
+scope AS (
+    SELECT min(pf.first_sample)::timestamptz AS history_start,
+           COALESCE(sum(pf.outside), 0)::bigint AS outside_calendar_samples,
+           EXISTS (SELECT 1 FROM kept k WHERE k.rn = 201) AS truncated
+    FROM pf
+),
+agg AS (
+    SELECT k.user_id, k.ident,
+           array_agg(a.ord ORDER BY a.ord) AS ords,
+           array_agg(a.samples ORDER BY a.ord) AS samples,
+           array_agg(a.five_n ORDER BY a.ord) AS five_n,
+           array_agg(a.five_max ORDER BY a.ord) AS five_max,
+           array_agg(a.seven_n ORDER BY a.ord) AS seven_n,
+           array_agg(a.seven_max ORDER BY a.ord) AS seven_max
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT w.ord,
+               count(*) AS samples,
+               count(s.five_hour_pct) AS five_n,
+               COALESCE(max(s.five_hour_pct), 0)::int AS five_max,
+               count(s.seven_day_pct) AS seven_n,
+               COALESCE(max(s.seven_day_pct), 0)::int AS seven_max
+        FROM anthropic_usage_samples s
+        CROSS JOIN LATERAL (SELECT width_bucket(s.bucket_start, $5::timestamptz[]) AS ord) w
+        WHERE s.user_id = k.user_id AND s.user_secret_id = k.ident
+          AND s.bucket_start >= $3::timestamptz
+          AND s.bucket_start < $2::timestamptz
+          AND s.bucket_start < ($6::timestamptz[])[w.ord]
+        GROUP BY w.ord
+    ) a
+    GROUP BY k.user_id, k.ident
+),
+idents AS (
+    SELECT k.user_id, k.ident, k.first_sample,
+           us.label AS label,
+           (us.id IS NULL) AS deleted,
+           (us.disabled_at IS NOT NULL) AS disabled,
+           ''::text AS email,  -- owner-only
+           COALESCE(agg.ords, '{}')::int[] AS ords,
+           COALESCE(agg.samples, '{}')::bigint[] AS samples,
+           COALESCE(agg.five_n, '{}')::bigint[] AS five_n,
+           COALESCE(agg.five_max, '{}')::int[] AS five_max,
+           COALESCE(agg.seven_n, '{}')::bigint[] AS seven_n,
+           COALESCE(agg.seven_max, '{}')::int[] AS seven_max
+    FROM sel k
+    LEFT JOIN user_secrets us ON us.id = k.ident AND us.user_id = k.user_id
+    LEFT JOIN agg ON agg.user_id = k.user_id AND agg.ident = k.ident
+)
+SELECT i.user_id AS user_id,
+       i.ident AS user_secret_id,
+       i.label AS label,
+       COALESCE(i.deleted, false)::boolean AS deleted,
+       COALESCE(i.disabled, false)::boolean AS disabled,
+       COALESCE(i.email, '')::text AS email,
+       i.first_sample AS first_sample,
+       COALESCE(i.ords, '{}')::int[] AS ords,
+       COALESCE(i.samples, '{}')::bigint[] AS samples,
+       COALESCE(i.five_n, '{}')::bigint[] AS five_n,
+       COALESCE(i.five_max, '{}')::int[] AS five_max,
+       COALESCE(i.seven_n, '{}')::bigint[] AS seven_n,
+       COALESCE(i.seven_max, '{}')::int[] AS seven_max,
+       sc.history_start,
+       sc.outside_calendar_samples,
+       sc.truncated
+FROM scope sc
+LEFT JOIN idents i ON true
+ORDER BY i.user_id, i.ident
+`
+
+type AnalyticsOwnerAnthropicHeadroomParams struct {
+	UserID        uuid.UUID            `json:"user_id"`
+	Now           pgtype.Timestamptz   `json:"now"`
+	From          pgtype.Timestamptz   `json:"from"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+}
+
+type AnalyticsOwnerAnthropicHeadroomRow struct {
+	UserID                 pgtype.UUID        `json:"user_id"`
+	UserSecretID           pgtype.UUID        `json:"user_secret_id"`
+	Label                  pgtype.Text        `json:"label"`
+	Deleted                bool               `json:"deleted"`
+	Disabled               bool               `json:"disabled"`
+	Email                  string             `json:"email"`
+	FirstSample            pgtype.Timestamptz `json:"first_sample"`
+	Ords                   []int32            `json:"ords"`
+	Samples                []int64            `json:"samples"`
+	FiveN                  []int64            `json:"five_n"`
+	FiveMax                []int32            `json:"five_max"`
+	SevenN                 []int64            `json:"seven_n"`
+	SevenMax               []int32            `json:"seven_max"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+	Truncated              bool               `json:"truncated"`
+}
+
+// Issue #4894: the recorded Claude usage-limit history of the Capacity route, one row per
+// credential identity (user_id, user_secret_id) that has a sample in [from, now), with parallel
+// per-bucket arrays (ords is the 1-based route bucket index, the arrays are ordered by it). A
+// bucket without a sample has no array element. One scope-only row (NULL identity) carries
+// history_start, outside_calendar_samples and truncated when no identity qualifies, and every row
+// repeats them. A sample belongs to route bucket b when b_start <= sample < min(b_end, now): the
+// bucket is found with width_bucket over the sorted starts and the end is checked by array
+// subscript. A sample at or after the captured now is never read.
+// The sample table has no foreign key on the identity, and its primary key (user_id, identity,
+// bucket_start) is the only index every read here uses. Identities are enumerated by a recursive
+// loose scan of the primary key (each step is one LIMIT 1 probe past the previous pair, so an empty
+// step ends it), then each pair gets three primary-key probes: its first sample before now, whether
+// a sample lies in [from, now), and its count below min(outside_before, now). history_start is the
+// minimum first sample and the outside count the sum over EVERY pair, not only the kept ones.
+// Qualifying pairs are numbered by (user_id, identity); rn 201 is only the truncated sentinel and
+// every aggregate and output row uses rn <= 200. Every probe and join matches (user_id, identity),
+// never the identity alone: one identity uuid can sit under two owners. The sample reads are
+// LATERAL on the kept pair so the plan walks that pair's primary-key range, not a fleet index.
+// Labels are read regardless of disabled_at: a disabled token keeps its label (disabled), and only
+// a hard-deleted user_secrets row gives deleted with a NULL label. five_hour_pct is nullable (its
+// non-null count decides not_reported in the handler); the maxima are 0 when the count is 0.
+// Every instant comes from the parameters.
+func (q *Queries) AnalyticsOwnerAnthropicHeadroom(ctx context.Context, arg AnalyticsOwnerAnthropicHeadroomParams) ([]AnalyticsOwnerAnthropicHeadroomRow, error) {
+	rows, err := q.db.Query(ctx, analyticsOwnerAnthropicHeadroom,
+		arg.UserID,
+		arg.Now,
+		arg.From,
+		arg.OutsideBefore,
+		arg.BucketStarts,
+		arg.BucketEnds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsOwnerAnthropicHeadroomRow{}
+	for rows.Next() {
+		var i AnalyticsOwnerAnthropicHeadroomRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.UserSecretID,
+			&i.Label,
+			&i.Deleted,
+			&i.Disabled,
+			&i.Email,
+			&i.FirstSample,
+			&i.Ords,
+			&i.Samples,
+			&i.FiveN,
+			&i.FiveMax,
+			&i.SevenN,
+			&i.SevenMax,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+			&i.Truncated,
 		); err != nil {
 			return nil, err
 		}
@@ -631,6 +1526,191 @@ func (q *Queries) AnalyticsOwnerCapacity(ctx context.Context, arg AnalyticsOwner
 	return doc, err
 }
 
+const analyticsOwnerCapacitySlots = `-- name: AnalyticsOwnerCapacitySlots :many
+WITH
+bk AS (
+    SELECT t.ord::int AS ord, t.s AS b_start, LEAST(t.e, $1::timestamptz) AS b_end
+    FROM ROWS FROM (unnest($2::timestamptz[]), unnest($3::timestamptz[])) WITH ORDINALITY AS t(s, e, ord)
+),
+pt AS (
+    SELECT s.bucket_start AS g,
+           count(*) AS samples,
+           count(*) FILTER (WHERE s.freshness <> 'online') AS stale_or_offline,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NULL) AS unknown_cap,
+           count(*) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'unavailable') AS unattributed,
+           count(*) FILTER (WHERE s.ephemeral) AS ephemeral,
+           count(*) FILTER (WHERE s.isolated_lane) AS isolated_lane,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL), 0) AS cap_sum,
+           COALESCE(sum(s.max_concurrent_runs) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS point_use_cap_sum,
+           COALESCE(sum(s.ordinary_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS ordinary_sum,
+           COALESCE(sum(s.cross_check_lane_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS cross_check_sum,
+           COALESCE(sum(s.chat_active) FILTER (WHERE s.freshness = 'online' AND s.max_concurrent_runs IS NOT NULL AND s.attribution = 'owner'), 0) AS chat_sum
+    FROM worker_capacity_samples s
+    WHERE s.bucket_start >= $4::timestamptz AND s.bucket_start < $1::timestamptz
+      AND s.user_id = $5::uuid  -- owner-only
+    GROUP BY s.bucket_start
+),
+gp AS (
+    SELECT bk.ord AS ord, pt.samples, pt.stale_or_offline, pt.unknown_cap, pt.unattributed, pt.ephemeral, pt.isolated_lane,
+           pt.cap_sum, pt.point_use_cap_sum, pt.ordinary_sum, pt.cross_check_sum, pt.chat_sum
+    FROM pt
+    INNER JOIN bk ON width_bucket(pt.g, $2::timestamptz[]) = bk.ord AND pt.g < bk.b_end
+),
+per AS (
+    SELECT gp.ord,
+           count(*) AS sampled_slots,
+           count(*) FILTER (WHERE gp.unknown_cap = 0) AS capacity_slots,
+           sum(gp.cap_sum) FILTER (WHERE gp.unknown_cap = 0) AS capacity_cap_sum,
+           count(*) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_slots,
+           sum(gp.point_use_cap_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cap_sum,
+           sum(gp.ordinary_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_ordinary_sum,
+           sum(gp.cross_check_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_cross_check_sum,
+           sum(gp.chat_sum) FILTER (WHERE gp.unknown_cap = 0 AND gp.unattributed = 0) AS use_chat_sum,
+           sum(gp.samples) AS samples,
+           sum(gp.stale_or_offline) AS stale_or_offline,
+           sum(gp.unknown_cap) AS unknown_cap,
+           sum(gp.unattributed) AS unattributed,
+           sum(gp.ephemeral) AS ephemeral,
+           sum(gp.isolated_lane) AS isolated_lane
+    FROM gp
+    GROUP BY gp.ord
+),
+scope AS (
+    SELECT (SELECT s.bucket_start
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz
+              AND (s.user_id, s.bucket_start) >= ($5::uuid, '-infinity'::timestamptz)  -- owner-only
+              AND (s.user_id, s.bucket_start) < ($5::uuid, $1::timestamptz)  -- owner-only
+            ORDER BY s.user_id, s.bucket_start  -- owner-only
+            LIMIT 1)::timestamptz AS history_start,
+           (SELECT count(*)
+            FROM worker_capacity_samples s
+            WHERE s.bucket_start < $1::timestamptz
+              AND s.user_id = $5::uuid  -- owner-only
+              AND (s.user_id, s.bucket_start) < ($5::uuid, $6::timestamptz)  -- owner-only
+           )::bigint AS outside_calendar_samples
+)
+SELECT COALESCE(bk.ord, 0)::int AS idx,
+       COALESCE(per.sampled_slots, 0)::bigint AS sampled_slots,
+       COALESCE(per.capacity_slots, 0)::bigint AS capacity_slots,
+       COALESCE(per.capacity_cap_sum, 0)::bigint AS capacity_cap_sum,
+       COALESCE(per.use_slots, 0)::bigint AS use_slots,
+       COALESCE(per.use_cap_sum, 0)::bigint AS use_cap_sum,
+       COALESCE(per.use_ordinary_sum, 0)::bigint AS use_ordinary_sum,
+       COALESCE(per.use_cross_check_sum, 0)::bigint AS use_cross_check_sum,
+       COALESCE(per.use_chat_sum, 0)::bigint AS use_chat_sum,
+       COALESCE(per.samples, 0)::bigint AS samples,
+       COALESCE(per.stale_or_offline, 0)::bigint AS stale_or_offline,
+       COALESCE(per.unknown_cap, 0)::bigint AS unknown_cap,
+       COALESCE(per.unattributed, 0)::bigint AS unattributed,
+       COALESCE(per.ephemeral, 0)::bigint AS ephemeral_samples,
+       COALESCE(per.isolated_lane, 0)::bigint AS isolated_lane_samples,
+       sc.history_start,
+       sc.outside_calendar_samples
+FROM scope sc
+LEFT JOIN (bk LEFT JOIN per ON per.ord = bk.ord) ON true
+ORDER BY idx
+`
+
+type AnalyticsOwnerCapacitySlotsParams struct {
+	Now           pgtype.Timestamptz   `json:"now"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+	From          pgtype.Timestamptz   `json:"from"`
+	UserID        uuid.UUID            `json:"user_id"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+}
+
+type AnalyticsOwnerCapacitySlotsRow struct {
+	Idx                    int32              `json:"idx"`
+	SampledSlots           int64              `json:"sampled_slots"`
+	CapacitySlots          int64              `json:"capacity_slots"`
+	CapacityCapSum         int64              `json:"capacity_cap_sum"`
+	UseSlots               int64              `json:"use_slots"`
+	UseCapSum              int64              `json:"use_cap_sum"`
+	UseOrdinarySum         int64              `json:"use_ordinary_sum"`
+	UseCrossCheckSum       int64              `json:"use_cross_check_sum"`
+	UseChatSum             int64              `json:"use_chat_sum"`
+	Samples                int64              `json:"samples"`
+	StaleOrOffline         int64              `json:"stale_or_offline"`
+	UnknownCap             int64              `json:"unknown_cap"`
+	Unattributed           int64              `json:"unattributed"`
+	EphemeralSamples       int64              `json:"ephemeral_samples"`
+	IsolatedLaneSamples    int64              `json:"isolated_lane_samples"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+}
+
+// Issue #4893: the sampled slot series of the Capacity route, one row per route bucket (one
+// zero-bucket row when the calendar is empty, so the scope columns still travel). Reads the
+// five-minute worker_capacity_samples. A grid point g belongs to route bucket b when
+// b_start <= g < min(b_end, now), and a sample at or after the captured now is never read.
+// Capacity sample: online with a known cap. Use sample: a capacity sample whose attribution is
+// owner, so its occupancy counts are known. A grid point with an online unknown-cap sample cannot
+// establish its capacity (and so not its use); a point with an online unattributed sample cannot
+// establish its use. The use sums share one FILTER with use_slots so numerator, denominator and
+// the occupancy mean always cover the same grid points. history_start and the outside count are
+// separate scalar subqueries (history_start is an ORDER BY .. LIMIT 1 read, which stops at the
+// first qualifying index entry). Both subqueries keep the plain s.bucket_start < now line. The
+// owner statement writes the rest so the planner is not handed bucket_start_idx a second plain
+// bound: the outside count carries user_id = u and (user_id, bucket_start) < (u, outside_before),
+// and the plain bucket_start < outside_before line exists only in the all-scope statement (with it
+// the planner read worker_capacity_samples_bucket_start_idx and filtered by owner when
+// outside_before sat mid-table; DBA note: on PG 18.7 the row comparison filters but does not stop
+// the user_idx scan at outside_before, so the count costs the owner's own index entries up to now,
+// not the entries below outside_before). history_start's old plan came from min(bucket_start), an
+// order by bucket_start, under a plain user_id equality: the planner read bucket_start_idx and
+// filtered by owner, walking the fleet history before a late owner's first row. It is now the
+// row-comparison range on (user_id, bucket_start) with ORDER BY user_id, bucket_start. The plan
+// guard (analytics_capacity_slots_plan_livedb_test.go) asserts the owner's two reads on
+// worker_capacity_samples_user_idx (history_start without a Sort) on its seeds. The all-scope
+// statement reads the bucket_start index.
+// Every instant comes from the parameters.
+func (q *Queries) AnalyticsOwnerCapacitySlots(ctx context.Context, arg AnalyticsOwnerCapacitySlotsParams) ([]AnalyticsOwnerCapacitySlotsRow, error) {
+	rows, err := q.db.Query(ctx, analyticsOwnerCapacitySlots,
+		arg.Now,
+		arg.BucketStarts,
+		arg.BucketEnds,
+		arg.From,
+		arg.UserID,
+		arg.OutsideBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsOwnerCapacitySlotsRow{}
+	for rows.Next() {
+		var i AnalyticsOwnerCapacitySlotsRow
+		if err := rows.Scan(
+			&i.Idx,
+			&i.SampledSlots,
+			&i.CapacitySlots,
+			&i.CapacityCapSum,
+			&i.UseSlots,
+			&i.UseCapSum,
+			&i.UseOrdinarySum,
+			&i.UseCrossCheckSum,
+			&i.UseChatSum,
+			&i.Samples,
+			&i.StaleOrOffline,
+			&i.UnknownCap,
+			&i.Unattributed,
+			&i.EphemeralSamples,
+			&i.IsolatedLaneSamples,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const analyticsOwnerCodexGauges = `-- name: AnalyticsOwnerCodexGauges :many
 WITH ident AS (
     SELECT a.id, a.user_id, a.reauth_required, a.reauth_reason
@@ -732,6 +1812,284 @@ func (q *Queries) AnalyticsOwnerCodexGauges(ctx context.Context, userID uuid.UUI
 			&i.LastSuccessAt,
 			&i.LastAttemptAt,
 			&i.AttemptStatus,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const analyticsOwnerCodexHeadroom = `-- name: AnalyticsOwnerCodexHeadroom :many
+WITH RECURSIVE
+pairs AS (
+    (SELECT s.user_id, s.provider_account_id AS ident
+     FROM codex_usage_samples s
+     WHERE s.user_id = $1::uuid  -- owner-only
+     ORDER BY s.user_id, s.provider_account_id
+     LIMIT 1)
+    UNION ALL
+    SELECT n.user_id, n.ident
+    FROM pairs p
+    CROSS JOIN LATERAL (
+        SELECT s.user_id, s.provider_account_id AS ident
+        FROM codex_usage_samples s
+        WHERE (s.user_id, s.provider_account_id) > (p.user_id, p.ident)
+          AND s.user_id = $1::uuid  -- owner-only
+        ORDER BY s.user_id, s.provider_account_id
+        LIMIT 1
+    ) n
+),
+pf AS (
+    SELECT p.user_id, p.ident,
+           (SELECT s.bucket_start
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start < $2::timestamptz
+            ORDER BY s.user_id, s.provider_account_id, s.bucket_start
+            LIMIT 1) AS first_sample,
+           (SELECT s.bucket_start
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start >= $3::timestamptz
+              AND s.bucket_start < $2::timestamptz
+            -- Deliberate pull-up/hash fence, not redundant: the ORDER BY .. LIMIT 1 keeps this a per-pair
+            -- probe of the primary key that stops at the first sample in the window, and keeps owner
+            -- reads on that key (plan guard analytics_capacity_headroom_plan_livedb_test.go).
+            ORDER BY s.user_id, s.provider_account_id, s.bucket_start
+            LIMIT 1) IS NOT NULL AS in_window,
+           (SELECT count(*)
+            FROM codex_usage_samples s
+            WHERE s.user_id = p.user_id AND s.provider_account_id = p.ident
+              AND s.bucket_start < LEAST($4::timestamptz, $2::timestamptz)) AS outside
+    FROM pairs p
+),
+kept AS (
+    SELECT n.user_id, n.ident, n.first_sample, n.rn
+    FROM (
+        SELECT pf.user_id, pf.ident, pf.first_sample,
+               row_number() OVER (ORDER BY pf.user_id, pf.ident) AS rn
+        FROM pf
+        WHERE pf.in_window
+    ) n
+    WHERE n.rn <= 201
+),
+sel AS (
+    SELECT k.user_id, k.ident, k.first_sample
+    FROM kept k
+    WHERE k.rn <= 200
+),
+scope AS (
+    SELECT min(pf.first_sample)::timestamptz AS history_start,
+           COALESCE(sum(pf.outside), 0)::bigint AS outside_calendar_samples,
+           EXISTS (SELECT 1 FROM kept k WHERE k.rn = 201) AS truncated
+    FROM pf
+),
+cw AS (
+    SELECT k.user_id, k.ident, s.ord,
+           (b.v ->> 'id')::text AS wid,
+           win.slot,
+           (win.j ->> 'w')::numeric::bigint AS w,
+           (win.j ->> 'p')::numeric AS p,
+           COALESCE((win.j ->> 'rd')::boolean, false) AS rd
+    FROM sel k
+    CROSS JOIN LATERAL (
+        SELECT s.buckets, w.ord
+        FROM codex_usage_samples s
+        CROSS JOIN LATERAL (SELECT width_bucket(s.bucket_start, $5::timestamptz[]) AS ord) w
+        WHERE s.user_id = k.user_id AND s.provider_account_id = k.ident
+          AND s.bucket_start >= $3::timestamptz
+          AND s.bucket_start < $2::timestamptz
+          AND s.bucket_start < ($6::timestamptz[])[w.ord]
+        -- Deliberate pull-up fence, not redundant: OFFSET 0 keeps this per-pair read a subquery, a
+        -- LATERAL range read of the primary key under the kept pair, and keeps owner reads on that key
+        -- (plan guard analytics_capacity_headroom_plan_livedb_test.go). It sorts nothing: the per-bucket
+        -- aggregates below do not depend on the order of the rows read.
+        OFFSET 0
+    ) s
+    CROSS JOIN LATERAL jsonb_array_elements(s.buckets) AS b(v)
+    CROSS JOIN LATERAL (
+        SELECT 'primary'::text AS slot, b.v -> 's1' AS j
+        UNION ALL
+        SELECT 'secondary'::text AS slot, b.v -> 's2' AS j
+    ) win
+    WHERE jsonb_typeof(b.v -> 'id') = 'string' AND jsonb_typeof(win.j) = 'object'
+),
+cwo AS (
+    SELECT c.user_id, c.ident, c.wid, c.slot, c.w, c.ord,
+           count(*) AS samples,
+           count(c.p) AS reported,
+           COALESCE(max(c.p), 0)::float8 AS max_used,
+           COALESCE(bool_or(c.rd), false) AS approx
+    FROM cw c
+    GROUP BY c.user_id, c.ident, c.wid, c.slot, c.w, c.ord
+),
+cwt AS (
+    SELECT o.user_id, o.ident, o.wid, o.slot, o.w, o.ord, o.samples, o.reported, o.max_used, o.approx,
+           (sum(o.samples) OVER (PARTITION BY o.user_id, o.ident, o.wid, o.slot, o.w))::bigint AS total
+    FROM cwo o
+),
+cwr AS (
+    SELECT t.user_id, t.ident, t.wid, t.slot, t.w, t.ord, t.samples, t.reported, t.max_used, t.approx, t.total,
+           dense_rank() OVER (PARTITION BY t.user_id, t.ident
+                              ORDER BY t.total DESC, t.wid COLLATE "C", t.slot COLLATE "C", t.w NULLS LAST) AS rnk
+    FROM cwt t
+),
+cwm AS (
+    SELECT r.user_id, r.ident, r.wid, r.slot, r.w, r.ord, r.samples, r.reported, r.max_used, r.approx, r.total, r.rnk,
+           (max(r.rnk) OVER (PARTITION BY r.user_id, r.ident))::bigint AS window_total
+    FROM cwr r
+),
+windows AS (
+    SELECT m.user_id, m.ident, m.wid, m.slot, m.w, m.rnk, m.window_total,
+           array_agg(m.ord ORDER BY m.ord) AS ords,
+           array_agg(m.samples ORDER BY m.ord) AS samples,
+           array_agg(m.reported ORDER BY m.ord) AS reported,
+           array_agg(m.max_used ORDER BY m.ord) AS max_used,
+           array_agg(m.approx ORDER BY m.ord) AS approx
+    FROM cwm m
+    WHERE m.rnk <= 8
+    GROUP BY m.user_id, m.ident, m.wid, m.slot, m.w, m.rnk, m.window_total
+),
+idents AS (
+    SELECT k.user_id, k.ident, k.first_sample,
+           ''::text AS email,  -- owner-only
+           (a.id IS NULL) AS deleted,
+           COALESCE(al.aliases, '{}')::text[] AS aliases,
+           COALESCE(al.alias_disabled, '{}')::boolean[] AS alias_disabled
+    FROM sel k
+    LEFT JOIN codex_provider_account a ON a.id = k.ident AND a.user_id = k.user_id
+    LEFT JOIN LATERAL (
+        SELECT array_agg(us.label ORDER BY us.is_default DESC, lower(us.label), us.id) AS aliases,
+               array_agg(us.disabled_at IS NOT NULL ORDER BY us.is_default DESC, lower(us.label), us.id) AS alias_disabled
+        FROM codex_credential_state s
+        JOIN user_secrets us ON us.id = s.user_secret_id AND us.user_id = s.user_id
+        WHERE s.user_id = k.user_id AND s.provider_account_id = k.ident AND s.status = 'linked'
+    ) al ON true
+),
+idw AS (
+    SELECT i.user_id, i.ident, i.first_sample, i.deleted, i.aliases, i.alias_disabled, i.email,
+           w.wid, w.slot, w.w, w.rnk, w.window_total,
+           w.ords, w.samples, w.reported, w.max_used, w.approx
+    FROM idents i
+    LEFT JOIN windows w ON w.user_id = i.user_id AND w.ident = i.ident
+)
+SELECT i.user_id AS user_id,
+       i.ident AS provider_account_id,
+       COALESCE(i.deleted, false)::boolean AS deleted,
+       COALESCE(i.aliases, '{}')::text[] AS aliases,
+       COALESCE(i.alias_disabled, '{}')::boolean[] AS alias_disabled,
+       COALESCE(i.email, '')::text AS email,
+       i.first_sample AS first_sample,
+       i.wid AS window_id,
+       i.slot AS window_slot,
+       i.w AS window_seconds,
+       i.rnk AS window_rank,
+       i.window_total AS window_total,
+       COALESCE(i.ords, '{}')::int[] AS ords,
+       COALESCE(i.samples, '{}')::bigint[] AS samples,
+       COALESCE(i.reported, '{}')::bigint[] AS reported,
+       COALESCE(i.max_used, '{}')::float8[] AS max_used,
+       COALESCE(i.approx, '{}')::boolean[] AS approx,
+       sc.history_start,
+       sc.outside_calendar_samples,
+       sc.truncated
+FROM scope sc
+LEFT JOIN idw i ON true
+ORDER BY i.user_id, i.ident, i.rnk NULLS LAST
+`
+
+type AnalyticsOwnerCodexHeadroomParams struct {
+	UserID        uuid.UUID            `json:"user_id"`
+	Now           pgtype.Timestamptz   `json:"now"`
+	From          pgtype.Timestamptz   `json:"from"`
+	OutsideBefore pgtype.Timestamptz   `json:"outside_before"`
+	BucketStarts  []pgtype.Timestamptz `json:"bucket_starts"`
+	BucketEnds    []pgtype.Timestamptz `json:"bucket_ends"`
+}
+
+type AnalyticsOwnerCodexHeadroomRow struct {
+	UserID                 pgtype.UUID        `json:"user_id"`
+	ProviderAccountID      pgtype.UUID        `json:"provider_account_id"`
+	Deleted                bool               `json:"deleted"`
+	Aliases                []string           `json:"aliases"`
+	AliasDisabled          []bool             `json:"alias_disabled"`
+	Email                  string             `json:"email"`
+	FirstSample            pgtype.Timestamptz `json:"first_sample"`
+	WindowID               pgtype.Text        `json:"window_id"`
+	WindowSlot             pgtype.Text        `json:"window_slot"`
+	WindowSeconds          pgtype.Int8        `json:"window_seconds"`
+	WindowRank             pgtype.Int8        `json:"window_rank"`
+	WindowTotal            pgtype.Int8        `json:"window_total"`
+	Ords                   []int32            `json:"ords"`
+	Samples                []int64            `json:"samples"`
+	Reported               []int64            `json:"reported"`
+	MaxUsed                []float64          `json:"max_used"`
+	Approx                 []bool             `json:"approx"`
+	HistoryStart           pgtype.Timestamptz `json:"history_start"`
+	OutsideCalendarSamples int64              `json:"outside_calendar_samples"`
+	Truncated              bool               `json:"truncated"`
+}
+
+// Issue #4894: the recorded Codex usage-limit history of the Capacity route, one row per (credential
+// identity (user_id, provider_account_id) with a sample in [from, now), kept window), with parallel
+// per-bucket arrays (ords is the 1-based route bucket index, the arrays are ordered by it). An
+// identity without any window (every sample is [] or carries only null windows) is one row with a
+// NULL window key and empty arrays. One scope-only row (NULL identity) carries history_start,
+// outside_calendar_samples and truncated when no identity qualifies, and every row repeats them.
+// Bucket membership, the loose primary-key scan of the identities, the three per-pair probes, the
+// rn <= 201 sentinel / rn <= 200 rule, the (user_id, identity) join key and the LATERAL per-pair
+// reads are those of AnalyticsOwnerAnthropicHeadroom (see there). A window is keyed by (bucket id,
+// slot, window seconds), slot primary for s1 and secondary for s2 of the stored projection; only
+// object windows count, and a NULL window length is a key value of its own: every grouping,
+// partition and join below treats NULL as equal to NULL. Per (identity, key, bucket): samples carrying
+// the window, the count of non-null used percent (reported, which decides not_reported in the
+// handler), the maximum used percent (0 when none is reported) and whether any reset is approximate.
+// Windows rank per identity by total samples descending, then bucket id (C collation), slot and window
+// seconds (NULL last); at most 8 are kept and window_total is the identity's distinct window count.
+// Aliases are the labels of the linked credentials of the account regardless of disabled_at,
+// default first, each with its disabled flag; deleted means no codex_provider_account row.
+// Every instant comes from the parameters.
+func (q *Queries) AnalyticsOwnerCodexHeadroom(ctx context.Context, arg AnalyticsOwnerCodexHeadroomParams) ([]AnalyticsOwnerCodexHeadroomRow, error) {
+	rows, err := q.db.Query(ctx, analyticsOwnerCodexHeadroom,
+		arg.UserID,
+		arg.Now,
+		arg.From,
+		arg.OutsideBefore,
+		arg.BucketStarts,
+		arg.BucketEnds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsOwnerCodexHeadroomRow{}
+	for rows.Next() {
+		var i AnalyticsOwnerCodexHeadroomRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.ProviderAccountID,
+			&i.Deleted,
+			&i.Aliases,
+			&i.AliasDisabled,
+			&i.Email,
+			&i.FirstSample,
+			&i.WindowID,
+			&i.WindowSlot,
+			&i.WindowSeconds,
+			&i.WindowRank,
+			&i.WindowTotal,
+			&i.Ords,
+			&i.Samples,
+			&i.Reported,
+			&i.MaxUsed,
+			&i.Approx,
+			&i.HistoryStart,
+			&i.OutsideCalendarSamples,
+			&i.Truncated,
 		); err != nil {
 			return nil, err
 		}

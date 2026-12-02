@@ -94,6 +94,44 @@ case "$*" in
         | [{total_count:length,workflow_runs:.}]' "$WORK/runs"
     fi
     exit ;;
+  *"/pulls/16")
+    case "${SLOT_PR:-same}" in
+      same) jq -cn --arg sha "$SLOT" '{head:{sha:$sha}}' ;;
+      moved) jq -cn --arg sha "$OLD" '{head:{sha:$sha}}' ;;
+      *) exit 1 ;;
+    esac
+    exit ;;
+  *"/actions/runs?head_sha=$SLOT&event=pull_request&per_page=100")
+    # NOW is 2026-12-01T12:00:00Z; "old" finished 2h before, "recent" 5 min before.
+    case "${SLOT_RUNS:-busy}" in
+      idle) ci=failure; kind=success; at=2026-12-01T10:00:00Z; st=completed ;;
+      recent) ci=failure; kind=success; at=2026-12-01T11:55:00Z; st=completed ;;
+      green) ci=success; kind=success; at=2026-12-01T10:00:00Z; st=completed ;;
+      rerun) ci=failure; kind=success; at=2026-12-01T10:00:00Z; st=rerun ;;
+      *) ci=null; kind=success; at=2026-12-01T10:00:00Z; st=busy ;;
+    esac
+    jq -cn --arg ci "$ci" --arg kind "$kind" --arg at "$at" --arg st "$st" --arg shape "${SLOT_SHAPE:-full}" '
+      [ {id:200,name:"CI",path:".github/workflows/ci.yml",run_attempt:2,
+         status:(if $shape=="old-rerun" then "in_progress" else "completed" end),
+         conclusion:(if $shape=="old-rerun" then null else "failure" end),updated_at:"2026-12-01T09:00:00Z"},
+        {id:201,name:"CI",path:".github/workflows/ci.yml",run_attempt:1,
+         status:(if $st=="busy" or $st=="rerun" then "in_progress" else "completed" end),
+         conclusion:(if $st=="busy" or $st=="rerun" then null else $ci end),updated_at:$at},
+        {id:202,name:"KinD Smoke",path:".github/workflows/kind-smoke.yml",run_attempt:1,status:"completed",conclusion:$kind,updated_at:$at},
+        {id:203,name:"CodeQL",path:"dynamic/github-code-scanning/codeql",run_attempt:1,status:"completed",conclusion:"failure",updated_at:$at} ]
+      | map(. + {event:"pull_request", head_sha:env.SLOT, pull_requests:[{number:16}]})
+      | if $shape=="no-kind" then map(select(.id!=202))
+        elif $shape=="no-attempt" then map(if .id==202 then del(.run_attempt) else . end)
+        elif $shape=="no-conclusion" then map(if .id==202 then .conclusion=null else . end)
+        elif $shape=="dup-id" then . + [.[] | select(.id==202)]
+        elif $shape=="other-pr" then map(if .id==202 then .pull_requests=[{number:99}] else . end)
+        elif $shape=="other-head" then map(if .id==202 then .head_sha=env.OLD else . end)
+        elif $shape=="empty-conclusion" then map(if .id==202 then .conclusion="" else . end)
+        elif $shape=="odd-conclusion" then map(if .id==202 then .conclusion="mystery" else . end)
+        elif $shape=="push-event" then map(if .id==202 then .event="push" else . end)
+        else . end
+      | [{total_count:length,workflow_runs:.}]'
+    exit ;;
   *'/releases/tags/v1.2.3-rc.1') exit 1 ;;
   *'/releases/tags/v1.2.3-rc.2') echo '{"tag_name":"v1.2.3-rc.2","draft":false,"published_at":"2026-11-26T00:00:00Z"}'; exit ;;
   *"/compare/$OLD...$TIP") jq -cn --arg sha "$OLD" '{status:"ahead",merge_base_commit:{sha:$sha}}'; exit ;;
@@ -194,4 +232,23 @@ MOVED_ATTEMPT=1 "$lane" apply --evidence "$WORK/evidence" --log "$WORK/verified"
 [ "$(grep -c -- 'force-cancel' "$CALLS")" = 5 ]
 jq -es 'map(.id)==[105,106,110,116,118] and all(.[]; .result=="cancelled" and (.at|endswith("Z")))' "$WORK/verified" >/dev/null
 grep -qF 'NOTIFY pr=16 branch=fix/wrong-head run=106 owner=session-one' "$WORK/notify"
-echo 'PASS ci-lane: slot protection, stale runs, main replacements, read retry, force-cancel verification and attempt change'
+
+# Report-only idle-slot verdicts for the granted slot 16 at $SLOT.
+jq -nc --arg slot "$SLOT" '[{pr:16,head:$slot,relied_on:true}]' > "$WORK/slot-relied"
+for case in idle:same:full:none:IDLE recent:same:full:none:RED green:same:full:none:DONE rerun:same:full:none:BUSY \
+            busy:same:full:none:BUSY idle:moved:full:none:MOVED idle:gone:full:none:UNKNOWN \
+            idle:same:no-kind:none:UNKNOWN idle:same:old-rerun:none:BUSY idle:same:full:relied:RESERVED \
+            idle:same:no-attempt:none:UNKNOWN idle:same:no-conclusion:none:UNKNOWN idle:same:dup-id:none:UNKNOWN \
+            idle:same:other-pr:none:UNKNOWN idle:same:other-head:none:UNKNOWN \
+            idle:same:empty-conclusion:none:UNKNOWN idle:same:odd-conclusion:none:UNKNOWN idle:same:push-event:none:UNKNOWN; do
+  IFS=: read -r runs pr shape ev want <<< "$case"
+  evargs=(); [ "$ev" = none ] || evargs=(--evidence "$WORK/slot-relied")
+  : > "$CALLS"
+  SLOT_RUNS=$runs SLOT_PR=$pr SLOT_SHAPE=$shape UZI_LANE_NOW=1796126400 "$lane" plan --json "${evargs[@]}" > "$WORK/slot-plan"
+  jq -e --arg want "$want" '[.slot_states[]|select(.pr==16)|.state]==[$want]' "$WORK/slot-plan" >/dev/null ||
+    { echo "FAILED: slot 16 with runs=$runs pr=$pr should be $want (shape=$shape evidence=$ev)" >&2; jq .slot_states "$WORK/slot-plan" >&2; exit 1; }
+  if grep -q -- 'force-cancel' "$CALLS"; then echo 'FAILED: idle-slot plan cancelled a run' >&2; exit 1; fi
+done
+SLOT_RUNS=idle UZI_LANE_NOW=1796126400 "$lane" plan > "$WORK/slot-human"
+grep -qF "SLOT IDLE #16 $SLOT red; last finished 2026-12-01T10:00:00Z (120 min ago): CI run 201 attempt 1 failure, KinD Smoke run 202 attempt 1 success" "$WORK/slot-human"
+echo 'PASS ci-lane: slot protection, stale runs, main replacements, read retry, force-cancel verification, attempt change and idle slots'

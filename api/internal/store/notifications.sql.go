@@ -27,7 +27,7 @@ WHERE id IN (
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, user_id, slack_render, slack_attempts
+RETURNING id, user_id, kind, slack_render, slack_attempts
 `
 
 type ClaimPendingSlackNotificationsParams struct {
@@ -39,6 +39,7 @@ type ClaimPendingSlackNotificationsParams struct {
 type ClaimPendingSlackNotificationsRow struct {
 	ID            uuid.UUID `json:"id"`
 	UserID        uuid.UUID `json:"user_id"`
+	Kind          string    `json:"kind"`
 	SlackRender   []byte    `json:"slack_render"`
 	SlackAttempts int32     `json:"slack_attempts"`
 }
@@ -50,7 +51,9 @@ type ClaimPendingSlackNotificationsRow struct {
 // has a render, is not delivered, is under @max_attempts, and its last attempt is older
 // than @retry_after_secs seconds, measured against the database clock (now()) so the
 // api clock is never compared with a database timestamp. A NULL slack_attempted_at is treated as claimable too (InsertNotification
-// always stamps it for a render, so this is only defensive). Oldest first.
+// always stamps it for a render, so this is only defensive). Oldest first. The row's kind is
+// returned so the redeliverer can classify the notification for the owner's Slack preferences
+// (PRD #4849) without a second read; the column exists on every row, pre-upgrade rows included.
 func (q *Queries) ClaimPendingSlackNotifications(ctx context.Context, arg ClaimPendingSlackNotificationsParams) ([]ClaimPendingSlackNotificationsRow, error) {
 	rows, err := q.db.Query(ctx, claimPendingSlackNotifications, arg.RetryAfterSecs, arg.MaxAttempts, arg.Lim)
 	if err != nil {
@@ -63,6 +66,7 @@ func (q *Queries) ClaimPendingSlackNotifications(ctx context.Context, arg ClaimP
 		if err := rows.Scan(
 			&i.ID,
 			&i.UserID,
+			&i.Kind,
 			&i.SlackRender,
 			&i.SlackAttempts,
 		); err != nil {
@@ -84,7 +88,7 @@ VALUES ($1, $2, $3, $4, $5,
         $6::jsonb,
         CASE WHEN $6::jsonb IS NULL THEN 0 ELSE 1 END,
         CASE WHEN $6::jsonb IS NULL THEN NULL::timestamptz ELSE now() END)
-RETURNING id, user_id, kind, payload, run_id, review_id, read_at, created_at, slack_render, slack_attempts, slack_attempted_at, slack_delivered_at
+RETURNING id, user_id, kind, payload, run_id, review_id, read_at, created_at, slack_render, slack_attempts, slack_attempted_at, slack_delivered_at, slack_suppressed_reason
 `
 
 type InsertNotificationParams struct {
@@ -134,6 +138,7 @@ func (q *Queries) InsertNotification(ctx context.Context, arg InsertNotification
 		&i.SlackAttempts,
 		&i.SlackAttemptedAt,
 		&i.SlackDeliveredAt,
+		&i.SlackSuppressedReason,
 	)
 	return i, err
 }
@@ -148,6 +153,28 @@ WHERE id = $1 AND slack_delivered_at IS NULL
 // only the first call sets the timestamp.
 func (q *Queries) MarkNotificationSlackDelivered(ctx context.Context, id uuid.UUID) error {
 	_, err := q.db.Exec(ctx, markNotificationSlackDelivered, id)
+	return err
+}
+
+const markNotificationSlackSuppressed = `-- name: MarkNotificationSlackSuppressed :exec
+UPDATE notifications
+SET slack_delivered_at = now(), slack_suppressed_reason = $1::text
+WHERE id = $2 AND slack_delivered_at IS NULL
+`
+
+type MarkNotificationSlackSuppressedParams struct {
+	Reason string    `json:"reason"`
+	ID     uuid.UUID `json:"id"`
+}
+
+// Settle delivery WITHOUT posting because the owner's Slack preference for the notification's
+// class says not to (PRD #4849): stamps slack_delivered_at exactly like MarkNotificationSlackDelivered
+// and records @reason (e.g. 'preference') so the row says why nothing was posted. Same
+// first-writer-wins predicate: a row already settled keeps its timestamp and its reason, so a
+// redelivery claim, a racing post and a second suppression never move either. The claim query
+// stops selecting the row because slack_delivered_at is set.
+func (q *Queries) MarkNotificationSlackSuppressed(ctx context.Context, arg MarkNotificationSlackSuppressedParams) error {
+	_, err := q.db.Exec(ctx, markNotificationSlackSuppressed, arg.Reason, arg.ID)
 	return err
 }
 

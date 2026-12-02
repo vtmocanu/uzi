@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -180,7 +181,7 @@ func dialSocketMode(ctx context.Context, client *http.Client, botToken, appToken
 					if e, ok := evt.Data.(slackevents.EventsAPIEvent); ok {
 						slog.Info("slacksvc: events_api received",
 							"inner_event_type", e.InnerEvent.Type)
-						routeMessage(ctx, messages, e)
+						routeEventsAPI(ctx, messages, e)
 					}
 				}
 				continue
@@ -217,6 +218,121 @@ func routeInteractive(ctx context.Context, inbound InboundHandler, cb slack.Inte
 		}
 		inbound.HandleBlockAction(ctx, blockActionFrom(cb, ba))
 	}
+}
+
+// HomeOpenedHandler is told when a user opens their App Home tab (the app_home_opened event). It
+// runs on the receive loop's goroutine, after the envelope was acked, so an implementation only
+// records the open and returns. The App Home publisher is the production implementation.
+//
+//   - slackUserID is the Slack user who opened the Home: the authenticated event user.
+//   - viewHash is the hash of the view Slack currently shows that user, or "" when the event
+//     carried none (Slack omits the view for a first open).
+//   - origin is the installation the event was delivered for, "enterprise_id|team_id|app_id",
+//     taken from the event's own authorization. A handler compares it with the installation it
+//     publishes under: an open for another installation, and the view hash it carries, are not
+//     about the view this installation put on that user's Home.
+//   - arrivedAt is when the receive loop got the event.
+type HomeOpenedHandler interface {
+	OpenedBy(slackUserID, viewHash, origin string, arrivedAt time.Time)
+}
+
+// EventHandlers is the Events API handler the Manager is given: it bundles the message handler and
+// the Home handler behind the one MessageHandler argument of newSocketDialer, so the dial
+// signature, which is deliberately kept stable, does not change. Either field may be nil.
+//
+// It implements MessageHandler by delegating to Messages (a no-op when nil), and exposes Home to
+// routeEventsAPI through homeOpenedSource, the way *Interactive is reached through
+// interactiveSource.
+type EventHandlers struct {
+	Messages MessageHandler
+	Home     HomeOpenedHandler
+}
+
+// HandleMessage delegates to Messages, doing nothing when there is none.
+func (h EventHandlers) HandleMessage(ctx context.Context, m MessageReply) {
+	if h.Messages != nil {
+		h.Messages.HandleMessage(ctx, m)
+	}
+}
+
+// homeOpenedSource is what routeEventsAPI asserts a MessageHandler to, to reach the Home handler.
+type homeOpenedSource interface {
+	MessageHandler
+	homeOpened() HomeOpenedHandler
+}
+
+func (h EventHandlers) homeOpened() HomeOpenedHandler { return h.Home }
+
+var (
+	_ MessageHandler   = EventHandlers{}
+	_ homeOpenedSource = EventHandlers{}
+)
+
+// routeEventsAPI hands one Events API event to every consumer: the message handler first (a DM or
+// thread reply), then, when messages is an EventHandlers with a Home handler, the app_home_opened
+// route. Each route looks only at its own event type, so at most one of them acts. It is the pure
+// seam the dial loop delegates to; a nil messages routes nothing.
+func routeEventsAPI(ctx context.Context, messages MessageHandler, e slackevents.EventsAPIEvent) {
+	if messages == nil {
+		return
+	}
+	routeMessage(ctx, messages, e)
+	if src, ok := messages.(homeOpenedSource); ok {
+		if home := src.homeOpened(); home != nil {
+			routeHomeOpened(home, e, time.Now())
+		}
+	}
+}
+
+// homeUserRE is the shape of a Slack user id the Home accepts; homeOriginPartRE the shape of each
+// part of the installation origin (enterprise id may be empty off Enterprise Grid).
+var (
+	homeUserRE       = regexp.MustCompile(`^[A-Z0-9]{1,32}$`)
+	homeOriginPartRE = regexp.MustCompile(`^[A-Z0-9]{0,32}$`)
+)
+
+// routeHomeOpened turns an app_home_opened event into an OpenedBy call. It accepts only:
+//   - an event_callback whose inner event is an AppHomeOpenedEvent on the "home" tab (the
+//     "messages" tab opens are not Home opens);
+//   - a user id of the expected shape (the authenticated event user, never a payload value);
+//   - a callback with EXACTLY ONE authorization: the installation the event was delivered for. Zero
+//     or several cannot name one origin, so the event is dropped rather than guessed at.
+//
+// origin is that authorization's enterprise and team plus the callback's app id. Any part of the
+// wrong shape, or an empty team or app, drops the event. The view hash is passed on only when the
+// event carried a view with a hash (the view is a nil pointer when Slack omits it).
+//
+// Slack user ids are never logged; a drop logs its reason at Debug, nothing else.
+func routeHomeOpened(home HomeOpenedHandler, e slackevents.EventsAPIEvent, arrivedAt time.Time) {
+	if e.Type != slackevents.CallbackEvent {
+		return
+	}
+	ev, ok := e.InnerEvent.Data.(*slackevents.AppHomeOpenedEvent)
+	if !ok || ev == nil || ev.Tab != "home" {
+		return
+	}
+	if !homeUserRE.MatchString(ev.User) {
+		slog.Debug("slacksvc: app_home_opened dropped", "reason", "user id shape")
+		return
+	}
+	cb, ok := e.Data.(*slackevents.EventsAPICallbackEvent)
+	if !ok || cb == nil || len(cb.Authorizations) != 1 {
+		slog.Debug("slacksvc: app_home_opened dropped", "reason", "not exactly one authorization")
+		return
+	}
+	auth := cb.Authorizations[0]
+	if auth.TeamID == "" || cb.APIAppID == "" ||
+		!homeOriginPartRE.MatchString(auth.EnterpriseID) ||
+		!homeOriginPartRE.MatchString(auth.TeamID) ||
+		!homeOriginPartRE.MatchString(cb.APIAppID) {
+		slog.Debug("slacksvc: app_home_opened dropped", "reason", "installation shape")
+		return
+	}
+	viewHash := ""
+	if ev.View != nil {
+		viewHash = ev.View.Hash
+	}
+	home.OpenedBy(ev.User, viewHash, auth.EnterpriseID+"|"+auth.TeamID+"|"+cb.APIAppID, arrivedAt)
 }
 
 // routeMessage turns a message.im event into a MessageReply for the handler. Two

@@ -20,7 +20,8 @@ import (
 // Issue #4731: GET /api/analytics/capacity and GET /api/admin/analytics/capacity.
 //
 // One REPEATABLE READ snapshot holds, in order: the shared authority checks, the history-start
-// read, the bucket guard, the historical occupancy and usage-wait statement, then each selected
+// read, the bucket guard, the historical occupancy and usage-wait statement, the sampled worker
+// slots statement (issue #4893, under force_custom_plan for that statement alone), then each selected
 // provider's current gauge statement inside its own savepoint (Anthropic, then Codex). A gauge
 // that fails with an ordinary error is marked unavailable and the rest of the response is kept;
 // a statement timeout or the snapshot deadline fails the whole request like any analytics
@@ -147,7 +148,13 @@ func (d *analyticsDeps) capacityHistory(ctx context.Context, s *store.AnalyticsS
 	if err != nil {
 		return apitypes.AnalyticsCapacityDTO{}, err
 	}
-	return mapAnalyticsCapacity(req, bounds, doc), nil
+	slots, err := d.capacitySlots(ctx, s, req, bounds)
+	if err != nil {
+		return apitypes.AnalyticsCapacityDTO{}, err
+	}
+	out := mapAnalyticsCapacity(req, bounds, doc)
+	out.Slots = slots
+	return out, nil
 }
 
 // capacity runs the Capacity flow inside the snapshot.
@@ -542,10 +549,12 @@ func capacityLimitations(p store.AnalyticsCapacityPopulation) []apitypes.Analyti
 	}
 }
 
-// capacityNotTracked lists the measures this endpoint does not report.
+// capacityNotTracked lists the measures this endpoint does not report. slot_count and utilization
+// left the list when the sampled worker slots arrived (issue #4893); a stored document built
+// before then still lists them.
 func capacityNotTracked() []apitypes.AnalyticsCapacityNotTrackedDTO {
 	out := []apitypes.AnalyticsCapacityNotTrackedDTO{}
-	for _, m := range []string{"historical_provider_headroom", "slot_count", "utilization", "parked_duration"} {
+	for _, m := range []string{"historical_provider_headroom", "parked_duration"} {
 		out = append(out, apitypes.AnalyticsCapacityNotTrackedDTO{Measure: m, Reason: store.AnalyticsReasonNotTracked})
 	}
 	return out

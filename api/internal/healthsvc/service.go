@@ -151,6 +151,9 @@ type dbStat struct {
 	emptyAcquireCount    int64
 	emptyAcquireWait     time.Duration
 	canceledAcquireCount int64
+	// newConnsCount is pgxpool's NewConnsCount: connection attempts, incremented before
+	// dialing, so it also counts failed attempts and background pool maintenance.
+	newConnsCount int64
 }
 
 // Config carries the injected collaborators. Every field is a seam a unit test overrides.
@@ -252,13 +255,14 @@ type Service struct {
 	dbSizeRefreshedAt time.Time
 
 	// poolWaitMu guards the db pool-wait window state (see poolWaitVerdict).
-	poolWaitMu          sync.Mutex
-	poolWaitInitialized bool
-	poolWaitBaselineAt  time.Time
-	poolWaitBaseCount   int64
-	poolWaitBaseWait    time.Duration
-	poolWaitBaseCancels int64
-	poolWaitCached      poolWait
+	poolWaitMu           sync.Mutex
+	poolWaitInitialized  bool
+	poolWaitBaselineAt   time.Time
+	poolWaitBaseCount    int64
+	poolWaitBaseWait     time.Duration
+	poolWaitBaseCancels  int64
+	poolWaitBaseNewConns int64
+	poolWaitCached       poolWait
 }
 
 // New builds a Service from cfg. The db probe defaults to the live-pool probe; a nil pool

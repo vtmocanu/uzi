@@ -311,7 +311,7 @@ func (s *Service) applyCredentialSwitchOnce(ctx context.Context, wkr store.Worke
 	}
 	if (run.Harness == harnessCodex && !codexSwitchNegotiated(w)) ||
 		!slices.Contains(w.ProtocolCapabilities, requiredCapability) ||
-		run.Kind == runkind.Job || run.Kind == runkind.CrossCheck || run.Kind == runkind.EvalTrial ||
+		run.Kind == runkind.Job || run.Kind == runkind.CrossCheck || run.Kind == runkind.EvalTrial || run.Kind == runkind.EvalHoldout ||
 		!w.SnapshotRegisterNonce.Valid || w.SnapshotRegisterNonce.String != req.RegisterNonce ||
 		!run.WorkerID.Valid || uuid.UUID(run.WorkerID.Bytes) != wkr.ID ||
 		run.ClaimGeneration != gen || run.ClaimReleasedAt.Valid || !applyLiveStatus(run.Status) {

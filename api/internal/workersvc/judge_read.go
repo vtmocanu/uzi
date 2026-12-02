@@ -286,7 +286,7 @@ func (s *Service) RerunJudge(ctx context.Context, userID uuid.UUID, isAdmin bool
 		// Same guard as the automatic path: a rerun clears the target's skip record in the
 		// creating transaction. A rerun refusal records nothing (it is shown synchronously);
 		// errJudgeCreateIsolation surfaces as a plain error (HTTP 500).
-		if err := s.lockJudgeTargetForCreate(ctx, q, target.ID); err != nil {
+		if err := s.lockJudgeTargetForCreate(ctx, q, target.ID, false); err != nil {
 			return store.Run{}, err
 		}
 		// Issue #4488: the target must still exist in the repository whose gate was taken.

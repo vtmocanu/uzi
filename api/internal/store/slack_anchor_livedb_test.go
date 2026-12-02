@@ -145,6 +145,11 @@ func TestSlackAnchorFencesLiveDB(t *testing.T) {
 				At: pgtype.Timestamptz{Time: fixedAt(), Valid: true}})
 			return err
 		}},
+		{"SetSlackRunLimitPauseSuppressed", ``, func(id uuid.UUID, ch, root string) error {
+			_, err := fx.q.SetSlackRunLimitPauseSuppressed(fx.ctx, store.SetSlackRunLimitPauseSuppressedParams{RunID: id, ChannelID: ch, RootTs: root,
+				At: pgtype.Timestamptz{Time: fixedAt(), Valid: true}, ParkKind: saTxt("limit_wait")})
+			return err
+		}},
 		{"ClearSlackRunLimitPause", `UPDATE slack_run_messages SET limit_paused_at = '2026-01-02T03:04:05Z' WHERE run_id = $1`, func(id uuid.UUID, ch, root string) error {
 			_, err := fx.q.ClearSlackRunLimitPause(fx.ctx, store.ClearSlackRunLimitPauseParams{RunID: id, ChannelID: ch, RootTs: root,
 				At: pgtype.Timestamptz{Time: fixedAt(), Valid: true}})

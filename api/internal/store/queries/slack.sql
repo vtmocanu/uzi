@@ -85,6 +85,30 @@ SELECT slack_resolved_id
 FROM users
 WHERE id = $1 AND is_active = true AND slack_notify = true AND slack_link_confirmed_at IS NOT NULL AND slack_resolved_id IS NOT NULL;
 
+-- name: LockSlackActorForShare :one
+-- PRD #4846: the Slack card's write-time owner authorization. It requires both predicates on one
+-- row: GetConfirmedUserBySlackID (the presser's Slack id is this owner's confirmed, active link) and
+-- GetSlackDeliveryForUser (the owner still receives Slack: notify on), evaluated on the NEWEST users
+-- row, and it holds that row FOR SHARE until the caller's COMMIT. It is taken as the LAST row lock
+-- of the card transaction (worker -> run -> anchor -> users), so a revocation is either committed
+-- before this statement (no row: the press is refused) or waits for the caller's COMMIT.
+-- Lock order: the revocations (ClearUserSlackLink, SetUserSlackResolvedID, SetUserSlackOverride,
+-- SetUserSlackNotify, SetUserActive) all write the users row, and SetUserActive does so inside a
+-- larger transaction (the vault's SetUserActive locks the row FOR UPDATE, updates it and supersedes
+-- the user's reset links; the handler's setUserActiveSuperseding updates it and supersedes the
+-- links). None of these revocation transactions locks a worker, run or slack_run_messages row, so
+-- none can invert the card's worker -> run -> anchor -> users order. A future change that makes one
+-- of them lock runs must take those locks before the users row. No row means "not this owner's live
+-- Slack link".
+SELECT id
+FROM users
+WHERE id = @owner_id
+  AND slack_resolved_id = @presser_slack_id
+  AND slack_link_confirmed_at IS NOT NULL
+  AND is_active = true
+  AND slack_notify = true
+FOR SHARE;
+
 -- name: InsertSlackRunAnchor :one
 -- Record a run's DM anchor: the DM channel + root message ts, plus the first card's render
 -- metadata (nullable: a caller that posted without render bookkeeping passes NULLs). INSERT
@@ -322,6 +346,24 @@ WHERE run_id = @run_id
   AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
 RETURNING *;
 
+-- name: SetSlackRunLimitPauseSuppressed :one
+-- SetSlackRunLimitPause for a park whose timed limit_wait thread reply the owner's Card-only
+-- preference suppressed (PRD #4849): the same UPDATE, the same SET list and the same fence, plus
+-- park_suppressed_at = @at, the park episode whose reply was not posted. One statement on purpose,
+-- so the pause marker and the suppression marker commit atomically: a crash can never leave a
+-- marker that says the reply was suppressed without the pause it belongs to, nor the reverse.
+-- A later delivery of the same park compares park_suppressed_at with the run's status_since (the
+-- episode, by equality, never as a boolean) and skips the already-handled pause reply while that
+-- reply is still progress-class (an attention reply, e.g. one that gained a weekly-limit fix, posts). The resume
+-- line follows its own class and the owner's current preference, and ClearSlackRunLimitPause
+-- consumes the pause as usual. SwapSlackRunAnchor resets only the columns it lists, so this
+-- marker survives an anchor swap along with limit_paused_at and park_kind.
+UPDATE slack_run_messages
+SET limit_paused_at = @at, park_kind = sqlc.narg('park_kind'), park_suppressed_at = @at, updated_at = now()
+WHERE run_id = @run_id
+  AND channel_id = @channel_id AND root_ts = @root_ts AND delivery_invalidated_at IS NULL
+RETURNING *;
+
 -- name: ClearSlackRunLimitPause :one
 -- Consume the park marker on the run's next transition (PRD #1116). The `AND limit_paused_at
 -- = @at` guard is the compare-and-swap: no row returned (pgx.ErrNoRows) means the clear was
@@ -447,8 +489,8 @@ RETURNING *;
 -- channel/root and render metadata, and resets everything bound to the old message: the gate
 -- (ts, state, generation, revision, close-pending, claim columns), the question anchor and the card check time,
 -- and clears the invalidation. Keeps what describes the RUN rather than the message:
--- milestones_notified_completed, limit_paused_at, park_kind and status_ts, and gate_decided_revision
--- (a decision already recorded for a gate revision must survive the move, so the replacement
+-- milestones_notified_completed, limit_paused_at, park_kind, park_suppressed_at (PRD #4849) and status_ts,
+-- and gate_decided_revision (a decision already recorded for a gate revision must survive the move, so the replacement
 -- anchor never re-opens it). answer_submission_receipts is a separate table keyed by run and
 -- question and is never touched. gate_state is reset whatever it held (open, the legacy
 -- revise_pending and reject_pending); a held claim ('submitting') REFUSES the swap (no row): the

@@ -1081,6 +1081,46 @@ func (q *Queries) RecordJudgeSkip(ctx context.Context, arg RecordJudgeSkipParams
 	return result.RowsAffected(), nil
 }
 
+const recordJudgeSkipOnce = `-- name: RecordJudgeSkipOnce :execrows
+INSERT INTO judge_skips (target_run_id, harness, reason)
+SELECT $1::uuid, $2::text, $3::text
+WHERE NOT EXISTS (
+    SELECT 1 FROM runs WHERE kind = 'judge' AND target_run_id = $1::uuid
+)
+ON CONFLICT (target_run_id) DO NOTHING
+`
+
+type RecordJudgeSkipOnceParams struct {
+	TargetRunID uuid.UUID `json:"target_run_id"`
+	Harness     string    `json:"harness"`
+	Reason      string    `json:"reason"`
+}
+
+// #4868: first-writer-wins variant of RecordJudgeSkip for the server-side reject replay: the
+// first recorded refusal for a target stands, so a replayed attempt never overwrites it.
+// Zero rows means a judge run or a skip record already exists.
+func (q *Queries) RecordJudgeSkipOnce(ctx context.Context, arg RecordJudgeSkipOnceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordJudgeSkipOnce, arg.TargetRunID, arg.Harness, arg.Reason)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const targetHasJudgeRunOrSkip = `-- name: TargetHasJudgeRunOrSkip :one
+SELECT (EXISTS (SELECT 1 FROM runs WHERE kind = 'judge' AND target_run_id = $1::uuid)
+    OR EXISTS (SELECT 1 FROM judge_skips WHERE target_run_id = $1::uuid))::boolean
+`
+
+// #4868: whether the target already has a judge decision (a judge run of any status, or a
+// recorded skip). The literal kind lets the partial index runs_judge_target_idx apply.
+func (q *Queries) TargetHasJudgeRunOrSkip(ctx context.Context, targetRunID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, targetHasJudgeRunOrSkip, targetRunID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const upsertRunReviewWithRecommendations = `-- name: UpsertRunReviewWithRecommendations :one
 WITH live AS (
     SELECT r.id FROM runs r

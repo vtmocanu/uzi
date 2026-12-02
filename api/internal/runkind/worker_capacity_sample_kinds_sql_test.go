@@ -48,6 +48,11 @@ func TestWorkerCapacitySampleKindAllowlistMatchesRunkind(t *testing.T) {
 	}
 	want := map[string]bool{}
 	for _, k := range All() {
+		// Holdout custody has no ordinary claim or recovery writer. Keep
+		// its attribution unavailable until its dedicated writers are audited.
+		if k == EvalHoldout {
+			continue
+		}
 		want[k] = true
 		wantList = append(wantList, k)
 	}

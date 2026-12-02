@@ -37722,6 +37722,8 @@ describe("CodexExecutor prompts: run variables", () => {
       assert.match(prompt, /<run_env_[0-9a-f]+>/);
       assert.ok(prompt.includes("DB_PASSWORD") && prompt.includes("login"));
       assert.ok(!prompt.includes(SECRET));
+      // Issue #4919: a listed secret carries the fixed no-write rule on the Codex lead prompt too.
+      assert.ok(prompt.includes("Never write a secret variable's value, or output containing it, into a file, fixture, snapshot or commit message"));
       assert.ok(prompt.includes('"eu west"'));
       const block = prompt.slice(prompt.indexOf("<run_env_"), prompt.indexOf("</run_env_"));
       for (const bad of [ESC, "\r", "‮", "⁦", "​", "[31m"]) assert.ok(!block.includes(bad), JSON.stringify(bad));

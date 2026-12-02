@@ -940,7 +940,7 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 		t.Fatalf("the function building sweepPasses has %d sweeper.New calls, want exactly 1", len(newCalls))
 	}
 	wire, newCall := wireCalls[0], newCalls[0]
-	if len(wireAssign.Lhs) < 1 || len(wire.Args) != 4 || len(newCall.Args) < 1 || !newCall.Ellipsis.IsValid() {
+	if len(wireAssign.Lhs) < 1 || len(wire.Args) != 5 || len(newCall.Args) < 1 || !newCall.Ellipsis.IsValid() {
 		t.Fatalf("unexpected call shapes: wire lhs=%d args=%d, sweeper.New args=%d ellipsis=%v", len(wireAssign.Lhs), len(wire.Args), len(newCall.Args), newCall.Ellipsis.IsValid())
 	}
 	lhs0, ok1 := isSweepPasses(wireAssign.Lhs[0])
@@ -1020,7 +1020,7 @@ func checkSweepPassesFlow(t *testing.T, fset *token.FileSet, file *ast.File, pas
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	got, sched := wireAnalyticsPrecompute(ctx, nil, 4*time.Hour, in)
+	got, sched := wireAnalyticsPrecompute(ctx, nil, 4*time.Hour, in, 0)
 	if sched == nil {
 		t.Fatal("no scheduler with the setting on")
 	}

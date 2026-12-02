@@ -439,6 +439,7 @@ var wantRouteMounts = []routeMount{
 	// call → noLimiter, like the agent-source GET beside it.
 	{"GET", "/api/admin/release-check", noLimiter},
 	{"GET", "/api/admin/settings", noLimiter},
+	{"GET", "/api/admin/holdout-images", noLimiter},
 	{"GET", "/api/admin/maintenance", noLimiter},
 	// PRD #4213 M2: the sizes editor. Local reads and writes (no token spend, no forge call).
 	{"GET", "/api/admin/worker-sizes", noLimiter},
@@ -577,6 +578,7 @@ var wantRouteMounts = []routeMount{
 	{"PUT", "/api/modules/{module_id}/user-data/", noLimiter},
 	{"DELETE", "/api/modules/{module_id}/user-data/", noLimiter},
 	{"GET", "/api/me/slack/", noLimiter},
+	{"GET", "/api/me/slack/prefs", noLimiter},
 	// PRD #1349 M5: the owner-wide custody hold list + aggregate. Owner-scoped RequireUser read,
 	// no forge call, no token spend → noLimiter, like the owner recovery-archive reads.
 	{"GET", "/api/recovery/holds", noLimiter},
@@ -613,6 +615,9 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/evals/publication/verify-cleanup/{publication-id}", limForge},
 	{"GET", "/api/evals/{id}", noLimiter},
 	{"POST", "/api/evals/{id}/confirm", noLimiter},
+	{"GET", "/api/evals/{id}/holdout", noLimiter},
+	{"PUT", "/api/evals/{id}/holdout", noLimiter},
+	{"POST", "/api/evals/{id}/holdout/verify", noLimiter},
 	{"GET", "/api/evals/{id}/trials/{trial}/patch", noLimiter},
 	// Issue #4809 M2: owner-scoped local reads and state changes, no forge call or token spend.
 	{"GET", "/api/evals", noLimiter},
@@ -837,6 +842,17 @@ var wantRouteMounts = []routeMount{
 	{"POST", "/api/findings/done", noLimiter},
 	{"DELETE", "/api/findings/{id}/disposition", noLimiter},
 	{"POST", "/api/controller/status", noLimiter},
+	// The holdout controller uses fleet authority and workers use an exact
+	// attempt-bound identity. Neither surface carries a per-user limiter.
+	{"GET", "/api/controller/holdouts", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/reserve", noLimiter},
+	{"GET", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/provision", noLimiter},
+	{"POST", "/api/controller/holdouts/{attemptID}/transition", noLimiter},
+	{"GET", "/api/holdout-worker/{attemptID}/bundle", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/claim", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/launch", noLimiter},
+	{"POST", "/api/holdout-worker/{attemptID}/result", noLimiter},
 	// Controller cordon control-write (PRD #422 M4): a fleet-scoped controller-only
 	// route behind RequireController, not a per-user credential, so no per-user
 	// limiter — like the poll and status routes above.
@@ -1139,6 +1155,8 @@ var wantRouteMounts = []routeMount{
 	// (set_via='admin', ON CONFLICT DO NOTHING), no forge call and no token spend → noLimiter.
 	{"PUT", "/api/admin/judge/recommendations/disposition", noLimiter},
 	{"PUT", "/api/admin/settings", noLimiter},
+	{"PUT", "/api/admin/holdout-images/{digest}", noLimiter},
+	{"DELETE", "/api/admin/holdout-images/{digest}", noLimiter},
 	{"PUT", "/api/admin/maintenance", noLimiter},
 	// PRD #4205: admin hibernate/wake — cookie-only admin DB state transitions
 	// (wsvc.HibernateWorker/WakeWorker), no forge/kube call and no token spend; the controller
@@ -1207,6 +1225,7 @@ var wantRouteMounts = []routeMount{
 	{"PUT", "/api/me/secrets/anthropic_token", noLimiter},
 	{"PUT", "/api/me/settings/", noLimiter},
 	{"PUT", "/api/me/slack/notify", noLimiter},
+	{"PUT", "/api/me/slack/prefs", noLimiter},
 	{"PUT", "/api/me/slack/override", limSlackDM},
 	{"PUT", "/api/repos/{id}", noLimiter},
 	{"PUT", "/api/repos/{id}/board/columns", noLimiter},
