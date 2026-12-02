@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { WorkerClient } from "../src/client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
 import { makeClaim, recordingLogger } from "./helpers.js";
 
 // PRD #4320 module 5: the claim decoder is fail-closed on a provider binding, on the run lane
@@ -208,6 +208,128 @@ describe("a Codex provider cross-check claim requires codex_provider_checker_v1"
     await client.register("provider-worker", undefined, undefined, undefined, [...CODEX_CAPS, CODEX_PROVIDER_JUDGE_CAPABILITY]);
     setBody("cross_check", { forge_pat: "", provider: codexProvider() });
     await assert.rejects(client.claimCrossCheck(), /checker capability not advertised/);
+  });
+});
+
+// PRD #4322 M2: a Claude provider-bound CROSS-CHECK claim also needs claude_provider_checker_v1 on this
+// registration (the worker-side backstop of the api's placement clause).
+describe("a Claude provider cross-check claim requires claude_provider_checker_v1", () => {
+  // The dedicated cross-check lane answers with the X-Uzi-Claim-Kind marker the client cross-checks.
+  beforeEach(() => {
+    mock.restoreAll();
+    mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname.endsWith("/register")) return Response.json({ worker_id: "provider-worker" });
+      if (pathname.endsWith("/runs/claim")) return Response.json(body, { headers: { "X-Uzi-Claim-Kind": "cross_check" } });
+      throw new Error("unexpected request: " + pathname);
+    });
+  });
+  const claudeCheckerBody = (): void => setBody("cross_check", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+
+  it("refuses a Claude provider checker on claude_provider_v1 alone, accepts it with the checker capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY]);
+    claudeCheckerBody();
+    await assert.rejects(client.claimCrossCheck(), (e: Error) => /malformed provider binding on claim: checker capability not advertised/.test(e.message) && !e.message.includes(KEY));
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY]);
+    claudeCheckerBody();
+    const decoded = await client.claimCrossCheck();
+    assert.equal((decoded!.secrets as { provider?: { engine: string; credential: string } }).provider?.engine, "claude");
+    assert.equal((decoded!.secrets as Secrets).provider?.credential, KEY);
+  });
+
+  it("does not let the judge or job capability stand in for the checker one", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined,
+      [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY]);
+    claudeCheckerBody();
+    await assert.rejects(client.claimCrossCheck(), /checker capability not advertised/);
+  });
+
+  it("does not let the Codex checker capability stand in for the Claude one", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined,
+      [CLAUDE_PROVIDER_CAPABILITY, ...CODEX_CAPS, CODEX_PROVIDER_CHECKER_CAPABILITY]);
+    claudeCheckerBody();
+    await assert.rejects(client.claimCrossCheck(), /checker capability not advertised/);
+  });
+
+  it("does not let the Claude checker capability stand in for the provider capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CHECKER_CAPABILITY]);
+    claudeCheckerBody();
+    await assert.rejects(client.claimCrossCheck(), (e: Error) => /malformed provider binding on claim: capability not advertised/.test(e.message));
+  });
+
+  it("does not refuse a vendor cross-check claim without the checker capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY]);
+    setBody("cross_check", { forge_pat: "", anthropic_oauth_token: "vendor-token-do-not-scan" });
+    assert.ok(await client.claimCrossCheck());
+  });
+
+  it("clears the capability on a re-register that no longer advertises it", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY]);
+    claudeCheckerBody();
+    assert.ok(await client.claimCrossCheck());
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY]);
+    claudeCheckerBody();
+    await assert.rejects(client.claimCrossCheck(), /checker capability not advertised/);
+  });
+
+  it("refuses the claim after a re-register that throws following a successful one", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY]);
+    mock.restoreAll();
+    mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname.endsWith("/register")) return new Response("bad request", { status: 400 });
+      if (pathname.endsWith("/runs/claim")) return Response.json(body, { headers: { "X-Uzi-Claim-Kind": "cross_check" } });
+      throw new Error("unexpected request: " + pathname);
+    });
+    await assert.rejects(client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY]));
+    claudeCheckerBody();
+    await assert.rejects(client.claimCrossCheck(), (e: Error) => /malformed provider binding on claim/.test(e.message) && !e.message.includes(KEY));
+  });
+});
+
+// PRD #4322 M2: the Claude checker capability gates a cross-check claim only; a Claude job, judge, issue or
+// chat claim is decided exactly as before, with or without it.
+describe("the Claude checker capability leaves every other Claude provider kind unaffected", () => {
+  const claudeJobJudge = [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY];
+  for (const [label, caps] of [
+    ["without the checker capability", claudeJobJudge],
+    ["with the checker capability", [...claudeJobJudge, CLAUDE_PROVIDER_CHECKER_CAPABILITY]],
+  ] as const) {
+    it(`accepts a Claude provider job, judge, issue and chat claim ${label}`, async () => {
+      await client.register("provider-worker", undefined, undefined, undefined, [...caps]);
+      for (const kind of ["job", "judge", "issue"]) {
+        setBody(kind, { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+        assert.ok(await client.claimRun(), kind);
+      }
+      setBody("chat", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+      assert.ok(await client.claimChat(), "chat");
+    });
+  }
+
+  // Claude eval grading is claimed on the ordinary lane and stays gated by the judge capability; the
+  // checker capability neither admits it nor is required for it (a Codex eval grade claim, by contrast,
+  // needs the Codex checker capability).
+  const EVAL_GRADE_CAPS = ["eval_grade_v1", "eval_grade_provider_v1"];
+  it("leaves a Claude provider eval grade claim gated by the judge capability, not the checker one", async () => {
+    const evalBody = (): void => setBody("eval_grade", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+    await client.register("provider-worker", undefined, undefined, undefined,
+      [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, ...EVAL_GRADE_CAPS]);
+    evalBody();
+    assert.ok(await client.claimRun(), "the judge capability alone admits a Claude eval grade claim");
+    await client.register("provider-worker", undefined, undefined, undefined,
+      [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, ...EVAL_GRADE_CAPS]);
+    evalBody();
+    await assert.rejects(client.claimRun(), (e: Error) => /malformed provider binding on claim: judge capability not advertised/.test(e.message) && !e.message.includes(KEY));
+  });
+
+  it("still refuses a provider job and judge claim on the checker capability alone, with their own capability messages", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY]);
+    setBody("job", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+    await assert.rejects(client.claimRun(), /job capability not advertised/);
+    setBody("judge", { forge_pat: "", anthropic_oauth_token: "", provider: provider() });
+    await assert.rejects(client.claimRun(), /judge capability not advertised/);
+    setBody("issue", { forge_pat: "p", anthropic_oauth_token: "", provider: provider() });
+    assert.ok(await client.claimRun(), "an issue claim needs only claude_provider_v1");
   });
 });
 

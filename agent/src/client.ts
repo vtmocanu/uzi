@@ -17,7 +17,7 @@ import type { PublicationIntentRequest, PublicationIntentResult } from "./public
 import type { CodexCatalogDefaultBody, LeadConfigReportBody } from "./protocol.js";
 import { decodeCompletionPending, type CompletionPending } from "./completion-pending.js";
 import { CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "./codex/codex-runtime-probe.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
 import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.js";
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
@@ -1573,6 +1573,7 @@ export class WorkerClient {
   private hasClaudeProviderJudgeCapability = false;
   private hasCodexProviderJudgeCapability = false;
   private hasCodexProviderCheckerCapability = false;
+  private hasClaudeProviderCheckerCapability = false;
   private hasClaudeProviderJobCapability = false;
   private hasCodexProviderCapability = false;
   private memoryAuthorityLostLogged = false;
@@ -2173,6 +2174,7 @@ export class WorkerClient {
     this.hasClaudeProviderJudgeCapability = false;
     this.hasCodexProviderJudgeCapability = false;
     this.hasCodexProviderCheckerCapability = false;
+    this.hasClaudeProviderCheckerCapability = false;
     this.hasClaudeProviderJobCapability = false;
     this.hasCodexProviderCapability = false;
     this.hasBindinglessHoldCapability = false;
@@ -2263,6 +2265,7 @@ export class WorkerClient {
     this.hasClaudeProviderJudgeCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderJudgeCapability = originalCapabilities?.includes(CODEX_PROVIDER_JUDGE_CAPABILITY) ?? false;
     this.hasCodexProviderCheckerCapability = originalCapabilities?.includes(CODEX_PROVIDER_CHECKER_CAPABILITY) ?? false;
+    this.hasClaudeProviderCheckerCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_CHECKER_CAPABILITY) ?? false;
     this.hasClaudeProviderJobCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_JOB_CAPABILITY) ?? false;
     this.hasCodexProviderCapability = [CODEX_PROVIDER_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY]
       .every(c => originalCapabilities?.includes(c) ?? false);
@@ -2923,10 +2926,12 @@ export class WorkerClient {
    *  claude_provider_v1; Codex needs codex_provider_v1 together with the Codex harness and runtime
    *  v2 (the api's claim SQL clause checks codex_provider_v1; its Go admission checks the trio of
  *  provider, harness and runtime v2), else the lane refuses. A Claude JUDGE claim (PRD #4322 M1a)
- *  additionally needs claude_provider_judge_v1, and a Claude provider JOB claim (PRD #4322 M1b)
- *  claude_provider_job_v1, on this registration; a Codex JUDGE claim (issue #4574)
+ *  additionally needs claude_provider_judge_v1, a Claude provider JOB claim (PRD #4322 M1b)
+ *  claude_provider_job_v1, and a Claude provider CROSS-CHECK claim (PRD #4322 M2)
+ *  claude_provider_checker_v1, on this registration; a Codex JUDGE claim (issue #4574)
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
- *  codex_provider_checker_v1. */
+ *  codex_provider_checker_v1. A Claude EVAL GRADE claim is gated by claude_provider_judge_v1, not by
+ *  the Claude checker capability, whereas a Codex eval grade claim needs the Codex checker one. */
   private requireProviderCapability(engine: "claude" | "codex", kind?: string): void {
     if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
       throw new ProviderBindingError("eval grade capability not advertised");
@@ -2940,6 +2945,7 @@ export class WorkerClient {
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
     if ((kind === "judge" || kind === "eval_grade") && !this.hasClaudeProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
+    if (kind === "cross_check" && !this.hasClaudeProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
   }
 
   /** Claim guard (PRD #3247): a `config.default_effort` outside the closed HARNESS_EFFORTS set
