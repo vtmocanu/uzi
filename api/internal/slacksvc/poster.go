@@ -101,7 +101,8 @@ func (p *slackPoster) OpenDM(ctx context.Context, slackUserID string) (string, e
 	return ch.ID, nil
 }
 
-func (p *slackPoster) Post(ctx context.Context, channelID, threadTS, text string) (string, error) {
+func (p *slackPoster) Post(ctx context.Context, channelID, threadTS, text string) (ts string, err error) {
+	defer func() { notePacedPost(ctx, err) }()
 	c, err := p.api(ctx)
 	if err != nil {
 		return "", err
@@ -147,7 +148,8 @@ func (p *slackPoster) Update(ctx context.Context, channelID, ts, text string) er
 	return err
 }
 
-func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (string, error) {
+func (p *slackPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallbackText string, blocks []slack.Block) (ts string, err error) {
+	defer func() { notePacedPost(ctx, err) }()
 	c, err := p.api(ctx)
 	if err != nil {
 		return "", err

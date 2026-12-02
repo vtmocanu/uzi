@@ -451,17 +451,22 @@ func TestFlushSummaryNoBaseURLMeansNoLink(t *testing.T) {
 
 func TestFlushSummaryHostileTextIsInert(t *testing.T) {
 	e := newQuietSched(t, true)
-	// A token-shaped string, built from pieces so no complete literal sits in the source.
-	token := "xox" + "b-" + "123456789012-" + "abcdefghijklmnopqrstuvwx"
+	// Token-shaped strings, built from pieces so no complete literal sits in the source. The issue
+	// title carries its token and its newline inside the 80 runes the summary keeps, so this is the
+	// title path, not the cut (the cut is TestFlushSummaryScrubsBeforeItBoundsAndStripsInvisibleRunes).
+	digits, body := "123456789012-", "abcdefghijklmnopqrstuvwx"
+	token := "xox" + "b-" + digits + body
+	partial := digits + body[:12]
+	titleToken := "gh" + "p_" + strings.Repeat("aB3", 6)
 	e.rc.PathWithNamespace = "acme/<!channel>"
-	e.rc.IssueTitle = "<!here> <@U0123ABC> <https://evil.example|Open in uzi> &amp; " + token + "\nsecond line"
+	e.rc.IssueTitle = "<!here> <@U0123ABC> <https://evil.example|Open in uzi> " + titleToken + "\nsecond line"
 	e.gate(2)
 	e.fire("awaiting_approval")
 	e.notif("schedule_error", "<!channel> pwn "+token)
 	e.afterWindow()
 	e.tick()
 	sum := e.summaries()[0]
-	for _, bad := range []string{"<!channel>", "<!here>", "<@U0123ABC>", "<https://evil.example", token, "123456789012-" + "abcdefghijkl"} {
+	for _, bad := range []string{"<!channel>", "<!here>", "<@U0123ABC>", "<https://evil.example", token, partial, titleToken, "ghp_"} {
 		if strings.Contains(sum.text, bad) || strings.Contains(sum.fallback, bad) {
 			t.Fatalf("hostile text %q survived: %q", bad, sum.text)
 		}
@@ -470,7 +475,8 @@ func TestFlushSummaryHostileTextIsInert(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("a newline in a title must not split a line: %q", lines)
 	}
-	e.wantLine(lines, 0, "&lt;!channel&gt;", "&lt;!here&gt;", "&lt;@U0123ABC&gt;", "&lt;https://evil.example|Open in uzi&gt;")
+	e.wantLine(lines, 0, "&lt;!channel&gt;", "&lt;!here&gt;", "&lt;@U0123ABC&gt;", "&lt;https://evil.example|Open in uzi&gt;", "[redacted] second line")
+	e.wantLine(lines, 1, "[redacted]")
 	if strings.Count(lines[0], "<https://uzi.example/runs/") != 1 {
 		t.Fatalf("exactly the app-authored link: %q", lines[0])
 	}

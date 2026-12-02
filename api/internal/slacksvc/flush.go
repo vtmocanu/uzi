@@ -107,7 +107,7 @@ func (n *Notifier) handleDecisionRetry(ctx context.Context, ev schedEvent) {
 		return // decisions wait for the window to end
 	}
 	for i, r := range ev.rows {
-		if !in && retryOwesFlush(r) {
+		if !in && retryOwesFlush(r, n.now()) {
 			continue // the flush that is due attempts it first
 		}
 		res := n.attemptDecision(ctx, decisionRef{id: r.ID, user: r.UserID, run: r.RunID, key: r.ItemKey}, channel, view)
@@ -124,12 +124,17 @@ func (n *Notifier) handleDecisionRetry(ctx context.Context, ev schedEvent) {
 	}
 }
 
-// retryOwesFlush reports whether a row's flush attempt is still owed: it was not attempted since the
-// window it was deferred in ended.
-func retryOwesFlush(r store.ClaimPendingSlackDecisionsRow) bool {
+// retryOwesFlush reports whether a row's flush attempt is still owed at now: its flush is due (the
+// window it was deferred in has ended) and it was not attempted since. A row whose window has not
+// ended is owed nothing: no flush selects it before then, so when the owner left the window early
+// (quiet hours turned off, the zone changed) the retry pass posts it now.
+func retryOwesFlush(r store.ClaimPendingSlackDecisionsRow, now time.Time) bool {
 	end := r.WindowEnd
 	if !end.Valid {
 		end = r.CreatedAt
+	}
+	if end.Valid && end.Time.After(now) {
+		return false
 	}
 	return !r.AttemptedAt.Valid || (end.Valid && r.AttemptedAt.Time.Before(end.Time))
 }
@@ -202,9 +207,11 @@ func (n *Notifier) markDecisionAnchored(ctx context.Context, d decisionRef, run 
 // it through handleGate / handleQuestion under the call-time pacer at decision priority.
 //
 // A refused attempt (readiness says wait, or the pacer made no request) records no failure and
-// gives the attempt stamp back, so it is not this flush's attempt. A real failure records one
-// (RecordSlackDeferredFailure); a hand-off to the card writer, which has no anchor to post under or
-// whose owner moved to another DM, counts as the attempt with no failure.
+// gives the attempt stamp back, so it is not this flush's attempt. A failure is recorded
+// (RecordSlackDeferredFailure) only when a post was tried and failed (ScheduledPostFailed); an
+// attempt that made no post for another reason records none, and neither does a hand-off to the
+// card writer, which has no anchor to post under or whose owner moved to another DM (it counts as
+// the attempt).
 func (n *Notifier) attemptDecision(ctx context.Context, d decisionRef, channel string, view viewFn) attemptResult {
 	s := n.sched
 	stop := attemptResult{kind: attemptStop}
@@ -333,6 +340,12 @@ func (n *Notifier) attemptDecision(ctx context.Context, d decisionRef, channel s
 		if in, _ := v.quiet.inWindow(n.now()); in {
 			return attemptResult{kind: attemptPosted} // a window opened again: the policy deferred it
 		}
+	}
+	if !ScheduledPostFailed(pctx) {
+		// No post was tried and failed (a plan count that could not be read, a plan not yet saved, a
+		// question card not yet durable): the row stays pending with no failure recorded, so its
+		// summary line reads "waiting" rather than "waiting, posting failed".
+		return attemptResult{kind: attemptPosted}
 	}
 	if _, err := s.st.RecordSlackDeferredFailure(ctx, []uuid.UUID{d.id}); err != nil {
 		n.logf("record deferred decision failure", err)
@@ -469,8 +482,8 @@ func (n *Notifier) postSummary(ctx context.Context, owner uuid.UUID, channel, sl
 const (
 	// summaryMaxLines is the most lines one summary lists; the rest is counted in "N more in uzi".
 	summaryMaxLines = 20
-	// summaryRepoRunes and summaryTitleRunes bound the untrusted text of a line before it is
-	// escaped.
+	// summaryRepoRunes and summaryTitleRunes bound the untrusted text of a line after it is
+	// scrubbed and before it is escaped (summaryText).
 	summaryRepoRunes  = 60
 	summaryTitleRunes = 80
 	// summaryChunkRunes keeps one section block's text under Slack's 3000 character limit.
@@ -632,7 +645,8 @@ func (n *Notifier) decisionSummaryLine(ctx context.Context, owner uuid.UUID, d s
 // itemSummaryLine revalidates one owned informational row and renders its line, or drops it. A
 // terminal, notification or credential-switch row survives; a progress row is dropped once the run
 // is terminal (its outcome row supersedes it); a health row survives while the flag holds; an
-// attention row while the run is still parked; a row of a run that no longer exists is dropped. A
+// attention row only while the run's current hold is the one it was written for (a park of another
+// kind has replaced it otherwise); a row of a run that no longer exists is dropped. A
 // notification line is its stored render title when the notification still carries one, else a fixed
 // label of its kind: never empty and never the payload.
 func (n *Notifier) itemSummaryLine(ctx context.Context, owner uuid.UUID, it store.ListSlackOwnedItemsRow, cache *runCache, base string) (string, bool, error) {
@@ -654,9 +668,11 @@ func (n *Notifier) itemSummaryLine(ctx context.Context, owner uuid.UUID, it stor
 		if id, err := uuid.Parse(strings.TrimPrefix(it.ItemKey, "notif:")); err == nil {
 			title, err := n.sched.st.GetSlackSummaryNotificationTitle(ctx, store.GetSlackSummaryNotificationTitleParams{ID: id, UserID: owner})
 			switch {
-			case err == nil && strings.TrimSpace(title) != "":
-				label = ScrubSecrets(EscapeMrkdwn(boundOneLine(title, summaryTitleRunes)))
-			case err != nil && !errors.Is(err, pgx.ErrNoRows):
+			case err == nil:
+				if t := summaryText(title, summaryTitleRunes); t != "" {
+					label = t
+				}
+			case !errors.Is(err, pgx.ErrNoRows):
 				return "", false, fmt.Errorf("read notification title: %w", err)
 			}
 		}
@@ -677,7 +693,7 @@ func (n *Notifier) itemSummaryLine(ctx context.Context, owner uuid.UUID, it stor
 		}
 		parts = append(parts, "Needs a look")
 	case "attention":
-		if rc == nil || !parkedStatus(rc.Status) {
+		if rc == nil || !parkedStatus(rc.Status) || it.Kind != n.parkHoldKind(ctx, *rc) {
 			return "", false, nil
 		}
 		parts = append(parts, attentionLabel(it.Kind))
@@ -715,6 +731,16 @@ func parkedStatus(status string) bool {
 		return true
 	}
 	return false
+}
+
+// parkHoldKind is the kind an attention row written for rc's current hold carries (threadDeferItem):
+// the publication park kind while the run is parked on one, else its status. A row of another kind
+// belongs to a hold that has ended.
+func (n *Notifier) parkHoldKind(ctx context.Context, rc store.GetSlackRunContextRow) string {
+	if pp := n.publicationParkOf(ctx, rc); pp != nil {
+		return pp.kind()
+	}
+	return rc.Status
 }
 
 func terminalLabel(kind string) string {
@@ -780,12 +806,22 @@ func boundOneLine(s string, max int) string {
 	return s
 }
 
-// runRef is "<repo>#<n> <title>" of a run: bounded, escaped and scrubbed, since the repository path
-// and the issue title are untrusted.
+// summaryText renders one untrusted value of a summary line, in the order gate.go's
+// gateCrossCheckReason documents: control and invisible (format) runes are stripped first
+// (normalizeModelText, so a credential split with a zero-width space or a BEL is joined again),
+// whitespace collapses to one line, the WHOLE text is scrubbed, and only then is it bounded to max
+// runes and escaped. Bounding after the scrub means a cut can never leave the head of a credential
+// that is below the scrubber's minimum length.
+func summaryText(s string, max int) string {
+	s = strings.Join(strings.Fields(normalizeModelText(s)), " ")
+	return EscapeMrkdwn(boundOneLine(ScrubSecrets(s), max))
+}
+
+// runRef is "<repo>#<n> <title>" of a run: bounded, escaped and scrubbed (summaryText), since the
+// repository path and the issue title are untrusted.
 func runRef(rc store.GetSlackRunContextRow) string {
-	repo := ScrubSecrets(EscapeMrkdwn(boundOneLine(rc.PathWithNamespace, summaryRepoRunes)))
-	ref := fmt.Sprintf("%s#%d", repo, iid(rc.IssueIid))
-	if title := ScrubSecrets(EscapeMrkdwn(boundOneLine(rc.IssueTitle, summaryTitleRunes))); title != "" {
+	ref := fmt.Sprintf("%s#%d", summaryText(rc.PathWithNamespace, summaryRepoRunes), iid(rc.IssueIid))
+	if title := summaryText(rc.IssueTitle, summaryTitleRunes); title != "" {
 		ref += " " + title
 	}
 	return ref

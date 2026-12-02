@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,9 +86,10 @@ type fakeSched struct {
 	sends    []*fsSend
 	titles   map[uuid.UUID]string
 	// awaits says whether a decision row's run still awaits its key (the flush candidates join the
-	// run in SQL); anchorShows says whether a live anchor shows the key (MarkSlackDecisionAnchored).
+	// run in SQL); anchorShows says whether the run's live anchor shows the gate revision or the
+	// question the arguments of MarkSlackDecisionAnchored name (its EXISTS arms).
 	awaits      func(*fsItem) bool
-	anchorShows func(user uuid.UUID, key string) bool
+	anchorShows func(a store.MarkSlackDecisionAnchoredParams) bool
 	overBound   []uuid.UUID
 
 	calls       []string
@@ -119,6 +119,17 @@ func (f *fakeSched) enter(name string) error {
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, name)
 	return f.errs[name]
+}
+
+// enterCtx is enter for a statement that must run on a live context, as the driver would: it is
+// counted, and an ended context fails it before the store is touched. The finishes use it, so a
+// finish run on the drain's own context after shutdown began is seen to fail.
+func (f *fakeSched) enterCtx(ctx context.Context, name string) error {
+	err := f.enter(name)
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	return err
 }
 
 func (f *fakeSched) callCount(name string) int {
@@ -231,6 +242,10 @@ func (f *fakeSched) DeferSlackNotificationDurable(_ context.Context, a store.Def
 	return []store.DeferSlackNotificationDurableRow{{ID: id, Inserted: inserted}}, nil
 }
 
+// MarkSlackDecisionAnchored mirrors the statement (queries/slack_quiet.sql): the pending decision row
+// of the user and key, of the run the argument names, whose key is the one the arguments build (the
+// gate revision for a gate key or the question id for a question key, exactly one of them), and
+// only while a live anchor of that run shows that revision or question.
 func (f *fakeSched) MarkSlackDecisionAnchored(_ context.Context, a store.MarkSlackDecisionAnchoredParams) (int64, error) {
 	if err := f.enter("MarkSlackDecisionAnchored"); err != nil {
 		return 0, err
@@ -238,7 +253,19 @@ func (f *fakeSched) MarkSlackDecisionAnchored(_ context.Context, a store.MarkSla
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	it := f.live(a.UserID, a.ItemKey)
-	if it == nil || it.class != "decision" || it.decisionState != "pending" || f.anchorShows == nil || !f.anchorShows(a.UserID, a.ItemKey) {
+	if it == nil || it.class != "decision" || it.decisionState != "pending" || !it.run.Valid || uuid.UUID(it.run.Bytes) != a.RunID {
+		return 0, nil
+	}
+	var want string
+	switch {
+	case a.GateRevision.Valid && !a.QuestionID.Valid:
+		want = keyGate(a.RunID, a.GateRevision.Int64)
+	case a.QuestionID.Valid && !a.GateRevision.Valid:
+		want = keyQuestion(a.RunID, a.QuestionID.String)
+	default:
+		return 0, nil // both arms or neither anchor nothing
+	}
+	if a.ItemKey != want || f.anchorShows == nil || !f.anchorShows(a) {
 		return 0, nil
 	}
 	it.decisionState, it.consumed = "anchored", true
@@ -566,8 +593,8 @@ func (f *fakeSched) MarkSlackSendStarted(_ context.Context, a store.MarkSlackSen
 	return 1, nil
 }
 
-func (f *fakeSched) FinishSlackSendSkipped(_ context.Context, a store.FinishSlackSendSkippedParams) (store.FinishSlackSendSkippedRow, error) {
-	if err := f.enter("FinishSlackSendSkipped"); err != nil {
+func (f *fakeSched) FinishSlackSendSkipped(ctx context.Context, a store.FinishSlackSendSkippedParams) (store.FinishSlackSendSkippedRow, error) {
+	if err := f.enterCtx(ctx, "FinishSlackSendSkipped"); err != nil {
 		return store.FinishSlackSendSkippedRow{}, err
 	}
 	f.mu.Lock()
@@ -590,8 +617,8 @@ func (f *fakeSched) FinishSlackSendSkipped(_ context.Context, a store.FinishSlac
 	return store.FinishSlackSendSkippedRow{Fenced: 1, Consumed: int32(n)}, nil
 }
 
-func (f *fakeSched) FinishSlackSendFailedBeforeCall(_ context.Context, a store.FinishSlackSendFailedBeforeCallParams) (store.FinishSlackSendFailedBeforeCallRow, error) {
-	if err := f.enter("FinishSlackSendFailedBeforeCall"); err != nil {
+func (f *fakeSched) FinishSlackSendFailedBeforeCall(ctx context.Context, a store.FinishSlackSendFailedBeforeCallParams) (store.FinishSlackSendFailedBeforeCallRow, error) {
+	if err := f.enterCtx(ctx, "FinishSlackSendFailedBeforeCall"); err != nil {
 		return store.FinishSlackSendFailedBeforeCallRow{}, err
 	}
 	f.mu.Lock()
@@ -604,8 +631,8 @@ func (f *fakeSched) FinishSlackSendFailedBeforeCall(_ context.Context, a store.F
 	return store.FinishSlackSendFailedBeforeCallRow{Fenced: 1, Released: int32(f.release(s.id, false))}, nil //nolint:gosec // G115: tiny test counts
 }
 
-func (f *fakeSched) FinishSlackSendPosted(_ context.Context, a store.FinishSlackSendPostedParams) (store.FinishSlackSendPostedRow, error) {
-	if err := f.enter("FinishSlackSendPosted"); err != nil {
+func (f *fakeSched) FinishSlackSendPosted(ctx context.Context, a store.FinishSlackSendPostedParams) (store.FinishSlackSendPostedRow, error) {
+	if err := f.enterCtx(ctx, "FinishSlackSendPosted"); err != nil {
 		return store.FinishSlackSendPostedRow{}, err
 	}
 	f.mu.Lock()
@@ -618,8 +645,8 @@ func (f *fakeSched) FinishSlackSendPosted(_ context.Context, a store.FinishSlack
 	return store.FinishSlackSendPostedRow{Fenced: 1, Consumed: int32(f.finishRows(s))}, nil //nolint:gosec // G115: tiny test counts
 }
 
-func (f *fakeSched) FinishSlackSendAmbiguous(_ context.Context, a store.FinishSlackSendAmbiguousParams) (store.FinishSlackSendAmbiguousRow, error) {
-	if err := f.enter("FinishSlackSendAmbiguous"); err != nil {
+func (f *fakeSched) FinishSlackSendAmbiguous(ctx context.Context, a store.FinishSlackSendAmbiguousParams) (store.FinishSlackSendAmbiguousRow, error) {
+	if err := f.enterCtx(ctx, "FinishSlackSendAmbiguous"); err != nil {
 		return store.FinishSlackSendAmbiguousRow{}, err
 	}
 	f.mu.Lock()
@@ -632,8 +659,8 @@ func (f *fakeSched) FinishSlackSendAmbiguous(_ context.Context, a store.FinishSl
 	return store.FinishSlackSendAmbiguousRow{Fenced: 1, Consumed: int32(f.finishRows(s))}, nil //nolint:gosec // G115: tiny test counts
 }
 
-func (f *fakeSched) FinishSlackSendFailedDefinite(_ context.Context, a store.FinishSlackSendFailedDefiniteParams) (store.FinishSlackSendFailedDefiniteRow, error) {
-	if err := f.enter("FinishSlackSendFailedDefinite"); err != nil {
+func (f *fakeSched) FinishSlackSendFailedDefinite(ctx context.Context, a store.FinishSlackSendFailedDefiniteParams) (store.FinishSlackSendFailedDefiniteRow, error) {
+	if err := f.enterCtx(ctx, "FinishSlackSendFailedDefinite"); err != nil {
 		return store.FinishSlackSendFailedDefiniteRow{}, err
 	}
 	f.mu.Lock()
@@ -646,8 +673,8 @@ func (f *fakeSched) FinishSlackSendFailedDefinite(_ context.Context, a store.Fin
 	return store.FinishSlackSendFailedDefiniteRow{Fenced: 1, Released: int32(f.release(s.id, true))}, nil //nolint:gosec // G115: tiny test counts
 }
 
-func (f *fakeSched) ReleaseSlackSendUnsent(_ context.Context, a store.ReleaseSlackSendUnsentParams) (store.ReleaseSlackSendUnsentRow, error) {
-	if err := f.enter("ReleaseSlackSendUnsent"); err != nil {
+func (f *fakeSched) ReleaseSlackSendUnsent(ctx context.Context, a store.ReleaseSlackSendUnsentParams) (store.ReleaseSlackSendUnsentRow, error) {
+	if err := f.enterCtx(ctx, "ReleaseSlackSendUnsent"); err != nil {
 		return store.ReleaseSlackSendUnsentRow{}, err
 	}
 	f.mu.Lock()
@@ -885,9 +912,12 @@ func (p *fakeScheduledPoster) requests(kind string) []schedReq {
 	return out
 }
 
-func (p *fakeScheduledPoster) PostBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (string, error) {
+// PostBlocks is the production poster's Post/PostBlocks: the token read, then the request inside the
+// pacer when ctx is marked; its result feeds the Retry-After hold (Observe) and the context's
+// failed-post slot (notePacedPost), exactly where slackPoster does.
+func (p *fakeScheduledPoster) PostBlocks(ctx context.Context, ch, thread, fallback string, blks []slack.Block) (ts string, rerr error) {
+	defer func() { notePacedPost(ctx, rerr) }()
 	p.token("blocks")
-	var ts string
 	var err error
 	_, section := blockSummary(blks)
 	send := func() error {
@@ -895,6 +925,7 @@ func (p *fakeScheduledPoster) PostBlocks(ctx context.Context, ch, thread, fallba
 		p.clock.advance(p.took)
 		ts, err = p.parityPoster.PostBlocks(ctx, ch, thread, fallback, blks)
 		p.record(schedReq{kind: "blocks", channel: ch, thread: thread, start: start, ret: p.clock.now(), paced: scheduledPacingMarked(ctx), fallback: fallback, text: section})
+		p.b.Observe(MethodChatPostMessage, err)
 		return err
 	}
 	if scheduledPacingMarked(ctx) {
@@ -1036,17 +1067,19 @@ func newSchedEnv(t *testing.T, o schedOpts) *schedEnv {
 	return e
 }
 
-// anchorShows is MarkSlackDecisionAnchored's live-anchor check over the run's anchor.
-func (e *schedEnv) anchorShows(_ uuid.UUID, key string) bool {
+// anchorShows is MarkSlackDecisionAnchored's EXISTS check over the run's anchor: not invalidated, and
+// carrying the gate card at the revision the arguments give (with no question) or the question card
+// of the question id they give (with no revision).
+func (e *schedEnv) anchorShows(a store.MarkSlackDecisionAnchoredParams) bool {
 	r := e.ls.row
-	if r == nil || r.DeliveryInvalidatedAt.Valid {
+	if r == nil || r.RunID != a.RunID || r.DeliveryInvalidatedAt.Valid {
 		return false
 	}
 	switch {
-	case strings.HasPrefix(key, "gate:"):
-		return r.GateTs.Valid && r.GateTs.String != "" && r.GateRevision.Valid && key == keyGate(e.id, r.GateRevision.Int64)
-	case strings.HasPrefix(key, "question:"):
-		return r.QuestionTs.Valid && r.QuestionTs.String != "" && r.QuestionID.Valid && key == keyQuestion(e.id, r.QuestionID.String)
+	case a.GateRevision.Valid && !a.QuestionID.Valid:
+		return r.GateTs.Valid && r.GateTs.String != "" && r.GateRevision.Valid && r.GateRevision.Int64 == a.GateRevision.Int64
+	case a.QuestionID.Valid && !a.GateRevision.Valid:
+		return r.QuestionTs.Valid && r.QuestionTs.String != "" && r.QuestionID.Valid && r.QuestionID.String == a.QuestionID.String
 	}
 	return false
 }

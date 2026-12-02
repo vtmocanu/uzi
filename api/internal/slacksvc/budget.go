@@ -85,13 +85,14 @@ var ErrScheduledPaceRefused = errors.New("slack: scheduled post refused by the c
 
 type scheduledPaceKey struct{}
 
-// scheduledPaceSlot is the refusal slot WithScheduledPacing puts in a context: the pacer marks it
-// when it refuses a call made under that context.
-type scheduledPaceSlot struct{ refused atomic.Bool }
+// scheduledPaceSlot is the slot WithScheduledPacing puts in a context: the pacer marks refused when
+// it refuses a call made under that context, and the poster marks failed when a Post or PostBlocks
+// made under it returned an error that is not such a refusal.
+type scheduledPaceSlot struct{ refused, failed atomic.Bool }
 
 // WithScheduledPacing marks ctx so every chat.postMessage made under it (Post, PostBlocks) is paced
-// by the call-time pacer, and gives it a fresh refusal slot, read back by ScheduledPaceRefused. An
-// ordinary context carries no mark and posts exactly as before.
+// by the call-time pacer, and gives it a fresh slot, read back by ScheduledPaceRefused and
+// ScheduledPostFailed. An ordinary context carries no mark and posts exactly as before.
 func WithScheduledPacing(ctx context.Context) context.Context {
 	return context.WithValue(ctx, scheduledPaceKey{}, &scheduledPaceSlot{})
 }
@@ -101,6 +102,25 @@ func WithScheduledPacing(ctx context.Context) context.Context {
 func ScheduledPaceRefused(ctx context.Context) bool {
 	s, ok := ctx.Value(scheduledPaceKey{}).(*scheduledPaceSlot)
 	return ok && s.refused.Load()
+}
+
+// ScheduledPostFailed reports whether a Post or PostBlocks made under a context derived from
+// WithScheduledPacing returned an error that is not a pacer refusal: the post was tried and failed.
+// A step that merely made no post (a failed read, a plan not yet saved) leaves it false.
+func ScheduledPostFailed(ctx context.Context) bool {
+	s, ok := ctx.Value(scheduledPaceKey{}).(*scheduledPaceSlot)
+	return ok && s.failed.Load()
+}
+
+// notePacedPost marks ctx's slot failed when err is the error of a post that was tried. A nil error
+// and a pacer refusal (no request was made) mark nothing, and neither does an ordinary context.
+func notePacedPost(ctx context.Context, err error) {
+	if err == nil || errors.Is(err, ErrScheduledPaceRefused) {
+		return
+	}
+	if s, ok := ctx.Value(scheduledPaceKey{}).(*scheduledPaceSlot); ok {
+		s.failed.Store(true)
+	}
 }
 
 func scheduledPacingMarked(ctx context.Context) bool {
