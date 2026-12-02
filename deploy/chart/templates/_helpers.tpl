@@ -434,6 +434,111 @@ true
 {{- end -}}
 
 {{- /*
+  uzi.quantityBytesOrEmpty (issue #4910): the NON-FAILING sibling of uzi.quantityBytes. A
+  Kubernetes resource quantity as a whole number of bytes, rounded UP and capped at 2^62
+  (4611686018427387904), printed as a base-10 integer. A quantity it does not understand
+  yields the EMPTY string and never fails the render. The caller reads empty as "no value"
+  and omits whatever it was deriving; uzi.quantityBytes, which fails the render, and its
+  callers are untouched. Argument: a string, an int64 (--set) or a float64 (a YAML number,
+  formatted with %v, which prints 1073741824 as 1.073741824e+09, an accepted exponent form).
+
+  THE GRAMMAR IS FROZEN at exactly this; anything else returns empty:
+    - a decimal number, digits with an optional fractional part ("1", "1.5"); no sign, no
+      ".5", no "5.", no surrounding whitespace;
+    - optionally followed by ONE of: a binary suffix Ki Mi Gi Ti Pi Ei; a decimal suffix
+      n u m k M G T P E; or a decimal exponent e/E with an optional sign and an integer
+      exponent in [-9, 18] ("1e9", "1E-3", "1e+3").
+  A spelling Kubernetes accepts but this does not (".5Gi", "1e19", "1e-10") therefore gets
+  no derived value; a spelling Kubernetes refuses ("1GiB", "1gi") gets none either.
+
+  Method: exact, no floats. The value is D x 10^p x 2^(10k), D the mantissa digits with the
+  decimal point removed and leading zeros dropped, p the decimal suffix or exponent minus
+  the fraction digit count, k the binary suffix's power (Ki=1 ... Ei=6).
+    1. The exponent is range-checked from its text BEFORE any use, so "1e999" is refused
+       by its length and nothing is ever repeated, looped or padded by it.
+    2. A binary suffix multiplies D by 1024, k (at most 6) times, as a digit string via
+       uzi.decMul1024, so nothing is multiplied as an int64.
+    3. p >= 0 appends p (at most 18) zeros to D. p < 0 keeps the leading len(D)+p digits
+       and rounds UP when any discarded digit is nonzero.
+    4. The integer part is compared with 2^62 as a string once it has 19 digits, and is
+       treated as capped when it has more, so atoi only ever sees a value below 2^62.
+  The only loops are the at most 6 uzi.decMul1024 calls, itself linear in the digits.
+  scripts/assert-api-memory-render.sh asserts exact values for every form above.
+*/ -}}
+{{- define "uzi.quantityBytesOrEmpty" -}}
+{{- $raw := printf "%v" . -}}
+{{- if regexMatch "^[0-9]+([.][0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E|[eE][+-]?[0-9]+)?$" $raw -}}
+{{- $mant := regexFind "^[0-9]+([.][0-9]+)?" $raw -}}
+{{- $suffix := trimPrefix $mant $raw -}}
+{{- $parts := splitList "." $mant -}}
+{{- $fpart := "" -}}
+{{- if gt (len $parts) 1 -}}
+{{- $fpart = index $parts 1 -}}
+{{- end -}}
+{{- $bin := dict "Ki" 1 "Mi" 2 "Gi" 3 "Ti" 4 "Pi" 5 "Ei" 6 -}}
+{{- $si := dict "n" -9 "u" -6 "m" -3 "" 0 "k" 3 "M" 6 "G" 9 "T" 12 "P" 15 "E" 18 -}}
+{{- $k := 0 -}}
+{{- $shift := 0 -}}
+{{- $inRange := true -}}
+{{- if hasKey $bin $suffix -}}
+{{- $k = int (get $bin $suffix) -}}
+{{- else if hasKey $si $suffix -}}
+{{- $shift = int (get $si $suffix) -}}
+{{- else -}}
+{{- $ed := regexReplaceAll "^0+" (regexFind "[0-9]+$" $suffix) "" -}}
+{{- if gt (len $ed) 2 -}}
+{{- $inRange = false -}}
+{{- else -}}
+{{- $ev := int (atoi (default "0" $ed)) -}}
+{{- if contains "-" $suffix -}}
+{{- $ev = int (sub 0 $ev) -}}
+{{- end -}}
+{{- if or (lt $ev -9) (gt $ev 18) -}}
+{{- $inRange = false -}}
+{{- else -}}
+{{- $shift = $ev -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $inRange -}}
+{{- $d := regexReplaceAll "^0+" (printf "%s%s" (index $parts 0) $fpart) "" -}}
+{{- $z := "" -}}
+{{- $up := 0 -}}
+{{- if $d -}}
+{{- range $i := until $k -}}
+{{- $d = include "uzi.decMul1024" $d -}}
+{{- end -}}
+{{- $p := int (sub $shift (len $fpart)) -}}
+{{- if ge $p 0 -}}
+{{- $z = printf "%s%s" $d (repeat $p "0") -}}
+{{- else -}}
+{{- $cut := int (add (len $d) $p) -}}
+{{- if gt $cut 0 -}}
+{{- $z = substr 0 $cut $d -}}
+{{- if regexMatch "[1-9]" (substr $cut (len $d) $d) -}}
+{{- $up = 1 -}}
+{{- end -}}
+{{- else -}}
+{{- $up = 1 -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $capStr := "4611686018427387904" -}}
+{{- $z = regexReplaceAll "^0+" $z "" -}}
+{{- if or (gt (len $z) 19) (and (eq (len $z) 19) (ge $z $capStr)) -}}
+{{- $capStr -}}
+{{- else -}}
+{{- $base := 0 -}}
+{{- if $z -}}
+{{- $base = atoi $z -}}
+{{- end -}}
+{{- add $base $up -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
   uzi.validateBaseURLEntry: the ONE shape check for an allowlist base URL entry
   (forge.allowedBaseURLs, issueTracker.allowedBaseURLs). It only ever fails; it renders
   nothing, so include it as `{{- include "uzi.validateBaseURLEntry" (dict ...) -}}`.

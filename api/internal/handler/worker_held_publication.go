@@ -103,8 +103,7 @@ func (h *Handler) WorkerRunHeldPublication(w http.ResponseWriter, r *http.Reques
 
 	release, ok := svc.AcquireHeldPublishSlot(wkr.ID)
 	if !ok {
-		w.Header().Set("Retry-After", "5")
-		httpx.ErrorReason(w, http.StatusTooManyRequests, "held publication uploads are busy", "busy")
+		writeHeldBusy(w)
 		return
 	}
 	defer release()
@@ -155,13 +154,23 @@ func writeHeldResult(w http.ResponseWriter, res workersvc.HeldPublishResult) {
 	})
 }
 
+// writeHeldBusy is the route's one busy refusal: the answer of a request that found no upload slot,
+// and of one the broker's disk scratch refused (workersvc.ErrBrokerScratchBusy). Both go through
+// here, so the status, the Retry-After and the body are the same bytes whatever the cause.
+func writeHeldBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	httpx.ErrorReason(w, http.StatusTooManyRequests, "held publication uploads are busy", "busy")
+}
+
 // writeHeldError maps a service error. A refusal carries its reason code; an unrecognised error
-// is a logged 500 with no detail.
+// is a logged 500 with no detail. A broker scratch refusal is the slot's busy answer.
 func writeHeldError(w http.ResponseWriter, runID uuid.UUID, wkr store.Worker, err error) {
 	var refusal *workersvc.HeldRefusal
 	switch {
 	case errors.Is(err, workersvc.ErrRunNotOwned):
 		httpx.Error(w, http.StatusNotFound, "run not found for this worker")
+	case errors.Is(err, workersvc.ErrBrokerScratchBusy):
+		writeHeldBusy(w)
 	case errors.As(err, &refusal):
 		status := http.StatusConflict
 		switch refusal.Reason {
