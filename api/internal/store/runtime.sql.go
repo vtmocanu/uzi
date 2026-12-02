@@ -14267,7 +14267,7 @@ SELECT r.id
 FROM runs r
 WHERE r.user_id = $1
   AND r.status IN ('awaiting_approval', 'awaiting_input')
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
 ORDER BY r.status_since, r.id
 LIMIT 50
 `
@@ -16084,7 +16084,7 @@ LEFT JOIN run_reviews rv
       AND rv.user_id = r.user_id       -- self-standing owner scope; see the note above
 WHERE r.user_id = $2
   AND r.id = ANY($3::uuid[])
-  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade', 'eval_holdout')
 ORDER BY r.created_at DESC, r.id
 `
 
