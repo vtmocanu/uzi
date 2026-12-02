@@ -34,7 +34,8 @@
   "overrides": {
     "mermaid": {
       "katex": "0.19.1"
-    }
+    },
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@babel/parser": "^8.0.0",
