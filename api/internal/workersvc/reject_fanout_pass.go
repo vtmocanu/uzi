@@ -61,6 +61,9 @@ func (s *Service) ReplayRejectFanOutsPass(ctx context.Context) (int64, error) {
 		// calls again never finds the previous pass still marked running.
 		cancel()
 		s.rejectReplayRunning.Store(false)
+		if s.rejectReplayBeforeReportHook != nil {
+			s.rejectReplayBeforeReportHook()
+		}
 		done <- err
 	}()
 	timer := time.NewTimer(time.Until(deadline))

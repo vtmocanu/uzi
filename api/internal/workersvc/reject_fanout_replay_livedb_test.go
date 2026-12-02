@@ -792,12 +792,14 @@ func TestRejectFanOutCommitBoundariesLiveDB(t *testing.T) {
 				return
 			}
 			go func() {
-				released <- func() error {
+				err := func() error {
 					for {
 						var n int
-						if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-						  WHERE datname = current_database() AND wait_event_type = 'Lock'
-						    AND query ILIKE '%pg_advisory_xact_lock%' AND pid <> pg_backend_pid()`).Scan(&n); err != nil {
+						// A waiter on THIS target's two-int judge lock (judge.sql LockRunForJudge:
+						// class 1970956916, key hashtext(run id)), not any advisory waiter in the DB.
+						if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+						  WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+						    AND classid = 1970956916::oid AND objid = hashtext($1::text)::oid AND objsubid = 2`, run.String()).Scan(&n); err != nil {
 							return err
 						}
 						if n > 0 {
@@ -821,6 +823,13 @@ func TestRejectFanOutCommitBoundariesLiveDB(t *testing.T) {
 					}
 					return holder.Commit(ctx)
 				}()
+				if err != nil {
+					// Release the lock on failure, or the attempt blocks on it forever.
+					rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+					_ = holder.Rollback(rctx)
+					cancel()
+				}
+				released <- err
 			}()
 		}
 		r.reject(run)
@@ -1417,7 +1426,9 @@ func TestReplayRejectFanOutsPassRotationLiveDB(t *testing.T) {
 func TestReplayRejectFanOutsPassOrdersByNextAttemptLiveDB(t *testing.T) {
 	oldB, oldI := rejectReplayPassBudget, rejectReplayItemTimeout
 	t.Cleanup(func() { rejectReplayPassBudget, rejectReplayItemTimeout = oldB, oldI })
-	rejectReplayPassBudget, rejectReplayItemTimeout = time.Second, 800*time.Millisecond
+	// The healthy marker's real claim, judge and retention get the full item timeout; one stalled
+	// attempt (2.5s) plus most of a second still exhausts the budget before h under created_at order.
+	rejectReplayPassBudget, rejectReplayItemTimeout = 3*time.Second, 2500*time.Millisecond
 
 	r := newRfFix(t)
 	s1, s2, h := r.scopeRun(), r.scopeRun(), r.scopeRun()

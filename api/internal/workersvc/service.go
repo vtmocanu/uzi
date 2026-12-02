@@ -2352,6 +2352,9 @@ type Service struct {
 	// rejectReplayGoStartHook is a test seam: the first call in a startRejectReplay goroutine. Nil in
 	// production.
 	rejectReplayGoStartHook func()
+	// rejectReplayBeforeReportHook is a test seam: the last call in a ReplayRejectFanOutsPass body
+	// goroutine, right before it reports its result. Nil in production.
+	rejectReplayBeforeReportHook func()
 	// judgeDecidedHook is the test seam of the judge lane decision (PRD #4322 M1a): it runs in the
 	// create transaction right after the lane decision, holding the shared secret-mutation lock,
 	// before the provider branch freezes its source. Nil in production.

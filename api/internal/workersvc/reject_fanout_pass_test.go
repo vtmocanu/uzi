@@ -196,6 +196,35 @@ func TestReplayRejectFanOutsPassDeadlines(t *testing.T) {
 	})
 }
 
+// The pass body clears its running flag before it reports, so a caller that returns on the result
+// and runs the next pass is never skipped.
+func TestReplayRejectFanOutsPassClearsFlagBeforeReporting(t *testing.T) {
+	st := newRfPassStore()
+	st.list = func(context.Context, int32) ([]store.ListDueServerSideRejectFanOutsRow, error) { return nil, nil }
+	svc := New(st, newBox(t), testParams())
+	var reported, runningAtReport atomic.Int32
+	svc.rejectReplayBeforeReportHook = func() {
+		reported.Add(1)
+		if svc.rejectReplayRunning.Load() {
+			runningAtReport.Add(1)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if n, err := svc.ReplayRejectFanOutsPass(context.Background()); n != 0 || err != nil {
+			t.Fatalf("pass %d = %d, %v", i, n, err)
+		}
+	}
+	if got := reported.Load(); got != 2 {
+		t.Fatalf("bodies reported %d times, want 2 (the back-to-back pass was skipped)", got)
+	}
+	if got := runningAtReport.Load(); got != 0 {
+		t.Fatalf("the running flag was still set at %d reports, want 0", got)
+	}
+	if got := st.listCalls.Load(); got != 2 {
+		t.Fatalf("lists = %d, want 2", got)
+	}
+}
+
 func TestReplayRejectFanOutsPassIsBounded(t *testing.T) {
 	const budget = 300 * time.Millisecond
 	const slack = 700 * time.Millisecond
