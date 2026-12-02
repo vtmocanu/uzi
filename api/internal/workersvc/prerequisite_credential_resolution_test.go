@@ -131,8 +131,14 @@ func TestPrerequisiteBindingHandsTheBrokerAMintedInstallationToken(t *testing.T)
 			out = map[string]any{"app_id": 42, "id": 73}
 		case "/app/installations/73/access_tokens":
 			mints++
+			var body struct {
+				RepositoryIDs []int64 `json:"repository_ids"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.RepositoryIDs) != 1 || body.RepositoryIDs[0] != 1 {
+				t.Errorf("the broker token must be minted for the run's repository ID, got %v (%v)", body.RepositoryIDs, err)
+			}
 			out = map[string]any{"token": minted, "expires_at": time.Now().Add(time.Hour), "permissions": permissions,
-				"repositories": []map[string]any{{"name": "widgets", "id": 1}}}
+				"repositories": []map[string]any{{"name": "widgets", "full_name": "acme/widgets", "id": 1}}}
 		default:
 			t.Errorf("unexpected App endpoint %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -152,6 +158,8 @@ func TestPrerequisiteBindingHandsTheBrokerAMintedInstallationToken(t *testing.T)
 	m.conn.ForgeType = "github"
 	m.conn.BaseUrl = "https://github.com"
 	m.repo.PathWithNamespace = "acme/widgets"
+	m.repo.ForgeProjectID = 1
+	m.repo.WebUrl = "https://github.com/acme/widgets"
 
 	b, err := s.prerequisiteBinding(context.Background(), m, m.row, true)
 	if err != nil {

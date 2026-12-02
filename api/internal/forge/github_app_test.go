@@ -447,6 +447,28 @@ func TestGitHubAppSecretValuesStayBounded(t *testing.T) {
 	}
 }
 
+// Failed refreshes each record a signed JWT. However many fail, the held token is still valid and
+// must stay in the redaction set.
+func TestGitHubAppFailedMintsDoNotEvictTheHeldToken(t *testing.T) {
+	f := newAppAuthFixture(t)
+	held, _, err := f.auth.credential(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.failPath = "/app"
+	for range githubAppDynamicSecrets * 2 {
+		if _, _, err := f.auth.mint(context.Background()); err == nil {
+			t.Fatal("fixture did not fail the mint")
+		}
+	}
+	if !containsAppTestSecret(f.auth.secretValues(), held) {
+		t.Fatal("failed mints evicted the held installation token from redaction")
+	}
+	if got := newRedactor(f.auth.secretValues()...).string("echo " + held); strings.Contains(got, held) {
+		t.Fatal("the held installation token was not redacted")
+	}
+}
+
 // A refresh makes three upstream calls. Nothing else on the connection may wait on them: reading the
 // redaction list (which every API call on the connection does) must return while a mint is in flight.
 func TestGitHubAppRefreshDoesNotBlockOtherReaders(t *testing.T) {
@@ -592,8 +614,9 @@ func TestGitHubAppTransportPinsOriginAndPreservesRequest(t *testing.T) {
 
 func TestResolveGitCredentialPreservesPATAndRejectsAppDestination(t *testing.T) {
 	pat := "classic-credential-canary"
+	repo := GitRepo{Path: "acme/widgets", ID: 1, CloneURL: "https://github.com/acme/widgets.git"}
 	for _, kind := range []Type{TypeGitHub, TypeGitLab, TypeForgejo} {
-		got, expires, err := ResolveGitCredentialWithExpiry(context.Background(), kind, "https://forge.example", pat, time.Second)
+		got, expires, err := ResolveRepoGitCredentialWithExpiry(context.Background(), kind, "https://forge.example", pat, repo, time.Second)
 		if err != nil || got != pat || !expires.IsZero() {
 			t.Fatalf("PAT path changed for %s: %v", kind, err)
 		}
@@ -601,7 +624,7 @@ func TestResolveGitCredentialPreservesPATAndRejectsAppDestination(t *testing.T) 
 	c, _ := appTestCredential(t)
 	for _, kind := range []Type{TypeGitLab, TypeForgejo, TypeGitHub} {
 		for _, base := range []string{"https://unrelated.example", "http://github.com"} {
-			got, _, err := ResolveGitCredentialWithExpiry(context.Background(), kind, base, appTestDocument(t, c), time.Second)
+			got, _, err := ResolveRepoGitCredentialWithExpiry(context.Background(), kind, base, appTestDocument(t, c), repo, time.Second)
 			if err == nil || got != "" {
 				t.Fatalf("App credential allowed at %s %s", kind, base)
 			}

@@ -321,8 +321,8 @@ func (s *Service) prerequisiteBinding(ctx context.Context, q PrerequisiteStore, 
 		if err != nil {
 			return prerequisiteBinding{}, errors.New("prerequisite: credential unavailable")
 		}
-		token, _, err := forge.ResolveRepoGitCredentialWithExpiry(
-			ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext), repo.PathWithNamespace, 20*time.Second)
+		token, _, err := forge.ResolveRepoGitCredentialWithExpiry(ctx, forge.Type(conn.ForgeType), conn.BaseUrl, string(plaintext),
+			forge.GitRepo{Path: repo.PathWithNamespace, ID: repo.ForgeProjectID, CloneURL: b.clone}, 20*time.Second)
 		if err != nil {
 			return prerequisiteBinding{}, fmt.Errorf("prerequisite: credential could not be resolved: %w", err)
 		}
@@ -431,7 +431,7 @@ func (s *Service) prerequisitePrepare(ctx context.Context, q PrerequisiteStore, 
 		return retry(false)
 	}
 	prepared, err := pushbroker.PreparePrereqCreate(op, pushbroker.PrereqCreateOptions{
-		CloneURL: b.clone, Username: b.connection.BotUsername, PAT: b.pat, DefaultBranch: b.repo.DefaultBranch.String, CaptureID: row.CaptureID,
+		CloneURL: b.clone, Username: gitCredentialUsername(b.connection.ForgeType, b.connection.BotUsername, b.pat), PAT: b.pat, DefaultBranch: b.repo.DefaultBranch.String, CaptureID: row.CaptureID,
 	})
 	identityErr := b.validate(op, driver)
 	oc()

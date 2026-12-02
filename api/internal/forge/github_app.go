@@ -42,8 +42,12 @@ func IsGitHubAppCredential(credential string) bool {
 	return strings.HasPrefix(strings.TrimSpace(credential), "{")
 }
 
-// ConnectionSecretValues lets API-side evidence scrubbers cover App keys and
-// every minted token without returning plaintext credentials to their callers.
+// ConnectionSecretValues lets API-side evidence scrubbers cover App keys and minted tokens without
+// returning plaintext credentials to their callers. For an App connection it covers the stored
+// document, its PEM key and key lines, and the recent JWTs and held tokens of every provider for
+// this connection still in the provider cache: the connection-wide provider and each
+// repository-scoped one. The cache is cleared when it passes githubAppCacheLimit entries, so a
+// token minted by a provider dropped then is no longer listed, though it stays valid until expiry.
 func ConnectionSecretValues(credential string) []string {
 	values := []string{credential}
 	if IsGitHubAppCredential(credential) {
@@ -55,8 +59,25 @@ func ConnectionSecretValues(credential string) []string {
 				}
 			}
 		}
+		for _, provider := range repoProvidersFor(credential) {
+			values = append(values, provider.secretValues()...)
+		}
 	}
 	return values
+}
+
+// repoProvidersFor returns the cached repository-scoped providers minted from one stored credential.
+func repoProvidersFor(credential string) []*githubAppAuth {
+	base := githubAppCacheKey(credential)
+	githubAppCache.Lock()
+	defer githubAppCache.Unlock()
+	var providers []*githubAppAuth
+	for _, p := range githubAppCache.entries {
+		if p.repoID > 0 && p.baseKey == base {
+			providers = append(providers, p)
+		}
+	}
+	return providers
 }
 
 func parseGitHubAppCredential(value string) (GitHubAppCredential, *rsa.PrivateKey, error) {
@@ -126,15 +147,19 @@ const (
 )
 
 type githubAppAuth struct {
-	config        GitHubAppCredential
-	key           *rsa.PrivateKey
-	apiURL        string
-	client        *http.Client
-	refreshMu     sync.Mutex // serializes token minting; never held with mu across an upstream call
-	mu            sync.Mutex // guards the fields below
-	token         string
-	expires       time.Time
-	slug          string
+	config    GitHubAppCredential
+	key       *rsa.PrivateKey
+	apiURL    string
+	client    *http.Client
+	baseKey   string     // cache key of the stored connection credential this provider was built from
+	repoID    int64      // > 0 for a repository-scoped provider: mint and verify by this repository ID
+	refreshMu sync.Mutex // serializes token minting; never held with mu across an upstream call
+	mu        sync.Mutex // guards the fields below
+	token     string
+	expires   time.Time
+	slug      string
+	// fullName is the "owner/name" GitHub returned for repoID at the last mint.
+	fullName      string
 	permissions   map[string]string
 	repositoryIDs map[int64]bool
 	secrets       []string
@@ -146,14 +171,34 @@ var githubAppCache = struct {
 	entries map[string]*githubAppAuth
 }{entries: map[string]*githubAppAuth{}}
 
+// githubAppCacheLimit bounds the provider cache independently of the number of reconnect attempts
+// and repositories.
+const githubAppCacheLimit = 128
+
 const defaultGitHubAppAPIBase = "https://api.github.com"
 
 // githubAppAPIBase is guarded by githubAppCache's lock and changes only under test.
 var githubAppAPIBase = defaultGitHubAppAPIBase
 
-func githubAppProvider(value string, timeout time.Duration) (*githubAppAuth, error) {
+func githubAppCacheKey(value string) string {
 	hash := sha256.Sum256([]byte(value))
-	cacheKey := hex.EncodeToString(hash[:])
+	return hex.EncodeToString(hash[:])
+}
+
+// githubAppProvider is the connection-wide provider: its token covers every repository on the
+// connection. Only the API's own forge client uses it, and its token never leaves the API.
+func githubAppProvider(value string, timeout time.Duration) (*githubAppAuth, error) {
+	return cachedGitHubAppProvider(githubAppCacheKey(value), value, value, 0, timeout)
+}
+
+// githubAppRepoProvider is the provider for one repository: scoped is the stored credential narrowed
+// to that repository's name, and repoID is the repository GitHub must mint and return the token for.
+func githubAppRepoProvider(stored, scoped string, repoID int64, timeout time.Duration) (*githubAppAuth, error) {
+	key := githubAppCacheKey(scoped + "\x00" + strconv.FormatInt(repoID, 10))
+	return cachedGitHubAppProvider(key, githubAppCacheKey(stored), scoped, repoID, timeout)
+}
+
+func cachedGitHubAppProvider(cacheKey, baseKey, value string, repoID int64, timeout time.Duration) (*githubAppAuth, error) {
 	githubAppCache.Lock()
 	defer githubAppCache.Unlock()
 	if p := githubAppCache.entries[cacheKey]; p != nil {
@@ -163,8 +208,8 @@ func githubAppProvider(value string, timeout time.Duration) (*githubAppAuth, err
 	if err != nil {
 		return nil, err
 	}
-	// Cache is bounded independently of the number of reconnect attempts.
-	if len(githubAppCache.entries) >= 128 {
+	p.baseKey, p.repoID = baseKey, repoID
+	if len(githubAppCache.entries) >= githubAppCacheLimit {
 		clear(githubAppCache.entries)
 	}
 	githubAppCache.entries[cacheKey] = p
@@ -181,10 +226,16 @@ func newGitHubAppAuth(value, apiURL string, timeout time.Duration) (*githubAppAu
 	return &githubAppAuth{config: c, key: key, apiURL: strings.TrimRight(apiURL, "/"), client: client, now: time.Now, secrets: []string{value, c.PrivateKey}}, nil
 }
 
+// secretValues always includes the held installation token, even after failed mints have rolled it
+// out of the bounded list, because it stays valid until it expires.
 func (a *githubAppAuth) secretValues() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return slices.Clone(a.secrets)
+	values := slices.Clone(a.secrets)
+	if a.token != "" && !slices.Contains(values, a.token) {
+		values = append(values, a.token)
+	}
+	return values
 }
 
 func (a *githubAppAuth) appRequest(ctx context.Context, method, path string, body any, out any, bearer string) error {
@@ -239,8 +290,8 @@ func (a *githubAppAuth) cachedCredential() (string, time.Time, bool) {
 }
 
 // rememberSecret records a value the redactor must scrub. Only the most recent githubAppDynamicSecrets
-// signed JWTs and tokens are kept: older ones have expired, and an unbounded list would grow for as
-// long as a cached provider lives.
+// signed JWTs and tokens are kept, so the list cannot grow for as long as a cached provider lives. A
+// signed JWT expires within minutes. The held token can outlive its slot, so secretValues adds it back.
 func (a *githubAppAuth) rememberSecret(value string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -302,14 +353,23 @@ func (a *githubAppAuth) mint(ctx context.Context) (string, time.Time, error) {
 		ExpiresAt    time.Time         `json:"expires_at"`
 		Permissions  map[string]string `json:"permissions"`
 		Repositories []struct {
-			Name string `json:"name"`
-			ID   int64  `json:"id"`
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+			ID       int64  `json:"id"`
 		} `json:"repositories"`
 	}
+	// A repository-scoped provider names its repository by ID, so a same-name repository under
+	// another owner cannot be the one minted for.
 	request := struct {
-		Repositories []string          `json:"repositories"`
-		Permissions  map[string]string `json:"permissions"`
-	}{a.config.Repositories, githubAppPermissions()}
+		Repositories  []string          `json:"repositories,omitempty"`
+		RepositoryIDs []int64           `json:"repository_ids,omitempty"`
+		Permissions   map[string]string `json:"permissions"`
+	}{Permissions: githubAppPermissions()}
+	if a.repoID > 0 {
+		request.RepositoryIDs = []int64{a.repoID}
+	} else {
+		request.Repositories = a.config.Repositories
+	}
 	if err = a.appRequest(ctx, http.MethodPost, path+"/access_tokens", request, &result, signed); err != nil {
 		return "", time.Time{}, err
 	}
@@ -345,10 +405,19 @@ func (a *githubAppAuth) mint(ctx context.Context) (string, time.Time, error) {
 			return "", time.Time{}, errors.New("github app: installation token includes an unexpected repository")
 		}
 	}
+	var fullName string
+	if a.repoID > 0 {
+		// The scoped document holds exactly one name, so the checks above leave exactly one repository.
+		got := result.Repositories[0]
+		if got.ID != a.repoID || !validFullName(got.FullName, got.Name) {
+			return "", time.Time{}, ErrRepoIdentityMismatch
+		}
+		fullName = got.FullName
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.repositoryIDs = ids
-	a.token, a.expires, a.slug, a.permissions = result.Token, result.ExpiresAt, app.Slug, result.Permissions
+	a.token, a.expires, a.slug, a.permissions, a.fullName = result.Token, result.ExpiresAt, app.Slug, result.Permissions, fullName
 	return a.token, a.expires, nil
 }
 
@@ -376,10 +445,9 @@ func (t githubAppTransport) RoundTrip(req *http.Request) (*http.Response, error)
 var ErrRepoNotInConnection = errors.New("github app: repository is not covered by this connection")
 
 // ScopeCredentialToRepo narrows an App credential document to the one repository named by repoPath
-// ("owner/name"). The narrowed document mints a token for that repository alone, and the provider
-// cache, keyed by the whole document, keeps one entry per repository. A PAT, which cannot be narrowed,
-// is returned unchanged. The credential lists bare repository names because one installation belongs
-// to one account, so the owner is implied by the installation and only the name is matched here.
+// ("owner/name"). A PAT, which cannot be narrowed, is returned unchanged. The credential lists bare
+// repository names, so only the name is matched here. The owner is checked after the mint, when
+// GitHub returns the repository ID and "owner/name" (ResolveRepoGitCredentialWithExpiry).
 func ScopeCredentialToRepo(credential, repoPath string) (string, error) {
 	if !IsGitHubAppCredential(credential) {
 		return credential, nil
@@ -405,28 +473,66 @@ func ScopeCredentialToRepo(credential, repoPath string) (string, error) {
 	return "", ErrRepoNotInConnection
 }
 
-// ResolveRepoGitCredentialWithExpiry is ResolveGitCredentialWithExpiry for one run: an App connection
-// yields a token limited to repoPath, where a PAT passes through as stored.
-func ResolveRepoGitCredentialWithExpiry(ctx context.Context, forgeType Type, baseURL, credential, repoPath string, timeout time.Duration) (string, time.Time, error) {
-	scoped, err := ScopeCredentialToRepo(credential, repoPath)
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	return ResolveGitCredentialWithExpiry(ctx, forgeType, baseURL, scoped, timeout)
+// ErrRepoIdentityMismatch means GitHub minted for a different repository than the run's, or the Git
+// destination is not the canonical URL of the repository GitHub verified.
+var ErrRepoIdentityMismatch = errors.New("github app: repository identity or Git destination does not match the verified repository")
+
+// validFullName reports whether fullName is "owner/name" for the given repository name.
+func validFullName(fullName, name string) bool {
+	owner, repo, ok := strings.Cut(fullName, "/")
+	return ok && owner != "" && !strings.Contains(repo, "/") && strings.EqualFold(repo, name)
 }
 
-// ResolveGitCredentialWithExpiry resolves a sealed connection's decrypted value
-// at the last API-side handoff. App private keys must never become forge_pat.
-func ResolveGitCredentialWithExpiry(ctx context.Context, forgeType Type, baseURL, credential string, timeout time.Duration) (string, time.Time, error) {
+// GitRepo is the one repository a Git credential is resolved for.
+type GitRepo struct {
+	Path     string // "owner/name" as stored on the repository row
+	ID       int64  // the forge's numeric repository ID (ForgeProjectID)
+	CloneURL string // the URL the Git transport will connect to
+}
+
+// checkAppGitDestination requires the canonical HTTPS GitHub URL for the verified repository.
+func checkAppGitDestination(cloneURL, fullName string) error {
+	u, err := url.Parse(cloneURL)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !strings.EqualFold(u.Path, "/"+fullName+".git") {
+		return ErrRepoIdentityMismatch
+	}
+	return nil
+}
+
+// ResolveRepoGitCredentialWithExpiry resolves a sealed connection's decrypted value for one
+// repository at the last API-side handoff. App private keys must never become forge_pat. A PAT
+// passes through as stored. An App connection yields an installation token minted for repo.ID
+// alone, and only when GitHub returns that ID, its "owner/name" matches repo.Path and repo.CloneURL
+// is that repository's canonical HTTPS URL. A renamed repository therefore fails closed until its
+// row and the connection's repository list carry the new name.
+func ResolveRepoGitCredentialWithExpiry(ctx context.Context, forgeType Type, baseURL, credential string, repo GitRepo, timeout time.Duration) (string, time.Time, error) {
 	if !IsGitHubAppCredential(credential) {
 		return credential, time.Time{}, nil
 	}
 	if forgeType != TypeGitHub || !isDefaultGitHubBase(baseURL) || strings.HasPrefix(baseURL, "http:") {
 		return "", time.Time{}, errors.New("github app: only github.com is supported")
 	}
-	provider, err := githubAppProvider(credential, timeout)
+	if repo.ID <= 0 {
+		return "", time.Time{}, ErrRepoIdentityMismatch
+	}
+	scoped, err := ScopeCredentialToRepo(credential, repo.Path)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	return provider.credential(ctx)
+	provider, err := githubAppRepoProvider(credential, scoped, repo.ID, timeout)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	token, expires, err := provider.credential(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	provider.mu.Lock()
+	fullName := provider.fullName
+	provider.mu.Unlock()
+	if !strings.EqualFold(fullName, repo.Path) || checkAppGitDestination(repo.CloneURL, fullName) != nil {
+		return "", time.Time{}, ErrRepoIdentityMismatch
+	}
+	return token, expires, nil
 }
