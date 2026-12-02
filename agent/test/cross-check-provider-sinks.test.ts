@@ -782,45 +782,30 @@ describe("the claim's logger is a final sink: a record that carries the key is w
         return planText;
       } });
       assertFailedOnly(d, "plan");
-      const written = rec.lines.map((l) => (l as Record<string, unknown>)["msg"]);
+      const lines = rec.lines as Array<Record<string, unknown>>;
+      const written = lines.map((l) => l["msg"]);
       assert.ok(written.includes("clean"), "a clean record passes through");
-      for (const refused of ["value", "name", "child", "instance", "error object"]) assert.equal(written.includes(refused), false, refused + " was not written");
-      assert.equal(written.filter((m) => m === LOG_WITHHELD).length, 5, "each refused record was replaced by the fixed one");
+      assert.equal((lines.find((l) => l["msg"] === "error object")?.["error"] as Record<string, unknown> | undefined)?.["message"], "plain");
+      for (const refused of ["value", "name", "child", "instance"]) assert.equal(written.includes(refused), false, refused + " was not written");
+      assert.equal(written.filter((m) => m === LOG_WITHHELD).length, 4, "each refused record was replaced by the fixed one");
       assert.equal(JSON.stringify(rec.lines).includes(KEY), false, "no recorded line carries the key, the child's base fields included");
     });
 
-    // W: the fields are read ONCE, into a snapshot, and the snapshot is what is checked and what is written. A getter that answers the
-    // check with a clean value and the write with the key (or the other way round) is the attack; which read of the getter the check
-    // makes, and which the write, is the logger's business, so the probe sweeps the number of reads before the answer changes.
-    it("a getter that changes its answer between reads never gets the key written: top level, nested and a child's, in both directions", async () => {
+    it("withholds top-level, nested and child accessors without invoking them", async () => {
       const rec = recordingLogger();
       const log: Logger = { ...rec.logger };
-      const answers = (first: string, then: string, reads: number): (() => string) => { let n = 0; return () => (n++ < reads ? first : then); };
-      const probes: string[] = [];
+      let reads = 0;
+      const fields = { get v() { reads++; return "fixture"; } };
       const d = await drive({ stage: "plan", key: KEY, log, script: async ({ log: claimLog }) => {
-        for (const [direction, first, then] of [["clean-then-key", "clean", KEY], ["key-then-clean", KEY, "clean"]] as const) {
-          for (let reads = 0; reads <= 7; reads++) {
-            const next = answers(first, then, reads);
-            claimLog!.warn(`top ${direction} ${reads}`, { get v() { return next(); } });
-            const nextNested = answers(first, then, reads);
-            claimLog!.warn(`nested ${direction} ${reads}`, { outer: { get v() { return nextNested(); } } });
-            const nextChild = answers(first, then, reads);
-            claimLog!.child({ get at() { return nextChild(); } }).warn(`child ${direction} ${reads}`);
-            probes.push(`top ${direction} ${reads}`, `nested ${direction} ${reads}`, `child ${direction} ${reads}`);
-          }
-        }
+        claimLog!.warn("top accessor", fields);
+        claimLog!.warn("nested accessor", { outer: fields });
+        claimLog!.child(fields).warn("child accessor");
         return planText;
       } });
-      assert.equal(JSON.stringify(rec.lines).includes(KEY), false, "no recorded line carries the key, however the getter answers");
-      const lines = rec.lines as Array<Record<string, unknown>>;
-      const written = new Set(lines.map((l) => l["msg"]));
-      const withheld = probes.filter((p) => !written.has(p));
-      assert.equal(lines.filter((l) => l["msg"] === LOG_WITHHELD).length, withheld.length, "each probe was written whole or replaced by exactly one fixed record");
-      assert.ok(withheld.length > 0, "and a getter that answers with the key is withheld, not written");
-      const probed = (line: Record<string, unknown>): unknown => line["v"] ?? (line["outer"] as Record<string, unknown> | undefined)?.["v"] ?? line["at"];
-      for (const p of probes.filter((q) => written.has(q))) {
-        assert.equal(probed(lines.find((l) => l["msg"] === p)!), "clean", `${p} was written as the clean value it was checked as`);
-      }
+      assert.equal(reads, 0);
+      const written = (rec.lines as Array<Record<string, unknown>>).map((l) => l["msg"]);
+      assert.equal(written.filter((m) => m === LOG_WITHHELD).length, 3);
+      for (const msg of ["top accessor", "nested accessor", "child accessor"]) assert.equal(written.includes(msg), false);
       assertFailedOnly(d, "plan");
     });
 

@@ -6,7 +6,8 @@
 // from the final serialized line, so an accidental `log.info("...", { url })`
 // that embedded a token cannot leak it.
 
-import { boundedWalk, PAYLOAD_WALK_LIMITS, scanJsonText } from "./bounded-json.js";
+import { types } from "node:util";
+import { PAYLOAD_WALK_LIMITS, scanJsonText } from "./bounded-json.js";
 import { goHtmlEscaped, makeProviderKeyCheck, makeProviderRawCheck } from "./provider-verdict-guard.js";
 import { LiteralIndex, PER_SECRET_MAX, REDACTION_WITHHELD, replaceSpans, runWithinBudget, spansOfEach } from "./redact.js";
 
@@ -191,24 +192,129 @@ class SecretRegistry {
   }
 }
 
+/**
+ * Copy only bounded, inert data into a guarded record. Reading descriptors avoids evaluating getters.
+ * The copy has no prototypes or callable members, so serialization cannot run caller code or reread it.
+ */
+export function snapshotLogRecord(...sources: Record<string, unknown>[]): Record<string, unknown> | undefined {
+  const { maxDepth, maxNodes, maxStringUnits } = PAYLOAD_WALK_LIMITS;
+  const refused = Symbol("log snapshot refused");
+  const ancestors = new WeakSet<object>();
+  let nodes = 1;
+  let stringUnits = 0;
+
+  const charge = (text: string): string => {
+    stringUnits += text.length;
+    if (stringUnits > maxStringUnits) throw refused;
+    return text;
+  };
+
+  const copyValue = (value: unknown, depth: number): unknown => {
+    if (++nodes > maxNodes) throw refused;
+    switch (typeof value) {
+      case "string": return charge(value);
+      case "bigint": return charge("[BigInt]");
+      case "symbol": return charge("[Symbol]");
+      case "function": return charge("[Function]");
+      case "object": break;
+      default: return value;
+    }
+    if (value === null) return null;
+    if (depth >= maxDepth || types.isProxy(value)) throw refused;
+    if (ancestors.has(value)) return charge("[Circular]");
+
+    const prototype: unknown = Object.getPrototypeOf(value);
+    const isArray = Array.isArray(value);
+    const isError = types.isNativeError(value);
+    if (!isError && prototype !== null && prototype !== (isArray ? Array.prototype : Object.prototype)) throw refused;
+    rejectSerializer(value);
+
+    ancestors.add(value);
+    let result: unknown;
+    if (isArray) {
+      const length = value.length;
+      if (length > maxNodes - nodes) throw refused;
+      const array: unknown[] = [];
+      Object.setPrototypeOf(array, null);
+      for (let i = 0; i < length; i++) {
+        const element = Object.getOwnPropertyDescriptor(value, i);
+        if (element && !("value" in element)) throw refused;
+        array[i] = copyValue(element?.value, depth + 1);
+      }
+      result = array;
+    } else {
+      const record = Object.create(null) as Record<string, unknown>;
+      if (isError) {
+        const name = errorText(value, "name") ?? (
+          prototype && typeof prototype === "object" && !types.isProxy(prototype) ? errorText(prototype, "name") : undefined
+        );
+        record[charge("name")] = copyValue(name ?? "Error", depth + 1);
+        record[charge("message")] = copyValue(errorText(value, "message") ?? "", depth + 1);
+        record[charge("stack")] = copyValue(errorText(value, "stack") ?? "[Stack unavailable]", depth + 1);
+      }
+      copyFields(value, record, depth + 1, isError);
+      result = record;
+    }
+    ancestors.delete(value);
+    return result;
+  };
+
+  function copyFields(source: object, target: Record<string, unknown>, depth: number, isError = false): void {
+    if (isError) {
+      // An Error subclass may have an arbitrary prototype, including a proxy.
+      for (const key of Object.keys(source)) {
+        if (key !== "name" && key !== "message" && key !== "stack") copyField(key);
+      }
+    } else {
+      for (const key in source) copyField(key);
+    }
+
+    function copyField(key: string): void {
+      const field = Object.getOwnPropertyDescriptor(source, key);
+      if (!field) return;
+      if (!("value" in field)) throw refused;
+      target[charge(key)] = copyValue(field.value, depth);
+    }
+  }
+
+  function rejectSerializer(source: object): void {
+    const serializer = Object.getOwnPropertyDescriptor(source, "toJSON");
+    if (serializer && (!("value" in serializer) || typeof serializer.value === "function")) throw refused;
+  }
+
+  function errorText(error: object, key: string): string | undefined {
+    const field = Object.getOwnPropertyDescriptor(error, key);
+    return field && typeof field.value === "string" ? field.value : undefined;
+  }
+
+  try {
+    const record = Object.create(null) as Record<string, unknown>;
+    for (const source of sources) {
+      if (types.isProxy(source)) return undefined;
+      const prototype: unknown = Object.getPrototypeOf(source);
+      if (prototype !== Object.prototype && prototype !== null) return undefined;
+      rejectSerializer(source);
+      ancestors.add(source);
+      copyFields(source, record, 1);
+      ancestors.delete(source);
+    }
+    return record;
+  } catch {
+    return undefined;
+  }
+}
+
 class ConsoleLogger implements Logger {
   constructor(
     private readonly minLevel: number,
     private readonly registry: SecretRegistry,
-    private readonly base: Record<string, unknown>,
+    private readonly base: Record<string, unknown> | undefined,
     private readonly guard?: GuardState,
   ) {}
 
   private emit(level: LogLevel, msg: string, fields?: Record<string, unknown>): void {
     if (LEVEL_ORDER[level] < this.minLevel) return;
     const ts = new Date().toISOString();
-    const record = {
-      ts,
-      level,
-      msg,
-      ...this.base,
-      ...fields,
-    };
     // Over the redaction work budget the whole record is withheld: a fixed, valid JSON line with no base or fields
     // (redactionWithheldLine, which takes the logger's own `ts`: `record.ts` is not used because a base or call-field `ts` overrides it).
     // PRD #4322 D33: a guarded logger bounds the complete record BEFORE anything serializes it, scrubs the line, writes it
@@ -223,8 +329,8 @@ class ConsoleLogger implements Logger {
     // through the same checks. When only the second scrub runs over budget, the line the first scrub left is still checked, and a key
     // there writes the key-withheld line, not the budget line.
     const line = this.guard === undefined
-      ? this.registry.scrub(JSON.stringify(record)) ?? redactionWithheldLine(ts, level)
-      : this.guardedLine(this.guard, record, ts, level);
+      ? this.registry.scrub(JSON.stringify({ ts, level, msg, ...this.base, ...fields })) ?? redactionWithheldLine(ts, level)
+      : this.guardedLine(this.guard, this.base && snapshotLogRecord({ ts, level, msg }, this.base, fields ?? {}), ts, level);
     // stderr for warn/error, stdout otherwise — keeps machine-readable logs
     // greppable and lets a supervisor split streams.
     if (level === "warn" || level === "error") process.stderr.write(line + "\n");
@@ -232,8 +338,8 @@ class ConsoleLogger implements Logger {
   }
 
   /** The line to write for `record` under `state`; the withheld lines carry the logger's own `ts` and `level`, never the record's. */
-  private guardedLine(state: GuardState, record: object, ts: string, level: LogLevel): string {
-    const lines = boundedWalk(record, PAYLOAD_WALK_LIMITS).ok ? this.scrubbedAsciiLines(record, ts, level) : undefined;
+  private guardedLine(state: GuardState, record: object | undefined, ts: string, level: LogLevel): string {
+    const lines = record === undefined ? undefined : this.scrubbedAsciiLines(record, ts, level);
     // The raw characters (as written, and with Go's HTML escapes written out) and the decoded string tokens are all checked: the
     // registry's scrub and the raw check read the serialization, in which a control character inside a key is an escape sequence (a
     // backslash-u-0000), so a split key reads as no key at all; the tokens are decoded first.
@@ -266,7 +372,8 @@ class ConsoleLogger implements Logger {
   redactDiagnostic(text: string): string { return this.registry.scrub(text) ?? REDACTION_WITHHELD; }
 
   child(fields: Record<string, unknown>): Logger {
-    return new ConsoleLogger(this.minLevel, this.registry, { ...this.base, ...fields }, this.guard);
+    const base = this.guard === undefined ? { ...this.base, ...fields } : this.base && snapshotLogRecord(this.base, fields);
+    return new ConsoleLogger(this.minLevel, this.registry, base, this.guard);
   }
 
   /** A guard added to one this logger already has covers both: either key refuses the record and both are told, so a

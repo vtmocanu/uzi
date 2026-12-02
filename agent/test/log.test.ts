@@ -420,33 +420,79 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       }
     });
 
-    it("an over-bound array is read only for its length", () => {
-      // Ten times the node budget: a sparse array costs the walk one read of its length however long it is.
+    it("bounds a sparse array before reading elements and refuses proxies without invoking them", () => {
       const sparse: unknown[] = [];
       sparse.length = 16_384 * 10;
-      const reads: string[] = [];
+      let reads = 0;
+      Object.defineProperty(sparse, "0", { get() { reads++; return 0; } });
+      const proxy = new Proxy(sparse, { get(target, key, receiver) {
+        reads++;
+        return Reflect.get(target, key, receiver);
+      } });
       const { log, refusals } = guardedLogger();
-      withheldRecord(capture(() => log.info("big", { rows: new Proxy(sparse, { get(t, k, r) { reads.push(String(k)); return Reflect.get(t, k, r); } }) })));
-      assert.equal(reads.length, 1, `only the length was read (first reads: ${reads.slice(0, 3).join(",")})`);
-      assert.equal(reads[0], "length");
-      assert.equal(refusals.count, 1);
+      withheldRecord(capture(() => log.info("big", { rows: sparse })));
+      withheldRecord(capture(() => log.info("proxy", { rows: proxy })));
+      assert.equal(reads, 0);
+      assert.equal(refusals.count, 2);
     });
 
-    it("a cyclic field is withheld rather than thrown, where an unguarded logger throws", () => {
+    it("uses a circular marker for a guarded record and keeps the unguarded behavior", () => {
       const cyclic: Record<string, unknown> = {};
       cyclic["self"] = cyclic;
       assert.throws(() => capture(() => createLogger("info").info("x", { cyclic })), TypeError);
       const { log, refusals } = guardedLogger();
-      withheldRecord(capture(() => log.info("x", { cyclic })));
-      assert.equal(refusals.count, 1);
+      assert.deepEqual(only(capture(() => log.info("x", { cyclic })))["cyclic"], { self: "[Circular]" });
+      assert.equal(refusals.count, 0);
     });
 
-    it("a value the walk cannot vouch for (a Date, an Error, a class instance) is withheld too", () => {
-      for (const value of [new Date(0), new Error("boom"), new (class Holder { v = 1; })()]) {
+    it("withholds instances outside the supported guarded log shapes", () => {
+      for (const value of [new Date(0), new (class Holder { v = 1; })()]) {
         const { log, refusals } = guardedLogger();
         withheldRecord(capture(() => log.info("x", { value })));
         assert.equal(refusals.count, 1);
       }
+    });
+
+    it("withholds guarded serializer hooks and accessors without invoking them", () => {
+      const { log, refusals } = guardedLogger();
+      let calls = 0;
+      const serializer = Object.defineProperty({ detail: "fixture" }, "toJSON", {
+        value: () => { calls++; return { replacement: "fixture" }; },
+      });
+      const accessor = { get detail() { calls++; return "fixture"; } };
+      withheldRecord(capture(() => log.info("nested serializer", { serializer })));
+      withheldRecord(capture(() => log.info("top-level accessor", accessor)));
+      withheldRecord(capture(() => log.child(accessor).info("child accessor")));
+      assert.equal(calls, 0);
+      assert.equal(refusals.count, 3);
+    });
+
+    it("keeps safe Error fields and nested data in the guarded snapshot", () => {
+      const { log, refusals } = guardedLogger();
+      const secret = "guarded-error-fixture-secret";
+      log.addSecret(secret);
+      const error = new TypeError(secret);
+      Object.defineProperty(error, "stack", { value: "stack fixture", configurable: true });
+      const nested = Object.assign(Object.create(null), { value: { expected: true } });
+      const data = only(capture(() => log.child({ scope: "old" }).info("record", {
+        scope: "new", error, nested, values: [undefined, 1n, Symbol("fixture"), () => "unused"],
+      })));
+      assert.equal(data["scope"], "new");
+      assert.deepEqual(data["error"], { name: "TypeError", message: MASK, stack: "stack fixture" });
+      assert.deepEqual(data["nested"], { value: { expected: true } });
+      assert.deepEqual(data["values"], [null, "[BigInt]", "[Symbol]", "[Function]"]);
+      assert.equal(refusals.count, 0);
+    });
+
+    it("keeps Error name and message without invoking a lazy stack accessor", () => {
+      const error = new Error("fixture");
+      let calls = 0;
+      Object.defineProperty(error, "stack", { get: () => { calls++; return "lazy stack"; } });
+      const { log, refusals } = guardedLogger();
+      const data = only(capture(() => log.info("record", { error })));
+      assert.deepEqual(data["error"], { name: "Error", message: "fixture", stack: "[Stack unavailable]" });
+      assert.equal(calls, 0);
+      assert.equal(refusals.count, 0);
     });
 
     it("a scrubbed line that no longer parses is withheld: it cannot be decoded, so it is not trusted", () => {

@@ -12,7 +12,7 @@ import path from "node:path";
 import { RequestError, type WorkerClient, type PlanCrossCheckFindings } from "./client.js";
 import type { ClaimResponse } from "./protocol.js";
 import type { GitCache, CodeSnapshotBootCandidate } from "./git.js";
-import type { LogGuard, Logger } from "./log.js";
+import { snapshotLogRecord, type LogGuard, type Logger } from "./log.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
 import type { Outbox } from "./outbox.js";
 import { CODEX_USAGE_CHECKPOINT_EVENT, CodexCrossCheck, CrossCheckMalformedError, guardedProviderVerdict, validateCodeVerdict } from "./codex/cross-check.js";
@@ -72,38 +72,17 @@ function guardedClaimLog(base: Logger, guard: LogGuard): Logger {
 }
 
 /**
- * One data-only copy of `value`, or undefined when it does not fit PAYLOAD_WALK_LIMITS, cannot be serialized, or does not round-trip
- * to a plain, non-array object. The walk comes first, so nothing serializes a value past the limits; the copy is a JSON round trip,
- * which reads each member once more and leaves plain data (no getter, proxy or class instance of the caller's), and the copy is walked
- * again, because a getter may answer a second read with more than it answered the first. A `toJSON` (even a non-enumerable one, which
- * the walk does not see) can make the round trip a string or an array: spread into a record it would be checked as one thing
- * (a string spreads one character per member) and handed to the base logger as another, so it is no snapshot.
- */
-function dataSnapshot(value: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (!boundedWalk(value, PAYLOAD_WALK_LIMITS).ok) return undefined;
-  let copy: unknown;
-  try { copy = JSON.parse(JSON.stringify(value)); } catch { return undefined; }
-  if (typeof copy !== "object" || copy === null || Array.isArray(copy)) return undefined;
-  return boundedWalk(copy, PAYLOAD_WALK_LIMITS).ok ? copy as Record<string, unknown> : undefined;
-}
-
-/**
- * The guard for a logger with no `guarded` of its own (a test fake). A record whose fields do not fit the payload walk (it refuses a
- * Date, an Error or any class instance), or hold a form of the key in a decoded string, a member name or the serialized record
- * (makeProviderSerializationCheck), is replaced by a fixed record that names none of it, and the guard is told. The fields are taken
- * ONCE as a data-only snapshot, the snapshot is what is checked and the snapshot is what is written, so an accessor that answers
- * the check with one value cannot answer the write with another; a child's fields are snapshotted once too, and the same copy is
- * handed to the base logger and kept as the child's `bound`. A child whose fields cannot be bounded has `bound` null: every record of
- * it is withheld. Its secret registry and child loggers are the base logger's; the fixed record is written through `root`, the logger as
- * it was handed in, never through a child whose own fields would be written beside it. It cannot see what the base logger's own scrub
- * does to a record afterwards.
+ * The guard for a logger with no `guarded` of its own. Check inert snapshots of the call and child
+ * fields, and give the base logger the same data. The fixed refusal goes through the root logger
+ * without any child fields. This wrapper cannot check the base logger's own later transformations.
  */
 function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string, unknown> | null, root: Logger): Logger {
   const hit = makeProviderSerializationCheck(guard.forms);
   const write = (level: "debug" | "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>): void => {
-    const snapshot = fields === undefined ? undefined : dataSnapshot(fields);
-    const record = bound === null || (fields !== undefined && snapshot === undefined) ? undefined : { msg, ...bound, ...snapshot };
-    if (record !== undefined && boundedWalk(record, PAYLOAD_WALK_LIMITS).ok && !hit(record)) base[level](msg, snapshot);
+    const snapshot = fields === undefined ? undefined : snapshotLogRecord(fields);
+    const record = bound === null || (fields !== undefined && snapshot === undefined)
+      ? undefined : snapshotLogRecord({ msg }, bound, snapshot ?? {});
+    if (record !== undefined && !hit(record)) base[level](msg, snapshot);
     else { guard.onRefusal(); root[level](LOG_KEY_WITHHELD_MSG); }
   };
   return {
@@ -114,8 +93,9 @@ function fieldGuardedLogger(base: Logger, guard: LogGuard, bound: Record<string,
     addSecret: (secret) => { base.addSecret(secret); },
     removeSecret: (secret) => { base.removeSecret(secret); },
     child: (fields) => {
-      const snapshot = dataSnapshot(fields);
-      return fieldGuardedLogger(base.child(snapshot ?? {}), guard, snapshot === undefined || bound === null ? null : { ...bound, ...snapshot }, root);
+      const snapshot = snapshotLogRecord(fields);
+      const combined = bound === null || snapshot === undefined ? undefined : snapshotLogRecord(bound, snapshot);
+      return fieldGuardedLogger(base.child(snapshot ?? {}), guard, combined ?? null, root);
     },
     guarded: (extra) => fieldGuardedLogger(base, { forms: [...guard.forms, ...extra.forms], onRefusal: () => { guard.onRefusal(); extra.onRefusal(); } }, bound, root),
   };
