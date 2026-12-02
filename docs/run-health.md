@@ -300,7 +300,8 @@ only; it never stops, fails or requeues the run.
   - A repeated hold of the same shape is posted once until the next confirmed publish. A
     routine publish (tick, milestone or iteration) posts at most 16 distinct hold lines
     between confirmed publishes, then one `(further routine holds not shown until the next
-    publish)` line; the rest reach only the worker's log.
+    publish)` line; the rest reach only the worker's log. A hold whose error a later
+    failure replaced has its own budget of 16 lines and no notice; past it, nothing is posted.
   - When a run parks at `retained_recovery_adoption_failed` for the same reason, the owner
     sees the same kind of evidence on the run itself; see
     [What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed).

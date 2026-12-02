@@ -2439,6 +2439,8 @@ power loss.
 
 - A routine publish (tick, milestone, iteration) shows at most 16 distinct hold keys between confirmed
   publishes, then one notice, then the run log only, so a hold that keeps changing shape cannot fill the feed.
+  A hold line whose typed error a later failure replaced has its own 16-key budget, with no notice and no
+  run-log line past it.
   A sink publish (park, pause, capture, credential switch, shutdown) is deduped by key and never capped.
 - The dedupe key leaves out the attribution, and for `scanned_tip` the commit (only the moving tip), so a
   repeat of one finding stays one line.
@@ -2451,7 +2453,7 @@ power loss.
 
 - Paths are withheld on every #4918 evidence surface: the feed line, park record and run-log entry carry no
   path, and the CLI, TUI and web say "path withheld". The older #1932 push-block text, remediation prompt and
-  `secret_found` run-log fields are unchanged. A finding's path is attacker-authored repo text that can carry the
+  `secret_found` run-log fields still show paths (not covered by this withholding). A finding's path is attacker-authored repo text that can carry the
   secret itself or forged copy (`agent/src/secret-finding-render.ts`).
 - Live checkpoint evidence stays on the feed. The `publication_withheld` run-health flag (#4257) stays
   content-free, and a NULL-detail adoption park keeps the generic #4177 copy.
