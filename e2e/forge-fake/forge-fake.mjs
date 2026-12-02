@@ -1320,10 +1320,12 @@ const server = https.createServer(
       // cannot).
       const fjTimeline = rest.match(/^\/issues\/(\d+)\/timeline$/);
       if (method === "GET" && fjTimeline) {
+        // Paged like the real endpoint: the driver reads pages until an empty one.
         const evts = state.labelEvents[Number(fjTimeline[1])] || [];
-        return send(
+        return sendPage(
+          req,
           res,
-          200,
+          url,
           evts.map((e) => ({
             id: e.id,
             type: "label",
@@ -1332,6 +1334,8 @@ const server = https.createServer(
             label: { id: flabelId(e.label?.name || ""), name: e.label?.name || "" },
             created_at: e.created_at,
           })),
+          "limit",
+          50,
         );
       }
       // Repo label catalog (ListRepoLabels / EnsureLabels). GET returns every known
