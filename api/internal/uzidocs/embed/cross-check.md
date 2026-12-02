@@ -140,8 +140,11 @@ pin does not pin effort, and an effort pin does not pin model. Pins do not
 substitute models, clamp effort or retry on a default. The Claude cell
 configures the Claude checker that checks a Codex lead; at Default its model
 follows your Claude worker default. On a [Claude provider](./providers.md#cross-check-on-a-claude-provider)
-that model must be in the provider's map, and beside a Codex lead on a Codex provider the Claude
-checker needs a model of its own, so pin the Claude cell there.
+that model must be in the provider's map, and a checker with no model at all
+resolves `sonnet` through it. Only a vendor Claude checker (no Claude source)
+beside a Codex provider lead needs a model: a Cross-check pin, a Claude worker
+default or a lead template model. Pin the full model ID there, because the
+same-model guard compares an alias as written.
 
 ## 2. Wait for the checked plan
 
@@ -694,13 +697,13 @@ When either side of a check is bound to a provider, the server compares the
 models before delivering any credential. It covers a Codex checker and a Claude
 checker alike:
 
-- **Lead side.** A lead on a provider is identified by the model it sent,
-  resolved through the provider's frozen model map. A Claude lead on a provider
-  is identified by the model it requested. A Codex lead on a provider is
-  identified by the model it reported sending, which is its slot's mapped model,
-  and that report counts only if it equals some entry's mapped model in the
-  frozen map: a key name, a value the map does not hold or no report is
-  unresolved, and the key-or-default rule is not applied to it. A vendor lead
+- **Lead side.** A Claude lead on a provider is identified by the model it
+  requested, resolved through the provider's frozen model map. A Codex lead on a
+  provider is identified by the model it reported sending, which is its slot's
+  mapped model, and that report counts only if it equals some entry's mapped
+  model in the frozen map: a value no entry maps to, or no report, is
+  unresolved (a key name counts only when it equals some entry's mapped model),
+  and the key-or-default rule is not applied to it. A vendor lead
   is identified by the model its CLI reported, else the model it requested. All
   come from the lead's reported configuration for the check's own generation and
   phase (the highest-numbered record).
@@ -720,10 +723,10 @@ checker alike:
   reason is not shown beyond that; no new gate reason exists. Unknown identity
   is never treated as independence.
 
-A vendor Claude checker beside a Codex provider lead has no model unless you
-set one: with no Claude pin under
+A vendor Claude checker beside a Codex provider lead has no model when there is
+no Claude pin under
 [Settings → Models → Cross-check](./configuration.md#plan-cross-check-model-and-effort-pins),
-no Claude worker default and no template model, that check is always
+no Claude worker default and no lead template model; that check is then always
 unavailable. Pin the Claude cell to the full model ID.
 
 Accepted limits:
@@ -753,7 +756,9 @@ selected, usable Claude [model provider](./providers.md#cross-check-on-a-claude-
 (your own, an admin-shared definition, or an organization-funded one you are
 granted), it runs on that provider, frozen when the checker is created, with
 your provider key and no Anthropic token, whatever the lead itself runs on
-(#4322 M2). With no Claude source it uses your Anthropic token as before. A
+(#4322 M2). With no Claude source it uses your Anthropic token as before beside
+a vendor Codex lead; beside a Codex provider lead that pair is new, because a
+Claude checker was refused for a provider-bound lead before #4322 M2. A
 selected Claude source that is unusable makes the check unavailable instead of
 spending your Anthropic token: the plan takes the human gate and the code stage
 records the checker as unavailable with no verdict. These pairs run, at both
@@ -793,24 +798,33 @@ eval grading are unchanged.
 
 - **Masked.** A literal key in the verdict is delivered masked. That covers the
   key's JSON-escaped, `\/`, HTML-safe and percent-encoded spellings, and a
-  spelling split by control or ANSI characters inside one string.
+  spelling split inside one string by format characters (such as a zero-width
+  space), DEL or a C1 control character.
 - **Fails closed.** The check fails, with no verdict delivered, when the verdict
   has a duplicate JSON member or a structure past its size or nesting bound
   (malformed), or when a key is still readable after masking, including one
   written with escapes inside a member name or value, or when masking itself
-  produces a key. A final key check runs at the point each of the verdict, the
+  produces a key. A key split by a control or ANSI character fails the check
+  too: written as a JSON escape it is still readable after masking, and
+  written as a raw character below U+0020 the verdict is invalid JSON
+  (malformed). A final key check runs at the point each of the verdict, the
   run messages, the usage checkpoints and the log lines leaves the worker.
 - **Claude CLI output is scanned first.** For a Claude provider checker, the
   CLI's output is scanned structurally before the SDK parses each line. A line
   over 4 MiB, nested deeper than 64 levels, holding more than 65,536 values or
   holding a raw U+2028 or U+2029 is refused, and so is a result or init event
   past its size or nesting bound.
-- **Log lines are ASCII-only** while a provider-bound check runs: a character
-  past U+007F is written as a `\u` escape.
+- **The check's own log lines are written ASCII-only**: a character past U+007F
+  is written as a `\u` escape. The terminal outbox, the git cache and other runs
+  log through the worker's base logger and are not.
 - **A fixed diagnostic, never the key.** The checker run records one of these:
-  `provider_redaction_withheld`, `provider_key_residual`, `provider_key_sink`,
+  `provider_redaction_withheld`, `provider_key_residual`,
   `provider_frame_bound` and `provider_stdout_refused` for a failed check, and
-  `provider_key_shape` for an unavailable one.
+  `provider_key_shape` for an unavailable one. A key found in a message, a
+  usage checkpoint, a log line or the verdict body at delivery fails the check
+  with `provider_key_sink`, but that is raised after the check's message channel
+  has closed, so the run records only `model_error` and the code appears in the
+  worker's log.
 - **Key shape is refused up front.** A key made only of number characters or
   holding a quote, a backslash, a comma, a colon, a bracket or a brace makes the
   check unavailable (`provider_key_shape`) before any model or gateway request.
@@ -826,8 +840,10 @@ Not covered, by design:
   such as `\_`, a character reference such as `&#45;` and emphasis, so text with
   no form of the key can be shown as one.
 
-A worker released before #4322 M2 runs Codex provider checks without these
-checks and without the key-shape rule until it is upgraded.
+A worker released before #4322 M2 already masks the exact key forms in a
+Codex provider check's verdict, but runs it without the fail-closed checks above
+(duplicate and bound checks, residual or reconstructed keys, the message,
+checkpoint and log sinks) and without the key-shape rule until it is upgraded.
 
 ## Rolling out Codex-lead checks
 

@@ -198,8 +198,9 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
 - **Cross-check checkers run on your sources.** A plan or code check whose checker is Claude (the
   checker of a Codex lead) runs on your selected Claude source, and one whose checker is Codex on
   your selected Codex source, each frozen when the checker is created and never falling back to a
-  vendor credential. With no Claude source, a Claude checker uses your Anthropic token as before;
-  with no Codex source, a Codex checker uses your vendor Codex credential, even for an owner with a
+  vendor credential. With no Claude source, a Claude checker uses your Anthropic token as before
+  beside a vendor Codex lead, and beside a Codex provider lead that pair is new (it was refused
+  before PRD #4322 M2); with no Codex source, a Codex checker uses your vendor Codex credential, even for an owner with a
   Claude source or a lead bound to a provider (#4762). A selected source that is unusable makes the
   check unavailable instead, and a plan then goes to the human plan gate. See
   [Cross-check on a Claude provider](#cross-check-on-a-claude-provider) and
@@ -216,7 +217,12 @@ unless the provider is yours (or an [admin-shared definition](#admin-shared-prov
   same host, or other hosts with `x_api_key`. Bearer is recommended.
 - **Where checked snapshots go.** A checker sends the plan (plan stage) or the code snapshot (code
   stage) it is asked to check, and the repository files it reads, to its own destination: its
-  gateway when it runs on a provider, the vendor when it runs on a vendor credential. For a Claude
+  gateway when it runs on a provider, the vendor when it runs on a vendor credential. Both stages
+  also send the issue title and description. The plan-stage checker adds your answers to the
+  lead's questions and your plan revise feedback, and the repository's root `CLAUDE.md` when both
+  [repository-instructions consents](./cross-check.md#plan-checks-and-repository-instructions) are
+  on; the code-stage checker adds the approved plan and milestones, the repository's owner
+  guidance when one is set, and `CLAUDE.md` when the toggle is on. For a Claude
   provider checker, because the Claude CLI follows gateway redirects (the warning above), those
   bodies can reach redirect destinations under either auth style, and the key can reach other paths
   on the same host, or other hosts only with `x_api_key`. Bearer is recommended. A Codex provider
@@ -271,12 +277,14 @@ source that is unusable (retired, off the allowlist, key missing or disabled) ma
 unavailable rather than falling back to your Anthropic token: the plan goes to the human plan gate
 and the code stage records the checker as unavailable with no verdict (`provider_source_unusable`
 internally; no new public reason). With no Claude source, the checker uses your Anthropic token as
-before.
+before beside a vendor Codex lead; beside a Codex provider lead it is a new pair, because uzi
+refused a Claude checker for a provider-bound lead before PRD #4322 M2.
 
 - **Which pairs run.** Lead and checker, at both stages: a vendor Codex lead with a Claude provider
   checker, a Codex provider lead with a Claude provider checker, and a Codex provider lead with a
   vendor Claude checker (your Anthropic token, no Claude source). A Codex lead with no provider on
-  either side runs as before.
+  either side runs as before; the three provider pairs are new, because a Claude checker was
+  refused before #4322 M2 when you had a Claude source or the lead was provider-bound.
 - **The checker's model must be in the map.** The checker's Claude model is your pin under
   [Settings → Models → Cross-check](./configuration.md#plan-cross-check-model-and-effort-pins),
   else your Claude worker default, else the first delivered lead template's Claude model, else
@@ -303,13 +311,16 @@ before.
 - **Worker capability and rollout.** A provider-bound Claude checker needs a worker advertising
   `claude_provider_checker_v1` in addition to `claude_provider_v1`; a worker advertises it with its
   cross-check slots (`WORKER_CROSS_CHECK_SLOTS` above zero). Claim, placement and the code-stage
-  child, which runs on the lead's worker, all require it, and health reads "no worker that supports
-  model providers is online". A provider-bound Claude checker therefore needs an upgraded worker:
-  with the API upgraded first, a plan-stage one waits with that reason until its deadline and is
-  then unavailable (the plan goes to the human gate), and a code-stage one is unavailable at once.
-  Codex provider checks, shipped earlier with #4574, still reach workers released before this
-  change: those advertise `codex_provider_checker_v1` but lack the key checks and the key-shape
-  rule above until they are upgraded.
+  child, which runs on the lead's worker, all require it. A provider-bound Claude checker therefore
+  needs an upgraded worker: with the API upgraded first, a plan-stage one waits until its deadline,
+  then times out (`timed_out`) and the plan takes the human gate, and a code-stage one is
+  unavailable at once. While a plan-stage checker waits, the lead run's health reads "no eligible
+  cross-check worker"; only the checker's own run reads "no worker that supports model providers is
+  online", and only once it has aged. Codex provider checks, shipped earlier with #4574, still
+  reach workers released before this change: those advertise `codex_provider_checker_v1` and
+  already mask the exact key forms in the verdict, but lack the fail-closed screening (duplicate
+  and bound checks, residual or reconstructed keys, the message, checkpoint and log sinks) and the
+  key-shape rule above until they are upgraded.
 - **A revoked key never parks the checker.** A key rotated, disabled or deleted while the checker
   is queued, a destination removed from the allowlist, or (for an organization-funded definition)
   your grant revoked decides the check unavailable; the checker is not paused for you to resume.
@@ -431,8 +442,10 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   checker runs on the lead's worker, so a lead on a worker without it fails the check immediately;
   at the plan stage the checker waits up to its deadline for a capable worker, which also happens
   while an API rollout is ahead of the worker fleet. A worker released before #4322 M2 still
-  advertises it and still runs a Codex provider check, but without the key checks and the key-shape
-  rule ([The key](#the-key)) until it is upgraded.
+  advertises it and still runs a Codex provider check, and already masks the exact key forms in the
+  verdict, but it lacks the fail-closed screening (duplicate and bound checks, residual or
+  reconstructed keys, the message, checkpoint and log sinks) and the key-shape rule
+  ([The key](#the-key)) until it is upgraded.
 - **A revoked key never parks the checker.** A key revoked, rotated or disabled while the checker is
   queued, or a destination removed from the allowlist, decides the check unavailable; the
   checker is not paused for you to resume.

@@ -618,12 +618,12 @@ Claude source (the vendor Anthropic token or one Claude-engine provider binding)
 provider-bound checker (not a vendor one) also needs `codex_provider_checker_v1` (migration 00554) or
 `claude_provider_checker_v1` (the `placement_claude_provider_checker_capability` migration; a worker
 advertises it with its cross-check slots) with its engine's provider capability, at claim, placement, hibernation wake, both ephemeral reap predicates and the
-code-stage child's guarded write; health reads the generic provider-capable reason. Every provider-bound
+code-stage child's guarded write; the checker's own run reads the generic provider-capable health reason once it has aged, while a plan-stage lead waiting on it reads "no eligible cross-check worker". Every provider-bound
 checker claim takes the lead lock first, so a provider refusal on
 a checker child, a revoked or rotated key or revision included, settles the check `checker_unavailable` and
 never parks the child. At code-stage creation the
 lead's worker must advertise the capability (the checker runs there), else the check fails fast; at the plan
-stage the child waits up to its deadline. A same-model guard (`cross_check_same_model.go`, identity functions
+stage the child waits up to its deadline, then the check is `timed_out` and the plan takes the human gate. A same-model guard (`cross_check_same_model.go`, identity functions
 in `api/internal/providers`, pinned by a shared fixture) compares the lead's and checker's resolved model ids
 (and gateway host when both are provider-bound) in claim assembly, reading the lead's reported
 `run_lead_configs` row for the check's generation and phase; same model or unresolved evidence settles

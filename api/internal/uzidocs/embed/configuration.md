@@ -313,10 +313,12 @@ wake and the old-image reap of an ephemeral worker. Consequences to plan for:
   placement (migration 00554 replaces `fn_placement_admitting_workers`).
   Roll the api first: an older worker lacks the capability, so at the code stage (where the checker runs on
   the lead's worker) the check fails fast as `checker_unavailable`, and at the plan stage the checker waits up
-  to its deadline for a capable worker, then the plan takes the human gate. Workers rolled first leave the
+  to its deadline for a capable worker, then times out (`timed_out`) and the plan takes the human gate. Workers rolled first leave the
   capability unused. See [Cross-check on a Codex provider](./providers.md#cross-check-on-a-codex-provider).
-  A worker released before #4322 M2 still advertises it and still runs a Codex provider check, but
-  without that milestone's key checks and key-shape rule until it is upgraded.
+  A worker released before #4322 M2 still advertises it and still runs a Codex provider check, and
+  already masks the exact key forms in the verdict, but it lacks that milestone's fail-closed
+  screening (duplicate and bound checks, residual or reconstructed keys, the message, checkpoint
+  and log sinks) and key-shape rule until it is upgraded.
 - **Claude provider cross-check checkers (#4322 M2).** A plan or code cross-check whose Claude checker
   runs on the owner's Claude source needs the worker capability `claude_provider_checker_v1` on top of
   `claude_provider_v1`. A worker advertises it with its cross-check slots (`WORKER_CROSS_CHECK_SLOTS`
@@ -324,9 +326,11 @@ wake and the old-image reap of an ephemeral worker. Consequences to plan for:
   ephemeral reap predicates and the code stage's child creation (migration
   `placement_claude_provider_checker_capability` replaces `fn_placement_admitting_workers`); eval
   grading stays on `claude_provider_judge_v1`. Roll the api first: until an upgraded worker is online,
-  a plan-stage provider-bound Claude checker waits with the health reason "no worker that supports
-  model providers is online" until its deadline, then the plan takes the human gate; a code-stage
-  one is unavailable at once, because it runs on the lead's worker. There is no new health string.
+  a plan-stage provider-bound Claude checker waits until its deadline, then times out (`timed_out`)
+  and the plan takes the human gate; a code-stage one is unavailable at once, because it runs on the
+  lead's worker. While the plan-stage checker waits, the lead run's health reads "no eligible
+  cross-check worker"; only the checker's own run, once it has aged, reads "no worker that supports
+  model providers is online". There is no new health string.
   See [Cross-check on a Claude provider](./providers.md#cross-check-on-a-claude-provider).
 - **Weekly reserve exempt.** Provider-bound runs, provider judges included, are exempt from the vendor
   [weekly usage reserve](./rate-limits.md#weekly-usage-reserve): it protects vendor allowances only, and
