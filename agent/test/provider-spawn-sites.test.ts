@@ -483,18 +483,48 @@ describe("lanes the server refuses reject a provider claim with provider_lane_un
     assert.equal(reason, "provider_lane_unsupported");
   });
 
-  it("cross-check Claude checker: refuses before any query", async () => {
-    let queries = 0;
-    const queryFn = (() => { queries++; return (async function* () { /* none */ })(); }) as unknown as SdkQueryFn;
+  // PRD #4322 M2b: a Claude-engine provider claim with no OAuth token is the one provider claim the Claude
+  // checker runs (the refusal that stood here was lifted with the provider-bound path). The lane still
+  // refuses, before any query, a claim that also carries a token and a binding of the Codex engine.
+  const checkClaim = (over: Record<string, unknown> = {}): ClaimResponse => ({
+    kind: "cross_check", run_id: "c-1", claim_generation: 1, last_seq: 0, agents: [], issue_iid: null, issue_title: "I", issue_description: "d",
+    repo: { id: "r", full_name: "o/r", url: "https://example.test/r", clone_url: "https://example.test/r.git", default_branch: "main" },
+    config: { default_model: "sonnet", default_effort: "high" }, secrets,
+    cross_check: { stage: "plan", lead_run_id: "lead", round: 1, candidate_digest: "digest", deadline_at: "2099-01-01T00:00:00Z", plan_md: "Plan",
+      milestones: [], required_capabilities: [], required_tools: [], size_class: "small", base_commit: "a".repeat(40), planning_diff: "diff" },
+    ...over,
+  } as unknown as ClaimResponse);
+
+  it("cross-check Claude checker: a Claude provider claim with no token runs, on the gateway env", async () => {
+    const verdict = JSON.stringify({ verdict: "approve", summary: "Anchors checked", items: [] });
+    const seen: { env?: Record<string, string | undefined>; queries: number } = { queries: 0 };
+    const queryFn = ((p: { options: SdkOptions }) => {
+      seen.queries++;
+      seen.env = p.options.env;
+      return (async function* () {
+        yield { type: "system", subtype: "init", session_id: "s", model: "sonnet", tools: ["Read", "Grep", "Glob"], mcp_servers: [], plugins: [],
+          agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
+        yield { type: "result", subtype: "success", is_error: false, num_turns: 1, result: verdict };
+      })();
+    }) as unknown as SdkQueryFn;
     const checker = new ClaudeCrossCheck(nullLogger(), { secretPaths: ["/run/secrets/"], queryFn });
-    await assert.rejects(
-      checker.run({
-        kind: "cross_check", run_id: "c-1", claim_generation: 1, last_seq: 0, agents: [], issue_iid: null, issue_title: "I", issue_description: "d",
-        repo: { id: "r", full_name: "o/r", url: "https://example.test/r", clone_url: "https://example.test/r.git", default_branch: "main" },
-        config: {}, secrets, cross_check: { stage: "plan", round: 1 },
-      } as unknown as ClaimResponse, "/checkout", "/home", new AbortController().signal, async () => {}),
-      /provider_lane_unsupported/,
-    );
-    assert.equal(queries, 0);
+    assert.equal(await checker.run(checkClaim(), "/checkout", "/home", new AbortController().signal, async () => {}), verdict);
+    assert.equal(seen.queries, 1);
+    assertProviderEnv(seen.env, "cross-check Claude checker");
+  });
+
+  it("cross-check Claude checker: a provider claim that also carries a token, or names a Codex-engine binding, refuses before any query", async () => {
+    const withToken = { forge_pat: "", anthropic_oauth_token: OAUTH, provider: binding() };
+    const codexEngine = { forge_pat: "", anthropic_oauth_token: "", provider: { ...binding(), engine: "codex" } };
+    for (const refused of [withToken, codexEngine]) {
+      let queries = 0;
+      const queryFn = (() => { queries++; return (async function* () { /* none */ })(); }) as unknown as SdkQueryFn;
+      const checker = new ClaudeCrossCheck(nullLogger(), { secretPaths: ["/run/secrets/"], queryFn });
+      await assert.rejects(
+        checker.run(checkClaim({ secrets: refused }), "/checkout", "/home", new AbortController().signal, async () => {}),
+        /provider_lane_unsupported/,
+      );
+      assert.equal(queries, 0);
+    }
   });
 });

@@ -328,7 +328,7 @@ func TestCheckSameModelVendorLeadRows(t *testing.T) {
 	}
 }
 
-// A provider lead against a vendor checker (CP/XV, a later slice) compares the vendor model id.
+// A provider lead against a vendor checker (CP/XV) compares the vendor model id.
 func TestCheckSameModelProviderLeadVendorChecker(t *testing.T) {
 	rd := smReader("plan", smCfg(smStr("sonnet"), nil))
 	if err := smRun(rd, "plan", smProviderLead(), smVendorChild(), smPayload("corp-sonnet", true, "", ""), ""); !errors.Is(err, errCheckerSameModel) {
@@ -400,6 +400,302 @@ func TestCheckerClaimErrorMapsProviderRefusals(t *testing.T) {
 	}
 	if !isProviderCheckerChild(provider) || isProviderCheckerChild(vendorCodex) || isProviderCheckerChild(judge) {
 		t.Fatal("isProviderCheckerChild must be exactly cross_check kind and provider-bound")
+	}
+}
+
+// PRD #4322 M2b (D24, D25): the Claude-checker pairs and a Codex provider lead. The Codex executor reports
+// the frozen map's TARGET (model_map[slot].model), so a Codex provider lead's identity is that report
+// validated against the map's targets, never a key-or-default resolution. Lead/checker pairs read C/X for
+// Claude/Codex and V/P for vendor/provider: XP/CP, XV/CP and XP/CV are the pairs these cases cover.
+
+const (
+	// smCodexLeadMap: a non-default slot (gpt-6-sol) whose target (m-large) is no key and differs from the
+	// default slot's target (m-small).
+	smCodexLeadMap = `{"default":{"model":"m-small"},"gpt-6-sol":{"model":"m-large"}}`
+	// smCollisionMap: the slot key gpt-6-sol is also the DEFAULT slot's target, while the slot gpt-6-sol
+	// itself sends gw-sol upstream.
+	smCollisionMap = `{"default":{"model":"gpt-6-sol"},"gpt-6-sol":{"model":"gw-sol"}}`
+	// smClaudeCheckerMap is the Claude checker's frozen provider map: opus reaches the large target, sonnet
+	// the small one.
+	smClaudeCheckerMap = `{"opus":{"model":"m-large"},"sonnet":{"model":"m-small"},"haiku":{"model":"m-tiny"}}`
+	// smCollisionCheckerMap reaches both identities of smCollisionMap.
+	smCollisionCheckerMap = `{"opus":{"model":"gpt-6-sol"},"sonnet":{"model":"gw-sol"},"haiku":{"model":"m-tiny"}}`
+)
+
+func smCodexProviderLead() store.Run {
+	r := smProviderLead()
+	r.Harness = harnessCodex
+	return r
+}
+
+func smCodexVendorLead() store.Run { return store.Run{ID: uuid.New(), Harness: harnessCodex} }
+
+func smClaudeProviderChild() store.Run {
+	r := smProviderChild()
+	r.Harness = harnessClaude
+	return r
+}
+
+func smClaudeVendorChild() store.Run {
+	return store.Run{ID: uuid.New(), Harness: harnessClaude, Kind: "cross_check"}
+}
+
+// smClaudePayload is a Claude checker's claim payload: a claude-engine provider binding when modelMap is
+// set, a vendor claim otherwise. model is the checker's resolved default model.
+func smClaudePayload(model string, hasModel bool, host, modelMap string) *ClaimPayload {
+	p := smPayload(model, hasModel, host, modelMap)
+	if p.Secrets.Provider != nil {
+		p.Secrets.Provider.Engine = harnessClaude
+	}
+	return p
+}
+
+// smReaderFor is smReader with the lead's frozen revision at host and modelMap.
+func smReaderFor(stage string, cfg store.RunLeadConfig, host, modelMap string) *fakeSameModelReader {
+	return &fakeSameModelReader{
+		cfgs: map[smCfgKey]store.RunLeadConfig{{smLeadGen, leadConfigPhase(stage)}: cfg},
+		revs: map[smRevKey]store.GetModelProviderRevisionRow{{smLeadProvider, smLeadRevNum}: smRevRow(host, modelMap)},
+	}
+}
+
+// XP/CP (Codex provider lead, Claude provider checker) at both stages. The lead's identity is the value it
+// reported, and only when it is some entry's target in its frozen map.
+func TestCheckSameModelCodexProviderLeadReportedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		leadMap    string
+		reported   *string // nil: a NULL requested_model
+		observed   *string
+		pin        string // the Claude checker's resolved model, "" = none
+		checkerMap string
+		host       string // the checker's host, "" = the lead's
+		want       error  // nil = independent
+	}{
+		// D24: the lead runs gpt-6-sol and reports m-large. The key-or-default rule would have read m-small.
+		{"D24: reported target of a non-default slot, checker reaches it", smCodexLeadMap, smStr("m-large"), nil, "opus", smClaudeCheckerMap, "", errCheckerSameModel},
+		{"reported default target, checker reaches it", smCodexLeadMap, smStr("m-small"), nil, "sonnet", smClaudeCheckerMap, "", errCheckerSameModel},
+		{"no checker model goes through sonnet", smCodexLeadMap, smStr("m-small"), nil, "", smClaudeCheckerMap, "", errCheckerSameModel},
+		{"reported value with surrounding whitespace is the target", smCodexLeadMap, smStr("  m-large "), nil, "opus", smClaudeCheckerMap, "", errCheckerSameModel},
+		{"the observed model is not part of a provider lead's identity", smCodexLeadMap, smStr("m-large"), smStr("m-small"), "opus", smClaudeCheckerMap, "", errCheckerSameModel},
+		// Positive controls: the same pairs with unequal targets are independent.
+		{"control: reported large, checker small", smCodexLeadMap, smStr("m-large"), nil, "sonnet", smClaudeCheckerMap, "", nil},
+		{"control: reported small, checker large", smCodexLeadMap, smStr("m-small"), nil, "opus", smClaudeCheckerMap, "", nil},
+		{"control: no checker model, reported large", smCodexLeadMap, smStr("m-large"), nil, "", smClaudeCheckerMap, "", nil},
+		{"control: an observed model equal to the checker does not make the pair the same", smCodexLeadMap, smStr("m-small"), smStr("m-large"), "opus", smClaudeCheckerMap, "", nil},
+		{"the same target on a different host is independent", smCodexLeadMap, smStr("m-large"), nil, "opus", smClaudeCheckerMap, smOtherHost, nil},
+		// The slot/target collision: the report gpt-6-sol is the DEFAULT slot's target, so its identity is
+		// gpt-6-sol and never gw-sol (the target of the slot that happens to be keyed gpt-6-sol).
+		{"collision: reported gpt-6-sol is identity gpt-6-sol", smCollisionMap, smStr("gpt-6-sol"), nil, "opus", smCollisionCheckerMap, "", errCheckerSameModel},
+		{"collision: a checker on gw-sol is independent of identity gpt-6-sol", smCollisionMap, smStr("gpt-6-sol"), nil, "sonnet", smCollisionCheckerMap, "", nil},
+		{"collision: reported gw-sol is identity gw-sol", smCollisionMap, smStr("gw-sol"), nil, "sonnet", smCollisionCheckerMap, "", errCheckerSameModel},
+		// Unresolved is never independent.
+		{"a slot key that is not a target is unresolved", smCodexLeadMap, smStr("gpt-6-sol"), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"the default key is unresolved", smCodexLeadMap, smStr("default"), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"a value that is no entry's target is unresolved", smCodexLeadMap, smStr("m-huge"), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"a stale target of an earlier revision is unresolved", smCodexLeadMap, smStr("m-retired"), nil, "sonnet", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"target matching is exact, not case folded", smCodexLeadMap, smStr("M-LARGE"), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"a NULL report is unresolved", smCodexLeadMap, nil, nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"an empty report is unresolved", smCodexLeadMap, smStr(""), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"a whitespace report is unresolved", smCodexLeadMap, smStr("   "), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"a NULL report with an observed model is still unresolved", smCodexLeadMap, nil, smStr("m-large"), "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"an empty target never matches a blank report", `{"default":{"model":""}}`, smStr(""), nil, "opus", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+		{"a checker model the checker map does not resolve is unresolved", smCodexLeadMap, smStr("m-large"), nil, "fable", smClaudeCheckerMap, "", errCheckerModelUnresolved},
+	} {
+		for _, stage := range []string{"plan", "code"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
+				host := tc.host
+				if host == "" {
+					host = smLeadHost
+				}
+				rd := smReaderFor(stage, smCfg(tc.reported, tc.observed), smLeadHost, tc.leadMap)
+				err := smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), smClaudePayload(tc.pin, tc.pin != "", host, tc.checkerMap), "pin")
+				if tc.want == nil {
+					if err != nil {
+						t.Fatalf("independent pair refused: %v", err)
+					}
+				} else {
+					wantSameModelRefusal(t, err, tc.want)
+				}
+				// The lead's identity is read once, through its frozen (provider, revision), at the check's own
+				// generation and phase.
+				if len(rd.revReqs) != 1 || rd.revReqs[0].ProviderID != smLeadProvider || rd.revReqs[0].Revision != smLeadRevNum {
+					t.Fatalf("revision reads = %+v, want exactly the lead's frozen (provider, revision)", rd.revReqs)
+				}
+				if len(rd.cfgReqs) != 1 || rd.cfgReqs[0].ClaimGeneration != smLeadGen || rd.cfgReqs[0].Phase != leadConfigPhase(stage) {
+					t.Fatalf("lead-config reads = %+v, want one at generation %d phase %s", rd.cfgReqs, smLeadGen, leadConfigPhase(stage))
+				}
+			})
+		}
+	}
+}
+
+// A Codex provider lead's evidence fails closed exactly like a Claude one: no row of the check's generation
+// and phase, or no frozen revision, is unresolved.
+func TestCheckSameModelCodexProviderLeadEvidenceFailsClosed(t *testing.T) {
+	for _, stage := range []string{"plan", "code"} {
+		pay := func() *ClaimPayload { return smClaudePayload("opus", true, smLeadHost, smClaudeCheckerMap) }
+		cfg := smCfg(smStr("m-large"), nil)
+		t.Run(stage+"/missing lead row", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, smLeadHost, smCodexLeadMap)
+			rd.cfgs = nil
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), pay(), "pin"), errCheckerModelUnresolved)
+		})
+		t.Run(stage+"/lead row of another generation", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, smLeadHost, smCodexLeadMap)
+			rd.cfgs = map[smCfgKey]store.RunLeadConfig{{smLeadGen + 1, leadConfigPhase(stage)}: cfg}
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), pay(), "pin"), errCheckerModelUnresolved)
+		})
+		t.Run(stage+"/missing frozen revision", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, smLeadHost, smCodexLeadMap)
+			rd.revs = map[smRevKey]store.GetModelProviderRevisionRow{}
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), pay(), "pin"), errCheckerModelUnresolved)
+		})
+		t.Run(stage+"/another revision of the provider is never consulted", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, smLeadHost, smCodexLeadMap)
+			// The newer revision maps m-large nowhere; only the frozen one makes the report an identity.
+			rd.revs[smRevKey{smLeadProvider, smLeadRevNum + 1}] = smRevRow(smLeadHost, `{"default":{"model":"m-else"}}`)
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), pay(), "pin"), errCheckerSameModel)
+		})
+		t.Run(stage+"/unparseable frozen map", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, smLeadHost, `not json`)
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), pay(), "pin"), errCheckerModelUnresolved)
+		})
+		t.Run(stage+"/unusable frozen host", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, "", smCodexLeadMap)
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), pay(), "pin"), errCheckerModelUnresolved)
+		})
+		t.Run(stage+"/a checker with no binding cannot be compared", func(t *testing.T) {
+			rd := smReaderFor(stage, cfg, smLeadHost, smCodexLeadMap)
+			wantSameModelRefusal(t, smRun(rd, stage, smCodexProviderLead(), smClaudeProviderChild(), smClaudePayload("", false, "", ""), "pin"), errCheckerModelUnresolved)
+		})
+	}
+}
+
+// XP/CV: a Codex provider lead against a vendor Claude checker pinned to a model. The vendor side compares its
+// resolved id as is (the conservative rule): the same id is the same model, a different one is independent, and
+// no model at all is unresolved. The lead side is the reported target, never a key-or-default resolution.
+func TestCheckSameModelCodexProviderLeadVendorClaudeChecker(t *testing.T) {
+	// The auditor F1 map: the lead on gpt-6-sol reports T, while the default slot sends m-small.
+	const f1Target = "claude-opus-5-5"
+	f1Map := `{"default":{"model":"m-small"},"gpt-6-sol":{"model":"` + f1Target + `"}}`
+	for _, tc := range []struct {
+		name     string
+		leadMap  string
+		reported *string
+		pin      string // the vendor checker's model, "" = none
+		want     error
+	}{
+		{"F1: the lead's reported target equals the pinned vendor model", f1Map, smStr(f1Target), f1Target, errCheckerSameModel},
+		{"F1 control: a different pinned vendor model is independent", f1Map, smStr(f1Target), "claude-sonnet-5-5", nil},
+		{"F1: the default slot's target is not the lead's identity", f1Map, smStr(f1Target), "m-small", nil},
+		{"the default slot's reported target against the same pin", f1Map, smStr("m-small"), "m-small", errCheckerSameModel},
+		{"an alias pin is compared as an id (the documented alias limit)", f1Map, smStr(f1Target), "opus", nil},
+		{"no vendor model is unresolved", f1Map, smStr(f1Target), "", errCheckerModelUnresolved},
+		{"a slot key report is unresolved", f1Map, smStr("gpt-6-sol"), "gpt-6-sol", errCheckerModelUnresolved},
+		{"a NULL report is unresolved", f1Map, nil, f1Target, errCheckerModelUnresolved},
+		{"a report that is no entry's target is unresolved", f1Map, smStr("claude-opus-4"), "claude-opus-4", errCheckerModelUnresolved},
+	} {
+		for _, stage := range []string{"plan", "code"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
+				rd := smReaderFor(stage, smCfg(tc.reported, nil), smLeadHost, tc.leadMap)
+				err := smRun(rd, stage, smCodexProviderLead(), smClaudeVendorChild(), smClaudePayload(tc.pin, tc.pin != "", "", ""), "pin")
+				if tc.want == nil {
+					if err != nil {
+						t.Fatalf("independent pair refused: %v", err)
+					}
+					return
+				}
+				wantSameModelRefusal(t, err, tc.want)
+			})
+		}
+	}
+}
+
+// Property: for every entry of a frozen map, a Codex provider lead that reports that entry's target is
+// identified as exactly that target, so a vendor Claude checker pinned to it is the same model and one pinned
+// to any other entry's target is not.
+func TestCheckSameModelCodexProviderLeadEveryTargetIsItsOwnIdentity(t *testing.T) {
+	for _, leadMap := range []string{smCodexLeadMap, smCollisionMap,
+		`{"default":{"model":"a"},"s1":{"model":"b"},"s2":{"model":"c"},"b":{"model":"d"}}`} {
+		var entries providers.ModelMap
+		if err := json.Unmarshal([]byte(leadMap), &entries); err != nil {
+			t.Fatal(err)
+		}
+		for slot, entry := range entries {
+			for _, stage := range []string{"plan", "code"} {
+				rd := smReaderFor(stage, smCfg(smStr(entry.Model), nil), smLeadHost, leadMap)
+				err := smRun(rd, stage, smCodexProviderLead(), smClaudeVendorChild(), smClaudePayload(entry.Model, true, "", ""), "pin")
+				if !errors.Is(err, errCheckerSameModel) {
+					t.Fatalf("%s: slot %q reporting target %q against a checker pinned to it: %v, want same_model", stage, slot, entry.Model, err)
+				}
+				for otherSlot, other := range entries {
+					if other.Model == entry.Model {
+						continue
+					}
+					rdOther := smReaderFor(stage, smCfg(smStr(entry.Model), nil), smLeadHost, leadMap)
+					if err := smRun(rdOther, stage, smCodexProviderLead(), smClaudeVendorChild(), smClaudePayload(other.Model, true, "", ""), "pin"); err != nil {
+						t.Fatalf("%s: slot %q reporting %q against a checker pinned to slot %q's target %q: %v, want independent", stage, slot, entry.Model, otherSlot, other.Model, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+// XV/CP: a vendor Codex lead against a Claude provider checker compares the lead's observed id, else its
+// requested one, with the checker's resolved target, and never reads a provider revision for the vendor side.
+func TestCheckSameModelVendorCodexLeadClaudeProviderChecker(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested *string
+		observed  *string
+		pin       string
+		host      string
+		want      error
+	}{
+		{"observed id equals the checker's target", smStr("gpt-6-sol"), smStr("m-large"), "opus", smLeadHost, errCheckerSameModel},
+		{"request-only row equals the checker's target", smStr("m-large"), nil, "opus", smLeadHost, errCheckerSameModel},
+		{"a vendor id on the same host as a differing target is independent", smStr("gpt-6-sol"), smStr("gpt-6.2-sol"), "opus", smLeadHost, nil},
+		{"a vendor side has no host, so a differing host does not clear a same id", smStr("gpt-6-sol"), smStr("m-large"), "opus", smOtherHost, errCheckerSameModel},
+		{"neither value present is unresolved", nil, nil, "opus", smLeadHost, errCheckerModelUnresolved},
+		{"a checker model the provider map does not resolve is unresolved", smStr("gpt-6-sol"), smStr("m-large"), "fable", smLeadHost, errCheckerModelUnresolved},
+	} {
+		for _, stage := range []string{"plan", "code"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
+				rd := smReader(stage, smCfg(tc.requested, tc.observed))
+				err := smRun(rd, stage, smCodexVendorLead(), smClaudeProviderChild(), smClaudePayload(tc.pin, true, tc.host, smClaudeCheckerMap), "pin")
+				if len(rd.revReqs) != 0 {
+					t.Fatalf("a vendor lead read a provider revision: %+v", rd.revReqs)
+				}
+				if tc.want == nil {
+					if err != nil {
+						t.Fatalf("independent pair refused: %v", err)
+					}
+					return
+				}
+				wantSameModelRefusal(t, err, tc.want)
+			})
+		}
+	}
+}
+
+// Vendor Codex lead against a vendor Claude checker performs no read at all, even when every read would fail,
+// and with both models unset it is not refused.
+func TestCheckSameModelVendorCodexLeadVendorClaudeChecker(t *testing.T) {
+	for _, stage := range []string{"plan", "code"} {
+		for name, payload := range map[string]*ClaimPayload{
+			"pinned":        smClaudePayload("claude-opus-5-5", true, "", ""),
+			"model unset":   smClaudePayload("", false, "", ""),
+			"model aliased": smClaudePayload("opus", true, "", ""),
+		} {
+			rd := &fakeSameModelReader{cfgErr: errors.New("lead config read must not happen"), revErr: errors.New("revision read must not happen")}
+			if err := smRun(rd, stage, smCodexVendorLead(), smClaudeVendorChild(), payload, "pin"); err != nil {
+				t.Fatalf("%s/%s: vendor/vendor refused: %v", stage, name, err)
+			}
+			if len(rd.cfgReqs) != 0 || len(rd.revReqs) != 0 {
+				t.Fatalf("%s/%s: vendor/vendor read lead config %d / revision %d times", stage, name, len(rd.cfgReqs), len(rd.revReqs))
+			}
+		}
 	}
 }
 
