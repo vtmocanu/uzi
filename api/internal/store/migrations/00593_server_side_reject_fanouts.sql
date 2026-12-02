@@ -32,7 +32,7 @@ LOCK TABLE server_side_reject_fanouts IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM server_side_reject_fanouts) THEN
-        RAISE EXCEPTION 'refusing to roll back 00587: unreplayed server-side reject fan-outs remain';
+        RAISE EXCEPTION 'refusing to roll back 00593: unreplayed server-side reject fan-outs remain';
     END IF;
 END;
 $$;
