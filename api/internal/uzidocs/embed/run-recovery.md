@@ -637,6 +637,13 @@ export an available archive (`uzi run export <id> --output <path>`, which may om
 work kept on the worker) or have an operator recover from retained worker storage (see
 the failed source-only paragraph below), then Cancel. `remediation_proof_unknown` means
 the proof could not be verified and a retry may help.
+On those two details the run owner's single-run read also carries the reason class
+(`recovery_wait_reason`) and, for a finding, one redacted record of the detector and the
+commit (`recovery_wait_finding`); never a path or a value. It is stored after the park
+is acknowledged, so it can lag the park or be missing, and every surface then shows a
+fixed fallback line. It decides nothing: Resume and its refusal still read only
+`recovery_wait_detail`. See
+[What held the adoption](run-recovery-wait.md#retained-recovery-adoption-failed).
 A retained continuation whose `running` report the server refuses, and whose
 flight departed or showed presence without a witnessed departure, is charged
 against the requeue budget or held at `retained_continuation_unwitnessed`
@@ -2499,7 +2506,8 @@ Resume creates no further claim or hold); **Cancel** ends the run and leaves its
 Run `uzi run recovery <predecessor-run-id>` to inspect the predecessor. Resume grants no remediation
 authority, and this page names no route that disposes of the remediation. This
 predecessor-remediation hold carries no `recovery_wait_detail` (#4177 classifies only the
-adoption refusal, not this hold or the unsupported-predecessor hold below). While held or queued, the
+adoption refusal, not this hold or the unsupported-predecessor hold below), so it also shows no
+reason or finding evidence (#4918 covers only the two classified details). While held or queued, the
 run's holds count toward your [custody admission limit](admin-settings.md) (`custody_hold_limit`; its generations on one worker count as one unit), and a
 held run blocks its worker's upgrade or drain. If the api does not support the park, the worker does not
 park and the message says so; the run is then handled by the ordinary requeue paths. A worker restart

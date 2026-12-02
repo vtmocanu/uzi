@@ -38,7 +38,12 @@ what differs.
 > the run stays queued with "no worker that supports model providers is online" until the worker
 > is updated. And uzi blocks any push to the forge, including checkpoints, whose commits contain
 > your provider key, so work that carries it stays on the worker and the run does not push it
-> (`push_secret_blocked` / `secret_remediation_pending`). Details:
+> (`push_secret_blocked` / `secret_remediation_pending`). A held checkpoint says so on the run's
+> activity feed, for example `checkpoint publish skipped: secret_remediation_pending
+> (finding_on_source: exact-value match of the provider key, commit 1a2b3c4d5e6f)`: the reason
+> class, that your key matched, and the commit (with a qualifier when it may not be the commit
+> that added the key), never the key or a path. A scan that could not finish reads
+> `(proof_unavailable)`; see [Publication withheld](./run-health.md#publication-withheld). Details:
 > [ADR-4320](../adr/4320-custom-model-providers.md#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay).
 
 ## Which URLs you can use
