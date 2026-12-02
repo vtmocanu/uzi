@@ -70,7 +70,12 @@ func newRunRecoveryCmd(env Env, gf *globalFlags) *cobra.Command {
 			"A terminal_record_rejection of mac_failure is shown separately: " + terminalMACFailureCopy +
 			". JSON also includes this fixed diagnostic as terminal_rejection; disposition and archive availability remain independent.\n\n" +
 			"An additional read-only lookup of each held run shows its existing failure_reason when failed; " +
-			"an unavailable run lookup leaves custody unchanged and warns on stderr.\n\n" +
+			"an unavailable run lookup leaves custody unchanged and warns on stderr. For your own run held at " +
+			"retained_recovery_adoption_failed with detail secret_remediation_active or remediation_proof_unknown, " +
+			"the same lookup also prints `run <id> remediation reason:` and, for a finding, `run <id> remediation finding:` " +
+			"(the detector, the commit with how it was obtained, and \"path withheld\"; never a value or a path), " +
+			"and JSON adds recovery_wait_reason and recovery_wait_finding to that run's hold rows. The admin run debug " +
+			"views never show this owner-only evidence.\n\n" +
 			"Without a run id, --json emits the entire owner-wide aggregate and holds DTO, " +
 			"including settled holds. With a run id, --json emits each of the run's hold DTOs " +
 			"plus a `captures` array listing that hold's " +

@@ -665,8 +665,10 @@ func TestRemediationEvidenceRunRecovery(t *testing.T) {
 // still print. The same run read through the owner's view does print the evidence, so the absence
 // is read off a render path that ran.
 func TestRemediationEvidenceAdminDebugViewsUnchanged(t *testing.T) {
-	// The parked run also sits in a forge-auth publication hold, so dropping its evidence must keep
-	// that note; a second, failed run must keep its failure reason.
+	// SYNTHETIC: the api never returns an adoption-refusal park that is also a forge-auth publication
+	// hold (the publication phase is cleared for any cause but forge_unreachable). The combination only
+	// gives the filter a sibling note to keep: dropping the evidence must keep the forge-auth note, and a
+	// second, failed run must keep its failure reason.
 	parked := activeRemediationRun("finding_on_source", gitleaksFinding("commit_hit"))
 	parked.ID = recoveryHeldRunID
 	parked.RecoveryWaitPhase = strPtrT(publicationPhase)
