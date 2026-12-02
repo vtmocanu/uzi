@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
 	"strconv"
 	"strings"
@@ -28,21 +29,55 @@ type TB interface {
 }
 
 // Case is one registered evidence case: its spec and its body. The body runs in the child.
+//
+// Setup, when set, runs in the child BEFORE the idle baseline: it is where a case opens its
+// database pool, seeds its rows and starts its servers, so that what a standing api process already
+// holds is in the baseline and the measured delta is what the requests add. A Setup error makes the
+// case fail (it is not a measurement). Teardown, when set, runs after the case body and the
+// case_end marker, whatever the body returned, and its error is added to the case's error.
 type Case struct {
-	Spec CaseSpec
-	Run  func(env *Env) error
+	Spec     CaseSpec
+	Setup    func(env *Env) error
+	Run      func(env *Env) error
+	Teardown func(env *Env) error
 }
 
-// Harness is the single entry point of the test function. It does nothing unless the evidence
-// is enabled, and then acts as the role the driver chose: list the cases, observe one case as
-// PID 1, or run it as the observer's child.
+// Hooks are the parts of the harness a test package supplies besides its cases.
+type Hooks struct {
+	// Migrate applies the tree's migrations to the database at dsn. It is called once per Postgres
+	// container by the host driver (RoleMigrate), never inside a measurement container.
+	Migrate func(ctx context.Context, dsn string) error
+}
+
+// Harness is the single entry point of the test function for a package with no database. It does
+// nothing unless the evidence is enabled, and then acts as the role the driver chose: list the
+// cases, observe one case as PID 1, or run it as the observer's child.
 func Harness(tb TB, cases []Case) {
+	tb.Helper()
+	HarnessWith(tb, cases, Hooks{})
+}
+
+// HarnessWith is Harness for a package that needs a database: hooks.Migrate answers RoleMigrate.
+func HarnessWith(tb TB, cases []Case, hooks Hooks) {
 	tb.Helper()
 	if os.Getenv(EnvEnable) != "1" {
 		tb.Skip(EnvEnable + "=1 is not set: the broker memory evidence runs through scripts/broker-mem-evidence.sh")
 		return
 	}
 	switch os.Getenv(EnvRole) {
+	case RoleMigrate:
+		dsn := os.Getenv(EnvDatabaseURL)
+		if hooks.Migrate == nil || dsn == "" {
+			tb.Fatalf("the migrate role needs the package's Migrate hook and %s", EnvDatabaseURL)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		if err := hooks.Migrate(ctx, dsn); err != nil {
+			tb.Fatalf("migrate the template database: %v", err)
+			return
+		}
+		fmt.Printf("\n%s\n", MigratedMarker)
 	case RoleList:
 		specs := make([]CaseSpec, 0, len(cases))
 		for _, c := range cases {
@@ -147,6 +182,13 @@ type activeCall struct {
 
 // Origin is the base URL of the host's fixture server.
 func (e *Env) Origin() string { return e.origin }
+
+// TLSOrigin is the https base URL of the fixtures (empty for a case with no CaseSpec.TLSOrigin).
+func (e *Env) TLSOrigin() string { return strings.TrimRight(os.Getenv(EnvOriginTLS), "/") }
+
+// DatabaseURL is the DSN of the case's own throwaway database (empty for a case with no
+// CaseSpec.Postgres). The database runs in a container outside the measured cgroup.
+func (e *Env) DatabaseURL() string { return os.Getenv(EnvDatabaseURL) }
 
 // Spec is the case's own spec.
 func (e *Env) Spec() CaseSpec { return e.spec }
@@ -255,6 +297,69 @@ func (e *Env) Pack(id, kind string) ([]byte, PackInfo, error) {
 	}
 	if int64(len(body)) != info.Bytes {
 		return nil, info, fmt.Errorf("load %s: got %d bytes, the manifest says %d", name, len(body), info.Bytes)
+	}
+	e.Mark(name + ":end")
+	e.mu.Lock()
+	e.packs = append(e.packs, PackUse{Fixture: id, Kind: kind, Bytes: int64(len(body)), Cap: int64(cap(body))})
+	e.mu.Unlock()
+	return body, info, nil
+}
+
+// PackStream opens a worker pack as a stream, for a case whose request body is the pack itself: the
+// worker's upload is read from the host origin straight into the request, so the child holds no
+// copy of it besides the transport's buffers. The caller closes the stream. Use it where the case
+// stands in for a worker in another process; Pack is for the cases that stand in for the handler's
+// own body read.
+func (e *Env) PackStream(id, kind string) (io.ReadCloser, PackInfo, error) {
+	m, err := e.Manifest(id)
+	if err != nil {
+		return nil, PackInfo{}, err
+	}
+	info, ok := m.Packs[kind]
+	if !ok {
+		return nil, PackInfo{}, fmt.Errorf("fixture %s has no %q worker pack", id, kind)
+	}
+	resp, err := e.http.Get(e.origin + "/meta/" + id + "/" + info.File)
+	if err != nil {
+		return nil, info, fmt.Errorf("open pack %s:%s: %w", id, kind, err)
+	}
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != info.Bytes {
+		code, n := resp.StatusCode, resp.ContentLength
+		_ = resp.Body.Close()
+		return nil, info, fmt.Errorf("open pack %s:%s: HTTP %d, %d bytes; the manifest says %d", id, kind, code, n, info.Bytes)
+	}
+	e.mu.Lock()
+	e.packs = append(e.packs, PackUse{Fixture: id, Kind: kind, Bytes: info.Bytes, Streamed: true})
+	e.mu.Unlock()
+	return resp.Body, info, nil
+}
+
+// PackExact loads a worker pack into one slice of exactly its size: a body held the way a service
+// receives it from its caller, with none of io.ReadAll's growth garbage. The service-term cases use
+// it, so that their delta less the pack's capacity is what the service adds; Pack is the one that
+// stands in for a handler's own body read.
+func (e *Env) PackExact(id, kind string) ([]byte, PackInfo, error) {
+	m, err := e.Manifest(id)
+	if err != nil {
+		return nil, PackInfo{}, err
+	}
+	info, ok := m.Packs[kind]
+	if !ok {
+		return nil, PackInfo{}, fmt.Errorf("fixture %s has no %q worker pack", id, kind)
+	}
+	name := "load:" + id + ":" + kind
+	e.Mark(name + ":start")
+	resp, err := e.http.Get(e.origin + "/meta/" + id + "/" + info.File)
+	if err != nil {
+		return nil, info, fmt.Errorf("load %s: %w", name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != info.Bytes {
+		return nil, info, fmt.Errorf("load %s: HTTP %d, %d bytes; the manifest says %d", name, resp.StatusCode, resp.ContentLength, info.Bytes)
+	}
+	body := make([]byte, info.Bytes)
+	if _, err := io.ReadFull(resp.Body, body); err != nil {
+		return nil, info, fmt.Errorf("load %s: %w", name, err)
 	}
 	e.Mark(name + ":end")
 	e.mu.Lock()
@@ -448,6 +553,17 @@ func runChild(c Case) {
 	wg.Add(1)
 	go func() { defer wg.Done(); e.sampleHeap(stop) }()
 
+	// Setup runs before the idle baseline (see Case.Setup), so what it builds is in the baseline. The
+	// garbage it leaves is collected and handed back to the OS first: pages the runtime keeps for
+	// reuse would otherwise sit in the baseline and hide the same amount of the case's own growth.
+	var setupErr error
+	if c.Setup != nil {
+		e.Mark("setup_start")
+		setupErr = guard("setup", func() error { return c.Setup(e) })
+		e.Mark("setup_end")
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
 	runtime.GC()
 	e.Mark("idle_start")
 	time.Sleep(idleWindow)
@@ -463,19 +579,34 @@ func runChild(c Case) {
 	e.send(ctlMsg{K: "mark", Name: "idle_end", Ts: idleEnd, HeapObjects: base.obj, HeapTotal: base.tot, HeapLive: base.live})
 
 	var runErr error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				runErr = fmt.Errorf("panic in the case: %v", r)
-			}
-		}()
-		runErr = c.Run(e)
-	}()
+	if setupErr != nil {
+		runErr = setupErr
+	} else {
+		runErr = guard("the case", func() error { return c.Run(e) })
+	}
 	e.Mark("case_end")
+	if c.Teardown != nil {
+		if err := guard("teardown", func() error { return c.Teardown(e) }); err != nil {
+			runErr = errors.Join(runErr, err)
+		}
+	}
 	close(stop)
 	wg.Wait()
 
 	e.send(ctlMsg{K: "final", Ts: time.Now().UnixNano(), Final: e.report(runErr)})
+}
+
+// guard runs fn and turns a panic into an error that names the stage.
+func guard(stage string, fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic in %s: %v", stage, r)
+		}
+	}()
+	if err = fn(); err != nil && stage == "setup" {
+		err = fmt.Errorf("setup: %w", err)
+	}
+	return err
 }
 
 // setOOMScoreAdj sets this process's oom_score_adj to childOOMScoreAdj and reads it back. It

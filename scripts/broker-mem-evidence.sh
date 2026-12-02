@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Broker memory evidence driver (issue #4910, milestone m5, D5 Stage 1: the broker-level cases).
+# Broker memory evidence driver (issue #4910, milestone m5, D5: the broker-level cases of Stage 1
+# and the handler, full-path and service cases of Stage 2).
 #
-# It builds the static evidence test binary for the candidate (this checkout) and for the base
+# It builds the static evidence test binaries for the candidate (this checkout) and for the base
 # (6e8d7ab5d, the in-memory broker store), then runs the selected cases ONE AT A TIME, each in its
 # own memory-limited container (--memory-limit, default 1g, with --memory-swap equal to it,
 # GOMEMLIMIT at floor(90% of it), --network host), against fixtures that the host serves with git
@@ -9,8 +10,22 @@
 # vet error. Each case's scratch is a bind mount of a fresh empty host directory (see below). The
 # harness is:
 #
-#   api/internal/pushbroker/memory_evidence_test.go   the case table (same file in both trees)
-#   api/internal/memevidence/                         observer, child, fixtures, host driver
+#   api/internal/pushbroker/memory_evidence_test.go     the broker case table (same file in both trees)
+#   api/internal/handler/broker_memory_evidence_test.go  the live-only overlap, the full-path mix and
+#                                                        the escaped terminal body, through the real
+#                                                        routes (same file in both trees)
+#   api/internal/workersvc/broker_memory_evidence_test.go  the service term P_svc, stub brokers
+#                                                        (same file in both trees)
+#   api/internal/memevidence/                           observer, child, fixtures, host driver
+#
+# One test binary per package (candidate.test, candidate.handler.test, candidate.workersvc.test, and
+# the base's), and every case runs in the binary that registered it. A case that needs a database
+# (the hmix-*, svc-* ones) gets its own copy of a migrated template in a Postgres container (postgres
+# image 18.7, container cdr-4910-bme-pg, host network, the repository's throwaway-database marker
+# mounted as e2e/run-store-it.sh mounts it) that the driver starts once per run and removes by its
+# exact name at the end; the database lives outside every measured cgroup. The base tree is built
+# with the same files; a package of the base that does not compile with them is reported with its
+# compiler output (logs/base-build-<pkg>.log) and left out of the base run, never silently skipped.
 #
 # Both are behind the brokermemevidence build tag, so they never touch a normal build, lint or
 # dead-code run. A case does nothing unless UZI_BROKER_MEM_EVIDENCE=1 (the driver sets it).
@@ -22,7 +37,8 @@
 #   --cases REGEX    the cases to run: a regular expression over the case ids. Required unless
 #                    --list or --build-only is given, so the full matrix is never run by accident.
 #   --matrix         shorthand for --cases of the whole matrix (every id except smoke-*).
-#   --smoke          shorthand for --cases of the smoke subset, plus live-O16 and selftest-oom.
+#   --smoke          shorthand for --cases of the smoke subset, plus live-O16, selftest-oom and the
+#                    O64 handler cases (hmix-live4, hmix-full, hterm-esc, hterm-plain) and svc-*.
 #   --list           print the case table (id, group, path, fixtures) and exit.
 #   --build-only     build the binaries and exit.
 #   --skip-build     reuse the binaries from an earlier run (they must exist).
@@ -78,6 +94,7 @@
 # Examples:
 #   scripts/broker-mem-evidence.sh --tree both --cases '^(live-O16|smoke-held|smoke-term|smoke-mix-c|smoke-control|selftest-oom)$'
 #   scripts/broker-mem-evidence.sh --tree candidate --cases '^live-O(16|32)$' --skip-build
+#   scripts/broker-mem-evidence.sh --tree both --cases '^(hmix-live4-O64|hmix-full-O64|hterm-esc-O64)$' --memory-limit 8g --results-suffix .8g
 #   scripts/broker-mem-evidence.sh --list
 #
 # The fixtures are built on first use and cached in <dir>/fixtures; the largest (Ccap, O256, the
@@ -86,8 +103,8 @@
 set -euo pipefail
 
 BASE_REV=6e8d7ab5d
-MATRIX_RE='^(live|single|ceil|mix|control|selftest)-'
-SMOKE_RE='^(smoke-|live-O16$|selftest-oom$)'
+MATRIX_RE='^(live|single|ceil|mix|control|selftest|hmix|hterm|svc)-'
+SMOKE_RE='^(smoke-|live-O16$|selftest-oom$|hmix-(live4|full)-O64$|hterm-(esc|plain)-O64$|svc-)'
 
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
@@ -160,8 +177,8 @@ tag=brokermemevidence
 # vet_harness is part of the build step: a vet error in the harness, its case table or its driver
 # stops the build (set -e), so no case is run on a binary that does not vet.
 vet_harness() {
-	echo "== go vet -tags $tag (the harness, its driver and the case table)" >&2
-	(cd "$root/api" && go vet -tags "$tag" -p 1 ./internal/memevidence/... ./internal/pushbroker)
+	echo "== go vet -tags $tag (the harness, its driver and the case tables)" >&2
+	(cd "$root/api" && go vet -tags "$tag" -p 1 ./internal/memevidence/... ./internal/pushbroker ./internal/handler ./internal/workersvc)
 }
 
 build_driver() {
@@ -177,8 +194,10 @@ write_build_info() {
 }
 
 build_candidate() {
-	echo "== building the candidate test binary" >&2
+	echo "== building the candidate test binaries (pushbroker, handler, workersvc)" >&2
 	(cd "$root/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/candidate.test" ./internal/pushbroker)
+	(cd "$root/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/candidate.handler.test" ./internal/handler)
+	(cd "$root/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/candidate.workersvc.test" ./internal/workersvc)
 	local head changed
 	head=$(git -C "$root" rev-parse HEAD)
 	changed=$(git -C "$root" status --porcelain --untracked-files=normal -- api | wc -l)
@@ -197,7 +216,22 @@ build_base() {
 	git -C "$root" archive "$BASE_REV" | tar -x -C "$src"
 	cp -r "$root/api/internal/memevidence" "$src/api/internal/"
 	cp "$root/api/internal/pushbroker/memory_evidence_test.go" "$src/api/internal/pushbroker/"
+	cp "$root/api/internal/handler/broker_memory_evidence_test.go" "$src/api/internal/handler/"
+	cp "$root/api/internal/workersvc/broker_memory_evidence_test.go" "$src/api/internal/workersvc/"
 	(cd "$src/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/base.test" ./internal/pushbroker)
+	# The handler and service files are compiled against the base unchanged. A base that does not
+	# compile one of them is not fatal: the compiler output is kept and the base run goes without that
+	# binary, and the stale binary of an earlier build is removed so it can never be mistaken for it.
+	local pkg
+	mkdir -p "$dir/logs"
+	for pkg in handler workersvc; do
+		rm -f "$dir/bin/base.$pkg.test" "$dir/logs/base-build-$pkg.log"
+		if ! (cd "$src/api" && go test -c -tags "$tag" -p 1 -o "$dir/bin/base.$pkg.test" "./internal/$pkg") >"$dir/logs/base-build-$pkg.log" 2>&1; then
+			rm -f "$dir/bin/base.$pkg.test"
+			echo "== BASE PARITY BLOCKED: the base tree does not compile the $pkg evidence file; compiler output in $dir/logs/base-build-$pkg.log:" >&2
+			sed 's/^/   /' "$dir/logs/base-build-$pkg.log" | head -40 >&2
+		fi
+	done
 	# The base export is never a clean checkout of a commit: it is $BASE_REV plus the harness
 	# overlay copied above, and the overlay may itself come from a working tree with edits.
 	local head overlay_changed note
@@ -229,11 +263,22 @@ sha_of() {
 	esac
 }
 
+# bins_of prints the test binaries of a tree, comma separated: the broker's always, the handler's
+# and the service package's when they exist (the base may lack either, see build_base).
+bins_of() {
+	local t="$1" pkg out
+	out="$dir/bin/$t.test"
+	for pkg in handler workersvc; do
+		[[ -x "$dir/bin/$t.$pkg.test" ]] && out="$out,$dir/bin/$t.$pkg.test"
+	done
+	printf '%s' "$out"
+}
+
 if [[ $list -eq 1 ]]; then
 	t=candidate
 	[[ "$tree" == base ]] && t=base
 	[[ -x "$dir/bin/$t.test" ]] || die "no $t test binary (run without --skip-build)"
-	exec "$dir/bin/bme-driver" list -dir "$dir" -bin "$dir/bin/$t.test"
+	exec "$dir/bin/bme-driver" list -dir "$dir" -bin "$(bins_of "$t")"
 fi
 
 run_tree() {
@@ -243,8 +288,8 @@ run_tree() {
 	local dirty note
 	dirty=$(sed -n 's/^dirty=//p' "$dir/bin/$t.build")
 	note=$(sed -n 's/^note=//p' "$dir/bin/$t.build")
-	local args=(run -dir "$dir" -tree "$t" -sha "$(sha_of "$t")" -bin "$dir/bin/$t.test" -cases "$cases"
-		-src-dirty="$dirty" -src-note "$note")
+	local args=(run -dir "$dir" -tree "$t" -sha "$(sha_of "$t")" -bin "$(bins_of "$t")" -cases "$cases"
+		-src-dirty="$dirty" -src-note "$note" -pg-marker "$root/e2e/test-database-marker.sql")
 	[[ -z "$image" ]] || args+=(-image "$image")
 	[[ -z "$memory_limit" ]] || args+=(-memory-limit "$memory_limit")
 	[[ -z "$cpus" ]] || args+=(-cpus "$cpus")

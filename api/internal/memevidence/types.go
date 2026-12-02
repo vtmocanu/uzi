@@ -3,8 +3,10 @@
 // Package memevidence is the harness behind the broker memory evidence of issue #4910 (D5).
 //
 // It is built only with the brokermemevidence tag, so it has no effect on a normal build, lint
-// or dead-code run. It holds three cooperating pieces, all driven by the case table in
-// api/internal/pushbroker/memory_evidence_test.go and by scripts/broker-mem-evidence.sh:
+// or dead-code run. It holds three cooperating pieces, all driven by the case tables in
+// api/internal/pushbroker/memory_evidence_test.go (the broker), api/internal/handler/
+// broker_memory_evidence_test.go (the real routes and the full path) and api/internal/workersvc/
+// broker_memory_evidence_test.go (the service term), and by scripts/broker-mem-evidence.sh:
 //
 //   - the observer, which is PID 1 inside the measurement container. It re-executes the test
 //     binary as the case child, samples the container's cgroup v2 files, and emits one JSON
@@ -12,7 +14,10 @@
 //   - the child session (Env and Run), which records the idle baseline, loads the worker packs,
 //     runs the case and reports the Go heap and the phase markers;
 //   - the host driver (Driver), which builds and serves the fixtures with git http-backend
-//     outside any container and runs each case in its own container.
+//     outside any container (over plain HTTP and, for the cases that run through the production
+//     service, over HTTPS with a CA made for the run), starts one Postgres container for the cases
+//     that need a database (each gets its own copy of a migrated template), and runs each case in
+//     its own container.
 //
 // The package depends on the standard library only, so the same source builds against the base
 // tree (6e8d7ab5d) without touching that tree's go.mod.
@@ -55,6 +60,15 @@ const (
 	EnvExpectSwapMax    = "BME_EXPECT_SWAP_MAX"   // memory.swap.max (0: --memory-swap equals --memory)
 	EnvExpectGoMemLimit = "BME_EXPECT_GOMEMLIMIT" // GOMEMLIMIT as the process sees it
 	EnvExpectCPUMax     = "BME_EXPECT_CPU_MAX"    // cpu.max, set only when --cpus is given
+
+	// EnvOriginTLS is the https base URL of the same fixtures, set for a case with CaseSpec.TLSOrigin.
+	// The container trusts only the run's CA for it (SSL_CERT_FILE).
+	EnvOriginTLS = "BME_ORIGIN_TLS"
+	// EnvDatabaseURL is the DSN of the case's own throwaway database. The driver sets it for a case
+	// whose spec asks for Postgres (CaseSpec.Postgres), and for the migrate role; it is the variable
+	// the repository's LiveDB tests already read. The database lives in a container OUTSIDE the
+	// measured cgroup, on the host network.
+	EnvDatabaseURL = "UZI_TEST_DATABASE_URL"
 )
 
 // Bounds and constants of the judge.
@@ -78,12 +92,19 @@ const (
 	RoleList     = "list"
 	RoleObserver = "observer"
 	RoleChild    = "child"
+	// RoleMigrate is run by the host driver, outside any container, once per Postgres container: the
+	// test binary applies its own tree's migrations to the template database (Hooks.Migrate), so every
+	// case then gets a migrated database with one CREATE DATABASE ... TEMPLATE and the migration cost
+	// never lands in a measured cgroup.
+	RoleMigrate = "migrate"
 )
 
 // Prefixes of the lines the test binary writes on stdout for the driver.
 const (
 	RecordPrefix = "BME_RECORD "
 	CasesPrefix  = "BME_CASES "
+	// MigratedMarker is the line the migrate role prints once the migrations are applied.
+	MigratedMarker = "BME_MIGRATED"
 )
 
 // Worker pack kinds a fixture can carry.
@@ -119,8 +140,20 @@ type CaseSpec struct {
 	Smoke bool `json:"smoke"`
 	// ControlBytes is the size of the scratch-write control (control cases only).
 	ControlBytes int64 `json:"control_bytes,omitempty"`
+	// Postgres asks the driver for a database of its own: the case gets EnvDatabaseURL, a fresh
+	// migrated copy of the template database in a Postgres container outside the measured cgroup.
+	Postgres bool `json:"postgres,omitempty"`
+	// TLSOrigin gives the case the origin's https listener (EnvOriginTLS) and a root pool that holds
+	// only the run's CA: the production service derives an https clone URL and refuses any other, so
+	// a case that runs through it reaches the fixtures over TLS.
+	TLSOrigin bool `json:"tls_origin,omitempty"`
 	// Note is a free label carried into the record (for example how an input was sized).
 	Note string `json:"note,omitempty"`
+
+	// Bin is the test binary that listed the case. The driver sets it, never the binary: one run can
+	// drive several binaries (the broker, the handler and the service packages), and the case runs
+	// in the one that registered it.
+	Bin string `json:"-"`
 }
 
 // PackInfo describes one built worker pack.
@@ -229,13 +262,28 @@ type ChildReport struct {
 	Sys        uint64 `json:"sys_bytes"`
 }
 
-// PackUse records one worker pack the case loaded as a request body.
+// PackUse records one worker pack the case loaded as a request body, or opened as a stream.
 type PackUse struct {
 	Fixture string `json:"fixture"`
 	Kind    string `json:"kind"`
 	Bytes   int64  `json:"bytes"`
-	// Cap is the capacity of the loaded slice (io.ReadAll growth), which is what the heap holds.
+	// Cap is the capacity of the loaded slice (io.ReadAll growth), which is what the heap holds. It
+	// is 0 for a pack the case streamed (Env.PackStream): no copy of it is held in the child.
 	Cap int64 `json:"cap_bytes"`
+	// Streamed is true for a pack the case read from the origin straight into a request body, so the
+	// client side of the case holds none of it.
+	Streamed bool `json:"streamed,omitempty"`
+}
+
+// PostgresInfo says which database a case used. The server's memory is in no figure of the record.
+type PostgresInfo struct {
+	Image     string `json:"image"`
+	Container string `json:"container"`
+	// Addr is host:port on the host network, Database the case's own database (a copy of the migrated
+	// template), Server the server version the container reported.
+	Addr     string `json:"addr"`
+	Database string `json:"database"`
+	Server   string `json:"server_version,omitempty"`
 }
 
 // HeapReport is the Go heap as the child's 1 ms sampler saw it.
@@ -510,6 +558,9 @@ type Record struct {
 	Fixtures []Manifest      `json:"fixtures"`
 	Packs    []PackUse       `json:"packs"`
 	Notes    map[string]any  `json:"notes,omitempty"`
+	// Postgres is the database container a case with CaseSpec.Postgres ran against (the driver sets
+	// it). Its memory is not in any figure of the record: it runs outside the measured cgroup.
+	Postgres *PostgresInfo `json:"postgres,omitempty"`
 
 	// CleanFileAtGatePeak is file - file_dirty - file_writeback at the all-scope gate peak, the
 	// reclaimable page cache the gate metric leaves out (also in peak_all.gate.snapshot).

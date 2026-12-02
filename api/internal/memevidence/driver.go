@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,8 +49,11 @@ type Driver struct {
 	// plus the harness overlay), and SourceNote says what. Both go into every record.
 	SourceDirty bool
 	SourceNote  string
-	// Bin is the static test binary copied into every container.
-	Bin string
+	// Bin is the static test binary copied into every container. Bins, when set, lists several
+	// (the broker, the handler and the service packages each build their own): every case runs in the
+	// binary that listed it. Bin is added to Bins.
+	Bin  string
+	Bins []string
 	// Image is the container image reference.
 	Image string
 	// MemoryLimit is the container's --memory value (for example 1g or 8g); --memory-swap is set
@@ -65,6 +69,8 @@ type Driver struct {
 	CaseTimeout time.Duration
 	// Port is the origin's TCP port; 0 picks a free one.
 	Port int
+	// PG configures the Postgres container a case with CaseSpec.Postgres needs (see postgres.go).
+	PG PGConfig
 	// Log receives progress lines.
 	Log func(format string, args ...any)
 
@@ -74,7 +80,7 @@ type Driver struct {
 
 	limitBytes, gomemlimit int64
 	cpuMax                 string // the cpu.max a --cpus value gives, "" when unset
-	binSHA                 string
+	binSHA                 map[string]string
 }
 
 var (
@@ -130,6 +136,9 @@ func NewDriver(d Driver) (*Driver, error) {
 	if d.Dir, err = filepath.Abs(d.Dir); err != nil {
 		return nil, err
 	}
+	if d.Bin != "" && !slices.Contains(d.Bins, d.Bin) {
+		d.Bins = append([]string{d.Bin}, d.Bins...)
+	}
 	if d.MemoryLimit == "" {
 		d.MemoryLimit = DefaultMemoryLimit
 	}
@@ -166,14 +175,39 @@ func NewDriver(d Driver) (*Driver, error) {
 // Builder returns the driver's fixture builder.
 func (d *Driver) Builder() *Builder { return d.builder }
 
-// ListCases runs the test binary on the host in its list role and returns the case table.
+// ListCases runs every test binary on the host in its list role and returns the case table: each
+// binary's cases in the order it lists them, binaries in the order given. A case id must be unique
+// across the binaries, and each spec records the binary that listed it (CaseSpec.Bin).
 func (d *Driver) ListCases(ctx context.Context) ([]CaseSpec, error) {
-	cmd := exec.CommandContext(ctx, d.Bin, "-test.run", "^TestBrokerMemEvidence$", "-test.count=1")
+	var all []CaseSpec
+	seen := map[string]string{}
+	for _, bin := range d.Bins {
+		specs, err := d.listOne(ctx, bin)
+		if err != nil {
+			return nil, err
+		}
+		for i := range specs {
+			if prev, dup := seen[specs[i].ID]; dup {
+				return nil, fmt.Errorf("case id %q is registered by both %s and %s", specs[i].ID, prev, bin)
+			}
+			seen[specs[i].ID] = bin
+			specs[i].Bin = bin
+		}
+		all = append(all, specs...)
+	}
+	if len(all) == 0 {
+		return nil, errors.New("no test binary given (-bin)")
+	}
+	return all, nil
+}
+
+func (d *Driver) listOne(ctx context.Context, bin string) ([]CaseSpec, error) {
+	cmd := exec.CommandContext(ctx, bin, "-test.run", "^TestBrokerMemEvidence$", "-test.count=1")
 	cmd.Env = append(os.Environ(), EnvEnable+"=1", EnvRole+"="+RoleList)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("list the cases with %s: %w: %s", d.Bin, err, errb.String())
+		return nil, fmt.Errorf("list the cases with %s: %w: %s", bin, err, errb.String())
 	}
 	sc := bufio.NewScanner(&out)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
@@ -181,12 +215,12 @@ func (d *Driver) ListCases(ctx context.Context) ([]CaseSpec, error) {
 		if rest, ok := strings.CutPrefix(sc.Text(), CasesPrefix); ok {
 			var specs []CaseSpec
 			if err := json.Unmarshal([]byte(rest), &specs); err != nil {
-				return nil, fmt.Errorf("parse the case list: %w", err)
+				return nil, fmt.Errorf("parse the case list of %s: %w", bin, err)
 			}
 			return specs, nil
 		}
 	}
-	return nil, errors.New("the test binary printed no case list")
+	return nil, fmt.Errorf("the test binary %s printed no case list", bin)
 }
 
 // Select returns the cases whose id matches re, in table order.
@@ -225,8 +259,14 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 		return nil, err
 	}
 	var err error
-	if d.binSHA, err = fileSHA256(d.Bin); err != nil {
-		return nil, fmt.Errorf("the test binary: %w", err)
+	d.binSHA = map[string]string{}
+	for _, spec := range specs {
+		if _, done := d.binSHA[spec.Bin]; done {
+			continue
+		}
+		if d.binSHA[spec.Bin], err = fileSHA256(spec.Bin); err != nil {
+			return nil, fmt.Errorf("the test binary: %w", err)
+		}
 	}
 	origin, err := StartOrigin(filepath.Join(d.Dir, "fixtures"), d.Port)
 	if err != nil {
@@ -234,8 +274,26 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 	}
 	defer origin.Close()
 	d.Log("origin serving the fixtures at %s", origin.URL())
-	d.Log("memory limit %s (%d B, swap equal), GOMEMLIMIT %d, cpus %q; binary sha256 %s; source dirty=%v",
-		d.MemoryLimit, d.limitBytes, d.gomemlimit, d.CPUs, d.binSHA, d.SourceDirty)
+	d.Log("memory limit %s (%d B, swap equal), GOMEMLIMIT %d, cpus %q; source dirty=%v",
+		d.MemoryLimit, d.limitBytes, d.gomemlimit, d.CPUs, d.SourceDirty)
+	for bin, sum := range d.binSHA {
+		d.Log("binary %s sha256 %s", bin, sum)
+	}
+
+	// One Postgres container for the whole run, when any selected case needs a database. It is
+	// started once, its template database migrated once with the binary of the first such case, and
+	// every case gets its own copy.
+	var pg *pgServer
+	for _, spec := range specs {
+		if !spec.Postgres {
+			continue
+		}
+		if pg, err = d.startPostgres(ctx, spec.Bin); err != nil {
+			return nil, fmt.Errorf("postgres: %w", err)
+		}
+		defer pg.stop()
+		break
+	}
 
 	var recs []*Record
 	for i, spec := range specs {
@@ -250,7 +308,7 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 		} else {
 			origin.ResetStats()
 			t0 := time.Now()
-			rec, err = d.runContainer(ctx, spec, i, origin)
+			rec, err = d.runContainer(ctx, spec, i, origin, pg)
 			if err != nil {
 				rec = d.failRecord(spec, "invalid", "container run failed: "+err.Error())
 			}
@@ -259,7 +317,7 @@ func (d *Driver) Run(ctx context.Context, specs []CaseSpec) ([]*Record, error) {
 			rec.FixtureRefs = refs
 		}
 		d.attachFixtures(spec, rec)
-		if err := d.append(rec); err != nil {
+		if err := d.append(rec, spec.Bin); err != nil {
 			return recs, err
 		}
 		recs = append(recs, rec)
@@ -336,13 +394,13 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (d *Driver) append(rec *Record) error {
+func (d *Driver) append(rec *Record, bin string) error {
 	rec.Tree, rec.GitSHA, rec.Image, rec.Digest, rec.ImageID = d.Tree, d.SHA, d.Image, d.digest, d.imageID
 	rec.Config = RunConfig{
 		MemoryLimit: d.MemoryLimit, MemoryLimitBytes: d.limitBytes, MemorySwapBytes: d.limitBytes,
 		GOMEMLIMITBytes: d.gomemlimit, CPUs: d.CPUs, ContainerUser: d.containerUser(),
 	}
-	rec.Build = BuildInfo{BinarySHA256: d.binSHA, SourceDirty: d.SourceDirty, SourceNote: d.SourceNote}
+	rec.Build = BuildInfo{BinarySHA256: d.binSHA[bin], SourceDirty: d.SourceDirty, SourceNote: d.SourceNote}
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -460,8 +518,21 @@ func (h *hostScratchSampler) Stop() ScanReport {
 	return h.rep
 }
 
+// originCAPath is where a case that uses the origin's https listener finds the run's CA.
+const originCAPath = "/bme-origin-ca.pem"
+
+// writeOriginCA writes the origin's CA certificate to <Dir>/origin-ca.pem (world readable: the
+// container runs as the host user, but the file is public anyway) and returns its absolute path.
+func (d *Driver) writeOriginCA(origin *Origin) (string, error) {
+	path := filepath.Join(d.Dir, "origin-ca.pem")
+	if strings.ContainsAny(path, ",") {
+		return "", fmt.Errorf("refusing the CA path %q", path)
+	}
+	return path, os.WriteFile(path, origin.CAPEM(), 0o644)
+}
+
 // runContainer runs one case in its own container and returns the observer's record.
-func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origin *Origin) (*Record, error) {
+func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origin *Origin, pg *pgServer) (*Record, error) {
 	name := fmt.Sprintf("bme-%s-%d", reName.ReplaceAllString(spec.ID, "_"), seq)
 	if !strings.HasPrefix(name, "bme-") {
 		return nil, fmt.Errorf("refusing a container name outside the bme- namespace: %s", name)
@@ -471,6 +542,18 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 		return nil, fmt.Errorf("scratch directory: %w", err)
 	}
 	defer removeScratch()
+	// A case that needs a database gets its own copy of the migrated template, so cases never see
+	// one another's rows, and the copy is dropped when the case is done.
+	var caseDB *pgCase
+	if spec.Postgres {
+		if pg == nil {
+			return nil, errors.New("the case needs Postgres but none was started")
+		}
+		if caseDB, err = pg.createCaseDB(ctx, spec, seq); err != nil {
+			return nil, fmt.Errorf("case database: %w", err)
+		}
+		defer caseDB.drop()
+	}
 	// Only a container of this namespace and exact name is ever removed.
 	_ = d.docker(ctx, nil, nil, "rm", "-f", "-v", name)
 	defer func() {
@@ -501,12 +584,25 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 	if spec.ControlBytes > 0 {
 		args = append(args, "-e", EnvControlBytes+"="+strconv.FormatInt(spec.ControlBytes, 10))
 	}
+	if caseDB != nil {
+		args = append(args, "-e", EnvDatabaseURL+"="+caseDB.dsn)
+	}
+	if spec.TLSOrigin {
+		// The container trusts the run's CA and nothing else for this case: a read-only mount of the
+		// CA certificate and SSL_CERT_FILE, which Go's root pool reads on Linux.
+		ca, err := d.writeOriginCA(origin)
+		if err != nil {
+			return nil, fmt.Errorf("origin CA: %w", err)
+		}
+		args = append(args, "--mount", "type=bind,source="+ca+",target="+originCAPath+",readonly",
+			"-e", "SSL_CERT_FILE="+originCAPath, "-e", EnvOriginTLS+"="+origin.TLSURL())
+	}
 	args = append(args, d.Image, "/evidence.test", "-test.run", "^TestBrokerMemEvidence$",
 		"-test.count=1", "-test.timeout=60m", "-test.v")
 	if err := d.docker(ctx, nil, os.Stderr, args...); err != nil {
 		return nil, fmt.Errorf("docker create: %w", err)
 	}
-	if err := d.docker(ctx, nil, os.Stderr, "cp", d.Bin, name+":/evidence.test"); err != nil {
+	if err := d.docker(ctx, nil, os.Stderr, "cp", spec.Bin, name+":/evidence.test"); err != nil {
 		return nil, fmt.Errorf("docker cp: %w", err)
 	}
 
@@ -563,6 +659,9 @@ func (d *Driver) runContainer(ctx context.Context, spec CaseSpec, seq int, origi
 	}
 	rec.ContainerWallMS = float64(wall) / 1e6
 	rec.ContainerOOMKilled, rec.ContainerExit = &oomKilled, &exit
+	if caseDB != nil {
+		rec.Postgres = caseDB.info()
+	}
 
 	// The scratch is sampled from the host side of the bind mount: it is the peak the record
 	// reports. An observer scan (BME_SCRATCH_SCAN=1), when it ran, stays in InCgroupScan.

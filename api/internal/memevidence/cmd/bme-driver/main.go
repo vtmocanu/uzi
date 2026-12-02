@@ -4,10 +4,15 @@
 // and serves the fixtures with git http-backend and runs each evidence case in its own container.
 // scripts/broker-mem-evidence.sh is the supported way to run it.
 //
-//	bme-driver list  -bin BIN
+//	bme-driver list  -bin BIN[,BIN...]
 //	bme-driver build -dir DIR [-packs small,nearcap,obj50k] FIXTURE...
-//	bme-driver run   -dir DIR -tree base|candidate -sha SHA -bin BIN -cases REGEX [-image REF]
+//	bme-driver run   -dir DIR -tree base|candidate -sha SHA -bin BIN[,BIN...] -cases REGEX [-image REF]
 //	                 [-memory-limit 1g] [-cpus N] [-src-dirty -src-note TEXT] [-scratch-scan]
+//	                 [-pg-marker e2e/test-database-marker.sql] [-pg-image postgres:18.7]
+//
+// -bin takes one or more test binaries (comma separated): the broker's, the handler's and the
+// service package's each register their own cases, and every case runs in the binary that listed it.
+// A case that needs a database starts one Postgres container for the whole run (see -pg-marker).
 package main
 
 import (
@@ -16,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -47,6 +53,17 @@ func main() {
 	}
 }
 
+// splitList splits a comma separated list, dropping empty items.
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: bme-driver list|build|run [flags]")
 	os.Exit(2)
@@ -54,10 +71,10 @@ func usage() {
 
 func list(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
-	bin := fs.String("bin", "", "the static evidence test binary")
+	bin := fs.String("bin", "", "the static evidence test binaries, comma separated")
 	dir := fs.String("dir", ".", "the evidence working directory")
 	_ = fs.Parse(args)
-	d, err := memevidence.NewDriver(memevidence.Driver{Dir: *dir, Bin: *bin})
+	d, err := memevidence.NewDriver(memevidence.Driver{Dir: *dir, Bins: splitList(*bin)})
 	if err != nil {
 		return err
 	}
@@ -70,8 +87,8 @@ func list(ctx context.Context, args []string) error {
 		for _, f := range s.Fixtures {
 			fx = append(fx, strings.TrimSuffix(f.Fixture+"+"+f.Pack, "+"))
 		}
-		fmt.Printf("%-34s %-9s %-9s req=%d smoke=%v selftest=%v fixtures=%s\n",
-			s.ID, s.Group, s.Path, s.Requests, s.Smoke, s.Selftest, strings.Join(fx, ","))
+		fmt.Printf("%-34s %-9s %-9s req=%d smoke=%v selftest=%v postgres=%v fixtures=%s bin=%s\n",
+			s.ID, s.Group, s.Path, s.Requests, s.Smoke, s.Selftest, s.Postgres, strings.Join(fx, ","), filepath.Base(s.Bin))
 	}
 	return nil
 }
@@ -115,7 +132,9 @@ func run(ctx context.Context, args []string) error {
 	dir := fs.String("dir", ".", "the evidence working directory")
 	tree := fs.String("tree", "", "base or candidate")
 	sha := fs.String("sha", "", "the git commit the binary was built from")
-	bin := fs.String("bin", "", "the static evidence test binary")
+	bin := fs.String("bin", "", "the static evidence test binaries, comma separated")
+	pgMarker := fs.String("pg-marker", "", "e2e/test-database-marker.sql, mounted into the Postgres container (required for a case that needs a database)")
+	pgImage := fs.String("pg-image", "", "the Postgres image (default "+memevidence.DefaultPGImage+")")
 	image := fs.String("image", "", "the container image (default: the api/Dockerfile runtime base)")
 	results := fs.String("results", "", "the JSON-lines results file (default: <dir>/results-<tree>.jsonl)")
 	cases := fs.String("cases", "", "a regular expression over the case ids")
@@ -139,9 +158,10 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("-cases: %w", err)
 	}
 	d, err := memevidence.NewDriver(memevidence.Driver{
-		Dir: *dir, Tree: *tree, SHA: *sha, Bin: *bin, Image: *image, Results: *results,
+		Dir: *dir, Tree: *tree, SHA: *sha, Bins: splitList(*bin), Image: *image, Results: *results,
 		Port: *port, CaseTimeout: *timeout, MemoryLimit: *memLimit, CPUs: *cpus,
 		SourceDirty: *srcDirty, SourceNote: *srcNote, ScratchScan: *scan,
+		PG: memevidence.PGConfig{Image: *pgImage, Marker: *pgMarker},
 	})
 	if err != nil {
 		return err

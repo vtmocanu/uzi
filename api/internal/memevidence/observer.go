@@ -461,7 +461,7 @@ func judge(spec CaseSpec, rec *Record, f *ChildReport, kerr error, haveBaseline 
 		return "invalid", false, "a final memory counter is missing: " + kerr.Error()
 	case !haveBaseline:
 		return "invalid", false, "the child never reached the idle baseline"
-	case rec.Kernel.MemoryPeak < rec.Sampler.MaxCurrentBytes:
+	case rec.Kernel.MemoryPeak+peakReadSlack(rec) < rec.Sampler.MaxCurrentBytes:
 		return "invalid", false, fmt.Sprintf("memory.peak (%d B) is below the highest sampled memory.current (%d B): the final read is wrong",
 			rec.Kernel.MemoryPeak, rec.Sampler.MaxCurrentBytes)
 	case rec.Sampler.ReadErrors > 0 && !rec.OOMKilled:
@@ -489,6 +489,23 @@ func judge(spec CaseSpec, rec *Record, f *ChildReport, kerr error, haveBaseline 
 		return "invalid", false, fmt.Sprintf("not every request was active at the gate peak (%d of %d)", len(rec.PeakCalls.Gate.ActiveRequests), spec.Requests)
 	}
 	return "ok", true, ""
+}
+
+// limitContactSlack is how far a sampled memory.current may exceed memory.peak in a cgroup that
+// reached its limit and still be a good read.
+const limitContactSlack = 1 << 20
+
+// peakReadSlack is the tolerance of the memory.peak >= sampled memory.current check. It is zero for a
+// cgroup that never reached its limit (memory.events max is 0): there a memory.peak below a sample
+// is a bad read. In one that did reach it the two can differ by a few pages: the first record of
+// this kind (hmix-full-O64 at --memory 1g, memory.events max 4933) had its highest sample 86,016 B
+// above memory.max and 12,288 B above memory.peak, and no other counter was inconsistent. The slack
+// is limitContactSlack (1 MiB); a wrong file read differs by far more.
+func peakReadSlack(rec *Record) uint64 {
+	if rec.Kernel.Events["max"] > 0 {
+		return limitContactSlack
+	}
+	return 0
 }
 
 func deltas(p Peaks, base MemSnapshot) Deltas {
