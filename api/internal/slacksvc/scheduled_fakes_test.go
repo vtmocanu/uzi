@@ -821,6 +821,12 @@ func (f *fakeSched) SetSlackDecisionAttempted(_ context.Context, a store.SetSlac
 	defer f.mu.Unlock()
 	for _, it := range f.items {
 		if it.id == a.ID && it.user == a.UserID && it.class == "decision" && it.decisionState == "pending" && !it.consumed {
+			if a.Retry && !it.lastFailed.IsZero() {
+				back := time.Duration(min(1<<min(max(it.attempts-1, 0), 4), 15)) * time.Minute
+				if !it.lastFailed.Before(f.now().Add(-back)) {
+					break // inside its backoff: no row
+				}
+			}
 			prev := it.attemptedAt
 			it.attemptedAt = f.now()
 			return store.SetSlackDecisionAttemptedRow{PreviousAttemptedAt: tstzOrNull(prev), AttemptedAt: tstzOrNull(it.attemptedAt)}, nil

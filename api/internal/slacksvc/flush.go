@@ -110,7 +110,7 @@ func (n *Notifier) handleDecisionRetry(ctx context.Context, ev schedEvent) {
 		if !in && retryOwesFlush(r) {
 			continue // the flush that is due attempts it first
 		}
-		res := n.attemptDecision(ctx, decisionRef{id: r.ID, user: r.UserID, run: r.RunID, key: r.ItemKey}, channel, view)
+		res := n.attemptDecision(ctx, decisionRef{id: r.ID, user: r.UserID, run: r.RunID, key: r.ItemKey, retry: true}, channel, view)
 		switch res.kind {
 		case attemptSettled:
 			continue
@@ -146,6 +146,7 @@ type decisionRef struct {
 	id, user uuid.UUID
 	run      pgtype.UUID
 	key      string
+	retry    bool // the retry pass's attempt: honours a failure backoff recorded since its selection
 }
 
 func (d decisionRef) isGate() bool { return strings.HasPrefix(d.key, "gate:") }
@@ -273,10 +274,12 @@ func (n *Notifier) attemptDecision(ctx context.Context, d decisionRef, channel s
 	if ready, at := s.sp.ScheduledReady(channel, PriorityDecision, need); !ready {
 		return attemptResult{kind: attemptRefused, at: at}
 	}
-	stamp, err := s.st.SetSlackDecisionAttempted(ctx, store.SetSlackDecisionAttemptedParams{ID: d.id, UserID: d.user})
+	stamp, err := s.st.SetSlackDecisionAttempted(ctx, store.SetSlackDecisionAttemptedParams{ID: d.id, UserID: d.user, Retry: d.retry})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return settled // no longer pending: another path anchored or retired it
+		// No longer pending (another path anchored or retired it) or, for a retry, a failure since
+		// its selection put it back in backoff: the retry pass selects it again once that ends.
+		return settled
 	case err != nil:
 		n.logf("stamp deferred decision attempt", err)
 		return stop

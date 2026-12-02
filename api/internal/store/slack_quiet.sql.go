@@ -1538,6 +1538,8 @@ WITH prev AS (
     SELECT d.id, d.attempted_at FROM slack_deferred_items d
     WHERE d.id = $1::uuid AND d.user_id = $2::uuid
       AND d.class = 'decision' AND d.decision_state = 'pending' AND d.consumed_at IS NULL
+      AND (NOT $3::boolean OR d.last_failed_at IS NULL
+           OR d.last_failed_at < now() - make_interval(mins => LEAST(1 << LEAST(GREATEST(d.attempts - 1, 0), 4), 15)))
     FOR UPDATE OF d
 )
 UPDATE slack_deferred_items d
@@ -1550,6 +1552,7 @@ RETURNING prev.attempted_at AS previous_attempted_at, d.attempted_at AS attempte
 type SetSlackDecisionAttemptedParams struct {
 	ID     uuid.UUID `json:"id"`
 	UserID uuid.UUID `json:"user_id"`
+	Retry  bool      `json:"retry"`
 }
 
 type SetSlackDecisionAttemptedRow struct {
@@ -1559,9 +1562,11 @@ type SetSlackDecisionAttemptedRow struct {
 
 // Stamp a pending decision's re-post attempt (attempted_at = now()) and return the value it
 // replaced, so a refused attempt (the pacer made no request) can restore it. No row = the row is
-// not a pending decision of this user any more.
+// not a pending decision of this user any more or, for a @retry attempt, it is inside its failure
+// backoff again (a failure recorded since the retry pass selected it; same cutoff as
+// ClaimPendingSlackDecisions). A flush attempt (@retry false) keeps its per-slot attempt.
 func (q *Queries) SetSlackDecisionAttempted(ctx context.Context, arg SetSlackDecisionAttemptedParams) (SetSlackDecisionAttemptedRow, error) {
-	row := q.db.QueryRow(ctx, setSlackDecisionAttempted, arg.ID, arg.UserID)
+	row := q.db.QueryRow(ctx, setSlackDecisionAttempted, arg.ID, arg.UserID, arg.Retry)
 	var i SetSlackDecisionAttemptedRow
 	err := row.Scan(&i.PreviousAttemptedAt, &i.AttemptedAt)
 	return i, err

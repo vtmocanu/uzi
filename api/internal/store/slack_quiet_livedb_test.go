@@ -2472,6 +2472,19 @@ func TestSlackQuietDecisionAttemptedLiveDB(t *testing.T) {
 	if got := quietScalar[time.Time](t, fx, `SELECT attempted_at FROM slack_deferred_items WHERE id = $1`, d); !got.Equal(earlier) {
 		t.Fatalf("attempted_at = %s, want %s", got, earlier)
 	}
+	// A retry attempt re-checks the failure backoff the selection checked (a failure recorded since
+	// the selection); a flush attempt keeps its per-slot attempt regardless.
+	fx.exec(t, `UPDATE slack_deferred_items SET attempts = 1, last_failed_at = now() WHERE id = $1`, d)
+	if _, err := q.SetSlackDecisionAttempted(fx.ctx, store.SetSlackDecisionAttemptedParams{ID: d, UserID: u, Retry: true}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("retry inside the backoff: want pgx.ErrNoRows, got %v", err)
+	}
+	if _, err := q.SetSlackDecisionAttempted(fx.ctx, store.SetSlackDecisionAttemptedParams{ID: d, UserID: u}); err != nil {
+		t.Fatalf("flush attempt inside the backoff: %v", err)
+	}
+	fx.exec(t, `UPDATE slack_deferred_items SET last_failed_at = now() - interval '2 minutes' WHERE id = $1`, d)
+	if _, err := q.SetSlackDecisionAttempted(fx.ctx, store.SetSlackDecisionAttemptedParams{ID: d, UserID: u, Retry: true}); err != nil {
+		t.Fatalf("retry after the backoff: %v", err)
+	}
 	// An anchored row has no re-post to attempt.
 	fx.exec(t, `UPDATE slack_deferred_items SET decision_state = 'anchored', consumed_at = now() WHERE id = $1`, d)
 	if _, err := q.SetSlackDecisionAttempted(fx.ctx, store.SetSlackDecisionAttemptedParams{ID: d, UserID: u}); !errors.Is(err, pgx.ErrNoRows) {

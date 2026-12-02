@@ -1099,6 +1099,35 @@ func TestSchedulerDedupesAnOwnerAndDropsOnAFullQueue(t *testing.T) {
 	}
 }
 
+// A retry queued before a flush's failed post must not post during the backoff that failure set: the
+// retry's attempt stamp re-checks the backoff the selection checked (D19 still gives a flush its
+// per-slot attempt).
+func TestDecisionRetryHonoursABackoffRecordedSinceItsSelection(t *testing.T) {
+	e := newQuietSched(t, true)
+	e.gate(2)
+	e.fire("awaiting_approval")
+	e.afterWindow()
+	it := e.fs.item(e.key("gate") + ":2")
+	row := store.ClaimPendingSlackDecisionsRow{
+		ID: it.id, UserID: parityUser, RunID: pgtype.UUID{Bytes: e.id, Valid: true},
+		ItemKey: it.key, WindowEnd: tstzOrNull(quietWindowEnd), CreatedAt: tstzOrNull(quietInside),
+	}
+	// The selection's snapshot predates the failure: the flush ran first and its post failed.
+	e.fs.mu.Lock()
+	it.attempts, it.lastFailed = 1, e.fs.now()
+	e.fs.mu.Unlock()
+	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
+	if got := len(e.sp.requests("")); got != 0 {
+		t.Fatalf("the retry posted %d requests inside the failure's backoff", got)
+	}
+	// Once the backoff has passed, the same retry posts.
+	e.clock.advance(2 * time.Minute)
+	e.n.handleScheduled(context.Background(), schedEvent{kind: schedRetry, owner: parityUser, rows: []store.ClaimPendingSlackDecisionsRow{row}})
+	if len(e.sp.requests("blocks")) != 2 {
+		t.Fatalf("after the backoff the retry must post the gate pair: %+v", e.sp.requests(""))
+	}
+}
+
 // The bound repair runs inline on the drain, so it is time-bounded: a row lock held elsewhere must not
 // stall every other owner's events until shutdown.
 func TestBoundRepairIsTimeBounded(t *testing.T) {

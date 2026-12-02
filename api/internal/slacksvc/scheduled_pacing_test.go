@@ -83,6 +83,11 @@ func TestSchedulerPacingDecisionAfterASlowSummaryWaitsASecondFromItsReturn(t *te
 	delete(e.fs.hooks, "ClaimAndOwnSlackSend")
 	delete(e.fs.hooks, "ListSlackOwnedItems")
 	it := e.fs.item(e.key("gate") + ":2")
+	// The retry pass honours the card failure's backoff; this test is about pacing from the summary's
+	// return, not the backoff, so take the failure stamp away rather than move the clock past it.
+	e.fs.mu.Lock()
+	it.lastFailed = time.Time{}
+	e.fs.mu.Unlock()
 	row := store.ClaimPendingSlackDecisionsRow{
 		ID: it.id, UserID: parityUser, RunID: pgtype.UUID{Bytes: e.id, Valid: true}, ItemKey: it.key,
 		WindowEnd: tstzOrNull(quietWindowEnd), CreatedAt: tstzOrNull(it.created), AttemptedAt: tstzOrNull(it.attemptedAt), Attempts: it.attempts,
