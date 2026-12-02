@@ -850,6 +850,103 @@ ORDER BY r.created_at DESC
 -- raise this without raising that and the badge counts start truncating silently.
 LIMIT 200;
 
+-- name: ListOpenDecisionRunIDsForUser :many
+-- The owner's runs that are waiting on a human decision (the plan gate or a question), oldest
+-- wait first, for the Slack App Home's decision list (PRD #4848). Ids only: the Home decorates
+-- them through ListRunsForUserByIDs. The kind filter is ListRunsForUser's, so a run the Runs page
+-- hides never reaches the Home. status_since is when the run entered its current status
+-- (migration 00163), so the order is the wait order; id breaks ties. LIMIT 50 bounds the
+-- by-ids read that follows; the caller shows fewer. No index was added for it.
+SELECT r.id
+FROM runs r
+WHERE r.user_id = @user_id
+  AND r.status IN ('awaiting_approval', 'awaiting_input')
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+ORDER BY r.status_since, r.id
+LIMIT 50;
+
+-- name: ListRunsForUserByIDs :many
+-- ListRunsForUser's rows for a given set of the owner's run ids (the Slack App Home decorates the
+-- ids of ListOpenDecisionRunIDsForUser). The SELECT list, FROM and JOINs below are a VERBATIM
+-- copy of ListRunsForUser's, so the generated row has the identical field set and a caller
+-- converts it with store.ListRunsForUserRow(row); the two must stay identical (a no-DB test in
+-- the store package pins it, and a compile-time conversion there fails on a field drift). The WHERE
+-- keeps the owner scope and the kind filter, and replaces the repo / issue narrowings with the id
+-- set. Rows come newest first; a caller that needs the id list's order restores it itself.
+-- No LIMIT: callers pass at most 50 ids. @background_grace_cutoff is the same fail-open flag as
+-- in ListRunsForUser.
+SELECT sqlc.embed(r), rp.path_with_namespace AS repo_path, w.name AS worker_name,
+       c.forge_type,
+       i.web_url                 AS issue_web_url,   -- PRD #411: the forge issue's web URL for the run's clickable #<iid> link
+       -- PRD #4173 M6: the issue tracker project short name of a LINKED repo (empty for an unlinked or repo-less run),
+       -- so the handler derives the run's issue_key without a per-row repo read.
+       COALESCE(CASE WHEN rp.issue_tracker_connection_id IS NOT NULL AND rp.issue_tracker_project_short <> '' THEN rp.issue_tracker_project_short END, '')::text AS issue_tracker_project_short,
+       -- PRD #320 D8: the DISPLAY priority class from the ONE SQL function, so the
+       -- Runs-list pill and ClaimRun's ORDER BY are the same decision. @background_grace_cutoff
+       -- (now − RUN_BACKGROUND_GRACE) is the D4 fail-open flag: a demoted run created
+       -- before it reads as stale → class `restored` (past grace) rather than `background`.
+       fn_run_priority_class(r.kind, r.priority, r.created_at < @background_grace_cutoff) AS priority_class,
+       rv.verdict                AS judge_verdict,
+       -- issue #1418: does this run have an available recovery capture to export? The
+       -- capture half of the read-path landing_state derivation (workersvc.DeriveLandingState),
+       -- owner-scoped and riding idx_recovery_captures_run_owner (run_id, user_id). The
+       -- correlated EXISTS is cast to boolean so sqlc types it as a usable bool (an uncast
+       -- EXISTS types as interface{}); the inner alias c is the subquery's recovery_captures,
+       -- distinct from the outer forge_connections c.
+       (EXISTS (SELECT 1 FROM recovery_captures c WHERE c.run_id = r.id AND c.user_id = r.user_id AND c.state = 'available'))::boolean AS has_available_capture,
+       -- issue #4082: is a plan / code cross-check LIVE for this run? Presence only (no
+       -- findings, verdict, model or deadline). Both are scalar EXISTS in the select list, so
+       -- they cannot fan the list out or move the LIMIT. The planner may run one as a
+       -- per-row SubPlan or as a single hashed scan of the live checks (measured on #4082
+       -- with generic plans: low single-digit ms either way). The bodies are
+       -- copies of the health probes and must stay in step with them:
+       --   plan: HasLivePlanCrossCheck (plan_cross_check.sql), plus the kind guard below.
+       --   code: GetLiveCodeCrossCheckDeadline (code_cross_check.sql), with now() for @server_now.
+       (EXISTS (
+           SELECT 1 FROM cross_checks cc
+           JOIN runs lead ON lead.id = cc.lead_run_id
+           WHERE lead.id = r.id AND (lead.plan_cross_check_required OR lead.plan_cross_check_gated)
+             -- mirrors runkind.PlanCrossCheckable, which health.go applies in Go
+             AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework')
+             AND cc.stage = 'plan' AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = cc.lead_run_id AND latest.stage = cc.stage) AND (cc.round = 1 OR (cc.automatic_rounds_enabled AND cc.round <= cc.automatic_revision_limit + 1)) AND cc.verdict = 'pending'
+             AND cc.lead_claim_generation = lead.claim_generation
+             AND lead.status IN ('claimed', 'running') AND lead.claim_released_at IS NULL
+             AND cc.deadline_at > now()
+       ))::boolean AS has_live_plan_cross_check,
+       (EXISTS (
+           SELECT 1
+           FROM runs lead
+           JOIN cross_checks cc ON cc.lead_run_id = lead.id
+           JOIN runs child ON child.id = cc.checker_run_id
+           WHERE lead.id = r.id AND lead.status = 'running'
+            AND lead.code_cross_check_required AND NOT lead.report_only
+            AND lead.fix_verdict IS DISTINCT FROM 'not_code'
+            AND lead.claim_released_at IS NULL AND cc.lead_claim_generation = lead.claim_generation
+            AND lead.kind IN ('issue','prompt','self_improve','ci_fix','mr_rework','task')
+            AND lead.harness IN ('claude','codex')
+            AND cc.stage = 'code' AND cc.outcome = 'pending' AND cc.interrupted_at IS NULL
+            AND cc.deadline_at > now()
+            AND child.target_run_id = lead.id AND child.kind = 'cross_check'
+            AND child.user_id = lead.user_id AND child.worker_id = lead.worker_id
+            AND child.harness IN ('claude','codex') AND child.harness <> lead.harness
+            AND child.harness = cc.checker_harness
+            AND child.status IN ('queued','claimed','running')
+       ))::boolean AS has_live_code_cross_check
+FROM runs r
+-- PRD #1908: LEFT JOINs so a repo-less JOB run (repo_id NULL) is listed with NULL repo_path and
+-- forge_type. Every other listed kind has a repo and a connection, so its row is unchanged.
+LEFT JOIN repos rp ON rp.id = r.repo_id
+LEFT JOIN forge_connections c ON c.id = rp.connection_id   -- forge_type for the per-run MR/PR noun (PRD #65 D2); every repo has a connection
+LEFT JOIN issues i ON i.repo_id = r.repo_id AND i.forge_issue_iid = r.issue_iid   -- PRD #411: 1:1 (issues UNIQUE (repo_id, forge_issue_iid)); yields the issue web URL for the run's #<iid> link
+LEFT JOIN workers w ON w.id = r.worker_id
+LEFT JOIN run_reviews rv
+       ON rv.target_run_id = r.id      -- UNIQUE target_run_id → at most one row (PRD #98 M4)
+      AND rv.user_id = r.user_id       -- self-standing owner scope; see the note above
+WHERE r.user_id = @user_id
+  AND r.id = ANY(@ids::uuid[])
+  AND r.kind NOT IN ('chat', 'judge', 'cross_check', 'eval_trial', 'eval_grade')
+ORDER BY r.created_at DESC, r.id;
+
 -- name: ListPlanRevisionStateForRuns :many
 -- The plan-ish message rows ({plan, plan_revising}) for a page of runs, so the
 -- "latest by seq is plan_revising ⇒ revising" fold happens in Go (planRevisingSet),

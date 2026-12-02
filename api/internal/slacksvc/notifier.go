@@ -219,8 +219,14 @@ type Notifier struct {
 	weeklyLimit func(ctx context.Context, runID uuid.UUID) *apitypes.WeeklyLimitDTO
 	// verifier gates every outbound run call on the owner's current verified DM (PRD #4845).
 	verifier *DeliveryVerifier
+	// prefs reads the owner's notification preferences and records what they held back (PRD #4849).
+	// nil until wired via WithNotifyPrefs; unwired, every owner is on the defaults.
+	prefs NotifyPrefsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
+	// homeMarker is the App Home change signal (SetHomeMarker); nil = off. Read by every goroutine
+	// that marks a run, so it is an atomic pointer even though it is set before Run.
+	homeMarker atomic.Pointer[func(runID uuid.UUID)]
 	// cardSource is the run card source (SetRunCardSource); nil keeps today's root rendering.
 	cardSource atomic.Pointer[cardSourceBox]
 	// cardStore is the card bookkeeping slice of the store, discovered from the NotifierStore
@@ -293,6 +299,20 @@ func (n *Notifier) OnAnchorMoved(fn func(runID uuid.UUID, old, replacement store
 	n.anchorMoved = append(n.anchorMoved, fn)
 }
 
+// SetHomeMarker registers the App Home publisher's change signal (HomePublisher.MarkRun, PRD #4848):
+// fn is called with a run id for every markCard above Telemetry (state, health, gate/question and
+// decision marks), for the card sweep's status, terminal and invalidated marks, and when a run's
+// anchor is invalidated, whether or not the live card is on. It is not called for a retry, wake or
+// link-confirm mark (markCardAfter, WakeAt, OnLinkConfirmed). Set it before Run; nil turns it off.
+// fn must not block (MarkRun only enqueues).
+func (n *Notifier) SetHomeMarker(fn func(runID uuid.UUID)) {
+	if fn == nil {
+		n.homeMarker.Store(nil)
+		return
+	}
+	n.homeMarker.Store(&fn)
+}
+
 // WithWeeklyLimit wires the weekly-limit source: the seven_day limit_wait park and the weekly-reserve
 // pause lines append the block's reason and fix command. The function is the same one the run DTO
 // uses (weeklylimit.Loader.ForRunID), so Slack and the web show one computation.
@@ -332,6 +352,9 @@ type notifyEvent struct {
 	// deliveryID is the notifications row of a durable delivery (issue #1675); handleNotify
 	// stamps it delivered on success. Zero for a non-durable notification.
 	deliveryID uuid.UUID
+	// kind is the notifications.kind of the notification (SlackRender.Kind); empty or unknown
+	// classifies as account (classOfKind, PRD #4849).
+	kind string
 }
 
 // healthEvent is a run-health flag change (PRD #47 M4). nudge is set only when the
@@ -397,7 +420,7 @@ func (n *Notifier) PublishNotification(userID uuid.UUID, r notifysvc.SlackRender
 		r.DeliveryID = uuid.Nil
 	}
 	select {
-	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID}:
+	case n.notifyCh <- notifyEvent{userID: userID, title: r.Title, body: r.Body, link: r.Link, linkLabel: r.LinkLabel, emoji: r.Emoji, facts: r.Facts, deliveryTag: r.DeliveryTag, codexAccount: r.CodexAccount, credential: r.Credential, deliveryID: r.DeliveryID, kind: r.Kind}:
 	default:
 		n.logger.Warn("slack: notifier queue full, dropping notification", "user", userID.String())
 	}

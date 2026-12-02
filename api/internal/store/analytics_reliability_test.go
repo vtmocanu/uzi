@@ -166,6 +166,67 @@ func TestAnalyticsLatestFailureStatementsDoNotDrift(t *testing.T) {
 	}
 }
 
+// TestAnalyticsSupportingFailuresStatementsDoNotDrift (issue #4898): the owner and all-scope
+// supporting-failures statements are textually identical except the two owner-only user
+// predicates; the lifetime latest CTE carries no created_at cutoff and no clock; and neither
+// statement filters through the outcome-kind function, which would drop chat.
+func TestAnalyticsSupportingFailuresStatementsDoNotDrift(t *testing.T) {
+	owner, all := analyticsPairDiff(t, "AnalyticsOwnerSupportingFailures", "AnalyticsAllSupportingFailures",
+		[]string{
+			"AND r.user_id = @user_id::uuid  -- owner-only",
+			"AND r.user_id = @user_id::uuid  -- owner-only",
+		}, nil)
+	if strings.Contains(all, "@user_id") {
+		t.Error("all-scope statement references @user_id")
+	}
+	if !strings.Contains(owner, "r.user_id = @user_id::uuid") {
+		t.Error("owner statement lacks its user predicate")
+	}
+	for name, b := range map[string]string{"owner": owner, "all": all} {
+		if strings.Contains(b, "fn_outcome_kind") {
+			t.Errorf("%s supporting-failures statement uses fn_outcome_kind, which excludes chat", name)
+		}
+		var code []string
+		for _, l := range strings.Split(b, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(l), "--") {
+				code = append(code, l)
+			}
+		}
+		text := strings.Join(code, "\n")
+		start := strings.Index(text, "latest AS MATERIALIZED")
+		end := strings.Index(text, "SELECT s.kind")
+		if start < 0 || end < start {
+			t.Fatalf("%s supporting-failures statement: latest CTE not found", name)
+		}
+		if latest := text[start:end]; strings.Contains(latest, "created_at") || strings.Contains(latest, "@now") {
+			t.Errorf("%s supporting-failures latest CTE carries a created_at cutoff or a clock", name)
+		}
+		for _, want := range []string{
+			"r.kind = ANY(@kinds::text[])",
+			"ORDER BY r.kind, COALESCE(r.finished_at, r.status_since) DESC, r.id DESC",
+			"DISTINCT ON (r.kind)",
+			"ORDER BY s.ord",
+			"win AS MATERIALIZED (",
+			"latest AS MATERIALIZED (",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s supporting-failures statement lacks %q", name, want)
+			}
+		}
+	}
+	for _, c := range []struct{ name, sql string }{{"owner", store.AnalyticsOwnerSupportingFailuresSQL}, {"all", store.AnalyticsAllSupportingFailuresSQL}} {
+		if c.sql == "" {
+			t.Fatalf("generated %s constant is empty", c.name)
+		}
+	}
+	if !regexp.MustCompile(`r\.user_id = \$\d+::uuid`).MatchString(store.AnalyticsOwnerSupportingFailuresSQL) {
+		t.Error("generated owner statement lacks its bound user predicate")
+	}
+	if loc := regexp.MustCompile(`user_id = \$\d+`).FindString(store.AnalyticsAllSupportingFailuresSQL); loc != "" {
+		t.Errorf("generated all-scope statement binds a user: %q", loc)
+	}
+}
+
 // TestAnalyticsReliabilityPrimaryModelMatchesSpend: Reliability's Primary-model expression is
 // the Spend statement's, line for line, so the two sections can never disagree on a run's model.
 func TestAnalyticsReliabilityPrimaryModelMatchesSpend(t *testing.T) {

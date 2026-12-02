@@ -518,16 +518,8 @@ func TestCheckerLaneCodeStageFastFailLiveDB(t *testing.T) {
 		fx := newCLFix(t)
 		lead := fx.lead("code", false)
 		fx.selectCodex()
-		// Positive control first: the capable worker creates the Provider child.
-		w := fx.worker(clCaps(append(clProviderCaps, clCheckerCap)...))
-		before := fx.runCount()
-		cc, err := fx.submit(w, lead.ID, "code")
-		fx.wantProviderChild(cc, err)
-		if fx.runCount() != before+1 {
-			t.Fatalf("positive control created %d runs, want 1", fx.runCount()-before)
-		}
-		// Missing only the checker capability, on a fresh lead. The Go check refuses BEFORE the guarded
-		// write is attempted (the SQL guard alone would give the same sink), which a traced pool proves.
+		// The traced pool is installed BEFORE the positive control, so the control proves the tracer
+		// observes the guarded write (the later zero count is then meaningful).
 		reads := &frozenLeadVendorReads{}
 		reads.reset()
 		pool, perr := store.OpenPool(fx.env.ctx, fx.env.pool.Config().ConnString(), store.WithQueryTracer(reads))
@@ -538,6 +530,22 @@ func TestCheckerLaneCodeStageFastFailLiveDB(t *testing.T) {
 		fx.svc.q = store.New(pool)
 		fx.svc.SetTxBeginner(pool)
 		t.Cleanup(func() { fx.svc.q = fx.env.q; fx.svc.SetTxBeginner(fx.env.pool) })
+		// Positive control: the capable worker creates the Provider child through the traced pool.
+		w := fx.worker(clCaps(append(clProviderCaps, clCheckerCap)...))
+		before := fx.runCount()
+		cc, err := fx.submit(w, lead.ID, "code")
+		fx.wantProviderChild(cc, err)
+		if fx.runCount() != before+1 {
+			t.Fatalf("positive control created %d runs, want 1", fx.runCount()-before)
+		}
+		reads.mu.Lock()
+		controlWrites := reads.names["CreateCodeCrossCheckChild"]
+		reads.mu.Unlock()
+		if controlWrites < 1 {
+			t.Fatalf("positive control: traced pool saw %d CreateCodeCrossCheckChild writes, want >= 1 (the tracer does not observe the guarded write)", controlWrites)
+		}
+		// Missing only the checker capability, on a fresh lead. The Go check refuses BEFORE the guarded
+		// write is attempted (the SQL guard alone would give the same sink), which the traced pool proves.
 		lead2 := fx.lead("code", false)
 		w = fx.worker(clCaps(clProviderCaps...))
 		before = fx.runCount()

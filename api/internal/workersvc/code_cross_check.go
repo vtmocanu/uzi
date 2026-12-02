@@ -147,9 +147,10 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 		if e != nil {
 			return store.Run{}, e
 		}
+		b := bindingOf(resolved)
 		child, e := txq.CreateCodeCrossCheckChild(ctx, store.CreateCodeCrossCheckChildParams{ChildID: uuid.New(), ChildHarness: string(harness), LeadRunID: leadID, UserID: locked.UserID, WorkerID: pgconv.UUID(worker.ID), ClaimGeneration: generation, BudgetWallSeconds: budgetWallSeconds,
-			ModelProviderID: bindingOf(resolved).ProviderID, ModelProviderRevision: bindingOf(resolved).Revision, ModelProviderKeyMode: bindingOf(resolved).KeyMode,
-			ModelProviderKeySecretID: bindingOf(resolved).KeySecret, ModelProviderKeyRev: bindingOf(resolved).KeyRev})
+			ModelProviderID: b.ProviderID, ModelProviderRevision: b.Revision, ModelProviderKeyMode: b.KeyMode,
+			ModelProviderKeySecretID: b.KeySecret, ModelProviderKeyRev: b.KeyRev})
 		if e != nil {
 			if errors.Is(e, pgx.ErrNoRows) {
 				e = ErrCrossCheckUnavailable

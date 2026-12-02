@@ -119,6 +119,9 @@ func (n *Notifier) replaceAnchorCard(ctx context.Context, rc store.GetSlackRunCo
 		}
 		return store.SlackRunMessage{}, false
 	}
+	// The run's DM anchor no longer counts as live, so a Home row that links to its thread must fall
+	// back to the web link now, not when the replacement root is installed (PRD #4848).
+	n.markHome(old.RunID)
 	// A claim holding the invalidated anchor is reconciled before anything is posted: the swap
 	// refuses a submitting anchor, and a verdict that already committed must be settled (keeping
 	// its decided revision), not discarded with the old root. The old card is not edited (its

@@ -1433,6 +1433,106 @@ func (q *Queries) AnalyticsAllSpend(ctx context.Context, arg AnalyticsAllSpendPa
 	return doc, err
 }
 
+const analyticsAllSupportingFailures = `-- name: AnalyticsAllSupportingFailures :many
+WITH sel AS (
+    SELECT t.kind, t.ord FROM unnest($1::text[]) WITH ORDINALITY AS t(kind, ord)
+),
+win AS MATERIALIZED (
+    SELECT r.kind, count(*)::bigint AS finished,
+           count(*) FILTER (WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected'
+                                  AND r.fail_origin IS DISTINCT FROM 'base_diverged')::bigint AS failed
+    FROM runs r
+    WHERE r.status IN ('completed', 'failed', 'cancelled')
+      AND r.kind = ANY($1::text[])
+      AND ($2::uuid IS NULL OR r.repo_id = $2::uuid)
+      AND ($3::text IS NULL OR r.harness = $3::text)
+      AND ($4::timestamptz IS NULL OR r.created_at >= $4::timestamptz)
+      AND r.created_at < $5::timestamptz
+    GROUP BY r.kind
+),
+latest AS MATERIALIZED (
+    SELECT DISTINCT ON (r.kind) r.kind, r.id, r.user_id, COALESCE(r.finished_at, r.status_since) AS ended_at,
+           COALESCE(r.fail_origin, 'unknown') AS origin
+    FROM runs r
+    WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected' AND r.fail_origin IS DISTINCT FROM 'base_diverged'
+      AND r.kind = ANY($1::text[])
+      AND ($2::uuid IS NULL OR r.repo_id = $2::uuid)
+      AND ($3::text IS NULL OR r.harness = $3::text)
+    ORDER BY r.kind, COALESCE(r.finished_at, r.status_since) DESC, r.id DESC
+)
+SELECT s.kind::text AS kind, COALESCE(w.finished, 0)::bigint AS finished, COALESCE(w.failed, 0)::bigint AS failed,
+       (l.id IS NOT NULL)::boolean AS found, l.ended_at::timestamptz AS failed_at,
+       COALESCE(l.id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS run_id,
+       COALESCE(l.origin, '')::text AS origin,
+       COALESCE(l.user_id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS failed_user_id
+FROM sel s LEFT JOIN win w ON w.kind = s.kind LEFT JOIN latest l ON l.kind = s.kind
+ORDER BY s.ord
+`
+
+type AnalyticsAllSupportingFailuresParams struct {
+	Kinds      []string           `json:"kinds"`
+	RepoID     pgtype.UUID        `json:"repo_id"`
+	Harness    pgtype.Text        `json:"harness"`
+	WindowFrom pgtype.Timestamptz `json:"window_from"`
+	Now        pgtype.Timestamptz `json:"now"`
+}
+
+type AnalyticsAllSupportingFailuresRow struct {
+	Kind         string             `json:"kind"`
+	Finished     int64              `json:"finished"`
+	Failed       int64              `json:"failed"`
+	Found        bool               `json:"found"`
+	FailedAt     pgtype.Timestamptz `json:"failed_at"`
+	RunID        uuid.UUID          `json:"run_id"`
+	Origin       string             `json:"origin"`
+	FailedUserID uuid.UUID          `json:"failed_user_id"`
+}
+
+// Issue #4898: per supporting kind (the @kinds argument, in the order the caller passes it), the
+// window's terminal-run count and failed count, and the kind's lifetime latest failure. Delivery
+// figures never read this statement. The window bounds the counts only: finished and failed are
+// the created_at cohort (window_from NULL means no lower bound, created_at < now), failed using
+// the same failure predicate as the latest-failure statements. latest is lifetime (no created_at
+// cutoff, no window), one row per kind by DISTINCT ON, ordered like the latest-failure statements
+// (COALESCE(finished_at, status_since) DESC, id DESC). The statement restricts to the supporting
+// kinds directly through @kinds and never through the outcome-kind function, which excludes chat.
+// found is false for a kind with no failure (the other latest columns then carry zero values).
+// The owner and all-scope statements are textually identical except the lines tagged owner-only.
+func (q *Queries) AnalyticsAllSupportingFailures(ctx context.Context, arg AnalyticsAllSupportingFailuresParams) ([]AnalyticsAllSupportingFailuresRow, error) {
+	rows, err := q.db.Query(ctx, analyticsAllSupportingFailures,
+		arg.Kinds,
+		arg.RepoID,
+		arg.Harness,
+		arg.WindowFrom,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsAllSupportingFailuresRow{}
+	for rows.Next() {
+		var i AnalyticsAllSupportingFailuresRow
+		if err := rows.Scan(
+			&i.Kind,
+			&i.Finished,
+			&i.Failed,
+			&i.Found,
+			&i.FailedAt,
+			&i.RunID,
+			&i.Origin,
+			&i.FailedUserID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const analyticsOwnerFlow = `-- name: AnalyticsOwnerFlow :one
 WITH
 prm AS (SELECT $3::timestamptz AS now_ts),
@@ -2888,6 +2988,110 @@ func (q *Queries) AnalyticsOwnerSpend(ctx context.Context, arg AnalyticsOwnerSpe
 	var doc []byte
 	err := row.Scan(&doc)
 	return doc, err
+}
+
+const analyticsOwnerSupportingFailures = `-- name: AnalyticsOwnerSupportingFailures :many
+WITH sel AS (
+    SELECT t.kind, t.ord FROM unnest($1::text[]) WITH ORDINALITY AS t(kind, ord)
+),
+win AS MATERIALIZED (
+    SELECT r.kind, count(*)::bigint AS finished,
+           count(*) FILTER (WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected'
+                                  AND r.fail_origin IS DISTINCT FROM 'base_diverged')::bigint AS failed
+    FROM runs r
+    WHERE r.status IN ('completed', 'failed', 'cancelled')
+      AND r.kind = ANY($1::text[])
+      AND r.user_id = $2::uuid  -- owner-only
+      AND ($3::uuid IS NULL OR r.repo_id = $3::uuid)
+      AND ($4::text IS NULL OR r.harness = $4::text)
+      AND ($5::timestamptz IS NULL OR r.created_at >= $5::timestamptz)
+      AND r.created_at < $6::timestamptz
+    GROUP BY r.kind
+),
+latest AS MATERIALIZED (
+    SELECT DISTINCT ON (r.kind) r.kind, r.id, r.user_id, COALESCE(r.finished_at, r.status_since) AS ended_at,
+           COALESCE(r.fail_origin, 'unknown') AS origin
+    FROM runs r
+    WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected' AND r.fail_origin IS DISTINCT FROM 'base_diverged'
+      AND r.kind = ANY($1::text[])
+      AND r.user_id = $2::uuid  -- owner-only
+      AND ($3::uuid IS NULL OR r.repo_id = $3::uuid)
+      AND ($4::text IS NULL OR r.harness = $4::text)
+    ORDER BY r.kind, COALESCE(r.finished_at, r.status_since) DESC, r.id DESC
+)
+SELECT s.kind::text AS kind, COALESCE(w.finished, 0)::bigint AS finished, COALESCE(w.failed, 0)::bigint AS failed,
+       (l.id IS NOT NULL)::boolean AS found, l.ended_at::timestamptz AS failed_at,
+       COALESCE(l.id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS run_id,
+       COALESCE(l.origin, '')::text AS origin,
+       COALESCE(l.user_id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS failed_user_id
+FROM sel s LEFT JOIN win w ON w.kind = s.kind LEFT JOIN latest l ON l.kind = s.kind
+ORDER BY s.ord
+`
+
+type AnalyticsOwnerSupportingFailuresParams struct {
+	Kinds      []string           `json:"kinds"`
+	UserID     uuid.UUID          `json:"user_id"`
+	RepoID     pgtype.UUID        `json:"repo_id"`
+	Harness    pgtype.Text        `json:"harness"`
+	WindowFrom pgtype.Timestamptz `json:"window_from"`
+	Now        pgtype.Timestamptz `json:"now"`
+}
+
+type AnalyticsOwnerSupportingFailuresRow struct {
+	Kind         string             `json:"kind"`
+	Finished     int64              `json:"finished"`
+	Failed       int64              `json:"failed"`
+	Found        bool               `json:"found"`
+	FailedAt     pgtype.Timestamptz `json:"failed_at"`
+	RunID        uuid.UUID          `json:"run_id"`
+	Origin       string             `json:"origin"`
+	FailedUserID uuid.UUID          `json:"failed_user_id"`
+}
+
+// Issue #4898: per supporting kind (the @kinds argument, in the order the caller passes it), the
+// window's terminal-run count and failed count, and the kind's lifetime latest failure. Delivery
+// figures never read this statement. The window bounds the counts only: finished and failed are
+// the created_at cohort (window_from NULL means no lower bound, created_at < now), failed using
+// the same failure predicate as the latest-failure statements. latest is lifetime (no created_at
+// cutoff, no window), one row per kind by DISTINCT ON, ordered like the latest-failure statements
+// (COALESCE(finished_at, status_since) DESC, id DESC). The statement restricts to the supporting
+// kinds directly through @kinds and never through the outcome-kind function, which excludes chat.
+// found is false for a kind with no failure (the other latest columns then carry zero values).
+// The owner and all-scope statements are textually identical except the lines tagged owner-only.
+func (q *Queries) AnalyticsOwnerSupportingFailures(ctx context.Context, arg AnalyticsOwnerSupportingFailuresParams) ([]AnalyticsOwnerSupportingFailuresRow, error) {
+	rows, err := q.db.Query(ctx, analyticsOwnerSupportingFailures,
+		arg.Kinds,
+		arg.UserID,
+		arg.RepoID,
+		arg.Harness,
+		arg.WindowFrom,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AnalyticsOwnerSupportingFailuresRow{}
+	for rows.Next() {
+		var i AnalyticsOwnerSupportingFailuresRow
+		if err := rows.Scan(
+			&i.Kind,
+			&i.Finished,
+			&i.Failed,
+			&i.Found,
+			&i.FailedAt,
+			&i.RunID,
+			&i.Origin,
+			&i.FailedUserID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const analyticsRepoExists = `-- name: AnalyticsRepoExists :one

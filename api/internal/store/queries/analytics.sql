@@ -1631,6 +1631,98 @@ SELECT
          AND (sqlc.narg('harness')::text IS NULL OR r3.harness = sqlc.narg('harness')::text)
          AND r3.kind = ANY(@kinds::text[])), 0)::bigint AS completed_since_last_failure;
 
+-- name: AnalyticsOwnerSupportingFailures :many
+-- Issue #4898: per supporting kind (the @kinds argument, in the order the caller passes it), the
+-- window's terminal-run count and failed count, and the kind's lifetime latest failure. Delivery
+-- figures never read this statement. The window bounds the counts only: finished and failed are
+-- the created_at cohort (window_from NULL means no lower bound, created_at < now), failed using
+-- the same failure predicate as the latest-failure statements. latest is lifetime (no created_at
+-- cutoff, no window), one row per kind by DISTINCT ON, ordered like the latest-failure statements
+-- (COALESCE(finished_at, status_since) DESC, id DESC). The statement restricts to the supporting
+-- kinds directly through @kinds and never through the outcome-kind function, which excludes chat.
+-- found is false for a kind with no failure (the other latest columns then carry zero values).
+-- The owner and all-scope statements are textually identical except the lines tagged owner-only.
+WITH sel AS (
+    SELECT t.kind, t.ord FROM unnest(@kinds::text[]) WITH ORDINALITY AS t(kind, ord)
+),
+win AS MATERIALIZED (
+    SELECT r.kind, count(*)::bigint AS finished,
+           count(*) FILTER (WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected'
+                                  AND r.fail_origin IS DISTINCT FROM 'base_diverged')::bigint AS failed
+    FROM runs r
+    WHERE r.status IN ('completed', 'failed', 'cancelled')
+      AND r.kind = ANY(@kinds::text[])
+      AND r.user_id = @user_id::uuid  -- owner-only
+      AND (sqlc.narg('repo_id')::uuid IS NULL OR r.repo_id = sqlc.narg('repo_id')::uuid)
+      AND (sqlc.narg('harness')::text IS NULL OR r.harness = sqlc.narg('harness')::text)
+      AND (sqlc.narg('window_from')::timestamptz IS NULL OR r.created_at >= sqlc.narg('window_from')::timestamptz)
+      AND r.created_at < @now::timestamptz
+    GROUP BY r.kind
+),
+latest AS MATERIALIZED (
+    SELECT DISTINCT ON (r.kind) r.kind, r.id, r.user_id, COALESCE(r.finished_at, r.status_since) AS ended_at,
+           COALESCE(r.fail_origin, 'unknown') AS origin
+    FROM runs r
+    WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected' AND r.fail_origin IS DISTINCT FROM 'base_diverged'
+      AND r.kind = ANY(@kinds::text[])
+      AND r.user_id = @user_id::uuid  -- owner-only
+      AND (sqlc.narg('repo_id')::uuid IS NULL OR r.repo_id = sqlc.narg('repo_id')::uuid)
+      AND (sqlc.narg('harness')::text IS NULL OR r.harness = sqlc.narg('harness')::text)
+    ORDER BY r.kind, COALESCE(r.finished_at, r.status_since) DESC, r.id DESC
+)
+SELECT s.kind::text AS kind, COALESCE(w.finished, 0)::bigint AS finished, COALESCE(w.failed, 0)::bigint AS failed,
+       (l.id IS NOT NULL)::boolean AS found, l.ended_at::timestamptz AS failed_at,
+       COALESCE(l.id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS run_id,
+       COALESCE(l.origin, '')::text AS origin,
+       COALESCE(l.user_id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS failed_user_id
+FROM sel s LEFT JOIN win w ON w.kind = s.kind LEFT JOIN latest l ON l.kind = s.kind
+ORDER BY s.ord;
+
+-- name: AnalyticsAllSupportingFailures :many
+-- Issue #4898: per supporting kind (the @kinds argument, in the order the caller passes it), the
+-- window's terminal-run count and failed count, and the kind's lifetime latest failure. Delivery
+-- figures never read this statement. The window bounds the counts only: finished and failed are
+-- the created_at cohort (window_from NULL means no lower bound, created_at < now), failed using
+-- the same failure predicate as the latest-failure statements. latest is lifetime (no created_at
+-- cutoff, no window), one row per kind by DISTINCT ON, ordered like the latest-failure statements
+-- (COALESCE(finished_at, status_since) DESC, id DESC). The statement restricts to the supporting
+-- kinds directly through @kinds and never through the outcome-kind function, which excludes chat.
+-- found is false for a kind with no failure (the other latest columns then carry zero values).
+-- The owner and all-scope statements are textually identical except the lines tagged owner-only.
+WITH sel AS (
+    SELECT t.kind, t.ord FROM unnest(@kinds::text[]) WITH ORDINALITY AS t(kind, ord)
+),
+win AS MATERIALIZED (
+    SELECT r.kind, count(*)::bigint AS finished,
+           count(*) FILTER (WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected'
+                                  AND r.fail_origin IS DISTINCT FROM 'base_diverged')::bigint AS failed
+    FROM runs r
+    WHERE r.status IN ('completed', 'failed', 'cancelled')
+      AND r.kind = ANY(@kinds::text[])
+      AND (sqlc.narg('repo_id')::uuid IS NULL OR r.repo_id = sqlc.narg('repo_id')::uuid)
+      AND (sqlc.narg('harness')::text IS NULL OR r.harness = sqlc.narg('harness')::text)
+      AND (sqlc.narg('window_from')::timestamptz IS NULL OR r.created_at >= sqlc.narg('window_from')::timestamptz)
+      AND r.created_at < @now::timestamptz
+    GROUP BY r.kind
+),
+latest AS MATERIALIZED (
+    SELECT DISTINCT ON (r.kind) r.kind, r.id, r.user_id, COALESCE(r.finished_at, r.status_since) AS ended_at,
+           COALESCE(r.fail_origin, 'unknown') AS origin
+    FROM runs r
+    WHERE r.status = 'failed' AND r.fail_origin IS DISTINCT FROM 'plan_rejected' AND r.fail_origin IS DISTINCT FROM 'base_diverged'
+      AND r.kind = ANY(@kinds::text[])
+      AND (sqlc.narg('repo_id')::uuid IS NULL OR r.repo_id = sqlc.narg('repo_id')::uuid)
+      AND (sqlc.narg('harness')::text IS NULL OR r.harness = sqlc.narg('harness')::text)
+    ORDER BY r.kind, COALESCE(r.finished_at, r.status_since) DESC, r.id DESC
+)
+SELECT s.kind::text AS kind, COALESCE(w.finished, 0)::bigint AS finished, COALESCE(w.failed, 0)::bigint AS failed,
+       (l.id IS NOT NULL)::boolean AS found, l.ended_at::timestamptz AS failed_at,
+       COALESCE(l.id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS run_id,
+       COALESCE(l.origin, '')::text AS origin,
+       COALESCE(l.user_id, '00000000-0000-0000-0000-000000000000'::uuid)::uuid AS failed_user_id
+FROM sel s LEFT JOIN win w ON w.kind = s.kind LEFT JOIN latest l ON l.kind = s.kind
+ORDER BY s.ord;
+
 -- name: AnalyticsOwnerFlow :one
 -- Issue #4729: the Flow document, one jsonb value built over ONE materialized scoped set.
 -- The owner and all-scope statements are kept textually identical except the scope lines, each

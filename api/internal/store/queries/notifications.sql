@@ -67,7 +67,9 @@ WHERE n.user_id = @user_id
 -- has a render, is not delivered, is under @max_attempts, and its last attempt is older
 -- than @retry_after_secs seconds, measured against the database clock (now()) so the
 -- api clock is never compared with a database timestamp. A NULL slack_attempted_at is treated as claimable too (InsertNotification
--- always stamps it for a render, so this is only defensive). Oldest first.
+-- always stamps it for a render, so this is only defensive). Oldest first. The row's kind is
+-- returned so the redeliverer can classify the notification for the owner's Slack preferences
+-- (PRD #4849) without a second read; the column exists on every row, pre-upgrade rows included.
 UPDATE notifications
 SET slack_attempts = slack_attempts + 1,
     slack_attempted_at = now()
@@ -81,11 +83,22 @@ WHERE id IN (
     LIMIT @lim
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, user_id, slack_render, slack_attempts;
+RETURNING id, user_id, kind, slack_render, slack_attempts;
 
 -- name: MarkNotificationSlackDelivered :exec
 -- Settle delivery: the DM was posted, or the owner has no Slack link (terminal). Idempotent:
 -- only the first call sets the timestamp.
 UPDATE notifications
 SET slack_delivered_at = now()
+WHERE id = @id AND slack_delivered_at IS NULL;
+
+-- name: MarkNotificationSlackSuppressed :exec
+-- Settle delivery WITHOUT posting because the owner's Slack preference for the notification's
+-- class says not to (PRD #4849): stamps slack_delivered_at exactly like MarkNotificationSlackDelivered
+-- and records @reason (e.g. 'preference') so the row says why nothing was posted. Same
+-- first-writer-wins predicate: a row already settled keeps its timestamp and its reason, so a
+-- redelivery claim, a racing post and a second suppression never move either. The claim query
+-- stops selecting the row because slack_delivered_at is set.
+UPDATE notifications
+SET slack_delivered_at = now(), slack_suppressed_reason = sqlc.arg(reason)::text
 WHERE id = @id AND slack_delivered_at IS NULL;
