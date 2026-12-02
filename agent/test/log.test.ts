@@ -677,6 +677,20 @@ describe("a guarded logger (PRD #4322 D33)", () => {
       assert.equal(refusals.count, 0, "the budget line is not a key refusal");
     });
 
+    it("a record whose second scrub passes the budget but whose first-scrub line carries the key is the key-withheld line, counted", () => {
+      // The same over-budget second scrub as above, with the provider key in another field: the line the first scrub left is still
+      // checked, so the record is a key refusal (counted) and not the budget line.
+      const secret = ("\\" + "u00e9").repeat(100);
+      const value = String.fromCharCode(0xe9).repeat(140_000);
+      const { log, refusals } = guardedLogger(FORMS, registered(secret));
+      const out = capture(() => log.info("x", { v: value, k: KEY }));
+      assert.ok(out.length < 1000, `a short line is written (length ${out.length})`);
+      assert.equal(out.includes(KEY), false, "no written line holds the key");
+      assert.equal(out.includes(secret), false, "no written line holds the secret");
+      withheldRecord(out);
+      assert.equal(refusals.count, 1, "a record carrying the key is counted even when the second scrub passes its budget");
+    });
+
     it("a registered secret that holds non-ASCII characters is masked, never written as its escaped spelling (the first scrub is before asciiOnly)", () => {
       const secret = "p" + String.fromCharCode(0xe4) + "ssw" + String.fromCharCode(0xf6) + "rt-geheim-123";
       const escapedSpelling = "p\\u00e4ssw\\u00f6rt-geheim-123";
