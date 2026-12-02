@@ -8,27 +8,42 @@ import { fileURLToPath } from "node:url";
 import { GITLEAKS_DEFAULT_RULE_IDS, GITLEAKS_MODULE_SUM, GITLEAKS_RULE_IDS_VERSION } from "../src/gitleaks-rule-ids.js";
 
 // issue #4918: scripts/gen-gitleaks-rule-ids.sh falls back to the baked gitleaks binary only when the module
-// download is UNAVAILABLE (including an unreachable checksum database). A failure in which Go found a hash that
-// disagrees with a recorded one (`checksum mismatch`, `SECURITY ERROR`, `checksum missing from sumdb`) is terminal. Hermetic: the real script is copied into a scratch tree, `go` is a stand-in on PATH, and
-// the "baked binary" is a file holding the vendored ids in the config shape the script reads. Nothing touches the
-// network, the module cache or the real agent/src.
+// download is UNAVAILABLE, including a checksum database Go could not reach. A verification failure is terminal:
+// a hash mismatch or a missing checksum-database entry, or any failure of Go's verification step that is not a
+// transport-level unavailability (so an unrecognised one fails closed). Hermetic: the real script is copied into a
+// scratch tree, `go` is a stand-in on PATH, and the "baked binary" is a file holding the vendored ids in the config
+// shape the script reads. Nothing touches the network, the module cache or the real agent/src.
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const realScript = path.resolve(here, "../../scripts/gen-gitleaks-rule-ids.sh");
 const vendored = path.resolve(here, "../src/gitleaks-rule-ids.ts");
 const MODULE = "github.com/zricethezav/gitleaks/v8";
+const V = `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}`;
+/** Go's wrapping of a checksum-database lookup error (modfetch fetch.go `verifying %s: %v`). */
+const SUMDB = `${V}: verifying module: ${V}: Get "https://sum.golang.org/lookup/x"`;
 
-/** The failure each stand-in `go mod download` reports, as Go prints it: JSON `Error` on stdout, the same text on stderr. */
-const FAILURES: Record<string, string> = {
-  unavailable: `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: Get "https://proxy.golang.org/x": dial tcp: lookup proxy.golang.org: no such host`,
-  "checksum database unreachable": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: ${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: Get "https://sum.golang.org/lookup/x": dial tcp: lookup sum.golang.org: no such host`,
-  "checksum database lookup refused": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: reading https://sum.golang.org/lookup/x: 410 Gone`,
-  "go.sum mismatch": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: checksum mismatch\\n\\tdownloaded: h1:AAAA\\n\\tgo.sum:     h1:BBBB\\n\\nSECURITY ERROR\\nThis download does NOT match an earlier download recorded in go.sum.`,
-  "checksum database mismatch": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: checksum mismatch\\n\\tdownloaded: h1:AAAA\\n\\tsum.golang.org: h1:BBBB\\n\\nSECURITY ERROR\\nThis download does NOT match the one reported by the checksum server.`,
-  // One row per terminal alternative on its own, so each alternative of the script's pattern is pinned.
-  "checksum mismatch alone": `verifying ${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: checksum mismatch`,
-  "SECURITY ERROR alone": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: SECURITY ERROR\\nThis download does NOT match the one reported by the checksum server.`,
-  "checksum missing from sumdb alone": `${MODULE}@${GITLEAKS_RULE_IDS_VERSION}: verifying module: checksum missing from sumdb response`,
+/** Unavailability: each falls back. One row per transport shape the script accepts, so each shape is pinned. */
+const FALLBACKS: Record<string, string> = {
+  "proxy unreachable": `${V}: Get "https://proxy.golang.org/x": dial tcp: lookup proxy.golang.org: no such host`,
+  "checksum database unreachable": `${SUMDB}: dial tcp: lookup sum.golang.org: no such host`,
+  "checksum database read timeout": `${SUMDB}: read tcp 10.0.0.1:40000->10.0.0.2:443: i/o timeout`,
+  "checksum database TLS handshake timeout": `${SUMDB}: net/http: TLS handshake timeout`,
+  "checksum database server error": `${V}: verifying module: ${V}: reading https://sum.golang.org/lookup/x: 502 Bad Gateway`,
+};
+
+/** Verification failures: each is terminal. */
+const TERMINALS: Record<string, string> = {
+  "go.sum mismatch": `${V}: verifying module: checksum mismatch\\n\\tdownloaded: h1:AAAA\\n\\tgo.sum:     h1:BBBB\\n\\nSECURITY ERROR\\nThis download does NOT match an earlier download recorded in go.sum.`,
+  "checksum database mismatch": `${V}: verifying module: checksum mismatch\\n\\tdownloaded: h1:AAAA\\n\\tsum.golang.org: h1:BBBB\\n\\nSECURITY ERROR\\nThis download does NOT match the one reported by the checksum server.`,
+  // Go's verification step failed for a reason that is not a transport-level unavailability.
+  "checksum database lookup refused": `${V}: verifying module: ${V}: reading https://sum.golang.org/lookup/x: 410 Gone`,
+  "forged checksum database record": `${V}: verifying module: ${V}: cannot authenticate record data in server response`,
+  "unsigned checksum database tree": `${V}: verifying module: ${V}: reading tree note: note has no verifiable signatures`,
+  "local ziphash mismatch": `verifying ${V}: unexpected ziphash: "h1:AAAA"`,
+  // A mismatch marker is terminal even beside a transport-shaped detail: one row per marker, so each is pinned.
+  "checksum mismatch beside a transport error": `verifying ${V}: checksum mismatch (after dial tcp: lookup proxy.golang.org: no such host)`,
+  "SECURITY ERROR beside a transport error": `${V}: SECURITY ERROR (after dial tcp: lookup proxy.golang.org: no such host)`,
+  "checksum missing from sumdb beside a transport error": `${V}: verifying module: checksum missing from sumdb response (after dial tcp: lookup sum.golang.org: no such host)`,
 };
 /** A generic failure line with no verification marker, for the rows that put the marker on one channel only. */
 const GENERIC = "exit status 1";
@@ -39,8 +54,9 @@ let repo: string;
 function install(failure: string, stderrFailure = failure): void {
   const bin = path.join(tmp, "bin");
   fs.mkdirSync(bin, { recursive: true });
-  // The stand-in `go`: `mod download -json` fails with the chosen text (stdout JSON `Error`, and `stderrFailure` on
-  // stderr); `version -m <file>` reports the pinned module.
+  // The stand-in `go`: `mod download -json` fails with the chosen text in the stdout JSON `Error` and `stderrFailure`
+  // on stderr (by default the same text on both; real Go uses the JSON for a download failure and stderr for a fatal
+  // verification failure, which the single-channel rows model); `version -m <file>` reports the pinned module.
   fs.writeFileSync(path.join(bin, "go"), [
     "#!/usr/bin/env bash",
     'case "$1 $2" in',
@@ -90,9 +106,9 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 describe("gen-gitleaks-rule-ids.sh: when the baked binary stands in for the module", () => {
-  for (const name of ["unavailable", "checksum database unreachable", "checksum database lookup refused"]) {
+  for (const [name, failure] of Object.entries(FALLBACKS)) {
     it(`an unavailable download falls back to the identity-checked binary, and reproduces the vendored file byte for byte: ${name}`, () => {
-      install(FAILURES[name]!);
+      install(failure);
       const run = generate();
       assert.equal(run.status, 0, run.stderr);
       assert.match(run.stderr, /module download failed .*trying the baked binary/);
@@ -109,13 +125,12 @@ describe("gen-gitleaks-rule-ids.sh: when the baked binary stands in for the modu
     assert.doesNotMatch(run.stderr, /trying the baked binary/);
     assert.equal(run.generated, undefined, "nothing was written");
   };
-  for (const name of ["go.sum mismatch", "checksum database mismatch", "checksum mismatch alone", "SECURITY ERROR alone",
-    "checksum missing from sumdb alone"]) {
-    it(`a verification failure is terminal, never a fall back: ${name}`, terminal(FAILURES[name]!));
+  for (const [name, failure] of Object.entries(TERMINALS)) {
+    it(`a verification failure is terminal, never a fall back: ${name}`, terminal(failure));
   }
   // Each channel is read on its own: the marker only in the stdout JSON, then only on stderr.
   it("a verification failure is terminal when only the stdout JSON names it",
-    terminal(FAILURES["checksum mismatch alone"]!, GENERIC));
+    terminal(TERMINALS["checksum mismatch beside a transport error"]!, GENERIC));
   it("a verification failure is terminal when only stderr names it",
-    terminal(GENERIC, FAILURES["checksum mismatch alone"]!));
+    terminal(GENERIC, TERMINALS["checksum mismatch beside a transport error"]!));
 });

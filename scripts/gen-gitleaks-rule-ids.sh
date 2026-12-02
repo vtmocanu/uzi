@@ -17,17 +17,19 @@
 #   1. `go mod download -json github.com/zricethezav/gitleaks/v8@<pin>`: the module zip's go.sum
 #      hash (`.Sum`) must equal the pinned module sum, then `config/gitleaks.toml` of that module
 #      is read. GOSUMDB, GOFLAGS and the like are left exactly as the caller set them.
-#   2. ONLY when that download is unavailable (no network, no proxy, no module cache, an unreachable
-#      checksum database): the baked binary named by GITLEAKS_RULE_IDS_FALLBACK_BIN (default
-#      /usr/local/bin/gitleaks). Its Go build info must carry exactly one `mod` row, the pinned
-#      module path, version and sum, and no `=>` replacement (the identity check of
+#   2. ONLY when that download is unavailable (no network, no proxy, no module cache, a checksum
+#      database Go could not reach): the baked binary named by GITLEAKS_RULE_IDS_FALLBACK_BIN
+#      (default /usr/local/bin/gitleaks). Its Go build info must carry exactly one `mod` row, the
+#      pinned module path, version and sum, and no `=>` replacement (the identity check of
 #      scripts/scan-secrets.sh); the config it embeds is read.
 #      A download that SUCCEEDS with a different sum is a hard failure, never a fall back. So is a
-#      download that FAILS because Go found a hash that disagrees with a recorded one (`checksum
-#      mismatch`, `SECURITY ERROR`, `checksum missing from sumdb`): the module is then
-#      untrustworthy, not unavailable, and this exits non-zero as blocked, without reading the baked
-#      binary. Any other failure, including Go's `verifying module: <lookup error>` for a checksum
-#      database it could not reach, is unavailability and falls back; the fall back checks the same
+#      download that FAILS with a verification failure, which exits non-zero as blocked without
+#      reading the baked binary: Go reported a hash mismatch or a missing checksum-database entry
+#      (`checksum mismatch`, `SECURITY ERROR`, `checksum missing from sumdb`), or Go's module
+#      verification step (`verifying ...`) failed for any reason other than a transport-level
+#      unavailability (`dial tcp`, `i/o timeout`, a TLS handshake timeout, an HTTP 5xx), e.g. a
+#      checksum-database answer that does not authenticate. Unrecognised verification failures are
+#      therefore terminal. Every other download failure falls back; the fall back checks the same
 #      pinned module sum, count and list digest, so it can only reproduce the vendored list.
 # Either way the `id` of every `[[rules]]` table is extracted (allowlist tables have none), every
 # id must match ^[A-Za-z0-9._-]{1,64}$, the sorted unique list must hold the expected count and its
@@ -99,15 +101,19 @@ if dl="$(cd "$work" && go mod download -json "$PINNED_MODULE@$PINNED_VERSION" 2>
   filter_config "$dir/config/gitleaks.toml" >"$config_lines"
   source_label="go module $PINNED_MODULE@$PINNED_VERSION ($PINNED_MODSUM)"
 else
-  # `go mod download -json` reports a failure in the JSON on stdout (`Error`) as well as on stderr.
+  # `go mod download -json` reports a download failure in the JSON on stdout (`Error`) and exits on a
+  # fatal verification failure on stderr; both channels are read.
   reason="$(printf '%s\n' "$dl" | sed -n 's/^[[:space:]]*"Error": "\(.*\)",\{0,1\}$/\1/p' | head -c 300)"
   [ -n "$reason" ] || reason="$(head -c 300 "$work/download.err" | tr '\n' ' ')"
-  # Go itself found a hash that disagrees with the one go.sum or the checksum database recorded: that is
-  # a verification failure, not an unavailable download, and the baked binary must not stand in for it.
-  # Go's `verifying module: <error>` prefix alone also wraps an unreachable checksum database, which is
-  # unavailability, so only the mismatch texts are terminal.
+  # A verification failure is not an unavailable download, and the baked binary must not stand in for
+  # it: (1) Go reported a hash mismatch or a missing checksum-database entry; (2) Go's verification step
+  # (`verifying module: ...`, `verifying <mod>@<ver>: ...`) failed, unless Go names a transport-level
+  # unavailability of the checksum database. (2) fails closed: an unrecognised verification error, e.g.
+  # an answer whose signature or record does not authenticate, is terminal.
   failure_text="$(printf '%s\n' "$dl"; head -c 65536 "$work/download.err")"
-  if grep -q -E 'SECURITY ERROR|checksum mismatch|checksum missing from sumdb' <<<"$failure_text"; then
+  if grep -q -E 'SECURITY ERROR|checksum mismatch|checksum missing from sumdb' <<<"$failure_text" ||
+    { grep -q -F 'verifying ' <<<"$failure_text" &&
+      ! grep -q -E 'dial tcp|i/o timeout|TLS handshake timeout|: 5[0-9][0-9] [A-Z]' <<<"$failure_text"; }; then
     die "blocked: go reported a module verification failure for $PINNED_MODULE@$PINNED_VERSION (${reason:-no detail}); not falling back to the baked binary, nothing was written"
   fi
   echo "gen-gitleaks-rule-ids: module download failed (${reason:-no detail}); trying the baked binary $fallback_bin" >&2
