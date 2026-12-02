@@ -3,6 +3,8 @@ package handler
 import (
 	"errors"
 	"time"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // RunDetailOptions carries the inputs GetRun used to read from the HTTP request, plus the
@@ -33,6 +35,10 @@ type RunDetailMeta struct {
 	// ReadAt is the clock reading RunDetail used for the milestones-live derivation, exposed so
 	// the card's budget computation uses the same instant.
 	ReadAt time.Time
+	// Run is the run row the DTO was built from: the same single read, so a caller that draws
+	// controls from the row (the Slack live run card) sees exactly the state the DTO shows. It is
+	// the zero row when RunDetail returned before reading one (a not-found or failed read).
+	Run store.Run
 }
 
 // ErrRunNotFound is returned by RunDetail when the run does not exist or is not visible to the viewer.

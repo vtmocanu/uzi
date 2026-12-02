@@ -1,0 +1,145 @@
+{
+  "fallback": "Paused · acme/api#4812",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "plain_text",
+        "text": "⏸️ Paused · acme/api#4812 · Retry forge webhooks on 502 with backoff",
+        "emoji": true
+      },
+      "block_id": "card_status"
+    },
+    {
+      "type": "context",
+      "block_id": "card_activity",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Last activity \u003c!date^1795962660^{date_short_pretty} {time}|2026-11-29 14:31 UTC\u003e"
+        },
+        {
+          "type": "plain_text",
+          "text": "coder · Edit · api/internal/forge/webhook.go",
+          "emoji": true
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_details",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "⏱ Started \u003c!date^1795958040^{date_short_pretty} {time}|2026-11-29 13:14 UTC\u003e · 43 of 120 min budget used"
+        },
+        {
+          "type": "plain_text",
+          "text": "🤖 Claude · opus-5-5",
+          "emoji": true
+        },
+        {
+          "type": "mrkdwn",
+          "text": "🔢 1.24M in · 84k out"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "💲 $4.31 est."
+        }
+      ]
+    },
+    {
+      "type": "plan",
+      "block_id": "plan-n0nce",
+      "title": "Milestones 2/5",
+      "tasks": [
+        {
+          "task_id": "M1",
+          "title": "Classify retryable webhook failures",
+          "status": "complete"
+        },
+        {
+          "task_id": "M2",
+          "title": "Exponential backoff with jitter in the forge client",
+          "status": "complete"
+        },
+        {
+          "task_id": "M3",
+          "title": "Persist retry attempts and surface them on the run",
+          "status": "in_progress"
+        },
+        {
+          "task_id": "M4",
+          "title": "CLI and web show the retry history",
+          "status": "pending"
+        },
+        {
+          "task_id": "M5",
+          "title": "Docs, changelog fragment and regression tests",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "card_actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Extend 25 min and resume",
+            "emoji": false
+          },
+          "action_id": "slack_card_extend",
+          "value": "{\"run_id\":\"0b0c0d0e-1111-4222-8333-444455556666\",\"mode\":\"wall_park\",\"ext\":1884983,\"dl\":\"MXx3fDIwMjYtMTEtMjlUMTQ6MjA6MDAuMTIzNDU2Wg\",\"secs\":1500}",
+          "style": "primary"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Cancel run",
+            "emoji": false
+          },
+          "action_id": "slack_card_cancel",
+          "value": "{\"run_id\":\"0b0c0d0e-1111-4222-8333-444455556666\"}",
+          "confirm": {
+            "title": {
+              "type": "plain_text",
+              "text": "Cancel this run?",
+              "emoji": false
+            },
+            "text": {
+              "type": "plain_text",
+              "text": "An open PR stays open. Work not yet pushed or captured may be lost.",
+              "emoji": false
+            },
+            "confirm": {
+              "type": "plain_text",
+              "text": "Cancel run",
+              "emoji": false
+            },
+            "deny": {
+              "type": "plain_text",
+              "text": "Keep running",
+              "emoji": false
+            },
+            "style": "danger"
+          },
+          "style": "danger"
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card_footer",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Updated \u003c!date^1795962660^{date_short_pretty} {time}|2026-11-29 14:31 UTC\u003e · \u003chttps://uzi.example.com/runs/0b0c0d0e-1111-4222-8333-444455556666|Open in uzi\u003e"
+        }
+      ]
+    }
+  ]
+}

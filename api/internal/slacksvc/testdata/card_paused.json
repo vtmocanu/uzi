@@ -81,6 +81,46 @@
       ]
     },
     {
+      "type": "actions",
+      "block_id": "card_actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Cancel run",
+            "emoji": false
+          },
+          "action_id": "slack_card_cancel",
+          "value": "{\"run_id\":\"0b0c0d0e-1111-4222-8333-444455556666\"}",
+          "confirm": {
+            "title": {
+              "type": "plain_text",
+              "text": "Cancel this run?",
+              "emoji": false
+            },
+            "text": {
+              "type": "plain_text",
+              "text": "An open PR stays open. Work not yet pushed or captured may be lost.",
+              "emoji": false
+            },
+            "confirm": {
+              "type": "plain_text",
+              "text": "Cancel run",
+              "emoji": false
+            },
+            "deny": {
+              "type": "plain_text",
+              "text": "Keep running",
+              "emoji": false
+            },
+            "style": "danger"
+          },
+          "style": "danger"
+        }
+      ]
+    },
+    {
       "type": "context",
       "block_id": "card_footer",
       "elements": [
