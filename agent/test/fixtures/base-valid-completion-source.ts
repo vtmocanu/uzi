@@ -22,7 +22,7 @@ function validInventoryContext(value: unknown, runId: string, barePath?: string)
     : "barePath,branch,defaultIdentity,generation,kind,runId";
   if (Object.keys(c).sort().join(",") !== expected ||
       (c.generation === null ? c.legacy !== true : !Number.isSafeInteger(c.generation) || (c.generation as number) <= 0) ||
-      !RUN_KINDS.includes(c.kind as RunKind)) return false;
+      c.kind === "eval_holdout" || !RUN_KINDS.includes(c.kind as RunKind)) return false;
   const identity = c.defaultIdentity as Record<string, unknown> | undefined;
   return !!identity && Object.keys(identity).sort().join(",") === "ref,sha" &&
     typeof identity.ref === "string" && identity.ref.startsWith("refs/") &&

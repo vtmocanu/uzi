@@ -7,23 +7,28 @@ import { PlanRejectedError, PlanRevisionReplacedError } from "../src/executor.js
 import type { PlanVerdict } from "../src/steering.js";
 import type { RunOwnershipResponse, StateAck, StateRequest } from "../src/protocol.js";
 
-function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: () => void) {
+/** `acknowledge` is the runner's `acknowledgeClaimed` guard: "absent" wires no guard at all. */
+function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: () => void, acknowledge: boolean | "absent" = "absent") {
   let owner: RunOwnershipResponse = { status: "awaiting_approval", claim_generation: 7, gate_revision: 11, claim_released: false };
   let control: Error | undefined;
   let event: PlanVerdict = { kind: "reject", reason: "stop", sourceGateRevision: 11 };
   let onSleep: ((ms: number, signal: AbortSignal) => void | Promise<void>) | undefined;
   let onOwner: (() => void) | undefined;
   let onEvent: ((signal?: AbortSignal) => Promise<PlanVerdict>) | undefined;
-  const sleeps: number[] = [], notices: string[] = [], waits: number[] = [];
+  let reportWith: ((body: StateRequest, call: number) => StateAck | Promise<StateAck>) | undefined;
+  let noticeFails = false;
+  const sleeps: number[] = [], notices: string[] = [], waits: number[] = [], gateSets: number[] = [];
   const writes: StateRequest[] = [];
   const retired: { id: number; predecessors: readonly number[] }[] = [];
   const controllerAbort = new AbortController();
   const tagged = new WeakSet<object>();
+  const controls = new WeakSet<object>();
   const policy: PlanRevisionRetryPolicy = { redrives, random: () => 0, sleep: async (ms, signal) => {
     signal.throwIfAborted(); sleeps.push(ms); await onSleep?.(ms, signal);
   } };
   const report = async (body: StateRequest): Promise<StateAck> => {
     writes.push(structuredClone(body));
+    if (reportWith) return reportWith(body, writes.length);
     owner = { ...owner, status: body.status };
     return { applied: true, status: "awaiting_approval", gateRevision: 11 };
   };
@@ -32,7 +37,7 @@ function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: ()
     steering: {
       takeRevisionRecoveryEvent: () => undefined, takeRevisionRecoveryControl: () => undefined,
       awaitRevisionRecoveryEvent: (_source, after, signal) => { waits.push(after); return onEvent ? onEvent(signal) : Promise.resolve(event); },
-      setGateRevision: (r) => assert.equal(r, 11),
+      setGateRevision: (r) => { assert.equal(r, 11); gateSets.push(r); },
       retirePersistedRevision: (id, predecessors) => { retired.push({ id, predecessors }); },
       isDeferredReceiptSignal: (signal) => typeof signal === "object" && signal !== null && tagged.has(signal),
     },
@@ -40,23 +45,37 @@ function fixture(redrives = 0, hasPresentation = true, checkRecoverySupport?: ()
     signal: () => controllerAbort.signal,
     checkControl: () => { if (control) throw control; controllerAbort.signal.throwIfAborted(); },
     checkRecoverySupport,
-    notice: async (text) => { notices.push(text); },
+    notice: async (text) => { if (noticeFails) throw new Error("feed unavailable"); notices.push(text); },
+    ...(acknowledge === "absent" ? {} : { acknowledgeClaimed: () => acknowledge }),
+    isControlOutcome: (error) => typeof error === "object" && error !== null && controls.has(error),
   });
   const source: StateRequest = { status: "awaiting_approval", presentation_id: "00000000-0000-4000-8000-000000000001",
     plan_md: "# Source", milestones: [{ id: "one", title: "Original" }], plan_changed_files: [] };
   if (!hasPresentation) delete source.presentation_id;
   recovery.seed(source, 11, report);
   recovery.accept({ kind: "revise", inputId: 101, sourceGateRevision: 11, feedback: "I" });
-  return { recovery, source, writes, notices, sleeps, waits, retired, report,
+  return { recovery, source, writes, notices, sleeps, waits, retired, report, gateSets,
     setOwner: (next: RunOwnershipResponse) => { owner = next; },
     setEvent: (v: PlanVerdict) => { event = v; },
     onSleep: (fn: (ms: number, signal: AbortSignal) => void | Promise<void>) => { onSleep = fn; },
     onOwner: (fn: () => void) => { onOwner = fn; },
     onEvent: (fn: (signal?: AbortSignal) => Promise<PlanVerdict>) => { onEvent = fn; },
+    /** Replaces the default report (which flips the owner to the body's status); the write is still recorded. */
+    reportWith: (fn: (body: StateRequest, call: number) => StateAck | Promise<StateAck>) => { reportWith = fn; },
     cancel: () => { control = new Error("run cancelled"); },
     abort: () => { controllerAbort.abort(new Error("worker shutdown")); },
     tag: (signal: object) => { tagged.add(signal); },
+    tagControl: (signal: object) => { controls.add(signal); },
+    failNotices: () => { noticeFails = true; },
   };
+}
+
+const CLAIMED: RunOwnershipResponse = { status: "claimed", claim_generation: 7, gate_revision: 11, claim_released: false };
+/** A reclaimed run the api kept at `claimed`, whose flight may acknowledge it. */
+function claimedFixture(acknowledge: boolean | "absent" = true, hasPresentation = true) {
+  const f = fixture(0, hasPresentation, undefined, acknowledge);
+  f.setOwner({ ...CLAIMED });
+  return f;
 }
 
 async function settledUntil(check: () => boolean): Promise<void> {
@@ -440,6 +459,25 @@ describe("live-flight plan revision recovery", () => {
     });
   }
 
+  // A claimed baseline is acknowledged only while everything else about the source is still exact.
+  for (const [name, patch] of [
+    ["generation", { claim_generation: 8 }], ["released", { claim_released: true }], ["gate", { gate_revision: 12 }],
+    ["queued", { status: "queued" }], ["limit_wait", { status: "limit_wait" }], ["pool_wait", { status: "pool_wait" }],
+    ["recovery_wait", { status: "recovery_wait" }], ["awaiting_input", { status: "awaiting_input" }],
+    ["completed", { status: "completed" }], ["paused", { status: "paused" }], ["cancelled", { status: "cancelled" }],
+    ["failed", { status: "failed" }],
+  ] as const) {
+    it("a claimed source does not write or start a turn after " + name + " changes", async () => {
+      const f = fixture(3, true, undefined, true);
+      f.setOwner({ ...CLAIMED, ...patch });
+      await assert.rejects(f.recovery.beforeTurn(), PlanRevisionRecoveryStoppedError);
+      assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.notices, []);
+      assert.deepEqual(f.gateSets, []);
+      assert.deepEqual(f.retired, []);
+    });
+  }
+
   it("a stale feedback or wrong publication target cannot remove the source fence", () => {
     const f = fixture();
     assert.throws(() => f.recovery.accept({ kind: "revise", inputId: 102, sourceGateRevision: 10, feedback: "old" }),
@@ -571,5 +609,373 @@ describe("live-flight plan revision recovery", () => {
     await reclaimed.recovery.beforeTurn();
     assert.deepEqual(reclaimed.recovery.fields(101).superseded_revision_input_ids, []);
     assert.equal(reclaimed.notices.filter((text) => /re-driving/.test(text)).length, 1);
+  });
+});
+
+describe("issue #4917 reclaimed run kept at claimed", () => {
+  const APPLIED: StateAck = { applied: true, status: "awaiting_approval", gateRevision: 11 };
+  const stoppedAt = (status: string) => (error: unknown): boolean =>
+    error instanceof PlanRevisionRecoveryStoppedError && error.status === status;
+  const unconfirmed = (error: unknown): boolean =>
+    error instanceof PlanRevisionRecoveryStoppedError && error.message === "plan revision claim acknowledgment unconfirmed";
+  const incompleteClaimed: RunOwnershipResponse = { status: "claimed", claim_generation: 7, gate_revision: 11 }; // release evidence absent
+
+  // `claimed` is only the first observation; each notice names which of three things happened afterwards.
+  const KIND_WORDING = {
+    excluded: /this flight cannot acknowledge that plan gate \(legacy gate, frozen milestones or worker memory enrollment\)/,
+    refused: /the api refused the retained plan gate acknowledgment/,
+    unconfirmed: /the outcome of the plan gate acknowledgment is unknown and the plan gate may already be shown/,
+  } as const;
+  /** The stop's single notice: the shared initial-observation subject, exactly one kind's wording, and never a
+   *  claim that the run is still claimed. Returns the text for further assertions. */
+  const expectOneNotice = (f: ReturnType<typeof claimedFixture>, kind: keyof typeof KIND_WORDING): string => {
+    assert.equal(f.notices.length, 1);
+    const text = f.notices[0]!;
+    assert.match(text, /^Plan revision 101 \(generation 7, source gate 11\) found its run claimed after a declined running report; /);
+    assert.doesNotMatch(text, /still claimed|could not start because/);
+    for (const [other, wording] of Object.entries(KIND_WORDING))
+      if (other === kind) assert.match(text, wording);
+      else assert.doesNotMatch(text, wording, `a ${kind} stop must not carry the ${other} wording`);
+    assert.match(text, /This flight stops without starting the revision; /);
+    assert.match(text, /cancel and redispatch if this repeats\.$/);
+    // Only the excluded stop (no write, row still claimed) may promise a reschedule. A refused acknowledgment can meet
+    // a paused or terminal row, and an unconfirmed one may already show the plan gate, so neither promises one.
+    if (kind === "excluded") assert.match(text, /the server will reschedule or park the run; cancel and redispatch/);
+    else assert.doesNotMatch(text, /the server will reschedule or park the run/);
+    if (kind === "refused") assert.match(text, /This flight stops without starting the revision; check the run's current state; cancel and redispatch/);
+    return text;
+  };
+  // The 240-wait tests fail fast, not by spinning, when a wait escapes the proof budget: the sleep seam throws past the cap.
+  const runawayGuard = (f: ReturnType<typeof claimedFixture>) =>
+    f.onSleep(() => { if (f.sleeps.length > 300) throw new Error("runaway proof wait: the budget did not stop it"); });
+  // The three-send tests fail fast, by assertion, when a fourth send is attempted. The overrun is tagged as a control
+  // outcome, so the acknowledgment rethrows it unchanged instead of treating it as one more lost reply to resend.
+  const capSends = (f: ReturnType<typeof claimedFixture>, reply: () => StateAck | Promise<StateAck>) => {
+    const overrun = new assert.AssertionError({ message: "a fourth acknowledgment send: the send cap did not stop it" });
+    f.tagControl(overrun);
+    f.reportWith(async (_body, call) => {
+      if (call > 3) throw overrun;
+      return reply();
+    });
+  };
+
+  it("acknowledges the retained source presentation once, then admits the turn; a second admission writes nothing", async () => {
+    const f = claimedFixture();
+    await f.recovery.beforeTurn();
+    assert.deepEqual(f.writes, [{ ...f.source, status: "awaiting_approval", expected_gate_revision: 11 }]);
+    assert.equal("revision_input_id" in f.writes[0]!, false);
+    assert.deepEqual(f.gateSets, [11]);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.sleeps, []);
+    assert.deepEqual(f.retired, []);
+    await f.recovery.beforeTurn();
+    assert.equal(f.writes.length, 1, "the row is awaiting_approval now");
+    assert.deepEqual(f.recovery.fields(101), { expected_gate_revision: 11, revision_input_id: 101, superseded_revision_input_ids: [] });
+  });
+
+  for (const status of ["running", "awaiting_approval"]) {
+    it(`a ${status} source takes the unchanged path with no write`, async () => {
+      const f = claimedFixture();
+      f.setOwner({ ...CLAIMED, status });
+      await f.recovery.beforeTurn();
+      assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.notices, []);
+      assert.deepEqual(f.gateSets, []);
+    });
+  }
+
+  for (const [name, make] of [
+    ["no guard is wired", () => claimedFixture("absent")],
+    ["the guard says no", () => claimedFixture(false)],
+    ["the source has no presentation id", () => claimedFixture(true, false)],
+  ] as const) {
+    it(`${name}: stops at claimed with one excluded-kind notice and no write`, async () => {
+      const f = make();
+      await assert.rejects(f.recovery.beforeTurn(), error => stoppedAt("claimed")(error) &&
+        (error as Error).message === "plan revision recovery stopped at claimed");
+      assert.deepEqual(f.writes, []);
+      assert.deepEqual(f.gateSets, []);
+      expectOneNotice(f, "excluded"); // nothing was sent, so the api refused nothing
+    });
+  }
+
+  it("a failing notice never masks the stop", async () => {
+    const f = claimedFixture(false);
+    f.failNotices();
+    await assert.rejects(f.recovery.beforeTurn(), stoppedAt("claimed"));
+    assert.deepEqual(f.writes, []);
+  });
+
+  it("an unapplied ACK at claimed stops with one refused-kind notice and sends nothing more", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => ({ applied: false, status: "claimed" }));
+    await assert.rejects(f.recovery.beforeTurn(), stoppedAt("claimed"));
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.sleeps, []);
+    assert.deepEqual(f.gateSets, []);
+    expectOneNotice(f, "refused");
+  });
+
+  for (const [name, ack, status] of [
+    ["a stale revision source", { applied: false, status: "awaiting_approval", staleRevisionSource: true }, "awaiting_approval"],
+    ["an ACK for a moved gate", { applied: true, status: "awaiting_approval", gateRevision: 12 }, "awaiting_approval"],
+    ["a paused row", { applied: false, status: "paused" }, "paused"],
+    ["a cancelled row", { applied: false, status: "cancelled" }, "cancelled"],
+  ] as const satisfies readonly (readonly [string, StateAck, string])[]) {
+    it(`${name} refuses the acknowledgment: one refused-kind notice, one send, no turn`, async () => {
+      const f = claimedFixture();
+      f.reportWith(async () => ack);
+      await assert.rejects(f.recovery.beforeTurn(), stoppedAt(status));
+      assert.equal(f.writes.length, 1);
+      assert.deepEqual(f.gateSets, []);
+      const notice = expectOneNotice(f, "refused");
+      assert.ok(!notice.includes(status), "the status the api answered is never interpolated into the notice");
+    });
+  }
+
+  it("a stale claim ACK stops with no new notice", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => ({ applied: false, status: "paused", staleClaim: true }));
+    await assert.rejects(f.recovery.beforeTurn(), PlanRevisionRecoveryStoppedError);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a 4xx refusal stops with one refused-kind notice; a 5xx or 429 is an unknown outcome that is resent", async () => {
+    const refused = claimedFixture();
+    refused.reportWith(async () => { throw new RequestError("POST", "/state", 400, "server-provided detail 4917"); });
+    await assert.rejects(refused.recovery.beforeTurn(), PlanRevisionRecoveryStoppedError);
+    assert.equal(refused.writes.length, 1);
+    const notice = expectOneNotice(refused, "refused");
+    assert.ok(!notice.includes("server-provided detail"), "no server-provided string is interpolated into the notice");
+    for (const status of [429, 503]) {
+      const f = claimedFixture();
+      f.reportWith(async (_body, call) => {
+        if (call === 1) throw new RequestError("POST", "/state", status, "try again");
+        f.setOwner({ ...CLAIMED, status: "awaiting_approval" });
+        return APPLIED;
+      });
+      await f.recovery.beforeTurn();
+      assert.equal(f.writes.length, 2, `${status} was resent`);
+      assert.deepEqual(f.notices, []);
+    }
+  });
+
+  it("lost source-fence support stops without a notice or another send", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => { throw new RevisionSourceFenceUnavailableError(); });
+    await assert.rejects(f.recovery.beforeTurn(), PlanRevisionRecoveryStoppedError);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a lost reply followed by a moved gate stops after exactly one send", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => {
+      f.setOwner({ ...CLAIMED, status: "awaiting_approval", gate_revision: 12 });
+      throw new Error("reply lost");
+    });
+    await assert.rejects(f.recovery.beforeTurn(), /source gate changed/);
+    assert.equal(f.writes.length, 1, "the probe is exact: it never replays past a moved gate");
+    assert.deepEqual(f.sleeps, [250]);
+    assert.deepEqual(f.gateSets, []);
+  });
+
+  it("a lost reply followed by the retained gate resends the identical body once, then admits the turn", async () => {
+    const f = claimedFixture();
+    f.reportWith(async (_body, call) => {
+      f.setOwner({ ...CLAIMED, status: "awaiting_approval" });
+      if (call === 1) throw new Error("reply lost");
+      return APPLIED;
+    });
+    await f.recovery.beforeTurn();
+    assert.equal(f.writes.length, 2);
+    assert.deepEqual(f.writes[1], f.writes[0]);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.gateSets, [11]);
+  });
+
+  for (const [name, reply] of [
+    ["lost replies", (): StateAck => { throw new Error("reply lost"); }],
+    ["status-less applied ACKs", (): StateAck => ({ applied: true, status: undefined })],
+    ["unapplied running ACKs", (): StateAck => ({ applied: false, status: "running" })],
+  ] as const) {
+    it(`three ${name} stop unconfirmed after exactly three sends`, async () => {
+      const f = claimedFixture();
+      capSends(f, reply);
+      await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+      assert.equal(f.writes.length, 3);
+      assert.deepEqual(f.sleeps, [250, 250], "a wait between sends, none after the last");
+      assert.deepEqual(f.gateSets, []);
+      expectOneNotice(f, "unconfirmed");
+    });
+  }
+
+  it("an applied ACK whose row still reads claimed fails closed: unconfirmed notice, no turn", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => APPLIED); // the probe keeps answering claimed
+    await assert.rejects(f.recovery.beforeTurn(), stoppedAt("claimed"));
+    assert.equal(f.writes.length, 1);
+    expectOneNotice(f, "unconfirmed");
+  });
+
+  it("repeated unknown ownership after the first claimed observation stops unconfirmed after 240 waits and no write", async () => {
+    const f = claimedFixture();
+    runawayGuard(f);
+    let reads = 0;
+    f.onOwner(() => { if (++reads === 2) f.setOwner({ ...incompleteClaimed }); });
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.sleeps.length, 240);
+    assert.ok(f.sleeps.every(ms => ms === 250));
+    assert.equal(reads, 242);
+    assert.deepEqual(f.writes, []);
+    expectOneNotice(f, "unconfirmed");
+  });
+
+  it("repeated unknown ownership after an ambiguous reply spends the same 240 waits", async () => {
+    const f = claimedFixture();
+    runawayGuard(f);
+    f.reportWith(async () => { f.setOwner({ ...incompleteClaimed }); return { applied: false, status: "running" }; });
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.sleeps.length, 240, "the wait after the reply and every probe wait share one budget");
+    expectOneNotice(f, "unconfirmed");
+  });
+
+  it("unknown ownership after an applied ACK spends the same 240 waits: unconfirmed notice, no turn", async () => {
+    const f = claimedFixture();
+    runawayGuard(f);
+    // The acknowledged row reads awaiting_approval, but its release evidence never completes.
+    f.reportWith(async () => { f.setOwner({ status: "awaiting_approval", claim_generation: 7, gate_revision: 11 }); return APPLIED; });
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.sleeps.length, 240, "the final proof draws on the same budget");
+    expectOneNotice(f, "unconfirmed");
+  });
+
+  it("a lost reply followed by unknown ownership spends the same 240 waits", async () => {
+    const f = claimedFixture();
+    runawayGuard(f);
+    f.reportWith(async () => { f.setOwner({ ...incompleteClaimed }); throw new Error("reply lost"); });
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.sleeps.length, 240, "the wait after the lost reply and every probe wait share one budget");
+    expectOneNotice(f, "unconfirmed");
+  });
+
+  it("an unapplied awaiting_approval ACK is not the acknowledgment: resent, then stops unconfirmed", async () => {
+    const f = claimedFixture();
+    capSends(f, () => ({ applied: false, status: "awaiting_approval", gateRevision: 11 }));
+    await assert.rejects(f.recovery.beforeTurn(), unconfirmed);
+    assert.equal(f.writes.length, 3);
+    assert.deepEqual(f.sleeps, [250, 250]);
+    assert.deepEqual(f.gateSets, []);
+    expectOneNotice(f, "unconfirmed");
+  });
+
+  it("the first probe waits as before: unknown evidence there is unbudgeted and the budget starts at the first complete claimed observation", async () => {
+    const f = claimedFixture();
+    f.setOwner({ ...incompleteClaimed });
+    let reads = 0;
+    f.onOwner(() => { if (++reads === 301) f.setOwner({ ...CLAIMED }); });
+    await f.recovery.beforeTurn();
+    assert.equal(f.sleeps.length, 300);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a 404 after the claimed observation stops with no write", async () => {
+    const f = claimedFixture();
+    let reads = 0;
+    f.onOwner(() => { if (++reads === 2) throw new RequestError("GET", "/ownership", 404, "not found"); });
+    await assert.rejects(f.recovery.beforeTurn(), /no longer owned/);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a tagged control outcome from the report is rethrown unchanged: no probe, resend or notice", async () => {
+    const f = claimedFixture();
+    const outcome = new Error("credential switch");
+    f.tagControl(outcome);
+    let reads = 0;
+    f.onOwner(() => { reads++; });
+    f.reportWith(async () => { throw outcome; });
+    await assert.rejects(f.recovery.beforeTurn(), error => error === outcome);
+    assert.equal(f.writes.length, 1);
+    assert.equal(reads, 2, "the two probes before the send; none after it");
+    assert.deepEqual(f.sleeps, []);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a deferred receipt signal is rethrown unchanged too", async () => {
+    const f = claimedFixture();
+    const signal = new Error("deferred receipt signal");
+    f.tag(signal);
+    f.reportWith(async () => { throw signal; });
+    await assert.rejects(f.recovery.beforeTurn(), error => error === signal);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("an untagged error with the same message is an unknown outcome and is resent", async () => {
+    const f = claimedFixture();
+    f.reportWith(async (_body, call) => {
+      if (call === 1) throw new Error("credential switch");
+      f.setOwner({ ...CLAIMED, status: "awaiting_approval" });
+      return APPLIED;
+    });
+    await f.recovery.beforeTurn();
+    assert.equal(f.writes.length, 2);
+  });
+
+  it("a cancel keeps precedence over a control outcome and posts nothing", async () => {
+    const f = claimedFixture();
+    const outcome = new Error("credential switch");
+    f.tagControl(outcome);
+    f.reportWith(async () => { f.cancel(); throw outcome; });
+    await assert.rejects(f.recovery.beforeTurn(), /run cancelled/);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a cancel the report wrapper marks before it returns a cancelled ACK keeps precedence and posts nothing", async () => {
+    const f = claimedFixture();
+    // The runner's report wrapper observes a `cancelled` ACK as the run's cancellation, then returns the ACK.
+    f.reportWith(async () => { f.cancel(); return { applied: false, status: "cancelled" }; });
+    await assert.rejects(f.recovery.beforeTurn(), /run cancelled/);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.gateSets, []);
+  });
+
+  it("a cancel while waiting for proof ends the acknowledgment without a notice", async () => {
+    const f = claimedFixture();
+    f.reportWith(async () => ({ applied: false, status: "running" }));
+    f.onSleep(() => f.cancel());
+    await assert.rejects(f.recovery.beforeTurn(), /run cancelled/);
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("a spent wall unwinds to the wall outcome with no notice and no further send", async () => {
+    const f = claimedFixture();
+    let remaining = 10_000;
+    f.reportWith(async () => { remaining = 0; return { applied: false, status: "running" }; });
+    assert.equal(await f.recovery.beforeTurn(undefined, () => remaining), "wall");
+    assert.equal(f.writes.length, 1);
+    assert.deepEqual(f.notices, []);
+  });
+
+  it("dispatch proofs, retry and publish still stop at claimed and write nothing", async () => {
+    const f = claimedFixture();
+    await assert.rejects(f.recovery.proveDispatchSource(f.recovery.dispatchSource(), () => {}), stoppedAt("claimed"));
+    await assert.rejects(f.recovery.retry(new Error("429")), stoppedAt("claimed"));
+    let sends = 0;
+    const request = { ...f.source, ...f.recovery.fields(101) };
+    await assert.rejects(f.recovery.publish(request, async () => { sends++; return APPLIED; }), stoppedAt("claimed"));
+    assert.equal(sends, 0);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.notices, []);
+    assert.deepEqual(f.sleeps, []);
   });
 });

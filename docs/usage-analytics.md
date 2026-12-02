@@ -199,7 +199,8 @@ for the numerator's runs. A zero denominator gives `value: null` with a reason.
 | `cost_per_merged_pr` | Recorded cost of Delivery runs that carry a PR, created in the range (merged or not). | Distinct PRs in the filtered cohort that have a merged witness (see the rules below). |
 
 Delivery kinds are issue, mr_rework, ci_fix, prompt, self_improve, task and
-job. Supporting kinds are judge, cross_check, chat, eval_trial and eval_grade.
+job. Supporting kinds are judge, cross_check, chat, eval_trial, eval_grade and
+eval_holdout.
 
 Null reasons are a closed set: `no_completed_delivery_runs`, `no_merged_prs`,
 `no_applicable_runs`, `no_input_tokens`, `no_finished_runs`, `not_applicable`
@@ -405,7 +406,7 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 - **Cohort.** Runs are chosen by **creation time**, like Spend: a run belongs
   to the window its `created_at` falls in, whenever it finished. Only delivery
   kinds count; the supporting kinds (`cross_check`, `judge`, `chat`,
-  `eval_trial`, `eval_grade`) are in no delivery figure, see
+  `eval_trial`, `eval_grade`, `eval_holdout`) are in no delivery figure, see
   `supporting_failures`. A run that has not finished (in flight) is in no
   finished figure.
 - **Not applicable.** When the `kind` filter selects only supporting kinds
@@ -469,9 +470,9 @@ available for all users` when `UZI_ANALYTICS_SNAPSHOT_INTERVAL` is `0`.
 - **`supporting_failures`.** Failures of the supporting kinds, which no delivery
   figure counts. It is `{kinds: [...]}` with one entry per supporting kind the
   request's `kind` filter selects, in the fixed order `cross_check`, `judge`,
-  `chat`, `eval_trial`, `eval_grade`. The default and `kind=supporting` select
-  all five, a single supporting kind gives one entry, and `kind=delivery` or a
-  delivery kind gives `kinds: []`. Each entry holds:
+  `chat`, `eval_trial`, `eval_grade`, `eval_holdout`. The default and
+  `kind=supporting` select all six, a single supporting kind gives one entry, and
+  `kind=delivery` or a delivery kind gives `kinds: []`. Each entry holds:
   - `kind`, `finished` and `failed`: the window's cohort by `created_at`, in the
     same `repo`, `harness` and user scope as the route. `finished` counts runs
     in a terminal status (`completed`, `failed`, `cancelled`). `failed` counts

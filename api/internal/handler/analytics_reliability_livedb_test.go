@@ -560,7 +560,7 @@ func TestAnalyticsReliabilityPrimaryModelAndSupportingOnlyLiveDB(t *testing.T) {
 
 	// The failed chat run is in no delivery figure, but it is reported in supporting_failures.
 	chatLatest := &supLatest{chat, "agent_failure", owner, at.Add(time.Hour)}
-	supWantKinds(t, "default", dto, []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade"})
+	supWantKinds(t, "default", dto, []string{"cross_check", "judge", "chat", "eval_trial", "eval_grade", "eval_holdout"})
 	supWant(t, "default", dto, "chat", 1, 1, chatLatest)
 
 	// Per-kind filters keep their meaning: chat alone is supporting-only.
@@ -845,7 +845,7 @@ func (t *countingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 // One request is one transaction whose statements are a closed set per route: the authorization
 // reads, then the history start, cohort, latest-failure and (issue #4898) supporting-failures
 // statements, each exactly once. Every statement that takes a kinds filter is handed the Delivery
-// kinds only, except the supporting one, which is handed the five supporting kinds in the fixed
+// kinds only, except the supporting one, which is handed the supporting kinds in the fixed
 // order. A supporting-only request runs the supporting statement and none of the delivery ones;
 // a delivery-only request runs none of the supporting statement.
 func TestAnalyticsReliabilityStatementCountsLiveDB(t *testing.T) {
@@ -919,9 +919,9 @@ func TestAnalyticsReliabilityStatementCountsLiveDB(t *testing.T) {
 					t.Fatalf("%s string-list arguments = %v, want exactly one equal to the Delivery kinds", name, kinds[name])
 				}
 			}
-			// The supporting statement's one string list is the five supporting kinds in the fixed order.
-			if len(kinds[c.supporting]) != 1 || !slices.Equal(kinds[c.supporting][0], supFiveKinds) {
-				t.Fatalf("%s string-list arguments = %v, want exactly %v", c.supporting, kinds[c.supporting], supFiveKinds)
+			// The supporting statement's one string list is the supporting kinds in the fixed order.
+			if len(kinds[c.supporting]) != 1 || !slices.Equal(kinds[c.supporting][0], supKinds) {
+				t.Fatalf("%s string-list arguments = %v, want exactly %v", c.supporting, kinds[c.supporting], supKinds)
 			}
 
 			// kind=chat is supporting-only: the supporting statement alone, handed just chat.

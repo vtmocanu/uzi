@@ -31379,7 +31379,7 @@ try {
         typeof branch !== "string" || typeof barePath !== "string" ||
         typeof c.branch !== "string" || typeof c.barePath !== "string" ||
         c.branch !== branch || c.barePath !== barePath ||
-        (!isHistorical && (!(RUN_KINDS as readonly unknown[]).includes(c.kind) ||
+        (!isHistorical && (c.kind === "eval_holdout" || !(RUN_KINDS as readonly unknown[]).includes(c.kind) ||
           !c.defaultIdentity || Object.keys(c.defaultIdentity).sort().join(",") !== "ref,sha" ||
           typeof c.defaultIdentity.ref !== "string" ||
           !c.defaultIdentity.ref.startsWith("refs/") || typeof c.defaultIdentity.sha !== "string" || !OWED_OID.test(c.defaultIdentity.sha)))) {

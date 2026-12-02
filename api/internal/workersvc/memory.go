@@ -336,7 +336,7 @@ func (s *Service) parkWorkerMemoryPressure(ctx context.Context, w store.Worker, 
 		return run, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if run.Kind == "eval_trial" {
+	if run.Kind == "eval_trial" || run.Kind == "eval_holdout" {
 		return run, false, ErrInvalidState
 	}
 	if locked.SnapshotRegisterNonce.String == b.RegisterNonce && run.ClaimGeneration == b.ClaimGeneration &&

@@ -371,6 +371,7 @@ INSERT INTO recovery_captures
 SELECT h.id, @run_id, @user_id, @original_worker_id, @original_worker_identity::text,
        @source_sha, sqlc.narg('attempted_head_sha'), @idempotency_key, 'preparing', sqlc.narg('coverage_digest')::text
 FROM recovery_custody_holds h
+JOIN runs r ON r.id = h.run_id AND r.kind <> 'eval_holdout'
 WHERE h.run_id = @run_id
   AND h.user_id = @user_id
   AND h.original_worker_id = @original_worker_id

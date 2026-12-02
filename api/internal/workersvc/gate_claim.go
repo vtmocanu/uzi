@@ -348,6 +348,12 @@ func (s *Service) ReconcileSlackGateClaim(ctx context.Context, runID, claimID uu
 	if err := commitGateTx(ctx, tx, true); err != nil {
 		return GateReconcileResult{}, err
 	}
+	// A server-side reject writes no input, so its claim is left Pending (young) or Cleared (old) by
+	// the reconcile above, and a writer whose COMMIT reply was lost never ran its fan-out. Replay
+	// it (#4868): a reject that did not commit has no marker and the attempt does nothing.
+	if res.ClaimKind == "reject" && (res.Outcome == GateReconcilePending || res.Outcome == GateReconcileCleared) {
+		s.startRejectReplay(ctx, runID)
+	}
 	return res, nil
 }
 

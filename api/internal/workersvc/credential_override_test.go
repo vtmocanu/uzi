@@ -258,7 +258,7 @@ func TestValidateCredentialOverride404(t *testing.T) {
 func TestValidateCredentialOverride409(t *testing.T) {
 	f := newAutoFixture(t)
 	ctx := context.Background()
-	for _, kind := range []string{runkind.Chat, runkind.Judge, runkind.SelfImprove} {
+	for _, kind := range []string{runkind.Chat, runkind.Judge, runkind.SelfImprove, runkind.EvalHoldout} {
 		for _, mode := range []string{CredentialOverrideModePinned, CredentialOverrideModeAuto, CredentialOverrideModeDefault, CredentialOverrideModeInherit} {
 			var sid *uuid.UUID
 			if mode == CredentialOverrideModePinned {

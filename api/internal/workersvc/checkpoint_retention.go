@@ -452,6 +452,13 @@ func retentionBookkeepingCtx(ctx context.Context) (context.Context, context.Canc
 	return context.WithValue(bctx, retentionBookkeepingKey{}, true), cancel
 }
 
+// withRetentionDeadline marks ctx so the retention bookkeeping contexts derived from it share
+// ctx's own deadline instead of starting a fresh retentionRecordTimeout window. The replayed
+// server-side reject fan-out (#4868) uses it so its retention step stays inside its caller's budget.
+func withRetentionDeadline(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retentionBookkeepingKey{}, true)
+}
+
 // retentionBookkeepingKey marks a retentionBookkeepingCtx context; retentionOpDeadlineKey carries
 // a locked operation's deadline (withRetentionLockTimeout) to the bookkeeping contexts derived
 // from it.

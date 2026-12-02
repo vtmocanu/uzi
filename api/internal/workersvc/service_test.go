@@ -529,8 +529,9 @@ type fakeStore struct {
 	// supersededByWorker captures the issue #1117 live-worker branch_moved supersession;
 	// SetState's failed arm calls it (instead of SetRunFailed) when an mr_rework or ci_fix
 	// run reports branch_moved. Mirrors cancelledByWorker.
-	supersededByWorker *store.SupersedeRunByWorkerParams
-	rejected           *store.RejectRunServerSideParams
+	supersededByWorker  *store.SupersedeRunByWorkerParams
+	rejected            *store.RejectRunServerSideParams
+	rejectFanOutStarted bool // StartRejectFanOutAttempt ran: the server-side reject fan-out was entered (#4868)
 	// clearedCaps captures the PRD #84 M4 4c override clear (ClearRunRequiredCapabilities);
 	// clearCapsRows is the RowsAffected the fake returns. When cleared, the fake also empties
 	// runByID.RequiredCapabilities so a subsequent SubmitInput reload sees the override effect.
@@ -1583,6 +1584,36 @@ func (f *fakeStore) LockRunForJudge(_ context.Context, id uuid.UUID) (uuid.UUID,
 func (f *fakeStore) DeleteJudgeSkipForTarget(context.Context, uuid.UUID) error { return nil }
 func (f *fakeStore) RecordJudgeSkip(context.Context, store.RecordJudgeSkipParams) (int64, error) {
 	return 1, nil
+}
+func (f *fakeStore) RecordJudgeSkipOnce(context.Context, store.RecordJudgeSkipOnceParams) (int64, error) {
+	return 1, nil
+}
+func (f *fakeStore) TargetHasJudgeRunOrSkip(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
+// StartRejectFanOutAttempt models the marker RejectRunServerSide inserts: present, with its
+// broadcast already claimed (the in-memory fake has no transaction beginner to claim through),
+// only after a reject.
+func (f *fakeStore) StartRejectFanOutAttempt(context.Context, store.StartRejectFanOutAttemptParams) (store.StartRejectFanOutAttemptRow, error) {
+	if f.rejected == nil {
+		return store.StartRejectFanOutAttemptRow{}, pgx.ErrNoRows
+	}
+	f.rejectFanOutStarted = true
+	return store.StartRejectFanOutAttemptRow{BroadcastClaimedAt: pgtype.Timestamptz{Time: time.Now(), Valid: true}, Attempts: 1}, nil
+}
+func (f *fakeStore) LockRunForRejectClaim(_ context.Context, id uuid.UUID) (uuid.UUID, error) {
+	return id, nil
+}
+func (f *fakeStore) ClaimRejectFanOutBroadcast(context.Context, uuid.UUID) (int64, error) {
+	return 0, nil
+}
+func (f *fakeStore) FinishRejectFanOut(context.Context, uuid.UUID) (int64, error) { return 0, nil }
+func (f *fakeStore) ListDueServerSideRejectFanOuts(context.Context, int32) ([]store.ListDueServerSideRejectFanOutsRow, error) {
+	return nil, nil
+}
+func (f *fakeStore) ServerSideRejectFanOutPending(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
 }
 func (f *fakeStore) GetJudgeSkipForTarget(context.Context, uuid.UUID) (store.JudgeSkip, error) {
 	return store.JudgeSkip{}, pgx.ErrNoRows
