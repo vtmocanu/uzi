@@ -83,8 +83,7 @@ func (h *Handler) WorkerRunTerminalPreservation(w http.ResponseWriter, r *http.R
 	}
 	release, ok := svc.AcquireHeldPublishSlot(wkr.ID)
 	if !ok {
-		w.Header().Set("Retry-After", "5")
-		httpx.ErrorReason(w, http.StatusTooManyRequests, "terminal preservation uploads are busy", "busy")
+		writeTerminalBusy(w)
 		return
 	}
 	defer release()
@@ -218,13 +217,23 @@ func decodeTerminalRequest(body io.Reader) (workersvc.TerminalPublishRequest, er
 	}, nil
 }
 
+// writeTerminalBusy is the route's one busy refusal: the answer of a request that found no upload
+// slot, and of one the broker's disk scratch refused (workersvc.ErrBrokerScratchBusy). Both go
+// through here, so the status, the Retry-After and the body are the same bytes whatever the cause.
+func writeTerminalBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	httpx.ErrorReason(w, http.StatusTooManyRequests, "terminal preservation uploads are busy", "busy")
+}
+
 // writeTerminalError maps a service error. A refusal carries its reason code; an unrecognised error
-// is a logged 500 with no detail.
+// is a logged 500 with no detail. A broker scratch refusal is the slot's busy answer.
 func writeTerminalError(w http.ResponseWriter, runID uuid.UUID, wkr store.Worker, err error) {
 	var refusal *workersvc.TerminalRefusal
 	switch {
 	case errors.Is(err, workersvc.ErrRunNotOwned):
 		httpx.Error(w, http.StatusNotFound, "run not found for this worker")
+	case errors.Is(err, workersvc.ErrBrokerScratchBusy):
+		writeTerminalBusy(w)
 	case errors.Is(err, workersvc.ErrStaleClaim):
 		httpx.ErrorReason(w, http.StatusConflict, "terminal preservation claim is stale", "stale_claim")
 	case errors.Is(err, workersvc.ErrMissingClaimGeneration):

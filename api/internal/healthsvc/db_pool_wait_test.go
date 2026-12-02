@@ -111,9 +111,7 @@ func TestDBPoolWaitWindowThreshold(t *testing.T) {
 			t.Fatalf("summary %q lacks %q", c.Summary, sub)
 		}
 	}
-	if c.Action == nil || !strings.Contains(*c.Action, "DB_MAX_CONNS") {
-		t.Fatalf("action = %v", c.Action)
-	}
+	assertAcquisitionDelayAction(t, c)
 	wantEvidence(t, c, "Waits", "5")
 	wantEvidence(t, c, "Wait time", "300ms")
 	wantEvidence(t, c, "Interval", "60s")
@@ -314,4 +312,102 @@ func TestDBPoolWarnDoesNotMaskPrecedence(t *testing.T) {
 			t.Fatalf("%q / %q", c.Severity, c.Summary)
 		}
 	})
+}
+
+// assertAcquisitionDelayAction pins the warn action to acquisition-delay guidance (#4946): the
+// counters include opening new connections, so the action never tells the operator to raise
+// DB_MAX_CONNS outright and only suggests a larger pool on independently shown saturation.
+func assertAcquisitionDelayAction(t *testing.T, c apitypes.HealthCheckDTO) {
+	t.Helper()
+	if c.Action == nil {
+		t.Fatalf("action is nil; summary %q", c.Summary)
+	}
+	a := *c.Action
+	for _, banned := range []string{"Raise DB_MAX_CONNS, budgeting", "Raise DB_MAX_CONNS"} {
+		if strings.Contains(a, banned) {
+			t.Fatalf("action %q recommends %q unconditionally", a, banned)
+		}
+	}
+	for _, want := range []string{
+		"only when saturation is shown independently",
+		"opening new connections",
+		"connection setup latency or churn",
+		"attempts include failures and background maintenance",
+	} {
+		if !strings.Contains(a, want) {
+			t.Fatalf("action %q lacks %q", a, want)
+		}
+	}
+}
+
+// warnWindow returns a fixture whose first completed window (at fixedNow+60s) warns.
+func warnWindow(acquired, maxConns int32) (*poolFixture, apitypes.HealthCheckDTO) {
+	f := newPoolFixture()
+	f.set(func(s *dbStat) { s.acquiredConns = acquired; s.maxConns = maxConns })
+	f.check(fixedNow)
+	f.set(func(s *dbStat) { s.emptyAcquireCount = 7; s.emptyAcquireWait = 371 * time.Millisecond })
+	return f, f.check(fixedNow.Add(60 * time.Second))
+}
+
+func TestDBPoolNewConnectionAttemptsRowPresent(t *testing.T) {
+	f := newPoolFixture()
+	first := f.check(fixedNow)
+	if _, ok := poolEvidenceValue(first, "New connection attempts"); ok {
+		t.Fatalf("unexpected New connection attempts row before the first window: %+v", first.Evidence)
+	}
+	c := f.check(fixedNow.Add(dbPoolWaitWindow))
+	wantEvidence(t, c, "New connection attempts", "0")
+}
+
+func TestDBPoolWaitActionIsAcquisitionDelayGuidance(t *testing.T) {
+	_, c := warnWindow(1, 20)
+	if c.Severity != sevWarn {
+		t.Fatalf("severity = %q (%q), want warn", c.Severity, c.Summary)
+	}
+	assertAcquisitionDelayAction(t, c)
+	if !strings.Contains(c.Summary, "acquisition") || strings.Contains(c.Summary, "queued") {
+		t.Fatalf("summary %q is not worded as acquisition delay", c.Summary)
+	}
+	for _, sub := range []string{"7 waits", "371ms", "60s"} {
+		if !strings.Contains(c.Summary, sub) {
+			t.Fatalf("summary %q lacks %q", c.Summary, sub)
+		}
+	}
+}
+
+// A window whose sample lands at the cap shows the cap as evidence, but one sample is not
+// proof of saturation, so the action is the same as below the cap.
+func TestDBPoolAtCapSampleShowsCapWithoutResize(t *testing.T) {
+	_, atCap := warnWindow(8, 8)
+	if atCap.Severity != sevWarn {
+		t.Fatalf("severity = %q (%q), want warn", atCap.Severity, atCap.Summary)
+	}
+	wantEvidence(t, atCap, "In use", "8 of 8")
+	assertAcquisitionDelayAction(t, atCap)
+	_, below := warnWindow(1, 8)
+	if below.Action == nil || *atCap.Action != *below.Action {
+		t.Fatalf("at-cap action %q differs from below-cap action %v", *atCap.Action, below.Action)
+	}
+}
+
+// The new-connection-attempts row is the windowed delta of NewConnsCount: cached inside a
+// window like every other row, measured from the reset baseline in the next one, and clamped
+// to zero on a counter reset.
+func TestDBPoolNewConnectionAttemptsDelta(t *testing.T) {
+	f := newPoolFixture()
+	t0 := fixedNow
+	f.set(func(s *dbStat) { s.newConnsCount = 3 })
+	f.check(t0)
+	f.set(func(s *dbStat) { s.newConnsCount = 10 })
+	wantEvidence(t, f.check(t0.Add(60*time.Second)), "New connection attempts", "7")
+	// Attempts made inside the cached window do not change the displayed delta.
+	f.set(func(s *dbStat) { s.newConnsCount = 11 })
+	wantEvidence(t, f.check(t0.Add(70*time.Second)), "New connection attempts", "7")
+	f.set(func(s *dbStat) { s.newConnsCount = 12 })
+	wantEvidence(t, f.check(t0.Add(119*time.Second)), "New connection attempts", "7")
+	// The next window counts them from the baseline reset at +60s (10): 12 - 10.
+	wantEvidence(t, f.check(t0.Add(120*time.Second)), "New connection attempts", "2")
+	// A counter that moves backwards clamps to zero.
+	f.set(func(s *dbStat) { s.newConnsCount = 1 })
+	wantEvidence(t, f.check(t0.Add(180*time.Second)), "New connection attempts", "0")
 }

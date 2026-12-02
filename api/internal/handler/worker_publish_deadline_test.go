@@ -57,7 +57,9 @@ func (p *publishStub) publish(ctx context.Context, o pushbroker.Options) (pushbr
 }
 
 type publishTransport struct {
-	srv    *httptest.Server
+	srv *httptest.Server
+	// h is the handler behind the route, so a test can reach its service (the live slot).
+	h      *Handler
 	client *http.Client
 	proto  int
 	// entered is when the latest request reached the router (UnixNano), after its headers were
@@ -108,7 +110,13 @@ func publishTransportServerWithTLSDelay(t *testing.T, http2 bool, base time.Dura
 	}
 	st := &publishStore{ownedRun: issueRun(42), claim: issueClaimRow(sealed)}
 	h := newPublishHandler(t, st, box, func(u string) bool { return u == "https://gitlab.example.com" }, stub.publish)
-	pt := &publishTransport{}
+	return publishTransportServerFor(t, http2, base, h, delay)
+}
+
+// publishTransportServerFor is publishTransportServerWithTLSDelay over a handler the caller built.
+func publishTransportServerFor(t *testing.T, http2 bool, base time.Duration, h *Handler, delay time.Duration) *publishTransport {
+	t.Helper()
+	pt := &publishTransport{h: h}
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

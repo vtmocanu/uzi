@@ -944,6 +944,15 @@ type Config struct {
 	// startup). While off the preview reports status disabled and start is refused; the worker
 	// routes of a transfer already in flight ignore it so a live claimant still finishes.
 	FreshResume bool
+
+	// The push broker's disk scratch (issue #4910, D4). Every request of the broker (the live
+	// checkpoint publish, held publication and terminal preservation) runs on a request directory under
+	// <BrokerScratchDir>/uzi-pushbroker, with two byte budgets: a process-wide total and a per-request
+	// ceiling. Load refuses a malformed, non-positive or absurd value, and a request budget above the
+	// total, so the api never boots with a budget the operator did not mean. See loadBrokerScratch.
+	BrokerScratchDir          string // UZI_BROKER_SCRATCH_DIR — the base directory. Default os.TempDir().
+	BrokerScratchBytes        int64  // UZI_BROKER_SCRATCH_BYTES — the process-wide budget. Default 2 GiB.
+	BrokerScratchRequestBytes int64  // UZI_BROKER_SCRATCH_REQUEST_BYTES — one request's budget. Default 1 GiB; at most the total.
 }
 
 // placeholderSecrets are values that must never be accepted as a real signing
@@ -1683,6 +1692,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.FreshResume = freshResume
+
+	if err := loadBrokerScratch(&cfg); err != nil {
+		return Config{}, err
+	}
 
 	// Must run after Addr and TLSAddr are set (it rejects the two colliding).
 	if err := loadTLS(&cfg); err != nil {

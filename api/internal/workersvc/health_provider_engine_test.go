@@ -84,3 +84,30 @@ func testHealthProviderEngineCount(t *testing.T, kind, engine, missing string) {
 		}
 	}
 }
+
+// A provider-bound plan or code checker (kind cross_check): a Codex checker (PRD #4574 M2) and a Claude
+// checker (PRD #4322 M2, D27) both read the generic reason when no online worker satisfies the provider
+// protocol, since no dedicated string exists for either checker capability. The provider count is asked
+// for the run's own engine and kind, so the checker capability is part of that one count. A positive
+// count is not asserted here: a cross_check run's later rungs read per-child eligibility, which this fake
+// store does not model (the Claude case is proven against a real database in
+// TestClaudeProviderCheckerClaimLiveDB).
+func TestHealthProviderCheckerGenericReason(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			r := queuedRunPastThreshold()
+			r.Harness = engine
+			r.Kind = runkind.CrossCheck
+			r.RepoID = pgtype.UUID{}
+			r.ModelProviderKeyMode = pgtype.Text{String: "user_key", Valid: true}
+			fs := &providerHealthStore{healthFakeStore: &healthFakeStore{onlineWorkers: 1, freeSlotWorkers: 1}, providerCount: 0}
+			svc := healthSvc(fs, defaultHealthSettings())
+			if got := svc.queuedReason(context.Background(), t0, r, thWithLimit(testCustodyLimit)); got != reasonNoProviderCapableWorker {
+				t.Fatalf("reason=%q want=%q", got, reasonNoProviderCapableWorker)
+			}
+			if len(fs.providerCalls) != 1 || fs.providerCalls[0].UserID != r.UserID || fs.providerCalls[0].Engine != engine || fs.providerCalls[0].Kind != runkind.CrossCheck {
+				t.Fatalf("provider calls=%+v, want one count for engine %s kind cross_check", fs.providerCalls, engine)
+			}
+		})
+	}
+}

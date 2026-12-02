@@ -112,8 +112,10 @@ place. With the ids nulled, the api, web and controller need nothing beyond
 `restricted-v2`:
 
 - **api and controller** run from a distroless image with a read-only root filesystem and
-  an `emptyDir` for `/tmp`. The controller reads its mounted token and CA through the
-  fsGroup that OpenShift assigns.
+  an `emptyDir` for `/tmp`. The api also mounts a disk-backed `emptyDir` for the push
+  broker's scratch (`api.brokerScratch.sizeLimit`, mounted at
+  `/var/lib/uzi/broker-scratch`; see [configuration](configuration.md#api-push-broker-scratch-issue-4910)).
+  The controller reads its mounted token and CA through the fsGroup that OpenShift assigns.
 - **web** runs from `nginx-unprivileged`, whose writable paths are group-owned by gid 0.
   That is the group an arbitrary OpenShift UID runs with.
 

@@ -49,6 +49,15 @@ export const CODEX_PROVIDER_JUDGE_CAPABILITY = "codex_provider_judge_v1";
  *  advertising it, and client.ts requireProviderCapability refuses one on a registration that did not. */
 export const CODEX_PROVIDER_CHECKER_CAPABILITY = "codex_provider_checker_v1";
 
+/** The additional protocol capability a worker must advertise (at register) to accept a Claude
+ *  provider-bound CROSS-CHECK claim (PRD #4322 M2): this image runs the provider checker path
+ *  (cross-check-runner.ts provider branch with the final provider-key sinks). Advertised with a
+ *  cross-check slot and runner, whatever the default harness (no Codex harness gate); the api
+ *  places a Claude provider checker only on a worker advertising it, and client.ts
+ *  requireProviderCapability refuses one on a registration that did not. Claude eval grading is
+ *  gated by CLAUDE_PROVIDER_JUDGE_CAPABILITY, not by this one. */
+export const CLAUDE_PROVIDER_CHECKER_CAPABILITY = "claude_provider_checker_v1";
+
 /** The reason a claim whose lane cannot serve a provider reports (the server refuses these lanes
  *  first; this is the worker's second layer). */
 export const PROVIDER_LANE_UNSUPPORTED = "provider_lane_unsupported";
