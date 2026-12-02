@@ -225,6 +225,9 @@ type Notifier struct {
 	prefs NotifyPrefsStore
 	// anchorMoved are the OnAnchorMoved listeners, called from the writer or drain goroutine after a swap.
 	anchorMoved []func(runID uuid.UUID, old, replacement store.SlackRunMessage)
+	// homeMarker is the App Home change signal (SetHomeMarker); nil = off. Read by every goroutine
+	// that marks a run, so it is an atomic pointer even though it is set before Run.
+	homeMarker atomic.Pointer[func(runID uuid.UUID)]
 	// cardSource is the run card source (SetRunCardSource); nil keeps today's root rendering.
 	cardSource atomic.Pointer[cardSourceBox]
 	// cardStore is the card bookkeeping slice of the store, discovered from the NotifierStore
@@ -303,6 +306,20 @@ func WithDeliveryVerifier(v *DeliveryVerifier) NotifierOption {
 // installed one. Register before Run; listeners must not block.
 func (n *Notifier) OnAnchorMoved(fn func(runID uuid.UUID, old, replacement store.SlackRunMessage)) {
 	n.anchorMoved = append(n.anchorMoved, fn)
+}
+
+// SetHomeMarker registers the App Home publisher's change signal (HomePublisher.MarkRun, PRD #4848):
+// fn is called with a run id for every markCard above Telemetry (state, health, gate/question and
+// decision marks), for the card sweep's status, terminal and invalidated marks, and when a run's
+// anchor is invalidated, whether or not the live card is on. It is not called for a retry, wake or
+// link-confirm mark (markCardAfter, WakeAt, OnLinkConfirmed). Set it before Run; nil turns it off.
+// fn must not block (MarkRun only enqueues).
+func (n *Notifier) SetHomeMarker(fn func(runID uuid.UUID)) {
+	if fn == nil {
+		n.homeMarker.Store(nil)
+		return
+	}
+	n.homeMarker.Store(&fn)
 }
 
 // WithWeeklyLimit wires the weekly-limit source: the seven_day limit_wait park and the weekly-reserve

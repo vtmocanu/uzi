@@ -1,0 +1,5 @@
+[
+  {"type":"header","text":{"type":"plain_text","text":"Your uzi","emoji":true},"block_id":"home_header"},
+  {"type":"section","text":{"type":"plain_text","text":"Link your uzi account in uzi → Settings → Notifications to see your runs here.","emoji":true},"block_id":"home_link_prompt"},
+  {"type":"actions","block_id":"home_link_actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Open uzi settings","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/settings"}]}
+]

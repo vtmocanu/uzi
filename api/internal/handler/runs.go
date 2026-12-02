@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -48,12 +49,46 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		issueIID = &iid
 	}
-	rows, err := h.wsvc.ListRunsForUser(r.Context(), user.ID, repoID, issueIID)
+	out, err := h.runListForViewer(r.Context(), user, repoID, issueIID)
 	if err != nil {
-		slog.Error("list runs", "error", err)
+		// Every failing read already logged its own cause in the core.
 		httpx.Error(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	writeRunList(w, r, out)
+}
+
+// RunListForViewer reads viewer's full run list without an HTTP request: the rows and
+// decorations ListRuns serves for an unnarrowed request (no repo or issue filter), shared with
+// the Slack App Home. The list is the 200-row ListRunsForUser page; a caller that needs a run
+// outside it reads that run another way (see OpenDecisionsForViewer).
+func (h *Handler) RunListForViewer(ctx context.Context, viewer store.User) ([]apitypes.RunListItemDTO, error) {
+	return h.runListForViewer(ctx, viewer, nil, nil)
+}
+
+// runListForViewer is ListRuns minus the request: it reads viewer's rows (optionally narrowed
+// to a repo and an issue) and decorates them with runListCore. A read that fails is logged
+// here, with the message ListRuns has always logged, and returned for the caller to map.
+func (h *Handler) runListForViewer(ctx context.Context, viewer store.User, repoID *uuid.UUID, issueIID *int64) ([]apitypes.RunListItemDTO, error) {
+	rows, err := h.wsvc.ListRunsForUser(ctx, viewer.ID, repoID, issueIID)
+	if err != nil {
+		slog.Error("list runs", "error", err)
+		return nil, err
+	}
+	return h.runListCore(ctx, viewer, rows)
+}
+
+// runListCore decorates run-list rows into list items: usage, judge badge, plan-revising flag, the
+// "now" line, the pending question, the harness comparison, the batched overlays and the weekly
+// limit. The rows are the viewer's own (ListRunsForUser, or ListRunsForUserByIDs converted with
+// store.ListRunsForUserRow), which is what the owner-only decorations rely on.
+//
+// The viewer is bound into ctx: the overlays (account cooldown, forge-origin cooldown, publication
+// intent, queue reason) read the authenticated user from it, and a caller with no request has none.
+// Only the usage read can fail the list; every other decoration is best-effort (it logs and
+// leaves its field empty), so one flaky read never blanks the page.
+func (h *Handler) runListCore(ctx context.Context, viewer store.User, rows []store.ListRunsForUserRow) ([]apitypes.RunListItemDTO, error) {
+	ctx = mw.ContextWithUser(ctx, viewer)
 	runIDs := make([]uuid.UUID, 0, len(rows))
 	for _, row := range rows {
 		runIDs = append(runIDs, row.Run.ID)
@@ -62,17 +97,16 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 	// join, because a LEFT JOIN of run_usage_totals inside ListRunsForUser nested-looped the
 	// whole view per run row under pgx's generic plan. NOT best-effort like the decoration
 	// below: dropping the map would render every run as "no usage", a fake answer.
-	usage, err := h.wsvc.RunUsageTotalsForRuns(r.Context(), runIDs)
+	usage, err := h.wsvc.RunUsageTotalsForRuns(ctx, runIDs)
 	if err != nil {
 		slog.Error("run usage totals", "error", err)
-		httpx.Error(w, http.StatusInternalServerError, "internal error")
-		return
+		return nil, err
 	}
 	// Judge to-triage counts for the runs ON THIS PAGE (PRD #98 M4). Deliberately a
 	// second query bucketed in Go rather than a join: see queries/runtime.sql. Best
 	// effort — the judge badge is decoration, so a failure here logs and leaves every
 	// count at 0 rather than failing the whole run list.
-	todo, err := h.wsvc.JudgeTodoCountsForRuns(r.Context(), user.ID, runIDs)
+	todo, err := h.wsvc.JudgeTodoCountsForRuns(ctx, viewer.ID, runIDs)
 	if err != nil {
 		slog.Error("judge todo counts", "error", err)
 		todo = nil
@@ -80,7 +114,7 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 	// Plan-revise display flag for the runs on this page (issue #750). Same best-effort
 	// contract as the judge badge above: it is decoration, so a failure logs and leaves
 	// every flag false (nil map indexes to false) rather than failing the run list.
-	revising, err := h.wsvc.PlanRevisingForRuns(r.Context(), runIDs)
+	revising, err := h.wsvc.PlanRevisingForRuns(ctx, runIDs)
 	if err != nil {
 		slog.Error("plan revising states", "error", err)
 		revising = nil
@@ -95,7 +129,7 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 			activeIDs = append(activeIDs, row.Run.ID)
 		}
 	}
-	activity, err := h.wsvc.CurrentActivityForRuns(r.Context(), activeIDs)
+	activity, err := h.wsvc.CurrentActivityForRuns(ctx, activeIDs)
 	if err != nil {
 		slog.Error("current activity", "error", err)
 		activity = nil
@@ -112,7 +146,7 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// An empty id list reads nothing: PendingQuestionsForRuns returns before the store.
-	pendingQuestions, err := h.wsvc.PendingQuestionsForRuns(r.Context(), awaitingIDs)
+	pendingQuestions, err := h.wsvc.PendingQuestionsForRuns(ctx, awaitingIDs)
 	if err != nil {
 		slog.Error("pending questions", "error", err)
 		pendingQuestions = nil
@@ -120,7 +154,7 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 
 	// PRD #1189: read the extension cap and the clock ONCE per list response so every row's
 	// budget_extension_cap_seconds and budget_used_seconds share one cap and one "now".
-	extCap := h.runExtensionCapSeconds(r.Context())
+	extCap := h.runExtensionCapSeconds(ctx)
 	now := h.clock()
 	out := make([]apitypes.RunListItemDTO, 0, len(rows))
 	for _, row := range rows {
@@ -130,7 +164,7 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 			WorkerName: textPtrValue(row.WorkerName.Valid, row.WorkerName.String),
 		}
 		stampRunIssueKey(&item.RunDTO, row.IssueTrackerProjectShort)
-		item.HarnessDecision = harnessDecisionForViewer(row.Run, user)
+		item.HarnessDecision = harnessDecisionForViewer(row.Run, viewer)
 		item.ForgeType = row.ForgeType.String // "" for a repo-less job run; per-run MR/PR noun (PRD #65 D2)
 		// PRD #411: the joined forge issue web URL, nil for issue-less/uncached runs.
 		item.IssueWebURL = textPtrValue(row.IssueWebUrl.Valid, row.IssueWebUrl.String)
@@ -150,14 +184,14 @@ func (h *Handler) ListRuns(w http.ResponseWriter, r *http.Request) {
 		item.LandingState = workersvc.DeriveLandingState(textPtrValue(row.Run.FailOrigin.Valid, row.Run.FailOrigin.String), row.Run.PreservedPatch.Valid, row.HasAvailableCapture)
 		out = append(out, item)
 	}
-	h.overlayListDecorations(r, out)
+	h.overlayListDecorations(ctx, out)
 	// Owner-only: the rows are this user's own (ListRunsForUser), and overlayWeeklyLimit re-checks it.
 	runRows := make([]store.Run, 0, len(rows))
 	for _, row := range rows {
 		runRows = append(runRows, row.Run)
 	}
-	h.overlayWeeklyLimit(r, user, runRows, out)
-	writeRunList(w, r, out)
+	h.overlayWeeklyLimit(ctx, viewer, runRows, out)
+	return out, nil
 }
 
 // adminRunDebugMaxRows is the most runs the all-states admin listing serves; the query asks
@@ -212,7 +246,7 @@ func (h *Handler) AdminListRuns(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	out := h.buildAdminRunList(r, common, false)
-	h.overlayListDecorations(r, out)
+	h.overlayListDecorations(r.Context(), out)
 	writeRunList(w, r, out)
 }
 
@@ -284,7 +318,7 @@ func (h *Handler) adminRunDebugListRuns(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 	items := h.buildAdminRunList(r, common, true)
-	h.overlayListDecorations(r, items)
+	h.overlayListDecorations(r.Context(), items)
 	summaries := make([]apitypes.RunSummaryItemDTO, 0, len(items))
 	for _, item := range items {
 		s := apitypes.RunSummaryOf(item)
@@ -397,14 +431,14 @@ func writeRunList(w http.ResponseWriter, r *http.Request, out []apitypes.RunList
 // (PRD #1590 D6; one read covering only the page's codex_account_unavailable holds, none when the
 // page has no such run) and queue_reason (PRD #3454; one read covering the page's queued runs).
 // Best-effort like the other list decorations.
-func (h *Handler) overlayListDecorations(r *http.Request, items []apitypes.RunListItemDTO) {
+func (h *Handler) overlayListDecorations(ctx context.Context, items []apitypes.RunListItemDTO) {
 	dtos := make([]*apitypes.RunDTO, 0, len(items))
 	for i := range items {
 		dtos = append(dtos, &items[i].RunDTO)
 	}
-	h.overlayCodexAccountActions(r.Context(), dtos...)
-	h.overlayProviderNames(r.Context(), dtos...)
-	h.overlayQueueReasons(r.Context(), dtos...)
-	h.overlayRunForgeOriginCooldowns(r.Context(), dtos...)
-	h.overlayRunPublicationIntents(r.Context(), dtos...)
+	h.overlayCodexAccountActions(ctx, dtos...)
+	h.overlayProviderNames(ctx, dtos...)
+	h.overlayQueueReasons(ctx, dtos...)
+	h.overlayRunForgeOriginCooldowns(ctx, dtos...)
+	h.overlayRunPublicationIntents(ctx, dtos...)
 }

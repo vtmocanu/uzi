@@ -2,6 +2,7 @@ package slacksvc
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"net/http"
@@ -15,6 +16,12 @@ import (
 	"github.com/slack-go/slack"
 )
 
+// ErrSlackBotTokenNotConfigured is what a production poster call that needs the bot token returns
+// when none is set (the default state of a fresh install). It is not a fault: the App Home publisher
+// tells it apart (errors.Is) from a failing Slack or settings read, so an install with no token
+// stays quiet.
+var ErrSlackBotTokenNotConfigured = errors.New("slack: bot token not configured")
+
 // slackPoster is the production Poster: it builds a bot-token Web API client per
 // call from the CURRENT token (settings.SlackBotToken) so a hot token rotation is
 // picked up mid-run, bounded by the shared Slack HTTP client.
@@ -22,11 +29,16 @@ type slackPoster struct {
 	botToken func(context.Context) (string, error)
 	client   *http.Client
 	apiURL   string       // "" = real Slack (set by tests)
-	budget   *SlackBudget // chat.update admission and the chat.postMessage hold/pacer; nil = unlimited
+	budget   *SlackBudget // chat.update, views.publish and chat.getPermalink admission, and the chat.postMessage hold/pacer; nil = unlimited
 
 	// schedOnce builds sched, the HTTP client PostScheduled alone uses (newScheduledHTTPClient).
 	schedOnce sync.Once
 	sched     *http.Client
+
+	// installKeys caches the resolved installation key per bot-token digest (InstallClient in
+	// home_poster.go). Guarded by installMu.
+	installMu   sync.Mutex
+	installKeys map[[sha256.Size]byte]string
 }
 
 // ScheduledPoster is the optional Poster capability the scheduler (quiet-hours summaries, the daily
@@ -52,7 +64,8 @@ const scheduledPostTimeout = 30 * time.Second
 
 // NewPoster builds the production Poster. botToken reads the current bot token;
 // client bounds the outbound calls (SlackHTTPTimeout). budget gates chat.update (Update and
-// UpdateBlocks) at the priority carried by WithSlackPriority; nil means unlimited.
+// UpdateBlocks), views.publish and chat.getPermalink (the App Home calls, kept off the Poster
+// interface: see home_poster.go) at the priority carried by WithSlackPriority; nil means unlimited.
 func NewPoster(botToken func(context.Context) (string, error), client *http.Client, budget *SlackBudget) Poster {
 	return &slackPoster{botToken: botToken, client: client, budget: budget}
 }
@@ -63,13 +76,32 @@ func (p *slackPoster) api(ctx context.Context) (*slack.Client, error) {
 
 // apiWith is api over the given HTTP client (nil = slack-go's default).
 func (p *slackPoster) apiWith(ctx context.Context, hc *http.Client) (*slack.Client, error) {
-	tok, err := p.botToken(ctx)
+	tok, err := p.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if tok == "" {
-		return nil, errors.New("slack: bot token not configured")
+	return p.newClientWith(tok, hc), nil
+}
+
+// token reads the CURRENT bot token (one read per call), refusing an unset one.
+func (p *slackPoster) token(ctx context.Context) (string, error) {
+	tok, err := p.botToken(ctx)
+	if err != nil {
+		return "", err
 	}
+	if tok == "" {
+		return "", ErrSlackBotTokenNotConfigured
+	}
+	return tok, nil
+}
+
+// newClient builds a Web API client for tok on the poster's HTTP client and API URL.
+func (p *slackPoster) newClient(tok string) *slack.Client {
+	return p.newClientWith(tok, p.client)
+}
+
+// newClientWith is newClient over the given HTTP client (nil = slack-go's default).
+func (p *slackPoster) newClientWith(tok string, hc *http.Client) *slack.Client {
 	opts := []slack.Option{}
 	if hc != nil {
 		opts = append(opts, slack.OptionHTTPClient(hc))
@@ -81,7 +113,7 @@ func (p *slackPoster) apiWith(ctx context.Context, hc *http.Client) (*slack.Clie
 		}
 		opts = append(opts, slack.OptionAPIURL(base))
 	}
-	return slack.New(tok, opts...), nil
+	return slack.New(tok, opts...)
 }
 
 // NextAdmission is when the chat.update budget next admits a write at prio (zero: unlimited).

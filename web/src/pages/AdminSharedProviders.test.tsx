@@ -4,7 +4,7 @@
 // the 409 refusals (selected-as-source, name collision). Issue #4633: the engine select
 // (Claude by default, or Codex) and the per-engine copy, slots and auth.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AdminSharedProviders } from "./AdminSharedProviders";
 import { api, type AdminProviderGrants, type AdminSharedProvider, type User } from "../lib/api";
@@ -494,6 +494,15 @@ describe("AdminSharedProviders — organization key create", () => {
   });
 });
 
+// A promise the test settles by hand, so an API reply lands exactly when the test says.
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
 describe("AdminSharedProviders — organization key card", () => {
   it("shows the mode, key status and last Test result, and keeps per-user counts off the card", async () => {
     await renderPage([
@@ -675,6 +684,117 @@ describe("AdminSharedProviders — organization key card", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
     await waitFor(() => expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/Authentication rejected/));
   });
+
+  // A key action still in flight when the admin clicks Edit: the edit form replaces the card, so
+  // the panel that started the action unmounts, and its reply lands on a page that has moved on.
+  interface InFlightSite {
+    name: string;
+    // The page's own completion (close the edit form, show a notice) runs after this action's reply.
+    resetsPage: boolean;
+    // Starts the action against a deferred API reply and returns the function that delivers it,
+    // carrying the revision-1 state the server answered with.
+    start: () => () => void;
+  }
+  const IN_FLIGHT_SITES: InFlightSite[] = [
+    {
+      name: "replace key",
+      resetsPage: true,
+      start: () => {
+        const reply = deferred<{ provider: AdminSharedProvider }>();
+        mockApi.adminPutOperatorKey.mockReturnValue(reply.promise);
+        fireEvent.change(screen.getByLabelText("Organization key"), { target: { value: "next-key" } });
+        fireEvent.click(screen.getByRole("button", { name: "Replace organization key for org-gateway" }));
+        return () => reply.resolve({ provider: operator({ current_revision: 1 }) });
+      },
+    },
+    {
+      name: "disable key",
+      resetsPage: true,
+      start: () => {
+        const reply = deferred<{ provider: AdminSharedProvider }>();
+        mockApi.adminSetOperatorKeyEnabled.mockReturnValue(reply.promise);
+        fireEvent.click(screen.getByRole("button", { name: "Disable organization key for org-gateway" }));
+        return () => reply.resolve({ provider: operator({ current_revision: 1, operator_key: { present: true, enabled: false } }) });
+      },
+    },
+    {
+      name: "delete key",
+      resetsPage: true,
+      start: () => {
+        const reply = deferred<{ provider: AdminSharedProvider }>();
+        mockApi.adminDeleteOperatorKey.mockReturnValue(reply.promise);
+        fireEvent.click(screen.getByRole("button", { name: "Delete organization key for org-gateway" }));
+        const group = screen.getByRole("group", { name: "Confirm deleting the organization key of org-gateway" });
+        fireEvent.click(within(group).getByRole("button", { name: "Delete key" }));
+        return () => reply.resolve({ provider: operator({ current_revision: 1, operator_key: { present: false, enabled: false } }) });
+      },
+    },
+    {
+      name: "test key",
+      resetsPage: false,
+      start: () => {
+        const reply = deferred<Awaited<ReturnType<typeof api.adminTestOperatorKey>>>();
+        mockApi.adminTestOperatorKey.mockReturnValue(reply.promise);
+        fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
+        return () => reply.resolve({ probe: OK_PROBE });
+      },
+    },
+  ];
+  const listLoads = () => mockApi.adminListSharedProviders.mock.calls.length;
+
+  it.each(IN_FLIGHT_SITES)(
+    "keeps the saved edit when the $name reply lands after the card was replaced by the edit form",
+    async ({ start }) => {
+      await renderPage([operator({ current_revision: 1 })]);
+      const deliver = start();
+      fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+      const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+      fireEvent.change(form.getByLabelText("Sonnet model"), { target: { value: "gw-large" } });
+      // The edit makes revision 2 and the server's list now reads it.
+      mockApi.adminPatchSharedProvider.mockResolvedValue({ provider: operator({ current_revision: 2 }) });
+      mockApi.adminListSharedProviders.mockResolvedValue({ providers: [operator({ current_revision: 2 })] });
+      fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+      await screen.findByText(/revision 2/);
+      // Flush the revision-2 commit's passive effects first, so the old reply is delivered after them.
+      await act(async () => {});
+      // The refresh after the late reply fails, so only the reply itself could change what shows.
+      mockApi.adminListSharedProviders.mockRejectedValue(new Error("network down"));
+      const loadsBefore = listLoads();
+
+      deliver();
+      await screen.findByText("Failed to load the shared providers");
+
+      expect(screen.getByText(/revision 2/)).toBeTruthy();
+      expect(screen.queryByText(/revision 1/)).toBeNull();
+      expect(screen.getByTestId("key-status-o1").textContent).toMatch(/Key set, enabled/);
+      expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/Not tested yet/);
+      expect(screen.getByTestId("probe-results-o1").textContent).not.toMatch(/Authentication worked/);
+      // The page's own notice is still the edit's: the late reply did not complete over it.
+      expect(screen.getByText("Changes to org-gateway saved.")).toBeTruthy();
+      // The list is still reloaded, so the card catches up with the server.
+      expect(listLoads()).toBeGreaterThan(loadsBefore);
+    },
+  );
+
+  it.each(IN_FLIGHT_SITES.filter((s) => s.resetsPage))(
+    "keeps an open edit form and its draft when the $name reply lands",
+    async ({ start }) => {
+      await renderPage([operator()]);
+      const deliver = start();
+      fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
+      const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
+      fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "renamed-draft" } });
+      const loadsBefore = listLoads();
+
+      deliver();
+      await waitFor(() => expect(listLoads()).toBeGreaterThan(loadsBefore));
+      // Flush what the reply scheduled before looking at what it left behind.
+      await act(async () => {});
+
+      expect(screen.getByRole("form", { name: "Edit org-gateway" })).toBeTruthy();
+      expect((screen.getByLabelText("Provider name") as HTMLInputElement).value).toBe("renamed-draft");
+    },
+  );
 
   it("says on create that nobody can use an organization-key definition until access is granted", async () => {
     mockApi.adminCreateSharedProvider.mockResolvedValue({ provider: operator() });

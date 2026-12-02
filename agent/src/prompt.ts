@@ -498,6 +498,10 @@ export const FINDINGS_NUDGE_APPEND = [
  * agents.ts, renderSubagentPrompt in codex/render.ts), so there is one source of wording.
  * NB: this text must not itself contain a contiguous complete token shape — the `glpat-`
  * example is written split/assembled so no scanner flags the guidance constant itself.
+ * Issue #4919: the second half covers the run's ACTUAL secret values (provider credentials,
+ * secret run variables), which the worker's publish scans match exactly on the outgoing
+ * candidate (git.ts scanObjectsForRunEnv and the provider-key scan), so a copied value blocks
+ * publication. Prompt guidance only; nothing enforces it on uncommitted work.
  */
 export const SECRET_FIXTURE_HYGIENE_APPEND = [
   "When a test needs a secret-shaped fixture, NEVER write a complete provider-token-shaped",
@@ -508,6 +512,14 @@ export const SECRET_FIXTURE_HYGIENE_APPEND = [
   "finalize gitleaks scan, or GitHub Push Protection) ever sees a complete token-shaped",
   "SOURCE literal. Keep the exact runtime value and the behaviour under test unchanged; this",
   "is enforced by a source-hygiene gate.",
+  "Separately, NEVER copy an actual credential, token or configured secret value available",
+  "in this run (provider credentials, secret run variables) into tracked files, fixtures,",
+  "snapshots, test output kept in the tree, or commit messages. Tests use independent",
+  "synthetic data, never a secret value read from the environment and persisted; ordinary",
+  "non-secret configuration values remain legitimate fixture inputs. The worker's checks",
+  "match the exact values of the run's secret run variables and of a configured provider",
+  "credential on the outgoing candidate, so a copied value blocks publication even when it",
+  "looks harmless.",
 ].join("\n");
 
 /** Lead-only check-mode static checks, independent of integration-gate timing. */

@@ -1,0 +1,20 @@
+[
+  {"type":"header","text":{"type":"plain_text","text":"Your uzi","emoji":true},"block_id":"home_header"},
+  {"type":"context","block_id":"home_stat","elements":[{"type":"plain_text","text":"Last 7 days: 1.2M tokens · $4.20 est.","emoji":true}]},
+  {"type":"context","block_id":"home_updated","elements":[{"type":"mrkdwn","text":"Updated \u003c!date^1795962730^{date_short_pretty} {time}|2026-11-29 14:32 UTC\u003e"}]},
+  {"type":"divider","block_id":"home_div_top"},
+  {"type":"section","text":{"type":"mrkdwn","text":"*Waiting on you*"},"block_id":"home_waiting_title"},
+  {"type":"section","text":{"type":"plain_text","text":"⏸️ Plan ready · revision 1 · acme/api#4830 · Rate-limit the public jobs API","emoji":true},"block_id":"home_row_waiting_0","accessory":{"type":"button","text":{"type":"plain_text","text":"Open in uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs/00000000-0000-4000-8000-000000000001"}},
+  {"type":"context","block_id":"home_ctx_waiting_0","elements":[{"type":"mrkdwn","text":"waiting since \u003c!date^1795962010^{date_short_pretty} {time}|2026-11-29 14:20 UTC\u003e"}]},
+  {"type":"divider","block_id":"home_div_waiting"},
+  {"type":"section","text":{"type":"mrkdwn","text":"*Running*"},"block_id":"home_running_title"},
+  {"type":"section","text":{"type":"plain_text","text":"▶️ Running · acme/api#4812 · Retry forge webhooks on 502","emoji":true},"block_id":"home_row_running_0","accessory":{"type":"button","text":{"type":"plain_text","text":"Open in uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs/00000000-0000-4000-8000-000000000002"}},
+  {"type":"context","block_id":"home_ctx_running_0","elements":[{"type":"mrkdwn","text":"`██████░░░░░░` 46% · Milestone 3 of 5"}]},
+  {"type":"divider","block_id":"home_div_running"},
+  {"type":"section","text":{"type":"mrkdwn","text":"*Finished in the last 24 h*"},"block_id":"home_finished_title"},
+  {"type":"section","text":{"type":"plain_text","text":"✅ Completed · acme/api#4790 · Flaky: retry test timing","emoji":true},"block_id":"home_row_finished_0","accessory":{"type":"button","text":{"type":"plain_text","text":"Open in uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs/00000000-0000-4000-8000-000000000003"}},
+  {"type":"context","block_id":"home_ctx_finished_0","elements":[{"type":"mrkdwn","text":"🔀 \u003chttps://github.com/acme/api/pull/12|PR #12\u003e"},{"type":"mrkdwn","text":"finished \u003c!date^1795951930^{date_short_pretty} {time}|2026-11-29 11:32 UTC\u003e"}]},
+  {"type":"divider","block_id":"home_div_finished"},
+  {"type":"context","block_id":"home_footer","elements":[{"type":"plain_text","text":"Running and finished show your newest 200 runs.","emoji":true}]},
+  {"type":"actions","block_id":"home_footer_actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Open uzi","emoji":true},"action_id":"slack_home_open","url":"https://uzi.example.com/runs"}]}
+]
