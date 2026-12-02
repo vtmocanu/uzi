@@ -102,8 +102,9 @@ func evidenceCases() []memevidence.Case {
 
 	// Singles on the worst fixtures, each with a near-cap worker pack (about 60 MiB, one 32 MiB
 	// object): live, held and terminal. The terminal path's point-in-time preflight refuses an
-	// advertisement over 1 MiB, so its advertisement-heavy fixture is the largest that passes it
-	// (12,000 tags); that is a tested point, not a bound on its later fetch or send.
+	// advertisement over 1 MiB, so its advertisement-heavy fixture is one that passes it
+	// (12,000 tags, about 0.72 MiB of advertisement); that is a tested point, not a bound on its
+	// later fetch or send.
 	for _, f := range []struct{ id, fixture string }{{"D50x32", "D50x32"}, {"Ccap", "Ccap"}, {"A200k", "A200000"}} {
 		single("single-live-"+f.id, "single", pathLive, f.fixture, memevidence.PackNearCap, false)
 		single("single-held-"+f.id, "single", pathHeld, f.fixture, memevidence.PackNearCap, false)

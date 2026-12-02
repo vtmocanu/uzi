@@ -345,8 +345,8 @@ with `scripts/broker-mem-evidence.sh`; single samples that vary: the six cases t
 depth-50 singles, `hmix-full-D50x32` and, for `P_svc`, `hmix-full-O64` and `mix-c`) differ in
 gate Δ between the five candidate sets by 70.7, 56.1, 64.3, 187.0, 108.5 and 56.6 MiB
 (`single-live-D50x32`, `single-held-D50x32`, `single-term-D50x32`, `hmix-full-D50x32`,
-`hmix-full-O64`, `mix-c`). The runs were, at 4e366196b (a commit of the #4910 pull request, as
-is b1b8b5c9d below), the candidate and the in-memory store (the base 6e8d7ab5d plus the harness
+`hmix-full-O64`, `mix-c`). The runs were, at 4e366196b (a commit of the pull request for issue #4910,
+as is b1b8b5c9d below), the candidate and the in-memory store (the base 6e8d7ab5d plus the harness
 overlay) on the full 60-case matrix at 8 GiB (the in-memory store's `hmix-full-D50x32` was
 OOM-killed even there), the candidate on a 25-case selection at 6 GiB and 5 GiB, and both
 trees on a 15-case pass at 1 GiB; and, on the code this change ships (built from b1b8b5c9d),
@@ -492,8 +492,9 @@ fixture) and 291.6 MiB (depth-50), against 422.0 and 633.5 MiB for the whole req
 - A per-object size refusal and a custom indexer (the owner's options B and C) are not built;
   R1 stays open for them. The advertisement bound (R8) covers the terminal path's preflight and
   read-back, the held and terminal reconcile listings and the other `ListRefTips` callers, not
-  the fetch's own advertisement, any send's discovery or the held path's read-back, on any
-  path. The live slot's fairness is #3892.
+  the fetch's own advertisement, any send's discovery or the held path's read-back on the three
+  publication paths (the background ref operations, `CreateRef` and the checkpoint deletes,
+  also list the origin without it). The live slot's fairness is #3892.
 - No filesystem-proof bound on scratch allocation (R7), and no durability or atomicity claim:
   scratch is disposable, custody, attempts, markers and refs stay in Postgres and on the
   forge. Recovery from a process crash or container restart with the filesystem intact is

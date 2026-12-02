@@ -1702,7 +1702,7 @@ every 10 ms, so the Go heap and the cgroup's memory are recorded separately.
   store this change replaced, built from the commit before it.
 - **What ran.** On an earlier revision of this change (before the phase-end overrun refusal
   and the whole-pack check; "the earlier revision" below) the candidate and the in-memory
-  store (the commit before this change, 6e8d7ab5d, plus the harness) each ran the full matrix
+  store (the commit this change branched from, 6e8d7ab5d, plus the harness) each ran the full matrix
   at 8 GiB (60 cases, all valid; the in-memory store's `hmix-full-D50x32` was OOM-killed even
   there), the candidate also ran a 25-case selection at 6 GiB and at 5 GiB (all valid) and,
   with the in-memory store, both trees ran a 1 GiB pass of the singles, the broker mixes, the
@@ -2074,10 +2074,10 @@ records. `Δ_max` is the largest over every record except `selftest-oom`
 less the request bodies it loads, divided by five), and the full-path `P_svc` from the gap
 between the `hmix-full-O64` and `mix-c` records, divided by five (the matrix has no broker-only
 mix on the depth-50 fixture to pair with `hmix-full-D50x32`). Then apply the formula above to
-each full set and check that the largest `G` is at most 90% of the limit, and that in every
+each full set and check that the largest `G` is at most 90% of the limit you ship, and that in every
 case of every set other than `selftest-oom`
 (which reaches the limit by design, so its `memory.peak` is 100% of it) `kernel.memory_peak_bytes`
-is at most 90% of the limit, the `outcome` is not `oom_killed`, and `kernel.events.oom` and
+is at most 90% of that set's own limit, the `outcome` is not `oom_killed`, and `kernel.events.oom` and
 `kernel.events.oom_kill` are both zero (the `outcome` records only a kill, so an `oom` count
 without one shows only in the events). The script's own header
 documents every option. It runs one case at a time; keep the host otherwise idle while it
