@@ -150,6 +150,7 @@ func renderRunDetailAt(p *uzicli.Printer, r apitypes.RunDTO, now time.Time, orig
 	}
 	rows = append(rows, codeCrossCheckRows(r)...)
 	rows = append(rows, workerExhaustionRows(r)...)
+	rows = append(rows, remediationEvidenceRows(r)...)
 	for _, line := range forgeRunLines(r) {
 		rows = append(rows, []string{"FORGE", line})
 	}
