@@ -86,7 +86,8 @@ func sameTime(a, b pgtype.Timestamptz) bool {
 // is the instance's per-request extension cap (zero: extending is off), runTimeout and wallCeiling
 // the instance's RUN_TIMEOUT and RUN_WALL_CEILING, and now the instant row was read.
 //
-// Cancel is offered on every non-terminal run except an eval trial, which its eval owns.
+// Cancel is offered on every non-terminal run except an eval trial or holdout, which its eval owns
+// (workersvc.EvalControlsRun); such a run gets no control at all.
 //
 // Extend is offered when the run is wall-timed and not interactive, is not held on its base
 // attestation, the cap and the room left under the total-time limit allow a step of at least

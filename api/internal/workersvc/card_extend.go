@@ -63,7 +63,7 @@ var _ extensionCapRowsReader = (*settings.Cache)(nil)
 // (no reader, or a cap of 0, is ErrExtendDisabled); a step under a minute is
 // ErrExtensionLimitReached and a step other than the card offered is ErrExtendStale; an active run
 // with no deadline, or one further from its deadline than cardExtendWindow, is ErrExtendStale.
-// The anchor fence and the eval-trial refusal were decided before any of these (runLockedCardTx), so
+// The anchor fence and the eval-owned-run refusal were decided before any of these (runLockedCardTx), so
 // a press on a replaced card is ErrCardAnchorMoved or ErrCardDeliveryInvalidated, never stale.
 //
 // The write adds snap.Secs and the audit row in one statement that also matches only a row still

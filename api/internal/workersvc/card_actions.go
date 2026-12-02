@@ -78,7 +78,7 @@ func SlackCardPrecondition(channelID, rootTS string) func(context.Context, *stor
 //
 // The pending-terminal-outcome discard is never offered: a run with a journaled pending outcome
 // returns ErrOutcomePendingConfirmationRequired and nothing is written. The anchor, the presser's
-// Slack link and the eval-trial refusal are decided under the locks (see runLockedCardTx for the
+// Slack link and the eval-owned-run refusal are decided under the locks (see runLockedCardTx for the
 // errors). Every COMMIT error wraps ErrCommitUncertain, and every error before COMMIT that is not a
 // typed refusal wraps ErrGateTxNotStarted.
 //
