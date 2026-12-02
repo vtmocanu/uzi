@@ -113,6 +113,25 @@ func TestMainWiresTheQuietHoursSchedulerAndZoneRefresher(t *testing.T) {
 	if !ok || sel.Sel.Name != "RefreshUserTZ" || !wiringIsIdent(sel.X, notifierVar) {
 		t.Fatalf("the zone refresher must call RefreshUserTZ on the production notifier (%q)", notifierVar)
 	}
+
+	// The handler calls the hook synchronously with a context bounded by slackTZRefreshTimeout and
+	// the owner of the save: both must reach RefreshUserTZ as the literal's own parameters, in order.
+	// A fresh context.Background() would drop the bound (a slow Slack fetch would hold the PUT), and
+	// another user id would fetch the wrong owner's zone.
+	var params []string
+	for _, field := range fn.Type.Params.List {
+		for _, name := range field.Names {
+			params = append(params, name.Name)
+		}
+	}
+	if len(params) != 2 {
+		t.Fatalf("the zone refresher must take (ctx, userID), got parameters %v", params)
+	}
+	for i, what := range []string{"the handler's bounded context", "the owner's user id"} {
+		if !wiringIsIdent(call.Args[i], params[i]) {
+			t.Fatalf("RefreshUserTZ argument %d must be the literal's parameter %q (%s), got %T", i+1, params[i], what, call.Args[i])
+		}
+	}
 	if !wiringIsIdent(call.Args[2], "false") {
 		t.Fatal("the prefs-save zone fetch must not force a fetch: RefreshUserTZ(ctx, userID, false)")
 	}

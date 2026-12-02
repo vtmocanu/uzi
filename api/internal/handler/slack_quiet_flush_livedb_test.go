@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/slack-go/slack"
 
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/slacksvc"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -134,16 +135,31 @@ func (p *qfPoster) Post(_ context.Context, channelID, threadTS, text string) (st
 	return ts, nil
 }
 
-func (p *qfPoster) PostBlocks(_ context.Context, channelID, threadTS, fallback string, blocks []slack.Block) (string, error) {
+func (p *qfPoster) PostBlocks(ctx context.Context, channelID, threadTS, fallback string, blocks []slack.Block) (string, error) {
 	c := qfCall{method: "blocks", channel: channelID, thread: threadTS, fallback: fallback, text: qfBlocksText(blocks)}
 	if p.onBlocks != nil {
 		c.err = p.onBlocks(c)
 	}
 	if c.err == nil {
 		c.ts = p.world.nextTS()
+	} else {
+		qfMarkPostFailed(ctx)
 	}
 	p.world.record(c)
 	return c.ts, c.err
+}
+
+// qfFailureMarker is a real production poster that cannot read a token: its PostBlocks returns an
+// error before any request is built.
+var qfFailureMarker = slacksvc.NewPoster(func(context.Context) (string, error) { return "", errors.New("no token") }, nil, nil)
+
+// qfMarkPostFailed does what the production poster does when a post under a paced context was tried
+// and failed: it marks the context's pacing slot, which slacksvc.ScheduledPostFailed reads and the
+// decision retry's failure record depends on. The poster's own marker is unexported, so the failed
+// call is routed through qfFailureMarker, whose deferred marker runs on any error that is not a
+// pacer refusal.
+func qfMarkPostFailed(ctx context.Context) {
+	_, _ = qfFailureMarker.PostBlocks(ctx, "", "", "", nil)
 }
 
 func (p *qfPoster) PostScheduled(_ context.Context, channel, fallback string, blocks []slack.Block) (string, error) {
@@ -950,7 +966,21 @@ func TestQuietFlushDestinationChangeBeforeTheSendMakesNoPostLiveDB(t *testing.T)
 	)
 	p1 := fx.start(func(p *qfProc) {
 		p.st.afterStart = func() {
-			_, err := fx.pool.Exec(context.Background(), `UPDATE users SET slack_member_id = $2, slack_resolved_id = $2 WHERE id = $1`, fx.owner, newID)
+			// The owner's relink as production writes it: the override write drops the confirmation, and
+			// the Confirm press on the link DM confirms the new id. No writer leaves the new id confirmed
+			// without the second step, and none changes the id without the first.
+			err := func() error {
+				ctx := context.Background()
+				if _, err := fx.q.SetUserSlackOverride(ctx, store.SetUserSlackOverrideParams{
+					SlackMemberID: pgconv.Text(newID), SlackResolvedID: pgconv.Text(newID), ID: fx.owner,
+				}); err != nil {
+					return fmt.Errorf("set the override: %w", err)
+				}
+				if n, err := fx.q.ConfirmUserSlackLink(ctx, pgconv.Text(newID)); err != nil || n != 1 {
+					return fmt.Errorf("confirm the new link: %d rows, %v", n, err)
+				}
+				return nil
+			}()
 			mu.Lock()
 			relinkErr = err
 			mu.Unlock()
@@ -992,6 +1022,71 @@ func TestQuietFlushDestinationChangeBeforeTheSendMakesNoPostLiveDB(t *testing.T)
 	qfWantLines(t, got[0], []string{qfLabelA, qfLabelB}, nil)
 	fx.consumedBy("row a", a, second.ID)
 	fx.consumedBy("row b", b, second.ID)
+}
+
+// --- (6) the claim moves before the send
+
+// TestQuietFlushClaimResolvedBeforeTheSendMakesNoPostLiveDB: another API process starts and resolves
+// this one's in-flight claim between its claim and the commit to sending (a stale sender's claim is
+// failed_definite, its rows released). MarkSlackSendStarted then changes no row, and the summary is
+// not posted: a second summary for the slot would follow the next process's re-claim. That process
+// posts once, at attempt 2.
+func TestQuietFlushClaimResolvedBeforeTheSendMakesNoPostLiveDB(t *testing.T) {
+	fx := newQfFx(t)
+	base := fx.dbNow()
+	a := fx.deferRow("quiet", qfKindA, base.Add(-2*time.Hour))
+	b := fx.deferRow("quiet", qfKindB, base.Add(-time.Hour))
+
+	var (
+		mu         sync.Mutex
+		recovered  store.RecoverSlackSendsRow
+		recoverErr error
+		once       sync.Once
+	)
+	p1 := fx.start(func(p *qfProc) {
+		p.st.beforeStart = func() {
+			once.Do(func() {
+				// A newer process (another boot id) recovers what no live sender holds.
+				r, err := fx.q.RecoverSlackSends(context.Background(), store.RecoverSlackSendsParams{Boot: uuid.New(), StaleSecs: 600})
+				mu.Lock()
+				recovered, recoverErr = r, err
+				mu.Unlock()
+			})
+		}
+	})
+	// Either outcome ends the attempt: a Slack call (the defect) or the abort the process logs.
+	fx.waitFor("the send to be abandoned or posted", func() bool {
+		return len(fx.world.to(fx.channel)) > 0 || strings.Contains(fx.log.String(), "moved before its send")
+	})
+	mu.Lock()
+	r, err := recovered, recoverErr
+	mu.Unlock()
+	if err != nil || r.FailedDefinite != 1 {
+		t.Fatalf("the other process's recovery = %+v, %v, want one failed_definite claim", r, err)
+	}
+	if calls := fx.world.to(fx.channel); len(calls) != 0 {
+		t.Fatalf("the summary was posted although its claim had been resolved before the send: %+v", calls)
+	}
+	claim := fx.onlySend()
+	if claim.State != "failed_definite" || claim.Attempts != 1 {
+		t.Fatalf("claim %+v, want failed_definite at attempt 1", claim)
+	}
+	fx.untouched("row a", a)
+	fx.untouched("row b", b)
+	p1.stop()
+
+	fx.start()
+	posted := fx.waitSend(0, "posted")
+	if posted.ID != claim.ID || posted.Attempts != 2 {
+		t.Fatalf("the retry is %+v, want the same slot at attempt 2", posted)
+	}
+	got := fx.summaries(fx.channel)
+	if len(got) != 1 || len(fx.world.to(fx.channel)) != 1 {
+		t.Fatalf("calls to the owner's DM = %+v, want exactly one summary", fx.world.to(fx.channel))
+	}
+	qfWantLines(t, got[0], []string{qfLabelA, qfLabelB}, nil)
+	fx.consumedBy("row a", a, posted.ID)
+	fx.consumedBy("row b", b, posted.ID)
 }
 
 // --- (c) decisions
